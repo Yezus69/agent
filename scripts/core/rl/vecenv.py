@@ -312,12 +312,11 @@ class VecEnv:
                 inst.phase = PHASE_ANCHOR
                 self.scripts[inst.index].reset()
                 return self.scripts[inst.index].act(inst.last_state)
-            try:
-                self._restore(inst.index, payload)
-            except Exception:
-                inst.phase = PHASE_ANCHOR
-                self.scripts[inst.index].reset()
-                return NEUTRAL_ACTION
+            # A failed restore is NOT swallowed. The substrate halts the
+            # fleet on LOADB failure, and continuing would silently start
+            # the episode from the wrong state -- exactly the class of
+            # bug that costs weeks of GPU time. The caller shuts down.
+            self._restore(inst.index, payload)
             inst.phase = PHASE_STARTING
             return NEUTRAL_ACTION
         if inst.phase == PHASE_PLAY and actions is not None:

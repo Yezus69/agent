@@ -165,22 +165,35 @@ class PixelInstruments:
         if self.eyes is not None:
             self.eyes[index].reset()
 
-    def update(self, index: int, tick: int, frame) -> tuple[int, int]:
-        """-> (star events, death events) for this instance this tick."""
+    def update(self, entries: list[tuple[int, int, object]]) -> dict:
+        """entries: [(index, tick, native frame)] -> {index: (stars, deaths)}.
 
-        if not self.available or frame is None:
-            return (0, 0)
-        star_events = 0
-        death_events = 0
-        if self.stars is not None:
-            event = self.stars[index].update(tick, np.asarray(frame))
-            star_events += int(event is not None)
-        if self.eyes is not None and self.encoder is not None:
-            feature = self.encoder.encode(np.asarray(frame)[None])[0]
-            for event in self.eyes[index].update(tick, feature):
-                if event["type"] == "DEATH":
-                    death_events += 1
-        return (star_events, death_events)
+        Batched on purpose: one DINO forward for the whole fleet rather
+        than one per instance, which otherwise dominates a claim run.
+        """
+
+        out: dict[int, tuple[int, int]] = {}
+        if not self.available or not entries:
+            return out
+        for index, tick, frame in entries:
+            stars = 0
+            if self.stars is not None and frame is not None:
+                stars = int(self.stars[index].update(
+                    tick, np.asarray(frame)) is not None)
+            out[index] = (stars, 0)
+        if self.eyes is None or self.encoder is None:
+            return out
+        usable = [(index, tick, frame) for index, tick, frame in entries
+                  if frame is not None]
+        if not usable:
+            return out
+        features = self.encoder.encode(
+            np.stack([np.asarray(frame) for _index, _tick, frame in usable]))
+        for (index, tick, _frame), feature in zip(usable, features):
+            deaths = sum(1 for event in self.eyes[index].update(tick, feature)
+                         if event["type"] == "DEATH")
+            out[index] = (out[index][0], deaths)
+        return out
 
 
 class Arm:
@@ -264,21 +277,22 @@ def run_cycle(config: Config, adapter, arm: Arm, instruments, n_envs: int,
             else:
                 batch = env.step(arm.act(batch, n_envs))
             samples = batch.telemetry.open("claim_scorer")
+            pending = []
             for index in range(n_envs):
                 score = scores[index]
-                if batch.phase[index] == PHASE_PLAY:
-                    state = adapter.read(samples[index])
-                    score.observe(state)
-                    if instruments is not None and instruments.available:
-                        star, death = instruments.update(
-                            index, score.ticks,
-                            env.last_native_frame(index))
-                        score.pixel_instruments = True
-                        score.pixel_star_events += star
-                        score.pixel_death_events += death
+                if batch.phase[index] == PHASE_PLAY and batch.valid[index]:
+                    score.observe(adapter.read(samples[index]))
+                    pending.append((index, score.ticks,
+                                    env.last_native_frame(index)))
                 if "reset_report" in batch.info[index]:
                     score.reset_ticks = batch.info[index]["reset_report"].get(
                         "ticks")
+            if instruments is not None and instruments.available and pending:
+                for index, (stars, deaths) in instruments.update(
+                        pending).items():
+                    scores[index].pixel_instruments = True
+                    scores[index].pixel_star_events += stars
+                    scores[index].pixel_death_events += deaths
             if all(phase in (PHASE_DONE, PHASE_DEAD)
                    for phase in batch.phase):
                 break

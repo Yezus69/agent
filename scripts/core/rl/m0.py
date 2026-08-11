@@ -180,10 +180,91 @@ def measure_resets(config: Config, adapter, boots: int, fleet: int,
     }
 
 
+def measure_learner_step(config: Config, shapes) -> list[dict]:
+    """Time the learner's train step -- the OTHER half of the decision rate.
+
+    M0 §4 asks for the real decision rate. The emulator is only half of
+    it: once a world model is in the loop the GPU sets the pace, so the
+    same run measures how a train step scales with batch geometry. The
+    numbers here are what set batch_size in rl.config.
+    """
+
+    import torch
+
+    from rl.actions import N64_ACTION_SPEC
+    from rl.learner.dreamer import DreamerAgent
+
+    rows = []
+    for obs_size, batch_size, batch_length in shapes:
+        local = config.replace(obs_size=obs_size, batch_size=batch_size,
+                               batch_length=batch_length, n_envs=8,
+                               replay_capacity=8 * (batch_length + 32))
+        agent = DreamerAgent(local, N64_ACTION_SPEC, seed=0)
+        rng = np.random.default_rng(0)
+        for step in range(batch_length + 8):
+            for env in range(8):
+                agent.replay.add(
+                    env,
+                    rng.integers(0, 255, (obs_size, obs_size, 3),
+                                 dtype=np.uint8),
+                    N64_ACTION_SPEC.uniform(rng), float(rng.normal()),
+                    step == 0, False)
+        for _ in range(3):
+            agent.train_step()
+        if agent.device.type == "cuda":
+            torch.cuda.synchronize(agent.device)
+            torch.cuda.reset_peak_memory_stats(agent.device)
+        started = time.perf_counter()
+        repeats = 8
+        for _ in range(repeats):
+            agent.train_step()
+        if agent.device.type == "cuda":
+            torch.cuda.synchronize(agent.device)
+        elapsed = (time.perf_counter() - started) / repeats
+        peak = (torch.cuda.max_memory_allocated(agent.device) / 1e9
+                if agent.device.type == "cuda" else 0.0)
+        rows.append({
+            "obs_size": obs_size, "batch_size": batch_size,
+            "batch_length": batch_length,
+            "device": str(agent.device),
+            "train_step_ms": round(elapsed * 1e3, 1),
+            "replayed_steps_per_s": round(
+                batch_size * batch_length / elapsed, 0),
+            "peak_gpu_gb": round(peak, 2),
+            "params_m": round(sum(
+                p.numel() for m in (agent.world_model, agent.actor,
+                                    agent.critic)
+                for p in m.parameters()) / 1e6, 1),
+        })
+        log(f"  learner obs{obs_size} {batch_size}x{batch_length}: "
+            f"{rows[-1]['train_step_ms']} ms/step, "
+            f"{rows[-1]['replayed_steps_per_s']} replayed steps/s, "
+            f"{rows[-1]['peak_gpu_gb']} GB")
+        del agent
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return rows
+
+
+LEARNER_SHAPES = (
+    (96, 16, 64), (96, 32, 64), (96, 48, 64), (96, 32, 32), (64, 32, 64))
+
+
 def main(argv: list[str]) -> int:
     quick = "--quick" in argv
     overrides = parse_set_args(argv)
     config = Config.from_overrides(overrides)
+    if "--learner" in argv:
+        OUT.mkdir(parents=True, exist_ok=True)
+        log("learner train-step benchmark")
+        rows = measure_learner_step(config, LEARNER_SHAPES)
+        path = OUT / f"m0-learner-{time.strftime('%Y-%m-%d')}.json"
+        path.write_text(json.dumps(
+            {"module": "m0-learner", "date": time.strftime("%Y-%m-%d"),
+             "rows": rows}, indent=1), encoding="ascii")
+        print(json.dumps(rows, indent=1))
+        log(f"wrote {path}")
+        return 0
     adapter = load_adapter(config.game)
     boots = 20
     if "--resets" in argv:
