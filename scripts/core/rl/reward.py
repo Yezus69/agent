@@ -112,6 +112,9 @@ class RewardSpec:
     terminate_on_counter: bool
     terminate_on_scene_change: bool
     terminate_on_death: bool = True
+    target_bonus: float = 10.0
+    target_radius: float = 150.0
+    terminate_on_target: bool = True
 
     @classmethod
     def from_config(cls, config) -> "RewardSpec":
@@ -128,6 +131,11 @@ class RewardSpec:
             terminate_on_scene_change=bool(config.terminate_on_scene_change),
             terminate_on_death=bool(
                 getattr(config, "terminate_on_death", True)),
+            target_bonus=float(getattr(config, "reward_target_bonus", 10.0)),
+            target_radius=float(
+                getattr(config, "target_reached_radius", 150.0)),
+            terminate_on_target=bool(
+                getattr(config, "terminate_on_target", True)),
         )
 
 
@@ -196,6 +204,19 @@ class RewardEngine:
             reason = "counter"
             if spec.terminate_on_counter:
                 terminated = True
+
+        # Reaching the target is the reach task's SUCCESS BIT, so it is a
+        # terminal bonus in its own right. Shaping alone would leave the
+        # Director with nothing to form a posterior over.
+        if (self.target is not None and not scene_changed
+                and state.scene == self.target.scene):
+            reach = distance(state.position, self.target.position)
+            if reach <= spec.target_radius:
+                reward += spec.target_bonus
+                components["target"] = spec.target_bonus
+                reason = "target"
+                if spec.terminate_on_target:
+                    terminated = True
 
         if died:
             reward -= spec.death_penalty

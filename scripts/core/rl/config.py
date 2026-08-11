@@ -56,6 +56,12 @@ class Config:
     reward_novelty_weight: float = 0.05
     reward_novelty_cell: float = 200.0     # world units per novelty cell
     reward_clip: float = 20.0
+    # A reach task's goal: standing within this many state-space units of
+    # the target counts as reaching it. This is the success bit M1 is
+    # measured on, so it is a terminal bonus, not just shaping.
+    reward_target_bonus: float = 10.0
+    target_reached_radius: float = 150.0
+    terminate_on_target: bool = True
     terminate_on_counter: bool = True
     terminate_on_scene_change: bool = True
     terminate_on_death: bool = True

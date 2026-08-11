@@ -487,7 +487,10 @@ class VecEnv:
             "return": float(engine.episode_return) if engine else 0.0,
             "closest_distance": (float(closest) if np.isfinite(closest)
                                  else None),
-            "success": reason == "counter",
+            # A task succeeds when it does the thing it was set: reach
+            # its target, or move a progress counter.
+            "success": reason in ("target", "counter"),
+            "reached_target": reason == "target",
         }
 
     # -- convenience ----------------------------------------------------

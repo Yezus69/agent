@@ -359,6 +359,41 @@ def test_start_provider_supplies_payload_and_target() -> None:
         assert (0, b"ring-state") in pools["pool"].loads
 
 
+def test_reaching_the_target_ends_the_episode_as_a_success() -> None:
+    """A reach task must be able to SUCCEED, not just accrue shaping."""
+
+    from rl.reward import Target
+
+    target = Target((90.0, 0.0, 0.0), SCENE, "ring:probe@1")
+
+    def script(step, index):
+        if step < 2:
+            return FakeTelem(level=1)
+        if step >= 6:
+            return FakeTelem(level=16, x=90.0)      # standing on it
+        return FakeTelem(level=16, x=0.0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _pools = build(
+            script, n_envs=1, max_episode_ticks=100, root=tmp,
+            start_provider=lambda index: EpisodeStart(
+                payload=b"s", target=target, task_id="reach-01",
+                ring_id="r1"))
+        env.start()
+        ended = None
+        for _ in range(14):
+            batch = env.step(None)
+            for info in batch.info:
+                if "episode_end" in info:
+                    ended = info["episode_end"]
+        assert ended is not None, "the episode never ended"
+        assert ended["reason"] == "target", ended
+        assert ended["success"] is True and ended["reached_target"] is True
+        assert ended["task_id"] == "reach-01"
+        assert ended["closest_distance"] is not None
+        assert ended["closest_distance"] < 1.0
+
+
 if __name__ == "__main__":
     for name, function in sorted(list(globals().items())):
         if name.startswith("test_"):

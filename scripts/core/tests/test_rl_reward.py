@@ -113,11 +113,44 @@ def test_death_counter_and_scene_semantics() -> None:
     assert outcome.reason == "scene_change"
 
 
+def test_reaching_the_target_is_a_terminal_success() -> None:
+    """The reach task's success bit -- what M1 is measured on."""
+
+    engine = RewardEngine(bare())
+    target = Target(position=(1000.0, 0.0, 0.0), scene=SCENE, source="t")
+    engine.begin(state(0.0), target)
+    near_miss = engine.step(state(1000.0 - Config().target_reached_radius - 1))
+    assert not near_miss.terminated and near_miss.reason != "target"
+    arrival = engine.step(state(1000.0 - 10.0))
+    assert arrival.terminated and arrival.reason == "target"
+    assert arrival.components["target"] == Config().reward_target_bonus
+
+    # no target -> no target terminal, however far the agent walks
+    engine = RewardEngine(bare())
+    engine.begin(state(0.0), None)
+    assert engine.step(state(1000.0)).reason == ""
+
+    # a target in another scene is not reachable by coincidence
+    engine = RewardEngine(bare())
+    engine.begin(state(0.0), Target((0.0, 0.0, 0.0), (6, 1), "elsewhere"))
+    outcome = engine.step(state(0.0))
+    assert outcome.reason != "target"
+
+
+def test_death_at_the_target_still_reads_as_death() -> None:
+    engine = RewardEngine(bare())
+    target = Target(position=(100.0, 0.0, 0.0), scene=SCENE, source="t")
+    engine.begin(state(0.0), target)
+    outcome = engine.step(state(100.0, alive=False))
+    assert outcome.terminated and outcome.reason == "death"
+
+
 def test_flags_can_disable_termination() -> None:
     engine = RewardEngine(spec(reward_step_cost=0.0,
                                reward_novelty_weight=0.0,
                                terminate_on_death=False,
                                terminate_on_scene_change=False,
+                               terminate_on_target=False,
                                terminate_on_counter=False))
     engine.begin(state(0.0), None)
     outcome = engine.step(state(0.0, alive=False, scene=(6, 1), stars=1))
