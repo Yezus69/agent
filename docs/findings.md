@@ -2,9 +2,11 @@
 
 The empirical record of the v1/v2 program (2026-08-06 → 2026-08-11),
 distilled from the deleted phase reports. Every line was paid for
-with compute or live boots. Full reports are recoverable from the
-history bundle (`../agent-history-2026-08-11.bundle`). Dates are when
-measured. These bind the current architecture (v3) where cited.
+with compute or live boots. Full reports survive in a git bundle on
+the owner's machine
+(`C:\Users\Asav\source\repos\agent-history-2026-08-11.bundle`) — not
+in this repository, and not needed to build. Dates are when measured.
+These bind the current architecture (v3) where cited.
 
 ## Perception
 

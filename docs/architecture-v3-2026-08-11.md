@@ -1,10 +1,14 @@
 # Architecture v3 — a learned policy in the loop (2026-08-11)
 
-This document replaces architecture-v2-2026-08-08.md (deleted; full
-text recoverable from the history bundle). It is the single source of
-truth for what we build. docs/findings.md holds the validated
-empirical facts the program has paid for; nothing here contradicts
-them.
+This is the single source of truth for what we build. It supersedes
+all prior architecture documents ("v1"/"v2", 2026-08-06 → 2026-08-10),
+which were deleted in the 2026-08-11 refocus — everything from that
+era still worth knowing is distilled, with numbers, into
+docs/findings.md, and nothing else from it is needed to build. (The
+complete pre-refocus repo, docs included, survives in a git bundle on
+the owner's machine, outside this repository.) Where this document
+mentions v1/v2 below, it is naming that failed program as history,
+not citing a readable reference.
 
 ## 1. Mission (unchanged)
 
@@ -34,18 +38,20 @@ Each of these is backed by the measured record in findings.md. The
 new design exists to negate them.
 
 1. **Learning was never in the control loop.** 100% of deployed motor
-   behavior across two architectures was scripted (v2 §0 C4,
-   confirmed, never fixed). The system learned perception and
+   behavior across two architectures was scripted (confirmed by the
+   v2 program's own external audit; never fixed). The system learned
+   perception and
    statistics ABOUT scripted options; the thing that acted was
    hand-authored state machines — game-specific by construction. The
    single motor-learning exercise that ever ran (session 26 CEM skill
    factory) got 32 episodes and died on an infrastructure bug.
-2. **Self-imposed reward asceticism.** v2's I4' banned scalar reward;
-   dense progress signals were quarantined behind gated-instrument
-   preregistration. This put the project voluntarily in the hardest
-   RL regime (sparse terminal-only) while the mission's own ring 2
-   permitted telemetry as training labels the whole time — v2 §21.2
-   eventually admitted this in writing, and it was never used.
+2. **Self-imposed reward asceticism.** The old invariant stack banned
+   scalar reward; dense progress signals were quarantined behind
+   gated-instrument preregistration. This put the project voluntarily
+   in the hardest RL regime (sparse terminal-only) while the
+   mission's own ring 2 permitted telemetry as training labels the
+   whole time — the v2 spec's final amendment (2026-08-10) admitted
+   this in writing, and it was never used.
 3. **Process mass.** Preregistration, immutable gates, byte-pinned
    evidence, acceptance-first scripts, external-review rounds,
    provenance walks. Three consecutive FOSC attempts (V1/V2/V3) died
@@ -240,8 +246,8 @@ the planner before there was anything to plan over (K6/K7 fired).
 - Claims name their evidence: N boots, success rate, baseline
   comparison. A claim about a learned component cites a comparison
   where only that component varies. That's the whole epistemic rule
-  set — the v2 §13 apparatus (preregistration ceremony, immutability
-  law, audit rounds, firewalls-with-provenance-walks) is retired.
+  set — the old apparatus (preregistration ceremony, immutability
+  law, audit rounds, firewalls with provenance walks) is retired.
   What replaces it is small and cultural: report the number you got,
   including zeros.
 
@@ -339,7 +345,8 @@ you get it.
 8. Docs update by replacement; a stale doc is a bug. One
    architecture doc (this one), one findings doc, CLAUDE.md.
 9. Delete failed experiments' code; record the lesson in
-   findings.md. History lives in the git bundle, not the tree.
+   findings.md. History lives in the owner's local git bundle, not
+   the tree.
 10. No live fleet runs without Asav's explicit go; STOP discipline
     and the operational traps in findings.md stay binding.
 

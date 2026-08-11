@@ -17,10 +17,11 @@ rewards. Game-specific code lives only in the per-game adapter.
 
 ## State (2026-08-11 — REPO REFOCUSED, M0 NEXT)
 - Repo reset this date: v2 architecture, its process law (Sol-review
-  gates, preregistration/audit ceremony, evidence commits), 60
+  gates, preregistration/audit ceremony, evidence commits), 61
   ceremony/dead-end modules, and all phase reports deleted. Full old
-  history in `../agent-history-2026-08-11.bundle` (git bundle,
-  verified). Fresh git history starts at the refocus commit.
+  history in a verified git bundle on this machine only (not pushed):
+  `C:\Users\Asav\source\repos\agent-history-2026-08-11.bundle`.
+  Fresh git history starts at the refocus commit.
 - No learned motor policy has ever controlled the game. M0 (substrate
   measurement: emulator throughput, savestate latency, reset
   reliability, reward adapter) is the next work order — architecture
