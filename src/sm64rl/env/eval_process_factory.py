@@ -16,7 +16,11 @@ from sm64rl.artifacts import (
     NativeArtifacts,
 )
 from sm64rl.backend2 import NativeProcessBatchLease, Sm64Process
-from sm64rl.env.env_pool import EnvironmentPool, EnvironmentPoolError
+from sm64rl.env.env_pool import (
+    MAX_ENVIRONMENTS,
+    EnvironmentPool,
+    EnvironmentPoolError,
+)
 from sm64rl.env.process_factory import derive_native_environment_seed
 
 
@@ -209,6 +213,105 @@ class EvalSavestateEnvironmentPool(EnvironmentPool):
         )
         pool._initial_size = PRACTICE_RING_ENVIRONMENTS
         return pool
+
+    @classmethod
+    def for_size(
+        cls,
+        root: str | Path,
+        *,
+        size: int,
+        process_factory: Any,
+        lineage_factory: Any,
+        receive_timeout_seconds: float,
+        lease_factory: Any = NativeProcessBatchLease,
+        on_restart: Any = None,
+        sealed_telemetry_callback: Any = None,
+    ) -> "EvalSavestateEnvironmentPool":
+        """Construct an explicitly sized eval fleet (architecture v3 §4).
+
+        The v2 fixed sizes (8 persistent, 2 for the M-A smoke, 4 for the
+        practice ring) were fleet-safety policy, not a native limit. v3
+        measures the limit in M0 and asks for the size it measured, so
+        the size is a stated number in a run's config rather than a
+        constant chosen elsewhere.
+        """
+
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise TypeError("size must be an integer")
+        if not 1 <= size <= MAX_ENVIRONMENTS:
+            raise ValueError(
+                f"eval fleet size must be in [1, {MAX_ENVIRONMENTS}]")
+        pool = cls(
+            root,
+            process_factory=process_factory,
+            lineage_factory=lineage_factory,
+            receive_timeout_seconds=receive_timeout_seconds,
+            lease_factory=lease_factory,
+            on_restart=on_restart,
+            sealed_telemetry_callback=sealed_telemetry_callback,
+        )
+        pool._initial_size = size
+        return pool
+
+    def capture_slot(self, index: int) -> bytes:
+        """Capture one slot's savestate through backend2 ``SAVEB``.
+
+        Per-slot capture and restore exist because practice episodes end
+        independently: a fleet-wide lockstep snapshot would force every
+        instance to restart when any one of them did.
+        """
+
+        self._require_active()
+        slot = self._slot_at(index)
+        try:
+            return cast(Any, slot.process).save_blob()
+        except Exception as error:
+            halt = EvalSavestateError(
+                f"eval SAVEB capture failed on slot {index}; the fleet is halted"
+            )
+            self._halt_error = halt
+            raise halt from error
+
+    def restore_slot(self, index: int, payload: bytes) -> None:
+        """Restore one slot from a ``SAVEB`` payload through ``LOADB``."""
+
+        if not isinstance(payload, bytes) or not payload:
+            raise ValueError("savestate payload must be nonempty bytes")
+        self._require_active()
+        slot = self._slot_at(index)
+        try:
+            reply = cast(Any, slot.process).load_blob(payload)
+            if not isinstance(reply, dict) or reply.get("type") != "obs":
+                raise EvalSavestateError(
+                    "LOADB did not return its exact observation receipt"
+                )
+        except Exception as error:
+            halt = EvalSavestateError(
+                f"eval LOADB restore failed on slot {index}; the fleet is halted"
+            )
+            self._halt_error = halt
+            raise halt from error
+        # gGlobalTimer is part of game state and can move backward on
+        # restore. The bridge action FIFO remains connection-scoped.
+        slot.last_game_tick = None
+
+    def _slot_at(self, index: int):
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise TypeError("slot index must be an integer")
+        if not 0 <= index < len(self._slots):
+            raise EvalSavestateError(f"no live slot at index {index}")
+        slot = self._slots[index]
+        if slot.instance_id in self._pending_replacements:
+            raise EvalSavestateError(
+                f"slot {index} has a replacement boot pending")
+        try:
+            healthy = bool(slot.process.alive) and bool(slot.process.process_alive)
+        except Exception as error:
+            raise EvalSavestateError(
+                f"slot {index} health probe failed") from error
+        if not healthy:
+            raise EvalSavestateError(f"slot {index} is not live")
+        return slot
 
     def capture_savestates(self) -> EvalSavestateSnapshot:
         """Capture every healthy slot through backend2 ``SAVEB``."""

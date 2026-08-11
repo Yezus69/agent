@@ -1,0 +1,261 @@
+"""Super Mario 64 adapter + reset script (architecture v3 §6, rule 7).
+
+This is the ONLY file in the v3 learner stack that knows what Super
+Mario 64 is. It declares:
+
+  state channels   x, y, z world position
+  progress counter star count (monotone within a file)
+  scene identity   (level_id, area_id)
+  terminal events  death animation, scene change
+  reset script     power-on -> standing on the castle grounds
+
+There are no routes here, no waypoints, and no per-star reward: the
+generic primitives in rl.reward do the arithmetic, and targets come
+from the agent's own trajectories (rl.rings).
+
+Level ids are the stock sm64 table. Only three facts about it are used,
+and all three are structural rather than task knowledge: level 0 is
+"no level", level 1 is the animated title/file-select screen (the
+findings.md trap that made pixel-side in-world detection unfixable),
+and every id >= 4 is a real playable level.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+from rl.adapter import GameState
+from rl.ring2 import Ring2Sample
+from sm64rl.env.actions import FactoredAction
+
+LEVEL_NONE = 0
+LEVEL_TITLE = 1                 # animated title + file select
+FIRST_PLAYABLE_LEVEL = 4
+LEVEL_CASTLE_GROUNDS = 16       # where a fresh file starts
+
+NEUTRAL_ACTION = FactoredAction(
+    stick_index=0, a=False, b=False, z=False, start=False, c_index=0)
+START_TAP = FactoredAction(
+    stick_index=0, a=False, b=False, z=False, start=True, c_index=0)
+
+
+class Sm64Adapter:
+    """Declarations only. No control logic, no scoring policy."""
+
+    name = "sm64"
+    counter_names = ("stars",)
+    channel_names = ("x", "y", "z")
+
+    def read(self, sample: Ring2Sample) -> GameState:
+        if not sample.valid:
+            return GameState.invalid(n_counters=1, n_channels=3)
+        return GameState(
+            valid=True,
+            position=(sample.x, sample.y, sample.z),
+            counters=(sample.star_count,),
+            scene=(sample.level_id, sample.area_id),
+            alive=not sample.is_death_anim,
+            frozen=sample.is_paused,
+            in_world=sample.level_id >= FIRST_PLAYABLE_LEVEL,
+        )
+
+    def new_reset_script(self, config: object) -> "Sm64ResetScript":
+        return Sm64ResetScript(config)
+
+    # -- claim-side helpers (evaluator side; never policy inputs) -----
+    @staticmethod
+    def scene_name(scene: tuple[int, ...]) -> str:
+        if not scene:
+            return "none"
+        level = scene[0]
+        if level == LEVEL_NONE:
+            return "none"
+        if level == LEVEL_TITLE:
+            return "title"
+        if level == LEVEL_CASTLE_GROUNDS:
+            return "castle_grounds"
+        return f"level{level}"
+
+
+class Sm64ResetScript:
+    """Deterministic power-on -> standing-in-world driver. PLUMBING.
+
+    Donor code, per architecture v3 §4: director.MenuPolicy v4 (the
+    START / pin-cursor / A-click press pattern whose defect lineage is
+    recorded in that class's docstring), the fixed-prologue babble
+    escape, and the reprologue guard. Boot and menus are reset plumbing,
+    not agent competence -- v2 spent a program making them a measured
+    skill, and that ends here.
+
+    The one thing v3 changes is the STOP condition. v2 had to decide
+    "am I in the world?" from pixels, which the animating title screen
+    makes unfixable (findings.md). This script reads ring-2 telemetry
+    instead: legal because the reset script is not the agent. It never
+    touches the policy's observations, and by the time the policy acts
+    the script has already handed over.
+
+    Phases: MENU (MenuPolicy) -> PROLOGUE (babble) -> back to MENU ...
+    until telemetry says a playable level is live; then SETTLE (verify
+    it stays live and unpaused) -> POST (dwell) -> done.
+    """
+
+    def __init__(self, config: object, seed: int = 0) -> None:
+        from director import MenuPolicy
+        from harness import ArmBBabble
+
+        self.menu_budget = int(config.reset_menu_budget_ticks)
+        self.prologue_ticks = int(config.reset_prologue_ticks)
+        self.settle_ticks = int(config.reset_settle_ticks)
+        self.post_ticks = int(config.reset_post_ticks)
+        self.max_ticks = int(config.reset_max_ticks)
+        self._menu_policy_factory = MenuPolicy
+        self._babbler_factory = ArmBBabble
+        self.seed = int(seed)
+        self._cycle = 0
+        self.reset()
+
+    # -- lifecycle ----------------------------------------------------
+    def reset(self) -> None:
+        self._cycle += 1
+        self.menu = self._menu_policy_factory()
+        self.babbler = self._babbler_factory(
+            self.seed * 1013 + self._cycle * 7919)
+        self.phase = "MENU"
+        self.phase_left = self.menu_budget
+        self.settle_run = 0
+        self._ticks = 0
+        self._done = False
+        self._failed = False
+        self.menu_cycles = 0
+        self.prologue_cycles = 0
+        self.first_world_tick: int | None = None
+
+    @property
+    def done(self) -> bool:
+        return self._done
+
+    @property
+    def failed(self) -> bool:
+        return self._failed
+
+    @property
+    def ticks(self) -> int:
+        return self._ticks
+
+    def report(self) -> dict:
+        return {
+            "ticks": self._ticks, "done": self._done, "failed": self._failed,
+            "menu_cycles": self.menu_cycles,
+            "prologue_cycles": self.prologue_cycles,
+            "first_world_tick": self.first_world_tick,
+            "menu_presses": self.menu.presses,
+        }
+
+    # -- one decision ---------------------------------------------------
+    def act(self, state: GameState) -> FactoredAction:
+        """Return this decision's action, advancing the script's state."""
+
+        if self._done:
+            return NEUTRAL_ACTION
+        self._ticks += 1
+        if self._ticks > self.max_ticks:
+            self._failed = True
+            self._done = True
+            return NEUTRAL_ACTION
+
+        live = state.valid and state.in_world
+        if live and self.first_world_tick is None:
+            self.first_world_tick = self._ticks
+
+        if self.phase in ("MENU", "PROLOGUE"):
+            if live:
+                self.phase, self.phase_left = "SETTLE", 0
+                self.settle_run = 0
+                return NEUTRAL_ACTION
+            if self.phase == "MENU":
+                return self._menu_action()
+            return self._prologue_action()
+
+        if self.phase == "SETTLE":
+            if not live:
+                # Lost the world again (game over -> animated title).
+                # The reprologue guard: start the menu escape over.
+                self.menu = self._menu_policy_factory()
+                self.menu_cycles += 1
+                self.phase, self.phase_left = "MENU", self.menu_budget
+                self.settle_run = 0
+                return NEUTRAL_ACTION
+            if state.frozen:
+                # Paused (a stray START press). Tap START to release.
+                self.settle_run = 0
+                return START_TAP
+            self.settle_run += 1
+            if self.settle_run >= self.settle_ticks:
+                self.phase, self.phase_left = "POST", self.post_ticks
+            return NEUTRAL_ACTION
+
+        # POST: a fixed neutral dwell so any entry cutscene finishes and
+        # the first policy observation is a steady in-world frame.
+        self.phase_left -= 1
+        if not live:
+            self.menu = self._menu_policy_factory()
+            self.menu_cycles += 1
+            self.phase, self.phase_left = "MENU", self.menu_budget
+            self.settle_run = 0
+            return NEUTRAL_ACTION
+        if self.phase_left <= 0:
+            self._done = True
+        return NEUTRAL_ACTION
+
+    # -- phases ----------------------------------------------------------
+    def _menu_action(self) -> FactoredAction:
+        self.phase_left -= 1
+        if self.phase_left <= 0:
+            self.phase = "PROLOGUE"
+            self.phase_left = self.prologue_ticks
+            self.prologue_cycles += 1
+            return NEUTRAL_ACTION
+        stick, press_a, press_start = self.menu.action()
+        if self.menu.press_boundary():
+            self.menu.presses += 1
+        return FactoredAction(
+            stick_index=stick, a=press_a, b=False, z=False,
+            start=press_start, c_index=0)
+
+    def _prologue_action(self) -> FactoredAction:
+        self.phase_left -= 1
+        if self.phase_left <= 0:
+            self.menu = self._menu_policy_factory()
+            self.menu_cycles += 1
+            self.phase, self.phase_left = "MENU", self.menu_budget
+            return NEUTRAL_ACTION
+        return self.babbler.draw()
+
+
+def random_action(rng: np.random.Generator) -> FactoredAction:
+    """Uniform factored action -- the ring-1 random-policy baseline.
+
+    Game-agnostic in spirit but kept beside the adapter so the claim
+    runner's baselines all live with the game they are run against.
+    """
+
+    return FactoredAction(
+        stick_index=int(rng.integers(0, 25)),
+        a=bool(rng.integers(0, 2)),
+        b=bool(rng.integers(0, 2)),
+        z=bool(rng.integers(0, 2)),
+        start=bool(rng.integers(0, 2)),
+        c_index=int(rng.integers(0, 5)),
+    )
+
+
+__all__ = [
+    "FIRST_PLAYABLE_LEVEL",
+    "LEVEL_CASTLE_GROUNDS",
+    "LEVEL_NONE",
+    "LEVEL_TITLE",
+    "NEUTRAL_ACTION",
+    "Sm64Adapter",
+    "Sm64ResetScript",
+    "random_action",
+]

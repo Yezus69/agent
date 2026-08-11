@@ -1,0 +1,502 @@
+"""The vectorized environment -- the seam everything else plugs into.
+
+Boringly solid on purpose. It owns exactly four things:
+
+  1. the native fleet (sm64rl EnvironmentPool with savestates),
+  2. one per-instance phase machine: ANCHOR (the reset script drives) ->
+     LOAD (restore an episode start state) -> PLAY (the policy drives),
+  3. the pixels the policy sees, downscaled once, here,
+  4. the reward, computed from ring-2 telemetry inside this module.
+
+Everything above it -- learner, practice runner, Director, claim runner
+-- sees `StepBatch`: pixel observations, scalar rewards, episode flags,
+and a SEPARATE named telemetry channel that a policy has no type-level
+way to reach (rl.ring2).
+
+Two episode sources:
+  "savestate"  practice (ring 3): episodes restart from savestates and
+               the instance never leaves the fleet.
+  "single"     claim (ring 1): one episode per power-on lineage, no
+               savestate ever loaded, then the instance is finished.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from rl import REPO
+from rl.adapter import GameAdapter, GameState
+from rl.reward import NoveltyCounts, RewardEngine, RewardSpec, Target
+from rl.ring2 import PolicyObservation, Ring2Batch, Ring2Sample
+from sm64rl.env.actions import FactoredAction
+from sm64rl.env.env_pool import ControllerState, EnvironmentPoolError
+from sm64rl.env.eval_process_factory import (
+    EvalSavestateEnvironmentPool,
+    EvalSavestateSm64ProcessFactory,
+)
+from sm64rl.env.process_factory import BootLineageLedger
+from sm64rl.env.telemetry import parse_telem_v1
+
+NEUTRAL_CONTROL = ControllerState(0, 0, 0)
+NEUTRAL_ACTION = FactoredAction(
+    stick_index=0, a=False, b=False, z=False, start=False, c_index=0)
+
+PHASE_ANCHOR = "ANCHOR"
+PHASE_LOAD = "LOAD"
+PHASE_STARTING = "STARTING"
+PHASE_PLAY = "PLAY"
+PHASE_DONE = "DONE"
+PHASE_DEAD = "DEAD"
+
+RESET_FAILURE_LIMIT = 3
+
+
+class VecEnvError(RuntimeError):
+    """The vectorized environment cannot continue."""
+
+
+@dataclass(frozen=True, slots=True)
+class EpisodeStart:
+    """What one episode starts from and what it is practising toward."""
+
+    payload: bytes | None = None      # savestate; None = the boot anchor
+    target: Target | None = None
+    task_id: str = "default"
+    ring_id: str = "boot"
+
+
+@dataclass(frozen=True, slots=True)
+class StepBatch:
+    """One decision across the fleet."""
+
+    obs: tuple
+    action: tuple
+    reward: np.ndarray
+    is_first: np.ndarray
+    is_terminal: np.ndarray
+    is_last: np.ndarray
+    valid: np.ndarray
+    phase: tuple
+    episode_id: np.ndarray
+    telemetry: Ring2Batch
+    info: tuple
+
+    @property
+    def n(self) -> int:
+        return len(self.obs)
+
+
+@dataclass
+class _Instance:
+    index: int
+    phase: str = PHASE_ANCHOR
+    episode_id: int = -1
+    episode_ticks: int = 0
+    reset_failures: int = 0
+    generation: int | None = None
+    anchor: bytes | None = None
+    start: EpisodeStart = field(default_factory=EpisodeStart)
+    last_state: GameState = field(
+        default_factory=lambda: GameState.invalid())
+    last_episode: dict | None = None
+
+
+class _TelemetryTap:
+    """Sealed-telemetry sink. One sample per instance per decision."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: dict[int, object] = {}
+
+    def __call__(self, instance_id: int, boot_lineage_id: object,
+                 payload: bytes) -> None:
+        parsed = parse_telem_v1(payload)
+        with self._lock:
+            self._pending[instance_id] = parsed
+
+    def drain(self) -> dict[int, object]:
+        with self._lock:
+            pending, self._pending = self._pending, {}
+        return pending
+
+
+def downscale(frame: np.ndarray, size: int) -> np.ndarray:
+    """Native 240x320 RGB capture -> a square uint8 observation."""
+
+    from PIL import Image
+
+    if frame.shape[0] == size and frame.shape[1] == size:
+        return np.ascontiguousarray(frame, dtype=np.uint8)
+    image = Image.fromarray(np.asarray(frame, dtype=np.uint8), mode="RGB")
+    resized = image.resize((size, size), Image.BILINEAR)
+    return np.asarray(resized, dtype=np.uint8)
+
+
+class VecEnv:
+    """`n_envs` native instances behind one lockstep step() call."""
+
+    def __init__(
+        self,
+        config,
+        adapter: GameAdapter,
+        *,
+        root: Path,
+        n_envs: int | None = None,
+        episode_source: str = "savestate",
+        start_provider: Callable[[int], EpisodeStart] | None = None,
+        novelty: NoveltyCounts | None = None,
+        max_episode_ticks: int | None = None,
+        seed: int = 0,
+    ) -> None:
+        if episode_source not in ("savestate", "single"):
+            raise ValueError("episode_source must be 'savestate' or 'single'")
+        self.config = config
+        self.adapter = adapter
+        self.root = Path(root)
+        self.n = int(n_envs if n_envs is not None else config.n_envs)
+        self.episode_source = episode_source
+        self.start_provider = start_provider or (lambda index: EpisodeStart())
+        self.max_episode_ticks = int(
+            max_episode_ticks if max_episode_ticks is not None
+            else config.episode_max_ticks)
+        self.obs_size = int(config.obs_size)
+        self.seed = int(seed)
+
+        self._spec = RewardSpec.from_config(config)
+        self.novelty = novelty
+        self.rewards = [RewardEngine(self._spec, novelty) for _ in range(self.n)]
+        self.scripts = [adapter.new_reset_script(config) for _ in range(self.n)]
+        for index, script in enumerate(self.scripts):
+            script.seed = self.seed * 131 + index
+            script.reset()
+        self.instances = [_Instance(index=i) for i in range(self.n)]
+
+        self._tap = _TelemetryTap()
+        self._pool: EvalSavestateEnvironmentPool | None = None
+        self._next_episode_id = 0
+        self.steps = 0
+        self.savestate_saves = 0
+        self.savestate_loads = 0
+        self.savestate_save_s = 0.0
+        self.savestate_load_s = 0.0
+        self.restarts = 0
+
+    # -- lifecycle ---------------------------------------------------
+    def start(self) -> "VecEnv":
+        if self._pool is not None:
+            raise VecEnvError("vec env is already started")
+        factory = EvalSavestateSm64ProcessFactory(
+            REPO, connect_timeout_seconds=float(self.config.connect_timeout_s))
+        ledger = BootLineageLedger(self.root / "boot-lineages.jsonl")
+        pool = EvalSavestateEnvironmentPool.for_size(
+            self.root / "instances",
+            size=self.n,
+            process_factory=factory,
+            lineage_factory=ledger.mint,
+            receive_timeout_seconds=float(self.config.transport_watchdog_s),
+            sealed_telemetry_callback=self._tap,
+        )
+        pool.start()
+        if pool.size != self.n:
+            pool.close()
+            raise VecEnvError(
+                f"requested {self.n} instances, pool started {pool.size}")
+        self._pool = pool
+        return self
+
+    def close(self) -> None:
+        pool, self._pool = self._pool, None
+        if pool is not None:
+            pool.close()
+
+    def __enter__(self) -> "VecEnv":
+        return self.start()
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+    @property
+    def started(self) -> bool:
+        return self._pool is not None
+
+    def phases(self) -> tuple:
+        return tuple(inst.phase for inst in self.instances)
+
+    def playing(self) -> int:
+        return sum(1 for inst in self.instances if inst.phase == PHASE_PLAY)
+
+    # -- savestates ---------------------------------------------------
+    def capture(self, index: int) -> bytes:
+        """SAVEB one instance (ring minting; between decisions only)."""
+
+        pool = self._require_pool()
+        started = time.perf_counter()
+        payload = pool.capture_slot(index)
+        self.savestate_save_s += time.perf_counter() - started
+        self.savestate_saves += 1
+        return payload
+
+    def _restore(self, index: int, payload: bytes) -> None:
+        pool = self._require_pool()
+        started = time.perf_counter()
+        pool.restore_slot(index, payload)
+        self.savestate_load_s += time.perf_counter() - started
+        self.savestate_loads += 1
+
+    def _require_pool(self) -> EvalSavestateEnvironmentPool:
+        if self._pool is None:
+            raise VecEnvError("vec env is not started")
+        return self._pool
+
+    # -- the step ------------------------------------------------------
+    def step(self, actions: Sequence[FactoredAction] | None = None) -> StepBatch:
+        pool = self._require_pool()
+        applied: list[FactoredAction] = []
+        for inst in self.instances:
+            applied.append(self._pre_step_action(inst, actions))
+        controls = [
+            ControllerState.from_factored_action(action.as_dict())
+            for action in applied
+        ]
+        results = pool.step(controls)
+        telemetry = self._tap.drain()
+        self.steps += 1
+        return self._post_step(results, telemetry, applied)
+
+    def _pre_step_action(
+        self,
+        inst: _Instance,
+        actions: Sequence[FactoredAction] | None,
+    ) -> FactoredAction:
+        if inst.phase == PHASE_ANCHOR:
+            return self.scripts[inst.index].act(inst.last_state)
+        if inst.phase == PHASE_LOAD:
+            start = self.start_provider(inst.index)
+            inst.start = start
+            payload = start.payload if start.payload is not None else inst.anchor
+            if payload is None:
+                # Nothing to restore from: re-anchor from power-on.
+                inst.phase = PHASE_ANCHOR
+                self.scripts[inst.index].reset()
+                return self.scripts[inst.index].act(inst.last_state)
+            try:
+                self._restore(inst.index, payload)
+            except Exception:
+                inst.phase = PHASE_ANCHOR
+                self.scripts[inst.index].reset()
+                return NEUTRAL_ACTION
+            inst.phase = PHASE_STARTING
+            return NEUTRAL_ACTION
+        if inst.phase == PHASE_PLAY and actions is not None:
+            action = actions[inst.index]
+            if not isinstance(action, FactoredAction):
+                raise TypeError("actions must be FactoredAction values")
+            return action
+        return NEUTRAL_ACTION
+
+    def _post_step(self, results, telemetry, applied) -> StepBatch:
+        n = self.n
+        obs: list = [None] * n
+        reward = np.zeros(n, dtype=np.float32)
+        is_first = np.zeros(n, dtype=bool)
+        is_terminal = np.zeros(n, dtype=bool)
+        is_last = np.zeros(n, dtype=bool)
+        valid = np.zeros(n, dtype=bool)
+        samples: list[Ring2Sample] = []
+        info: list[dict] = [dict() for _ in range(n)]
+
+        for index, result in enumerate(results):
+            inst = self.instances[index]
+            parsed = telemetry.get(result.instance_id)
+            has_frame = result.loss_mask == 1.0 and result.pixels is not None
+            sample = (Ring2Sample.from_telem_v1(parsed)
+                      if (has_frame and parsed is not None)
+                      else Ring2Sample.missing())
+            samples.append(sample)
+            state = self.adapter.read(sample)
+
+            if result.restarted or (
+                    inst.generation is not None
+                    and result.generation != inst.generation):
+                self.restarts += 1
+                if inst.phase == PHASE_PLAY:
+                    # The lineage this episode lived in is gone. The
+                    # episode is CENSORED, not a terminal: it is reported
+                    # in info and never scored as an outcome.
+                    info[index]["episode_censored"] = self._episode_summary(
+                        inst, "restart", terminated=False,
+                        engine=self.rewards[index])
+                inst.phase = PHASE_ANCHOR
+                inst.anchor = None
+                inst.generation = None
+                inst.episode_id = -1
+                self.scripts[index].reset()
+                inst.last_state = GameState.invalid()
+                continue
+            inst.generation = result.generation
+
+            if not has_frame:
+                inst.last_state = state
+                continue
+
+            frame = downscale(result.pixels, self.obs_size)
+            inst.last_state = state
+
+            if inst.phase == PHASE_ANCHOR:
+                self._advance_anchor(inst, index, frame, obs, is_first, valid,
+                                     info)
+                continue
+            if inst.phase == PHASE_STARTING:
+                self._begin_episode(inst, index, frame, obs, is_first, valid,
+                                    state, info)
+                continue
+            if inst.phase == PHASE_PLAY:
+                self._advance_play(inst, index, frame, state, obs, reward,
+                                   is_first, is_terminal, is_last, valid, info)
+                continue
+            # DONE / DEAD: the instance idles at neutral.
+
+        return StepBatch(
+            obs=tuple(obs),
+            action=tuple(applied),
+            reward=reward,
+            is_first=is_first,
+            is_terminal=is_terminal,
+            is_last=is_last,
+            valid=valid,
+            phase=self.phases(),
+            episode_id=np.array([i.episode_id for i in self.instances],
+                                dtype=np.int64),
+            telemetry=Ring2Batch(tuple(samples)),
+            info=tuple(info),
+        )
+
+    # -- phase transitions ----------------------------------------------
+    def _advance_anchor(self, inst, index, frame, obs, is_first, valid,
+                        info) -> None:
+        script = self.scripts[index]
+        if script.failed:
+            inst.reset_failures += 1
+            info[index]["reset_failed"] = inst.reset_failures
+            if inst.reset_failures >= RESET_FAILURE_LIMIT:
+                inst.phase = PHASE_DEAD
+                return
+            script.reset()
+            return
+        if not script.done:
+            return
+        info[index]["reset_report"] = script.report()
+        try:
+            inst.anchor = self.capture(index)
+        except Exception as error:
+            info[index]["anchor_capture_failed"] = str(error)
+            inst.anchor = None
+        if self.episode_source == "single":
+            self._begin_episode(inst, index, frame, obs, is_first, valid,
+                                inst.last_state, info)
+        else:
+            inst.phase = PHASE_LOAD
+
+    def _begin_episode(self, inst, index, frame, obs, is_first, valid, state,
+                       info) -> None:
+        inst.phase = PHASE_PLAY
+        inst.episode_id = self._next_episode_id
+        self._next_episode_id += 1
+        inst.episode_ticks = 0
+        self.rewards[index].begin(state, inst.start.target)
+        obs[index] = PolicyObservation(frame)
+        is_first[index] = True
+        valid[index] = True
+        info[index]["episode_begin"] = {
+            "episode_id": inst.episode_id,
+            "task_id": inst.start.task_id,
+            "ring_id": inst.start.ring_id,
+            "target": None if inst.start.target is None
+            else inst.start.target.source,
+        }
+
+    def _advance_play(self, inst, index, frame, state, obs, reward, is_first,
+                      is_terminal, is_last, valid, info) -> None:
+        engine = self.rewards[index]
+        outcome = engine.step(state)
+        inst.episode_ticks += 1
+        obs[index] = PolicyObservation(frame)
+        reward[index] = outcome.reward
+        valid[index] = True
+        truncated = outcome.truncated
+        reason = outcome.reason
+        if (not outcome.terminated and not truncated
+                and inst.episode_ticks >= self.max_episode_ticks):
+            truncated = True
+            reason = "timeout"
+        if outcome.terminated or truncated:
+            is_last[index] = True
+            is_terminal[index] = bool(outcome.terminated)
+            summary = self._episode_summary(
+                inst, reason or "end", terminated=bool(outcome.terminated),
+                engine=engine)
+            inst.last_episode = summary
+            info[index]["episode_end"] = summary
+            inst.phase = (PHASE_DONE if self.episode_source == "single"
+                          else PHASE_LOAD)
+
+    @staticmethod
+    def _episode_summary(inst, reason: str, *, terminated: bool,
+                         engine: RewardEngine | None = None) -> dict:
+        closest = engine.closest_distance if engine is not None else float("inf")
+        return {
+            "episode_id": inst.episode_id,
+            "task_id": inst.start.task_id,
+            "ring_id": inst.start.ring_id,
+            "ticks": inst.episode_ticks,
+            "reason": reason,
+            "terminated": bool(terminated),
+            "return": float(engine.episode_return) if engine else 0.0,
+            "closest_distance": (float(closest) if np.isfinite(closest)
+                                 else None),
+            "success": reason == "counter",
+        }
+
+    # -- convenience ----------------------------------------------------
+    def anchor_all(self, max_steps: int = 20_000,
+                   on_step: Callable[[StepBatch], None] | None = None) -> StepBatch:
+        """Step until every instance has finished its reset script.
+
+        Returns the last StepBatch. Raises when an instance cannot be
+        brought into the world inside `max_steps` decisions.
+        """
+
+        batch = None
+        for _ in range(max_steps):
+            batch = self.step(None)
+            if on_step is not None:
+                on_step(batch)
+            if all(inst.phase not in (PHASE_ANCHOR, PHASE_LOAD, PHASE_STARTING)
+                   for inst in self.instances):
+                return batch
+            if all(inst.phase == PHASE_DEAD for inst in self.instances):
+                raise VecEnvError("every instance failed its reset script")
+        raise VecEnvError(
+            f"reset script did not finish within {max_steps} decisions")
+
+
+__all__ = [
+    "EpisodeStart",
+    "NEUTRAL_ACTION",
+    "PHASE_ANCHOR",
+    "PHASE_DEAD",
+    "PHASE_DONE",
+    "PHASE_LOAD",
+    "PHASE_PLAY",
+    "PHASE_STARTING",
+    "StepBatch",
+    "VecEnv",
+    "VecEnvError",
+    "downscale",
+]

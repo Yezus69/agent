@@ -1,0 +1,175 @@
+"""The ONE configuration object for the v3 learner stack.
+
+One frozen dataclass, sane defaults, flat names so a CLI can override
+any field with `--set name=value`. Every runner in `rl/` takes a
+`Config` and nothing else; there is no second place to look.
+
+Time unit is the DECISION (one action, three native frames, 100 ms of
+game time -- sm64rl.env.actions.NATIVE_FRAMES_PER_ACTION_DECISION).
+Every `*_ticks` field below counts decisions.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, fields, replace
+from pathlib import Path
+
+from rl import REPO
+
+
+@dataclass(frozen=True)
+class Config:
+    # ---- identity / paths ------------------------------------------
+    run_name: str = "dev"
+    runs_root: str = str(REPO / "runs" / "v3")
+    game: str = "sm64"
+    seed: int = 20260811
+
+    # ---- environment -----------------------------------------------
+    n_envs: int = 8
+    obs_size: int = 96                  # square RGB the policy sees
+    connect_timeout_s: float = 60.0
+    transport_watchdog_s: float = 20.0
+    # An instance that produces no frame for this many consecutive
+    # decisions is treated as lost and re-anchored from power-on.
+    dead_instance_ticks: int = 300
+
+    # ---- reset script (game-specific behaviour lives in rl.games) ---
+    reset_menu_budget_ticks: int = 900
+    reset_prologue_ticks: int = 600
+    reset_settle_ticks: int = 25        # consecutive in-world decisions
+    reset_post_ticks: int = 40          # neutral dwell after in-world
+    reset_max_ticks: int = 4000         # give up and power-cycle
+
+    # ---- episodes ---------------------------------------------------
+    episode_max_ticks: int = 600        # 60 s of game time
+    claim_episode_max_ticks: int = 3000  # 5 min of game time
+
+    # ---- reward (generic primitives; see rl.reward) -----------------
+    gamma: float = 0.997
+    reward_step_cost: float = 0.002
+    reward_death_penalty: float = 1.0
+    reward_counter_bonus: float = 10.0
+    reward_progress_scale: float = 500.0   # world units per reward unit
+    reward_progress_weight: float = 1.0
+    reward_novelty_weight: float = 0.05
+    reward_novelty_cell: float = 200.0     # world units per novelty cell
+    reward_clip: float = 20.0
+    terminate_on_counter: bool = True
+    terminate_on_scene_change: bool = True
+
+    # ---- learner -----------------------------------------------------
+    algo: str = "dreamer"               # "dreamer" | "ppo" (M0 decides)
+    device: str = "auto"                # "auto" picks a 4090 BY NAME
+    # world model
+    wm_deter: int = 512
+    wm_stoch: int = 32
+    wm_classes: int = 32
+    wm_units: int = 512
+    wm_cnn_depth: int = 32
+    wm_horizon: int = 15
+    wm_kl_free: float = 1.0
+    wm_kl_dyn_scale: float = 0.5
+    wm_kl_rep_scale: float = 0.1
+    wm_lr: float = 1e-4
+    wm_eps: float = 1e-8
+    wm_clip: float = 1000.0
+    # actor-critic
+    ac_lr: float = 3e-5
+    ac_eps: float = 1e-5
+    ac_clip: float = 100.0
+    ac_lambda: float = 0.95
+    ac_entropy: float = 3e-4
+    ac_slow_rate: float = 0.02
+    ac_return_pct_low: float = 5.0
+    ac_return_pct_high: float = 95.0
+    # replay / schedule.  Every *_ticks below counts VEC-STEPS (one
+    # decision across the whole fleet = n_envs transitions).
+    # batch_size 32 measured 2815 replayed steps/s vs 1557 at 16 for
+    # 1.1x the wall time (M0 record): the train step is kernel-launch
+    # bound, so the wider batch is nearly free.
+    replay_capacity: int = 120_000      # transitions, total across envs
+    batch_size: int = 32
+    batch_length: int = 64
+    prefill_ticks: int = 400            # vec-steps before the first train
+    train_every_ticks: int = 8          # vec-steps between train steps
+    train_steps_per_call: int = 1
+    log_every_ticks: int = 200
+    checkpoint_every_ticks: int = 2_000
+
+    # ---- practice / director ----------------------------------------
+    practice_minutes: float = 30.0
+    ring_capacity: int = 64             # savestates kept per task
+    ring_mint_every_ticks: int = 400    # rate limit on SAVEB minting
+    ring_mint_novel_only: bool = True
+    director_explore_floor: float = 0.15
+    director_mastered_p: float = 0.9
+    director_spotcheck_rate: float = 0.05
+    director_shelve_attempts: int = 60
+
+    # ---- claim -------------------------------------------------------
+    claim_boots: int = 4
+    claim_policy: str = "checkpoint"    # checkpoint | random | babble
+    claim_pixel_instruments: bool = True
+
+    # ---- safety ------------------------------------------------------
+    stop_file: str = str(REPO / "runs" / "v3" / "STOP")
+
+    # ---------------------------------------------------------------
+    @property
+    def run_dir(self) -> Path:
+        return Path(self.runs_root) / self.run_name
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+    def write(self, path: Path) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), indent=1, sort_keys=True),
+                        encoding="ascii")
+        return path
+
+    @classmethod
+    def from_overrides(cls, overrides: dict) -> "Config":
+        """Build a Config from `name=value` strings, typed by the field."""
+
+        types = {f.name: f.type for f in fields(cls)}
+        typed: dict = {}
+        for name, raw in overrides.items():
+            if name not in types:
+                raise KeyError(f"unknown config field {name!r}")
+            want = types[name]
+            if isinstance(raw, str):
+                if want in ("bool", bool):
+                    if raw.lower() not in ("true", "false", "0", "1"):
+                        raise ValueError(f"{name} must be a bool, got {raw!r}")
+                    typed[name] = raw.lower() in ("true", "1")
+                elif want in ("int", int):
+                    typed[name] = int(raw)
+                elif want in ("float", float):
+                    typed[name] = float(raw)
+                else:
+                    typed[name] = raw
+            else:
+                typed[name] = raw
+        return cls(**typed)
+
+    def replace(self, **kwargs) -> "Config":
+        return replace(self, **kwargs)
+
+
+def parse_set_args(argv: list[str]) -> dict:
+    """Collect every `--set name=value` pair out of an argv list."""
+
+    overrides: dict = {}
+    for index, token in enumerate(argv):
+        if token == "--set" and index + 1 < len(argv):
+            name, _, value = argv[index + 1].partition("=")
+            if not _:
+                raise ValueError(f"--set expects name=value, got {argv[index + 1]!r}")
+            overrides[name] = value
+    return overrides
+
+
+__all__ = ["Config", "parse_set_args"]

@@ -1,0 +1,235 @@
+"""Game-generic reward primitives (architecture v3 §6).
+
+Nothing here knows a game. The adapter supplies `GameState`; these
+primitives compose the practice reward from it:
+
+  * TARGET PROGRESS -- potential-based shaping on distance to a target
+    in the adapter's state space, F = gamma*Phi(s') - Phi(s) with
+    Phi(s) = -||pos(s) - pos(target)|| / scale. Potential-based shaping
+    is policy-invariant at the optimum (Ng, Harada & Russell 1999), so
+    the shaping term cannot be farmed for its own sake. The target is
+    always a state the agent itself visited (see rl.rings); a
+    hand-typed coordinate is a rule-3 violation, not a shortcut.
+  * EVENT BONUS / PENALTY -- monotone counter increments, death, and a
+    per-decision timeout cost.
+  * NOVELTY -- count-based intrinsic bonus over a coarse grid of the
+    same abstract state vector; adapter-independent.
+
+Terminal semantics handed to the learner:
+  terminated -- absorbing: death, or the practice goal reached. Value
+                after it is zero and the learner must NOT bootstrap.
+  truncated  -- the episode was cut (timeout, scene change) but the
+                world went on. The learner bootstraps.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+from rl.adapter import GameState
+
+
+@dataclass(frozen=True, slots=True)
+class Target:
+    """A practice target: a state the agent itself reached.
+
+    `source` records HOW it was selected (max-progress frame, novel
+    cell, ...) so a run's targets are auditable back to experience.
+    """
+
+    position: tuple[float, ...]
+    scene: tuple[int, ...]
+    source: str
+
+    def __post_init__(self) -> None:
+        if not self.position:
+            raise ValueError("a target needs a position in the state space")
+        if not self.source:
+            raise ValueError("a target must record its provenance")
+
+
+def distance(a: tuple[float, ...], b: tuple[float, ...]) -> float:
+    if len(a) != len(b):
+        raise ValueError("state channels differ in width")
+    return math.sqrt(sum((x - y) * (x - y) for x, y in zip(a, b)))
+
+
+class NoveltyCounts:
+    """Count-based visit counts over a coarse grid of the state vector.
+
+    Shared across a campaign (not reset per episode) so the bonus decays
+    as the agent re-treads ground. Purely a function of the abstract
+    state vector, so it moves to a new game unchanged.
+    """
+
+    __slots__ = ("cell", "counts")
+
+    def __init__(self, cell: float) -> None:
+        if not (cell > 0):
+            raise ValueError("novelty cell size must be positive")
+        self.cell = float(cell)
+        self.counts: dict[tuple, int] = {}
+
+    def key(self, state: GameState) -> tuple:
+        return (state.scene,) + tuple(
+            int(math.floor(v / self.cell)) for v in state.position)
+
+    def visit(self, state: GameState) -> float:
+        """Record a visit; return 1/sqrt(count) after recording it."""
+
+        key = self.key(state)
+        count = self.counts.get(key, 0) + 1
+        self.counts[key] = count
+        return 1.0 / math.sqrt(count)
+
+    @property
+    def cells(self) -> int:
+        return len(self.counts)
+
+
+@dataclass(frozen=True, slots=True)
+class RewardStep:
+    reward: float
+    terminated: bool
+    truncated: bool
+    reason: str
+    components: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class RewardSpec:
+    """Every knob the engine reads, lifted out of Config once."""
+
+    gamma: float
+    step_cost: float
+    death_penalty: float
+    counter_bonus: float
+    progress_scale: float
+    progress_weight: float
+    novelty_weight: float
+    clip: float
+    terminate_on_counter: bool
+    terminate_on_scene_change: bool
+
+    @classmethod
+    def from_config(cls, config) -> "RewardSpec":
+        return cls(
+            gamma=float(config.gamma),
+            step_cost=float(config.reward_step_cost),
+            death_penalty=float(config.reward_death_penalty),
+            counter_bonus=float(config.reward_counter_bonus),
+            progress_scale=float(config.reward_progress_scale),
+            progress_weight=float(config.reward_progress_weight),
+            novelty_weight=float(config.reward_novelty_weight),
+            clip=float(config.reward_clip),
+            terminate_on_counter=bool(config.terminate_on_counter),
+            terminate_on_scene_change=bool(config.terminate_on_scene_change),
+        )
+
+
+class RewardEngine:
+    """One instance's practice reward. Constructed once, reset per episode."""
+
+    def __init__(self, spec: RewardSpec, novelty: NoveltyCounts | None = None):
+        self.spec = spec
+        self.novelty = novelty
+        self.target: Target | None = None
+        self.previous: GameState | None = None
+        self.episode_return = 0.0
+        self.episode_ticks = 0
+        self.closest_distance = float("inf")   # closest approach to target
+
+    # -- potential ----------------------------------------------------
+    def potential(self, state: GameState) -> float:
+        if self.target is None or not state.valid:
+            return 0.0
+        if state.scene != self.target.scene:
+            return 0.0
+        return -distance(state.position, self.target.position) \
+            / self.spec.progress_scale
+
+    def begin(self, state: GameState, target: Target | None) -> None:
+        """Start an episode at `state`, chasing `target` (may be None)."""
+
+        self.target = target
+        self.previous = state if state.valid else None
+        self.episode_return = 0.0
+        self.episode_ticks = 0
+        self.closest_distance = float("inf")
+        if target is not None and state.valid and state.scene == target.scene:
+            self.closest_distance = distance(state.position, target.position)
+
+    # -- one decision --------------------------------------------------
+    def step(self, state: GameState) -> RewardStep:
+        spec = self.spec
+        if not state.valid:
+            # No frame this decision: the instance contributes nothing.
+            return RewardStep(0.0, False, False, "invalid", {})
+        previous = self.previous
+        self.previous = state
+        if previous is None or not previous.valid:
+            # First valid sample of an episode: no transition to score.
+            return RewardStep(0.0, False, False, "first", {})
+
+        components: dict[str, float] = {}
+        reward = -spec.step_cost
+        components["step_cost"] = -spec.step_cost
+        terminated = False
+        truncated = False
+        reason = ""
+
+        scene_changed = previous.scene != state.scene
+        died = previous.alive and not state.alive
+
+        gained = 0
+        if len(previous.counters) == len(state.counters):
+            gained = sum(max(0, b - a)
+                         for a, b in zip(previous.counters, state.counters))
+        if gained > 0:
+            bonus = spec.counter_bonus * gained
+            reward += bonus
+            components["counter"] = bonus
+            reason = "counter"
+            if spec.terminate_on_counter:
+                terminated = True
+
+        if died:
+            reward -= spec.death_penalty
+            components["death"] = -spec.death_penalty
+            terminated = True
+            reason = "death"
+
+        if not scene_changed and self.target is not None:
+            shaping = spec.progress_weight * (
+                spec.gamma * self.potential(state) - self.potential(previous))
+            reward += shaping
+            components["progress"] = shaping
+            if state.scene == self.target.scene:
+                self.closest_distance = min(
+                    self.closest_distance,
+                    distance(state.position, self.target.position))
+
+        if self.novelty is not None and spec.novelty_weight > 0.0:
+            intrinsic = spec.novelty_weight * self.novelty.visit(state)
+            reward += intrinsic
+            components["novelty"] = intrinsic
+
+        if scene_changed and not terminated and spec.terminate_on_scene_change:
+            truncated = True
+            reason = reason or "scene_change"
+
+        reward = max(-spec.clip, min(spec.clip, reward))
+        self.episode_return += reward
+        self.episode_ticks += 1
+        return RewardStep(reward, terminated, truncated, reason, components)
+
+
+__all__ = [
+    "NoveltyCounts",
+    "RewardEngine",
+    "RewardSpec",
+    "RewardStep",
+    "Target",
+    "distance",
+]
