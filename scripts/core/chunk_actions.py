@@ -25,7 +25,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from sm64rl.v5.actions import FactoredAction
+from sm64rl.env.actions import FactoredAction
 
 # stick index = 1 + direction*3 + magnitude; magnitude 2 == native 127
 FULL = tuple(1 + d * 3 + 2 for d in range(8))   # 8 compass, full deflection

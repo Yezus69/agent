@@ -32,9 +32,9 @@ rewards. Game-specific code lives only in the per-game adapter.
   findings.md.
 
 ## What exists (all import-verified 2026-08-11)
-- `src/sm64rl/` — env substrate: EnvironmentPool (multi-instance,
-  pipelined), savestates, telemetry-v1 wire, process factory.
-  (`v5` package name is legacy naming only.)
+- `src/sm64rl/` — env substrate: `sm64rl.env` package with
+  EnvironmentPool (multi-instance, pipelined), savestates,
+  telemetry-v1 wire, process factory.
 - `extern/sm64-port` (pinned submodule) + `scripts/patches/` +
   `scripts/build_sm64_port.ps1` — native game build.
 - `scripts/core/` — 41 modules:

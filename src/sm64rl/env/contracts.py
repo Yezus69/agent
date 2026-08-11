@@ -42,7 +42,7 @@ JUDGE_EVENT_FIELDS = (
 )
 
 
-class V5ContractError(ValueError):
+class ContractError(ValueError):
     """Raised when an inherited module-boundary assertion fails."""
 
 
@@ -55,13 +55,13 @@ def require_exact_fields(
     """Return a mapping only when its keys exactly equal ``fields``."""
 
     if not isinstance(value, Mapping):
-        raise V5ContractError(f"{path} must be a mapping")
+        raise ContractError(f"{path} must be a mapping")
     expected = set(fields)
     actual = set(value)
     if actual != expected:
         missing = sorted(expected - actual)
         extra = sorted(actual - expected)
-        raise V5ContractError(
+        raise ContractError(
             f"{path} fields differ: missing={missing}, extra={extra}"
         )
     return value
@@ -71,13 +71,13 @@ def assert_capture_rgb(value: object) -> np.ndarray:
     """Assert the pinned native capture contract without coercing the input."""
 
     if not isinstance(value, np.ndarray):
-        raise V5ContractError("capture must be a numpy.ndarray")
+        raise ContractError("capture must be a numpy.ndarray")
     if value.shape != CAPTURE_SHAPE:
-        raise V5ContractError(
+        raise ContractError(
             f"capture shape must be {CAPTURE_SHAPE}, got {value.shape}"
         )
     if value.dtype != CAPTURE_DTYPE:
-        raise V5ContractError(
+        raise ContractError(
             f"capture dtype must be {CAPTURE_DTYPE}, got {value.dtype}"
         )
     return value
@@ -129,7 +129,7 @@ __all__ = [
     "CAPTURE_SHAPE",
     "JUDGE_EVENT_FIELDS",
     "TELEMETRY_FIELDS",
-    "V5ContractError",
+    "ContractError",
     "assert_capture_rgb",
     "require_exact_fields",
     "validate_actor_observation",

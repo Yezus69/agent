@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
-from sm64rl.v5.contracts import V5ContractError, require_exact_fields
+from sm64rl.env.contracts import ContractError, require_exact_fields
 
 
 ACTION_HEAD_NAMES = ("stick", "A", "B", "Z", "Start", "C")
@@ -75,11 +75,11 @@ def _require_category_index(
     cardinality: int,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise V5ContractError(
+        raise ContractError(
             f"action head {head!r} must be an integer category index"
         )
     if not 0 <= value < cardinality:
-        raise V5ContractError(
+        raise ContractError(
             f"action head {head!r} index must be in "
             f"[0, {cardinality - 1}], got {value}"
         )
@@ -119,7 +119,7 @@ class StickCategory:
             self.native_magnitude,
         )
         if actual != expected:
-            raise V5ContractError(
+            raise ContractError(
                 "stick category fields do not match the Appendix A6 index"
             )
 
@@ -256,7 +256,7 @@ def validate_factored_action(value: object) -> Mapping[str, object]:
     )
     for head in BERNOULLI_ACTION_HEADS:
         if not isinstance(action[head], bool):
-            raise V5ContractError(
+            raise ContractError(
                 f"action head {head!r} must be a bool selection"
             )
     return action
@@ -319,7 +319,7 @@ class FactoredAction:
 
 def _require_native_integer(value: object, *, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise V5ContractError(f"native controller {field} must be an integer")
+        raise ContractError(f"native controller {field} must be an integer")
     return value
 
 
@@ -342,19 +342,19 @@ def decode_native_controller(
     try:
         stick_index = _STICK_INDEX_BY_NATIVE_AXES[native_axes]
     except KeyError as exc:
-        raise V5ContractError(
+        raise ContractError(
             "native controller stick axes are not a canonical V5 encoding: "
             f"{native_axes}"
         ) from exc
 
     native_buttons = _require_native_integer(buttons, field="buttons")
     if not 0 <= native_buttons <= 0xFFFF:
-        raise V5ContractError(
+        raise ContractError(
             "native controller buttons must be in [0, 65535]"
         )
     unknown_bits = native_buttons & ~_KNOWN_NATIVE_BUTTON_MASK
     if unknown_bits:
-        raise V5ContractError(
+        raise ContractError(
             "native controller buttons contain unknown bits: "
             f"0x{unknown_bits:04x}"
         )
@@ -363,7 +363,7 @@ def decode_native_controller(
     try:
         c_index = _C_INDEX_BY_NATIVE_MASK[c_mask]
     except KeyError as exc:
-        raise V5ContractError(
+        raise ContractError(
             "native controller buttons select multiple C directions"
         ) from exc
 

@@ -84,10 +84,10 @@ from entrychain import (COMMIT_TICKS, ChainDriver, build_options,  # noqa: E402
                         build_registries, compile_entry_chain)
 from options import DurableJournal  # noqa: E402
 from eye import EyeLive, StarRead  # noqa: E402
-from sm64rl.v5.env_pool import ControllerState  # noqa: E402
-from sm64rl.v5.actions import FactoredAction  # noqa: E402
-from sm64rl.v5.eval_process_factory import EvalSavestateEnvironmentPool, EvalSavestateSm64ProcessFactory  # noqa: E402
-from sm64rl.v5.process_factory import BootLineageLedger  # noqa: E402
+from sm64rl.env.env_pool import ControllerState  # noqa: E402
+from sm64rl.env.actions import FactoredAction  # noqa: E402
+from sm64rl.env.eval_process_factory import EvalSavestateEnvironmentPool, EvalSavestateSm64ProcessFactory  # noqa: E402
+from sm64rl.env.process_factory import BootLineageLedger  # noqa: E402
 
 SMOKE = "--smoke" in sys.argv
 # M2 smoke plan (2a): few boots, ALL chain-arm, Phase-2 v1.2 budgets

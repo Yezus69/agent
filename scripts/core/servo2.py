@@ -70,9 +70,9 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 from chunk_actions import CHUNKS, DURATIONS, UNSTICK  # noqa: E402
 from harness import ArmBBabble, TelemetryTap, _kill_survivors, log, pick_4090, telemetry_row  # noqa: E402
 from p1config import CONFIG as C  # noqa: E402
-from sm64rl.v5.env_pool import ControllerState  # noqa: E402
-from sm64rl.v5.eval_process_factory import EvalSavestateEnvironmentPool, EvalSavestateSm64ProcessFactory  # noqa: E402
-from sm64rl.v5.process_factory import BootLineageLedger  # noqa: E402
+from sm64rl.env.env_pool import ControllerState  # noqa: E402
+from sm64rl.env.eval_process_factory import EvalSavestateEnvironmentPool, EvalSavestateSm64ProcessFactory  # noqa: E402
+from sm64rl.env.process_factory import BootLineageLedger  # noqa: E402
 
 SMOKE = "--smoke" in sys.argv
 TICKS = 2_500 if SMOKE else 60_000

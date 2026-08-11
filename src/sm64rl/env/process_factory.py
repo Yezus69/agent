@@ -16,7 +16,7 @@ from sm64rl.artifacts import (
     NativeArtifacts,
 )
 from sm64rl.backend2 import Sm64Process
-from sm64rl.v5.prefix import xxhash64
+from sm64rl.env.prefix import xxhash64
 
 
 class BootLineageError(RuntimeError):

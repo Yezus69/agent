@@ -9,9 +9,9 @@ import math
 import struct
 from typing import Any
 
-from sm64rl.v5.contracts import (
+from sm64rl.env.contracts import (
     TELEMETRY_FIELDS,
-    V5ContractError,
+    ContractError,
     require_exact_fields,
 )
 
@@ -45,18 +45,18 @@ _I32_MAX = (1 << 31) - 1
 
 def _strict_bool(value: object, *, path: str) -> bool:
     if not isinstance(value, bool):
-        raise V5ContractError(f"{path} must be a boolean")
+        raise ContractError(f"{path} must be a boolean")
     return value
 
 
 def _floor_i32(value: float, *, path: str) -> int:
     if isinstance(value, bool) or not isinstance(value, float):
-        raise V5ContractError(f"{path} must be an f32 value")
+        raise ContractError(f"{path} must be an f32 value")
     if not math.isfinite(value):
-        raise V5ContractError(f"{path} must be finite")
+        raise ContractError(f"{path} must be finite")
     quantized = math.floor(value)
     if not _I32_MIN <= quantized <= _I32_MAX:
-        raise V5ContractError(f"{path} is outside the signed i32 range")
+        raise ContractError(f"{path} is outside the signed i32 range")
     return quantized
 
 
@@ -78,18 +78,18 @@ class NativeTelemetryV1:
         if type(self.native_frame_idx) is not int or not (
             0 <= self.native_frame_idx <= (1 << 32) - 1
         ):
-            raise V5ContractError("TELEMv1 native_frame_idx must fit unsigned u32")
+            raise ContractError("TELEMv1 native_frame_idx must fit unsigned u32")
         for name, value in (
             ("level_id", self.level_id),
             ("area_id", self.area_id),
             ("star_count", self.star_count),
         ):
             if type(value) is not int or not -(1 << 15) <= value < (1 << 15):
-                raise V5ContractError(f"TELEMv1 {name} must fit signed i16")
+                raise ContractError(f"TELEMv1 {name} must fit signed i16")
         if type(self.flags) is not int or not 0 <= self.flags <= 0xFF:
-            raise V5ContractError("TELEMv1 flags must fit unsigned u8")
+            raise ContractError("TELEMv1 flags must fit unsigned u8")
         if self.flags & ~TELEMV1_KNOWN_FLAGS:
-            raise V5ContractError("TELEMv1 flags contain unknown bits")
+            raise ContractError("TELEMv1 flags contain unknown bits")
         expected_quantized = (
             _floor_i32(self.mario_x, path="TELEMv1 mario_x"),
             _floor_i32(self.mario_y, path="TELEMv1 mario_y"),
@@ -103,11 +103,11 @@ class NativeTelemetryV1:
                 for value in self.mario_xyz_quantized
             )
         ):
-            raise V5ContractError(
+            raise ContractError(
                 "TELEMv1 mario_xyz_quantized must be an i32 xyz tuple"
             )
         if self.mario_xyz_quantized != expected_quantized:
-            raise V5ContractError(
+            raise ContractError(
                 "TELEMv1 mario_xyz_quantized must equal floor(xyz) as i32"
             )
 
@@ -142,9 +142,9 @@ def parse_telem_v1(payload: object) -> NativeTelemetryV1:
     """Parse the exact 24-byte little-endian native telemetry wire."""
 
     if not isinstance(payload, bytes):
-        raise V5ContractError("TELEMv1 payload must be opaque bytes")
+        raise ContractError("TELEMv1 payload must be opaque bytes")
     if len(payload) != TELEMV1_SIZE:
-        raise V5ContractError(
+        raise ContractError(
             f"TELEMv1 payload must be exactly {TELEMV1_SIZE} bytes"
         )
     (
@@ -159,9 +159,9 @@ def parse_telem_v1(payload: object) -> NativeTelemetryV1:
         mario_z,
     ) = _TELEMV1.unpack(payload)
     if reserved != 0:
-        raise V5ContractError("TELEMv1 reserved byte must be zero")
+        raise ContractError("TELEMv1 reserved byte must be zero")
     if flags & ~TELEMV1_KNOWN_FLAGS:
-        raise V5ContractError("TELEMv1 flags contain unknown bits")
+        raise ContractError("TELEMv1 flags contain unknown bits")
     quantized = (
         _floor_i32(mario_x, path="TELEMv1 mario_x"),
         _floor_i32(mario_y, path="TELEMv1 mario_y"),
@@ -200,7 +200,7 @@ class TelemetryRecord:
         _strict_bool(self.is_paused, path="telemetry.is_paused")
         _strict_bool(self.is_death_anim, path="telemetry.is_death_anim")
         if self.mario_xyz_quantized is None:
-            raise V5ContractError(
+            raise ContractError(
                 "telemetry.mario_xyz_quantized must be supplied explicitly"
             )
 

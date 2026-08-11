@@ -18,14 +18,14 @@ REPO = Path(__file__).resolve().parents[2]
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
 
-from sm64rl.v5.actions import FactoredAction  # noqa: E402
-from sm64rl.v5.env_pool import ControllerState  # noqa: E402
-from sm64rl.v5.eval_process_factory import (  # noqa: E402
+from sm64rl.env.actions import FactoredAction  # noqa: E402
+from sm64rl.env.env_pool import ControllerState  # noqa: E402
+from sm64rl.env.eval_process_factory import (  # noqa: E402
     EvalSavestateEnvironmentPool,
     EvalSavestateSm64ProcessFactory,
 )
-from sm64rl.v5.process_factory import BootLineageLedger  # noqa: E402
-from sm64rl.v5.telemetry import parse_telem_v1  # noqa: E402
+from sm64rl.env.process_factory import BootLineageLedger  # noqa: E402
+from sm64rl.env.telemetry import parse_telem_v1  # noqa: E402
 
 N_SLOTS = 8
 CONNECT_TIMEOUT_SECONDS = 30.0

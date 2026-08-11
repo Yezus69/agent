@@ -16,8 +16,8 @@ from sm64rl.artifacts import (
     NativeArtifacts,
 )
 from sm64rl.backend2 import NativeProcessBatchLease, Sm64Process
-from sm64rl.v5.env_pool import EnvironmentPool, EnvironmentPoolError
-from sm64rl.v5.process_factory import derive_native_environment_seed
+from sm64rl.env.env_pool import EnvironmentPool, EnvironmentPoolError
+from sm64rl.env.process_factory import derive_native_environment_seed
 
 
 EVAL_SAVESTATE_ARTIFACT_TAG = "pix"

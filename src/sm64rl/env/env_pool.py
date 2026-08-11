@@ -21,15 +21,15 @@ from uuid import UUID
 import numpy as np
 
 from sm64rl.backend2 import NativeFrameReply, NativeProcessBatchLease
-from sm64rl.v5.actions import (
+from sm64rl.env.actions import (
     FactoredAction,
     NATIVE_FRAMES_PER_ACTION_DECISION as NATIVE_FRAMES_PER_DECISION,
     encode_native_controller,
 )
-from sm64rl.v5.process_factory import derive_native_environment_seed
+from sm64rl.env.process_factory import derive_native_environment_seed
 
 if TYPE_CHECKING:
-    from sm64rl.v5.actor_service import ActorService
+    from sm64rl.env.actor_service import ActorService
 
 
 PERSISTENT_ENVIRONMENTS = 8
@@ -380,15 +380,15 @@ class EnvironmentPool:
             self._lease = lease
             self._send_executor = ThreadPoolExecutor(
                 max_workers=MAX_ENVIRONMENTS,
-                thread_name_prefix="v5-env-send",
+                thread_name_prefix="env-send",
             )
             self._receive_executor = ThreadPoolExecutor(
                 max_workers=MAX_ENVIRONMENTS,
-                thread_name_prefix="v5-env-recv",
+                thread_name_prefix="env-recv",
             )
             self._replacement_executor = ThreadPoolExecutor(
                 max_workers=MAX_ENVIRONMENTS,
-                thread_name_prefix="v5-env-boot",
+                thread_name_prefix="env-boot",
             )
             self._add_slots(self._initial_size)
         except Exception as start_error:
@@ -1037,7 +1037,7 @@ class EnvironmentPool:
     def bind_actor(self, actor_service: ActorService) -> None:
         """Irreversibly select actor-service lockstep for this lifecycle."""
 
-        from sm64rl.v5.actor_service import ActorService
+        from sm64rl.env.actor_service import ActorService
 
         self._require_active()
         if not isinstance(actor_service, ActorService):
@@ -1065,7 +1065,7 @@ class EnvironmentPool:
         and never enter the actor batch.
         """
 
-        from sm64rl.v5.actor_service import ActorInferenceRequest
+        from sm64rl.env.actor_service import ActorInferenceRequest
 
         self.bind_actor(actor_service)
 

@@ -11,7 +11,7 @@ Invariants touched: I12 (provenance), §4.2 threshold discipline.
 Offline test: python -c "from p1config import CONFIG; CONFIG.to_dict()"
 
 Time unit: TICKS. One tick = one action decision = 3 native frames =
-0.1 s of game time (sm64rl.v5.actions.ACTION_DECISIONS_PER_SECOND=10).
+0.1 s of game time (sm64rl.env.actions.ACTION_DECISIONS_PER_SECOND=10).
 Wall-clock ticks/s is measured live (throughput only, never currency).
 """
 
