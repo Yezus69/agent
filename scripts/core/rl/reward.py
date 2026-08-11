@@ -111,6 +111,7 @@ class RewardSpec:
     clip: float
     terminate_on_counter: bool
     terminate_on_scene_change: bool
+    terminate_on_death: bool = True
 
     @classmethod
     def from_config(cls, config) -> "RewardSpec":
@@ -125,6 +126,8 @@ class RewardSpec:
             clip=float(config.reward_clip),
             terminate_on_counter=bool(config.terminate_on_counter),
             terminate_on_scene_change=bool(config.terminate_on_scene_change),
+            terminate_on_death=bool(
+                getattr(config, "terminate_on_death", True)),
         )
 
 
@@ -197,8 +200,9 @@ class RewardEngine:
         if died:
             reward -= spec.death_penalty
             components["death"] = -spec.death_penalty
-            terminated = True
             reason = "death"
+            if spec.terminate_on_death:
+                terminated = True
 
         if not scene_changed and self.target is not None:
             shaping = spec.progress_weight * (

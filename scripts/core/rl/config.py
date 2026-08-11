@@ -58,6 +58,7 @@ class Config:
     reward_clip: float = 20.0
     terminate_on_counter: bool = True
     terminate_on_scene_change: bool = True
+    terminate_on_death: bool = True
 
     # ---- learner -----------------------------------------------------
     algo: str = "dreamer"               # "dreamer" | "ppo" (M0 decides)

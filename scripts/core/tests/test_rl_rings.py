@@ -1,0 +1,198 @@
+"""GOLDEN — rl.rings + rl.director: practice curriculum bookkeeping.
+
+Rule 3 lives here: every target and every start state must trace to the
+agent's own experience. The provenance checks below are what stop a
+hand-typed coordinate from ever becoming a practice target.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+for entry in (REPO / "scripts" / "core", REPO / "src"):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
+
+import numpy as np  # noqa: E402
+
+from rl.adapter import GameState  # noqa: E402
+from rl.config import Config  # noqa: E402
+from rl.director import EXPLORE_TASK, Director  # noqa: E402
+from rl.rings import (  # noqa: E402
+    RingEntry, RingMinter, SavestateRing, frontier_target)
+
+SCENE = (16, 1)
+
+
+def state(x, y=0.0, z=0.0, *, in_world=True, valid=True, frozen=False):
+    return GameState(valid=valid, position=(x, y, z), counters=(0,),
+                     scene=SCENE, alive=True, frozen=frozen,
+                     in_world=in_world)
+
+
+def entry(x, source="novel", tick=0) -> RingEntry:
+    return RingEntry(payload=f"p{x}".encode(), position=(x, 0.0, 0.0),
+                     scene=SCENE, counters=(0,), source=source,
+                     minted_at=tick)
+
+
+def test_ring_bounds_and_sampling() -> None:
+    ring = SavestateRing("r", capacity=3)
+    for x in range(5):
+        ring.add(entry(float(x)))
+    assert len(ring) == 3 and ring.minted == 5
+    positions = {e.position[0] for e in ring.entries}
+    assert positions == {2.0, 3.0, 4.0}, positions
+    rng = np.random.default_rng(0)
+    assert ring.sample(rng) is not None
+    assert SavestateRing("empty", 4).sample(rng) is None
+
+
+def test_ring_persistence_roundtrip() -> None:
+    ring = SavestateRing("explore", capacity=4)
+    for x in (10.0, 20.0, 30.0):
+        ring.add(entry(x, source="frontier", tick=int(x)))
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp) / "explore"
+        assert ring.save(directory) == 3
+        loaded = SavestateRing.load(directory, capacity=4)
+    assert loaded is not None and len(loaded) == 3
+    assert [e.position[0] for e in loaded.entries] == [10.0, 20.0, 30.0]
+    assert [e.payload for e in loaded.entries] == [e.payload
+                                                   for e in ring.entries]
+    assert loaded.entries[0].source == "frontier"
+    with tempfile.TemporaryDirectory() as tmp:
+        assert SavestateRing.load(Path(tmp) / "nope", 4) is None
+
+
+def test_minter_triggers_and_rate_limit() -> None:
+    minter = RingMinter(cell=100.0, every_ticks=10, novel_only=True)
+    minter.begin_episode(0, state(0.0))
+    assert minter.consider(0, state(0.0), tick=100) == "novel"
+    # same cell again: not novel
+    assert minter.consider(0, state(10.0), tick=200) is None
+    # new cell but inside the rate limit window
+    assert minter.consider(0, state(500.0), tick=105) is None
+    # new cell after the window
+    assert minter.consider(0, state(900.0), tick=300) is not None
+    # never mints out of the world, on invalid telemetry, or while frozen
+    assert minter.consider(0, state(5000.0, in_world=False), 900) is None
+    assert minter.consider(0, GameState.invalid(), 1000) is None
+    assert minter.consider(0, state(9000.0, frozen=True), 1100) is None
+
+
+def test_minter_frontier_mode() -> None:
+    minter = RingMinter(cell=100.0, every_ticks=0, novel_only=False)
+    minter.begin_episode(0, state(0.0))
+    minter.consider(0, state(50.0), tick=0)      # novel cell
+    provenance = minter.consider(0, state(60.0), tick=1)
+    assert provenance is None                    # same cell, no new reach
+    provenance = minter.consider(0, state(400.0), tick=2)
+    assert provenance is not None and "frontier" in provenance
+
+
+def test_frontier_target_traces_to_experience() -> None:
+    ring = SavestateRing("explore", capacity=8)
+    for x in (100.0, 900.0, 300.0):
+        ring.add(entry(x, source="novel", tick=int(x)))
+    target = frontier_target(ring, (0.0, 0.0, 0.0))
+    assert target is not None
+    assert target.position == (900.0, 0.0, 0.0)
+    assert target.source.startswith("ring:explore:novel@")
+    assert frontier_target(SavestateRing("e", 4), (0.0, 0.0, 0.0)) is None
+    assert frontier_target(ring, None) is None
+
+
+def director(tmp: Path, **kwargs) -> Director:
+    settings = {"ring_capacity": 8, "director_explore_floor": 0.0,
+                "director_shelve_attempts": 5}
+    settings.update(kwargs)
+    return Director(Config(**settings), tmp / "ledger.jsonl", seed=3)
+
+
+def test_posteriors_and_frontier_weighting() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp))
+        from rl.reward import Target
+        target = Target((1.0, 0.0, 0.0), SCENE, "ring:explore:novel@1")
+        for name, (successes, attempts) in {
+                "hopeless": (0, 4), "frontier": (5, 10),
+                "mastered": (40, 40)}.items():
+            record = boss.register(name, "reach", target)
+            record.ring = boss.explore().ring
+            record.successes, record.attempts = successes, attempts
+        for x in (1.0, 2.0):
+            boss.explore().ring.add(entry(x))
+        weights = boss.weights()
+        assert weights["frontier"] > weights["hopeless"] > 0.0
+        assert weights["mastered"] == boss.config.director_spotcheck_rate
+        assert EXPLORE_TASK not in weights
+        boss.close()
+
+
+def test_shelving_records_a_reason() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp))
+        from rl.reward import Target
+        record = boss.register("stuck", "reach",
+                               Target((1.0, 0.0, 0.0), SCENE, "ring:x@1"))
+        for _ in range(5):
+            boss.record_episode({"task_id": "stuck", "ticks": 10,
+                                 "success": False})
+        assert record.shelved and "no success in 5" in record.shelve_reason
+        assert "stuck" not in boss.weights()
+        boss.close()
+        from options import read_journal
+        rows, report = read_journal(Path(tmp) / "ledger.jsonl")
+        assert report.truncated_tail is False
+        kinds = [row["kind"] for row in rows]
+        assert "task_registered" in kinds and "task_shelved" in kinds
+        assert kinds.count("episode") == 5
+
+
+def test_censored_episodes_do_not_move_the_posterior() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp))
+        record = boss.explore()
+        before = record.posterior
+        boss.record_episode({"task_id": EXPLORE_TASK, "ticks": 5,
+                             "success": True}, censored=True)
+        assert record.attempts == 0 and record.censored == 1
+        assert record.posterior == before
+        boss.close()
+
+
+def test_next_start_falls_back_to_the_boot_anchor() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp))
+        start = boss.next_start(0)
+        assert start.payload is None and start.ring_id == "boot"
+        assert start.task_id == EXPLORE_TASK and start.target is None
+        boss.explore().ring.add(entry(7.0))
+        start = boss.next_start(1)
+        assert start.payload == b"p7.0" and start.ring_id == EXPLORE_TASK
+        assert boss.assigned[1] == EXPLORE_TASK
+        boss.close()
+
+
+def test_explore_floor_is_honoured() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp), director_explore_floor=1.0)
+        from rl.reward import Target
+        record = boss.register("reach-01", "reach",
+                               Target((1.0, 0.0, 0.0), SCENE, "ring:x@1"))
+        record.ring = boss.explore().ring
+        boss.explore().ring.add(entry(1.0))
+        assert all(boss.choose_task().task_id == EXPLORE_TASK
+                   for _ in range(20))
+        boss.close()
+
+
+if __name__ == "__main__":
+    for name, function in sorted(list(globals().items())):
+        if name.startswith("test_"):
+            function()
+    print("PASS test_rl_rings")

@@ -1,0 +1,197 @@
+"""Director v0 (architecture v3 §7): honest simple scheduling.
+
+Not a planner. It keeps one ledger row per practice task, accumulates a
+Beta posterior over that task's success and a median time cost, and
+allocates the next episode's start state by expected improvement:
+
+  frontier   tasks whose success rate sits near 1/2 get the budget --
+             4p(1-p) is maximal there, and that is where a practice
+             episode changes the posterior most;
+  mastered   p >= director_mastered_p drops to a retention spot-check
+             rate, so competence gets re-measured but not re-ground;
+  blocked    N attempts with no success gets SHELVED with the reason
+             written down, not silently starved;
+  explore    a fixed floor always goes to the no-target EXPLORE task,
+             which is what mints new rings and new targets.
+
+Outcome records go through options.DurableJournal -- the existing
+durable-journal write path, single-writer, crc-checked, append-only.
+v2 built a planner before there was anything to plan over; this earns
+sophistication only when the ledger volume demands it.
+"""
+
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from options import DurableJournal
+from rl.reward import Target
+from rl.rings import SavestateRing
+from rl.vecenv import EpisodeStart
+
+EXPLORE_TASK = "explore"
+
+
+@dataclass
+class TaskRecord:
+    """One practice task's ledger row."""
+
+    task_id: str
+    kind: str                       # "explore" | "reach"
+    ring: SavestateRing
+    target: Target | None = None
+    attempts: int = 0
+    successes: int = 0
+    censored: int = 0
+    ticks: int = 0
+    durations: list = field(default_factory=list)
+    best_distance: float = float("inf")
+    shelved: bool = False
+    shelve_reason: str | None = None
+
+    @property
+    def posterior(self) -> float:
+        """Beta(1,1) posterior mean -- the option ledgers' own estimator."""
+
+        return (self.successes + 1.0) / (self.attempts + 2.0)
+
+    @property
+    def median_ticks(self) -> float:
+        return float(np.median(self.durations)) if self.durations else 0.0
+
+    def row(self) -> dict:
+        return {
+            "task_id": self.task_id, "kind": self.kind,
+            "attempts": self.attempts, "successes": self.successes,
+            "censored": self.censored, "posterior": round(self.posterior, 4),
+            "median_ticks": self.median_ticks,
+            "ring_size": len(self.ring), "ring_minted": self.ring.minted,
+            "best_distance": (None if not math.isfinite(self.best_distance)
+                              else round(self.best_distance, 1)),
+            "shelved": self.shelved, "shelve_reason": self.shelve_reason,
+            "target": None if self.target is None else self.target.source,
+        }
+
+
+class Director:
+    def __init__(self, config, journal_path: Path, seed: int = 0) -> None:
+        self.config = config
+        self.rng = np.random.default_rng(seed)
+        self.tasks: dict[str, TaskRecord] = {}
+        self.journal = DurableJournal(journal_path)
+        self.assigned: dict[int, str] = {}
+        self.register(EXPLORE_TASK, "explore", target=None)
+
+    def close(self) -> None:
+        self.journal.close()
+
+    # -- tasks ----------------------------------------------------------
+    def register(self, task_id: str, kind: str,
+                 target: Target | None) -> TaskRecord:
+        if task_id in self.tasks:
+            return self.tasks[task_id]
+        record = TaskRecord(
+            task_id=task_id, kind=kind, target=target,
+            ring=SavestateRing(task_id, int(self.config.ring_capacity)))
+        self.tasks[task_id] = record
+        self.journal.append({
+            "kind": "task_registered", "ts": time.time(),
+            "task_id": task_id, "task_kind": kind,
+            "target": None if target is None else {
+                "source": target.source, "scene": list(target.scene),
+                "position": [float(v) for v in target.position]},
+        })
+        return record
+
+    def explore(self) -> TaskRecord:
+        return self.tasks[EXPLORE_TASK]
+
+    # -- allocation -------------------------------------------------------
+    def weights(self) -> dict:
+        config = self.config
+        weights: dict[str, float] = {}
+        for task_id, record in self.tasks.items():
+            if task_id == EXPLORE_TASK or record.shelved:
+                continue
+            if not len(record.ring):
+                continue
+            p = record.posterior
+            if p >= float(config.director_mastered_p):
+                weights[task_id] = float(config.director_spotcheck_rate)
+            else:
+                weights[task_id] = max(1e-3, 4.0 * p * (1.0 - p))
+        return weights
+
+    def choose_task(self) -> TaskRecord:
+        weights = self.weights()
+        floor = float(self.config.director_explore_floor)
+        if not weights or self.rng.random() < floor:
+            return self.explore()
+        keys = sorted(weights)
+        values = np.array([weights[k] for k in keys], dtype=np.float64)
+        values = values / values.sum()
+        return self.tasks[keys[int(self.rng.choice(len(keys), p=values))]]
+
+    def next_start(self, env_index: int) -> EpisodeStart:
+        """What the vec env asks for whenever an episode ends."""
+
+        record = self.choose_task()
+        self.assigned[env_index] = record.task_id
+        entry = record.ring.sample(self.rng)
+        if entry is None and record.kind != "explore":
+            record = self.explore()
+            self.assigned[env_index] = record.task_id
+            entry = record.ring.sample(self.rng)
+        return EpisodeStart(
+            payload=None if entry is None else entry.payload,
+            target=record.target,
+            task_id=record.task_id,
+            ring_id=(record.ring.ring_id if entry is not None else "boot"),
+        )
+
+    # -- bookkeeping --------------------------------------------------------
+    def record_episode(self, summary: dict, censored: bool = False) -> None:
+        task_id = summary.get("task_id", EXPLORE_TASK)
+        record = self.tasks.get(task_id)
+        if record is None:
+            return
+        if censored:
+            record.censored += 1
+        else:
+            record.attempts += 1
+            if summary.get("success"):
+                record.successes += 1
+            record.durations.append(int(summary.get("ticks", 0)))
+            if len(record.durations) > 200:
+                record.durations.pop(0)
+        record.ticks += int(summary.get("ticks", 0))
+        closest = summary.get("closest_distance")
+        if closest is not None:
+            record.best_distance = min(record.best_distance, float(closest))
+        if (record.kind == "reach" and not record.shelved
+                and record.successes == 0
+                and record.attempts >= int(self.config.director_shelve_attempts)):
+            record.shelved = True
+            record.shelve_reason = (
+                f"no success in {record.attempts} attempts")
+            self.journal.append({
+                "kind": "task_shelved", "ts": time.time(),
+                "task_id": task_id, "reason": record.shelve_reason})
+        self.journal.append({
+            "kind": "episode", "ts": time.time(),
+            "ring": "practice", "censored": bool(censored), **summary})
+
+    def report(self) -> dict:
+        return {
+            "tasks": [record.row() for record in
+                      sorted(self.tasks.values(), key=lambda r: r.task_id)],
+            "weights": self.weights(),
+        }
+
+
+__all__ = ["Director", "EXPLORE_TASK", "TaskRecord"]

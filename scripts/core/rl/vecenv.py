@@ -61,6 +61,23 @@ class VecEnvError(RuntimeError):
     """The vectorized environment cannot continue."""
 
 
+def native_pool_factory(*, root: Path, size: int, telemetry_callback,
+                        config) -> EvalSavestateEnvironmentPool:
+    """Build the real native fleet. Swapped out only by golden tests."""
+
+    factory = EvalSavestateSm64ProcessFactory(
+        REPO, connect_timeout_seconds=float(config.connect_timeout_s))
+    ledger = BootLineageLedger(root.parent / "boot-lineages.jsonl")
+    return EvalSavestateEnvironmentPool.for_size(
+        root,
+        size=size,
+        process_factory=factory,
+        lineage_factory=ledger.mint,
+        receive_timeout_seconds=float(config.transport_watchdog_s),
+        sealed_telemetry_callback=telemetry_callback,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class EpisodeStart:
     """What one episode starts from and what it is practising toward."""
@@ -105,6 +122,11 @@ class _Instance:
     last_state: GameState = field(
         default_factory=lambda: GameState.invalid())
     last_episode: dict | None = None
+    # Full-resolution capture, kept for EVALUATOR-side pixel instruments
+    # (Eye, HUD readers). Never handed to the policy: PolicyObservation
+    # is the only thing a policy is given, and it holds the downscaled
+    # square. See rl.ring2.
+    last_native: np.ndarray | None = None
 
 
 class _TelemetryTap:
@@ -153,6 +175,7 @@ class VecEnv:
         novelty: NoveltyCounts | None = None,
         max_episode_ticks: int | None = None,
         seed: int = 0,
+        pool_factory=native_pool_factory,
     ) -> None:
         if episode_source not in ("savestate", "single"):
             raise ValueError("episode_source must be 'savestate' or 'single'")
@@ -167,6 +190,7 @@ class VecEnv:
             else config.episode_max_ticks)
         self.obs_size = int(config.obs_size)
         self.seed = int(seed)
+        self.pool_factory = pool_factory
 
         self._spec = RewardSpec.from_config(config)
         self.novelty = novelty
@@ -191,17 +215,10 @@ class VecEnv:
     def start(self) -> "VecEnv":
         if self._pool is not None:
             raise VecEnvError("vec env is already started")
-        factory = EvalSavestateSm64ProcessFactory(
-            REPO, connect_timeout_seconds=float(self.config.connect_timeout_s))
-        ledger = BootLineageLedger(self.root / "boot-lineages.jsonl")
-        pool = EvalSavestateEnvironmentPool.for_size(
-            self.root / "instances",
-            size=self.n,
-            process_factory=factory,
-            lineage_factory=ledger.mint,
-            receive_timeout_seconds=float(self.config.transport_watchdog_s),
-            sealed_telemetry_callback=self._tap,
-        )
+        self.root.mkdir(parents=True, exist_ok=True)
+        pool = self.pool_factory(
+            root=self.root / "instances", size=self.n,
+            telemetry_callback=self._tap, config=self.config)
         pool.start()
         if pool.size != self.n:
             pool.close()
@@ -228,6 +245,16 @@ class VecEnv:
     def phases(self) -> tuple:
         return tuple(inst.phase for inst in self.instances)
 
+    def last_native_frame(self, index: int) -> np.ndarray | None:
+        """The last native 240x320 capture, for EVALUATOR instruments.
+
+        Claim scoring reads pixels at full resolution (Eye, HUD glyph
+        readers are calibrated there). This is not an observation and
+        never reaches a policy.
+        """
+
+        return self.instances[index].last_native
+
     def playing(self) -> int:
         return sum(1 for inst in self.instances if inst.phase == PHASE_PLAY)
 
@@ -249,7 +276,7 @@ class VecEnv:
         self.savestate_load_s += time.perf_counter() - started
         self.savestate_loads += 1
 
-    def _require_pool(self) -> EvalSavestateEnvironmentPool:
+    def _require_pool(self):
         if self._pool is None:
             raise VecEnvError("vec env is not started")
         return self._pool
@@ -347,6 +374,7 @@ class VecEnv:
 
             frame = downscale(result.pixels, self.obs_size)
             inst.last_state = state
+            inst.last_native = result.pixels
 
             if inst.phase == PHASE_ANCHOR:
                 self._advance_anchor(inst, index, frame, obs, is_first, valid,
