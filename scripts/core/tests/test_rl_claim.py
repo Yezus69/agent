@@ -90,6 +90,36 @@ def test_scene_changes_are_deduplicated_runs() -> None:
     assert row["final_scene"] == [LEVEL_CASTLE_GROUNDS, 1]
 
 
+def test_star_read_gating_matches_the_instruments_contract() -> None:
+    """eye.StarRead is only valid on in-world keyframes, clear of a
+    recent death or transition. Feeding it every tick produced phantom
+    star events on the first claim runs; the gate is now checked."""
+
+    score = BootScore("b7", "random")
+    for _ in range(30):
+        score.observe(state(x=1.0))
+    assert score.ticks == 30
+    assert score.star_read_allowed() is False      # not a keyframe tick
+    for _ in range(10):
+        score.observe(state(x=1.0))
+    assert score.ticks == 40 and score.star_read_allowed() is True
+
+    # a death shuts the reader for 240 decisions
+    score.observe(state(alive=False))
+    for _ in range(59):
+        score.observe(state())
+    assert score.ticks == 100 and score.star_read_allowed() is False
+    for _ in range(200):
+        score.observe(state())
+    assert score.ticks == 300 and score.star_read_allowed() is True
+
+    # so does leaving the world
+    out = BootScore("b8", "random")
+    for _ in range(40):
+        out.observe(state(level=LEVEL_TITLE))
+    assert out.star_read_allowed() is False
+
+
 def test_row_is_json_safe_and_labels_its_arm() -> None:
     import json
 

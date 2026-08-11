@@ -36,12 +36,17 @@ Green: `.venv/Scripts/python.exe scripts/core/tests/run_all.py`
 - Reset script: 20/20 power-on → standing in the world, median 492
   decisions (~3.4 s wall for a fleet of 4).
 - frame→action→frame p50 2.33 ms (1 instance), 12.4 ms at 8.
-- Learner side (`m0.py --learner`): the DreamerV3 train step is
-  KERNEL-LAUNCH bound, not compute bound — batch 32x64 costs ~1.1x
-  batch 16x64 for 2x the data, and 64x64 pixels is no faster than
-  96x96. So the GPU sets the practice rate (~65 transitions/s at 8
-  envs, ~12% of wall time in the emulator), and batch_size=32 is the
-  default for that reason.
+- Learner side (`m0.py --learner`, runs/v3/m0/m0-learner-2026-08-11.json):
+  the DreamerV3 train step is KERNEL-LAUNCH bound, not compute bound.
+  At 96x96: 16x64 → 660 ms / 1550 replayed steps/s; 32x64 → 899 ms /
+  2277; 48x64 → 799 ms / 3844 (11.2 GB peak); 32x32 → 482 ms / 2126.
+  64x64 pixels is no faster than 96x96 (674 ms at 32x64). Wider batches
+  are nearly free, and the run-to-run spread between the 32 and 48 rows
+  is measurement noise — do not over-read their ordering.
+- So the GPU sets the practice rate, not the emulator: ~64 transitions/s
+  at 8 envs, with only ~12% of wall time spent stepping the game.
+  batch_size=32 is the default because that is what the 30-minute
+  demonstration ran; 48 measured better and is the first thing to try.
 
 ### Algorithm: DreamerV3 (committed)
 Architecture §5's default. Throughput clears the bar for either
@@ -59,19 +64,48 @@ a separate named channel opened by declared consumer
 statically proves `rl/learner/` never imports telemetry, an adapter, or
 a game. Rules 4 and 7 are test failures now, not promises.
 
-### First learned policy in this repo's history
-A DreamerV3 policy trained on real emulator experience and acted on
-fresh boots. No competence yet — that is M1's job. What is proven is
-the loop: env → reward → learner updates → checkpoints → metrics,
-unattended, resumable, scored.
+### What ran this session (runs/v3/m0loop/)
+First learned policy in this repo's history to control the game. No
+competence claimed — that is M1's job. The LOOP is what is proven.
+- PRACTICE, 30.03 min unattended: 14800 vec-steps, 114464 env steps,
+  1739 train steps, 197 episodes, 16 target-reaches, 43 savestates
+  minted, 205 restored, ring 35, 1734 novelty cells, 0 crashes,
+  0 process restarts, 0 censored episodes. Director scheduled 4 tasks
+  (explore + reach-01/02/03), each target drawn from a ring entry the
+  agent itself minted. World-model loss 2480 → ~130.
+  → summary-30min.json
+- RESUME from mid-run checkpoint step-0000889 (env 60064 / train 889):
+  continued to env 76344 / train 1093, 27 episodes, 3 successes,
+  ring 35 → 41, 0 restarts. → summary-resume.json
+- CLAIM, fresh power-on, pixels only, 3000 decisions each, n=4 per arm:
+  both arms reached the world 4/4; 0 stars either way. Median path
+  length 80092 (checkpoint) vs 35583 (random); median max displacement
+  2491 vs 2073. This is NOT a capability claim — n=4, one seed, a
+  policy with 1739 train steps, no pre-registered comparison. It is
+  the plumbing producing a comparable number. The scripted BASELINE
+  (.800 fresh-boot castle entry, 2026-08-08) is cited in every claim
+  report, not re-run.
+- Pixel instruments cross-check telemetry and now agree with it. The
+  first claim runs logged 9 phantom StarRead events because the reader
+  was fed every tick; eye.StarRead's contract is in-world keyframes
+  only, clear of recent death/transition. Gated, re-run, 0 events.
 
 ### Known first tuning items for M1
 - All 8 envs reset in lockstep (episodes start together and time out
   together), so replay data is temporally correlated and the fleet
   stalls on 8 simultaneous LOADBs. Stagger the first episode length.
-- Practice reward is currently dominated by the novelty bonus until a
-  reach target exists; the shaping term only engages once the Director
-  has proposed one (~3000 vec-steps in).
+- batch_size 32 → 48 (measured above); free throughput.
+- Practice reward is dominated by the novelty bonus until a reach
+  target exists; shaping engages only once the Director proposes one
+  (~3000 vec-steps in). Reach tasks currently SHARE the explore ring,
+  so start states are not yet curriculum-placed near their target.
+- Reach targets repeat: `frontier_target` returns the ring's furthest
+  entry, so successive proposals can name the same state.
+- Every practice session needs a fresh pool root; the boot-lineage
+  ledger refuses to re-mint generation 0 for an instance (it would
+  forge a boot identity), and a reused instance directory would carry
+  the last session's sm64 save file into a "fresh" boot. `practice.py`
+  timestamps the root per session — keep that if the layout changes.
 - No live fleet runs without Asav's explicit go. The v3 stack honours
   `runs/v3/STOP` (checked every 200 vec-steps); the legacy phase-1c
   standing STOP file is unrelated to it.

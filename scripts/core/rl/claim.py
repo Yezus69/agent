@@ -86,13 +86,28 @@ class BootScore:
         self.pixel_death_events = 0
         self.pixel_instruments = False
         self.final_scene: tuple[int, ...] = ()
+        self.last_death_tick = -10 ** 9
+        self.last_scene_change_tick = -10 ** 9
+        self.in_world_now = False
+
+    def star_read_allowed(self) -> bool:
+        """StarRead's documented gating: in-world keyframe cadence only,
+        clear of a recent death or scene transition (eye.StarRead)."""
+
+        return (self.in_world_now
+                and self.ticks % 20 == 0
+                and self.ticks - self.last_death_tick > 240
+                and self.ticks - self.last_scene_change_tick > 60)
 
     def observe(self, state) -> None:
         if not state.valid:
             return
         self.ticks += 1
+        self.in_world_now = bool(state.in_world)
         scene = list(state.scene)
         if not self.scenes or self.scenes[-1] != scene:
+            if self.scenes:
+                self.last_scene_change_tick = self.ticks
             self.scenes.append(scene)
         self.final_scene = state.scene
         if state.counters:
@@ -112,6 +127,7 @@ class BootScore:
             self.previous_position = state.position
         if not state.alive and not self.was_dead:
             self.telemetry_deaths += 1
+            self.last_death_tick = self.ticks
         self.was_dead = not state.alive
 
     def row(self) -> dict:
@@ -165,31 +181,36 @@ class PixelInstruments:
         if self.eyes is not None:
             self.eyes[index].reset()
 
-    def update(self, entries: list[tuple[int, int, object]]) -> dict:
-        """entries: [(index, tick, native frame)] -> {index: (stars, deaths)}.
+    def update(self, entries: list) -> dict:
+        """entries: [(index, tick, frame, star_ok)] -> {index: (stars, deaths)}.
 
         Batched on purpose: one DINO forward for the whole fleet rather
         than one per instance, which otherwise dominates a claim run.
+
+        `star_ok` carries StarRead's own usage contract (its docstring:
+        "feed only in-world keyframes", reset on transition or death).
+        Feeding it every tick instead produced phantom star events on
+        the first claim runs of 2026-08-11 -- an instrument whose job is
+        to keep the score honest has to be used the way it was gated.
         """
 
         out: dict[int, tuple[int, int]] = {}
         if not self.available or not entries:
             return out
-        for index, tick, frame in entries:
+        for index, tick, frame, star_ok in entries:
             stars = 0
-            if self.stars is not None and frame is not None:
+            if self.stars is not None and frame is not None and star_ok:
                 stars = int(self.stars[index].update(
                     tick, np.asarray(frame)) is not None)
             out[index] = (stars, 0)
         if self.eyes is None or self.encoder is None:
             return out
-        usable = [(index, tick, frame) for index, tick, frame in entries
-                  if frame is not None]
+        usable = [row for row in entries if row[2] is not None]
         if not usable:
             return out
         features = self.encoder.encode(
-            np.stack([np.asarray(frame) for _index, _tick, frame in usable]))
-        for (index, tick, _frame), feature in zip(usable, features):
+            np.stack([np.asarray(row[2]) for row in usable]))
+        for (index, tick, _frame, _star_ok), feature in zip(usable, features):
             deaths = sum(1 for event in self.eyes[index].update(tick, feature)
                          if event["type"] == "DEATH")
             out[index] = (out[index][0], deaths)
@@ -283,7 +304,8 @@ def run_cycle(config: Config, adapter, arm: Arm, instruments, n_envs: int,
                 if batch.phase[index] == PHASE_PLAY and batch.valid[index]:
                     score.observe(adapter.read(samples[index]))
                     pending.append((index, score.ticks,
-                                    env.last_native_frame(index)))
+                                    env.last_native_frame(index),
+                                    score.star_read_allowed()))
                 if "reset_report" in batch.info[index]:
                     score.reset_ticks = batch.info[index]["reset_report"].get(
                         "ticks")

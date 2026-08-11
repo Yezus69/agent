@@ -87,8 +87,15 @@ class PracticeSession:
         self.shared_ring = self.director.explore().ring
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl")
         self.agent = DreamerAgent(config, N64_ACTION_SPEC, seed=config.seed)
+        # A fresh pool root PER SESSION, not per run. The boot-lineage
+        # ledger refuses to re-mint generation 0 for an instance it has
+        # already seen (correctly -- that would forge a boot identity),
+        # and a reused instance directory would also carry the previous
+        # session's sm64 save file into what claims to be a fresh boot.
+        self.session_tag = time.strftime("%Y%m%d-%H%M%S")
         self.env = VecEnv(config, self.adapter,
-                          root=self.run_dir / "env", n_envs=config.n_envs,
+                          root=self.run_dir / "env" / self.session_tag,
+                          n_envs=config.n_envs,
                           episode_source="savestate", novelty=self.novelty,
                           start_provider=self.director.next_start,
                           seed=config.seed)
@@ -346,6 +353,7 @@ class PracticeSession:
             "module": "practice", "run": self.config.run_name,
             "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "stop_reason": self.stop_reason,
+            "session_tag": self.session_tag,
             "resumed_from": self.resumed_from,
             "minutes": round((time.time() - started) / 60.0, 2),
             "vec_steps": self.ticks, "play_ticks": self.play_ticks,
