@@ -1,0 +1,129 @@
+# Validated findings (distilled 2026-08-11)
+
+The empirical record of the v1/v2 program (2026-08-06 → 2026-08-11),
+distilled from the deleted phase reports. Every line was paid for
+with compute or live boots. Full reports are recoverable from the
+history bundle (`../agent-history-2026-08-11.bundle`). Dates are when
+measured. These bind the current architecture (v3) where cited.
+
+## Perception
+
+- VLM→detector distillation works: 57k VLM labels → detector D-VIS
+  .992, live parity exact (2026-08-07). The general recipe for
+  turning VLM priors into cheap live perception.
+- VLM binding/pointing to real frames: ~0.9 precision, measured
+  per-class (one class measured; re-probe for new classes).
+- VLM action-picking and single-frame progress ranking: at chance
+  (multiple probes). Never put the VLM in the low-level loop.
+- Gemma's vision tower is not text-aligned: never compare its
+  embeddings across modalities.
+- Frozen single-frame DINO is not place identity: near/far place AUC
+  ~.61-.64 at 168px and 336px; 64% of nodes smeared; map-geometry
+  Spearman ~0 (2026-08-07). Frozen features remain legal as inputs.
+- Raw feature distance is pose-dominated — never a reward, progress
+  measure, or place signal.
+- Tracking is re-detection-first: track half-life ~25 ticks at
+  24x24@336. Flow ego-motion refuted (lakitu pan ≠ body turn).
+- Self-training on the agent's own stream is the only thing that ever
+  moved a substrate number (place codec .547→.832).
+- P2 oracle (2026-08-10): a supervised current-FRAME readout over
+  cached frozen features recovered navigation-grade 32-cell state
+  (.992 acc, .845 coverage); HISTORY added nothing. Single frames
+  contain more spatial state than the codecs extracted from them.
+- Eye instruments gated and real: E1 death .994 fresh; E2v2 black-cut
+  transition 1.00 precision / .915 recall live (door/interior scope
+  only — NOT painting ~.41 or menu→world ~.46); E3v3 star glyph
+  0 false / 48.6k reads; lives-digit 0 misreads / 34.7k held.
+- Screen classifier r3: WORLD .99999, FILE_SELECT .9944 PASS;
+  TITLE .9262 / CUTSCENE .9340 FAIL vs .98 bar — usable as a
+  WORLD/FILE_SELECT instrument only.
+
+## Control and navigation
+
+- Detector servo on a VISIBLE referent works live: all SL bars,
+  .683 vs .317 control, CI-low +.195 (2026-08-08). The only steering
+  channel that ever passed live.
+- Invisible-target steering refuted across 3 families / 9 instrument
+  directions vs movement-matched floors .15-.31. Any navigation claim
+  must beat a MOVEMENT-MATCHED null.
+- Offline metrics do not predict live behavior — 6 separate
+  measurements (pilot offline gain 0.079 nats, null live effect, is
+  the canonical case). Promotion decisions cite behavior only.
+- The scripted pixel chain works: .800 fresh-boot castle entry
+  (16/20), vs .111 budget-matched decoy null, CI-low +.502
+  (2026-08-08, 112 boots). This is the standing scripted BASELINE.
+- Goal-conditioned behavior never emerges without goal-dependent
+  reward/data (5 measurements). A near-deterministic scripted corpus
+  carries ~no goal-conditional information.
+- Actuator constants (measured): camL −0.21 / camR +0.152 col/press;
+  walking-turn 0.5-0.7°/tick; held-C ≈ one camera nudge ~11°;
+  40-chunk grammar cannot express timed A re-presses.
+- Near-field blindness: castle detector D-VIS drops below operating
+  point within ~400-500u of the wall; terminal commits (DOORPUSH) are
+  the working answer at contact range.
+- Unguarded promotion decays performance (measured in Phase 1).
+
+## Maps (program retired; facts stand)
+
+- Exterior atlas2 + place codec + Bayesian filter passed its deployed
+  gates (P-DISP .184, L-SHADOW 99.0% within ½-spacing, 77.5%
+  coverage) — outdoors, where it was trained.
+- The same construct fails indoors wholesale: interior growth minted
+  2 nodes; 81% of interior steps produced confident FOREIGN grounds
+  claims; IG-SHADOW .278 vs .90 (2026-08-09). Frozen-appearance
+  place identity does not transfer across visual domains.
+- Temporal filtering of noisy per-frame evidence into a posterior is
+  the proven pattern for unreliable instruments.
+
+## Motor learning (the record the new core must beat)
+
+- pilot2 (GRU chunk policy, BC): offline goal_gain 0.0074 vs 0.10
+  bar; never deployed. Cause per the goal-use findings: the corpus
+  was scripted/deterministic — a data problem, not proof policies
+  can't learn here.
+- Session-26 CEM skill factory: 32 practice episodes, 0 terminals,
+  0 dense progress, then died on a batch-shape defect in a bitwise
+  replay guard. One (aborted) datapoint, not a refutation.
+- Nothing else was ever tried. As of 2026-08-11 no learned motor
+  policy has ever controlled this game in a deployed run. That is
+  the gap v3 exists to close.
+
+## Operational traps (binding; each cost hours)
+
+- The SM64 title screen ANIMATES: velocity-band in-world detection is
+  unfixable. Fixed prologue + START/A-on-static-UI is the working
+  menu escape; intro cutscene costs ~200 ticks after file-click.
+  Game-over returns to animated title: reprologue guard mandatory.
+- UI clicking must happen from a pinned/known cursor position;
+  file-select cursor is free-moving, persists on release,
+  edge-bounded, full-deflection crossing <20 ticks.
+- Windows os.replace fails while a reader holds the file: every
+  cross-process write is best-effort try/skip, except durable
+  ledgers, which go through the single-writer journal (options.py).
+- TaskStop/kill does not kill bash trees; WMI Terminate on
+  cmdline-matched processes; always check survivors.
+- Never edit a bash script while it runs. Never pipe long jobs
+  through grep/tail without `> log 2>&1` to a file first.
+- 2080 Ti is the monitor GPU: select 4090s by NAME, always.
+- One native-process lease at a time was the fleet rule; revisit
+  deliberately (M0), never accidentally.
+- VLM judge sampling: temp 1.0 / top-p .95 / top-k 64 (greedy
+  degenerates); thinking budget high; never assert Mario's location
+  in a prompt; put map facts as text beside frames.
+- Level transitions are ACTIONS (contact-commit), never walkable
+  space.
+- Live-run discipline: standing STOP file honored by harnesses; no
+  live fleet run without Asav's explicit go.
+
+## Process lessons (why v3's process section is 10 rules)
+
+- Sessions 24-26 spent their entire budget on ceremony: three FOSC
+  attempts died in line-ending validation, commit-shape validation,
+  and a preflight guard — zero models trained. Preregistration +
+  immutability + audit law consumed the program.
+- External-review loops (Sol rounds) without a stopping rule ate
+  whole sessions; review is the owner's call, never a standing gate.
+- Committing run evidence bloated the repo to 12k tracked JPGs and
+  657MB of history. runs/ is local, period.
+- Documents accreted law until no action was legal. Docs update by
+  replacement; dead law is deleted, not amended.

@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-vlm26/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# Logs
+*.log
+
+# Experiment outputs, corpora, checkpoints, and run data are LOCAL.
+# They are NEVER committed. No exceptions, no evidence carve-outs.
+runs/
+
+# Pinned native game source (submodule) and build dependencies.
+# Only small manifests and reference fixtures are tracked below.
+extern/
+binaries/*
+!binaries/weights_manifest.json
+!binaries/reference/
+!binaries/reference/**
+binaries/reference/corpus_v1/
+!binaries/libjpeg-turbo/
+binaries/libjpeg-turbo/**
+!binaries/libjpeg-turbo/**/
+!binaries/libjpeg-turbo/**/*.manifest.json
+!binaries/checkpoints/
+binaries/checkpoints/*
+!binaries/checkpoints/actor_ckpt_v1.manifest.json
+
+# Claude Code local state
+.claude/

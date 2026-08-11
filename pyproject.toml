@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sm64rl"
+version = "0.6.0"
+description = "Pixel-only Super Mario 64 learning agent: native transport + core fast learner."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=12.2",
+    "torch>=2.6",
+    "transformers>=4.48",
+    "safetensors>=0.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.5",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff.lint.per-file-ignores]
+"scripts/*.py" = ["E402"]
