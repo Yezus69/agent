@@ -90,11 +90,33 @@ Criteria written before the numbers. Full table in findings.md.
 
 ### THE OPEN PROBLEM, restated after this session
 
-The mechanism now has a dense signal toward any goal a picture can name,
-and hindsight to train on. What it does NOT yet have is evidence that it
-moves the objective LIVE: the loop has been smoked (5 min, 232 train
-steps, 8 goals minted, 0 reached) and never run at length. The next
-session's job is to feed it goals and run it.
+The mechanism has a dense signal toward any goal a picture can name and
+hindsight to train on, and it now has ONE HOUR of live evidence: two
+30-minute arms, 1333 and 1260 train steps, 46 goal arrivals between them,
+**0 scene advances and no approach to the castle door** (closest 5853
+against portal-2's 235 with a hand-aimed portal target).
+
+**So the honest state is: the loop runs, it learns to reach goals it is
+given, and the goals it is being given are not worth reaching.** Every
+goal in both arms was a place the agent had already stood -- that is what
+a goal minted from experience or bound to a frame IS -- so the whole
+system is a very good mechanism for going back to where it has been.
+Nothing here supplies a goal at a place the agent has NEVER been, and
+that, not the reward, is what the next session has to solve.
+
+Three things that would supply one, in order of cost:
+1. **Replay-to-savestate** (untested): the phase2 logs carry `control`
+   [T,3] per decision from power-on. Replaying to tick T and SAVEB gives
+   start states -- and their FRAMES -- anywhere a logged trajectory went,
+   including inside the castle and at the painting. Those frames are
+   goals at places this agent has never been.
+2. **The corpus as a goal bank.** 258,240 framed decisions on disk, with
+   telemetry. Any of them is a legal `Goal`. This is an accelerant with
+   the same disclosure discipline as a seeded portal: DATA, not
+   competence, and no claim may credit one.
+3. **Hindsight over a LONG run**, which is the only cold-start-legal
+   source: goals get further out only as the agent itself gets further
+   out. This is what the 15-hour budget is for.
 
 Unspent ingredients, still true:
 - 258,240 in-world decisions WITH pixel frames on disk (inventory below).
@@ -131,19 +153,25 @@ one thing only.
 Green: `.venv/Scripts/python.exe scripts/core/tests/run_all.py`
 → "ALL GOLDEN TESTS PASS (35 suites)".
 
-### THE PRE-WRITTEN A/B (not yet run)
-Does the reasoner's intelligence matter? Two `practice.py` runs, matched
-wall-clock, IDENTICAL config except `goal_selector`:
-- **A (control)** `goal_selector=novelty` — goals from the agent's own
-  least-visited experience. No reasoner anywhere.
-- **B** `goal_selector=reasoner` — Gemma elicits objectives, grounds them
-  on the agent's own frames, boxes them, emits the frames as goals.
-PRIMARY: distance closed toward the run's goals (`best_approach` and
-`goals_reached`). SECONDARY: novelty cells, explored span, scene
-advances, `goals_refused_satisfied` (a goal source that only proposes
-the present). NULL: arm A. The arms CANNOT run concurrently as separate
-processes — `src/sm64rl/backend2.py` takes a named singleton mutex per
-PYTHON PROCESS — so this costs two slots, not one.
+### THE GOAL A/B: RUN, AND IT IS A NULL AGAINST THE REASONER
+`runs/v3/ab-novelty` vs `runs/v3/ab-reasoner`, 30 min each, 8 instances,
+identical config except `goal_selector`. Scored by `compare.py` on a
+reference NEITHER ARM PRODUCED (the mined castle-door portal).
+
+- **closest to the reference: A 5853, B 6122.** The control got closer.
+- **scene advances 0 vs 0**, binomial p = 1.0.
+- **the reasoner arm explored 29% less** (novelty cells 917 -> 651,
+  median radius 327 -> 201) — which REPLICATES the 2026-08-11 prominence
+  A/B's signature exactly. Twice now, a run given the reasoner's
+  construct has narrowed its own coverage.
+- The mechanism worked: 140 objectives elicited, 51 grounded, 21 emitted,
+  7370 VLM calls, 0 failures. It was a treated arm, not a silent control.
+- n = 1 per arm. This does not refute the reasoner; it says there is no
+  evidence it helps at this budget and the direction is against.
+
+The arms CANNOT run concurrently as separate processes —
+`src/sm64rl/backend2.py` takes a named singleton mutex per PYTHON
+PROCESS — so a repeat costs two slots, not one.
 
 ### THE INTER-SCENE MECHANISM (built, measured, ceilinged — see the top)
 The previous session killed the visual-prominence potential and wrote
@@ -262,12 +290,19 @@ statically proves `rl/learner/` never imports telemetry, an adapter, or
 a game. Rules 4 and 7 are test failures, not promises.
 
 ### Known tuning items (still open)
-- **The goal loop has never run at length.** Its longest run is 5 minutes
-  and 232 train steps. `goals_reached` was 0 there, which is expected of
-  a policy that cannot yet walk, and unmeasured beyond that.
-- `goals_refused_satisfied` (32) exceeded `goals_set` (15) in the smoke:
-  the novelty goal setter proposes places the agent is already standing
-  more often than not. Visible, not yet tuned.
+- **The goal loop's longest run is 30 minutes.** 1333 train steps, 147
+  episodes, 27 goal arrivals, 0 scene advances. Nothing longer has been
+  tried, and DreamerV3 results are 100k-1M steps.
+- **EVERY GOAL IS SOMEWHERE THE AGENT HAS ALREADY BEEN.** See the open
+  problem above. This is the binding limitation of the whole design as it
+  stands, not a tuning knob.
+- ~34% of goal offers are refused as ALREADY SATISFIED (60 of 237 in arm
+  A). Visible in every summary, not yet tuned.
+- A SEEDED metric keeps the tolerance it was trained with. `probe-state.pt`
+  carries 0.01, which is unachievable, so `reach_lambda` pins at its
+  ceiling (100) for the whole run and the metric slowly compresses
+  (`reach_local` 0.75 -> 0.40 over 30 min of online training). Loading a
+  metric should override its tolerance to the current default.
 - The reachability metric is MONOTONE BUT COMPRESSED — it predicts ~141
   decisions where the truth is 380 (slope 0.28 at 30k, 0.21 at 60k). Fine
   for a potential, wrong as a literal count. `goal_reach_scale` absorbs it.

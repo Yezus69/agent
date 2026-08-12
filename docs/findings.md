@@ -733,6 +733,54 @@ five-minute smoke). That number is now reported per run, and a goal
 source whose proposals are mostly the present is visible rather than
 hiding behind a busy queue.
 
+### THE GOAL A/B: does the reasoner's intelligence matter? (2026-08-12)
+
+The comparison this program has owed itself from the start, run at last.
+Two 30-minute practice runs, 8 instances, IDENTICAL config except
+`goal_selector`. Both seeded with the same trained reachability metric.
+Metrics were fixed in `rl/compare.py` before either arm finished, and the
+PRIMARY is deliberately a reference NEITHER ARM PRODUCED and neither is
+rewarded for approaching: the castle-door portal mined from pre-existing
+logs, measured over each arm's own remembered frames.
+
+| | A: novelty (control) | B: reasoner |
+|---|---|---|
+| env steps / train steps | 88,480 / 1333 | 83,808 / 1260 |
+| episodes / successes | 147 / 30 | 139 / 22 |
+| **closest to the reference (PRIMARY)** | **5853** | **6122** |
+| **scene advances (PRIMARY)** | **0** | **0** (binomial p = 1.0) |
+| novelty cells | 917 | **651 (-29%)** |
+| explored span | 6789 | **5599 (-18%)** |
+| median radius from centroid | 327 | **201 (-39%)** |
+| goals banked / set / reached | 96 / 177 / 27 | 80 / 161 / 19 |
+| goals refused as already satisfied | 60 | 59 |
+| mean episode return | -13.8 | +2.8 |
+
+**THE REASONER ARM DID NOT DO BETTER, AND EXPLORED LESS.** It ended 269
+units FARTHER from the reference than the control and covered 29% fewer
+novelty cells. Its higher mean return is its own construct, not evidence:
+a run that proposes closer goals earns more per episode by definition,
+which is exactly why the primary is an external reference.
+
+**The mechanism itself worked.** 140 objectives elicited over the run,
+**51 grounded (36%)**, 21 emitted as goals, 7370 VLM calls, no failures.
+Grounding-as-filter did its job; the arm was genuinely treated, not
+silently degraded to a control (the defect that would have caused that
+was found and fixed six hours earlier, and is recorded above).
+
+**What this is NOT.** n = 1 run per arm. Two runs cannot separate a small
+effect from noise, and nothing here refutes the reasoner in general. Arm
+B also got 5% fewer env steps because the VLM shared the machine -- real,
+disclosed, and far too small to explain a 29% exploration gap.
+
+**What it IS.** No evidence that reasoner-selected goals beat the agent's
+own visit counts at this budget, with the direction against. And the
+exploration collapse REPLICATES the 2026-08-11 prominence A/B exactly --
+"it bought that by exploring roughly half as much", novelty cells -54%,
+median radius -48%. Twice now, a run given the reasoner's construct has
+narrowed its own coverage. That pattern is worth more than either result
+on its own, and the next attempt should predict it and control for it.
+
 ### The goal-conditioned stack this feeds (built 2026-08-12)
 
 - **A goal is an IMAGE plus the ring-2 state it was captured at plus its
