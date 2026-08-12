@@ -891,6 +891,7 @@ class PracticeSession:
                             if self.returns else None),
             "ring": len(self.shared_ring),
             "ring_seeded": self.ring_seeded,
+            "ring_scenes": self.shared_ring.scenes(),
             "novelty_cells": self.novelty.cells,
             "scenes": self.scene_counts.scenes,
             # PER-SCENE ENTRY COUNTS, not just how many scenes exist. The
@@ -987,6 +988,7 @@ class PracticeSession:
             "savestate_loads": self.env.savestate_loads,
             "ring": len(self.shared_ring),
             "ring_seeded": self.ring_seeded,
+            "ring_scenes": self.shared_ring.scenes(),
             "novelty_cells": self.novelty.cells,
             "mean_return": (round(float(np.mean(self.returns)), 3)
                             if self.returns else None),

@@ -71,21 +71,72 @@ class RingEntry:
         }
 
 
+#: Ring provenances the eviction must not spend first: start states that
+#: were GIVEN (replayed out of a corpus, or otherwise injected) rather
+#: than minted from the agent's own play.
+_SCARCE_RING_SOURCES = frozenset({"replay"})
+
+
 class SavestateRing:
     """A bounded bag of start states for one practice task."""
 
     def __init__(self, ring_id: str, capacity: int) -> None:
         self.ring_id = ring_id
         self.capacity = int(capacity)
-        self.entries: deque[RingEntry] = deque(maxlen=self.capacity)
+        # NO maxlen: `add` owns eviction, because a maxlen deque
+        # would silently drop the oldest entry before `add` could
+        # choose which one to spend.
+        self.entries: deque[RingEntry] = deque()
         self.minted = 0
 
     def __len__(self) -> int:
         return len(self.entries)
 
     def add(self, entry: RingEntry) -> None:
+        """Append, evicting the oldest state the agent MINTED FOR ITSELF.
+
+        A blind FIFO throws away a GIVEN start state -- one replayed out
+        of a corpus, or otherwise injected -- as readily as one the agent
+        just minted, and the agent mints hundreds. MEASURED on the first
+        330-minute arm: a 192-entry ring seeded with 64 replayed states
+        inside the deepest logged scene took 417 mints over the run, and
+        **ZERO of the 64 survived**. The ring ended 164 entries in the
+        shallow scene against 28 in the deep one, and the run spent 525
+        of its 812 scene entries in the shallow one -- so the replayed
+        start states, which were the entire point of putting them there,
+        were diluted out of the curriculum by about the third hour.
+
+        This is the same defect as the goal bank's FIFO, which was fixed
+        the same day; the ring was missed because `deque(maxlen=...)`
+        evicts silently and there was no counter that would have shown
+        it. `ring_scenes()` is now that counter.
+        """
+
+        if len(self.entries) >= self.capacity:
+            drop = next((i for i, e in enumerate(self.entries)
+                         if e.source not in _SCARCE_RING_SOURCES), None)
+            if drop is None:
+                drop = 0            # an all-given ring still has to move
+            del self.entries[drop]
         self.entries.append(entry)
         self.minted += 1
+
+    def scenes(self) -> dict:
+        """How many start states this ring holds per scene, by provenance.
+
+        The instrument the dilution above hid behind. A curriculum whose
+        composition drifts is a different curriculum, and a run must be
+        able to say so.
+        """
+
+        counts: dict[str, int] = {}
+        for entry in self.entries:
+            key = "-".join(str(int(v)) for v in entry.scene)
+            counts[key] = counts.get(key, 0) + 1
+        given = sum(1 for e in self.entries
+                    if e.source in _SCARCE_RING_SOURCES)
+        return {"by_scene": counts, "given": given,
+                "minted_by_the_agent": len(self.entries) - given}
 
     def sample(self, rng: np.random.Generator) -> RingEntry | None:
         if not self.entries:

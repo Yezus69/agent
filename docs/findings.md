@@ -1035,6 +1035,74 @@ later, on a half-edited tree. This file already says a kill does not
 kill a bash tree. A long-run driver needs a SENTINEL FILE it checks each
 iteration; `runs/v3/longrun.sh` now aborts on `runs/v3/ABORT`.
 
+## THE FIRST LONG GOAL RUN: 330 minutes, arm A (2026-08-12)
+
+`runs/v3/long-novelty`, the frontier supply with the visit-count
+chooser. Ran its full budget, 0 restarts, 0 censored, NO TRIPWIRE EVER
+FIRED. **14,676 train steps against a previous longest of 1,333** --
+11x, and the first time this stack has been asked a question that
+DreamerV3's own results say needs 100k+.
+
+| | 30-min A/B arm (2026-08-12 am) | this run |
+|---|---|---|
+| train steps | 1,333 | **14,676** |
+| env steps | 88,480 | **942,432** |
+| episodes | 147 | 804 |
+| novelty cells | 917 | **10,187** |
+| goals set / reached | 177 / 27 | 873 / 63 |
+| **scene advances** | **0** | **0** |
+
+**WHAT WORKED.** The frontier supply is mechanically sound over a long
+run: 50 requests, 50 completions, 52 goals proposed, 0 failures, and
+depth rising in BOTH scenes even after correcting for the ruler
+(slope +61 and +32 per proposal on the scale-corrected series). The
+action mask held for 5.5 hours: 207,050 masked presses, **0 course
+exits, 770 of 804 episodes ran their full 1,200 decisions**. The
+reach metric's dual did its job -- `reach_local` inflated 1.21 -> 3.11
+in the first half hour and came back to **1.13** by the end with the
+multiplier at 31 of a 100 ceiling, so the inflation was transient
+adaptation and not the recorded runaway.
+
+**WHAT DID NOT.** The policy shows NO improvement at the task it was
+given, over four quarters of 201 episodes each:
+
+| | Q1 | Q2 | Q3 | Q4 |
+|---|---|---|---|---|
+| episodes reaching their goal | 9.5% | 8.0% | 6.5% | 6.5% |
+| median closest approach to goal | 1310 | 1865 | 2572 | 1936 |
+| mean episode return | 7.81 | 4.07 | 3.14 | 2.24 |
+
+There is a confound pointing the right way -- the frontier proposes
+DEEPER goals as the run goes on, so later goals are genuinely harder --
+but nothing here is evidence of learning, and the direction is
+monotone down across 14,676 train steps.
+
+### THE CURRICULUM DILUTED ITSELF, AND NOTHING COUNTED IT
+
+The sharpest finding, and it is a defect rather than a result. The ring
+was seeded with **64 replayed start states inside the deepest logged
+scene**. Over the run it took **417 mints into a 192-entry ring**, and
+`deque(maxlen=...)` evicts blindly:
+
+- **ZERO of the 64 replayed states survived to the end.**
+- The ring finished **164 entries in the shallow scene against 28 in
+  the deep one** -- and the 28 were the agent's own mints, not the seed.
+- The run therefore spent **525 of its 812 scene entries in the SHALLOW
+  scene**, when the entire purpose of the replay work was to practise
+  inside the deep one. The seed was gone by roughly the third hour.
+
+This is the SAME defect as the goal bank's FIFO, which was found and
+fixed the same morning; the ring was missed because a maxlen deque
+evicts silently and no counter would have shown it. Fixed: eviction now
+spends the oldest state the agent minted FOR ITSELF and spares anything
+GIVEN, and `SavestateRing.scenes()` reports the composition into every
+progress row and summary. **The law: an injected curriculum needs a
+protected slot AND a counter, or it is a curriculum only at the start.**
+
+Arm B runs the same (unfixed) eviction, so the A/B stays matched and
+comparable; the fix lands for the run after it, and both arms' results
+must be read as "mostly the shallow scene after the third hour".
+
 ## SYSTEM 1 / SYSTEM 2: the verdict on the graft (2026-08-12)
 
 The owner's proposal was a CONTROLLER HEAD GRAFTED ON FROZEN GEMMA: the

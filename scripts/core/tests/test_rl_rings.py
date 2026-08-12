@@ -475,6 +475,64 @@ def test_explore_floor_is_honoured() -> None:
         boss.close()
 
 
+# ---------------------------------------------------------------------
+# THE DILUTION. Measured on the first 330-minute arm: a 192-entry ring
+# seeded with 64 replayed start states inside the deepest logged scene
+# took 417 mints over the run and ZERO of the 64 survived. The ring
+# ended 164 entries in the shallow scene against 28 in the deep one, and
+# the run spent 525 of its 812 scene entries in the shallow one. The
+# replayed starts -- the entire reason for putting them there -- were
+# diluted out of the curriculum by about the third hour, and nothing
+# counted it because `deque(maxlen=...)` evicts silently.
+# ---------------------------------------------------------------------
+def _entry(source, x, scene=(9, 1)):
+    from rl.rings import RingEntry
+
+    return RingEntry(payload=b"s", position=(float(x), 0.0, 0.0),
+                     scene=scene, counters=(0,), source=source, minted_at=0)
+
+
+def test_a_given_start_state_is_not_evicted_by_the_agents_own_mints():
+    from rl.rings import SavestateRing
+
+    ring = SavestateRing("t", 8)
+    for i in range(4):
+        ring.add(_entry("replay", i))
+    for i in range(40):                       # the agent mints hundreds
+        ring.add(_entry("novel:explore", 100 + i, scene=(16, 1)))
+    kept = [e.source for e in ring.entries]
+    assert kept.count("replay") == 4, (
+        f"eviction spent the GIVEN start states first ({kept}); a long run "
+        "loses its whole seeded curriculum inside a few hours and nothing "
+        "says so")
+    assert len(ring) == 8, "the ring stopped respecting its capacity"
+
+
+def test_the_ring_reports_what_it_has_become():
+    from rl.rings import SavestateRing
+
+    ring = SavestateRing("t", 6)
+    for i in range(3):
+        ring.add(_entry("replay", i))
+    for i in range(10):
+        ring.add(_entry("novel:explore", 100 + i, scene=(16, 1)))
+    report = ring.scenes()
+    assert report["given"] == 3 and report["minted_by_the_agent"] == 3
+    assert report["by_scene"] == {"9-1": 3, "16-1": 3}, (
+        f"{report}; a curriculum whose composition drifts is a different "
+        "curriculum, and a run must be able to say so")
+
+
+def test_an_all_given_ring_still_moves():
+    from rl.rings import SavestateRing
+
+    ring = SavestateRing("t", 3)
+    for i in range(6):
+        ring.add(_entry("replay", i))
+    assert len(ring) == 3, "a ring of only given states stopped accepting"
+    assert [e.position[0] for e in ring.entries] == [3.0, 4.0, 5.0]
+
+
 if __name__ == "__main__":
     for name, function in sorted(list(globals().items())):
         if name.startswith("test_"):
