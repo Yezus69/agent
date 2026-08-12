@@ -19,6 +19,31 @@ comparison cannot be chosen after looking at it.
   .venv/Scripts/python.exe scripts/core/rl/compare.py \
       --a runs/v3/bridge-a --b runs/v3/bridge-b \
       --potential runs/v3/bridge-corpus/potential.pt
+
+THE GOAL A/B (2026-08-12). When both runs carry a `goal_selector`, this
+also scores the comparison the program has owed itself from the start:
+does the reasoner's intelligence matter? Arm A picks goals from the
+agent's own least-visited experience; arm B asks Gemma to name
+objectives, grounds them on the agent's own frames and emits the frames
+that bound. ONE config field differs.
+
+  PRIMARY (goal A/B)  CLOSEST APPROACH TO AN EXTERNAL REFERENCE -- a
+            portal mined from pre-existing logs, which NEITHER ARM
+            PRODUCED and neither arm is rewarded for. Measured over each
+            arm's own remembered frames, same definition both sides. The
+            arms' OWN goals are not comparable across arms: a treatment
+            that proposes easier goals would win a race scored on its own
+            goals, which is the whole trap.
+  SECONDARY (goal A/B)  goals set, reached, and REFUSED-as-already-
+            satisfied; and the reasoner's own construct (objectives
+            elicited, fraction that ground, goals emitted). Arm B's
+            construct is reported as its own construct, never as
+            independent evidence -- the same rule the prominence
+            comparison was scored under.
+
+  .venv/Scripts/python.exe scripts/core/rl/compare.py \
+      --a runs/v3/ab-novelty --b runs/v3/ab-reasoner \
+      --reference runs/v3/portals/portals.json --reference-scene 16,1
 """
 
 from __future__ import annotations
@@ -102,6 +127,85 @@ def displacement(run: Path) -> dict:
     return out
 
 
+def reference_state(path: Path, scene) -> tuple:
+    """The external yardstick, read out of a MINED portal memory.
+
+    Not a typed coordinate (rule 3), and deliberately not produced by
+    either arm: the point of an arm-independent primary is that neither
+    side had a hand in choosing it.
+    """
+
+    blob = json.loads(Path(path).read_text(encoding="ascii"))
+    rows = blob.get("portals", blob if isinstance(blob, list) else [])
+    best = None
+    for row in rows:
+        if tuple(int(v) for v in row["scene"]) != tuple(scene):
+            continue
+        if best is None or int(row.get("observations", 0)) > \
+                int(best.get("observations", 0)):
+            best = row
+    if best is None:
+        raise SystemExit(f"no portal out of scene {scene} in {path}")
+    return tuple(float(v) for v in best["position"]), best
+
+
+def approach(run: Path, position, scene) -> dict:
+    """How close this arm's remembered frames ever came to the reference.
+
+    Subsampled identically in both arms (the experience log's own
+    cadence), so the comparison is like for like even though neither
+    number is the true minimum of the trajectory.
+    """
+
+    deck = ExperienceDeck.load(run / "experience")
+    rows = [r for r in deck.rows if tuple(r.scene) == tuple(scene)]
+    if not rows:
+        return {"reference_frames": 0}
+    gaps = np.linalg.norm(
+        np.array([r.position for r in rows], dtype=np.float64)
+        - np.asarray(position, dtype=np.float64), axis=1)
+    return {
+        "reference_frames": len(rows),
+        "closest": round(float(gaps.min()), 1),
+        "closest_p10": round(float(np.percentile(gaps, 10)), 1),
+        "closest_median": round(float(np.median(gaps)), 1),
+    }
+
+
+def goal_row(summary: dict) -> dict:
+    """The goal side of a run's summary, flattened. Empty for old runs."""
+
+    if "goal_selector" not in summary:
+        return {}
+    proposed = summary.get("goals_proposed") or {}
+    minted = summary.get("goals_minted") or {}
+    hindsight = summary.get("hindsight") or {}
+    reach = summary.get("reach") or {}
+    reports = proposed.get("reports") or []
+    grounded = emitted = objectives = 0
+    for report in reports:
+        rows = report.get("grounded") or []
+        objectives += len(rows)
+        grounded += sum(1 for r in rows if int(r.get("bound", 0)) > 0)
+        emitted += int(report.get("proposed", 0))
+    return {
+        "goal_selector": summary["goal_selector"],
+        "goals": summary.get("goals", 0),
+        "goals_minted": minted.get("minted", 0),
+        "goals_proposed": proposed.get("proposed", 0),
+        "goals_set": summary.get("goals_set", 0),
+        "goals_reached": summary.get("goals_reached", 0),
+        "goals_refused_satisfied": summary.get("goals_refused_satisfied", 0),
+        "relabels": hindsight.get("relabels", 0),
+        "reach_ready": reach.get("ready"),
+        # Arm B's own construct, reported as such.
+        "objectives_elicited": objectives,
+        "objectives_grounded": grounded,
+        "setter_emitted": emitted,
+        "setter_calls": sum(int(r.get("calls", 0)) for r in reports),
+    }
+
+
 def read(run: Path, potential) -> dict:
     summary = json.loads((run / "summary.json").read_text(encoding="utf-8"))
     row = {
@@ -125,6 +229,7 @@ def read(run: Path, potential) -> dict:
     }
     row.update(displacement(run))
     row.update(frame_scores(run, potential))
+    row.update(goal_row(summary))
     return row
 
 
@@ -145,6 +250,24 @@ def main(argv: list[str]) -> int:
         "first_advance_a": a["first_advance_tick"],
         "first_advance_b": b["first_advance_tick"],
     }
+    reference = arg(argv, "--reference")
+    if reference:
+        scene = tuple(int(v) for v in
+                      arg(argv, "--reference-scene", "16,1").split(","))
+        position, provenance = reference_state(Path(reference), scene)
+        a.update(approach(run_a, position, scene))
+        b.update(approach(run_b, position, scene))
+        primary["reference"] = {
+            "position": [round(float(v), 1) for v in position],
+            "scene": [int(v) for v in scene],
+            "observations": provenance.get("observations"),
+            "source": provenance.get("source"),
+            "closest_a": a.get("closest"),
+            "closest_b": b.get("closest"),
+            "note": ("an external reference mined from pre-existing logs; "
+                     "neither arm produced it and neither is rewarded for "
+                     "approaching it"),
+        }
     report = {"module": "compare", "primary": primary, "arms": [a, b],
               "high_threshold": HIGH,
               "potential": potential_path,
@@ -154,14 +277,19 @@ def main(argv: list[str]) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(report, indent=1), encoding="utf-8")
 
-    keys = ["run", "field_weight", "minutes", "env_steps", "train_steps",
-            "episodes", "successes", "scene_advances", "scenes",
-            "novelty_cells", "mean_return", "span", "median_radius",
-            "ch0_p10_p50_p90", "ch1_p10_p50_p90", "ch2_p10_p50_p90",
-            "frames", "potential_mean", "potential_p90", "high_fraction",
-            "restarts"]
+    keys = ["run", "goal_selector", "field_weight", "minutes", "env_steps",
+            "train_steps", "episodes", "successes", "scene_advances",
+            "scenes", "novelty_cells", "mean_return", "span",
+            "median_radius", "ch0_p10_p50_p90", "ch1_p10_p50_p90",
+            "ch2_p10_p50_p90", "frames", "closest", "closest_p10",
+            "closest_median", "goals", "goals_minted", "goals_proposed",
+            "goals_set", "goals_reached", "goals_refused_satisfied",
+            "relabels", "reach_ready", "objectives_elicited",
+            "objectives_grounded", "setter_emitted", "setter_calls",
+            "potential_mean", "potential_p90", "high_fraction", "restarts"]
+    keys = [k for k in keys if k in a or k in b]
     width = max(len(k) for k in keys)
-    print(f"{'metric':<{width}}  {'A (no reasoner)':>16}  {'B (bridge)':>16}")
+    print(f"{'metric':<{width}}  {'A (control)':>16}  {'B (treated)':>16}")
     for key in keys:
         print(f"{key:<{width}}  {str(a.get(key)):>16}  {str(b.get(key)):>16}")
     print(f"\nPRIMARY scene advances  A={a['scene_advances']}  "
@@ -169,6 +297,11 @@ def main(argv: list[str]) -> int:
           f"{primary['binomial_p']}")
     print(f"first advance A={a['first_advance_tick']} "
           f"B={b['first_advance_tick']}")
+    if "reference" in primary:
+        print(f"PRIMARY (goal A/B) closest to the external reference "
+              f"{primary['reference']['position']}: "
+              f"A={primary['reference']['closest_a']}  "
+              f"B={primary['reference']['closest_b']}")
     print(f"\nwrote {out}")
     return 0
 
