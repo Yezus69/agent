@@ -78,13 +78,24 @@ class TaskRecord:
         }
 
 
+def scene_task_id(scene) -> str:
+    """One reach task per scene, named by the adapter's own scene tuple."""
+
+    return "reach-" + "-".join(str(int(v)) for v in scene)
+
+
 class Director:
-    def __init__(self, config, journal_path: Path, seed: int = 0) -> None:
+    def __init__(self, config, journal_path: Path, seed: int = 0,
+                 ladder=None) -> None:
         self.config = config
         self.rng = np.random.default_rng(seed)
         self.tasks: dict[str, TaskRecord] = {}
         self.journal = DurableJournal(journal_path)
         self.assigned: dict[int, str] = {}
+        # The ladder (rl.bridge) is the only thing that ever supplies a
+        # reach target. Which nominator filled it is the A/B's variable;
+        # the Director cannot tell the difference and must not.
+        self.ladder = ladder
         self.register(EXPLORE_TASK, "explore", target=None)
 
     def close(self) -> None:
@@ -137,22 +148,63 @@ class Director:
         values = values / values.sum()
         return self.tasks[keys[int(self.rng.choice(len(keys), p=values))]]
 
+    def sync_rungs(self) -> list[str]:
+        """Make sure every rung on the ladder has a task. Idempotent."""
+
+        if self.ladder is None:
+            return []
+        fresh = []
+        for scene, rung in self.ladder.rungs.items():
+            task_id = scene_task_id(scene)
+            record = self.tasks.get(task_id)
+            if record is None:
+                record = self.register(task_id, "reach", rung.as_target())
+                fresh.append(task_id)
+            elif record.target is None or \
+                    record.target.source != rung.source:
+                # A re-nomination replaces the target and the posterior
+                # it was measured against: they belong to each other.
+                record.target = rung.as_target()
+                record.attempts = 0
+                record.successes = 0
+                record.shelved = False
+                record.shelve_reason = None
+                self.journal.append({
+                    "kind": "task_retargeted", "ts": time.time(),
+                    "task_id": task_id, "target": rung.source,
+                    "label": rung.label})
+        return fresh
+
     def next_start(self, env_index: int) -> EpisodeStart:
         """What the vec env asks for whenever an episode ends."""
 
         record = self.choose_task()
         self.assigned[env_index] = record.task_id
-        entry = record.ring.sample(self.rng)
+        entry = self._draw(record)
         if entry is None and record.kind != "explore":
             record = self.explore()
             self.assigned[env_index] = record.task_id
-            entry = record.ring.sample(self.rng)
+            entry = self._draw(record)
         return EpisodeStart(
             payload=None if entry is None else entry.payload,
             target=record.target,
             task_id=record.task_id,
             ring_id=(record.ring.ring_id if entry is not None else "boot"),
         )
+
+    def _draw(self, record: TaskRecord):
+        """Reverse curriculum for reach tasks, uniform for exploring."""
+
+        target = record.target
+        if target is None:
+            return record.ring.sample(self.rng)
+        if self.rng.random() < float(self.config.curriculum_fraction):
+            entry = record.ring.sample_near(
+                target.position, target.scene,
+                int(self.config.curriculum_k), self.rng)
+            if entry is not None:
+                return entry
+        return record.ring.sample(self.rng)
 
     # -- bookkeeping --------------------------------------------------------
     def record_episode(self, summary: dict, censored: bool = False) -> None:

@@ -36,16 +36,15 @@ import numpy as np  # noqa: E402
 from rl.actions import (  # noqa: E402
     N64_ACTION_SPEC, factored_to_indices, indices_to_factored)
 from rl.adapter import load_adapter  # noqa: E402
+from rl.bridge import (  # noqa: E402
+    AsyncNominator, Ladder, NominatorSettings, load_nominator)
 from rl.config import Config, parse_set_args  # noqa: E402
 from rl.director import EXPLORE_TASK, Director  # noqa: E402
+from rl.experience import ExperienceDeck, ExperienceLog  # noqa: E402
 from rl.learner.dreamer import DreamerAgent  # noqa: E402
-from rl.reward import NoveltyCounts  # noqa: E402
-from rl.rings import RingEntry, RingMinter, frontier_target  # noqa: E402
-from rl.vecenv import PHASE_PLAY, VecEnv  # noqa: E402
-
-MAX_REACH_TASKS = 3
-REACH_PROPOSAL_EVERY = 3_000        # vec-steps between target proposals
-MIN_RING_FOR_REACH = 4
+from rl.reward import NoveltyCounts, SceneCounts  # noqa: E402
+from rl.rings import RingEntry, RingMinter  # noqa: E402
+from rl.vecenv import VecEnv  # noqa: E402
 
 
 def log(message: str) -> None:
@@ -76,11 +75,30 @@ class PracticeSession:
 
         self.adapter = load_adapter(config.game)
         self.novelty = NoveltyCounts(float(config.reward_novelty_cell))
+        self.scene_counts = SceneCounts()
         self.minter = RingMinter(float(config.reward_novelty_cell),
                                  int(config.ring_mint_every_ticks),
                                  bool(config.ring_mint_novel_only))
+        # The ladder and its nominator. Everything above this line is
+        # identical across the A/B; `config.nominator` is the variable.
+        self.ladder = Ladder.load(self.run_dir / "ladder.json",
+                                  self.scene_counts)
+        self.experience = ExperienceLog(
+            self.run_dir / "experience", run=config.run_name,
+            every_ticks=int(config.frame_log_every_ticks),
+            cap=int(config.frame_log_cap))
+        self.nominator = AsyncNominator(
+            load_nominator(
+                config.nominator, log=log,
+                settings=NominatorSettings(
+                    plan_rounds=int(config.bridge_plan_rounds),
+                    candidates=int(config.bridge_candidates),
+                    coarse_votes=int(config.bridge_coarse_votes),
+                    fine_votes=int(config.bridge_fine_votes),
+                    admit_p=float(config.bridge_admit_p))),
+            log=log)
         self.director = Director(config, self.run_dir / "ledger.jsonl",
-                                 seed=config.seed)
+                                 seed=config.seed, ladder=self.ladder)
         # v0: reach tasks share the explore ring. Per-task rings become
         # meaningful at M2, when tasks are star-specific; sharing keeps
         # ~6.6 MB savestates from multiplying for no benefit yet.
@@ -97,6 +115,7 @@ class PracticeSession:
                           root=self.run_dir / "env" / self.session_tag,
                           n_envs=config.n_envs,
                           episode_source="savestate", novelty=self.novelty,
+                          scenes=self.scene_counts,
                           start_provider=self.director.next_start,
                           seed=config.seed)
         self.ticks = 0
@@ -104,9 +123,12 @@ class PracticeSession:
         self.episodes = 0
         self.successes = 0
         self.censored = 0
+        self.scene_advances = 0
+        self.first_advance_tick: dict[str, int] = {}
         self.returns: list[float] = []
         self.session_origin: tuple[float, ...] | None = None
-        self.reach_tasks = 0
+        self.last_nominate_tick = -10 ** 9
+        self.deck_scene_counts: dict = {}
         self.last_train_metrics: dict = {}
         self.stop_reason = "budget"
         self.resumed_from = None
@@ -128,21 +150,12 @@ class PracticeSession:
             state = json.loads(state_path.read_text(encoding="ascii"))
             self.session_origin = (tuple(state["session_origin"])
                                    if state.get("session_origin") else None)
-            for row in state.get("tasks", []):
-                if row["task_id"] == EXPLORE_TASK:
-                    record = self.director.explore()
-                else:
-                    from rl.reward import Target
-                    target = None
-                    if row.get("target_position"):
-                        target = Target(
-                            position=tuple(row["target_position"]),
-                            scene=tuple(row["target_scene"]),
-                            source=row["target_source"])
-                    record = self.director.register(
-                        row["task_id"], row["kind"], target)
-                    record.ring = self.shared_ring
-                    self.reach_tasks += 1
+            by_id = {row["task_id"]: row for row in state.get("tasks", [])}
+            for task_id in self._sync_tasks():
+                row = by_id.get(task_id)
+                if row is None:
+                    continue
+                record = self.director.tasks[task_id]
                 record.attempts = int(row.get("attempts", 0))
                 record.successes = int(row.get("successes", 0))
                 record.censored = int(row.get("censored", 0))
@@ -150,7 +163,15 @@ class PracticeSession:
                 record.shelve_reason = row.get("shelve_reason")
         log(f"resumed from {path} at env_steps={self.agent.env_steps} "
             f"train_steps={self.agent.train_steps} "
-            f"ring={len(self.shared_ring)}")
+            f"ring={len(self.shared_ring)} rungs={len(self.ladder.rungs)}")
+
+    def _sync_tasks(self) -> list[str]:
+        """Register a reach task per rung; every task shares the ring."""
+
+        self.director.sync_rungs()
+        for record in self.director.tasks.values():
+            record.ring = self.shared_ring
+        return list(self.director.tasks)
 
     def _save_director(self) -> None:
         rows = []
@@ -173,6 +194,7 @@ class PracticeSession:
         path = self.agent.save(directory / f"step-{self.agent.train_steps:07d}.pt")
         shutil.copyfile(path, directory / "latest.pt")
         self.shared_ring.save(self.run_dir / "rings" / EXPLORE_TASK)
+        self.ladder.save(self.run_dir / "ladder.json")
         self._save_director()
         return path
 
@@ -238,6 +260,7 @@ class PracticeSession:
             self.play_ticks += 1
 
         samples = batch.telemetry.open("ring_minter")
+        log_frames = self.experience.due(self.ticks)
         for index, info in enumerate(batch.info):
             state = self.adapter.read(samples[index])
             if state.valid and state.in_world and self.session_origin is None:
@@ -248,6 +271,13 @@ class PracticeSession:
                 summary = info["episode_end"]
                 self.episodes += 1
                 self.successes += int(bool(summary.get("success")))
+                if summary.get("reason") == "scene_advance":
+                    self.scene_advances += 1
+                    key = "-".join(str(v) for v in state.scene)
+                    self.first_advance_tick.setdefault(key, self.ticks)
+                    log(f"SCENE ADVANCE -> {state.scene} "
+                        f"(entry #{self.scene_counts.counts.get(state.scene)},"
+                        f" tick {self.ticks})")
                 self.returns.append(float(summary.get("return", 0.0)))
                 if len(self.returns) > 200:
                     self.returns.pop(0)
@@ -258,8 +288,14 @@ class PracticeSession:
                 self.censored += 1
                 self.director.record_episode(info["episode_censored"],
                                              censored=True)
-            if batch.phase[index] != PHASE_PLAY:
+            # `played`, not `phase`: phase already reads LOAD on the
+            # decision an episode ended, which is exactly the decision
+            # that entered a new scene and is worth remembering.
+            if not batch.played[index]:
                 continue
+            if log_frames:
+                self.experience.record(self.env.last_native_frame(index),
+                                       state, self.ticks, index)
             provenance = self.minter.consider(index, state, self.ticks)
             if provenance is None:
                 continue
@@ -273,28 +309,56 @@ class PracticeSession:
                 payload=payload, position=state.position, scene=state.scene,
                 counters=state.counters,
                 source=f"{provenance}:{task_id}", minted_at=self.ticks))
-        self._maybe_propose_target()
+            if provenance == "new_scene":
+                log(f"minted first savestate in scene {state.scene}")
+        self._maybe_nominate()
 
-    def _maybe_propose_target(self) -> None:
-        if self.reach_tasks >= MAX_REACH_TASKS:
+    # -- the bridge --------------------------------------------------------
+    def _nomination_scene(self) -> tuple | None:
+        """Which scene to ask about: the newest one we know enough about.
+
+        Deepest-first is the only ordering available without game
+        knowledge, and it is the right one: the most recently discovered
+        scene is the frontier of the scene graph.
+        """
+
+        minimum = int(self.config.nominate_min_frames)
+        counts = self.deck_scene_counts
+        unrunged = [scene for scene in reversed(self.scene_counts.order)
+                    if counts.get(scene, 0) >= minimum
+                    and self.ladder.rung_for(scene) is None]
+        if unrunged:
+            return unrunged[0]
+        runged = [scene for scene in reversed(self.scene_counts.order)
+                  if counts.get(scene, 0) >= minimum]
+        return runged[0] if runged else None
+
+    def _maybe_nominate(self) -> None:
+        rung = self.nominator.collect()
+        if rung is not None:
+            self.ladder.set_rung(rung)
+            self._sync_tasks()
+            log(f"RUNG scene={rung.scene} '{rung.label[:60]}' "
+                f"<- {rung.source}")
+            self.metrics.write({"kind": "rung", "tick": self.ticks,
+                                **rung.meta()})
+            self.ladder.save(self.run_dir / "ladder.json")
+        if self.ticks - self.last_nominate_tick \
+                < int(self.config.nominate_every_ticks):
             return
-        if self.ticks % REACH_PROPOSAL_EVERY != 0 or self.ticks == 0:
+        if self.nominator.busy:
             return
-        if len(self.shared_ring) < MIN_RING_FOR_REACH:
+        deck = ExperienceDeck.load(self.run_dir / "experience")
+        self.deck_scene_counts = deck.scenes()
+        scene = self._nomination_scene()
+        if scene is None:
             return
-        target = frontier_target(self.shared_ring, self.session_origin)
-        if target is None:
-            return
-        self.reach_tasks += 1
-        task_id = f"reach-{self.reach_tasks:02d}"
-        record = self.director.register(task_id, "reach", target)
-        record.ring = self.shared_ring
-        log(f"new practice task {task_id}: target {target.source} "
-            f"scene={target.scene}")
-        self.metrics.write({"kind": "task", "tick": self.ticks,
-                            "task_id": task_id,
-                            "target": target.source,
-                            "scene": list(target.scene)})
+        self.last_nominate_tick = self.ticks
+        if self.nominator.request(deck, scene, self.session_origin,
+                                  seed=self.config.seed + self.ticks):
+            log(f"nomination requested for scene {scene} "
+                f"({self.deck_scene_counts.get(scene, 0)} frames, "
+                f"{self.config.nominator})")
 
     def _maybe_train(self) -> None:
         config = self.config
@@ -324,6 +388,10 @@ class PracticeSession:
                             if self.returns else None),
             "ring": len(self.shared_ring),
             "novelty_cells": self.novelty.cells,
+            "scenes": self.scene_counts.scenes,
+            "scene_advances": self.scene_advances,
+            "rungs": len(self.ladder.rungs),
+            "frames_logged": self.experience.count,
             "restarts": self.env.restarts,
             "phases": list(self.env.phases()),
             **{k: v for k, v in self.last_train_metrics.items()},
@@ -333,7 +401,8 @@ class PracticeSession:
             f"env_steps={self.agent.env_steps} "
             f"train={self.agent.train_steps} eps={self.episodes} "
             f"ret={row['mean_return']} ring={row['ring']} "
-            f"cells={row['novelty_cells']} "
+            f"cells={row['novelty_cells']} scenes={row['scenes']} "
+            f"adv={self.scene_advances} rungs={row['rungs']} "
             f"wm={self.last_train_metrics.get('wm_loss')}")
 
     def _finish(self, started: float) -> dict:
@@ -342,9 +411,21 @@ class PracticeSession:
                 self.checkpoint()
             else:
                 self.shared_ring.save(self.run_dir / "rings" / EXPLORE_TASK)
+                self.ladder.save(self.run_dir / "ladder.json")
                 self._save_director()
         except Exception as error:
             log(f"final checkpoint failed: {error}")
+        try:
+            self.experience.close()
+            (self.run_dir / "bridge.json").write_text(json.dumps({
+                "nominator": self.config.nominator,
+                "requests": self.nominator.requests,
+                "completions": self.nominator.completions,
+                "failures": self.nominator.failures,
+                "reports": self.nominator.reports,
+            }, indent=1, default=str), encoding="utf-8")
+        except Exception as error:
+            log(f"bridge report failed: {error}")
         try:
             self.env.close()
         except Exception as error:
@@ -368,6 +449,16 @@ class PracticeSession:
             "novelty_cells": self.novelty.cells,
             "mean_return": (round(float(np.mean(self.returns)), 3)
                             if self.returns else None),
+            # The headline of the with/without comparison.
+            "nominator": self.config.nominator,
+            "scene_advances": self.scene_advances,
+            "scenes_visited": self.scene_counts.meta(),
+            "first_advance_tick": self.first_advance_tick,
+            "rungs": [rung.meta() for rung in self.ladder.rungs.values()],
+            "nominations": {"requested": self.nominator.requests,
+                            "completed": self.nominator.completions,
+                            "failed": self.nominator.failures},
+            "frames_logged": self.experience.count,
             "director": self.director.report(),
             "final_train_metrics": self.last_train_metrics,
         }
@@ -380,7 +471,9 @@ class PracticeSession:
         log(f"done: {summary['stop_reason']} after "
             f"{summary['minutes']} min, {summary['env_steps']} env steps, "
             f"{summary['train_steps']} train steps, "
-            f"{summary['episodes']} episodes")
+            f"{summary['episodes']} episodes, "
+            f"{summary['scene_advances']} scene advances "
+            f"({self.config.nominator})")
         return summary
 
 

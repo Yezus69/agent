@@ -8,6 +8,7 @@ policy can farm the shaping term by pacing back and forth.
 
 from __future__ import annotations
 
+import math
 import sys
 from pathlib import Path
 
@@ -19,7 +20,7 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 from rl.adapter import GameState  # noqa: E402
 from rl.config import Config  # noqa: E402
 from rl.reward import (  # noqa: E402
-    NoveltyCounts, RewardEngine, RewardSpec, Target, distance)
+    NoveltyCounts, RewardEngine, RewardSpec, SceneCounts, Target, distance)
 
 SCENE = (16, 1)
 
@@ -106,15 +107,46 @@ def test_death_counter_and_scene_semantics() -> None:
     assert outcome.terminated and outcome.reason == "counter"
     assert outcome.reward > 0.0
 
-    engine = RewardEngine(bare())
+    # Entering a scene the agent has not been in is a SCORED terminal
+    # success, not a silent truncation. Before this, the stack paid
+    # nothing for the only channel that says "somewhere structurally
+    # new", and measured zero scene changes in 30 minutes of practice.
+    scenes = SceneCounts()
+    engine = RewardEngine(bare(), scenes=scenes)
     engine.begin(state(0.0), None)
     outcome = engine.step(state(0.0, scene=(6, 1)))
+    assert outcome.terminated and not outcome.truncated
+    assert outcome.reason == "scene_advance"
+    assert outcome.components["scene"] == Config().reward_scene_bonus
+
+    # ... and it DECAYS with familiarity, so a doorway cannot be farmed.
+    engine.begin(state(0.0), None)
+    again = engine.step(state(0.0, scene=(6, 1)))
+    assert again.components["scene"] < outcome.components["scene"]
+    assert abs(again.components["scene"]
+               - Config().reward_scene_bonus / math.sqrt(2)) < 1e-6
+    for _ in range(98):
+        engine.begin(state(0.0), None)
+        late = engine.step(state(0.0, scene=(6, 1)))
+    assert late.components["scene"] < 0.11 * Config().reward_scene_bonus
+
+    # Leaving the world entirely (a game over) is not progress: cut, unscored.
+    engine = RewardEngine(bare(), scenes=SceneCounts())
+    engine.begin(state(0.0), None)
+    outcome = engine.step(state(0.0, scene=(1, 0), in_world=False))
     assert outcome.truncated and not outcome.terminated
-    assert outcome.reason == "scene_change"
+    assert outcome.reason == "scene_exit"
+    assert "scene" not in outcome.components
 
 
-def test_reaching_the_target_is_a_terminal_success() -> None:
-    """The reach task's success bit -- what M1 is measured on."""
+def test_reaching_the_target_is_a_one_shot_success() -> None:
+    """The reach task's success bit -- what M1 is measured on.
+
+    Arrival pays ONCE and, by default, does not end the episode: the
+    nominated target is a place to act from, and terminating there would
+    stop the agent a stride short of what it was sent to do. Paying per
+    step instead would be straightforwardly farmable by standing still.
+    """
 
     engine = RewardEngine(bare())
     target = Target(position=(1000.0, 0.0, 0.0), scene=SCENE, source="t")
@@ -122,8 +154,17 @@ def test_reaching_the_target_is_a_terminal_success() -> None:
     near_miss = engine.step(state(1000.0 - Config().target_reached_radius - 1))
     assert not near_miss.terminated and near_miss.reason != "target"
     arrival = engine.step(state(1000.0 - 10.0))
-    assert arrival.terminated and arrival.reason == "target"
+    assert arrival.reason == "target" and engine.reached_target
+    assert not arrival.terminated
     assert arrival.components["target"] == Config().reward_target_bonus
+    loitering = engine.step(state(1000.0 - 10.0))
+    assert "target" not in loitering.components, "target bonus is farmable"
+    # ... and it still terminates for anyone who asks it to.
+    engine = RewardEngine(spec(reward_step_cost=0.0,
+                               reward_novelty_weight=0.0,
+                               terminate_on_target=True))
+    engine.begin(state(0.0), target)
+    assert engine.step(state(1000.0)).terminated
 
     # no target -> no target terminal, however far the agent walks
     engine = RewardEngine(bare())

@@ -27,9 +27,10 @@ from rl.rings import (  # noqa: E402
 SCENE = (16, 1)
 
 
-def state(x, y=0.0, z=0.0, *, in_world=True, valid=True, frozen=False):
+def state(x, y=0.0, z=0.0, *, in_world=True, valid=True, frozen=False,
+          scene=SCENE):
     return GameState(valid=valid, position=(x, y, z), counters=(0,),
-                     scene=SCENE, alive=True, frozen=frozen,
+                     scene=scene, alive=True, frozen=frozen,
                      in_world=in_world)
 
 
@@ -68,8 +69,24 @@ def test_ring_persistence_roundtrip() -> None:
         assert SavestateRing.load(Path(tmp) / "nope", 4) is None
 
 
+def test_minter_mints_a_first_scene_past_the_rate_limit() -> None:
+    """A scene never stood in is the only start state from which the
+    next scene is reachable, so it jumps the rate limit."""
+
+    minter = RingMinter(cell=100.0, every_ticks=10_000, novel_only=True)
+    minter.begin_episode(0, state(0.0))
+    assert minter.consider(0, state(0.0), tick=0) == "new_scene"
+    # a second scene, immediately, still inside the rate-limit window
+    assert minter.consider(0, state(0.0, scene=(6, 1)), tick=1) == "new_scene"
+    # the same scene again is ordinary business and the limit applies
+    assert minter.consider(0, state(9999.0, scene=(6, 1)), tick=2) is None
+
+
 def test_minter_triggers_and_rate_limit() -> None:
     minter = RingMinter(cell=100.0, every_ticks=10, novel_only=True)
+    minter.begin_episode(0, state(0.0))
+    # the scene's first sighting is its own trigger; step past it
+    assert minter.consider(0, state(-9000.0), tick=0) == "new_scene"
     minter.begin_episode(0, state(0.0))
     assert minter.consider(0, state(0.0), tick=100) == "novel"
     # same cell again: not novel

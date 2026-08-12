@@ -14,6 +14,14 @@ primitives compose the practice reward from it:
     per-decision timeout cost.
   * NOVELTY -- count-based intrinsic bonus over a coarse grid of the
     same abstract state vector; adapter-independent.
+  * SCENE DISCOVERY -- the same count-based bonus applied to the
+    adapter's DISCRETE scene channel. A game's scene graph is a set of
+    opaque ids with no ordering in it; entering one the agent has
+    hardly ever seen is the single most informative thing that can
+    happen in a practice episode, and before this existed the stack
+    paid exactly zero for it (measured: 0 scene changes in 30 minutes
+    of practice and 24k claim decisions). Decaying as 1/sqrt(entries)
+    is what stops an agent farming a doorway.
 
 Terminal semantics handed to the learner:
   terminated -- absorbing: death, or the practice goal reached. Value
@@ -88,6 +96,43 @@ class NoveltyCounts:
         return len(self.counts)
 
 
+class SceneCounts:
+    """Entry counts per discrete scene, shared across the fleet.
+
+    The scene channel is whatever the adapter declares it to be -- a
+    (level, area) pair here, a room id elsewhere. Nothing in this class
+    knows which.
+    """
+
+    __slots__ = ("counts", "order")
+
+    def __init__(self) -> None:
+        self.counts: dict[tuple, int] = {}
+        self.order: list[tuple] = []
+
+    def enter(self, scene: tuple) -> int:
+        """Record an entry into `scene`; return the count after it."""
+
+        scene = tuple(scene)
+        if scene not in self.counts:
+            self.order.append(scene)
+        count = self.counts.get(scene, 0) + 1
+        self.counts[scene] = count
+        return count
+
+    def seen(self, scene: tuple) -> bool:
+        return tuple(scene) in self.counts
+
+    @property
+    def scenes(self) -> int:
+        return len(self.counts)
+
+    def meta(self) -> dict:
+        return {"order": [list(s) for s in self.order],
+                "counts": [{"scene": list(s), "count": c}
+                           for s, c in self.counts.items()]}
+
+
 @dataclass(frozen=True, slots=True)
 class RewardStep:
     reward: float
@@ -115,6 +160,7 @@ class RewardSpec:
     target_bonus: float = 10.0
     target_radius: float = 150.0
     terminate_on_target: bool = True
+    scene_bonus: float = 15.0
 
     @classmethod
     def from_config(cls, config) -> "RewardSpec":
@@ -136,20 +182,24 @@ class RewardSpec:
                 getattr(config, "target_reached_radius", 150.0)),
             terminate_on_target=bool(
                 getattr(config, "terminate_on_target", True)),
+            scene_bonus=float(getattr(config, "reward_scene_bonus", 15.0)),
         )
 
 
 class RewardEngine:
     """One instance's practice reward. Constructed once, reset per episode."""
 
-    def __init__(self, spec: RewardSpec, novelty: NoveltyCounts | None = None):
+    def __init__(self, spec: RewardSpec, novelty: NoveltyCounts | None = None,
+                 scenes: SceneCounts | None = None):
         self.spec = spec
         self.novelty = novelty
+        self.scenes = scenes
         self.target: Target | None = None
         self.previous: GameState | None = None
         self.episode_return = 0.0
         self.episode_ticks = 0
         self.closest_distance = float("inf")   # closest approach to target
+        self.reached_target = False
 
     # -- potential ----------------------------------------------------
     def potential(self, state: GameState) -> float:
@@ -168,6 +218,7 @@ class RewardEngine:
         self.episode_return = 0.0
         self.episode_ticks = 0
         self.closest_distance = float("inf")
+        self.reached_target = False
         if target is not None and state.valid and state.scene == target.scene:
             self.closest_distance = distance(state.position, target.position)
 
@@ -206,17 +257,39 @@ class RewardEngine:
                 terminated = True
 
         # Reaching the target is the reach task's SUCCESS BIT, so it is a
-        # terminal bonus in its own right. Shaping alone would leave the
-        # Director with nothing to form a posterior over.
+        # bonus in its own right; shaping alone would leave the Director
+        # with nothing to form a posterior over. It is paid ONCE per
+        # episode, and by default it does NOT end the episode: a
+        # nominated target is usually a place to act FROM, and a terminal
+        # there would stop the agent a stride short of the thing it was
+        # sent to do.
         if (self.target is not None and not scene_changed
+                and not self.reached_target
                 and state.scene == self.target.scene):
             reach = distance(state.position, self.target.position)
             if reach <= spec.target_radius:
+                self.reached_target = True
                 reward += spec.target_bonus
                 components["target"] = spec.target_bonus
                 reason = "target"
                 if spec.terminate_on_target:
                     terminated = True
+
+        # A scene change is the coarsest progress a game emits, and the
+        # only channel that says "you are somewhere structurally new".
+        # Paying for it (decayed by familiarity) is what makes a scene
+        # graph climbable; SCENE_ADVANCE terminates as a SUCCESS so the
+        # Director can form a posterior over it.
+        if scene_changed and state.in_world:
+            count = self.scenes.enter(state.scene) if self.scenes is not None \
+                else 1
+            bonus = spec.scene_bonus / math.sqrt(count)
+            reward += bonus
+            components["scene"] = bonus
+            components["scene_entries"] = float(count)
+            reason = "scene_advance"
+            if spec.terminate_on_scene_change:
+                terminated = True
 
         if died:
             reward -= spec.death_penalty
@@ -240,9 +313,11 @@ class RewardEngine:
             reward += intrinsic
             components["novelty"] = intrinsic
 
+        # Leaving the world entirely (a game-over back to a menu) is not
+        # progress and is not scored: the episode is simply cut.
         if scene_changed and not terminated and spec.terminate_on_scene_change:
             truncated = True
-            reason = reason or "scene_change"
+            reason = reason or "scene_exit"
 
         reward = max(-spec.clip, min(spec.clip, reward))
         self.episode_return += reward
@@ -255,6 +330,7 @@ __all__ = [
     "RewardEngine",
     "RewardSpec",
     "RewardStep",
+    "SceneCounts",
     "Target",
     "distance",
 ]

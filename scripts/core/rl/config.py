@@ -60,8 +60,19 @@ class Config:
     # the target counts as reaching it. This is the success bit M1 is
     # measured on, so it is a terminal bonus, not just shaping.
     reward_target_bonus: float = 10.0
+    # Entering a scene the agent has hardly ever been in. Decays as
+    # 1/sqrt(entries), so a doorway cannot be farmed, and terminates the
+    # episode as a SUCCESS so the Director gets a posterior over it.
+    # Before this existed the stack paid nothing for scene changes and
+    # measured exactly zero of them in 30 min of practice.
+    reward_scene_bonus: float = 15.0
     target_reached_radius: float = 150.0
-    terminate_on_target: bool = True
+    # A nominated target is a place to act FROM, not the end of the
+    # story: stopping the episode on arrival stops the agent a stride
+    # short of whatever it was sent there to do. The bonus is paid once
+    # per episode either way, and `reached_target` still carries the
+    # success bit into the Director's posterior.
+    terminate_on_target: bool = False
     terminate_on_counter: bool = True
     terminate_on_scene_change: bool = True
     terminate_on_death: bool = True
@@ -114,6 +125,26 @@ class Config:
     director_mastered_p: float = 0.9
     director_spotcheck_rate: float = 0.05
     director_shelve_attempts: int = 60
+    # Reverse curriculum: a reach episode starts from one of the ring
+    # entries NEAREST its target, so practising a move costs a short
+    # episode instead of a full traverse.
+    curriculum_k: int = 10
+    curriculum_fraction: float = 0.8
+
+    # ---- the bridge (rl.bridge; game-agnostic) -----------------------
+    # THE ONE VARIED COMPONENT of the with/without comparison. Both arms
+    # get every other change in this file; they differ only in who
+    # nominates the practice target from the agent's own experience.
+    nominator: str = "frontier"          # frontier | gemma
+    nominate_every_ticks: int = 1_500    # vec-steps between nominations
+    nominate_min_frames: int = 24        # per scene, before asking
+    frame_log_every_ticks: int = 30      # vec-steps between remembered frames
+    frame_log_cap: int = 12_000
+    bridge_plan_rounds: int = 6
+    bridge_candidates: int = 32
+    bridge_coarse_votes: int = 3
+    bridge_fine_votes: int = 9
+    bridge_admit_p: float = 0.6
 
     # ---- claim -------------------------------------------------------
     claim_boots: int = 4

@@ -359,8 +359,14 @@ def test_start_provider_supplies_payload_and_target() -> None:
         assert (0, b"ring-state") in pools["pool"].loads
 
 
-def test_reaching_the_target_ends_the_episode_as_a_success() -> None:
-    """A reach task must be able to SUCCEED, not just accrue shaping."""
+def test_reaching_the_target_is_carried_into_the_episode_summary() -> None:
+    """A reach task must be able to SUCCEED, not just accrue shaping.
+
+    Arrival no longer ends the episode (a nominated target is a place to
+    act FROM), so the success bit has to survive to the timeout that
+    does end it -- otherwise the Director's posterior would silently
+    read every reached target as a failure.
+    """
 
     from rl.reward import Target
 
@@ -375,7 +381,7 @@ def test_reaching_the_target_ends_the_episode_as_a_success() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         env, _pools = build(
-            script, n_envs=1, max_episode_ticks=100, root=tmp,
+            script, n_envs=1, max_episode_ticks=8, root=tmp,
             start_provider=lambda index: EpisodeStart(
                 payload=b"s", target=target, task_id="reach-01",
                 ring_id="r1"))
@@ -384,10 +390,10 @@ def test_reaching_the_target_ends_the_episode_as_a_success() -> None:
         for _ in range(14):
             batch = env.step(None)
             for info in batch.info:
-                if "episode_end" in info:
+                if "episode_end" in info and ended is None:
                     ended = info["episode_end"]
         assert ended is not None, "the episode never ended"
-        assert ended["reason"] == "target", ended
+        assert ended["reason"] == "timeout", ended
         assert ended["success"] is True and ended["reached_target"] is True
         assert ended["task_id"] == "reach-01"
         assert ended["closest_distance"] is not None

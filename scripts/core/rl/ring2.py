@@ -27,6 +27,8 @@ RING2_CONSUMERS = frozenset({
     "reward_adapter",      # rl.reward: dense practice reward
     "claim_scorer",        # rl.claim: evaluator-side scoring of ring-1 runs
     "ring_minter",         # rl.rings: savestate ring placement + targets
+    "experience_log",      # rl.experience: frames beside abstract state
+    "bridge",              # rl.bridge: turns a nominated frame into a target
     "practice_logger",     # rl.practice: metrics written to runs/
     "reset_script",        # rl.games.*: power-on -> in-world plumbing
     "substrate_probe",     # rl.m0: substrate measurement

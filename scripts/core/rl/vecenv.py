@@ -32,7 +32,8 @@ import numpy as np
 
 from rl import REPO
 from rl.adapter import GameAdapter, GameState
-from rl.reward import NoveltyCounts, RewardEngine, RewardSpec, Target
+from rl.reward import (
+    NoveltyCounts, RewardEngine, RewardSpec, SceneCounts, Target)
 from rl.ring2 import PolicyObservation, Ring2Batch, Ring2Sample
 from sm64rl.env.actions import FactoredAction
 from sm64rl.env.env_pool import ControllerState, EnvironmentPoolError
@@ -103,6 +104,16 @@ class StepBatch:
     episode_id: np.ndarray
     telemetry: Ring2Batch
     info: tuple
+    # True where THIS decision was played by the policy. `phase` is the
+    # phase AFTER the step, so an episode's last decision already reads
+    # LOAD there -- which silently made the terminal state unmintable,
+    # and a terminal state is exactly the one worth a savestate.
+    played: np.ndarray = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.played is None:
+            object.__setattr__(self, "played",
+                               np.zeros(len(self.obs), dtype=bool))
 
     @property
     def n(self) -> int:
@@ -173,6 +184,7 @@ class VecEnv:
         episode_source: str = "savestate",
         start_provider: Callable[[int], EpisodeStart] | None = None,
         novelty: NoveltyCounts | None = None,
+        scenes: SceneCounts | None = None,
         max_episode_ticks: int | None = None,
         seed: int = 0,
         pool_factory=native_pool_factory,
@@ -194,7 +206,9 @@ class VecEnv:
 
         self._spec = RewardSpec.from_config(config)
         self.novelty = novelty
-        self.rewards = [RewardEngine(self._spec, novelty) for _ in range(self.n)]
+        self.scenes = scenes if scenes is not None else SceneCounts()
+        self.rewards = [RewardEngine(self._spec, novelty, self.scenes)
+                        for _ in range(self.n)]
         self.scripts = [adapter.new_reset_script(config) for _ in range(self.n)]
         for index, script in enumerate(self.scripts):
             script.seed = self.seed * 131 + index
@@ -334,6 +348,7 @@ class VecEnv:
         is_terminal = np.zeros(n, dtype=bool)
         is_last = np.zeros(n, dtype=bool)
         valid = np.zeros(n, dtype=bool)
+        played = np.zeros(n, dtype=bool)
         samples: list[Ring2Sample] = []
         info: list[dict] = [dict() for _ in range(n)]
 
@@ -382,10 +397,12 @@ class VecEnv:
             if inst.phase == PHASE_STARTING:
                 self._begin_episode(inst, index, frame, obs, is_first, valid,
                                     state, info)
+                played[index] = True
                 continue
             if inst.phase == PHASE_PLAY:
                 self._advance_play(inst, index, frame, state, obs, reward,
                                    is_first, is_terminal, is_last, valid, info)
+                played[index] = True
                 continue
             # DONE / DEAD: the instance idles at neutral.
 
@@ -402,6 +419,7 @@ class VecEnv:
                                 dtype=np.int64),
             telemetry=Ring2Batch(tuple(samples)),
             info=tuple(info),
+            played=played,
         )
 
     # -- phase transitions ----------------------------------------------
@@ -477,6 +495,7 @@ class VecEnv:
     def _episode_summary(inst, reason: str, *, terminated: bool,
                          engine: RewardEngine | None = None) -> dict:
         closest = engine.closest_distance if engine is not None else float("inf")
+        reached = bool(engine.reached_target) if engine is not None else False
         return {
             "episode_id": inst.episode_id,
             "task_id": inst.start.task_id,
@@ -488,9 +507,13 @@ class VecEnv:
             "closest_distance": (float(closest) if np.isfinite(closest)
                                  else None),
             # A task succeeds when it does the thing it was set: reach
-            # its target, or move a progress counter.
-            "success": reason in ("target", "counter"),
-            "reached_target": reason == "target",
+            # its target (at any point in the episode, since arriving no
+            # longer ends it), move a progress counter, or climb into a
+            # scene it has hardly been in.
+            "success": reached or reason in ("target", "counter",
+                                             "scene_advance"),
+            "reached_target": reached,
+            "scene_advance": reason == "scene_advance",
         }
 
     # -- convenience ----------------------------------------------------

@@ -73,6 +73,26 @@ class SavestateRing:
             return None
         return self.entries[int(rng.integers(0, len(self.entries)))]
 
+    def sample_near(self, position: tuple[float, ...], scene: tuple[int, ...],
+                    limit: int, rng: np.random.Generator) \
+            -> RingEntry | None:
+        """Draw a start state from the `limit` entries nearest a target.
+
+        The reverse curriculum: practising a move is only cheap if the
+        episode starts near where the move happens. Which target that is
+        comes from the nominator (rl.bridge), so this stays generic --
+        it is "start close to whatever we are practising", nothing more.
+        """
+
+        rows = [entry for entry in self.entries
+                if entry.scene == tuple(scene)
+                and len(entry.position) == len(position)]
+        if not rows:
+            return None
+        rows.sort(key=lambda entry: distance(entry.position, position))
+        near = rows[:max(1, int(limit))]
+        return near[int(rng.integers(0, len(near)))]
+
     def furthest_from(self, origin: tuple[float, ...]) -> RingEntry | None:
         """The entry deepest into the state space -- a frontier target."""
 
@@ -133,6 +153,7 @@ class RingMinter:
         self.every_ticks = int(every_ticks)
         self.novel_only = bool(novel_only)
         self.seen: set[tuple] = set()
+        self.scenes: set[tuple] = set()
         self.last_mint_tick = -10 ** 9
         self.episode_origin: dict[int, tuple[float, ...]] = {}
         self.episode_best: dict[int, float] = {}
@@ -154,9 +175,18 @@ class RingMinter:
 
         if not state.valid or not state.in_world or state.frozen:
             return None
+        # A scene the agent has never stood in is the rarest thing that
+        # can happen and the only start state from which the NEXT scene
+        # is reachable. It jumps the rate limit; nothing else does.
+        new_scene = state.scene not in self.scenes
+        self.scenes.add(state.scene)
         key = self.cell_key(state)
         novel = key not in self.seen
         self.seen.add(key)
+        if new_scene:
+            self.last_mint_tick = tick
+            self.episode_best[env_index] = 0.0
+            return "new_scene"
         origin = self.episode_origin.get(env_index)
         frontier = False
         if origin is not None and len(origin) == len(state.position):
