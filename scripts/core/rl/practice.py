@@ -44,7 +44,7 @@ from rl.experience import ExperienceDeck, ExperienceLog  # noqa: E402
 from rl.field import ProminencePotential  # noqa: E402
 from rl.goals import GoalBank, GoalPotential, HindsightRelabeler  # noqa: E402
 from rl.goalsetter import (  # noqa: E402
-    AsyncGoalSetter, GoalSetterSettings, load_goal_setter)
+    AsyncGoalSetter, GoalSetterSettings, frontier_scene, load_goal_setter)
 from rl.learner.dreamer import DreamerAgent  # noqa: E402
 from rl.portals import PortalMemory, continuous_tail  # noqa: E402
 from rl.reach import ReachMetric, ReachSpec, TransitionStore  # noqa: E402
@@ -232,6 +232,7 @@ class PracticeSession:
         # failure the last two reasoner arms produced without any number
         # saying so.
         self.goal_depths: list[float] = []
+        self._goal_scene_turn = 0
         self.last_goal_tick = -10 ** 9
         # The relabeller's mirror is addressed by the LEARNER's own slot,
         # so its capacity must be the learner's replay capacity per env.
@@ -346,6 +347,35 @@ class PracticeSession:
         self.metrics.write({"kind": "goal", "tick": self.ticks,
                             "ref": ref, **goal.meta()})
 
+    def _goal_scene(self, deck):
+        """Which scene to propose goals FOR, round-robin over the live ones.
+
+        NOT `_nomination_scene`, and the reason is measured. That rule --
+        the most recently DISCOVERED scene is the frontier of the scene
+        graph -- is true when an agent walks outward and FALSE the moment
+        a savestate ring seeds episodes into a deep scene: the seeded
+        scene is discovered at tick ~0 and the shallow one the boot
+        anchor reaches is therefore "newer". On the first long arm every
+        one of five proposals went to the castle grounds while 52 of 84
+        scene entries and most of the practice were in the seeded scene.
+        The goal supply was pointed at the wrong room for the whole run.
+
+        Round-robin removes the single point of failure rather than
+        swapping one guess for another: every scene the deck knows
+        enough about gets proposals, in turn, so no scene can be starved
+        by a rule about which one is "the" frontier. Generic: it reads
+        the deck's own scene counts and nothing else.
+        """
+
+        counts = deck.scenes()
+        live = sorted(scene for scene, n in counts.items()
+                      if n >= int(self.config.nominate_min_frames))
+        if not live:
+            return frontier_scene(deck, 1)
+        scene = live[self._goal_scene_turn % len(live)]
+        self._goal_scene_turn += 1
+        return scene
+
     def _frontier_anchor(self, scene) -> tuple[float, ...] | None:
         """Where episodes START, for the frontier's depth ranking.
 
@@ -378,6 +408,7 @@ class PracticeSession:
                 self.goal_depths.append(float(depth))
                 self.metrics.write({
                     "kind": "frontier", "tick": self.ticks,
+                    "scene": report.get("scene"),
                     "depth_mean": depth,
                     "candidates": (report.get("frontier") or {}).get(
                         "candidates"),
@@ -404,7 +435,7 @@ class PracticeSession:
         if not len(deck):
             return
         self.last_goal_tick = self.ticks
-        scene = self._nomination_scene()
+        scene = self._goal_scene(deck)
         if self.goal_setter.request(deck, scene, tuple(self.goal_bank.goals),
                                     seed=self.config.seed + self.ticks):
             log(f"goal proposal requested for scene {scene} "

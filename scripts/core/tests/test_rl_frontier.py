@@ -287,6 +287,84 @@ def test_an_unknown_supply_raises_rather_than_becoming_the_control():
             "would run the control arm and report it as the treatment")
 
 
+# ---------------------------------------------------------------------
+# THE COLLISION THAT VOIDED THE FIRST LONG A/B. Measured 2026-08-12 on a
+# live 31-minute arm: `refused_too_close: 4, proposed: 0` at EVERY
+# refresh, 0 frontier goals banked, because the separation rule is
+# SOURCE-SCOPED and `GoalMinter` emits its own provenance "novelty"
+# continuously. A chooser named "novelty" had every pick checked against
+# the minter's whole bank; a chooser named "reasoner" was checked only
+# against its own and was never refused. The two arms would have
+# differed in WHETHER THE MECHANISM UNDER TEST WAS SWITCHED ON.
+# ---------------------------------------------------------------------
+def test_the_setters_provenance_cannot_collide_with_the_minters():
+    from rl.rings import _GOAL_LABELS
+
+    novelty = FrontierGoalSetter(NoveltyChooser(), OBS)
+    assert novelty.goal_source == "frontier-novelty"
+    assert novelty.goal_source not in _GOAL_LABELS, (
+        "the frontier setter stamps a provenance the goal MINTER also "
+        "emits; the source-scoped separation rule then refuses every "
+        "frontier pick, and an arm whose chooser happens to be named "
+        "differently silently keeps its supply")
+    for minted in _GOAL_LABELS:
+        assert not novelty.goal_source == minted
+
+
+def test_both_arms_are_separation_scoped_the_same_way():
+    """Symmetry, not just avoidance. Whatever the chooser is called, the
+    setter's provenance must be built the same way in both arms, or the
+    fix for one arm becomes the confound for the other."""
+
+    class Fake(NoveltyChooser):
+        name = "reasoner"
+
+    a = FrontierGoalSetter(NoveltyChooser(), OBS)
+    b = FrontierGoalSetter(Fake(), OBS)
+    assert a.goal_source == "frontier-novelty"
+    assert b.goal_source == "frontier-reasoner"
+    assert a.goal_source.split("-")[0] == b.goal_source.split("-")[0]
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # A bank full of MINTER goals sitting on the same cells. Neither
+        # arm may be silenced by it, and both must behave identically.
+        from rl.goals import Goal
+
+        deck = build_deck(Path(tmp) / "e",
+                          [i * CELL + 10.0 for i in range(8)])
+        minted = [Goal(pixels=np.zeros((OBS, OBS, 3), dtype=np.uint8),
+                       position=r.position, scene=r.scene, source="novelty")
+                  for r in deck.rows]
+        counts = []
+        for setter in (a, b):
+            setter.anchor_provider = lambda s: (10.0, 0.0, 0.0)
+            counts.append(len(setter.propose(deck, SCENE, minted, seed=3)))
+        assert counts[0] == counts[1] > 0, (
+            f"arms proposed {counts} against the same minter-filled bank; "
+            "that difference is not the chooser, it is the separation key")
+
+
+def test_a_replayed_goal_is_not_the_first_thing_evicted():
+    """The seeded goals are a run's only objectives ahead of experience,
+    and the minter emits hundreds an hour. Measured: 215 minted in 31
+    minutes against a 512 bank holding 96 replayed goals."""
+
+    from rl.goals import Goal, GoalBank
+
+    bank = GoalBank(OBS, 4)
+    def g(source, x):
+        return Goal(pixels=np.zeros((OBS, OBS, 3), dtype=np.uint8),
+                    position=(x, 0.0, 0.0), scene=SCENE, source=source)
+    bank.add(g("replay", 0.0))
+    bank.add(g("reasoner", 1.0))
+    for i in range(6):
+        bank.add(g("novelty", 10.0 + i))
+    sources = [x.source for x in bank.goals]
+    assert "replay" in sources and "reasoner" in sources, (
+        f"eviction spent the GIVEN goals first ({sources}); a long run "
+        "would throw away every seeded objective within the hour")
+
+
 def test_the_module_names_no_game():
     import re
 

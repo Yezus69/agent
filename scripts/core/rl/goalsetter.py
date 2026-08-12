@@ -835,6 +835,28 @@ class FrontierGoalSetter(GoalSetter):
     def chooser_name(self) -> str:
         return self.chooser.name
 
+    @property
+    def goal_source(self) -> str:
+        """The provenance stamped on this setter's goals.
+
+        NOT the bare chooser name, and the reason is measured. The
+        separation rule is SOURCE-SCOPED, and `GoalMinter` emits its own
+        cold-start provenance "novelty" continuously (rings.py). A
+        chooser called "novelty" therefore had every one of its picks
+        checked against the minter's whole bank and refused, while a
+        chooser called "reasoner" -- a string the minter never emits --
+        was checked only against its own and never refused. Measured on
+        the first long arm: `refused_too_close: 4, proposed: 0` at EVERY
+        refresh, 0 frontier goals in 31 minutes, while the reasoner arm
+        would have run with a working supply. That is an A/B whose two
+        arms differ in whether the mechanism under test is switched on,
+        which is the exact failure findings.md records for the previous
+        session, inverted onto the control. Namespacing makes the two
+        arms symmetric by construction.
+        """
+
+        return f"frontier-{self.chooser.name}"
+
     def propose(self, deck: ExperienceDeck, scene=None,
                 existing: Sequence[Goal] = (), seed: int = 0) -> list[Goal]:
         from rl.frontier import frontier_candidates, frontier_report
@@ -861,13 +883,14 @@ class FrontierGoalSetter(GoalSetter):
         goals: list[Goal] = []
         refused = 0
         for candidate, label in picked:
-            if not self._far_enough(candidate.row, kept, self.chooser.name):
+            if not self._far_enough(candidate.row, kept, self.goal_source):
                 refused += 1
                 continue
-            goal = self._goal(candidate.row, self.chooser.name, label)
+            goal = self._goal(candidate.row, self.goal_source, label)
             goals.append(goal)
             kept.append(goal)
         self.last_report.update({
+            "goal_source": self.goal_source,
             "proposed": len(goals), "refused_too_close": refused,
             "chosen_depth": [round(c.depth, 1) for c, _ in picked],
             "wall_s": round(time.perf_counter() - started, 2)})

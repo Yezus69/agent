@@ -51,6 +51,7 @@ RESTART_LIMIT = 8            # fleet health
 ARRIVALS_PER_EPISODE = 3.0   # the 2026-08-12 arrival farm: 1409 arrivals
 #                              in 1508 decisions, mean episode return 1691
 UTURN_MIN_PROPOSALS = 6      # the goal U-turn needs a series to have a slope
+UTURN_MIN_CANDIDATES = 4     # ...over non-degenerate refreshes only
 UTURN_DEPTH_FRACTION = 0.6   # ...and must also be well off its own best
 LAMBDA_CEILING = 99.0        # the QRL dual runaway: lambda pinned while
 LAMBDA_ROWS = 3              #    the spread falls (58 -> 299 over 42k steps)
@@ -103,6 +104,12 @@ def check(run_dir: Path) -> list[dict]:
 
     if not progress:
         return fired
+    # A run that wrote its own end-of-run row is FINISHED, not hung, and
+    # there is nothing left to kill. Without this, every completed arm
+    # trips K1 fifteen minutes later and --halt writes the stop file that
+    # the NEXT arm would have to start under.
+    if any(r.get("kind") == "summary" for r in rows):
+        return fired
     last = progress[-1]
     config = {}
     config_path = run_dir / "config.json"
@@ -125,8 +132,21 @@ def check(run_dir: Path) -> list[dict]:
 
     # K3 THE GOAL U-TURN. The named failure signature: two reasoner arms
     # narrowed their own coverage and nothing in either summary said so.
-    depths = [float(r["depth_mean"]) for r in frontier
-              if r.get("depth_mean") is not None]
+    # WITHIN ONE SCENE, AND IGNORING DEGENERATE PROPOSALS. A depth in
+    # decisions is measured from that scene's own anchor, so a series
+    # that mixes scenes is not a series; and a refresh that found only a
+    # handful of cells (a scene the agent has just entered) reports a
+    # near-zero depth that is a cold start, not a U-turn. The first long
+    # arm's own log opens with a 1-candidate proposal at depth 0.0.
+    by_scene: dict[str, list[float]] = {}
+    for row in frontier:
+        if row.get("depth_mean") is None:
+            continue
+        if int(row.get("candidates") or 0) < UTURN_MIN_CANDIDATES:
+            continue
+        by_scene.setdefault(str(row.get("scene")), []).append(
+            float(row["depth_mean"]))
+    depths = max(by_scene.values(), key=len) if by_scene else []
     if len(depths) >= UTURN_MIN_PROPOSALS:
         slope = _slope(depths)
         best = max(depths)
@@ -230,13 +250,20 @@ def check(run_dir: Path) -> list[dict]:
         home, _home_count = ordered[0]
         leaving = sum(count for scene, count in ordered[1:])
         rate = leaving / played_episodes
-        if rate > REGRESSION_PER_EPISODE:
+        # Episode STARTS in another scene are entries too: a run with a
+        # seeded ring and `spawn_start_fraction` at the boot anchor
+        # produces them by design, and on the first long arm that alone
+        # was 32 entries over 76 episodes. Subtract what the schedule
+        # explains before calling the rest a regression.
+        expected = float(config.get("spawn_start_fraction", 0.0) or 0.0)
+        if rate - expected > REGRESSION_PER_EPISODE:
             fire("W4_scene_regression", "WARN",
                  f"{leaving} entries into scenes other than {home} over "
-                 f"{played_episodes} episodes ({rate:.2f} each); the agent "
+                 f"{played_episodes} episodes ({rate:.2f} each, "
+                 f"{expected:.2f} explained by episode starts); the agent "
                  "is leaving the scene it is being practised in",
                  home=home, leaving=leaving, rate=round(rate, 3),
-                 counts=counts)
+                 expected=expected, counts=counts)
 
     return fired
 

@@ -20,8 +20,9 @@ prevented it, and the prior A/B varied the candidate set and the chooser
 at the same time, so it could not tell the two apart.
 
 THE FIX, AND IT IS STRUCTURAL. Candidates come only from the EDGE of
-experience. A frontier-restricted chooser CANNOT SELECT BACKWARD --
-there is no interior state in the set to select. Both arms of the A/B
+experience, ordered outward and capped: what a chooser sees is the K
+DEEPEST boundary states, so it CANNOT SELECT BACKWARD -- there is no
+interior state in the set to select. Both arms of the A/B
 draw from the IDENTICAL candidate list and differ only in which of those
 candidates they pick, so the comparison isolates the chooser and nothing
 else. If the coverage-shrink signature appears again it cannot be
@@ -32,14 +33,22 @@ the adapter's declared position channels, in the same cells the reward's
 count-based novelty already uses:
 
   EXPOSURE  how many of a cell's 2C axis-neighbours have NEVER been
-            occupied. An interior cell is surrounded; a boundary cell is
-            not. This is the hard filter and it is what makes selecting
-            backward impossible.
+            occupied. A secondary filter that removes enclosed pockets.
+            CORRECTED 2026-08-12 AFTER MEASUREMENT: an absolute floor of
+            1 is INERT in 3D, because an agent walks on surfaces and the
+            cells above and below it are almost never occupied -- mean
+            exposure on the first long arm was 4.5-5.5 out of 6, so every
+            cell passed. The floor is now RELATIVE to the scene's own
+            exposure distribution, and `exposure_threshold` is reported
+            so an inert filter can never hide again.
   DEPTH     how far the cell is from the anchor the episodes START at,
             in the learned reachability metric's units (EXPECTED
-            DECISIONS) when one is trained, Euclidean otherwise. This is
-            the ranking, and it is what makes the frontier a DIRECTION
-            rather than a fringe.
+            DECISIONS) when one is trained, Euclidean otherwise. THIS IS
+            THE RANKING, AND WITH THE TOP-K CAP IT IS WHAT CARRIES THE
+            "cannot select backward" GUARANTEE: what a chooser is offered
+            is the K DEEPEST cells, so an interior state is off the menu
+            because it is not deep, not because a neighbour count
+            excluded it. Do not attribute the guarantee to exposure.
   RARITY    the cell's visit count. The tie-break.
 
 THE FRONTIER MOVES BY ITSELF. Cells fill in as the agent covers them,
@@ -77,12 +86,14 @@ class FrontierCandidate:
     row: ExperienceRow
     cell: tuple
     exposure: int            # empty axis-neighbours, 0..2C
+    exposure_threshold: float  # what the filter actually demanded
     visits: int              # rows the deck holds in this cell
     depth: float             # distance from the anchor, in the active units
     depth_units: str         # "decisions" (learned metric) | "state"
 
     def meta(self) -> dict:
         return {"tick": int(self.row.tick), "exposure": int(self.exposure),
+                "exposure_threshold": float(self.exposure_threshold),
                 "visits": int(self.visits), "depth": round(float(self.depth), 2),
                 "depth_units": self.depth_units,
                 "position": [float(v) for v in self.row.position],
@@ -147,6 +158,7 @@ def frontier_candidates(
     anchor: tuple[float, ...] | None = None,
     metric=None,
     min_exposure: int = 1,
+    exposure_percentile: float = 60.0,
     seed: int = 0,
 ) -> list[FrontierCandidate]:
     """The `count` deepest boundary states of one scene, ordered outward.
@@ -170,16 +182,29 @@ def frontier_candidates(
         return []
     index = FrontierIndex(rows, cell)
 
-    # HARD FILTER: only cells with an empty axis-neighbour. On an
-    # exhausted map every cell may be interior, in which case the filter
-    # is relaxed one step at a time rather than returning nothing -- an
-    # empty frontier must mean "no experience", never "fully explored",
-    # and a run that silently stops proposing goals is the blind
-    # instrument this program has already paid for twice.
-    threshold = int(min_exposure)
+    # THE EXPOSURE FILTER, and an honest account of how much it does.
+    # An ABSOLUTE floor of 1 empty neighbour is INERT on real 3D data:
+    # measured on the first long arm, mean exposure was 4.5-5.5 of 6,
+    # because the agent walks on surfaces and the cells above and below
+    # it are almost never occupied. Every cell passed. So the floor is
+    # RELATIVE as well: keep cells at or above a percentile of the
+    # scene's OWN exposure distribution, which self-calibrates to
+    # whatever dimensionality and geometry the adapter declares.
+    #
+    # State plainly what carries the "cannot select backward" guarantee:
+    # it is the DEPTH RANKING AND THE TOP-K CAP below. The `count`
+    # candidates returned are the count DEEPEST boundary cells, so an
+    # interior state is not on the menu because it is not deep, not
+    # because a neighbour count excluded it. Exposure is a secondary
+    # filter that removes enclosed pockets; it is not the guarantee.
+    exposures = {k: index.exposure(k) for k in index.occupied}
+    relative = float(np.percentile(
+        np.asarray(list(exposures.values()), dtype=np.float64),
+        float(exposure_percentile))) if exposures else 0.0
+    threshold = max(float(min_exposure), relative)
     keys: list[tuple] = []
     while threshold >= 0:
-        keys = [k for k in index.occupied if index.exposure(k) >= threshold]
+        keys = [k for k, e in exposures.items() if e >= threshold]
         if keys:
             break
         threshold -= 1
@@ -233,10 +258,12 @@ def frontier_candidates(
         range(len(order)),
         key=lambda i: (-(depth[i] + jitter[i]),
                        len(index.rows_by_cell[order[i]])))
+    kept_threshold = threshold
     return [
         FrontierCandidate(
             row=picked[order[i]], cell=order[i],
             exposure=index.exposure(order[i]),
+            exposure_threshold=round(float(kept_threshold), 2),
             visits=len(index.rows_by_cell[order[i]]),
             depth=float(depth[i]), depth_units=units)
         for i in scored[:int(count)]]
@@ -261,6 +288,8 @@ def frontier_report(candidates: list[FrontierCandidate]) -> dict:
         "depth_min": round(float(depths.min()), 2),
         "exposure_mean": round(float(np.mean(
             [c.exposure for c in candidates])), 2),
+        "exposure_threshold": (candidates[0].exposure_threshold
+                               if candidates else None),
         "visits_median": int(np.median([c.visits for c in candidates])),
     }
 

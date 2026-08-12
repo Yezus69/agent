@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -64,7 +65,8 @@ def keys(fired):
 def test_a_healthy_run_trips_nothing():
     with tempfile.TemporaryDirectory() as tmp:
         rows = [progress(t) for t in range(200, 2001, 200)]
-        rows += [{"kind": "frontier", "tick": t, "depth_mean": 10.0 + t / 100}
+        rows += [{"kind": "frontier", "tick": t, "candidates": 24,
+                  "scene": [9, 1], "depth_mean": 10.0 + t / 100}
                  for t in range(600, 2001, 600)]
         fired = check(write_run(Path(tmp) / "ok", rows))
         assert not keys(fired), (
@@ -78,7 +80,8 @@ def test_the_goal_uturn_fires():
         # Depth climbs, then the supply turns round -- the signature.
         series = [10.0, 30.0, 60.0, 90.0, 50.0, 20.0, 8.0, 5.0]
         rows += [{"kind": "frontier", "tick": 200 * (i + 1),
-                  "depth_mean": v} for i, v in enumerate(series)]
+                  "candidates": 24, "scene": [9, 1], "depth_mean": v}
+                 for i, v in enumerate(series)]
         fired = check(write_run(Path(tmp) / "uturn", rows))
         assert "K3_goal_uturn" in keys(fired), (
             "the goal supply walked the agent home and nothing fired; this "
@@ -93,11 +96,71 @@ def test_a_noisy_but_rising_depth_does_not_fire():
         rows = [progress(t) for t in range(200, 2001, 200)]
         series = [10.0, 40.0, 25.0, 60.0, 45.0, 80.0, 70.0, 95.0]
         rows += [{"kind": "frontier", "tick": 200 * (i + 1),
-                  "depth_mean": v} for i, v in enumerate(series)]
+                  "candidates": 24, "scene": [9, 1], "depth_mean": v}
+                 for i, v in enumerate(series)]
         assert "K3_goal_uturn" not in keys(
             check(write_run(Path(tmp) / "noisy", rows))), (
             "an ordinarily noisy but rising depth series fired the U-turn; "
             "it would kill a healthy overnight run")
+
+
+def test_a_cold_scene_and_a_scene_switch_do_not_fake_a_uturn():
+    """Two ways a healthy run produced a falling depth series on the
+    first long arm, neither of which is a U-turn:
+
+      1. a refresh that found only a handful of cells, because the agent
+         had just entered a scene. The arm's own log opens with a
+         1-candidate proposal at depth 0.0.
+      2. round-robin across scenes. A depth in decisions is measured
+         from that scene's own anchor, so a series that mixes scenes is
+         not a series at all.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = [progress(t) for t in range(200, 2001, 200)]
+        healthy = [10.0, 30.0, 60.0, 90.0, 120.0, 150.0, 180.0]
+        frontier = [{"kind": "frontier", "tick": 200 * (i + 1),
+                     "candidates": 24, "scene": [9, 1], "depth_mean": v}
+                    for i, v in enumerate(healthy)]
+        # a cold 1-candidate refresh, and a whole other scene's series
+        frontier.append({"kind": "frontier", "tick": 1600, "candidates": 1,
+                         "scene": [6, 1], "depth_mean": 0.0})
+        frontier += [{"kind": "frontier", "tick": 1700 + 100 * i,
+                      "candidates": 24, "scene": [16, 1], "depth_mean": v}
+                     for i, v in enumerate([5.0, 4.0, 3.0])]
+        fired = check(write_run(Path(tmp) / "cold", rows + frontier))
+        assert "K3_goal_uturn" not in keys(fired), (
+            "a cold scene or a scene switch killed a run whose own scene's "
+            "depth was climbing the whole time")
+
+
+def test_a_finished_run_is_not_a_hung_one():
+    with tempfile.TemporaryDirectory() as tmp:
+        rows = [progress(t) for t in range(200, 1001, 200)]
+        rows.append({"kind": "summary", "stop_reason": "budget"})
+        run = write_run(Path(tmp) / "finished", rows)
+        import os
+        old = time.time() - 7200
+        os.utime(run / "metrics.jsonl", (old, old))
+        assert check(run) == [], (
+            "a completed arm tripped K1 two hours later; with --halt that "
+            "writes the stop file the NEXT arm would start under")
+
+
+def test_episode_starts_are_not_counted_as_a_regression():
+    with tempfile.TemporaryDirectory() as tmp:
+        # 76 episodes, 20% of them starting at the boot anchor in another
+        # scene: 32 entries is what the schedule itself produces.
+        rows = [progress(t, episodes=76,
+                         scene_counts={"9-1": 52, "16-1": 32})
+                for t in range(200, 1001, 200)]
+        run = write_run(Path(tmp) / "starts", rows,
+                        {"goal_refresh_ticks": 600,
+                         "spawn_start_fraction": 0.2})
+        assert "W4_scene_regression" not in keys(check(run)), (
+            "the boot-anchor share of episodes was reported as the agent "
+            "leaving the scene it is practised in; this fires on every "
+            "healthy seeded run")
 
 
 def test_the_arrival_farm_fires():

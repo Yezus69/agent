@@ -65,7 +65,14 @@ from rl.reward import Target, distance
 # Provenance strings. A goal must say where it came from, so a run can
 # always report which of its goals it was given and which it invented.
 GOAL_SOURCES = ("hindsight", "reasoner", "novelty", "portal", "ring",
-                "frontier", "claim")
+                "frontier", "frontier-novelty", "frontier-reasoner",
+                "replay", "claim")
+
+
+#: Provenances the FIFO must not spend first: everything that was GIVEN
+#: rather than minted from the agent's own play.
+_SCARCE_GOAL_SOURCES = frozenset(
+    {"reasoner", "frontier-reasoner", "replay"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,10 +146,15 @@ class GoalBank:
                 f"goal image is {goal.pixels.shape[0]}px, bank is "
                 f"{self.obs_size}px")
         if len(self.goals) >= self.capacity:
-            # FIFO on the oldest NON-reasoner goal: a goal somebody
-            # proposed is scarcer than one the agent minted for itself.
+            # FIFO on the oldest goal the agent MINTED FOR ITSELF. A goal
+            # somebody proposed, or one replayed out of a corpus, is
+            # scarce: the minter emits hundreds per hour and will
+            # otherwise evict every seeded goal in the bank within about
+            # an hour of a long run -- measured 2026-08-12, 215 minted in
+            # 31 minutes against a 512 bank holding 96 replayed goals
+            # that were the run's only objectives ahead of experience.
             drop = next((i for i, g in enumerate(self.goals)
-                         if g.source != "reasoner"), 0)
+                         if g.source not in _SCARCE_GOAL_SOURCES), 0)
             self.goals.pop(drop)
             self.pixels[drop:len(self.goals)] = \
                 self.pixels[drop + 1:len(self.goals) + 1]
