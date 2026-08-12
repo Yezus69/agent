@@ -46,6 +46,43 @@ class Sm64Adapter:
     counter_names = ("stars",)
     channel_names = ("x", "y", "z")
 
+    # -- historical corpora (offline mining; never in the control loop) --
+    # This repo's own pre-v3 episode logs (runs/phase1*, runs/phase2) store
+    # telemetry under these array names and DO NOT carry the area id. The
+    # mapping from one of those rows to a generic GameState is a fact
+    # about this game's logging format, so it lives here with the rest of
+    # the game-specific declarations (rule 7) rather than in the generic
+    # miner that consumes it.
+    history_fields = {"level": "level", "position": "mario",
+                      "counters": "stars", "death": "death",
+                      "paused": "paused", "area": "area"}
+    HISTORY_DEFAULT_AREA = 1
+
+    @classmethod
+    def history_state(cls, level: int, position, stars: int = 0,
+                      death: int = 0, paused: int = 0,
+                      area: int | None = None) -> GameState:
+        """One row of a pre-v3 episode log, as the generic state.
+
+        The npz generation of the logs has NO area id; the older per-tick
+        telemetry jsonl does. When it is absent the default below is
+        used, and the seeding tool discloses which corpus each record
+        came from -- a live run then re-observes the same portal with the
+        true scene tuple the first time it walks through it.
+        """
+
+        level = int(level)
+        area = cls.HISTORY_DEFAULT_AREA if area is None else int(area)
+        return GameState(
+            valid=True,
+            position=tuple(float(v) for v in position),
+            counters=(int(stars),),
+            scene=(level, area),
+            alive=not bool(death),
+            frozen=bool(paused),
+            in_world=level >= FIRST_PLAYABLE_LEVEL,
+        )
+
     def read(self, sample: Ring2Sample) -> GameState:
         if not sample.valid:
             return GameState.invalid(n_counters=1, n_channels=3)

@@ -143,16 +143,25 @@ def test_the_field_term_cannot_be_farmed_by_a_loop() -> None:
     engine.step(state(0.0), values[0])
     for value in values[1:]:
         total += engine.step(state(0.0), value).reward
-    # gamma < 1 makes an oscillation slightly LOSSY, never profitable
-    assert -1.0 < total <= 0.0, total
+    # At shaping_gamma = 1 the sum telescopes EXACTLY, so a closed loop
+    # is worth precisely zero -- stronger than the "slightly lossy"
+    # behaviour a discounted shaping term used to give, and free of the
+    # standing bonus that discount also carried (see RewardSpec).
+    assert abs(total) < 1e-6, total
+    lossy = RewardEngine(spec(reward_field_weight=10.0,
+                              reward_shaping_gamma=0.997))
+    lossy.begin(state(0.0), None)
+    lossy.step(state(0.0), values[0])
+    assert -1.0 < sum(lossy.step(state(0.0), v).reward
+                      for v in values[1:]) < 0.0
 
-    # ... while a one-way approach pays about the change in potential
+    # ... while a one-way approach pays exactly the change in potential
     engine = RewardEngine(spec(reward_field_weight=10.0))
     engine.begin(state(0.0), None)
     engine.step(state(0.0), 0.0)
     gained = sum(engine.step(state(0.0), v).reward
                  for v in np.linspace(0.05, 1.0, 20))
-    assert 8.0 < gained < 10.0, gained
+    assert abs(gained - 10.0) < 1e-6, gained
 
 
 def test_the_clip_cannot_be_farmed_by_slow_up_fast_down() -> None:

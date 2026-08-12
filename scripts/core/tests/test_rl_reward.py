@@ -139,6 +139,149 @@ def test_death_counter_and_scene_semantics() -> None:
     assert "scene" not in outcome.components
 
 
+def test_shaping_gamma_pays_nothing_for_standing_still() -> None:
+    """The defect this knob closes, measured on the previous settings.
+
+    F = g*Phi(s') - Phi(s) with Phi = -d/scale and g < 1 leaves a term
+    (1-g)*d/scale that is paid EVERY DECISION FOR DOING NOTHING and grows
+    with distance from the target. At the old defaults (gamma .997,
+    scale 500) and the real 8079-unit spawn-to-door distance that was
+    +0.048 per decision -- the size of the entire novelty bonus, pointing
+    the wrong way.
+    """
+
+    target = Target((0.0, 0.0, 0.0), SCENE, "portal:16-1>6-1")
+    far = state(8079.0)
+
+    old = RewardEngine(spec(reward_step_cost=0.0, reward_novelty_weight=0.0,
+                            reward_shaping_gamma=0.997,
+                            reward_progress_scale=500.0))
+    old.begin(far, target)
+    still = old.step(far)
+    assert still.components["progress"] > 0.045
+    assert abs(still.components["progress"]
+               - (8079 / 500) * (1.0 - 0.997)) < 1e-6
+
+    fixed = RewardEngine(spec(reward_step_cost=0.0, reward_novelty_weight=0.0,
+                              reward_progress_scale=500.0))
+    fixed.begin(far, target)
+    assert abs(fixed.step(far).components["progress"]) < 1e-9
+
+    # ... and real approach still pays exactly the change in potential.
+    fixed.begin(state(1000.0), target)
+    gained = sum(fixed.step(state(x)).components["progress"]
+                 for x in (900.0, 800.0, 700.0))
+    assert abs(gained - 300.0 / 500.0) < 1e-9
+    # A loop is still worth exactly nothing.
+    loop = sum(fixed.step(state(x)).components["progress"]
+               for x in (800.0, 900.0, 700.0))
+    assert abs(loop) < 1e-9
+
+
+def test_displacement_ratchet_pays_for_locomotion_only_once() -> None:
+    """The term the previous mechanism's post-mortem asked for in writing.
+
+    A visual potential at distance is an ORIENTATION signal and an agent
+    satisfies it by aiming (measured: 0 scene advances, exploration
+    halved, |corr(potential, position)| <= 0.095). This pays for the one
+    thing a camera cannot fake -- getting further from where the episode
+    started -- and pays for each metre exactly once, so pacing earns
+    nothing on the way back.
+    """
+
+    engine = RewardEngine(spec(reward_step_cost=0.0,
+                               reward_novelty_weight=0.0,
+                               reward_displacement_weight=1.0,
+                               reward_progress_scale=100.0))
+    engine.begin(state(0.0), None)
+    out = engine.step(state(300.0))
+    assert abs(out.components["displacement"] - 3.0) < 1e-9
+
+    # Further out: only the NEW ground is paid for.
+    out = engine.step(state(500.0))
+    assert abs(out.components["displacement"] - 2.0) < 1e-9
+
+    # Back toward the start, then out again to the old record: nothing.
+    total = 0.0
+    for x in (400.0, 200.0, 0.0, 200.0, 400.0, 500.0):
+        total += engine.step(state(x)).components.get("displacement", 0.0)
+    assert total == 0.0
+
+    # A full there-and-back loop earns exactly the outbound leg, never
+    # more -- which is the same non-farmable property potential-based
+    # shaping has, obtained by monotonicity instead of by telescoping.
+    engine2 = RewardEngine(spec(reward_step_cost=0.0,
+                                reward_novelty_weight=0.0,
+                                reward_displacement_weight=1.0,
+                                reward_progress_scale=100.0))
+    engine2.begin(state(0.0), None)
+    earned = 0.0
+    for x in [100.0 * i for i in range(1, 9)] + [100.0 * i
+                                                 for i in range(7, -1, -1)]:
+        earned += engine2.step(state(x)).components.get("displacement", 0.0)
+    assert abs(earned - 8.0) < 1e-9
+
+    # Off by default: the control arm must be able to run without it.
+    off = RewardEngine(bare())
+    off.begin(state(0.0), None)
+    assert "displacement" not in off.step(state(900.0)).components
+
+
+def test_a_known_scene_is_walked_through_not_stopped_at() -> None:
+    """Discovery ends an episode; the tenth trip through the same door
+    must not, or a scene graph can never be climbed past its first rung.
+
+    The failure this guards is subtle: the fall-through that truncates on
+    a scene change would otherwise cut the episode anyway, one decision
+    after the engine decided to play on.
+    """
+
+    scenes = SceneCounts()
+    engine = RewardEngine(bare(), scenes=scenes)
+
+    engine.begin(state(0.0), None)
+    first = engine.step(state(10.0, scene=(6, 1)))
+    assert first.terminated and first.reason == "scene_advance"
+
+    engine.begin(state(0.0), None)
+    second = engine.step(state(10.0, scene=(6, 1)))
+    assert not second.terminated and not second.truncated
+    assert second.reason == "scene_advance"
+    assert second.components["scene"] > 0.0
+    # The ratchet re-anchors in the new room rather than crediting the
+    # jump between two coordinate frames as travel.
+    assert engine.origin == (10.0, 0.0, 0.0) and engine.origin_scene == (6, 1)
+    assert engine.scene_legs == 1
+    # Chaining onward inside ONE episode is the point.
+    third = engine.step(state(20.0, scene=(9, 1)))
+    assert third.terminated and third.reason == "scene_advance"
+
+    # The old behaviour is still available, and still terminates.
+    strict = RewardEngine(spec(terminate_on_new_scene_only=False),
+                          scenes=scenes)
+    strict.begin(state(0.0), None)
+    assert strict.step(state(10.0, scene=(6, 1))).terminated
+
+
+def test_retarget_hands_an_episode_the_new_room_s_target() -> None:
+    engine = RewardEngine(bare(), scenes=SceneCounts())
+    here = Target((100.0, 0.0, 0.0), SCENE, "portal:16-1>6-1")
+    there = Target((500.0, 0.0, 0.0), (6, 1), "portal:6-1>9-1")
+    engine.begin(state(0.0), here)
+    engine.step(state(60.0))
+    assert engine.reached_target                     # inside 150 of `here`
+    engine.step(state(0.0, scene=(6, 1)))            # first visit: terminal
+    engine.retarget(there)
+    assert engine.target is there
+    assert not engine.reached_target                 # a new target, new bit
+    assert abs(engine.closest_distance - 500.0) < 1e-6
+    # And the arrival bonus is payable again, for the NEW target.
+    out = engine.step(state(480.0, scene=(6, 1)))
+    assert out.components.get("target") == engine.spec.target_bonus
+    engine.retarget(None)
+    assert engine.target is None and engine.closest_distance == float("inf")
+
+
 def test_reaching_the_target_is_a_one_shot_success() -> None:
     """The reach task's success bit -- what M1 is measured on.
 

@@ -251,6 +251,19 @@ class FrontierNominator:
                               "candidates": len(rows)})
 
 
+class NullNominator:
+    """Nominates nothing, ever. The honest "this run's targets are not
+    nominated from frames" setting, and the control for any comparison
+    whose variable lives outside the bridge."""
+
+    name = "none"
+
+    def nominate(self, deck: ExperienceDeck, scene: tuple[int, ...],
+                 origin: tuple[float, ...] | None, seed: int = 0) \
+            -> Rung | None:
+        return None
+
+
 class VoteClient:
     """Thin ensemble wrapper over a VLM chat client.
 
@@ -499,6 +512,12 @@ def load_nominator(name: str, log=None, settings: NominatorSettings | None
                    = None):
     """Resolve a nominator by name. The A/B's only switch."""
 
+    if name == "none":
+        # No nominator at all. Not an oversight: a run whose targets come
+        # from somewhere else entirely (rl.portals) must be able to say
+        # so, rather than leaving a second mechanism quietly writing
+        # rungs over the one under test.
+        return NullNominator()
     if name == "frontier":
         return FrontierNominator()
     if name == "gemma":

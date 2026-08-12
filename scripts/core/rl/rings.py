@@ -5,10 +5,20 @@ reached; a target is a state the agent itself stood in. Neither is ever
 hand-typed -- rule 3 -- and every entry records the provenance that
 made it eligible, so a run's curriculum is auditable back to experience.
 
-Minting triggers (both adapter-independent, computed on the abstract
+Minting triggers (all adapter-independent, computed on the abstract
 state vector):
   novel      the coarse novelty cell has not been seen before
   frontier   a new furthest point from where this episode started
+  approach   a new CLOSEST approach to whatever this run is chasing --
+             the reverse curriculum's ratchet. Practising a long
+             traverse is hopeless if every episode has to start at the
+             beginning of it; minting the best approach so far turns the
+             ring into a ladder, and the Director's `sample_near` draw
+             then starts most episodes on the top rung. Because an
+             approach must beat the record by at least one novelty cell,
+             the number of approach mints over a whole run is bounded by
+             (initial distance / cell), which is why this trigger can
+             safely jump the rate limit that protects the fleet.
 
 Savestate payloads are large (~6.6 MB each on SM64), so rings are small
 and rate-limited, and they persist to runs/ between sessions -- practice
@@ -148,15 +158,25 @@ class RingMinter:
     """Decides WHEN a state is worth a savestate. Rate limited."""
 
     def __init__(self, cell: float, every_ticks: int,
-                 novel_only: bool = True) -> None:
+                 novel_only: bool = True,
+                 approach_every_ticks: int | None = None) -> None:
         self.cell = float(cell)
         self.every_ticks = int(every_ticks)
         self.novel_only = bool(novel_only)
+        # An approach record is rare by construction but the FIRST few
+        # are not, so the ratchet keeps its own, much shorter, floor
+        # rather than none at all.
+        self.approach_every_ticks = int(
+            approach_every_ticks if approach_every_ticks is not None
+            else max(1, self.every_ticks // 8))
         self.seen: set[tuple] = set()
         self.scenes: set[tuple] = set()
         self.last_mint_tick = -10 ** 9
+        self.last_approach_tick = -10 ** 9
         self.episode_origin: dict[int, tuple[float, ...]] = {}
         self.episode_best: dict[int, float] = {}
+        # target label -> the closest any episode has ever got to it.
+        self.best_approach: dict[str, float] = {}
 
     def begin_episode(self, env_index: int, state: GameState) -> None:
         if state.valid:
@@ -169,12 +189,29 @@ class RingMinter:
         return (state.scene,) + tuple(
             int(math.floor(v / self.cell)) for v in state.position)
 
-    def consider(self, env_index: int, state: GameState, tick: int) \
-            -> str | None:
+    def consider(self, env_index: int, state: GameState, tick: int,
+                 target: Target | None = None) -> str | None:
         """-> a provenance string when this state should be captured."""
 
         if not state.valid or not state.in_world or state.frozen:
             return None
+        # The reverse curriculum's ratchet, checked before the novelty
+        # rate limit because a record approach is worth more than any
+        # novel cell and is bounded in number by its own margin rule.
+        if (target is not None and tuple(state.scene) == tuple(target.scene)
+                and len(state.position) == len(target.position)):
+            reach = distance(state.position, target.position)
+            record = self.best_approach.get(target.source, float("inf"))
+            if reach < record - self.cell and (
+                    tick - self.last_approach_tick
+                    >= self.approach_every_ticks):
+                # The record is only consumed when the state is actually
+                # captured; a rate-limited record stands so the next
+                # decision can still mint it.
+                self.best_approach[target.source] = reach
+                self.last_approach_tick = tick
+                self.last_mint_tick = tick
+                return "approach"
         # A scene the agent has never stood in is the rarest thing that
         # can happen and the only start state from which the NEXT scene
         # is reachable. It jumps the rate limit; nothing else does.

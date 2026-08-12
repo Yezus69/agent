@@ -12,6 +12,14 @@ primitives compose the practice reward from it:
     hand-typed coordinate is a rule-3 violation, not a shortcut.
   * EVENT BONUS / PENALTY -- monotone counter increments, death, and a
     per-decision timeout cost.
+  * DISPLACEMENT -- a RATCHET on how far the agent has got from where
+    this episode started, paid once for each new record. This is the
+    term the previous session's negative result asked for in writing: a
+    visual potential at distance is an ORIENTATION signal and an agent
+    satisfies it by aiming, so a mechanism that wants travelling has to
+    pay for travelling. Being a one-way ratchet within an episode it
+    cannot be farmed by pacing, and being reset at every episode
+    boundary it stays an exploration bonus rather than a score.
   * NOVELTY -- count-based intrinsic bonus over a coarse grid of the
     same abstract state vector; adapter-independent.
   * SCENE DISCOVERY -- the same count-based bonus applied to the
@@ -153,6 +161,21 @@ class RewardSpec:
     """Every knob the engine reads, lifted out of Config once."""
 
     gamma: float
+    # The discount used INSIDE potential-based shaping, which is not the
+    # learner's gamma and should not be.
+    #
+    # F = g*Phi(s') - Phi(s) with g < 1 and Phi = -d/scale carries a term
+    # (g-1)*Phi = +(1-g)*d/scale: a standing bonus PROPORTIONAL TO HOW FAR
+    # THE AGENT IS FROM THE TARGET. Ng, Harada & Russell's invariance
+    # theorem still holds for an optimal agent in the discounted MDP, but
+    # a learner whose critic is still wrong -- and whose imagination
+    # horizon is 15 steps -- sees "being far away pays". At the previous
+    # settings (gamma .997, scale 500, an 8080-unit target) that offset
+    # was 0.049 per decision, the same size as the whole novelty bonus.
+    # At g = 1 the term telescopes EXACTLY: a loop earns zero, an
+    # approach earns the change in potential, standing still earns
+    # nothing, and nothing is farmable.
+    shaping_gamma: float
     step_cost: float
     death_penalty: float
     counter_bonus: float
@@ -167,6 +190,15 @@ class RewardSpec:
     target_radius: float = 150.0
     terminate_on_target: bool = True
     scene_bonus: float = 15.0
+    # Pay for LOCOMOTION. Weight on the ratchet over the episode's
+    # furthest reach from its own start, in the same units as target
+    # progress (world units / progress_scale). Zero is off.
+    displacement_weight: float = 0.0
+    # Discovering a scene is a SUCCESS worth ending an episode on; the
+    # tenth entry through the same door is not, and ending there would
+    # stop the agent one stride inside every room it ever reaches. With
+    # this on, only a scene entered for the FIRST time terminates.
+    terminate_on_new_scene_only: bool = True
     # Weight on the DISTILLED referent potential (rl.field). Zero is the
     # control arm: identical machinery, no reasoner in it anywhere.
     field_weight: float = 0.0
@@ -180,6 +212,7 @@ class RewardSpec:
     def from_config(cls, config) -> "RewardSpec":
         return cls(
             gamma=float(config.gamma),
+            shaping_gamma=float(getattr(config, "reward_shaping_gamma", 1.0)),
             step_cost=float(config.reward_step_cost),
             death_penalty=float(config.reward_death_penalty),
             counter_bonus=float(config.reward_counter_bonus),
@@ -197,6 +230,10 @@ class RewardSpec:
             terminate_on_target=bool(
                 getattr(config, "terminate_on_target", True)),
             scene_bonus=float(getattr(config, "reward_scene_bonus", 15.0)),
+            displacement_weight=float(
+                getattr(config, "reward_displacement_weight", 0.0)),
+            terminate_on_new_scene_only=bool(
+                getattr(config, "terminate_on_new_scene_only", True)),
             field_weight=float(getattr(config, "reward_field_weight", 0.0)),
             field_clip=float(getattr(config, "reward_field_clip", 1.0)),
         )
@@ -218,6 +255,12 @@ class RewardEngine:
         self.reached_target = False
         self.field: float | None = None
         self.field_carry = 0.0
+        # The displacement ratchet's state: where this leg of the episode
+        # began, and the furthest the agent has got from it so far.
+        self.origin: tuple[float, ...] | None = None
+        self.origin_scene: tuple[int, ...] | None = None
+        self.max_reach = 0.0
+        self.scene_legs = 0
 
     # -- potential ----------------------------------------------------
     def potential(self, state: GameState) -> float:
@@ -239,6 +282,8 @@ class RewardEngine:
         self.reached_target = False
         self.field = None
         self.field_carry = 0.0
+        self.scene_legs = 0
+        self._begin_leg(state)
         # An episode STARTING in a scene is familiarity with it, exactly
         # like entering it. Without this the scene an agent lives in has
         # a visit count of zero, so walking back out of a door and in
@@ -248,6 +293,41 @@ class RewardEngine:
             self.scenes.enter(state.scene)
         if target is not None and state.valid and state.scene == target.scene:
             self.closest_distance = distance(state.position, target.position)
+
+    def _begin_leg(self, state: GameState) -> None:
+        """Anchor the displacement ratchet at `state`.
+
+        A "leg" is a stretch of one episode inside one scene. Distances
+        are only meaningful within a scene -- two rooms are not two
+        views of one coordinate frame -- so crossing a scene boundary
+        starts a fresh leg rather than crediting the jump as travel.
+        """
+
+        if state is not None and state.valid and state.in_world:
+            self.origin = tuple(state.position)
+            self.origin_scene = tuple(state.scene)
+        else:
+            self.origin = None
+            self.origin_scene = None
+        self.max_reach = 0.0
+
+    def retarget(self, target: Target | None) -> None:
+        """Hand this episode a new target mid-flight.
+
+        Called when an episode crosses into a scene it has been in
+        before and keeps playing: the target it was chasing belongs to
+        the room it just left. The success bit resets with it, so the
+        arrival bonus is payable once per target, not once per episode.
+        """
+
+        self.target = target
+        self.reached_target = False
+        self.closest_distance = float("inf")
+        if (target is not None and self.previous is not None
+                and self.previous.valid
+                and self.previous.scene == target.scene):
+            self.closest_distance = distance(self.previous.position,
+                                             target.position)
 
     # -- one decision --------------------------------------------------
     def step(self, state: GameState, field: float | None = None) -> RewardStep:
@@ -270,6 +350,7 @@ class RewardEngine:
         reason = ""
 
         scene_changed = previous.scene != state.scene
+        played_on = False        # crossed into a known scene and kept going
         died = previous.alive and not state.alive
 
         gained = 0
@@ -316,8 +397,17 @@ class RewardEngine:
             components["scene"] = bonus
             components["scene_entries"] = float(count)
             reason = "scene_advance"
-            if spec.terminate_on_scene_change:
+            first_ever = count <= 1
+            if spec.terminate_on_scene_change and (
+                    first_ever or not spec.terminate_on_new_scene_only):
                 terminated = True
+            else:
+                # Playing on into a known room: the ratchet's origin and
+                # the shaping target both belonged to the room behind.
+                played_on = True
+                self.scene_legs += 1
+                self._begin_leg(state)
+                self.retarget(None)
 
         if died:
             reward -= spec.death_penalty
@@ -327,8 +417,9 @@ class RewardEngine:
                 terminated = True
 
         if not scene_changed and self.target is not None:
-            shaping = spec.progress_weight * (
-                spec.gamma * self.potential(state) - self.potential(previous))
+            shaping = spec.progress_weight * potential_shaping(
+                spec.shaping_gamma, self.potential(previous),
+                self.potential(state))
             reward += shaping
             components["progress"] = shaping
             if state.scene == self.target.scene:
@@ -351,11 +442,30 @@ class RewardEngine:
             # sum telescoping exactly, so the exploit pays back what it
             # took on the next decision.
             raw = spec.field_weight * potential_shaping(
-                spec.gamma, previous_field, field) + self.field_carry
+                spec.shaping_gamma, previous_field, field) + self.field_carry
             shaped = max(-spec.field_clip, min(spec.field_clip, raw))
             self.field_carry = raw - shaped
             reward += shaped
             components["field"] = shaped
+
+        # PAY FOR LOCOMOTION. A one-way ratchet on the furthest the agent
+        # has got from where this leg began, in the same units as target
+        # progress. It is not potential-based and does not need to be:
+        # a quantity that only ever increases within an episode cannot be
+        # farmed by going back and forth, which is the exact failure mode
+        # (camera swinging, pacing) that a potential exists to prevent.
+        # It is what the previous mechanism's post-mortem asked for.
+        if (spec.displacement_weight != 0.0 and self.origin is not None
+                and not scene_changed and state.in_world
+                and tuple(state.scene) == self.origin_scene
+                and len(state.position) == len(self.origin)):
+            reach = distance(state.position, self.origin)
+            if reach > self.max_reach:
+                gain = spec.displacement_weight * (reach - self.max_reach) \
+                    / spec.progress_scale
+                self.max_reach = reach
+                reward += gain
+                components["displacement"] = gain
 
         if self.novelty is not None and spec.novelty_weight > 0.0:
             intrinsic = spec.novelty_weight * self.novelty.visit(state)
@@ -372,7 +482,8 @@ class RewardEngine:
             components["field_carry"] = self.field_carry
             self.field_carry = 0.0
 
-        if scene_changed and not terminated and spec.terminate_on_scene_change:
+        if (scene_changed and not terminated and not played_on
+                and spec.terminate_on_scene_change):
             truncated = True
             reason = reason or "scene_exit"
 

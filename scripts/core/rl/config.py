@@ -48,6 +48,14 @@ class Config:
 
     # ---- reward (generic primitives; see rl.reward) -----------------
     gamma: float = 0.997
+    # The discount INSIDE potential-based shaping. Not the learner's
+    # gamma: at g<1 with Phi = -distance/scale the shaping term carries a
+    # standing bonus proportional to how FAR the agent is from its
+    # target, which is a distortion an early learner reads as "stay
+    # away". See rl.reward.RewardSpec.shaping_gamma for the number it was
+    # worth in the previous session's arms. At 1.0 the term telescopes
+    # exactly and pays for net approach and nothing else.
+    reward_shaping_gamma: float = 1.0
     reward_step_cost: float = 0.002
     reward_death_penalty: float = 1.0
     reward_counter_bonus: float = 10.0
@@ -66,6 +74,13 @@ class Config:
     # Before this existed the stack paid nothing for scene changes and
     # measured exactly zero of them in 30 min of practice.
     reward_scene_bonus: float = 15.0
+    # PAY FOR LOCOMOTION (rl.reward, the displacement ratchet). Weight on
+    # each new record distance from where the current leg of the episode
+    # began, in the same units as target progress. This is the term the
+    # previous mechanism's post-mortem demanded in writing: a visual
+    # potential at distance is an orientation signal and an agent
+    # satisfies it by aiming. Zero is off.
+    reward_displacement_weight: float = 0.0
     target_reached_radius: float = 150.0
     # A nominated target is a place to act FROM, not the end of the
     # story: stopping the episode on arrival stops the agent a stride
@@ -75,6 +90,11 @@ class Config:
     terminate_on_target: bool = False
     terminate_on_counter: bool = True
     terminate_on_scene_change: bool = True
+    # Only the FIRST entry into a scene ends the episode. A door the
+    # agent already knows should be walked through and kept going --
+    # otherwise every episode stops one stride inside the room it just
+    # reached, and a scene graph can never be climbed past its first rung.
+    terminate_on_new_scene_only: bool = True
     terminate_on_death: bool = True
 
     # ---- learner -----------------------------------------------------
@@ -130,6 +150,29 @@ class Config:
     # episode instead of a full traverse.
     curriculum_k: int = 10
     curriculum_fraction: float = 0.8
+    # Fraction of episodes that start from the instance's own BOOT ANCHOR
+    # -- the state the reset script leaves it in -- instead of a ring
+    # savestate. A ring is a curriculum, and a curriculum the claim ring
+    # never sees is a train/test gap: ring 1 always begins at the boot
+    # anchor, so practice has to keep visiting that distribution.
+    spawn_start_fraction: float = 0.2
+    # Rate limit on approach-record savestates (vec-steps). Defaults to
+    # ring_mint_every_ticks // 8 when left at zero.
+    ring_mint_approach_every_ticks: int = 0
+
+    # ---- portals (rl.portals; game-agnostic) --------------------------
+    # Places where the adapter's discrete scene channel has been observed
+    # to change. Mined from telemetry by generic code, never typed by a
+    # human (rule 3). A portal is the only referent in this stack whose
+    # potential has a constant-magnitude gradient at every distance, so
+    # it is the one an agent cannot satisfy by aiming.
+    portals_path: str = ""              # seed memory to merge in at start
+    portal_targets: bool = True         # portals supply the reach targets
+    portal_merge_radius: float = 400.0  # two observations this close are one
+    # The largest step a body could take between two decisions. Used to
+    # find the last CONTINUOUS telemetry sample before a scene tears
+    # down, so a portal is never minted from a degenerate one.
+    portal_max_step: float = 400.0
 
     # ---- the bridge (rl.bridge, rl.field; game-agnostic) -------------
     # THE ONE VARIED COMPONENT of the with/without comparison: a

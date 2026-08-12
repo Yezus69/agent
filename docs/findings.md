@@ -236,6 +236,115 @@ SAME config for 25 min. One term differs. Metrics were fixed in
   specific and located: the quantity chosen for the referent does not
   vary with position at the distances involved.
 
+## Portals: the referent an agent cannot satisfy by aiming (2026-08-11, later)
+
+The law above asked for "a term that pays for LOCOMOTION, or a referent
+that grows as the agent moves". This is the first branch, taken
+literally, plus three MECHANICAL defects the same measurement exposed.
+Numbers here are offline; the fleet run testing them is `runs/v3/portal-1`.
+
+- **The mechanism.** Invert the question. Instead of asking a reasoner
+  WHERE TO GO, ask the GAME WHERE IT HAS EVER CHANGED. Whenever the
+  adapter's discrete scene channel changes between two decisions -- in
+  this run or in any logged experience -- the state one decision earlier
+  is a PORTAL. `Phi(s) = -||pos(s) - pos(portal)|| / scale` then has a
+  gradient of constant magnitude at EVERY distance, along the ground, and
+  the camera cannot move it by one unit. `rl/portals.py`, game-agnostic;
+  it needs only the scene channel and the position channels.
+- **THE DISTANCES, measured.** Fresh-file spawn is (-1328, 260, 4664),
+  identical on every boot (sd 0). The castle door portal is
+  (-0.5, 803, -3286.9) -- **8079 world units from spawn**. Two
+  independent corpora agree on it to 1.1 units: runs/phase2/campaign
+  (n=103) and runs/core/c1 telemetry (n=59), mined separately.
+- **The whole scene graph is already in the logs.** 370 in-world scene
+  transitions across 114 boot logs + 42 fleet telemetry logs, merged into
+  four portals: castle-grounds->interior (n=162), interior->grounds
+  (n=114), and **interior->Bob-omb Battlefield (n=4 and n=2, at
+  (-5197, 307, -292))**. The chicken-and-egg the previous report named --
+  close-ups need approach, approach needs close-ups -- was already broken
+  by data on disk. Seeding is an accelerant, never a requirement; every
+  seeded record carries its corpus and no claim may credit one.
+- **Two guards the mining needs, both generic.** (1) CONTINUITY: the
+  decision a scene tears down reports a reset position, so walk back to
+  the newest sample whose step from its predecessor is a step a body
+  could take. (2) DWELL: a scene occupied for one or two decisions was a
+  loading state, not a place. Without (2) the miner produced a portal at
+  the coordinate origin (from a (9,2)->(9,1) internal warp) and
+  double-counted every transition that crossed a load gap.
+- **The landscape is walkable.** Along the straight line spawn->door, at
+  39 evenly spaced waypoints, the nearest position anything has ever
+  occupied is 167 units away on average, 317 at worst. Gradient descent
+  on this potential is not descending into a wall. Over 88 logged
+  successful approaches, 59.9% of moving decisions reduced the distance
+  (median), path efficiency 0.238 -- that is the scripted chain's
+  wandering, not a bound on the potential.
+
+### Three mechanical defects, each measured, each fixed
+
+- **EPISODES WERE STRUCTURALLY TOO SHORT.** `episode_max_ticks` was 600
+  for every learned-behaviour experiment ever run here. The scripted
+  BASELINE -- the only thing in this repo's record that has ever entered
+  the castle -- needed **min 786, median 926 decisions from its first
+  in-world tick** over 60 entries (min 788 / median 1083 over the 16
+  gate-window entries). No policy could have reached the door inside the
+  episode it was given, however good. Now 1200.
+- **THE SHAPING TERM PAID FOR STANDING STILL, PROPORTIONALLY TO
+  DISTANCE.** `F = g*Phi' - Phi` with `g < 1` and `Phi = -d/scale`
+  carries `(1-g)*d/scale`. At the settings every arm ran (gamma .997,
+  scale 500) and the real 8079-unit distance that is **+0.048 per
+  decision for doing nothing** -- the same size as the entire novelty
+  bonus, pointing away from the target. Ng-Harada-Russell invariance
+  still holds for an OPTIMAL agent; a learner with a wrong critic and a
+  15-step imagination horizon reads it as "far away pays". Fixed by a
+  separate `reward_shaping_gamma = 1.0`: the sum then telescopes exactly,
+  so a loop is worth precisely zero and standing still is worth nothing.
+- **THE REWARD RATIO WAS BACKWARDS.** At scale 500 / weight 1, walking
+  straight at a target at ~90 units/decision paid 0.18, against a novelty
+  bonus of up to 0.05 and the standing bonus above. Directed travel was
+  worth ~2-3x wandering. At scale 100 / novelty .01 it is worth ~100x
+  (0.90 vs ~0.01), and a full traverse is worth ~81 against ~5-15 for a
+  wanderer.
+
+### The other new generic primitives
+
+- **Displacement ratchet** (`reward_displacement_weight`): pay for each
+  new record distance from where this leg of the episode began. Not
+  potential-based and it does not need to be -- a quantity that only
+  increases within an episode cannot be farmed by pacing. This is the
+  cold-start half: it is how an agent finds its first portal.
+- **Approach minting** (`rings.py`, provenance `approach`): mint a
+  savestate on each new closest approach to the active target. Because an
+  approach must beat the record by one novelty cell, the number of such
+  mints over a run is bounded by (initial distance / cell) ~= 40, which
+  is why it can safely jump the rate limit that protects the fleet. The
+  ring becomes a ladder and `sample_near` climbs it.
+- **Walk-through, not stop-at** (`terminate_on_new_scene_only`): only the
+  FIRST entry into a scene ends the episode. Otherwise every episode
+  stops one stride inside the room it just reached and a scene graph can
+  never be climbed past its first rung. On a re-entry the episode is
+  re-anchored and re-targeted to the new scene's portal, so one episode
+  can chain grounds -> castle -> course.
+- **Boot-anchor starts** (`spawn_start_fraction`): a share of episodes
+  start where ring 1 starts. A ring is a curriculum and the claim ring
+  never sees it; without this the policy is trained only on states it
+  will never be handed on a fresh boot.
+- **Fleet stagger**: only the first episode of instance i is shortened to
+  `max*(i+1)/n`, after which the phases never re-align. Eight lockstep
+  resets were stalling the fleet on eight simultaneous LOADBs and filling
+  the replay buffer with eight copies of the same slice of the run.
+
+### The record to beat (pre-registered, 2026-08-11)
+
+- Closest any v3 policy has ever come to the castle door, over all 5602
+  logged frames of the whole v3 record: **5876 units** (bridge-a; the
+  experience log samples one frame per 30 vec-steps, so this is an
+  undersampled minimum -- the new run's `best_approach` is measured every
+  decision and the two are not exactly comparable).
+- Scene advances by a learned policy, all time: **0**.
+- A 7-minute smoke of the new mechanism (360 train steps) went from 8079
+  to 6568 by the approach ratchet. That is not evidence of learning at
+  n=1 over 7 minutes; it is the plumbing producing a number.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is

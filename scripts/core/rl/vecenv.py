@@ -126,6 +126,8 @@ class _Instance:
     phase: str = PHASE_ANCHOR
     episode_id: int = -1
     episode_ticks: int = 0
+    episode_limit: int = 0
+    episodes_played: int = 0
     reset_failures: int = 0
     generation: int | None = None
     anchor: bytes | None = None
@@ -183,6 +185,7 @@ class VecEnv:
         n_envs: int | None = None,
         episode_source: str = "savestate",
         start_provider: Callable[[int], EpisodeStart] | None = None,
+        retarget_provider: Callable[[tuple], Target | None] | None = None,
         novelty: NoveltyCounts | None = None,
         scenes: SceneCounts | None = None,
         potential=None,
@@ -198,6 +201,10 @@ class VecEnv:
         self.n = int(n_envs if n_envs is not None else config.n_envs)
         self.episode_source = episode_source
         self.start_provider = start_provider or (lambda index: EpisodeStart())
+        # Called when an episode walks into a scene it has been in before
+        # and keeps playing: the target it was chasing belongs to the room
+        # behind it. Returning None simply leaves the episode unshaped.
+        self.retarget_provider = retarget_provider
         self.max_episode_ticks = int(
             max_episode_ticks if max_episode_ticks is not None
             else config.episode_max_ticks)
@@ -477,7 +484,29 @@ class VecEnv:
         inst.episode_id = self._next_episode_id
         self._next_episode_id += 1
         inst.episode_ticks = 0
-        self.rewards[index].begin(state, inst.start.target)
+        # STAGGER the fleet. Every instance resets in lockstep otherwise:
+        # eight episodes start together, time out together, and stall the
+        # whole fleet on eight simultaneous LOADBs -- and every sequence
+        # in the replay buffer is drawn from the same slice of the run,
+        # which is the worst possible correlation structure for a
+        # sequence learner. Only the FIRST episode of each instance is
+        # shortened, and after that the phases never re-align.
+        inst.episode_limit = self.max_episode_ticks
+        if inst.episodes_played == 0 and self.n > 1:
+            inst.episode_limit = max(
+                16, (self.max_episode_ticks * (inst.index + 1)) // self.n)
+        inst.episodes_played += 1
+        # A target belongs to a scene. A start state drawn for one scene
+        # can land in another (the boot anchor, a savestate minted
+        # elsewhere), and shaping toward a coordinate in a room you are
+        # not in is meaningless -- the potential already returns 0, but
+        # carrying the target would also mis-report `closest_distance`.
+        target = inst.start.target
+        if (target is not None and state.valid
+                and tuple(target.scene) != tuple(state.scene)):
+            target = (self.retarget_provider(state.scene)
+                      if self.retarget_provider is not None else None)
+        self.rewards[index].begin(state, target)
         obs[index] = PolicyObservation(frame)
         is_first[index] = True
         valid[index] = True
@@ -485,8 +514,7 @@ class VecEnv:
             "episode_id": inst.episode_id,
             "task_id": inst.start.task_id,
             "ring_id": inst.start.ring_id,
-            "target": None if inst.start.target is None
-            else inst.start.target.source,
+            "target": None if target is None else target.source,
         }
 
     def _field_values(self, frames) -> list:
@@ -513,7 +541,10 @@ class VecEnv:
                       is_terminal, is_last, valid, info,
                       field: float | None = None) -> None:
         engine = self.rewards[index]
+        previous = engine.previous
         outcome = engine.step(state, field)
+        crossed = (previous is not None and previous.valid and state.valid
+                   and previous.scene != state.scene)
         if field is not None:
             self.field_sum += field
             self.field_steps += 1
@@ -524,7 +555,8 @@ class VecEnv:
         truncated = outcome.truncated
         reason = outcome.reason
         if (not outcome.terminated and not truncated
-                and inst.episode_ticks >= self.max_episode_ticks):
+                and inst.episode_ticks >= (inst.episode_limit
+                                           or self.max_episode_ticks)):
             truncated = True
             reason = "timeout"
         if outcome.terminated or truncated:
@@ -537,6 +569,16 @@ class VecEnv:
             info[index]["episode_end"] = summary
             inst.phase = (PHASE_DONE if self.episode_source == "single"
                           else PHASE_LOAD)
+            return
+        if crossed and self.retarget_provider is not None:
+            # Played on into a known scene. Give the episode whatever the
+            # new scene is chasing, so a run can climb a scene graph
+            # inside ONE episode instead of one room per episode.
+            target = self.retarget_provider(state.scene)
+            engine.retarget(target)
+            info[index]["retarget"] = {
+                "scene": [int(v) for v in state.scene],
+                "target": None if target is None else target.source}
 
     @staticmethod
     def _episode_summary(inst, reason: str, *, terminated: bool,

@@ -37,12 +37,13 @@ from rl.actions import (  # noqa: E402
     N64_ACTION_SPEC, factored_to_indices, indices_to_factored)
 from rl.adapter import load_adapter  # noqa: E402
 from rl.bridge import (  # noqa: E402
-    AsyncNominator, Ladder, NominatorSettings, load_nominator)
+    AsyncNominator, Ladder, NominatorSettings, Rung, load_nominator)
 from rl.config import Config, parse_set_args  # noqa: E402
 from rl.director import EXPLORE_TASK, Director  # noqa: E402
 from rl.experience import ExperienceDeck, ExperienceLog  # noqa: E402
 from rl.field import ProminencePotential  # noqa: E402
 from rl.learner.dreamer import DreamerAgent  # noqa: E402
+from rl.portals import PortalMemory, continuous_tail  # noqa: E402
 from rl.reward import NoveltyCounts, SceneCounts  # noqa: E402
 from rl.rings import RingEntry, RingMinter  # noqa: E402
 from rl.vecenv import VecEnv  # noqa: E402
@@ -77,9 +78,30 @@ class PracticeSession:
         self.adapter = load_adapter(config.game)
         self.novelty = NoveltyCounts(float(config.reward_novelty_cell))
         self.scene_counts = SceneCounts()
-        self.minter = RingMinter(float(config.reward_novelty_cell),
-                                 int(config.ring_mint_every_ticks),
-                                 bool(config.ring_mint_novel_only))
+        self.minter = RingMinter(
+            float(config.reward_novelty_cell),
+            int(config.ring_mint_every_ticks),
+            bool(config.ring_mint_novel_only),
+            approach_every_ticks=(
+                int(config.ring_mint_approach_every_ticks) or None))
+        # PORTAL MEMORY (rl.portals): where the scene channel has ever
+        # been seen to change. Three sources, merged in this order --
+        # this run's own record, a seed file if one was given, and then
+        # everything the agent observes live. Seeded records are kept in
+        # the same file with their provenance, so a run can always say
+        # which of its portals it found for itself.
+        self.portals = PortalMemory(float(config.portal_merge_radius))
+        self.portals_own = self.portals.merge_file(
+            self.run_dir / "portals.json")
+        self.portals_seeded = 0
+        if config.portals_path:
+            self.portals_seeded = self.portals.merge_file(
+                Path(config.portals_path))
+            if not self.portals_seeded:
+                raise FileNotFoundError(
+                    f"no portal memory at {config.portals_path}")
+        self.portal_observations = 0
+        self.prev_states: dict[int, object] = {}
         # The ladder and its nominator. Everything above this line is
         # identical across the A/B; `config.nominator` is the variable.
         self.ladder = Ladder.load(self.run_dir / "ladder.json",
@@ -123,6 +145,15 @@ class PracticeSession:
             self.director.explore().ring = restored
             self.shared_ring = restored
             log(f"ring restored from disk: {len(restored)} entries")
+        seeded = self._sync_portal_rungs()
+        if len(self.portals):
+            log(f"portal memory: {len(self.portals)} records "
+                f"({self.portals_own} from this run, "
+                f"{self.portals_seeded} seeded), {len(seeded)} rungs set")
+            for portal in sorted(self.portals.portals, key=lambda p: p.label):
+                log(f"  {portal.label} at "
+                    f"{[round(v, 1) for v in portal.position]} "
+                    f"n={portal.observations} <- {portal.source}")
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl")
         self.agent = DreamerAgent(config, N64_ACTION_SPEC, seed=config.seed)
         # A fresh pool root PER SESSION, not per run. The boot-lineage
@@ -137,6 +168,7 @@ class PracticeSession:
                           episode_source="savestate", novelty=self.novelty,
                           scenes=self.scene_counts, potential=self.potential,
                           start_provider=self.director.next_start,
+                          retarget_provider=self.director.target_for_scene,
                           seed=config.seed)
         self.ticks = 0
         self.play_ticks = 0
@@ -180,6 +212,67 @@ class PracticeSession:
             f"train_steps={self.agent.train_steps} "
             f"ring={len(self.shared_ring)} rungs={len(self.ladder.rungs)}")
 
+    # -- portals -----------------------------------------------------------
+    def _sync_portal_rungs(self) -> list[str]:
+        """Give every scene with a known portal something to chase.
+
+        Idempotent, and cheap enough to call whenever the scene-visit
+        counts move -- which is what changes the answer, since the choice
+        rule prefers the least-visited destination.
+        """
+
+        if not bool(self.config.portal_targets):
+            return []
+        changed: list[str] = []
+        for scene in self.portals.scenes():
+            portal = self.portals.choose(scene, self.scene_counts.counts)
+            if portal is None:
+                continue
+            existing = self.ladder.rung_for(scene)
+            if existing is not None and existing.source == portal.label:
+                continue
+            self.ladder.set_rung(Rung(
+                scene=portal.scene, position=portal.position,
+                label=("a place this scene has been seen to change from, "
+                       "leading to scene "
+                       + "-".join(str(int(v)) for v in portal.destination)),
+                source=portal.label,
+                evidence={"observations": int(portal.observations),
+                          "provenance": portal.source,
+                          "destination": [int(v) for v in portal.destination],
+                          "destination_visits": int(
+                              self.scene_counts.counts.get(
+                                  portal.destination, 0))}))
+            changed.append(portal.label)
+        if changed:
+            self._sync_tasks()
+        return changed
+
+    def _observe_portals(self, index: int, state) -> None:
+        """Watch one instance's scene channel for a change worth keeping."""
+
+        recent = self.prev_states.setdefault(index, [])
+        if not state.valid or not state.in_world:
+            return
+        previous = continuous_tail(recent, float(self.config.portal_max_step))
+        recent.append(state)
+        if len(recent) > 8:
+            del recent[:-8]
+        if previous is None or previous.scene == state.scene:
+            return
+        portal = self.portals.observe(
+            previous, state, source=f"{self.config.run_name}@{self.ticks}")
+        if portal is None:
+            return
+        self.portal_observations += 1
+        log(f"PORTAL observed {portal.label} at "
+            f"{[round(v, 1) for v in portal.position]} "
+            f"(n={portal.observations})")
+        self.metrics.write({"kind": "portal", "tick": self.ticks,
+                            **portal.meta()})
+        self._sync_portal_rungs()
+        self.portals.save(self.run_dir / "portals.json")
+
     def _sync_tasks(self) -> list[str]:
         """Register a reach task per rung; every task shares the ring."""
 
@@ -210,6 +303,7 @@ class PracticeSession:
         shutil.copyfile(path, directory / "latest.pt")
         self.shared_ring.save(self.run_dir / "rings" / EXPLORE_TASK)
         self.ladder.save(self.run_dir / "ladder.json")
+        self.portals.save(self.run_dir / "portals.json")
         self._save_director()
         return path
 
@@ -280,8 +374,14 @@ class PracticeSession:
             state = self.adapter.read(samples[index])
             if state.valid and state.in_world and self.session_origin is None:
                 self.session_origin = state.position
+                self.director.anchor_scene = state.scene
             if "episode_begin" in info:
                 self.minter.begin_episode(index, state)
+                # A LOAD teleports the instance. Without clearing the
+                # trajectory tail, the jump from the state an episode
+                # ended in to the state the next one starts in would read
+                # as a scene transition and mint a portal out of thin air.
+                self.prev_states[index] = []
             if "episode_end" in info:
                 summary = info["episode_end"]
                 self.episodes += 1
@@ -293,6 +393,10 @@ class PracticeSession:
                     log(f"SCENE ADVANCE -> {state.scene} "
                         f"(entry #{self.scene_counts.counts.get(state.scene)},"
                         f" tick {self.ticks})")
+                    # A destination that has now been visited may no
+                    # longer be the least-visited one out of the scene
+                    # behind it: re-choose before the next episode.
+                    self._sync_portal_rungs()
                 self.returns.append(float(summary.get("return", 0.0)))
                 if len(self.returns) > 200:
                     self.returns.pop(0)
@@ -301,6 +405,7 @@ class PracticeSession:
                                     **summary})
             if "episode_censored" in info:
                 self.censored += 1
+                self.prev_states[index] = []
                 self.director.record_episode(info["episode_censored"],
                                              censored=True)
             # `played`, not `phase`: phase already reads LOAD on the
@@ -308,10 +413,15 @@ class PracticeSession:
             # that entered a new scene and is worth remembering.
             if not batch.played[index]:
                 continue
+            self._observe_portals(index, state)
             if log_frames:
                 self.experience.record(self.env.last_native_frame(index),
                                        state, self.ticks, index)
-            provenance = self.minter.consider(index, state, self.ticks)
+            task_id = self.director.assigned.get(index, EXPLORE_TASK)
+            record = self.director.tasks.get(task_id)
+            provenance = self.minter.consider(
+                index, state, self.ticks,
+                target=None if record is None else record.target)
             if provenance is None:
                 continue
             try:
@@ -319,7 +429,6 @@ class PracticeSession:
             except Exception as error:
                 log(f"savestate mint failed on slot {index}: {error}")
                 continue
-            task_id = self.director.assigned.get(index, EXPLORE_TASK)
             self.shared_ring.add(RingEntry(
                 payload=payload, position=state.position, scene=state.scene,
                 counters=state.counters,
@@ -391,6 +500,10 @@ class PracticeSession:
     def _maybe_log(self, started: float) -> None:
         if self.ticks % int(self.config.log_every_ticks) != 0:
             return
+        # The portal choice reads the scene-visit counts, and those move
+        # continuously. Re-choosing on the log interval keeps a run from
+        # chasing a door it has already been through a hundred times.
+        self._sync_portal_rungs()
         elapsed = time.time() - started
         row = {
             "kind": "progress", "tick": self.ticks,
@@ -411,6 +524,13 @@ class PracticeSession:
                                  / max(1, self.env.field_steps), 4)
                            if self.env.field_steps else None),
             "rungs": len(self.ladder.rungs),
+            "portals": len(self.portals),
+            "portals_observed": self.portal_observations,
+            # The reverse curriculum's ladder, one number per target: how
+            # close the agent has EVER got. This is the run's primary
+            # progress trace long before a scene ever advances.
+            "best_approach": {k: round(v, 1)
+                              for k, v in self.minter.best_approach.items()},
             "frames_logged": self.experience.count,
             "restarts": self.env.restarts,
             "phases": list(self.env.phases()),
@@ -423,6 +543,7 @@ class PracticeSession:
             f"ret={row['mean_return']} ring={row['ring']} "
             f"cells={row['novelty_cells']} scenes={row['scenes']} "
             f"adv={self.scene_advances} rungs={row['rungs']} "
+            f"approach={row['best_approach']} "
             f"wm={self.last_train_metrics.get('wm_loss')}")
 
     def _finish(self, started: float) -> dict:
@@ -480,6 +601,14 @@ class PracticeSession:
                                      / max(1, self.env.field_steps), 4)),
                 "evaluations": self.env.field_steps,
                 "failures": self.env.field_failures}),
+            # The mechanism under test. `portals_seeded` is the honest
+            # disclosure: records the agent did not find for itself.
+            "portals": self.portals.meta(),
+            "portals_seeded": self.portals_seeded,
+            "portals_from_this_run": self.portal_observations,
+            "portals_path": self.config.portals_path,
+            "best_approach": {k: round(v, 1)
+                              for k, v in self.minter.best_approach.items()},
             "scene_advances": self.scene_advances,
             "scenes_visited": self.scene_counts.meta(),
             "first_advance_tick": self.first_advance_tick,

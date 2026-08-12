@@ -96,6 +96,10 @@ class Director:
         # reach target. Which nominator filled it is the A/B's variable;
         # the Director cannot tell the difference and must not.
         self.ladder = ladder
+        # The scene the reset script leaves an instance in -- the one the
+        # CLAIM ring always starts in. Filled in by the runner from the
+        # first in-world state it sees; None until then.
+        self.anchor_scene: tuple | None = None
         self.register(EXPLORE_TASK, "explore", target=None)
 
     def close(self) -> None:
@@ -129,7 +133,7 @@ class Director:
         for task_id, record in self.tasks.items():
             if task_id == EXPLORE_TASK or record.shelved:
                 continue
-            if not len(record.ring):
+            if record.target is None:
                 continue
             p = record.posterior
             if p >= float(config.director_mastered_p):
@@ -175,16 +179,59 @@ class Director:
                     "label": rung.label})
         return fresh
 
+    def task_for_scene(self, scene) -> "TaskRecord | None":
+        """The reach task chasing something in `scene`, if there is one."""
+
+        if scene is None:
+            return None
+        scene = tuple(scene)
+        for record in self.tasks.values():
+            if (record.kind == "reach" and not record.shelved
+                    and record.target is not None
+                    and tuple(record.target.scene) == scene):
+                return record
+        return None
+
+    def target_for_scene(self, scene) -> Target | None:
+        """What an episode standing in `scene` should be chasing."""
+
+        record = self.task_for_scene(scene)
+        return None if record is None else record.target
+
     def next_start(self, env_index: int) -> EpisodeStart:
         """What the vec env asks for whenever an episode ends."""
 
-        record = self.choose_task()
-        self.assigned[env_index] = record.task_id
-        entry = self._draw(record)
-        if entry is None and record.kind != "explore":
-            record = self.explore()
+        # A share of episodes starts from the instance's own BOOT ANCHOR
+        # rather than a ring savestate. The ring is a curriculum and the
+        # claim ring never sees it: without this the policy is trained
+        # only on states it will never be handed on a fresh boot. It is
+        # still a shaped reach episode -- the same task the anchor's own
+        # scene is chasing -- so it practises the claim traverse itself.
+        if len(self.explore().ring) and self.rng.random() < float(
+                getattr(self.config, "spawn_start_fraction", 0.0)):
+            record = self.task_for_scene(self.anchor_scene) or self.explore()
             self.assigned[env_index] = record.task_id
-            entry = self._draw(record)
+            return EpisodeStart(payload=None, target=record.target,
+                                task_id=record.task_id, ring_id="anchor")
+
+        record = self.choose_task()
+        entry = self._draw(record)
+        # A task is only practised by an episode that STARTS somewhere it
+        # can be practised. The shared ring holds states from every scene
+        # the agent has been in, so a reach task for one scene can draw a
+        # start state in another -- and then the episode is really
+        # practising the task that owns the scene it landed in. Crediting
+        # it to the task that was drawn smears both posteriors.
+        scene = entry.scene if entry is not None else self.anchor_scene
+        if (record.target is not None and scene is not None
+                and tuple(record.target.scene) != tuple(scene)):
+            record = self.task_for_scene(scene) or self.explore()
+        self.assigned[env_index] = record.task_id
+        # An empty ring is not a reason to abandon the task: the boot
+        # anchor is a perfectly good start state and is the one the claim
+        # ring uses. Demoting to EXPLORE here would have thrown away the
+        # shaping on exactly the episodes that need it most -- the first
+        # ones, before the agent has minted any ring at all.
         return EpisodeStart(
             payload=None if entry is None else entry.payload,
             target=record.target,

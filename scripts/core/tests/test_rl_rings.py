@@ -184,7 +184,7 @@ def test_censored_episodes_do_not_move_the_posterior() -> None:
 
 def test_next_start_falls_back_to_the_boot_anchor() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        boss = director(Path(tmp))
+        boss = director(Path(tmp), spawn_start_fraction=0.0)
         start = boss.next_start(0)
         assert start.payload is None and start.ring_id == "boot"
         assert start.task_id == EXPLORE_TASK and start.target is None
@@ -192,6 +192,68 @@ def test_next_start_falls_back_to_the_boot_anchor() -> None:
         start = boss.next_start(1)
         assert start.payload == b"p7.0" and start.ring_id == EXPLORE_TASK
         assert boss.assigned[1] == EXPLORE_TASK
+        boss.close()
+
+
+def test_spawn_start_fraction_returns_the_anchor_and_its_scene_target() -> None:
+    """A share of episodes must start where the CLAIM ring starts.
+
+    The ring is a curriculum; ring 1 never sees it. Without a standing
+    share of boot-anchor starts the policy is trained only on states it
+    will never be handed on a fresh boot -- a train/test gap dressed up
+    as a curriculum. The anchor start still carries the target its own
+    scene is chasing, so it practises the claim traverse rather than
+    degenerating into an unshaped wander.
+    """
+
+    from rl.reward import Target
+
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp), spawn_start_fraction=1.0)
+        target = Target((5.0, 0.0, 0.0), SCENE, "portal:16-1>6-1")
+        record = boss.register("reach-16-1", "reach", target)
+        record.ring = boss.explore().ring
+        boss.explore().ring.add(entry(7.0))
+        # No anchor scene known yet: fall back to EXPLORE, never crash.
+        start = boss.next_start(0)
+        assert start.payload is None and start.ring_id == "anchor"
+        assert start.task_id == EXPLORE_TASK and start.target is None
+        # Once the runner has told it where a fresh boot lands, an anchor
+        # start is a shaped reach episode for that scene.
+        boss.anchor_scene = SCENE
+        for env in range(6):
+            start = boss.next_start(env)
+            assert start.payload is None and start.ring_id == "anchor"
+            assert start.task_id == "reach-16-1"
+            assert start.target is not None
+            assert start.target.source == "portal:16-1>6-1"
+        assert boss.target_for_scene(SCENE) is target
+        assert boss.target_for_scene((6, 1)) is None
+        boss.close()
+
+
+def test_an_empty_ring_no_longer_demotes_a_reach_task() -> None:
+    """The first episodes of a run are the ones that most need shaping.
+
+    Demoting a reach task to EXPLORE because no savestate had been minted
+    yet threw the target away on exactly those episodes -- and the ring
+    cannot fill until something moves toward the target.
+    """
+
+    from rl.reward import Target
+
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp), spawn_start_fraction=0.0,
+                        director_explore_floor=0.0)
+        target = Target((5.0, 0.0, 0.0), SCENE, "portal:16-1>6-1")
+        record = boss.register("reach-16-1", "reach", target)
+        record.ring = boss.explore().ring
+        assert not len(record.ring)
+        assert boss.weights().get("reach-16-1", 0.0) > 0.0
+        start = boss.next_start(0)
+        assert start.task_id == "reach-16-1"
+        assert start.payload is None and start.ring_id == "boot"
+        assert start.target is target
         boss.close()
 
 
