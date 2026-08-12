@@ -170,10 +170,71 @@ moved. Numbers are on the agent's OWN frames unless stated.
   (two rooms are not two views of one thing).
 - **The distilled potential saturates at the corpus.** The reasoner
   rarely scores a distant landmark above 4-5/10, and the CNN cannot
-  predict values its labels never contained, so one round mostly
-  rewards FACING the referent and only weakly rewards closing the last
-  distance. Re-distilling as the agent gets nearer is the intended
-  repair; it was not tested.
+  predict values its labels never contained.
+
+### The with/without comparison, and what it says (2026-08-11)
+
+Matched protocol: one shared 20-min exploration corpus; both arms
+resume the SAME checkpoint, load the SAME 23-savestate ring, run the
+SAME config for 25 min. One term differs. Metrics were fixed in
+`rl/compare.py` before either arm ran.
+
+| | A: no reasoner | B: bridge |
+|---|---|---|
+| env steps / train steps | 109272 / 1608 | 119256 / 1764 |
+| episodes | 96 | 112 |
+| **scene advances (PRIMARY)** | **0** | **0** |
+| novelty cells | 693 | 318 |
+| median radius from centroid | 828 | 433 |
+| explored span | 6823 | 4386 |
+| mean potential over own frames | 0.044 | 0.076 |
+| frames with potential >= .35 | 2.9% | 6.4% |
+
+- **The bridge moved its own construct and not the objective.** Arm B
+  looked at the referent about twice as much (its own number, so this
+  is not independent evidence) and entered no new scene, same as the
+  control. Two-sided binomial on 0 vs 0: p = 1.0. THE NORTH STAR WAS
+  NOT REACHED.
+- **It bought that by exploring roughly half as much**: novelty cells
+  -54%, median radius -48%, span -36%. The shaping term out-competed
+  the novelty bonus and the agent stopped covering ground.
+- **Why, measured:** the distilled potential carries essentially NO
+  positional information at this range. Over 1741 frames,
+  |corr(potential, position)| <= 0.095 on every channel, and the
+  top-decile-potential frames sit 238 units from the overall centroid
+  in a 2000-unit spread. Prominence goes as 1/distance, so a landmark
+  thousands of units away has a gradient far smaller than the swing
+  from turning the camera. **The policy satisfied the reward with the
+  camera instead of its legs, and that was the cheapest correct
+  response to the signal it was given.**
+- **The differential repair does not rescue it.** Regressing the CHANGE
+  in potential on the CHANGE in position along the agent's own
+  trajectories (differencing should cancel a shared camera state):
+  pooled over 2542 pairs, R^2 = 0.0094, permutation p = 0.0025. Real
+  but negligible, and the recovered direction is dominated by ALTITUDE
+  (+0.82 on the vertical channel) -- climbing improves the view --
+  rather than by approach.
+- **The law this generalises to:** a visual-prominence potential has a
+  usable gradient only within a neighbourhood of the referent whose
+  scale is comparable to the current distance to it. Far outside that,
+  it degenerates into an orientation signal, and an agent will satisfy
+  it by aiming rather than travelling. Distilled prominence is a
+  STEERING signal for a referent already close; it is not a
+  navigation signal for one across the map. Anything built on it needs
+  a second term that pays for locomotion, or a referent that grows as
+  the agent moves.
+- **Ring 1 agrees.** Fresh boots, pixels only, 3000 decisions, n=4 per
+  arm: both reached the world 4/4, 0 stars, 0 scene changes. Arm B
+  moved LESS on a fresh boot too -- median max displacement 1308 vs
+  1906, median path 22098 vs 43637 -- which is the practice diagnosis
+  showing up in the ring that counts. Cited against the frozen
+  scripted BASELINE (.800 castle entry, 2026-08-08), not a re-run.
+- **What is NOT refuted:** every stage before the potential worked and
+  is reusable — recognition, naming, grounding-as-filter, the
+  landmark/target split, spread-based referent selection, and
+  distillation at Pearson 0.94 for 4.2 ms per vec-step. The failure is
+  specific and located: the quantity chosen for the referent does not
+  vary with position at the distances involved.
 
 ## Operational traps (binding; each cost hours)
 

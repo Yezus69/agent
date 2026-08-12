@@ -1,4 +1,4 @@
-# SM64 agent — session bootstrap (M0 measured, core pipeline built)
+# SM64 agent — session bootstrap (M0 measured, bridge built + measured)
 
 ## Read first
 1. `docs/architecture-v3-2026-08-11.md` — the single source of truth:
@@ -15,17 +15,88 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## State (2026-08-11 — M0 MEASURED, PIPELINE PROVEN, M1 NEXT)
+## State (2026-08-11 — BRIDGE BUILT AND MEASURED; NORTH STAR NOT MET)
 
-### The two commands
+### The commands
 ```
 .venv/Scripts/python.exe scripts/core/rl/practice.py --run <name> --minutes 30
+.venv/Scripts/python.exe scripts/core/rl/distil.py --run <name>          # async reasoner
+.venv/Scripts/python.exe scripts/core/rl/compare.py --a runs/v3/<a> --b runs/v3/<b> \
+    --potential runs/v3/<corpus>/potential.pt
 .venv/Scripts/python.exe scripts/core/rl/claim.py --checkpoint runs/v3/<name>/checkpoints/latest.pt --boots 20
 ```
 Resume: add `--resume runs/v3/<name>/checkpoints/step-<n>.pt`.
 Baselines: `claim.py --arm random|babble --boots 20`.
+Gemma: `llama-server.exe -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj>
+--port 8090 --jinja --device CUDA0 -ngl 999 -c 16384 --parallel 4`
+(sampling params in findings.md; kill it before any fleet run).
 Green: `.venv/Scripts/python.exe scripts/core/tests/run_all.py`
-→ "ALL GOLDEN TESTS PASS (27 suites)".
+→ "ALL GOLDEN TESTS PASS (29 suites)".
+
+### THE OPEN QUESTION, restated with this session's evidence
+Gemma knows this game; the policy gets none of it. This session built
+the bridge end to end and measured every stage. Everything up to the
+last stage works. The last stage does not, for a located reason.
+
+WORKS (measured, reusable):
+- Recognition: names the game 6/6 from the agent's own frames under a
+  template that says only "one video game". Cost 0.5-1.8 s/call,
+  ~170 ms/frame batched — a cheap labeller, not a scarce oracle.
+- Naming + BINDING: grounding is the FILTER. Elicit objectives, bind
+  each against the agent's frames; a hallucination binds to nothing,
+  so nothing ever has to judge whether the reasoner was right.
+- LANDMARK/TARGET split + spread-based selection: keep the candidate
+  whose labels actually vary. It rejected the reasoner's most PRECISE
+  answer ("the large door in the front of the castle", sd .053) for
+  the right reason and kept "Peach's Castle" (sd .256), unaided.
+- Distillation: 250k-param CNN, pixels -> the reasoner's score,
+  held-out skill .874, Pearson .937, 4.2 ms/vec-step for 8 envs on CPU.
+
+DOES NOT WORK (each killed with data, not opinion):
+- A POINT target from binding. A frame's position is where the agent
+  STOOD while LOOKING; it nominates a place already reached.
+- A POSITIONAL FIELD from per-frame scores. Pose-dominated: R^2 .014,
+  permutation p .03-1.00.
+- Cell-averaging to marginalise the pose out. Never beats the
+  permutation null at any cell size (p .087-.87).
+- The distilled potential AS A NAVIGATION SIGNAL. |corr(phi, position)|
+  <= .095 over 1741 frames. Prominence goes as 1/distance, so far from
+  the landmark the gradient is all camera yaw. The policy correctly
+  satisfied it by AIMING instead of walking.
+- The differential repair (regress d-phi on d-position along the
+  agent's own trajectories): pooled R^2 .0094, p .0025, n=2542 — real
+  but negligible, and dominated by ALTITUDE, not approach.
+
+### The with/without comparison (runs/v3/bridge-{corpus,a,b}/)
+Shared 20-min corpus; both arms resume the SAME checkpoint, load the
+SAME 23-savestate ring, same config, 25 min each. One term differs
+(`reward_field_weight` 0 vs 10). Metrics fixed in compare.py first.
+
+|                          |  A: no reasoner |  B: bridge |
+|--------------------------|-----------------|------------|
+| env steps / train steps  |  109272 / 1608  | 119256 / 1764 |
+| episodes                 |       96        |    112     |
+| **scene advances**       |      **0**      |   **0**    |
+| novelty cells            |      693        |    318     |
+| median radius            |      828        |    433     |
+| mean potential (own frames) |   0.044      |   0.076    |
+| frames with potential >= .35 |  2.9%       |   6.4%     |
+
+The bridge doubled its OWN construct and moved the objective not at
+all (binomial p = 1.0), while halving exploration. Ring 1, n=4 each:
+both 4/4 into the world, 0 stars, 0 scene changes; arm B moved LESS on
+fresh boots too (displacement 1308 vs 1906). NORTH STAR NOT REACHED.
+
+### The law to design against next time
+A visual-prominence potential has a usable gradient only within a
+neighbourhood of the referent whose scale is comparable to the current
+distance to it. Outside that it is an ORIENTATION signal, and an agent
+will satisfy it by aiming. Distilled prominence steers toward a
+referent already close; it does not navigate to one across the map.
+The next mechanism needs a term that pays for LOCOMOTION, or a
+referent that grows as the agent moves. Re-distilling from a corpus
+that contains close-up frames is the cheapest untested repair, and it
+is chicken-and-egg until something else gets the agent close once.
 
 ### M0 numbers (runs/v3/m0/, measured on the real emulator)
 - Throughput, headless, IN-WORLD: 378 dec/s at 1 instance, 561 total
@@ -64,7 +135,28 @@ a separate named channel opened by declared consumer
 statically proves `rl/learner/` never imports telemetry, an adapter, or
 a game. Rules 4 and 7 are test failures now, not promises.
 
-### What ran this session (runs/v3/m0loop/)
+### Generic fixes this session (both arms got all of them)
+The starting wall was mechanical, not just hard: 0 scene changes in
+30 min of practice AND 24k claim decisions, because
+1. a scene change paid nothing and truncated the episode silently —
+   now a decaying count-based bonus on the adapter's DISCRETE scene
+   channel (`reward_scene_bonus`, 1/sqrt(entries) so a doorway cannot
+   be farmed), terminating as a SUCCESS;
+2. the terminal state was unmintable (minting was guarded on `phase`,
+   which already reads LOAD on the decision the episode ended) —
+   `StepBatch.played` fixes it;
+3. a never-visited scene could not jump the mint rate limit — it now
+   does, unconditionally, and nothing else does;
+4. reach episodes started anywhere in the shared ring — the Director
+   now draws them from the entries NEAREST the target
+   (`curriculum_k`/`curriculum_fraction`);
+5. arriving at a target TERMINATED the episode, which would stop the
+   agent a stride short of the transition it was sent to; the bonus is
+   now one-shot and non-terminal and `reached_target` carries the
+   success bit to the summary.
+None of these produced a scene advance on their own either.
+
+### Earlier this session (runs/v3/m0loop/)
 First learned policy in this repo's history to control the game. No
 competence claimed — that is M1's job. The LOOP is what is proven.
 - PRACTICE, 30.03 min unattended: 14800 vec-steps, 114464 env steps,
@@ -90,17 +182,18 @@ competence claimed — that is M1's job. The LOOP is what is proven.
   was fed every tick; eye.StarRead's contract is in-world keyframes
   only, clear of recent death/transition. Gated, re-run, 0 events.
 
-### Known first tuning items for M1
+### Known tuning items (still open)
 - All 8 envs reset in lockstep (episodes start together and time out
   together), so replay data is temporally correlated and the fleet
   stalls on 8 simultaneous LOADBs. Stagger the first episode length.
-- batch_size 32 → 48 (measured above); free throughput.
-- Practice reward is dominated by the novelty bonus until a reach
-  target exists; shaping engages only once the Director proposes one
-  (~3000 vec-steps in). Reach tasks currently SHARE the explore ring,
-  so start states are not yet curriculum-placed near their target.
-- Reach targets repeat: `frontier_target` returns the ring's furthest
-  entry, so successive proposals can name the same state.
+- batch_size 32 → 48 (measured in M0); free throughput.
+- The learner, not the emulator, sets the pace: ~730 ms per train step
+  means ~0.6-1.0 train steps/s, so a 25-min arm buys only ~1600 train
+  steps. Any single-session A/B on LEARNED behaviour is low-powered;
+  say so when reporting one.
+- `nominate_every_ticks` fires once immediately however large it is
+  (`last_nominate_tick` starts at -1e9). Harmless — it just means one
+  rung exists from the start — but it is not the "off" it looks like.
 - Every practice session needs a fresh pool root; the boot-lineage
   ledger refuses to re-mint generation 0 for an instance (it would
   forge a boot identity), and a reused instance directory would carry
@@ -126,7 +219,22 @@ competence claimed — that is M1's job. The LOOP is what is proven.
   - `rings.py` savestate rings minted from the agent's own play;
     `director.py` Director v0 (Beta posteriors, 4p(1-p) frontier
     allocation, shelving with a recorded reason, durable journal).
-  - `practice.py` (ring 3), `claim.py` (ring 1), `m0.py` (substrate).
+  - `bridge.py` the reasoner boundary: `Ladder` (per-scene nominated
+    targets + scene visit counts), `FrontierNominator` (the control),
+    `GemmaNominator` (PLAN -> GROUND -> ADMIT; its point-target output
+    is REFUTED, see the header — the grounding stages are the reusable
+    part), `AsyncNominator` (the reasoner never blocks the loop).
+  - `field.py` the dense half: elicited referent -> per-frame score ->
+    a distilled `ProminencePotential` used as potential-based shaping.
+    Its header carries the full negative record; read it before
+    reviving anything positional.
+  - `experience.py` frames beside the abstract state they were in,
+    with farthest-point deck sampling.
+  - `practice.py` (ring 3), `claim.py` (ring 1), `m0.py` (substrate),
+    `distil.py` (offline: elicit -> select -> label -> distil),
+    `nominate.py` (offline point nomination, inspection only),
+    `compare.py` (the with/without scoreboard, metrics fixed in code),
+    `gemma_probe.py` (reasoner throughput + capability probe).
   - `games/sm64.py` the ONLY file that knows what SM64 is: state
     channels, star counter, scene identity, and the reset script
     (MenuPolicy v4 donor + prologue babble + reprologue guard, with a
@@ -144,14 +252,19 @@ competence claimed — that is M1's job. The LOOP is what is proven.
   director, servo2, point_live, vmhop, p1config), features/episodes/
   chunk_actions/harness, and retained trainers (atlas2, place,
   place_head, evs, odometer, overnight1, pilot2).
-- `scripts/core/tests/` — 27 golden suites + run_all.py.
+- `scripts/core/tests/` — 29 golden suites + run_all.py, including
+  static checks that no game name can appear in `rl/bridge.py`
+  or `rl/field.py`.
 - `.venv` = main env (REQUIRED for all python). `.venv-vlm26` = VLM
   runtime env.
 
 ## Data on disk (runs/ — LOCAL ONLY, never committed)
 - runs/v3/ — the v3 stack's output: m0/ (substrate + learner
   measurements), <run>/ (config, metrics.jsonl, ledger.jsonl,
-  checkpoints/, rings/, claims/, summary.json).
+  checkpoints/, rings/, claims/, experience/{frames,frames.jsonl},
+  ladder.json, potential.pt, distil.json, summary.json).
+  bridge-{corpus,a,b}/ is this session's comparison; bridge/ holds its
+  logs, gemma-probe.json and comparison.json.
 - runs/core/ (3.3G) + runs/phase1/ (8.3G): feature episodes,
   keyframes, telemetry truth logs (npz schema in episodes.py).
 - runs/phase1b/ (65M): atlas2, place-head checkpoints, landmark
