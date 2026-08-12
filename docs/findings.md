@@ -1153,6 +1153,20 @@ near-deterministic scripted corpus carries ~no goal-conditional signal.
   space.
 - Live-run discipline: standing STOP file honored by harnesses; no
   live fleet run without Asav's explicit go.
+- **`rl/compare.py --out` DEFAULTS TO `runs/v3/bridge/comparison.json`,
+  which is ANOTHER EXPERIMENT'S DIRECTORY.** Running it without `--out`
+  overwrites that file whatever arms you passed. Done accidentally on
+  2026-08-12 and it destroyed the 2026-08-11 prominence A/B's raw
+  comparison artifact. Nothing binding was lost -- that comparison's
+  full table is in this file, which is why the table is here and not
+  only in a JSON -- but the artifact is gone. ALWAYS pass `--out`, and
+  prefer a path beside the arms being compared.
+- **A `python - <<'PY'` string-replace against a repo file can silently
+  do nothing**, because the working tree is CRLF and a heredoc's search
+  string is LF. Assert the replacement happened; do not print "ok"
+  unconditionally. On 2026-08-12 this masked an edit to a RUNNING bash
+  script -- which is itself the trap two lines up -- and the only reason
+  it was harmless is that the edit never applied.
 
 ## Process lessons (why v3's process section is 10 rules)
 

@@ -15,7 +15,7 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## WHAT IS RUNNING (started 2026-08-12 11:00 local)
+## WHAT IS RUNNING (relaunched 2026-08-12 11:41 local)
 
 `runs/v3/longrun.sh` — TWO SEQUENTIAL 330-MINUTE ARMS, 8 instances,
 identical except `goal_selector`. `runs/v3/long-novelty` then
@@ -30,9 +30,19 @@ Watch it with:
 ```
 .venv/Scripts/python.exe scripts/core/rl/tripwire.py --run runs/v3/long-novelty --halt
 ```
-Kill it with `runs/v3/STOP` (honoured every 200 vec-steps). NOTE: the
-driver script deletes STOP between arms, because a kill belongs to the
-arm that earned it — to stop the WHOLE thing, kill the driver shell too.
+**TO STOP THE WHOLE THING: `touch runs/v3/ABORT`.** `runs/v3/STOP`
+stops the CURRENT arm only (a tripwire kill belongs to the arm that
+earned it, and the driver clears STOP between arms). KILLING THE SHELL
+IS NOT ENOUGH and this was paid for today: the first driver launched
+its second arm six minutes after being stopped.
+
+**The first launch (11:00) was VOIDED and its arms are kept as
+`runs/v3/voided-{novelty,reasoner}`.** An adversarial review run against
+the live arm found the comparison was not a comparison: the goal
+separation rule is source-scoped and the MINTER emits the provenance
+"novelty", so the control's frontier picks were all refused (0 frontier
+goals in 31 minutes) while the reasoner arm's would have landed. Six
+defects fixed before the relaunch; see findings.md.
 
 ### THE OPEN PROBLEM OF THE LAST SESSION IS SOLVED
 
