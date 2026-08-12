@@ -129,7 +129,8 @@ def test_hindsight_picks_a_goal_the_window_actually_reached() -> None:
     # legitimately paid one step early and the assertion below is wrong
     # about the mechanism rather than about the code.
     for slot in range(length):
-        relabeler.record(0, slot, _state(slot * 200.0))
+        relabeler.record(0, slot, _state(slot * 200.0),
+                         base_reward=-0.002)
     rows = np.arange(length, dtype=np.int64)[None, :]
     is_first = np.zeros((1, length), dtype=bool)
     is_first[0, 0] = True
@@ -155,7 +156,8 @@ def test_a_loop_is_worth_exactly_the_step_cost() -> None:
     reference = bank.add(_goal(5000.0))
     walk = list(range(8)) + list(range(8))[::-1]
     for slot, step in enumerate(walk):
-        relabeler.record(0, slot, _state(step * 100.0), goal_ref=reference)
+        relabeler.record(0, slot, _state(step * 100.0),
+                         goal_ref=reference, base_reward=-0.002)
     rows = np.arange(len(walk), dtype=np.int64)[None, :]
     is_first = np.zeros((1, len(walk)), dtype=bool)
     is_first[0, 0] = True
@@ -170,10 +172,74 @@ def test_a_loop_is_worth_exactly_the_step_cost() -> None:
 
     # And a one-way approach earns the change in potential, no more.
     for slot in range(len(walk)):
-        relabeler.record(1, slot, _state(slot * 100.0), goal_ref=reference)
+        relabeler.record(1, slot, _state(slot * 100.0),
+                         goal_ref=reference, base_reward=-0.002)
     straight = relabeler.relabel(np.array([1]), rows, is_first)
     gain = float(straight["reward"][0].sum()) + 0.002 * len(walk)
     assert abs(gain - (len(walk) - 1) * 100.0 / 100.0) < 1e-2, gain
+
+
+def test_relabelling_keeps_what_the_environment_paid() -> None:
+    """THE STAR MUST SURVIVE HINDSIGHT. Measured 2026-08-12, adversarial
+    review of the goal stack, reproduced end to end.
+
+    `_reward_series` composed a reward out of three terms -- the step
+    cost, goal shaping, and the arrival bonus -- and the learner used it
+    for EVERY sampled sequence, not only the relabelled ones. Everything
+    else the environment paid was stored in replay and then thrown away:
+    the progress counter (on this game's adapter that is the STAR, the
+    only channel the mission's objective ever fires), the death penalty,
+    the scene-discovery bonus, novelty. `is_terminal` was overwritten too,
+    so a death was neither costly nor absorbing.
+
+    An episode that took a star at step 5 (+10) and died at step 7 (-1)
+    reached the learner as eight copies of the step cost, with no
+    terminal anywhere. The cheapest behaviour under the reward it
+    actually optimised was to die immediately.
+
+    Relabelling changes what the agent was TRYING to do. It must not
+    change what happened to it.
+    """
+
+    length, star_at, death_at = 12, 5, 7
+    rows = np.arange(length, dtype=np.int64)[None, :]
+    is_first = np.zeros((1, length), dtype=bool)
+    is_first[0, 0] = True
+
+    def series(with_events: bool):
+        # Two relabellers at the SAME seed draw the same hindsight goal,
+        # so the difference between the two series is exactly the events.
+        relabeler = _relabeler(fraction=1.0)
+        for slot in range(length):
+            base, terminated = -0.002, False
+            if with_events and slot == star_at:
+                base += 10.0                   # a progress counter moved
+            if with_events and slot == death_at:
+                base -= 1.0                    # and then it died
+                terminated = True
+            relabeler.record(0, slot, _state(slot * 200.0), goal_ref=-1,
+                             base_reward=base, terminated=terminated)
+        answer = relabeler.relabel(np.array([0]), rows, is_first)
+        assert bool(answer["relabelled"][0]), "hindsight did not fire"
+        return answer
+
+    lived, happened = series(False), series(True)
+    difference = happened["reward"][0] - lived["reward"][0]
+
+    assert abs(float(difference[star_at]) - 10.0) < 1e-4, (
+        f"the star reached the learner as {float(difference[star_at]):.3f} "
+        f"instead of +10: hindsight discarded the only channel this game's "
+        f"objective ever fires")
+    assert abs(float(difference[death_at]) + 1.0) < 1e-4, (
+        f"dying reached the learner as {float(difference[death_at]):.3f} "
+        f"instead of -1: the cheapest behaviour under a reward that does "
+        f"not charge for death is to die immediately")
+    assert bool(happened["terminal"][0, death_at]), (
+        "a death is not terminal after relabelling, so the learner "
+        "bootstraps straight through it")
+    assert not bool(lived["terminal"][0, death_at]), (
+        "the control window is terminal there too; the test is not "
+        "measuring what it claims to")
 
 
 def test_cold_start_needs_no_history() -> None:
@@ -184,7 +250,8 @@ def test_cold_start_needs_no_history() -> None:
     assert relabeler.potential.learned is False
     length = 12
     for slot in range(length):
-        relabeler.record(0, slot, _state(slot * 50.0))
+        relabeler.record(0, slot, _state(slot * 50.0),
+                         base_reward=-0.002)
     rows = np.arange(length, dtype=np.int64)[None, :]
     is_first = np.zeros((1, length), dtype=bool)
     is_first[0, 0] = True

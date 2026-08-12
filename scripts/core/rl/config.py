@@ -196,6 +196,10 @@ class Config:
     # degrades to the previous state of the art rather than to nothing.
     goal_fallback_scale: float = 100.0
     goal_refresh_ticks: int = 2_000     # vec-steps between queue refreshes
+    # Vec-steps between goal-minting attempts. Deliberately NOT tied to
+    # the experience log's cadence: that log stops at `frame_log_cap`
+    # and minting must not stop with it.
+    goal_mint_every_ticks: int = 15
     # An episode refused a goal (it was standing on it) gets asked again
     # this often, since by then it has moved. Zero disables the retry and
     # leaves such an episode unshaped to its end.

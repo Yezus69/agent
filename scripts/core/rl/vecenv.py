@@ -136,6 +136,13 @@ class StepBatch:
     # is captured BEFORE any mid-episode goal swap, so it always names
     # the goal that `obs` shows and `reward` was earned against.
     goal_ref: np.ndarray = None  # type: ignore[assignment]
+    # THE GOAL'S OWN SHARE of this decision's reward. Hindsight recomputes
+    # the goal terms for a different goal, and to do that without throwing
+    # away everything else the environment paid -- the star, the death,
+    # the scene bonus, novelty -- it has to be able to SUBTRACT the old
+    # goal terms and add the new ones. Splitting the scalar here is the
+    # only place that knows the split.
+    goal_reward: np.ndarray = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.played is None:
@@ -144,6 +151,9 @@ class StepBatch:
         if self.goal_ref is None:
             object.__setattr__(self, "goal_ref",
                                np.full(len(self.obs), -1, dtype=np.int64))
+        if self.goal_reward is None:
+            object.__setattr__(self, "goal_reward",
+                               np.zeros(len(self.obs), dtype=np.float32))
 
     @property
     def n(self) -> int:
@@ -437,6 +447,7 @@ class VecEnv:
         valid = np.zeros(n, dtype=bool)
         played = np.zeros(n, dtype=bool)
         goal_ref = np.full(n, -1, dtype=np.int64)
+        goal_reward = np.zeros(n, dtype=np.float32)
         samples: list[Ring2Sample] = []
         info: list[dict] = [dict() for _ in range(n)]
 
@@ -513,7 +524,7 @@ class VecEnv:
                 goal_ref[index] = inst.goal_ref
                 self._advance_play(inst, index, frame, state, obs, reward,
                                    is_first, is_terminal, is_last, valid, info,
-                                   field[index])
+                                   field[index], goal_reward)
                 played[index] = True
                 continue
             # DONE / DEAD: the instance idles at neutral.
@@ -533,6 +544,7 @@ class VecEnv:
             info=tuple(info),
             played=played,
             goal_ref=goal_ref,
+            goal_reward=goal_reward,
         )
 
     # -- phase transitions ----------------------------------------------
@@ -697,7 +709,23 @@ class VecEnv:
         if goal is None and self.goal_provider is not None and state.valid:
             goal, goal_ref = self._split_goal(self.goal_provider(state.scene))
         inst.goals_done = set()
+        offered, goal_ref = goal, int(goal_ref)
         goal, goal_ref = self._admit(inst, goal, goal_ref, state)
+        if offered is not None and goal is None and target is not None \
+                and inst.start.goal is offered:
+            # THE GOAL WAS REFUSED, SO ITS TARGET GOES WITH IT. A goal
+            # task hands the episode both halves of one objective -- the
+            # picture and the coordinate. Refusing the picture for being
+            # somewhere the agent already stands and keeping the
+            # coordinate leaves an episode shaped toward, and paid +10 for
+            # arriving at, a place it never left -- and the Director banks
+            # a SUCCESS for a goal that was never in force.
+            target = None
+            info[index]["goal_refused"] = {
+                "episode_id": inst.episode_id,
+                "task_id": inst.start.task_id,
+                "reason": "already_satisfied_at_start",
+            }
         inst.goal = goal
         inst.goal_ref = int(goal_ref)
         inst.goal_pixels = self._goal_image(goal)
@@ -747,10 +775,17 @@ class VecEnv:
 
     def _advance_play(self, inst, index, frame, state, obs, reward, is_first,
                       is_terminal, is_last, valid, info,
-                      field: float | None = None) -> None:
+                      field: float | None = None, goal_reward=None) -> None:
         engine = self.rewards[index]
         previous = engine.previous
         outcome = engine.step(state, field)
+        # Split out the goal's own share, so hindsight can swap the goal
+        # terms without discarding the star, the death, the scene bonus
+        # and the novelty the environment paid for this same decision.
+        if goal_reward is not None:
+            goal_reward[index] = sum(
+                float(outcome.components.get(name, 0.0))
+                for name in ("goal_progress", "goal", "goal_carry"))
         crossed = (previous is not None and previous.valid and state.valid
                    and previous.scene != state.scene)
         # Counted HERE, not beside the goal swap below: arrival can land

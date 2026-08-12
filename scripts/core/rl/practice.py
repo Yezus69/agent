@@ -625,7 +625,11 @@ class PracticeSession:
                 # of how hindsight crosses the boundary: the learner keeps
                 # pixels at an address, this keeps state at the same
                 # address, and neither knows what the other holds.
-                self.relabeler.record(index, slot, states[index], goal_ref)
+                self.relabeler.record(
+                    index, slot, states[index], goal_ref,
+                    base_reward=(float(batch.reward[index])
+                                 - float(batch.goal_reward[index])),
+                    terminated=bool(batch.is_terminal[index]))
         if any_valid:
             self.play_ticks += 1
 
@@ -682,10 +686,13 @@ class PracticeSession:
             if log_frames:
                 self.experience.record(self.env.last_native_frame(index),
                                        state, self.ticks, index)
-                # A frame on disk is also a candidate GOAL: the same
-                # picture, one decision's work already done. Minting is
-                # gated on the frame being remembered so the two never
-                # disagree about what the agent was looking at.
+            # A candidate GOAL, on its OWN cadence. This used to be gated
+            # on the experience log having just written a frame, and that
+            # log stops at `frame_log_cap` (12,000) -- so goal minting
+            # stopped permanently, part-way through a long run, and no
+            # counter said why. A goal costs one downscaled image; the
+            # frame log's cap is about disk.
+            if self.ticks % int(self.config.goal_mint_every_ticks) == 0:
                 self._mint_goal(index, state, self._known_targets())
             task_id = self.director.assigned.get(index, EXPLORE_TASK)
             record = self.director.tasks.get(task_id)
@@ -693,9 +700,14 @@ class PracticeSession:
             # the Director happens to be scheduling must never decide
             # what the run's primary progress trace can see.
             self.minter.watch(state, self._known_targets())
+            # `aim`, not `target`: a GOAL task carries its objective as a
+            # Goal and its `target` is always None, so passing `target`
+            # meant a goal task could never mint an approach savestate --
+            # the reverse curriculum's ladder never got a rung for the one
+            # kind of task this session added.
             provenance = self.minter.consider(
                 index, state, self.ticks,
-                target=None if record is None else record.target)
+                target=None if record is None else record.aim)
             if provenance is None:
                 continue
             try:

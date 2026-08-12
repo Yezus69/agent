@@ -292,9 +292,9 @@ class HindsightRelabeler:
     """
 
     __slots__ = ("n_envs", "capacity", "channels", "position", "scene",
-                 "valid", "goal_ref", "potential", "spec", "bank",
-                 "fraction", "rng", "relabels", "calls", "_scene_ids",
-                 "_scene_next")
+                 "valid", "goal_ref", "base", "terminated", "potential",
+                 "spec", "bank", "fraction", "rng", "relabels", "calls",
+                 "_scene_ids", "_scene_next")
 
     def __init__(self, n_envs: int, capacity: int, channels: int,
                  potential: GoalPotential, bank: GoalBank,
@@ -310,6 +310,17 @@ class HindsightRelabeler:
         self.scene = np.zeros(shape, dtype=np.int64)
         self.valid = np.zeros(shape, dtype=bool)
         self.goal_ref = np.full(shape, -1, dtype=np.int64)
+        # WHAT THE ENVIRONMENT PAID THAT HAS NOTHING TO DO WITH THE GOAL:
+        # the progress counter (the STAR, the only channel this game's
+        # objective ever fires), the death penalty, the scene-discovery
+        # bonus, novelty, the step cost. Relabelling swaps the GOAL terms
+        # and must leave these alone. Measured 2026-08-12: without this
+        # the learner trained on a three-term goal series and a star was
+        # worth exactly zero to its reward head, while dying cost nothing
+        # and was not even terminal -- so the cheapest behaviour under the
+        # reward it actually optimised was to die immediately.
+        self.base = np.zeros(shape, dtype=np.float32)
+        self.terminated = np.zeros(shape, dtype=bool)
         self.potential = potential
         self.bank = bank
         self.spec = {"goal_bonus": float(goal_bonus),
@@ -343,8 +354,15 @@ class HindsightRelabeler:
         return ()
 
     def record(self, env_index: int, slot: int, state: GameState,
-               goal_ref: int = -1) -> None:
-        """Mirror one stored step. Called with the learner's own slot."""
+               goal_ref: int = -1, base_reward: float = 0.0,
+               terminated: bool = False) -> None:
+        """Mirror one stored step. Called with the learner's own slot.
+
+        `base_reward` is this decision's reward MINUS its goal terms, and
+        `terminated` is whether the environment ended the episode here for
+        a reason that has nothing to do with a goal. Both are what
+        relabelling must preserve.
+        """
 
         env_index, slot = int(env_index), int(slot)
         if state.valid:
@@ -353,11 +371,20 @@ class HindsightRelabeler:
             self.scene[env_index, slot] = self.scene_id(state.scene)
         self.valid[env_index, slot] = bool(state.valid)
         self.goal_ref[env_index, slot] = int(goal_ref)
+        self.base[env_index, slot] = float(base_reward)
+        self.terminated[env_index, slot] = bool(terminated)
 
     # -- reading ----------------------------------------------------------
     def _reward_series(self, positions, scene_ids, goal_position, goal_scene,
-                       is_first) -> tuple:
-        """Per-step reward and terminal for one window against one goal."""
+                       is_first, base=None, terminated=None) -> tuple:
+        """Per-step reward and terminal for one window against one goal.
+
+        Starts from what the environment ALREADY PAID minus its goal
+        terms, and adds this goal's. Anything that is not about a goal --
+        a progress counter, a death, a scene discovery, novelty, the step
+        cost -- passes through untouched, because relabelling changes what
+        the agent was TRYING to do and not what happened to it.
+        """
 
         length = positions.shape[0]
         scenes = [self.scene_tuple(int(s)) for s in scene_ids]
@@ -366,8 +393,12 @@ class HindsightRelabeler:
         scale = (self.potential.reach_scale if self.potential.learned
                  else self.potential.fallback_scale)
         phi = np.where(np.isfinite(raw), -raw / scale, np.nan)
-        reward = np.full(length, -self.spec["step_cost"], dtype=np.float32)
-        terminal = np.zeros(length, dtype=bool)
+        reward = (np.array(base, dtype=np.float32).copy() if base is not None
+                  else np.full(length, -self.spec["step_cost"],
+                               dtype=np.float32))
+        terminal = (np.array(terminated, dtype=bool).copy()
+                    if terminated is not None
+                    else np.zeros(length, dtype=bool))
         # Shaping telescopes: F_t = Phi_t - Phi_{t-1}. An episode boundary
         # inside the window is NOT a transition, so it pays nothing.
         for t in range(1, length):
@@ -450,7 +481,9 @@ class HindsightRelabeler:
                 goal_position = positions[pick]
                 goal_scene = self.scene_tuple(int(scene_ids[pick]))
             reward[b], terminal[b] = self._reward_series(
-                positions, scene_ids, goal_position, goal_scene, is_first[b])
+                positions, scene_ids, goal_position, goal_scene, is_first[b],
+                base=self.base[env, slots],
+                terminated=self.terminated[env, slots])
         return {"goal_row": goal_row, "goal_bank": goal_bank,
                 "reward": reward, "terminal": terminal,
                 "relabelled": relabelled}
