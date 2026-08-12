@@ -833,6 +833,16 @@ class VecEnv:
         closest = engine.closest_distance if engine is not None else float("inf")
         reached = bool(engine.reached_target) if engine is not None else False
         goal = getattr(engine, "goal", None) if engine is not None else None
+        # THE SUCCESS BIT MUST SURVIVE A GOAL SWAP. Measured 2026-08-12:
+        # `env.goals_reached` read 6 while every one of 14 episode
+        # summaries reported `reached_goal: false`, because arriving hands
+        # the episode the next picture and `set_goal` resets the engine's
+        # bit -- so the summary only ever describes the LAST goal, which
+        # by construction is the one that was NOT reached. The Director
+        # forms its posteriors on this bit, so every arrival was invisible
+        # to allocation. `inst.goals_done` is the episode's own record and
+        # does not reset.
+        reached_in_episode = len(getattr(inst, "goals_done", ()) or ())
         reached_goal = bool(getattr(engine, "reached_goal", False)) \
             if engine is not None else False
         goal_closest = float(getattr(engine, "closest_goal_distance",
@@ -852,8 +862,8 @@ class VecEnv:
             # its target or its GOAL (at any point in the episode, since
             # arriving no longer ends it), move a progress counter, or
             # climb into a scene it has hardly been in.
-            "success": reached or reached_goal or reason in (
-                "target", "goal", "counter", "scene_advance"),
+            "success": reached or reached_goal or reached_in_episode > 0
+            or reason in ("target", "goal", "counter", "scene_advance"),
             "reached_target": reached,
             "scene_advance": reason == "scene_advance",
             # The goal in force AT THE END -- which is not necessarily the
@@ -861,7 +871,10 @@ class VecEnv:
             # the episode the next.
             "goal_source": None if goal is None else goal.source,
             "goal_ref": int(inst.goal_ref),
-            "reached_goal": reached_goal,
+            "reached_goal": reached_goal or reached_in_episode > 0,
+            # HOW MANY goals this episode reached, not whether the last
+            # one was. Sums to `env.goals_reached` across a run.
+            "goals_reached": reached_in_episode,
             # In the adapter's STATE space, like closest_distance, so the
             # two numbers are comparable and neither depends on a learned
             # metric being right.

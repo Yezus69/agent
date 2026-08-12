@@ -525,6 +525,23 @@ def test_obs_reward_and_goal_ref_always_describe_one_goal() -> None:
         assert after == (2, 22), (
             f"the next goal never reached the policy: {after}")
         assert env.goals_set == 2
+        # AND THE SUCCESS BIT SURVIVES THE SWAP. Measured 2026-08-12:
+        # env.goals_reached read 6 while all 14 episode summaries said
+        # `reached_goal: false`, because `set_goal` resets the engine's
+        # bit and the summary only ever described the LAST goal -- which
+        # by construction is the one that was not reached. The Director
+        # allocates on this bit, so every arrival was invisible to it.
+        ended = None
+        for _ in range(60):
+            batch = env.step(None)
+            if "episode_end" in batch.info[0]:
+                ended = batch.info[0]["episode_end"]
+                break
+        assert ended is not None, "the episode never ended"
+        assert ended["goals_reached"] >= 1 and ended["reached_goal"] is True, (
+            "an episode that reached a goal and moved on reported no "
+            "success: the Director's posteriors never see the arrival")
+        assert ended["success"] is True
 
 
 def test_a_goal_you_are_standing_on_is_not_a_goal() -> None:
