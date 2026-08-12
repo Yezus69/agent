@@ -1,5 +1,4 @@
-# SM64 agent — session bootstrap (portal mechanism built, long run LIVE)
-# ONE RUN ALREADY DIED OF A SCHEDULING BUG — read the in-flight block.
+# SM64 agent — session bootstrap (portals built and CEILINGED; nothing running)
 
 ## Read first
 1. `docs/architecture-v3-2026-08-11.md` — the single source of truth:
@@ -16,118 +15,61 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## THERE IS A RUN IN FLIGHT — read this before anything else
+## NOTHING IS RUNNING. Read the ceiling before starting anything.
 
-`runs/v3/portal-2`, launched 2026-08-12 05:00 local, budget 810 min
-(13.5 h), PID in `runs/v3/portal-2/practice.pid`. 8 native instances +
-one 4090. Fresh weights, fresh ring.
+`runs/v3/STOP` is deleted; no fleet is up. Two runs happened and both
+are closed:
 
-**It replaces `portal-1`, which was stopped at 5.2 h on a diagnosis.**
-portal-1 did 17,289 train steps (10x any previous arm) and reached
-**1783 units** from the castle door against an all-time record of 5876
-— but 93% of its episodes had NO TARGET (the Director shelved the run's
-own objective at 40 minutes, under "no success in 60 attempts"), its
-`best_approach` instrument went blind with it and reported a flat 5941,
-and what the agent actually learned was to fall in the MOAT: all twelve
-of its closest states sit 964 units BELOW the door, in the water. Three
-fixes are in, each with a golden test; full numbers in findings.md.
-Do not re-derive them — read that section before changing the reward.
+- **portal-1** (5.2 h, 17,289 train steps) — 93% of its episodes had no
+  target because the Director shelved the run's own objective at 40
+  minutes; its progress instrument went blind with it; what the agent
+  actually learned was to fall in the MOAT (closest states 964 units
+  BELOW the door). Three fixes, each with a golden test.
+- **portal-2** (22.6 min, 1,214 train steps) — with the fixes, went
+  **8079 -> 235 units from the castle door**, on the castle steps
+  (y +48, not the water). Still 0 scene advances. STOPPED BY THE OWNER
+  ON A CEILING ARGUMENT, not a failure.
 
-### Monitor
-```
-tail -f runs/v3/portal-2/practice.log          # one row per 200 vec-steps
-```
-The row to watch is `approach={'portal:16-1>6-1': <d>}` — the closest
-the agent has EVER come to the castle door, in world units, now
-measured on every played decision against every known target whatever
-the Director is scheduling. It starts at 8079 (the fresh-file spawn).
-The record to beat is **1783** (portal-1, reached in the moat 964 units
-BELOW the door — so a number near 1783 at y≈-161 is the moat again, not
-progress; check `director.tasks[].best_distance` and the frame
-positions before believing it). `adv=` is the north star: scene
-advances by a learned policy, all-time record 0.
+**THE CEILING (owner's call, 2026-08-12, and it is correct).** A
+scene-transition potential is a SCENE-GRAPH CLIMBER and carries zero
+information about anything that happens INSIDE a scene. The first star
+is at the top of Bob-omb Battlefield's mountain: a long climb, then
+three grab-carry-throw cycles on King Bob-omb, then touching the star —
+**with the scene channel constant throughout.** Phi is flat there.
+And portals only exist where something already crossed: the 47 GB
+corpus has ZERO stars in 3,078,010 rows, so scene (9,1) has no portal
+out at all. Once the agent enters the level and leaves once, it mints
+a (9,1)->(6,1) portal for itself, and then the only thing the mechanism
+would ever pay it to walk toward inside the level is THE EXIT.
 
-Also watch that the objective is actually being practised — this is the
-failure that cost portal-1 five hours:
-```
-.venv/Scripts/python.exe -c "import json,collections;e=[json.loads(l) for l in open('runs/v3/portal-2/metrics.jsonl') if l.strip()];e=[r for r in e if r.get('kind')=='episode'];print(collections.Counter(r['task_id'] for r in e).most_common());print('with a target:',sum(1 for r in e if r.get('closest_distance') is not None),'of',len(e))"
-```
-If `explore` dominates, or `with a target` is a small fraction, the
-mechanism under test is switched off and the run is worthless.
-```
-.venv/Scripts/python.exe -c "import json;[print(json.dumps({k:r.get(k) for k in ('tick','wall_s','train_steps','episodes','successes','scene_advances','best_approach','mean_return','ring','novelty_cells')})) for r in map(json.loads, open('runs/v3/portal-2/metrics.jsonl')) if r.get('kind')=='progress']" | tail -20
-grep -E "SCENE ADVANCE|PORTAL observed|HALTED" runs/v3/portal-2/practice.log
-```
+So the best case of a perfect portal run still leaves the star
+unreachable. Do not spend a night on it. KEEP the portal potential as
+the INTER-SCENE term — it is a demonstrated answer to "cross a
+threshold you have a record of crossing" — and understand that the
+open problem is elsewhere.
 
-### Stop it
-```
-echo stop > runs/v3/STOP
-```
-Checked every 200 vec-steps (~20 s). It shuts down cleanly, writes the
-final checkpoint, ring, portals and `summary.json`. **DELETE
-`runs/v3/STOP` afterwards** — every v3 harness honours it.
-Hard kill if it will not die: `taskkill /F /PID <runs/v3/portal-2/practice.pid>`
-then kill survivors by name (`sm64.us.pix*`) — TaskStop does not kill
-process trees (findings.md).
+### THE OPEN PROBLEM, restated
+Dense progress WITHIN a scene, toward an objective that emits no
+telemetry event until the instant it is achieved. In this game the star
+counter is the only channel that fires, it fires once, and it fires
+after a mountain and a boss. Neither the scene channel (constant), the
+position channels (no known target — the corpus never reached one), nor
+visual prominence (refuted at range, and the summit is at range) supply
+a gradient. Anything proposed next has to say what quantity increases
+while an agent climbs a mountain it has never climbed.
 
-### Resume
-```
-.venv/Scripts/python.exe scripts/core/rl/practice.py --run portal-2 --minutes <n> \
-  --resume runs/v3/portal-2/checkpoints/latest.pt <the --set block in config.json>
-```
-The exact `--set` block is recoverable from `runs/v3/portal-2/config.json`.
-NOTE: `--resume` restores the learner, the ring, the ladder, the portal
-memory and the Director's counters — but NOT the replay buffer. Prefer
-one long run to several resumed ones.
+Named ingredients that exist and are unspent, for whoever takes it up:
+- 258,240 in-world decisions WITH pixel frames on disk, plus actions
+  and telemetry (inventory below); `agent.replay.add(...)` is public.
+- The phase2 logs carry `control` [T,3] per decision from power-on —
+  replay-to-savestate is untested and would place start states
+  anywhere a logged trajectory went.
+- Gemma's measured strengths are naming and BINDING (grounding as the
+  filter), never ranking. Unspent on within-scene structure.
+- The distilled prominence potential is valid where referent scale ~
+  distance, i.e. CLOSE. Refuted only at range.
 
-### The matched control arm — RUN THIS NEXT, sequentially
-Every improvement claim is with-vs-without at matched budget. The
-control varies ONE thing: where the target comes from. It is the direct
-successor of the arm that set the all-time record of zero.
-```
-.venv/Scripts/python.exe scripts/core/rl/practice.py --run portal-control --minutes 900 \
-  --set portal_targets=false --set nominator=frontier \
-  --set reward_progress_scale=100.0 --set reward_progress_weight=1.0 \
-  --set reward_displacement_weight=0.3 --set reward_novelty_weight=0.01 \
-  --set reward_scene_bonus=30.0 --set reward_death_penalty=5.0 \
-  --set reward_clip=100.0 --set episode_max_ticks=1200 \
-  --set spawn_start_fraction=0.25 --set ring_mint_approach_every_ticks=50 \
-  --set batch_size=48 --set checkpoint_every_ticks=4000
-```
-Both arms get all three mechanical fixes and every new primitive; only
-the referent differs, so a difference can only come from the portal.
-Then `compare.py --a runs/v3/portal-control --b runs/v3/portal-2`.
-PRIMARY metric: scene advances. SECONDARY: best approach to the door.
-
-**It cannot run concurrently.** `src/sm64rl/backend2.py` holds a named
-singleton mutex (`sm64rl-single-native-process`) per PYTHON PROCESS —
-the fleet rule from findings.md. Two 4090s are free and the CPU is at
-24%, so the only thing in the way is that lease. Lifting it is a
-substrate change and its own deliberate decision ("revisit
-deliberately, never accidentally"); it was NOT taken while an
-unattended run depended on that substrate. Until it is, a matched A/B
-costs a second night by construction. Say so in any report.
-
-### What to do when it finishes
-1. Read `summary.json`: `scene_advances`, `best_approach`,
-   `portals_from_this_run`, `director.tasks`.
-2. If `scene_advances > 0`: that is the north star, first time in this
-   program's history. Report it with the START DISTANCE of the episodes
-   that produced it (ring savestates are a curriculum) and then run
-   `claim.py --boots 20` — ring 1 is the only ring that earns a claim.
-3. If `scene_advances == 0` but `best_approach` fell well below 1783
-   AND the closest frames are near y=+803 rather than y=-161: the
-   mechanism moves the agent along the right surface but not far
-   enough; extend the run (resume) before changing anything.
-4. If the closest frames are at y≈-161 again, it is the moat: the
-   locomotion term is still out-competing the target somewhere, or the
-   potential has a reachability local minimum at the moat wall below
-   the door. Check the reward components before touching anything else.
-5. If `best_approach` is flat near 8079: the mechanism is refuted at
-   this budget. Write the number in findings.md and go to the named
-   accelerants below.
-
-## State (2026-08-12 — PORTAL MECHANISM BUILT, ONCE MIS-SCHEDULED, RELAUNCHED)
+## State (2026-08-12 — PORTALS BUILT, MEASURED, AND CEILINGED)
 
 ### The commands
 ```
@@ -145,7 +87,7 @@ Gemma: `llama-server.exe -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj>
 Green: `.venv/Scripts/python.exe scripts/core/tests/run_all.py`
 → "ALL GOLDEN TESTS PASS (30 suites)".
 
-### THE MECHANISM (this session's answer to the open question)
+### THE INTER-SCENE MECHANISM (built, measured, ceilinged — see the top)
 The previous session killed the visual-prominence potential and wrote
 the law: a visual signal at distance is an ORIENTATION signal, and an
 agent satisfies it by AIMING. The next mechanism needs a term that pays
@@ -204,7 +146,7 @@ capability claim may credit a seeded portal. The seed is an accelerant,
 not a requirement — the displacement ratchet plus novelty is the
 cold-start path, and it is untested.
 
-### Named accelerants, in order, if portal-2 under-delivers
+### Accelerants for the INTER-SCENE term (parked; the ceiling is above)
 1. **Longer.** 15 h is ~46k train steps. DreamerV3 results are 100k-1M.
 2. **Savestate seeding by replay.** The phase2 logs carry `control`
    [T,3] — the exact controller state per decision from power-on. If

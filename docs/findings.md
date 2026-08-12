@@ -393,6 +393,57 @@ arm), 977 episodes, 0 restarts, 0 censored. **0 scene advances.**
   scene could look unvisited on a later decision. Bookkeeping now runs
   first, unconditionally.
 
+### portal-2: the mechanism works, and it is aimed at the wrong thing
+
+Relaunched with the three fixes. Stopped by the owner after 22.65 min
+on a CEILING argument, not a failure. 1,214 train steps, 67 episodes,
+0 restarts.
+
+- **8079 -> 235 units from the castle door, in 22 minutes.** On the
+  right surface: the closest logged frames sit at y = +48 to +60
+  RELATIVE TO THE DOOR, i.e. on the castle steps; only 1.3% of frames
+  were at moat depth at all. portal-1 needed five hours to reach 1783
+  and did it 964 units under water. The three fixes are worth roughly a
+  factor of 8 in reach and a factor of 14 in time.
+- Still **0 scene advances** — it had not yet crossed, and 235 is
+  outside even the 150-unit target radius. Whether another hour would
+  have carried it through is UNMEASURED and now will not be.
+
+### THE CEILING, which is why this line of work stops here
+
+A scene-transition potential is a SCENE-GRAPH CLIMBER. It carries
+exactly zero information about any objective that lives INSIDE a scene,
+and the mission's objectives do:
+
+- The first star is at the top of Bob-omb Battlefield's mountain, and
+  costs a long climb, then three grab-carry-throw cycles on King
+  Bob-omb, then touching the star. **The scene channel is constant
+  through all of it.** Phi is flat. There is no gradient to follow
+  because nothing about the star is a transition.
+- **Portals only exist where something already crossed.** The seeded
+  memory has portals out of scene (16,1) and (6,1) and NOTHING out of
+  (9,1): the whole 47 GB corpus contains ZERO stars in 3,078,010 rows,
+  so no crossing past the painting was ever recorded to mine.
+- Worse than empty. Once the agent enters Bob-omb Battlefield and
+  leaves once, it observes a (9,1)->(6,1) portal FOR ITSELF, and that
+  becomes the only portal out of (9,1). The single thing the mechanism
+  would ever pay the agent to walk toward inside the level is **the way
+  out.**
+
+So the best case of a perfect portal run is: castle grounds -> castle
+-> into the painting -> stand at the bottom of the mountain with a flat
+potential and a reward pointing back at the exit. A run whose perfect
+outcome still leaves the star unreachable is not worth the machine.
+
+**What is worth keeping.** The portal potential is a correct and
+now-demonstrated answer to ONE question: how to cross a threshold you
+have a record of crossing. Keep it as the inter-scene term. The open
+problem it does not touch — and the one the mission actually hangs on —
+is DENSE PROGRESS WITHIN A SCENE toward an objective that emits no
+telemetry event until the moment it is achieved. The star counter is
+the only channel that fires, and it fires once, at the end, after a
+mountain and a boss.
+
 - **The A/B cannot be run concurrently.** `src/sm64rl/backend2.py` takes
   a named singleton mutex (`sm64rl-single-native-process`) per PYTHON
   PROCESS. Eight instances inside one process is fine; two processes is
