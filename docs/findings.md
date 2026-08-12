@@ -1090,6 +1090,27 @@ near-deterministic scripted corpus carries ~no goal-conditional signal.
   this session. Saying so is the point: the gate was "measure before
   trusting", and not trusting it satisfies the gate without the
   measurement, which is a weaker outcome and is reported as one.
+- **BUT ONE HALF OF IT IS ANSWERABLE OFFLINE AND WAS MEASURED, and the
+  answer is worse than "no goal-conditional signal".** Over all 784,002
+  logged decisions in runs/phase2/campaign:
+  - every one decodes to a legal learner action (0 rejected), so the
+    action side of prefill is unblocked;
+  - but there are **28 DISTINCT CONTROLLER TRIPLES IN THE WHOLE CORPUS
+    -- 1.40% of the 2000-action space** -- and the joint action entropy
+    is **4.25 bits of a possible 10.97**;
+  - per head: stick 17/25 categories (3.30 of 4.64 bits), A 2/2 (0.92),
+    C 2/5 (0.66), Start 2/2 (0.05), and **B 1/2 and Z 1/2 -- EXACTLY
+    ZERO BITS. THE CORPUS NEVER PRESSES B AND NEVER PRESSES Z.**
+  A world model is a map from (state, action) to next state. Prefilled
+  on this, it has NO EVIDENCE WHATEVER about two of its six action
+  heads, and on this game B is the grab/dive button -- the one the first
+  star's three grab-carry-throw cycles are made of. The risk is not that
+  the corpus teaches nothing; it is that it teaches a confident dynamics
+  model over 1.4% of the action space and says nothing about the part
+  the objective needs.
+  This is an OFFLINE number and this file's own law is that offline
+  metrics do not predict live behaviour, so it cannot stand in for the
+  ablation. It sizes the risk; it does not settle it.
 - **WHAT THE CORPUS IS DOING ON THE POLICY PATH, disclosed.** Two
   things, both DATA and both reported separately in `summary.json`:
   `ring_seeded` (64 replayed savestates the episodes start from) and
