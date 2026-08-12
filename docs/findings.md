@@ -666,6 +666,45 @@ could have produced, all fixed with golden tests:
   found nothing worth a goal". The bank holds observation-sized images.
   8 minted after the fix.
 
+### The adversarial review, and the one that would have cost the night
+
+19 agents over the new stack: four reviewers by failure class, then every
+candidate finding handed to an independent skeptic told to REFUTE it. 15
+candidates, 4 survived with reproductions. The classes were chosen from
+this file's own history -- a signal satisfied by the cheapest means, a
+blind instrument, a silent degradation to the control arm, a component
+that needs history, a boundary leak -- and three of the four survivors
+were in those classes.
+
+- **THE ENVIRONMENT'S REWARD WAS DISCARDED BEFORE TRAINING.** The
+  learner replaced `reward` and `is_terminal` wholesale for EVERY sampled
+  sequence whenever a relabeller was installed, not only for the rows
+  hindsight relabelled. The relabeller's reward knew three terms: the
+  step cost, goal shaping, the arrival bonus. Everything else was stored
+  and thrown away -- the progress counter (on this adapter that is **THE
+  STAR**, the only channel the mission's objective ever fires), the death
+  penalty, the scene bonus, novelty. Reproduced end to end: an episode
+  taking a star at step 5 (+10) and dying at step 7 (-1) was stored as
+  return +8.98 with two terminals and reached the learner as **eight
+  copies of the step cost with no terminal at all**. The cheapest
+  behaviour under the reward the learner actually optimised was to die
+  immediately. Fixed by splitting the scalar where the split is known:
+  the batch carries the goal's own share, the relabeller mirrors
+  `reward - goal_reward` and the environment's terminal, and relabelling
+  only ever swaps the goal terms. **Relabelling changes what the agent
+  was TRYING to do; it must not change what happened to it.**
+- A goal refused for being where the agent already stands left its TARGET
+  behind, so the episode was shaped toward a place it never left, paid
+  +10 for arriving, and banked a SUCCESS the Director believed.
+- Goal minting was gated on the experience log, which stops at
+  `frame_log_cap`; minting therefore stopped permanently part-way through
+  a long run, with no counter saying why.
+- A goal task could never mint an approach savestate, because the runner
+  passed `record.target` and a goal task's target is always None.
+
+The A/B arm that had already run 35 minutes to completion on the broken
+reward was deleted rather than kept.
+
 ### What a goal from a reasoner CAN and CANNOT be (state this before the A/B)
 
 The refuted operation was turning the reasoner's words into a COORDINATE:
