@@ -273,8 +273,22 @@ class GoalSetter:
                     position=row.position, scene=row.scene, source=source,
                     label=label, tick=int(row.tick))
 
-    def _far_enough(self, row: ExperienceRow, kept: Sequence[Goal]) -> bool:
-        """A new goal must differ from every goal already held.
+    #: Which goals a proposal has to differ from. SOURCE-SCOPED, and the
+    #: reason is measured: on 2026-08-12 the reasoner ran beside the
+    #: novelty minter, named four physical things, GROUND two of them to
+    #: six and three of the agent's own frames respectively, and emitted
+    #: NONE of them -- every one was inside 400 units of a goal the minter
+    #: had already banked from the same stretch of play. A reasoner that
+    #: binds successfully and proposes nothing is
+    #: indistinguishable, in the summary, from a reasoner that binds
+    #: nothing, and an A/B on the reasoner would have silently become two
+    #: control arms. A goal named by a reasoner and a goal minted from a
+    #: visit count are different objects and do not crowd each other out.
+    source_scoped_separation = True
+
+    def _far_enough(self, row: ExperienceRow, kept: Sequence[Goal],
+                    source: str = "") -> bool:
+        """A new goal must differ from every goal already held LIKE IT.
 
         Without this a refresh re-proposes the goal it proposed last
         time -- the reasoner is stable, so it names the same thing --
@@ -283,6 +297,9 @@ class GoalSetter:
         """
 
         for other in kept:
+            if (self.source_scoped_separation and source
+                    and other.source != source):
+                continue
             if tuple(other.scene) != tuple(row.scene):
                 continue
             if len(other.position) != len(row.position):
@@ -368,7 +385,7 @@ class NoveltyGoalSetter(GoalSetter):
         visits: list[int] = []
         for index in order:
             row = rows[int(index)]
-            if not self._far_enough(row, kept):
+            if not self._far_enough(row, kept, "novelty"):
                 continue
             goal = self._goal(row, "novelty",
                               "a place this run has hardly ever been")
@@ -519,7 +536,7 @@ class GemmaGoalSetter(GoalSetter):
             rows.append(record)
             for entry in record["frames"][:settings.goals_per_objective]:
                 row = entry.pop("row")
-                if not self._far_enough(row, kept):
+                if not self._far_enough(row, kept, "reasoner"):
                     entry["emitted"] = "too_close_to_a_goal_already_held"
                     continue
                 goal = self._goal(

@@ -349,6 +349,13 @@ def test_the_inverse_check_blocks_a_yes_sayer() -> None:
             "produced goals; every frame in the deck would bind")
 
 
+def _held(rows, source: str) -> tuple:
+    return tuple(
+        Goal(pixels=np.zeros((OBS, OBS, 3), dtype=np.uint8),
+             position=row.position, scene=SCENE, source=source)
+        for row in rows)
+
+
 def test_a_goal_already_held_is_not_proposed_again() -> None:
     """The reasoner is stable and names the same thing every refresh.
 
@@ -359,11 +366,36 @@ def test_a_goal_already_held_is_not_proposed_again() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         deck = build_log(Path(tmp) / "experience")
         made, _vlm, (near, _far, second) = stubbed(deck)
-        held = tuple(
-            Goal(pixels=np.zeros((OBS, OBS, 3), dtype=np.uint8),
-                 position=row.position, scene=SCENE, source="hindsight")
-            for row in (near, second))
-        assert made.propose(deck, SCENE, held, seed=2) == []
+        assert made.propose(deck, SCENE, _held((near, second), "reasoner"),
+                            seed=2) == []
+
+
+def test_separation_is_source_scoped() -> None:
+    """MEASURED 2026-08-12, in the first live run of the reasoner arm.
+
+    The reasoner ran beside the novelty minter. It recognised the game
+    unprompted, named four physical things, and GROUNDED two of them --
+    to six and to three of the agent's own frames. It emitted NONE of
+    them, because every one was inside the separation radius of a goal
+    the minter had already banked from the same stretch of play. Every
+    report said `too_close_to_a_goal_already_held`, `proposed: 0`.
+
+    A reasoner that binds successfully and proposes nothing is
+    indistinguishable, in a summary, from a reasoner that binds nothing.
+    The A/B on the reasoner would have quietly become two control arms and
+    reported a null. Goals of different kinds do not crowd each other out.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        deck = build_log(Path(tmp) / "experience")
+        made, _vlm, (near, _far, second) = stubbed(deck)
+        blocked = made.propose(deck, SCENE, _held((near, second), "novelty"),
+                               seed=2)
+        assert blocked, (
+            "goals minted by the agent's own visit counts suppressed every "
+            "goal the reasoner grounded; the reasoner arm is now a control "
+            "arm and nothing in the summary would say so")
+        assert all(goal.source == "reasoner" for goal in blocked)
 
 
 def test_novelty_is_the_control_and_shares_every_other_rule() -> None:
