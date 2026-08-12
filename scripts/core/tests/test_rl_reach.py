@@ -162,7 +162,8 @@ def test_the_moat() -> None:
                           np.zeros(400, dtype=np.int64))
     metric = ReachMetric(ReachSpec(
         channels=2, horizon=80.0, latent_k=8, latent_d=8, units=128, layers=2,
-        fourier_features=16, fourier_scales=(0.5, 1.0, 2.0, 4.0), seed=1))
+        fourier_features=16, fourier_scales=(0.5, 1.0, 2.0, 4.0), seed=1,
+        ready_after_steps=1000))
     metric.scenes.add((0,))
     metric.fit_inputs(store)
     for _ in range(1500):
@@ -190,6 +191,41 @@ def test_the_moat() -> None:
     assert 0.1 <= float(local.mean()) <= 3.0, float(local.mean())
 
 
+def test_the_dual_multiplier_cannot_run_away() -> None:
+    """A metric that gets WORSE the longer it trains is a runaway dual.
+
+    Measured 2026-08-12 on 3.2M decisions with the tolerance at 0.01: the
+    constraint was never satisfiable, so dual ascent raised the price of
+    violating it every step and never lowered it. Between 6k and 48k
+    steps the multiplier climbed 58 -> 299 while the mean random-pair
+    distance FELL 544 -> 329 and the mean one-decision distance fell 1.06
+    -> 0.59. The penalty had eaten the objective. A live run trains this
+    metric for hours, so the ceiling is not optional.
+    """
+
+    rng = np.random.default_rng(5)
+    store = TransitionStore(channels=2)
+    for _ in range(8):
+        store.add_segment(rng.normal(size=(200, 2)).astype(np.float32) * 50.0,
+                          np.zeros(200, dtype=np.int64))
+    # An IMPOSSIBLE tolerance on purpose: random noise has no one-decision
+    # structure, so the constraint can never be met and the dual will push.
+    metric = ReachMetric(ReachSpec(
+        channels=2, units=32, layers=2, latent_k=4, latent_d=4,
+        fourier_features=4, constraint_tolerance=0.0, lagrange_lr=0.5,
+        lagrange_max=10.0))
+    metric.scenes.add((0,))
+    metric.fit_inputs(store)
+    seen = []
+    for _ in range(400):
+        seen.append(metric.train_step(store, 64, rng)["reach_lambda"])
+    assert max(seen) <= 10.0 + 1e-3, (
+        f"the multiplier reached {max(seen):.1f} against a ceiling of 10: "
+        f"an unachievable tolerance can squeeze the metric to nothing over "
+        f"a long run")
+    assert seen[-1] >= seen[0], "the dual is not responding to violation"
+
+
 def test_save_and_load_round_trip(tmp=None) -> None:
     import tempfile
 
@@ -198,9 +234,10 @@ def test_save_and_load_round_trip(tmp=None) -> None:
     store.add_segment(rng.normal(size=(64, 3)).astype(np.float32),
                       np.zeros(64, dtype=np.int64))
     metric = ReachMetric(ReachSpec(channels=3, units=64, layers=2,
-                                   fourier_features=8))
+                                   fourier_features=8, ready_after_steps=5))
     metric.scenes.add((16, 1))
     metric.fit_inputs(store)
+    assert metric.ready is False, "ready before the step floor is reached"
     for _ in range(5):
         metric.train_step(store, 32, rng)
     probe = rng.normal(size=(8, 3))

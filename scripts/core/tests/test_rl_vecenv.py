@@ -4,6 +4,14 @@ The real fleet is native processes; this drives the same code with a
 scripted pool so every branch that is rare live -- a process restart
 mid-episode, a savestate restore, a reset script that fails -- is
 exercised every time the suite runs.
+
+This module is also where a GOAL is split in two and sent opposite ways:
+the PIXELS ride inside `PolicyObservation` (the only reason a goal is
+legal in ring 1 at all) and the ring-2 STATE goes to the reward engine.
+Nothing downstream can put them back together, so keeping them consistent
+is this module's job and the goal tests below are all one law: the
+observation, the reward and the `goal_ref` reported for one decision
+describe ONE goal.
 """
 
 from __future__ import annotations
@@ -22,6 +30,7 @@ import numpy as np  # noqa: E402
 
 from rl.adapter import GameState  # noqa: E402
 from rl.config import Config  # noqa: E402
+from rl.goals import Goal, GoalPotential  # noqa: E402
 from rl.ring2 import PolicyObservation, Ring2Error  # noqa: E402
 from rl.vecenv import (  # noqa: E402
     PHASE_ANCHOR, PHASE_DEAD, PHASE_DONE, PHASE_LOAD, PHASE_PLAY,
@@ -175,7 +184,8 @@ class FakeReset:
 
 
 def build(script, *, n_envs=2, episode_source="savestate",
-          start_provider=None, max_episode_ticks=6, root=None, **overrides):
+          start_provider=None, goal_provider=None, goal_potential=None,
+          max_episode_ticks=6, root=None, **overrides):
     config = Config(n_envs=n_envs, obs_size=32, reward_step_cost=0.0,
                     reward_novelty_weight=0.0, **overrides)
     pools = {}
@@ -188,8 +198,25 @@ def build(script, *, n_envs=2, episode_source="savestate",
     env = VecEnv(config, ScriptAdapter(config), root=Path(root),
                  n_envs=n_envs, episode_source=episode_source,
                  start_provider=start_provider,
+                 goal_provider=goal_provider, goal_potential=goal_potential,
                  max_episode_ticks=max_episode_ticks, pool_factory=factory)
     return env, pools
+
+
+def euclidean() -> GoalPotential:
+    """The no-metric goal potential -- the portal potential, exactly."""
+
+    return GoalPotential(None, fallback_scale=100.0)
+
+
+def a_goal(x, *, scene=SCENE, size=32, fill=0, source="hindsight",
+           label="") -> Goal:
+    """`fill` makes a goal's picture identifiable once it is inside an
+    observation, which is how the swap tests below tell two apart."""
+
+    return Goal(pixels=np.full((size, size, 3), fill, dtype=np.uint8),
+                position=(x, 0.0, 0.0), scene=scene, source=source,
+                label=label)
 
 
 def in_world(step, index):
@@ -398,6 +425,266 @@ def test_reaching_the_target_is_carried_into_the_episode_summary() -> None:
         assert ended["task_id"] == "reach-01"
         assert ended["closest_distance"] is not None
         assert ended["closest_distance"] < 1.0
+
+
+# ---------------------------------------------------------------------
+# GOALS across the seam. See the module header: one decision, one goal.
+# ---------------------------------------------------------------------
+def test_a_goal_arrives_as_a_picture_and_leaves_as_a_success_bit() -> None:
+    """The two halves of a goal, end to end through one episode.
+
+    The picture is resized HERE if it came from a differently sized
+    corpus -- allowing it to raise inside PolicyObservation instead would
+    take the whole fleet down one decision into an episode, for something
+    a resize answers. The state half becomes `reached_goal`, which is the
+    only thing the Director's posterior can read.
+    """
+
+    def script(step, index):
+        if step < 2:
+            return FakeTelem(level=1)
+        if step >= 6:
+            return FakeTelem(level=16, x=90.0)
+        return FakeTelem(level=16, x=0.0)
+
+    goal = a_goal(90.0, size=64, fill=7, label="the ledge")
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _pools = build(
+            script, n_envs=1, max_episode_ticks=8, root=tmp,
+            goal_potential=euclidean(), goal_reached_radius=15.0,
+            start_provider=lambda index: EpisodeStart(
+                payload=b"s", task_id="goal-01", ring_id="r1",
+                goal=goal, goal_ref=3))
+        env.start()
+        begun = ended = shown = None
+        for _ in range(14):
+            batch = env.step(None)
+            if "episode_begin" in batch.info[0] and begun is None:
+                begun = batch.info[0]["episode_begin"]
+            if "episode_end" in batch.info[0] and ended is None:
+                ended = batch.info[0]["episode_end"]
+            if batch.obs[0] is not None and batch.obs[0].has_goal:
+                shown = batch.obs[0].goal
+                assert batch.goal_ref[0] == 3, batch.goal_ref
+
+        assert begun is not None and begun["goal"] == "hindsight"
+        assert begun["goal_ref"] == 3 and begun["goal_label"] == "the ledge"
+        assert begun["goal_scene_mismatch"] is False
+        assert shown is not None and shown.shape == (32, 32, 3), (
+            "a 64px goal was handed to the policy unresized; a bank minted "
+            "at another observation size would kill the fleet on episode 1")
+        assert int(shown[0, 0, 0]) == 7, "the goal image was not the goal's"
+        assert ended is not None, "the episode never ended"
+        assert ended["reached_goal"] is True and ended["success"] is True, (
+            "the goal was reached and the episode reported a failure: the "
+            "Director forms its posteriors on exactly this bit")
+        assert ended["goal_source"] == "hindsight" and ended["goal_ref"] == 3
+        assert ended["closest_goal_distance"] < 1.0
+        assert env.goals_reached == 1
+
+
+def test_obs_reward_and_goal_ref_always_describe_one_goal() -> None:
+    """Arriving hands the episode the next picture -- but only AFTER this
+    decision's observation has been built.
+
+    Swapping first would store "here is goal B" beside "you were paid for
+    arriving at A". That is the learner being told a straight lie about
+    what it was rewarded for, in the one place hindsight cannot repair it.
+    """
+
+    first, second = a_goal(90.0, fill=11), a_goal(100_000.0, fill=22)
+    handed: list = []
+
+    def provider(scene):
+        handed.append(tuple(int(v) for v in scene))
+        return (first, 1) if len(handed) == 1 else (second, 2)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _pools = build(in_world, n_envs=1, max_episode_ticks=50, root=tmp,
+                            goal_provider=provider, goal_potential=euclidean(),
+                            goal_reached_radius=15.0)
+        env.start()
+        swap = after = None
+        for _ in range(12):
+            batch = env.step(None)
+            observation = batch.obs[0]
+            conditioned = observation is not None and observation.has_goal
+            seen = ((int(batch.goal_ref[0]), int(observation.goal[0, 0, 0]))
+                    if conditioned else None)
+            if swap is not None and after is None and conditioned:
+                after = seen
+            if "goal_set" in batch.info[0] and swap is None:
+                swap = (seen, batch.info[0]["goal_set"])
+
+        assert handed, "the goal provider was never consulted"
+        assert swap is not None, "arriving at a goal never produced the next"
+        assert swap[1]["reason"] == "reached"
+        assert swap[0] == (1, 11), (
+            f"the decision PAID for arriving at goal 1 was stored showing "
+            f"{swap[0]} instead of (ref 1, picture 11)")
+        assert after == (2, 22), (
+            f"the next goal never reached the policy: {after}")
+        assert env.goals_set == 2
+
+
+def test_a_goal_you_are_standing_on_is_not_a_goal() -> None:
+    """MEASURED 2026-08-12, in the first live smoke of the goal loop.
+
+    The Director offered a goal minted from the agent's own recent
+    position, the agent was already inside the arrival radius, the bonus
+    fired on the decision the goal was set, the provider was asked again,
+    and the episode farmed +10 per decision: 1409 arrivals in 1508
+    decisions and a mean episode return of 1691. Refusing a satisfied
+    goal, and refusing to re-offer one this episode has already been paid
+    for, took the same run's mean return to 4.29.
+
+    A goal must be something still to DO. Both refusals are counted, so a
+    goal source that only ever proposes the present is visible rather than
+    silently producing a busy-looking queue with no objectives in it.
+    """
+
+    here = a_goal(20.0, fill=3)
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _pools = build(
+            in_world, n_envs=1, max_episode_ticks=50, root=tmp,
+            goal_potential=euclidean(), goal_reached_radius=150.0,
+            goal_retry_ticks=0,
+            start_provider=lambda index: EpisodeStart(
+                payload=b"s", goal=here, goal_ref=1))
+        env.start()
+        for _ in range(10):
+            batch = env.step(None)
+            if batch.obs[0] is not None:
+                assert not batch.obs[0].has_goal, (
+                    "the policy was shown a picture of where it is already "
+                    "standing, and the reward paid it for arriving")
+                assert int(batch.goal_ref[0]) == -1
+        assert env.goals_refused_satisfied >= 1
+        assert env.goals_set == 0 and env.goals_reached == 0
+
+
+def test_a_goal_in_another_room_is_kept_and_reported_unshapeable() -> None:
+    """A goal is not cancelled by being somewhere else.
+
+    It is a picture the policy is asked to bring about, and a learned
+    reachability metric measures across scenes on purpose -- so dropping
+    it would delete the only objectives worth having. What must not
+    survive is the SILENCE: with no metric the potential is flat, and a
+    run that spends an hour on an unshapeable goal has to be visible
+    doing it.
+    """
+
+    elsewhere = a_goal(0.0, scene=(6, 1), source="reasoner")
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _pools = build(
+            in_world, n_envs=1, max_episode_ticks=50, root=tmp,
+            goal_potential=euclidean(),
+            start_provider=lambda index: EpisodeStart(
+                payload=b"s", goal=elsewhere, goal_ref=5))
+        env.start()
+        noted = None
+        for _ in range(8):
+            batch = env.step(None)
+            if "goal_scene_mismatch" in batch.info[0] and noted is None:
+                noted = batch.info[0]["goal_scene_mismatch"]
+            if batch.obs[0] is not None and batch.is_first[0]:
+                assert batch.obs[0].has_goal, (
+                    "a goal in another room was dropped on the way to the "
+                    "policy: nothing shown, nothing paid, nothing logged")
+        assert noted is not None and noted["shapeable"] is False
+        assert env.goal_scene_mismatches == 1
+        assert env.instances[0].goal is elsewhere
+
+
+def test_an_arrival_that_ends_the_episode_is_still_counted() -> None:
+    """Arrival can land on the same decision as the death that ends it.
+
+    Counting it beside the goal SWAP would lose exactly those: a
+    terminal decision returns before the swap is reached, so a run's
+    goals_reached would silently under-count the episodes that ended on
+    the thing they were sent to do.
+    """
+
+    def script(step, index):
+        if step < 2:
+            return FakeTelem(level=1)
+        if step == 7:
+            return FakeTelem(level=16, x=90.0, death=True)
+        return FakeTelem(level=16, x=1000.0)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _pools = build(
+            script, n_envs=1, max_episode_ticks=50, root=tmp,
+            goal_potential=euclidean(),
+            goal_provider=lambda scene: (a_goal(90.0), 2),
+            start_provider=lambda index: EpisodeStart(
+                payload=b"s", goal=a_goal(90.0), goal_ref=2))
+        env.start()
+        ended = None
+        for _ in range(12):
+            batch = env.step(None)
+            if "episode_end" in batch.info[0] and ended is None:
+                ended = batch.info[0]["episode_end"]
+        assert ended is not None and ended["reason"] == "death"
+        assert ended["reached_goal"] is True and ended["success"] is True, (
+            "an episode that reached its goal and then died was scored as a "
+            "plain failure")
+        assert env.goals_reached == 1, (
+            f"the run counted {env.goals_reached} arrivals, not 1: a goal "
+            f"reached on the decision that ended the episode is invisible")
+
+
+def test_the_claim_path_carries_a_goal_out_of_the_boot_anchor() -> None:
+    """Ring 1: one episode, no savestate ever loaded, straight out of
+    power-on. Its episode begins on a DIFFERENT line of the phase machine
+    from practice's, and a goal has to reach the policy on that line too
+    or a claim is made by an unconditioned agent.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env, pools = build(
+            in_world, n_envs=1, episode_source="single", max_episode_ticks=50,
+            root=tmp, goal_potential=euclidean(),
+            goal_provider=lambda scene: (a_goal(1e6, source="claim"), 0))
+        env.start()
+        conditioned = 0
+        for _ in range(8):
+            batch = env.step(None)
+            if batch.obs[0] is not None and batch.obs[0].has_goal:
+                conditioned += 1
+                assert batch.goal_ref[0] == 0, batch.goal_ref
+        assert conditioned >= 3, (
+            f"only {conditioned} claim decisions carried the goal picture; a "
+            f"claim made unconditioned is not a claim about this policy")
+        assert not pools["pool"].loads, "a claim run loaded a savestate"
+
+
+def test_without_goals_this_is_exactly_the_pre_goal_env() -> None:
+    """What makes a with/without comparison attributable.
+
+    No potential and no provider: every observation carries None where
+    the goal image would be, and every goal_ref is -1. If either leaks a
+    value here, the goal arm differs from its control in two ways and
+    neither number means anything.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _pools = build(in_world, n_envs=1, max_episode_ticks=50, root=tmp)
+        env.start()
+        looked = 0
+        for _ in range(10):
+            batch = env.step(None)
+            for observation in batch.obs:
+                if observation is not None:
+                    looked += 1
+                    assert observation.goal is None, (
+                        "a goal image reached the policy in an arm that has "
+                        "no goals in it")
+            assert (batch.goal_ref == -1).all(), (
+                f"goal_ref {batch.goal_ref} in a run with no goal bank; the "
+                f"learner would relabel against an index that means nothing")
+        assert looked >= 3, "the env never produced an observation to check"
+        assert env.goals_set == 0 and env.goals_reached == 0
 
 
 if __name__ == "__main__":

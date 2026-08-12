@@ -247,11 +247,32 @@ class ReachSpec:
     # The local constraint's tolerance and the dual step. QRL's
     # constrained form: maximise the spread subject to
     # E[relu(d(s,s') - 1)^2] <= tolerance.
-    constraint_tolerance: float = 0.01
+    #
+    # THE TOLERANCE MUST BE ACHIEVABLE. Measured 2026-08-12 on 3.2M
+    # decisions: at 0.01 the constraint is never met, so dual ascent
+    # raises the multiplier every single step and never lowers it. Past
+    # ~30k steps the penalty dominates the objective and the metric
+    # SHRINKS -- mean random-pair distance fell 544 -> 329 and the mean
+    # one-decision distance fell 1.06 -> 0.59 between 6k and 48k steps,
+    # while the multiplier climbed 58 -> 299. A metric that gets worse the
+    # longer it trains is a runaway dual, not a modelling failure, and the
+    # symptom to watch for live is `reach_lambda` rising without bound.
+    constraint_tolerance: float = 0.25
     lagrange_lr: float = 0.01
     lagrange_init: float = 1.0
+    # A ceiling on the price of violating the constraint. Belt and braces
+    # for the runaway above: even a mis-set tolerance can then only bias
+    # the scale, never collapse the metric over a long run.
+    lagrange_max: float = 100.0
     lr: float = 3e-4
     weight_decay: float = 0.0
+    # Steps before the metric will call itself READY. Measured
+    # 2026-08-12 in the first live smoke: `ready` flipped True after ONE
+    # train step, and the goal potential immediately swapped rulers --
+    # world units for decisions -- on a network whose mean one-decision
+    # distance was 0.10. An untrained metric that says it is ready is
+    # worse than no metric, because the caller stops falling back.
+    ready_after_steps: int = 2_000
     seed: int = 0
 
     def to_dict(self) -> dict:
@@ -548,7 +569,8 @@ class ReachMetric:
         reports False.
         """
 
-        return self.fitted and self.train_steps > 0
+        return self.fitted and self.train_steps >= int(
+            getattr(self.spec, "ready_after_steps", 1))
 
     # -- encoding --------------------------------------------------------
     def _tensors(self, positions, scenes) -> tuple:
@@ -602,6 +624,7 @@ class ReachMetric:
 
         local = self.net.distance(*transition_from, *transition_to)
         spread = self.net.distance(*pair_from, *pair_to)
+        ceiling = float(getattr(self.spec, "lagrange_max", 100.0))
 
         # The maximisation, made bounded: -softplus(horizon - d) rises
         # with d and saturates at zero once d is well past the horizon, so
@@ -611,18 +634,23 @@ class ReachMetric:
         violation = torch.clamp(local - STEP_COST, min=0.0).pow(2).mean()
         multiplier = torch.nn.functional.softplus(self.lagrange)
         tolerance = float(self.spec.constraint_tolerance)
+        priced = torch.clamp(multiplier, max=ceiling)
 
-        loss = -objective + multiplier.detach() * (violation - tolerance)
+        loss = -objective + priced.detach() * (violation - tolerance)
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
         self.optimizer.step()
 
         # Dual ASCENT on the multiplier: a violated constraint raises the
-        # price of violating it next step.
+        # price of violating it next step. Capped, because an unachievable
+        # tolerance would otherwise raise it forever (see ReachSpec).
         dual_loss = -multiplier * (violation.detach() - tolerance)
         self.lagrange_optimizer.zero_grad(set_to_none=True)
         dual_loss.backward()
         self.lagrange_optimizer.step()
+        with torch.no_grad():
+            cap = float(np.log(np.expm1(ceiling))) if ceiling < 60 else ceiling
+            self.lagrange.clamp_(max=cap)
 
         self.train_steps += 1
         return {
@@ -630,7 +658,10 @@ class ReachMetric:
             "reach_spread": float(spread.mean().detach()),
             "reach_local": float(local.mean().detach()),
             "reach_violation": float(violation.detach()),
-            "reach_lambda": float(multiplier.detach()),
+            # The runaway tripwire. If this sits at the ceiling while
+            # `reach_spread` falls, the tolerance is unachievable and the
+            # metric is being squeezed rather than learned.
+            "reach_lambda": float(priced.detach()),
             "reach_steps": self.train_steps,
         }
 

@@ -196,6 +196,10 @@ class Config:
     # degrades to the previous state of the art rather than to nothing.
     goal_fallback_scale: float = 100.0
     goal_refresh_ticks: int = 2_000     # vec-steps between queue refreshes
+    # An episode refused a goal (it was standing on it) gets asked again
+    # this often, since by then it has moved. Zero disables the retry and
+    # leaves such an episode unshaped to its end.
+    goal_retry_ticks: int = 60
     goal_min_separation: float = 400.0  # a new goal must differ by this much
     # THE ONE VARIED COMPONENT of the goal A/B: who picks which goal the
     # Director funds next. "novelty" is the control (the agent's own

@@ -50,7 +50,7 @@ from rl.portals import PortalMemory, continuous_tail  # noqa: E402
 from rl.reach import ReachMetric, ReachSpec, TransitionStore  # noqa: E402
 from rl.reward import NoveltyCounts, SceneCounts, distance  # noqa: E402
 from rl.rings import GoalMinter, RingEntry, RingMinter  # noqa: E402
-from rl.vecenv import VecEnv  # noqa: E402
+from rl.vecenv import VecEnv, downscale  # noqa: E402
 
 
 def log(message: str) -> None:
@@ -304,9 +304,17 @@ class PracticeSession:
     def _mint_goal(self, index: int, state, targets) -> None:
         """A state the agent is standing in, worth pursuing again later."""
 
+        native = self.env.last_native_frame(index)
+        # The bank holds OBSERVATION-sized images, because the policy is
+        # shown a goal beside its own view and the two must be the same
+        # kind of picture. The evaluator-side capture is native 240x320,
+        # so it is downscaled here. The first live smoke minted zero goals
+        # and counted 29 `rejected_frame` for exactly this.
         minted = self.goal_minter.mint(
-            state, self.env.last_native_frame(index), self.ticks,
-            targets=targets)
+            state,
+            None if native is None else downscale(native,
+                                                  int(self.config.obs_size)),
+            self.ticks, targets=targets)
         if minted is None:
             return
         ref, goal = minted
@@ -810,6 +818,8 @@ class PracticeSession:
             "goals_live": len(self.director.live_goals()),
             "goals_set": self.env.goals_set,
             "goals_reached": self.env.goals_reached,
+            "goals_refused": (self.env.goals_refused_satisfied
+                              + self.env.goals_refused_done),
             "goal_relabels": self.relabeler.relabels,
             "reach_ready": bool(self.goal_potential.learned),
             **{k: v for k, v in self.reach_metrics.items()},
@@ -910,6 +920,8 @@ class PracticeSession:
             "goals_proposed": self.goal_setter.meta(),
             "goals_set": self.env.goals_set,
             "goals_reached": self.env.goals_reached,
+            "goals_refused_satisfied": self.env.goals_refused_satisfied,
+            "goals_refused_done": self.env.goals_refused_done,
             "goal_scene_mismatches": self.env.goal_scene_mismatches,
             "hindsight": self.relabeler.report(),
             "reach": (None if self.reach is None else {

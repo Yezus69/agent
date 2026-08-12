@@ -3,6 +3,14 @@
 Rule 3 lives here: every target and every start state must trace to the
 agent's own experience. The provenance checks below are what stop a
 hand-typed coordinate from ever becoming a practice target.
+
+`GoalMinter` is the same rule for the place an episode is SENT to rather
+than started from, and it is bounded differently on purpose. A savestate
+is rate limited in TIME because a SAVEB stalls the whole fleet; a goal
+costs one downscaled frame, so the thing that can go wrong is not cost
+but REDUNDANCY -- a 512-slot bank holding 512 views of one spot is a
+queue with one entry in it, and the Director would fund the same episode
+forever. The separation checks below are that bound.
 """
 
 from __future__ import annotations
@@ -21,10 +29,12 @@ import numpy as np  # noqa: E402
 from rl.adapter import GameState  # noqa: E402
 from rl.config import Config  # noqa: E402
 from rl.director import EXPLORE_TASK, Director  # noqa: E402
+from rl.goals import GoalBank  # noqa: E402
 from rl.rings import (  # noqa: E402
-    RingEntry, RingMinter, SavestateRing, frontier_target)
+    GoalMinter, RingEntry, RingMinter, SavestateRing, frontier_target)
 
 SCENE = (16, 1)
+GOAL_SIZE = 8
 
 
 def state(x, y=0.0, z=0.0, *, in_world=True, valid=True, frozen=False,
@@ -38,6 +48,10 @@ def entry(x, source="novel", tick=0) -> RingEntry:
     return RingEntry(payload=f"p{x}".encode(), position=(x, 0.0, 0.0),
                      scene=SCENE, counters=(0,), source=source,
                      minted_at=tick)
+
+
+def frame(value=7) -> np.ndarray:
+    return np.full((GOAL_SIZE, GOAL_SIZE, 3), value, dtype=np.uint8)
 
 
 def test_ring_bounds_and_sampling() -> None:
@@ -121,6 +135,107 @@ def test_frontier_target_traces_to_experience() -> None:
     assert target.source.startswith("ring:explore:novel@")
     assert frontier_target(SavestateRing("e", 4), (0.0, 0.0, 0.0)) is None
     assert frontier_target(ring, None) is None
+
+
+def test_a_goal_minter_needs_nothing_to_exist_first() -> None:
+    """Tick 0, empty bank, no targets, no portals: still a goal.
+
+    That is the whole situation on a second game, and a minter that
+    needed a corpus, a nomination or a savestate to exist first would
+    hand the Director an empty queue on exactly the run that most needs
+    one.
+    """
+
+    bank = GoalBank(GOAL_SIZE, capacity=16)
+    minter = GoalMinter(bank, cell=200.0, min_separation=400.0)
+    minted = minter.mint(state(0.0), frame(3), tick=0)
+    assert minted is not None, (
+        "the first in-world decision minted no goal; with an empty bank and "
+        "nothing nominated the run then has nothing to chase at all")
+    index, goal = minted
+    assert (index, goal.source, goal.tick) == (0, "novelty", 0)
+    assert goal.position == (0.0, 0.0, 0.0) and goal.scene == SCENE
+
+    # The batch's frame buffer is reused decision after decision, so a
+    # goal that merely referenced it would quietly become a picture of
+    # wherever the agent is standing NOW.
+    live = frame(1)
+    minter.mint(state(5000.0), live, tick=1)
+    live[:] = 250
+    assert int(bank.goals[-1].pixels[0, 0, 0]) == 1, (
+        "the bank aliases the live frame: every goal in it is a picture of "
+        "the present, and the policy is sent where it already is")
+
+
+def test_the_goal_bound_is_geometric_and_measured_per_scene() -> None:
+    """Redundancy, not cost, is what a goal bank has to be protected from."""
+
+    bank = GoalBank(GOAL_SIZE, capacity=16)
+    minter = GoalMinter(bank, cell=200.0, min_separation=400.0)
+    assert minter.mint(state(0.0), frame(), 0) is not None
+    assert minter.mint(state(300.0), frame(), 1) is None, (
+        "a goal 300 units from a banked one entered a bank whose separation "
+        "is 400: nothing bounds the queue and it fills with one spot")
+    assert minter.rejected_separation == 1
+    assert minter.mint(state(900.0), frame(), 2) is not None
+    # Two scenes are not two views of one coordinate frame, so a
+    # cross-scene distance is not a statement about duplication.
+    assert minter.mint(state(0.0, scene=(6, 1)), frame(), 3) is not None, (
+        "a newly discovered scene inherited the saturation of the room "
+        "behind it and can never mint a goal of its own")
+    assert len(bank) == 3
+
+
+def test_the_first_sighting_of_a_target_is_not_a_record_approach() -> None:
+    """A frontier goal means CLOSER THAN THIS RUN HAS EVER BEEN.
+
+    With no record to beat, the first decision after every nomination
+    would be labelled "frontier" -- and a provenance that fires on
+    arrival rather than on progress makes the bank's own report of where
+    its goals came from meaningless.
+    """
+
+    from rl.reward import Target
+
+    bank = GoalBank(GOAL_SIZE, capacity=16)
+    minter = GoalMinter(bank, cell=200.0, min_separation=10.0)
+    door = Target((0.0, 0.0, 0.0), SCENE, "portal:16-1>6-1")
+    away = Target((0.0, 0.0, 0.0), (6, 1), "portal:6-1>9-1")
+
+    _, goal = minter.mint(state(8000.0), frame(), 0, targets=[door, away])
+    assert goal.source == "novelty", (
+        "the first sighting of a target was called a record approach")
+    assert abs(minter.best["portal:16-1>6-1"] - 8000.0) < 1e-6
+    assert "portal:6-1>9-1" not in minter.best     # another scene entirely
+    # 1000 units closer than the run has ever been.
+    _, goal = minter.mint(state(7000.0), frame(), 1, targets=[door])
+    assert goal.source == "frontier"
+    assert minter.mint(state(7000.0), frame(), 2, targets=[door]) is None
+    # Same cell, no new record -- but a savestate was minted here, and a
+    # state worth 6.6 MB is worth 27 KB.
+    _, goal = minter.mint(state(7100.0), frame(), 3, targets=[door],
+                          ring_provenance="approach:reach-16-1")
+    assert goal.source == "ring"
+    assert minter.by_source == {"novelty": 1, "frontier": 1, "ring": 1}, (
+        "the trigger that fired is not the one recorded, so the queue can no "
+        "longer say what kind of evidence produced it")
+
+
+def test_a_frame_that_never_arrived_is_a_wiring_fault_not_an_empty_queue() -> None:
+    bank = GoalBank(GOAL_SIZE, capacity=16)
+    minter = GoalMinter(bank, cell=200.0, min_separation=400.0)
+    for junk in (state(0.0, in_world=False), GameState.invalid(),
+                 state(0.0, frozen=True)):
+        assert minter.mint(junk, frame(), 0) is None
+    assert minter.considered == 0, (
+        "a state the agent was not standing in was counted as a decision "
+        "the minter had a chance at")
+    assert minter.mint(state(0.0), np.zeros((4, 4, 3), np.uint8), 0) is None
+    assert minter.mint(state(9000.0), None, 1) is None
+    assert minter.rejected_frame == 2 and not len(bank), (
+        "a wrong-sized or missing frame is a WIRING fault; counted "
+        "separately it cannot be read as 'the agent found nothing worth a "
+        "goal', which is the same number and a completely different fact")
 
 
 def director(tmp: Path, **kwargs) -> Director:

@@ -173,6 +173,13 @@ class _Instance:
     goal: Goal | None = None
     goal_ref: int = -1
     goal_pixels: np.ndarray | None = None
+    # Goal refs this EPISODE has already been paid for. Measured
+    # 2026-08-12 in the first live smoke: without it, the provider offers
+    # a goal the agent is already standing on, the arrival bonus fires on
+    # the same decision, the provider is asked again, and the episode
+    # farms +10 per decision. 1409 arrivals in 1508 decisions, mean
+    # episode return 1691. A goal is worth its bonus ONCE per episode.
+    goals_done: set = field(default_factory=set)
     # Full-resolution capture, kept for EVALUATOR-side pixel instruments
     # (Eye, HUD readers). Never handed to the policy: PolicyObservation
     # is the only thing a policy is given, and it holds the downscaled
@@ -279,6 +286,13 @@ class VecEnv:
         self.goals_set = 0
         self.goals_reached = 0
         self.goal_scene_mismatches = 0
+        # The two refusal counters. If `goals_refused_satisfied` dominates
+        # `goals_set`, the goal source is proposing places the agent is
+        # already standing and the run has no objectives, however busy the
+        # queue looks.
+        self.goals_refused_satisfied = 0
+        self.goals_refused_done = 0
+        self.goal_retry_ticks = int(getattr(config, "goal_retry_ticks", 60))
         self.rewards = [RewardEngine(self._spec, novelty, self.scenes,
                                      goal_potential=goal_potential)
                         for _ in range(self.n)]
@@ -580,9 +594,41 @@ class VecEnv:
             pixels = downscale(pixels, self.obs_size)
         return np.ascontiguousarray(pixels, dtype=np.uint8)
 
-    def _set_goal(self, inst, goal, goal_ref: int) -> None:
+    def _admit(self, inst, goal, goal_ref: int, state) -> tuple:
+        """Filter a proposed goal. A goal must be something still to DO.
+
+        Two refusals, and the first live smoke of the goal loop produced
+        both in its first minute:
+
+          ALREADY THERE. A goal the agent is standing inside the arrival
+          radius of is not an objective, it is a description of the
+          present. Handed one, the reward engine pays the arrival bonus
+          on the same decision it is set.
+          ALREADY PAID. The same goal offered twice inside one episode
+          would re-arm a bonus this episode has already collected, and
+          walking 150 units out and back would be worth +10 a lap.
+
+        Refusing leaves the episode unconditioned, which is honest: the
+        policy is shown no goal and the goal term pays nothing until
+        something worth doing turns up.
+        """
+
+        if goal is None:
+            return None, -1
+        if int(goal_ref) >= 0 and int(goal_ref) in inst.goals_done:
+            self.goals_refused_done += 1
+            return None, -1
+        if (self.goal_potential is not None and state is not None
+                and state.valid and self.goal_potential.reached(
+                    state, goal, float(self._spec.goal_radius))):
+            self.goals_refused_satisfied += 1
+            return None, -1
+        return goal, int(goal_ref)
+
+    def _set_goal(self, inst, goal, goal_ref: int, state=None) -> None:
         """Put a goal in force on one instance, pixels and state together."""
 
+        goal, goal_ref = self._admit(inst, goal, goal_ref, state)
         inst.goal = goal
         inst.goal_ref = int(goal_ref)
         inst.goal_pixels = self._goal_image(goal)
@@ -650,6 +696,8 @@ class VecEnv:
         goal, goal_ref = inst.start.goal, int(inst.start.goal_ref)
         if goal is None and self.goal_provider is not None and state.valid:
             goal, goal_ref = self._split_goal(self.goal_provider(state.scene))
+        inst.goals_done = set()
+        goal, goal_ref = self._admit(inst, goal, goal_ref, state)
         inst.goal = goal
         inst.goal_ref = int(goal_ref)
         inst.goal_pixels = self._goal_image(goal)
@@ -711,6 +759,8 @@ class VecEnv:
         reached_goal = "goal" in outcome.components
         if reached_goal:
             self.goals_reached += 1
+            if inst.goal_ref >= 0:
+                inst.goals_done.add(int(inst.goal_ref))
         if field is not None:
             self.field_sum += field
             self.field_steps += 1
@@ -745,7 +795,7 @@ class VecEnv:
             # store "here is goal B" beside "you were paid for arriving at
             # A", which is the learner being told a straight lie.
             goal, goal_ref = self._split_goal(self.goal_provider(state.scene))
-            self._set_goal(inst, goal, goal_ref)
+            self._set_goal(inst, goal, goal_ref, state)
             info[index]["goal_set"] = {
                 "reason": "reached", **self._goal_meta(inst, state)}
         if crossed and self.retarget_provider is not None:
@@ -757,16 +807,25 @@ class VecEnv:
             info[index]["retarget"] = {
                 "scene": [int(v) for v in state.scene],
                 "target": None if target is None else target.source}
-        if crossed and inst.goal is None and self.goal_provider is not None:
-            # An UNCONDITIONED episode that walked into a new room may be
-            # offered something to do in it. An episode that already has a
-            # goal is left alone: crossing a threshold does not cancel a
-            # goal, it is usually how one gets reached.
+        if (inst.goal is None and self.goal_provider is not None
+                and state.valid
+                and (crossed or (self.goal_retry_ticks > 0
+                                 and inst.episode_ticks
+                                 % self.goal_retry_ticks == 0))):
+            # An UNCONDITIONED episode gets asked again, on two triggers.
+            # CROSSED: it walked into a new room and may be offered
+            # something to do in it. RETRY: it was refused a goal earlier
+            # for standing on it, and it has since moved -- without this
+            # the whole remainder of the episode runs unshaped, which is
+            # the portal-1 failure mode in miniature. An episode that
+            # already HAS a goal is left alone: crossing a threshold does
+            # not cancel a goal, it is usually how one gets reached.
             goal, goal_ref = self._split_goal(self.goal_provider(state.scene))
-            if goal is not None:
-                self._set_goal(inst, goal, goal_ref)
+            self._set_goal(inst, goal, goal_ref, state)
+            if inst.goal is not None:
                 info[index]["goal_set"] = {
-                    "reason": "scene", **self._goal_meta(inst, state)}
+                    "reason": "scene" if crossed else "retry",
+                    **self._goal_meta(inst, state)}
 
     @staticmethod
     def _episode_summary(inst, reason: str, *, terminated: bool,
