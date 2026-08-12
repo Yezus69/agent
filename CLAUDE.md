@@ -58,6 +58,34 @@ NOTE: `--resume` restores the learner, the ring, the ladder, the portal
 memory and the Director's counters — but NOT the replay buffer. Prefer
 one long run to several resumed ones.
 
+### The matched control arm — RUN THIS NEXT, sequentially
+Every improvement claim is with-vs-without at matched budget. The
+control varies ONE thing: where the target comes from. It is the direct
+successor of the arm that set the all-time record of zero.
+```
+.venv/Scripts/python.exe scripts/core/rl/practice.py --run portal-control --minutes 900 \
+  --set portal_targets=false --set nominator=frontier \
+  --set reward_progress_scale=100.0 --set reward_progress_weight=1.0 \
+  --set reward_displacement_weight=0.3 --set reward_novelty_weight=0.01 \
+  --set reward_scene_bonus=30.0 --set reward_death_penalty=5.0 \
+  --set reward_clip=100.0 --set episode_max_ticks=1200 \
+  --set spawn_start_fraction=0.25 --set ring_mint_approach_every_ticks=50 \
+  --set batch_size=48 --set checkpoint_every_ticks=4000
+```
+Both arms get all three mechanical fixes and every new primitive; only
+the referent differs, so a difference can only come from the portal.
+Then `compare.py --a runs/v3/portal-control --b runs/v3/portal-1`.
+PRIMARY metric: scene advances. SECONDARY: best approach to the door.
+
+**It cannot run concurrently.** `src/sm64rl/backend2.py` holds a named
+singleton mutex (`sm64rl-single-native-process`) per PYTHON PROCESS —
+the fleet rule from findings.md. Two 4090s are free and the CPU is at
+24%, so the only thing in the way is that lease. Lifting it is a
+substrate change and its own deliberate decision ("revisit
+deliberately, never accidentally"); it was NOT taken while an
+unattended run depended on that substrate. Until it is, a matched A/B
+costs a second night by construction. Say so in any report.
+
 ### What to do when it finishes
 1. Read `summary.json`: `scene_advances`, `best_approach`,
    `portals_from_this_run`, `director.tasks`.

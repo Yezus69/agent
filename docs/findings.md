@@ -344,6 +344,13 @@ Numbers here are offline; the fleet run testing them is `runs/v3/portal-1`.
 - A 7-minute smoke of the new mechanism (360 train steps) went from 8079
   to 6568 by the approach ratchet. That is not evidence of learning at
   n=1 over 7 minutes; it is the plumbing producing a number.
+- **The A/B cannot be run concurrently.** `src/sm64rl/backend2.py` takes
+  a named singleton mutex (`sm64rl-single-native-process`) per PYTHON
+  PROCESS. Eight instances inside one process is fine; two processes is
+  refused. So a matched-budget arm costs a second night unless that
+  lease is deliberately revisited -- which is a substrate change, and
+  was not taken while an unattended run depended on that substrate. Two
+  4090s and 76% of the CPU were idle; the lease is the only obstacle.
 
 ## Operational traps (binding; each cost hours)
 
