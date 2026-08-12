@@ -1,4 +1,4 @@
-# SM64 agent — session bootstrap (GOAL-CONDITIONED; nothing running)
+# SM64 agent — session bootstrap (GOAL-CONDITIONED; A LONG A/B IS IN FLIGHT)
 
 ## Read first
 1. `docs/architecture-v3-2026-08-11.md` — the single source of truth:
@@ -15,9 +15,41 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## NOTHING IS RUNNING. The agent is now GOAL-CONDITIONED.
+## WHAT IS RUNNING (started 2026-08-12 11:00 local)
 
-`runs/v3/STOP` is deleted; no fleet is up.
+`runs/v3/longrun.sh` — TWO SEQUENTIAL 330-MINUTE ARMS, 8 instances,
+identical except `goal_selector`. `runs/v3/long-novelty` then
+`runs/v3/long-reasoner`, then `compare.py` writes
+`runs/v3/long-comparison.log`. The pre-registration, written before
+either arm started, is `runs/v3/longrun-preregistration.json`.
+Gemma is up on the second 4090 (port 8090) FOR BOTH ARMS, so the two
+differ in one thing only. The arms cannot be concurrent: the native
+lease is one PYTHON PROCESS at a time.
+
+Watch it with:
+```
+.venv/Scripts/python.exe scripts/core/rl/tripwire.py --run runs/v3/long-novelty --halt
+```
+Kill it with `runs/v3/STOP` (honoured every 200 vec-steps). NOTE: the
+driver script deletes STOP between arms, because a kill belongs to the
+arm that earned it — to stop the WHOLE thing, kill the driver shell too.
+
+### THE OPEN PROBLEM OF THE LAST SESSION IS SOLVED
+
+"Nothing here supplies a goal at a place the agent has NEVER been."
+Two things now do, and they are different in kind:
+
+1. **REPLAY IS BIT-EXACT** (`rl/replay.py`), so any logged trajectory can
+   be turned back into live state. **114/114 boots, 504,002 decisions,
+   exact-match fraction 1.000 on every run, 253 scene transitions
+   reproduced at the same decision index, zero divergences.** 341 start
+   states and goal frames were minted inside Bob-omb Battlefield — where
+   the first star is, and where no v3 policy has ever been. This is an
+   ACCELERANT: it needs a corpus, so on a new game it mints nothing.
+2. **THE FRONTIER** (`rl/frontier.py`) is the cold-start-legal half:
+   candidates come only from the EDGE of experience, so a chooser
+   CANNOT SELECT BACKWARD, and the edge moves outward by itself as the
+   agent covers ground. This needs no corpus and no reasoner.
 
 ### What changed on 2026-08-12, and why
 
@@ -88,41 +120,48 @@ Criteria written before the numbers. Full table in findings.md.
 - **Cold start on 5% of the runs makes the moat result STRONGER (6.57).**
   The corpus is an accelerant, never a dependency.
 
-### THE OPEN PROBLEM, restated after this session
+### THE NEW MECHANISMS (built, tested, live-smoked 2026-08-12)
 
-The mechanism has a dense signal toward any goal a picture can name and
-hindsight to train on, and it now has ONE HOUR of live evidence: two
-30-minute arms, 1333 and 1260 train steps, 46 goal arrivals between them,
-**0 scene advances and no approach to the castle door** (closest 5853
-against portal-2's 235 with a hand-aimed portal target).
+- **`rl/replay.py`** — replay a logged trajectory back into a live
+  emulator. `probe` measures determinism; `mint` produces (savestate,
+  frame, state) triples plus a droppable `SavestateRing` and a loadable
+  `GoalBank`. `--rare-scenes N` spends the disk where the corpus's OWN
+  scene channel is thinnest (generic; a one-scene game makes it a no-op).
+- **`rl/frontier.py`** — the candidate set, from three generic
+  quantities over the adapter's channels in the novelty reward's own
+  cells: EXPOSURE (empty axis-neighbours; the hard filter), DEPTH
+  (distance from the boot anchor in the learned metric's EXPECTED
+  DECISIONS; the ranking), RARITY (visit count; the tie-break).
+- **`goalsetter.FrontierGoalSetter` + `NoveltyChooser` / `BindingChooser`**
+  — one candidate set, two choosers. `config.goal_supply` picks the
+  supply, `config.goal_selector` picks the chooser: TWO switches, because
+  the last A/B moved both and could attribute neither. `BindingChooser`
+  spends the reasoner on binding only and DEFERS to the control rule when
+  its objective is visible from no frontier state, reporting
+  `reasoner_fraction` so a silently-untreated arm is visible.
+- **`rl/tripwire.py`** — the pre-registered kill conditions, in a
+  separate process so the instrument does not go blind with the thing it
+  measures. Each one is golden-tested to FIRE on the failure it was
+  written for.
+- **`GameAdapter.policy_action_mask`** — heads the POLICY may not vary.
+  See "the menu button" below; this one would have wrecked the long run.
 
-**So the honest state is: the loop runs, it learns to reach goals it is
-given, and the goals it is being given are not worth reaching.** Every
-goal in both arms was a place the agent had already stood -- that is what
-a goal minted from experience or bound to a frame IS -- so the whole
-system is a very good mechanism for going back to where it has been.
-Nothing here supplies a goal at a place the agent has NEVER been, and
-that, not the reward, is what the next session has to solve.
+### THE MENU BUTTON (the finding that cost the least and saved the most)
 
-Three things that would supply one, in order of cost:
-1. **Replay-to-savestate** (untested): the phase2 logs carry `control`
-   [T,3] per decision from power-on. Replaying to tick T and SAVEB gives
-   start states -- and their FRAMES -- anywhere a logged trajectory went,
-   including inside the castle and at the painting. Those frames are
-   goals at places this agent has never been.
-2. **The corpus as a goal bank.** 258,240 framed decisions on disk, with
-   telemetry. Any of them is a legal `Goal`. This is an accelerant with
-   the same disclosure discipline as a seeded portal: DATA, not
-   competence, and no claim may credit one.
-3. **Hindsight over a LONG run**, which is the only cold-start-legal
-   source: goals get further out only as the agent itself gets further
-   out. This is what the 15-hour budget is for.
+Seeded into a course from replayed savestates, the agent left it **43
+times in 53 episodes**. One shared random action stream replayed four
+times with one button masked out of each, 600 decisions: all buttons →
+left at **398**; no A → **52**; no Z → **318**; **NO START → never left**.
+The cheapest scene change in the game is the pause menu, available from
+any position, and it undoes every course entry the agent will ever make.
+Fixed generically (adapter declares, `vecenv` pins in the PLAY branch
+only, so the reset script keeps the button its whole job needs). After
+the fix: **0 exits, full-length episodes, 2.7x the coverage rate.**
 
 Unspent ingredients, still true:
-- 258,240 in-world decisions WITH pixel frames on disk (inventory below).
-- The phase2 logs carry `control` [T,3] per decision from power-on —
-  replay-to-savestate is untested and would place start states anywhere
-  a logged trajectory went.
+- 258,240 in-world decisions WITH pixel frames on disk (inventory below),
+  and now, via exact replay, EVERY logged decision's frame is obtainable
+  as a genuine consecutive transition rather than a stride-20 sample.
 - The distilled prominence potential is valid where referent scale ~
   distance, i.e. CLOSE. Refuted only at range.
 
@@ -130,6 +169,17 @@ Unspent ingredients, still true:
 
 ### The commands
 ```
+.venv/Scripts/python.exe scripts/core/rl/replay.py probe --corpus runs/phase2/campaign \
+    --runs 0 --ticks 5000 --out runs/v3/replay/<name>
+.venv/Scripts/python.exe scripts/core/rl/replay.py mint --corpus runs/phase2/campaign \
+    --run-ids <a,b,c> --ticks 9000 --every 30 --rare-scenes 2 --out runs/v3/replay/<name>
+.venv/Scripts/python.exe scripts/core/rl/tripwire.py --run runs/v3/<name> [--halt]
+.venv/Scripts/python.exe scripts/core/rl/practice.py --run <name> --minutes 330 \
+    --set goal_supply=frontier --set goal_selector=novelty|reasoner \
+    --set reach_path=runs/v3/reach/probe-final.pt \
+    --set goals_path=runs/v3/replay/deep/goals96 --set ring_capacity=192 \
+    --set episode_max_ticks=1200 --set portal_targets=false \
+    --set reward_scene_bonus=5.0 --set goal_refresh_ticks=2400
 .venv/Scripts/python.exe scripts/core/rl/practice.py --run <name> --minutes 30
 .venv/Scripts/python.exe scripts/core/rl/practice.py --run <name> --minutes 30 \
     --set goal_selector=reasoner --set reach_path=runs/v3/reach/probe-final.pt
@@ -151,7 +201,14 @@ Gemma: `llama-server.exe -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj>
 using, and keep it up for the control arm too so the two arms differ in
 one thing only.
 Green: `.venv/Scripts/python.exe scripts/core/tests/run_all.py`
-→ "ALL GOLDEN TESTS PASS (35 suites)".
+→ "ALL GOLDEN TESTS PASS (36 suites)".
+
+**INJECTING A REPLAYED RING**: drop it in BEFORE the session starts —
+`mkdir -p runs/v3/<run>/rings && cp -r runs/v3/replay/deep/ring
+runs/v3/<run>/rings/explore`. `SavestateRing.save()` deletes every
+`entry-*.state` before rewriting and practice re-saves at every
+checkpoint, so a late injection is silently lost. Raise `ring_capacity`
+above the injected count or the run's own mints evict them FIFO.
 
 ### THE GOAL A/B: RUN, AND IT IS A NULL AGAINST THE REASONER
 `runs/v3/ab-novelty` vs `runs/v3/ab-reasoner`, 30 min each, 8 instances,
@@ -290,19 +347,27 @@ statically proves `rl/learner/` never imports telemetry, an adapter, or
 a game. Rules 4 and 7 are test failures, not promises.
 
 ### Known tuning items (still open)
-- **The goal loop's longest run is 30 minutes.** 1333 train steps, 147
-  episodes, 27 goal arrivals, 0 scene advances. Nothing longer has been
-  tried, and DreamerV3 results are 100k-1M steps.
-- **EVERY GOAL IS SOMEWHERE THE AGENT HAS ALREADY BEEN.** See the open
-  problem above. This is the binding limitation of the whole design as it
-  stands, not a tuning knob.
+- **`episode_max_ticks` DEFAULTS TO 600 AND SHOULD BE 1200.** findings.md
+  records the fix ("Now 1200") but the default in `rl/config.py` was
+  never changed, so every run must pass `--set episode_max_ticks=1200`
+  or silently get episodes half the length the measurement demanded.
+- **REPLAY-BUFFER PREFILL FROM THE CORPUS IS UNBUILT AND UNMEASURED.**
+  The owner's prefill-vs-no-prefill ablation was NOT run this session,
+  so prefill is EXCLUDED rather than trusted. findings.md carries the
+  exact recipe for running it now that replay is exact.
+- The reasoner arm's call budget is `GoalSetterSettings()`, hardcoded in
+  `practice.py`. With 24 candidates x 3 votes x 4 objectives it is ~300
+  calls per refresh, which is why `goal_refresh_ticks` must stay well
+  above the time that takes or the async setter simply skips and the
+  treated arm quietly gets fewer proposals than the control.
 - ~34% of goal offers are refused as ALREADY SATISFIED (60 of 237 in arm
-  A). Visible in every summary, not yet tuned.
-- A SEEDED metric keeps the tolerance it was trained with. `probe-state.pt`
-  carries 0.01, which is unachievable, so `reach_lambda` pins at its
-  ceiling (100) for the whole run and the metric slowly compresses
-  (`reach_local` 0.75 -> 0.40 over 30 min of online training). Loading a
-  metric should override its tolerance to the current default.
+  A; 18 of 30 in the 8-minute frontier smoke). Not yet tuned.
+- FIXED 2026-08-12: a seeded metric no longer keeps the unachievable
+  tolerance it was trained with. `ReachMetric.load` retunes the dual to
+  the build defaults and resets a multiplier learned under a constraint
+  that no longer applies; measured live at `reach_lambda` 1.47 and
+  `reach_local` 0.92 where the old path pinned at 100 and drifted to
+  0.40. `retune=False` reproduces the old behaviour.
 - The reachability metric is MONOTONE BUT COMPRESSED — it predicts ~141
   decisions where the truth is 380 (slope 0.28 at 30k, 0.21 at 60k). Fine
   for a potential, wrong as a literal count. `goal_reach_scale` absorbs it.
@@ -343,10 +408,22 @@ a game. Rules 4 and 7 are test failures, not promises.
     touching it — it carries the law and the three refuted mechanisms it
     replaces. **`reach_probe.py`** / **`reach_probe_visual.py`** are its
     offline kill-probes, telemetry-side and pixels-side.
-  - **`goalsetter.py`** the goal proposers behind `config.goal_selector`:
-    `NoveltyGoalSetter` (the A/B control), `GemmaGoalSetter` (elicit →
-    ground → box → emit a frame), `NullGoalSetter`, and the async wrapper.
-    Nothing in it ranks.
+  - **`goalsetter.py`** the goal proposers behind `config.goal_selector`
+    AND `config.goal_supply`: `FrontierGoalSetter` (one candidate set,
+    a pluggable chooser) with `NoveltyChooser` (the control) and
+    `BindingChooser` (the reasoner, binding only, deferring when its
+    objective is visible from no frontier state); plus the deck-wide
+    `NoveltyGoalSetter` / `GemmaGoalSetter` the previous A/B used, kept
+    so that comparison is still reproducible. Nothing in it ranks.
+  - **`frontier.py`** the candidate set: EXPOSURE, DEPTH, RARITY over
+    the adapter's own channels. Read its header before touching it — it
+    carries why a chooser must not be able to select backward.
+  - **`replay.py`** replay a logged trajectory back into a live emulator
+    (`probe` for determinism, `mint` for start states + goal frames),
+    with the accelerant disclosure travelling in the data.
+  - **`tripwire.py`** the pre-registered kill conditions for an
+    unattended run, in a separate process so the instrument cannot go
+    blind with the thing it measures.
   - `config.py` the ONE config object; `ring2.py` the ring boundary;
     `actions.py` the factored action space; `adapter.py` the per-game
     contract; `reward.py` generic primitives (potential shaping with
@@ -391,9 +468,10 @@ a game. Rules 4 and 7 are test failures, not promises.
   servo2, point_live, vmhop, p1config), features/episodes/
   chunk_actions/harness, and retained trainers (atlas2, place,
   place_head, evs, odometer, overnight1, pilot2).
-- `scripts/core/tests/` — 30 golden suites + run_all.py, including
-  static checks that no game name can appear in `rl/bridge.py` or
-  `rl/field.py`.
+- `scripts/core/tests/` — 36 golden suites + run_all.py, including
+  static checks that no game name can appear in `rl/bridge.py`,
+  `rl/field.py` or `rl/frontier.py`, and proof that every tripwire FIRES
+  on the failure it was written for.
 - `.venv` = main env (REQUIRED for all python). `.venv-vlm26` = VLM
   runtime env.
 
@@ -410,6 +488,14 @@ a game. Rules 4 and 7 are test failures, not promises.
   `visual-probe.{json,pt}` + `.projection.npz` (the pixels-side one).
   **goal-smoke/ and goal-smoke2/ are the live smokes: the first found
   the arrival farm, the second is the same five minutes with it fixed.**
+  **replay/** holds the replay work: `census/probe.json` (all 114 boots,
+  504,002 decisions, 0 divergences) and `deep/` (341 minted states inside
+  the deepest logged scene: `states/`, `frames.npz`, `index.json`, a
+  64-entry `ring/`, a 341-goal `goals/` and a 96-goal `goals96/` bank,
+  2.6 GB). **frontier-smoke/ and mask-smoke/ are this session's live
+  smokes: the first found the course exit, the second is the same run
+  with the action mask.** **long-novelty/ and long-reasoner/ are the
+  overnight A/B**, with `longrun-preregistration.json` beside them.
 - runs/core/ (3.2G): 42 boots, 126,400 JPEGs (stride 20), 108 npz, and
   42 per-tick telemetry jsonl — **the only corpus with the AREA id**.
 - runs/phase1/ (8.8G): 120 npz, 50,728 JPEGs, checkpoints.

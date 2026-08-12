@@ -962,6 +962,77 @@ and goal bank. The mechanism runs and its instruments read.
   `retune=False` reproduces the old behaviour for re-running an
   experiment as it was run.
 
+## SYSTEM 1 / SYSTEM 2: the verdict on the graft (2026-08-12)
+
+The owner's proposal was a CONTROLLER HEAD GRAFTED ON FROZEN GEMMA: the
+reasoner as System 2, a small trained head as System 1. The answer is
+that the SPLIT IS ALREADY THIS ARCHITECTURE -- the DreamerV3 policy is
+System 1 and the goal setter is System 2 -- and that the GRAFT
+specifically is not buildable on this substrate. Four numbers, three of
+them measured on this box today:
+
+- **IT DOES NOT FIT FOR BACKPROP.** The served model is
+  `gemma-4-26B-A4B-it-Q4_0.gguf`, **14.6 GB of weights** on a **24.5 GB**
+  4090, before optimizer state, activations or the vision tower's 0.8 GB
+  projector. Training any head THROUGH it is out; training a head ON its
+  frozen features is the ordinary distillation case below.
+- **IT CANNOT SERVE THE CONTROL LOOP.** The fleet measured today runs
+  ~7.4 vec-steps/s at 8 instances = **~59 decisions/s**. The cheapest
+  VLM operation in this repo's record is ~170 ms/frame batched with a
+  warm prefix, so one decision per instance per step costs **~10 seconds
+  of reasoner per wall second** -- an order of magnitude over, on the
+  one 4090 the learner is not already using. A cold multi-image call
+  measured **9.6 s** today.
+- **ITS EMBEDDINGS ARE NOT TEXT-ALIGNED** (findings.md, above): never
+  compare them across modalities, so a head reading its vision tower is
+  not reading anything the text side means.
+- **ITS ACTION-PICKING IS AT CHANCE** (multiple probes). A controller
+  head supervised by its action preferences would be supervised by
+  noise.
+
+**THE BUILDABLE FORM OF THE SAME IDEA IS DISTILLATION**, and this repo
+has already measured the recipe twice: 57k VLM labels -> detector D-VIS
+**0.992** with exact live parity (2026-08-07), and a scalar potential at
+Pearson **0.937** for **4.2 ms per vec-step** across 8 environments on
+CPU (2026-08-11). System 2's CHOICES, amortised into System 1 over time,
+at a cost the control loop can pay. Concretely: the reasoner's
+frontier-binding picks are (candidate frames -> chosen frame) pairs, and
+a small CNN over the 96px observation can learn that map. That is next
+session's research IF the frontier A/B gives the reasoner something
+worth distilling; a chooser distilled from picks that were not better
+than a visit count is a faster way to do nothing.
+
+## The owner's data worry, answered exactly (2026-08-12)
+
+The worry: the old corpus is scripted, and the record says a
+near-deterministic scripted corpus carries ~no goal-conditional signal.
+
+- **FOR THE METRIC, IT IS ALREADY ANSWERED AND THE ANSWER IS THE
+  OPPOSITE.** Cold start on 5% of the runs makes the moat result
+  STRONGER (ratio 6.57 vs 2.96, p = 0.0005). The corpus is an accelerant
+  there, never a crutch.
+- **FOR THE POLICY / WORLD MODEL, THE REQUESTED ABLATION WAS NOT RUN,
+  and prefill is therefore EXCLUDED rather than trusted.** No corpus
+  transition is written into the learner's replay buffer in any run of
+  this session. Saying so is the point: the gate was "measure before
+  trusting", and not trusting it satisfies the gate without the
+  measurement, which is a weaker outcome and is reported as one.
+- **WHAT THE CORPUS IS DOING ON THE POLICY PATH, disclosed.** Two
+  things, both DATA and both reported separately in `summary.json`:
+  `ring_seeded` (64 replayed savestates the episodes start from) and
+  `goals_seeded` (96 replayed goal images). Neither is competence and no
+  capability claim may credit either. In particular "the agent reached
+  the deep scene" is FALSE of these runs: it was PUT there.
+- **WHAT IT WOULD TAKE TO RUN THE ABLATION PROPERLY,** now that replay
+  is exact: replay a boot capturing EVERY decision's 96px frame and its
+  controller triple (which `decode_native_controller` maps straight to
+  the learner's factored indices), write the sequence contiguously into
+  one env row of `agent.replay`, and run two matched short arms. The
+  reason it is worth doing at all is that the corpus's frames are now
+  obtainable as genuine consecutive transitions -- which they were not
+  before, because the logged JPEGs are stride-20 and Dreamer needs
+  contiguous sequences of 64.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is
