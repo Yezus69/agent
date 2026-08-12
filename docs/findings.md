@@ -666,6 +666,34 @@ could have produced, all fixed with golden tests:
   found nothing worth a goal". The bank holds observation-sized images.
   8 minted after the fix.
 
+### What a goal from a reasoner CAN and CANNOT be (state this before the A/B)
+
+The refuted operation was turning the reasoner's words into a COORDINATE:
+a frame's telemetry position is where the agent STOOD WHILE LOOKING at
+the thing, so "the castle entrance" bound to four frames taken from
+across the lawn and was worth zero progress. A goal-conditioned policy
+needs a PICTURE, which is why this line of work is open again -- but the
+reward half of a goal is still a position, and it is still the position
+the agent stood at.
+
+**So the honest claim for a reasoner-proposed goal is: it selects WHICH
+OF THE AGENT'S OWN STATES ARE WORTH RETURNING TO.** It cannot name a
+place the agent has never been; that remains refuted and no part of this
+design revives it. What the A/B therefore asks is a narrower and
+answerable question: does a reasoner pick better places to go back to
+than a visit-count heuristic does? Any result must be reported in those
+terms and never as "the reasoner directed the agent somewhere new".
+
+Two consequences already visible in the smoke: the goal setter picks,
+among the frames that bound, the one with the LARGEST BOX -- apparent
+size goes as 1/distance, so that is the nearest place the agent stood
+while looking, which is a direct repair of the measured failure. And
+because every goal is a place the agent has been, most goal offers are
+refused as ALREADY SATISFIED (32 refusals against 15 accepted in a
+five-minute smoke). That number is now reported per run, and a goal
+source whose proposals are mostly the present is visible rather than
+hiding behind a busy queue.
+
 ### The goal-conditioned stack this feeds (built 2026-08-12)
 
 - **A goal is an IMAGE plus the ring-2 state it was captured at plus its
