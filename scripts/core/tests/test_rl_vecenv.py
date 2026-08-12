@@ -704,6 +704,132 @@ def test_without_goals_this_is_exactly_the_pre_goal_env() -> None:
         assert env.goals_set == 0 and env.goals_reached == 0
 
 
+# ---------------------------------------------------------------------
+# THE MENU BUTTON. Measured 2026-08-12 from a savestate inside a course:
+# one shared random action stream, replayed four times with one button
+# masked out of each, 600 decisions. Everything available -> LEFT THE
+# COURSE at decision 398. A masked -> 52. Z masked -> 318. START masked
+# -> never left, never paused. All three exits landed at the same
+# interior coordinate: the pause menu's exit, not a death and not a
+# fall. So the cheapest scene change in the game was one button,
+# available anywhere, undoing every course entry the agent will make.
+#
+# What these freeze: the mask is applied at THIS seam and only to the
+# POLICY; the reset script keeps the button (its whole job is menus);
+# the batch reports the action that was APPLIED, so the world model
+# never trains on a press whose effect was silently removed; and an
+# adapter that declares nothing is unaffected.
+# ---------------------------------------------------------------------
+class MaskedAdapter(ScriptAdapter):
+    policy_action_mask = {"Start": 0}
+
+
+def _build_masked(script, *, masked=True, **kwargs):
+    env, pools = build(script, mask_policy_actions=masked, **kwargs)
+    env.adapter = MaskedAdapter(env.config)
+    env._action_mask = dict(MaskedAdapter.policy_action_mask) if masked else {}
+    return env, pools
+
+
+def test_the_policy_cannot_press_a_masked_head():
+    from rl.actions import N64_ACTION_SPEC, indices_to_factored
+
+    pressing = indices_to_factored(
+        np.array([3, 1, 0, 0, 1, 0], dtype=np.int64))   # stick, A, START
+    assert pressing.start is True
+    with tempfile.TemporaryDirectory() as tmp:
+        env, pools = _build_masked(in_world, root=tmp, max_episode_ticks=99)
+        env.start()
+        # ANCHOR x3 -> LOAD -> the STARTING neutral -> the first decision
+        # the policy actually drives. `phase` reads the phase AFTER the
+        # step, so the sixth batch is the first one to check.
+        for _ in range(6):
+            batch = env.step([pressing] * env.n)
+        applied = [batch.action[i] for i in range(env.n)]
+        playing = [a for a, p in zip(applied, batch.phase) if p == PHASE_PLAY]
+        assert playing, "no instance reached PLAY; the test proved nothing"
+        assert all(not a.start for a in playing), (
+            "the policy pressed a masked head; a random policy started "
+            "inside a course leaves it through that button in 52-398 "
+            "decisions, from any position")
+        assert all(a.stick_index == pressing.stick_index and a.a
+                   for a in playing), (
+            "masking one head changed another; only the declared head may "
+            "move")
+        assert env.actions_masked > 0, (
+            "the mask fired but was not counted; a silent mask is a silent "
+            "change to the action space")
+        assert N64_ACTION_SPEC.cardinalities[4] == 2, (
+            "the head was removed from the space instead of pinned; that "
+            "changes the learner's action geometry, which is exactly what "
+            "this seam exists to avoid")
+        env.close()
+
+
+def test_the_reset_script_keeps_the_masked_head():
+    """The script's whole job is menus. Masking it would break the boot."""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        env, pools = _build_masked(in_world, root=tmp)
+        env.start()
+        assert env.phases()[0] == PHASE_ANCHOR
+        env.step(None)
+        env.close()
+    # The mask is applied in the PLAY branch only, which is a property of
+    # the code, so assert it there rather than on a lucky script action.
+    source = (REPO / "scripts" / "core" / "rl" / "vecenv.py").read_text(
+        encoding="utf-8")
+    play = source.index("if inst.phase == PHASE_PLAY and actions is not None:")
+    assert source.index("_mask_policy_action") > play, (
+        "the mask is applied before the PLAY branch; the reset script "
+        "would lose the button it needs to escape the menus")
+
+
+def test_masking_off_is_a_real_control_arm():
+    from rl.actions import indices_to_factored
+
+    pressing = indices_to_factored(
+        np.array([3, 1, 0, 0, 1, 0], dtype=np.int64))
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _ = _build_masked(in_world, root=tmp, masked=False,
+                               max_episode_ticks=99)
+        env.start()
+        # ANCHOR x3 -> LOAD -> the STARTING neutral -> the first decision
+        # the policy actually drives. `phase` reads the phase AFTER the
+        # step, so the sixth batch is the first one to check.
+        for _ in range(6):
+            batch = env.step([pressing] * env.n)
+        playing = [batch.action[i] for i in range(env.n)
+                   if batch.phase[i] == PHASE_PLAY]
+        assert playing and all(a.start for a in playing), (
+            "mask_policy_actions=false still masked; the flag that is "
+            "supposed to reproduce the pre-measurement behaviour does not")
+        assert env.actions_masked == 0
+        env.close()
+
+
+def test_an_adapter_that_declares_nothing_is_unaffected():
+    from rl.actions import indices_to_factored
+
+    pressing = indices_to_factored(
+        np.array([3, 1, 0, 0, 1, 0], dtype=np.int64))
+    with tempfile.TemporaryDirectory() as tmp:
+        env, _ = build(in_world, root=tmp, max_episode_ticks=99)
+        assert env._action_mask == {}, (
+            "a mask appeared for an adapter that declared none; the "
+            "mechanism is generic and the declaration is the game's")
+        env.start()
+        # ANCHOR x3 -> LOAD -> the STARTING neutral -> the first decision
+        # the policy actually drives. `phase` reads the phase AFTER the
+        # step, so the sixth batch is the first one to check.
+        for _ in range(6):
+            batch = env.step([pressing] * env.n)
+        playing = [batch.action[i] for i in range(env.n)
+                   if batch.phase[i] == PHASE_PLAY]
+        assert playing and all(a.start for a in playing)
+        env.close()
+
+
 if __name__ == "__main__":
     for name, function in sorted(list(globals().items())):
         if name.startswith("test_"):

@@ -805,6 +805,163 @@ on its own, and the next attempt should predict it and control for it.
   reward from ONE window with an empty bank and no metric, which is the
   cold-start contract.
 
+## REPLAY IS BIT-EXACT: goals ahead of experience exist (2026-08-12)
+
+The binding limitation stated after the goal A/B was that EVERY goal in
+the stack is a place the agent has already stood, because a goal minted
+from experience or bound to one of the agent's own frames IS one. The
+first of the three named ways out was replay-to-savestate, listed as
+UNTESTED. It is now tested, and it holds exactly.
+
+- **THE MECHANISM.** The pre-v3 corpora record `(stick_x, stick_y,
+  buttons)` for every decision from POWER-ON, and the boot-lineage
+  ledger beside them records the UUID the native seed was derived from
+  (`derive_native_environment_seed`, then `random_seed((u16)seed)` over
+  the wire). Boot a process with that lineage, feed the logged controls
+  back at three native frames per decision, and the emulator retraces
+  the trajectory. `rl/replay.py`, game-agnostic; the only game-specific
+  thing it touches is the adapter's own `history_fields` mapping.
+- **THE CENSUS, pre-registered before any number came back.** All 114
+  boots of runs/phase2/campaign, 5000 decisions each, **504,002
+  decisions replayed**. D1 first divergence (position error > 1 unit):
+  **NONE, on any run**. D2 exact-match fraction: **1.000 on every run** --
+  not "within tolerance", bit-identical floats. D3 scene agreement:
+  **253 scene transitions reproduced at the same decision index**, 0
+  mismatches. 0 restarts, 0 missing frames. 662 s of wall clock for the
+  whole census on one 12-instance fleet.
+- **WHAT IT UNLOCKS, counted.** SAVEB at any tick is a start state and
+  the frame at that tick is a goal picture, anywhere a logged trajectory
+  ever went. In this corpus: **60 of 114 boots entered the castle
+  interior** (161,128 logged decisions there) and **6 REACHED BOB-OMB
+  BATTLEFIELD** (10,293 decisions, 465 distinct 200-unit cells in the
+  deepest one). No v3 policy has ever been in either. The mission's
+  first star is in the second of them.
+- **THE DISCLOSURE, which travels with the data.** This is an
+  ACCELERANT with the same discipline as a seeded portal: it needs a
+  corpus, so on a new game it mints NOTHING and the cold-start path is
+  unchanged. Every minted record carries its corpus, run id, tick, seed
+  and lineage, and NO CAPABILITY CLAIM MAY CREDIT ONE. A replayed state
+  is training data (ring 2/3), never competence. The claim discipline is
+  untouched: ring 1 is still fresh boots, pixels only, no savestate.
+- Minting is filtered by `--rare-scenes N`, which ranks the corpus's OWN
+  scene channel by how few decisions it holds and keeps the rarest.
+  Generic (a one-scene game makes it a no-op), and it spends the disk
+  where the corpus is thinnest instead of where it already has half a
+  million samples.
+
+## THE FRONTIER: why the last A/B could not attribute anything (2026-08-12)
+
+The redesign the null demanded, and the defect it repairs.
+
+- **THE PREVIOUS A/B VARIED TWO THINGS AT ONCE.** The control ranked
+  every row of the deck by visit count; the reasoner arm bound
+  objectives against a farthest-point spread of the same deck. Different
+  candidate sets AND different rules. "The reasoner chooses badly" and
+  "the reasoner was handed a different menu" are not separable in that
+  design.
+- **AND BOTH COULD SELECT BACKWARD.** A deck is dominated by where the
+  agent spends its time, which is the middle of what it already covers.
+  Nothing structural stopped either arm proposing a goal well inside the
+  visited region, and the reasoner arm's coverage fell 29%.
+- **THE FIX IS STRUCTURAL, NOT A PROMPT.** `rl/frontier.py` computes ONE
+  candidate set from the EDGE of experience and both choosers are handed
+  it. Three generic quantities over the adapter's declared channels, in
+  the novelty reward's own cells: EXPOSURE (empty axis-neighbours -- the
+  hard filter, and the reason selecting backward is unavailable), DEPTH
+  (distance from the boot anchor in the learned metric's EXPECTED
+  DECISIONS, Euclidean when untrained -- the ranking), RARITY (visit
+  count -- the tie-break). `config.goal_supply` picks the supply and
+  `config.goal_selector` picks the chooser: two switches, because the
+  last A/B moved both.
+- **THE FRONTIER MOVES BY ITSELF.** Cells fill in, their neighbours stop
+  being empty, and they drop out. Nothing schedules it and nothing is
+  re-tuned. This is also the only cold-start-legal source of a distant
+  goal: goals get further out exactly as fast as the agent does.
+- **THE REASONER'S SEAT IS BINDING, AND IT DEFERS.** `BindingChooser`
+  elicits an objective and asks, of each FRONTIER frame and nothing
+  else, "is this thing in this picture" -- the ~0.9 operation. It never
+  ranks (measured at chance). An objective visible from no frontier
+  state produces no goal: the arm falls back to the control's rule over
+  the same candidates and COUNTS the deferral. `reasoner_fraction` is
+  how much of the arm was actually treated, and a run where it is near
+  zero is two control arms and must be readable as one.
+- **THE GOAL U-TURN TRIPWIRE, as a number.** Every proposal's mean
+  frontier depth is logged, and `summary.json` carries the least-squares
+  slope of that series. IT MUST NOT BE NEGATIVE. A goal supply whose
+  depth falls is walking the agent home, which is what the last two
+  reasoner arms did with nothing in any summary saying so.
+- Golden-tested (`tests/test_rl_frontier.py`): interior states are not
+  in the candidate set; the frontier moves outward when the agent covers
+  ground; both arms provably receive the identical list; the control's
+  rule is NOT the frontier's own order (or the "control" would be a
+  depth chooser and the A/B would measure nothing); the reasoner defers
+  rather than invents; cold start proposes nothing and raises nothing;
+  an empty frontier means "no experience", never "fully explored".
+
+## THE MENU BUTTON: the cheapest scene change was never in the game (2026-08-12)
+
+Found by the first LIVE smoke of replayed start states, and it would
+have wrecked the long run. It is the fifth instance of this program's own
+law -- a signal is satisfied by the cheapest available means -- and the
+first where the cheapest means was not a way of playing at all.
+
+- **THE SYMPTOM.** Eight instances seeded into the deepest logged scene
+  from replayed savestates: **43 exits back to the shallower scene in 53
+  episodes**, 85 logged scene crossings, from positions spread right
+  across the level. Episodes were being cut short and coverage with them.
+- **THE FIRST HYPOTHESIS WAS WRONG AND IS RECORDED AS SUCH.** START+A
+  with a NEUTRAL STICK pauses (109 of 400 decisions) and never exits --
+  because a neutral stick cannot move the pause cursor. That probe
+  refuted nothing; it just could not reach the menu item.
+- **THE DISCRIMINATING ABLATION.** One shared random action stream,
+  replayed four times from the same restored savestate with one button
+  masked out of each, 600 decisions: everything available -> **left at
+  decision 398**; A masked -> **52**; Z masked -> **318**; **START masked
+  -> never left, and never paused.** All three exits landed at the same
+  interior coordinate (-1020 +/- 20, -50, 700-735), so it is the pause
+  menu's exit and not a death or a fall.
+- **THE LAW.** A controller has buttons that are not part of the game.
+  The RESET SCRIPT needs them -- its whole job is menus -- and the policy
+  does not, and leaving one in the policy's action space hands it a way
+  to change the world that has nothing to do with playing. Here it was
+  the cheapest scene change in the game, available from any position at
+  any time, and it undoes every course entry the agent will ever make.
+- **THE FIX, generic mechanism / game declaration (rule 7).**
+  `GameAdapter.policy_action_mask` says which heads a POLICY may not
+  vary; `rl/games/sm64.py` declares `{"Start": 0}`; `rl/vecenv.py` pins
+  them in the PLAY branch only, so the reset script keeps the button and
+  the batch reports the action that was APPLIED (the world model never
+  trains on a press whose effect was silently removed). The head is
+  PINNED, not removed: the learner's action geometry is untouched.
+  `config.mask_policy_actions=false` is the control arm.
+- **THE SAME SMOKE AFTER THE FIX**, 8 minutes: **0 exits, 0 scene
+  crossings, 20 episodes all running their full 1200 decisions** -- and
+  **1093 novelty cells in 8 minutes against 507 in 10 minutes before,
+  2.7x the coverage rate**, because episodes stopped being cut short.
+
+## The frontier goal supply, live (2026-08-12)
+
+Two smokes, 8 and 10 minutes, 8 instances, seeded with the replayed ring
+and goal bank. The mechanism runs and its instruments read.
+
+- 23-24 edge states offered per refresh, ranked by DEPTH IN EXPECTED
+  DECISIONS from the boot anchor (the learned metric was live, so the
+  units are decisions and not world units).
+- Depth of proposed goals, per refresh, after the action mask:
+  **283, 378, 139, 230, 360 decisions**, `goal_depth.trend` **+40.0**.
+  Before the mask, on shorter episodes: 45, 46, 33, 27, 59, 49, trend
+  +5.6. The tripwire that must not go negative reads positive in both.
+- 96 replayed goals + the run's own minted goals coexist without
+  crowding, because the separation rule is SOURCE-SCOPED.
+- `runs/v3/reach/probe-*.pt` load RETUNED: a saved metric carries the
+  tolerance it was trained with, and the files on disk carry 0.01 --
+  measured unachievable. Loading verbatim starts a run with the
+  multiplier already pinned at its ceiling. `ReachMetric.load` now
+  replaces the DUAL's knobs with the build defaults (0.25) and resets a
+  multiplier learned under a constraint that no longer applies;
+  `retune=False` reproduces the old behaviour for re-running an
+  experiment as it was run.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is

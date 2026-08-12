@@ -312,6 +312,14 @@ class VecEnv:
             script.reset()
         self.instances = [_Instance(index=i) for i in range(self.n)]
 
+        # Heads the policy may not vary (rl.adapter.policy_action_mask).
+        # Off by `mask_policy_actions=false`, which is the control arm
+        # for the measurement that put it here.
+        self._action_mask = dict(
+            getattr(adapter, "policy_action_mask", {}) or {}) \
+            if bool(getattr(config, "mask_policy_actions", True)) else {}
+        self.actions_masked = 0
+
         self._tap = _TelemetryTap()
         self._pool: EvalSavestateEnvironmentPool | None = None
         self._next_episode_id = 0
@@ -434,8 +442,37 @@ class VecEnv:
             action = actions[inst.index]
             if not isinstance(action, FactoredAction):
                 raise TypeError("actions must be FactoredAction values")
-            return action
+            return self._mask_policy_action(action)
         return NEUTRAL_ACTION
+
+    def _mask_policy_action(self, action: FactoredAction) -> FactoredAction:
+        """Pin the heads the adapter says a POLICY may not vary.
+
+        Applied HERE, at the ring seam, and nowhere else. Two reasons it
+        cannot live on either side of this line: the learner is
+        statically forbidden from knowing anything about the game, and
+        the RESET SCRIPT genuinely needs the masked heads -- its whole
+        job is menus. Masking here also means the batch reports the
+        action that was APPLIED, so the world model is trained on what
+        actually happened rather than on a button whose effect was
+        silently removed.
+        """
+
+        if not self._action_mask:
+            return action
+        row = action.as_dict()
+        changed = False
+        for head, value in self._action_mask.items():
+            if row.get(head) != value:
+                row[head] = value
+                changed = True
+        if not changed:
+            return action
+        self.actions_masked += 1
+        return FactoredAction(
+            stick_index=int(row["stick"]), a=bool(row["A"]), b=bool(row["B"]),
+            z=bool(row["Z"]), start=bool(row["Start"]),
+            c_index=int(row["C"]))
 
     def _post_step(self, results, telemetry, applied) -> StepBatch:
         n = self.n

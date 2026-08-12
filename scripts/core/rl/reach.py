@@ -77,7 +77,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -556,6 +556,8 @@ class ReachMetric:
             [self.lagrange], lr=float(self.spec.lagrange_lr))
         self.train_steps = 0
         self.fitted = False
+        # What `load` changed about the dual, for the run's report.
+        self.retuned: dict = {}
 
     # -- readiness -------------------------------------------------------
     @property
@@ -707,16 +709,55 @@ class ReachMetric:
         return path
 
     @classmethod
-    def load(cls, path: Path, device: str = "cpu") -> "ReachMetric":
+    def load(cls, path: Path, device: str = "cpu",
+             retune: bool = True) -> "ReachMetric":
+        """Restore a metric, RETUNING ITS DUAL to this build's defaults.
+
+        A saved metric carries the tolerance it was trained with, and the
+        one on disk from 2026-08-12 carries 0.01 -- the value measured to
+        be UNACHIEVABLE on this corpus. Loading it verbatim starts a live
+        run with the multiplier already at its ceiling: over 30 minutes
+        of online training `reach_local` fell 0.75 -> 0.40 while
+        `reach_lambda` never moved off 100, which is the runaway dual
+        recorded above, resumed rather than repeated. Only the DUAL's
+        knobs are replaced -- tolerance, step, ceiling -- because every
+        architectural field has to keep matching the weights. The
+        multiplier itself is reset when the file's tolerance was tighter
+        than this build's, since a multiplier learned under an
+        unachievable constraint is a number about a constraint that no
+        longer applies. `retune=False` reproduces the old behaviour
+        exactly, for re-running an experiment as it was run.
+        """
+
         blob = torch.load(Path(path), map_location=device, weights_only=False)
-        metric = cls(ReachSpec.from_dict(blob["spec"]), device=device)
+        spec = ReachSpec.from_dict(blob["spec"])
+        default = ReachSpec()
+        retuned: dict = {}
+        if retune:
+            for field in ("constraint_tolerance", "lagrange_lr",
+                          "lagrange_init", "lagrange_max"):
+                was, now = getattr(spec, field), getattr(default, field)
+                if was != now:
+                    retuned[field] = [was, now]
+            spec = replace(spec, constraint_tolerance=default.constraint_tolerance,
+                           lagrange_lr=default.lagrange_lr,
+                           lagrange_init=default.lagrange_init,
+                           lagrange_max=default.lagrange_max)
+        metric = cls(spec, device=device)
         metric.net.load_state_dict(blob["net"])
         metric.scenes = SceneTable.from_state(blob["scenes"])
         metric.normalizer = Normalizer.from_state(blob["normalizer"])
+        lagrange = float(blob["lagrange"])
+        if "constraint_tolerance" in retuned:
+            was, now = retuned["constraint_tolerance"]
+            if was < now:
+                lagrange = float(spec.lagrange_init)
         with torch.no_grad():
-            metric.lagrange.copy_(torch.tensor(float(blob["lagrange"])))
+            metric.lagrange.copy_(torch.tensor(
+                min(lagrange, float(spec.lagrange_max))))
         metric.train_steps = int(blob.get("train_steps", 0))
         metric.fitted = bool(blob.get("fitted", False))
+        metric.retuned = retuned
         return metric
 
     def report(self) -> dict:

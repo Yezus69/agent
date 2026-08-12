@@ -624,15 +624,288 @@ class GemmaGoalSetter(GoalSetter):
         return record
 
 
+# ---------------------------------------------------------------------
+# THE FRONTIER SETTER, and the A/B that isolates the chooser
+# ---------------------------------------------------------------------
+# The 2026-08-12 A/B varied the CANDIDATE SET and the CHOOSER at once:
+# the control ranked every row of the deck by visit count, the reasoner
+# bound objectives against a farthest-point spread of the same deck. Both
+# could select BACKWARD -- into the middle of the region already covered
+# -- and the reasoner arm's coverage fell 29%. Nothing in that design
+# could tell "the reasoner chooses badly" from "the reasoner was handed a
+# different menu".
+#
+# Here the menu is one object (rl.frontier), computed ONCE per refresh
+# and handed to whichever chooser the run configures. A chooser sees only
+# edge-of-experience states, so selecting backward is not available to
+# either arm, and the only thing that varies is which edge state gets
+# picked. That is the comparison this program has owed itself.
+
+
+class GoalChooser:
+    """Picks `count` of the frontier's candidates. Reports why."""
+
+    name = "chooser"
+
+    def __init__(self, log=None) -> None:
+        self.log = log or (lambda message: None)
+        self.last_report: dict = {}
+
+    def choose(self, candidates, deck: ExperienceDeck, count: int,
+               seed: int) -> list[tuple]:
+        """-> [(candidate, label)], most wanted first."""
+
+        raise NotImplementedError
+
+
+class NoveltyChooser(GoalChooser):
+    """THE CONTROL: least-visited first, over the frontier set.
+
+    The frontier already ordered its candidates OUTWARD by depth, so a
+    control that simply took the head of that list would be a depth
+    chooser wearing a control's name and the A/B would measure nothing.
+    This re-sorts by the agent's own visit counts -- the exact rule the
+    deck-wide control used -- so the two arms differ in the rule and not
+    in the pool.
+    """
+
+    name = "novelty"
+
+    def choose(self, candidates, deck: ExperienceDeck, count: int,
+               seed: int) -> list[tuple]:
+        rng = np.random.default_rng(seed)
+        order = list(rng.permutation(len(candidates)))
+        order.sort(key=lambda i: candidates[i].visits)
+        picked = [(candidates[i],
+                   "a place on the edge of what this run has seen")
+                  for i in order[:count]]
+        self.last_report = {
+            "chooser": self.name, "offered": len(candidates),
+            "picked": len(picked),
+            "visits": [c.visits for c, _ in picked],
+            "depth": [round(c.depth, 1) for c, _ in picked]}
+        return picked
+
+
+class BindingChooser(GoalChooser):
+    """THE TREATMENT: the reasoner's knowledge, spent on the one operation
+    it measurably does -- BINDING (~0.9 precision) -- and never on ranking
+    (measured at chance, 6/4/4/1/8 over five draws of one deck).
+
+    ELICIT an objective from the agent's own frames, then ask, of each
+    FRONTIER frame and nothing else, "is this thing in this picture". A
+    frontier frame that shows the objective is a place on the edge of
+    experience FROM WHICH THE OBJECTIVE IS VISIBLE, and heading there is
+    the knowledge picking a direction.
+
+    WHEN THE OBJECTIVE IS VISIBLE NOWHERE ON THE FRONTIER the chooser
+    DEFERS: it returns the control's own picks over the same candidates
+    and counts the deferral. Hindsight expansion then continues until the
+    frontier reaches somewhere the objective can be seen from, and the
+    reasoner is asked again. This is deliberate and it is the honest
+    shape of the claim: the reasoner may only ever choose AMONG places
+    the agent can already reach, and it is refuted (findings.md) at
+    naming a place it cannot. `reasoner_fraction` in the report is how
+    much of the arm was actually treated; a run where it is near zero is
+    two control arms and must be read as one.
+    """
+
+    name = "reasoner"
+
+    def __init__(self, client: VoteClient, settings=None, log=None) -> None:
+        super().__init__(log)
+        self.client = client
+        self.settings = settings or GoalSetterSettings()
+        self.fallback = NoveltyChooser(log)
+
+    def elicit(self, deck: ExperienceDeck, seed: int) -> list[str]:
+        """Reuses GemmaGoalSetter's stage 1 verbatim -- same template,
+        same votes, same weighting -- so the two reasoner paths cannot
+        drift apart in the stage that is not under test."""
+
+        proxy = GemmaGoalSetter(self.client, 1, self.settings, log=self.log)
+        proxy.last_report = {}
+        objectives = proxy.elicit(deck, seed)
+        self.last_report["games"] = proxy.last_report.get("games", [])
+        return objectives
+
+    def choose(self, candidates, deck: ExperienceDeck, count: int,
+               seed: int) -> list[tuple]:
+        settings = self.settings
+        started = time.perf_counter()
+        calls_before = self.client.calls
+        self.last_report = {"chooser": self.name, "offered": len(candidates)}
+        if not candidates:
+            return []
+        objectives = self.elicit(deck, seed)
+        self.last_report["objectives"] = list(objectives)
+        bound: list[tuple] = []
+        rows: list[dict] = []
+        seen: set[int] = set()
+        for text in objectives:
+            tag = digest(text)
+            prompt = BIND_TEMPLATE.format(statement=text)
+            scored = [
+                (self.client.fraction(c.row.frame, prompt,
+                                      settings.coarse_votes,
+                                      f"fbind-{seed}-{tag}-{i}"), i)
+                for i, c in enumerate(candidates)]
+            scored.sort(key=lambda item: -item[0])
+            hits = [(p, i) for p, i in scored if p >= settings.bind_p]
+            rows.append({"objective": text,
+                         "top": round(scored[0][0], 3) if scored else 0.0,
+                         "bound": len(hits)})
+            if not hits:
+                self.log(f"  '{text[:52]}' is visible from no frontier state "
+                         f"(top {rows[-1]['top']:.2f})")
+                continue
+            for p, i in hits:
+                if i in seen:
+                    continue
+                inverse = 1.0 - self.client.fraction(
+                    candidates[i].row.frame,
+                    INVERSE_TEMPLATE.format(statement=text),
+                    settings.coarse_votes, f"finv-{seed}-{tag}-{i}")
+                if inverse < settings.admit_inverse:
+                    continue
+                seen.add(i)
+                bound.append((p, candidates[i], text))
+                break
+            if len(bound) >= count:
+                break
+        # DEPTH BREAKS THE TIE, NOT THE VOTE. Two frontier states that
+        # both show the objective are both legal directions; the deeper
+        # one is further out, and preferring it is the only ordering in
+        # this module that is not a preference the reasoner stated.
+        bound.sort(key=lambda item: -item[1].depth)
+        picked = [(candidate, text) for _p, candidate, text in bound[:count]]
+        deferred = 0
+        if len(picked) < count:
+            already = {id(c) for c, _ in picked}
+            for candidate, label in self.fallback.choose(
+                    candidates, deck, count, seed):
+                if id(candidate) in already:
+                    continue
+                picked.append((candidate, label))
+                deferred += 1
+                if len(picked) >= count:
+                    break
+        self.last_report.update({
+            "grounded": rows, "picked": len(picked),
+            "by_reasoner": len(picked) - deferred, "deferred": deferred,
+            "reasoner_fraction": (round((len(picked) - deferred)
+                                        / max(1, len(picked)), 3)),
+            "depth": [round(c.depth, 1) for c, _ in picked],
+            "calls": self.client.calls - calls_before,
+            "wall_s": round(time.perf_counter() - started, 1)})
+        self.log(f"goals: {len(picked) - deferred} chosen by binding, "
+                 f"{deferred} deferred to the control rule, "
+                 f"{self.last_report['calls']} calls")
+        return picked
+
+
+class FrontierGoalSetter(GoalSetter):
+    """Goals from the EDGE of experience, chosen by a pluggable chooser.
+
+    One object owns the candidate set so both arms provably see the same
+    one: `frontier_candidates` is called here, once, and the chooser is
+    handed the result. Swapping the chooser is the A/B and swapping the
+    supply is not something a run can do by accident.
+    """
+
+    name = "frontier"
+
+    def __init__(self, chooser: GoalChooser, obs_size: int,
+                 cell: float = 200.0, count: int = 4,
+                 candidates: int = 24, min_exposure: int = 1,
+                 min_separation: float = 400.0, metric_provider=None,
+                 anchor_provider=None, log=None) -> None:
+        super().__init__(obs_size, min_separation, log)
+        self.chooser = chooser
+        self.cell = float(cell)
+        self.count = int(count)
+        self.n_candidates = int(candidates)
+        self.min_exposure = int(min_exposure)
+        # Injected, never imported: the setter must work with no metric
+        # and no anchor, which is the cold-start configuration.
+        self.metric_provider = metric_provider or (lambda: None)
+        self.anchor_provider = anchor_provider or (lambda scene: None)
+
+    @property
+    def chooser_name(self) -> str:
+        return self.chooser.name
+
+    def propose(self, deck: ExperienceDeck, scene=None,
+                existing: Sequence[Goal] = (), seed: int = 0) -> list[Goal]:
+        from rl.frontier import frontier_candidates, frontier_report
+
+        started = time.perf_counter()
+        scene = tuple(scene) if scene is not None else frontier_scene(deck, 1)
+        self.last_report = {"setter": self.name, "chooser": self.chooser.name,
+                            "scene": None if scene is None else list(scene)}
+        if scene is None:
+            self.last_report["reason"] = "no_scene"
+            return []
+        candidates = frontier_candidates(
+            deck, scene, cell=self.cell, count=self.n_candidates,
+            anchor=self.anchor_provider(scene), metric=self.metric_provider(),
+            min_exposure=self.min_exposure, seed=seed)
+        self.last_report["frontier"] = frontier_report(candidates)
+        if not candidates:
+            self.last_report["reason"] = "no_frontier"
+            return []
+        picked = self.chooser.choose(candidates, deck, self.count, seed)
+        self.last_report["chooser_report"] = dict(
+            getattr(self.chooser, "last_report", {}))
+        kept: list[Goal] = list(existing)
+        goals: list[Goal] = []
+        refused = 0
+        for candidate, label in picked:
+            if not self._far_enough(candidate.row, kept, self.chooser.name):
+                refused += 1
+                continue
+            goal = self._goal(candidate.row, self.chooser.name, label)
+            goals.append(goal)
+            kept.append(goal)
+        self.last_report.update({
+            "proposed": len(goals), "refused_too_close": refused,
+            "chosen_depth": [round(c.depth, 1) for c, _ in picked],
+            "wall_s": round(time.perf_counter() - started, 2)})
+        self.log(f"goals: {len(goals)} from a {len(candidates)}-state "
+                 f"frontier ({self.chooser.name}), depth "
+                 f"{self.last_report['frontier'].get('depth_mean')}")
+        return goals
+
+
 def load_goal_setter(name: str, obs_size: int, min_separation: float = 400.0,
                      cell: float = 200.0, count: int = 4,
-                     settings: GoalSetterSettings | None = None, log=None
-                     ) -> GoalSetter:
-    """Resolve a goal setter by name. `config.goal_selector` and nothing
-    else -- this call IS the A/B's only switch."""
+                     settings: GoalSetterSettings | None = None, log=None,
+                     supply: str = "deck", candidates: int = 24,
+                     min_exposure: int = 1, metric_provider=None,
+                     anchor_provider=None) -> GoalSetter:
+    """Resolve a goal setter. `config.goal_selector` picks the CHOOSER and
+    `config.goal_supply` picks the CANDIDATE SET -- two switches, because
+    the previous A/B moved both at once and could not attribute either."""
 
     if name in ("none", "null"):
         return NullGoalSetter(log=log)
+    if supply not in ("deck", "frontier"):
+        raise KeyError(f"no goal supply named {supply!r}")
+    if supply == "frontier":
+        if name == "novelty":
+            chooser: GoalChooser = NoveltyChooser(log=log)
+        elif name in ("reasoner", "gemma"):
+            from vlm import LlamaVLM
+
+            chooser = BindingChooser(VoteClient(LlamaVLM(thinking=False)),
+                                     settings=settings, log=log)
+        else:
+            raise KeyError(f"no goal chooser named {name!r}")
+        return FrontierGoalSetter(
+            chooser, obs_size, cell=cell, count=count, candidates=candidates,
+            min_exposure=min_exposure, min_separation=min_separation,
+            metric_provider=metric_provider, anchor_provider=anchor_provider,
+            log=log)
     if name == "novelty":
         return NoveltyGoalSetter(obs_size, cell=cell, count=count,
                                  min_separation=min_separation, log=log)
@@ -725,7 +998,11 @@ class AsyncGoalSetter:
 __all__ = [
     "AsyncGoalSetter",
     "BOX_TEMPLATE",
+    "BindingChooser",
+    "FrontierGoalSetter",
     "GemmaGoalSetter",
+    "GoalChooser",
+    "NoveltyChooser",
     "GoalSetter",
     "GoalSetterSettings",
     "NoveltyGoalSetter",

@@ -46,6 +46,24 @@ class Sm64Adapter:
     counter_names = ("stars",)
     channel_names = ("x", "y", "z")
 
+    # THE MENU BUTTON IS NOT A GAMEPLAY CONTROL, AND MEASUREMENT SAYS SO.
+    # 2026-08-12, from a savestate inside a course, four arms replaying
+    # ONE shared random action stream with one button masked out of each,
+    # 600 decisions: with everything available the agent LEFT THE COURSE
+    # at decision 398; with A masked, at 52; with Z masked, at 318; with
+    # START masked it never left, and never paused. All three exits
+    # landed at the same interior coordinate -- the pause menu's "exit
+    # course", not a death and not a fall.
+    #
+    # So the cheapest scene change in this game is one button, available
+    # from any position at any time, and it undoes every course entry the
+    # agent will ever make. This is the fifth time in this program a
+    # signal has been satisfied by the cheapest available means; it is
+    # the first one where the cheapest means was not in the game at all.
+    # START stays available to the RESET SCRIPT, whose entire job is
+    # menus (`Sm64ResetScript` below uses it), and leaves the policy's.
+    policy_action_mask = {"Start": 0}
+
     # -- historical corpora (offline mining; never in the control loop) --
     # This repo's own pre-v3 episode logs (runs/phase1*, runs/phase2) store
     # telemetry under these array names and DO NOT carry the area id. The

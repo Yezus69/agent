@@ -97,6 +97,17 @@ class Config:
     terminate_on_new_scene_only: bool = True
     terminate_on_death: bool = True
 
+    # A controller has buttons that are not part of the game -- menu
+    # controls -- and the reset script, whose whole job is menus, is the
+    # only thing that needs them. Leaving one in the POLICY's action
+    # space hands it a way to change the world that has nothing to do
+    # with playing: measured 2026-08-12, a random policy started inside a
+    # course leaves it through the pause menu in 52-398 decisions, from
+    # any position, and masking that ONE button is the only thing that
+    # stops it. WHICH heads is declared by the adapter
+    # (`policy_action_mask`); this flag is the control arm.
+    mask_policy_actions: bool = True
+
     # ---- learner -----------------------------------------------------
     algo: str = "dreamer"               # "dreamer" | "ppo" (M0 decides)
     device: str = "auto"                # "auto" picks a 4090 BY NAME
@@ -210,6 +221,24 @@ class Config:
     # least-visited experience); "reasoner" asks Gemma. Everything else in
     # this file is identical across the two arms.
     goal_selector: str = "novelty"      # novelty | reasoner
+    # WHERE THE CANDIDATES COME FROM, which the 2026-08-12 A/B varied at
+    # the same time as the chooser above and therefore could not
+    # attribute. "deck" is that A/B's behaviour: any remembered row is
+    # selectable, so a chooser can pick a place in the middle of what the
+    # agent already covers, and the reasoner arm's coverage fell 29%.
+    # "frontier" (rl.frontier) restricts both arms to the EDGE of
+    # experience -- boundary cells only, ordered outward by the learned
+    # reachability metric -- so selecting backward is structurally
+    # unavailable to either and the comparison isolates the chooser.
+    goal_supply: str = "deck"           # deck | frontier
+    goal_count: int = 4                 # goals proposed per refresh
+    # How many edge states are offered to the chooser. Both arms see this
+    # same list; it is the A/B's matched budget.
+    goal_frontier_candidates: int = 24
+    # Empty axis-neighbours a cell needs to count as boundary. Relaxed
+    # automatically when nothing qualifies, so an exhausted map degrades
+    # to "the least enclosed cells" instead of proposing nothing.
+    goal_frontier_min_exposure: int = 1
     goals_path: str = ""                # a goal bank to load at start
     claim_goals: str = ""               # goal bank for a ring-1 run
     # 0 = advance the claim goal when the pixels-side reach head says the

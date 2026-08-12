@@ -82,6 +82,19 @@ class GameAdapter(Protocol):
     counter_names: tuple[str, ...]
     channel_names: tuple[str, ...]
 
+    #: Action heads the POLICY may not vary, as {head name: fixed
+    #: category}. The generic mechanism is here; WHICH heads is a game
+    #: fact and belongs in `rl/games/<game>.py` (rule 7).
+    #:
+    #: This exists because a controller has buttons that are not part of
+    #: the game: menu controls. The reset script needs them -- it is
+    #: plumbing whose whole job is menus -- and the policy does not, and
+    #: leaving one in the policy's action space hands it a way to
+    #: change the world that has nothing to do with playing. Measured
+    #: 2026-08-12, see the sm64 adapter's own declaration for the
+    #: numbers. An adapter that declares nothing here is unaffected.
+    policy_action_mask: dict
+
     def read(self, sample: Ring2Sample) -> GameState:
         """Project one ring-2 telemetry sample into the generic state."""
 

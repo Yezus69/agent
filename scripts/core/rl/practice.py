@@ -145,10 +145,16 @@ class PracticeSession:
         # arms of a comparison are given IDENTICAL start states.
         restored = self.shared_ring.load(self.run_dir / "rings" / EXPLORE_TASK,
                                          int(config.ring_capacity))
+        self.ring_seeded = 0
         if restored is not None:
             self.director.explore().ring = restored
             self.shared_ring = restored
-            log(f"ring restored from disk: {len(restored)} entries")
+            # DISCLOSURE, the same discipline the portal seed and the goal
+            # bank carry: start states this run did not reach for itself
+            # are DATA (ring 2/3), and no capability claim may credit one.
+            self.ring_seeded = len(restored)
+            log(f"ring restored from disk: {len(restored)} entries "
+                f"-- DATA, not competence")
         seeded = self._sync_portal_rungs()
         if len(self.portals):
             log(f"portal memory: {len(self.portals)} records "
@@ -202,14 +208,30 @@ class PracticeSession:
             float(config.goal_min_separation))
         # THE ONE VARIED COMPONENT of the goal A/B. Every other line of
         # this file is identical across the two arms, which is what makes
-        # a difference in outcome attributable to the reasoner.
+        # a difference in outcome attributable to the reasoner -- PROVIDED
+        # the two arms are also handed the same candidates, which is what
+        # `goal_supply=frontier` is for and what the previous A/B lacked.
+        # The metric and the anchor are INJECTED so the setter works with
+        # neither, which is the cold-start configuration.
         self.goal_setter = AsyncGoalSetter(
             load_goal_setter(
                 config.goal_selector, obs_size=int(config.obs_size),
                 min_separation=float(config.goal_min_separation),
-                cell=float(config.reward_novelty_cell), count=4,
-                settings=GoalSetterSettings(), log=log),
+                cell=float(config.reward_novelty_cell),
+                count=int(config.goal_count),
+                settings=GoalSetterSettings(), log=log,
+                supply=str(config.goal_supply),
+                candidates=int(config.goal_frontier_candidates),
+                min_exposure=int(config.goal_frontier_min_exposure),
+                metric_provider=lambda: self.reach,
+                anchor_provider=self._frontier_anchor),
             log=log)
+        # THE GOAL U-TURN TRIPWIRE. Every proposal's mean frontier depth,
+        # in order. A goal supply whose depth trends DOWN is turning the
+        # agent round however busy the queue looks, and that is the exact
+        # failure the last two reasoner arms produced without any number
+        # saying so.
+        self.goal_depths: list[float] = []
         self.last_goal_tick = -10 ** 9
         # The relabeller's mirror is addressed by the LEARNER's own slot,
         # so its capacity must be the learner's replay capacity per env.
@@ -324,6 +346,22 @@ class PracticeSession:
         self.metrics.write({"kind": "goal", "tick": self.ticks,
                             "ref": ref, **goal.meta()})
 
+    def _frontier_anchor(self, scene) -> tuple[float, ...] | None:
+        """Where episodes START, for the frontier's depth ranking.
+
+        Only for the scene the boot anchor is actually in: a depth
+        measured from an origin in a different coordinate frame is not a
+        depth. Returning None leaves the frontier measuring from the
+        deck's own centroid, which is the honest anchor-free reading.
+        """
+
+        if self.session_origin is None or self.director.anchor_scene is None:
+            return None
+        if scene is not None and tuple(scene) != tuple(
+                self.director.anchor_scene):
+            return None
+        return self.session_origin
+
     def _maybe_propose_goals(self) -> None:
         """Collect whatever the goal setter finished; ask for more.
 
@@ -333,6 +371,22 @@ class PracticeSession:
 
         proposed = self.goal_setter.collect()
         if proposed is not None:
+            report = (self.goal_setter.reports[-1]
+                      if self.goal_setter.reports else {})
+            depth = (report.get("frontier") or {}).get("depth_mean")
+            if depth is not None:
+                self.goal_depths.append(float(depth))
+                self.metrics.write({
+                    "kind": "frontier", "tick": self.ticks,
+                    "depth_mean": depth,
+                    "candidates": (report.get("frontier") or {}).get(
+                        "candidates"),
+                    "depth_units": (report.get("frontier") or {}).get(
+                        "depth_units"),
+                    "reasoner_fraction": (
+                        report.get("chooser_report") or {}).get(
+                            "reasoner_fraction"),
+                    "chosen_depth": report.get("chosen_depth")})
             for goal in proposed:
                 ref = self.goal_bank.add(goal)
                 log(f"GOAL proposed #{ref} <- {goal.source} "
@@ -805,8 +859,16 @@ class PracticeSession:
             "mean_return": (round(float(np.mean(self.returns)), 3)
                             if self.returns else None),
             "ring": len(self.shared_ring),
+            "ring_seeded": self.ring_seeded,
             "novelty_cells": self.novelty.cells,
             "scenes": self.scene_counts.scenes,
+            # PER-SCENE ENTRY COUNTS, not just how many scenes exist. The
+            # instrument for the regression signature: an agent seeded
+            # into a deep scene can leave it, and a count of distinct
+            # scenes cannot tell "went somewhere new" from "went back".
+            "scene_counts": {
+                "-".join(str(int(v)) for v in scene): int(count)
+                for scene, count in self.scene_counts.counts.items()},
             "scene_advances": self.scene_advances,
             "field_mean": (round(self.env.field_sum
                                  / max(1, self.env.field_steps), 4)
@@ -888,9 +950,12 @@ class PracticeSession:
             "episodes": self.episodes, "successes": self.successes,
             "censored": self.censored,
             "restarts": self.env.restarts,
+            "mask_policy_actions": bool(self.config.mask_policy_actions),
+            "actions_masked": self.env.actions_masked,
             "savestate_saves": self.env.savestate_saves,
             "savestate_loads": self.env.savestate_loads,
             "ring": len(self.shared_ring),
+            "ring_seeded": self.ring_seeded,
             "novelty_cells": self.novelty.cells,
             "mean_return": (round(float(np.mean(self.returns)), 3)
                             if self.returns else None),
@@ -926,6 +991,23 @@ class PracticeSession:
             # carries: a goal the agent did not mint for itself is DATA,
             # and no capability claim may credit one.
             "goal_selector": self.config.goal_selector,
+            "goal_supply": self.config.goal_supply,
+            # THE GOAL U-TURN TRIPWIRE, as a number. `depth_trend` is the
+            # least-squares slope of the mean frontier depth of successive
+            # proposals. It MUST NOT be negative: a goal supply whose
+            # depth falls is walking the agent home, which is what the
+            # last two reasoner arms did with nothing in any summary
+            # saying so.
+            "goal_depth": {
+                "series": [round(v, 2) for v in self.goal_depths],
+                "first": (round(self.goal_depths[0], 2)
+                          if self.goal_depths else None),
+                "last": (round(self.goal_depths[-1], 2)
+                         if self.goal_depths else None),
+                "trend": (round(float(np.polyfit(
+                    np.arange(len(self.goal_depths)),
+                    np.asarray(self.goal_depths, dtype=np.float64), 1)[0]), 4)
+                    if len(self.goal_depths) >= 3 else None)},
             "goals": len(self.goal_bank),
             "goals_seeded": self.goals_seeded,
             "goals_minted": self.goal_minter.report(),
