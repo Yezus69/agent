@@ -38,6 +38,24 @@ is pose-dominated and must never be a progress measure.
 
 Rule 3 holds by construction: a rung's coordinates are always read off
 a frame the agent itself produced. Nobody types a waypoint.
+
+WHAT THIS MODULE IS AFTER 2026-08-12. The NOMINATE stage above -- the
+one that turns the reasoner's words into a COORDINATE -- is REFUTED, and
+the refutation is narrow and exact: a frame's telemetry position is
+where the agent STOOD while LOOKING at a thing, so a correctly named,
+correctly bound objective nominated four places the agent had already
+been and was worth zero progress. PLAN, GROUND and ADMIT are untouched
+by that; only the last step was wrong.
+
+The policy is now GOAL-CONDITIONED and takes a PICTURE rather than a
+coordinate, so the last step is REPLACED rather than repaired.
+`rl.goalsetter` reuses this module's templates, its VoteClient ensemble
+and its farthest-point decks, adds a localisation stage, and emits an
+`rl.goals.Goal` -- an image the agent itself captured -- where this one
+emitted a Rung. What stays here and stays load-bearing: the LADDER, the
+per-scene Target the portal mechanism writes into, and the nominators,
+which remain the honest control for TARGET selection and the measured
+reason the goal setter exists at all.
 """
 
 from __future__ import annotations
@@ -98,7 +116,17 @@ def _says_yes(reply: str) -> bool:
     return bool(_YES.match(reply.strip()))
 
 
-def _digest(text: str) -> str:
+def digest(text: str) -> str:
+    """A short stable tag for one statement.
+
+    Public because it is the SALT PREFIX every repeated vote about that
+    statement is keyed on, and the VLM cache hashes the salt: without a
+    per-statement, per-vote salt, "majority of 3" is ONE sample served
+    three times out of the cache -- a measured defect, since fixed.
+    Anything that votes about statements derives its salts through here,
+    so the scheme stays one scheme.
+    """
+
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:10]
 
 
@@ -397,7 +425,7 @@ class GemmaNominator:
         probe_rows = in_scene.spread(settings.probe_frames, seed=seed + 1)
         probed = []
         for text, weight in statements:
-            tag = _digest(text)
+            tag = digest(text)
             hits = sum(
                 self.client.fraction(row.frame,
                                      BIND_TEMPLATE.format(statement=text),
@@ -419,7 +447,7 @@ class GemmaNominator:
         candidates = in_scene.spread(settings.candidates, seed=seed + 2)
         best_statement, best_scores = None, None
         for _probe, _weight, text in shortlist:
-            tag = _digest(text)
+            tag = digest(text)
             prompt = BIND_TEMPLATE.format(statement=text)
             scores = [(self.client.fraction(row.frame, prompt,
                                             settings.coarse_votes,
@@ -451,7 +479,7 @@ class GemmaNominator:
         prompt = BIND_TEMPLATE.format(statement=best_statement)
         inverse = INVERSE_TEMPLATE.format(statement=best_statement)
         relevance = RELEVANCE_TEMPLATE.format(statement=best_statement)
-        tag = _digest(best_statement)
+        tag = digest(best_statement)
         finals = []
         for index, (_p, row) in enumerate(scores[:settings.finalists]):
             fine = self.client.fraction(row.frame, prompt, settings.fine_votes,
@@ -599,6 +627,7 @@ __all__ = [
     "RELEVANCE_TEMPLATE",
     "Rung",
     "VoteClient",
+    "digest",
     "load_nominator",
     "normalise",
 ]

@@ -1,5 +1,30 @@
 # Architecture v3 — a learned policy in the loop (2026-08-11)
 
+> **AMENDED 2026-08-12 — THE POLICY IS GOAL-CONDITIONED.** Sections 5
+> and 6 are replaced below. Everything else in this document — the
+> mission, the three rings, the layers, the Director, the milestones and
+> the ten rules — stands unchanged, and the amendment exists to serve
+> them rather than to revise them.
+>
+> The reason, in one paragraph. Between 2026-08-11 and 2026-08-12 this
+> program built three dense progress mechanisms and each one was aimed at
+> the obstacle immediately in front of the agent: visual prominence for
+> crossing the lawn (refuted at range — an agent satisfies an orientation
+> signal by aiming), a displacement ratchet for locomotion (satisfied by
+> falling in the moat, because falling is the cheapest travel a 3D game
+> sells), and scene-transition portals for doorways (works — 8079 to 235
+> units in 22 minutes — and carries exactly zero information about
+> anything inside a scene, which is where the stars are). The shared
+> defect was never the quantity chosen. It was that THE POLICY HAD NO
+> GOAL INPUT, so nothing about its observations distinguished one
+> objective from another and every new objective needed new reward code.
+>
+> **The acceptance test for the amendment, held against every decision
+> in it: after this exists, a NEW OBJECTIVE MUST COST DATA, NOT CODE —
+> and porting to a second game must still cost nothing beyond the
+> adapter.** If reaching the second star would need an engineer, the
+> design is wrong.
+
 This is the single source of truth for what we build. It supersedes
 all prior architecture documents ("v1"/"v2", 2026-08-06 → 2026-08-10),
 which were deleted in the 2026-08-11 refocus — everything from that
@@ -139,10 +164,36 @@ build comes from `extern/sm64-port` + `scripts/patches` +
 
 ## 5. Layer 1 — the learner (the new core)
 
-**Observation:** pixels, downscaled (start 96x96 RGB at decision
-rate). Frozen DINO features are a legal auxiliary input or encoder
-initialization — an allowed prior — but the default is the learner's
-own CNN encoder end-to-end. No telemetry, ever, in observations.
+**Observation (AMENDED 2026-08-12):** IMAGES, and only images. Two of
+them: the pixels the agent is looking at, downscaled (96x96 RGB at
+decision rate), and THE GOAL — a second image of the same shape saying
+what the agent is currently trying to bring about. Frozen DINO features
+are a legal auxiliary input or encoder initialization — an allowed prior
+— but the default is the learner's own CNN encoder end-to-end. No
+telemetry, ever, in observations; `rl.ring2.PolicyObservation` now
+carries a field whitelist and every field on it is constructively proven
+to be a uint8 image and to refuse telemetry-shaped values.
+
+**A goal is DATA a reasoner can produce by looking.** A frame the agent
+itself stored, or a crop a reasoner drew a box around. That is the whole
+mechanism: a new objective is a new PICTURE. The ring-2 state a goal
+image was captured at travels beside it on the reward side
+(`rl.goals.Goal`) and never crosses into the policy — the learner
+package is statically forbidden from importing the module that defines
+it.
+
+**HINDSIGHT is what makes goal-conditioned data exist.** The measured
+law in findings.md is that goal-conditioned behaviour never emerges
+without goal-dependent data (five separate measurements), because a
+near-deterministic corpus carries no goal-conditional information.
+Hindsight manufactures it: every sampled window is relabelled with a
+state the agent ACTUALLY reached inside it, so a run that failed at what
+it was told to do is a perfect demonstration of reaching what it did do.
+Nothing is discarded and no goal ever gets its own reward function. The
+learner cannot compute a relabelled reward itself — that needs
+telemetry — so it is handed a RELABELLER as an injected callable, passes
+it the addresses it sampled, and gets back arrays whose meaning it never
+learns.
 
 **Policy/model:** DreamerV3-class world-model RL is the default
 algorithm: it is the strongest published single-GPU result for
@@ -164,8 +215,26 @@ envs. One of the two, chosen by M0's measurements; not both forever.
 - Intrinsic exploration (world-model disagreement or RND bonus) is on
   by default in EXPLORE-designated practice, off in claim runs.
 
+**Where the goal enters the network (AMENDED 2026-08-12).** The world
+model stays GOAL-AGNOSTIC: the environment's dynamics do not change
+because the agent wants something, so the RSSM and the image decoder
+never see a goal and ONE world model serves every goal there will ever
+be. The goal is embedded by the shared convolutional encoder into a
+small context vector and concatenated onto the features read by the four
+things that genuinely depend on it — the reward head, the continue head,
+the critic and the actor. It is held CONSTANT through an imagination
+rollout, because an imagined trajectory is a trajectory toward one goal.
+An episode with no goal supplies a learned "absent" token, so being
+unconditioned is an ordinary input rather than a branch.
+
 **Claim protocol (ring 1):** fresh boot, reset script to in-world,
-then the policy acts from pixels alone until episode end. Scored by
+then the policy acts from pixels alone until episode end. The goal it is
+conditioned on must itself be PIXELS-DERIVED: a goal bank saved during
+practice rides with the checkpoint, and which goal is current is decided
+by a pixels-only rule. Handing the policy a telemetry coordinate,
+choosing its goal from telemetry at claim time, or putting a reasoner in
+the loop are each cheating, and the claim runner is built so that none
+of the three is reachable. Scored by
 evaluator instruments + telemetry truth (scoring is evaluator-side,
 ring-2-legal). A capability claim cites: N fresh boots, success
 count, and the baseline it beats (random policy; where relevant, the
@@ -187,23 +256,53 @@ declarations). It declares:
 - **Terminal events:** death, level exit, level entry.
 
 From those declarations, GAME-GENERIC reward primitives (shared code,
-never per-game) compose the practice reward:
+never per-game) compose the practice reward. **AMENDED 2026-08-12: the
+first one below is now the general mechanism and the others are the
+cases it subsumes.**
 
-- **Target-progress:** potential-based shaping on distance-to-target
-  in the state space, where the TARGET is a recorded state from the
-  agent's own experience (selected by the Director), never a
-  hand-typed coordinate. Potential-based means policy-invariant at
-  the optimum — standard, and it neutralizes most reward-hacking of
-  the shaping term.
+- **GOAL PROGRESS (the general mechanism).** Potential-based shaping
+  with `Phi(s | g) = -d(s, g) / scale`, where `d` is a LEARNED
+  REACHABILITY METRIC: expected DECISIONS from `s` to `g`, trained by
+  quasimetric RL on the agent's own transitions (`rl.reach`). It is a
+  quasimetric BY CONSTRUCTION — the triangle inequality and asymmetry
+  hold at every parameter setting — and the only thing the data is asked
+  for is that consecutive decisions are one decision apart. Maximising
+  the spread of all other pairs under that constraint recovers
+  SHORTEST-PATH distance from single transitions alone, so it is immune
+  to the wandering-path bias that would wreck a regression on elapsed
+  time. **It respects traversability without being taught it:** measured
+  on 3.2M logged decisions, at Euclidean distance matched to 0.03%,
+  states in the castle moat read 2.9x farther from the door than states
+  level with it — and on the same matched pairs, zero of the moat states
+  were ever on a trajectory that reached the door, against 3.6% of the
+  level ones. Because scene crossings are ordinary one-decision edges in
+  the same graph, the metric spans a whole scene graph and SUBSUMES the
+  portal potential rather than sitting beside it.
+- **Target-progress (the Euclidean special case, and the fallback):**
+  potential-based shaping on distance-to-target in the state space,
+  where the TARGET is a recorded state from the agent's own experience
+  (selected by the Director), never a hand-typed coordinate. This is
+  what the goal potential degrades to when no metric has been trained
+  yet, which is the cold-start contract: an untrained stack falls back
+  to the previous state of the art rather than to nothing.
 - **Event bonus/penalty:** counter increments (star grabbed), death,
   timeout cost per step.
 - **Novelty:** intrinsic bonus, adapter-independent.
+- **Scene discovery and the portal potential:** kept as the INTER-SCENE
+  term, which is what they were demonstrated to be good for.
 
 Hard rules: no per-star hand-authored reward functions; no route
 waypoints authored by humans; targets trace to agent experience or
 Director selection over agent experience. The adapter for game 2 is
 the generality test: if moving games requires touching the learner or
 Director, that is a design failure to fix, not to waive.
+
+**The amendment's own test (2026-08-12):** with goal progress in place,
+adding an objective must mean adding a PICTURE to the goal bank and
+nothing else. If a future objective needs a new primitive in this
+section, that is the failure signature this amendment exists to end, and
+the right response is to ask why the goal could not express it — not to
+write the primitive.
 
 ## 7. Layer 2 — the Director
 
@@ -219,11 +318,27 @@ registries.py — all generic).
   tasks near the frontier of ability get rings; mastered tasks get
   retention spot-checks; blocked tasks get exploration or are shelved
   with a recorded reason.
-- **VLM (Gemma-class, generic prompts only):** proposes subgoals and
-  names for things the agent has seen (its measured strength),
-  proposes curricula ("what would an experienced player try first?"),
-  and answers screen-level questions during analysis. It never picks
-  low-level actions (measured: chance) and never supplies routes.
+- **VLM (Gemma-class, generic prompts only) — THE GOAL-SETTER
+  (AMENDED 2026-08-12).** Its permanent, load-bearing role: propose
+  objectives from its game knowledge by generic elicitation, GROUND each
+  one against the agent's own frames (a hallucinated objective binds to
+  nothing and is dropped — grounding is the filter, and nothing ever has
+  to judge whether the reasoner was RIGHT), then emit a GOAL: the frame
+  it bound to, or its own box drawn on that frame. It never picks
+  low-level actions (measured: chance), never supplies routes, and NEVER
+  RANKS (measured: open-ended "which of these shows the way onward" is
+  at chance over five draws). Allocation between surviving candidates is
+  the Director's job, decided by measured posteriors.
+  The refuted thing was turning the reasoner's words into a COORDINATE —
+  a frame's telemetry position is where the agent STOOD while LOOKING at
+  the thing, so "the castle entrance" bound to four frames taken from
+  across the lawn and was worth zero progress. A goal-conditioned policy
+  does not need a coordinate. It needs a picture, which is exactly what
+  a VLM that boxes objects can give it.
+  Whether the reasoner's proposals beat the agent's own novelty-based
+  goal selection at matched budget is the pre-registered A/B, and it is
+  the "does the reasoner's intelligence matter" experiment this program
+  has owed itself from the start.
 - **Savestate ring placement:** rings are minted from the agent's own
   trajectories (max-progress frames, novel-area frames) — the
   session-26 mechanism, kept, minus the ceremony.

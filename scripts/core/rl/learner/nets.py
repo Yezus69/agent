@@ -146,6 +146,42 @@ class ConvDecoder(nn.Module):
         return self.net(x)
 
 
+class GoalContext(nn.Module):
+    """A goal image -> a fixed-width context vector for the goal-dependent heads.
+
+    THE WORLD MODEL STAYS GOAL-AGNOSTIC ON PURPOSE. The environment's
+    dynamics do not change because the agent wants something, so the RSSM
+    and the image decoder never see a goal, and ONE world model serves
+    every goal there will ever be -- which is the whole sample-efficiency
+    argument for conditioning at all. What the goal conditions is exactly
+    what depends on it: the reward head, the continue head, the critic
+    and the actor.
+
+    The goal is embedded by the SAME convolutional encoder as the
+    observation (a goal image is a frame from the same camera), and the
+    result is projected to a small vector that is held CONSTANT through
+    an imagination rollout -- an imagined trajectory is a trajectory
+    toward one goal.
+
+    `absent` is the learned "no goal" token, so an unconditioned episode
+    is a legal input rather than a special case in the caller.
+    """
+
+    def __init__(self, embed_dim: int, units: int, dim: int = 128,
+                 layers: int = 1):
+        super().__init__()
+        self.dim = int(dim)
+        self.body = mlp(embed_dim, units, layers)
+        self.project = nn.Linear(units, self.dim)
+        self.absent = nn.Parameter(torch.zeros(self.dim))
+
+    def forward(self, embed: torch.Tensor,
+                has_goal: torch.Tensor) -> torch.Tensor:
+        context = self.project(self.body(embed))
+        absent = self.absent.to(context.dtype).expand_as(context)
+        return torch.where(has_goal.unsqueeze(-1), context, absent)
+
+
 class TwoHotHead(nn.Module):
     """Discrete regression over symlog-transformed scalars."""
 
@@ -395,6 +431,7 @@ __all__ = [
     "ChannelLayerNorm",
     "ConvDecoder",
     "ConvEncoder",
+    "GoalContext",
     "RSSM",
     "ReturnNormalizer",
     "TwoHotHead",

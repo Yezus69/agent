@@ -174,6 +174,51 @@ class Config:
     # down, so a portal is never minted from a degenerate one.
     portal_max_step: float = 400.0
 
+    # ---- goals (rl.goals; game-agnostic) -----------------------------
+    # THE GENERAL MECHANISM the three special cases above are instances
+    # of. The policy takes (pixels, goal image); the reward pays for
+    # progress toward the goal in a learned reachability metric; and
+    # hindsight relabels every window with a state the agent actually
+    # reached, so a new objective costs DATA and not CODE.
+    goal_conditioned: bool = True
+    goal_bank_capacity: int = 512
+    # Share of sampled sequences relabelled with a state from their own
+    # future. The rest keep the goal the Director actually assigned, so
+    # the policy trains on both what it was told to do and what it did.
+    hindsight_fraction: float = 0.8
+    reward_goal_weight: float = 1.0
+    reward_goal_bonus: float = 10.0
+    goal_reached_radius: float = 150.0
+    # DECISIONS per reward unit once the reachability metric is trained.
+    goal_reach_scale: float = 60.0
+    # World units per reward unit BEFORE it is -- the Euclidean fallback,
+    # which is the portal potential exactly, so an untrained stack
+    # degrades to the previous state of the art rather than to nothing.
+    goal_fallback_scale: float = 100.0
+    goal_refresh_ticks: int = 2_000     # vec-steps between queue refreshes
+    goal_min_separation: float = 400.0  # a new goal must differ by this much
+    # THE ONE VARIED COMPONENT of the goal A/B: who picks which goal the
+    # Director funds next. "novelty" is the control (the agent's own
+    # least-visited experience); "reasoner" asks Gemma. Everything else in
+    # this file is identical across the two arms.
+    goal_selector: str = "novelty"      # novelty | reasoner
+    goals_path: str = ""                # a goal bank to load at start
+    claim_goals: str = ""               # goal bank for a ring-1 run
+    # 0 = advance the claim goal when the pixels-side reach head says the
+    # current one is achieved; >0 = a fixed decision budget per goal.
+    claim_goal_hold_ticks: int = 0
+
+    # ---- the reachability metric (rl.reach; game-agnostic) -----------
+    # d(s, g) in DECISIONS, learned from the agent's own transitions. The
+    # corpus is an ACCELERANT (reach_path), never a dependency: with no
+    # metric the goal potential falls back to Euclidean.
+    reach_path: str = ""
+    reach_online: bool = True
+    reach_train_every_ticks: int = 20   # vec-steps between metric updates
+    reach_batch: int = 512
+    reach_horizon: float = 1_500.0
+    reach_capacity: int = 400_000       # transitions kept for the metric
+
     # ---- the bridge (rl.bridge, rl.field; game-agnostic) -------------
     # THE ONE VARIED COMPONENT of the with/without comparison: a
     # distilled referent potential and the weight it shapes with. Empty

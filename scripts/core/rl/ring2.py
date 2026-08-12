@@ -1,9 +1,20 @@
 """The ring boundary, enforced by types (architecture v3 §1, rule 4).
 
 Ring 1 (claim) and ring 3 (practice) both feed the policy exactly one
-thing: `PolicyObservation`, whose ONLY field is pixels. There is no
-telemetry field on that type, so a policy cannot read telemetry by
+thing: `PolicyObservation`, and EVERY FIELD OF IT IS AN IMAGE. There is
+no telemetry field on that type, so a policy cannot read telemetry by
 accident, by refactor, or by a future contributor's shortcut.
+
+The type carried exactly one image until 2026-08-12, when the policy
+became GOAL-CONDITIONED and gained a second one. The invariant did not
+weaken and the wording of it changed by replacement: it is now "every
+field is a uint8 image of the observation's own shape", proved
+constructively in `__post_init__` and statically in
+tests/test_rl_ring2.py. A GOAL IMAGE IS PIXELS -- the same kind of thing
+a human or a reasoner sees, and legal in ring 1 for exactly that reason.
+The ring-2 STATE a goal image was captured at is a different object
+entirely (`rl.goals.Goal`), it lives on the reward side, and the learner
+package is forbidden from importing the module that defines it.
 
 Game telemetry travels a separate, named channel: `Ring2Batch`. It is
 opaque until a caller states which declared consumer it is
@@ -29,6 +40,7 @@ RING2_CONSUMERS = frozenset({
     "ring_minter",         # rl.rings: savestate ring placement + targets
     "experience_log",      # rl.experience: frames beside abstract state
     "bridge",              # rl.bridge: turns a nominated frame into a target
+    "goal_setter",         # rl.goals: goal states + hindsight relabelling
     "practice_logger",     # rl.practice: metrics written to runs/
     "reset_script",        # rl.games.*: power-on -> in-world plumbing
     "substrate_probe",     # rl.m0: substrate measurement
@@ -45,28 +57,56 @@ def require_ring2_consumer(consumer: object) -> str:
     return str(consumer)
 
 
+def _check_image(array: object, what: str) -> np.ndarray:
+    """A uint8 RGB square, or a TypeError/ValueError saying why not."""
+
+    if not isinstance(array, np.ndarray):
+        raise TypeError(f"observation {what} must be a numpy array")
+    if array.dtype != np.uint8:
+        raise TypeError(f"observation {what} must be uint8, got {array.dtype}")
+    if array.ndim != 3 or array.shape[2] != 3:
+        raise ValueError(
+            f"observation {what} must be [H, W, 3], got {array.shape}")
+    if array.shape[0] != array.shape[1]:
+        raise ValueError(
+            f"observation {what} must be square, got {array.shape}")
+    return array
+
+
 @dataclass(frozen=True, slots=True)
 class PolicyObservation:
-    """Everything the policy is ever allowed to see. Pixels. That is all.
+    """Everything the policy is ever allowed to see. Images. That is all.
 
     `pixels` is a uint8 RGB square at the configured observation size,
     already downscaled from the native 240x320 capture.
+
+    `goal` is a second image of the SAME shape: what the policy is
+    currently trying to bring about. It is an ordinary picture -- a frame
+    the agent itself stored, or a crop a reasoner drew a box around --
+    which is the whole point: a new objective is a new PICTURE, not new
+    code. None means "no goal this episode", and the reward side then
+    pays nothing for goal progress.
+
+    Both fields are validated as images. There is deliberately no way to
+    put a number in here.
     """
 
     pixels: np.ndarray
+    goal: np.ndarray | None = None
 
     def __post_init__(self) -> None:
-        pixels = self.pixels
-        if not isinstance(pixels, np.ndarray):
-            raise TypeError("observation pixels must be a numpy array")
-        if pixels.dtype != np.uint8:
-            raise TypeError(f"observation pixels must be uint8, got {pixels.dtype}")
-        if pixels.ndim != 3 or pixels.shape[2] != 3:
+        _check_image(self.pixels, "pixels")
+        if self.goal is None:
+            return
+        _check_image(self.goal, "goal")
+        if self.goal.shape != self.pixels.shape:
             raise ValueError(
-                f"observation pixels must be [H, W, 3], got {pixels.shape}")
-        if pixels.shape[0] != pixels.shape[1]:
-            raise ValueError(
-                f"observation pixels must be square, got {pixels.shape}")
+                f"goal image {self.goal.shape} must match the observation "
+                f"{self.pixels.shape}")
+
+    @property
+    def has_goal(self) -> bool:
+        return self.goal is not None
 
 
 @dataclass(frozen=True, slots=True)

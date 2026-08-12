@@ -11,6 +11,19 @@ Stored per step, in the DreamerV3 convention:
   reward      the reward received with obs
   is_first    obs is the first frame of an episode
   is_terminal obs is an absorbing terminal (do not bootstrap past it)
+  goal_ref    which entry of the caller's goal bank this step was
+              pursuing, or -1 for none
+
+A GOAL IS STORED AS A POINTER, NEVER AS A PICTURE. The goal an owner
+relabels a window with in hindsight is a frame from THAT WINDOW, which
+is already in `obs`, so hindsight costs exactly zero extra memory. Goals
+that came from elsewhere are an index into an image array the owner
+hands in whole. Nothing here knows what a goal means; it is an integer
+and a picture.
+
+`sample()` returns the (env, row) addresses it drew alongside the
+arrays, which is the only thing an outside relabeller needs to answer
+"what reward would these steps have earned for a different goal?".
 """
 
 from __future__ import annotations
@@ -20,8 +33,8 @@ import numpy as np
 
 class SequenceReplay:
     __slots__ = ("n_envs", "capacity", "obs_shape", "n_heads", "obs", "action",
-                 "reward", "is_first", "is_terminal", "pointer", "count",
-                 "total_added")
+                 "reward", "is_first", "is_terminal", "goal_ref", "pointer",
+                 "count", "total_added")
 
     def __init__(self, n_envs: int, capacity: int, obs_shape: tuple,
                  n_heads: int) -> None:
@@ -37,6 +50,7 @@ class SequenceReplay:
         self.reward = np.zeros(shape, dtype=np.float32)
         self.is_first = np.zeros(shape, dtype=bool)
         self.is_terminal = np.zeros(shape, dtype=bool)
+        self.goal_ref = np.full(shape, -1, dtype=np.int64)
         self.pointer = np.zeros(self.n_envs, dtype=np.int64)
         self.count = np.zeros(self.n_envs, dtype=np.int64)
         self.total_added = 0
@@ -50,17 +64,26 @@ class SequenceReplay:
                    + self.is_first.nbytes + self.is_terminal.nbytes)
 
     def add(self, env_index: int, obs: np.ndarray, action: np.ndarray,
-            reward: float, is_first: bool, is_terminal: bool) -> None:
+            reward: float, is_first: bool, is_terminal: bool,
+            goal_ref: int = -1) -> int:
+        """Store one step. Returns the slot it landed in.
+
+        The slot is returned so an owner can keep its own array in step
+        with this one at the same address.
+        """
+
         slot = int(self.pointer[env_index])
         self.obs[env_index, slot] = obs
         self.action[env_index, slot] = action
         self.reward[env_index, slot] = reward
         self.is_first[env_index, slot] = is_first
         self.is_terminal[env_index, slot] = is_terminal
+        self.goal_ref[env_index, slot] = int(goal_ref)
         self.pointer[env_index] = (slot + 1) % self.capacity
         if self.count[env_index] < self.capacity:
             self.count[env_index] += 1
         self.total_added += 1
+        return slot
 
     def can_sample(self, length: int) -> bool:
         return bool((self.count >= length).any())
@@ -86,6 +109,11 @@ class SequenceReplay:
             "reward": self.reward[envs_column, rows],
             "is_first": self.is_first[envs_column, rows],
             "is_terminal": self.is_terminal[envs_column, rows],
+            "goal_ref": self.goal_ref[envs_column, rows],
+            # The ADDRESSES, so an owner can answer questions about these
+            # exact steps without this module knowing what it is answering.
+            "envs": envs,
+            "rows": rows,
         }
 
     # -- persistence ---------------------------------------------------

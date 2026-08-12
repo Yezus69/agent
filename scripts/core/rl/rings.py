@@ -23,6 +23,14 @@ state vector):
 Savestate payloads are large (~6.6 MB each on SM64), so rings are small
 and rate-limited, and they persist to runs/ between sessions -- practice
 that compounds is the whole point of the layer.
+
+The same idea, once more, for GOALS. A savestate is a place the agent can
+be PUT BACK; a goal (rl.goals) is a place it can be SENT. Both are mined
+from the agent's own play by the same generic triggers on the same
+abstract state vector, and neither is ever a coordinate somebody typed.
+`GoalMinter` at the bottom of this file is the goal half; it costs an
+image instead of a savestate, so it is bounded by geometry rather than by
+a clock -- see its own header for why that is the right bound.
 """
 
 from __future__ import annotations
@@ -36,6 +44,7 @@ from pathlib import Path
 import numpy as np
 
 from rl.adapter import GameState
+from rl.goals import Goal, GoalBank
 from rl.reward import Target, distance
 
 
@@ -293,7 +302,212 @@ def frontier_target(ring: SavestateRing, anchor: tuple[float, ...] | None) \
                          f"@{entry.minted_at}")
 
 
+# ---------------------------------------------------------------------------
+# goals the agent mints for itself
+# ---------------------------------------------------------------------------
+class GoalMinter:
+    """Decides WHEN a state the agent is standing in is worth a GOAL.
+
+    Same provenance rule as everything above -- the agent's own play,
+    never a typed coordinate (rule 3) -- and a deliberately different
+    trigger policy, because the two costs are nothing alike.
+
+    RingMinter is rate limited in TIME: a savestate is ~6.6 MB and a
+    SAVEB stalls the whole fleet, so it mints at most one per
+    `ring_mint_every_ticks` decisions and a skipped candidate is simply
+    lost. A goal is one obs_size image -- already downscaled, already in
+    the batch, 27 KB at 96x96 -- so time is not the scarce thing here.
+    REDUNDANCY is. A 512-slot bank holding 512 views of one spot is a
+    queue with one entry in it, and the Director would fund the same
+    episode over and over. So the bound is GEOMETRIC, not temporal: a new
+    goal must sit at least `goal_min_separation` from every goal already
+    banked IN THE SAME SCENE, which caps the queue at the number of
+    separated places the agent has actually stood in. That is the same
+    shape of argument that bounds the approach ratchet above -- a margin
+    rule, not a clock -- and it is why this class takes no every_ticks.
+
+    Separation is measured within a scene only. Two scenes are not two
+    views of one coordinate frame, so a cross-scene distance is not a
+    statement about duplication; a goal in a scene that has none yet is
+    always admitted, which stops a newly discovered room from inheriting
+    the saturation of the room behind it.
+
+    Triggers, in the order they are tested, all computed on the abstract
+    state vector, none of them knowing a game:
+
+      frontier  a new closest approach to something the run already knows
+                -- a portal, a rung, another goal. The deepest the agent
+                has ever pushed toward a named place is the best evidence
+                it owns about where "onward" is. Bounded by its own
+                margin: a record must beat the previous one by a whole
+                novelty cell, so the number of frontier goals per target
+                is at most (initial distance / cell).
+      ring      the decision a savestate was just minted on. A start
+                state and a goal are two halves of one reverse
+                curriculum -- where an episode may BEGIN and where it may
+                be SENT -- and a state worth 6.6 MB is worth 27 KB.
+      novelty   a coarse novelty cell the agent has hardly visited. This
+                is the COLD-START trigger and the only one that needs
+                nothing to exist first: on a fresh game, with an empty
+                bank, an empty portal memory and no targets at all, the
+                first in-world decision with a frame mints goal 0.
+
+    The bank is held rather than handed back a goal to file, because the
+    separation rule is a statement about the bank as it stands: a minter
+    that proposed and let somebody else file would answer the question
+    against a bank one mint out of date, and near-duplicates would enter
+    in pairs.
+    """
+
+    __slots__ = ("bank", "cell", "min_separation", "novelty_visits",
+                 "visits", "best", "considered", "minted", "by_source",
+                 "rejected_separation", "rejected_frame")
+
+    def __init__(self, bank: GoalBank, cell: float, min_separation: float,
+                 novelty_visits: int = 1) -> None:
+        if not (cell > 0):
+            raise ValueError("goal novelty cell size must be positive")
+        self.bank = bank
+        self.cell = float(cell)
+        self.min_separation = float(min_separation)
+        # "Hardly visited" in cell entries. 1 = the cell's first sighting.
+        self.novelty_visits = int(novelty_visits)
+        self.visits: dict[tuple, int] = {}
+        # target source -> the closest this minter has ever seen. Its own
+        # record, not RingMinter's: the two ratchets mint different things
+        # under different rules and sharing one would couple them.
+        self.best: dict[str, float] = {}
+        self.considered = 0
+        self.minted = 0
+        self.by_source: dict[str, int] = {}
+        self.rejected_separation = 0
+        self.rejected_frame = 0
+
+    def cell_key(self, state: GameState) -> tuple:
+        return (state.scene,) + tuple(
+            int(math.floor(v / self.cell)) for v in state.position)
+
+    def separated(self, position: tuple[float, ...], scene) -> bool:
+        """Is this far enough from every banked goal in the same scene?"""
+
+        scene = tuple(int(v) for v in scene)
+        for goal in self.bank.goals:
+            if tuple(goal.scene) != scene:
+                continue
+            if len(goal.position) != len(position):
+                continue
+            if distance(goal.position, position) < self.min_separation:
+                return False
+        return True
+
+    def consider(self, state: GameState, targets=(),
+                 ring_provenance: str | None = None) -> str | None:
+        """-> a provenance string when this state is worth a goal.
+
+        Pure decision plus bookkeeping; mints nothing. `targets` is
+        whatever the run already knows about (rungs, portals, banked
+        goals as targets) -- the frontier trigger measures against all of
+        them, never only the one being practised, for the reason written
+        over RingMinter.watch.
+        """
+
+        if not state.valid or not state.in_world or state.frozen:
+            return None
+        # BOOKKEEPING FIRST, always. This file has already paid once for
+        # an early return that skipped it (see RingMinter.consider).
+        self.considered += 1
+        key = self.cell_key(state)
+        visits = self.visits.get(key, 0) + 1
+        self.visits[key] = visits
+        record = False
+        for target in targets or ():
+            if target is None or tuple(state.scene) != tuple(target.scene):
+                continue
+            if len(state.position) != len(target.position):
+                continue
+            reach = distance(state.position, target.position)
+            previous = self.best.get(target.source)
+            if previous is None:
+                # First sighting of this target SEEDS the record. It is
+                # not a new closest approach -- there is nothing yet for
+                # it to be closer than -- and calling it one would label
+                # the first decision after every nomination "frontier".
+                self.best[target.source] = reach
+            elif reach < previous - self.cell:
+                self.best[target.source] = reach
+                record = True
+        if record:
+            return "frontier"
+        if ring_provenance:
+            return "ring"
+        if visits <= self.novelty_visits:
+            return "novelty"
+        return None
+
+    def mint(self, state: GameState, frame, tick: int, targets=(),
+             ring_provenance: str | None = None) -> tuple[int, Goal] | None:
+        """Consider, then file. -> (bank index, goal) or None.
+
+        The index is the goal_ref an episode is assigned by; it is the
+        bank's CURRENT index and the bank renumbers when it evicts, so
+        nothing may store it without a way to re-resolve it (the Director
+        re-resolves on every queue sync).
+        """
+
+        source = self.consider(state, targets=targets,
+                               ring_provenance=ring_provenance)
+        if source is None:
+            return None
+        if not self._usable(frame):
+            # A wiring fault (wrong size, native resolution, no frame),
+            # not a policy fact. Counted so it cannot pass unnoticed as
+            # "the agent found nothing worth a goal".
+            self.rejected_frame += 1
+            return None
+        if not self.separated(state.position, state.scene):
+            self.rejected_separation += 1
+            return None
+        goal = Goal(
+            pixels=np.array(frame, dtype=np.uint8, copy=True),
+            position=tuple(float(v) for v in state.position),
+            scene=tuple(int(v) for v in state.scene),
+            source=source, label=_GOAL_LABELS[source], tick=int(tick))
+        index = self.bank.add(goal)
+        self.minted += 1
+        self.by_source[source] = self.by_source.get(source, 0) + 1
+        return index, goal
+
+    def _usable(self, frame) -> bool:
+        if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
+            return False
+        if frame.ndim != 3 or frame.shape[2] != 3:
+            return False
+        size = int(self.bank.obs_size)
+        return frame.shape[0] == size and frame.shape[1] == size
+
+    def report(self) -> dict:
+        return {
+            "considered": self.considered, "minted": self.minted,
+            "by_source": dict(self.by_source),
+            "banked": len(self.bank), "cells": len(self.visits),
+            "rejected_separation": self.rejected_separation,
+            "rejected_frame": self.rejected_frame,
+            "records": {k: round(v, 1) for k, v in self.best.items()},
+        }
+
+
+# Labels ride with a goal into whatever names it later (a reasoner deck,
+# a report). They describe the EVIDENCE, never the game.
+_GOAL_LABELS = {
+    "frontier": "a place this run got closer to something it knows than "
+                "it ever had before",
+    "ring": "a place this run kept a start state in",
+    "novelty": "a place the agent has hardly been",
+}
+
+
 __all__ = [
+    "GoalMinter",
     "RingEntry",
     "RingMinter",
     "SavestateRing",

@@ -13,6 +13,16 @@ Everything above it -- learner, practice runner, Director, claim runner
 and a SEPARATE named telemetry channel that a policy has no type-level
 way to reach (rl.ring2).
 
+An episode may also carry a GOAL (rl.goals): a picture of what it is
+meant to bring about, plus the ring-2 state that picture was taken at.
+The two halves go opposite ways at this seam and never meet again -- the
+PIXELS ride inside `PolicyObservation` beside the frame, which is the
+only reason a goal is legal in ring 1 at all, and the STATE goes to the
+reward engine, which is the only thing that can measure progress toward
+it. This module is where they are separated, so it is the module that
+has to keep them consistent: the observation, the reward and the
+`goal_ref` reported for one decision all describe ONE goal.
+
 Two episode sources:
   "savestate"  practice (ring 3): episodes restart from savestates and
                the instance never leaves the fleet.
@@ -32,6 +42,7 @@ import numpy as np
 
 from rl import REPO
 from rl.adapter import GameAdapter, GameState
+from rl.goals import Goal
 from rl.reward import (
     NoveltyCounts, RewardEngine, RewardSpec, SceneCounts, Target)
 from rl.ring2 import PolicyObservation, Ring2Batch, Ring2Sample
@@ -81,12 +92,23 @@ def native_pool_factory(*, root: Path, size: int, telemetry_callback,
 
 @dataclass(frozen=True, slots=True)
 class EpisodeStart:
-    """What one episode starts from and what it is practising toward."""
+    """What one episode starts from and what it is practising toward.
+
+    `target` is a coordinate the reward side chases. `goal` is a PICTURE
+    the policy is shown as well, and `goal_ref` is that picture's index
+    in whatever bank the caller keeps -- it rides through the batch into
+    the learner's replay so a sampled sequence can be relabelled against
+    the goal it was actually stored under (rl.goals.HindsightRelabeler).
+    -1 means "this goal is not in a bank"; nothing downstream may treat
+    it as a valid index.
+    """
 
     payload: bytes | None = None      # savestate; None = the boot anchor
     target: Target | None = None
     task_id: str = "default"
     ring_id: str = "boot"
+    goal: Goal | None = None
+    goal_ref: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,11 +131,19 @@ class StepBatch:
     # LOAD there -- which silently made the terminal state unmintable,
     # and a terminal state is exactly the one worth a savestate.
     played: np.ndarray = None  # type: ignore[assignment]
+    # The goal bank index in force for THIS decision, -1 for none. The
+    # runner hands it straight to `agent.observe(..., goal_ref=...)`; it
+    # is captured BEFORE any mid-episode goal swap, so it always names
+    # the goal that `obs` shows and `reward` was earned against.
+    goal_ref: np.ndarray = None  # type: ignore[assignment]
 
     def __post_init__(self) -> None:
         if self.played is None:
             object.__setattr__(self, "played",
                                np.zeros(len(self.obs), dtype=bool))
+        if self.goal_ref is None:
+            object.__setattr__(self, "goal_ref",
+                               np.full(len(self.obs), -1, dtype=np.int64))
 
     @property
     def n(self) -> int:
@@ -135,6 +165,14 @@ class _Instance:
     last_state: GameState = field(
         default_factory=lambda: GameState.invalid())
     last_episode: dict | None = None
+    # The goal in force, its bank index, and its pixels already sized to
+    # the observation. Held here rather than re-derived per decision
+    # because a goal can be swapped mid-episode and `inst.start` would
+    # then be stale -- and because resizing an image 60 times a second
+    # per instance to hand over an array that never changes is waste.
+    goal: Goal | None = None
+    goal_ref: int = -1
+    goal_pixels: np.ndarray | None = None
     # Full-resolution capture, kept for EVALUATOR-side pixel instruments
     # (Eye, HUD readers). Never handed to the policy: PolicyObservation
     # is the only thing a policy is given, and it holds the downscaled
@@ -186,9 +224,11 @@ class VecEnv:
         episode_source: str = "savestate",
         start_provider: Callable[[int], EpisodeStart] | None = None,
         retarget_provider: Callable[[tuple], Target | None] | None = None,
+        goal_provider: Callable[[tuple], object] | None = None,
         novelty: NoveltyCounts | None = None,
         scenes: SceneCounts | None = None,
         potential=None,
+        goal_potential=None,
         max_episode_ticks: int | None = None,
         seed: int = 0,
         pool_factory=native_pool_factory,
@@ -205,6 +245,16 @@ class VecEnv:
         # and keeps playing: the target it was chasing belongs to the room
         # behind it. Returning None simply leaves the episode unshaped.
         self.retarget_provider = retarget_provider
+        # The same seam for GOALS: `goal_provider(scene)` is asked for the
+        # next thing to chase when an episode starts without one, when it
+        # arrives at the one it had, and when it walks unconditioned into
+        # a new scene. It may return a Goal, a (Goal, bank index) pair, or
+        # None. Note what it is NOT asked on: a goal is not cancelled by
+        # crossing a threshold the way a target is, because a goal in the
+        # next room is exactly what a learned reachability metric exists
+        # to measure. Returning None leaves the episode unconditioned,
+        # which is the ordinary pre-goal arm and must keep working.
+        self.goal_provider = goal_provider
         self.max_episode_ticks = int(
             max_episode_ticks if max_episode_ticks is not None
             else config.episode_max_ticks)
@@ -221,7 +271,16 @@ class VecEnv:
         self.field_sum = 0.0
         self.field_steps = 0
         self.field_failures = 0
-        self.rewards = [RewardEngine(self._spec, novelty, self.scenes)
+        # The goal side's distance (rl.goals.GoalPotential). None leaves
+        # the goal term off entirely -- a goal image would still reach the
+        # policy, but nothing would be paid for approaching it, which is
+        # the honest configuration for an arm that varies only the input.
+        self.goal_potential = goal_potential
+        self.goals_set = 0
+        self.goals_reached = 0
+        self.goal_scene_mismatches = 0
+        self.rewards = [RewardEngine(self._spec, novelty, self.scenes,
+                                     goal_potential=goal_potential)
                         for _ in range(self.n)]
         self.scripts = [adapter.new_reset_script(config) for _ in range(self.n)]
         for index, script in enumerate(self.scripts):
@@ -363,6 +422,7 @@ class VecEnv:
         is_last = np.zeros(n, dtype=bool)
         valid = np.zeros(n, dtype=bool)
         played = np.zeros(n, dtype=bool)
+        goal_ref = np.full(n, -1, dtype=np.int64)
         samples: list[Ring2Sample] = []
         info: list[dict] = [dict() for _ in range(n)]
 
@@ -422,13 +482,21 @@ class VecEnv:
             if inst.phase == PHASE_ANCHOR:
                 self._advance_anchor(inst, index, frame, obs, is_first, valid,
                                      info)
+                # A claim run begins its one episode straight out of the
+                # anchor, so the goal it was handed is already in force.
+                goal_ref[index] = inst.goal_ref
                 continue
             if inst.phase == PHASE_STARTING:
                 self._begin_episode(inst, index, frame, obs, is_first, valid,
                                     state, info)
+                goal_ref[index] = inst.goal_ref
                 played[index] = True
                 continue
             if inst.phase == PHASE_PLAY:
+                # BEFORE the step: arriving at a goal can hand the episode
+                # the next one, and this decision's observation and reward
+                # belong to the goal that was in force while it happened.
+                goal_ref[index] = inst.goal_ref
                 self._advance_play(inst, index, frame, state, obs, reward,
                                    is_first, is_terminal, is_last, valid, info,
                                    field[index])
@@ -450,6 +518,7 @@ class VecEnv:
             telemetry=Ring2Batch(tuple(samples)),
             info=tuple(info),
             played=played,
+            goal_ref=goal_ref,
         )
 
     # -- phase transitions ----------------------------------------------
@@ -477,6 +546,75 @@ class VecEnv:
                                 inst.last_state, info)
         else:
             inst.phase = PHASE_LOAD
+
+    # -- goals ------------------------------------------------------------
+    @staticmethod
+    def _split_goal(answer) -> tuple:
+        """(goal, bank index) out of whatever a goal provider returned."""
+
+        if answer is None:
+            return None, -1
+        if isinstance(answer, tuple):
+            goal = answer[0] if answer else None
+            return goal, (int(answer[1]) if len(answer) > 1 else -1)
+        return answer, -1
+
+    def _goal_image(self, goal) -> np.ndarray | None:
+        """A goal's pixels at THIS env's observation size.
+
+        The bank is built at `config.obs_size`, so the shapes normally
+        already agree and this is one comparison. A goal that arrived
+        from a differently sized corpus is RESIZED here rather than
+        allowed to raise inside PolicyObservation, where a shape
+        mismatch would take the whole fleet down one decision into an
+        episode -- a fatal error for something a resize answers.
+        """
+
+        if goal is None:
+            return None
+        pixels = getattr(goal, "pixels", None)
+        if pixels is None:
+            return None
+        pixels = np.asarray(pixels, dtype=np.uint8)
+        if pixels.shape[:2] != (self.obs_size, self.obs_size):
+            pixels = downscale(pixels, self.obs_size)
+        return np.ascontiguousarray(pixels, dtype=np.uint8)
+
+    def _set_goal(self, inst, goal, goal_ref: int) -> None:
+        """Put a goal in force on one instance, pixels and state together."""
+
+        inst.goal = goal
+        inst.goal_ref = int(goal_ref)
+        inst.goal_pixels = self._goal_image(goal)
+        self.rewards[inst.index].set_goal(goal)
+        if goal is not None:
+            self.goals_set += 1
+
+    def _goal_meta(self, inst, state) -> dict:
+        """What the runner is told about the goal now in force."""
+
+        goal = inst.goal
+        if goal is None:
+            return {"goal": None, "goal_ref": -1}
+        mismatch = bool(state is not None and state.valid
+                        and tuple(goal.scene) != tuple(state.scene))
+        return {
+            "goal": goal.source,
+            "goal_ref": int(inst.goal_ref),
+            "goal_label": goal.label,
+            "goal_scene": [int(v) for v in goal.scene],
+            # The goal is KEPT when it is in another room -- it is a
+            # picture the policy is asked to bring about, not a coordinate
+            # the shaping term needs, and a learned reachability metric
+            # measures across scenes on purpose. What is not kept is the
+            # silence: an unshapeable goal is reported, so a run that
+            # spends an hour on flat potential can be seen doing it.
+            "goal_scene_mismatch": mismatch,
+            "goal_shapeable": bool(
+                self.goal_potential is not None
+                and (not mismatch
+                     or bool(getattr(self.goal_potential, "learned", False)))),
+        }
 
     def _begin_episode(self, inst, index, frame, obs, is_first, valid, state,
                        info) -> None:
@@ -506,15 +644,37 @@ class VecEnv:
                 and tuple(target.scene) != tuple(state.scene)):
             target = (self.retarget_provider(state.scene)
                       if self.retarget_provider is not None else None)
-        self.rewards[index].begin(state, target)
-        obs[index] = PolicyObservation(frame)
+        # The goal the start carried, or -- if it carried none -- whatever
+        # the provider offers for the scene this episode actually landed
+        # in. Same shape as the target fallback one line above.
+        goal, goal_ref = inst.start.goal, int(inst.start.goal_ref)
+        if goal is None and self.goal_provider is not None and state.valid:
+            goal, goal_ref = self._split_goal(self.goal_provider(state.scene))
+        inst.goal = goal
+        inst.goal_ref = int(goal_ref)
+        inst.goal_pixels = self._goal_image(goal)
+        if goal is not None:
+            self.goals_set += 1
+        self.rewards[index].begin(state, target, goal)
+        obs[index] = PolicyObservation(frame, inst.goal_pixels)
         is_first[index] = True
         valid[index] = True
+        meta = self._goal_meta(inst, state)
+        if meta.get("goal_scene_mismatch"):
+            self.goal_scene_mismatches += 1
+            info[index]["goal_scene_mismatch"] = {
+                "episode_id": inst.episode_id,
+                "goal_scene": meta["goal_scene"],
+                "scene": ([int(v) for v in state.scene]
+                          if state.valid else None),
+                "shapeable": meta["goal_shapeable"],
+            }
         info[index]["episode_begin"] = {
             "episode_id": inst.episode_id,
             "task_id": inst.start.task_id,
             "ring_id": inst.start.ring_id,
             "target": None if target is None else target.source,
+            **meta,
         }
 
     def _field_values(self, frames) -> list:
@@ -545,11 +705,17 @@ class VecEnv:
         outcome = engine.step(state, field)
         crossed = (previous is not None and previous.valid and state.valid
                    and previous.scene != state.scene)
+        # Counted HERE, not beside the goal swap below: arrival can land
+        # on the same decision as the timeout or the death that ends the
+        # episode, and the swap is unreachable from there.
+        reached_goal = "goal" in outcome.components
+        if reached_goal:
+            self.goals_reached += 1
         if field is not None:
             self.field_sum += field
             self.field_steps += 1
         inst.episode_ticks += 1
-        obs[index] = PolicyObservation(frame)
+        obs[index] = PolicyObservation(frame, inst.goal_pixels)
         reward[index] = outcome.reward
         valid[index] = True
         truncated = outcome.truncated
@@ -570,6 +736,18 @@ class VecEnv:
             inst.phase = (PHASE_DONE if self.episode_source == "single"
                           else PHASE_LOAD)
             return
+        if reached_goal and self.goal_provider is not None:
+            # Arrived, and the episode is still running. The picture the
+            # policy is holding is now a picture of where it is standing,
+            # so ask for the next one -- but only AFTER the observation
+            # above was built, because obs, reward and goal_ref for this
+            # decision have to describe one goal. Swapping first would
+            # store "here is goal B" beside "you were paid for arriving at
+            # A", which is the learner being told a straight lie.
+            goal, goal_ref = self._split_goal(self.goal_provider(state.scene))
+            self._set_goal(inst, goal, goal_ref)
+            info[index]["goal_set"] = {
+                "reason": "reached", **self._goal_meta(inst, state)}
         if crossed and self.retarget_provider is not None:
             # Played on into a known scene. Give the episode whatever the
             # new scene is chasing, so a run can climb a scene graph
@@ -579,12 +757,28 @@ class VecEnv:
             info[index]["retarget"] = {
                 "scene": [int(v) for v in state.scene],
                 "target": None if target is None else target.source}
+        if crossed and inst.goal is None and self.goal_provider is not None:
+            # An UNCONDITIONED episode that walked into a new room may be
+            # offered something to do in it. An episode that already has a
+            # goal is left alone: crossing a threshold does not cancel a
+            # goal, it is usually how one gets reached.
+            goal, goal_ref = self._split_goal(self.goal_provider(state.scene))
+            if goal is not None:
+                self._set_goal(inst, goal, goal_ref)
+                info[index]["goal_set"] = {
+                    "reason": "scene", **self._goal_meta(inst, state)}
 
     @staticmethod
     def _episode_summary(inst, reason: str, *, terminated: bool,
                          engine: RewardEngine | None = None) -> dict:
         closest = engine.closest_distance if engine is not None else float("inf")
         reached = bool(engine.reached_target) if engine is not None else False
+        goal = getattr(engine, "goal", None) if engine is not None else None
+        reached_goal = bool(getattr(engine, "reached_goal", False)) \
+            if engine is not None else False
+        goal_closest = float(getattr(engine, "closest_goal_distance",
+                                     float("inf"))) if engine is not None \
+            else float("inf")
         return {
             "episode_id": inst.episode_id,
             "task_id": inst.start.task_id,
@@ -596,13 +790,24 @@ class VecEnv:
             "closest_distance": (float(closest) if np.isfinite(closest)
                                  else None),
             # A task succeeds when it does the thing it was set: reach
-            # its target (at any point in the episode, since arriving no
-            # longer ends it), move a progress counter, or climb into a
-            # scene it has hardly been in.
-            "success": reached or reason in ("target", "counter",
-                                             "scene_advance"),
+            # its target or its GOAL (at any point in the episode, since
+            # arriving no longer ends it), move a progress counter, or
+            # climb into a scene it has hardly been in.
+            "success": reached or reached_goal or reason in (
+                "target", "goal", "counter", "scene_advance"),
             "reached_target": reached,
             "scene_advance": reason == "scene_advance",
+            # The goal in force AT THE END -- which is not necessarily the
+            # one the episode started with, since arriving at one hands
+            # the episode the next.
+            "goal_source": None if goal is None else goal.source,
+            "goal_ref": int(inst.goal_ref),
+            "reached_goal": reached_goal,
+            # In the adapter's STATE space, like closest_distance, so the
+            # two numbers are comparable and neither depends on a learned
+            # metric being right.
+            "closest_goal_distance": (float(goal_closest)
+                                      if np.isfinite(goal_closest) else None),
         }
 
     # -- convenience ----------------------------------------------------

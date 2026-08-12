@@ -42,10 +42,14 @@ from rl.config import Config, parse_set_args  # noqa: E402
 from rl.director import EXPLORE_TASK, Director  # noqa: E402
 from rl.experience import ExperienceDeck, ExperienceLog  # noqa: E402
 from rl.field import ProminencePotential  # noqa: E402
+from rl.goals import GoalBank, GoalPotential, HindsightRelabeler  # noqa: E402
+from rl.goalsetter import (  # noqa: E402
+    AsyncGoalSetter, GoalSetterSettings, load_goal_setter)
 from rl.learner.dreamer import DreamerAgent  # noqa: E402
 from rl.portals import PortalMemory, continuous_tail  # noqa: E402
-from rl.reward import NoveltyCounts, SceneCounts  # noqa: E402
-from rl.rings import RingEntry, RingMinter  # noqa: E402
+from rl.reach import ReachMetric, ReachSpec, TransitionStore  # noqa: E402
+from rl.reward import NoveltyCounts, SceneCounts, distance  # noqa: E402
+from rl.rings import GoalMinter, RingEntry, RingMinter  # noqa: E402
 from rl.vecenv import VecEnv  # noqa: E402
 
 
@@ -155,7 +159,77 @@ class PracticeSession:
                     f"{[round(v, 1) for v in portal.position]} "
                     f"n={portal.observations} <- {portal.source}")
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl")
-        self.agent = DreamerAgent(config, N64_ACTION_SPEC, seed=config.seed)
+
+        # ---- THE GOAL SIDE ------------------------------------------
+        # The general mechanism the portal potential above is a special
+        # case of. A goal is a PICTURE plus the state it was taken at; the
+        # policy is conditioned on the picture and the reward measures
+        # against the state. Everything here works from tick 0 with an
+        # empty bank, an untrained metric and no corpus -- that is the
+        # cold-start contract and tests/test_rl_goals.py enforces it.
+        channels = len(self.adapter.channel_names)
+        self.reach = None
+        self.reach_store = None
+        if config.reach_path:
+            self.reach = ReachMetric.load(Path(config.reach_path))
+            log(f"reachability metric loaded from {config.reach_path}: "
+                f"{self.reach.train_steps} steps, ready={self.reach.ready}")
+        elif bool(config.reach_online):
+            self.reach = ReachMetric(ReachSpec(
+                channels=channels, horizon=float(config.reach_horizon),
+                seed=int(config.seed)))
+        if self.reach is not None and bool(config.reach_online):
+            self.reach_store = TransitionStore(
+                channels=channels, capacity=int(config.reach_capacity))
+        self.reach_prev: dict[int, object] = {}
+        self.reach_metrics: dict = {}
+
+        self.goal_bank = (
+            GoalBank.load(Path(config.goals_path),
+                          int(config.goal_bank_capacity))
+            if config.goals_path else None) \
+            or GoalBank(int(config.obs_size), int(config.goal_bank_capacity))
+        self.goals_seeded = len(self.goal_bank)
+        if self.goals_seeded:
+            log(f"goal bank seeded with {self.goals_seeded} goals from "
+                f"{config.goals_path} -- DATA, not competence")
+        self.goal_potential = GoalPotential(
+            self.reach,
+            reach_scale=float(config.goal_reach_scale),
+            fallback_scale=float(config.goal_fallback_scale))
+        self.goal_minter = GoalMinter(
+            self.goal_bank, float(config.reward_novelty_cell),
+            float(config.goal_min_separation))
+        # THE ONE VARIED COMPONENT of the goal A/B. Every other line of
+        # this file is identical across the two arms, which is what makes
+        # a difference in outcome attributable to the reasoner.
+        self.goal_setter = AsyncGoalSetter(
+            load_goal_setter(
+                config.goal_selector, obs_size=int(config.obs_size),
+                min_separation=float(config.goal_min_separation),
+                cell=float(config.reward_novelty_cell), count=4,
+                settings=GoalSetterSettings(), log=log),
+            log=log)
+        self.last_goal_tick = -10 ** 9
+        # The relabeller's mirror is addressed by the LEARNER's own slot,
+        # so its capacity must be the learner's replay capacity per env.
+        self.relabeler = HindsightRelabeler(
+            n_envs=int(config.n_envs),
+            capacity=max(int(config.batch_length) * 4,
+                         int(config.replay_capacity) // int(config.n_envs)),
+            channels=channels, potential=self.goal_potential,
+            bank=self.goal_bank,
+            goal_bonus=float(config.reward_goal_bonus),
+            goal_radius=float(config.goal_reached_radius),
+            progress_weight=float(config.reward_goal_weight),
+            step_cost=float(config.reward_step_cost),
+            clip=float(config.reward_clip),
+            fraction=float(config.hindsight_fraction),
+            seed=int(config.seed))
+
+        self.agent = DreamerAgent(config, N64_ACTION_SPEC, seed=config.seed,
+                                  relabeler=self.relabeler,
+                                  goal_images=self.goal_bank.pixels)
         # A fresh pool root PER SESSION, not per run. The boot-lineage
         # ledger refuses to re-mint generation 0 for an instance it has
         # already seen (correctly -- that would forge a boot identity),
@@ -169,6 +243,8 @@ class PracticeSession:
                           scenes=self.scene_counts, potential=self.potential,
                           start_provider=self.director.next_start,
                           retarget_provider=self.director.target_for_scene,
+                          goal_provider=self._goal_for_scene,
+                          goal_potential=self.goal_potential,
                           seed=config.seed)
         self.ticks = 0
         self.play_ticks = 0
@@ -211,6 +287,120 @@ class PracticeSession:
         log(f"resumed from {path} at env_steps={self.agent.env_steps} "
             f"train_steps={self.agent.train_steps} "
             f"ring={len(self.shared_ring)} rungs={len(self.ladder.rungs)}")
+
+    # -- goals -------------------------------------------------------------
+    def _goal_for_scene(self, scene):
+        """(goal, bank index) for an episode standing in `scene`.
+
+        ONE Director lookup, so the picture the policy is shown and the
+        index the reward is scored against can never disagree.
+        """
+
+        record = self.director.goal_task_for_scene(scene)
+        if record is None or record.goal is None or record.goal_ref < 0:
+            return None
+        return (record.goal, int(record.goal_ref))
+
+    def _mint_goal(self, index: int, state, targets) -> None:
+        """A state the agent is standing in, worth pursuing again later."""
+
+        minted = self.goal_minter.mint(
+            state, self.env.last_native_frame(index), self.ticks,
+            targets=targets)
+        if minted is None:
+            return
+        ref, goal = minted
+        self.director.sync_goals(self.goal_bank)
+        log(f"GOAL minted #{ref} <- {goal.source} at "
+            f"{[round(v, 1) for v in goal.position]}")
+        self.metrics.write({"kind": "goal", "tick": self.ticks,
+                            "ref": ref, **goal.meta()})
+
+    def _maybe_propose_goals(self) -> None:
+        """Collect whatever the goal setter finished; ask for more.
+
+        An EMPTY list is an answer -- "it replied and nothing survived
+        grounding" -- and must not read as "still thinking".
+        """
+
+        proposed = self.goal_setter.collect()
+        if proposed is not None:
+            for goal in proposed:
+                ref = self.goal_bank.add(goal)
+                log(f"GOAL proposed #{ref} <- {goal.source} "
+                    f"'{goal.label[:60]}'")
+                self.metrics.write({"kind": "goal", "tick": self.ticks,
+                                    "ref": ref, **goal.meta()})
+            if proposed:
+                self.director.sync_goals(self.goal_bank)
+        if self.ticks - self.last_goal_tick \
+                < int(self.config.goal_refresh_ticks):
+            return
+        if self.goal_setter.busy:
+            return
+        deck = ExperienceDeck.load(self.run_dir / "experience")
+        if not len(deck):
+            return
+        self.last_goal_tick = self.ticks
+        scene = self._nomination_scene()
+        if self.goal_setter.request(deck, scene, tuple(self.goal_bank.goals),
+                                    seed=self.config.seed + self.ticks):
+            log(f"goal proposal requested for scene {scene} "
+                f"({len(deck)} frames, {self.config.goal_selector})")
+
+    # -- the reachability metric -------------------------------------------
+    def _observe_reach(self, index: int, state) -> None:
+        """Feed one one-decision edge to the metric's own memory.
+
+        Pushed as a PAIR rather than as a running stream: eight instances
+        interleave their decisions into one store, so "the previous push"
+        is usually another instance's state and would fabricate an edge
+        between two places nothing ever walked between.
+        """
+
+        store = self.reach_store
+        previous, self.reach_prev[index] = self.reach_prev.get(index), state
+        if store is None or previous is None:
+            return
+        if not (previous.valid and previous.in_world
+                and state.valid and state.in_world):
+            return
+        if tuple(previous.scene) != tuple(state.scene):
+            return          # crossings are added by _observe_portals
+        if distance(previous.position, state.position) \
+                > float(self.config.portal_max_step):
+            return          # a warp or a load, not a step a body could take
+        self.reach.scenes.add(state.scene)
+        scene_id = self.reach.scenes.lookup(state.scene)
+        store.push(previous.position, scene_id, follows=False)
+        store.push(state.position, scene_id, follows=True)
+
+    def _reach_edge(self, previous, state) -> None:
+        """A genuine scene crossing: the edge that spans a scene graph."""
+
+        if self.reach_store is None:
+            return
+        self.reach.scenes.add(previous.scene)
+        self.reach.scenes.add(state.scene)
+        self.reach_store.push(previous.position,
+                              self.reach.scenes.lookup(previous.scene),
+                              follows=False)
+        self.reach_store.push(state.position,
+                              self.reach.scenes.lookup(state.scene),
+                              follows=True)
+
+    def _maybe_train_reach(self) -> None:
+        store = self.reach_store
+        if store is None or self.reach is None:
+            return
+        if self.ticks % int(self.config.reach_train_every_ticks) != 0:
+            return
+        if store.edges()[0].size < int(self.config.reach_batch):
+            return
+        if not self.reach.fitted:
+            self.reach.fit_inputs(store)
+        self.reach_metrics = self.reach.train_step(
+            store, int(self.config.reach_batch), self.agent.rng)
 
     # -- portals -----------------------------------------------------------
     def _sync_portal_rungs(self) -> list[str]:
@@ -265,6 +455,11 @@ class PracticeSession:
             del recent[:-8]
         if previous is None or previous.scene == state.scene:
             return
+        # The same crossing is an edge in the reachability graph. It is
+        # the ONLY thing that lets one metric span a scene graph, and it
+        # is why the metric subsumes the portal potential rather than
+        # sitting beside it.
+        self._reach_edge(previous, state)
         portal = self.portals.observe(
             previous, state, source=f"{self.config.run_name}@{self.ticks}")
         if portal is None:
@@ -302,10 +497,52 @@ class PracticeSession:
                                            if self.session_origin else None)},
                        indent=1), encoding="ascii")
 
+    def _save_goal_order(self, directory: Path) -> None:
+        """The order a claim run should attempt the bank in, MEASURED.
+
+        A hand-authored sequence would be a route (rule 3). This is the
+        learned reachability metric's own answer to "how far is each goal
+        from where a fresh boot begins", which is a measurement over the
+        agent's own experience. With no metric there is no order file and
+        the claim runner falls back to the bank's insertion order -- which
+        is itself the order the agent's experience produced them in.
+        """
+
+        if (self.reach is None or not self.reach.ready
+                or self.session_origin is None
+                or self.director.anchor_scene is None
+                or not len(self.goal_bank)):
+            return
+        try:
+            gaps = [
+                float(self.reach.distance(
+                    [self.session_origin],
+                    [self.reach.scenes.lookup(self.director.anchor_scene)],
+                    [goal.position],
+                    [self.reach.scenes.lookup(goal.scene)])[0])
+                for goal in self.goal_bank.goals]
+        except Exception as error:                          # noqa: BLE001
+            log(f"goal order not written: {error}")
+            return
+        order = [int(i) for i in np.argsort(gaps)]
+        directory.mkdir(parents=True, exist_ok=True)
+        (directory / "order.json").write_text(json.dumps({
+            "order": order,
+            "source": "reach_from_boot_anchor",
+            "decisions": [round(gaps[i], 1) for i in order],
+        }), encoding="ascii")
+
     def checkpoint(self) -> Path:
         directory = self.run_dir / "checkpoints"
         path = self.agent.save(directory / f"step-{self.agent.train_steps:07d}.pt")
         shutil.copyfile(path, directory / "latest.pt")
+        # GOALS RIDE WITH THE WEIGHTS. A ring-1 claim run has no Director
+        # and no reasoner; the bank beside the checkpoint is where its
+        # goals come from, and a goal image is pixels-derived data.
+        self.goal_bank.save(directory / "goals")
+        self._save_goal_order(directory / "goals")
+        if self.reach is not None and self.reach.train_steps:
+            self.reach.save(self.run_dir / "reach.pt")
         self.shared_ring.save(self.run_dir / "rings" / EXPLORE_TASK)
         self.ladder.save(self.run_dir / "ladder.json")
         self.portals.save(self.run_dir / "portals.json")
@@ -361,15 +598,26 @@ class PracticeSession:
 
         config = self.config
         any_valid = False
+        goal_refs = getattr(batch, "goal_ref", None)
+        states = [self.adapter.read(sample)
+                  for sample in batch.telemetry.open("goal_setter")]
         for index in range(config.n_envs):
             if batch.valid[index] and batch.obs[index] is not None:
                 any_valid = True
-                self.agent.observe(
+                goal_ref = int(goal_refs[index]) if goal_refs is not None \
+                    else -1
+                slot = self.agent.observe(
                     index, batch.obs[index],
                     factored_to_indices(batch.action[index]),
                     float(batch.reward[index]),
                     bool(batch.is_first[index]),
-                    bool(batch.is_terminal[index]))
+                    bool(batch.is_terminal[index]),
+                    goal_ref)
+                # The ring-2 MIRROR of that exact slot. This is the whole
+                # of how hindsight crosses the boundary: the learner keeps
+                # pixels at an address, this keeps state at the same
+                # address, and neither knows what the other holds.
+                self.relabeler.record(index, slot, states[index], goal_ref)
         if any_valid:
             self.play_ticks += 1
 
@@ -382,6 +630,9 @@ class PracticeSession:
                 self.director.anchor_scene = state.scene
             if "episode_begin" in info:
                 self.minter.begin_episode(index, state)
+                # A LOAD teleports the instance; the state it lands in
+                # does not follow the state the last episode ended in.
+                self.reach_prev[index] = None
                 # A LOAD teleports the instance. Without clearing the
                 # trajectory tail, the jump from the state an episode
                 # ended in to the state the next one starts in would read
@@ -419,9 +670,15 @@ class PracticeSession:
             if not batch.played[index]:
                 continue
             self._observe_portals(index, state)
+            self._observe_reach(index, state)
             if log_frames:
                 self.experience.record(self.env.last_native_frame(index),
                                        state, self.ticks, index)
+                # A frame on disk is also a candidate GOAL: the same
+                # picture, one decision's work already done. Minting is
+                # gated on the frame being remembered so the two never
+                # disagree about what the agent was looking at.
+                self._mint_goal(index, state, self._known_targets())
             task_id = self.director.assigned.get(index, EXPLORE_TASK)
             record = self.director.tasks.get(task_id)
             # Measure the approach to EVERY known target, always. What
@@ -445,6 +702,8 @@ class PracticeSession:
             if provenance == "new_scene":
                 log(f"minted first savestate in scene {state.scene}")
         self._maybe_nominate()
+        self._maybe_propose_goals()
+        self._maybe_train_reach()
 
     # -- the bridge --------------------------------------------------------
     def _nomination_scene(self) -> tuple | None:
@@ -543,6 +802,17 @@ class PracticeSession:
             "frames_logged": self.experience.count,
             "restarts": self.env.restarts,
             "phases": list(self.env.phases()),
+            # THE GOAL SIDE, on the same line as everything else. The
+            # portal-1 post-mortem's rule: a progress instrument that can
+            # go blank when a mechanism is descheduled is worse than no
+            # instrument, so these are unconditional.
+            "goals": len(self.goal_bank),
+            "goals_live": len(self.director.live_goals()),
+            "goals_set": self.env.goals_set,
+            "goals_reached": self.env.goals_reached,
+            "goal_relabels": self.relabeler.relabels,
+            "reach_ready": bool(self.goal_potential.learned),
+            **{k: v for k, v in self.reach_metrics.items()},
             **{k: v for k, v in self.last_train_metrics.items()},
         }
         self.metrics.write(row)
@@ -552,6 +822,9 @@ class PracticeSession:
             f"ret={row['mean_return']} ring={row['ring']} "
             f"cells={row['novelty_cells']} scenes={row['scenes']} "
             f"adv={self.scene_advances} rungs={row['rungs']} "
+            f"goals={row['goals']}/{row['goals_live']} "
+            f"reached={row['goals_reached']} "
+            f"reach={'learned' if row['reach_ready'] else 'euclid'} "
             f"approach={row['best_approach']} "
             f"wm={self.last_train_metrics.get('wm_loss')}")
 
@@ -626,6 +899,28 @@ class PracticeSession:
                             "completed": self.nominator.completions,
                             "failed": self.nominator.failures},
             "frames_logged": self.experience.count,
+            # THE GOAL-CONDITIONED MECHANISM under test. `goals_seeded` is
+            # the honest disclosure, the same discipline the portal seed
+            # carries: a goal the agent did not mint for itself is DATA,
+            # and no capability claim may credit one.
+            "goal_selector": self.config.goal_selector,
+            "goals": len(self.goal_bank),
+            "goals_seeded": self.goals_seeded,
+            "goals_minted": self.goal_minter.report(),
+            "goals_proposed": self.goal_setter.meta(),
+            "goals_set": self.env.goals_set,
+            "goals_reached": self.env.goals_reached,
+            "goal_scene_mismatches": self.env.goal_scene_mismatches,
+            "hindsight": self.relabeler.report(),
+            "reach": (None if self.reach is None else {
+                **self.reach.report(),
+                "ready": bool(self.goal_potential.learned),
+                "store": (0 if self.reach_store is None
+                          else len(self.reach_store)),
+                "edges": (0 if self.reach_store is None
+                          else int(self.reach_store.edges()[0].size)),
+                "last": self.reach_metrics,
+                "path": self.config.reach_path}),
             "director": self.director.report(),
             "final_train_metrics": self.last_train_metrics,
         }

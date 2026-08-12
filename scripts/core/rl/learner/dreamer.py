@@ -8,6 +8,26 @@ and takes back action indices.
 Shapes: sequences are [B, T, ...] on the way in and get flattened to
 [B*T, ...] once inside the world model. Imagination rolls H steps from
 every posterior state in the batch.
+
+GOAL CONDITIONING (2026-08-12). An observation may carry a SECOND IMAGE:
+the goal. The world model is deliberately not told about it -- dynamics
+do not depend on what the agent wants -- so the RSSM and decoder are
+unchanged and one world model serves every goal. The goal is embedded by
+the shared encoder into a small context vector (nets.GoalContext) and
+concatenated onto the features that the reward head, the continue head,
+the critic and the actor read. It is held constant through an
+imagination rollout, because an imagined trajectory is a trajectory
+toward one goal.
+
+HINDSIGHT arrives through an INJECTED RELABELLER, the same way VecEnv is
+handed a pool factory. This module cannot compute a goal-conditioned
+reward -- that needs the environment's own state, which is on the other
+side of the ring boundary (v3 rule 4). So it hands the relabeller the
+ADDRESSES it sampled and gets back arrays: which frame of the window is
+the goal, what each step's reward was for that goal, and where the goal
+was reached. It never learns what any of those numbers mean, and
+tests/test_rl_ring2.py proves statically that it never imports anything
+that could tell it.
 """
 
 from __future__ import annotations
@@ -25,6 +45,7 @@ from rl.learner.nets import (
     BinaryHead,
     ConvDecoder,
     ConvEncoder,
+    GoalContext,
     ReturnNormalizer,
     TwoHotHead,
     categorical_kl,
@@ -81,11 +102,42 @@ class WorldModel(nn.Module):
             feature_dim, size, depth=int(config.wm_cnn_depth),
             stages=self.encoder.stages,
             out_resolution=self.encoder.out_resolution)
-        self.reward_head = TwoHotHead(feature_dim, int(config.wm_units))
-        self.continue_head = BinaryHead(feature_dim, int(config.wm_units))
+        # The goal conditions only what depends on it. `context_dim` is 0
+        # when the run is not goal-conditioned, and every head below then
+        # has exactly the width it had before goals existed -- so an old
+        # checkpoint still loads.
+        self.goal_context = (GoalContext(self.encoder.out_dim,
+                                         int(config.wm_units))
+                             if bool(getattr(config, "goal_conditioned", False))
+                             else None)
+        self.context_dim = 0 if self.goal_context is None \
+            else int(self.goal_context.dim)
+        head_dim = feature_dim + self.context_dim
+        self.head_dim = head_dim
+        self.reward_head = TwoHotHead(head_dim, int(config.wm_units))
+        self.continue_head = BinaryHead(head_dim, int(config.wm_units))
         self.kl_free = float(config.wm_kl_free)
         self.kl_dyn_scale = float(config.wm_kl_dyn_scale)
         self.kl_rep_scale = float(config.wm_kl_rep_scale)
+
+    # -- the goal side ---------------------------------------------------
+    def context(self, goal_images: torch.Tensor,
+                has_goal: torch.Tensor) -> torch.Tensor | None:
+        """Embed a batch of goal images into the heads' context vector."""
+
+        if self.goal_context is None:
+            return None
+        embed = self.encoder(preprocess_images(goal_images))
+        return self.goal_context(embed, has_goal)
+
+    @staticmethod
+    def conditioned(features: torch.Tensor,
+                    context: torch.Tensor | None) -> torch.Tensor:
+        """Features the goal-dependent heads read. Identity without a goal."""
+
+        if context is None:
+            return features
+        return torch.cat([features, context.to(features.dtype)], dim=-1)
 
     def observe(self, images: torch.Tensor, actions: torch.Tensor,
                 is_first: torch.Tensor) -> tuple:
@@ -116,15 +168,24 @@ class WorldModel(nn.Module):
             {"deter": post["deter"].reshape(b * t, -1),
              "stoch": post["stoch"].reshape(b * t, -1)})
 
+        # ONE goal per sampled sequence, broadcast over its steps. Per-step
+        # goals would multiply the encoder's work by the sequence length
+        # for no gain: a window is a stretch of pursuing one thing.
+        context = self.context(batch["goal"], batch["has_goal"]) \
+            if "goal" in batch else None
+        flat_context = None if context is None else \
+            context.unsqueeze(1).expand(b, t, -1).reshape(b * t, -1)
+        conditioned = self.conditioned(features, flat_context)
+
         recon = self.decoder(features)
         target = preprocess_images(images.reshape(b * t, *images.shape[2:]))
         image_loss = 0.5 * ((recon.float() - target.float()) ** 2) \
             .flatten(1).sum(-1)
 
-        reward_loss = self.reward_head.loss(features,
+        reward_loss = self.reward_head.loss(conditioned,
                                             batch["reward"].reshape(b * t))
         continue_target = 1.0 - batch["is_terminal"].float().reshape(b * t)
-        continue_loss = self.continue_head.loss(features, continue_target)
+        continue_loss = self.continue_head.loss(conditioned, continue_target)
 
         post_logits = post["logits"].reshape(b * t, -1, self.rssm.classes)
         prior_logits = prior["logits"].reshape(b * t, -1, self.rssm.classes)
@@ -145,9 +206,12 @@ class WorldModel(nn.Module):
             "wm_kl_rep": float(rep.mean().detach()),
         }
         # Imagination runs in fp32 outside the autocast region, so the
-        # start states leave the world model as fp32.
+        # start states leave the world model as fp32. The goal context
+        # rides along and stays FIXED for the whole rollout.
         start = {"deter": post["deter"].reshape(b * t, -1).detach().float(),
                  "stoch": post["stoch"].reshape(b * t, -1).detach().float()}
+        if flat_context is not None:
+            start["context"] = flat_context.detach().float()
         return total, start, metrics
 
 
@@ -155,7 +219,7 @@ class DreamerAgent:
     """The learner the practice runner and the claim runner both drive."""
 
     def __init__(self, config, action_spec, device: str | None = None,
-                 seed: int = 0):
+                 seed: int = 0, relabeler=None, goal_images=None):
         self.config = config
         self.action_spec = action_spec
         self.device = torch.device(device or resolve_device(config.device))
@@ -166,7 +230,7 @@ class DreamerAgent:
 
         action_dim = action_spec.onehot_dim
         self.world_model = WorldModel(config, action_dim).to(self.device)
-        feature_dim = self.world_model.rssm.feature_dim
+        feature_dim = self.world_model.head_dim
         self.actor = Actor(feature_dim, action_spec.cardinalities,
                            units=int(config.wm_units)).to(self.device)
         self.critic = TwoHotHead(feature_dim, int(config.wm_units)) \
@@ -204,6 +268,16 @@ class DreamerAgent:
         self.env_steps = 0
         self.train_steps = 0
         self.autocast = (self.device.type == "cuda")
+        # INJECTED, never imported. `relabeler.relabel(envs, rows,
+        # is_first)` answers "for these exact stored steps, what is the
+        # goal and what were the rewards?" -- the only question this
+        # module cannot answer for itself without crossing the ring
+        # boundary. None means "train on the rewards as they were stored".
+        self.relabeler = relabeler
+        # A plain uint8 image array the owner keeps: goals that did not
+        # come from the sampled window itself are an index into it.
+        self.goal_images = goal_images
+        self.relabels = 0
 
     # -- acting ---------------------------------------------------------
     @torch.no_grad()
@@ -220,6 +294,8 @@ class DreamerAgent:
             return actions
         pixels = np.stack([observations[i].pixels for i in indices])
         images = torch.from_numpy(pixels).to(self.device)
+        goal_pixels, has_goal = self._goal_batch(
+            [observations[i] for i in indices], pixels.shape)
         with torch.autocast("cuda", dtype=torch.bfloat16,
                             enabled=self.autocast):
             embed = self.world_model.encoder(preprocess_images(images))
@@ -230,13 +306,37 @@ class DreamerAgent:
             post, _prior = self.world_model.rssm.obs_step(
                 sub_state, self.prev_action[select], embed, first)
             features = self.world_model.rssm.features(post)
+            context = self.world_model.context(goal_pixels, has_goal) \
+                if goal_pixels is not None else None
             onehot, chosen, _logprob, _entropy = self.actor.sample(
-                features.float(), greedy=greedy)
+                self.world_model.conditioned(features, context).float(),
+                greedy=greedy)
         for key in ("deter", "stoch", "logits"):
             self.state[key][select] = post[key].to(self.state[key].dtype)
         self.prev_action[select] = onehot.to(self.prev_action.dtype)
         actions[indices] = chosen.cpu().numpy()
         return actions
+
+    def _goal_batch(self, observations, shape) -> tuple:
+        """Goal images for a list of observations, plus a present/absent mask.
+
+        An observation with no goal contributes a zero image and a False
+        flag, and the context module substitutes its learned "no goal"
+        token -- so an unconditioned episode is an ordinary input rather
+        than a branch in the caller.
+        """
+
+        if self.world_model.goal_context is None:
+            return None, None
+        goals = np.zeros(shape, dtype=np.uint8)
+        present = np.zeros(shape[0], dtype=bool)
+        for row, observation in enumerate(observations):
+            goal = getattr(observation, "goal", None)
+            if goal is not None:
+                goals[row] = goal
+                present[row] = True
+        return (torch.from_numpy(goals).to(self.device),
+                torch.from_numpy(present).to(self.device))
 
     def _ensure_state(self, n_envs: int) -> None:
         """Size the per-env latent buffers to whoever is calling act()."""
@@ -254,10 +354,14 @@ class DreamerAgent:
 
     # -- learning ---------------------------------------------------------
     def observe(self, env_index: int, obs, action_indices: np.ndarray,
-                reward: float, is_first: bool, is_terminal: bool) -> None:
-        self.replay.add(env_index, obs.pixels, action_indices, reward,
-                        is_first, is_terminal)
+                reward: float, is_first: bool, is_terminal: bool,
+                goal_ref: int = -1) -> int:
+        """Store one step. Returns the slot, so an owner can mirror it."""
+
+        slot = self.replay.add(env_index, obs.pixels, action_indices, reward,
+                               is_first, is_terminal, goal_ref)
         self.env_steps += 1
+        return slot
 
     def ready(self) -> bool:
         """True when replay holds at least one sampleable sequence.
@@ -268,18 +372,70 @@ class DreamerAgent:
 
         return self.replay.can_sample(int(self.config.batch_length))
 
+    def _goals_for(self, raw: dict) -> tuple:
+        """Resolve this batch's goals, relabelling in hindsight if asked.
+
+        Returns (goal_images [B,H,W,3] uint8, has_goal [B] bool, reward
+        [B,T], is_terminal [B,T], relabelled [B]). A hindsight goal is a
+        frame from the sampled window itself, so it is gathered straight
+        out of `raw["obs"]` and costs no memory anywhere.
+        """
+
+        obs = raw["obs"]
+        batch = obs.shape[0]
+        goals = np.zeros((batch,) + obs.shape[2:], dtype=np.uint8)
+        present = np.zeros(batch, dtype=bool)
+        reward, terminal = raw["reward"], raw["is_terminal"]
+        relabelled = np.zeros(batch, dtype=bool)
+        if self.world_model.goal_context is None:
+            return None, None, reward, terminal, relabelled
+
+        if self.relabeler is not None:
+            answer = self.relabeler.relabel(raw["envs"], raw["rows"],
+                                            raw["is_first"])
+            reward = answer["reward"]
+            terminal = answer["terminal"]
+            relabelled = answer["relabelled"]
+            for row in range(batch):
+                inside = int(answer["goal_row"][row])
+                if inside >= 0:
+                    goals[row] = obs[row, inside]
+                    present[row] = True
+                    continue
+                stored = int(answer["goal_bank"][row])
+                if stored >= 0 and self.goal_images is not None \
+                        and stored < len(self.goal_images):
+                    goals[row] = self.goal_images[stored]
+                    present[row] = True
+        else:
+            # No relabeller: honour whatever goal each step was stored
+            # with, using the rewards exactly as they were recorded.
+            stored_refs = raw["goal_ref"][:, 0]
+            for row in range(batch):
+                stored = int(stored_refs[row])
+                if stored >= 0 and self.goal_images is not None \
+                        and stored < len(self.goal_images):
+                    goals[row] = self.goal_images[stored]
+                    present[row] = True
+        self.relabels += int(relabelled.sum())
+        return goals, present, reward, terminal, relabelled
+
     def train_step(self) -> dict:
         started = time.perf_counter()
         raw = self.replay.sample(int(self.config.batch_size),
                                  int(self.config.batch_length), self.rng)
+        goals, has_goal, reward, is_terminal, relabelled = self._goals_for(raw)
         batch = {
             "obs": torch.from_numpy(raw["obs"]).to(self.device),
             "action": torch.from_numpy(
                 self.action_spec.onehot(raw["action"])).to(self.device),
-            "reward": torch.from_numpy(raw["reward"]).to(self.device),
+            "reward": torch.from_numpy(reward).to(self.device),
             "is_first": torch.from_numpy(raw["is_first"]).to(self.device),
-            "is_terminal": torch.from_numpy(raw["is_terminal"]).to(self.device),
+            "is_terminal": torch.from_numpy(is_terminal).to(self.device),
         }
+        if goals is not None:
+            batch["goal"] = torch.from_numpy(goals).to(self.device)
+            batch["has_goal"] = torch.from_numpy(has_goal).to(self.device)
         metrics: dict = {}
 
         with torch.autocast("cuda", dtype=torch.bfloat16,
@@ -300,14 +456,23 @@ class DreamerAgent:
         metrics["train_steps"] = self.train_steps
         metrics["env_steps"] = self.env_steps
         metrics["replay_size"] = len(self.replay)
+        if has_goal is not None:
+            metrics["goal_fraction"] = float(has_goal.mean())
+            metrics["relabelled_fraction"] = float(relabelled.mean())
+            metrics["batch_reward"] = float(reward.mean())
         return metrics
 
     def _imagine(self, start: dict, horizon: int) -> tuple:
         state = {"deter": start["deter"], "stoch": start["stoch"]}
+        # ONE goal for the whole imagined trajectory. Nothing the actor
+        # does inside a rollout can change what it is trying to bring
+        # about, so the context is a constant here by construction.
+        context = start.get("context")
         states = [state]
         logprobs, entropies = [], []
         for _ in range(horizon):
-            features = self.world_model.rssm.features(state).float()
+            features = self.world_model.conditioned(
+                self.world_model.rssm.features(state).float(), context)
             onehot, _indices, logprob, entropy = self.actor.sample(features)
             logprobs.append(logprob)
             entropies.append(entropy)
@@ -318,7 +483,9 @@ class DreamerAgent:
                      "stoch": state["stoch"].detach()}
             states.append(state)
         features = torch.stack(
-            [self.world_model.rssm.features(s).float() for s in states], dim=0)
+            [self.world_model.conditioned(
+                self.world_model.rssm.features(s).float(), context)
+             for s in states], dim=0)
         return features, torch.stack(logprobs, 0), torch.stack(entropies, 0)
 
     def _train_actor_critic(self, start: dict) -> dict:
@@ -397,6 +564,8 @@ class DreamerAgent:
         path.parent.mkdir(parents=True, exist_ok=True)
         torch.save({
             "config": self.config.to_dict(),
+            "goal_conditioned": bool(
+                self.world_model.goal_context is not None),
             "action_spec": {"head_names": self.action_spec.head_names,
                             "cardinalities": self.action_spec.cardinalities},
             "world_model": self.world_model.state_dict(),
@@ -420,6 +589,12 @@ class DreamerAgent:
                 tuple(self.action_spec.cardinalities):
             raise ValueError(
                 "checkpoint action space differs from this agent's")
+        stored_goal = bool(checkpoint.get("goal_conditioned", False))
+        if stored_goal != (self.world_model.goal_context is not None):
+            raise ValueError(
+                f"checkpoint has goal_conditioned={stored_goal} and this "
+                f"agent has goal_conditioned={not stored_goal}; the heads "
+                f"are different widths, so set the config to match")
         self.world_model.load_state_dict(checkpoint["world_model"])
         self.actor.load_state_dict(checkpoint["actor"])
         self.critic.load_state_dict(checkpoint["critic"])

@@ -452,6 +452,154 @@ mountain and a boss.
   was not taken while an unattended run depended on that substrate. Two
   4090s and 76% of the CPU were idle; the lease is the only obstacle.
 
+## Goal conditioning, and a metric that counts DECISIONS (2026-08-12)
+
+The three mechanisms above — prominence, the ratchet, portals — were each
+aimed at the obstacle in front of the agent at the time. The shared
+defect was not any of the three quantities: it was that THE POLICY HAD NO
+GOAL INPUT, so nothing in its observations distinguished one objective
+from another and every new objective needed new reward code. What follows
+is the offline kill-probe of the replacement, run before any live spend.
+
+### The construction
+
+`Phi(s | g) = -d(s, g) / scale`, where d is a LEARNED REACHABILITY METRIC:
+expected DECISIONS from s to g. `rl/reach.py`, game-agnostic — it consumes
+the adapter's declared position channels and its opaque scene ids and does
+not know what any of them mean.
+
+- **A quasimetric BY CONSTRUCTION.** An encoder into a latent space and an
+  Interval Quasimetric Embedding head. d(x,x) = 0, d >= 0, the TRIANGLE
+  INEQUALITY, and asymmetry hold at EVERY parameter setting, not only at
+  an optimum. Verified numerically: max triangle violation <= 0 over 256
+  random triples; mean |d(x,y) - d(y,x)| = 0.56 at init.
+- **The only thing the data is asked for is LOCAL:** for consecutive
+  decisions, d(s_t, s_t+1) <= 1. The objective then maximises the spread
+  of all other pairs under that constraint, and because the triangle
+  inequality is architectural, the largest value a pair can take is the
+  length of the shortest observed path between them. **Maximising under
+  the local constraint recovers SHORTEST-PATH distance from single
+  transitions alone.** This is why not regression: the corpus has path
+  efficiency 0.238 — it WANDERS — so regressing elapsed decisions onto
+  observed gaps learns the wandering. QRL never asks how long anything took.
+- **Scene crossings are ordinary one-decision edges** in the same graph
+  (the last continuous sample before the tear-down, to the first after).
+  So one metric spans a whole scene graph and SUBSUMES the portal
+  potential rather than sitting beside it.
+
+### The offline kill-probe (`rl/reach_probe.py`)
+
+267 logs from runs/phase2/campaign + runs/core/c1 -> 1158 contiguous runs,
+3,899,672 in-world decisions, 137 scene crossings, scenes (16,1) (6,1)
+(9,1) (9,2). Held out BY RUN, never by row: 926 train runs (3,200,437
+rows) / 232 held-out runs (699,235). 30,000 QRL steps at batch 1024, ~8
+min on one 4090. Goal = the castle-door portal read out of the MINED
+portal memory (n=162), never a typed coordinate.
+
+Criteria and thresholds were written down before the numbers came back.
+
+| | criterion | result | mark |
+|---|---|---|---|
+| C1 | sanity: local mean in [0.3,3.0], spread/local >= 3 | local 0.70, spread 466, ratio 669, d(s,s)=0 exactly | PASS |
+| C2 | spearman(d, decisions-to-arrival) >= .50 | **0.687** (n=18,869, 54 arriving runs) | PASS |
+| C3 | must beat Euclidean on C2 by >= .05 | 0.687 vs **0.689**, margin **-0.002** | **KILL** |
+| C4 | matched moat/level ratio >= 1.5, p < .01 | **2.96**, p = 0.0005 | PASS |
+| C5 | monotone fraction >= Euclidean's | 0.634 vs 0.631 | PASS |
+
+**C4, in full, because it is the point.** Held-out states in the castle
+grounds within 4000 units of the door, split by height relative to the
+door plane and then MATCHED on Euclidean distance to it (2869.7 vs 2862.1
+world units — matched to 0.3%; after matching, Euclidean's own ratio is
+1.003 BY CONSTRUCTION, so this criterion can only be passed by knowing
+something Euclidean does not). n = 5302 per group. Water states (median
+1113 units BELOW the door) read **439 decisions**; states level with it
+read **148**. Ratio 2.96, permutation p = 0.0005.
+
+### C6: who is actually right — the ground truth (NOT pre-registered)
+
+C4 only shows the metric DISAGREES with Euclidean distance. C6 was written
+AFTER C3 failed, and that disclosure is part of the result. It asks the
+data who is right, on every held-out state near the castle, matched again
+on Euclidean gap (3020.6 vs 3021.5):
+
+- **ZERO of 3000 matched water states were on a trajectory that ever came
+  within 300 units of the door.** 3.57% of the matched level states were.
+  Permutation p = 0.0005. 74 distinct runs contributed water states and
+  81 contributed level ones, so this is not one trajectory's accident.
+- Among matched states that DID arrive (a wider match, without the
+  near-castle restriction), water states took **697.6** decisions and
+  level states **182.0** — a true ratio of 3.83 where Euclidean says 1.00
+  and the learned metric says 1.79. **The metric understates the gap; it
+  does not invent it.**
+
+This is the same fact portal-1 paid five hours to learn: its twelve
+closest states were all 964 units below the door, in the water, and it
+never got out. The moat is a trap, and a metric that counts decisions is
+the first thing this program has built that can see it before falling in.
+
+### C3, failed as written, and why the criterion could not work
+
+C3 is a real failure to report and a criterion that had no discriminating
+power on this corpus. Every held-out state with transit ground truth sits
+on the open lawn between spawn and the door — measured earlier in this
+file, the straight line between them is walkable, with the nearest
+ever-occupied position 167 units away on average. **Where the ground is
+open, Euclidean distance IS the truth**, so a comparison restricted to
+states that successfully arrived is a comparison on the population where
+the thing being tested cannot appear. C7 tried to fix it by restricting to
+states below the door plane and returned NOT EVALUABLE for the strongest
+possible reason: after the near-castle restriction there are **zero**
+held-out states in the water that ever reached the door. There is no
+transit to correlate against because the water is a trap.
+
+The honest summary: the learned metric MATCHES Euclidean where Euclidean
+is right, and departs from it — correctly, against ground truth — where it
+is wrong. That is what a shaping potential needs to do, and it is not what
+C3 was written to detect.
+
+### Calibration, cold start, and what is still wrong
+
+- **The metric is monotone but COMPRESSED.** It predicts 141 decisions
+  where the truth is 380: calibration slope 0.28, and the mean distance
+  over real one-decision transitions is 0.70 rather than 1.0. As a
+  potential this only sets the scale constant. As a literal claim about
+  "expected decisions" it is out by ~3.5x, and the cause is the soft local
+  constraint (mean squared excess 1.14 at the end of training) plus
+  insufficient propagation over 3.2M states in 30k steps.
+- **COLD START (5% of the runs, 46 runs, 8000 steps): the moat result gets
+  STRONGER, not weaker** — ratio 6.57 (p = 0.0005), C2 0.629. C5 fails at
+  the small share (0.576 vs 0.631). The mechanism does not need the corpus;
+  the corpus is an accelerant.
+- A synthetic control is a golden test (`tests/test_rl_reach.py`): two
+  points 3.0 units apart with a wall between them and 44 decisions of walk
+  around it, against two points 19.2 units apart across open ground. The
+  learned metric ranks them the right way round; Euclidean gets it wrong by
+  6.4x. The test fails if the metric ever collapses to Euclidean.
+
+### The goal-conditioned stack this feeds (built 2026-08-12)
+
+- **A goal is an IMAGE plus the ring-2 state it was captured at plus its
+  provenance** (`rl/goals.py`). Only the image half ever reaches the
+  policy; `rl.ring2.PolicyObservation` now carries a FIELD WHITELIST and
+  every field on it is constructively proven to be a uint8 image and to
+  refuse telemetry-shaped values. `rl/learner/` is statically forbidden
+  from importing `rl.goals` or `rl.reach`, and from naming "position" or
+  "scene" anywhere in its code.
+- **The world model stays goal-agnostic.** Dynamics do not change because
+  the agent wants something, so ONE world model serves every goal; the
+  goal conditions the reward head, the continue head, the critic and the
+  actor, and is held constant through an imagination rollout.
+- **Hindsight costs no memory.** A relabelled goal is a frame from the
+  sampled window itself, so it is a POINTER into the replay's own pixels.
+  The learner passes the addresses it sampled to an INJECTED relabeller and
+  gets back (which frame is the goal, per-step rewards, where it was
+  reached) without ever learning what the numbers mean.
+- Golden-tested properties: a loop through the goal potential is worth
+  exactly the step cost (it telescopes — the farmability failure that cost
+  this program two nights); hindsight produces a usable goal and a dense
+  reward from ONE window with an empty bank and no metric, which is the
+  cold-start contract.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is

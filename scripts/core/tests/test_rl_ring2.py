@@ -30,26 +30,77 @@ LEARNER_DIR = REPO / "scripts" / "core" / "rl" / "learner"
 FORBIDDEN_PREFIXES = (
     "rl.ring2", "rl.adapter", "rl.games", "rl.reward", "rl.rings",
     "rl.vecenv", "rl.director", "rl.claim", "rl.practice",
+    # The goal machinery holds the ring-2 STATE each goal image was taken
+    # at, and the reachability metric measures in that space. The learner
+    # gets both through an INJECTED relabeller and must never be able to
+    # reach either directly.
+    "rl.goals", "rl.reach", "rl.reach_probe", "rl.seed_portals",
+    "rl.portals", "rl.field", "rl.bridge", "rl.experience",
     "sm64rl", "eye", "hudread", "screenread", "atlas2", "servo2",
     "attempt2", "director", "harness", "telemetry",
 )
 
 
-def test_policy_observation_is_pixels_only() -> None:
+# The COMPLETE list of fields a policy observation may ever have, and
+# every one of them is an image. The policy became goal-conditioned on
+# 2026-08-12 and this went from "exactly one field" to "exactly these,
+# and each is a picture" -- a whitelist, never "any field is fine".
+OBSERVATION_FIELDS = {"pixels", "goal"}
+BAD_IMAGES = (np.zeros((96, 96, 3), dtype=np.float32),
+              np.zeros((96, 96), dtype=np.uint8),
+              np.zeros((96, 128, 3), dtype=np.uint8),
+              [[0]])
+# Things that are TELEMETRY, in the shapes telemetry actually arrives in.
+# None of them may enter an observation through any field.
+TELEMETRY_SHAPED = ((0.0, 0.0, 0.0), (16, 1), [(-1328.0, 260.0, 4664.0)],
+                    3, 16.0, Ring2Sample.missing())
+
+
+def test_policy_observation_is_images_only() -> None:
     fields = set(PolicyObservation.__dataclass_fields__)
-    assert fields == {"pixels"}, fields
+    assert "pixels" in fields
+    assert fields <= OBSERVATION_FIELDS, (
+        f"an undeclared field appeared on the policy's observation: "
+        f"{sorted(fields - OBSERVATION_FIELDS)}")
     frame = np.zeros((96, 96, 3), dtype=np.uint8)
     observation = PolicyObservation(frame)
     assert observation.pixels.shape == (96, 96, 3)
-    for bad in (np.zeros((96, 96, 3), dtype=np.float32),
-                np.zeros((96, 96), dtype=np.uint8),
-                np.zeros((96, 128, 3), dtype=np.uint8),
-                [[0]]):
-        try:
-            PolicyObservation(bad)
-        except (TypeError, ValueError):
-            continue
-        raise AssertionError(f"accepted a bad observation: {type(bad)}")
+
+    # EVERY field is validated as an image, not just the first one.
+    for name in sorted(fields):
+        for bad in BAD_IMAGES:
+            try:
+                PolicyObservation(**{**{f: frame for f in fields},
+                                     name: bad})
+            except (TypeError, ValueError):
+                continue
+            raise AssertionError(
+                f"field {name!r} accepted a non-image: {type(bad)}")
+        # And no telemetry-shaped value gets in through it either. This is
+        # the check that keeps rule 4 a TYPE fact: the learner reads
+        # observations duck-typed, so without it a `goal_position` tuple
+        # would flow all the way into the replay without tripping anything.
+        for bad in TELEMETRY_SHAPED:
+            try:
+                PolicyObservation(**{**{f: frame for f in fields},
+                                     name: bad})
+            except (TypeError, ValueError):
+                continue
+            raise AssertionError(
+                f"field {name!r} accepted telemetry: {bad!r}")
+
+
+def test_a_goal_is_a_picture_of_the_same_shape() -> None:
+    frame = np.zeros((96, 96, 3), dtype=np.uint8)
+    goal = np.full((96, 96, 3), 7, dtype=np.uint8)
+    observation = PolicyObservation(frame, goal)
+    assert observation.has_goal is True
+    assert PolicyObservation(frame).has_goal is False
+    try:
+        PolicyObservation(frame, np.zeros((64, 64, 3), dtype=np.uint8))
+    except ValueError:
+        return
+    raise AssertionError("a goal of the wrong size entered an observation")
 
 
 def test_consumer_gate() -> None:
@@ -140,7 +191,12 @@ def test_learner_never_names_a_ring2_field() -> None:
     """
 
     forbidden = {"ring2", "telemetry", "mario", "level_id", "star_count",
-                 "savestate", "adapter"}
+                 "savestate", "adapter",
+                 # A goal carries a ring-2 state beside its picture. The
+                 # learner may name the GOAL (it is an image) and must
+                 # never name the state: these are the words that state
+                 # arrives under everywhere else in the stack.
+                 "position", "scene", "gamestate", "counters"}
     for path in LEARNER_DIR.glob("*.py"):
         overlap = _identifiers(path) & forbidden
         assert not overlap, f"{path.name} references {sorted(overlap)}"
