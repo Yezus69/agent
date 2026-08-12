@@ -1,4 +1,4 @@
-# SM64 agent — session bootstrap (portals built and CEILINGED; nothing running)
+# SM64 agent — session bootstrap (GOAL-CONDITIONED; nothing running)
 
 ## Read first
 1. `docs/architecture-v3-2026-08-11.md` — the single source of truth:
@@ -15,77 +15,135 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## NOTHING IS RUNNING. Read the ceiling before starting anything.
+## NOTHING IS RUNNING. The agent is now GOAL-CONDITIONED.
 
-`runs/v3/STOP` is deleted; no fleet is up. Two runs happened and both
-are closed:
+`runs/v3/STOP` is deleted; no fleet is up.
 
-- **portal-1** (5.2 h, 17,289 train steps) — 93% of its episodes had no
-  target because the Director shelved the run's own objective at 40
-  minutes; its progress instrument went blind with it; what the agent
-  actually learned was to fall in the MOAT (closest states 964 units
-  BELOW the door). Three fixes, each with a golden test.
-- **portal-2** (22.6 min, 1,214 train steps) — with the fixes, went
-  **8079 -> 235 units from the castle door**, on the castle steps
-  (y +48, not the water). Still 0 scene advances. STOPPED BY THE OWNER
-  ON A CEILING ARGUMENT, not a failure.
+### What changed on 2026-08-12, and why
 
-**THE CEILING (owner's call, 2026-08-12, and it is correct).** A
-scene-transition potential is a SCENE-GRAPH CLIMBER and carries zero
-information about anything that happens INSIDE a scene. The first star
-is at the top of Bob-omb Battlefield's mountain: a long climb, then
-three grab-carry-throw cycles on King Bob-omb, then touching the star —
-**with the scene channel constant throughout.** Phi is flat there.
-And portals only exist where something already crossed: the 47 GB
-corpus has ZERO stars in 3,078,010 rows, so scene (9,1) has no portal
-out at all. Once the agent enters the level and leaves once, it mints
-a (9,1)->(6,1) portal for itself, and then the only thing the mechanism
-would ever pay it to walk toward inside the level is THE EXIT.
+Three dense progress mechanisms were built here, each aimed at the
+obstacle in front of the agent at the time: visual prominence for the
+lawn (REFUTED at range — an orientation signal is satisfied by aiming),
+a displacement ratchet for locomotion (satisfied by FALLING; five hours
+of it taught the agent to live in the moat), and scene-transition
+portals for doorways (WORKS — 8079 -> 235 units in 22 minutes — and
+CEILINGED, because a scene-graph climber carries zero information about
+anything inside a scene, and the first star is at the top of a mountain
+with the scene channel constant the whole way).
 
-So the best case of a perfect portal run still leaves the star
-unreachable. Do not spend a night on it. KEEP the portal potential as
-the INTER-SCENE term — it is a demonstrated answer to "cross a
-threshold you have a record of crossing" — and understand that the
-open problem is elsewhere.
+The shared defect was never the quantity chosen. **THE POLICY HAD NO
+GOAL INPUT**, so nothing in its observations distinguished one objective
+from another and every new objective needed new reward code. That is the
+failure signature to never repeat.
 
-### THE OPEN PROBLEM, restated
-Dense progress WITHIN a scene, toward an objective that emits no
-telemetry event until the instant it is achieved. In this game the star
-counter is the only channel that fires, it fires once, and it fires
-after a mountain and a boss. Neither the scene channel (constant), the
-position channels (no known target — the corpus never reached one), nor
-visual prominence (refuted at range, and the summit is at range) supply
-a gradient. Anything proposed next has to say what quantity increases
-while an agent climbs a mountain it has never climbed.
+**THE ACCEPTANCE TEST FOR EVERYTHING NOW IN THE TREE, and hold every
+decision against it: a NEW OBJECTIVE MUST COST DATA, NOT CODE. Porting
+to a second game must still cost nothing beyond the adapter.**
 
-Named ingredients that exist and are unspent, for whoever takes it up:
-- 258,240 in-world decisions WITH pixel frames on disk, plus actions
-  and telemetry (inventory below); `agent.replay.add(...)` is public.
+### The general mechanism (built, offline-probed, live-smoked)
+
+- **A GOAL IS A PICTURE** (`rl/goals.py`): an image, the ring-2 state it
+  was captured at, and its provenance. Only the image reaches the
+  policy. `PolicyObservation` now carries a FIELD WHITELIST and every
+  field is constructively proven to be a uint8 image and to refuse
+  telemetry-shaped values. A new objective is a new picture.
+- **HINDSIGHT MANUFACTURES GOAL-DEPENDENT DATA.** Every sampled window is
+  relabelled with a state the agent actually reached in it, which finally
+  answers the five-times-measured finding that goal-conditioned behaviour
+  never emerges without goal-dependent data. A relabelled goal is a frame
+  from the window itself, so it is a POINTER and costs no memory.
+- **A LEARNED REACHABILITY METRIC** (`rl/reach.py`): d(s,g) in expected
+  DECISIONS, a quasimetric by construction (IQE head), trained by QRL —
+  the only thing asked of the data is that consecutive decisions are one
+  decision apart, and maximising the spread of everything else under that
+  constraint recovers SHORTEST-PATH distance. Scene crossings are
+  ordinary edges, so ONE metric spans a scene graph and SUBSUMES the
+  portal potential rather than sitting beside it.
+- **THE WORLD MODEL STAYS GOAL-AGNOSTIC.** Dynamics do not change because
+  the agent wants something, so one world model serves every goal; the
+  goal conditions the reward head, continue head, critic and actor and is
+  held constant through imagination.
+- **GEMMA IS THE GOAL-SETTER** (`rl/goalsetter.py`): elicit objectives
+  generically, GROUND each against the agent's own frames, box the thing,
+  emit the frame as a goal. It never ranks. `config.goal_selector`
+  switches between `novelty` (the control) and `reasoner`, and nothing
+  else in a run differs — that is the A/B.
+
+### THE KILL-PROBE RESULT (offline, 3.20M logged decisions)
+
+Criteria written before the numbers. Full table in findings.md.
+
+- **C4 THE MOAT, Euclidean-matched to 0.3%**: water states read 439
+  decisions from the castle door, states level with it 148. Ratio 2.96 at
+  30k steps, **3.29 at 60k**, permutation p = 0.0005. Euclidean's own
+  ratio after matching is 1.00 by construction.
+- **C6 GROUND TRUTH** (written AFTER C3 failed, disclosed as such): of
+  3000 matched water states, **ZERO** were ever on a trajectory that
+  reached the door, against 3.57% of the level ones.
+- **C3 FAILED AS WRITTEN** (learned 0.687 vs Euclidean 0.689) and the
+  criterion had no discriminating power: every state with transit ground
+  truth is on the open lawn, where Euclidean already IS the truth. The
+  metric MATCHES Euclidean where Euclidean is right and departs from it,
+  correctly, where it is wrong.
+- **Cold start on 5% of the runs makes the moat result STRONGER (6.57).**
+  The corpus is an accelerant, never a dependency.
+
+### THE OPEN PROBLEM, restated after this session
+
+The mechanism now has a dense signal toward any goal a picture can name,
+and hindsight to train on. What it does NOT yet have is evidence that it
+moves the objective LIVE: the loop has been smoked (5 min, 232 train
+steps, 8 goals minted, 0 reached) and never run at length. The next
+session's job is to feed it goals and run it.
+
+Unspent ingredients, still true:
+- 258,240 in-world decisions WITH pixel frames on disk (inventory below).
 - The phase2 logs carry `control` [T,3] per decision from power-on —
-  replay-to-savestate is untested and would place start states
-  anywhere a logged trajectory went.
-- Gemma's measured strengths are naming and BINDING (grounding as the
-  filter), never ranking. Unspent on within-scene structure.
+  replay-to-savestate is untested and would place start states anywhere
+  a logged trajectory went.
 - The distilled prominence potential is valid where referent scale ~
   distance, i.e. CLOSE. Refuted only at range.
 
-## State (2026-08-12 — PORTALS BUILT, MEASURED, AND CEILINGED)
+## State (2026-08-12 — GOAL-CONDITIONED, PROBED OFFLINE, SMOKED LIVE)
 
 ### The commands
 ```
 .venv/Scripts/python.exe scripts/core/rl/practice.py --run <name> --minutes 30
+.venv/Scripts/python.exe scripts/core/rl/practice.py --run <name> --minutes 30 \
+    --set goal_selector=reasoner --set reach_path=runs/v3/reach/probe-final.pt
+.venv/Scripts/python.exe scripts/core/rl/reach_probe.py --corpus runs/phase2/campaign \
+    --corpus runs/core/c1 --goal-portals runs/v3/portals/portals.json \
+    --goal-scene 16,1 --out runs/v3/reach/<name>
+.venv/Scripts/python.exe scripts/core/rl/reach_probe_visual.py --corpus runs/phase2/campaign \
+    --goal-portals runs/v3/portals/portals.json --out runs/v3/reach/<name>
 .venv/Scripts/python.exe scripts/core/rl/seed_portals.py --corpus <dir> --out <json>
-.venv/Scripts/python.exe scripts/core/rl/distil.py --run <name>          # async reasoner
-.venv/Scripts/python.exe scripts/core/rl/compare.py --a runs/v3/<a> --b runs/v3/<b> \
-    --potential runs/v3/<corpus>/potential.pt
+.venv/Scripts/python.exe scripts/core/rl/compare.py --a runs/v3/<a> --b runs/v3/<b>
 .venv/Scripts/python.exe scripts/core/rl/claim.py --checkpoint runs/v3/<name>/checkpoints/latest.pt --boots 20
 ```
-Baselines: `claim.py --arm random|babble --boots 20`.
+Baselines: `claim.py --arm random|babble --boots 20`. A claim run picks
+up the goal bank beside its checkpoint automatically.
 Gemma: `llama-server.exe -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj>
 --port 8090 --jinja --device CUDA0 -ngl 999 -c 16384 --parallel 4`
-(sampling params in findings.md; kill it before any fleet run).
+(sampling params in findings.md). It is needed DURING a
+`goal_selector=reasoner` run — put it on the 4090 the learner is not
+using, and keep it up for the control arm too so the two arms differ in
+one thing only.
 Green: `.venv/Scripts/python.exe scripts/core/tests/run_all.py`
-→ "ALL GOLDEN TESTS PASS (30 suites)".
+→ "ALL GOLDEN TESTS PASS (35 suites)".
+
+### THE PRE-WRITTEN A/B (not yet run)
+Does the reasoner's intelligence matter? Two `practice.py` runs, matched
+wall-clock, IDENTICAL config except `goal_selector`:
+- **A (control)** `goal_selector=novelty` — goals from the agent's own
+  least-visited experience. No reasoner anywhere.
+- **B** `goal_selector=reasoner` — Gemma elicits objectives, grounds them
+  on the agent's own frames, boxes them, emits the frames as goals.
+PRIMARY: distance closed toward the run's goals (`best_approach` and
+`goals_reached`). SECONDARY: novelty cells, explored span, scene
+advances, `goals_refused_satisfied` (a goal source that only proposes
+the present). NULL: arm A. The arms CANNOT run concurrently as separate
+processes — `src/sm64rl/backend2.py` takes a named singleton mutex per
+PYTHON PROCESS — so this costs two slots, not one.
 
 ### THE INTER-SCENE MECHANISM (built, measured, ceilinged — see the top)
 The previous session killed the visual-prominence potential and wrote
@@ -204,6 +262,19 @@ statically proves `rl/learner/` never imports telemetry, an adapter, or
 a game. Rules 4 and 7 are test failures, not promises.
 
 ### Known tuning items (still open)
+- **The goal loop has never run at length.** Its longest run is 5 minutes
+  and 232 train steps. `goals_reached` was 0 there, which is expected of
+  a policy that cannot yet walk, and unmeasured beyond that.
+- `goals_refused_satisfied` (32) exceeded `goals_set` (15) in the smoke:
+  the novelty goal setter proposes places the agent is already standing
+  more often than not. Visible, not yet tuned.
+- The reachability metric is MONOTONE BUT COMPRESSED — it predicts ~141
+  decisions where the truth is 380 (slope 0.28 at 30k, 0.21 at 60k). Fine
+  for a potential, wrong as a literal count. `goal_reach_scale` absorbs it.
+- `RewardSpec.goal_clip` has no Config field: it always equals
+  `reward_clip`. Reachable only by editing code.
+- Goal arrival terminates under `terminate_on_target`, not a flag of its
+  own; a future `terminate_on_goal` would be a silent behaviour change.
 - `--resume` does not restore the replay buffer. Prefer one long run.
 - `config.dead_instance_ticks` is declared but consumed nowhere.
 - `nominate_every_ticks` fires once immediately however large it is;
@@ -228,6 +299,19 @@ a game. Rules 4 and 7 are test failures, not promises.
 ## What exists
 - `scripts/core/rl/` — the v3 learner stack. Game-agnostic except
   `rl/games/`:
+  - **`goals.py`** the goal type, the goal bank, the goal potential, and
+    the HINDSIGHT RELABELLER — the (env, slot) ring-2 mirror of the
+    learner's replay, injected into the learner as a plain callable so
+    the learner never learns what its numbers mean.
+  - **`reach.py`** the learned reachability metric (IQE quasimetric, QRL
+    objective, grow-mode and ring-mode stores). Read its header before
+    touching it — it carries the law and the three refuted mechanisms it
+    replaces. **`reach_probe.py`** / **`reach_probe_visual.py`** are its
+    offline kill-probes, telemetry-side and pixels-side.
+  - **`goalsetter.py`** the goal proposers behind `config.goal_selector`:
+    `NoveltyGoalSetter` (the A/B control), `GemmaGoalSetter` (elicit →
+    ground → box → emit a frame), `NullGoalSetter`, and the async wrapper.
+    Nothing in it ranks.
   - `config.py` the ONE config object; `ring2.py` the ring boundary;
     `actions.py` the factored action space; `adapter.py` the per-game
     contract; `reward.py` generic primitives (potential shaping with
@@ -281,10 +365,16 @@ a game. Rules 4 and 7 are test failures, not promises.
 ## Data on disk (runs/ — LOCAL ONLY, never committed)
 - runs/v3/ — the v3 stack's output: m0/, portals/ (the mined seed +
   its provenance report), <run>/ (config, metrics.jsonl, ledger.jsonl,
-  checkpoints/, rings/, claims/, experience/, ladder.json,
-  portals.json, potential.pt, summary.json).
-  bridge-{corpus,a,b}/ is the refuted prominence comparison.
-  **portal-2/ is the run in flight; portal-1/ is its stopped, diagnosed predecessor.**
+  checkpoints/ + checkpoints/goals/, rings/, claims/, experience/,
+  ladder.json, portals.json, reach.pt, summary.json).
+  bridge-{corpus,a,b}/ is the refuted prominence comparison;
+  portal-1/ and portal-2/ are the closed portal runs.
+  **reach/** holds the offline kill-probes: `probe-state.{json,pt}` (30k
+  steps, the best-calibrated telemetry metric), `probe-final.{json,pt}`
+  (60k, stronger moat and worse calibration — the dual runaway),
+  `visual-probe.{json,pt}` + `.projection.npz` (the pixels-side one).
+  **goal-smoke/ and goal-smoke2/ are the live smokes: the first found
+  the arrival farm, the second is the same five minutes with it fixed.**
 - runs/core/ (3.2G): 42 boots, 126,400 JPEGs (stride 20), 108 npz, and
   42 per-tick telemetry jsonl — **the only corpus with the AREA id**.
 - runs/phase1/ (8.8G): 120 npz, 50,728 JPEGs, checkpoints.

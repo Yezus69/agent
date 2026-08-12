@@ -576,6 +576,96 @@ C3 was written to detect.
   learned metric ranks them the right way round; Euclidean gets it wrong by
   6.4x. The test fails if the metric ever collapses to Euclidean.
 
+### The 60k-step confirmation, and a runaway that only long runs show
+
+Retrained to 60,000 steps on the same split: C4 moat ratio **3.29**
+(p = 0.0005), C6 arrival rate **0.0% water vs 3.33% level**, C2 0.688,
+C3 margin -0.001. The mechanism strengthens with training. The
+CALIBRATION does not:
+
+- **THE QRL DUAL RUNS AWAY WHEN THE TOLERANCE IS UNACHIEVABLE.** At
+  `constraint_tolerance = 0.01` the local constraint is never satisfied
+  on this corpus, so dual ascent raised the multiplier every step and
+  never lowered it: 58 -> 299 between 6k and 48k steps. The penalty then
+  dominates the objective and the metric SHRINKS -- mean random-pair
+  distance 544 -> 329, mean one-decision distance 1.06 -> 0.59,
+  calibration slope 0.28 -> 0.21. **A metric that gets worse the longer
+  it trains is a runaway dual, not a modelling failure.** Fixed: the
+  tolerance is now an achievable 0.25 and the multiplier is capped. The
+  live tripwire is `reach_lambda` sitting at its ceiling while
+  `reach_spread` falls.
+
+### Does it work from PIXELS? The claim-time question, measured
+
+A ring-1 claim run has no telemetry, so the reward-side metric above is
+illegal there. The same construction was trained on FROZEN DINOv2-S
+features instead of coordinates (`rl/reach_probe_visual.py`): 114 boots,
+735,324 in-world decisions, held out BY BOOT, scene id WITHHELD (it is
+telemetry), PCA to 64 dims fitted on train boots only.
+
+- **The moat is visible from pixels, weakly.** 1385 matched pairs
+  (matched to 0.01% on world Euclidean gap): water **41.1** decisions vs
+  level **28.5**, ratio **1.44**, p = 0.0005. Raw DINO distance on the
+  same pairs gives 1.11 (cosine) / 1.08 (L2). Ground truth on those
+  pairs: **0.0% of water frames vs 45.8% of level frames** were on a
+  trajectory that later reached the door. Direction right, magnitude
+  weak (the telemetry metric gets 2.90 on the same test).
+- **THE POSE-DOMINATION LAW DOES NOT TRANSFER TO A LEARNED QUASIMETRIC.**
+  Within-place SD / across-place SD over 269 clusters: learned **0.080**,
+  raw DINO cosine 0.445, world Euclidean 0.014. This is the first thing
+  built on frozen features in this program that is not pose-dominated.
+  THE COUNTER-FACT, and it is binding: two frames of ONE SPOT with
+  different cameras read **157 decisions apart on average** (p90 836).
+  Pose stability holds for distance to a fixed ENSEMBLE of goal frames,
+  never for single-frame-to-single-frame distance.
+- **It does not beat raw cosine on transit time.** Spearman: learned
+  0.529, world Euclidean 0.548, raw DINO cosine 0.512. Margin over the
+  free baseline +0.015, against a pre-registered bar of +0.05. On
+  below-plane frames the learned metric doubles Euclidean (0.538 vs
+  0.239) but raw cosine matches it at 0.520 -- that win belongs to the
+  FEATURES, not to the quasimetric.
+- **It inverts at cold start.** 5 boots / 30,869 rows: the moat ratio
+  goes to **0.13** -- it calls the water 7.6x CLOSER than the steps. The
+  pixels-side construction needs far more data than the telemetry side,
+  which passed its equivalent.
+- The moat effect is BASIS-DEPENDENT (PCA-64 gives 1.44, a seeded random
+  projection gives 1.78 with a worse transit correlation), so 1.44 is not
+  a stable estimate.
+
+**The ruling.** Do NOT put the visual metric in the loop as a dense
+progress signal. It IS good enough for a coarse monotone "am I closer /
+have I arrived" judgement (AUC 0.83-0.94 across distance bands) PROVIDED
+the goal is a DECK of frames rather than one image. So: the reachability
+REWARD stays on ring-2 telemetry inside savestate practice, where it
+passed; the claim-time goal advance is a fixed decision budget, with a
+pixels-side arrival test over a multi-frame goal deck as the upgrade the
+next session can drop in.
+
+### What the first LIVE smoke of the goal loop found (2026-08-12)
+
+Five minutes, 4 instances, 232 train steps. Three defects no offline test
+could have produced, all fixed with golden tests:
+
+- **THE ARRIVAL FARM.** The Director offered a goal minted from the
+  agent's own recent position; the agent was already inside the arrival
+  radius; the bonus fired on the decision the goal was set; the provider
+  was asked again. **1409 arrivals in 1508 decisions, mean episode return
+  1691.** A goal must be something still to DO. A satisfied goal is now
+  refused, a goal already paid for this episode is refused, both refusals
+  are counted, and a refused episode is asked again once it has moved.
+  Same run after the fix: **mean return 4.29**, 15 goals set, 0 farmed.
+  This is the fourth time in this program a dense signal has been
+  satisfied by the cheapest available means; it is now the first one
+  caught in five minutes instead of five hours.
+- **THE METRIC CALLED ITSELF READY AFTER ONE TRAIN STEP**, so the goal
+  potential swapped rulers -- world units for decisions -- on a network
+  whose mean one-decision distance was 0.10. `ready` now needs a step
+  floor (default 2000).
+- **GOAL MINTING WAS HANDED NATIVE-RESOLUTION FRAMES** and rejected all
+  29 of them, reporting "0 minted" in a way that reads as "the agent
+  found nothing worth a goal". The bank holds observation-sized images.
+  8 minted after the fix.
+
 ### The goal-conditioned stack this feeds (built 2026-08-12)
 
 - **A goal is an IMAGE plus the ring-2 state it was captured at plus its
