@@ -962,6 +962,79 @@ and goal bank. The mechanism runs and its instruments read.
   `retune=False` reproduces the old behaviour for re-running an
   experiment as it was run.
 
+## THE REVIEW THAT VOIDED THE FIRST LONG A/B (2026-08-12)
+
+An adversarial pass over the day's new code, run AGAINST THE LIVE ARM
+rather than against a diff: four reviewers by failure class, then every
+candidate handed to an independent skeptic told to REFUTE it. 30
+candidates, 15 survived, SIX reproduce on the run's own data. The first
+one alone voided the comparison, so both arms were stopped at 31 and 6
+minutes and kept as `runs/v3/voided-*`.
+
+**THE PATTERN WORTH KEEPING: review a run WHILE IT RUNS.** Every one of
+the six was invisible to the golden suite and visible in the first
+thirty minutes of live metrics. The classes that found them are the same
+five this file already names, which is why they are worth re-running
+every time: cheapest-means, blind instrument, silently-degraded arm,
+component that needs history, boundary leak.
+
+- **THE A/B WAS NOT AN A/B.** The goal separation rule is SOURCE-SCOPED,
+  and `GoalMinter` emits its own cold-start provenance **"novelty"**
+  continuously. A chooser NAMED "novelty" therefore had every pick
+  checked against the minter's whole bank and refused; a chooser named
+  "reasoner" -- a string the minter never emits -- was checked only
+  against its own and was never refused. Live evidence:
+  **`refused_too_close: 4, proposed: 0` at EVERY refresh, 0 frontier
+  goals banked in 31 minutes**, against a reasoner arm that would have
+  run with a working supply. This is the SAME failure this file records
+  for the previous session, INVERTED ONTO THE CONTROL. The law: **an
+  A/B's two arms must not differ in a STRING.** Fixed by giving the
+  setter its own provenance namespace (`frontier-<chooser>`), symmetric
+  by construction and golden-tested against every minter label.
+- **THE GOAL SUPPLY WAS POINTED AT THE WRONG ROOM.** "The most recently
+  DISCOVERED scene is the frontier of the scene graph" is true when an
+  agent walks outward and FALSE the moment a savestate ring seeds
+  episodes into a deep scene: the seeded scene is discovered at tick ~0,
+  so the shallow one the boot anchor reaches is "newer". All five
+  proposals of the voided arm went to the castle grounds while **52 of
+  84 scene entries** were in the seeded scene. Fixed with round-robin
+  over every scene the deck knows enough about -- which removes the
+  single point of failure instead of swapping one guess for another.
+- **THE EXPOSURE FILTER WAS INERT.** An absolute floor of one empty
+  axis-neighbour passes essentially every cell in 3D, because an agent
+  walks on surfaces and the cells above and below it are almost never
+  occupied: **measured mean exposure 4.5-5.5 out of 6**. The filter is
+  now relative to the scene's own exposure distribution and reports
+  `exposure_threshold` (4.0 on this corpus). **The header was corrected
+  too**: the "cannot select backward" guarantee comes from THE DEPTH
+  RANKING AND THE TOP-K CAP -- what a chooser sees is the K deepest
+  cells -- not from the neighbour count. A mechanism whose stated
+  guarantee rests on the wrong component is a mechanism nobody can
+  falsify.
+- **THE SEEDED GOALS WERE THE FIRST THING EVICTED.** The bank's FIFO
+  spared only `"reasoner"`. At **215 minted goals in 31 minutes** a 512
+  bank would have thrown out all 96 replayed goals -- the run's only
+  objectives ahead of experience -- inside an hour. Eviction now spares
+  everything that was GIVEN rather than minted.
+- **THE DECK WOULD HAVE FROZEN TWO HOURS IN.** `frame_log_cap` is 12,000
+  and the arm logged **2,912 frames in 31 minutes**. Worse than the
+  freeze: a frozen deck makes depth go FLAT, not down, and every
+  tripwire watches for down.
+- **TWO TRIPWIRES WOULD HAVE MISFIRED.** K3 compared `depth_mean` across
+  different scenes (a depth in decisions is measured from that scene's
+  own anchor, so a mixed series is not a series) and across degenerate
+  1-candidate refreshes -- one is in the arm's own log at depth 0.0. W4
+  counted ordinary boot-anchor episode starts as regressions: 32 entries
+  over 76 episodes is **0.42 against a 0.5 bar**, on a healthy run. K1
+  could not tell a finished arm from a hung one, and `--halt` writes the
+  GLOBAL stop file the next arm would start under.
+
+**AND ONE OPERATIONAL TRAP, PAID FOR AGAIN.** Stopping the driver shell
+did not stop the driver: it launched its second arm anyway, six minutes
+later, on a half-edited tree. This file already says a kill does not
+kill a bash tree. A long-run driver needs a SENTINEL FILE it checks each
+iteration; `runs/v3/longrun.sh` now aborts on `runs/v3/ABORT`.
+
 ## SYSTEM 1 / SYSTEM 2: the verdict on the graft (2026-08-12)
 
 The owner's proposal was a CONTROLLER HEAD GRAFTED ON FROZEN GEMMA: the
