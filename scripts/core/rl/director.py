@@ -51,6 +51,10 @@ class TaskRecord:
     ticks: int = 0
     durations: list = field(default_factory=list)
     best_distance: float = float("inf")
+    # Attempts since this task last got CLOSER to its target. A reach
+    # task that is still closing is not blocked, however long it has
+    # gone without finishing -- see the shelving rule in record_episode.
+    stale_attempts: int = 0
     shelved: bool = False
     shelve_reason: str | None = None
 
@@ -73,6 +77,7 @@ class TaskRecord:
             "ring_size": len(self.ring), "ring_minted": self.ring.minted,
             "best_distance": (None if not math.isfinite(self.best_distance)
                               else round(self.best_distance, 1)),
+            "stale_attempts": self.stale_attempts,
             "shelved": self.shelved, "shelve_reason": self.shelve_reason,
             "target": None if self.target is None else self.target.source,
         }
@@ -270,14 +275,31 @@ class Director:
                 record.durations.pop(0)
         record.ticks += int(summary.get("ticks", 0))
         closest = summary.get("closest_distance")
-        if closest is not None:
+        improved = False
+        if closest is not None and not censored:
+            improved = float(closest) < record.best_distance
             record.best_distance = min(record.best_distance, float(closest))
+        if not censored:
+            record.stale_attempts = 0 if improved else record.stale_attempts + 1
+        # SHELVING IS "NOT GETTING CLOSER", NOT "HASN'T FINISHED YET".
+        #
+        # The old rule shelved a reach task after N attempts with no
+        # SUCCESS. Measured 2026-08-12: it fired 40 minutes into a
+        # 15-hour run, on the one task that was the run's whole
+        # objective. From then on `weights()` was empty, every episode
+        # fell through to EXPLORE, and 93% of a five-hour run was spent
+        # with no target and no shaping at all. A traverse that the
+        # scripted baseline needs ~926 decisions for is not going to be
+        # completed inside 60 episodes by a policy still learning to
+        # walk -- but it was closing the distance the whole time.
         if (record.kind == "reach" and not record.shelved
                 and record.successes == 0
-                and record.attempts >= int(self.config.director_shelve_attempts)):
+                and record.stale_attempts
+                >= int(self.config.director_shelve_attempts)):
             record.shelved = True
             record.shelve_reason = (
-                f"no success in {record.attempts} attempts")
+                f"no closer in {record.stale_attempts} attempts "
+                f"(best {record.best_distance:.0f})")
             self.journal.append({
                 "kind": "task_shelved", "ts": time.time(),
                 "task_id": task_id, "reason": record.shelve_reason})

@@ -227,6 +227,39 @@ def test_displacement_ratchet_pays_for_locomotion_only_once() -> None:
     assert "displacement" not in off.step(state(900.0)).components
 
 
+def test_the_locomotion_term_stands_down_for_a_target() -> None:
+    """Undirected locomotion is satisfied by the CHEAPEST locomotion.
+
+    Left running beside the shaping term it pays the same for travel in
+    every direction while the target pays for one, and there are many
+    wrong directions. Measured 2026-08-12: five hours of it taught the
+    agent to fall in the moat -- the twelve closest states it ever
+    reached were all 964 units BELOW the door, in the water, because
+    falling is the cheapest travel a 3D game sells. Same shape as the
+    orientation signal an agent satisfies by aiming.
+    """
+
+    settings = dict(reward_step_cost=0.0, reward_novelty_weight=0.0,
+                    reward_displacement_weight=1.0,
+                    reward_progress_scale=100.0)
+    target = Target((0.0, 0.0, 0.0), SCENE, "portal:16-1>6-1")
+
+    chasing = RewardEngine(spec(**settings))
+    chasing.begin(state(8000.0), target)
+    out = chasing.step(state(8300.0))                 # travelled, wrong way
+    assert "displacement" not in out.components
+    assert out.components["progress"] < 0.0           # ... and paid for it
+
+    exploring = RewardEngine(spec(**settings))
+    exploring.begin(state(8000.0), None)
+    assert exploring.step(state(8300.0)).components["displacement"] > 0.0
+
+    # Losing the target mid-episode hands the ratchet back: crossing into
+    # a known scene with nothing to chase is exactly the cold start again.
+    chasing.retarget(None)
+    assert chasing.step(state(8700.0)).components["displacement"] > 0.0
+
+
 def test_a_known_scene_is_walked_through_not_stopped_at() -> None:
     """Discovery ends an episode; the tenth trip through the same door
     must not, or a scene graph can never be climbed past its first rung.

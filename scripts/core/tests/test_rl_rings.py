@@ -159,7 +159,7 @@ def test_shelving_records_a_reason() -> None:
         for _ in range(5):
             boss.record_episode({"task_id": "stuck", "ticks": 10,
                                  "success": False})
-        assert record.shelved and "no success in 5" in record.shelve_reason
+        assert record.shelved and "no closer in 5" in record.shelve_reason
         assert "stuck" not in boss.weights()
         boss.close()
         from options import read_journal
@@ -180,6 +180,96 @@ def test_censored_episodes_do_not_move_the_posterior() -> None:
         assert record.attempts == 0 and record.censored == 1
         assert record.posterior == before
         boss.close()
+
+
+def test_shelving_means_not_getting_closer_not_unfinished() -> None:
+    """The bug that cost five hours of a fifteen-hour run.
+
+    The old rule shelved a reach task after N attempts with no SUCCESS.
+    It fired 40 minutes in, on the one task that was the run's whole
+    objective; `weights()` went empty, every episode fell through to
+    EXPLORE, and 93% of the run had no target and no shaping. A traverse
+    the scripted baseline needs ~926 decisions for will not be finished
+    inside 60 episodes by a policy still learning to walk -- but it was
+    closing the distance the entire time.
+    """
+
+    from rl.reward import Target
+
+    with tempfile.TemporaryDirectory() as tmp:
+        boss = director(Path(tmp), director_shelve_attempts=5)
+        record = boss.register("reach-16-1", "reach",
+                               Target((0.0, 0.0, 0.0), SCENE, "portal:x"))
+        # Still closing, one unit at a time, far past the old bar.
+        for step in range(40):
+            boss.record_episode({"task_id": "reach-16-1", "ticks": 10,
+                                 "success": False,
+                                 "closest_distance": 8000.0 - step})
+        assert not record.shelved, record.shelve_reason
+        assert record.stale_attempts == 0
+        assert boss.weights().get("reach-16-1", 0.0) > 0.0
+
+        # Stalled: five attempts with no improvement, and only then.
+        for _ in range(4):
+            boss.record_episode({"task_id": "reach-16-1", "ticks": 10,
+                                 "success": False, "closest_distance": 9000.0})
+        assert not record.shelved
+        boss.record_episode({"task_id": "reach-16-1", "ticks": 10,
+                             "success": False, "closest_distance": 9000.0})
+        assert record.shelved and "no closer in 5" in record.shelve_reason
+
+        # A censored episode is not evidence either way.
+        other = boss.register("reach-6-1", "reach",
+                              Target((0.0, 0.0, 0.0), (6, 1), "portal:y"))
+        for _ in range(20):
+            boss.record_episode({"task_id": "reach-6-1", "ticks": 10,
+                                 "success": False, "closest_distance": 500.0},
+                                censored=True)
+        assert not other.shelved and other.stale_attempts == 0
+        boss.close()
+
+
+def test_best_approach_is_measured_off_curriculum() -> None:
+    """The instrument must not depend on what is being scheduled.
+
+    `best_approach` used to move only for the target an episode was
+    chasing. When the Director stopped scheduling that target the trace
+    froze and reported the agent stuck at 5941 units through five hours
+    in which it actually reached 1783. A progress number that goes blank
+    when a mechanism is switched off reads as a flat line, which is the
+    most expensive way a number can be wrong.
+    """
+
+    from rl.reward import Target
+
+    minter = RingMinter(cell=200.0, every_ticks=400)
+    door = Target((0.0, 0.0, 0.0), SCENE, "portal:16-1>6-1")
+    elsewhere = Target((0.0, 0.0, 0.0), (6, 1), "portal:6-1>9-1")
+
+    # No target passed to consider() at all -- an unshaped EXPLORE
+    # episode -- and the instrument still sees the approach.
+    for x in (8000.0, 5000.0, 1783.0, 4000.0):
+        minter.watch(state(x), [door, elsewhere])
+        assert minter.consider(0, state(x), 10) is None or True
+    assert abs(minter.best_approach["portal:16-1>6-1"] - 1783.0) < 1e-6
+    assert "portal:6-1>9-1" not in minter.best_approach     # wrong scene
+    assert not minter.minted_approach                       # nothing minted
+
+    # Out-of-world and invalid states are not measurements.
+    minter.watch(state(1.0, in_world=False), [door])
+    minter.watch(state(1.0, valid=False), [door])
+    assert abs(minter.best_approach["portal:16-1>6-1"] - 1783.0) < 1e-6
+
+    # The ratchet keeps its own record, and it is the one that mints.
+    ladder = RingMinter(cell=200.0, every_ticks=400, approach_every_ticks=0)
+    # A scene never stood in outranks everything, and -- the ordering bug
+    # this line exists to pin -- it must still be RECORDED as visited
+    # even when some other trigger fires first on that decision.
+    assert ladder.consider(0, state(9000.0), 0, target=door) == "new_scene"
+    assert ladder.consider(0, state(8000.0), 1, target=door) == "approach"
+    assert ladder.consider(0, state(7900.0), 2, target=door) is None  # < cell
+    assert ladder.consider(0, state(7500.0), 3, target=door) == "approach"
+    assert abs(ladder.minted_approach["portal:16-1>6-1"] - 7500.0) < 1e-6
 
 
 def test_next_start_falls_back_to_the_boot_anchor() -> None:

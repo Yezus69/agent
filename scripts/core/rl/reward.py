@@ -448,14 +448,25 @@ class RewardEngine:
             reward += shaped
             components["field"] = shaped
 
-        # PAY FOR LOCOMOTION. A one-way ratchet on the furthest the agent
-        # has got from where this leg began, in the same units as target
-        # progress. It is not potential-based and does not need to be:
-        # a quantity that only ever increases within an episode cannot be
-        # farmed by going back and forth, which is the exact failure mode
-        # (camera swinging, pacing) that a potential exists to prevent.
-        # It is what the previous mechanism's post-mortem asked for.
-        if (spec.displacement_weight != 0.0 and self.origin is not None
+        # PAY FOR LOCOMOTION -- BUT ONLY WHEN THERE IS NOTHING TO WALK
+        # TOWARD. A one-way ratchet on the furthest the agent has got
+        # from where this leg began. It cannot be farmed by pacing, and
+        # it is how an agent finds its FIRST portal in a game whose scene
+        # graph is still empty.
+        #
+        # It must not run beside a target, and the reason is measured.
+        # It pays the same for travel in EVERY direction; a target pays
+        # for one. Running 8000 units the wrong way was worth 30% of
+        # walking 8000 units to the door -- and there are many wrong
+        # directions and one right one. Left on beside the shaping term
+        # for five hours, it taught the agent to fall in the moat: the
+        # twelve closest states it ever reached were all 964 units BELOW
+        # the door, in the water, because falling is the cheapest travel
+        # a 3D game sells. Undirected locomotion is satisfied by the
+        # cheapest locomotion available, exactly as an orientation signal
+        # is satisfied by aiming.
+        if (spec.displacement_weight != 0.0 and self.target is None
+                and self.origin is not None
                 and not scene_changed and state.in_world
                 and tuple(state.scene) == self.origin_scene
                 and len(state.position) == len(self.origin)):

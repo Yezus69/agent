@@ -344,6 +344,55 @@ Numbers here are offline; the fleet run testing them is `runs/v3/portal-1`.
 - A 7-minute smoke of the new mechanism (360 train steps) went from 8079
   to 6568 by the approach ratchet. That is not evidence of learning at
   n=1 over 7 minutes; it is the plumbing producing a number.
+### portal-1: 5.2 h, and what it actually measured (2026-08-12)
+
+Stopped at 5.2 h of its 15 h budget on a diagnosis, not a schedule.
+314 min, 1,109,664 env steps, **17,289 train steps** (10x any previous
+arm), 977 episodes, 0 restarts, 0 censored. **0 scene advances.**
+
+- **93% OF THE RUN HAD NO TARGET.** The Director shelved `reach-16-1`
+  -- the run's entire objective -- 40 minutes in, under the rule "no
+  success in 60 attempts". `weights()` then had nothing in it and every
+  episode fell through to EXPLORE, which has no target and therefore no
+  shaping. 911 of 977 episodes were unshaped. The portal potential was
+  barely tested. A traverse the scripted baseline needs ~926 decisions
+  for will not be finished inside 60 episodes by a policy still learning
+  to walk -- and `best_distance` was still improving when it was shelved.
+  FIXED: shelve on no IMPROVEMENT, not no success.
+- **THE INSTRUMENT WENT BLIND WITH IT.** `best_approach` was only
+  updated for the target an episode was chasing, so it froze at 5941 and
+  read as a flat line for four hours. The agent's own logged frames say
+  it actually reached **1783 units** from the door -- against an
+  all-time v3 record of 5876 on the same instrument. A progress number
+  that goes blank when a mechanism is descheduled is worse than no
+  number. FIXED: measure every known target on every played decision,
+  whatever is scheduled.
+- **AND THE AGENT WAS IN THE MOAT.** All twelve of its closest states
+  sit at y = -161: **964 units BELOW the door**, in the water, 1500 out
+  in the horizontal. Mean episode return climbed 2.9 -> 26.6 over five
+  hours while distance to the door did not move. What it learned to
+  maximise was the displacement ratchet.
+- **The law, generalised.** An UNDIRECTED LOCOMOTION BONUS IS SATISFIED
+  BY THE CHEAPEST LOCOMOTION AVAILABLE, and in a 3D game that is
+  FALLING. This is the same shape as "an orientation signal is satisfied
+  by aiming" -- the agent takes the cheapest action that moves the
+  quantity you paid for. The ratchet pays equally for travel in every
+  direction while a target pays for one, and there are many wrong
+  directions: running 8000 units the wrong way was worth 30% of walking
+  8000 units to the door. FIXED: the displacement term now stands down
+  whenever the episode has a target. It is the COLD-START term -- how an
+  agent finds its first portal when the scene graph is empty -- and
+  nothing else.
+- **What survives from portal-1, positively:** undirected locomotion
+  plus count-based novelty, at 1200-tick episodes with the shaping-gamma
+  fix, took the agent from a 5876-unit record to 1783 units in five
+  hours, and 13,163 novelty cells. Exploration is no longer the
+  bottleneck; direction is.
+- Latent bug found by the test written for the fix: `RingMinter.consider`
+  returned from the approach branch BEFORE recording the scene, so a
+  scene could look unvisited on a later decision. Bookkeeping now runs
+  first, unconditionally.
+
 - **The A/B cannot be run concurrently.** `src/sm64rl/backend2.py` takes
   a named singleton mutex (`sm64rl-single-native-process`) per PYTHON
   PROCESS. Eight instances inside one process is fine; two processes is

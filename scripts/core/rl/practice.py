@@ -248,6 +248,11 @@ class PracticeSession:
             self._sync_tasks()
         return changed
 
+    def _known_targets(self) -> list:
+        """Every target the run knows of, shelved or not, chased or not."""
+
+        return [rung.as_target() for rung in self.ladder.rungs.values()]
+
     def _observe_portals(self, index: int, state) -> None:
         """Watch one instance's scene channel for a change worth keeping."""
 
@@ -419,6 +424,10 @@ class PracticeSession:
                                        state, self.ticks, index)
             task_id = self.director.assigned.get(index, EXPLORE_TASK)
             record = self.director.tasks.get(task_id)
+            # Measure the approach to EVERY known target, always. What
+            # the Director happens to be scheduling must never decide
+            # what the run's primary progress trace can see.
+            self.minter.watch(state, self._known_targets())
             provenance = self.minter.consider(
                 index, state, self.ticks,
                 target=None if record is None else record.target)

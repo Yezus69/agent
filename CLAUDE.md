@@ -1,4 +1,5 @@
 # SM64 agent — session bootstrap (portal mechanism built, long run LIVE)
+# ONE RUN ALREADY DIED OF A SCHEDULING BUG — read the in-flight block.
 
 ## Read first
 1. `docs/architecture-v3-2026-08-11.md` — the single source of truth:
@@ -17,24 +18,45 @@ rewards. Game-specific code lives only in the per-game adapter.
 
 ## THERE IS A RUN IN FLIGHT — read this before anything else
 
-`runs/v3/portal-1`, launched 2026-08-11 23:40 local, budget 900 min
-(15 h), PID in `runs/v3/portal-1/practice.pid`. 8 native instances +
-one 4090. It is the first properly-powered learned-behaviour run this
-program has ever done (~46k train steps vs the 1.6k every previous
-arm got).
+`runs/v3/portal-2`, launched 2026-08-12 05:00 local, budget 810 min
+(13.5 h), PID in `runs/v3/portal-2/practice.pid`. 8 native instances +
+one 4090. Fresh weights, fresh ring.
+
+**It replaces `portal-1`, which was stopped at 5.2 h on a diagnosis.**
+portal-1 did 17,289 train steps (10x any previous arm) and reached
+**1783 units** from the castle door against an all-time record of 5876
+— but 93% of its episodes had NO TARGET (the Director shelved the run's
+own objective at 40 minutes, under "no success in 60 attempts"), its
+`best_approach` instrument went blind with it and reported a flat 5941,
+and what the agent actually learned was to fall in the MOAT: all twelve
+of its closest states sit 964 units BELOW the door, in the water. Three
+fixes are in, each with a golden test; full numbers in findings.md.
+Do not re-derive them — read that section before changing the reward.
 
 ### Monitor
 ```
-tail -f runs/v3/portal-1/practice.log          # one row per 200 vec-steps
+tail -f runs/v3/portal-2/practice.log          # one row per 200 vec-steps
 ```
 The row to watch is `approach={'portal:16-1>6-1': <d>}` — the closest
-the agent has EVER come to the castle door, in world units. It starts
-at 8079 (the fresh-file spawn). The all-time v3 record before this run
-is 5876. `adv=` is the north star: scene advances by a learned policy,
-all-time record 0.
+the agent has EVER come to the castle door, in world units, now
+measured on every played decision against every known target whatever
+the Director is scheduling. It starts at 8079 (the fresh-file spawn).
+The record to beat is **1783** (portal-1, reached in the moat 964 units
+BELOW the door — so a number near 1783 at y≈-161 is the moat again, not
+progress; check `director.tasks[].best_distance` and the frame
+positions before believing it). `adv=` is the north star: scene
+advances by a learned policy, all-time record 0.
+
+Also watch that the objective is actually being practised — this is the
+failure that cost portal-1 five hours:
 ```
-.venv/Scripts/python.exe -c "import json;[print(json.dumps({k:r.get(k) for k in ('tick','wall_s','train_steps','episodes','successes','scene_advances','best_approach','mean_return','ring','novelty_cells')})) for r in map(json.loads, open('runs/v3/portal-1/metrics.jsonl')) if r.get('kind')=='progress']" | tail -20
-grep -E "SCENE ADVANCE|PORTAL observed|HALTED" runs/v3/portal-1/practice.log
+.venv/Scripts/python.exe -c "import json,collections;e=[json.loads(l) for l in open('runs/v3/portal-2/metrics.jsonl') if l.strip()];e=[r for r in e if r.get('kind')=='episode'];print(collections.Counter(r['task_id'] for r in e).most_common());print('with a target:',sum(1 for r in e if r.get('closest_distance') is not None),'of',len(e))"
+```
+If `explore` dominates, or `with a target` is a small fraction, the
+mechanism under test is switched off and the run is worthless.
+```
+.venv/Scripts/python.exe -c "import json;[print(json.dumps({k:r.get(k) for k in ('tick','wall_s','train_steps','episodes','successes','scene_advances','best_approach','mean_return','ring','novelty_cells')})) for r in map(json.loads, open('runs/v3/portal-2/metrics.jsonl')) if r.get('kind')=='progress']" | tail -20
+grep -E "SCENE ADVANCE|PORTAL observed|HALTED" runs/v3/portal-2/practice.log
 ```
 
 ### Stop it
@@ -44,16 +66,16 @@ echo stop > runs/v3/STOP
 Checked every 200 vec-steps (~20 s). It shuts down cleanly, writes the
 final checkpoint, ring, portals and `summary.json`. **DELETE
 `runs/v3/STOP` afterwards** — every v3 harness honours it.
-Hard kill if it will not die: `taskkill /F /PID <runs/v3/portal-1/practice.pid>`
+Hard kill if it will not die: `taskkill /F /PID <runs/v3/portal-2/practice.pid>`
 then kill survivors by name (`sm64.us.pix*`) — TaskStop does not kill
 process trees (findings.md).
 
 ### Resume
 ```
-.venv/Scripts/python.exe scripts/core/rl/practice.py --run portal-1 --minutes <n> \
-  --resume runs/v3/portal-1/checkpoints/latest.pt <the --set block in config.json>
+.venv/Scripts/python.exe scripts/core/rl/practice.py --run portal-2 --minutes <n> \
+  --resume runs/v3/portal-2/checkpoints/latest.pt <the --set block in config.json>
 ```
-The exact `--set` block is recoverable from `runs/v3/portal-1/config.json`.
+The exact `--set` block is recoverable from `runs/v3/portal-2/config.json`.
 NOTE: `--resume` restores the learner, the ring, the ladder, the portal
 memory and the Director's counters — but NOT the replay buffer. Prefer
 one long run to several resumed ones.
@@ -74,7 +96,7 @@ successor of the arm that set the all-time record of zero.
 ```
 Both arms get all three mechanical fixes and every new primitive; only
 the referent differs, so a difference can only come from the portal.
-Then `compare.py --a runs/v3/portal-control --b runs/v3/portal-1`.
+Then `compare.py --a runs/v3/portal-control --b runs/v3/portal-2`.
 PRIMARY metric: scene advances. SECONDARY: best approach to the door.
 
 **It cannot run concurrently.** `src/sm64rl/backend2.py` holds a named
@@ -93,14 +115,19 @@ costs a second night by construction. Say so in any report.
    program's history. Report it with the START DISTANCE of the episodes
    that produced it (ring savestates are a curriculum) and then run
    `claim.py --boots 20` — ring 1 is the only ring that earns a claim.
-3. If `scene_advances == 0` but `best_approach` fell well below 5876:
-   the mechanism moves the agent but not far enough; extend the run
-   (resume) before changing anything.
-4. If `best_approach` is flat near 8079: the mechanism is refuted at
+3. If `scene_advances == 0` but `best_approach` fell well below 1783
+   AND the closest frames are near y=+803 rather than y=-161: the
+   mechanism moves the agent along the right surface but not far
+   enough; extend the run (resume) before changing anything.
+4. If the closest frames are at y≈-161 again, it is the moat: the
+   locomotion term is still out-competing the target somewhere, or the
+   potential has a reachability local minimum at the moat wall below
+   the door. Check the reward components before touching anything else.
+5. If `best_approach` is flat near 8079: the mechanism is refuted at
    this budget. Write the number in findings.md and go to the named
    accelerants below.
 
-## State (2026-08-11, later — PORTAL MECHANISM BUILT AND LAUNCHED)
+## State (2026-08-12 — PORTAL MECHANISM BUILT, ONCE MIS-SCHEDULED, RELAUNCHED)
 
 ### The commands
 ```
@@ -177,7 +204,7 @@ capability claim may credit a seeded portal. The seed is an accelerant,
 not a requirement — the displacement ratchet plus novelty is the
 cold-start path, and it is untested.
 
-### Named accelerants, in order, if portal-1 under-delivers
+### Named accelerants, in order, if portal-2 under-delivers
 1. **Longer.** 15 h is ~46k train steps. DreamerV3 results are 100k-1M.
 2. **Savestate seeding by replay.** The phase2 logs carry `control`
    [T,3] — the exact controller state per decision from power-on. If
@@ -315,7 +342,7 @@ a game. Rules 4 and 7 are test failures, not promises.
   checkpoints/, rings/, claims/, experience/, ladder.json,
   portals.json, potential.pt, summary.json).
   bridge-{corpus,a,b}/ is the refuted prominence comparison.
-  **portal-1/ is the run in flight.**
+  **portal-2/ is the run in flight; portal-1/ is its stopped, diagnosed predecessor.**
 - runs/core/ (3.2G): 42 boots, 126,400 JPEGs (stride 20), 108 npz, and
   42 per-tick telemetry jsonl — **the only corpus with the AREA id**.
 - runs/phase1/ (8.8G): 120 npz, 50,728 JPEGs, checkpoints.

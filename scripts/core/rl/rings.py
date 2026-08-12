@@ -176,7 +176,13 @@ class RingMinter:
         self.episode_origin: dict[int, tuple[float, ...]] = {}
         self.episode_best: dict[int, float] = {}
         # target label -> the closest any episode has ever got to it.
+        # `best_approach` is the INSTRUMENT: updated for every known
+        # target on every played decision, whatever the episode is
+        # chasing. `minted_approach` is the RATCHET: the record the
+        # savestate ladder has actually captured, which only moves when a
+        # state is minted.
         self.best_approach: dict[str, float] = {}
+        self.minted_approach: dict[str, float] = {}
 
     def begin_episode(self, env_index: int, state: GameState) -> None:
         if state.valid:
@@ -189,41 +195,67 @@ class RingMinter:
         return (state.scene,) + tuple(
             int(math.floor(v / self.cell)) for v in state.position)
 
+    def watch(self, state: GameState, targets) -> None:
+        """Record the closest approach to `targets`, minting nothing.
+
+        THE INSTRUMENT MUST NOT DEPEND ON THE CURRICULUM. `best_approach`
+        used to be updated only for the target an episode was chasing, so
+        when the Director stopped scheduling that target the trace froze
+        -- and reported the agent stuck at 5941 units through five hours
+        in which it actually reached 1783 (measured 2026-08-12). A
+        progress number that goes blank when the mechanism is switched
+        off is worse than no number: it reads as a flat line.
+        """
+
+        if not state.valid or not state.in_world:
+            return
+        for target in targets:
+            if target is None or tuple(state.scene) != tuple(target.scene):
+                continue
+            if len(state.position) != len(target.position):
+                continue
+            reach = distance(state.position, target.position)
+            if reach < self.best_approach.get(target.source, float("inf")):
+                self.best_approach[target.source] = reach
+
     def consider(self, env_index: int, state: GameState, tick: int,
                  target: Target | None = None) -> str | None:
         """-> a provenance string when this state should be captured."""
 
         if not state.valid or not state.in_world or state.frozen:
             return None
+        # BOOKKEEPING FIRST, always. Every early return below used to be
+        # able to skip it, which left the scene unregistered and made a
+        # later decision in the same scene look like a first visit.
+        new_scene = state.scene not in self.scenes
+        self.scenes.add(state.scene)
+        key = self.cell_key(state)
+        novel = key not in self.seen
+        self.seen.add(key)
+        # A scene the agent has never stood in is the rarest thing that
+        # can happen and the only start state from which the NEXT scene
+        # is reachable. It jumps the rate limit; nothing else does.
+        if new_scene:
+            self.last_mint_tick = tick
+            self.episode_best[env_index] = 0.0
+            return "new_scene"
         # The reverse curriculum's ratchet, checked before the novelty
         # rate limit because a record approach is worth more than any
         # novel cell and is bounded in number by its own margin rule.
         if (target is not None and tuple(state.scene) == tuple(target.scene)
                 and len(state.position) == len(target.position)):
             reach = distance(state.position, target.position)
-            record = self.best_approach.get(target.source, float("inf"))
+            record = self.minted_approach.get(target.source, float("inf"))
             if reach < record - self.cell and (
                     tick - self.last_approach_tick
                     >= self.approach_every_ticks):
                 # The record is only consumed when the state is actually
                 # captured; a rate-limited record stands so the next
                 # decision can still mint it.
-                self.best_approach[target.source] = reach
+                self.minted_approach[target.source] = reach
                 self.last_approach_tick = tick
                 self.last_mint_tick = tick
                 return "approach"
-        # A scene the agent has never stood in is the rarest thing that
-        # can happen and the only start state from which the NEXT scene
-        # is reachable. It jumps the rate limit; nothing else does.
-        new_scene = state.scene not in self.scenes
-        self.scenes.add(state.scene)
-        key = self.cell_key(state)
-        novel = key not in self.seen
-        self.seen.add(key)
-        if new_scene:
-            self.last_mint_tick = tick
-            self.episode_best[env_index] = 0.0
-            return "new_scene"
         origin = self.episode_origin.get(env_index)
         frontier = False
         if origin is not None and len(origin) == len(state.position):
