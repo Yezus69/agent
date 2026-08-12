@@ -185,6 +185,7 @@ class VecEnv:
         start_provider: Callable[[int], EpisodeStart] | None = None,
         novelty: NoveltyCounts | None = None,
         scenes: SceneCounts | None = None,
+        potential=None,
         max_episode_ticks: int | None = None,
         seed: int = 0,
         pool_factory=native_pool_factory,
@@ -207,6 +208,12 @@ class VecEnv:
         self._spec = RewardSpec.from_config(config)
         self.novelty = novelty
         self.scenes = scenes if scenes is not None else SceneCounts()
+        # The bridge's dense half (rl.field), or None for the control
+        # arm. Pixels in, scalar out; it never touches an observation.
+        self.potential = potential
+        self.field_sum = 0.0
+        self.field_steps = 0
+        self.field_failures = 0
         self.rewards = [RewardEngine(self._spec, novelty, self.scenes)
                         for _ in range(self.n)]
         self.scripts = [adapter.new_reset_script(config) for _ in range(self.n)]
@@ -352,6 +359,8 @@ class VecEnv:
         samples: list[Ring2Sample] = []
         info: list[dict] = [dict() for _ in range(n)]
 
+        states: list[GameState] = []
+        frames: list = [None] * n
         for index, result in enumerate(results):
             inst = self.instances[index]
             parsed = telemetry.get(result.instance_id)
@@ -361,6 +370,19 @@ class VecEnv:
                       else Ring2Sample.missing())
             samples.append(sample)
             state = self.adapter.read(sample)
+            states.append(state)
+            if has_frame:
+                frames[index] = downscale(result.pixels, self.obs_size)
+
+        # One batched pass for the distilled referent potential, before
+        # anything is dispatched: eight separate forward passes would
+        # cost more than the emulator step they are attached to.
+        field = self._field_values(frames)
+
+        for index, result in enumerate(results):
+            inst = self.instances[index]
+            state = states[index]
+            has_frame = frames[index] is not None
 
             if result.restarted or (
                     inst.generation is not None
@@ -386,7 +408,7 @@ class VecEnv:
                 inst.last_state = state
                 continue
 
-            frame = downscale(result.pixels, self.obs_size)
+            frame = frames[index]
             inst.last_state = state
             inst.last_native = result.pixels
 
@@ -401,7 +423,8 @@ class VecEnv:
                 continue
             if inst.phase == PHASE_PLAY:
                 self._advance_play(inst, index, frame, state, obs, reward,
-                                   is_first, is_terminal, is_last, valid, info)
+                                   is_first, is_terminal, is_last, valid, info,
+                                   field[index])
                 played[index] = True
                 continue
             # DONE / DEAD: the instance idles at neutral.
@@ -466,10 +489,34 @@ class VecEnv:
             else inst.start.target.source,
         }
 
+    def _field_values(self, frames) -> list:
+        """The distilled potential for every instance that has a frame."""
+
+        if self.potential is None:
+            return [None] * len(frames)
+        indices = [i for i, frame in enumerate(frames) if frame is not None]
+        values: list = [None] * len(frames)
+        if not indices:
+            return values
+        try:
+            scored = self.potential([frames[i] for i in indices])
+        except Exception:
+            # A broken reward component must never take the fleet down;
+            # the arm degrades to the control arm and the run says so.
+            self.field_failures += 1
+            return values
+        for slot, index in enumerate(indices):
+            values[index] = float(scored[slot])
+        return values
+
     def _advance_play(self, inst, index, frame, state, obs, reward, is_first,
-                      is_terminal, is_last, valid, info) -> None:
+                      is_terminal, is_last, valid, info,
+                      field: float | None = None) -> None:
         engine = self.rewards[index]
-        outcome = engine.step(state)
+        outcome = engine.step(state, field)
+        if field is not None:
+            self.field_sum += field
+            self.field_steps += 1
         inst.episode_ticks += 1
         obs[index] = PolicyObservation(frame)
         reward[index] = outcome.reward

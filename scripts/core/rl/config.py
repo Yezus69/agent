@@ -131,10 +131,19 @@ class Config:
     curriculum_k: int = 10
     curriculum_fraction: float = 0.8
 
-    # ---- the bridge (rl.bridge; game-agnostic) -----------------------
-    # THE ONE VARIED COMPONENT of the with/without comparison. Both arms
-    # get every other change in this file; they differ only in who
-    # nominates the practice target from the agent's own experience.
+    # ---- the bridge (rl.bridge, rl.field; game-agnostic) -------------
+    # THE ONE VARIED COMPONENT of the with/without comparison: a
+    # distilled referent potential and the weight it shapes with. Empty
+    # path / zero weight IS the control arm -- every other line in this
+    # file is identical across the two, so a difference in outcome can
+    # only come from the reasoner.
+    potential_path: str = ""
+    reward_field_weight: float = 0.0
+    reward_field_clip: float = 1.0
+    # The other, weaker bridge: who nominates a POINT target from the
+    # agent's own experience. Kept because it is the honest control for
+    # target selection, and because its failure is the measured reason
+    # the potential exists (see rl/field.py's header).
     nominator: str = "frontier"          # frontier | gemma
     nominate_every_ticks: int = 1_500    # vec-steps between nominations
     nominate_min_frames: int = 24        # per scene, before asking

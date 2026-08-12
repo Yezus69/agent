@@ -73,7 +73,10 @@ class ExperienceLog:
     def record(self, native, state: GameState, tick: int, env: int) -> None:
         """Store one native frame beside the abstract state it was in."""
 
-        if native is None or not state.valid or not state.in_world:
+        # A frozen frame is a menu overlay pasted over the world: a bad
+        # thing to ask a reasoner about and a bad thing to distil from.
+        if (native is None or not state.valid or not state.in_world
+                or state.frozen):
             return
         if self.count >= self.cap:
             return
@@ -141,6 +144,20 @@ class ExperienceDeck:
         for row in self.rows:
             counts[row.scene] = counts.get(row.scene, 0) + 1
         return counts
+
+    def discovery_order(self) -> list[tuple[int, ...]]:
+        """Scenes by when the agent first stood in one, earliest first.
+
+        Read off the frames themselves rather than off scene-change
+        events, so the scene an agent starts in is on the list too.
+        """
+
+        first: dict[tuple[int, ...], int] = {}
+        for row in self.rows:
+            if row.scene not in first or row.tick < first[row.scene]:
+                first[row.scene] = row.tick
+        return [scene for scene, _tick in sorted(first.items(),
+                                                 key=lambda kv: kv[1])]
 
     def in_scene(self, scene: tuple[int, ...]) -> "ExperienceDeck":
         return ExperienceDeck([r for r in self.rows if r.scene == scene])

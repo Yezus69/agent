@@ -41,6 +41,7 @@ from rl.bridge import (  # noqa: E402
 from rl.config import Config, parse_set_args  # noqa: E402
 from rl.director import EXPLORE_TASK, Director  # noqa: E402
 from rl.experience import ExperienceDeck, ExperienceLog  # noqa: E402
+from rl.field import ProminencePotential  # noqa: E402
 from rl.learner.dreamer import DreamerAgent  # noqa: E402
 from rl.reward import NoveltyCounts, SceneCounts  # noqa: E402
 from rl.rings import RingEntry, RingMinter  # noqa: E402
@@ -99,10 +100,29 @@ class PracticeSession:
             log=log)
         self.director = Director(config, self.run_dir / "ledger.jsonl",
                                  seed=config.seed, ladder=self.ladder)
+        self.potential = None
+        if config.potential_path and float(config.reward_field_weight) != 0.0:
+            self.potential = ProminencePotential.load(
+                Path(config.potential_path))
+            if self.potential is None:
+                raise FileNotFoundError(
+                    f"no distilled potential at {config.potential_path}")
+            log(f"potential '{self.potential.statement}' "
+                f"weight={config.reward_field_weight} "
+                f"skill={self.potential.stats.get('skill')} "
+                f"pearson={self.potential.stats.get('test_pearson')}")
         # v0: reach tasks share the explore ring. Per-task rings become
         # meaningful at M2, when tasks are star-specific; sharing keeps
         # ~6.6 MB savestates from multiplying for no benefit yet.
         self.shared_ring = self.director.explore().ring
+        # A ring on disk is practice that compounds -- and it is how two
+        # arms of a comparison are given IDENTICAL start states.
+        restored = self.shared_ring.load(self.run_dir / "rings" / EXPLORE_TASK,
+                                         int(config.ring_capacity))
+        if restored is not None:
+            self.director.explore().ring = restored
+            self.shared_ring = restored
+            log(f"ring restored from disk: {len(restored)} entries")
         self.metrics = MetricsWriter(self.run_dir / "metrics.jsonl")
         self.agent = DreamerAgent(config, N64_ACTION_SPEC, seed=config.seed)
         # A fresh pool root PER SESSION, not per run. The boot-lineage
@@ -115,7 +135,7 @@ class PracticeSession:
                           root=self.run_dir / "env" / self.session_tag,
                           n_envs=config.n_envs,
                           episode_source="savestate", novelty=self.novelty,
-                          scenes=self.scene_counts,
+                          scenes=self.scene_counts, potential=self.potential,
                           start_provider=self.director.next_start,
                           seed=config.seed)
         self.ticks = 0
@@ -129,6 +149,7 @@ class PracticeSession:
         self.session_origin: tuple[float, ...] | None = None
         self.last_nominate_tick = -10 ** 9
         self.deck_scene_counts: dict = {}
+        self.deck_order: list = []
         self.last_train_metrics: dict = {}
         self.stop_reason = "budget"
         self.resumed_from = None
@@ -139,12 +160,6 @@ class PracticeSession:
     def _resume(self, path: Path) -> None:
         self.agent.load(path)
         self.resumed_from = str(path)
-        rings_dir = self.run_dir / "rings" / EXPLORE_TASK
-        restored = self.shared_ring.load(rings_dir,
-                                         int(self.config.ring_capacity))
-        if restored is not None:
-            self.director.explore().ring = restored
-            self.shared_ring = restored
         state_path = self.run_dir / "director.json"
         if state_path.exists():
             state = json.loads(state_path.read_text(encoding="ascii"))
@@ -324,12 +339,13 @@ class PracticeSession:
 
         minimum = int(self.config.nominate_min_frames)
         counts = self.deck_scene_counts
-        unrunged = [scene for scene in reversed(self.scene_counts.order)
+        deep_first = list(reversed(self.deck_order))
+        unrunged = [scene for scene in deep_first
                     if counts.get(scene, 0) >= minimum
                     and self.ladder.rung_for(scene) is None]
         if unrunged:
             return unrunged[0]
-        runged = [scene for scene in reversed(self.scene_counts.order)
+        runged = [scene for scene in deep_first
                   if counts.get(scene, 0) >= minimum]
         return runged[0] if runged else None
 
@@ -350,6 +366,7 @@ class PracticeSession:
             return
         deck = ExperienceDeck.load(self.run_dir / "experience")
         self.deck_scene_counts = deck.scenes()
+        self.deck_order = deck.discovery_order()
         scene = self._nomination_scene()
         if scene is None:
             return
@@ -390,6 +407,9 @@ class PracticeSession:
             "novelty_cells": self.novelty.cells,
             "scenes": self.scene_counts.scenes,
             "scene_advances": self.scene_advances,
+            "field_mean": (round(self.env.field_sum
+                                 / max(1, self.env.field_steps), 4)
+                           if self.env.field_steps else None),
             "rungs": len(self.ladder.rungs),
             "frames_logged": self.experience.count,
             "restarts": self.env.restarts,
@@ -451,6 +471,15 @@ class PracticeSession:
                             if self.returns else None),
             # The headline of the with/without comparison.
             "nominator": self.config.nominator,
+            "potential": (None if self.potential is None else {
+                "statement": self.potential.statement,
+                "weight": float(self.config.reward_field_weight),
+                "path": self.config.potential_path,
+                "fit": self.potential.stats,
+                "mean_value": (round(self.env.field_sum
+                                     / max(1, self.env.field_steps), 4)),
+                "evaluations": self.env.field_steps,
+                "failures": self.env.field_failures}),
             "scene_advances": self.scene_advances,
             "scenes_visited": self.scene_counts.meta(),
             "first_advance_tick": self.first_advance_tick,

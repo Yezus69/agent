@@ -142,6 +142,12 @@ class RewardStep:
     components: dict = field(default_factory=dict)
 
 
+def potential_shaping(gamma: float, previous: float, current: float) -> float:
+    """F = gamma*Phi(s') - Phi(s). Telescopes, so loops earn nothing."""
+
+    return gamma * current - previous
+
+
 @dataclass(frozen=True, slots=True)
 class RewardSpec:
     """Every knob the engine reads, lifted out of Config once."""
@@ -161,6 +167,10 @@ class RewardSpec:
     target_radius: float = 150.0
     terminate_on_target: bool = True
     scene_bonus: float = 15.0
+    # Weight on the DISTILLED referent potential (rl.field). Zero is the
+    # control arm: identical machinery, no reasoner in it anywhere.
+    field_weight: float = 0.0
+    field_clip: float = 1.0
 
     @classmethod
     def from_config(cls, config) -> "RewardSpec":
@@ -183,6 +193,8 @@ class RewardSpec:
             terminate_on_target=bool(
                 getattr(config, "terminate_on_target", True)),
             scene_bonus=float(getattr(config, "reward_scene_bonus", 15.0)),
+            field_weight=float(getattr(config, "reward_field_weight", 0.0)),
+            field_clip=float(getattr(config, "reward_field_clip", 1.0)),
         )
 
 
@@ -200,6 +212,7 @@ class RewardEngine:
         self.episode_ticks = 0
         self.closest_distance = float("inf")   # closest approach to target
         self.reached_target = False
+        self.field: float | None = None
 
     # -- potential ----------------------------------------------------
     def potential(self, state: GameState) -> float:
@@ -219,16 +232,25 @@ class RewardEngine:
         self.episode_ticks = 0
         self.closest_distance = float("inf")
         self.reached_target = False
+        self.field = None
+        # An episode STARTING in a scene is familiarity with it, exactly
+        # like entering it. Without this the scene an agent lives in has
+        # a visit count of zero, so walking back out of a door and in
+        # again would pay the full discovery bonus both ways -- the
+        # doorway farm the decay exists to prevent.
+        if self.scenes is not None and state.valid and state.in_world:
+            self.scenes.enter(state.scene)
         if target is not None and state.valid and state.scene == target.scene:
             self.closest_distance = distance(state.position, target.position)
 
     # -- one decision --------------------------------------------------
-    def step(self, state: GameState) -> RewardStep:
+    def step(self, state: GameState, field: float | None = None) -> RewardStep:
         spec = self.spec
         if not state.valid:
             # No frame this decision: the instance contributes nothing.
             return RewardStep(0.0, False, False, "invalid", {})
         previous = self.previous
+        previous_field, self.field = self.field, field
         self.previous = state
         if previous is None or not previous.valid:
             # First valid sample of an episode: no transition to score.
@@ -308,6 +330,23 @@ class RewardEngine:
                     self.closest_distance,
                     distance(state.position, self.target.position))
 
+        # The distilled referent potential: the bridge's dense half. It
+        # is a function of PIXELS, so it keeps working where the abstract
+        # position says nothing -- and being potential-based, swinging
+        # the camera to and fro telescopes to zero. Suppressed across a
+        # scene change, where the two frames are not comparable views of
+        # anything.
+        if (spec.field_weight != 0.0 and field is not None
+                and previous_field is not None and not scene_changed):
+            shaped = spec.field_weight * potential_shaping(
+                spec.gamma, previous_field, field)
+            # A distilled predictor is not noiseless. Clipping the term
+            # bounds what one bad frame can do without touching the
+            # telescoping that makes smooth motion sum correctly.
+            shaped = max(-spec.field_clip, min(spec.field_clip, shaped))
+            reward += shaped
+            components["field"] = shaped
+
         if self.novelty is not None and spec.novelty_weight > 0.0:
             intrinsic = spec.novelty_weight * self.novelty.visit(state)
             reward += intrinsic
@@ -327,6 +366,7 @@ class RewardEngine:
 
 __all__ = [
     "NoveltyCounts",
+    "potential_shaping",
     "RewardEngine",
     "RewardSpec",
     "RewardStep",
