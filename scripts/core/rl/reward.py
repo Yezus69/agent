@@ -170,7 +170,11 @@ class RewardSpec:
     # Weight on the DISTILLED referent potential (rl.field). Zero is the
     # control arm: identical machinery, no reasoner in it anywhere.
     field_weight: float = 0.0
-    field_clip: float = 1.0
+    # OFF by default: the potential is already bounded to [0, 1], so the
+    # term is bounded by the weight, and any clip that binds needs the
+    # carry below to stay non-farmable. Set it only to tame a noisy
+    # predictor, never as a matter of course.
+    field_clip: float = 1e9
 
     @classmethod
     def from_config(cls, config) -> "RewardSpec":
@@ -213,6 +217,7 @@ class RewardEngine:
         self.closest_distance = float("inf")   # closest approach to target
         self.reached_target = False
         self.field: float | None = None
+        self.field_carry = 0.0
 
     # -- potential ----------------------------------------------------
     def potential(self, state: GameState) -> float:
@@ -233,6 +238,7 @@ class RewardEngine:
         self.closest_distance = float("inf")
         self.reached_target = False
         self.field = None
+        self.field_carry = 0.0
         # An episode STARTING in a scene is familiarity with it, exactly
         # like entering it. Without this the scene an agent lives in has
         # a visit count of zero, so walking back out of a door and in
@@ -338,12 +344,16 @@ class RewardEngine:
         # anything.
         if (spec.field_weight != 0.0 and field is not None
                 and previous_field is not None and not scene_changed):
-            shaped = spec.field_weight * potential_shaping(
-                spec.gamma, previous_field, field)
-            # A distilled predictor is not noiseless. Clipping the term
-            # bounds what one bad frame can do without touching the
-            # telescoping that makes smooth motion sum correctly.
-            shaped = max(-spec.field_clip, min(spec.field_clip, shaped))
+            # A distilled predictor is not noiseless, so the term is
+            # clipped -- but a naive clip is FARMABLE: gain slowly under
+            # the clip, then snap the camera away and have the loss
+            # clipped. Carrying the clipped remainder forward keeps the
+            # sum telescoping exactly, so the exploit pays back what it
+            # took on the next decision.
+            raw = spec.field_weight * potential_shaping(
+                spec.gamma, previous_field, field) + self.field_carry
+            shaped = max(-spec.field_clip, min(spec.field_clip, raw))
+            self.field_carry = raw - shaped
             reward += shaped
             components["field"] = shaped
 
@@ -354,6 +364,14 @@ class RewardEngine:
 
         # Leaving the world entirely (a game-over back to a menu) is not
         # progress and is not scored: the episode is simply cut.
+        # Settle any clipped remainder before the episode closes, or an
+        # agent could bank the unpaid half by snapping the view away and
+        # ending on the debt. With the default (no clip) this is a no-op.
+        if (terminated or truncated) and self.field_carry:
+            reward += self.field_carry
+            components["field_carry"] = self.field_carry
+            self.field_carry = 0.0
+
         if scene_changed and not terminated and spec.terminate_on_scene_change:
             truncated = True
             reason = reason or "scene_exit"

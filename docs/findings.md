@@ -90,6 +90,91 @@ These bind the current architecture (v3) where cited.
   policy has ever controlled this game in a deployed run. That is
   the gap v3 exists to close.
 
+## The reasoner-to-policy bridge (2026-08-11, gemma-4-26b-a4b Q4)
+
+The question the program hangs on: the reasoner knows this game and the
+policy receives none of it. What follows is what a session of
+measurement established about how that knowledge can and cannot be
+moved. Numbers are on the agent's OWN frames unless stated.
+
+- **The starting wall.** Undirected RL + count-based novelty produced
+  ZERO scene changes: 30 min practice (114k steps, 224 episodes) and
+  24k claim decisions over two arms. The agent had never once left the
+  first area. Four mechanical causes, all now fixed: a scene change
+  paid nothing and truncated silently; the terminal state was
+  unmintable (minting was guarded on a phase that already read LOAD);
+  a never-visited scene could not jump the mint rate limit; reach
+  episodes started anywhere in the shared ring.
+- **Throughput is not a constraint.** 0.5-1.8 s/call, 12 images
+  included; ~170 ms/frame for a batched yes/no or 0-10 question with a
+  warm prefix. It is a cheap labeller, not a scarce oracle. Budget
+  designs at thousands of calls, not dozens.
+- **It recognises the game unprompted**, 6/6 rounds, from the agent's
+  own frames under a template that names no game ("one video game").
+  Its AREA identification is unreliable (called castle grounds
+  "Whomp's Fortress" on a noisy deck).
+- **Open-ended "which of these shows the way onward" is at chance.**
+  Five draws on one 8-image deck picked 6/4/4/1/8. This is the
+  ranking weakness of the older record in a new guise; never build on
+  it. Naming and binding are the operations that work.
+- **Grounding is the filter, not a check.** Ask for objectives, then
+  bind each against the agent's frames: a hallucinated one binds to
+  nothing. Nothing ever has to judge whether the reasoner was RIGHT.
+  Consensus-merging candidate objectives is the wrong move and was
+  measured to be: merging six plans promoted a hallucinated collectible
+  over the one plan that named real structure.
+- **Binding cannot yield a POSITION.** A frame's telemetry position is
+  where the agent STOOD while LOOKING at the thing. Asked what to head
+  for, it said "the castle entrance" and all four admitted finalists
+  genuinely show it — from across the lawn. The nominated target was
+  worth zero progress. Point targets drawn from binding are dead in
+  any run where the agent has not already been at the thing.
+- **Per-frame scores are POSE-DOMINATED.** Two frames from one spot,
+  camera swung round, score 0.26 and 0.00. Regressing score onto
+  abstract position: R^2 0.014-0.067, permutation p 0.03-1.00, across
+  three question forms (visible / near / size). Position -> score is
+  not a function; camera angle is not in the adapter's state. This is
+  the "raw feature distance is pose-dominated" law again, now for VLM
+  judgements.
+- **Marginalising the pose out by spatial binning FAILS.** Cell sizes
+  300-1200 world units: R^2 climbs 0.07 -> 0.74 purely as the cell
+  count falls toward the parameter count, and the permutation null is
+  never beaten (p 0.087-0.87). Averaging destroys the signal it was
+  meant to clean. Do not revive the positional-field idea without a
+  new argument.
+- **Pose dependence is the signal, not the noise.** A frame where the
+  referent is large and centred means the agent is FACING it and near
+  it — the same construct as the one steering channel that ever passed
+  live here (servo on a visible referent, .683 vs .317). Keep the
+  per-frame score and distil it; do not average it.
+- **A referent must be BIG to carry a gradient.** Measured on one
+  corpus: "Peach's Castle" mean 0.223 / sd 0.256 / 50% nonzero;
+  "the large door in the front of the castle" mean 0.026 / sd 0.053;
+  "the Star" mean 0.003 / sd 0.017. The reasoner's most PRECISE answer
+  is its most useless one — a door is a few pixels from anywhere the
+  agent has stood. Selection rule that needs no game knowledge: elicit
+  LANDMARK (big, walk-to-able) and TARGET (the specific thing on it)
+  separately, then keep whichever candidate's labels actually SPREAD
+  (sd >= 0.06, >= 15% nonzero). This rejected the correct answer for
+  the right reason, unaided.
+- **Distillation of the per-frame score is easy and cheap.** ~250k-param
+  CNN on the 96px observation, 1659 labelled frames, 900 steps:
+  held-out skill 0.874 vs the predict-the-mean null, Pearson 0.937
+  (0.856 / 0.938 on a second, smaller corpus). 4.2 ms per vec-step for
+  8 environments on CPU, ~3% of a step. This is the same VLM->detector
+  distillation recipe as the 2026-08-07 result, applied to a scalar.
+- **Use it as a POTENTIAL, never a reward.** F = gamma*Phi' - Phi
+  telescopes, so swinging the camera to and fro earns <= 0; a one-way
+  approach earns ~the change in potential. Clip the term (a distilled
+  predictor is not noiseless) and suppress it across scene changes
+  (two rooms are not two views of one thing).
+- **The distilled potential saturates at the corpus.** The reasoner
+  rarely scores a distant landmark above 4-5/10, and the CNN cannot
+  predict values its labels never contained, so one round mostly
+  rewards FACING the referent and only weakly rewards closing the last
+  distance. Re-distilling as the agent gets nearer is the intended
+  repair; it was not tested.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is

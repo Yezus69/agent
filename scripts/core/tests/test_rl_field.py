@@ -41,9 +41,9 @@ SCENE = (16, 1)
 SIZE = 48
 
 
-def state(x, scene=SCENE) -> GameState:
+def state(x, scene=SCENE, alive=True) -> GameState:
     return GameState(valid=True, position=(x, 0.0, 0.0), counters=(0,),
-                     scene=scene, alive=True, frozen=False, in_world=True)
+                     scene=scene, alive=alive, frozen=False, in_world=True)
 
 
 def spec(**kwargs) -> RewardSpec:
@@ -153,6 +153,64 @@ def test_the_field_term_cannot_be_farmed_by_a_loop() -> None:
     gained = sum(engine.step(state(0.0), v).reward
                  for v in np.linspace(0.05, 1.0, 20))
     assert 8.0 < gained < 10.0, gained
+
+
+def test_the_clip_cannot_be_farmed_by_slow_up_fast_down() -> None:
+    """The exploit a naive clip opens, and the carry that closes it.
+
+    Gain under the clip in small steps, then snap the view away in one
+    big step and have the LOSS clipped: net profit, forever. Carrying
+    the clipped remainder makes the next decisions pay it back.
+    """
+
+    def cycles(engine, count):
+        total = 0.0
+        for _cycle in range(count):
+            for value in np.linspace(0.08, 0.8, 9):   # slow, under the clip
+                total += engine.step(state(0.0), float(value)).reward
+            for _ in range(3):                        # snap away, then settle
+                total += engine.step(state(0.0), 0.0).reward
+        return total
+
+    engine = RewardEngine(spec(reward_field_weight=10.0,
+                               reward_field_clip=1.0))
+    engine.begin(state(0.0), None)
+    engine.step(state(0.0), 0.0)
+    banked = cycles(engine, 6)
+    # mid-episode the profit exists only as an UNPAID debt, never as
+    # reward the agent is allowed to keep
+    assert banked > 0.0 and engine.field_carry < 0.0
+    assert banked + engine.field_carry <= 0.05
+
+    # ... and the debt is settled when the episode CLOSES, so ending on
+    # an unpaid snap-away banks nothing either.
+    engine = RewardEngine(spec(reward_field_weight=10.0,
+                               reward_field_clip=1.0,
+                               terminate_on_death=True))
+    engine.begin(state(0.0), None)
+    engine.step(state(0.0), 0.0)
+    total = cycles(engine, 6)
+    closing = engine.step(state(0.0, alive=False), 0.0)
+    assert closing.terminated and "field_carry" in closing.components
+    settled = total + closing.reward - closing.components["death"]
+    assert settled <= 0.05, settled
+    assert engine.field_carry == 0.0
+
+    # a clip that binds still bounds one ordinary decision
+    engine = RewardEngine(spec(reward_field_weight=10.0,
+                               reward_field_clip=1.0))
+    engine.begin(state(0.0), None)
+    engine.step(state(0.0), 0.0)
+    assert abs(engine.step(state(0.0), 1.0).reward) <= 1.0 + 1e-9
+
+    # by DEFAULT there is no clip at all: Phi is bounded, so the term is
+    # bounded, and the sum telescopes exactly with nothing to game.
+    engine = RewardEngine(spec(reward_field_weight=10.0))
+    engine.begin(state(0.0), None)
+    engine.step(state(0.0), 0.0)
+    plain = cycles(engine, 6)
+    assert -1.0 < plain <= 0.0, plain     # lossy, never profitable
+    assert engine.field_carry == 0.0      # nothing was ever clipped
 
 
 def test_zero_weight_is_exactly_the_control_arm() -> None:

@@ -139,7 +139,7 @@ class Config:
     # only come from the reasoner.
     potential_path: str = ""
     reward_field_weight: float = 0.0
-    reward_field_clip: float = 1.0
+    reward_field_clip: float = 1e9   # off: Phi is already in [0, 1]
     # The other, weaker bridge: who nominates a POINT target from the
     # agent's own experience. Kept because it is the honest control for
     # target selection, and because its failure is the measured reason
