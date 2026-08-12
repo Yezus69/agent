@@ -138,6 +138,28 @@ def check(run_dir: Path) -> list[dict]:
     # handful of cells (a scene the agent has just entered) reports a
     # near-zero depth that is a cold start, not a U-turn. The first long
     # arm's own log opens with a 1-candidate proposal at depth 0.0.
+    #
+    # AND IN A UNIT THAT DOES NOT DRIFT. `depth_mean` is in the learned
+    # metric's units, and the metric is trained ONLINE, so those units
+    # move under the number. Measured on the first long arm: over 30
+    # minutes `reach_local` -- the metric's own mean distance across ONE
+    # real decision, which is 1.0 by definition of what it is trying to
+    # learn -- went 1.21 -> 3.11 while raw depth went 495 -> 889. Half of
+    # that headline was the ruler. Dividing by `reach_local` restores the
+    # intended semantic (depth in DECISIONS) and, more importantly here,
+    # stops an inflating ruler from hiding a real U-turn.
+    locals_by_tick = [(int(r.get("tick", 0)), float(r["reach_local"]))
+                      for r in progress if r.get("reach_local")]
+
+    def _scale(tick: int) -> float:
+        scale = 1.0
+        for at, value in locals_by_tick:
+            if at <= tick and value > 0:
+                scale = value
+            elif at > tick:
+                break
+        return scale
+
     by_scene: dict[str, list[float]] = {}
     for row in frontier:
         if row.get("depth_mean") is None:
@@ -145,14 +167,15 @@ def check(run_dir: Path) -> list[dict]:
         if int(row.get("candidates") or 0) < UTURN_MIN_CANDIDATES:
             continue
         by_scene.setdefault(str(row.get("scene")), []).append(
-            float(row["depth_mean"]))
+            float(row["depth_mean"]) / _scale(int(row.get("tick", 0))))
     depths = max(by_scene.values(), key=len) if by_scene else []
     if len(depths) >= UTURN_MIN_PROPOSALS:
         slope = _slope(depths)
         best = max(depths)
         if slope < 0 and best > 0 and depths[-1] < UTURN_DEPTH_FRACTION * best:
             fire("K3_goal_uturn", "KILL",
-                 f"the goal supply is turning round: depth slope {slope:.3f} "
+                 f"the goal supply is turning round: scale-corrected depth "
+                 f"slope {slope:.3f} "
                  f"over {len(depths)} proposals, now {depths[-1]:.1f} "
                  f"against a best of {best:.1f}",
                  slope=round(slope, 4), last=depths[-1], best=best,

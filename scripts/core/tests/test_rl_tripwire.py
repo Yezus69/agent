@@ -163,6 +163,33 @@ def test_episode_starts_are_not_counted_as_a_regression():
             "healthy seeded run")
 
 
+def test_an_inflating_ruler_cannot_hide_a_uturn():
+    """Measured on the first long arm: the metric is trained ONLINE and
+    `reach_local` -- its own distance across ONE real decision, which it
+    is trying to make 1.0 -- went 1.21 -> 3.11 in 30 minutes. Raw depth
+    can therefore RISE while the frontier is actually coming home."""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # True depth halves; the ruler triples; raw depth looks flat-ish.
+        true_depth = [300.0, 260.0, 220.0, 180.0, 150.0, 120.0, 100.0]
+        scale = [1.0, 1.3, 1.7, 2.1, 2.5, 2.9, 3.3]
+        rows, frontier = [], []
+        for i, (d, sc) in enumerate(zip(true_depth, scale)):
+            tick = 200 * (i + 1)
+            rows.append(progress(tick, reach_local=sc))
+            frontier.append({"kind": "frontier", "tick": tick,
+                             "candidates": 24, "scene": [9, 1],
+                             "depth_mean": d * sc})
+        raw = [f["depth_mean"] for f in frontier]
+        assert raw[-1] > raw[0], (
+            "the fixture is wrong: raw depth must RISE, or the test does "
+            "not exercise the masking it is about")
+        assert "K3_goal_uturn" in keys(
+            check(write_run(Path(tmp) / "ruler", rows + frontier))), (
+            "an inflating ruler hid a goal supply that was halving its "
+            "own reach; K3 must divide by the metric's one-decision scale")
+
+
 def test_the_arrival_farm_fires():
     with tempfile.TemporaryDirectory() as tmp:
         rows = [progress(t, episodes=30, goals_reached=200)
