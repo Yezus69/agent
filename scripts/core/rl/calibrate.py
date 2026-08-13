@@ -35,6 +35,20 @@ THE FAMILIES, pre-registered, strongest first.
                  dying, over seconds of video, with thinking on and both
                  presentation orders averaged, is not carrying a signal
                  that any amount of distillation will recover.
+
+                 MEASURED 2026-08-13, AND IT IS NEARLY EMPTY ON THIS
+                 SUBSTRATE. 606 forks at horizon 40 gave 7 usable death
+                 pairs; 449 forks at horizon 80 gave ZERO, and all seven
+                 of its forks containing a death had ALL FOUR BRANCHES
+                 DEAD. On this game, from these start states, dying
+                 inside one to eight seconds is a property of the STATE
+                 the fork was taken at, not of the chunk that followed
+                 it -- an agent already falling dies whatever it presses,
+                 and one that is not falling rarely dies in eight
+                 seconds. So the family the kill condition rests on
+                 CANNOT BE POWERED HERE, and `kill_check` returns
+                 `insufficient_strong` rather than quietly promoting the
+                 weaker directional families into its place.
   COUNTER        one branch moved the game's own progress counter.
                  Generic and empty on this corpus (3,078,010 logged rows
                  contain zero of them), which is exactly why it is here:
