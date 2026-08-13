@@ -1268,6 +1268,232 @@ near-deterministic scripted corpus carries ~no goal-conditional signal.
   before, because the logged JPEGs are stride-20 and Dreamer needs
   contiguous sequences of 64.
 
+## COUNTERFACTUAL SEMANTIC ADVANTAGE DISTILLATION (2026-08-13)
+
+The bridge between the reasoner's frozen priors and the RL policy, built
+end to end. Everything below was measured on this box today unless said
+otherwise.
+
+### The grounding argument the design rests on
+
+In two copies of a game whose stick-left and stick-right controller codes
+are swapped, a reasoner's pixels, prompt, hidden states and embeddings
+are IDENTICAL and the correct controller action is DIFFERENT. Therefore
+no static quantity computed from the current frame -- no embedding, no
+heatmap, no goal image, no dense per-frame score -- can ever determine a
+raw controller action. Action grounding requires ACTION-CONDITIONED
+INTERACTION DATA, and that part is information-theoretically
+irreducible. This file's record is four separate attempts to get an
+action out of a frame anyway, all refuted.
+
+What is NOT irreducible is the SCALE of the experimentation. Blind
+episode-scale exploration is replaced by small controlled experiments --
+one savestate, K action chunks, K continuations -- whose CONSEQUENCES the
+reasoner judges. **Gemma never sees a joystick code; it judges what a
+branch did.** Siblings share the fork's history, position and CAMERA
+STATE, so the pose domination that killed per-frame scoring (0.26 vs 0.00
+from one spot, R^2 0.014-0.067 on position) is common to both branches
+and CANCELS in the difference. That is why this is a contextual dueling
+problem and not a reward model.
+
+### The engineering budget, measured before anything was built on it
+
+gemma-4-26B-A4B-it-Q4_0 on one 4090, thinking ON (owner directive:
+accuracy over speed, every call, no tiering).
+
+- **A COMPLETE thinking call costs ~120 s and ~11,300 generated tokens**
+  at 11 images. Decode is ~94 tok/s at one slot and ~22 tok/s per slot at
+  eight, i.e. **8-way concurrency buys only ~1.9x aggregate** (~176
+  tok/s). GPU utilisation sits at ~32%: this is memory-bandwidth /
+  MoE-routing bound, not compute bound.
+- **AT max_tokens 3000 AND 6000 THE THOUGHT RUNS PAST THE CAP AND
+  `content` COMES BACK EMPTY**, which this file already records for this
+  model. The trap underneath it is worse than a wasted call: **the model
+  writes "ANSWER: A" INSIDE its own reasoning**, so a scan for an answer
+  token finds one in a call that never answered and returns a confident
+  logprob from nothing. Measured directly -- the truncated call reported
+  **B** where the completed call on the SAME images reported **A**. The
+  judge now REFUSES any reply whose finish_reason is "length" and takes
+  the LAST answer marker, not the first.
+- **BREVITY CANNOT BE PROMPTED OUT OF THE THOUGHT.** "BE BRIEF. Think in
+  at most 80 words" at max_tokens 2000 and 3500 produced 2000/2000 and
+  3500/3500 tokens, **8 of 8 truncated at both**. With `enable_thinking`
+  the reasoning is a separate channel and the user's brevity request
+  governs the visible answer only.
+- **THE REAL CAP WAS THE SERVER, NOT THE MODEL.** llama-server divides
+  `-c` between slots, so `-c 65536 --parallel 8` gives each call **8192
+  tokens for prompt AND generation** against a thought that needs
+  ~11,300. That is what produced 9 truncations in 16 calls. At
+  `-c 96000 --parallel 6` (16,000 per slot) truncation went to zero.
+- **THE IMAGE COUNT IS A BUDGET.** Each image is ~256 prompt tokens taken
+  out of the slot. Dropping 11 images to 8 (2 context + 3 + 3) also
+  shortened the THOUGHT itself, from ~11,300 tokens to **~2,900-6,300**.
+  Steady-state on the live labelling run: ~29 tok/s per slot, six slots,
+  **~430 s per symmetrised pair, ~50 pairs/hour**.
+
+### THE POSITION BIAS DOMINATES, AND IT CHANGED A RULE
+
+Write `delta_ab = b + s` and `delta_ba = b - s`, with b the model's
+preference for whichever continuation is shown FIRST and s the content.
+The symmetrisation gives `m = s` exactly and `bias = b`.
+
+- **b IS SEVERAL TIMES LARGER THAN |s|.** Over the first completed pairs
+  on real frames: b of **+2.2 to +6.0** against |s| of **0.46 to 1.63**,
+  and EVERY pair emitted "A" in both presentation orders. A single
+  unsymmetrised call is therefore mostly presentation order, and the
+  second call is not optional at any budget.
+- **THE LITERAL "SIGN-UNSTABLE => DISCARD" RULE REFUSED 100% OF PAIRS.**
+  Sign agreement happens whenever |b| > |s|, which is a fact about how
+  biased the model is and NOT about whether the pair carries
+  information -- it is exactly the regime the subtraction exists to
+  rescue. Among the pairs it would have discarded was a known-answer
+  calibration pair the judge got RIGHT (`stand_vs_approach`, truth +1,
+  m = +1.63). The rule is now REPORTED rather than enforced;
+  `JudgeSettings.refuse_unstable` restores it. The only content-based
+  refusal left is a tie.
+- Whether the subtraction removes the *non-additive* part of this
+  model's bias is not settled by this argument. It is settled by
+  calibration, which measures m against known answers on the same calls.
+
+### The mechanism, as built
+
+- **`rl/fork.py`** -- one savestate, K chunks, K continuations. Two
+  chunks sampled from the policy (closed loop, realised sequence
+  recorded) and two structured temporally-coherent perturbations (hold /
+  graft / segments). Game-agnostic; the pool factory and the telemetry
+  parser are injectable so the protocol is golden-tested without an
+  emulator.
+- **`rl/judge.py`** -- two directed calls per pair, symmetrised, answer
+  read from the ANSWER-TOKEN LOGPROBS with the truncation and
+  last-marker rules above. Every reply cached, refusals included.
+- **`rl/advantage.py`** -- A_phi(h, u) on pixels-derived history and the
+  raw action chunk, NOTHING ELSE, fitted with Bradley-Terry against
+  sigmoid(m). Held out BY FORK, never by pair. A centring term pins the
+  gauge the BT loss cannot see, so A is zero-mean over the alternatives
+  actually offered and the word "advantage" is earned.
+- **`rl/calibrate.py`** -- known-answer pairs mined from the forks
+  themselves, and the kill condition as a function.
+- **`rl/label.py`** -- the continuous labelling process. It touches no
+  emulator, so it is the one part of the loop that can run beside a
+  learner (the singleton native lease is per PYTHON PROCESS).
+- **`rl/steer.py`** -- chunk-proposal reweighting at act time.
+
+### Three defects the FIRST LIVE SMOKE found, each cheap and each real
+
+264 forks in 3.02 minutes, 87.3 forks/min, 0 refusals, 0 restarts.
+
+- **EVERY PERTURBATION WAS THE SAME KIND.** The fork loop asks for one
+  perturbation per branch, so without an offset every branch got kind
+  index 0: **528 grafts and 0 holds in 1056 branches**. A graft is a
+  near-copy of the policy's own chunk, so a sibling set of grafts has
+  almost no behavioural contrast and a two-minute judge call buys "tie".
+- **THE POLICY'S OWN ACTIONS WERE NOT MASKED.** `rl.vecenv` pins the
+  adapter's declared heads in its PLAY branch; the harvester did not, so
+  prefixes pressed the menu button and left the course -- **42 of 264
+  forks were in the wrong scene entirely**. Same law as 2026-08-12, new
+  surface.
+- **FORKS WERE MINTED FROM ALREADY-DYING STATES.** 8 dead branches in
+  1056, and **all 8 were in the two forks where ALL FOUR branches died**:
+  the death had happened before the fork and no chunk caused it. Those
+  forks cost four restores and yield no comparable pair. Now refused.
+
+After the fixes, at horizon 40 (4 s of game time): **606 forks in 10.1
+minutes, 59.9/min, 0 restarts**, and the calibration yield went from 20
+pairs to **228** -- 163 movement-matched, 58 aim-vs-walk, **7 death**.
+
+### The calibration families, and what this corpus can and cannot power
+
+Pairs are selected out of SIBLING SETS by their measured consequences,
+not mined as natural near-forks from the logged corpora. The reason is
+this file's own law: two logged trajectories passing near one another do
+not share a camera state, and camera state is not in the telemetry, so a
+"matched" pair from the corpus is matched on everything except the thing
+that dominates the score. A fork's siblings share it exactly.
+
+- **DEATH** (one branch died where a sibling lived) is the only family
+  that is both game-native and reference-free, which is why the kill
+  condition rests on it -- on a new game with no mined portal it still
+  works. **It is under-powered here: 7 pairs from 606 forks.** At four
+  seconds a chunk rarely kills.
+- **COUNTER** is empty on this corpus by construction (zero progress
+  events in 3,078,010 logged rows) and costs nothing to keep.
+- **APPROACH_VS_RETREAT** is the movement-matched null this file makes
+  binding on navigation claims: equal travel to within 15%, opposite
+  direction relative to a MINED reference. 163 pairs.
+- **STAND_VS_APPROACH** is the aim-vs-walk control and the one A_phi
+  must pass before touching the policy. 58 pairs.
+- **85 of 606 forks yield no directional pair at all**, because the deep
+  scene has no mined portal out of it -- the fact this file already
+  records ("NOTHING out of (9,1)"). The reference is read from
+  `rl.portals`, never typed; with no portal memory those families are
+  SKIPPED and the skip is counted.
+
+`kill_check` therefore has a THIRD state, `insufficient_strong`, which
+this corpus lands in: it reports the directional evidence beside it and
+labels it as the weaker claim it is, rather than reporting a pass, a
+fail, or a silence.
+
+### The insertion point, and why this one
+
+`q_G(u|h) ~ mu(u|h) * exp(lambda * A_phi(h,u) / tau)`, applied as
+CHUNK-PROPOSAL REWEIGHTING at act time rather than as an actor-KL in
+imagination. Three reasons, one decisive:
+
+1. **DreamerV3's actor trains entirely in imagination against the native
+   reward and never reads the behaviour distribution.** Changing which
+   experience is collected is a pure exploration intervention with no
+   path into the objective -- no annealing schedule can accidentally
+   leave a distilled preference inside the return.
+2. A_phi is a function of a CHUNK, because that is the scale at which a
+   consequence exists. Folding it into a per-decision KL means either
+   marginalising onto the first action, discarding the temporal
+   structure that made the judgement semantic, or evaluating A_phi on
+   imagined latents, where the pixels it reads do not exist.
+3. **The control arm is bit-identical rather than merely similar.** At
+   lambda = 0 the module returns the policy's own action and draws no
+   random number from numpy or torch. This repo has voided an A/B whose
+   arms differed in a STRING; arms differing by an unconsumed RNG draw
+   are the same defect and would be invisible in any summary.
+
+**THE mu FACTOR IS WHERE THE CANDIDATES COME FROM, not a term someone
+can delete.** The K candidates are drawn by rolling the policy's own
+actor through its own world model, so resampling them with weights
+proportional to exp(lambda*A/tau) is sampling-importance-resampling from
+mu * exp(lambda*A/tau) exactly, and a chunk mu would never propose has
+weight zero because it is never in the list. Given that four of this
+repo's five dense signals were satisfied by the cheapest available
+means, a preference model with no support constraint would be the fifth.
+
+lambda anneals on NATIVE progress events only (counter moves, scene
+advances) -- nothing the prior itself produces counts, or it would keep
+its own justification alive -- and is shrunk locally by A_phi's own
+MC-dropout disagreement, whose fallback is uniform weights over a sample
+from mu, i.e. mu.
+
+### Operational notes added by this session
+
+- **THE VLM SERVER'S CONTEXT MUST BE SIZED PER SLOT, NOT IN TOTAL.**
+  `-c N --parallel K` gives each call N/K tokens for prompt AND
+  generation. A thinking judge call on this model needs ~12,000-16,000.
+  Sized wrong, the symptom is not a short answer, it is an EMPTY one.
+- **A pid-only temp filename is not thread-safe.** The judge cache is
+  written from six threads of one process; a `pid`-only temp path is the
+  same path for all of them and they overwrite each other's
+  half-written files. The loss is silent -- the call still returns, the
+  cache entry is simply gone -- which on a two-minute call is the most
+  expensive kind of silence available.
+- **`Executor.map` yields in SUBMISSION order**, so one slow pair holds
+  back every row behind it, including the calibration rows that are the
+  run's only evidence that the judge works. `as_completed` instead: a
+  progress instrument that can go blank while the mechanism runs is this
+  file's most-repeated failure.
+- **Shard locality is worth minutes.** Fork pixels live in ~50 MB
+  compressed shards read under a lock; a queue in random fork order made
+  every task decompress a fresh one and the labeller took four minutes
+  to get six calls in flight. Sorting the queue by SHARD (not by fork)
+  keeps the calibration interleave intact and pays the decompression
+  once per shard.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is

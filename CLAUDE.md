@@ -15,13 +15,68 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## NOTHING IS RUNNING. THE FRONTIER A/B IS DONE.
+## STATE 2026-08-13: THE ADVANTAGE BRIDGE IS BUILT; THE LABELLER IS RUNNING
 
-`runs/v3/STOP` and `runs/v3/ABORT` are deleted, no fleet is up, and the
-VLM server is DOWN. All three GPUs are idle. To bring Gemma back, read
-the CUDA-ordering trap in findings.md first -- the wrong incantation
-puts a 14.6 GB model on the 11.2 GB monitor card and every call
-eventually times out.
+**Counterfactual Semantic Advantage Distillation** was built end to end
+this session: fork -> judge -> distil -> steer, five new modules, five new
+golden suites, 42 suites green. Full record in findings.md.
+
+WHAT IS UP RIGHT NOW: the VLM server on GPU **index 2** (verified by
+joining its OS pid to the gpu uuid) at `-c 96000 --parallel 6`, and
+`rl/label.py` labelling `runs/v3/forks/h40` into `runs/v3/labels/h40` at
+**~25 symmetrised pairs/hour**. No fleet is up; GPU 1 is free for a
+learner. `runs/v3/STOP` and `runs/v3/ABORT` are deleted.
+
+**THE SERVER'S CONTEXT MUST BE SIZED PER SLOT.** `-c N --parallel K`
+gives each call N/K tokens for prompt AND generation, and a thinking
+judge call needs 12,000-16,000. Sized wrong the symptom is not a short
+answer, it is an EMPTY one -- and the model rehearses "ANSWER: A" inside
+its own reasoning, so a naive parser reads a confident number off a call
+that never answered. Read the CUDA-ordering trap in findings.md too: the
+wrong incantation puts a 14.6 GB model on the 11.2 GB monitor card.
+
+### THE BRIDGE, IN ONE PARAGRAPH
+In two copies of a game with the stick codes swapped, the reasoner's
+pixels, prompt and hidden states are identical and the correct action
+differs -- so NO static quantity computed from a frame can ground an
+action, and this repo's four attempts to get one out of a frame are all
+refuted. `rl/fork.py` runs small controlled experiments instead (one
+savestate, K action chunks, K continuations); `rl/judge.py` asks Gemma
+which CONSEQUENCE is better, never showing it a controller code;
+`rl/advantage.py` distils the answers into A_phi(h,u) with Bradley-Terry;
+`rl/steer.py` reweights chunk proposals drawn from the policy's own
+actor. Siblings share the fork's camera state, so the pose domination
+that killed per-frame scoring cancels in the difference. Native reward
+stays the only objective.
+
+### NUMBERS THAT BIND THE NEXT SESSION
+- **A complete thinking call: ~120 s, ~11,300 tokens at 11 images.**
+  8-way concurrency buys only ~1.9x aggregate (~176 tok/s, GPU 32%).
+  Dropping to 8 images shortened the THOUGHT to ~2,900-6,300 tokens.
+  Steady state: ~285 s/pair, ~25 pairs/hour at 6 slots.
+- **THE POSITION BIAS DOMINATES: b = +2.2 to +6.0 against |s| = 0.46 to
+  1.63**, and every pair emits "A" in both orders. One unsymmetrised call
+  is mostly presentation order. The literal "sign-unstable => discard"
+  rule therefore refused **100% of pairs**, including a calibration pair
+  the judge got right -- it is now reported, not enforced
+  (`JudgeSettings.refuse_unstable` restores it).
+- **Fork harvest: 606 forks in 10.1 min at horizon 40, 0 restarts**,
+  yielding **228 calibration pairs** (163 movement-matched, 58
+  aim-vs-walk, **7 death**). Deaths are scarce, so `kill_check` returns
+  `insufficient_strong` here and reports the weaker directional evidence
+  beside it rather than a pass, a fail, or a silence.
+- Three defects the first smoke found: every perturbation was the same
+  kind (528 grafts, 0 holds); the policy's own actions were unmasked so
+  42 of 264 forks left the course through the menu; forks were minted
+  from already-dying states. All fixed, all golden-tested.
+
+### WHAT IS NOT DONE
+A_phi has not been fitted (waiting on labels) and **no steered arm has
+been run**. The gate before steering is pre-registered in
+`runs/v3/csad-preregistration.json`: A_phi must prefer WALKING over
+STANDING on matched pairs. `steer_lambda` defaults to 0 and 0 is
+bit-identical to this stack without the bridge, so the control arm is the
+repo as it stands.
 
 ### THE RESULT: a null on the objective, and one falsification that counts
 
@@ -175,6 +230,33 @@ Unspent ingredients, still true:
 ## State (2026-08-12 — GOAL-CONDITIONED, PROBED OFFLINE, SMOKED LIVE)
 
 ### The commands
+```
+.venv/Scripts/python.exe scripts/core/rl/fork.py harvest \
+    --out runs/v3/forks/<name> --minutes 10 --envs 8 --horizon 40 \
+    --branches 4 --policy-branches 2 --prefix-min 40 --prefix-max 120 \
+    --ring runs/v3/long-novelty/rings/explore \
+    --policy runs/v3/long-novelty/checkpoints/latest.pt --shard 64
+.venv/Scripts/python.exe scripts/core/rl/label.py plan \
+    --forks runs/v3/forks/<name> --portals runs/v3/portals/portals.json
+.venv/Scripts/python.exe scripts/core/rl/label.py run \
+    --forks runs/v3/forks/<name> --out runs/v3/labels/<name> \
+    --portals runs/v3/portals/portals.json --hours 5 --concurrency 6 \
+    --calibration-every 2 --max-tokens 13000 --context-frames 2 \
+    --clip-frames 3 --thinking 1
+.venv/Scripts/python.exe scripts/core/rl/advantage.py fit \
+    --forks runs/v3/forks/<name> --labels runs/v3/labels/<name> \
+    --out runs/v3/advantage/<name>.pt --steps 3000
+.venv/Scripts/python.exe scripts/core/rl/practice.py --run <name> \
+    --minutes 45 --set advantage_path=runs/v3/advantage/<name>.pt \
+    --set steer_lambda=1.0 --set episode_max_ticks=1200
+```
+The VLM server for the judge (16,000 tokens per slot; verify placement by
+joining its OS pid to a gpu uuid):
+```
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 llama-server.exe \
+    -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj> --port 8090 \
+    --jinja --device CUDA0 -ngl 999 -c 96000 --parallel 6 --cont-batching
+```
 ```
 .venv/Scripts/python.exe scripts/core/rl/replay.py probe --corpus runs/phase2/campaign \
     --runs 0 --ticks 5000 --out runs/v3/replay/<name>
@@ -406,6 +488,20 @@ a game. Rules 4 and 7 are test failures, not promises.
 ## What exists
 - `scripts/core/rl/` — the v3 learner stack. Game-agnostic except
   `rl/games/`:
+  - **THE ADVANTAGE BRIDGE (2026-08-13)**: `fork.py` (one savestate, K
+    action chunks, K continuations; injectable pool factory and telemetry
+    parser so the protocol is golden-tested without an emulator),
+    `judge.py` (two directed calls per pair, symmetrised, read off the
+    ANSWER-TOKEN LOGPROBS, truncated replies refused, last marker wins),
+    `advantage.py` (A_phi(h,u) on pixels and actions ONLY, Bradley-Terry,
+    held out BY FORK, a centring term that pins the gauge BT cannot see,
+    plus the `stand_vs_approach` control gate), `calibrate.py` (the
+    known-answer families and the kill condition as a function),
+    `label.py` (the continuous labelling process; touches no emulator, so
+    it is the only part of the loop that can run beside a learner),
+    `steer.py` (chunk-proposal reweighting; lambda 0 is bit-identical).
+    Read each header before touching it -- they carry the grounding
+    argument and the measurements that set every default.
   - **`goals.py`** the goal type, the goal bank, the goal potential, and
     the HINDSIGHT RELABELLER — the (env, slot) ring-2 mirror of the
     learner's replay, injected into the learner as a plain callable so

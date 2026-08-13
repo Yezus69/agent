@@ -255,6 +255,41 @@ class PracticeSession:
         self.agent = DreamerAgent(config, N64_ACTION_SPEC, seed=config.seed,
                                   relabeler=self.relabeler,
                                   goal_images=self.goal_bank.pixels)
+        # THE ADVANTAGE BRIDGE (rl.steer). Off unless a distilled A_phi is
+        # named AND lambda is nonzero, and off means the action stream is
+        # bit-identical to this stack without it -- no branch taken, no
+        # random number drawn. That is what makes the steered/unsteered
+        # comparison an A/B rather than two different programs.
+        self.steerer = None
+        if config.advantage_path and float(config.steer_lambda) != 0.0:
+            from rl.advantage import AdvantageDistiller
+            from rl.steer import ChunkSteerer, SteerSettings
+
+            distiller = AdvantageDistiller.load(Path(config.advantage_path),
+                                                device="cpu")
+            self.steerer = ChunkSteerer(
+                distiller,
+                SteerSettings(
+                    lam=float(config.steer_lambda),
+                    tau=float(config.steer_tau),
+                    candidates=int(config.steer_candidates),
+                    horizon=int(config.steer_horizon),
+                    context_frames=int(config.steer_context_frames),
+                    anneal_events=int(config.steer_anneal_events),
+                    lam_floor=float(config.steer_lambda_floor),
+                    mc_samples=int(config.steer_mc_samples),
+                    uncertainty_scale=float(config.steer_uncertainty_scale),
+                    seed=int(config.seed)),
+                n_envs=int(config.n_envs),
+                mask=(dict(getattr(self.adapter, "policy_action_mask", {})
+                           or {})
+                      if bool(config.mask_policy_actions) else {}),
+                head_names=N64_ACTION_SPEC.head_names)
+            log(f"STEERED by {config.advantage_path} at "
+                f"lambda={config.steer_lambda} tau={config.steer_tau} "
+                f"K={config.steer_candidates} H={config.steer_horizon} "
+                f"(A_phi held-out: "
+                f"{(distiller.history[-1] if distiller.history else {}).get('accuracy')})")
         # A fresh pool root PER SESSION, not per run. The boot-lineage
         # ledger refuses to re-mint generation 0 for an instance it has
         # already seen (correctly -- that would forge a boot identity),
@@ -665,6 +700,10 @@ class PracticeSession:
                 else:
                     indices = self.agent.act(batch.obs, batch.valid,
                                              batch.is_first)
+                    if self.steerer is not None:
+                        indices = self.steerer.override(
+                            self.agent, batch.obs, batch.valid,
+                            batch.is_first, indices)
                     actions = [indices_to_factored(indices[i])
                                for i in range(config.n_envs)]
                     batch = self.env.step(actions)
@@ -741,6 +780,13 @@ class PracticeSession:
                 summary = info["episode_end"]
                 self.episodes += 1
                 self.successes += int(bool(summary.get("success")))
+                if self.steerer is not None and (
+                        summary.get("reason") in ("scene_advance", "counter")):
+                    # NATIVE progress, and only native progress, anneals
+                    # the prior away. Nothing the prior itself produces
+                    # counts here, or it would keep its own justification
+                    # alive.
+                    self.steerer.record_events(1)
                 if summary.get("reason") == "scene_advance":
                     self.scene_advances += 1
                     key = "-".join(str(v) for v in state.scene)
@@ -930,6 +976,8 @@ class PracticeSession:
                               + self.env.goals_refused_done),
             "goal_relabels": self.relabeler.relabels,
             "reach_ready": bool(self.goal_potential.learned),
+            "steer": (None if self.steerer is None
+                      else self.steerer.report()),
             **{k: v for k, v in self.reach_metrics.items()},
             **{k: v for k, v in self.last_train_metrics.items()},
         }
@@ -1053,6 +1101,14 @@ class PracticeSession:
             "goals_refused_done": self.env.goals_refused_done,
             "goal_scene_mismatches": self.env.goal_scene_mismatches,
             "hindsight": self.relabeler.report(),
+            # THE ADVANTAGE BRIDGE, reported unconditionally. `None` is
+            # the honest control arm; a steered arm whose
+            # `mean_chosen_advantage` is ~0 is ALSO a control arm and has
+            # to be readable as one -- that is the "silently degraded
+            # treatment" failure this repo has now hit twice.
+            "steer": (None if self.steerer is None
+                      else {**self.steerer.report(),
+                            "advantage_path": self.config.advantage_path}),
             "reach": (None if self.reach is None else {
                 **self.reach.report(),
                 "ready": bool(self.goal_potential.learned),

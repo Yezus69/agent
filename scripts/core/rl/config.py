@@ -291,6 +291,37 @@ class Config:
     bridge_fine_votes: int = 9
     bridge_admit_p: float = 0.6
 
+    # ---- the advantage bridge (rl.fork / judge / advantage / steer) --
+    # COUNTERFACTUAL SEMANTIC ADVANTAGE DISTILLATION. A frozen reasoner
+    # cannot pick an action -- measured at chance, repeatedly -- and no
+    # static quantity computed from a frame can determine one, because
+    # two games with their stick codes swapped are identical to it. So
+    # the reasoner is never asked for an action: `rl.fork` runs small
+    # controlled experiments (one savestate, K action chunks), `rl.judge`
+    # asks which CONSEQUENCE is better, `rl.advantage` distils the
+    # answers into A_phi(h, u), and this steers the BEHAVIOUR policy
+    # toward chunks the prior likes -- never the objective, which stays
+    # native reward alone.
+    #
+    # EVERY FIELD HERE IS OFF BY DEFAULT AND OFF IS BIT-IDENTICAL: at
+    # `steer_lambda = 0` rl.steer returns the policy's own action without
+    # drawing a random number, so the control arm of the A/B is this
+    # stack exactly as it was.
+    advantage_path: str = ""            # a distilled A_phi checkpoint
+    steer_lambda: float = 0.0           # lambda_0; 0 disables steering
+    steer_tau: float = 1.0              # matches AdvantageSpec.tau
+    steer_candidates: int = 8           # chunks drawn from mu per proposal
+    steer_horizon: int = 20             # must match the fork corpus
+    steer_context_frames: int = 3       # frames of history A_phi reads
+    # Native progress events (counter moves, scene advances) at which
+    # lambda reaches its floor. The prior is a statement about where to
+    # look while the native critic has no evidence; as it acquires some,
+    # the statement has to get out of the way.
+    steer_anneal_events: int = 20
+    steer_lambda_floor: float = 0.0
+    steer_mc_samples: int = 4           # dropout passes for local uncertainty
+    steer_uncertainty_scale: float = 1.0
+
     # ---- claim -------------------------------------------------------
     claim_boots: int = 4
     claim_policy: str = "checkpoint"    # checkpoint | random | babble
