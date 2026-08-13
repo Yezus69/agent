@@ -80,9 +80,11 @@ _SCARCE_RING_SOURCES = frozenset({"replay"})
 class SavestateRing:
     """A bounded bag of start states for one practice task."""
 
-    def __init__(self, ring_id: str, capacity: int) -> None:
+    def __init__(self, ring_id: str, capacity: int,
+                 protect_given: bool = True) -> None:
         self.ring_id = ring_id
         self.capacity = int(capacity)
+        self.protect_given = bool(protect_given)
         # NO maxlen: `add` owns eviction, because a maxlen deque
         # would silently drop the oldest entry before `add` could
         # choose which one to spend.
@@ -113,8 +115,10 @@ class SavestateRing:
         """
 
         if len(self.entries) >= self.capacity:
-            drop = next((i for i, e in enumerate(self.entries)
-                         if e.source not in _SCARCE_RING_SOURCES), None)
+            drop = None
+            if self.protect_given:
+                drop = next((i for i, e in enumerate(self.entries)
+                             if e.source not in _SCARCE_RING_SOURCES), None)
             if drop is None:
                 drop = 0            # an all-given ring still has to move
             del self.entries[drop]
@@ -191,13 +195,15 @@ class SavestateRing:
         return len(index)
 
     @classmethod
-    def load(cls, directory: Path, capacity: int) -> "SavestateRing | None":
+    def load(cls, directory: Path, capacity: int,
+             protect_given: bool = True) -> "SavestateRing | None":
         directory = Path(directory)
         index_path = directory / "index.json"
         if not index_path.exists():
             return None
         index = json.loads(index_path.read_text(encoding="ascii"))
-        ring = cls(index.get("ring_id", directory.name), capacity)
+        ring = cls(index.get("ring_id", directory.name), capacity,
+                   protect_given=protect_given)
         for slot, meta in enumerate(index.get("entries", [])):
             path = directory / f"entry-{slot:03d}.state"
             if not path.exists():

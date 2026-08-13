@@ -150,6 +150,17 @@ class Config:
     # ---- practice / director ----------------------------------------
     practice_minutes: float = 30.0
     ring_capacity: int = 64             # savestates kept per task
+    # Whether ring eviction SPARES start states that were GIVEN (replayed
+    # out of a corpus) rather than minted by the agent. True is correct
+    # and is the default: measured 2026-08-12, a 192-entry ring seeded
+    # with 64 replayed states took 417 mints over 330 minutes and ZERO of
+    # the 64 survived, so the seeded curriculum was diluted away by about
+    # the third hour. False reproduces that blind FIFO exactly, which is
+    # what an arm needs when its comparator already ran under it -- a fix
+    # that lands between two arms of an A/B is a SECOND difference
+    # between them, and this program has already voided one comparison
+    # that way today.
+    ring_protect_given: bool = True
     ring_mint_every_ticks: int = 400    # rate limit on SAVEB minting
     ring_mint_novel_only: bool = True
     director_explore_floor: float = 0.15

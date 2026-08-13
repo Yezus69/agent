@@ -1212,6 +1212,28 @@ near-deterministic scripted corpus carries ~no goal-conditional signal.
 - Never edit a bash script while it runs. Never pipe long jobs
   through grep/tail without `> log 2>&1` to a file first.
 - 2080 Ti is the monitor GPU: select 4090s by NAME, always.
+- **`CUDA_VISIBLE_DEVICES` DOES NOT USE nvidia-smi's NUMBERING.** CUDA
+  orders devices by compute capability by default, nvidia-smi by PCI bus,
+  so on this box `CUDA_VISIBLE_DEVICES=2` selects the **2080 Ti** while
+  `nvidia-smi` index 2 is a 4090. Cost, measured 2026-08-12: the VLM
+  server ran 8.5 hours on the 11.2 GB monitor card with a **14.6 GB**
+  model, partially offloaded. It worked while the prompt cache was warm
+  and the deck small, then collapsed as the deck grew and the cache
+  thrashed -- prompt processing fell to **0.54 tokens/second** and every
+  goal proposal hit the client's 300 s timeout. Always export
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID` alongside it.
+- **AND VERIFY BY PID, NOT BY ASSUMPTION.** The first check of this
+  matched a PID from `--query-compute-apps` that had never been confirmed
+  to BE the server, and concluded (wrongly) that it was on a 4090 --
+  which was then written into a status report. The correct check is two
+  commands: take the server's OS pid from `ps -W`, then find THAT pid in
+  `nvidia-smi --query-compute-apps=pid,gpu_uuid` and map the uuid through
+  `--query-gpu=index,uuid,name`. On Windows/WDDM `memory.used` per GPU is
+  also unreliable for attribution; the uuid join is not.
+- Placement is worth roughly **1500x** on this workload: single-image
+  binding went from a 300 s timeout to **0.20 s**, an 8-image elicit to
+  2.3 s, and a full 290-call reasoner refresh from "never finishes" to
+  **~1.0 minute** against a ~6 minute refresh interval.
 - One native-process lease at a time was the fleet rule; revisit
   deliberately (M0), never accidentally.
 - VLM judge sampling: temp 1.0 / top-p .95 / top-k 64 (greedy

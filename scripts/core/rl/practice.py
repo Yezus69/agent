@@ -143,8 +143,10 @@ class PracticeSession:
         self.shared_ring = self.director.explore().ring
         # A ring on disk is practice that compounds -- and it is how two
         # arms of a comparison are given IDENTICAL start states.
-        restored = self.shared_ring.load(self.run_dir / "rings" / EXPLORE_TASK,
-                                         int(config.ring_capacity))
+        self.shared_ring.protect_given = bool(config.ring_protect_given)
+        restored = self.shared_ring.load(
+            self.run_dir / "rings" / EXPLORE_TASK, int(config.ring_capacity),
+            protect_given=bool(config.ring_protect_given))
         self.ring_seeded = 0
         if restored is not None:
             self.director.explore().ring = restored
