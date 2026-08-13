@@ -1470,6 +1470,100 @@ its own justification alive -- and is shrunk locally by A_phi's own
 MC-dropout disagreement, whose fallback is uniform weights over a sample
 from mu, i.e. mu.
 
+### THE RESULT: THE JUDGE IS AT CHANCE, AND THE GATE REFUSES
+
+150 pairs judged over 4.6 hours of one 4090, thinking on, both
+presentation orders on every pair. **108 usable (72%), 42 refused, 569 s
+per symmetrised pair.** The numbers below were produced by
+`rl/csad_report.py` against criteria written in
+`runs/v3/csad-preregistration.json` before any of them came back.
+
+| | n | accuracy | 95% CI | beats chance |
+|---|---|---|---|---|
+| all calibration | 93 | **0.527** | [0.425, 0.628] | NO |
+| approach_vs_retreat (movement-matched) | 73 | 0.534 | [0.420, 0.649] | NO |
+| **stand_vs_approach (aim-vs-walk)** | 20 | **0.500** | [0.281, 0.719] | NO |
+| death / counter (the STRONG families) | **0** | -- | -- | unpowerable |
+
+- **THE CONTINUOUS TEST AGREES, AND IT IS THE ONE WITH POWER.** Binary
+  accuracy throws away both magnitudes each pair carries. Correlating
+  the judgement m against the SIGNED MARGIN (how much closer to the
+  reference the true winner ended) over all 93 pairs: **Spearman
+  -0.046, permutation p = 0.67**. There is no relationship between how
+  strongly the reasoner preferred a branch and how much better that
+  branch actually was.
+- **THE AIM-VS-WALK CONTROL LANDED ON EXACTLY 0.500** over 20 matched
+  pairs -- one branch barely moved, its sibling walked hundreds of units
+  toward a mined reference, and the judge could not tell them apart.
+  This is the control this program's own law demanded, and it is the
+  cleanest single number in the session.
+- **A_phi INHERITED WHAT THERE WAS, WHICH WAS NOTHING.** 108 comparisons
+  over 81 forks, held out BY FORK: agreement with the judge on held-out
+  pairs **0.538 (CI low 0.347)**, Spearman 0.119. A net fitted to noise
+  reproduces noise.
+- **THE GATE REFUSES.** Held-out `stand_vs_approach` n = 4, and the
+  all-pairs figure (0.65, CI [0.44, 0.86]) is measured on pairs A_phi
+  was TRAINED on. Steering was not authorised and **no steered arm was
+  run.** The verdict A/B in the pre-registration is unspent.
+
+**A GATE THAT WAS TOO WEAK, AND THE CORRECTION IS DISCLOSED.** The first
+criterion was "accuracy > 0.5 at n >= 5", which read TRUE at 0.65 with an
+interval of [0.44, 0.86] on the training half. A point estimate above a
+half, measured on the data it was fitted to, with an interval containing
+a half, is not evidence -- it is the shape of every failure in this file.
+The criterion is now the 95% CI lower bound above 0.5 on HELD-OUT pairs.
+It was tightened AFTER the numbers were seen; it only ever makes the gate
+harder to pass, and both the old and new readings now refuse.
+
+### WHAT THIS DOES AND DOES NOT REFUTE
+
+**IT DOES NOT KILL THE PREMISE AS WRITTEN.** The kill sentence names
+CLEANLY SEPARABLE pairs, and this substrate cannot supply them: 606
+forks at 4 s gave 7 death pairs, 449 at 8 s gave ZERO, and every fork
+containing a death had ALL FOUR BRANCHES DEAD. Dying inside eight seconds
+here is a property of the STATE, not of the chunk. `kill_check` therefore
+returns `insufficient_strong` and the directional evidence is reported as
+the weaker claim it is. **The honest statement is: no evidence that this
+reasoner reads consequences at these horizons, on the pairs this
+substrate can supply, and the strongest test was not runnable.**
+
+**WHAT IS NOT THE EXPLANATION.** Not truncation (42 refusals are counted
+and excluded, and the parser refuses a cut-off reply rather than mining
+the answer the model rehearses inside its own reasoning). Not thinking
+budget (16,000 tokens per slot; complete replies ran 2,900-6,300). Not
+presentation order (both orders on every pair, and the bias is reported
+separately). Not the null being unfair: the same telemetry ground truth
+is what `rl.reach`'s moat probe passed at p = 0.0005.
+
+**THE MOST LIKELY EXPLANATION, AND IT IS TESTABLE.** The judge is being
+shown 3 frames of one branch and 3 of another at 160x120, from a camera
+the agent does not control, in a world where "closer to the door" is a
+few pixels of parallax. The reasoner's measured strengths here are
+RECOGNITION and BINDING; its measured weakness is RANKING, at chance, on
+every probe this file records -- and comparing two continuations is a
+ranking. **This is the fourth ranking task this reasoner has been given
+and the fourth it has performed at chance.** The pattern is now strong
+enough to be a law rather than a run of bad luck: THIS REASONER NAMES AND
+BINDS; IT DOES NOT RANK.
+
+**WHAT SURVIVES, AND IT IS THE SESSION'S DELIVERABLE.** The fork
+infrastructure is exact and cheap -- 87 forks/min at 2 s, 60/min at 4 s,
+37/min at 8 s, 0 restarts, siblings golden-tested to share their
+savestate to the unit. The labelling loop, the calibration families, the
+kill condition, the Bradley-Terry distiller and the bit-identical
+steering seam are all built, tested and unused. A different judge, or a
+different presentation, plugs into the same pipe: the corpus on disk
+(`runs/v3/forks/h40`, `runs/v3/forks/h80`, 1,055 forks) is judge-agnostic
+and costs nothing to re-label.
+
+**BEFORE SPENDING ANOTHER GPU-DAY ON THIS, CHANGE THE QUESTION, NOT THE
+BUDGET.** More pairs at 0.527 buys a tighter interval around chance. The
+things that would actually move it: a presentation the reasoner can
+succeed at (BINDING -- "is the player closer to X here" per branch --
+rather than ranking two branches); larger frames; or a horizon long
+enough that the two branches end somewhere visibly different rather than
+a few hundred units apart.
+
 ### Operational notes added by this session
 
 - **THE VLM SERVER'S CONTEXT MUST BE SIZED PER SLOT, NOT IN TOTAL.**

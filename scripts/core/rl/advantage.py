@@ -577,14 +577,28 @@ def control_gate(distiller: AdvantageDistiller, dataset: ComparisonSet,
         report[family] = {"n": n, "accuracy": round(p, 4),
                           "ci_low": round(p - 1.96 * se, 4)}
     control = report.get("stand_vs_approach", {})
+    # THE BAR IS THE INTERVAL, NOT THE POINT ESTIMATE, and this was
+    # TIGHTENED AFTER SEEING THE FIRST NUMBERS -- disclosed here because
+    # a criterion moved after the fact is worth nothing unless the
+    # direction is stated. It only ever makes the gate harder to pass.
+    # The first version asked for accuracy > 0.5 at n >= 5, and on the
+    # 2026-08-13 fit that read TRUE at 0.65 with an interval of
+    # [0.44, 0.86] -- on pairs A_phi had been TRAINED on. A point
+    # estimate above a half, measured on the training half, with an
+    # interval containing a half, is not evidence that anything was
+    # learned. It is the shape of every result this file records as a
+    # failure.
     report["passed"] = bool(control.get("n", 0) >= 5
-                            and control.get("accuracy", 0.0) > 0.5)
+                            and control.get("ci_low", 0.0) > 0.5)
     report["gate"] = "stand_vs_approach"
+    report["criterion"] = "95% CI lower bound above 0.5, n >= 5, HELD OUT"
     report["reason"] = (
-        "A_phi prefers the branch that walked over the branch that stood"
+        "A_phi prefers the branch that walked over the branch that stood, "
+        "by a margin whose interval excludes chance"
         if report["passed"] else
-        "A_phi does not prefer walking over standing on matched pairs, or "
-        "there are too few of them to say; steering is not authorised")
+        "A_phi does not prefer walking over standing by a margin that "
+        "excludes chance, or there are too few pairs to say; steering is "
+        "NOT authorised")
     return report
 
 
@@ -650,12 +664,16 @@ def fit(forks: Path, labels: Path, out: Path, steps: int, held_out: float,
         "spec": asdict(spec),
         "held_out_report": distiller.evaluate(test_set),
         "training": result,
-        # The gate is measured on EVERY calibration pair, held out or
-        # not, and reported separately for the held-out ones -- with a
-        # budget this small, refusing to look at the training half would
-        # leave the gate unanswerable rather than honest.
-        "control_gate": control_gate(distiller, dataset, truths),
-        "control_gate_held_out": control_gate(distiller, test_set, truths),
+        # THE GATE THAT COUNTS IS THE HELD-OUT ONE. The all-pairs version
+        # is reported beside it because at this budget the held-out half
+        # can be too thin to say anything -- but it is measured on pairs
+        # A_phi was FITTED on, so it can only ever be an upper bound, and
+        # naming it `control_gate` (as this did) invites it to be quoted
+        # as the result. The authorising number is `control_gate`; the
+        # leaky one is labelled as leaky.
+        "control_gate": control_gate(distiller, test_set, truths),
+        "control_gate_all_pairs_LEAKY": control_gate(distiller, dataset,
+                                                     truths),
     }
     distiller.save(out, extra=report)
     (Path(out).with_suffix(".json")).write_text(

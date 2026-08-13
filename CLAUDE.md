@@ -15,17 +15,35 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## STATE 2026-08-13: THE ADVANTAGE BRIDGE IS BUILT; THE LABELLER IS RUNNING
+## STATE 2026-08-13: THE ADVANTAGE BRIDGE IS BUILT AND ITS GATE REFUSED
 
 **Counterfactual Semantic Advantage Distillation** was built end to end
-this session: fork -> judge -> distil -> steer, five new modules, five new
-golden suites, 42 suites green. Full record in findings.md.
+this session: fork -> judge -> distil -> steer, six new modules, five new
+golden suites, 42 suites green. **THE JUDGE CAME BACK AT CHANCE, SO NO
+STEERED ARM WAS RUN.** Full record in findings.md.
 
-WHAT IS UP RIGHT NOW: the VLM server on GPU **index 2** (verified by
-joining its OS pid to the gpu uuid) at `-c 96000 --parallel 6`, and
-`rl/label.py` labelling `runs/v3/forks/h40` into `runs/v3/labels/h40` at
-**~25 symmetrised pairs/hour**. No fleet is up; GPU 1 is free for a
-learner. `runs/v3/STOP` and `runs/v3/ABORT` are deleted.
+| | n | accuracy | 95% CI |
+|---|---|---|---|
+| all calibration | 93 | **0.527** | [0.425, 0.628] |
+| movement-matched | 73 | 0.534 | [0.420, 0.649] |
+| **aim-vs-walk (the gate's family)** | 20 | **0.500** | [0.281, 0.719] |
+
+Continuous test (m against the signed margin, 93 pairs): **Spearman
+-0.046, permutation p = 0.67.** A_phi held out BY FORK: 0.538 against the
+judge. The pre-written gate -- A_phi must prefer WALKING over STANDING by
+a margin excluding chance -- REFUSES, and the verdict A/B in
+`runs/v3/csad-preregistration.json` is unspent. `steer_lambda` stays 0,
+and 0 is bit-identical to this stack without the bridge.
+
+**THIS IS THE FOURTH RANKING TASK THIS REASONER HAS BEEN GIVEN AND THE
+FOURTH IT HAS DONE AT CHANCE.** Naming and binding work (~0.9); ranking
+does not. Do not build the fifth without changing the OPERATION, not the
+budget: more pairs at 0.527 buys a tighter interval around chance.
+
+NOTHING IS RUNNING except the VLM server, on GPU **index 2** (verified by
+joining its OS pid to the gpu uuid) at `-c 96000 --parallel 6`. Kill it
+if the GPU is wanted. No fleet is up; GPU 1 is free for a learner.
+`runs/v3/STOP` and `runs/v3/ABORT` are deleted.
 
 **THE SERVER'S CONTEXT MUST BE SIZED PER SLOT.** `-c N --parallel K`
 gives each call N/K tokens for prompt AND generation, and a thinking
@@ -70,13 +88,23 @@ stays the only objective.
   42 of 264 forks left the course through the menu; forks were minted
   from already-dying states. All fixed, all golden-tested.
 
-### WHAT IS NOT DONE
-A_phi has not been fitted (waiting on labels) and **no steered arm has
-been run**. The gate before steering is pre-registered in
-`runs/v3/csad-preregistration.json`: A_phi must prefer WALKING over
-STANDING on matched pairs. `steer_lambda` defaults to 0 and 0 is
-bit-identical to this stack without the bridge, so the control arm is the
-repo as it stands.
+### WHAT IS ON DISK, UNSPENT
+- `runs/v3/forks/h40` (606 forks, 4 s branches) and `runs/v3/forks/h80`
+  (449 forks, 8 s) — **1,055 controlled experiments, JUDGE-AGNOSTIC**. A
+  different judge or a different presentation re-labels them for the
+  cost of the calls; the emulator work does not have to be redone.
+- `runs/v3/labels/h40` (150 judged pairs, 108 usable) and
+  `runs/v3/csad-result.json`.
+- `runs/v3/advantage/h40.pt` — fitted, and **NOT AUTHORISED FOR USE**.
+- The h80 corpus is UNLABELLED, so "at any horizon" was never actually
+  ranged over; only 4 s was measured.
+
+### WHAT WOULD MOVE IT (change the operation, not the budget)
+Ask the reasoner to BIND rather than RANK — "is the player closer to the
+thing in this picture", once per branch, which is the ~0.9 operation —
+and take the difference of two bindings instead of one comparison. Or
+larger frames. Or a horizon long enough that two branches end somewhere
+visibly different rather than a few hundred units apart.
 
 ### THE RESULT: a null on the objective, and one falsification that counts
 
