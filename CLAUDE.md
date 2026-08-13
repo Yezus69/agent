@@ -17,8 +17,11 @@ rewards. Game-specific code lives only in the per-game adapter.
 
 ## NOTHING IS RUNNING. THE FRONTIER A/B IS DONE.
 
-`runs/v3/STOP` and `runs/v3/ABORT` are deleted; no fleet is up. The VLM
-server is up on GPU 2 (a 4090) and can be killed freely.
+`runs/v3/STOP` and `runs/v3/ABORT` are deleted, no fleet is up, and the
+VLM server is DOWN. All three GPUs are idle. To bring Gemma back, read
+the CUDA-ordering trap in findings.md first -- the wrong incantation
+puts a 14.6 GB model on the 11.2 GB monitor card and every call
+eventually times out.
 
 ### THE RESULT: a null on the objective, and one falsification that counts
 
