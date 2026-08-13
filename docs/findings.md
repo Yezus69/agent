@@ -1103,6 +1103,79 @@ Arm B runs the same (unfixed) eviction, so the A/B stays matched and
 comparable; the fix lands for the run after it, and both arms' results
 must be read as "mostly the shallow scene after the third hour".
 
+## THE FRONTIER A/B, AT A REAL BUDGET (2026-08-12/13)
+
+Two 330-minute arms, 8 instances, **identical except `goal_selector`**,
+both drawing from the SAME frontier candidate set, both seeded with the
+same 64 replayed savestates and 96 replayed goals, VLM up for both.
+Pre-registered in `runs/v3/longrun-preregistration.json` before either
+arm that counts. 0 restarts, 0 censored, no tripwire fired in either.
+
+| | A: novelty chooser | B: reasoner chooser |
+|---|---|---|
+| minutes / train steps | 330.1 / 14,676 | 330.1 / 14,779 |
+| env steps / episodes | 942,432 / 804 | 949,024 / 803 |
+| **scene advances (PRIMARY)** | **0** | **0** (binomial p = 1.0) |
+| **novelty cells** | 10,187 | **13,362 (+31%)** |
+| explored span / median radius | 19,846 / 2,765 | 19,752 / 2,860 |
+| **closest ever to an EXTERNAL reference** | 1,583 | **429** |
+| goals set / reached | 873 / 63 | 878 / 69 |
+| goals proposed by the setter | 52 | 74 |
+| frontier depth slope, scale-corrected | +57.2 / +31.5 | +55.7 / +28.3 |
+
+**THE PRIMARY IS A NULL.** Zero scene advances in both arms at 14,700
+train steps each. The target of record -- a scene advance by the learned
+policy -- was not reached, by either chooser, in eleven hours.
+
+**THE PRE-REGISTERED FALSIFICATION TEST PASSED, AND THIS IS THE RESULT
+WORTH KEEPING.** The stated criterion was: *novelty cells in arm B below
+0.8x arm A means the coverage-collapse signature reappeared DESPITE a
+frontier-restricted chooser, which would mean the collapse was never
+about the candidate set.* **B came in at 1.31x A.** Twice before, a run
+given the reasoner's construct narrowed its own coverage -- **-54%**
+(2026-08-11 prominence) and **-29%** (2026-08-12 deck-wide goals). With
+the candidate set restricted to the edge of experience the direction
+REVERSED. That is the first time a reasoner-treated arm in this program
+has not explored less than its control, and it is direct evidence that
+the collapse was a property of the CANDIDATE SET, not of the reasoner.
+
+**THE EXTERNAL REFERENCE AGREES, WEAKLY.** Measured on the mined
+castle-door portal, which neither arm is rewarded for approaching and
+neither produced: A got within 1,583 units, **B within 429**. For scale,
+the all-time v3 record before the portal work was 5,876, the previous
+goal A/B managed 5,853 / 6,122, and portal-2 reached 235 while being
+EXPLICITLY PAID to approach that door. This is a MINIMUM over ~31,600
+sampled frames per arm, so it is noisy by construction and n = 1.
+
+**AND THE TREATMENT WAS ONE QUARTER STRENGTH.** `reasoner_fraction`
+averaged **0.240**: of 197 picks, **48 were made by binding and 149 were
+DEFERRED** to the control's own rule, because the elicited objective was
+visible from no frontier state. 14,468 VLM calls, median 295 per
+refresh, 0 failures. So arm B is "the control, three quarters of the
+time", and a null between it and the control is WEAK evidence about the
+reasoner rather than strong evidence against it. The deferral is
+deliberate -- the reasoner may only choose among places the agent can
+already reach, and naming one it cannot is refuted -- but the price is
+that this design dilutes its own treatment, and any future A/B on it
+needs either far more n or a frontier that reaches what the reasoner can
+see.
+
+**NEITHER ARM LEARNED THE TASK.** Goal-reaching by quarter, A
+[9.5, 8.0, 6.5, 6.5]% and B [9.0, 12.0, 6.0, 6.0]%; mean return falls in
+both. The confound points the right way (the frontier proposes deeper
+goals as the run goes on) but there is no evidence of policy improvement
+in either arm over 14,700 train steps.
+
+**BOTH ARMS LOST THEIR SEEDED CURRICULUM.** `ring_scenes` at the end:
+A 164 shallow / 28 deep, B 151 / 41, **`given: 0` in both** -- every one
+of the 64 replayed deep-scene start states was evicted, by about the
+third hour, and both runs therefore spent roughly 62% of their scene
+entries in the shallow scene. Arm B ran with `ring_protect_given=false`
+ON PURPOSE so that it matched arm A, because a fix landing between two
+arms is a second difference between them. Every number above is
+therefore from a stack whose deep-scene practice faded after hour three,
+and the next long run should be re-taken with the protection on.
+
 ## SYSTEM 1 / SYSTEM 2: the verdict on the graft (2026-08-12)
 
 The owner's proposal was a CONTROLLER HEAD GRAFTED ON FROZEN GEMMA: the

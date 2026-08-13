@@ -15,51 +15,45 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## WHAT IS RUNNING (relaunched 2026-08-12 11:41 local)
+## NOTHING IS RUNNING. THE FRONTIER A/B IS DONE.
 
-`runs/v3/longrun.sh` — TWO SEQUENTIAL 330-MINUTE ARMS, 8 instances,
-identical except `goal_selector`. `runs/v3/long-novelty` then
-`runs/v3/long-reasoner`, then `compare.py` writes
-`runs/v3/long-comparison.log`. The pre-registration, written before
-either arm started, is `runs/v3/longrun-preregistration.json`.
-Gemma is up on the second 4090 (port 8090) FOR BOTH ARMS, so the two
-differ in one thing only. The arms cannot be concurrent: the native
-lease is one PYTHON PROCESS at a time.
+`runs/v3/STOP` and `runs/v3/ABORT` are deleted; no fleet is up. The VLM
+server is up on GPU 2 (a 4090) and can be killed freely.
 
-Watch it with:
-```
-.venv/Scripts/python.exe scripts/core/rl/tripwire.py --run runs/v3/long-novelty --halt
-```
-**TO STOP THE WHOLE THING: `touch runs/v3/ABORT`.** `runs/v3/STOP`
-stops the CURRENT arm only (a tripwire kill belongs to the arm that
-earned it, and the driver clears STOP between arms). KILLING THE SHELL
-IS NOT ENOUGH and this was paid for today: the first driver launched
-its second arm six minutes after being stopped.
+### THE RESULT: a null on the objective, and one falsification that counts
 
-**The first launch (11:00) was VOIDED and its arms are kept as
-`runs/v3/voided-{novelty,reasoner}`.** An adversarial review run against
-the live arm found the comparison was not a comparison: the goal
-separation rule is source-scoped and the MINTER emits the provenance
-"novelty", so the control's frontier picks were all refused (0 frontier
-goals in 31 minutes) while the reasoner arm's would have landed. Six
-defects fixed before the relaunch; see findings.md.
+Two 330-minute arms, identical except `goal_selector`, both drawing from
+the SAME frontier candidate set (`runs/v3/long-novelty`,
+`runs/v3/long-reasoner`, comparison in `runs/v3/long-comparison.json`,
+pre-registration in `runs/v3/longrun-preregistration.json`).
 
-### THE OPEN PROBLEM OF THE LAST SESSION IS SOLVED
+- **scene advances 0 vs 0** at 14,676 / 14,779 train steps. The target of
+  record was not reached in eleven hours. THIS IS THE HEADLINE.
+- **The coverage collapse did NOT reproduce and the direction REVERSED:
+  novelty cells 10,187 vs 13,362, B is 1.31x A** against a pre-registered
+  falsification bar of 0.8x. Twice before a reasoner-treated arm explored
+  LESS (-54%, -29%). Restricting candidates to the edge of experience is
+  what changed, so the collapse was a property of THE CANDIDATE SET.
+- External reference (the mined castle-door portal, which neither arm is
+  paid to approach): closest ever **A 1,583 vs B 429** units, against
+  5,853 / 6,122 in the previous goal A/B. Noisy: a min over ~31.6k
+  sampled frames, n = 1 per arm.
+- **The treatment was quarter-strength.** `reasoner_fraction` 0.240 -- 48
+  picks by binding, 149 deferred to the control rule because the
+  objective was visible from no frontier state. A null between "the
+  control" and "the control 76% of the time" is weak evidence.
+- Neither arm learned: goal-reaching falls across quarters in both.
 
-"Nothing here supplies a goal at a place the agent has NEVER been."
-Two things now do, and they are different in kind:
-
-1. **REPLAY IS BIT-EXACT** (`rl/replay.py`), so any logged trajectory can
-   be turned back into live state. **114/114 boots, 504,002 decisions,
-   exact-match fraction 1.000 on every run, 253 scene transitions
-   reproduced at the same decision index, zero divergences.** 341 start
-   states and goal frames were minted inside Bob-omb Battlefield — where
-   the first star is, and where no v3 policy has ever been. This is an
-   ACCELERANT: it needs a corpus, so on a new game it mints nothing.
-2. **THE FRONTIER** (`rl/frontier.py`) is the cold-start-legal half:
-   candidates come only from the EDGE of experience, so a chooser
-   CANNOT SELECT BACKWARD, and the edge moves outward by itself as the
-   agent covers ground. This needs no corpus and no reasoner.
+### READ BEFORE THE NEXT LONG RUN
+1. **Both arms lost their whole seeded curriculum** (`given: 0`, all 64
+   replayed deep-scene start states evicted by ~hour three). Arm B ran
+   `ring_protect_given=false` DELIBERATELY so it matched arm A. The fix
+   is in and defaults True; the next long run must use it.
+2. `episode_max_ticks` still DEFAULTS to 600 and must be set to 1200.
+3. The VLM must be pinned with `CUDA_DEVICE_ORDER=PCI_BUS_ID` and
+   VERIFIED by joining its OS pid to a gpu uuid. It spent 8.5 hours on
+   the 11.2 GB monitor card with a 14.6 GB model before anyone checked
+   properly, and every goal proposal was timing out by the end.
 
 ### What changed on 2026-08-12, and why
 
