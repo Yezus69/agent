@@ -243,7 +243,7 @@ def run(forks: Path, out: Path, hours: float, portals: Path | None,
         concurrency: int, pairs_per_fork: int, calibration_every: int,
         settings: JudgeSettings, base_url: str, seed: int = 0,
         stop_file: Path | None = None, context_frames: int = 2,
-        clip_frames: int = 3) -> dict:
+        clip_frames: int = 3, families: str = "") -> dict:
     reader = ForkReader(forks)
     if not len(reader):
         raise SystemExit(f"{forks} holds no fork records")
@@ -253,6 +253,18 @@ def run(forks: Path, out: Path, hours: float, portals: Path | None,
     queue = [row for row in build_queue(reader, calibration, pairs_per_fork,
                                         calibration_every, seed)
              if (row["fork"], row["i"], row["j"]) not in store.done]
+    if families:
+        # A TARGETED TOP-UP. The GATE that decides whether A_phi may touch
+        # the policy is `stand_vs_approach`, and in the natural mix it is
+        # about 8% of the stream (58 of 228 calibration pairs, and
+        # calibration is a third of the queue). At ~25 pairs/hour that
+        # leaves the one number the run turns on as the LEAST measured
+        # thing in it. Restricting a pass to named families spends the
+        # scarce resource where the decision is, and it changes nothing
+        # about how a pair is judged -- same prompt, same two calls.
+        wanted = {f.strip() for f in families.split(",") if f.strip()}
+        queue = [row for row in queue if row["family"] in wanted]
+        log(f"restricted to families {sorted(wanted)}")
     log(f"{len(reader)} forks; {len(queue)} pairs queued "
         f"({sum(1 for r in queue if r['family'] != 'fork')} calibration), "
         f"{len(store)} already labelled")
@@ -367,6 +379,7 @@ def run(forks: Path, out: Path, hours: float, portals: Path | None,
                       "images_per_call": int(context_frames
                                              + 2 * clip_frames),
                       "calibration_every": int(calibration_every),
+                      "families": families or "all",
                       "judge_settings": {
                           "thinking": settings.thinking,
                           "max_tokens": settings.max_tokens,
@@ -410,7 +423,8 @@ def main(argv: list[str]) -> int:
                  seed=arg("--seed", 0),
                  stop_file=Path(REPO / "runs" / "v3" / "STOP"),
                  context_frames=arg("--context-frames", 2),
-                 clip_frames=arg("--clip-frames", 3))
+                 clip_frames=arg("--clip-frames", 3),
+                 families=arg("--families", ""))
     print(json.dumps({k: v for k, v in report.items()}, indent=1))
     return 0
 

@@ -47,6 +47,8 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 
 import numpy as np  # noqa: E402
 
+from dataclasses import asdict  # noqa: E402
+
 from rl.advantage import (  # noqa: E402
     AdvantageDistiller, AdvantageSpec, Comparison, ComparisonSet, anneal,
     onehot_chunk, prior_weights)
@@ -210,6 +212,37 @@ def test_A_phi_reads_pixels_and_actions_and_nothing_else():
     # The forward signature is the proof that carries: history and chunk.
     assert re.search(r"def forward\(self, history[^)]*chunk", source), \
         "AdvantageNet.forward must take exactly (history, chunk)"
+
+
+def test_mc_dropout_actually_varies_or_reports_exactly_zero():
+    """The uncertainty term that was silently always zero.
+
+    `score` forced eval() on the way in, so a caller doing K passes for
+    an MC-dropout estimate got K identical draws and an uncertainty of
+    exactly 0.0 -- and the steering weights it fed were therefore never
+    shrunk, forever, with nothing saying so.
+    """
+
+    reader = _FakeReader(forks=6, seed=12)
+    wet = AdvantageSpec(**{**asdict(SPEC), "dropout": 0.5,
+                           "cardinalities": CARDS})
+    distiller = AdvantageDistiller(wet)
+    history = reader.pixels(0)["context_obs"]
+    chunks = [np.asarray(b["chunk"], dtype=np.int64)
+              for b in reader.records[0]["branches"]]
+    _mean, spread = distiller.score_mc(history, chunks, samples=8)
+    assert spread > 0.0, (
+        "dropout is on and eight passes agreed exactly; the uncertainty "
+        "term is a no-op")
+    # With dropout off it must report zero rather than a fabricated number.
+    dry = AdvantageDistiller(AdvantageSpec(**{**asdict(SPEC), "dropout": 0.0,
+                                              "cardinalities": CARDS}))
+    _m, zero = dry.score_mc(history, chunks, samples=8)
+    assert zero == 0.0, zero
+    # And plain `score` must leave the module's mode as it found it.
+    distiller.net.eval()
+    distiller.score(history, chunks)
+    assert not distiller.net.training, "score() changed the module's mode"
 
 
 def test_a_short_history_is_padded_rather_than_silently_mixed():

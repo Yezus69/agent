@@ -182,22 +182,18 @@ class ChunkSteerer:
         return self._mask(np.stack(rows, axis=1))     # [K, horizon, n_heads]
 
     def _score(self, history: np.ndarray, chunks: np.ndarray) -> tuple:
-        """A_phi per candidate, and how much it disagrees with itself."""
+        """A_phi per candidate, and how much it disagrees with itself.
 
-        settings = self.settings
-        samples = max(1, int(settings.mc_samples))
-        if samples == 1:
-            values = self.distiller.score(history, chunks)
-            return values, 0.0
-        # MC dropout: the net is put back in train mode for the passes,
-        # which is what makes the dropout active, and restored after.
-        self.distiller.net.train()
-        draws = []
-        with torch.no_grad():
-            for _ in range(samples):
-                draws.append(self.distiller.score(history, chunks))
-        stacked = np.stack(draws)
-        return stacked.mean(axis=0), float(stacked.std(axis=0).mean())
+        Delegated to the distiller so the dropout actually stays ON for
+        the passes: a version of this that set the net to eval() on the
+        way in returned K identical draws and an uncertainty of exactly
+        zero, forever, with nothing saying so.
+        """
+
+        scorer = getattr(self.distiller, "score_mc", None)
+        if scorer is None:
+            return self.distiller.score(history, chunks), 0.0
+        return scorer(history, chunks, int(self.settings.mc_samples))
 
     def set_goal_pixels(self, env_index: int, pixels) -> None:
         """The goal image in force, so imagination conditions on it."""

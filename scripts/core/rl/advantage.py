@@ -368,11 +368,22 @@ class AdvantageDistiller:
                 "best": best or {}, "steps": self.steps}
 
     @torch.no_grad()
-    def score(self, history: np.ndarray, chunks: np.ndarray) -> np.ndarray:
-        """A_phi for K chunks against one history. -> [K] float."""
+    def score(self, history: np.ndarray, chunks: np.ndarray,
+              dropout: bool = False) -> np.ndarray:
+        """A_phi for K chunks against one history. -> [K] float.
+
+        `dropout` LEAVES THE NET IN TRAIN MODE, which is the only way an
+        MC-dropout estimate is an estimate of anything. Without this flag
+        a caller that puts the net in train mode and calls `score` in a
+        loop gets K IDENTICAL draws, because this method used to force
+        eval() on the way in -- an uncertainty term that is silently
+        always zero, which is exactly the shape of defect this repo keeps
+        paying for.
+        """
 
         spec = self.spec
-        self.net.eval()
+        was_training = self.net.training
+        self.net.train(bool(dropout))
         fitted = ComparisonSet._fit_history(np.asarray(history, np.uint8), spec)
         stacked = np.stack([fitted] * len(chunks))
         one = onehot_chunk(
@@ -380,8 +391,25 @@ class AdvantageDistiller:
                       for c in chunks]), spec.cardinalities)
         values = self.net(torch.from_numpy(stacked).to(self.device),
                           torch.from_numpy(one).to(self.device))
-        self.net.train()
+        self.net.train(was_training)
         return values.detach().cpu().numpy()
+
+    def score_mc(self, history: np.ndarray, chunks: np.ndarray,
+                 samples: int = 4) -> tuple:
+        """(mean A_phi, mean per-candidate SD) over `samples` dropout passes.
+
+        The local half of lambda(h). Where the distilled preference
+        disagrees with itself, the steering weights are shrunk toward
+        uniform -- and uniform over a sample from mu IS mu, so the
+        fallback is the unsteered policy rather than anything invented.
+        """
+
+        samples = max(1, int(samples))
+        if samples == 1 or float(self.spec.dropout) <= 0.0:
+            return self.score(history, chunks), 0.0
+        draws = np.stack([self.score(history, chunks, dropout=True)
+                          for _ in range(samples)])
+        return draws.mean(axis=0), float(draws.std(axis=0).mean())
 
     @torch.no_grad()
     def evaluate(self, dataset: ComparisonSet, tie_floor: float = 0.1) -> dict:
