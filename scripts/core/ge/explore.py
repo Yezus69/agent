@@ -180,13 +180,20 @@ def main(argv: list[str]) -> int:
         receive_timeout_seconds=float(config.transport_watchdog_s),
         sealed_telemetry_callback=tap)
 
+    hold_max = int(arg("--hold-max", 13))
+    # full-deflection stick categories, from the controller spec's own
+    # encoding (0 = neutral, then 1 + direction*3 + magnitude, 3 = max):
+    # a traversal prior over the CONTROLLER, not over any game
+    stick_full = [1 + d * 3 + 2 for d in range(8)]
     instances = []
     for i in range(n_envs):
         script = adapter.new_reset_script(config)
         script.seed = seed * 131 + i
         script.reset()
         babble = Babble(HEADS, NEUTRAL_IDX, masked,
-                        np.random.default_rng(seed * 977 + i))
+                        np.random.default_rng(seed * 977 + i),
+                        preferred={"stick": stick_full},
+                        hold_max=hold_max)
         instances.append(Instance(i, script, babble))
 
     biaser = None

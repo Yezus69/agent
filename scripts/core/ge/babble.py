@@ -20,12 +20,18 @@ import numpy as np
 class Babble:
     def __init__(self, heads: dict[str, int], neutral: dict[str, int],
                  masked: set[str], rng: np.random.Generator,
-                 press_p: float = 0.25) -> None:
+                 press_p: float = 0.25,
+                 preferred: dict[str, list[int]] | None = None,
+                 p_preferred: float = 0.55,
+                 hold_max: int = 13) -> None:
         self.heads = dict(heads)
         self.neutral = dict(neutral)
         self.masked = set(masked)
         self.rng = rng
         self.press_p = float(press_p)
+        self.preferred = {k: list(v) for k, v in (preferred or {}).items()}
+        self.p_preferred = float(p_preferred)
+        self.hold_max = int(hold_max)
         self.current: dict[str, int] = dict(neutral)
         self.hold: dict[str, int] = {name: 0 for name in heads}
 
@@ -47,6 +53,10 @@ class Babble:
                     self.current[name] = self.neutral[name]
                     self.hold[name] = int(self.rng.integers(2, 10))
             else:
-                self.current[name] = int(self.rng.integers(size))
-                self.hold[name] = int(self.rng.integers(4, 13))
+                prefer = self.preferred.get(name)
+                if prefer and self.rng.random() < self.p_preferred:
+                    self.current[name] = int(self.rng.choice(prefer))
+                else:
+                    self.current[name] = int(self.rng.integers(size))
+                self.hold[name] = int(self.rng.integers(4, self.hold_max))
         return dict(self.current)
