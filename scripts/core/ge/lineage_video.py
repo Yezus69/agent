@@ -52,7 +52,7 @@ def main(argv: list[str]) -> int:
     run = Path(arg("--run"))
     fps = int(arg("--fps", 10))
     scale = int(arg("--scale", 4))
-    archive = Archive.load(run / "archive")
+    archive = Archive.load(run / "archive", require_cells=False)
     anchors = archive.anchors
     if "--anchor" in argv:
         target = anchors[int(arg("--anchor"))]

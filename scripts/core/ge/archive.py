@@ -244,16 +244,17 @@ class Archive:
                             visits=self.visits[:self.n_cells])
 
     @classmethod
-    def load(cls, root: Path) -> "Archive":
+    def load(cls, root: Path, require_cells: bool = True) -> "Archive":
         root = Path(root)
         params = json.loads((root / "params.json").read_text(encoding="ascii"))
         archive = cls(root, dim=int(params["dim"]), tau=float(params["tau"]),
                       anchor_tau=float(params["anchor_tau"]))
-        blob = np.load(root / "cells.npz")
-        n = blob["centroids"].shape[0]
-        archive.centroids[:n] = blob["centroids"]
-        archive.visits[:n] = blob["visits"]
-        archive.n_cells = n
+        if require_cells or (root / "cells.npz").exists():
+            blob = np.load(root / "cells.npz")
+            n = blob["centroids"].shape[0]
+            archive.centroids[:n] = blob["centroids"]
+            archive.visits[:n] = blob["visits"]
+            archive.n_cells = n
         snap = json.loads((root / "anchors-snapshot.json").read_text(
             encoding="ascii"))
         actions = {}
