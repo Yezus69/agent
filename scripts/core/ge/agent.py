@@ -707,8 +707,11 @@ def main(argv: list[str]) -> int:
                 rets = torch.tensor([f[2] for f in flat],
                                     dtype=torch.float32, device=device)
                 logits, values = net(x)
-                adv = (rets - values).detach()
-                adv = (adv - adv.mean()) / (adv.std() + 1e-6)
+                # RAW clipped advantages -- std-normalization amplified
+                # zero-signal batches into pure sharpening pressure and
+                # collapsed entropy twice (0.47 -> 0.09 in four minutes).
+                # A silent batch must produce a silent gradient.
+                adv = torch.clamp((rets - values).detach(), -3.0, 3.0)
                 pg = 0.0
                 ent = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
