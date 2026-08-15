@@ -425,7 +425,20 @@ def main(argv: list[str]) -> int:
 
     archive = Archive.load(run / "archive", require_cells=False)
     anchors = [a for a in archive.anchors if len(a.pos_eval) == 3]
-    log(f"{len(anchors)} start anchors")
+    # scarce scenes are where progress lives: half of all legs start
+    # from anchors weighted by inverse scene frequency (of 7,763
+    # anchors, three are inside the castle -- a uniform draw would
+    # start an interior leg 0.04% of the time, and the paintings
+    # would stay structurally unreachable)
+    scene_count: dict = {}
+    for a in anchors:
+        key = tuple(a.scene_eval)
+        scene_count[key] = scene_count.get(key, 0) + 1
+    scarce_w = np.array([1.0 / scene_count[tuple(a.scene_eval)]
+                         for a in anchors], dtype=np.float64)
+    scarce_w /= scarce_w.sum()
+    log(f"{len(anchors)} start anchors over scenes "
+        f"{ {'-'.join(map(str, k)): v for k, v in scene_count.items()} }")
 
     net = Net().to(device)
     if init:
@@ -484,11 +497,14 @@ def main(argv: list[str]) -> int:
     fresh_hits = [0, 0]               # (fresh decisions, play decisions)
     fresh_env = [[0, 0] for _ in range(n_envs)]
 
-    # A2C storage: per-env ordered sequences, flushed as n-step returns
-    N_STEP = 16
-    GAMMA = 0.95
-    seq: list[list] = [[] for _ in range(n_envs)]   # (obs4, act, r)
-    train_batch: list[tuple] = []                    # (obs4, act, G)
+    # ARRIVAL-IMITATION: the learner trains only on pursuit trails that
+    # ended in an arrival -- the one learning rule that improved a
+    # policy today (BC-t3, 2.7x control), with none of the six diseases
+    # that killed seven A2C runs. Success is the label; silence teaches
+    # nothing; scaffolding steps in a successful trail are worth
+    # imitating too.
+    seq: list[list] = [[] for _ in range(n_envs)]   # (obs4, act)
+    train_batch: list[tuple] = []                    # (obs4, act)
     arrivals = 0
     binds_seen = 0
     legs = 0
@@ -506,7 +522,10 @@ def main(argv: list[str]) -> int:
     def restart_leg(i: int) -> None:
         nonlocal legs
         legs += 1
-        a = anchors[int(rng.integers(len(anchors)))]
+        if rng.random() < 0.5:
+            a = anchors[int(rng.choice(len(anchors), p=scarce_w))]
+        else:
+            a = anchors[int(rng.integers(len(anchors)))]
         pool.restore_slot(i, archive.payload(a))
         phase[i] = "PLAY"
         settle[i] = True
@@ -647,6 +666,9 @@ def main(argv: list[str]) -> int:
                     reward += 2.0
                     phi_prev[i] = 0.0
                     phi_time[i] = 0.0
+                    # harvest the successful trail for imitation
+                    train_batch.extend(seq[i][-60:])
+                    seq[i] = []
                 if not states[i].alive:
                     reward -= 0.5
                     deaths += 1
@@ -655,37 +677,10 @@ def main(argv: list[str]) -> int:
                     done = True
                 if i in acts_taken:
                     o4, act_row, value, own = acts_taken[i]
-                    seq[i].append((o4, act_row, reward, own))
+                    seq[i].append((o4, act_row))
+                    del seq[i][:-240]
                     reward_window.append(reward)
-                    if done or len(seq[i]) >= N_STEP:
-                        # n-step returns, bootstrapped from the value of
-                        # the newest state unless the leg genuinely ended
-                        boot = 0.0
-                        if not done and obs[i] is not None:
-                            with slots[i].lock:
-                                b_int = slots[i].intent
-                            b4 = np.concatenate(
-                                [obs[i], box_mask(
-                                    b_int.box if b_int else None)], axis=2)
-                            with torch.no_grad():
-                                _, bv = net(torch.from_numpy(
-                                    b4[None]).permute(0, 3, 1, 2)
-                                    .float().to(device))
-                            # a diverging value must not feed itself
-                            # through the bootstrap (measured: value
-                            # ran to -22 on returns bounded by 2.6)
-                            boot = float(np.clip(float(bv[0]), -5.0, 5.0))
-                        G = boot
-                        for (o4s, acts_s, r_s, own_s) in reversed(seq[i]):
-                            G = float(np.clip(r_s + GAMMA * G, -5.0, 5.0))
-                            # rewards flow through every step; the
-                            # GRADIENT only touches the policy's OWN
-                            # choices -- training log-probs on servo or
-                            # stand-look overrides taught the net to BE
-                            # the overrides, and entropy died of it
-                            # three runs straight
-                            if own_s:
-                                train_batch.append((o4s, acts_s, G))
+                    if done:
                         seq[i] = []
                 if film and i == 0 and phase[i] == "PLAY":
                     image = Image.fromarray(result.pixels).convert("RGB")
@@ -714,50 +709,26 @@ def main(argv: list[str]) -> int:
                 if done:
                     restart_leg(i)
 
-            # -- learn: A2C on flushed n-step returns -------------------
-            if len(train_batch) >= 64:
+            # -- learn: imitate the trails that arrived -----------------
+            if len(train_batch) >= 128:
                 flat, train_batch = train_batch, []
                 x = torch.from_numpy(np.stack(
                     [f[0] for f in flat])).permute(0, 3, 1, 2) \
                     .float().to(device)
                 acts = torch.from_numpy(np.array(
                     [f[1] for f in flat], dtype=np.int64)).to(device)
-                rets = torch.tensor([f[2] for f in flat],
-                                    dtype=torch.float32, device=device)
-                logits, values = net(x)
-                with torch.no_grad():
-                    ref_logits, _ = ref(x)
-                # RAW clipped advantages -- std-normalization amplified
-                # zero-signal batches into pure sharpening pressure and
-                # collapsed entropy twice (0.47 -> 0.09 in four minutes).
-                # A silent batch must produce a silent gradient.
-                adv = torch.clamp((rets - values).detach(), -3.0, 3.0)
-                # CENTERED, never std-scaled: a lagging pessimistic value
-                # made every silent step read better-than-expected
-                # (+0.87 measured), self-reinforcing sampled habits.
-                # Centering zeroes the silent majority; std-scaling is
-                # the noise amplifier buried two runs ago.
-                adv = adv - adv.mean()
-                pg = 0.0
+                logits, _ = net(x)
+                loss = 0.0
                 ent = 0.0
-                kl = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
                     if name == "Start":
                         continue
+                    loss = loss + F.cross_entropy(logits[name],
+                                                  acts[:, hi])
                     dist = torch.distributions.Categorical(
                         logits=logits[name])
-                    rdist = torch.distributions.Categorical(
-                        logits=ref_logits[name])
-                    pg = pg - (dist.log_prob(acts[:, hi]) * adv).mean()
                     ent = ent + dist.entropy().mean()
-                    # per-sample clamp: KL(ref||pi) explodes to inf the
-                    # moment pi zeroes anything ref supports, and one
-                    # inf batch NaN'd a run. Clamp keeps the anchor's
-                    # gradient for every sane sample.
-                    kl = kl + torch.distributions.kl_divergence(
-                        rdist, dist).clamp(max=8.0).mean()
-                vloss = F.smooth_l1_loss(values, rets)
-                loss = pg + 0.25 * vloss - 0.08 * ent + 0.05 * kl
+                loss = loss - 0.01 * ent
                 ent_window.append(float(ent.item()) / 5.0)
                 del ent_window[:-50]
                 optim.zero_grad()
