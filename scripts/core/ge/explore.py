@@ -228,8 +228,9 @@ def main(argv: list[str]) -> int:
         if died:
             deaths += 1
         if inst.anchor_id >= 0:
+            # the yield that counts is ANCHORS minted, not view cells
             archive.report_expansion(archive.anchors[inst.anchor_id],
-                                     inst.new_cells)
+                                     len(inst.minted))
         if inst.minted and inst.obs_log:
             # discovery footage: the segment that minted an anchor is a
             # (frame, action) demonstration for the cloner, and the raw

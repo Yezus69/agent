@@ -197,16 +197,26 @@ class Archive:
         return zlib.decompress((self.root / anchor.state_file).read_bytes())
 
     def select(self, rng: np.random.Generator,
-               bias_weight: float = 2.0) -> Anchor:
-        """Weighted draw: productive, under-chosen, biased-up anchors."""
+               bias_weight: float = 2.0, recency_pool: int = 100,
+               recency_boost: float = 3.0) -> Anchor:
+        """Weighted draw toward the spatial frontier.
+
+        The currency of `yield_ema` is NEW ANCHORS per expansion (view
+        cells mint everywhere and carry no direction; an anchor only
+        mints beyond the explored envelope). Newest anchors get a flat
+        boost -- the frontier IS the newest stratum -- and an external
+        bias multiplies on top.
+        """
 
         n = len(self.anchors)
         if n == 0:
             raise RuntimeError("no anchors to select")
         w = np.empty(n, dtype=np.float64)
+        newest = n - int(recency_pool)
         for i, a in enumerate(self.anchors):
             w[i] = ((0.05 + a.yield_ema) / np.sqrt(1.0 + a.chosen)
-                    * (1.0 + bias_weight * a.bias))
+                    * (1.0 + bias_weight * a.bias)
+                    * (recency_boost if i >= newest else 1.0))
         w /= w.sum()
         # a floor of uniform choice keeps every anchor reachable
         if rng.random() < 0.1:
