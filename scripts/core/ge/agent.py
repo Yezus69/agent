@@ -750,8 +750,12 @@ def main(argv: list[str]) -> int:
                         logits=ref_logits[name])
                     pg = pg - (dist.log_prob(acts[:, hi]) * adv).mean()
                     ent = ent + dist.entropy().mean()
+                    # per-sample clamp: KL(ref||pi) explodes to inf the
+                    # moment pi zeroes anything ref supports, and one
+                    # inf batch NaN'd a run. Clamp keeps the anchor's
+                    # gradient for every sane sample.
                     kl = kl + torch.distributions.kl_divergence(
-                        rdist, dist).mean()
+                        rdist, dist).clamp(max=8.0).mean()
                 vloss = F.smooth_l1_loss(values, rets)
                 loss = pg + 0.25 * vloss - 0.08 * ent + 0.05 * kl
                 ent_window.append(float(ent.item()) / 5.0)
