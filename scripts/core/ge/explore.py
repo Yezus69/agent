@@ -91,12 +91,16 @@ def jpg_bytes(frame: np.ndarray, quality: int = 88) -> bytes:
     return buf.getvalue()
 
 
-def obs_jpg(frame: np.ndarray, size: int = 96, quality: int = 85) -> bytes:
-    import io
+def obs_small(frame: np.ndarray, size: int = 96) -> np.ndarray:
     image = Image.fromarray(np.asarray(frame, dtype=np.uint8), mode="RGB")
+    return np.asarray(image.resize((size, size), Image.BILINEAR),
+                      dtype=np.uint8)
+
+
+def encode_jpg96(obs: np.ndarray, quality: int = 85) -> bytes:
+    import io
     buf = io.BytesIO()
-    image.resize((size, size), Image.BILINEAR).save(
-        buf, format="JPEG", quality=quality)
+    Image.fromarray(obs).save(buf, format="JPEG", quality=quality)
     return buf.getvalue()
 
 
@@ -181,6 +185,7 @@ def main(argv: list[str]) -> int:
         sealed_telemetry_callback=tap)
 
     hold_max = int(arg("--hold-max", 13))
+    bias_weight = float(arg("--bias-weight", 2.0))
     # full-deflection stick categories, from the controller spec's own
     # encoding (0 = neutral, then 1 + direction*3 + magnitude, 3 = max):
     # a traversal prior over the CONTROLLER, not over any game
@@ -239,7 +244,8 @@ def main(argv: list[str]) -> int:
             n = min(len(inst.obs_log), len(inst.segment))
             np.savez_compressed(
                 traj_dir / f"r{inst.rollout_key:07d}.npz",
-                jpgs=np.array(inst.obs_log[:n], dtype=object),
+                jpgs=np.array([(encode_jpg96(o) if o is not None else b"")
+                               for o in inst.obs_log[:n]], dtype=object),
                 actions=np.array(inst.segment[:n], dtype=np.int8),
                 pos=np.array(inst.pos_log[:n], dtype=np.float32),
                 scene=np.array(inst.scene_log[:n], dtype=np.int16),
@@ -247,7 +253,7 @@ def main(argv: list[str]) -> int:
                 minted=np.array(inst.minted, dtype=np.int64),
                 died=np.bool_(died))
         inst.rollouts += 1
-        anchor = archive.select(rng)
+        anchor = archive.select(rng, bias_weight=bias_weight)
         pool.restore_slot(inst.index, archive.payload(anchor))
         inst.anchor_id = anchor.anchor_id
         inst.segment = []
@@ -310,12 +316,13 @@ def main(argv: list[str]) -> int:
                 parsed = telem.get(inst.index)
                 if inst.acted:
                     # keep obs aligned 1:1 with the action list, blanks
-                    # included, so the cloner can pair and filter
+                    # included, so the cloner can pair and filter; raw
+                    # arrays here, JPEG only if the rollout ever commits
                     inst.acted = False
                     if has_frame:
-                        inst.obs_log.append(obs_jpg(result.pixels))
+                        inst.obs_log.append(obs_small(result.pixels))
                     else:
-                        inst.obs_log.append(b"")
+                        inst.obs_log.append(None)
                     state_now = (adapter.read(Ring2Sample.from_telem_v1(parsed))
                                  if (has_frame and parsed is not None)
                                  else None)
