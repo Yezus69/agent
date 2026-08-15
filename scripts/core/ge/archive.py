@@ -244,11 +244,22 @@ class Archive:
                             visits=self.visits[:self.n_cells])
 
     @classmethod
-    def load(cls, root: Path, require_cells: bool = True) -> "Archive":
+    def load(cls, root: Path, require_cells: bool = True,
+             **overrides) -> "Archive":
+        """Load; `overrides` (tau, anchor_tau, capacity, max_anchors)
+        replace the stored values and are persisted for the next load."""
+
         root = Path(root)
         params = json.loads((root / "params.json").read_text(encoding="ascii"))
-        archive = cls(root, dim=int(params["dim"]), tau=float(params["tau"]),
-                      anchor_tau=float(params["anchor_tau"]))
+        merged = {"tau": float(params["tau"]),
+                  "anchor_tau": float(params["anchor_tau"]),
+                  "capacity": int(params.get("capacity", 400_000)),
+                  "max_anchors": int(params.get("max_anchors", 12_000))}
+        merged.update({k: v for k, v in overrides.items() if v is not None})
+        params.update(merged)
+        (root / "params.json").write_text(json.dumps(params),
+                                          encoding="ascii")
+        archive = cls(root, dim=int(params["dim"]), **merged)
         if require_cells or (root / "cells.npz").exists():
             blob = np.load(root / "cells.npz")
             n = blob["centroids"].shape[0]

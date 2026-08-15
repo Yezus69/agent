@@ -147,8 +147,17 @@ def main(argv: list[str]) -> int:
     params = CellParams(16, 12, 8)
     dim = params.width * params.height
     if resume:
-        archive = Archive.load(out / "archive")
-        log(f"archive resumed: {archive.snapshot()}")
+        archive = Archive.load(
+            out / "archive",
+            tau=(float(arg("--tau")) if "--tau" in argv else None),
+            anchor_tau=(float(arg("--anchor-tau"))
+                        if "--anchor-tau" in argv else None),
+            capacity=(int(arg("--capacity")) if "--capacity" in argv
+                      else None),
+            max_anchors=(int(arg("--max-anchors")) if "--max-anchors" in argv
+                         else None))
+        log(f"archive resumed: {archive.snapshot()} "
+            f"tau={archive.tau} anchor_tau={archive.anchor_tau}")
     else:
         archive = Archive(out / "archive", dim=dim, tau=tau,
                           anchor_tau=anchor_tau, params=params)
