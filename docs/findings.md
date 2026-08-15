@@ -1728,6 +1728,69 @@ hour two warm-started with the mid-run cure.
   and the archive's cells already cluster views for free. That is the
   first change for the next attempt, ahead of any budget increase.
 
+### THE LIVE-HARMONY AGENT: System 2 in the loop, and what it cost (2026-08-15, afternoon)
+
+The owner's directive after the search-vs-agent ruling: one loop, both
+systems live and continuous, no isolated modules, no distillation
+detours. `ge/agent.py` is that loop and it RUNS: Gemma at ~4.5 calls/s
+naming the next thing to walk toward (with memory, so intents chain),
+boxing it, re-boxing pursuits, and coaching every ~25 s per env from a
+frame strip ("WALK TOWARD THE CASTLE" -- real directives, measured);
+the policy pursues at decision rate under one telescoped pressure (the
+named thing grows and centers), arrivals pay and hand control back.
+`ge/referent.py` carries the first box scoring in this repo's history:
+surgical at contact range, unreliable at distance -- the prominence
+law's regime split, now measured for boxes.
+
+**The harmony laws, each paid for with a measured smoke:**
+- A STALE BOX IS A REWARD LIE: geometry older than the refresh horizon
+  pays nothing, masks nothing, draws nothing.
+- FRESHNESS IS THE BLOODSTREAM: the coach starved it to 4.5% when given
+  priority; re-boxing starving pursuits outranks speeches.
+- A MISS IS TRUTHFUL AND BUYS BACKOFF: stalest-first re-boxing is a
+  starvation machine that pours the whole call budget into exactly the
+  pursuits whose referents are gone.
+- A FIXED SCAN ORDER STARVES THE TAIL ENVS (fresh_by_env read
+  [.09,.05,0,0] until the scan origin rotated).
+- DELIBERATION IS BEHAVIOR: a sprinting searcher outruns every bind
+  (~450 units of travel per call); stand and look while System 2
+  decides.
+- THE PURSUIT POLICY DOES NOT STEER THE CAMERA (48 of 59 pursuits lost
+  to view spin before C was pinned like Start).
+- ARRIVAL IS JUDGED WHERE THE BOX IS FRESH (at box time, in System 2),
+  and one draw suffices on a visible referent (8/8 repeatable).
+
+**SEVEN A2C RUNS, SIX AUTOPSIES, ONE RETIREMENT.** Each 2-h attempt
+died of a real, measured disease, fixed in code: (1) value divergence
+through its own bootstrap (value -22 on returns bounded by 2.6; clip
+returns and bootstraps); (2) std-normalized advantages amplify
+zero-signal batches into pure sharpening pressure (a silent batch must
+produce a silent gradient); (3) OFF-POLICY CONTAMINATION -- servo and
+stand-look overrides stored as the policy's own choices taught the net
+to BE the overrides, entropy death by arithmetic (gradient only on own
+choices); (4) a lagging pessimistic value makes every silent step read
+better-than-expected and self-reinforces habits (center advantages,
+never std-scale); (5) an entropy bonus's gradient vanishes exactly at
+the saturation it exists to prevent (KL-anchor to the frozen init
+binds there); (6) KL(ref||pi) is infinite the moment pi zeroes ref's
+support (clamp per sample). After all six the learner was stable
+(entropy steady ~0.7) and had still demonstrated no improvement over
+its scaffolding, so A2C RETIRED in favour of ARRIVAL-IMITATION --
+imitate only the pursuit trails that ended in arrival, the one rule
+that improved a policy this session (BC-t3, 2.7x control) -- plus
+SCARCE-SCENE STARTS (half of legs from inverse-scene-frequency
+anchors; of 7,763 anchors, THREE are castle-interior, so uniform draws
+made the paintings structurally unreachable at 0.04% of legs).
+
+**STATUS, honestly: staged, not measured.** The owner stopped the fleet
+40 seconds into the first run of that configuration. The live agent
+has NOT entered the castle or a painting by its own locomotion; its
+on-screen competence so far is scaffolding (servo prior, BC init,
+stop-and-look) plus Gemma's intent; no policy-gradient improvement was
+ever demonstrated. What is real: the harmony loop itself, its laws,
+the referent measurements, and a staged configuration whose learning
+rule has already worked once today.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is

@@ -55,6 +55,29 @@ Stop: `<out>/STOP`. The archive resumes exactly; params are overridable
 on resume and persist. The VLM server recipe below (goal-setter sizing,
 `-c 16384 --parallel 4`) serves the biaser too.
 
+**AFTERNOON 2026-08-15: THE LIVE-HARMONY AGENT (`ge/agent.py`) — built,
+its laws measured, its learner staged.** One loop, both systems live:
+Gemma names/boxes/coaches intent continuously (~4.5 calls/s), the
+policy pursues under one telescoped pressure (the named thing grows
+and centers). Seven A2C attempts died of six named, fixed diseases
+(findings.md "THE LIVE-HARMONY AGENT"); A2C is RETIRED for
+arrival-imitation + scarce-scene starts — STAGED, UNMEASURED (owner
+stopped the fleet 40 s into its first run). The live agent has NOT
+entered the castle/painting by its own locomotion; no capability claim
+attaches to it yet. Companion modules: `ge/referent.py` (first box
+scoring: surgical at contact range, unreliable at distance),
+`ge/gcsl.py` (goal-image learner: 2-h null, pose-domination on
+arrival, goal DECKS are the recorded fix), `ge/to_curriculum.py`
+(archive -> protected ring + goal bank for the old reward stack).
+Resume the staged agent with:
+```
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
+  .venv/Scripts/python.exe scripts/core/ge/agent.py --run runs/ge/main \
+  --out runs/ge/<name> --envs 4 --minutes N --film \
+  --init runs/ge/main/bc/bc-t4.pt
+```
+(needs the VLM server per the recipe below; STOP: `<out>/STOP`).
+
 Old-stack note: `runs/v3/summit-1` (the pre-pivot relaunch) validated
 the ring-protection fix mechanically (given=192 held, reasoner_fraction
 0.5-0.75) before being stopped on the owner's pivot at 1,214 train
@@ -571,7 +594,11 @@ a game. Rules 4 and 7 are test failures, not promises.
   anchor frames), `bc.py` (clone discovery segments into a pixels-only
   policy), `eval_policy.py` (fresh-boot evals + film), `lineage_video.py`
   (any anchor's ancestry as MP4), `report.py` (curves), `prompts/`
-  (per-game prompt files — the only game-touching data).
+  (per-game prompt files — the only game-touching data), and the
+  2026-08-15-afternoon additions: `agent.py` (the live System-1/2
+  harmony loop), `referent.py` (name+box + probe), `gcsl.py`
+  (goal-image learner, nulled as recorded), `to_curriculum.py`
+  (archive → ring/goal-bank bridge).
 - `scripts/core/rl/` — the v3 learner stack. Game-agnostic except
   `rl/games/`:
   - **THE ADVANTAGE BRIDGE (2026-08-13)**: `fork.py` (one savestate, K
