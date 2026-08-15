@@ -1680,6 +1680,25 @@ success. The archive is ring-3 machinery; a claim-grade run of the
 cloned policy is ring-1-shaped (fresh boot, pixels only) but scored on
 exploration, not stars.
 
+### THE LEARNER, staged and smoked (2026-08-15, final hour)
+
+The owner's ruling after the entry: the archive is search, not the
+agent -- the agent is "an active decision-maker learning by interacting
+to maximize cumulative reward", and it must not be a rerun of recorded
+nulls. `ge/gcsl.py` is the response, built from first principles on the
+session's own validated parts: episodes restore archive anchors, the
+GOAL is another anchor's IMAGE from a competence-adaptive distance
+band, REWARD is the agent's own pixels-only arrival test (the archive's
+cell match), every rollout is HINDSIGHT-RELABELLED, and the policy
+(BC-initialised, 6-channel obs+goal) trains by iterated goal-conditioned
+self-imitation -- GCSL, reward maximization with no farmable shaping
+term. Live smoke (8 min, 4 envs): 558 episodes, 5 arrivals (the 2.5%
+STARTING competence), 3,430 gradient steps, checkpoints saving, 0
+faults. UNTRAINED beyond the smoke; the learning curve is the next
+session's first number, `recent_success` in its metrics.jsonl. Tuning
+note: the curriculum band opened at [1.5, 2.5] view-units and arrivals
+were rare -- start nearer.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is
