@@ -15,7 +15,53 @@ practice, claims earned on fresh boots acting from pixels only.
 Priors allowed: DINO, Gemma. No hand-written routes or per-star
 rewards. Game-specific code lives only in the per-game adapter.
 
-## STATE 2026-08-13: THE ADVANTAGE BRIDGE IS BUILT AND ITS GATE REFUSED
+## STATE 2026-08-15: THE ARCHIVE EXPLORER ENTERED THE CASTLE
+
+**Owner directive mid-session (2026-08-14/15): abandon the old stack's
+bet, build a NEW solution.** Built and run in one night:
+`scripts/core/ge/` — the first Go-Explore-family agent in this repo.
+Pixel-only tolerant cells, savestate anchors carrying their discovery
+action segments, teleport-restore selection with elite/bias draws,
+sticky babble with traversal priors, Gemma yes/no binding as frontier
+bias (prompts are data: `ge/prompts/sm64.json`), BC distillation into a
+pixels-only policy, fresh-boot evaluation with per-decision film.
+
+**THE RESULT: at 08:03 the agent OPENED THE CASTLE DOOR AND ENTERED THE
+LOBBY** — first scene advance by any non-scripted system in this repo's
+history — after 3,166,802 decisions of its own exploration from
+power-on. Archive: 270,532 cells, 7,067 anchors, deepest lineage 2,859
+decisions, every lineage replayable as footage. Fresh-boot cloned
+policy: babble 3,226 → BC-t3 8,731 median displacement (2.7x control).
+Full record, laws, and generality ledger: findings.md "THE ARCHIVE
+EXPLORER". Evidence: `runs/ge/main/` (videos/, report/, eval/).
+
+The new commands:
+```
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
+  .venv/Scripts/python.exe scripts/core/ge/explore.py --out runs/ge/<name> \
+  [--resume] --envs 10 --minutes N --rollout 320 --hold-max 26 \
+  --bias-weight 5.0 --recency-pool 400 \
+  --bias-prompts scripts/core/ge/prompts/sm64.json
+.venv/Scripts/python.exe scripts/core/ge/bc.py --run runs/ge/<name> --steps N \
+  --out runs/ge/<name>/bc/<tag>.pt
+.venv/Scripts/python.exe scripts/core/ge/eval_policy.py --run runs/ge/<name> \
+  --checkpoint <bc.pt>|--arm babble --out runs/ge/<name>/eval/<tag> \
+  --envs 6 --ticks 2000 [--video]
+.venv/Scripts/python.exe scripts/core/ge/lineage_video.py --run runs/ge/<name> \
+  [--anchor N|--deepest|--deepest-scene 9]
+.venv/Scripts/python.exe scripts/core/ge/report.py --run runs/ge/<name>
+```
+Stop: `<out>/STOP`. The archive resumes exactly; params are overridable
+on resume and persist. The VLM server recipe below (goal-setter sizing,
+`-c 16384 --parallel 4`) serves the biaser too.
+
+Old-stack note: `runs/v3/summit-1` (the pre-pivot relaunch) validated
+the ring-protection fix mechanically (given=192 held, reasoner_fraction
+0.5-0.75) before being stopped on the owner's pivot at 1,214 train
+steps. The v3 sections below are the OLD stack's record, kept per doc
+discipline until the owner rules on its future.
+
+## SUPERSEDED STATE 2026-08-13: THE ADVANTAGE BRIDGE IS BUILT AND ITS GATE REFUSED
 
 **Counterfactual Semantic Advantage Distillation** was built end to end
 this session: fork -> judge -> distil -> steer, six new modules, five new
@@ -514,6 +560,18 @@ a game. Rules 4 and 7 are test failures, not promises.
   standing STOP file is unrelated to it.
 
 ## What exists
+- **`scripts/core/ge/` — THE ARCHIVE EXPLORER (2026-08-15), the stack
+  that entered the castle.** Game-agnostic throughout: `cells.py`
+  (pixel-only tolerant cell identity), `archive.py` (cells + anchors +
+  lineage + elite/bias selection; resume with param overrides),
+  `babble.py` (sticky exploration over any factored action space, with
+  launch bursts and novelty momentum), `explore.py` (the fleet loop:
+  reset plumbing, restore-settle-rollout, streak/corridor anchor
+  fallbacks, metrics), `biaser.py` (async VLM yes/no binding over
+  anchor frames), `bc.py` (clone discovery segments into a pixels-only
+  policy), `eval_policy.py` (fresh-boot evals + film), `lineage_video.py`
+  (any anchor's ancestry as MP4), `report.py` (curves), `prompts/`
+  (per-game prompt files — the only game-touching data).
 - `scripts/core/rl/` — the v3 learner stack. Game-agnostic except
   `rl/games/`:
   - **THE ADVANTAGE BRIDGE (2026-08-13)**: `fork.py` (one savestate, K

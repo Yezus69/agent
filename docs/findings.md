@@ -1588,6 +1588,98 @@ a few hundred units apart.
   keeps the calibration interleave intact and pays the decompression
   once per shard.
 
+## THE ARCHIVE EXPLORER: return-then-explore, built and through the door (2026-08-15)
+
+The owner's mid-session directive: stop running the stack whose own
+record says it does not produce visible competence at this budget, and
+build a NEW solution in the hours remaining. What was built is the first
+Go-Explore-family agent in this program (`scripts/core/ge/`): an ARCHIVE
+of every visually distinct state reached (pixel-only tolerant cells), a
+savestate ANCHOR per state worth returning to, carrying the exact action
+segment that produced it from its parent; teleport-restore selection;
+sticky babble; Gemma biasing WHICH frontier anchors get expanded by
+yes/no binding on their frames (never ranking); and a behavioral cloner
+distilling the archive's discovery segments into a pixels-only policy
+evaluated from genuine fresh boots.
+
+### The result: THE AGENT ENTERED THE CASTLE
+
+At 08:03, after ~7 hours and ~3.0M decisions of its own exploration from
+power-on -- no routes, no teacher data, no telemetry in any decision the
+agent makes -- an exploration rollout walked the door-height walkway,
+stood on the red carpet, opened the front door and entered the lobby.
+**The first scene advance by any non-scripted system in this
+repository's history** (the prior stack's all-time count, over ~30 hours
+of RL practice: zero). The full journey exists as decision-rate footage
+(`runs/ge/main/videos/lineage-a6719-d1252.mp4`, 17 discovery hops,
+1,252 decisions) because every anchor's lineage is replayable footage by
+construction. The door-gap series, evaluator-side, over the night:
+3123 -> 2753 -> 2132 -> 1881 -> 1796 -> 1713 -> 604 -> 230 -> ENTERED.
+
+### The campaign, in numbers
+
+- **3,166,802 decisions** across 17 legs at 87-250 dec/s on 10
+  instances (~88 hours of game time in ~7.5 wall hours) -- roughly the
+  env experience of the prior program's ENTIRE v3 record, in one night.
+- Archive: **270,532 cells, 7,067 anchors** (18 GB compressed
+  savestates), deepest lineage **2,859 decisions**, 1,474 discovery
+  rollouts on disk as (frame, action) footage. 0 fleet halts.
+- VLM biaser: 4 binding prompts, hundreds of anchors scored per leg,
+  failures 0; a dead server degrades selection to visit statistics.
+- FRESH-BOOT policy evals (pixels only, no savestates, median max
+  displacement from spawn): babble 3,226 (1500 ticks) / 5,138 (2000);
+  BC-t1 (2.2h of archive) 3,786; BC-t2 (3.4h) 2,382; **BC-t3 (5.0h)
+  8,731 = 2.7x control**; BC-t4 (7.5h, 2000 ticks) 7,308 with 5 of 6
+  boots >= 6,294 where the control spans 2,231-7,784. Both arms brush
+  the grounds' ~9k displacement ceiling at 2000 ticks, which compresses
+  the late ratio; the t2 dip is what n=4 noise looks like. The cloned
+  policy runs at decision rate from 96px pixels and nothing else.
+
+### The laws this run paid for (each cost a stalled hour)
+
+1. **EXACT PIXEL HASHES DO NOT SURVIVE A FREE CAMERA.** Bit-identical
+   states collapse perfectly (noise floor 0.000 across 114 deterministic
+   boots) but even 12-block quantization splits ~80% of consecutive
+   moving frames. Tolerant leader-clustering over pooled-gray vectors
+   works, with tau calibrated between the noise floor and the ~1.9
+   median of 0.66 s of movement.
+2. **NOVELTY YIELD IN VIEW-CELLS CARRIES NO DIRECTION.** Every rollout
+   mints dozens of view cells, so cell-yield selection has no gradient
+   toward the spatial frontier. The currency that works is NEW ANCHORS
+   per expansion.
+3. **RADIAL APPROACH HIDES IN VIEW SPACE.** Walking toward a landmark
+   only zooms the view: an entire corridor can sit inside existing
+   anchors' clearance while being new ground -- and once its cells have
+   been minted, a new-cell condition can never anchor it again. The
+   repairs, all generic: streak-triggered anchors, revisited-corridor
+   anchors (old cells still far from every anchor), launch-heading
+   bursts, and novelty momentum (while new cells flow, do not turn).
+4. **THE FRONTIER'S FEW DROWN AMONG THE MANY.** At thousands of anchors,
+   global draws attempt the critical tip every quarter hour. Elite draws
+   (top-64 by weight, top-32 by VLM bias with an unmilked-first
+   tie-break, a widened recency stratum) put the door-carpet anchors in
+   rotation. The bias-elite is the honest reasoner role stated
+   2026-08-12 -- it picks which of the agent's own states are worth
+   RETURNING to -- implemented by binding, never ranking.
+5. **DISTILLING FRONTIER-WEIGHTED SEGMENTS AMPLIFIES.** The clone
+   out-travels its own babble teacher (8,731 vs 3,226 at 1500 ticks):
+   cloning only the segments that extended the frontier selects for
+   directed locomotion the average rollout does not have.
+
+### Generality ledger, and what is NOT claimed
+
+Nothing in `ge/` names the game: cells are downscaled pixels, babble
+reads head sizes and the adapter's declared mask, the biaser's PROMPTS
+are a swappable data file, and the explorer consumes the same adapter /
+reset plumbing as everything else. Telemetry is read for reset
+plumbing, validity/death guards and EVAL reporting only -- never for
+cells, selection, or the policy. NOT claimed: no star, no course scene
+(9,*) entry yet [the lobby adjoins the painting rooms], and the
+fresh-boot evals are goal-free displacement measurements, not task
+success. The archive is ring-3 machinery; a claim-grade run of the
+cloned policy is ring-1-shaped (fresh boot, pixels only) but scored on
+exploration, not stars.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is
