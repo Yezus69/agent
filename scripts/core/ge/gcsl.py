@@ -124,7 +124,9 @@ def main(argv: list[str]) -> int:
     horizon = int(arg("--horizon", 120))
     init = arg("--init")
     seed = int(arg("--seed", 11))
-    tau_arrive = float(arg("--tau-arrive", 1.35))
+    tau_arrive = float(arg("--tau-arrive", 1.5))
+    eval_ckpt = arg("--eval")
+    film = int(arg("--film", 0))
     out.mkdir(parents=True, exist_ok=True)
     stop_file = out / "STOP"
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -167,9 +169,31 @@ def main(argv: list[str]) -> int:
         script.reset()
 
     # curriculum band over VIEW distance between start and goal anchors:
-    # widen when the recent success rate is high, tighten when low
-    band = [1.5, 4.0]
+    # widen when the recent success rate is high, tighten when low; the
+    # floor sits just above tau_arrive so no goal is pre-satisfied
+    band = [tau_arrive + 0.2, 2.5]
     recent: list[int] = []
+
+    # -- fixed evaluation pairs: the constant-difficulty yardstick -----
+    eval_pairs: list[tuple] = []
+    if eval_ckpt:
+        blob = torch.load(eval_ckpt, map_location=device, weights_only=False)
+        policy.load_state_dict(blob["model"])
+        policy.eval()
+        prng = np.random.default_rng(123)
+        want = int(arg("--pairs", 40))
+        while len(eval_pairs) < want:
+            s = anchors[int(prng.integers(len(anchors)))]
+            sv = vecs[s.anchor_id]
+            gaps = np.array([np.linalg.norm(vecs[a.anchor_id] - sv)
+                             for a in anchors])
+            ok = np.where((gaps >= tau_arrive + 0.2) & (gaps <= 3.0))[0]
+            if len(ok):
+                eval_pairs.append((s, anchors[int(prng.choice(ok))]))
+        log(f"EVAL mode: {eval_ckpt}, {len(eval_pairs)} fixed pairs")
+    eval_queue = list(range(len(eval_pairs)))
+    eval_results: list[dict] = []
+    eval_live: dict[int, int] = {}   # env index -> pair index
 
     class Ep:
         __slots__ = ("phase", "state", "settle", "start_id", "goal_id",
@@ -197,13 +221,26 @@ def main(argv: list[str]) -> int:
 
     def begin(ep: Ep, index: int) -> None:
         nonlocal episodes
-        start = anchors[int(rng.integers(len(anchors)))]
-        sv = vecs[start.anchor_id]
-        gaps = np.array([np.linalg.norm(vecs[a.anchor_id] - sv)
-                         for a in anchors])
-        ok = np.where((gaps >= band[0]) & (gaps <= band[1]))[0]
-        goal = anchors[int(rng.choice(ok))] if len(ok) else \
-            anchors[int(rng.integers(len(anchors)))]
+        if eval_ckpt:
+            if not eval_queue:
+                ep.phase = "IDLE"
+                return
+            pair = eval_queue.pop(0)
+            start, goal = eval_pairs[pair]
+            eval_live[index] = pair
+            if pair < film:
+                (out / "frames" / f"p{pair:02d}").mkdir(parents=True,
+                                                        exist_ok=True)
+                Image.fromarray(frames96[goal.anchor_id]).save(
+                    out / "frames" / f"p{pair:02d}" / "goal.png")
+        else:
+            start = anchors[int(rng.integers(len(anchors)))]
+            sv = vecs[start.anchor_id]
+            gaps = np.array([np.linalg.norm(vecs[a.anchor_id] - sv)
+                             for a in anchors])
+            ok = np.where((gaps >= band[0]) & (gaps <= band[1]))[0]
+            goal = anchors[int(rng.choice(ok))] if len(ok) else \
+                anchors[int(rng.integers(len(anchors)))]
         pool.restore_slot(index, archive.payload(start))
         ep.phase = "PLAY"
         ep.settle = True
@@ -221,17 +258,23 @@ def main(argv: list[str]) -> int:
         recent.append(1 if arrived else 0)
         if len(recent) > 40:
             recent.pop(0)
-        # hindsight: the goal actually reached was every future frame
+        if eval_ckpt:
+            pair = eval_live.pop(index, -1)
+            eval_results.append({"pair": pair, "arrived": bool(arrived),
+                                 "steps": ep.t})
+            begin(ep, index)
+            return
+        # HINDSIGHT, dense: every step is a lesson about reaching some
+        # future frame. The first smoke kept 4 tuples per episode and
+        # threw the rest of the experience away -- the efficiency bug.
         n = len(ep.traj)
         if n >= 2:
-            for _ in range(min(4, n - 1)):
-                t0 = int(rng.integers(0, n - 1))
-                t1 = int(rng.integers(t0 + 1, n))
+            for t0 in range(n - 1):
+                t1 = int(rng.integers(t0 + 1, min(n, t0 + 81)))
                 buffer.append((ep.traj[t0][0], ep.traj[t1][0],
-                               ep.traj[t0 + 1][1] if t0 + 1 < n
-                               else ep.traj[t0][1]))
+                               ep.traj[t0 + 1][1]))
             if arrived:
-                for t0 in range(max(0, n - 40), n - 1):
+                for t0 in range(max(0, n - 60), n - 1):
                     buffer.append((ep.traj[t0][0], ep.goal_img,
                                    ep.traj[t0 + 1][1]))
         del buffer[:-BUF_CAP]
@@ -239,7 +282,7 @@ def main(argv: list[str]) -> int:
 
     def train(steps: int, batch: int = 128) -> float:
         nonlocal train_steps
-        if len(buffer) < batch:
+        if eval_ckpt or len(buffer) < batch:
             return float("nan")
         losses = []
         for _ in range(steps):
@@ -289,7 +332,8 @@ def main(argv: list[str]) -> int:
             for i, ep in enumerate(eps):
                 if ep.phase == "RESET":
                     actions.append(scripts[i].act(ep.state))
-                elif ep.settle or ep.obs is None:
+                elif (ep.phase != "PLAY" or ep.settle
+                        or ep.obs is None):
                     actions.append(NEUTRAL)
                 else:
                     bi = ready.index(i)
@@ -308,6 +352,8 @@ def main(argv: list[str]) -> int:
                 if not has_frame or parsed is None:
                     continue
                 ep.state = adapter.read(Ring2Sample.from_telem_v1(parsed))
+                if ep.phase == "IDLE":
+                    continue
                 if ep.phase == "RESET":
                     if scripts[i].done and not scripts[i].failed:
                         begin(ep, i)
@@ -322,6 +368,10 @@ def main(argv: list[str]) -> int:
                 if act_rows[i] is not None:
                     ep.traj.append((ep.obs, act_rows[i]))
                     ep.t += 1
+                    if eval_ckpt and eval_live.get(i, film) < film:
+                        Image.fromarray(result.pixels).save(
+                            out / "frames" / f"p{eval_live[i]:02d}" /
+                            f"f{ep.t:04d}.jpg", quality=90)
                 # ARRIVAL: the agent's own eyes, the archive's own test
                 gap = float(np.linalg.norm(
                     vec_of(ep.obs, params) - vecs[ep.goal_id]))
@@ -329,17 +379,20 @@ def main(argv: list[str]) -> int:
                     finish(ep, i, arrived=True)
                 elif ep.t >= horizon or not ep.state.alive:
                     finish(ep, i, arrived=False)
+            if eval_ckpt and not eval_queue and not eval_live:
+                log("eval pairs exhausted")
+                break
             # interleave training with collection
-            if len(buffer) >= 2000:
+            if len(buffer) >= 512:
                 train(2)
             now = time.time()
             if now - last_report > 30:
                 last_report = now
                 rate = (sum(recent) / len(recent)) if recent else 0.0
-                if rate > 0.5 and band[1] < 10.0:
-                    band[1] += 0.5
-                elif rate < 0.15 and band[1] > 2.5:
-                    band[1] -= 0.5
+                if rate > 0.3 and band[1] < 10.0:
+                    band[1] += 0.4
+                elif rate < 0.08 and band[1] > 2.0:
+                    band[1] -= 0.25
                 row = {"wall_s": round(now - started, 1),
                        "episodes": episodes, "arrivals": arrivals,
                        "recent_success": round(rate, 3),
@@ -348,15 +401,36 @@ def main(argv: list[str]) -> int:
                 metrics.write(json.dumps(row) + "\n")
                 metrics.flush()
                 log(" ".join(f"{k}={v}" for k, v in row.items()))
-                torch.save({"model": policy.state_dict(),
-                            "heads": HEAD_SIZES, "train_steps": train_steps},
-                           out / "policy-latest.pt")
+                if not eval_ckpt:
+                    blob = {"model": policy.state_dict(),
+                            "heads": HEAD_SIZES, "train_steps": train_steps}
+                    torch.save(blob, out / "policy-latest.pt")
+                    stamp_every = 600.0
+                    if now - started >= getattr(main, "_next_stamp",
+                                                stamp_every):
+                        main._next_stamp = (now - started) + stamp_every
+                        torch.save(blob,
+                                   out / f"policy-{train_steps:07d}.pt")
     finally:
         metrics.close()
         try:
             pool.close()
         except Exception as error:
             log(f"pool close: {error}")
+    if eval_ckpt:
+        done_pairs = [r for r in eval_results if r["pair"] >= 0]
+        rate = (sum(1 for r in done_pairs if r["arrived"])
+                / max(1, len(done_pairs)))
+        report = {"checkpoint": eval_ckpt, "pairs": len(done_pairs),
+                  "success_rate": round(rate, 3),
+                  "median_steps_when_arrived": (int(np.median(
+                      [r["steps"] for r in done_pairs if r["arrived"]]))
+                      if any(r["arrived"] for r in done_pairs) else None),
+                  "results": done_pairs}
+        (out / "eval.json").write_text(json.dumps(report, indent=1),
+                                       encoding="ascii")
+        log(f"EVAL: {report['pairs']} pairs, "
+            f"success {report['success_rate']}")
     log(f"done: {episodes} episodes, {arrivals} arrivals, "
         f"{train_steps} train steps")
     return 0
