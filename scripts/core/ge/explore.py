@@ -188,6 +188,7 @@ def main(argv: list[str]) -> int:
 
     hold_max = int(arg("--hold-max", 13))
     bias_weight = float(arg("--bias-weight", 2.0))
+    recency_pool = int(arg("--recency-pool", 100))
     # full-deflection stick categories, from the controller spec's own
     # encoding (0 = neutral, then 1 + direction*3 + magnitude, 3 = max):
     # a traversal prior over the CONTROLLER, not over any game
@@ -255,7 +256,8 @@ def main(argv: list[str]) -> int:
                 minted=np.array(inst.minted, dtype=np.int64),
                 died=np.bool_(died))
         inst.rollouts += 1
-        anchor = archive.select(rng, bias_weight=bias_weight)
+        anchor = archive.select(rng, bias_weight=bias_weight,
+                                recency_pool=recency_pool)
         pool.restore_slot(inst.index, archive.payload(anchor))
         inst.anchor_id = anchor.anchor_id
         inst.segment = []
