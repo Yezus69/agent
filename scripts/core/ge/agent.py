@@ -432,6 +432,14 @@ def main(argv: list[str]) -> int:
         net.init_from_bc(init, device)
         log(f"trunk initialised from {init}")
     optim = torch.optim.Adam(net.parameters(), lr=5e-5)
+    # the KL anchor: a frozen copy of the initialisation. An entropy
+    # bonus stops binding once softmax saturates (its gradient vanishes
+    # exactly when it is needed); KL to a living reference never does.
+    ref = Net().to(device)
+    ref.load_state_dict(net.state_dict())
+    ref.eval()
+    for p in ref.parameters():
+        p.requires_grad_(False)
 
     config = Config()
     adapter = load_adapter(config.game)
@@ -717,6 +725,8 @@ def main(argv: list[str]) -> int:
                 rets = torch.tensor([f[2] for f in flat],
                                     dtype=torch.float32, device=device)
                 logits, values = net(x)
+                with torch.no_grad():
+                    ref_logits, _ = ref(x)
                 # RAW clipped advantages -- std-normalization amplified
                 # zero-signal batches into pure sharpening pressure and
                 # collapsed entropy twice (0.47 -> 0.09 in four minutes).
@@ -730,15 +740,20 @@ def main(argv: list[str]) -> int:
                 adv = adv - adv.mean()
                 pg = 0.0
                 ent = 0.0
+                kl = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
                     if name == "Start":
                         continue
                     dist = torch.distributions.Categorical(
                         logits=logits[name])
+                    rdist = torch.distributions.Categorical(
+                        logits=ref_logits[name])
                     pg = pg - (dist.log_prob(acts[:, hi]) * adv).mean()
                     ent = ent + dist.entropy().mean()
+                    kl = kl + torch.distributions.kl_divergence(
+                        rdist, dist).mean()
                 vloss = F.smooth_l1_loss(values, rets)
-                loss = pg + 0.25 * vloss - 0.08 * ent
+                loss = pg + 0.25 * vloss - 0.08 * ent + 0.05 * kl
                 ent_window.append(float(ent.item()) / 5.0)
                 del ent_window[:-50]
                 optim.zero_grad()
