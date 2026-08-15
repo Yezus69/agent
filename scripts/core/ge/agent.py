@@ -488,6 +488,7 @@ def main(argv: list[str]) -> int:
     reward_window: list[float] = []
     updates = 0
     losses = []
+    ent_window: list[float] = []
 
     film_dir = out / "film"
     if film:
@@ -659,10 +660,13 @@ def main(argv: list[str]) -> int:
                                 _, bv = net(torch.from_numpy(
                                     b4[None]).permute(0, 3, 1, 2)
                                     .float().to(device))
-                            boot = float(bv[0])
+                            # a diverging value must not feed itself
+                            # through the bootstrap (measured: value
+                            # ran to -22 on returns bounded by 2.6)
+                            boot = float(np.clip(float(bv[0]), -5.0, 5.0))
                         G = boot
                         for (o4s, acts_s, r_s) in reversed(seq[i]):
-                            G = r_s + GAMMA * G
+                            G = float(np.clip(r_s + GAMMA * G, -5.0, 5.0))
                             train_batch.append((o4s, acts_s, G))
                         seq[i] = []
                 if film and i == 0 and phase[i] == "PLAY":
@@ -715,7 +719,9 @@ def main(argv: list[str]) -> int:
                     pg = pg - (dist.log_prob(acts[:, hi]) * adv).mean()
                     ent = ent + dist.entropy().mean()
                 vloss = F.smooth_l1_loss(values, rets)
-                loss = pg + 0.25 * vloss - 0.02 * ent
+                loss = pg + 0.25 * vloss - 0.05 * ent
+                ent_window.append(float(ent.item()) / 5.0)
+                del ent_window[:-50]
                 optim.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), 5.0)
@@ -739,6 +745,8 @@ def main(argv: list[str]) -> int:
                        "rebox_rate": (round(system2.rebox_hits
                                             / max(1, system2.rebox_tries),
                                             3)),
+                       "ent": (round(float(np.mean(ent_window)), 3)
+                               if ent_window else None),
                        "loss": (round(float(np.mean(losses[-50:])), 3)
                                 if losses else None)}
                 metrics.write(json.dumps(row) + "\n")
