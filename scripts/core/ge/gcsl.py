@@ -52,9 +52,11 @@ from sm64rl.env.process_factory import BootLineageLedger
 from sm64rl.env.telemetry import parse_telem_v1
 
 from ge.archive import Archive
+from ge.babble import Babble
 from ge.bc import HEAD_ORDER, HEAD_SIZES, PolicyNet
 from ge.cells import CellParams, _pool
-from ge.explore import HEADS, NEUTRAL, Tap, action_from_indices, obs_small
+from ge.explore import (HEADS, NEUTRAL, NEUTRAL_IDX, Tap,
+                        action_from_indices, obs_small)
 
 
 def log(message: str) -> None:
@@ -145,7 +147,13 @@ def main(argv: list[str]) -> int:
     log(f"{len(anchors)} anchors as starts/goals")
 
     policy = GoalPolicyNet().to(device)
-    if init:
+    resume_policy = arg("--resume-policy")
+    if resume_policy:
+        blob = torch.load(resume_policy, map_location=device,
+                          weights_only=False)
+        policy.load_state_dict(blob["model"])
+        log(f"resumed policy from {resume_policy}")
+    elif init:
         policy.init_from_bc(init, device)
         log(f"initialised from {init}")
     optim = torch.optim.Adam(policy.parameters(), lr=1e-4)
@@ -197,7 +205,7 @@ def main(argv: list[str]) -> int:
 
     class Ep:
         __slots__ = ("phase", "state", "settle", "start_id", "goal_id",
-                     "goal_img", "obs", "traj", "t")
+                     "goal_img", "obs", "traj", "t", "use_babble")
 
         def __init__(self) -> None:
             self.phase = "RESET"
@@ -209,8 +217,12 @@ def main(argv: list[str]) -> int:
             self.obs = None
             self.traj: list[tuple] = []   # (obs96, action_row)
             self.t = 0
+            self.use_babble = False
 
     eps = [Ep() for _ in range(n_envs)]
+    babbles = [Babble(HEADS, NEUTRAL_IDX, {"Start"},
+                      np.random.default_rng(seed * 733 + i), hold_max=26)
+               for i in range(n_envs)]
     buffer: list[tuple] = []   # (obs, goal_img, action_row)
     BUF_CAP = 120_000
     episodes = 0
@@ -249,6 +261,11 @@ def main(argv: list[str]) -> int:
         ep.goal_img = frames96[goal.anchor_id]
         ep.traj = []
         ep.t = 0
+        # a diversity floor on the data stream: some episodes explore
+        # with babble, so self-imitation can never eat its own tail
+        ep.use_babble = (not eval_ckpt) and rng.random() < 0.2
+        if ep.use_babble:
+            babbles[index].start_burst(20)
         episodes += 1
 
     def finish(ep: Ep, index: int, arrived: bool) -> None:
@@ -301,6 +318,11 @@ def main(argv: list[str]) -> int:
                 if name == "Start":
                     continue
                 loss = loss + F.cross_entropy(logits[name], act[:, hi])
+                # entropy floor: an hour of pure self-imitation measurably
+                # collapsed the action distribution (stick 1.12 -> 0.58
+                # nats, A-press 0.31 -> 0.07) and arrivals died with it
+                p = torch.softmax(logits[name], -1)
+                loss = loss + 0.03 * (p * torch.log(p + 1e-9)).sum(-1).mean()
             optim.zero_grad()
             loss.backward()
             optim.step()
@@ -320,7 +342,7 @@ def main(argv: list[str]) -> int:
             act_rows = [None] * n_envs
             ready = [i for i, ep in enumerate(eps)
                      if ep.phase == "PLAY" and not ep.settle
-                     and ep.obs is not None]
+                     and ep.obs is not None and not ep.use_babble]
             if ready:
                 obs_t = torch.from_numpy(np.stack(
                     [eps[i].obs for i in ready])).permute(0, 3, 1, 2) \
@@ -335,6 +357,10 @@ def main(argv: list[str]) -> int:
                 elif (ep.phase != "PLAY" or ep.settle
                         or ep.obs is None):
                     actions.append(NEUTRAL)
+                elif ep.use_babble:
+                    row = babbles[i].next()
+                    act_rows[i] = [row[h] for h in HEADS]
+                    actions.append(action_from_indices(row))
                 else:
                     bi = ready.index(i)
                     row = {name: int(picks[name][bi]) for name in picks}
