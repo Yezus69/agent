@@ -1699,6 +1699,35 @@ session's first number, `recent_success` in its metrics.jsonl. Tuning
 note: the curriculum band opened at [1.5, 2.5] view-units and arrivals
 were rare -- start nearer.
 
+### THE 2-HOUR GCSL RUN: a null, a cured collapse, and the law that explains it (2026-08-15)
+
+The owner's mandate: improve the learner, then one 2-hour training run.
+Pre-run fix validated by smoke: dense per-step hindsight (4 -> ~90
+tuples/episode, 22x measured). The run: hour one pure self-imitation,
+hour two warm-started with the mid-run cure.
+
+- **THE VERDICT IS A NULL.** Fixed-pair eval (40 identical start->goal
+  pairs, horizon 150): init 0/40, hour-one 0/40, hour-two 0/40.
+  Collection-time arrival rates 2-3.4% throughout. No measurable
+  goal-reaching was learned in 2 hours by this recipe. Reported as
+  found.
+- **THE COLLAPSE WAS REAL, MEASURED, AND CURED.** One hour of pure
+  self-imitation halved stick entropy (1.12 -> 0.58 nats) and collapsed
+  the jump button to 0.07; arrivals froze for 12 minutes. An entropy
+  floor (0.03) plus a 20% babble diversity mix re-inflated the
+  distribution (stick back to 0.97 within ~8k steps) and arrivals
+  resumed. SELF-IMITATION WITHOUT AN ENTROPY FLOOR EATS ITS OWN TAIL --
+  now a measured law of this stack, not a textbook warning.
+- **THE LIKELY ROOT CAUSE IS THIS FILE'S OLDEST LAW.** Arrival demanded
+  matching a single goal FRAME within tau -- a VIEW match. Pose
+  domination means an agent standing at the goal's position with the
+  camera swung gets no credit, so the effective task was "reproduce
+  this exact camera", far harder than "reach this place", and the
+  2-3% base rate says exactly that. The recorded fix (2026-08-12
+  visual-reach ruling) is a goal DECK -- multiple views of one place --
+  and the archive's cells already cluster views for free. That is the
+  first change for the next attempt, ahead of any budget increase.
+
 ## Operational traps (binding; each cost hours)
 
 - The SM64 title screen ANIMATES: velocity-band in-world detection is
