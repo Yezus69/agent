@@ -722,6 +722,12 @@ def main(argv: list[str]) -> int:
                 # collapsed entropy twice (0.47 -> 0.09 in four minutes).
                 # A silent batch must produce a silent gradient.
                 adv = torch.clamp((rets - values).detach(), -3.0, 3.0)
+                # CENTERED, never std-scaled: a lagging pessimistic value
+                # made every silent step read better-than-expected
+                # (+0.87 measured), self-reinforcing sampled habits.
+                # Centering zeroes the silent majority; std-scaling is
+                # the noise amplifier buried two runs ago.
+                adv = adv - adv.mean()
                 pg = 0.0
                 ent = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
@@ -732,7 +738,7 @@ def main(argv: list[str]) -> int:
                     pg = pg - (dist.log_prob(acts[:, hi]) * adv).mean()
                     ent = ent + dist.entropy().mean()
                 vloss = F.smooth_l1_loss(values, rets)
-                loss = pg + 0.25 * vloss - 0.05 * ent
+                loss = pg + 0.25 * vloss - 0.08 * ent
                 ent_window.append(float(ent.item()) / 5.0)
                 del ent_window[:-50]
                 optim.zero_grad()
