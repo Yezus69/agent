@@ -558,11 +558,13 @@ def main(argv: list[str]) -> int:
                             logits=logits[name][bi]).sample())
                     row["Start"] = 0
                     row["C"] = 0
+                    own = True
                     with slots[i].lock:
                         s_int = slots[i].intent
                     if (s_int is not None and s_int.fresh()
                             and rng.random() < 0.5):
                         row["stick"] = servo_stick(s_int.box)
+                        own = False   # scaffolding acted, not the policy
                     elif (s_int is None or time.time() - s_int.boxed_at
                             > 4.0) and rng.random() < 0.75:
                         # DELIBERATION AS BEHAVIOR: no live intent means
@@ -570,10 +572,11 @@ def main(argv: list[str]) -> int:
                         # while "searching" outran every bind (measured:
                         # the world changes ~450 units per call).
                         row["stick"] = 0
+                        own = False
                     actions[i] = action_from_indices(row)
                     acts_taken[i] = (act_input[bi],
                                      [row[h] for h in HEAD_ORDER],
-                                     float(value[bi]))
+                                     float(value[bi]), own)
             controls = [ControllerState.from_factored_action(a.as_dict())
                         for a in actions]
             results = pool.step(controls)
@@ -643,8 +646,8 @@ def main(argv: list[str]) -> int:
                 elif leg_t[i] >= leg_len:
                     done = True
                 if i in acts_taken:
-                    o4, act_row, value = acts_taken[i]
-                    seq[i].append((o4, act_row, reward))
+                    o4, act_row, value, own = acts_taken[i]
+                    seq[i].append((o4, act_row, reward, own))
                     reward_window.append(reward)
                     if done or len(seq[i]) >= N_STEP:
                         # n-step returns, bootstrapped from the value of
@@ -665,9 +668,16 @@ def main(argv: list[str]) -> int:
                             # ran to -22 on returns bounded by 2.6)
                             boot = float(np.clip(float(bv[0]), -5.0, 5.0))
                         G = boot
-                        for (o4s, acts_s, r_s) in reversed(seq[i]):
+                        for (o4s, acts_s, r_s, own_s) in reversed(seq[i]):
                             G = float(np.clip(r_s + GAMMA * G, -5.0, 5.0))
-                            train_batch.append((o4s, acts_s, G))
+                            # rewards flow through every step; the
+                            # GRADIENT only touches the policy's OWN
+                            # choices -- training log-probs on servo or
+                            # stand-look overrides taught the net to BE
+                            # the overrides, and entropy died of it
+                            # three runs straight
+                            if own_s:
+                                train_batch.append((o4s, acts_s, G))
                         seq[i] = []
                 if film and i == 0 and phase[i] == "PLAY":
                     image = Image.fromarray(result.pixels).convert("RGB")
