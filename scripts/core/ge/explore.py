@@ -289,7 +289,9 @@ def main(argv: list[str]) -> int:
                 elif inst.settle:
                     actions.append(NEUTRAL)
                 else:
-                    row = inst.babble.next()
+                    momentum = (len(inst.new_flags) >= 6
+                                and sum(inst.new_flags[-6:]) >= 4)
+                    row = inst.babble.next(momentum=momentum)
                     actions.append(action_from_indices(row))
                     inst.segment.append([row[h] for h in HEADS])
                     inst.acted = True

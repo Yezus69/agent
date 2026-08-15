@@ -35,10 +35,15 @@ class Babble:
         self.current: dict[str, int] = dict(neutral)
         self.hold: dict[str, int] = {name: 0 for name in heads}
 
-    def next(self) -> dict[str, int]:
+    def next(self, momentum: bool = False) -> dict[str, int]:
+        """One decision's head values. With `momentum`, wide heads keep
+        their current value (novelty is flowing; do not turn)."""
+
         for name, size in self.heads.items():
             if name in self.masked:
                 self.current[name] = self.neutral[name]
+                continue
+            if momentum and size > 2:
                 continue
             self.hold[name] -= 1
             if self.hold[name] > 0:
