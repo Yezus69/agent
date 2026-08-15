@@ -31,7 +31,7 @@ sys.path.insert(0, str(REPO / "scripts" / "core"))
 
 from PIL import Image, ImageDraw
 
-from rl.goalsetter import BOX_TEMPLATE, consensus_box, parse_box
+from ge.boxes import BOX_TEMPLATE, consensus_box, parse_box
 
 NAME_TEMPLATE = (
     "This is a screenshot from a video game. Name up to three distinct "

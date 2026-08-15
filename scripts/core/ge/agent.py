@@ -48,7 +48,7 @@ from PIL import Image, ImageDraw
 
 from rl.adapter import GameState, load_adapter
 from rl.config import Config
-from rl.goalsetter import BOX_TEMPLATE, consensus_box, parse_box
+from ge.boxes import BOX_TEMPLATE, parse_box
 from rl.ring2 import Ring2Sample
 from sm64rl.env.env_pool import ControllerState
 from sm64rl.env.eval_process_factory import (

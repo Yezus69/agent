@@ -132,15 +132,83 @@ class Sm64Adapter:
         return f"level{level}"
 
 
+class MenuPolicy:
+    """Deterministic menu escape (moved here 2026-08-15 from the
+    retired director module; this is game-UI plumbing and belongs with
+    the game). Defect lineage, recorded 2026-08-08: v1's rotating
+    nudges pinned the cursor in corners; v2/v3's own logs measured the
+    REAL mechanics -- the hand cursor is free-moving, PERSISTS on
+    release, is edge-bounded, and full deflection crosses the screen in
+    well under 20 ticks, so v3's 12-tick click-holds rammed it into the
+    top edge above the clickable grid. v4: per cycle, tap START (title
+    -> UI), PIN the cursor into the top-left corner (NW full 12 ticks
+    -- edge-bounded, position known), walk it back down-right a SHORT
+    cycling k = 1 + (cyc % 6) ticks (sweeping the unknown cursor
+    speed), release (persists), click A, dwell."""
+
+    TAP = 3
+    D1 = 15            # dwell after START
+    PIN = 12           # NW full: corner-pin (edge-bounded)
+    SETTLE = 2         # release; cursor persists
+    D2 = 25            # dwell after the click
+    N_SWEEP = 6
+
+    def __init__(self):
+        self.i = 0
+        self.cyc = 0
+        self.phase = 0
+        self.presses = 0
+        self.verified = 0
+
+    def _k(self) -> int:
+        return 1 + (self.cyc % self.N_SWEEP)
+
+    def action(self) -> tuple[int, bool, bool]:
+        """-> (stick_index, press_a, press_start) for this tick."""
+        k = self._k()
+        b_start = self.TAP
+        b_d1 = b_start + self.D1
+        b_pin = b_d1 + self.PIN
+        b_sweep = b_pin + k
+        b_settle = b_sweep + self.SETTLE
+        b_a = b_settle + self.TAP
+        b_end = b_a + self.D2
+        p = self.phase
+        self.phase += 1
+        self.i += 1
+        if self.phase >= b_end:
+            self.phase = 0
+            self.cyc += 1
+        if p < b_start:
+            return 0, False, True                 # START tap
+        if p < b_d1:
+            return 0, False, False
+        if p < b_pin:
+            return 1 + 3 * 3 + 2, False, False    # NW full: pin
+        if p < b_sweep:
+            return 1 + 7 * 3 + 2, False, False    # SE full: k ticks
+        if p < b_settle:
+            return 0, False, False
+        if p < b_a:
+            return 0, True, False                 # A click
+        return 0, False, False
+
+    def press_boundary(self) -> bool:
+        """True on the tick a press begins (for gap bookkeeping)."""
+        p = self.phase - 1
+        k = self._k()
+        return p == 0 or \
+            p == self.TAP + self.D1 + self.PIN + k + self.SETTLE
+
+
 class Sm64ResetScript:
     """Deterministic power-on -> standing-in-world driver. PLUMBING.
 
-    Donor code, per architecture v3 §4: director.MenuPolicy v4 (the
-    START / pin-cursor / A-click press pattern whose defect lineage is
-    recorded in that class's docstring), the fixed-prologue babble
-    escape, and the reprologue guard. Boot and menus are reset plumbing,
-    not agent competence -- v2 spent a program making them a measured
-    skill, and that ends here.
+    Donor code: MenuPolicy v4 above (the START / pin-cursor / A-click
+    press pattern whose defect lineage is recorded in its docstring),
+    the fixed-prologue babble escape, and the reprologue guard. Boot
+    and menus are reset plumbing, not agent competence -- v2 spent a
+    program making them a measured skill, and that ends here.
 
     The one thing v3 changes is the STOP condition. v2 had to decide
     "am I in the world?" from pixels, which the animating title screen
@@ -155,7 +223,6 @@ class Sm64ResetScript:
     """
 
     def __init__(self, config: object, seed: int = 0) -> None:
-        from director import MenuPolicy
         from harness import ArmBBabble
 
         self.menu_budget = int(config.reset_menu_budget_ticks)

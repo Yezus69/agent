@@ -16,7 +16,7 @@ from __future__ import annotations
 import threading
 import time
 
-from rl.bridge import VoteClient, _says_yes  # noqa: F401  (fraction voting)
+from ge.boxes import VoteClient
 
 
 class FrontierBiaser(threading.Thread):

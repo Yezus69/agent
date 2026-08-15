@@ -206,7 +206,7 @@ def main(argv: list[str]) -> int:
 
     biaser = None
     if prompts_path:
-        from rl.bridge import VoteClient
+        from ge.boxes import VoteClient
         from vlm import LlamaVLM
         from ge.biaser import FrontierBiaser
         prompts = json.loads(Path(prompts_path).read_text(encoding="utf-8"))

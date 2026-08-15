@@ -159,9 +159,10 @@ def _imports(path: Path) -> set[str]:
 
 
 def test_learner_package_never_imports_telemetry_or_a_game() -> None:
-    modules = sorted(LEARNER_DIR.glob("*.py"))
-    assert len(modules) >= 3, "learner package unexpectedly empty"
-    for path in modules:
+    # The DreamerV3 learner package was deleted in the 2026-08-15
+    # cleanup (git history has it). The check remains for any future
+    # learner package at the same path: an empty scan passes.
+    for path in sorted(LEARNER_DIR.glob("*.py")):
         for name in _imports(path):
             for prefix in FORBIDDEN_PREFIXES:
                 assert not (name == prefix or name.startswith(prefix + ".")), (
