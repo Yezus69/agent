@@ -34,11 +34,6 @@ incantations that cost hours to learn: NORTHSTAR §3.
   entry lineage on film), BC checkpoints (`bc/bc-t4.pt`), curriculum
   (`curriculum/`), evals and films. The working data of the current
   line.
-- `runs/v3/`, `runs/core/`, `runs/phase1*/`, `runs/phase2/` — prior
-  programs' corpora and artifacts (frames, telemetry, checkpoints).
-  Data, not competence; the old code that produced them is deleted
-  (git history has it). 4.58M in-world decisions of telemetry, 258k
-  with pixel frames, remain usable as data.
 
 ## Discipline
 - Behavior is the scoreboard; report the number you got, including
