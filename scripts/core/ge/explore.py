@@ -269,6 +269,7 @@ def main(argv: list[str]) -> int:
         inst.phase = "PLAY"
         inst.fallback_done = False
         inst.new_flags = []
+        inst.babble.start_burst(30)
         rollout_counter[0] += 1
         inst.rollout_key = rollout_counter[0]
 
@@ -410,6 +411,20 @@ def main(argv: list[str]) -> int:
                             and sum(inst.new_flags) >= 8
                             and inst.anchor_id >= 0):
                         m = dict(m)
+                        m["anchor"] = True
+                        inst.fallback_done = True
+                    # REVISITED-CORRIDOR REPAIR: a region whose cells were
+                    # minted long ago but whose anchoring was refused by
+                    # clearance is otherwise unanchorable forever. Deep in
+                    # a rollout, standing on an OLD cell that is still far
+                    # from every anchor earns one.
+                    elif (not m["new"] and not inst.minted
+                            and not inst.fallback_done
+                            and len(inst.segment) >= 60
+                            and m.get("anchor_gap", 0) >= 2.0
+                            and inst.anchor_id >= 0):
+                        m = dict(m)
+                        m["new"] = True     # treat as anchorable
                         m["anchor"] = True
                         inst.fallback_done = True
                     if (m["new"] and m["anchor"] and inst.anchor_id >= 0

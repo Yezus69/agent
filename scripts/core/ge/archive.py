@@ -141,8 +141,11 @@ class Archive:
             best_d = float(row[best]) if dists.shape[1] else np.inf
             if best_d <= self.tau:
                 self.visits[best] += 1
+                gap = np.inf
+                if self.anchor_cells and dists.shape[1]:
+                    gap = float(np.min(row[self.anchor_cells]))
                 out.append({"cell": best, "new": False, "anchor": False,
-                            "dist": best_d})
+                            "dist": best_d, "anchor_gap": gap})
                 continue
             cell = self._mint_cell(vecs[b])
             anchor_far = len(self.anchors) < self.max_anchors
@@ -152,7 +155,7 @@ class Archive:
                 anchor_far = bool(
                     float(np.min(row[self.anchor_cells])) > self.anchor_tau)
             out.append({"cell": cell, "new": True, "anchor": anchor_far,
-                        "dist": best_d})
+                        "dist": best_d, "anchor_gap": np.inf})
         return out
 
     def _mint_cell(self, vec: np.ndarray) -> int:

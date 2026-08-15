@@ -35,6 +35,21 @@ class Babble:
         self.current: dict[str, int] = dict(neutral)
         self.hold: dict[str, int] = {name: 0 for name in heads}
 
+    def start_burst(self, hold: int = 30) -> None:
+        """Commit to one heading for the first `hold` decisions of a
+        rollout: a restore at a corridor mouth is wasted by an immediate
+        turn, and eight rollouts try eight headings."""
+
+        for name, size in self.heads.items():
+            if name in self.masked or size <= 2:
+                continue
+            prefer = self.preferred.get(name)
+            if prefer:
+                self.current[name] = int(self.rng.choice(prefer))
+            else:
+                self.current[name] = int(self.rng.integers(size))
+            self.hold[name] = int(hold)
+
     def next(self, momentum: bool = False) -> dict[str, int]:
         """One decision's head values. With `momentum`, wide heads keep
         their current value (novelty is flowing; do not turn)."""
