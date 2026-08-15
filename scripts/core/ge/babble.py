@@ -1,0 +1,52 @@
+"""Sticky random exploration over ANY factored action space.
+
+Game-agnostic on purpose: the head names, sizes, neutral values and the
+heads a policy may not vary all come from the action spec and the
+adapter at runtime. Sticky sampling (hold a sampled value for a few
+decisions) is the standard exploration prior for physical games -- a
+fresh IID draw every decision cancels its own movement.
+
+Heuristics, generic by construction:
+- a BINARY head (two values) is a button: mostly neutral, brief presses;
+- a WIDER head (stick direction, magnitude) is a control axis: uniform
+  draws held longer.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+
+
+class Babble:
+    def __init__(self, heads: dict[str, int], neutral: dict[str, int],
+                 masked: set[str], rng: np.random.Generator,
+                 press_p: float = 0.25) -> None:
+        self.heads = dict(heads)
+        self.neutral = dict(neutral)
+        self.masked = set(masked)
+        self.rng = rng
+        self.press_p = float(press_p)
+        self.current: dict[str, int] = dict(neutral)
+        self.hold: dict[str, int] = {name: 0 for name in heads}
+
+    def next(self) -> dict[str, int]:
+        for name, size in self.heads.items():
+            if name in self.masked:
+                self.current[name] = self.neutral[name]
+                continue
+            self.hold[name] -= 1
+            if self.hold[name] > 0:
+                continue
+            if size <= 2:
+                if self.rng.random() < self.press_p:
+                    choices = [v for v in range(size)
+                               if v != self.neutral[name]]
+                    self.current[name] = int(self.rng.choice(choices))
+                    self.hold[name] = int(self.rng.integers(2, 7))
+                else:
+                    self.current[name] = self.neutral[name]
+                    self.hold[name] = int(self.rng.integers(2, 10))
+            else:
+                self.current[name] = int(self.rng.integers(size))
+                self.hold[name] = int(self.rng.integers(4, 13))
+        return dict(self.current)
