@@ -108,7 +108,7 @@ class Instance:
     __slots__ = ("index", "phase", "script", "babble", "anchor_id", "segment",
                  "new_cells", "settle", "state", "rollouts", "generation",
                  "obs_log", "pos_log", "scene_log", "minted", "last_anchor_at",
-                 "acted", "rollout_key", "fallback_done")
+                 "acted", "rollout_key", "fallback_done", "new_flags")
 
     def __init__(self, index: int, script, babble: Babble) -> None:
         self.index = index
@@ -130,6 +130,7 @@ class Instance:
         self.acted = False
         self.rollout_key = -1
         self.fallback_done = False
+        self.new_flags: list[int] = []
 
 
 def main(argv: list[str]) -> int:
@@ -267,6 +268,7 @@ def main(argv: list[str]) -> int:
         inst.settle = True
         inst.phase = "PLAY"
         inst.fallback_done = False
+        inst.new_flags = []
         rollout_counter[0] += 1
         inst.rollout_key = rollout_counter[0]
 
@@ -386,18 +388,24 @@ def main(argv: list[str]) -> int:
                 vecs = np.stack([row[2] for row in match_rows])
                 outcomes = archive.match(vecs)
                 for (inst, frame, vec), m in zip(match_rows, outcomes):
+                    inst.new_flags.append(1 if m["new"] else 0)
+                    if len(inst.new_flags) > 20:
+                        inst.new_flags.pop(0)
                     if m["new"]:
                         inst.new_cells += 1
                     # COMPRESSED-FRONTIER FALLBACK: view-space distance
                     # shrinks on a radial approach to a landmark (the
                     # view only zooms), so a corridor toward one can be
                     # entirely inside existing anchors' clearance while
-                    # being genuinely new ground. A long rollout still
-                    # minting new CELLS with no anchor yet earns one.
+                    # being genuinely new ground. A rollout on a fresh
+                    # new-cell STREAK with no anchor yet earns one NOW --
+                    # corridors flanked by absorbers (water, pits) end
+                    # attempts in a few seconds, so waiting for a long
+                    # segment anchors nothing.
                     if (m["new"] and not m["anchor"]
                             and not inst.minted and not inst.fallback_done
-                            and len(inst.segment) >= 150
-                            and inst.new_cells >= 25
+                            and len(inst.segment) >= 25
+                            and sum(inst.new_flags) >= 8
                             and inst.anchor_id >= 0):
                         m = dict(m)
                         m["anchor"] = True
