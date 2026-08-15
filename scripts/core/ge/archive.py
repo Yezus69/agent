@@ -220,10 +220,19 @@ class Archive:
             w[i] = ((0.05 + a.yield_ema) / np.sqrt(1.0 + a.chosen)
                     * (1.0 + bias_weight * a.bias)
                     * (recency_boost if i >= newest else 1.0))
-        w /= w.sum()
         # a floor of uniform choice keeps every anchor reachable
-        if rng.random() < 0.1:
+        roll = rng.random()
+        if roll < 0.1:
             return self.anchors[int(rng.integers(n))]
+        if roll < 0.6 and n > 64:
+            # ELITE DRAW: half of all expansions go to the top-64 by
+            # weight. In a large archive the frontier's few high-weight
+            # anchors otherwise get diluted to a draw every quarter hour,
+            # and a ratchet that is rarely attempted rarely advances.
+            elite = np.argpartition(w, -64)[-64:]
+            we = w[elite] / w[elite].sum()
+            return self.anchors[int(rng.choice(elite, p=we))]
+        w = w / w.sum()
         return self.anchors[int(rng.choice(n, p=w))]
 
     def report_expansion(self, anchor: Anchor, new_cells: int) -> None:
