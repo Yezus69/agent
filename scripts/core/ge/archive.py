@@ -224,6 +224,18 @@ class Archive:
         roll = rng.random()
         if roll < 0.1:
             return self.anchors[int(rng.integers(n))]
+        if roll < 0.25 and n > 32:
+            # BIAS-ELITE: the reasoner's yes/no bindings pick states
+            # worth RETURNING to, and those picks must not age out
+            # under the flood of fresh anchors. Top-32 by bias, spread
+            # by how little each has been milked.
+            by_bias = sorted(range(n), key=lambda i: -self.anchors[i].bias)
+            elite = [i for i in by_bias[:32] if self.anchors[i].bias > 0]
+            if elite:
+                we = np.array([1.0 / np.sqrt(1.0 + self.anchors[i].chosen)
+                               for i in elite])
+                we /= we.sum()
+                return self.anchors[int(rng.choice(elite, p=we))]
         if roll < 0.6 and n > 64:
             # ELITE DRAW: half of all expansions go to the top-64 by
             # weight. In a large archive the frontier's few high-weight
