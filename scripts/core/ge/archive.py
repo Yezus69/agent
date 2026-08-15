@@ -229,7 +229,8 @@ class Archive:
             # worth RETURNING to, and those picks must not age out
             # under the flood of fresh anchors. Top-32 by bias, spread
             # by how little each has been milked.
-            by_bias = sorted(range(n), key=lambda i: -self.anchors[i].bias)
+            by_bias = sorted(range(n), key=lambda i: (
+                -self.anchors[i].bias, self.anchors[i].chosen))
             elite = [i for i in by_bias[:32] if self.anchors[i].bias > 0]
             if elite:
                 we = np.array([1.0 / np.sqrt(1.0 + self.anchors[i].chosen)
