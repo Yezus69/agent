@@ -108,7 +108,7 @@ class Instance:
     __slots__ = ("index", "phase", "script", "babble", "anchor_id", "segment",
                  "new_cells", "settle", "state", "rollouts", "generation",
                  "obs_log", "pos_log", "scene_log", "minted", "last_anchor_at",
-                 "acted", "rollout_key")
+                 "acted", "rollout_key", "fallback_done")
 
     def __init__(self, index: int, script, babble: Babble) -> None:
         self.index = index
@@ -129,6 +129,7 @@ class Instance:
         self.last_anchor_at = -10**9
         self.acted = False
         self.rollout_key = -1
+        self.fallback_done = False
 
 
 def main(argv: list[str]) -> int:
@@ -265,6 +266,7 @@ def main(argv: list[str]) -> int:
         inst.last_anchor_at = -10**9
         inst.settle = True
         inst.phase = "PLAY"
+        inst.fallback_done = False
         rollout_counter[0] += 1
         inst.rollout_key = rollout_counter[0]
 
@@ -386,6 +388,20 @@ def main(argv: list[str]) -> int:
                 for (inst, frame, vec), m in zip(match_rows, outcomes):
                     if m["new"]:
                         inst.new_cells += 1
+                    # COMPRESSED-FRONTIER FALLBACK: view-space distance
+                    # shrinks on a radial approach to a landmark (the
+                    # view only zooms), so a corridor toward one can be
+                    # entirely inside existing anchors' clearance while
+                    # being genuinely new ground. A long rollout still
+                    # minting new CELLS with no anchor yet earns one.
+                    if (m["new"] and not m["anchor"]
+                            and not inst.minted and not inst.fallback_done
+                            and len(inst.segment) >= 150
+                            and inst.new_cells >= 25
+                            and inst.anchor_id >= 0):
+                        m = dict(m)
+                        m["anchor"] = True
+                        inst.fallback_done = True
                     if (m["new"] and m["anchor"] and inst.anchor_id >= 0
                             and len(inst.segment) - inst.last_anchor_at
                             >= anchor_gap):
