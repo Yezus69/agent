@@ -44,6 +44,7 @@ RING2_CONSUMERS = frozenset({
     "practice_logger",     # rl.practice: metrics written to runs/
     "reset_script",        # rl.games.*: power-on -> in-world plumbing
     "substrate_probe",     # rl.m0: substrate measurement
+    "showcase",            # rl.showcase: captions beside recorded frames
 })
 
 

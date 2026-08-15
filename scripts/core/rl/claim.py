@@ -710,13 +710,20 @@ class Arm:
 
 def run_cycle(config: Config, adapter, arm: Arm, instruments, n_envs: int,
               root: Path, boot_prefix: str,
-              deck: GoalDeck | None = None, judge=None) -> tuple:
+              deck: GoalDeck | None = None, judge=None,
+              frames_dir: Path | None = None) -> tuple:
     """One pool of genuine power-on lineages, one claim episode each."""
 
     env = VecEnv(config, adapter, root=root, n_envs=n_envs,
                  episode_source="single",
                  max_episode_ticks=int(config.claim_episode_max_ticks),
                  seed=config.seed)
+    if frames_dir is not None:
+        # Evaluator-side record of what the run looked like, one native
+        # frame per PLAY decision. The policy's inputs are unchanged.
+        from PIL import Image
+        for index in range(n_envs):
+            (frames_dir / f"e{index:02d}").mkdir(parents=True, exist_ok=True)
     scores = [BootScore(f"{boot_prefix}s{i}", arm.name) for i in range(n_envs)]
     course = (None if deck is None else ClaimGoalCourse(
         deck, n_envs, hold_ticks=int(config.claim_goal_hold_ticks),
@@ -751,6 +758,12 @@ def run_cycle(config: Config, adapter, arm: Arm, instruments, n_envs: int,
                 if "reset_report" in batch.info[index]:
                     score.reset_ticks = batch.info[index]["reset_report"].get(
                         "ticks")
+            if frames_dir is not None:
+                for index, ticks, frame, _ in pending:
+                    if frame is not None:
+                        Image.fromarray(frame).save(
+                            frames_dir / f"e{index:02d}" / f"f{ticks:05d}.jpg",
+                            quality=90)
             if instruments is not None and instruments.available and pending:
                 for index, (stars, deaths) in instruments.update(
                         pending).items():
@@ -887,6 +900,8 @@ def main(argv: list[str]) -> int:
     out_dir = config.run_dir / "claims"
     out_dir.mkdir(parents=True, exist_ok=True)
     scratch = out_dir / f"pools-{stamp}"
+    frames_root = (out_dir / f"frames-{arm.name}-{stamp}"
+                   if "--frames" in argv else None)
 
     rows: list[dict] = []
     goal_reports: list[dict] = []
@@ -898,7 +913,9 @@ def main(argv: list[str]) -> int:
         cycle_rows, goal_report = run_cycle(
             config, adapter, arm, instruments, want,
             scratch / f"c{cycle:03d}", f"claim-{stamp}-c{cycle:02d}",
-            deck=deck)
+            deck=deck,
+            frames_dir=(None if frames_root is None
+                        else frames_root / f"c{cycle:03d}"))
         for row in cycle_rows:
             log(f"  {row['boot_id']}: world={row['reached_world']} "
                 f"ticks={row['play_ticks']} stars+={row['stars_gained']} "
