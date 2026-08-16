@@ -237,7 +237,11 @@ def main(argv: list[str]) -> int:
 
     traj_dir = out / "traj"
     traj_dir.mkdir(exist_ok=True)
-    rollout_counter = [0]
+    # resume numbering PAST existing files: a fresh counter silently
+    # overwrites earlier sessions' discovery segments (found 2026-08-16
+    # after a resumed block replaced r1..r660)
+    existing = sorted(traj_dir.glob("r*.npz"))
+    rollout_counter = [int(existing[-1].stem[1:]) + 1 if existing else 0]
 
     def end_rollout(inst: Instance, died: bool) -> None:
         nonlocal rollouts, deaths
