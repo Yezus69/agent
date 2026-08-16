@@ -1676,6 +1676,8 @@ def main(argv: list[str]) -> int:
         system2.stop_flag = True
         if verifier is not None:
             verifier.stop_flag = True
+        time.sleep(1.5)   # let in-flight VLM threads finish their last
+        # event write before the files close under them
         lessons_file.close()
         events.close()
         metrics.close()
