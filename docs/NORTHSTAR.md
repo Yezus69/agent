@@ -343,7 +343,9 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   957 film-min): 6.2% of all time in >=15s unchanged-view stretches
   (126, max 132s) and 81% hallucinated targets (29/36 hand-scored)
   locked in for minutes. After the cures: ZERO >=15s stretches on
-  clean smokes (max 8.4s) and wrong target names die in ~5s (box-call
+  clean smokes (max 8.4s); over star4's full 697 film-min, 1.0%
+  stuck / 18 stretches / max 61.6s — a 6x reduction held for three
+  unattended hours. Wrong target names die in ~5s (box-call
   verifier, validated 35/36 vs hand labels, zero false-visibles).
   Instruments: `ge/filmstats.py` (+ golden test) and the verifier.
 - **THE SYSTEMS ARE FUSED.** System 2's GO/JUMP/GRAB is now net INPUT
