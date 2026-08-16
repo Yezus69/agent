@@ -59,7 +59,7 @@ from sm64rl.env.telemetry import parse_telem_v1
 from ge.archive import Archive
 from ge.babble import Babble
 from ge.bc import HEAD_SIZES, PolicyNet
-from ge.cells import CellParams
+from ge.cells import CellParams, cell_key
 from ge.explore import (HEADS, NEUTRAL, NEUTRAL_IDX, Tap,
                         action_from_indices, frame_vec, jpg_bytes,
                         obs_small)
@@ -166,7 +166,9 @@ class Slot:
                  "strip", "pending_name", "last_coach", "coach_text",
                  "coach_until", "arrival_credit", "follow_box",
                  "follow_until", "target", "go_dir", "go_at", "jump_left",
-                 "grab_left", "follow_dir", "status_note", "lock")
+                 "grab_left", "follow_dir", "status_note",
+                 "unstick_until", "unstick_dir", "blackout_at",
+                 "scene_changed_at", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -189,7 +191,11 @@ class Slot:
         self.grab_left = 0            # B presses still owed on GRAB
         self.follow_dir: int | None = None
         self.status_note = ""         # world events for the conversation
-        self.lock = threading.Lock()  # beat longer so portals get ENTERED
+        self.unstick_until = 0.0      # machine unstick reflex: a stall
+        self.unstick_dir = 0          # past ignored STUCK notes buys
+        self.blackout_at = 0.0        # last dark-frame (warp) moment:
+        self.scene_changed_at = 0.0   # transits count as arrival proof
+        self.lock = threading.Lock()  # a short scripted back-and-turn
 
 
 class System2(threading.Thread):
@@ -215,6 +221,7 @@ class System2(threading.Thread):
                           for i in range(len(slots))] if drive else [])
         self.lessons: list[str] = []  # run-level negative/positive notes
         self.calls = 0
+        self.arr_unverified = 0
         self.rebox_hits = 0
         self.rebox_tries = 0
         self._rr = 0                  # rotating scan origin: a fixed
@@ -300,18 +307,37 @@ class System2(threading.Thread):
                 name = new_target or target
                 with slot.lock:
                     # a name pays ONCE per leg: six credits in 25 s on
-                    # one door (measured 22:25) is the arrival farm
+                    # one door (measured 22:25) is the arrival farm.
+                    # And a name pays only if the verifier SAW it
+                    # recently: an arrival on a hallucinated target
+                    # would teach both systems a lie.
                     fresh_name = name not in slot.history
+                    now_r = time.time()
+                    # arrival evidence, any of: the verifier SAW the
+                    # named thing seconds ago; the screen blacked out
+                    # (a door/warp transit, filmed being wrongly denied
+                    # 2026-08-16); or the scene id changed (a course or
+                    # room entry -- the strongest evidence there is)
+                    verified = ((slot.intent is not None
+                                 and slot.intent.name == name
+                                 and now_r - slot.intent.boxed_at <= 6.0)
+                                or now_r - slot.blackout_at <= 4.0
+                                or now_r - slot.scene_changed_at <= 4.0)
                     slot.history.append(name)
-                    if fresh_name:
+                    if fresh_name and verified:
                         slot.arrival_credit = name
                     slot.follow_dir = stick if stick else None
                     slot.follow_until = time.time() + 2.5
                     slot.target = None
+                    slot.intent = None
                     slot.go_at = 0.0
-                if fresh_name:
+                if fresh_name and verified:
                     self.lessons.append(f"reached {name}")
                     self._event(env=i, event="arrival", name=name)
+                elif fresh_name:
+                    self.arr_unverified += 1
+                    self._event(env=i, event="arrival-unverified",
+                                name=name)
         except Exception as error:
             self.log(f"system2: {error}")
             time.sleep(1.0)
@@ -494,6 +520,109 @@ class System2(threading.Thread):
                 time.sleep(1.0)
 
 
+class Verifier(threading.Thread):
+    """A TARGET IS EARNED BY WHAT IS VISIBLE. One box draw per check on
+    the driver's current target, round-robin over envs on a dedicated
+    server slot (pinned conversations keep their KV). A hit is fresh
+    geometry -- it becomes the slot's Intent, lighting the policy's mask
+    channel and the film. Two consecutive NONEs kill the target and
+    tell the driver what its own eyes said, so a wrong belief dies in
+    seconds instead of surviving minutes (L-35). Instrument validated
+    against hand-labeled film 2026-08-16: 35/36 agreement, zero
+    false-visibles; the yes/no bind confirmed hallucinations and was
+    rejected (29/36)."""
+
+    EVERY = 2.5
+    STRIKES = 2
+
+    def __init__(self, slots: list, events, server_slot: int,
+                 log=log) -> None:
+        super().__init__(daemon=True)
+        from vlm import LlamaVLM
+        self.vlm = LlamaVLM(thinking=False)
+        self.slots = slots
+        self.events = events
+        self.server_slot = server_slot
+        self.log = log
+        self.calls = 0
+        self.hits = 0
+        self.vetoes = 0
+        self._rr = 0
+        self._last = [0.0] * len(slots)
+        self._miss: list[tuple[str, int] | None] = [None] * len(slots)
+        self.stop_flag = False
+
+    def _event(self, **row) -> None:
+        self.events.write(json.dumps({"t": time.time(), **row}) + "\n")
+        self.events.flush()
+
+    def run(self) -> None:
+        while not self.stop_flag:
+            now = time.time()
+            task_i = None
+            self._rr = (self._rr + 1) % len(self.slots)
+            for k in range(len(self.slots)):
+                i = (self._rr + k) % len(self.slots)
+                s = self.slots[i]
+                with s.lock:
+                    ready = (s.frame is not None and s.target
+                             and now - self._last[i] >= self.EVERY)
+                if ready:
+                    task_i = i
+                    break
+            if task_i is None:
+                time.sleep(0.05)
+                continue
+            i = task_i
+            self._last[i] = now
+            slot = self.slots[i]
+            with slot.lock:
+                frame = None if slot.frame is None else slot.frame.copy()
+                target = slot.target
+            if frame is None or not target:
+                continue
+            try:
+                box = parse_box(self.vlm._generate(
+                    [frame], BOX_TEMPLATE.format(statement=target), 24,
+                    salt=f"v{i}-{time.time_ns()}",
+                    slot_id=self.server_slot))
+                self.calls += 1
+                if box is not None and \
+                        (box[2]-box[0]) * (box[3]-box[1]) > 0.92:
+                    box = None            # full-frame box is a non-answer
+                with slot.lock:
+                    if slot.target != target:
+                        continue          # the driver moved on mid-call
+                    if box is not None:
+                        self.hits += 1
+                        self._miss[i] = None
+                        slot.intent = Intent(target, box)
+                        continue
+                    prev = self._miss[i]
+                    misses = prev[1] + 1 if prev and prev[0] == target else 1
+                    self._miss[i] = (target, misses)
+                    if misses < self.STRIKES:
+                        continue
+                    self._miss[i] = None
+                    slot.target = None
+                    slot.intent = None
+                    slot.go_at = 0.0      # stand and look, then re-pick
+                    if not slot.status_note:
+                        slot.status_note = (
+                            f"TARGET CHECK: '{target}' was looked for "
+                            "on screen twice and not found. If you ARE "
+                            "looking at it right now, name it again "
+                            "MORE SPECIFICALLY (color + kind, like "
+                            "'red staircase'). Otherwise it is not "
+                            "visible - drop it and pick something you "
+                            "can clearly see.")
+                self.vetoes += 1
+                self._event(env=i, event="veto", name=target)
+            except Exception as error:
+                self.log(f"verifier: {error}")
+                time.sleep(1.0)
+
+
 GO_DIRS = {"right": 0, "forward-right": 1, "forward": 2, "forward-left": 3,
            "left": 4, "back-left": 5, "back": 6, "back-right": 7}
 _GO = re.compile(r"GO:\s*([a-z\-]+)", re.IGNORECASE)
@@ -671,9 +800,13 @@ def main(argv: list[str]) -> int:
     slots = [Slot() for _ in range(n_envs)]
     system2 = System2(slots, events, name_next=name_next,
                       coach=coach_prompt, drive=drive_prompt)
+    verifier = None
     if drive_mode:
         log("DRIVE mode: Gemma steers the controller directly")
         (out / "plan.txt").write_text(drive_prompt, encoding="utf-8")
+        # the verifier owns server slot n_envs: run the server with
+        # --parallel (envs + 1) so conversations keep their pinned KV
+        verifier = Verifier(slots, events, server_slot=n_envs)
 
     phase = ["RESET"] * n_envs
     states = [GameState.invalid(n_counters=1, n_channels=3)
@@ -687,6 +820,33 @@ def main(argv: list[str]) -> int:
     eps_babble = [False] * n_envs
     fresh_hits = [0, 0]               # (fresh decisions, play decisions)
     fresh_env = [[0, 0] for _ in range(n_envs)]
+
+    # SPATIAL MEMORY, pixels-only. A sliding view-anchor per env times
+    # how long the view has stayed inside cell tolerance (the wall-hug
+    # detector: the self3 film showed minutes of unchanged view with no
+    # part of the system aware of it). A per-leg map of the archive's
+    # own cell keys marks circling back, annotated with the agent's own
+    # arrival names. Both speak to the driver through STATUS lines --
+    # the machine reports what the pixels already said; it feeds no
+    # gameplay truth (L-39).
+    view_anchor = [None] * n_envs
+    view_since = [0.0] * n_envs
+    stuck_last_note = [0.0] * n_envs
+    leg_cells: list[dict] = [dict() for _ in range(n_envs)]
+    leg_marks: list[dict] = [dict() for _ in range(n_envs)]
+    stuck_tau = 1.35                  # L-1: between noise floor and walk
+    stuck_events = 0
+    revisit_events = 0
+    # THE GIVE-UP RULE: pursue-time accrues only on frames whose view
+    # cell was ALREADY seen this leg -- the archive's novelty currency.
+    # A climb that keeps finding new ground never accrues; bonking a
+    # locked door, bashing a slope, or circling a moat accrues to the
+    # cap and the target is abandoned for the leg (filmed 2026-08-16:
+    # 48 s hammering one star-locked door, twice told no by the game).
+    tgt_norep: list[dict] = [dict() for _ in range(n_envs)]
+    leg_giveup: list[set] = [set() for _ in range(n_envs)]
+    last_obs_t = [0.0] * n_envs
+    giveups = 0
 
     # ARRIVAL-IMITATION: the learner trains only on pursuit trails that
     # ended in an arrival -- the one learning rule that improved a
@@ -736,6 +896,14 @@ def main(argv: list[str]) -> int:
         leg_t[i] = 0
         phi_prev[i] = 0.0
         phi_time[i] = 0.0
+        view_anchor[i] = None
+        view_since[i] = 0.0
+        stuck_last_note[i] = 0.0
+        leg_cells[i] = dict()
+        leg_marks[i] = dict()
+        tgt_norep[i] = dict()
+        leg_giveup[i] = set()
+        last_obs_t[i] = 0.0
         leg_started[i] = time.time()
         eps_babble[i] = rng.random() < 0.1
         if eps_babble[i]:
@@ -754,6 +922,8 @@ def main(argv: list[str]) -> int:
             slots[i].jump_left = 0
             slots[i].grab_left = 0
             slots[i].follow_dir = None
+            slots[i].unstick_until = 0.0
+            slots[i].unstick_dir = 0
             slots[i].status_note = ("NEW LEG: Mario was moved to a "
                                     "different saved starting position; "
                                     "re-orient from the screenshot.")
@@ -761,6 +931,8 @@ def main(argv: list[str]) -> int:
     log(f"fleet up: {n_envs} envs; System 2 armed")
     pool.start()
     system2.start()
+    if verifier is not None:
+        verifier.start()
     started = time.time()
     last_report = time.time()
     try:
@@ -811,8 +983,13 @@ def main(argv: list[str]) -> int:
                         j_left = slots[i].jump_left
                         b_left = slots[i].grab_left
                         f_dir = slots[i].follow_dir
+                        u_until = slots[i].unstick_until
+                        u_dir = slots[i].unstick_dir
                     now_a = time.time()
-                    if drive_mode:
+                    if drive_mode and now_a < u_until:
+                        row["stick"] = u_dir
+                        own = False
+                    elif drive_mode:
                         if j_left > 0:
                             # owed presses land on EVERY decision: a
                             # door press at contact is not probabilistic
@@ -903,6 +1080,7 @@ def main(argv: list[str]) -> int:
                     if key not in leg_scenes[i]:
                         leg_scenes[i].add(key)
                         with slots[i].lock:
+                            slots[i].scene_changed_at = time.time()
                             slots[i].status_note = (
                                 "SCENE CHANGED: Mario has entered a "
                                 "different area.")
@@ -936,6 +1114,115 @@ def main(argv: list[str]) -> int:
                         slots[i].strip.append(np.asarray(small))
                         del slots[i].strip[:-3]
                 leg_t[i] += 1
+                # -- spatial memory (pixels only) -----------------------
+                vec = frame_vec(result.pixels, cell_params)
+                if view_anchor[i] is None or \
+                        float(np.linalg.norm(vec - view_anchor[i])) \
+                        > stuck_tau:
+                    view_anchor[i] = vec
+                    view_since[i] = now_t
+                    stuck_last_note[i] = 0.0
+                stuck_s = now_t - view_since[i]
+                if stuck_s >= 6.0 and now_t - stuck_last_note[i] >= 6.0:
+                    stuck_last_note[i] = now_t
+                    stuck_events += 1
+                    with slots[i].lock:
+                        if not slots[i].status_note:
+                            slots[i].status_note = (
+                                "STUCK: the view has not changed for "
+                                f"{int(stuck_s)} seconds - Mario is "
+                                "blocked by a wall or obstacle, or "
+                                "standing idle. This approach is not "
+                                "working: GO: back away first, then turn "
+                                "and pick a target you can actually see.")
+                    events.write(json.dumps(
+                        {"t": now_t, "env": i, "event": "stuck",
+                         "s": round(stuck_s, 1)}) + "\n")
+                    events.flush()
+                if stuck_s >= 9.0:
+                    # an ignored note buys a REFLEX: the driver kept
+                    # pushing at an unchanged view (walls and uniform
+                    # slopes survive both the veto -- they ARE visible
+                    # -- and polite advice), so the machine backs Mario
+                    # off and turns him, the same family of repair as
+                    # the explorer's streak-triggered bursts. Scripted
+                    # steps are not policy choices (own=False).
+                    with slots[i].lock:
+                        if slots[i].unstick_until < now_t:
+                            slots[i].unstick_until = now_t + 1.8
+                            slots[i].unstick_dir = int(
+                                rng.choice([18, 24]))  # back-left/right
+                    view_anchor[i] = None
+                    view_since[i] = now_t
+                    stuck_last_note[i] = 0.0
+                    events.write(json.dumps(
+                        {"t": now_t, "env": i, "event": "unstick"}) + "\n")
+                    events.flush()
+                cur_key = cell_key(result.pixels, cell_params)
+                seen_at = leg_cells[i].get(cur_key)
+                leg_cells[i][cur_key] = now_t
+                if seen_at is not None and now_t - seen_at > 25.0 \
+                        and stuck_s < 6.0:
+                    revisit_events += 1
+                    mark = leg_marks[i].get(cur_key)
+                    with slots[i].lock:
+                        if not slots[i].status_note:
+                            slots[i].status_note = (
+                                "MAP: this view matches a place Mario "
+                                "already visited this leg"
+                                + (f" (near '{mark}', already reached)"
+                                   if mark else "")
+                                + " - he has circled back. Choose a "
+                                "different direction or target.")
+                    events.write(json.dumps(
+                        {"t": now_t, "env": i, "event": "revisit",
+                         "gap": round(now_t - seen_at, 1)}) + "\n")
+                    events.flush()
+                # warp transits black the screen out: remember when
+                if float(result.pixels.mean()) < 12.0:
+                    with slots[i].lock:
+                        slots[i].blackout_at = now_t
+                # the give-up rule (no-novelty pursuit cap)
+                dt_obs = (min(0.5, now_t - last_obs_t[i])
+                          if last_obs_t[i] else 0.0)
+                last_obs_t[i] = now_t
+                with slots[i].lock:
+                    cur_tgt = slots[i].target
+                if cur_tgt:
+                    if cur_tgt in leg_giveup[i]:
+                        with slots[i].lock:
+                            if slots[i].target == cur_tgt:
+                                slots[i].target = None
+                                slots[i].intent = None
+                                slots[i].go_at = 0.0
+                                if not slots[i].status_note:
+                                    slots[i].status_note = (
+                                        f"'{cur_tgt}' was abandoned "
+                                        "this leg and stays abandoned. "
+                                        "Pick a DIFFERENT target.")
+                    elif seen_at is not None:
+                        s_no = tgt_norep[i].get(cur_tgt, 0.0) + dt_obs
+                        tgt_norep[i][cur_tgt] = s_no
+                        if s_no >= 20.0:
+                            leg_giveup[i].add(cur_tgt)
+                            giveups += 1
+                            with slots[i].lock:
+                                slots[i].target = None
+                                slots[i].intent = None
+                                slots[i].go_at = 0.0
+                                slots[i].status_note = (
+                                    f"GIVE UP: '{cur_tgt}' was pursued "
+                                    f"for {int(s_no)}s over ground "
+                                    "already covered, with no arrival. "
+                                    "It is not working from here this "
+                                    "leg. Turn around, leave this spot, "
+                                    "and pick a DIFFERENT kind of "
+                                    "target.")
+                            events.write(json.dumps(
+                                {"t": now_t, "env": i, "event": "giveup",
+                                 "name": cur_tgt,
+                                 "s": round(s_no, 1)}) + "\n")
+                            events.flush()
                 # reward: the named thing grows and centers -- but ONLY
                 # on FRESH geometry. A stale box is not a location, and
                 # paying on it was the film's 5-second lie.
@@ -960,6 +1247,9 @@ def main(argv: list[str]) -> int:
                     reward += 2.0
                     phi_prev[i] = 0.0
                     phi_time[i] = 0.0
+                    leg_marks[i][cur_key] = credit   # the self-made map:
+                    # the agent's own name for a place it verifiably
+                    # reached, keyed by the view's cell
                     # harvest the successful trail for imitation
                     train_batch.extend(seq[i][-60:])
                     seq[i] = []
@@ -984,6 +1274,12 @@ def main(argv: list[str]) -> int:
                         with slots[i].lock:
                             f_tgt = slots[i].target
                             f_gat = slots[i].go_at
+                            f_int = slots[i].intent
+                        if f_int is not None and f_int.fresh(3.5):
+                            w, h = image.size
+                            b = f_int.box
+                            draw.rectangle([b[0]*w, b[1]*h, b[2]*w, b[3]*h],
+                                           outline="#33ff66", width=2)
                         if f_tgt:
                             draw.text((6, 6), f"target: {f_tgt[:36]}",
                                       fill="#ffff33")
@@ -1001,6 +1297,9 @@ def main(argv: list[str]) -> int:
                                   fill="#ffff33")
                     else:
                         draw.text((6, 6), "searching...", fill="#aaaaaa")
+                    if stuck_s >= 6.0:
+                        draw.text((6, 34), f"STUCK {int(stuck_s)}s",
+                                  fill="#ff3333")
                     with slots[i].lock:
                         ctext = (slots[i].coach_text
                                  if now_t < slots[i].coach_until else "")
@@ -1102,6 +1401,14 @@ def main(argv: list[str]) -> int:
                        "reward_mean": round(rmean, 4),
                        "s2_calls": system2.calls, "updates": updates,
                        "neg_updates": neg_updates,
+                       "stuck_ev": stuck_events,
+                       "revisits": revisit_events,
+                       "giveups": giveups,
+                       "vetoes": (verifier.vetoes if verifier else 0),
+                       "ver_rate": (round(verifier.hits
+                                          / max(1, verifier.calls), 3)
+                                    if verifier else None),
+                       "arr_unver": system2.arr_unverified,
                        "fresh_frac": (round(fresh_hits[0]
                                             / max(1, fresh_hits[1]), 3)),
                        "fresh_by_env": [round(a / max(1, b), 2)
@@ -1139,6 +1446,8 @@ def main(argv: list[str]) -> int:
                     time.sleep(spare)
     finally:
         system2.stop_flag = True
+        if verifier is not None:
+            verifier.stop_flag = True
         events.close()
         metrics.close()
         if banked:

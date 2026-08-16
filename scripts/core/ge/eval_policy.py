@@ -222,6 +222,18 @@ def main(argv: list[str]) -> int:
         "median_max_displacement": (round(float(np.median(
             [r["max_displacement"] for r in rows
              if r.get("reached_world")])), 1) if rows else None),
+        # the currency that still measures once the frontier moves
+        # indoors: displacement saturates inside rooms and courses
+        # (bc-t5, 2026-08-16), scene changes do not
+        "median_scenes_visited": (round(float(np.median(
+            [len(set(r["scenes_visited"])) for r in rows
+             if r.get("reached_world")])), 1)
+            if any(r.get("reached_world") for r in rows) else None),
+        "scene_change_rate": (round(sum(
+            1 for r in rows
+            if r.get("reached_world")
+            and len(set(r["scenes_visited"])) > 1)
+            / max(1, sum(1 for r in rows if r.get("reached_world"))), 3)),
         "rows": rows,
         "disclosure": "fresh boots, pixels-only policy input; telemetry "
                       "used evaluator-side for scoring only",

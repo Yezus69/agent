@@ -393,7 +393,7 @@ class LlamaVLM(VLM):
 
     def _generate(self, images, prompt: str,
                   max_new_tokens: int | None = None,
-                  salt: str = "") -> str:
+                  salt: str = "", slot_id: int | None = None) -> str:
         import base64
         import io
         import json as _json
@@ -443,6 +443,10 @@ class LlamaVLM(VLM):
             "top_k": 64,
             "chat_template_kwargs": {"enable_thinking": self.thinking},
         }
+        if slot_id is not None:
+            # statless side-calls pin to a dedicated slot so they never
+            # evict a pinned conversation's KV cache
+            payload["id_slot"] = int(slot_id)
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
             data=_json.dumps(payload).encode(),
