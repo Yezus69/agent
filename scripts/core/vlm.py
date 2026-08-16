@@ -275,7 +275,9 @@ class ChatSession:
     """
 
     def __init__(self, base_url: str, slot_id: int, preamble: str,
-                 budget_tokens: int = 12000, timeout: float = 300.0):
+                 budget_tokens: int = 12000, timeout: float = 25.0):
+        # timeout 25s, not 300: a lost turn costs 1.5s of steering; a
+        # hung request used to stall every env's driver for 5 minutes
         self.base_url = base_url.rstrip("/")
         self.slot_id = int(slot_id)
         self.preamble = preamble
@@ -285,6 +287,7 @@ class ChatSession:
         self.approx_tokens = 0
         self.turns = 0
         self.resets = 0
+        self.fails = 0              # consecutive transport failures
         self.last_prompt_n = -1     # tokens actually prefilled last call
         self.last_ms = 0.0
 
@@ -355,8 +358,22 @@ class ChatSession:
             headers={"Content-Type": "application/json"},
         )
         started = _time.perf_counter()
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            data = _json.loads(resp.read())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                data = _json.loads(resp.read())
+        except Exception:
+            # ROLL BACK the un-answered user turn: leaving it made the
+            # transcript non-alternating, poisoning every later call on
+            # this slot (audited 2026-08-16: one failure = one env
+            # undriven for the rest of a run). Three in a row means the
+            # transcript itself may be the problem - drop it.
+            self.messages.pop()
+            self.fails += 1
+            if self.fails >= 3:
+                self.messages = []
+                self.approx_tokens = 0
+            raise
+        self.fails = 0
         self.last_ms = (_time.perf_counter() - started) * 1000.0
         timings = data.get("timings") or {}
         self.last_prompt_n = int(timings.get("prompt_n", -1))
@@ -393,7 +410,8 @@ class LlamaVLM(VLM):
 
     def _generate(self, images, prompt: str,
                   max_new_tokens: int | None = None,
-                  salt: str = "", slot_id: int | None = None) -> str:
+                  salt: str = "", slot_id: int | None = None,
+                  no_cache: bool = False) -> str:
         import base64
         import io
         import json as _json
@@ -407,10 +425,14 @@ class LlamaVLM(VLM):
             # gemma-4 thought channels run long on ambiguous frames;
             # finish_reason=length inside the thought yields empty content.
             max_new_tokens = max(max_new_tokens, 3000)
-        key = self._cache_key(images, prompt, max_new_tokens, salt)
-        cached = _cache_read(key)
-        if cached is not None:
-            return cached
+        key = None
+        if not no_cache:
+            # nonce-salted live calls can never hit: skip the disk cache
+            # entirely (182k orphan files measured before this flag)
+            key = self._cache_key(images, prompt, max_new_tokens, salt)
+            cached = _cache_read(key)
+            if cached is not None:
+                return cached
 
         content = []
         for im in images:
@@ -462,5 +484,6 @@ class LlamaVLM(VLM):
             r"<\|[^>]{0,24}>|<[a-z_]{1,24}\|>|</?s>|<eos>|<end_of_turn>",
             "", reply,
         ).strip()
-        _cache_write(key, prompt, reply)
+        if key is not None:
+            _cache_write(key, prompt, reply)
         return reply

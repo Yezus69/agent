@@ -91,6 +91,21 @@ def log(message: str) -> None:
     print(f"[agent {time.strftime('%H:%M:%S')}] {message}", flush=True)
 
 
+# one lock for every thread that writes the shared jsonl event stream:
+# interleaved TextIO writes from three threads garble the run's primary
+# instrument (audit 2026-08-16)
+EV_LOCK = threading.Lock()
+
+
+def write_event(handle, row: dict) -> None:
+    try:
+        with EV_LOCK:
+            handle.write(json.dumps(row) + "\n")
+            handle.flush()
+    except ValueError:
+        pass    # closed at shutdown; the run is over
+
+
 class Net(nn.Module):
     """BC trunk, 4-channel input (pixels + intent-box mask), FUSED with
     System 2's directive: the command (direction + jump + grab) enters
@@ -200,7 +215,7 @@ class Slot:
                  "follow_until", "target", "go_dir", "go_at", "jump_left",
                  "grab_left", "follow_dir", "status_note",
                  "unstick_until", "unstick_dir", "blackout_at",
-                 "scene_changed_at", "view_age", "lock")
+                 "scene_changed_at", "view_age", "epoch", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -228,6 +243,8 @@ class Slot:
         self.blackout_at = 0.0        # last dark-frame (warp) moment:
         self.scene_changed_at = 0.0   # transits count as arrival proof
         self.view_age = 0.0           # backchannel: seconds the view
+        self.epoch = 0                # leg generation: a VLM reply that
+        # started in a dead leg must not steer or credit the new one
         self.lock = threading.Lock()  # has not changed (System 1 ->
         # System 2, felt every drive turn instead of at 6s escalation)
 
@@ -257,7 +274,7 @@ class System2(threading.Thread):
                  plan_hist=None, reflect_slot: int | None = None) -> None:
         super().__init__(daemon=True)
         from vlm import ChatSession, LlamaVLM
-        self.vlm = LlamaVLM(thinking=False)
+        self.vlm = LlamaVLM(thinking=False, timeout=45.0)
         self.slots = slots
         self.events = events          # append-only jsonl writer
         self.log = log
@@ -275,6 +292,8 @@ class System2(threading.Thread):
         self.reflect_queue: list[str] = []
         self._plan_lock = threading.Lock()
         self._last_reflect = 0.0
+        self._reflecting = False
+        self.last_send_ok = [0.0] * len(slots)   # staleness gauges
         self.drive = (drive.replace("{plan}", plan_text)
                       if drive else None)
         # one persistent conversation per env, pinned to one server slot:
@@ -294,12 +313,63 @@ class System2(threading.Thread):
     COACH_EVERY = 25.0
 
     def _event(self, **row) -> None:
-        self.events.write(json.dumps({"t": time.time(), **row}) + "\n")
-        self.events.flush()
+        write_event(self.events, {"t": time.time(), **row})
+
+    def enqueue_report(self, text: str) -> None:
+        with self._plan_lock:
+            self.reflect_queue.append(text)
+            del self.reflect_queue[:-12]
+
+    def _reflect_once(self) -> None:
+        try:
+            with self._plan_lock:
+                batch, self.reflect_queue = self.reflect_queue[:], []
+                plan_now = self.plan_text
+            reply = (self.vlm._generate(
+                [], self.reflect_template.format(
+                    plan=plan_now, events="\n".join(batch)),
+                260, salt=f"ref-{time.time_ns()}", no_cache=True) or "")
+            reply = reply.strip()
+            # semantic gate, not just length: a truncated or degenerate
+            # reply must not become every session's preamble and the
+            # persistent plan (audit 2026-08-16)
+            ok = (40 <= len(reply) <= 1500 and "\n" in reply
+                  and "CURRENT" in reply.upper()
+                  and any(ch.isdigit() for ch in reply))
+            if not ok:
+                self.reflect_rejects += 1
+                with self._plan_lock:
+                    # the leg reports survive a bad revision
+                    self.reflect_queue = batch + self.reflect_queue
+                    del self.reflect_queue[:-12]
+                return
+            with self._plan_lock:
+                self.plan_text = reply
+                self.plan_version += 1
+                self.reflections += 1
+                preamble = self.drive_template.replace("{plan}", reply)
+                for sess in self.sessions:
+                    sess.preamble = preamble
+            if self.plan_path is not None:
+                self.plan_path.write_text(reply, encoding="utf-8")
+            if self.plan_hist is not None:
+                with open(self.plan_hist, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(
+                        {"t": time.time(), "v": self.plan_version,
+                         "text": reply}) + "\n")
+            self._event(event="reflect", v=self.plan_version)
+            self.log(f"plan v{self.plan_version}: "
+                     f"{reply.splitlines()[0][:70]}")
+        except Exception as error:
+            self.log(f"strategist: {error}")
+        finally:
+            self._reflecting = False
 
     ARRIVE_AREA = 0.10
 
     DRIVE_REFRESH = 1.5
+
+    REFLECT_EVERY = 45.0
 
     def _drive_cycle(self) -> None:
         """GEMMA DRIVES, WITH MEMORY: each env holds a persistent
@@ -312,44 +382,14 @@ class System2(threading.Thread):
 
         now = time.time()
         # THE STRATEGIST: after legs end, fold what happened back into
-        # the plan. The document is the agent's persistent strategy --
-        # revised by its own experience, surviving runs and sessions.
-        if self.reflect_queue and now - self._last_reflect > 15.0:
+        # the plan. Runs on its OWN thread -- a 260-token generation
+        # inline here stalled every env's steering (audit 2026-08-16).
+        if self.reflect_queue and now - self._last_reflect \
+                > self.REFLECT_EVERY and not self._reflecting:
             self._last_reflect = now
-            with self._plan_lock:
-                batch, self.reflect_queue = self.reflect_queue[:], []
-            try:
-                reply = (self.vlm._generate(
-                    [], self.reflect_template.format(
-                        plan=self.plan_text, events="\n".join(batch)),
-                    260, salt=f"ref-{time.time_ns()}",
-                    slot_id=self.reflect_slot) or "").strip()
-                if 40 <= len(reply) <= 1500 and "\n" in reply:
-                    with self._plan_lock:
-                        self.plan_text = reply
-                        self.plan_version += 1
-                        self.reflections += 1
-                        preamble = self.drive_template.replace(
-                            "{plan}", reply)
-                        for sess in self.sessions:
-                            sess.preamble = preamble
-                    if self.plan_path is not None:
-                        self.plan_path.write_text(reply,
-                                                  encoding="utf-8")
-                    if self.plan_hist is not None:
-                        with open(self.plan_hist, "a",
-                                  encoding="utf-8") as fh:
-                            fh.write(json.dumps(
-                                {"t": time.time(),
-                                 "v": self.plan_version,
-                                 "text": reply}) + "\n")
-                    self._event(event="reflect", v=self.plan_version)
-                    self.log(f"plan v{self.plan_version}: "
-                             f"{reply.splitlines()[0][:70]}")
-                else:
-                    self.reflect_rejects += 1
-            except Exception as error:
-                self.log(f"strategist: {error}")
+            self._reflecting = True
+            threading.Thread(target=self._reflect_once,
+                             daemon=True).start()
         task_i = None
         self._rr = (self._rr + 1) % len(self.slots)
         order = [(self._rr + k) % len(self.slots)
@@ -370,6 +410,7 @@ class System2(threading.Thread):
             note = slot.status_note
             slot.status_note = ""
             target = slot.target
+            epoch = slot.epoch
         if frame is None:
             return
         sess = self.sessions[i]
@@ -383,6 +424,7 @@ class System2(threading.Thread):
                 status += f" [view unchanged {int(va)}s]"
             reply = sess.send(frame, f"STATUS: {status}", 48) or ""
             self.calls += 1
+            self.last_send_ok[i] = time.time()
             if note and "DIED" in note and target:
                 self.lessons.append(f"Mario died heading to {target}")
             m = _GO.search(reply)
@@ -390,7 +432,15 @@ class System2(threading.Thread):
                 return
             go = m.group(1).lower().strip("-")
             if go != "stop" and go not in GO_DIRS:
-                return
+                # fuzzy salvage: 'forwards' etc. should not discard the
+                # whole reply (TARGET/JUMP ride along with it)
+                cands = [k for k in GO_DIRS if k.startswith(go[:4])]
+                if go[:4] == "stop":
+                    go = "stop"
+                elif len(cands) == 1:
+                    go = cands[0]
+                else:
+                    return
             tm = _TGT.search(reply)
             new_target = (tm.group(1).strip().strip(".")[:60] if tm else "")
             reached = bool(_REACHED.search(reply))
@@ -398,6 +448,10 @@ class System2(threading.Thread):
             grab = bool(_GRAB.search(reply))
             stick = 0 if go == "stop" else go_stick(go)
             with slot.lock:
+                if slot.epoch != epoch:
+                    return    # the leg died mid-call: a reply computed
+                    # from a dead leg's frame must not steer, credit,
+                    # or pollute the new leg (audit 2026-08-16)
                 slot.go_dir = stick
                 slot.go_at = time.time()
                 if jump:
@@ -413,6 +467,8 @@ class System2(threading.Thread):
             if reached and (new_target or target):
                 name = new_target or target
                 with slot.lock:
+                    if slot.epoch != epoch:
+                        return
                     # a name pays ONCE per leg: six credits in 25 s on
                     # one door (measured 22:25) is the arrival farm.
                     # And a name pays only if the verifier SAW it
@@ -421,20 +477,25 @@ class System2(threading.Thread):
                     fresh_name = name not in slot.history
                     now_r = time.time()
                     # arrival evidence, any of: the verifier SAW the
-                    # named thing seconds ago; the screen blacked out
-                    # (a door/warp transit, filmed being wrongly denied
-                    # 2026-08-16); or the scene id changed (a course or
-                    # room entry -- the strongest evidence there is)
-                    verified = ((slot.intent is not None
-                                 and slot.intent.name == name
-                                 and now_r - slot.intent.boxed_at <= 6.0)
+                    # named thing seconds ago (token overlap, not exact
+                    # string -- a rename mid-claim broke equality); the
+                    # screen blacked out (a door/warp transit); or the
+                    # scene id changed (the strongest evidence there is)
+                    seen = (slot.intent is not None
+                            and now_r - slot.intent.boxed_at <= 6.0
+                            and (set(name.lower().split())
+                                 & set(slot.intent.name.lower().split())))
+                    verified = (bool(seen)
                                 or now_r - slot.blackout_at <= 4.0
                                 or now_r - slot.scene_changed_at <= 4.0)
-                    slot.history.append(name)
                     if fresh_name and verified:
+                        # an unverified claim no longer burns the name
+                        # for the leg (audit: one premature claim
+                        # silenced the learning signal for that target)
+                        slot.history.append(name)
                         slot.arrival_credit = name
-                    slot.follow_dir = stick if stick else None
-                    slot.follow_until = time.time() + 2.5
+                        slot.follow_dir = stick if stick else None
+                        slot.follow_until = time.time() + 2.5
                     slot.target = None
                     slot.intent = None
                     slot.go_at = 0.0
@@ -645,16 +706,29 @@ class Verifier(threading.Thread):
     # box veto cannot kill them, and walking at one is the wall-hug
     # (filmed twice, v1 "red object" and v3 "stone wall", both at the
     # course mountain base). The drive prompt forbids them; the
-    # machine enforces the contract at naming time.
-    SURFACES = re.compile(
-        r"\b(wall|walls|floor|ground|ceiling|sky|water|ocean)\b",
-        re.IGNORECASE)
+    # machine enforces the contract at naming time. HEAD NOUN only:
+    # 'painting on the wall' is a painting, not a wall (audit found
+    # the bare word-match vetoing exactly such names).
+    SURFACE_WORDS = {"wall", "walls", "floor", "ground", "ceiling",
+                     "sky", "water", "ocean"}
+    PREPS = {"on", "in", "of", "by", "at", "near", "under", "over",
+             "beside", "behind", "above", "below", "next", "to"}
+
+    @classmethod
+    def is_surface(cls, name: str) -> bool:
+        toks = re.findall(r"[a-z]+", name.lower())
+        head = []
+        for t in toks:
+            if t in cls.PREPS:
+                break
+            head.append(t)
+        return bool(head) and head[-1] in cls.SURFACE_WORDS
 
     def __init__(self, slots: list, events, server_slot: int,
                  log=log) -> None:
         super().__init__(daemon=True)
         from vlm import LlamaVLM
-        self.vlm = LlamaVLM(thinking=False)
+        self.vlm = LlamaVLM(thinking=False, timeout=45.0)
         self.slots = slots
         self.events = events
         self.server_slot = server_slot
@@ -662,17 +736,27 @@ class Verifier(threading.Thread):
         self.calls = 0
         self.hits = 0
         self.vetoes = 0
+        self.last_ok = 0.0            # staleness gauge for the heartbeat
         self._rr = 0
         self._last = [0.0] * len(slots)
         self._miss: list[tuple[str, int] | None] = [None] * len(slots)
         self.stop_flag = False
 
     def _event(self, **row) -> None:
-        self.events.write(json.dumps({"t": time.time(), **row}) + "\n")
-        self.events.flush()
+        write_event(self.events, {"t": time.time(), **row})
 
     def run(self) -> None:
+        # the WHOLE body is guarded: an exception outside the old try
+        # (audit: the surface-veto event write) killed the thread and
+        # silently revived minutes-long wrong-belief pursuit
         while not self.stop_flag:
+            try:
+                self._cycle()
+            except Exception as error:
+                self.log(f"verifier: {error}")
+                time.sleep(1.0)
+
+    def _cycle(self) -> None:
             now = time.time()
             task_i = None
             self._rr = (self._rr + 1) % len(self.slots)
@@ -687,7 +771,7 @@ class Verifier(threading.Thread):
                     break
             if task_i is None:
                 time.sleep(0.05)
-                continue
+                return
             i = task_i
             self._last[i] = now
             slot = self.slots[i]
@@ -695,13 +779,12 @@ class Verifier(threading.Thread):
                 frame = None if slot.frame is None else slot.frame.copy()
                 target = slot.target
             if frame is None or not target:
-                continue
-            if self.SURFACES.search(target):
+                return
+            if self.is_surface(target):
                 with slot.lock:
                     if slot.target == target:
                         slot.target = None
                         slot.intent = None
-                        slot.go_at = 0.0
                         if not slot.status_note:
                             slot.status_note = (
                                 f"TARGET CHECK: '{target}' is a bare "
@@ -712,47 +795,44 @@ class Verifier(threading.Thread):
                 self.vetoes += 1
                 self._event(env=i, event="veto", name=target,
                             reason="surface")
-                continue
-            try:
-                box = parse_box(self.vlm._generate(
-                    [frame], BOX_TEMPLATE.format(statement=target), 24,
-                    salt=f"v{i}-{time.time_ns()}",
-                    slot_id=self.server_slot))
-                self.calls += 1
-                if box is not None and \
-                        (box[2]-box[0]) * (box[3]-box[1]) > 0.92:
-                    box = None            # full-frame box is a non-answer
-                with slot.lock:
-                    if slot.target != target:
-                        continue          # the driver moved on mid-call
-                    if box is not None:
-                        self.hits += 1
-                        self._miss[i] = None
-                        slot.intent = Intent(target, box)
-                        continue
-                    prev = self._miss[i]
-                    misses = prev[1] + 1 if prev and prev[0] == target else 1
-                    self._miss[i] = (target, misses)
-                    if misses < self.STRIKES:
-                        continue
+                return
+            box = parse_box(self.vlm._generate(
+                [frame], BOX_TEMPLATE.format(statement=target), 24,
+                salt=f"v{i}-{time.time_ns()}",
+                slot_id=self.server_slot, no_cache=True))
+            self.calls += 1
+            self.last_ok = time.time()
+            if box is not None and \
+                    (box[2]-box[0]) * (box[3]-box[1]) > 0.92:
+                box = None            # full-frame box is a non-answer
+            with slot.lock:
+                if slot.target != target:
+                    self._miss[i] = None   # stale count must not carry
+                    return    # the driver moved on mid-call
+                if box is not None:
+                    self.hits += 1
                     self._miss[i] = None
-                    slot.target = None
-                    slot.intent = None
-                    slot.go_at = 0.0      # stand and look, then re-pick
-                    if not slot.status_note:
-                        slot.status_note = (
-                            f"TARGET CHECK: '{target}' was looked for "
-                            "on screen twice and not found. If you ARE "
-                            "looking at it right now, name it again "
-                            "MORE SPECIFICALLY (color + kind, like "
-                            "'red staircase'). Otherwise it is not "
-                            "visible - drop it and pick something you "
-                            "can clearly see.")
-                self.vetoes += 1
-                self._event(env=i, event="veto", name=target)
-            except Exception as error:
-                self.log(f"verifier: {error}")
-                time.sleep(1.0)
+                    slot.intent = Intent(target, box)
+                    return
+                prev = self._miss[i]
+                misses = prev[1] + 1 if prev and prev[0] == target else 1
+                self._miss[i] = (target, misses)
+                if misses < self.STRIKES:
+                    return
+                self._miss[i] = None
+                slot.target = None
+                slot.intent = None
+                if not slot.status_note:
+                    slot.status_note = (
+                        f"TARGET CHECK: '{target}' was looked for "
+                        "on screen twice and not found. If you ARE "
+                        "looking at it right now, name it again "
+                        "MORE SPECIFICALLY (color + kind, like "
+                        "'red staircase'). Otherwise it is not "
+                        "visible - drop it and pick something you "
+                        "can clearly see.")
+            self.vetoes += 1
+            self._event(env=i, event="veto", name=target)
 
 
 GO_DIRS = {"right": 0, "forward-right": 1, "forward": 2, "forward-left": 3,
@@ -847,6 +927,11 @@ def main(argv: list[str]) -> int:
         plan_request = loaded.get("plan_request")
         reflect_template = loaded.get("reflect", REFLECT)
     drive_mode = drive_prompt is not None
+    if drive_mode and hz <= 0:
+        # HARMONY IS A RATE MATCH (L-31): an unpaced drive run loses
+        # every bind; refuse the footgun instead of quoting the law
+        hz = 10.0
+        log("drive mode without --hz: forcing 10 Hz pacer (L-31)")
     plan_text = ""
     plan_live = run / "plan-live.md"
     if drive_mode and "{plan}" in drive_prompt:
@@ -1001,6 +1086,7 @@ def main(argv: list[str]) -> int:
         verifier = Verifier(slots, events, server_slot=n_envs)
 
     phase = ["RESET"] * n_envs
+    reset_fails = [0] * n_envs
     states = [GameState.invalid(n_counters=1, n_channels=3)
               for _ in range(n_envs)]
     settle = [False] * n_envs
@@ -1056,6 +1142,8 @@ def main(argv: list[str]) -> int:
     leg_parent = [-1] * n_envs
     leg_scenes: list[set] = [set() for _ in range(n_envs)]
     leg_banks = [0] * n_envs      # novelty banks this leg (capped)
+    base_counter = [-1] * n_envs  # leg-start counter value (restored
+    # savestates carry counters; only EARNED increases fire)
     last_bank_t = [0.0] * n_envs  # spacing, like the explorer's gap
     new_since_bank = [0] * n_envs  # new-cell streak: the currency that
     # still moves when 362k cells blanket the mountain's VIEWS (the
@@ -1066,6 +1154,9 @@ def main(argv: list[str]) -> int:
     last_save = time.time()
     comp_hits = 0                 # policy chose the commanded sector
     comp_total = 0                # decisions with a live direction
+    comp_hits_w = 0               # windowed copies: lifetime ratios
+    comp_total_w = 0              # cannot move late in a 3h run and
+    # would lie to a 15-minute heartbeat (audit 2026-08-16)
     comp_ema = [0.0] * n_envs     # per-env compliance, anneals scaffold
     arrivals = 0
     binds_seen = 0
@@ -1078,9 +1169,15 @@ def main(argv: list[str]) -> int:
     ent_window: list[float] = []
 
     film_dir = out / "film"
+    film_n = [0] * n_envs
     if film:
         film_dir.mkdir(exist_ok=True)
-    film_n = [0] * n_envs
+        for i in range(n_envs):
+            # number past existing frames: a fresh counter overwrites
+            # an earlier session's film (the traj-file lesson, again)
+            old = sorted(film_dir.glob(f"e{i}-f*.jpg"))
+            if old:
+                film_n[i] = int(old[-1].stem.split("-f")[1])
 
     def restart_leg(i: int, reason: str = "start") -> None:
         nonlocal legs
@@ -1092,7 +1189,7 @@ def main(argv: list[str]) -> int:
                 hist = list(slots[i].history)
             scenes_s = ",".join("-".join(map(str, k))
                                 for k in leg_scenes[i])
-            system2.reflect_queue.append(
+            system2.enqueue_report(
                 f"Leg ({dur}s, areas {scenes_s}): reached "
                 f"{', '.join(hist) if hist else 'nothing'}; gave up "
                 f"on {', '.join(leg_giveup[i]) or 'nothing'}; banked "
@@ -1102,9 +1199,14 @@ def main(argv: list[str]) -> int:
         if arrive_scenes and rng.random() < 0.5:
             # AIMED STARTS: start where progress is happening -- the
             # scenes of recent verified arrivals, deepest lineage half.
-            # Random scarcity scattered attempts; pursuit aims them.
+            # Drawn from the LIVE archive so anchors banked seconds ago
+            # (the first entry into a new scene most of all) are
+            # eligible immediately (audit: the cached list hid them
+            # for up to 5 minutes).
             want = arrive_scenes[int(rng.integers(len(arrive_scenes)))]
-            cands = [x for x in anchors if tuple(x.scene_eval) == want]
+            cands = [x for x in archive.anchors
+                     if tuple(x.scene_eval) == want
+                     and len(x.pos_eval) == 3]
             if cands:
                 cands.sort(key=lambda x: x.depth)
                 deep = cands[len(cands) // 2:]
@@ -1118,6 +1220,7 @@ def main(argv: list[str]) -> int:
         leg_parent[i] = a.anchor_id
         leg_scenes[i] = {tuple(a.scene_eval)}
         leg_banks[i] = 0
+        base_counter[i] = -1
         last_bank_t[i] = 0.0
         new_since_bank[i] = 0
         phase[i] = "PLAY"
@@ -1138,6 +1241,7 @@ def main(argv: list[str]) -> int:
         if eps_babble[i]:
             babbles[i].start_burst(15)
         with slots[i].lock:
+            slots[i].epoch += 1   # stale VLM replies die at this line
             slots[i].intent = None
             slots[i].want_bind = True
             slots[i].history = []
@@ -1243,6 +1347,8 @@ def main(argv: list[str]) -> int:
                                        (got - want) % 8) <= 1)
                         comp_hits += int(hit)
                         comp_total += 1
+                        comp_hits_w += int(hit)
+                        comp_total_w += 1
                         comp_ema[i] = 0.98 * comp_ema[i] + 0.02 * float(hit)
                     now_a = time.time()
                     p_follow = max(0.15, 0.6 - 0.5 * comp_ema[i])
@@ -1310,6 +1416,26 @@ def main(argv: list[str]) -> int:
 
             # -- observe, reward, store --------------------------------
             for i, result in enumerate(results):
+                # a crashed emulator comes back as a FRESH BOOT: the
+                # reset script must run again and nothing from the
+                # orphaned lineage may steer, train, or bank (audit
+                # 2026-08-16; explore.py has carried this contract all
+                # along, agent.py never did)
+                if getattr(result, "restarted", False):
+                    log(f"e{i}: process restarted - rebooting via "
+                        "reset script")
+                    phase[i] = "RESET"
+                    scripts[i].reset()
+                    seg_actions[i] = []
+                    seq[i] = []
+                    leg_parent[i] = -1
+                    obs[i] = None
+                    with slots[i].lock:
+                        slots[i].frame = None
+                        slots[i].target = None
+                        slots[i].intent = None
+                        slots[i].go_at = 0.0
+                    continue
                 has_frame = (result.loss_mask == 1.0
                              and result.pixels is not None)
                 parsed = telem.get(i)
@@ -1320,6 +1446,10 @@ def main(argv: list[str]) -> int:
                     if scripts[i].done and not scripts[i].failed:
                         restart_leg(i)
                     elif scripts[i].failed:
+                        reset_fails[i] += 1
+                        if reset_fails[i] % 10 == 1:
+                            log(f"e{i}: reset script FAILED "
+                                f"(attempt {reset_fails[i]}) - retrying")
                         scripts[i].reset()
                     continue
                 if settle[i]:
@@ -1331,7 +1461,14 @@ def main(argv: list[str]) -> int:
                     continue
                 obs[i] = obs_small(result.pixels)
                 st = states[i]
+                if st.valid and st.counters and base_counter[i] < 0:
+                    # BASELINE PER LEG: a restored savestate carries its
+                    # own counter value; only counters EARNED above the
+                    # leg's start may fire (audit: a banked star anchor
+                    # would false-trigger every restore in later runs)
+                    base_counter[i] = int(st.counters[0])
                 if (st.valid and st.counters
+                        and int(st.counters[0]) > max(base_counter[i], 0)
                         and int(st.counters[0]) > peak_counter):
                     peak_counter = int(st.counters[0])
                     log(f"*** PROGRESS COUNTER UP: {peak_counter} "
@@ -1348,7 +1485,10 @@ def main(argv: list[str]) -> int:
                             frame_jpg=jpg_bytes(result.pixels),
                             pos_eval=st.position, scene_eval=st.scene)
                         banked += 1
-                        archive.save_meta()
+                        # save on a worker: a synchronous save_meta was
+                        # measured at 13.8s of frozen fleet (audit)
+                        threading.Thread(target=archive.save_meta,
+                                         daemon=True).start()
                         log(f"*** BANKED counter-up state as anchor "
                             f"a{a_star.anchor_id} ***")
                     # THE GAME'S OWN REWARD IS THE LOUDEST TEACHER:
@@ -1360,13 +1500,12 @@ def main(argv: list[str]) -> int:
                              "increased here",
                              frame_vec(result.pixels, cell_params),
                              st.scene)
-                    system2.reflect_queue.append(
+                    system2.enqueue_report(
                         "THE PROGRESS COUNTER INCREASED - a major "
                         "success; the current objective was achieved.")
-                    events.write(json.dumps(
-                        {"t": time.time(), "env": i, "event": "counter",
-                         "value": peak_counter}) + "\n")
-                    events.flush()
+                    write_event(events, {"t": time.time(), "env": i,
+                                         "event": "counter",
+                                         "value": peak_counter})
                 if st.valid and st.in_world:
                     key = tuple(st.scene)
                     if key not in leg_scenes[i]:
@@ -1432,10 +1571,9 @@ def main(argv: list[str]) -> int:
                                 "standing idle. This approach is not "
                                 "working: GO: back away first, then turn "
                                 "and pick a target you can actually see.")
-                    events.write(json.dumps(
-                        {"t": now_t, "env": i, "event": "stuck",
-                         "s": round(stuck_s, 1)}) + "\n")
-                    events.flush()
+                    write_event(events, {"t": now_t, "env": i,
+                                         "event": "stuck",
+                                         "s": round(stuck_s, 1)})
                 if stuck_s >= 9.0:
                     # an ignored note buys a REFLEX: the driver kept
                     # pushing at an unchanged view (walls and uniform
@@ -1452,9 +1590,8 @@ def main(argv: list[str]) -> int:
                     view_anchor[i] = None
                     view_since[i] = now_t
                     stuck_last_note[i] = 0.0
-                    events.write(json.dumps(
-                        {"t": now_t, "env": i, "event": "unstick"}) + "\n")
-                    events.flush()
+                    write_event(events, {"t": now_t, "env": i,
+                                         "event": "unstick"})
                 cur_key = cell_key(result.pixels, cell_params)
                 seen_at = leg_cells[i].get(cur_key)
                 leg_cells[i][cur_key] = now_t
@@ -1484,15 +1621,31 @@ def main(argv: list[str]) -> int:
                                    if mark else "")
                                 + " - he has circled back. Choose a "
                                 "different direction or target.")
-                    events.write(json.dumps(
-                        {"t": now_t, "env": i, "event": "revisit",
-                         "gap": round(now_t - seen_at, 1)}) + "\n")
-                    events.flush()
+                    write_event(events, {"t": now_t, "env": i,
+                                         "event": "revisit",
+                                         "gap": round(now_t - seen_at, 1)})
                 # warp transits black the screen out: remember when
-                if float(result.pixels.mean()) < 12.0:
+                blackout = float(result.pixels.mean()) < 12.0
+                if blackout:
                     with slots[i].lock:
                         slots[i].blackout_at = now_t
-                # the give-up rule (no-novelty pursuit cap)
+                # archive matching runs ONLY on valid, in-world, live,
+                # non-blackout frames (menus and transitions minted
+                # cells and could bank corrupt savestates - audit
+                # 2026-08-16, same contract explore.py always had),
+                # and stops before the cell store's hard capacity
+                st_ok = bool(st.valid and st.in_world and st.alive
+                             and not getattr(st, "frozen", False)
+                             and not blackout)
+                m_nov = None
+                if st_ok and leg_parent[i] >= 0 \
+                        and archive.n_cells < archive.capacity - 2000:
+                    m_nov = archive.match(vec[None, :])[0]
+                # the give-up rule: pursue-time accrues on frames the
+                # ARCHIVE already knows (tolerant cells), not on exact
+                # key recurrence -- the exact test undercounted the
+                # very circling it was built to catch (audit; the same
+                # L-2 lesson as memory recall)
                 dt_obs = (min(0.5, now_t - last_obs_t[i])
                           if last_obs_t[i] else 0.0)
                 last_obs_t[i] = now_t
@@ -1502,15 +1655,15 @@ def main(argv: list[str]) -> int:
                     if cur_tgt in leg_giveup[i]:
                         with slots[i].lock:
                             if slots[i].target == cur_tgt:
+                                # keep go_dir/go_at: the walk stays, the
+                                # name dies (L-32)
                                 slots[i].target = None
                                 slots[i].intent = None
-                                slots[i].go_at = 0.0
-                                if not slots[i].status_note:
-                                    slots[i].status_note = (
-                                        f"'{cur_tgt}' was abandoned "
-                                        "this leg and stays abandoned. "
-                                        "Pick a DIFFERENT target.")
-                    elif seen_at is not None:
+                                slots[i].status_note = (
+                                    f"'{cur_tgt}' was abandoned "
+                                    "this leg and stays abandoned. "
+                                    "Pick a DIFFERENT target.")
+                    elif m_nov is not None and not m_nov["new"]:
                         s_no = tgt_norep[i].get(cur_tgt, 0.0) + dt_obs
                         tgt_norep[i][cur_tgt] = s_no
                         if s_no >= 20.0:
@@ -1522,7 +1675,6 @@ def main(argv: list[str]) -> int:
                             with slots[i].lock:
                                 slots[i].target = None
                                 slots[i].intent = None
-                                slots[i].go_at = 0.0
                                 slots[i].status_note = (
                                     f"GIVE UP: '{cur_tgt}' was pursued "
                                     f"for {int(s_no)}s over ground "
@@ -1531,21 +1683,16 @@ def main(argv: list[str]) -> int:
                                     "leg. Turn around, leave this spot, "
                                     "and pick a DIFFERENT kind of "
                                     "target.")
-                            events.write(json.dumps(
-                                {"t": now_t, "env": i, "event": "giveup",
-                                 "name": cur_tgt,
-                                 "s": round(s_no, 1)}) + "\n")
-                            events.flush()
+                            write_event(events, {
+                                "t": now_t, "env": i, "event": "giveup",
+                                "name": cur_tgt, "s": round(s_no, 1)})
                 # WITHIN-SCENE BANKING on pixel novelty: the explorer's
                 # own minting rule (new cell, far from every anchor
                 # cell), run live on the agent's walk. A driver climb
                 # into genuinely new views becomes a savestate anchor
                 # with the replayable segment, so the slide zones stop
-                # erasing progress at leg end (the babble ratchet
-                # stalled at y~640 while the lowlands saturated,
-                # 2026-08-16).
-                if leg_parent[i] >= 0:
-                    m_nov = archive.match(vec[None, :])[0]
+                # erasing progress at leg end.
+                if m_nov is not None:
                     if m_nov["new"]:
                         new_since_bank[i] += 1
                     # streak 40 / 10s spacing / 4 per leg: at 15/3s/8
@@ -1555,7 +1702,9 @@ def main(argv: list[str]) -> int:
                     # bar must sit well above walking-pace novelty
                     if (m_nov["anchor"] or new_since_bank[i] >= 40) \
                             and leg_banks[i] < 4 \
-                            and now_t - last_bank_t[i] > 10.0:
+                            and now_t - last_bank_t[i] > 10.0 \
+                            and len(archive.anchors) \
+                            < archive.max_anchors:
                         payload = pool.capture_slot(i)
                         a_new = archive.add_anchor(
                             m_nov["cell"], parent=leg_parent[i],
@@ -1694,6 +1843,8 @@ def main(argv: list[str]) -> int:
                 acts = torch.from_numpy(np.array(
                     [f[2] for f in flat], dtype=np.int64)).to(device)
                 logits, _ = net(x, cmds)
+                with torch.no_grad():
+                    ref_logits, _ = ref(x, cmds)
                 loss = 0.0
                 ent = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
@@ -1704,15 +1855,28 @@ def main(argv: list[str]) -> int:
                     dist = torch.distributions.Categorical(
                         logits=logits[name])
                     ent = ent + dist.entropy().mean()
+                    # the KL anchor, WIRED (the audit found it built
+                    # and never used): an entropy bonus's gradient
+                    # vanishes at saturation; KL to the frozen init
+                    # never does (L-21). Clamped per sample.
+                    ref_p = F.softmax(ref_logits[name], dim=-1)
+                    kl = (ref_p * (F.log_softmax(ref_logits[name], -1)
+                                   - F.log_softmax(logits[name], -1))
+                          ).sum(-1).clamp(max=10.0).mean()
+                    loss = loss + 0.05 * kl
                 loss = loss - 0.01 * ent
                 ent_window.append(float(ent.item()) / 5.0)
                 del ent_window[:-50]
-                optim.zero_grad()
-                loss.backward()
-                nn.utils.clip_grad_norm_(net.parameters(), 5.0)
-                optim.step()
-                updates += 1
-                losses.append(float(loss.item()))
+                if ent_window and np.mean(ent_window) < 0.35:
+                    log("ENTROPY FLOOR: skipping update (collapse "
+                        "guard, L-20)")
+                else:
+                    optim.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+                    optim.step()
+                    updates += 1
+                    losses.append(float(loss.item()))
 
             # -- learn from deaths: guarded unlikelihood ----------------
             if len(neg_batch) >= 60:
@@ -1733,11 +1897,14 @@ def main(argv: list[str]) -> int:
                     logp = F.log_softmax(logits[name], dim=-1)
                     taken = logp.gather(
                         1, acts[:, hi:hi + 1]).squeeze(1)
-                    # only push DOWN what the policy would still repeat
-                    # (above 2x uniform); a rare action gets no gradient,
-                    # so unlikelihood cannot hollow the distribution out
-                    floor = float(np.log(2.0 / HEAD_SIZES[name])) \
-                        if name in HEAD_SIZES else float(np.log(0.4))
+                    # only push DOWN what the policy would still repeat;
+                    # a rare action gets no gradient, so unlikelihood
+                    # cannot hollow the distribution out. Floor at
+                    # half-uniform (min p=0.05): the old 2x-uniform
+                    # floor was log(1.0)=0 for binary heads -- deaths
+                    # could never teach A/B/Z at all (audit 2026-08-16)
+                    size = HEAD_SIZES.get(name, 2)
+                    floor = float(np.log(max(0.5 / size, 0.05)))
                     mask = (taken > floor).float()
                     loss = loss + 0.3 * (taken * mask).sum() \
                         / mask.sum().clamp(min=1.0)
@@ -1772,10 +1939,21 @@ def main(argv: list[str]) -> int:
                        "giveups": giveups,
                        "compliance": round(comp_hits
                                            / max(1, comp_total), 3),
+                       "comp_w": round(comp_hits_w
+                                       / max(1, comp_total_w), 3),
                        "comp_ema": [round(v, 2) for v in comp_ema],
                        "mem_recalls": mem_recalls,
                        "plan_v": system2.plan_version,
                        "reflections": system2.reflections,
+                       "reflect_rej": system2.reflect_rejects,
+                       # staleness gauges: seconds since each mechanism
+                       # last succeeded -- the numbers a heartbeat can
+                       # actually trust (a frozen ratio cannot fall)
+                       "drive_age": [round(now - t, 1) if t else -1
+                                     for t in system2.last_send_ok],
+                       "ver_age": (round(now - verifier.last_ok, 1)
+                                   if verifier and verifier.last_ok
+                                   else -1),
                        "vetoes": (verifier.vetoes if verifier else 0),
                        "ver_rate": (round(verifier.hits
                                           / max(1, verifier.calls), 3)
@@ -1794,12 +1972,14 @@ def main(argv: list[str]) -> int:
                                 if losses else None)}
                 metrics.write(json.dumps(row) + "\n")
                 metrics.flush()
+                comp_hits_w = comp_total_w = 0
                 log(" ".join(f"{k}={v}" for k, v in row.items()))
                 torch.save({"model": net.state_dict()},
                            out / "policy-latest.pt")
                 if banked and now - last_save > 300:
                     last_save = now
-                    archive.save_meta()
+                    threading.Thread(target=archive.save_meta,
+                                     daemon=True).start()
                     # banked anchors join the start pool; scarce-scene
                     # weights follow the new census
                     anchors = [a for a in archive.anchors
