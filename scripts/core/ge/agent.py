@@ -92,7 +92,15 @@ def log(message: str) -> None:
 
 
 class Net(nn.Module):
-    """BC trunk, 4-channel input (pixels + intent-box mask), plus value."""
+    """BC trunk, 4-channel input (pixels + intent-box mask), FUSED with
+    System 2's directive: the command (direction + jump + grab) enters
+    the trunk as an embedding, zero-wired at init so the BC donor's
+    behavior is exactly preserved until training moves the new weights.
+    Before this wire existed the driver's commands bypassed the net as
+    scripted stick overrides -- the controller literally could not know
+    what System 2 wanted (owner's film review, 2026-08-16)."""
+
+    CMD_DIM = 11    # [stop, 8 direction sectors, jump, grab]
 
     def __init__(self) -> None:
         super().__init__()
@@ -102,17 +110,19 @@ class Net(nn.Module):
             nn.Conv2d(64, 128, 4, 2, 1), nn.SiLU(),
             nn.Conv2d(128, 192, 4, 2, 1), nn.SiLU(),
         )
-        self.fc = nn.Sequential(nn.Flatten(), nn.Linear(192 * 36, 512),
-                                nn.SiLU())
+        self.flat = nn.Flatten()
+        self.cmd = nn.Sequential(nn.Linear(self.CMD_DIM, 64), nn.SiLU())
+        self.fc1 = nn.Linear(192 * 36 + 64, 512)
         self.heads = nn.ModuleDict({
             name: nn.Linear(512, size) for name, size in HEAD_SIZES.items()})
         self.value = nn.Linear(512, 1)
 
-    def features(self, x: torch.Tensor) -> torch.Tensor:
-        return self.fc(self.conv(x / 127.5 - 1.0))
+    def features(self, x: torch.Tensor, cmd: torch.Tensor) -> torch.Tensor:
+        z = self.flat(self.conv(x / 127.5 - 1.0))
+        return F.silu(self.fc1(torch.cat([z, self.cmd(cmd)], dim=1)))
 
-    def forward(self, x: torch.Tensor):
-        z = self.features(x)
+    def forward(self, x: torch.Tensor, cmd: torch.Tensor):
+        z = self.features(x, cmd)
         return ({n: h(z) for n, h in self.heads.items()},
                 self.value(z).squeeze(-1))
 
@@ -126,10 +136,32 @@ class Net(nn.Module):
             self.conv[0].bias.copy_(donor.conv[0].bias)
             for i in (2, 4, 6):
                 self.conv[i].load_state_dict(donor.conv[i].state_dict())
-            self.fc[1].load_state_dict(donor.fc[1].state_dict())
+            # donor fc occupies the pixel columns; the command columns
+            # start at zero so the wire is silent until trained
+            self.fc1.weight[:, :192 * 36] = donor.fc[1].weight
+            self.fc1.weight[:, 192 * 36:].zero_()
+            self.fc1.bias.copy_(donor.fc[1].bias)
             for name in self.heads:
                 self.heads[name].load_state_dict(
                     donor.heads[name].state_dict())
+
+
+def cmd_vec(stick_cat: int, jump: bool, grab: bool) -> np.ndarray:
+    """Directive -> net input. stick_cat is a controller category
+    (0 = neutral/stop, else full-magnitude sector 1 + s*3 + 2)."""
+
+    v = np.zeros(Net.CMD_DIM, dtype=np.float32)
+    if stick_cat <= 0:
+        v[0] = 1.0
+    else:
+        v[1 + (stick_cat - 1) // 3] = 1.0
+    v[9] = float(jump)
+    v[10] = float(grab)
+    return v
+
+
+def stick_sector(stick_cat: int) -> int:
+    return -1 if stick_cat <= 0 else (stick_cat - 1) // 3
 
 
 class Intent:
@@ -168,7 +200,7 @@ class Slot:
                  "follow_until", "target", "go_dir", "go_at", "jump_left",
                  "grab_left", "follow_dir", "status_note",
                  "unstick_until", "unstick_dir", "blackout_at",
-                 "scene_changed_at", "lock")
+                 "scene_changed_at", "view_age", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -195,7 +227,9 @@ class Slot:
         self.unstick_dir = 0          # past ignored STUCK notes buys
         self.blackout_at = 0.0        # last dark-frame (warp) moment:
         self.scene_changed_at = 0.0   # transits count as arrival proof
-        self.lock = threading.Lock()  # a short scripted back-and-turn
+        self.view_age = 0.0           # backchannel: seconds the view
+        self.lock = threading.Lock()  # has not changed (System 1 ->
+        # System 2, felt every drive turn instead of at 6s escalation)
 
 
 class System2(threading.Thread):
@@ -274,6 +308,10 @@ class System2(threading.Thread):
             if not sess.messages or sess.over_budget():
                 sess.reset("; ".join(self.lessons[-10:]))
             status = note or "continuing"
+            with slot.lock:
+                va = slot.view_age
+            if va >= 3.0:
+                status += f" [view unchanged {int(va)}s]"
             reply = sess.send(frame, f"STATUS: {status}", 48) or ""
             self.calls += 1
             if note and "DIED" in note and target:
@@ -822,9 +860,43 @@ def main(argv: list[str]) -> int:
 
     events = open(out / "intents.jsonl", "a", encoding="utf-8")
     metrics = open(out / "metrics.jsonl", "a", encoding="ascii")
+
+    # PERSISTENT MEMORY: lessons survive across runs at archive level.
+    # Learning means not making the same mistake twice (the owner's
+    # ruling, 2026-08-16): deaths, give-ups and arrivals are written
+    # with the view-cell where they happened, seeded into the driver's
+    # first conversation, and recalled as MEMORY status lines when
+    # Mario stands where a lesson was learned. Pixels + the agent's
+    # own words only.
+    import hashlib
+    lessons_path = run / "lessons.jsonl"
+    mem_cells: dict[str, str] = {}
+    mem_texts: list[str] = []
+    if lessons_path.exists():
+        for line in open(lessons_path, encoding="utf-8"):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            mem_cells[row.get("cell", "")] = row["text"]
+            if row["text"] not in mem_texts:
+                mem_texts.append(row["text"])
+    mem_seed = mem_texts[-12:]
+    lessons_file = open(lessons_path, "a", encoding="utf-8")
+    mem_note_t = [0.0] * n_envs
+    mem_recalls = 0
+
+    def remember(kind: str, text: str, key: bytes, scene) -> None:
+        cell_h = hashlib.md5(key).hexdigest()
+        mem_cells[cell_h] = text
+        lessons_file.write(json.dumps({
+            "t": time.time(), "kind": kind, "text": text, "cell": cell_h,
+            "scene": list(scene) if scene else []}) + "\n")
+        lessons_file.flush()
     slots = [Slot() for _ in range(n_envs)]
     system2 = System2(slots, events, name_next=name_next,
                       coach=coach_prompt, drive=drive_prompt)
+    system2.lessons.extend(mem_seed)   # past runs speak first
     verifier = None
     if drive_mode:
         log("DRIVE mode: Gemma steers the controller directly")
@@ -879,8 +951,8 @@ def main(argv: list[str]) -> int:
     # that killed seven A2C runs. Success is the label; silence teaches
     # nothing; scaffolding steps in a successful trail are worth
     # imitating too.
-    seq: list[list] = [[] for _ in range(n_envs)]   # (obs4, act)
-    train_batch: list[tuple] = []                    # (obs4, act)
+    seq: list[list] = [[] for _ in range(n_envs)]   # (obs4, cmd, act)
+    train_batch: list[tuple] = []                    # (obs4, cmd, act)
     neg_batch: list[tuple] = []   # the last seconds BEFORE EACH DEATH:
     # deaths must teach System 1 too (guarded unlikelihood -- only
     # actions the policy is still confident of get pushed down)
@@ -896,6 +968,9 @@ def main(argv: list[str]) -> int:
     banked = 0
     peak_counter = 0
     last_save = time.time()
+    comp_hits = 0                 # policy chose the commanded sector
+    comp_total = 0                # decisions with a live direction
+    comp_ema = [0.0] * n_envs     # per-env compliance, anneals scaffold
     arrivals = 0
     binds_seen = 0
     legs = 0
@@ -977,7 +1052,9 @@ def main(argv: list[str]) -> int:
             iter_t = time.perf_counter()
             # -- act ----------------------------------------------------
             act_input = []
+            act_cmd = []
             act_index = []
+            act_ctx = {}
             actions: list = [None] * n_envs
             for i in range(n_envs):
                 if phase[i] == "RESET":
@@ -989,26 +1066,6 @@ def main(argv: list[str]) -> int:
                     actions[i] = action_from_indices(row)
                 else:
                     with slots[i].lock:
-                        intent = slots[i].intent
-                    mask = box_mask(intent.box if intent is not None
-                                    and intent.fresh() else None)
-                    act_input.append(np.concatenate([obs[i], mask], axis=2))
-                    act_index.append(i)
-            acts_taken = {}
-            if act_index:
-                x = torch.from_numpy(np.stack(act_input)).permute(
-                    0, 3, 1, 2).float().to(device)
-                with torch.no_grad():
-                    logits, value = net(x)
-                for bi, i in enumerate(act_index):
-                    row = {}
-                    for name in logits:
-                        row[name] = int(torch.distributions.Categorical(
-                            logits=logits[name][bi]).sample())
-                    row["Start"] = 0
-                    row["C"] = 0
-                    own = True
-                    with slots[i].lock:
                         s_int = slots[i].intent
                         f_box = slots[i].follow_box
                         f_until = slots[i].follow_until
@@ -1019,7 +1076,56 @@ def main(argv: list[str]) -> int:
                         f_dir = slots[i].follow_dir
                         u_until = slots[i].unstick_until
                         u_dir = slots[i].unstick_dir
+                    now_c = time.time()
+                    # THE WIRE: System 2's live directive is net INPUT.
+                    if now_c < u_until:
+                        c_stick = u_dir
+                    elif f_dir is not None and now_c < f_until:
+                        c_stick = f_dir
+                    elif g_at > 0 and now_c - g_at <= 5.0:
+                        c_stick = g_dir
+                    else:
+                        c_stick = 0
+                    act_ctx[i] = (s_int, f_box, f_until, g_dir, g_at,
+                                  j_left, b_left, f_dir, u_until, u_dir,
+                                  c_stick)
+                    mask = box_mask(s_int.box if s_int is not None
+                                    and s_int.fresh() else None)
+                    act_input.append(np.concatenate([obs[i], mask], axis=2))
+                    act_cmd.append(cmd_vec(c_stick, j_left > 0, b_left > 0))
+                    act_index.append(i)
+            acts_taken = {}
+            if act_index:
+                x = torch.from_numpy(np.stack(act_input)).permute(
+                    0, 3, 1, 2).float().to(device)
+                c = torch.from_numpy(np.stack(act_cmd)).float().to(device)
+                with torch.no_grad():
+                    logits, value = net(x, c)
+                for bi, i in enumerate(act_index):
+                    row = {}
+                    for name in logits:
+                        row[name] = int(torch.distributions.Categorical(
+                            logits=logits[name][bi]).sample())
+                    row["Start"] = 0
+                    row["C"] = 0
+                    own = True
+                    (s_int, f_box, f_until, g_dir, g_at, j_left, b_left,
+                     f_dir, u_until, u_dir, c_stick) = act_ctx[i]
+                    # COMPLIANCE, measured on the policy's own draw: does
+                    # it choose the commanded sector (+-1) by itself? The
+                    # scaffold anneals away as this rises -- the fusion
+                    # is proven when the overrides can let go.
+                    if c_stick > 0:
+                        want = stick_sector(c_stick)
+                        got = stick_sector(row["stick"])
+                        hit = (got >= 0
+                               and min((want - got) % 8,
+                                       (got - want) % 8) <= 1)
+                        comp_hits += int(hit)
+                        comp_total += 1
+                        comp_ema[i] = 0.98 * comp_ema[i] + 0.02 * float(hit)
                     now_a = time.time()
+                    p_follow = max(0.15, 0.6 - 0.5 * comp_ema[i])
                     if drive_mode and now_a < u_until:
                         row["stick"] = u_dir
                         own = False
@@ -1040,9 +1146,10 @@ def main(argv: list[str]) -> int:
                             row["stick"] = f_dir       # enter the portal
                             own = False
                         elif g_at > 0 and now_a - g_at <= 5.0 \
-                                and rng.random() < 0.6:
-                            row["stick"] = g_dir
-                            own = False
+                                and rng.random() < p_follow:
+                            row["stick"] = g_dir       # the teacher: an
+                            own = False   # override is a dense (obs,
+                            # command -> action) label for the wire
                         elif (g_at == 0 or now_a - g_at > 8.0) \
                                 and rng.random() < 0.75:
                             row["stick"] = 0           # stand and look
@@ -1065,7 +1172,7 @@ def main(argv: list[str]) -> int:
                         row["stick"] = 0
                         own = False
                     actions[i] = action_from_indices(row)
-                    acts_taken[i] = (act_input[bi],
+                    acts_taken[i] = (act_input[bi], act_cmd[bi],
                                      [row[h] for h in HEAD_ORDER],
                                      float(value[bi]), own)
             for i in range(n_envs):
@@ -1137,6 +1244,9 @@ def main(argv: list[str]) -> int:
                             slots[i].status_note = (
                                 "SCENE CHANGED: Mario has entered a "
                                 "different area.")
+                        # a scene entry is a SUCCESS: harvest the trail
+                        train_batch.extend(seq[i][-60:])
+                        seq[i] = []
                         # BANK a scarce scene entry: savestate + the
                         # replayable segment from the leg's start anchor.
                         # One painting entry becomes a permanent start.
@@ -1176,6 +1286,8 @@ def main(argv: list[str]) -> int:
                     view_since[i] = now_t
                     stuck_last_note[i] = 0.0
                 stuck_s = now_t - view_since[i]
+                with slots[i].lock:
+                    slots[i].view_age = stuck_s
                 if stuck_s >= 6.0 and now_t - stuck_last_note[i] >= 6.0:
                     stuck_last_note[i] = now_t
                     stuck_events += 1
@@ -1214,6 +1326,17 @@ def main(argv: list[str]) -> int:
                 cur_key = cell_key(result.pixels, cell_params)
                 seen_at = leg_cells[i].get(cur_key)
                 leg_cells[i][cur_key] = now_t
+                cell_h = hashlib.md5(cur_key).hexdigest()
+                if cell_h in mem_cells \
+                        and now_t - mem_note_t[i] > 30.0:
+                    mem_note_t[i] = now_t
+                    mem_recalls += 1
+                    with slots[i].lock:
+                        if not slots[i].status_note:
+                            slots[i].status_note = (
+                                f"MEMORY (earlier run): "
+                                f"{mem_cells[cell_h]} near this spot. "
+                                "Use it.")
                 if seen_at is not None and now_t - seen_at > 25.0 \
                         and stuck_s < 6.0:
                     revisit_events += 1
@@ -1259,6 +1382,9 @@ def main(argv: list[str]) -> int:
                         if s_no >= 20.0:
                             leg_giveup[i].add(cur_tgt)
                             giveups += 1
+                            remember("giveup",
+                                     f"pursuing '{cur_tgt}' went "
+                                     "nowhere", cur_key, st.scene)
                             with slots[i].lock:
                                 slots[i].target = None
                                 slots[i].intent = None
@@ -1302,6 +1428,10 @@ def main(argv: list[str]) -> int:
                         leg_banks[i] += 1
                         last_bank_t[i] = now_t
                         new_since_bank[i] = 0
+                        # a banked climb is a SUCCESS: harvest the trail
+                        # (with its commands) for the wire's curriculum
+                        train_batch.extend(seq[i][-60:])
+                        seq[i] = []
                         log(f"*** BANKED novel view as anchor "
                             f"a{a_new.anchor_id} (env {i}, scene "
                             f"{list(st.scene)}) ***")
@@ -1329,6 +1459,8 @@ def main(argv: list[str]) -> int:
                     reward += 2.0
                     phi_prev[i] = 0.0
                     phi_time[i] = 0.0
+                    remember("arrival", f"reached {credit}",
+                             cur_key, st.scene)
                     leg_marks[i][cur_key] = credit   # the self-made map:
                     # the agent's own name for a place it verifiably
                     # reached, keyed by the view's cell
@@ -1339,12 +1471,18 @@ def main(argv: list[str]) -> int:
                     reward -= 0.5
                     deaths += 1
                     done = True
+                    with slots[i].lock:
+                        d_tgt = slots[i].target
+                    remember("death",
+                             "Mario DIED here"
+                             + (f" heading to '{d_tgt}'" if d_tgt else ""),
+                             cur_key, st.scene)
                     neg_batch.extend(seq[i][-20:])
                 elif leg_t[i] >= leg_len:
                     done = True
                 if i in acts_taken:
-                    o4, act_row, value, own = acts_taken[i]
-                    seq[i].append((o4, act_row))
+                    o4, cmd_row, act_row, value, own = acts_taken[i]
+                    seq[i].append((o4, cmd_row, act_row))
                     del seq[i][:-240]
                     reward_window.append(reward)
                     if done:
@@ -1409,9 +1547,11 @@ def main(argv: list[str]) -> int:
                 x = torch.from_numpy(np.stack(
                     [f[0] for f in flat])).permute(0, 3, 1, 2) \
                     .float().to(device)
+                cmds = torch.from_numpy(np.stack(
+                    [f[1] for f in flat])).float().to(device)
                 acts = torch.from_numpy(np.array(
-                    [f[1] for f in flat], dtype=np.int64)).to(device)
-                logits, _ = net(x)
+                    [f[2] for f in flat], dtype=np.int64)).to(device)
+                logits, _ = net(x, cmds)
                 loss = 0.0
                 ent = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
@@ -1438,9 +1578,11 @@ def main(argv: list[str]) -> int:
                 x = torch.from_numpy(np.stack(
                     [f[0] for f in flat])).permute(0, 3, 1, 2) \
                     .float().to(device)
+                cmds = torch.from_numpy(np.stack(
+                    [f[1] for f in flat])).float().to(device)
                 acts = torch.from_numpy(np.array(
-                    [f[1] for f in flat], dtype=np.int64)).to(device)
-                logits, _ = net(x)
+                    [f[2] for f in flat], dtype=np.int64)).to(device)
+                logits, _ = net(x, cmds)
                 loss = 0.0
                 ent = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
@@ -1486,6 +1628,10 @@ def main(argv: list[str]) -> int:
                        "stuck_ev": stuck_events,
                        "revisits": revisit_events,
                        "giveups": giveups,
+                       "compliance": round(comp_hits
+                                           / max(1, comp_total), 3),
+                       "comp_ema": [round(v, 2) for v in comp_ema],
+                       "mem_recalls": mem_recalls,
                        "vetoes": (verifier.vetoes if verifier else 0),
                        "ver_rate": (round(verifier.hits
                                           / max(1, verifier.calls), 3)
@@ -1530,6 +1676,7 @@ def main(argv: list[str]) -> int:
         system2.stop_flag = True
         if verifier is not None:
             verifier.stop_flag = True
+        lessons_file.close()
         events.close()
         metrics.close()
         if banked:
