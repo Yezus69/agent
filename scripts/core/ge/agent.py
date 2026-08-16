@@ -889,6 +889,10 @@ def main(argv: list[str]) -> int:
     leg_scenes: list[set] = [set() for _ in range(n_envs)]
     leg_banks = [0] * n_envs      # novelty banks this leg (capped)
     last_bank_t = [0.0] * n_envs  # spacing, like the explorer's gap
+    new_since_bank = [0] * n_envs  # new-cell streak: the currency that
+    # still moves when 362k cells blanket the mountain's VIEWS (the
+    # anchor-far gate measured unreachable mid-climb: nearest-anchor
+    # median 1.58 vs the 3.0 it needs, 0 of 68 climb frames bankable)
     banked = 0
     peak_counter = 0
     last_save = time.time()
@@ -920,6 +924,7 @@ def main(argv: list[str]) -> int:
         leg_scenes[i] = {tuple(a.scene_eval)}
         leg_banks[i] = 0
         last_bank_t[i] = 0.0
+        new_since_bank[i] = 0
         phase[i] = "PLAY"
         settle[i] = True
         leg_t[i] = 0
@@ -1279,10 +1284,13 @@ def main(argv: list[str]) -> int:
                 # erasing progress at leg end (the babble ratchet
                 # stalled at y~640 while the lowlands saturated,
                 # 2026-08-16).
-                if leg_parent[i] >= 0 and leg_banks[i] < 8 \
-                        and now_t - last_bank_t[i] > 3.0:
+                if leg_parent[i] >= 0:
                     m_nov = archive.match(vec[None, :])[0]
-                    if m_nov["anchor"]:
+                    if m_nov["new"]:
+                        new_since_bank[i] += 1
+                    if (m_nov["anchor"] or new_since_bank[i] >= 15) \
+                            and leg_banks[i] < 8 \
+                            and now_t - last_bank_t[i] > 3.0:
                         payload = pool.capture_slot(i)
                         a_new = archive.add_anchor(
                             m_nov["cell"], parent=leg_parent[i],
@@ -1293,6 +1301,7 @@ def main(argv: list[str]) -> int:
                         banked += 1
                         leg_banks[i] += 1
                         last_bank_t[i] = now_t
+                        new_since_bank[i] = 0
                         log(f"*** BANKED novel view as anchor "
                             f"a{a_new.anchor_id} (env {i}, scene "
                             f"{list(st.scene)}) ***")
