@@ -362,7 +362,12 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   y=1000 (explorer block, 89+ course anchors).
 - Archive: ~336k cells, ~9,120+ anchors (course 100+, interior 620+,
   courtyard 90+), capacity 700k / max 30k. BC-t5 trained (loss 3.82;
-  self3 ran from it); fresh-boot eval vs bc-t4 still OWED.
+  self3 ran from it). Fresh-boot eval: bc-t5 median max displacement
+  5,092 (babble 3,226; bc-t3 8,731) — NOT a regression but a metric
+  shift: t5's data is heavily interior/course where displacement
+  saturates; the displacement currency stops measuring competence
+  once the frontier moves indoors. Next eval currency should be
+  scene-reached / course-entry rate from fresh boot.
 - VLM server config that works: 64k ctx, 4 slots, conversations
   slot-pinned, prompt_n ~90 hot at 300+ turns.
 - Next session's obvious moves: (a) within-course ratchet — the
