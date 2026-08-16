@@ -147,6 +147,13 @@ def main(argv: list[str]) -> int:
     anchor_tau = float(arg("--anchor-tau", 2.5))
     anchor_gap = int(arg("--anchor-gap", 8))
     prompts_path = arg("--bias-prompts")
+    # concentrate a fraction of leg starts on ONE scene's anchors,
+    # weighted by VLM bias: the frontier's few drown among the many
+    # (L-5) and inverse-frequency alone still hands a scarce scene's
+    # mass to its own lowlands. The scene key is run config, like the
+    # bias prompts; the machine stays game-blind.
+    start_scene = arg("--start-scene")
+    start_frac = float(arg("--start-frac", 0.5))
     resume = "--resume" in argv
 
     out.mkdir(parents=True, exist_ok=True)
@@ -258,7 +265,17 @@ def main(argv: list[str]) -> int:
                 minted=np.array(inst.minted, dtype=np.int64),
                 died=np.bool_(died))
         inst.rollouts += 1
-        if rng.random() < 0.5 and len(archive.anchors) > 1:
+        anchor = None
+        if start_scene and rng.random() < start_frac:
+            cands = [a for a in archive.anchors
+                     if "-".join(map(str, a.scene_eval)) == start_scene]
+            if cands:
+                w = np.array([0.05 + a.bias for a in cands],
+                             dtype=np.float64)
+                w /= w.sum()
+                anchor = cands[int(rng.choice(len(cands), p=w))]
+        if anchor is None and rng.random() < 0.5 \
+                and len(archive.anchors) > 1:
             # SCARCE SCENES GET THE STARTS (L-6): of 7,763 anchors three
             # were interior -- frontier and uniform draws alike starved
             # the scenes where progress lives. Half of all legs draw by
@@ -273,7 +290,7 @@ def main(argv: list[str]) -> int:
             w /= w.sum()
             anchor = archive.anchors[int(rng.choice(len(archive.anchors),
                                                     p=w))]
-        else:
+        if anchor is None:
             anchor = archive.select(rng, bias_weight=bias_weight,
                                     recency_pool=recency_pool)
         pool.restore_slot(inst.index, archive.payload(anchor))
