@@ -59,8 +59,10 @@ from sm64rl.env.telemetry import parse_telem_v1
 from ge.archive import Archive
 from ge.babble import Babble
 from ge.bc import HEAD_SIZES, PolicyNet
+from ge.cells import CellParams
 from ge.explore import (HEADS, NEUTRAL, NEUTRAL_IDX, Tap,
-                        action_from_indices, obs_small)
+                        action_from_indices, frame_vec, jpg_bytes,
+                        obs_small)
 
 HEAD_ORDER = ["stick", "A", "B", "Z", "Start", "C"]
 
@@ -147,13 +149,24 @@ class Intent:
         return (self.box is not None
                 and time.time() - self.boxed_at <= horizon)
 
+    def steerable(self, horizon: float = 12.0) -> bool:
+        """DIRECTION OUTLIVES THE BOX. Re-boxes at distance miss (the
+        close-range law), but a distant referent's last azimuth stays a
+        correct walking direction for many seconds. Reward and arrival
+        stay fresh-only; steering does not."""
+
+        return (self.box is not None
+                and time.time() - self.boxed_at <= horizon)
+
 
 class Slot:
     """Shared state between the loop and the intent thread, per env."""
 
     __slots__ = ("frame", "stamp", "intent", "want_bind", "history",
                  "strip", "pending_name", "last_coach", "coach_text",
-                 "coach_until", "arrival_credit", "lock")
+                 "coach_until", "arrival_credit", "follow_box",
+                 "follow_until", "target", "go_dir", "go_at", "jump_left",
+                 "grab_left", "follow_dir", "status_note", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -167,19 +180,40 @@ class Slot:
         self.coach_text = ""
         self.coach_until = 0.0
         self.arrival_credit: str | None = None  # set by System 2 at box time
-        self.lock = threading.Lock()
+        self.follow_box = None        # FOLLOW-THROUGH: an arrival is not
+        self.follow_until = 0.0       # contact; walk the last azimuth a
+        self.target: str | None = None  # DRIVE mode: what Gemma steers at
+        self.go_dir = 0               # last commanded stick category
+        self.go_at = 0.0              # when the command landed
+        self.jump_left = 0            # A presses still owed on JUMP
+        self.grab_left = 0            # B presses still owed on GRAB
+        self.follow_dir: int | None = None
+        self.status_note = ""         # world events for the conversation
+        self.lock = threading.Lock()  # beat longer so portals get ENTERED
 
 
 class System2(threading.Thread):
     """Gemma, live: round-robin over envs, naming and boxing intent."""
 
-    def __init__(self, slots: list[Slot], events, log=log) -> None:
+    def __init__(self, slots: list[Slot], events, log=log,
+                 name_next: str = NAME_NEXT, coach: str = COACH,
+                 drive: str | None = None) -> None:
         super().__init__(daemon=True)
-        from vlm import LlamaVLM
+        from vlm import ChatSession, LlamaVLM
         self.vlm = LlamaVLM(thinking=False)
         self.slots = slots
         self.events = events          # append-only jsonl writer
         self.log = log
+        self.name_next = name_next    # game knowledge lives in PROMPTS:
+        self.coach_prompt = coach     # route-aware text is data, not code
+        self.drive = drive            # DRIVE mode: Gemma steers directly
+        # one persistent conversation per env, pinned to one server slot:
+        # the transcript IS the episodic memory (deaths, failed doors,
+        # scene changes), and the slot's KV cache re-serves it for free
+        self.sessions = ([ChatSession(self.vlm.base_url, slot_id=i,
+                                      preamble=drive)
+                          for i in range(len(slots))] if drive else [])
+        self.lessons: list[str] = []  # run-level negative/positive notes
         self.calls = 0
         self.rebox_hits = 0
         self.rebox_tries = 0
@@ -193,6 +227,94 @@ class System2(threading.Thread):
         self.events.flush()
 
     ARRIVE_AREA = 0.10
+
+    DRIVE_REFRESH = 1.5
+
+    def _drive_cycle(self) -> None:
+        """GEMMA DRIVES, WITH MEMORY: each env holds a persistent
+        conversation (one server slot each). Every turn appends the new
+        frame plus a STATUS line (deaths, restarts, scene changes) and
+        the model answers steer + buttons + target + reached. The
+        transcript carries the episode -- failed doors, hazards, its own
+        recent commands -- so the driver can change what does not work.
+        Sessions reset at a token budget, carrying a lessons digest."""
+
+        now = time.time()
+        task_i = None
+        self._rr = (self._rr + 1) % len(self.slots)
+        order = [(self._rr + k) % len(self.slots)
+                 for k in range(len(self.slots))]
+        for i in order:
+            s = self.slots[i]
+            with s.lock:
+                if s.frame is not None and now - s.go_at > self.DRIVE_REFRESH:
+                    task_i = i
+                    break
+        if task_i is None:
+            time.sleep(0.03)
+            return
+        i = task_i
+        slot = self.slots[i]
+        with slot.lock:
+            frame = None if slot.frame is None else slot.frame.copy()
+            note = slot.status_note
+            slot.status_note = ""
+            target = slot.target
+        if frame is None:
+            return
+        sess = self.sessions[i]
+        try:
+            if not sess.messages or sess.over_budget():
+                sess.reset("; ".join(self.lessons[-10:]))
+            status = note or "continuing"
+            reply = sess.send(frame, f"STATUS: {status}", 48) or ""
+            self.calls += 1
+            if note and "DIED" in note and target:
+                self.lessons.append(f"Mario died heading to {target}")
+            m = _GO.search(reply)
+            if m is None:
+                return
+            go = m.group(1).lower().strip("-")
+            if go != "stop" and go not in GO_DIRS:
+                return
+            tm = _TGT.search(reply)
+            new_target = (tm.group(1).strip().strip(".")[:60] if tm else "")
+            reached = bool(_REACHED.search(reply))
+            jump = bool(_JUMP.search(reply))
+            grab = bool(_GRAB.search(reply))
+            stick = 0 if go == "stop" else go_stick(go)
+            with slot.lock:
+                slot.go_dir = stick
+                slot.go_at = time.time()
+                if jump:
+                    slot.jump_left = 3
+                if grab:
+                    slot.grab_left = 3
+                if new_target:
+                    slot.target = new_target
+            self._event(env=i, event="drive", go=go, jump=jump, grab=grab,
+                        target=new_target, reached=reached,
+                        turns=sess.turns, prompt_n=sess.last_prompt_n,
+                        ms=round(sess.last_ms))
+            if reached and (new_target or target):
+                name = new_target or target
+                with slot.lock:
+                    # a name pays ONCE per leg: six credits in 25 s on
+                    # one door (measured 22:25) is the arrival farm
+                    fresh_name = name not in slot.history
+                    slot.history.append(name)
+                    if fresh_name:
+                        slot.arrival_credit = name
+                    slot.follow_dir = stick if stick else None
+                    slot.follow_until = time.time() + 2.5
+                    slot.target = None
+                    slot.go_at = 0.0
+                if fresh_name:
+                    self.lessons.append(f"reached {name}")
+                    self._event(env=i, event="arrival", name=name)
+        except Exception as error:
+            self.log(f"system2: {error}")
+            time.sleep(1.0)
 
     def _box_once(self, frame, name: str, salt: str):
         """One draw: measured 8/8 repeatable when the referent is
@@ -211,7 +333,12 @@ class System2(threading.Thread):
         fresh -- the main loop's sparse fresh moments were missing it."""
 
         area = (box[2] - box[0]) * (box[3] - box[1])
-        if area < self.ARRIVE_AREA:
+        # doors are TALL AND NARROW: at true contact a door fills only
+        # 4-8% of the frame (measured 20:19, box on the doorway at two
+        # steps), sneaking under the area gate forever. Full-height
+        # narrow contact is an arrival too.
+        tall = (box[3] - box[1]) >= 0.5 and (box[2] - box[0]) >= 0.10
+        if area < self.ARRIVE_AREA and not tall:
             return False
         with slot.lock:
             slot.history.append(name)
@@ -219,11 +346,16 @@ class System2(threading.Thread):
             slot.want_bind = True
             slot.pending_name = None
             slot.arrival_credit = name
+            slot.follow_box = box     # arrived NEAR it; now walk INTO it
+            slot.follow_until = time.time() + 2.5
         self._event(env=i, event="arrival", name=name)
         return True
 
     def run(self) -> None:
         while not self.stop_flag:
+            if self.drive:
+                self._drive_cycle()
+                continue
             # ONE task per cycle. FRESH BOXES ARE THE BLOODSTREAM: a
             # starving pursuit outranks everything (the first smoke let
             # the coach starve freshness to 4.5%). Then binds, then a
@@ -283,8 +415,9 @@ class System2(threading.Thread):
                     hist = ", ".join(history) if history else "nothing yet"
                     reply = (self.vlm._generate(
                         strip + [frame],
-                        COACH.format(k=len(strip) + 1, objective=objective,
-                                     history=hist),
+                        self.coach_prompt.format(
+                            k=len(strip) + 1, objective=objective,
+                            history=hist),
                         48, salt=f"c-{salt}") or "").strip()
                     self.calls += 1
                     if reply.upper().startswith("OK"):
@@ -309,7 +442,7 @@ class System2(threading.Thread):
                         hist = (", ".join(history) if history
                                 else "nothing yet")
                         reply = self.vlm._generate(
-                            [frame], NAME_NEXT.format(history=hist), 24,
+                            [frame], self.name_next.format(history=hist), 24,
                             salt=f"n-{salt}")
                         self.calls += 1
                         name = re.sub(
@@ -351,7 +484,7 @@ class System2(threading.Thread):
                                 live.misses += 1
                                 live.next_try = (time.time()
                                                  + 1.0 * live.misses)
-                                if live.misses >= 2:
+                                if live.misses >= 4:
                                     slot.intent = None
                                     slot.want_bind = True
                                     self._event(env=i, event="lost",
@@ -359,6 +492,24 @@ class System2(threading.Thread):
             except Exception as error:
                 self.log(f"system2: {error}")
                 time.sleep(1.0)
+
+
+GO_DIRS = {"right": 0, "forward-right": 1, "forward": 2, "forward-left": 3,
+           "left": 4, "back-left": 5, "back": 6, "back-right": 7}
+_GO = re.compile(r"GO:\s*([a-z\-]+)", re.IGNORECASE)
+_TGT = re.compile(r"TARGET:\s*(.+?)\s*(?:REACHED:|$)",
+                  re.IGNORECASE | re.DOTALL)
+_REACHED = re.compile(r"REACHED:\s*YES", re.IGNORECASE)
+_JUMP = re.compile(r"JUMP:\s*YES", re.IGNORECASE)
+_GRAB = re.compile(r"GRAB:\s*YES", re.IGNORECASE)
+
+
+def go_stick(direction: str) -> int:
+    """Screen-relative direction -> full-magnitude stick category.
+    The auto camera sits behind Mario (C pinned), so screen-forward is
+    stick N; the spec's direction order is E NE N NW W SW S SE."""
+
+    return 1 + GO_DIRS[direction] * 3 + 2
 
 
 def phi(box) -> float:
@@ -414,16 +565,50 @@ def main(argv: list[str]) -> int:
     n_envs = int(arg("--envs", 4))
     minutes = float(arg("--minutes", 10))
     leg_len = int(arg("--leg", 600))
-    init = arg("--init")
+    scarce = float(arg("--scarce", 0.5))   # fraction of legs from scarce
+    hz = float(arg("--hz", 0))    # decision-rate cap: HARMONY IS A RATE
+    init = arg("--init")          # MATCH. Headless the fleet runs ~3x
+    # real time, and the world outruns every bind (measured 20:05:
+    # bind->lost in ~3 s, fresh_frac 4-7%). System 2 thinks at ~4
+    # calls/s; the loop must move at the speed the thinker can steer.
     seed = int(arg("--seed", 3))
     film = "--film" in argv
     arrive_area = float(arg("--arrive-area", 0.10))
+    prompts_path = arg("--prompts")
+    name_next, coach_prompt, drive_prompt = NAME_NEXT, COACH, None
+    plan_request = None
+    if prompts_path:
+        loaded = json.loads(Path(prompts_path).read_text(encoding="utf-8"))
+        name_next = loaded.get("name_next", NAME_NEXT)
+        coach_prompt = loaded.get("coach", COACH)
+        drive_prompt = loaded.get("drive")
+        plan_request = loaded.get("plan_request")
+    drive_mode = drive_prompt is not None
+    if drive_mode and plan_request and "{plan}" in drive_prompt:
+        # THE AGENT BRIEFS ITSELF: the route comes from the driver
+        # model's OWN game knowledge, generated fresh at run start --
+        # never from a human or an outer model playing the game for it.
+        from vlm import LlamaVLM
+        planner = LlamaVLM(thinking=False)
+        plan = (planner._generate(
+            [], plan_request, 400,
+            salt=f"plan-{time.time_ns()}") or "").strip()
+        drive_prompt = drive_prompt.replace("{plan}", plan)
     out.mkdir(parents=True, exist_ok=True)
     stop_file = out / "STOP"
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     rng = np.random.default_rng(seed)
 
-    archive = Archive.load(run / "archive", require_cells=False)
+    # cells load too: the agent BANKS what it discovers -- a scene entry
+    # becomes a savestate anchor with a replayable segment, so one
+    # breakthrough is a permanent start for every later leg and for the
+    # explorer. Without banking, a painting entry evaporates at leg end.
+    archive = Archive.load(run / "archive")
+    cell_params = CellParams(16, 12, 8)
+    scene_counts: dict = {}
+    for a in archive.anchors:
+        k = tuple(a.scene_eval)
+        scene_counts[k] = scene_counts.get(k, 0) + 1
     anchors = [a for a in archive.anchors if len(a.pos_eval) == 3]
     # scarce scenes are where progress lives: half of all legs start
     # from anchors weighted by inverse scene frequency (of 7,763
@@ -434,7 +619,9 @@ def main(argv: list[str]) -> int:
     for a in anchors:
         key = tuple(a.scene_eval)
         scene_count[key] = scene_count.get(key, 0) + 1
-    scarce_w = np.array([1.0 / scene_count[tuple(a.scene_eval)]
+    # scarce mass is further weighted by each anchor's VLM bias (pixels
+    # -only, game-agnostic): route-relevant sights outdraw dead ends
+    scarce_w = np.array([(0.05 + a.bias) / scene_count[tuple(a.scene_eval)]
                          for a in anchors], dtype=np.float64)
     scarce_w /= scarce_w.sum()
     log(f"{len(anchors)} start anchors over scenes "
@@ -482,7 +669,11 @@ def main(argv: list[str]) -> int:
     events = open(out / "intents.jsonl", "a", encoding="utf-8")
     metrics = open(out / "metrics.jsonl", "a", encoding="ascii")
     slots = [Slot() for _ in range(n_envs)]
-    system2 = System2(slots, events)
+    system2 = System2(slots, events, name_next=name_next,
+                      coach=coach_prompt, drive=drive_prompt)
+    if drive_mode:
+        log("DRIVE mode: Gemma steers the controller directly")
+        (out / "plan.txt").write_text(drive_prompt, encoding="utf-8")
 
     phase = ["RESET"] * n_envs
     states = [GameState.invalid(n_counters=1, n_channels=3)
@@ -505,28 +696,41 @@ def main(argv: list[str]) -> int:
     # imitating too.
     seq: list[list] = [[] for _ in range(n_envs)]   # (obs4, act)
     train_batch: list[tuple] = []                    # (obs4, act)
+    neg_batch: list[tuple] = []   # the last seconds BEFORE EACH DEATH:
+    # deaths must teach System 1 too (guarded unlikelihood -- only
+    # actions the policy is still confident of get pushed down)
+    seg_actions: list[list] = [[] for _ in range(n_envs)]  # replayable leg
+    leg_parent = [-1] * n_envs
+    leg_scenes: list[set] = [set() for _ in range(n_envs)]
+    banked = 0
+    peak_counter = 0
+    last_save = time.time()
     arrivals = 0
     binds_seen = 0
     legs = 0
     deaths = 0
     reward_window: list[float] = []
     updates = 0
+    neg_updates = 0
     losses = []
     ent_window: list[float] = []
 
     film_dir = out / "film"
     if film:
         film_dir.mkdir(exist_ok=True)
-    film_n = [0]
+    film_n = [0] * n_envs
 
     def restart_leg(i: int) -> None:
         nonlocal legs
         legs += 1
-        if rng.random() < 0.5:
+        if rng.random() < scarce:
             a = anchors[int(rng.choice(len(anchors), p=scarce_w))]
         else:
             a = anchors[int(rng.integers(len(anchors)))]
         pool.restore_slot(i, archive.payload(a))
+        seg_actions[i] = []
+        leg_parent[i] = a.anchor_id
+        leg_scenes[i] = {tuple(a.scene_eval)}
         phase[i] = "PLAY"
         settle[i] = True
         leg_t[i] = 0
@@ -542,6 +746,17 @@ def main(argv: list[str]) -> int:
             slots[i].history = []
             slots[i].strip = []
             slots[i].pending_name = None
+            slots[i].follow_box = None
+            slots[i].follow_until = 0.0
+            slots[i].target = None
+            slots[i].go_dir = 0
+            slots[i].go_at = 0.0
+            slots[i].jump_left = 0
+            slots[i].grab_left = 0
+            slots[i].follow_dir = None
+            slots[i].status_note = ("NEW LEG: Mario was moved to a "
+                                    "different saved starting position; "
+                                    "re-orient from the screenshot.")
 
     log(f"fleet up: {n_envs} envs; System 2 armed")
     pool.start()
@@ -553,6 +768,7 @@ def main(argv: list[str]) -> int:
             if stop_file.exists():
                 log("stop file")
                 break
+            iter_t = time.perf_counter()
             # -- act ----------------------------------------------------
             act_input = []
             act_index = []
@@ -588,12 +804,49 @@ def main(argv: list[str]) -> int:
                     own = True
                     with slots[i].lock:
                         s_int = slots[i].intent
-                    if (s_int is not None and s_int.fresh()
+                        f_box = slots[i].follow_box
+                        f_until = slots[i].follow_until
+                        g_dir = slots[i].go_dir
+                        g_at = slots[i].go_at
+                        j_left = slots[i].jump_left
+                        b_left = slots[i].grab_left
+                        f_dir = slots[i].follow_dir
+                    now_a = time.time()
+                    if drive_mode:
+                        if j_left > 0:
+                            # owed presses land on EVERY decision: a
+                            # door press at contact is not probabilistic
+                            row["A"] = 1
+                            own = False
+                            with slots[i].lock:
+                                slots[i].jump_left -= 1
+                        if b_left > 0:
+                            row["B"] = 1
+                            own = False
+                            with slots[i].lock:
+                                slots[i].grab_left -= 1
+                        if f_dir is not None and now_a < f_until:
+                            row["stick"] = f_dir       # enter the portal
+                            own = False
+                        elif g_at > 0 and now_a - g_at <= 5.0 \
+                                and rng.random() < 0.6:
+                            row["stick"] = g_dir
+                            own = False
+                        elif (g_at == 0 or now_a - g_at > 8.0) \
+                                and rng.random() < 0.75:
+                            row["stick"] = 0           # stand and look
+                            own = False
+                    elif s_int is None and f_box is not None \
+                            and now_a < f_until:
+                        # follow-through: drive INTO the arrived referent
+                        row["stick"] = servo_stick(f_box)
+                        own = False
+                    elif (s_int is not None and s_int.steerable()
                             and rng.random() < 0.5):
                         row["stick"] = servo_stick(s_int.box)
                         own = False   # scaffolding acted, not the policy
-                    elif (s_int is None or time.time() - s_int.boxed_at
-                            > 4.0) and rng.random() < 0.75:
+                    elif (s_int is None or now_a - s_int.boxed_at
+                            > 12.0) and rng.random() < 0.75:
                         # DELIBERATION AS BEHAVIOR: no live intent means
                         # stand and look while System 2 decides. Sprinting
                         # while "searching" outran every bind (measured:
@@ -604,6 +857,14 @@ def main(argv: list[str]) -> int:
                     acts_taken[i] = (act_input[bi],
                                      [row[h] for h in HEAD_ORDER],
                                      float(value[bi]), own)
+            for i in range(n_envs):
+                # the replayable leg segment: every EXECUTED action after
+                # the settle decision, in the archive's head order
+                if phase[i] == "PLAY" and not settle[i] and obs[i] is not None:
+                    fa = actions[i]
+                    seg_actions[i].append([fa.stick_index, int(fa.a),
+                                           int(fa.b), int(fa.z),
+                                           int(fa.start), fa.c_index])
             controls = [ControllerState.from_factored_action(a.as_dict())
                         for a in actions]
             results = pool.step(controls)
@@ -631,6 +892,39 @@ def main(argv: list[str]) -> int:
                         slots[i].stamp = time.time()
                     continue
                 obs[i] = obs_small(result.pixels)
+                st = states[i]
+                if (st.valid and st.counters
+                        and int(st.counters[0]) > peak_counter):
+                    peak_counter = int(st.counters[0])
+                    log(f"*** PROGRESS COUNTER UP: {peak_counter} "
+                        f"(env {i}, scene {list(st.scene)}) ***")
+                if st.valid and st.in_world:
+                    key = tuple(st.scene)
+                    if key not in leg_scenes[i]:
+                        leg_scenes[i].add(key)
+                        with slots[i].lock:
+                            slots[i].status_note = (
+                                "SCENE CHANGED: Mario has entered a "
+                                "different area.")
+                        # BANK a scarce scene entry: savestate + the
+                        # replayable segment from the leg's start anchor.
+                        # One painting entry becomes a permanent start.
+                        if scene_counts.get(key, 0) < 25 \
+                                and leg_parent[i] >= 0:
+                            payload = pool.capture_slot(i)
+                            vec = frame_vec(result.pixels, cell_params)
+                            m = archive.match(vec[None, :])[0]
+                            a_new = archive.add_anchor(
+                                m["cell"], parent=leg_parent[i],
+                                actions=list(seg_actions[i]),
+                                payload=payload,
+                                frame_jpg=jpg_bytes(result.pixels),
+                                pos_eval=st.position, scene_eval=st.scene)
+                            scene_counts[key] = scene_counts.get(key, 0) + 1
+                            banked += 1
+                            log(f"*** BANKED scene {list(key)} as anchor "
+                                f"a{a_new.anchor_id} (env {i}, depth "
+                                f"{a_new.depth}) ***")
                 now_t = time.time()
                 with slots[i].lock:
                     slots[i].frame = result.pixels
@@ -673,6 +967,7 @@ def main(argv: list[str]) -> int:
                     reward -= 0.5
                     deaths += 1
                     done = True
+                    neg_batch.extend(seq[i][-20:])
                 elif leg_t[i] >= leg_len:
                     done = True
                 if i in acts_taken:
@@ -682,10 +977,21 @@ def main(argv: list[str]) -> int:
                     reward_window.append(reward)
                     if done:
                         seq[i] = []
-                if film and i == 0 and phase[i] == "PLAY":
+                if film and phase[i] == "PLAY":
                     image = Image.fromarray(result.pixels).convert("RGB")
                     draw = ImageDraw.Draw(image)
-                    if intent is not None:
+                    if drive_mode:
+                        with slots[i].lock:
+                            f_tgt = slots[i].target
+                            f_gat = slots[i].go_at
+                        if f_tgt:
+                            draw.text((6, 6), f"target: {f_tgt[:36]}",
+                                      fill="#ffff33")
+                        elif f_gat > 0:
+                            draw.text((6, 6), "driving", fill="#ffff33")
+                        else:
+                            draw.text((6, 6), "choosing...", fill="#aaaaaa")
+                    elif intent is not None:
                         if intent.fresh():
                             w, h = image.size
                             b = intent.box
@@ -701,13 +1007,20 @@ def main(argv: list[str]) -> int:
                     if ctext:
                         draw.text((6, 20), f"coach: {ctext[:44]}",
                                   fill="#66ccff")
-                    if now_t - leg_started[i] < 1.2:
-                        draw.text((120, 110), "NEW LEG", fill="#ff9933")
-                    film_n[0] += 1
-                    image.save(film_dir / f"f{film_n[0]:06d}.jpg",
+                    if now_t - leg_started[i] < 3.0:
+                        draw.text((100, 104), "NEW LEG (restored start)",
+                                  fill="#ff9933")
+                    film_n[i] += 1
+                    image.save(film_dir / f"e{i}-f{film_n[i]:06d}.jpg",
                                quality=90)
                 if done:
+                    was_death = not states[i].alive
                     restart_leg(i)
+                    if was_death:
+                        with slots[i].lock:
+                            slots[i].status_note = (
+                                "Mario DIED and restarted from a saved "
+                                "position; re-orient from the screenshot.")
 
             # -- learn: imitate the trails that arrived -----------------
             if len(train_batch) >= 128:
@@ -738,6 +1051,43 @@ def main(argv: list[str]) -> int:
                 updates += 1
                 losses.append(float(loss.item()))
 
+            # -- learn from deaths: guarded unlikelihood ----------------
+            if len(neg_batch) >= 60:
+                flat, neg_batch = neg_batch, []
+                x = torch.from_numpy(np.stack(
+                    [f[0] for f in flat])).permute(0, 3, 1, 2) \
+                    .float().to(device)
+                acts = torch.from_numpy(np.array(
+                    [f[1] for f in flat], dtype=np.int64)).to(device)
+                logits, _ = net(x)
+                loss = 0.0
+                ent = 0.0
+                for hi, name in enumerate(HEAD_ORDER):
+                    if name == "Start":
+                        continue
+                    logp = F.log_softmax(logits[name], dim=-1)
+                    taken = logp.gather(
+                        1, acts[:, hi:hi + 1]).squeeze(1)
+                    # only push DOWN what the policy would still repeat
+                    # (above 2x uniform); a rare action gets no gradient,
+                    # so unlikelihood cannot hollow the distribution out
+                    floor = float(np.log(2.0 / HEAD_SIZES[name])) \
+                        if name in HEAD_SIZES else float(np.log(0.4))
+                    mask = (taken > floor).float()
+                    loss = loss + 0.3 * (taken * mask).sum() \
+                        / mask.sum().clamp(min=1.0)
+                    dist = torch.distributions.Categorical(
+                        logits=logits[name])
+                    ent = ent + dist.entropy().mean()
+                loss = loss - 0.01 * ent
+                ent_window.append(float(ent.item()) / 5.0)
+                del ent_window[:-50]
+                optim.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+                optim.step()
+                neg_updates += 1
+
             now = time.time()
             if now - last_report > 30:
                 last_report = now
@@ -745,8 +1095,13 @@ def main(argv: list[str]) -> int:
                          if reward_window else 0.0)
                 row = {"wall_s": round(now - started, 1), "legs": legs,
                        "arrivals": arrivals, "deaths": deaths,
+                       "banked": banked, "peak_counter": peak_counter,
+                       "env_scenes": ["-".join(map(str, states[i].scene))
+                                      if states[i].valid else "?"
+                                      for i in range(n_envs)],
                        "reward_mean": round(rmean, 4),
                        "s2_calls": system2.calls, "updates": updates,
+                       "neg_updates": neg_updates,
                        "fresh_frac": (round(fresh_hits[0]
                                             / max(1, fresh_hits[1]), 3)),
                        "fresh_by_env": [round(a / max(1, b), 2)
@@ -763,10 +1118,31 @@ def main(argv: list[str]) -> int:
                 log(" ".join(f"{k}={v}" for k, v in row.items()))
                 torch.save({"model": net.state_dict()},
                            out / "policy-latest.pt")
+                if banked and now - last_save > 300:
+                    last_save = now
+                    archive.save_meta()
+                    # banked anchors join the start pool; scarce-scene
+                    # weights follow the new census
+                    anchors = [a for a in archive.anchors
+                               if len(a.pos_eval) == 3]
+                    scene_count = {}
+                    for a in anchors:
+                        k2 = tuple(a.scene_eval)
+                        scene_count[k2] = scene_count.get(k2, 0) + 1
+                    scarce_w = np.array(
+                        [(0.05 + a.bias) / scene_count[tuple(a.scene_eval)]
+                         for a in anchors], dtype=np.float64)
+                    scarce_w /= scarce_w.sum()
+            if hz > 0:
+                spare = 1.0 / hz - (time.perf_counter() - iter_t)
+                if spare > 0:
+                    time.sleep(spare)
     finally:
         system2.stop_flag = True
         events.close()
         metrics.close()
+        if banked:
+            archive.save_meta()
         try:
             pool.close()
         except Exception as error:

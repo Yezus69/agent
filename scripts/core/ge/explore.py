@@ -108,7 +108,7 @@ class Instance:
     __slots__ = ("index", "phase", "script", "babble", "anchor_id", "segment",
                  "new_cells", "settle", "state", "rollouts", "generation",
                  "obs_log", "pos_log", "scene_log", "minted", "last_anchor_at",
-                 "acted", "rollout_key", "fallback_done", "new_flags")
+                 "acted", "rollout_key", "fallback_done", "new_flags", "grace")
 
     def __init__(self, index: int, script, babble: Babble) -> None:
         self.index = index
@@ -131,6 +131,7 @@ class Instance:
         self.rollout_key = -1
         self.fallback_done = False
         self.new_flags: list[int] = []
+        self.grace = 0
 
 
 def main(argv: list[str]) -> int:
@@ -223,6 +224,7 @@ def main(argv: list[str]) -> int:
     restarts = 0
     deaths = 0
     rollouts = 0
+    peak_counter = 0              # progress counter (EVAL): stars in sm64
     last_report = time.time()
     last_save = time.time()
 
@@ -256,8 +258,24 @@ def main(argv: list[str]) -> int:
                 minted=np.array(inst.minted, dtype=np.int64),
                 died=np.bool_(died))
         inst.rollouts += 1
-        anchor = archive.select(rng, bias_weight=bias_weight,
-                                recency_pool=recency_pool)
+        if rng.random() < 0.5 and len(archive.anchors) > 1:
+            # SCARCE SCENES GET THE STARTS (L-6): of 7,763 anchors three
+            # were interior -- frontier and uniform draws alike starved
+            # the scenes where progress lives. Half of all legs draw by
+            # inverse scene frequency (scene ids are anchor EVAL fields;
+            # the same rule the agent's leg starts already carry).
+            counts: dict = {}
+            for a in archive.anchors:
+                key = tuple(a.scene_eval)
+                counts[key] = counts.get(key, 0) + 1
+            w = np.array([1.0 / counts[tuple(a.scene_eval)]
+                          for a in archive.anchors], dtype=np.float64)
+            w /= w.sum()
+            anchor = archive.anchors[int(rng.choice(len(archive.anchors),
+                                                    p=w))]
+        else:
+            anchor = archive.select(rng, bias_weight=bias_weight,
+                                    recency_pool=recency_pool)
         pool.restore_slot(inst.index, archive.payload(anchor))
         inst.anchor_id = anchor.anchor_id
         inst.segment = []
@@ -271,6 +289,7 @@ def main(argv: list[str]) -> int:
         inst.phase = "PLAY"
         inst.fallback_done = False
         inst.new_flags = []
+        inst.grace = 0
         inst.babble.start_burst(30)
         rollout_counter[0] += 1
         inst.rollout_key = rollout_counter[0]
@@ -318,6 +337,7 @@ def main(argv: list[str]) -> int:
                     inst.state = GameState.invalid(n_counters=1, n_channels=3)
                     inst.segment = []
                     inst.anchor_id = -1
+                    inst.grace = 0
                     continue
                 if result.generation is not None:
                     inst.generation = result.generation
@@ -346,6 +366,12 @@ def main(argv: list[str]) -> int:
                     continue
                 sample = Ring2Sample.from_telem_v1(parsed)
                 inst.state = adapter.read(sample)
+                if (inst.state.valid and inst.state.counters
+                        and int(inst.state.counters[0]) > peak_counter):
+                    peak_counter = int(inst.state.counters[0])
+                    log(f"*** PROGRESS COUNTER UP: {peak_counter} "
+                        f"(i{inst.index}, scene "
+                        f"{list(inst.state.scene)}) ***")
 
                 if inst.phase == "RESET":
                     if inst.script.done and not inst.script.failed:
@@ -381,9 +407,21 @@ def main(argv: list[str]) -> int:
                 if not state.valid:
                     invalid += 1
                     continue
-                if not state.alive or state.frozen or not state.in_world:
-                    end_rollout(inst, died=not state.alive)
+                if not state.alive:
+                    end_rollout(inst, died=True)
                     continue
+                if state.frozen or not state.in_world:
+                    # TRANSITION GRACE: a scene entry (a door, a painting,
+                    # a star-select screen) may read frozen/out-of-world
+                    # for seconds while babble's presses drive through it.
+                    # Ending instantly makes every such entry unanchorable;
+                    # only a PERSISTENT exit (game over -> title) ends the
+                    # leg. Menu frames are never matched or minted.
+                    inst.grace += 1
+                    if inst.grace > 80:
+                        end_rollout(inst, died=False)
+                    continue
+                inst.grace = 0
                 match_rows.append((inst, result.pixels,
                                    frame_vec(result.pixels, params)))
                 if len(inst.segment) >= rollout_len:
@@ -468,6 +506,7 @@ def main(argv: list[str]) -> int:
                     "anchors_by_scene_eval": scenes,
                     "peak_y_by_scene_eval": {k: round(v, 1)
                                              for k, v in peak.items()},
+                    "peak_counter": peak_counter,
                     "biaser_scored": (biaser.scored if biaser else None),
                 }
                 metrics.write(json.dumps(row) + "\n")

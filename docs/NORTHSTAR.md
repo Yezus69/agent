@@ -71,18 +71,30 @@ change); game-specific CODE is not.
     restore-settle-rollout, streak/corridor anchor fallbacks).
   - `biaser.py` async VLM yes/no binding over anchor frames.
   - `bc.py` clone discovery segments into a pixels-only policy.
-  - `agent.py` THE LIVE-HARMONY AGENT: Gemma continuously names, boxes
-    and coaches intent per env; the policy pursues under one telescoped
-    pressure (the named thing grows and centers); arrival-imitation
-    learner; scarce-scene leg starts. STAGED, UNMEASURED (stopped 40 s
-    into its first configured run at session end).
+  - `agent.py` THE LIVE-HARMONY AGENT, now in CONVERSATION-DRIVE form:
+    Gemma holds one persistent multi-turn conversation per env (slot-
+    pinned KV cache, ~90 prompt tokens/turn hot, 300+ turn episodes),
+    briefs ITSELF at run start (`plan_request` -> its own route plan
+    from its own weights, logged to `<out>/plan.txt`), and steers the
+    controller directly each ~1.5 s: GO direction + JUMP + GRAB +
+    TARGET + REACHED, short-form replies when nothing changed. STATUS
+    lines feed it deaths/scene-changes/leg restarts; a lessons digest
+    survives session resets. The 10 Hz policy net acts between
+    directives (the reflex layer), learns arrival-imitation (positive)
+    and guarded unlikelihood on pre-death trails (negative,
+    entropy-watched). Scene entries BANK: savestate + replayable
+    segment into the shared archive (scarce scenes only). Legacy
+    box-pursuit mode remains when no `drive` prompt is given.
+    A 10 Hz pacer (`--hz`) rate-matches the world to System 2.
   - `referent.py` name-what-to-approach + box-where-it-is, with probe.
   - `gcsl.py` goal-image learner (measured null — see law L-24).
   - `eval_policy.py` fresh-boot evals with film; `lineage_video.py`
     any anchor's ancestry as MP4; `report.py` curves;
     `to_curriculum.py` archive → protected ring + goal bank;
     `boxes.py` the box-call utilities (template, parser, vote client).
-  - `prompts/sm64.json` — the ONLY game-specific data.
+  - `prompts/sm64.json` (biaser binds) and `prompts/sm64-agent.json`
+    (drive contract + plan request) — the ONLY game-specific data. The
+    drive route is NOT written by hand: the model plans for itself.
 - `scripts/core/rl/` (thin kept layer): `adapter.py` (GameState + the
   per-game contract), `games/sm64.py` (the one file that knows SM64:
   telemetry mapping, scene ids, reset script incl. MenuPolicy),
@@ -194,6 +206,62 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   joining the server's OS pid to a GPU uuid. (Cost: 8.5 h of a 14.6 GB
   model on the 11.2 GB monitor card.)
 
+### Conversation-drive (2026-08-15/16 marathon; each paid in smokes)
+- L-31 HARMONY IS A RATE MATCH: headless the fleet runs ~3x real time
+  and the world outruns every VLM judgment (binds died in 3 s, fresh
+  4%). Pace the loop (10 Hz) to the speed the thinker can steer.
+- L-32 DIRECTION OUTLIVES GEOMETRY: boxes are unreliable at range
+  (L-8), but a referent's azimuth stays a correct walking direction
+  for many seconds. Steer on the last direction while re-checks back
+  off; pay reward only on fresh geometry. Fresh 4% -> 33% overnight.
+- L-33 SCREEN-RELATIVE COMMANDS BEAT BOXES AS THE STEERING CHANNEL:
+  one GO/JUMP/GRAB reply is cheaper than a box, degrades gracefully
+  with distance, and doubles as the button channel. The VLM drives;
+  the box call is a visualization.
+- L-34 THE TRANSCRIPT IS THE MEMORY: slot-pinned conversations make
+  every prior turn free (prompt_n ~90 hot vs 500 cold), and the model
+  visibly recalls its own commands. Statless calls relive every second
+  with amnesia — ten identical pushes at one door, measured.
+- L-35 MEMORY LOCKS IN WRONG BELIEFS TOO: a misidentified door
+  survived minutes of contradiction inside one conversation. The
+  counter is in-prompt: "if the same approach keeps failing, change
+  something", plus lessons digests across resets.
+- L-36 LOCATION-FIRST PROMPTING: with route knowledge the model
+  recites the route's first step wherever it stands; make it FIRST
+  identify where the player is from the frame, THEN pick the target.
+- L-37 ARRIVAL IS SHAPE-AWARE: doors at contact are tall and narrow
+  (4-8% frame area) and slide under any area gate; full-height narrow
+  contact is an arrival. And an arrival is NOT contact: FOLLOW-THROUGH
+  (keep walking the last azimuth ~2.5 s) turns near-arrivals into
+  entries. A name pays ONCE per leg or REACHED becomes an arrival farm
+  (six credits in 25 s on one door, measured).
+- L-38 THE AGENT BANKS ITS BREAKTHROUGHS: a scene entry becomes a
+  savestate anchor with a replayable segment (scarce scenes only) or
+  the breakthrough evaporates at leg end. Banked live: the courtyard,
+  from the agent's own walk.
+- L-39 THE AGENT BRIEFS ITSELF: the drive route is generated at run
+  start from the driver model's own weights. Ground truth a human or
+  an outer model learned BY PLAYING must not be baked into prompts —
+  that is the outer intelligence playing, not the system learning
+  (owner's ruling, 2026-08-15 23:2x, after a probe-derived route was
+  briefly shipped and stripped).
+- L-40 DEATHS TEACH BOTH SYSTEMS: language lessons to System 2
+  (STATUS + lessons digest) and guarded unlikelihood to System 1
+  (only actions still above 2x uniform get pushed down, entropy
+  watched live). Reflexes are System 1's job — the VLM can never
+  dodge at ~1 s/call.
+- L-41 ENV-VALIDATION PROBES ARE ENGINEERING, NOT GAMEPLAY DATA: a
+  manual probe (scratchpad/probe.py, command-file steering) proved the
+  painting warp works headless (scene 9 reached; the warp needs a
+  descending jump arc onto the canvas strip — walking and wall-hugging
+  never fire it) and that the act-select screen crosses with A. Its
+  findings may repair the MACHINE and the record, never the agent's
+  prompts.
+- L-42 A FROZEN INSTRUMENT IS NOT A FROZEN GAME: pixels/telemetry
+  freeze during transitions while the game lives (jpg mtime and a
+  jumping y-coordinate told the truth). And a reused out-dir poisons
+  film arithmetic — out-dirs are fresh per run, like pool roots.
+
 ### The harmony loop (System 2 live)
 - L-13 A STALE BOX IS A REWARD LIE: geometry older than the refresh
   horizon pays nothing, masks nothing, draws nothing.
@@ -269,20 +337,29 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-15 evening)
+## 6. STATE AT HANDOFF (2026-08-16, deep in the star-chase night)
 
-- Fleet stopped, GPUs free, 42 golden suites green, tree clean.
-- `runs/ge/main/` holds the archive (288k cells, 7,763 anchors — 3
-  interior; 18 GB states), BC checkpoints (bc-t4 latest), curriculum
-  (160 ring starts + 160 goal images in the old reward stack's
-  formats), evals, films, and the castle-entry lineage video.
-- The live-harmony agent (`agent.py`) is STAGED with arrival-imitation
-  + scarce-scene starts — UNMEASURED (stopped 40 s into its first
-  configured run). The live agent has NOT entered the castle or a
-  painting by its own locomotion; its demonstrated on-screen
-  competence is scaffolding (servo prior, BC init, stop-and-look)
-  plus Gemma's live intent.
-- Known recorded-but-unapplied fixes: goal decks for arrival (L-24);
-  nothing else is owed.
+- The conversation-drive agent (`agent-self2`, 240 min) is the live
+  run: self-briefed plan, per-env conversations, death learning both
+  systems, banking armed. VLM server at 64k context (-c 65536,
+  4 slots), placement verified. Explorer resumed twice earlier;
+  archive now ~318k cells, ~8,660+ anchors (interior ~470+, courtyard
+  ~45, agent-banked a8312), max_anchors 30k, capacity 700k.
+- BC-t5 trained (loss 3.82) on the enlarged archive; fresh-boot eval
+  vs bc-t4 still owed.
+- The ENV IS PROVEN through to the course: castle grounds -> lobby ->
+  balcony star door -> painting room -> painting warp -> star select
+  -> BOB-OMB BATTLEFIELD (scene 9), all verified functional by the
+  L-41 probe. No fleet process has yet banked scene 9; the moment one
+  env repeats the entry, course legs begin from inside.
+- The agent's demonstrated competence (film, `agent-*/film`,
+  `agent-run3/agent-run3.mp4`): route-directed door pursuit, arrival
+  chains, coached corrections, courtyard discovery banked. Arrivals
+  ~1-2/min gated; entropy stable ~0.6 under both learners.
+- Owed next: scene-9 bank by the fleet; the summit and the king
+  (GRAB channel armed, untested in combat); bc-t5 eval; films of the
+  self-briefed runs. The owner's rulings of this night: no
+  gameplay-derived ground truth in prompts (L-39); real-time reaction
+  belongs to System 1 (L-40).
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.

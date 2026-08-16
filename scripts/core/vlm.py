@@ -262,6 +262,116 @@ class VLM:
         return (float(m.group(1)) if m else -1.0), reply
 
 
+class ChatSession:
+    """A persistent multi-turn conversation with a llama-server slot.
+
+    THE MODEL HAS MEMORY; USE IT. Statless per-frame calls forced the
+    driver to relive every second with amnesia (measured 21:47: ten
+    identical pushes at one door). A session pins one env to one server
+    slot, grows monotonically (pure prefix extension, so the slot's KV
+    cache re-serves every prior turn for free), and resets at a token
+    budget carrying forward a lessons line. The caller owns WHAT goes
+    into the transcript; this class owns the transport.
+    """
+
+    def __init__(self, base_url: str, slot_id: int, preamble: str,
+                 budget_tokens: int = 12000, timeout: float = 300.0):
+        self.base_url = base_url.rstrip("/")
+        self.slot_id = int(slot_id)
+        self.preamble = preamble
+        self.budget = int(budget_tokens)
+        self.timeout = timeout
+        self.messages: list = []
+        self.approx_tokens = 0
+        self.turns = 0
+        self.resets = 0
+        self.last_prompt_n = -1     # tokens actually prefilled last call
+        self.last_ms = 0.0
+
+    def _encode_image(self, im) -> dict:
+        import base64
+        import io
+
+        import numpy as np
+        from PIL import Image as _Image
+
+        if isinstance(im, (str, Path)):
+            pil = _Image.open(im).convert("RGB")
+        elif isinstance(im, np.ndarray):
+            pil = _Image.fromarray(im)
+        else:
+            raise TypeError(f"unsupported image type {type(im)}")
+        if min(pil.size) < 224:
+            scale = 224 / min(pil.size)
+            pil = pil.resize((round(pil.width * scale),
+                              round(pil.height * scale)), _Image.LANCZOS)
+        buf = io.BytesIO()
+        pil.save(buf, format="PNG")
+        uri = ("data:image/png;base64,"
+               + base64.b64encode(buf.getvalue()).decode())
+        return {"type": "image_url", "image_url": {"url": uri}}
+
+    def reset(self, lessons: str = "") -> None:
+        self.resets += 1
+        self.messages = []
+        self.approx_tokens = 0
+        text = self.preamble
+        if lessons:
+            text += "\nLessons from earlier attempts: " + lessons
+        self.messages.append(
+            {"role": "user", "content": [{"type": "text", "text": text}]})
+        self.messages.append(
+            {"role": "assistant", "content": "Understood."})
+        self.approx_tokens += len(text) // 3 + 8
+
+    def over_budget(self) -> bool:
+        return self.approx_tokens >= self.budget
+
+    def send(self, image, text: str, max_tokens: int = 48) -> str:
+        import json as _json
+        import time as _time
+        import urllib.request
+
+        if not self.messages:
+            self.reset()
+        content = []
+        if image is not None:
+            content.append(self._encode_image(image))
+        content.append({"type": "text", "text": text})
+        self.messages.append({"role": "user", "content": content})
+        payload = {
+            "messages": self.messages,
+            "max_tokens": max_tokens,
+            "temperature": 1.0,
+            "top_p": 0.95,
+            "top_k": 64,
+            "cache_prompt": True,
+            "id_slot": self.slot_id,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        req = urllib.request.Request(
+            f"{self.base_url}/v1/chat/completions",
+            data=_json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        started = _time.perf_counter()
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            data = _json.loads(resp.read())
+        self.last_ms = (_time.perf_counter() - started) * 1000.0
+        timings = data.get("timings") or {}
+        self.last_prompt_n = int(timings.get("prompt_n", -1))
+        reply = ((data["choices"][0]["message"].get("content")) or "")
+        reply = re.sub(
+            r"<\|[^>]{0,24}>|<[a-z_]{1,24}\|>|</?s>|<eos>|<end_of_turn>",
+            "", reply,
+        ).strip()
+        # history carries the FINAL response only (model-card rule)
+        self.messages.append({"role": "assistant", "content": reply})
+        self.turns += 1
+        self.approx_tokens += 300 + len(text) // 3 + len(reply) // 3
+        return reply
+
+
 class LlamaVLM(VLM):
     """Same judgment API, served by a llama.cpp llama-server endpoint.
 
