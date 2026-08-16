@@ -337,29 +337,40 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-16, deep in the star-chase night)
+## 6. STATE AT HANDOFF (2026-08-16 ~06:00, after the all-night run)
 
-- The conversation-drive agent (`agent-self2`, 240 min) is the live
-  run: self-briefed plan, per-env conversations, death learning both
-  systems, banking armed. VLM server at 64k context (-c 65536,
-  4 slots), placement verified. Explorer resumed twice earlier;
-  archive now ~318k cells, ~8,660+ anchors (interior ~470+, courtyard
-  ~45, agent-banked a8312), max_anchors 30k, capacity 700k.
-- BC-t5 trained (loss 3.82) on the enlarged archive; fresh-boot eval
-  vs bc-t4 still owed.
-- The ENV IS PROVEN through to the course: castle grounds -> lobby ->
-  balcony star door -> painting room -> painting warp -> star select
-  -> BOB-OMB BATTLEFIELD (scene 9), all verified functional by the
-  L-41 probe. No fleet process has yet banked scene 9; the moment one
-  env repeats the entry, course legs begin from inside.
-- The agent's demonstrated competence (film, `agent-*/film`,
-  `agent-run3/agent-run3.mp4`): route-directed door pursuit, arrival
-  chains, coached corrections, courtyard discovery banked. Arrivals
-  ~1-2/min gated; entropy stable ~0.6 under both learners.
-- Owed next: scene-9 bank by the fleet; the summit and the king
-  (GRAB channel armed, untested in combat); bc-t5 eval; films of the
-  self-briefed runs. The owner's rulings of this night: no
-  gameplay-derived ground truth in prompts (L-39); real-time reaction
-  belongs to System 1 (L-40).
+- **THE AGENT ENTERS BOB-OMB BATTLEFIELD BY ITSELF, REPEATABLY.** In
+  `agent-self2/3` (conversation-drive, self-briefed, no hand-fed
+  route) all four envs independently completed lobby -> left
+  staircase -> balcony -> west star door -> painting room -> jump
+  INTO the canvas -> star select -> course. 14 scene-9 anchors banked
+  with replayable lineages (a8623.., a9119-23). Films:
+  `agent-self2/first-entry-clip.mp4` (the first entry),
+  `agent-self3/course-play-clip.mp4` (late course play),
+  `agent-run3/agent-run3.mp4` (box-mode era).
+- **The learners improve with experience, measured**: self3 ran 240
+  min — 317 legs, 231 gated arrivals, 71 arrival-imitation updates,
+  13 guarded-unlikelihood (death) updates, loss 6.49 -> 3.40
+  monotone, entropy 0.90 -> 0.68 (no collapse). Deaths now teach:
+  language lessons to the driver, gradients to the policy.
+- In-course competence demonstrated on film: mountain climbing (both
+  slope zones), enemy bob-omb GRABBED and carried (the B channel
+  works in combat), 200+ commands targeting Big Bob-omb. THE STAR HAS
+  NOT LANDED: peak_counter 0. The blockers are physical skill —
+  the slide zones shed climbers and no leg has yet composed
+  summit + triple-grab. The banked in-course lattice tops at
+  y=1000 (explorer block, 89+ course anchors).
+- Archive: ~336k cells, ~9,120+ anchors (course 100+, interior 620+,
+  courtyard 90+), capacity 700k / max 30k. BC-t5 trained (loss 3.82;
+  self3 ran from it); fresh-boot eval vs bc-t4 still OWED.
+- VLM server config that works: 64k ctx, 4 slots, conversations
+  slot-pinned, prompt_n ~90 hot at 300+ turns.
+- Next session's obvious moves: (a) within-course ratchet — the
+  explorer's pixel-novelty anchoring from the 14 entry anchors with
+  LONGER rollouts, or agent-side within-scene banking on altitude
+  novelty (generic: pixel novelty, not y); (b) the summit legs:
+  longer --leg, and let the driver's lessons accumulate; (c) bc-t6
+  from course trajectories + the owed evals; (d) keep L-39: the
+  system discovers, nobody feeds it.
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.
