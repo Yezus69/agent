@@ -534,6 +534,14 @@ class Verifier(threading.Thread):
 
     EVERY = 2.5
     STRIKES = 2
+    # bare surfaces are never targets: they are always visible, so the
+    # box veto cannot kill them, and walking at one is the wall-hug
+    # (filmed twice, v1 "red object" and v3 "stone wall", both at the
+    # course mountain base). The drive prompt forbids them; the
+    # machine enforces the contract at naming time.
+    SURFACES = re.compile(
+        r"\b(wall|walls|floor|ground|ceiling|sky|water|ocean)\b",
+        re.IGNORECASE)
 
     def __init__(self, slots: list, events, server_slot: int,
                  log=log) -> None:
@@ -580,6 +588,23 @@ class Verifier(threading.Thread):
                 frame = None if slot.frame is None else slot.frame.copy()
                 target = slot.target
             if frame is None or not target:
+                continue
+            if self.SURFACES.search(target):
+                with slot.lock:
+                    if slot.target == target:
+                        slot.target = None
+                        slot.intent = None
+                        slot.go_at = 0.0
+                        if not slot.status_note:
+                            slot.status_note = (
+                                f"TARGET CHECK: '{target}' is a bare "
+                                "surface - surfaces are never targets. "
+                                "Pick a THING or a PASSAGE that leads "
+                                "somewhere: a door, an opening, a "
+                                "ramp, stairs, a path, an object.")
+                self.vetoes += 1
+                self._event(env=i, event="veto", name=target,
+                            reason="surface")
                 continue
             try:
                 box = parse_box(self.vlm._generate(
@@ -862,6 +887,8 @@ def main(argv: list[str]) -> int:
     seg_actions: list[list] = [[] for _ in range(n_envs)]  # replayable leg
     leg_parent = [-1] * n_envs
     leg_scenes: list[set] = [set() for _ in range(n_envs)]
+    leg_banks = [0] * n_envs      # novelty banks this leg (capped)
+    last_bank_t = [0.0] * n_envs  # spacing, like the explorer's gap
     banked = 0
     peak_counter = 0
     last_save = time.time()
@@ -891,6 +918,8 @@ def main(argv: list[str]) -> int:
         seg_actions[i] = []
         leg_parent[i] = a.anchor_id
         leg_scenes[i] = {tuple(a.scene_eval)}
+        leg_banks[i] = 0
+        last_bank_t[i] = 0.0
         phase[i] = "PLAY"
         settle[i] = True
         leg_t[i] = 0
@@ -1075,6 +1104,25 @@ def main(argv: list[str]) -> int:
                     peak_counter = int(st.counters[0])
                     log(f"*** PROGRESS COUNTER UP: {peak_counter} "
                         f"(env {i}, scene {list(st.scene)}) ***")
+                    # the crown jewel banks UNCONDITIONALLY and saves
+                    # now: a star state must survive anything
+                    if leg_parent[i] >= 0:
+                        payload = pool.capture_slot(i)
+                        vec_c = frame_vec(result.pixels, cell_params)
+                        mc = archive.match(vec_c[None, :])[0]
+                        a_star = archive.add_anchor(
+                            mc["cell"], parent=leg_parent[i],
+                            actions=list(seg_actions[i]), payload=payload,
+                            frame_jpg=jpg_bytes(result.pixels),
+                            pos_eval=st.position, scene_eval=st.scene)
+                        banked += 1
+                        archive.save_meta()
+                        log(f"*** BANKED counter-up state as anchor "
+                            f"a{a_star.anchor_id} ***")
+                    events.write(json.dumps(
+                        {"t": time.time(), "env": i, "event": "counter",
+                         "value": peak_counter}) + "\n")
+                    events.flush()
                 if st.valid and st.in_world:
                     key = tuple(st.scene)
                     if key not in leg_scenes[i]:
@@ -1223,6 +1271,31 @@ def main(argv: list[str]) -> int:
                                  "name": cur_tgt,
                                  "s": round(s_no, 1)}) + "\n")
                             events.flush()
+                # WITHIN-SCENE BANKING on pixel novelty: the explorer's
+                # own minting rule (new cell, far from every anchor
+                # cell), run live on the agent's walk. A driver climb
+                # into genuinely new views becomes a savestate anchor
+                # with the replayable segment, so the slide zones stop
+                # erasing progress at leg end (the babble ratchet
+                # stalled at y~640 while the lowlands saturated,
+                # 2026-08-16).
+                if leg_parent[i] >= 0 and leg_banks[i] < 8 \
+                        and now_t - last_bank_t[i] > 3.0:
+                    m_nov = archive.match(vec[None, :])[0]
+                    if m_nov["anchor"]:
+                        payload = pool.capture_slot(i)
+                        a_new = archive.add_anchor(
+                            m_nov["cell"], parent=leg_parent[i],
+                            actions=list(seg_actions[i]),
+                            payload=payload,
+                            frame_jpg=jpg_bytes(result.pixels),
+                            pos_eval=st.position, scene_eval=st.scene)
+                        banked += 1
+                        leg_banks[i] += 1
+                        last_bank_t[i] = now_t
+                        log(f"*** BANKED novel view as anchor "
+                            f"a{a_new.anchor_id} (env {i}, scene "
+                            f"{list(st.scene)}) ***")
                 # reward: the named thing grows and centers -- but ONLY
                 # on FRESH geometry. A stale box is not a location, and
                 # paying on it was the film's 5-second lie.
