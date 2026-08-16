@@ -232,12 +232,29 @@ class Slot:
         # System 2, felt every drive turn instead of at 6s escalation)
 
 
+REFLECT = (
+    "You are the strategist of an agent playing a video game. This is "
+    "the agent's own plan document from earlier:\n{plan}\n\nWhat "
+    "happened since the last revision:\n{events}\n\nRewrite the plan "
+    "document. Under 140 words: numbered steps; mark steps that are "
+    "DONE; state which step is CURRENT; keep at most 3 short lessons, "
+    "replacing stale ones with anything just learned. Output only the "
+    "document.")
+
+
 class System2(threading.Thread):
-    """Gemma, live: round-robin over envs, naming and boxing intent."""
+    """Gemma, live: round-robin over envs, naming and boxing intent.
+    In drive mode it also carries THE STRATEGIST: a living plan
+    document, rewritten by the model after every leg from what
+    actually happened, persisted across runs. Tactics live in the
+    per-env transcripts; strategy lives in the plan; both are the
+    agent's own words."""
 
     def __init__(self, slots: list[Slot], events, log=log,
                  name_next: str = NAME_NEXT, coach: str = COACH,
-                 drive: str | None = None) -> None:
+                 drive: str | None = None, plan_text: str = "",
+                 reflect: str = REFLECT, plan_path=None,
+                 plan_hist=None, reflect_slot: int | None = None) -> None:
         super().__init__(daemon=True)
         from vlm import ChatSession, LlamaVLM
         self.vlm = LlamaVLM(thinking=False)
@@ -246,12 +263,25 @@ class System2(threading.Thread):
         self.log = log
         self.name_next = name_next    # game knowledge lives in PROMPTS:
         self.coach_prompt = coach     # route-aware text is data, not code
-        self.drive = drive            # DRIVE mode: Gemma steers directly
+        self.drive_template = drive   # DRIVE mode: Gemma steers directly
+        self.plan_text = plan_text
+        self.reflect_template = reflect
+        self.plan_path = plan_path
+        self.plan_hist = plan_hist
+        self.reflect_slot = reflect_slot
+        self.plan_version = 0
+        self.reflections = 0
+        self.reflect_rejects = 0
+        self.reflect_queue: list[str] = []
+        self._plan_lock = threading.Lock()
+        self._last_reflect = 0.0
+        self.drive = (drive.replace("{plan}", plan_text)
+                      if drive else None)
         # one persistent conversation per env, pinned to one server slot:
         # the transcript IS the episodic memory (deaths, failed doors,
         # scene changes), and the slot's KV cache re-serves it for free
         self.sessions = ([ChatSession(self.vlm.base_url, slot_id=i,
-                                      preamble=drive)
+                                      preamble=self.drive)
                           for i in range(len(slots))] if drive else [])
         self.lessons: list[str] = []  # run-level negative/positive notes
         self.calls = 0
@@ -281,6 +311,45 @@ class System2(threading.Thread):
         Sessions reset at a token budget, carrying a lessons digest."""
 
         now = time.time()
+        # THE STRATEGIST: after legs end, fold what happened back into
+        # the plan. The document is the agent's persistent strategy --
+        # revised by its own experience, surviving runs and sessions.
+        if self.reflect_queue and now - self._last_reflect > 15.0:
+            self._last_reflect = now
+            with self._plan_lock:
+                batch, self.reflect_queue = self.reflect_queue[:], []
+            try:
+                reply = (self.vlm._generate(
+                    [], self.reflect_template.format(
+                        plan=self.plan_text, events="\n".join(batch)),
+                    260, salt=f"ref-{time.time_ns()}",
+                    slot_id=self.reflect_slot) or "").strip()
+                if 40 <= len(reply) <= 1500 and "\n" in reply:
+                    with self._plan_lock:
+                        self.plan_text = reply
+                        self.plan_version += 1
+                        self.reflections += 1
+                        preamble = self.drive_template.replace(
+                            "{plan}", reply)
+                        for sess in self.sessions:
+                            sess.preamble = preamble
+                    if self.plan_path is not None:
+                        self.plan_path.write_text(reply,
+                                                  encoding="utf-8")
+                    if self.plan_hist is not None:
+                        with open(self.plan_hist, "a",
+                                  encoding="utf-8") as fh:
+                            fh.write(json.dumps(
+                                {"t": time.time(),
+                                 "v": self.plan_version,
+                                 "text": reply}) + "\n")
+                    self._event(event="reflect", v=self.plan_version)
+                    self.log(f"plan v{self.plan_version}: "
+                             f"{reply.splitlines()[0][:70]}")
+                else:
+                    self.reflect_rejects += 1
+            except Exception as error:
+                self.log(f"strategist: {error}")
         task_i = None
         self._rr = (self._rr + 1) % len(self.slots)
         order = [(self._rr + k) % len(self.slots)
@@ -769,23 +838,34 @@ def main(argv: list[str]) -> int:
     prompts_path = arg("--prompts")
     name_next, coach_prompt, drive_prompt = NAME_NEXT, COACH, None
     plan_request = None
+    reflect_template = REFLECT
     if prompts_path:
         loaded = json.loads(Path(prompts_path).read_text(encoding="utf-8"))
         name_next = loaded.get("name_next", NAME_NEXT)
         coach_prompt = loaded.get("coach", COACH)
         drive_prompt = loaded.get("drive")
         plan_request = loaded.get("plan_request")
+        reflect_template = loaded.get("reflect", REFLECT)
     drive_mode = drive_prompt is not None
-    if drive_mode and plan_request and "{plan}" in drive_prompt:
-        # THE AGENT BRIEFS ITSELF: the route comes from the driver
-        # model's OWN game knowledge, generated fresh at run start --
-        # never from a human or an outer model playing the game for it.
-        from vlm import LlamaVLM
-        planner = LlamaVLM(thinking=False)
-        plan = (planner._generate(
-            [], plan_request, 400,
-            salt=f"plan-{time.time_ns()}") or "").strip()
-        drive_prompt = drive_prompt.replace("{plan}", plan)
+    plan_text = ""
+    plan_live = run / "plan-live.md"
+    if drive_mode and "{plan}" in drive_prompt:
+        if plan_live.exists():
+            # THE LIVING PLAN: strategy revised by the agent's own
+            # experience survives runs and sessions. Loading it IS the
+            # agent remembering what it was doing.
+            plan_text = plan_live.read_text(encoding="utf-8").strip()
+            log(f"living plan loaded ({len(plan_text)} chars)")
+        elif plan_request:
+            # THE AGENT BRIEFS ITSELF: the first plan comes from the
+            # driver model's OWN game knowledge -- never from a human
+            # or an outer model playing the game for it.
+            from vlm import LlamaVLM
+            planner = LlamaVLM(thinking=False)
+            plan_text = (planner._generate(
+                [], plan_request, 400,
+                salt=f"plan-{time.time_ns()}") or "").strip()
+            plan_live.write_text(plan_text, encoding="utf-8")
     out.mkdir(parents=True, exist_ok=True)
     stop_file = out / "STOP"
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
@@ -895,12 +975,16 @@ def main(argv: list[str]) -> int:
         lessons_file.flush()
     slots = [Slot() for _ in range(n_envs)]
     system2 = System2(slots, events, name_next=name_next,
-                      coach=coach_prompt, drive=drive_prompt)
+                      coach=coach_prompt, drive=drive_prompt,
+                      plan_text=plan_text, reflect=reflect_template,
+                      plan_path=plan_live,
+                      plan_hist=run / "plan-history.jsonl",
+                      reflect_slot=n_envs)
     system2.lessons.extend(mem_seed)   # past runs speak first
     verifier = None
     if drive_mode:
         log("DRIVE mode: Gemma steers the controller directly")
-        (out / "plan.txt").write_text(drive_prompt, encoding="utf-8")
+        (out / "plan.txt").write_text(system2.drive, encoding="utf-8")
         # the verifier owns server slot n_envs: run the server with
         # --parallel (envs + 1) so conversations keep their pinned KV
         verifier = Verifier(slots, events, server_slot=n_envs)
@@ -944,6 +1028,7 @@ def main(argv: list[str]) -> int:
     leg_giveup: list[set] = [set() for _ in range(n_envs)]
     last_obs_t = [0.0] * n_envs
     giveups = 0
+    arrive_scenes: list[tuple] = []   # scenes of recent arrivals
 
     # ARRIVAL-IMITATION: the learner trains only on pursuit trails that
     # ended in an arrival -- the one learning rule that improved a
@@ -986,12 +1071,36 @@ def main(argv: list[str]) -> int:
         film_dir.mkdir(exist_ok=True)
     film_n = [0] * n_envs
 
-    def restart_leg(i: int) -> None:
+    def restart_leg(i: int, reason: str = "start") -> None:
         nonlocal legs
+        if leg_started[i] > 0:
+            # the ending leg reports to the strategist: what was
+            # reached, abandoned, banked, and how it ended
+            dur = int(time.time() - leg_started[i])
+            with slots[i].lock:
+                hist = list(slots[i].history)
+            scenes_s = ",".join("-".join(map(str, k))
+                                for k in leg_scenes[i])
+            system2.reflect_queue.append(
+                f"Leg ({dur}s, areas {scenes_s}): reached "
+                f"{', '.join(hist) if hist else 'nothing'}; gave up "
+                f"on {', '.join(leg_giveup[i]) or 'nothing'}; banked "
+                f"{leg_banks[i]} new positions; ended by {reason}.")
         legs += 1
-        if rng.random() < scarce:
+        a = None
+        if arrive_scenes and rng.random() < 0.5:
+            # AIMED STARTS: start where progress is happening -- the
+            # scenes of recent verified arrivals, deepest lineage half.
+            # Random scarcity scattered attempts; pursuit aims them.
+            want = arrive_scenes[int(rng.integers(len(arrive_scenes)))]
+            cands = [x for x in anchors if tuple(x.scene_eval) == want]
+            if cands:
+                cands.sort(key=lambda x: x.depth)
+                deep = cands[len(cands) // 2:]
+                a = deep[int(rng.integers(len(deep)))]
+        if a is None and rng.random() < scarce:
             a = anchors[int(rng.choice(len(anchors), p=scarce_w))]
-        else:
+        elif a is None:
             a = anchors[int(rng.integers(len(anchors)))]
         pool.restore_slot(i, archive.payload(a))
         seg_actions[i] = []
@@ -1231,6 +1340,18 @@ def main(argv: list[str]) -> int:
                         archive.save_meta()
                         log(f"*** BANKED counter-up state as anchor "
                             f"a{a_star.anchor_id} ***")
+                    # THE GAME'S OWN REWARD IS THE LOUDEST TEACHER:
+                    # triple-harvest the whole trail, remember the
+                    # place, and tell the strategist
+                    train_batch.extend(seq[i][-120:] * 3)
+                    seq[i] = []
+                    remember("star", "SUCCESS: the progress counter "
+                             "increased here",
+                             cell_key(result.pixels, cell_params),
+                             st.scene)
+                    system2.reflect_queue.append(
+                        "THE PROGRESS COUNTER INCREASED - a major "
+                        "success; the current objective was achieved.")
                     events.write(json.dumps(
                         {"t": time.time(), "env": i, "event": "counter",
                          "value": peak_counter}) + "\n")
@@ -1461,6 +1582,8 @@ def main(argv: list[str]) -> int:
                     phi_time[i] = 0.0
                     remember("arrival", f"reached {credit}",
                              cur_key, st.scene)
+                    arrive_scenes.append(tuple(st.scene))
+                    del arrive_scenes[:-6]
                     leg_marks[i][cur_key] = credit   # the self-made map:
                     # the agent's own name for a place it verifiably
                     # reached, keyed by the view's cell
@@ -1534,7 +1657,8 @@ def main(argv: list[str]) -> int:
                                quality=90)
                 if done:
                     was_death = not states[i].alive
-                    restart_leg(i)
+                    restart_leg(i, "death" if was_death
+                                else "time limit")
                     if was_death:
                         with slots[i].lock:
                             slots[i].status_note = (
@@ -1632,6 +1756,8 @@ def main(argv: list[str]) -> int:
                                            / max(1, comp_total), 3),
                        "comp_ema": [round(v, 2) for v in comp_ema],
                        "mem_recalls": mem_recalls,
+                       "plan_v": system2.plan_version,
+                       "reflections": system2.reflections,
                        "vetoes": (verifier.vetoes if verifier else 0),
                        "ver_rate": (round(verifier.hits
                                           / max(1, verifier.calls), 3)
