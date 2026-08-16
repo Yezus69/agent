@@ -337,45 +337,51 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-16 ~06:00, after the all-night run)
+## 6. STATE AT HANDOFF (2026-08-16 ~15:45, after the fusion session)
 
-- **THE AGENT ENTERS BOB-OMB BATTLEFIELD BY ITSELF, REPEATABLY.** In
-  `agent-self2/3` (conversation-drive, self-briefed, no hand-fed
-  route) all four envs independently completed lobby -> left
-  staircase -> balcony -> west star door -> painting room -> jump
-  INTO the canvas -> star select -> course. 14 scene-9 anchors banked
-  with replayable lineages (a8623.., a9119-23). Films:
-  `agent-self2/first-entry-clip.mp4` (the first entry),
-  `agent-self3/course-play-clip.mp4` (late course play),
-  `agent-run3/agent-run3.mp4` (box-mode era).
-- **The learners improve with experience, measured**: self3 ran 240
-  min — 317 legs, 231 gated arrivals, 71 arrival-imitation updates,
-  13 guarded-unlikelihood (death) updates, loss 6.49 -> 3.40
-  monotone, entropy 0.90 -> 0.68 (no collapse). Deaths now teach:
-  language lessons to the driver, gradients to the policy.
-- In-course competence demonstrated on film: mountain climbing (both
-  slope zones), enemy bob-omb GRABBED and carried (the B channel
-  works in combat), 200+ commands targeting Big Bob-omb. THE STAR HAS
-  NOT LANDED: peak_counter 0. The blockers are physical skill —
-  the slide zones shed climbers and no leg has yet composed
-  summit + triple-grab. The banked in-course lattice tops at
-  y=1000 (explorer block, 89+ course anchors).
-- Archive: ~336k cells, ~9,120+ anchors (course 100+, interior 620+,
-  courtyard 90+), capacity 700k / max 30k. BC-t5 trained (loss 3.82;
-  self3 ran from it). Fresh-boot eval: bc-t5 median max displacement
-  5,092 (babble 3,226; bc-t3 8,731) — NOT a regression but a metric
-  shift: t5's data is heavily interior/course where displacement
-  saturates; the displacement currency stops measuring competence
-  once the frontier moves indoors. Next eval currency should be
-  scene-reached / course-entry rate from fresh boot.
-- VLM server config that works: 64k ctx, 4 slots, conversations
-  slot-pinned, prompt_n ~90 hot at 300+ turns.
-- Next session's obvious moves: (a) within-course ratchet — the
-  explorer's pixel-novelty anchoring from the 14 entry anchors with
-  LONGER rollouts, or agent-side within-scene banking on altitude
-  novelty (generic: pixel novelty, not y); (b) the summit legs:
-  longer --leg, and let the driver's lessons accumulate; (c) bc-t6
-  from course trajectories + the owed evals; (d) keep L-39: the
-  system discovers, nobody feeds it.
+- **THE TWO FILMED DISEASES ARE DEAD, MEASURED.** Baseline (self3,
+  957 film-min): 6.2% of all time in >=15s unchanged-view stretches
+  (126, max 132s) and 81% hallucinated targets (29/36 hand-scored)
+  locked in for minutes. After the cures: ZERO >=15s stretches on
+  clean smokes (max 8.4s) and wrong target names die in ~5s (box-call
+  verifier, validated 35/36 vs hand labels, zero false-visibles).
+  Instruments: `ge/filmstats.py` (+ golden test) and the verifier.
+- **THE SYSTEMS ARE FUSED.** System 2's GO/JUMP/GRAB is now net INPUT
+  (zero-wired at init, proven contrastive); scaffold overrides are
+  dense (obs, command -> action) labels; compliance is measured live
+  and anneals the overrides (baseline ~0.49); a view-age backchannel
+  reaches the driver every turn. THE STRATEGIST: a living plan doc
+  (`runs/ge/main/plan-live.md`) rewritten by the model after every
+  leg from real leg reports, persisted across runs, seeded into every
+  conversation. Cross-run place-memory: `runs/ge/main/lessons.jsonl`
+  (deaths/give-ups/arrivals keyed by view-vector, TOLERANT recall <=
+  tau — exact keys never recur, L-2 thrice). Within-scene banking:
+  new-cell streaks (>=40, 10s gap, 4/leg) mint savestate anchors from
+  the agent's own walk; counter-ups bank + triple-harvest.
+- **star4, the 175-min proof run: peak_counter 0. NO STAR.** But the
+  loop held unattended: 137 legs, 70 verified arrivals, 315 banked
+  anchors, 126 wire updates (loss 6.4 -> 3.44, ent 0.65, no
+  collapse), 84 plan revisions (0 rejects after the slot-pin fix),
+  1,242 memory recalls, 5 deaths, 0 crashes. The plan walked itself
+  to "CURRENT: 10 locate the boss" and stayed there: legs die in the
+  slide zones. Course lattice: explorer block (scene-concentrated,
+  `--start-scene 9-1 --start-frac 0.65`) took 90 -> 482 anchors and
+  y-frontier ~750; the star runs' own banking added 68 more, top
+  y=824. Above ~824 nothing has ever stood. THE RESIDUAL WALL IS ONE
+  SKILL: slide-zone traversal (System 1 motor control).
+- A 7-lens adversarial audit before the long run found 3 fatals (all
+  fixed; the transport-poison fix PROVEN self-healing live) — see
+  commit 09aa0fd for the full list; metrics now carry windowed
+  compliance + drive/verifier staleness ages so a heartbeat cannot be
+  lied to. bc-t6 trained (628k pairs, course-heavy).
+- VLM server: 5 slots x 16k (`--parallel 5`), convs pinned 0-3,
+  verifier+strategist pinned to slot 4 — THE REFLECT SLOT PIN IS
+  LOAD-BEARING (unpinned calls truncate mid-word on full slots).
+- Next session's obvious moves: (a) THE SLIDE-ZONE DRILL — legs
+  starting at the y=700-824 anchors, dense command-imitation on the
+  few trails that gain altitude (the wire makes every commanded step
+  a label now); explorer block from those same anchors; bc-t7 from
+  the star runs' command-labeled trails. (b) The owed scene-reached
+  evals (eval_policy.py has the currency). (c) Keep L-39.
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.
