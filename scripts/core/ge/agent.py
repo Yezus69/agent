@@ -948,29 +948,40 @@ def main(argv: list[str]) -> int:
     # first conversation, and recalled as MEMORY status lines when
     # Mario stands where a lesson was learned. Pixels + the agent's
     # own words only.
-    import hashlib
     lessons_path = run / "lessons.jsonl"
-    mem_cells: dict[str, str] = {}
     mem_texts: list[str] = []
+    mem_vec_rows: list[np.ndarray] = []
+    mem_vec_texts: list[str] = []
     if lessons_path.exists():
         for line in open(lessons_path, encoding="utf-8"):
             try:
                 row = json.loads(line)
             except ValueError:
                 continue
-            mem_cells[row.get("cell", "")] = row["text"]
             if row["text"] not in mem_texts:
                 mem_texts.append(row["text"])
+            if "vec" in row:
+                mem_vec_rows.append(np.asarray(row["vec"],
+                                               dtype=np.float32))
+                mem_vec_texts.append(row["text"])
     mem_seed = mem_texts[-12:]
+    mem_vecs = (np.stack(mem_vec_rows) if mem_vec_rows
+                else np.zeros((0, 192), dtype=np.float32))
     lessons_file = open(lessons_path, "a", encoding="utf-8")
     mem_note_t = [0.0] * n_envs
     mem_recalls = 0
 
-    def remember(kind: str, text: str, key: bytes, scene) -> None:
-        cell_h = hashlib.md5(key).hexdigest()
-        mem_cells[cell_h] = text
+    def remember(kind: str, text: str, at_vec: np.ndarray, scene) -> None:
+        # place = the view's pooled vector; recall is TOLERANT (<= tau)
+        # because an exact cell key never recurs under a free camera
+        # (L-2; measured: 0 recalls across two smokes on exact keys)
+        nonlocal mem_vecs
+        mem_vecs = np.vstack([mem_vecs,
+                              at_vec.astype(np.float32)[None, :]])
+        mem_vec_texts.append(text)
         lessons_file.write(json.dumps({
-            "t": time.time(), "kind": kind, "text": text, "cell": cell_h,
+            "t": time.time(), "kind": kind, "text": text,
+            "vec": [round(float(v), 4) for v in at_vec],
             "scene": list(scene) if scene else []}) + "\n")
         lessons_file.flush()
     slots = [Slot() for _ in range(n_envs)]
@@ -1347,7 +1358,7 @@ def main(argv: list[str]) -> int:
                     seq[i] = []
                     remember("star", "SUCCESS: the progress counter "
                              "increased here",
-                             cell_key(result.pixels, cell_params),
+                             frame_vec(result.pixels, cell_params),
                              st.scene)
                     system2.reflect_queue.append(
                         "THE PROGRESS COUNTER INCREASED - a major "
@@ -1447,17 +1458,19 @@ def main(argv: list[str]) -> int:
                 cur_key = cell_key(result.pixels, cell_params)
                 seen_at = leg_cells[i].get(cur_key)
                 leg_cells[i][cur_key] = now_t
-                cell_h = hashlib.md5(cur_key).hexdigest()
-                if cell_h in mem_cells \
-                        and now_t - mem_note_t[i] > 30.0:
-                    mem_note_t[i] = now_t
-                    mem_recalls += 1
-                    with slots[i].lock:
-                        if not slots[i].status_note:
-                            slots[i].status_note = (
-                                f"MEMORY (earlier run): "
-                                f"{mem_cells[cell_h]} near this spot. "
-                                "Use it.")
+                if len(mem_vec_texts) and now_t - mem_note_t[i] > 30.0:
+                    d_mem = np.linalg.norm(mem_vecs - vec[None, :],
+                                           axis=1)
+                    j_mem = int(np.argmin(d_mem))
+                    if float(d_mem[j_mem]) <= stuck_tau:
+                        mem_note_t[i] = now_t
+                        mem_recalls += 1
+                        with slots[i].lock:
+                            if not slots[i].status_note:
+                                slots[i].status_note = (
+                                    f"MEMORY (earlier run): "
+                                    f"{mem_vec_texts[j_mem]} near this "
+                                    "spot. Use it.")
                 if seen_at is not None and now_t - seen_at > 25.0 \
                         and stuck_s < 6.0:
                     revisit_events += 1
@@ -1505,7 +1518,7 @@ def main(argv: list[str]) -> int:
                             giveups += 1
                             remember("giveup",
                                      f"pursuing '{cur_tgt}' went "
-                                     "nowhere", cur_key, st.scene)
+                                     "nowhere", vec, st.scene)
                             with slots[i].lock:
                                 slots[i].target = None
                                 slots[i].intent = None
@@ -1535,9 +1548,14 @@ def main(argv: list[str]) -> int:
                     m_nov = archive.match(vec[None, :])[0]
                     if m_nov["new"]:
                         new_since_bank[i] += 1
-                    if (m_nov["anchor"] or new_since_bank[i] >= 15) \
-                            and leg_banks[i] < 8 \
-                            and now_t - last_bank_t[i] > 3.0:
+                    # streak 40 / 10s spacing / 4 per leg: at 15/3s/8
+                    # ordinary walking in thinly-covered rooms banked
+                    # 42 anchors in 4.5 min (fuse2) -- the agent's own
+                    # cell-minting counts toward its streak, so the
+                    # bar must sit well above walking-pace novelty
+                    if (m_nov["anchor"] or new_since_bank[i] >= 40) \
+                            and leg_banks[i] < 4 \
+                            and now_t - last_bank_t[i] > 10.0:
                         payload = pool.capture_slot(i)
                         a_new = archive.add_anchor(
                             m_nov["cell"], parent=leg_parent[i],
@@ -1581,7 +1599,7 @@ def main(argv: list[str]) -> int:
                     phi_prev[i] = 0.0
                     phi_time[i] = 0.0
                     remember("arrival", f"reached {credit}",
-                             cur_key, st.scene)
+                             vec, st.scene)
                     arrive_scenes.append(tuple(st.scene))
                     del arrive_scenes[:-6]
                     leg_marks[i][cur_key] = credit   # the self-made map:
@@ -1599,7 +1617,7 @@ def main(argv: list[str]) -> int:
                     remember("death",
                              "Mario DIED here"
                              + (f" heading to '{d_tgt}'" if d_tgt else ""),
-                             cur_key, st.scene)
+                             vec, st.scene)
                     neg_batch.extend(seq[i][-20:])
                 elif leg_t[i] >= leg_len:
                     done = True
