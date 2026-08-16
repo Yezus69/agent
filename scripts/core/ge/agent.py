@@ -328,7 +328,12 @@ class System2(threading.Thread):
             reply = (self.vlm._generate(
                 [], self.reflect_template.format(
                     plan=plan_now, events="\n".join(batch)),
-                260, salt=f"ref-{time.time_ns()}", no_cache=True) or "")
+                300, salt=f"ref-{time.time_ns()}",
+                slot_id=self.reflect_slot, no_cache=True) or "")
+            # the slot pin is LOAD-BEARING: unpinned calls land on
+            # full conversation slots and the server clamps generation
+            # to the leftover context - random mid-word truncation,
+            # 10/10 reflections rejected (measured live, star3)
             reply = reply.strip()
             # semantic gate, not just length: a truncated or degenerate
             # reply must not become every session's preamble and the
