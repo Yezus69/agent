@@ -125,6 +125,15 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   --out runs/ge/<name> --envs 4 --minutes N --film \
   --init runs/ge/main/bc/bc-t4.pt
 
+# THE DRILL (frontier practice; the mechanism that broke the wall):
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
+  .venv/Scripts/python.exe scripts/core/ge/agent.py --run runs/ge/main \
+  --out runs/ge/<name> --envs 4 --minutes N --film \
+  --init runs/ge/main/bc/bc-t6.pt \
+  --prompts scripts/core/ge/prompts/sm64-agent.json \
+  --drill 9-1 --leg 900 --hz 10
+# drill ledger: scripts/core/ge/drill_report.py --out runs/ge/<name>
+
 # cloning / evals / films:
 .venv/Scripts/python.exe scripts/core/ge/bc.py --run runs/ge/main --steps N --out <pt>
 .venv/Scripts/python.exe scripts/core/ge/eval_policy.py --run runs/ge/main \
@@ -314,6 +323,48 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   potential; refuse pre-satisfied goals; audit any new dense term by
   asking what the laziest behavior it pays for is.
 
+### The drill (2026-08-16 evening; the frontier moved for the first
+### time since castle entry — each law paid in smokes the same hour)
+- L-43 CONCENTRATION BEATS COVERAGE AT A KNOWN WALL: star4 spent 26.4%
+  of its time in the star's scene (49.9% castle) because aimed starts
+  chase arrival-dense rooms, and door-rich rooms farm arrivals. The
+  drill pins every leg to ONE scene's frontier pool: 99.6% time on the
+  wall, and the frontier moved within minutes after 3.46M explorer
+  decisions had not moved it.
+- L-44 A BANKED VALUE IS AN APEX UNTIL THE WORLD SETTLES: sliding and
+  flying mint views faster than walking, so position-at-bank ranks
+  flight apexes above every standing state (y=1190 mid-air, 90 s into
+  the first smoke; the ratchet adopted it). An anchor's worth is where
+  the world SETTLES ~2.5 s after restore, and the same anchor can
+  settle differently per attempt (a10306: 737 vs 852 — the policy's
+  first steps decide whether a narrow crest holds). Revalidate at
+  restore; keep a lying anchor that still lands at the standing
+  record; blacklist the ones that dump below the frontier.
+- L-45 TRANSITS FADE WHITE TOO: doors fade dark, painting warps fade
+  WHITE; the dark gate existed and the white one did not, and eight
+  pure-white y=1000 anchors sat ranked at the top of the frontier.
+  Both fades are arrival evidence and neither is a bankable place.
+- L-46 THE GIVE-UP CLOCK MUST BE LEG-LOCAL ON COVERED GROUND: the
+  archive-global novelty test brands a genuine climb over explorer-
+  blanketed ground as "going nowhere" and kills its target at 20 s
+  (star4: 465 give-ups, 70 arrivals). Drill legs accrue give-up time
+  only when THIS LEG stops finding views it has not seen (8 s grace):
+  0 give-ups across 416 proof-run attempts, targets survive whole
+  climbs, circling still dies.
+- L-47 A BOX-MISS ON A MOVING CLIMB IS NOT A HALLUCINATION: boxes
+  cannot lock onto open terrain (L-8's regime split, terrain edition),
+  so the verifier vetoed every landform mid-climb (72 vetoes in 3
+  min). The truce: veto-kill only when view_age >= 4 s. The verifier
+  kills stagnant ghosts; the give-up clock kills moving circles; a
+  working climb survives both.
+- L-48 THE TACTICAL LAYER DOES NOT APPLY ITS OWN STRATEGY UNPROMPTED:
+  the driver wrote "use long jumps/triple jumps" in its own plan yet
+  commanded JUMP: YES 0 times in 103 drives at the wall. Elicit the
+  technique in the drive contract (terrain mode) and hold up the
+  mirror in the retry digest ("you did not command JUMP even once"):
+  0% -> 48% jump rate within one restart, 50% sustained over 3,780
+  replies, and the frontier curve turned upward the same minute.
+
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
   process). Fresh pool root per session. Restarted instances need the
@@ -337,53 +388,64 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-16 ~15:45, after the fusion session)
+## 6. STATE AT HANDOFF (2026-08-16 ~19:30, after the drill session)
 
-- **THE TWO FILMED DISEASES ARE DEAD, MEASURED.** Baseline (self3,
-  957 film-min): 6.2% of all time in >=15s unchanged-view stretches
-  (126, max 132s) and 81% hallucinated targets (29/36 hand-scored)
-  locked in for minutes. After the cures: ZERO >=15s stretches on
-  clean smokes (max 8.4s); over star4's full 697 film-min, 1.0%
-  stuck / 18 stretches / max 61.6s — a 6x reduction held for three
-  unattended hours. Wrong target names die in ~5s (box-call
-  verifier, validated 35/36 vs hand labels, zero false-visibles).
-  Instruments: `ge/filmstats.py` (+ golden test) and the verifier.
-- **THE SYSTEMS ARE FUSED.** System 2's GO/JUMP/GRAB is now net INPUT
-  (zero-wired at init, proven contrastive); scaffold overrides are
-  dense (obs, command -> action) labels; compliance is measured live
-  and anneals the overrides (baseline ~0.49); a view-age backchannel
-  reaches the driver every turn. THE STRATEGIST: a living plan doc
-  (`runs/ge/main/plan-live.md`) rewritten by the model after every
-  leg from real leg reports, persisted across runs, seeded into every
-  conversation. Cross-run place-memory: `runs/ge/main/lessons.jsonl`
-  (deaths/give-ups/arrivals keyed by view-vector, TOLERANT recall <=
-  tau — exact keys never recur, L-2 thrice). Within-scene banking:
-  new-cell streaks (>=40, 10s gap, 4/leg) mint savestate anchors from
-  the agent's own walk; counter-ups bank + triple-harvest.
-- **star4, the 175-min proof run: peak_counter 0. NO STAR.** But the
-  loop held unattended: 137 legs, 70 verified arrivals, 315 banked
-  anchors, 126 wire updates (loss 6.4 -> 3.44, ent 0.65, no
-  collapse), 84 plan revisions (0 rejects after the slot-pin fix),
-  1,242 memory recalls, 5 deaths, 0 crashes. The plan walked itself
-  to "CURRENT: 10 locate the boss" and stayed there: legs die in the
-  slide zones. Course lattice: explorer block (scene-concentrated,
-  `--start-scene 9-1 --start-frac 0.65`) took 90 -> 482 anchors and
-  y-frontier ~750; the star runs' own banking added 68 more, top
-  y=824. Above ~824 nothing has ever stood. THE RESIDUAL WALL IS ONE
-  SKILL: slide-zone traversal (System 1 motor control).
-- A 7-lens adversarial audit before the long run found 3 fatals (all
-  fixed; the transport-poison fix PROVEN self-healing live) — see
-  commit 09aa0fd for the full list; metrics now carry windowed
-  compliance + drive/verifier staleness ages so a heartbeat cannot be
-  lied to. bc-t6 trained (628k pairs, course-heavy).
-- VLM server: 5 slots x 16k (`--parallel 5`), convs pinned 0-3,
-  verifier+strategist pinned to slot 4 — THE REFLECT SLOT PIN IS
-  LOAD-BEARING (unpinned calls truncate mid-word on full slots).
-- Next session's obvious moves: (a) THE SLIDE-ZONE DRILL — legs
-  starting at the y=700-824 anchors, dense command-imitation on the
-  few trails that gain altitude (the wire makes every commanded step
-  a label now); explorer block from those same anchors; bc-t7 from
-  the star runs' command-labeled trails. (b) The owed scene-reached
-  evals (eval_policy.py has the currency). (c) Keep L-39.
+- **THE WALL FELL. NO STAR YET.** The mountain frontier that had
+  never moved past y~824 (3.46M explorer decisions; star4's 175 min)
+  moved in one 115-min drill run to REACHED y=1877, SETTLED-STANDING
+  y=1815, BANKED y=1576 (`runs/ge/drill-main2`; films
+  `e1-record-attempt.mp4` — the y=1877 attempt — and `e1-full.mp4`).
+  peak_counter 0, honestly: the summit and the boss are still above.
+  Frontier curve inside the run: 921 @1.5min, 1220 @4, 1486 @6.5,
+  1570 @17, settled 1593 @38, 1815 @80, consolidation after.
+- **THE DRILL is the mechanism** (`agent.py --drill <scene>`, §3 for
+  the incantation). Every leg starts at the top of ONE scene's
+  frontier pool ranked by SETTLED value; an env RETRIES the SAME
+  anchor inside the same pinned conversation, and each retry's STATUS
+  carries a machine digest — attempt number, how the last one ended,
+  the driver's own command tally, "you did not command JUMP even
+  once." Banked ground RATCHETS the start (+40 on the axis); dry
+  starts rotate (--drill-tries); every adopted anchor is revalidated
+  by a 2.5s settle check (L-44 — 115 liars rejected in the proof
+  run); give-up time is leg-local (L-46); the verifier holds fire
+  while ground is being gained (L-47). The three learners run at
+  three timescales: the transcript adapts within minutes, the archive
+  ratchet never gives ground back, the wire distills command-labeled
+  climbs continuously. Ledger: `ge/drill_report.py`.
+- Numbers of record (drill-main2, 115 min, 4 envs): 416 attempts,
+  99.6% time in 9-1 (star4: 26.4%); 224 banks, 63 ratchets, 115
+  rejects, 21 deaths, 12 arrivals, **0 give-ups** (star4: 465);
+  3,780 drive replies at 50% JUMP (0% before L-48's cure); 770
+  memory recalls, 149 plan revisions, 78 wire updates, ent 0.79 at
+  end, no collapse. Within-anchor learning: 22 of 31 drilled anchors
+  improved or held attempt-over-attempt (a10381 +467, a10386 +250,
+  a10331 +175 — the a10331 line is the record lineage).
+- **The slide-zone census** (free, from the reject ledger): the bands
+  ~830-1300 and ~1300-1600 are transit-only — everything banked there
+  settles onto shelves near ~750 / ~1050 / ~1300 / ~1600 / 1815. The
+  mountain is climbed shelf to shelf, and the drill converts each
+  conquered shelf into the next start line automatically.
+- Known leak (minor, next session): LATERAL banks reset the dry
+  counter, so an env can grind one anchor past --drill-tries
+  (a10482: 19 attempts). Rotation should reset only on banks ABOVE
+  the anchor's own value.
+- Cures shipped to BOTH modes with the drill: white fades are transit
+  evidence and banking poison exactly like dark fades (L-45); the
+  drive prompt gained terrain mode and retry-aware restart wording
+  (prompts are data — sm64-agent.json).
+- VLM server: unchanged (5 slots x 16k, convs 0-3, reflect pin 4,
+  L-11/L-12). The gguf lives in the HF cache
+  (`models--ggml-org--gemma-4-26b-a4b-it-GGUF/snapshots/bb45...`),
+  NOT under tools/llamacpp (only the exe is there).
+- Next session's obvious moves: (a) KEEP DRILLING — the ratchet was
+  still moving at cutoff; longer --minutes, ship the dry-counter fix
+  first. (b) The summit endgame: telemetry already carries a
+  MARIO_HOLDS_BOSS flag that is dropped at the Ring2Sample boundary —
+  when the drill stands on the summit shelf, that flag is the
+  antechamber instrument for the throw-the-boss skill. (c) The owed
+  scene-reached evals (eval_policy.py). (d) Explorer block seeded
+  from the validated high anchors if the drill stalls two sessions
+  running. (e) Keep L-39: every route word in the prompts today is
+  either the model's own plan or generic technique elicitation.
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.

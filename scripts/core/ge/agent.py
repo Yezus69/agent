@@ -29,6 +29,7 @@ Stop: <out>/STOP.
 
 from __future__ import annotations
 
+import collections
 import json
 import re
 import sys
@@ -215,7 +216,7 @@ class Slot:
                  "follow_until", "target", "go_dir", "go_at", "jump_left",
                  "grab_left", "follow_dir", "status_note",
                  "unstick_until", "unstick_dir", "blackout_at",
-                 "scene_changed_at", "view_age", "epoch", "lock")
+                 "scene_changed_at", "view_age", "epoch", "cmds", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -245,6 +246,9 @@ class Slot:
         self.view_age = 0.0           # backchannel: seconds the view
         self.epoch = 0                # leg generation: a VLM reply that
         # started in a dead leg must not steer or credit the new one
+        self.cmds: list[str] = []     # this leg's drive commands, for
+        # the drill's retry digest (what was tried, in the model's own
+        # command vocabulary)
         self.lock = threading.Lock()  # has not changed (System 1 ->
         # System 2, felt every drive turn instead of at 6s escalation)
 
@@ -465,6 +469,9 @@ class System2(threading.Thread):
                     slot.grab_left = 3
                 if new_target:
                     slot.target = new_target
+                slot.cmds.append(go + ("+J" if jump else "")
+                                 + ("+G" if grab else ""))
+                del slot.cmds[:-200]
             self._event(env=i, event="drive", go=go, jump=jump, grab=grab,
                         target=new_target, reached=reached,
                         turns=sess.turns, prompt_n=sess.last_prompt_n,
@@ -824,6 +831,16 @@ class Verifier(threading.Thread):
                 self._miss[i] = (target, misses)
                 if misses < self.STRIKES:
                     return
+                if slot.view_age < 4.0:
+                    # THE TRUCE: while the view is visibly changing,
+                    # a box-miss is not evidence of hallucination --
+                    # boxes cannot lock onto open terrain (drill
+                    # smoke 1: every landform at the mountain base
+                    # vetoed mid-climb, target churn every ~10s while
+                    # ground was being GAINED). The verifier kills
+                    # stagnant ghosts; the give-up clock kills moving
+                    # circles; a working climb survives both.
+                    return
                 self._miss[i] = None
                 slot.target = None
                 slot.intent = None
@@ -920,6 +937,20 @@ def main(argv: list[str]) -> int:
     seed = int(arg("--seed", 3))
     film = "--film" in argv
     arrive_area = float(arg("--arrive-area", 0.10))
+    # THE DRILL: every leg starts at the frontier of ONE scene and
+    # RETRIES -- same anchor, same conversation -- until ground is
+    # gained, then the start RATCHETS forward onto the newly banked
+    # anchor. Built from the star4 autopsy (2026-08-16): the star run
+    # spent 26% of its time in the star's scene (aimed starts chase
+    # arrival-dense rooms, and door-rich rooms farm arrivals), and no
+    # mechanism concentrated attempts at the one place progress lived.
+    # Frontier ranking uses a pos_eval axis -- start SCHEDULING, the
+    # same ring as --start-scene (L-6): the agent still sees pixels.
+    drill_scene = arg("--drill")
+    drill_axis = int(arg("--drill-axis", 1))
+    drill_top = int(arg("--drill-pool", 12))
+    drill_tries = int(arg("--drill-tries", 8))
+    drill = drill_scene is not None
     prompts_path = arg("--prompts")
     name_next, coach_prompt, drive_prompt = NAME_NEXT, COACH, None
     plan_request = None
@@ -988,6 +1019,85 @@ def main(argv: list[str]) -> int:
     scarce_w /= scarce_w.sum()
     log(f"{len(anchors)} start anchors over scenes "
         f"{ {'-'.join(map(str, k)): v for k, v in scene_count.items()} }")
+
+    # -- drill state ---------------------------------------------------
+    drill_bad: set = set()        # anchors that must never start a leg
+    drill_seen_ok: set = set()
+    drill_attempts: dict = {}     # anchor_id -> attempts, all envs
+    drill_anchor: list = [None] * n_envs
+    drill_att = [0] * n_envs      # attempt number at the current anchor
+    drill_dry = [0] * n_envs      # attempts since ground was last gained
+    drill_last = [""] * n_envs    # digest of the previous attempt
+    drill_best_new: list = [None] * n_envs  # (axis, id) banked this leg
+    drill_peak: float | None = None         # highest axis ever banked
+    drill_val: dict = {}          # anchor_id -> SETTLED axis value: the
+    # honest worth of a start, measured 2.5s after restore. Bank-time
+    # values can be flight apexes (smoke 1); the same anchor can even
+    # settle differently per attempt (smoke 2: a10306 737 vs 852 --
+    # the policy's first steps decide whether a narrow crest holds)
+    drill_stand = 0.0             # highest settled value ever observed
+    ratchets = 0
+
+    def drill_frame_ok(a) -> bool:
+        """A near-uniform stored frame is a TRANSIT state -- a warp's
+        white fade or a door's blackout banked with warp telemetry
+        (eight pure-white y=1000 anchors found 2026-08-16, ranked top
+        of the frontier). Never start a drill leg on one."""
+
+        if a.anchor_id in drill_seen_ok:
+            return True
+        if a.anchor_id in drill_bad:
+            return False
+        try:
+            img = np.asarray(Image.open(
+                archive.root / a.frame_file).convert("L"))
+            if float(img.std()) < 8.0:
+                drill_bad.add(a.anchor_id)
+                return False
+        except Exception:
+            drill_bad.add(a.anchor_id)
+            return False
+        drill_seen_ok.add(a.anchor_id)
+        return True
+
+    def drill_value(x) -> float:
+        # settled value where observed, recorded value until then
+        return drill_val.get(x.anchor_id, float(x.pos_eval[drill_axis]))
+
+    def drill_pool() -> list:
+        cands = [x for x in archive.anchors
+                 if "-".join(map(str, x.scene_eval)) == drill_scene
+                 and len(x.pos_eval) == 3
+                 and x.anchor_id not in drill_bad]
+        cands.sort(key=drill_value, reverse=True)
+        return [x for x in cands[:drill_top * 2]
+                if drill_frame_ok(x)][:drill_top]
+
+    def drill_adopt(i: int, exclude: int = -1):
+        """Least-attempted first inside the frontier pool, preferring
+        anchors no other env is currently drilling (four transcripts
+        attacking four spots beats four attacking one)."""
+
+        cands = [x for x in drill_pool() if x.anchor_id != exclude]
+        if not cands:
+            return None
+        cands.sort(key=lambda x: (drill_attempts.get(x.anchor_id, 0),
+                                  -drill_value(x)))
+        taken = {drill_anchor[j].anchor_id for j in range(n_envs)
+                 if j != i and drill_anchor[j] is not None}
+        fresh = [x for x in cands if x.anchor_id not in taken]
+        return (fresh or cands)[0]
+
+    if drill:
+        pool0 = drill_pool()
+        if not pool0:
+            log(f"DRILL: no usable anchors in scene {drill_scene}")
+            return 2
+        log(f"DRILL scene {drill_scene}: pool of {len(pool0)}, axis "
+            f"{drill_axis} range "
+            f"{float(pool0[-1].pos_eval[drill_axis]):.0f}.."
+            f"{float(pool0[0].pos_eval[drill_axis]):.0f}, "
+            f"{len(drill_bad)} transit anchors blacklisted")
 
     net = Net().to(device)
     if init:
@@ -1129,6 +1239,12 @@ def main(argv: list[str]) -> int:
     tgt_norep: list[dict] = [dict() for _ in range(n_envs)]
     leg_giveup: list[set] = [set() for _ in range(n_envs)]
     last_obs_t = [0.0] * n_envs
+    leg_new_t = [0.0] * n_envs    # last moment this leg saw a view it
+    # had not seen THIS LEG. On explorer-covered ground the archive
+    # knows every view (362k cells blanket the mountain), so the
+    # global not-new test brands a genuine climb as "going nowhere"
+    # and kills its target at 20s -- the drill accrues give-up time
+    # leg-locally instead (star4 autopsy: 465 give-ups, 70 arrivals)
     giveups = 0
     arrive_scenes: list[tuple] = []   # scenes of recent arrivals
 
@@ -1147,6 +1263,9 @@ def main(argv: list[str]) -> int:
     leg_parent = [-1] * n_envs
     leg_scenes: list[set] = [set() for _ in range(n_envs)]
     leg_banks = [0] * n_envs      # novelty banks this leg (capped)
+    leg_peak_axis = [0.0] * n_envs  # this attempt's best axis value
+    # (EVAL, drill only): the per-attempt number the learning curve
+    # is made of -- does attempt N+1 climb higher than attempt N?
     base_counter = [-1] * n_envs  # leg-start counter value (restored
     # savestates carry counters; only EARNED increases fire)
     last_bank_t = [0.0] * n_envs  # spacing, like the explorer's gap
@@ -1185,23 +1304,96 @@ def main(argv: list[str]) -> int:
                 film_n[i] = int(old[-1].stem.split("-f")[1])
 
     def restart_leg(i: int, reason: str = "start") -> None:
-        nonlocal legs
-        if leg_started[i] > 0:
+        nonlocal legs, ratchets
+        ended = leg_started[i] > 0
+        dur = int(time.time() - leg_started[i]) if ended else 0
+        gained = leg_banks[i] > 0
+        with slots[i].lock:
+            cmd_tally = collections.Counter(slots[i].cmds)
+            slots[i].cmds = []
+        tally_s = (", ".join(f"{k} x{n}"
+                             for k, n in cmd_tally.most_common(4))
+                   or "none")
+        if ended:
             # the ending leg reports to the strategist: what was
             # reached, abandoned, banked, and how it ended
-            dur = int(time.time() - leg_started[i])
             with slots[i].lock:
                 hist = list(slots[i].history)
             scenes_s = ",".join("-".join(map(str, k))
                                 for k in leg_scenes[i])
+            prefix = (f"Practice attempt {drill_att[i]} at position "
+                      f"a{drill_anchor[i].anchor_id} " if drill
+                      and drill_anchor[i] is not None else "Leg ")
             system2.enqueue_report(
-                f"Leg ({dur}s, areas {scenes_s}): reached "
+                f"{prefix}({dur}s, areas {scenes_s}): reached "
                 f"{', '.join(hist) if hist else 'nothing'}; gave up "
                 f"on {', '.join(leg_giveup[i]) or 'nothing'}; banked "
                 f"{leg_banks[i]} new positions; ended by {reason}.")
+            if drill:
+                write_event(events, {
+                    "t": time.time(), "env": i, "event": "drill",
+                    "kind": "attempt",
+                    "anchor": (drill_anchor[i].anchor_id
+                               if drill_anchor[i] is not None else -1),
+                    "att": drill_att[i], "dur": dur,
+                    "banks": leg_banks[i],
+                    "best": round(leg_peak_axis[i], 1),
+                    "end": reason})
         legs += 1
         a = None
-        if arrive_scenes and rng.random() < 0.5:
+        if drill:
+            # THE RATCHET, then the rotation, then the retry. A banked
+            # anchor that stands beyond the current start (by more than
+            # a jump's worth of axis noise) becomes the new start NOW;
+            # a start that stays dry for --drill-tries attempts rotates
+            # to the least-milked pool anchor; otherwise the SAME
+            # anchor is restored into the SAME conversation -- the
+            # transcript accumulates what was tried and what it cost,
+            # which is the fast learner this loop never had.
+            drill_last[i] = (f"ended by {reason} after {dur}s; "
+                             + ("it BANKED new ground"
+                                if gained else "no new ground"))
+            if ended:
+                drill_dry[i] = 0 if gained else drill_dry[i] + 1
+            prev = drill_anchor[i]
+            promoted = None
+            if (drill_best_new[i] is not None and prev is not None
+                    and drill_best_new[i][0]
+                    > drill_value(prev) + 40.0):
+                by_id = {x.anchor_id: x for x in archive.anchors}
+                promoted = by_id.get(drill_best_new[i][1])
+            if promoted is not None:
+                drill_anchor[i] = promoted
+                drill_att[i] = 0
+                drill_dry[i] = 0
+                ratchets += 1
+                log(f"e{i} DRILL RATCHET -> a{promoted.anchor_id} "
+                    f"axis={float(promoted.pos_eval[drill_axis]):.0f}")
+                write_event(events, {
+                    "t": time.time(), "env": i, "event": "drill",
+                    "kind": "ratchet", "anchor": promoted.anchor_id,
+                    "axis": round(float(
+                        promoted.pos_eval[drill_axis]), 1)})
+            elif prev is None or drill_dry[i] >= drill_tries:
+                nxt = drill_adopt(
+                    i, exclude=prev.anchor_id if prev else -1)
+                if nxt is None and prev is None:
+                    raise RuntimeError("drill pool is empty")
+                if nxt is not None:
+                    drill_anchor[i] = nxt
+                    drill_att[i] = 0
+                    drill_dry[i] = 0
+                    write_event(events, {
+                        "t": time.time(), "env": i, "event": "drill",
+                        "kind": "adopt", "anchor": nxt.anchor_id,
+                        "axis": round(float(
+                            nxt.pos_eval[drill_axis]), 1)})
+            a = drill_anchor[i]
+            drill_att[i] += 1
+            drill_attempts[a.anchor_id] = \
+                drill_attempts.get(a.anchor_id, 0) + 1
+            drill_best_new[i] = None
+        if a is None and arrive_scenes and rng.random() < 0.5:
             # AIMED STARTS: start where progress is happening -- the
             # scenes of recent verified arrivals, deepest lineage half.
             # Drawn from the LIVE archive so anchors banked seconds ago
@@ -1225,6 +1417,7 @@ def main(argv: list[str]) -> int:
         leg_parent[i] = a.anchor_id
         leg_scenes[i] = {tuple(a.scene_eval)}
         leg_banks[i] = 0
+        leg_peak_axis[i] = 0.0
         base_counter[i] = -1
         last_bank_t[i] = 0.0
         new_since_bank[i] = 0
@@ -1242,7 +1435,8 @@ def main(argv: list[str]) -> int:
         leg_giveup[i] = set()
         last_obs_t[i] = 0.0
         leg_started[i] = time.time()
-        eps_babble[i] = rng.random() < 0.1
+        leg_new_t[i] = time.time()
+        eps_babble[i] = (not drill) and rng.random() < 0.1
         if eps_babble[i]:
             babbles[i].start_burst(15)
         with slots[i].lock:
@@ -1262,9 +1456,35 @@ def main(argv: list[str]) -> int:
             slots[i].follow_dir = None
             slots[i].unstick_until = 0.0
             slots[i].unstick_dir = 0
-            slots[i].status_note = ("NEW LEG: Mario was moved to a "
-                                    "different saved starting position; "
-                                    "re-orient from the screenshot.")
+            if not drill:
+                slots[i].status_note = (
+                    "NEW LEG: Mario was moved to a different saved "
+                    "starting position; re-orient from the screenshot.")
+            elif drill_att[i] <= 1:
+                slots[i].status_note = (
+                    "PRACTICE: Mario was placed at a FRONTIER position "
+                    "-- among the furthest ever reached. Re-orient from "
+                    "the screenshot and push into ground not yet "
+                    "covered. Attempt 1.")
+            else:
+                # the retry digest: same start, same conversation, and
+                # the machine reports what the last attempt tried and
+                # what it earned. Failing the same way twice is now a
+                # choice the driver can see itself making (L-35).
+                slots[i].status_note = (
+                    f"PRACTICE ATTEMPT {drill_att[i]}: restored to the "
+                    f"SAME starting position as your last attempt. "
+                    f"Last attempt {drill_last[i]}. Your commands were: "
+                    f"{tally_s}. "
+                    + ("That worked -- push further the same way, then "
+                       "beyond." if "BANKED" in drill_last[i] else
+                       "That approach gained nothing. Try something "
+                       "DIFFERENT this time: another route, another "
+                       "direction, more jumping, or a technique from "
+                       "your plan."
+                       + ("" if any("+J" in k for k in cmd_tally) else
+                          " Note: you did not command JUMP: YES even "
+                          "once last attempt.")))
 
     log(f"fleet up: {n_envs} envs; System 2 armed")
     pool.start()
@@ -1466,6 +1686,17 @@ def main(argv: list[str]) -> int:
                     continue
                 obs[i] = obs_small(result.pixels)
                 st = states[i]
+                # transits fade the screen: doors fade DARK, painting
+                # warps fade WHITE. Both are arrival evidence and
+                # neither is a place -- the white fade minted eight
+                # corrupt y=1000 anchors ranked top of the frontier
+                # (found 2026-08-16; the dark gate existed, the white
+                # one did not).
+                px_mean = float(result.pixels.mean())
+                blackout = px_mean < 12.0 or px_mean > 235.0
+                if blackout:
+                    with slots[i].lock:
+                        slots[i].blackout_at = time.time()
                 if st.valid and st.counters and base_counter[i] < 0:
                     # BASELINE PER LEG: a restored savestate carries its
                     # own counter value; only counters EARNED above the
@@ -1511,7 +1742,10 @@ def main(argv: list[str]) -> int:
                     write_event(events, {"t": time.time(), "env": i,
                                          "event": "counter",
                                          "value": peak_counter})
-                if st.valid and st.in_world:
+                if st.valid and st.in_world and not blackout:
+                    # scene entries are processed on the first CLEAN
+                    # frame after the transit: banking a faded frame
+                    # stores warp telemetry as the anchor's position
                     key = tuple(st.scene)
                     if key not in leg_scenes[i]:
                         leg_scenes[i].add(key)
@@ -1553,6 +1787,61 @@ def main(argv: list[str]) -> int:
                         slots[i].strip.append(np.asarray(small))
                         del slots[i].strip[:-3]
                 leg_t[i] += 1
+                # DRILL START REVALIDATION: a banked position is only
+                # worth practicing from if the world SETTLES there. A
+                # state banked at a flight apex or mid-slide restores
+                # into the fall it came from (first smoke, 90 seconds
+                # in: a mid-air y=1190 anchor out-ranked every standing
+                # frontier state and the ratchet adopted it). 2.5s
+                # after restore, the axis must still be within 150 of
+                # the recorded value or the anchor is a transit state:
+                # blacklist it forever and rotate. Landing HIGH passes
+                # -- a launch that ends on high ground is real progress.
+                if (drill and leg_t[i] == 25
+                        and drill_anchor[i] is not None
+                        and st.valid and st.in_world):
+                    cur_a = drill_anchor[i]
+                    rec = drill_value(cur_a)
+                    now_v = float(st.position[drill_axis])
+                    drill_stand = max(drill_stand, now_v)
+                    if now_v < rec - 150.0:
+                        # the recorded value was a transit apex. If the
+                        # world still settles at or above the best
+                        # standing ground ever observed, this start is
+                        # a KEEPER at its honest value (smoke 2 threw
+                        # away settles of 828-852 -- above the all-time
+                        # frontier -- for the sin of a lying record);
+                        # only a start that dumps BELOW the frontier
+                        # is dead.
+                        if now_v >= drill_stand - 50.0:
+                            drill_val[cur_a.anchor_id] = now_v
+                            write_event(events, {
+                                "t": now_t, "env": i, "event": "drill",
+                                "kind": "reval",
+                                "anchor": cur_a.anchor_id,
+                                "axis_rec": round(rec, 1),
+                                "axis_now": round(now_v, 1)})
+                        else:
+                            drill_val[cur_a.anchor_id] = now_v
+                            drill_bad.add(cur_a.anchor_id)
+                            drill_anchor[i] = None
+                            log(f"e{i} DRILL REJECT a{cur_a.anchor_id}"
+                                f": recorded {rec:.0f}, settled "
+                                f"{now_v:.0f}")
+                            write_event(events, {
+                                "t": now_t, "env": i, "event": "drill",
+                                "kind": "reject",
+                                "anchor": cur_a.anchor_id,
+                                "axis_rec": round(rec, 1),
+                                "axis_now": round(now_v, 1)})
+                            restart_leg(i, "start rejected "
+                                        "(transit state)")
+                            continue
+                    else:
+                        drill_val.setdefault(cur_a.anchor_id, now_v)
+                if drill and st.valid and st.in_world:
+                    leg_peak_axis[i] = max(leg_peak_axis[i],
+                                           float(st.position[drill_axis]))
                 # -- spatial memory (pixels only) -----------------------
                 vec = frame_vec(result.pixels, cell_params)
                 if view_anchor[i] is None or \
@@ -1600,6 +1889,8 @@ def main(argv: list[str]) -> int:
                 cur_key = cell_key(result.pixels, cell_params)
                 seen_at = leg_cells[i].get(cur_key)
                 leg_cells[i][cur_key] = now_t
+                if seen_at is None:
+                    leg_new_t[i] = now_t   # leg-local novelty clock
                 if len(mem_vec_texts) and now_t - mem_note_t[i] > 30.0:
                     d_mem = np.linalg.norm(mem_vecs - vec[None, :],
                                            axis=1)
@@ -1629,11 +1920,6 @@ def main(argv: list[str]) -> int:
                     write_event(events, {"t": now_t, "env": i,
                                          "event": "revisit",
                                          "gap": round(now_t - seen_at, 1)})
-                # warp transits black the screen out: remember when
-                blackout = float(result.pixels.mean()) < 12.0
-                if blackout:
-                    with slots[i].lock:
-                        slots[i].blackout_at = now_t
                 # archive matching runs ONLY on valid, in-world, live,
                 # non-blackout frames (menus and transitions minted
                 # cells and could bank corrupt savestates - audit
@@ -1668,7 +1954,13 @@ def main(argv: list[str]) -> int:
                                     f"'{cur_tgt}' was abandoned "
                                     "this leg and stays abandoned. "
                                     "Pick a DIFFERENT target.")
-                    elif m_nov is not None and not m_nov["new"]:
+                    elif ((not drill and m_nov is not None
+                           and not m_nov["new"])
+                          or (drill and now_t - leg_new_t[i] > 8.0)):
+                        # drill: "going nowhere" is judged against THIS
+                        # LEG's own views, not the archive's -- a climb
+                        # over covered ground keeps finding leg-new
+                        # views and never accrues; circling does
                         s_no = tgt_norep[i].get(cur_tgt, 0.0) + dt_obs
                         tgt_norep[i][cur_tgt] = s_no
                         if s_no >= 20.0:
@@ -1704,9 +1996,22 @@ def main(argv: list[str]) -> int:
                     # ordinary walking in thinly-covered rooms banked
                     # 42 anchors in 4.5 min (fuse2) -- the agent's own
                     # cell-minting counts toward its streak, so the
-                    # bar must sit well above walking-pace novelty
-                    if (m_nov["anchor"] or new_since_bank[i] >= 40) \
-                            and leg_banks[i] < 4 \
+                    # bar must sit well above walking-pace novelty.
+                    # THE DRILL LOWERS THE BAR (12/8s): at the frontier
+                    # every view is already covered for hundreds of
+                    # units around, so any global minting streak IS the
+                    # wall being climbed -- the one signal that cannot
+                    # fire on covered ground (0 of 68 climb frames
+                    # bankable under the 40-bar, measured)
+                    # first drill smoke: sliding and flying mint views
+                    # FASTER than walking, so the low bar flooded 7
+                    # banks in 2 minutes -- spacing and a tighter leg
+                    # cap damp the flood; the revalidator above owns
+                    # correctness
+                    streak_bar = 12 if drill else 40
+                    if (m_nov["anchor"]
+                            or new_since_bank[i] >= streak_bar) \
+                            and leg_banks[i] < (3 if drill else 4) \
                             and now_t - last_bank_t[i] > 10.0 \
                             and len(archive.anchors) \
                             < archive.max_anchors:
@@ -1728,6 +2033,21 @@ def main(argv: list[str]) -> int:
                         log(f"*** BANKED novel view as anchor "
                             f"a{a_new.anchor_id} (env {i}, scene "
                             f"{list(st.scene)}) ***")
+                        if drill and st.valid:
+                            val = float(st.position[drill_axis])
+                            if (drill_best_new[i] is None
+                                    or val > drill_best_new[i][0]):
+                                drill_best_new[i] = (val,
+                                                     a_new.anchor_id)
+                            if drill_peak is None or val > drill_peak:
+                                drill_peak = val
+                                log(f"*** DRILL PEAK {val:.1f} "
+                                    f"(a{a_new.anchor_id}, env {i}) ***")
+                                write_event(events, {
+                                    "t": now_t, "env": i,
+                                    "event": "drill", "kind": "peak",
+                                    "axis": round(val, 1),
+                                    "anchor": a_new.anchor_id})
                 # reward: the named thing grows and centers -- but ONLY
                 # on FRESH geometry. A stale box is not a location, and
                 # paying on it was the film's 5-second lie.
@@ -1975,6 +2295,19 @@ def main(argv: list[str]) -> int:
                                if ent_window else None),
                        "loss": (round(float(np.mean(losses[-50:])), 3)
                                 if losses else None)}
+                if drill:
+                    # the drill's heartbeat: the frontier value must be
+                    # visible moving, or not moving, every 30 s (L-30)
+                    row["drill_peak"] = (round(drill_peak, 1)
+                                         if drill_peak is not None
+                                         else None)
+                    row["drill_stand"] = round(drill_stand, 1)
+                    row["ratchets"] = ratchets
+                    row["drill"] = [
+                        [(drill_anchor[k].anchor_id
+                          if drill_anchor[k] is not None else -1),
+                         drill_att[k], drill_dry[k]]
+                        for k in range(n_envs)]
                 metrics.write(json.dumps(row) + "\n")
                 metrics.flush()
                 comp_hits_w = comp_total_w = 0
