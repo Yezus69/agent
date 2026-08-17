@@ -1654,6 +1654,8 @@ def main(argv: list[str]) -> int:
     # supervised label. Weighted at leg end by the attempt's own
     # advantage so commands that WORKED teach hardest.
     drive_replay: list[tuple] = load_rows(replay_dir / "drive.npz")
+    drive_seen = len(drive_replay)   # lifetime rows offered, for the
+    # reservoir below
     drive_seq: list[list] = [[] for _ in range(n_envs)]
     prev_cmd = [cmd_vec(0, False, False) for _ in range(n_envs)]
     drv_updates = 0
@@ -1691,7 +1693,7 @@ def main(argv: list[str]) -> int:
 
         succ_rows = cream(succ_replay, 6000)
         star_rows = list(star_replay)
-        drive_rows = list(drive_replay[-8000:])
+        drive_rows = cream(drive_replay, 8000)
 
         def _write() -> None:
             try:
@@ -1743,7 +1745,7 @@ def main(argv: list[str]) -> int:
                 film_n[i] = int(old[-1].stem.split("-f")[1])
 
     def restart_leg(i: int, reason: str = "start") -> None:
-        nonlocal legs, ratchets
+        nonlocal legs, ratchets, drive_seen
         ended = leg_started[i] > 0
         dur = int(time.time() - leg_started[i]) if ended else 0
         gained = leg_banks[i] > 0
@@ -1807,10 +1809,21 @@ def main(argv: list[str]) -> int:
             # every command distills; commands from attempts that beat
             # their own baseline teach up to 2.5x. The teacher's
             # ordinary judgment is the floor, its successes the ceiling.
+            # RESERVOIR, not FIFO: the driver policy is LOCATION-BOUND
+            # data, so the buffer must represent all ground ever
+            # covered -- a night of summit drilling under FIFO would
+            # evict every route command, and the distilled driver
+            # would forget the way to the castle (where the
+            # fresh-boot bar starts). Reservoir sampling keeps every
+            # region represented in proportion to time spent there.
             dw = 1.0 + min(aw, 1.5)
-            drive_replay.extend((o, pc, lb, dw)
-                                for (o, pc, lb) in drive_trail)
-            del drive_replay[:-20000]
+            for (o, pc, lb) in drive_trail:
+                drive_seen += 1
+                if len(drive_replay) < 20000:
+                    drive_replay.append((o, pc, lb, dw))
+                elif rng.random() < 20000.0 / drive_seen:
+                    drive_replay[int(rng.integers(20000))] = \
+                        (o, pc, lb, dw)
         if ended:
             # the ending leg reports to the strategist: what was
             # reached, abandoned, banked, and how it ended
@@ -3002,6 +3015,10 @@ def main(argv: list[str]) -> int:
                     nn.utils.clip_grad_norm_(net.parameters(), 5.0)
                     optim.step()
                     drv_updates += 1
+                elif iter_n % 300 == 1:
+                    log("DRIVER ENTROPY FLOOR: distillation paused "
+                        "(collapse guard)")   # a silent stall is worse
+                    # than a loud one (L-30)
 
             if len(succ_replay) >= 512 and iter_n % 4 == 0:
                 idx = rng.integers(len(succ_replay), size=168)
