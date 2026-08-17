@@ -1656,10 +1656,17 @@ def main(argv: list[str]) -> int:
             # behavior was a cliff dive that mints cells and banks,
             # then dies free.
             died = reason == "death"
+            # a death quarters only the CELL term (dives farm cells);
+            # banks and axis gain pay in FULL even on death -- night1
+            # measured 8 flat hours at stand 1896 with 326 deaths:
+            # every attempt pushing past the wall died, its quartered
+            # score fell to baseline, and the frontier's best trails
+            # taught nothing while the death-punisher ran at full
+            # strength. Ground gained before dying is still ground.
             nov_f = 0.25 if died else 1.0
             score_v = (8.0 * min(leg_new_cells[i], 80) * nov_f
                        + max(0.0, leg_peak_axis[i] - drill_value(base_a))
-                       + 120.0 * leg_banks[i] * nov_f + leg_bonus[i])
+                       + 120.0 * leg_banks[i] + leg_bonus[i])
             hist = drill_scores.setdefault(base_a.anchor_id, [])
             # ZERO ADVANTAGE TEACHES ZERO: exp(adv/T)-1, floored at 0.
             # The old clip [0.25,4] plus sum-normalization made
