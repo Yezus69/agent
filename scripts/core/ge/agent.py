@@ -295,12 +295,15 @@ REFLECT = (
     "document.")
 
 ROUTE = (
-    "You keep a tiny route memo for ONE saved starting position in a "
-    "video game. Current memo: {note}\nLatest attempt from this exact "
-    "position -- commands used: {tally}; result: {outcome}.\nRewrite "
-    "the memo, under 55 words: the best known route from here, "
-    "hazards to avoid, and ONE thing to try next time. Output only "
-    "the memo.")
+    "You keep a route memo for ONE saved starting position in a video "
+    "game. The images are from the latest attempt starting there: "
+    "first the START view, then the FARTHEST PROGRESS reached, then "
+    "where it ENDED. Attempt result: {outcome}.\nCurrent memo: "
+    "{note}\nRewrite the memo, under 60 words, as LANDMARKS AND "
+    "MOVES a player can follow: which visible direction or terrain "
+    "leads onward from the start, what blocks the way, and ONE "
+    "concrete thing to try next attempt. Never list button or "
+    "command counts. Output only the memo.")
 
 
 class System2(threading.Thread):
@@ -343,10 +346,13 @@ class System2(threading.Thread):
         self.routes: dict = {}
         self.routes_path = None
         self.routes_lock = threading.Lock()
-        self.route_queue: list[tuple] = []   # (anchor_id, tally, outcome)
+        self.route_queue: list[tuple] = []   # (anchor_id, frames, outcome)
         self.route_writes = 0
         self._last_route = 0.0
         self._routing = False
+        self._block: list = [[None, 0] for _ in slots]  # BLOCKED
+        # escalation state per env: (direction, consecutive near-zero
+        # -movement commands in it)
         self.last_send_ok = [0.0] * len(slots)   # staleness gauges
         self.drive = (drive.replace("{plan}", plan_text)
                       if drive else None)
@@ -429,10 +435,10 @@ class System2(threading.Thread):
             with self.routes_lock:
                 if not self.route_queue:
                     return
-                aid, tally, outcome = self.route_queue.pop(0)
+                aid, frames, outcome = self.route_queue.pop(0)
                 old = self.routes.get(str(aid), "none yet")
             reply = (self.vlm._generate(
-                [], ROUTE.format(note=old, tally=tally, outcome=outcome),
+                frames, ROUTE.format(note=old, outcome=outcome),
                 90, salt=f"route-{time.time_ns()}",
                 slot_id=self.reflect_slot, no_cache=True) or "").strip()
             if not (10 <= len(reply) <= 420):
@@ -500,6 +506,7 @@ class System2(threading.Thread):
         slot = self.slots[i]
         with slot.lock:
             frame = None if slot.frame is None else slot.frame.copy()
+            strip = list(slot.strip)
             note = slot.status_note
             slot.status_note = ""
             target = slot.target
@@ -516,19 +523,42 @@ class System2(threading.Thread):
                 m_acc, m_n = slot.moved_acc, slot.moved_n
                 slot.moved_acc = 0.0
                 slot.moved_n = 0
-            if m_n >= 4:
+                prev_cmd = slot.cmds[-1] if slot.cmds else ""
+            rate = m_acc / m_n if m_n >= 4 else None
+            if rate is not None:
                 # per-command outcome, from pixels: how much did the
                 # view actually move since the LAST command? The
                 # driver can drop a failing command now instead of
                 # discovering it at attempt end.
-                rate = m_acc / m_n
                 word = ("none" if rate < 0.010 else
                         "barely" if rate < 0.028 else
                         "some" if rate < 0.075 else "a lot")
                 status += f" [MOVED: {word} since your last command]"
+            # BLOCKED escalation: two consecutive near-zero-movement
+            # commands in the SAME direction mean that way is a wall
+            # or an unclimbable slope -- say the intelligent thing
+            # (route around it), not just another stuck note
+            prev_go = prev_cmd.split("+")[0] if prev_cmd else None
+            blk = self._block[i]
+            if rate is not None and prev_go:
+                if rate < 0.028 and blk[0] == prev_go:
+                    blk[1] += 1
+                elif rate < 0.028:
+                    blk[0], blk[1] = prev_go, 1
+                else:
+                    blk[0], blk[1] = None, 0
+                if blk[1] >= 2:
+                    status = (f"BLOCKED: your last {blk[1]} "
+                              f"'{prev_go}' commands moved Mario "
+                              "almost nowhere. That way is a wall or "
+                              "an unclimbable slope from HERE. Do NOT "
+                              "repeat it. Pick a DIFFERENT direction "
+                              "and look for a path, ramp, or ledge "
+                              "AROUND the obstacle. ") + status
             if va >= 3.0:
                 status += f" [view unchanged {int(va)}s]"
-            reply = sess.send(frame, f"STATUS: {status}", 48) or ""
+            reply = sess.send(drive_view(frame, strip),
+                              f"STATUS: {status}", 48) or ""
             self.calls += 1
             self.last_send_ok[i] = time.time()
             if note and "DIED" in note and target:
@@ -1024,6 +1054,27 @@ def box_mask(box, size: int = 96) -> np.ndarray:
     return mask
 
 
+def drive_view(frame: np.ndarray, strip: list) -> np.ndarray:
+    """The driver's eye: NOW on top, the last ~8 s as three small PAST
+    views in a bar below. One composited image costs the same tokens
+    as the bare frame, and the strip already existed in the Slot --
+    maintained every 2.5 s and shown to nobody (the one-frame driver
+    could not see itself being stuck; owner's review, 2026-08-16)."""
+
+    if not strip:
+        return frame
+    h, w = frame.shape[:2]
+    canvas = np.zeros((h + 62, w, 3), dtype=np.uint8)
+    canvas[:h] = frame
+    x = 1
+    for thumb in strip[-3:]:
+        t = np.asarray(Image.fromarray(thumb).resize(
+            (104, 60), Image.BILINEAR))
+        canvas[h + 1:h + 61, x:x + 104] = t
+        x += 105
+    return canvas
+
+
 NO_MOTION = np.full((96, 96, 1), 128, dtype=np.uint8)
 
 
@@ -1165,6 +1216,11 @@ def main(argv: list[str]) -> int:
     drill_scores: dict = {}       # anchor_id -> trailing attempt scores
     leg_bonus = [0.0] * n_envs    # scene entries / counter-ups earned
     attempt_trail: list[list] = [[] for _ in range(n_envs)]
+    att_frames: list[list] = [[] for _ in range(n_envs)]  # start/best
+    # native frames of this attempt -- the route memo is written from
+    # WHAT WAS SEEN, not from command tallies (the first memos
+    # compressed button counts: a seismograph of churn, not a route)
+    att_best_at = [0.0] * n_envs
 
     def drill_frame_ok(a) -> bool:
         """A near-uniform stored frame is a TRANSIT state -- a warp's
@@ -1527,15 +1583,23 @@ def main(argv: list[str]) -> int:
                              + ("it BANKED new ground"
                                 if gained else "no new ground"))
             if ended and drill_anchor[i] is not None:
-                # the route memo learns from every attempt, in the
-                # model's own words -- compression of trials into
-                # transferable knowledge
-                with system2.routes_lock:
-                    system2.route_queue.append((
-                        drill_anchor[i].anchor_id, tally_s,
-                        drill_last[i] + f"; progress score "
-                        f"{score_v:.0f} vs typical {base_v:.0f} here"))
-                    del system2.route_queue[:-8]
+                # the route memo learns from every attempt, written
+                # from WHAT WAS SEEN (start / farthest / end frames)
+                # -- compression of terrain into transferable words
+                with slots[i].lock:
+                    endf = (slots[i].frame.copy()
+                            if slots[i].frame is not None else None)
+                r_frames = [f for f in att_frames[i][:2] if f is not None]
+                if endf is not None:
+                    r_frames.append(endf)
+                if r_frames:
+                    with system2.routes_lock:
+                        system2.route_queue.append((
+                            drill_anchor[i].anchor_id, r_frames,
+                            drill_last[i] + f"; progress score "
+                            f"{score_v:.0f} vs typical {base_v:.0f} "
+                            "here"))
+                        del system2.route_queue[:-8]
             prev = drill_anchor[i]
             promoted = None
             if (drill_best_new[i] is not None and prev is not None
@@ -1911,6 +1975,9 @@ def main(argv: list[str]) -> int:
                     settle[i] = False
                     obs[i] = obs_small(result.pixels)
                     motion[i] = NO_MOTION.copy()
+                    if drill:
+                        att_frames[i] = [result.pixels.copy()]
+                        att_best_at[i] = 0.0
                     with slots[i].lock:
                         slots[i].frame = result.pixels
                         slots[i].stamp = time.time()
@@ -2087,8 +2154,14 @@ def main(argv: list[str]) -> int:
                     else:
                         drill_val.setdefault(cur_a.anchor_id, now_v)
                 if drill and st.valid and st.in_world:
-                    leg_peak_axis[i] = max(leg_peak_axis[i],
-                                           float(st.position[drill_axis]))
+                    v_now = float(st.position[drill_axis])
+                    if v_now > leg_peak_axis[i]:
+                        leg_peak_axis[i] = v_now
+                        if v_now > att_best_at[i] + 60.0:
+                            # the FARTHEST-PROGRESS view for the memo
+                            att_frames[i] = (att_frames[i][:1]
+                                             + [result.pixels.copy()])
+                            att_best_at[i] = v_now
                 # -- spatial memory (pixels only) -----------------------
                 vec = frame_vec(result.pixels, cell_params)
                 if view_anchor[i] is None or \
