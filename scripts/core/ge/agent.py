@@ -242,7 +242,8 @@ class Slot:
                  "follow_until", "target", "go_dir", "go_at", "jump_left",
                  "grab_left", "follow_dir", "status_note",
                  "unstick_until", "unstick_dir", "blackout_at",
-                 "scene_changed_at", "view_age", "epoch", "cmds", "lock")
+                 "scene_changed_at", "view_age", "epoch", "cmds",
+                 "moved_acc", "moved_n", "explore", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -275,6 +276,11 @@ class Slot:
         self.cmds: list[str] = []     # this leg's drive commands, for
         # the drill's retry digest (what was tried, in the model's own
         # command vocabulary)
+        self.moved_acc = 0.0          # pixel-motion accumulated since
+        self.moved_n = 0              # the last drive command: the
+        # driver's per-command outcome feedback ("MOVED: none") --
+        # credit assignment WITHIN an attempt instead of at its end
+        self.explore = False          # this attempt runs hot on purpose
         self.lock = threading.Lock()  # has not changed (System 1 ->
         # System 2, felt every drive turn instead of at 6s escalation)
 
@@ -287,6 +293,14 @@ REFLECT = (
     "DONE; state which step is CURRENT; keep at most 3 short lessons, "
     "replacing stale ones with anything just learned. Output only the "
     "document.")
+
+ROUTE = (
+    "You keep a tiny route memo for ONE saved starting position in a "
+    "video game. Current memo: {note}\nLatest attempt from this exact "
+    "position -- commands used: {tally}; result: {outcome}.\nRewrite "
+    "the memo, under 55 words: the best known route from here, "
+    "hazards to avoid, and ONE thing to try next time. Output only "
+    "the memo.")
 
 
 class System2(threading.Thread):
@@ -323,6 +337,16 @@ class System2(threading.Thread):
         self._plan_lock = threading.Lock()
         self._last_reflect = 0.0
         self._reflecting = False
+        # ROUTE NOTES: per-anchor memos, the model's own compression
+        # of its attempts at one spot into reusable route knowledge.
+        # Wired by main after construction (routes dict + path+lock).
+        self.routes: dict = {}
+        self.routes_path = None
+        self.routes_lock = threading.Lock()
+        self.route_queue: list[tuple] = []   # (anchor_id, tally, outcome)
+        self.route_writes = 0
+        self._last_route = 0.0
+        self._routing = False
         self.last_send_ok = [0.0] * len(slots)   # staleness gauges
         self.drive = (drive.replace("{plan}", plan_text)
                       if drive else None)
@@ -400,11 +424,39 @@ class System2(threading.Thread):
         finally:
             self._reflecting = False
 
+    def _route_once(self) -> None:
+        try:
+            with self.routes_lock:
+                if not self.route_queue:
+                    return
+                aid, tally, outcome = self.route_queue.pop(0)
+                old = self.routes.get(str(aid), "none yet")
+            reply = (self.vlm._generate(
+                [], ROUTE.format(note=old, tally=tally, outcome=outcome),
+                90, salt=f"route-{time.time_ns()}",
+                slot_id=self.reflect_slot, no_cache=True) or "").strip()
+            if not (10 <= len(reply) <= 420):
+                return
+            with self.routes_lock:
+                self.routes[str(aid)] = reply
+                self.route_writes += 1
+                if self.routes_path is not None:
+                    tmp = dict(self.routes)
+            if self.routes_path is not None:
+                self.routes_path.write_text(
+                    json.dumps(tmp, indent=0), encoding="utf-8")
+        except Exception as error:
+            self.log(f"route: {error}")
+        finally:
+            self._routing = False
+
     ARRIVE_AREA = 0.10
 
     DRIVE_REFRESH = 1.5
 
     REFLECT_EVERY = 45.0
+
+    ROUTE_EVERY = 8.0
 
     def _drive_cycle(self) -> None:
         """GEMMA DRIVES, WITH MEMORY: each env holds a persistent
@@ -424,6 +476,12 @@ class System2(threading.Thread):
             self._last_reflect = now
             self._reflecting = True
             threading.Thread(target=self._reflect_once,
+                             daemon=True).start()
+        if self.route_queue and now - self._last_route \
+                > self.ROUTE_EVERY and not self._routing:
+            self._last_route = now
+            self._routing = True
+            threading.Thread(target=self._route_once,
                              daemon=True).start()
         task_i = None
         self._rr = (self._rr + 1) % len(self.slots)
@@ -455,6 +513,19 @@ class System2(threading.Thread):
             status = note or "continuing"
             with slot.lock:
                 va = slot.view_age
+                m_acc, m_n = slot.moved_acc, slot.moved_n
+                slot.moved_acc = 0.0
+                slot.moved_n = 0
+            if m_n >= 4:
+                # per-command outcome, from pixels: how much did the
+                # view actually move since the LAST command? The
+                # driver can drop a failing command now instead of
+                # discovering it at attempt end.
+                rate = m_acc / m_n
+                word = ("none" if rate < 0.010 else
+                        "barely" if rate < 0.028 else
+                        "some" if rate < 0.075 else "a lot")
+                status += f" [MOVED: {word} since your last command]"
             if va >= 3.0:
                 status += f" [view unchanged {int(va)}s]"
             reply = sess.send(frame, f"STATUS: {status}", 48) or ""
@@ -490,7 +561,13 @@ class System2(threading.Thread):
                 slot.go_dir = stick
                 slot.go_at = time.time()
                 if jump:
-                    slot.jump_left = 3
+                    # PRESS-RELEASE-PRESS: consecutive A decisions are
+                    # one HELD A (3 native frames each) = one jump.
+                    # A jump CHAIN needs edges: odd counts press, even
+                    # counts release -- 5 gives three spaced jumps.
+                    # The agent was mechanically unable to chain-jump
+                    # before this (found on owner's push, 2026-08-16)
+                    slot.jump_left = 5
                 if grab:
                     slot.grab_left = 3
                 if new_target:
@@ -500,6 +577,8 @@ class System2(threading.Thread):
                 del slot.cmds[:-200]
             self._event(env=i, event="drive", go=go, jump=jump, grab=grab,
                         target=new_target, reached=reached,
+                        moved=(round(m_acc / m_n, 4) if m_n >= 4
+                               else None),
                         turns=sess.turns, prompt_n=sess.last_prompt_n,
                         ms=round(sess.last_ms))
             if reached and (new_target or target):
@@ -1076,6 +1155,16 @@ def main(argv: list[str]) -> int:
     # the policy's first steps decide whether a narrow crest holds)
     drill_stand = 0.0             # highest settled value ever observed
     ratchets = 0
+    # ADVANTAGE-WEIGHTED IMITATION on same-start attempts: repeated
+    # trials from ONE savestate make advantages well-defined with no
+    # critic and no bootstraps -- none of the six A2C diseases (L-21).
+    # An attempt's trail enters the replay weighted by how much it
+    # beat THIS anchor's own trailing baseline; a fixated dead-end's
+    # attempts all match their baseline (advantage ~0), so the
+    # tree-climbing local minimum reinforces nothing.
+    drill_scores: dict = {}       # anchor_id -> trailing attempt scores
+    leg_bonus = [0.0] * n_envs    # scene entries / counter-ups earned
+    attempt_trail: list[list] = [[] for _ in range(n_envs)]
 
     def drill_frame_ok(a) -> bool:
         """A near-uniform stored frame is a TRANSIT state -- a warp's
@@ -1227,6 +1316,18 @@ def main(argv: list[str]) -> int:
                       plan_hist=run / "plan-history.jsonl",
                       reflect_slot=n_envs)
     system2.lessons.extend(mem_seed)   # past runs speak first
+    # ROUTE NOTES: the model's own compression of attempts at one
+    # spot into reusable words. Persisted at archive level; inherited
+    # up the ratchet; injected into every retry of that spot.
+    routes_path = run / "routes.json"
+    if routes_path.exists():
+        try:
+            system2.routes = json.loads(
+                routes_path.read_text(encoding="utf-8"))
+        except ValueError:
+            system2.routes = {}
+    system2.routes_path = routes_path
+    log(f"route notes loaded: {len(system2.routes)}")
     verifier = None
     if drive_mode:
         log("DRIVE mode: Gemma steers the controller directly")
@@ -1359,12 +1460,31 @@ def main(argv: list[str]) -> int:
         ended = leg_started[i] > 0
         dur = int(time.time() - leg_started[i]) if ended else 0
         gained = leg_banks[i] > 0
+        # this leg's trail belongs to this restart, whatever path
+        # called it (time limit, death, or a mid-frame reject) -- the
+        # old done-path clear let reject-restarts leak rows across legs
+        attempt_trail[i] = seq[i][:]
+        seq[i] = []
         with slots[i].lock:
             cmd_tally = collections.Counter(slots[i].cmds)
             slots[i].cmds = []
         tally_s = (", ".join(f"{k} x{n}"
                              for k, n in cmd_tally.most_common(4))
                    or "none")
+        score_v, base_v, aw = 0.0, 0.0, 1.0
+        if drill and ended and drill_anchor[i] is not None:
+            base_a = drill_anchor[i]
+            score_v = (leg_peak_axis[i] - drill_value(base_a)
+                       + 120.0 * leg_banks[i] + leg_bonus[i])
+            hist = drill_scores.setdefault(base_a.anchor_id, [])
+            base_v = float(np.mean(hist)) if len(hist) >= 2 else score_v
+            adv = score_v - base_v
+            aw = float(np.clip(np.exp(adv / 150.0), 0.25, 4.0))
+            hist.append(score_v)
+            del hist[:-8]
+            rows = attempt_trail[i][-240:]
+            succ_replay.extend((o, c, a, aw) for (o, c, a) in rows)
+            del succ_replay[:-20000]
         if ended:
             # the ending leg reports to the strategist: what was
             # reached, abandoned, banked, and how it ended
@@ -1389,6 +1509,8 @@ def main(argv: list[str]) -> int:
                     "att": drill_att[i], "dur": dur,
                     "banks": leg_banks[i],
                     "best": round(leg_peak_axis[i], 1),
+                    "score": round(score_v, 1),
+                    "w": round(aw, 2),
                     "end": reason})
         legs += 1
         a = None
@@ -1404,6 +1526,16 @@ def main(argv: list[str]) -> int:
             drill_last[i] = (f"ended by {reason} after {dur}s; "
                              + ("it BANKED new ground"
                                 if gained else "no new ground"))
+            if ended and drill_anchor[i] is not None:
+                # the route memo learns from every attempt, in the
+                # model's own words -- compression of trials into
+                # transferable knowledge
+                with system2.routes_lock:
+                    system2.route_queue.append((
+                        drill_anchor[i].anchor_id, tally_s,
+                        drill_last[i] + f"; progress score "
+                        f"{score_v:.0f} vs typical {base_v:.0f} here"))
+                    del system2.route_queue[:-8]
             prev = drill_anchor[i]
             promoted = None
             if (drill_best_new[i] is not None and prev is not None
@@ -1418,6 +1550,15 @@ def main(argv: list[str]) -> int:
                 drill_dry[i] = 0 if promoted is not None \
                     else drill_dry[i] + 1
             if promoted is not None:
+                # the route memo climbs the ratchet with the agent: a
+                # promoted start begins from its parent's knowledge
+                with system2.routes_lock:
+                    pn = system2.routes.get(str(prev.anchor_id))
+                    if pn and str(promoted.anchor_id) \
+                            not in system2.routes:
+                        system2.routes[str(promoted.anchor_id)] = (
+                            pn + " (this start lies farther along "
+                            "that route)")
                 drill_anchor[i] = promoted
                 drill_att[i] = 0
                 drill_dry[i] = 0
@@ -1473,6 +1614,7 @@ def main(argv: list[str]) -> int:
         leg_scenes[i] = {tuple(a.scene_eval)}
         leg_banks[i] = 0
         leg_peak_axis[i] = 0.0
+        leg_bonus[i] = 0.0
         base_counter[i] = -1
         last_bank_t[i] = 0.0
         new_since_bank[i] = 0
@@ -1540,6 +1682,18 @@ def main(argv: list[str]) -> int:
                        + ("" if any("+J" in k for k in cmd_tally) else
                           " Note: you did not command JUMP: YES even "
                           "once last attempt.")))
+            if drill:
+                slots[i].explore = (drill_dry[i] > 0
+                                    and drill_dry[i] % 4 == 3)
+                if slots[i].explore:
+                    slots[i].status_note += (
+                        " EXPLORATION ATTEMPT: deliberately try an "
+                        "unusual route or technique this time.")
+                with system2.routes_lock:
+                    rn = system2.routes.get(str(a.anchor_id))
+                if rn:
+                    slots[i].status_note += (
+                        f" ROUTE NOTE for this position: {rn}")
 
     log(f"fleet up: {n_envs} envs; System 2 armed")
     pool.start()
@@ -1610,9 +1764,16 @@ def main(argv: list[str]) -> int:
                     logits, value = net(x, c)
                 for bi, i in enumerate(act_index):
                     row = {}
+                    hot = slots[i].explore
                     for name in logits:
+                        lg = logits[name][bi]
+                        if hot and name == "stick":
+                            lg = lg / 1.4   # scheduled exploration:
+                            # every 4th dry attempt runs hot on
+                            # purpose (obedience removed accidental
+                            # novelty; this puts it back as a tool)
                         row[name] = int(torch.distributions.Categorical(
-                            logits=logits[name][bi]).sample())
+                            logits=lg).sample())
                     row["Start"] = 0
                     row["C"] = 0
                     own = True
@@ -1634,10 +1795,14 @@ def main(argv: list[str]) -> int:
                         comp_total_w += 1
                         comp_ema[i] = 0.98 * comp_ema[i] + 0.02 * float(hit)
                         # the bridge label: what the command asks for,
-                        # on every commanded step, success or not
+                        # on every commanded step, success or not.
+                        # Jump labels follow the press-release pattern
+                        # (odd counts press) or they would re-teach
+                        # the held-A single jump.
                         comp_replay.append((act_input[bi], act_cmd[bi],
                                            c_stick,
-                                           1 if j_left > 0 else -1))
+                                           (j_left % 2) if j_left > 0
+                                           else -1))
                         del comp_replay[:-20000]
                     now_a = time.time()
                     p_follow = max(0.15, 0.6 - 0.5 * comp_ema[i])
@@ -1646,9 +1811,10 @@ def main(argv: list[str]) -> int:
                         own = False
                     elif drive_mode:
                         if j_left > 0:
-                            # owed presses land on EVERY decision: a
-                            # door press at contact is not probabilistic
-                            row["A"] = 1
+                            # press-release-press: odd counts press A,
+                            # even counts force the release edge that
+                            # makes the NEXT press a new jump
+                            row["A"] = j_left % 2
                             own = False
                             with slots[i].lock:
                                 slots[i].jump_left -= 1
@@ -1753,6 +1919,10 @@ def main(argv: list[str]) -> int:
                 motion[i] = (motion_ch(new_obs, obs[i])
                              if obs[i] is not None else NO_MOTION.copy())
                 obs[i] = new_obs
+                with slots[i].lock:
+                    slots[i].moved_acc += float(np.abs(
+                        motion[i].astype(np.int16) - 128).mean()) / 128.0
+                    slots[i].moved_n += 1
                 st = states[i]
                 # transits fade the screen: doors fade DARK, painting
                 # warps fade WHITE. Both are arrival evidence and
@@ -1796,11 +1966,13 @@ def main(argv: list[str]) -> int:
                         log(f"*** BANKED counter-up state as anchor "
                             f"a{a_star.anchor_id} ***")
                     # THE GAME'S OWN REWARD IS THE LOUDEST TEACHER:
-                    # triple-harvest the whole trail, remember the
-                    # place, and tell the strategist
-                    succ_replay.extend(seq[i][-120:] * 3)
+                    # heavy immediate harvest at max weight, a huge
+                    # attempt-score bonus, and the trail STAYS for the
+                    # attempt-end weighting too
+                    succ_replay.extend(
+                        (o, c, ar, 4.0) for (o, c, ar) in seq[i][-120:])
                     del succ_replay[:-20000]
-                    seq[i] = []
+                    leg_bonus[i] += 2000.0
                     remember("star", "SUCCESS: the progress counter "
                              "increased here",
                              frame_vec(result.pixels, cell_params),
@@ -1823,10 +1995,15 @@ def main(argv: list[str]) -> int:
                             slots[i].status_note = (
                                 "SCENE CHANGED: Mario has entered a "
                                 "different area.")
-                        # a scene entry is a SUCCESS: harvest the trail
-                        succ_replay.extend(seq[i][-60:])
-                        del succ_replay[:-20000]
-                        seq[i] = []
+                        # a scene entry is a SUCCESS
+                        if drill:
+                            leg_bonus[i] += 300.0
+                        else:
+                            succ_replay.extend(
+                                (o, c, ar, 1.0)
+                                for (o, c, ar) in seq[i][-60:])
+                            del succ_replay[:-20000]
+                            seq[i] = []
                         # BANK a scarce scene entry: savestate + the
                         # replayable segment from the leg's start anchor.
                         # One painting entry becomes a permanent start.
@@ -2096,11 +2273,16 @@ def main(argv: list[str]) -> int:
                         leg_banks[i] += 1
                         last_bank_t[i] = now_t
                         new_since_bank[i] = 0
-                        # a banked climb is a SUCCESS: harvest the trail
-                        # (with its commands) for the wire's curriculum
-                        succ_replay.extend(seq[i][-60:])
-                        del succ_replay[:-20000]
-                        seq[i] = []
+                        # a banked climb is a SUCCESS: in drill mode it
+                        # scores the ATTEMPT (120/bank) and the whole
+                        # trail is weighted at attempt end; legacy mode
+                        # keeps the immediate harvest
+                        if not drill:
+                            succ_replay.extend(
+                                (o, c, ar, 1.0)
+                                for (o, c, ar) in seq[i][-60:])
+                            del succ_replay[:-20000]
+                            seq[i] = []
                         log(f"*** BANKED novel view as anchor "
                             f"a{a_new.anchor_id} (env {i}, scene "
                             f"{list(st.scene)}) ***")
@@ -2150,10 +2332,14 @@ def main(argv: list[str]) -> int:
                     leg_marks[i][cur_key] = credit   # the self-made map:
                     # the agent's own name for a place it verifiably
                     # reached, keyed by the view's cell
-                    # harvest the successful trail for imitation
-                    succ_replay.extend(seq[i][-60:])
-                    del succ_replay[:-20000]
-                    seq[i] = []
+                    if drill:
+                        leg_bonus[i] += 150.0
+                    else:
+                        succ_replay.extend(
+                            (o, c, ar, 1.0)
+                            for (o, c, ar) in seq[i][-60:])
+                        del succ_replay[:-20000]
+                        seq[i] = []
                 if not states[i].alive:
                     reward -= 0.5
                     deaths += 1
@@ -2179,8 +2365,8 @@ def main(argv: list[str]) -> int:
                         seq[i].append((o5, cmd_row, act_row))
                     del seq[i][:-240]
                     reward_window.append(reward)
-                    if done:
-                        seq[i] = []
+                    # restart_leg owns the trail handoff now (the old
+                    # clear here let reject-restarts leak rows)
                 if film and phase[i] == "PLAY":
                     image = Image.fromarray(result.pixels).convert("RGB")
                     draw = ImageDraw.Draw(image)
@@ -2287,23 +2473,39 @@ def main(argv: list[str]) -> int:
                 x, cmds = _stack(rows)
                 acts = torch.from_numpy(np.array(
                     [f[2] for f in rows], dtype=np.int64)).to(device)
+                w_adv = torch.from_numpy(np.array(
+                    [f[3] for f in rows],
+                    dtype=np.float32)).to(device)
                 logits, _ = net(x, cmds)
                 loss = 0.0
                 ent = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
                     if name == "Start":
                         continue
-                    loss = loss + F.cross_entropy(logits[name],
-                                                  acts[:, hi])
-                    dist = torch.distributions.Categorical(
-                        logits=logits[name])
-                    ent = ent + dist.entropy().mean()
+                    ce = F.cross_entropy(logits[name], acts[:, hi],
+                                         reduction="none")
+                    # advantage-weighted: attempts that beat their own
+                    # anchor's baseline teach harder; below-baseline
+                    # attempts fade to a whisper
+                    loss = loss + (w_adv * ce).sum() / w_adv.sum()
+                    if name in ("A", "B", "Z"):
+                        # the collapse guard watches the FREE heads
+                        # only: the bridge is SUPPOSED to sharpen
+                        # stick under command (its own 0.15 floor
+                        # guards it), and stick sharpening dragged
+                        # the old 5-head mean under 0.35 -- every
+                        # success update skipped, one log line per
+                        # second (harmony smoke 1, 20:22)
+                        dist = torch.distributions.Categorical(
+                            logits=logits[name])
+                        ent = ent + dist.entropy().mean()
                 loss = loss - 0.01 * ent
-                ent_window.append(float(ent.item()) / 5.0)
+                ent_window.append(float(ent.item()) / 3.0)
                 del ent_window[:-50]
-                if ent_window and np.mean(ent_window) < 0.35:
-                    log("ENTROPY FLOOR: skipping update (collapse "
-                        "guard, L-20)")
+                if ent_window and np.mean(ent_window) < 0.15:
+                    if iter_n % 300 == 0:
+                        log("ENTROPY FLOOR: skipping update (collapse "
+                            "guard, L-20)")
                 else:
                     optim.zero_grad()
                     loss.backward()
@@ -2412,6 +2614,8 @@ def main(argv: list[str]) -> int:
                                          else None)
                     row["drill_stand"] = round(drill_stand, 1)
                     row["ratchets"] = ratchets
+                    row["routes"] = len(system2.routes)
+                    row["route_w"] = system2.route_writes
                     row["drill"] = [
                         [(drill_anchor[k].anchor_id
                           if drill_anchor[k] is not None else -1),
