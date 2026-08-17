@@ -364,6 +364,22 @@ class System2(threading.Thread):
         # short-timeout client for the relevance gate: a hung server
         # must not stall the fleet at a ratchet decision
         self.vlm_quick = None
+        self.last_send_ok = [0.0] * len(slots)   # staleness gauges
+        self.drive = (drive.replace("{plan}", plan_text)
+                      if drive else None)
+        # one persistent conversation per env, pinned to one server slot:
+        # the transcript IS the episodic memory (deaths, failed doors,
+        # scene changes), and the slot's KV cache re-serves it for free
+        self.sessions = ([ChatSession(self.vlm.base_url, slot_id=i,
+                                      preamble=self.drive)
+                          for i in range(len(slots))] if drive else [])
+        self.lessons: list[str] = []  # run-level negative/positive notes
+        self.calls = 0
+        self.arr_unverified = 0
+        self.rebox_hits = 0
+        self.rebox_tries = 0
+        self._rr = 0                  # rotating scan origin: a fixed
+        self.stop_flag = False        # order starves the tail envs
 
     def current_objective(self) -> str:
         """The CURRENT step's text from the agent's own plan -- the
@@ -405,22 +421,6 @@ class System2(threading.Thread):
             return not reply.strip().upper().startswith("NO")
         except Exception:
             return True
-        self.last_send_ok = [0.0] * len(slots)   # staleness gauges
-        self.drive = (drive.replace("{plan}", plan_text)
-                      if drive else None)
-        # one persistent conversation per env, pinned to one server slot:
-        # the transcript IS the episodic memory (deaths, failed doors,
-        # scene changes), and the slot's KV cache re-serves it for free
-        self.sessions = ([ChatSession(self.vlm.base_url, slot_id=i,
-                                      preamble=self.drive)
-                          for i in range(len(slots))] if drive else [])
-        self.lessons: list[str] = []  # run-level negative/positive notes
-        self.calls = 0
-        self.arr_unverified = 0
-        self.rebox_hits = 0
-        self.rebox_tries = 0
-        self._rr = 0                  # rotating scan origin: a fixed
-        self.stop_flag = False        # order starves the tail envs
 
     COACH_EVERY = 25.0
 
