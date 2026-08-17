@@ -495,7 +495,29 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   floor 0.15): the bridge's intended stick sharpening had frozen
   every success update through the old 5-head floor. Measured
   (harmony-smoke2, 18 min): 4,114 bridge + 831 AWR updates, 20 memo
-  writes, 0 deaths, jump chains on film (`e2-harmony.mp4`). Still
-  owed: the 1600-band wall, the summit, the star.
+  writes, 0 deaths, jump chains on film (`e2-harmony.mp4`).
+- **AND THE TERRAIN PASS** (commit bb352b7), after the owner ruled
+  the memos were compressing the wrong thing. They were: command
+  tallies ("F x7, B x5") -- a seismograph of churn, not a route. Now
+  the memo-writer receives the attempt's START/FARTHEST/END frames
+  and must answer in LANDMARKS AND MOVES (button counts forbidden);
+  first memos read "a cliffside blocks the path ahead -- focus on
+  reaching the elevated ridge." The driver's screenshot carries a
+  filmstrip bar of its own last ~8 s (three past views composited
+  into ONE image -- same token cost; single-image is this model's
+  preferred shape per its card, which also confirms our temp 1.0 /
+  top_p 0.95 / top_k 64 and 256K ctx headroom). BLOCKED escalation
+  ships as a backstop and never fires -- MOVED feedback already
+  makes the driver drop a dead command after ONE strike.
+  terrain-smoke1 (22 min): banks 2 -> 12, stand 1624, best real
+  climb +356 from a validated crest on film (`e3-climb-1660.mp4`),
+  20 terrain memos, 0 deaths. bc-t7 trained (14k steps, loss 2.68,
+  full course-heavy archive) -- next run inits from it. STILL OWED:
+  the 1600-band wall, the summit, the star; the loop runs ~5 Hz
+  wall under training load (game time intact -- pace or thread the
+  training engine); route memos -> STEP-PROGRAMS (Gemma authors
+  numbered waypoint plans, the machine tracks the current step; its
+  Codeforces-1718 coding strength is the warrant); thinking-mode
+  for strategist/route calls (L-11 budgets apply).
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.
