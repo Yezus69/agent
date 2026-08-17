@@ -433,7 +433,7 @@ ended training; this is the honest ledger.
   447k/1.2M), `--film-stride`. A 26-agent adversarial audit
   confirmed 20 defects (3 fatal); all fixed (commit 63a4e35).
 
-### What ~20h of training PROVED (the owner's criteria)
+### What ~20h of training PROVED -- and what it did not
 - Learns: compliance 0.37->0.965; loss 3.4->0.63; frontier curve
   824 -> 1815 (day) -> 1896 stood / 2046 reached (night). Stable at
   8h+ scale: no entropy collapse, no drift, no crash in 1,388
@@ -444,33 +444,60 @@ ended training; this is the honest ledger.
 - Behaves with intent ON FILM: held headings, jump-chained climbs,
   landmark targets, one-strike self-correction
   (`runs/ge/night1/e3-record-2046.mp4` is the record climb).
+- NOT proved: NO STAR, NO BOSS, and no fresh-boot evidence. Read
+  the assessment below before claiming anything.
 
-### What it did NOT do, and the standing walls
-- NO STAR, NO BOSS. The wall above ~1896 KILLS (326 deaths, ~45/hr,
-  the boulder zone): attempts reach 2046 and die. night1 exposed a
-  score asymmetry (cured in 9af178e) but the deeper gap is MOTOR
-  REFLEX: dodge-under-fire has only death-unlikelihood to learn
-  from; nothing pulls toward successful evasion (L-40 half-done).
-- STEP echo never engaged (0/618 attempts report plan-step numbers
-  despite grammar + injection) -- plan-following works, its
-  telemetry does not. Diagnose before trusting plan metrics.
-- The summit's altitude is unknown in this y-scale; 2046 is the
-  highest ever reached. The boss fight (grab/throw; the model's own
-  plan wrongly believes "jump on his head" -- L-39 forbids
-  correcting it, its own attempts must) is untouched territory.
-  `mario_holds_boss` pays +600 when it first fires.
+### THE BAR (what would entitle the claim "the agent is intelligent
+### and learning" -- agreed after the owner's review, 2026-08-17)
+The session's honest self-assessment: the intelligence on film is
+mostly BORROWED (Gemma's pretrained judgment, harnessed) or STORED
+OUTSIDE THE AGENT (savestates, route memos, lessons -- search and
+text, i.e. scaffolding by SS1's own definition). The neural policy
+verifiably learned ONE skill: executing commands. The bar for the
+next session's claims, in order of strength:
+1. FRESH-BOOT COMPETENCE (the entitlement test, still OWED): from
+   power-on, no restores, no VLM, the policy alone must beat its
+   own babble/bc-t6 baselines on scenes-reached and course
+   altitude (`eval_policy.py` has the currency). Until this number
+   exists, "the agent learned to play" may not be claimed -- only
+   "the system found and stored progress".
+2. A DECLINING DEATH RATE at a fixed hazard band: deaths/hour flat
+   at ~45 across 8 night hours = ZERO measured reflex learning.
+   Any claim of motor learning must show this curve bending.
+3. FULL-STACK OBJECTIVE PROGRESS a human can watch: stand above
+   1896, boss engagement (`boss-grab` event), the star
+   (counter-up). Frontier-by-ratchet alone is search, not skill.
+4. TRANSFER: game #2 via only `rl/games/<game>.py` + prompts. The
+   generality claim is testable and untested.
 
-### Next session's obvious moves
-(a) The death wall is a REFLEX curriculum problem: drill anchors
-JUST BELOW the boulder zone with short legs; harvest survival-past-
-hazard trails (positive), not only death trails (negative).
-(b) Diagnose STEP echo (log raw replies for one smoke).
-(c) The bank flood at 1400 anchors/night is curriculum smog -- raise
-the drill streak bar or gate banks on relevance like laterals.
-(d) Consider explorer block seeded from the 1800+ anchors.
-(e) The whole stack remains game-blind outside `rl/games/sm64.py`
-and `prompts/sm64-agent.json`: porting to game #2 is those two
-files. That claim is now testable and SHOULD be tested.
+### THE REAL BOTTLENECKS (ranked; each names its evidence)
+1. NO POSITIVE LEARNING CHANNEL FOR SURVIVAL UNDER HAZARD. The
+   summit demands dodge-under-fire; the stack only punishes what
+   killed (4,806 neg updates) and never rewards evasion that
+   WORKED. Evidence: 326 deaths at a flat rate while every other
+   metric improved. Fix shape: drill short legs from anchors just
+   below the boulder band; an attempt that CROSSES the band alive
+   is the success label (survival-past-hazard imitation, positive
+   pressure L-40 always owed System 1).
+2. THE WEIGHTS ARE THE WEAKEST LINK. Knowledge accumulates in
+   savestates and text, not in the net; the net is an executor.
+   Consolidation exists (AWR, star replay) but nothing measures
+   what the net can do ALONE (bottleneck 1 of the bar). Run the
+   fresh-boot eval FIRST next session -- it re-ranks every other
+   priority and costs minutes.
+3. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS, NOT THE MODEL.
+   Gemma never sees its plans fail in a form it can debug: STEP
+   echo 0/618 (telemetry gap -- log raw replies to diagnose), the
+   boss belief in its plan is wrong and only its own attempts may
+   correct it (L-39), and thinking-mode remains unused for
+   strategist/route calls (L-11 budgets apply).
+4. CURRICULUM SMOG: 1,400 banks/night is minting faster than
+   drilling can validate; the pool churns on unvalidated tips.
+   Raise the drill streak bar or relevance-gate ALL banks, and
+   spend attempts deeper per anchor.
+5. Loop throughput under training load (~5-7 Hz wall of a 10 Hz
+   target) quietly halves nightly experience; thread or budget the
+   training engine properly.
 
 ### Where everything is
 Runs: `runs/ge/night1` (8.4h, the record), `runs/ge/night2` (3.2h,
