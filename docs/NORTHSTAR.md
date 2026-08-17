@@ -138,6 +138,9 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
 .venv/Scripts/python.exe scripts/core/ge/bc.py --run runs/ge/main --steps N --out <pt>
 .venv/Scripts/python.exe scripts/core/ge/eval_policy.py --run runs/ge/main \
   --checkpoint <pt>|--arm babble --out runs/ge/<tag> --envs 6 --ticks 2000 [--video]
+# a 5-channel Net checkpoint (policy-latest.pt) is auto-detected and
+# runs SELF-DRIVE: its driver heads command its own command wire every
+# ~1.5 s, no VLM, no savestates -- the entitlement test of the bar
 .venv/Scripts/python.exe scripts/core/ge/lineage_video.py --run runs/ge/main --deepest
 
 # green: .venv/Scripts/python.exe scripts/core/tests/run_all.py
@@ -388,122 +391,105 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-17 ~11:45, after the marathon session)
+## 6. STATE AT HANDOFF (2026-08-17 evening, after the architecture cure)
 
-One session (2026-08-16 afternoon -> 08-17 noon) took the frontier
-from y=824 -- unmoved through 3.46M explorer decisions -- to REACHED
-y=2046 / VALIDATED-STANDING y=1896, through ~20 hours of live
-training. peak_counter 0: NO STAR, NO BOSS ENGAGEMENT. The owner
-ended training; this is the honest ledger.
+The owner's charge this session: ~20 h of training produced search
+that stores progress but an agent that learns almost nothing -- find
+the CORE causes independently and fix them. The audit found four
+structural defects. All four are fixed, all green; no fleet was run
+(owner's instruction), so every claim here is code-level, not
+behavioral. The bar below stands unchanged and unmet.
 
-### What now exists (all committed, all green)
-- THE DRILL (`agent.py --drill <scene>`, SS3): frontier practice with
-  same-anchor retry inside pinned conversations; settled-value
-  revalidation (L-44); ratchet promotion (uphill +40; lateral gated
-  by >=25 new cells AND frontier band AND a yes/no relevance bind
-  against the agent's own plan objective -- novelty proposes, the
-  objective disposes); dry rotation; per-attempt events; ledgers
-  `drill_report.py` + `drill_trend.py`.
-- THE BRIDGE: System 2 commands are supervised labels on every
-  commanded step, replay-trained (~15 steps/s) through a zero-init
-  cmd->logits skip path; compliance 0.37-chance -> 0.965. Jump
-  chains work (press-release edges; held-A was ONE jump -- L-48's
-  mirror plus this mechanical fix took JUMP 0% -> ~50%).
-- COMPRESSION LAYERS: per-anchor ROUTE PLANS written by the model
-  from attempt frames (start/farthest/end; landmarks and moves,
-  never button counts), persisted (`runs/ge/main/routes.json`, 543
-  plans), injected on retries, inherited up the ratchet. Filmstrip
-  bar in the driver's screenshot (3 past views, one composite image
-  -- this model's preferred single-image shape). MOVED-since-last-
-  command feedback; BLOCKED backstop (never fires -- one strike
-  self-correction). Strategist plan + lessons memory as before.
-- LEARNING ENGINE: three replayed losses on one net -- compliance CE
-  (own 0.15 floor), advantage-weighted attempt imitation (per-anchor
-  trailing baselines; zero advantage teaches ZERO; absolute weight
-  normalization; stick term gated by its own 0.5-nat window -- the
-  audit's fatal), guarded death-unlikelihood (own window). Permanent
-  star replay awaits the first star. Death quarters only the CELL
-  score term (night1's cure: banks and ground gained pay full).
-  Motion (temporal-difference) channel, zero-wired at init.
-- OPS FOR LONG RUNS: crash-resume (`--init` takes live Net
-  checkpoints), hourly snapshots, atomic locked archive saves,
-  verifier epoch guard, async relevance gate, server slot split
-  (`--parallel 6 -c 98304`; verifier on slot n_envs, reflect/route/
-  relevance on n_envs+1), n_cells gauge + capacity alarm (store
-  447k/1.2M), `--film-stride`. A 26-agent adversarial audit
-  confirmed 20 defects (3 fatal); all fixed (commit 63a4e35).
+### THE FOUR DEFECTS (each names its evidence; all fixed this session)
+1. NO PATH FOR JUDGMENT INTO THE WEIGHTS. Every "what to do"
+   decision was Gemma's; the net's dominant loss (compliance, ~8:1
+   gradient pressure) taught it to reproduce the commanded sector
+   GIVEN THE COMMAND AS INPUT -- the label sat inside the input, via
+   a skip path built to make that mapping trivial. Nothing anywhere
+   trained "given these pixels, what should be commanded". That is
+   why compliance hit 0.965 while every other capability stayed
+   flat: obedience was the only thing the architecture could learn.
+   FIX: DRIVER HEADS on the Net (go 9-way / jump / grab) trained on
+   every drive command as a supervised label -- (frame, PREVIOUS
+   command) in, Gemma's command out, advantage-weighted at leg end
+   (commands from attempts that beat their anchor's baseline teach
+   up to 2.5x). System 2 is now a teacher being distilled, not just
+   a puppeteer. Heartbeat: `drv_updates`, `drive_rows`, `drv_ent`
+   (0.30-nat floor, L-20 one level up).
+2. THE ENTITLEMENT TEST WAS UNRUNNABLE. eval_policy.py could only
+   load the 3-channel BC PolicyNet; policy-latest.pt (the artifact
+   of all training) could not be fresh-boot evaluated at all. FIX:
+   eval_policy auto-detects a 5-channel Net and runs SELF-DRIVE --
+   the driver heads command the net's own (0.965-proven) command
+   wire every ~1.5 s, jump chains via the same press-release
+   executor, camera pinned, no VLM, no savestates. Bar #1 is now a
+   minutes-long command instead of a structural impossibility.
+3. EXPERIENCE DIED WITH THE PROCESS. succ/star/comp replay were
+   Python lists; star_replay's "forever" ended at exit; every run
+   re-learned from empty buffers. FIX: `ge/replay_store.py` --
+   succ (top-6k by advantage), star (all), drive (newest 8k) load
+   at start and save hourly + at shutdown (atomic, corrupt-safe:
+   a bad file is an empty buffer, never a crash). Experience is
+   the data of learning; it now accumulates across runs.
+4. COMPLIANCE NEVER ANNEALED, AND DEATHS ONLY PUNISHED. The solved
+   skill kept full training cadence (also the biggest load behind
+   the 5-7 Hz wall, old bottleneck 5); survival that WORKED paid
+   nothing (old bottleneck 1: 4,806 neg updates, deaths/hour flat
+   at ~45 for 8 h). FIX: compliance drops to 1/4 cadence at >=0.90
+   measured compliance and snaps back if obedience decays
+   (heartbeat: `comp_hot`); SURVIVAL-PAST-HAZARD -- standing where
+   a remembered death happened arms a 6 s clock, and being alive
+   AND moving when it fires harvests the trail into succ_replay at
+   weight 1.5, once per zone per leg, 4/leg cap (loitering fails
+   the moving test -- L-25 audited: the laziest paid behavior is
+   walking through a dangerous place, which is the wanted skill).
+   Heartbeat: `surv`.
 
-### What ~20h of training PROVED -- and what it did not
-- Learns: compliance 0.37->0.965; loss 3.4->0.63; frontier curve
-  824 -> 1815 (day) -> 1896 stood / 2046 reached (night). Stable at
-  8h+ scale: no entropy collapse, no drift, no crash in 1,388
-  unattended legs (night1), floors resting exactly at their gates.
-- Remembers / stops repeating mistakes: 0 give-ups in 618+ real
-  attempts (was 465 per 3h); 3,630 tolerant place-memory recalls;
-  543 route plans that visibly redirect retries; 502 plan revisions.
-- Behaves with intent ON FILM: held headings, jump-chained climbs,
-  landmark targets, one-strike self-correction
-  (`runs/ge/night1/e3-record-2046.mp4` is the record climb).
-- NOT proved: NO STAR, NO BOSS, and no fresh-boot evidence. Read
-  the assessment below before claiming anything.
+### What is NOT fixed (open, ranked)
+1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
+   STEP echo 0/618, wrong boss belief self-correctable only by its
+   own attempts (L-39), thinking-mode unused for strategist/route.
+2. CURRICULUM SMOG (was bottleneck 4): banks mint faster than
+   drilling validates; raise the streak bar or relevance-gate all
+   banks, spend attempts deeper per anchor.
+3. The driver heads start FRESH -- no offline data exists to warm
+   them (comp/drive rows were never persisted before). They fill
+   only during live drive runs (~10k labels/h at 4 envs, and
+   drive_replay persists from now on).
 
-### THE BAR (what would entitle the claim "the agent is intelligent
-### and learning" -- agreed after the owner's review, 2026-08-17)
-The session's honest self-assessment: the intelligence on film is
-mostly BORROWED (Gemma's pretrained judgment, harnessed) or STORED
-OUTSIDE THE AGENT (savestates, route memos, lessons -- search and
-text, i.e. scaffolding by SS1's own definition). The neural policy
-verifiably learned ONE skill: executing commands. The bar for the
-next session's claims, in order of strength:
+### THE BAR (unchanged; agreed with the owner 2026-08-17)
 1. FRESH-BOOT COMPETENCE (the entitlement test, still OWED): from
    power-on, no restores, no VLM, the policy alone must beat its
    own babble/bc-t6 baselines on scenes-reached and course
-   altitude (`eval_policy.py` has the currency). Until this number
-   exists, "the agent learned to play" may not be claimed -- only
-   "the system found and stored progress".
-2. A DECLINING DEATH RATE at a fixed hazard band: deaths/hour flat
-   at ~45 across 8 night hours = ZERO measured reflex learning.
-   Any claim of motor learning must show this curve bending.
+   altitude. NOW RUNNABLE: `eval_policy.py --checkpoint
+   <policy-latest.pt>` self-drives. Until this number exists, only
+   "the system found and stored progress" may be claimed.
+2. A DECLINING DEATH RATE at a fixed hazard band (was flat at ~45/h
+   across 8 night hours = zero reflex learning). Watch `surv` > 0
+   and the curve bending.
 3. FULL-STACK OBJECTIVE PROGRESS a human can watch: stand above
-   1896, boss engagement (`boss-grab` event), the star
-   (counter-up). Frontier-by-ratchet alone is search, not skill.
-4. TRANSFER: game #2 via only `rl/games/<game>.py` + prompts. The
-   generality claim is testable and untested.
+   1896, boss engagement (`boss-grab`), the star (counter-up).
+   Frontier-by-ratchet alone is search, not skill.
+4. TRANSFER: game #2 via only `rl/games/<game>.py` + prompts.
 
-### THE REAL BOTTLENECKS (ranked; each names its evidence)
-1. NO POSITIVE LEARNING CHANNEL FOR SURVIVAL UNDER HAZARD. The
-   summit demands dodge-under-fire; the stack only punishes what
-   killed (4,806 neg updates) and never rewards evasion that
-   WORKED. Evidence: 326 deaths at a flat rate while every other
-   metric improved. Fix shape: drill short legs from anchors just
-   below the boulder band; an attempt that CROSSES the band alive
-   is the success label (survival-past-hazard imitation, positive
-   pressure L-40 always owed System 1).
-2. THE WEIGHTS ARE THE WEAKEST LINK. Knowledge accumulates in
-   savestates and text, not in the net; the net is an executor.
-   Consolidation exists (AWR, star replay) but nothing measures
-   what the net can do ALONE (bottleneck 1 of the bar). Run the
-   fresh-boot eval FIRST next session -- it re-ranks every other
-   priority and costs minutes.
-3. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS, NOT THE MODEL.
-   Gemma never sees its plans fail in a form it can debug: STEP
-   echo 0/618 (telemetry gap -- log raw replies to diagnose), the
-   boss belief in its plan is wrong and only its own attempts may
-   correct it (L-39), and thinking-mode remains unused for
-   strategist/route calls (L-11 budgets apply).
-4. CURRICULUM SMOG: 1,400 banks/night is minting faster than
-   drilling can validate; the pool churns on unvalidated tips.
-   Raise the drill streak bar or relevance-gate ALL banks, and
-   spend attempts deeper per anchor.
-5. Loop throughput under training load (~5-7 Hz wall of a 10 Hz
-   target) quietly halves nightly experience; thread or budget the
-   training engine properly.
+### Next session, in order
+1. Owner's go, then a DRIVE RUN (drill or free) to populate
+   drive_replay and train the driver heads; watch `drv_ent`,
+   `drv_updates`, `surv`, `comp_hot` in the 30 s heartbeat.
+2. THE ENTITLEMENT TEST against the run's policy-latest.pt vs
+   babble and bc-t6 -- minutes. This number re-ranks everything.
+3. If self-drive shows ANY competence, iterate the loop: run,
+   distill, eval -- the improvement-with-experience curve of the
+   AGENT (not the archive) is the mission's own metric.
 
 ### Where everything is
 Runs: `runs/ge/night1` (8.4h, the record), `runs/ge/night2` (3.2h,
 cured scoring, comp 0.965), `runs/ge/proof1`, films in each. Weights:
-`runs/ge/night2/policy-latest.pt` (newest), hourly `policy-h*.pt`,
-donors `bc/bc-t7.pt`. Archive: 12k+ anchors, 447k cells, 543 route
-plans, all resumable. VLM server: DOWN (relaunch per SS3, 6 slots).
-The owner instructs the next session directly. This document is the
-context; the mission in SS1 is the goal; the laws in SS5 are binding.
+`runs/ge/night2/policy-latest.pt` (newest; its driver heads are
+untrained -- resume loads it strict=False, new heads fresh), hourly
+`policy-h*.pt`, donors `bc/bc-t7.pt`. Archive: 12k+ anchors, 447k
+cells, 543 route plans, all resumable. Persistent replay will appear
+at `runs/ge/main/replay/` after the first run. VLM server: DOWN
+(relaunch per SS3, 6 slots). The owner instructs the next session
+directly. This document is the context; the mission in SS1 is the
+goal; the laws in SS5 are binding.

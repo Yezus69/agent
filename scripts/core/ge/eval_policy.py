@@ -1,12 +1,18 @@
-"""Evaluate a cloned policy from FRESH BOOTS, pixels only, and film it.
+"""Evaluate a policy from FRESH BOOTS, pixels only, and film it.
 
 No savestates, no archive, no telemetry in the policy's input: boot,
 reset-script to the world, then the policy acts from the 96px frame at
 decision rate for a fixed budget. Native frames and evaluator-side
 telemetry are recorded per decision; a control arm (--arm babble) runs
 the same protocol with sticky random actions. The comparison
-BC-checkpoint-vs-babble, repeated as the archive grows, is the
+checkpoint-vs-babble, repeated as experience grows, is the
 improvement-with-experience measurement.
+
+Two checkpoint kinds are auto-detected: a BC PolicyNet (3-channel)
+acts directly; a live-harmony Net (5-channel) runs SELF-DRIVE -- its
+driver heads command its own command input every ~1.5 s, no VLM
+anywhere. The self-drive arm is the entitlement test of NORTHSTAR's
+bar: what the weights can do alone, from power-on.
 
 Usage (the emulator fleet must be free -- one pool per machine):
   python scripts/core/ge/eval_policy.py --run runs/ge/main \
@@ -73,17 +79,42 @@ def main(argv: list[str]) -> int:
     masked = set(adapter.policy_action_mask.keys())
 
     model = None
+    net = None
     device = None
     if checkpoint:
         import torch
-        from ge.bc import PolicyNet
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         blob = torch.load(checkpoint, map_location=device, weights_only=False)
-        model = PolicyNet().to(device)
-        model.load_state_dict(blob["model"])
-        model.eval()
-        log(f"policy: {checkpoint} ({blob.get('rollouts')} rollouts, "
-            f"{blob.get('pairs')} pairs)")
+        sd = blob.get("model", blob)
+        w0 = sd.get("conv.0.weight") if hasattr(sd, "get") else None
+        if w0 is not None and w0.shape[1] == 5:
+            # THE LIVE-HARMONY NET, SELF-DRIVEN. Until this branch
+            # existed the trained 5-channel Net could not be fresh-boot
+            # evaluated at all -- the entitlement test (the bar's first
+            # number) was structurally unrunnable against the actual
+            # artifact of training. Here the net commands ITSELF: every
+            # ~1.5 s (the cadence the wire was trained at) its driver
+            # heads predict a command from pixels, and that command
+            # feeds its own command input. No VLM, no savestates, no
+            # boxes: whatever intelligence shows is IN THE WEIGHTS.
+            from ge.agent import (NO_MOTION, Net, cmd_vec, drv_stick,
+                                  motion_ch)
+            net = Net().to(device)
+            gaps = net.load_state_dict(sd, strict=False)
+            if gaps.missing_keys:
+                log(f"WARNING: checkpoint lacks "
+                    f"{sorted({k.split('.')[0] for k in gaps.missing_keys})}"
+                    " -- those heads act untrained")
+            net.eval()
+            arm = "net-self"
+            log(f"policy: {checkpoint} (live Net, self-drive)")
+        else:
+            from ge.bc import PolicyNet
+            model = PolicyNet().to(device)
+            model.load_state_dict(sd)
+            model.eval()
+            log(f"policy: {checkpoint} ({blob.get('rollouts')} rollouts, "
+                f"{blob.get('pairs')} pairs)")
 
     babbles = [Babble(HEADS, NEUTRAL_IDX, masked,
                       np.random.default_rng(seed * 331 + i))
@@ -120,6 +151,15 @@ def main(argv: list[str]) -> int:
 
     log(f"fleet up: {n_envs} boots, arm={arm}")
     last_obs: list = [None] * n_envs
+    motion: list = [None] * n_envs    # gray temporal difference (net arm)
+    mask0 = np.zeros((96, 96, 1), dtype=np.uint8)   # no boxes fresh-boot
+    # self-command state per env: [stick_cat, jump_left, grab_left,
+    # tick of the last self-command]
+    cmd_state = [[0, 0, 0, -999] for _ in range(n_envs)]
+    self_cmds = [0] * n_envs
+    CMD_EVERY = 15    # ~1.5 s at 10 Hz: the drive cadence the command
+    # wire was trained under; commanding faster would feed the net a
+    # distribution it has never seen
     pool.start()
     try:
         budget = int(config.reset_max_ticks) * 3 + ticks + 200
@@ -131,12 +171,61 @@ def main(argv: list[str]) -> int:
                     actions.append(scripts[i].act(states[i]))
                 elif played[i] >= ticks:
                     actions.append(NEUTRAL)
-                elif model is not None and last_obs[i] is not None:
+                elif (model is not None or net is not None) \
+                        and last_obs[i] is not None:
                     actions.append(None)   # filled after the batch forward
                     obs_index.append(i)
                 else:
                     actions.append(action_from_indices(babbles[i].next()))
-            if obs_index:
+            if obs_index and net is not None:
+                import torch
+                xs, cs = [], []
+                for i in obs_index:
+                    m = motion[i] if motion[i] is not None else NO_MOTION
+                    xs.append(np.concatenate([last_obs[i], m, mask0],
+                                             axis=2))
+                    sc = cmd_state[i]
+                    cs.append(cmd_vec(sc[0], sc[1] > 0, sc[2] > 0))
+                x = torch.from_numpy(np.stack(xs)).permute(
+                    0, 3, 1, 2).float().to(device)
+                c = torch.from_numpy(np.stack(cs)).float().to(device)
+                with torch.no_grad():
+                    logits, _ = net(x, c, drive=True)
+
+                def pick(name: str, bi: int) -> int:
+                    lg = logits[name][bi]
+                    if temperature <= 0:
+                        return int(lg.argmax())
+                    return int(torch.distributions.Categorical(
+                        logits=lg / temperature).sample())
+
+                for bi, i in enumerate(obs_index):
+                    sc = cmd_state[i]
+                    if played[i] - sc[3] >= CMD_EVERY:
+                        # the agent commands itself: driver heads ->
+                        # its own command input (the proven wire)
+                        sc[3] = played[i]
+                        sc[0] = drv_stick(pick("drv_go", bi))
+                        if pick("drv_jump", bi) == 1:
+                            sc[1] = 5
+                        if pick("drv_grab", bi) == 1:
+                            sc[2] = 3
+                        self_cmds[i] += 1
+                    row = {name: pick(name, bi)
+                           for name in ("stick", "A", "B", "Z")}
+                    row["Start"] = 0
+                    row["C"] = 0    # the camera stays pinned (L-18)
+                    if sc[1] > 0:
+                        # press-release-press: held A is ONE jump; the
+                        # chain mechanics are the agent's own executor,
+                        # same as the live loop
+                        row["A"] = sc[1] % 2
+                        sc[1] -= 1
+                    if sc[2] > 0:
+                        row["B"] = 1
+                        sc[2] -= 1
+                    actions[i] = action_from_indices(row)
+            elif obs_index:
                 import torch
                 x = torch.from_numpy(np.stack(
                     [last_obs[i] for i in obs_index])).permute(0, 3, 1, 2) \
@@ -158,7 +247,12 @@ def main(argv: list[str]) -> int:
                 if not has_frame or parsed is None:
                     continue
                 states[i] = adapter.read(Ring2Sample.from_telem_v1(parsed))
-                last_obs[i] = downscale96(result.pixels)
+                new96 = downscale96(result.pixels)
+                if net is not None:
+                    motion[i] = (motion_ch(new96, last_obs[i])
+                                 if last_obs[i] is not None
+                                 else NO_MOTION.copy())
+                last_obs[i] = new96
                 if not playing[i]:
                     if scripts[i].done and not scripts[i].failed:
                         playing[i] = True
@@ -213,6 +307,7 @@ def main(argv: list[str]) -> int:
             "scenes_visited": scenes,
             "deaths": sum(1 for a, b in zip(pts, pts[1:])
                           if a["alive"] and not b["alive"]),
+            **({"self_cmds": self_cmds[i]} if net is not None else {}),
         })
     report = {
         "module": "ge.eval_policy", "arm": arm,
@@ -235,8 +330,11 @@ def main(argv: list[str]) -> int:
             and len(set(r["scenes_visited"])) > 1)
             / max(1, sum(1 for r in rows if r.get("reached_world"))), 3)),
         "rows": rows,
-        "disclosure": "fresh boots, pixels-only policy input; telemetry "
-                      "used evaluator-side for scoring only",
+        "disclosure": ("fresh boots, pixels-only policy input; commands "
+                       "self-generated by the checkpoint's driver heads"
+                       if net is not None else
+                       "fresh boots, pixels-only policy input")
+                      + "; telemetry used evaluator-side for scoring only",
     }
     (out / "eval.json").write_text(json.dumps(report, indent=1),
                                    encoding="ascii")
