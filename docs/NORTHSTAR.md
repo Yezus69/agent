@@ -474,5 +474,28 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   RL (advantage-weighted imitation first) enters next. bc-t6-format
   checkpoints no longer load into the new 5-channel Net outside
   init_from_bc transplant.
+- **LATER STILL (same night): THE HARMONY PASS** (commit 6295c96),
+  after the owner ruled obedience is not intelligence and named the
+  target: compression. (1) ROUTE NOTES: the model rewrites a tiny
+  memo per drill anchor from each attempt — its own compression of
+  trials into route knowledge — persisted in `runs/ge/main/
+  routes.json`, injected on every retry, inherited up the ratchet.
+  Working the first night: memos identify backtracking as waste and
+  plan next variations; command churn fell from ~every-reply to ~0%.
+  (2) SAMPLE-EFFICIENT RL: advantage-weighted imitation on SAME-START
+  attempts — the drill's repeated trials give critic-free advantages
+  vs each anchor's own trailing baseline (exp(adv/150), clipped);
+  fixation traps get advantage ~0 by construction. (3) JUMP WAS
+  MECHANICALLY BROKEN: consecutive A decisions are one held jump;
+  chains need press-release edges (odd counts press). The agent could
+  never chain-jump a slope before this. (4) MOVED feedback: every
+  drive turn reports pixel-motion since the last command. (5)
+  Scheduled exploration: every 4th dry attempt runs hot (stick T
+  1.4). (6) The L-20 guard now watches the FREE heads only (A/B/Z,
+  floor 0.15): the bridge's intended stick sharpening had frozen
+  every success update through the old 5-head floor. Measured
+  (harmony-smoke2, 18 min): 4,114 bridge + 831 AWR updates, 20 memo
+  writes, 0 deaths, jump chains on film (`e2-harmony.mp4`). Still
+  owed: the 1600-band wall, the summit, the star.
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.
