@@ -243,7 +243,7 @@ class Slot:
                  "grab_left", "follow_dir", "status_note",
                  "unstick_until", "unstick_dir", "blackout_at",
                  "scene_changed_at", "view_age", "epoch", "cmds",
-                 "moved_acc", "moved_n", "explore", "lock")
+                 "moved_acc", "moved_n", "explore", "step_max", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -281,6 +281,8 @@ class Slot:
         # driver's per-command outcome feedback ("MOVED: none") --
         # credit assignment WITHIN an attempt instead of at its end
         self.explore = False          # this attempt runs hot on purpose
+        self.step_max = 0             # highest route-plan step the
+        # driver reported this attempt (its own mistake-localization)
         self.lock = threading.Lock()  # has not changed (System 1 ->
         # System 2, felt every drive turn instead of at 6s escalation)
 
@@ -294,16 +296,22 @@ REFLECT = (
     "replacing stale ones with anything just learned. Output only the "
     "document.")
 
+RELEVANT = (
+    "The player's current objective in this game: {objective}\n"
+    "Look at this view. Is this place ON THE WAY to that objective "
+    "-- part of the area the objective is in, not a distant or "
+    "unrelated area? Answer with one word: YES or NO.")
+
 ROUTE = (
-    "You keep a route memo for ONE saved starting position in a video "
+    "You keep a ROUTE PLAN for ONE saved starting position in a video "
     "game. The images are from the latest attempt starting there: "
     "first the START view, then the FARTHEST PROGRESS reached, then "
-    "where it ENDED. Attempt result: {outcome}.\nCurrent memo: "
-    "{note}\nRewrite the memo, under 60 words, as LANDMARKS AND "
-    "MOVES a player can follow: which visible direction or terrain "
-    "leads onward from the start, what blocks the way, and ONE "
-    "concrete thing to try next attempt. Never list button or "
-    "command counts. Output only the memo.")
+    "where it ENDED. Attempt result: {outcome}.\nCurrent plan: "
+    "{note}\nRewrite the plan, under 70 words, as 2-4 NUMBERED steps "
+    "a player can follow, each 'MOVE <direction or technique> toward "
+    "<visible landmark> until <what you should see>'. If the attempt "
+    "failed at a specific step, FIX THAT STEP. Never list button or "
+    "command counts. Output only the numbered plan.")
 
 
 class System2(threading.Thread):
@@ -353,6 +361,50 @@ class System2(threading.Thread):
         self._block: list = [[None, 0] for _ in slots]  # BLOCKED
         # escalation state per env: (direction, consecutive near-zero
         # -movement commands in it)
+        # short-timeout client for the relevance gate: a hung server
+        # must not stall the fleet at a ratchet decision
+        self.vlm_quick = None
+
+    def current_objective(self) -> str:
+        """The CURRENT step's text from the agent's own plan -- the
+        direction that novelty must serve (undirected novelty
+        diffuses: the owner measured agents settling wherever new
+        views were cheapest)."""
+
+        with self._plan_lock:
+            plan = self.plan_text
+        cur = None
+        for line in plan.splitlines():
+            if line.strip().upper().startswith("CURRENT:"):
+                digits = "".join(ch for ch in line if ch.isdigit())
+                cur = digits[:2] if digits else None
+        if cur:
+            for line in plan.splitlines():
+                if line.strip().startswith(f"{int(cur)}."):
+                    return line.strip()[:160]
+        for line in plan.splitlines():
+            if line.strip():
+                return line.strip()[:160]
+        return "make progress in the game"
+
+    def relevant(self, frame) -> bool:
+        """One yes/no bind: is this place on the way to the current
+        objective? Binds are the reliable primitive (L-7); a NO stops
+        the lateral ratchet from following novelty into the weeds.
+        Fail-OPEN: an instrument failure must not block progress."""
+
+        try:
+            if self.vlm_quick is None:
+                from vlm import LlamaVLM
+                self.vlm_quick = LlamaVLM(thinking=False, timeout=8.0)
+            reply = (self.vlm_quick._generate(
+                [frame], RELEVANT.format(
+                    objective=self.current_objective()),
+                6, salt=f"rel-{time.time_ns()}",
+                slot_id=self.reflect_slot, no_cache=True) or "")
+            return not reply.strip().upper().startswith("NO")
+        except Exception:
+            return True
         self.last_send_ok = [0.0] * len(slots)   # staleness gauges
         self.drive = (drive.replace("{plan}", plan_text)
                       if drive else None)
@@ -515,7 +567,12 @@ class System2(threading.Thread):
             return
         sess = self.sessions[i]
         try:
-            if not sess.messages or sess.over_budget():
+            # resets align to ATTEMPT boundaries: a mid-climb reset
+            # wipes the tactical context the retry loop exists to
+            # accumulate. Hard cap only as a last resort.
+            if not sess.messages or sess.approx_tokens > 14000 \
+                    or (sess.over_budget()
+                        and note.startswith("PRACTICE")):
                 sess.reset("; ".join(self.lessons[-10:]))
             status = note or "continuing"
             with slot.lock:
@@ -582,6 +639,8 @@ class System2(threading.Thread):
             reached = bool(_REACHED.search(reply))
             jump = bool(_JUMP.search(reply))
             grab = bool(_GRAB.search(reply))
+            sm = _STEP.search(reply)
+            step_n = int(sm.group(1)) if sm else 0
             stick = 0 if go == "stop" else go_stick(go)
             with slot.lock:
                 if slot.epoch != epoch:
@@ -605,6 +664,8 @@ class System2(threading.Thread):
                 slot.cmds.append(go + ("+J" if jump else "")
                                  + ("+G" if grab else ""))
                 del slot.cmds[:-200]
+                if step_n > slot.step_max:
+                    slot.step_max = step_n
             self._event(env=i, event="drive", go=go, jump=jump, grab=grab,
                         target=new_target, reached=reached,
                         moved=(round(m_acc / m_n, 4) if m_n >= 4
@@ -1000,6 +1061,7 @@ _TGT = re.compile(r"TARGET:\s*(.+?)\s*(?:REACHED:|$)",
 _REACHED = re.compile(r"REACHED:\s*YES", re.IGNORECASE)
 _JUMP = re.compile(r"JUMP:\s*YES", re.IGNORECASE)
 _GRAB = re.compile(r"GRAB:\s*YES", re.IGNORECASE)
+_STEP = re.compile(r"STEP:\s*(\d)", re.IGNORECASE)
 
 
 def go_stick(direction: str) -> int:
@@ -1105,6 +1167,8 @@ def main(argv: list[str]) -> int:
     # calls/s; the loop must move at the speed the thinker can steer.
     seed = int(arg("--seed", 3))
     film = "--film" in argv
+    film_stride = int(arg("--film-stride", 1))   # overnight runs:
+    # every Nth frame (12 h at 10 fps x 4 envs is ~43 GB at stride 1)
     arrive_area = float(arg("--arrive-area", 0.10))
     # THE DRILL: every leg starts at the frontier of ONE scene and
     # RETRIES -- same anchor, same conversation -- until ground is
@@ -1213,6 +1277,8 @@ def main(argv: list[str]) -> int:
     # beat THIS anchor's own trailing baseline; a fixated dead-end's
     # attempts all match their baseline (advantage ~0), so the
     # tree-climbing local minimum reinforces nothing.
+    drill_rel: dict = {}          # anchor_id -> passed the relevance
+    # bind (lateral tips only; uphill gains skip the gate)
     drill_scores: dict = {}       # anchor_id -> trailing attempt scores
     leg_bonus = [0.0] * n_envs    # scene entries / counter-ups earned
     attempt_trail: list[list] = [[] for _ in range(n_envs)]
@@ -1221,6 +1287,16 @@ def main(argv: list[str]) -> int:
     # WHAT WAS SEEN, not from command tallies (the first memos
     # compressed button counts: a seismograph of churn, not a route)
     att_best_at = [0.0] * n_envs
+    # THE FRONTIER IS NOT UPHILL; IT IS NEW GROUND (L-3, relearned).
+    # The route to this game's objective spirals: long stretches of
+    # correct progress are lateral or flat, and an axis-locked score
+    # calls them worthless -- which is why every filmed attempt
+    # rammed the slope in front of it (owner's ruling). New cells
+    # minted against the GLOBAL archive are direction-agnostic
+    # exploration currency; lateral banks can ratchet the start.
+    leg_new_cells = [0] * n_envs
+    drill_last_bank: list = [None] * n_envs   # (anchor_id, axis) of
+    # the LAST bank this attempt -- the deepest point of new ground
 
     def drill_frame_ok(a) -> bool:
         """A near-uniform stored frame is a TRANSIT state -- a warp's
@@ -1254,8 +1330,18 @@ def main(argv: list[str]) -> int:
                  and len(x.pos_eval) == 3
                  and x.anchor_id not in drill_bad]
         cands.sort(key=drill_value, reverse=True)
-        return [x for x in cands[:drill_top * 2]
-                if drill_frame_ok(x)][:drill_top]
+        top = [x for x in cands[:drill_top * 2]
+               if drill_frame_ok(x)][:drill_top]
+        # blend in the NEWEST banked tips: a lateral frontier never
+        # ranks by axis, but the newest mints ARE the frontier (L-3)
+        newest = sorted(cands, key=lambda x: x.anchor_id)[-8:]
+        seen_ids = {x.anchor_id for x in top}
+        for x in newest:
+            if (x.anchor_id not in seen_ids and drill_frame_ok(x)
+                    and drill_rel.get(x.anchor_id, True)):
+                top.append(x)
+                seen_ids.add(x.anchor_id)
+        return top
 
     def drill_adopt(i: int, exclude: int = -1):
         """Least-attempted first inside the frontier pool, preferring
@@ -1530,7 +1616,12 @@ def main(argv: list[str]) -> int:
         score_v, base_v, aw = 0.0, 0.0, 1.0
         if drill and ended and drill_anchor[i] is not None:
             base_a = drill_anchor[i]
-            score_v = (leg_peak_axis[i] - drill_value(base_a)
+            # direction-agnostic progress: new ground minted against
+            # the GLOBAL archive (the spiral path scores), plus banks,
+            # plus uphill gain clipped at zero (ending lower is not
+            # punished -- the route sometimes descends)
+            score_v = (8.0 * leg_new_cells[i]
+                       + max(0.0, leg_peak_axis[i] - drill_value(base_a))
                        + 120.0 * leg_banks[i] + leg_bonus[i])
             hist = drill_scores.setdefault(base_a.anchor_id, [])
             base_v = float(np.mean(hist)) if len(hist) >= 2 else score_v
@@ -1567,6 +1658,7 @@ def main(argv: list[str]) -> int:
                     "best": round(leg_peak_axis[i], 1),
                     "score": round(score_v, 1),
                     "w": round(aw, 2),
+                    "cells": leg_new_cells[i],
                     "end": reason})
         legs += 1
         a = None
@@ -1583,22 +1675,27 @@ def main(argv: list[str]) -> int:
                              + ("it BANKED new ground"
                                 if gained else "no new ground"))
             if ended and drill_anchor[i] is not None:
-                # the route memo learns from every attempt, written
+                # the route plan learns from every attempt, written
                 # from WHAT WAS SEEN (start / farthest / end frames)
-                # -- compression of terrain into transferable words
+                # -- compression of terrain into transferable steps
                 with slots[i].lock:
                     endf = (slots[i].frame.copy()
                             if slots[i].frame is not None else None)
+                    smax = slots[i].step_max
+                    slots[i].step_max = 0
                 r_frames = [f for f in att_frames[i][:2] if f is not None]
                 if endf is not None:
                     r_frames.append(endf)
+                step_note = (f"; the player reported reaching step "
+                             f"{smax} of the plan before it ended"
+                             if smax > 0 else "")
                 if r_frames:
                     with system2.routes_lock:
                         system2.route_queue.append((
                             drill_anchor[i].anchor_id, r_frames,
                             drill_last[i] + f"; progress score "
                             f"{score_v:.0f} vs typical {base_v:.0f} "
-                            "here"))
+                            "here" + step_note))
                         del system2.route_queue[:-8]
             prev = drill_anchor[i]
             promoted = None
@@ -1607,6 +1704,40 @@ def main(argv: list[str]) -> int:
                     > drill_value(prev) + 40.0):
                 by_id = {x.anchor_id: x for x in archive.anchors}
                 promoted = by_id.get(drill_best_new[i][1])
+            elif (drill_last_bank[i] is not None and prev is not None
+                    and leg_new_cells[i] >= 25
+                    and drill_last_bank[i][1]
+                    >= drill_value(prev) - 150.0):
+                # THE LATERAL RATCHET, GATED TWICE: a substantial push
+                # into new ground advances the start even at constant
+                # altitude -- the spiral path is progress the axis
+                # cannot see. But undirected novelty DIFFUSES (the
+                # ungated version walked a start downhill 1538 ->
+                # 1106 in one smoke; the owner measured the same
+                # disease settling agents outside the castle), so a
+                # lateral tip must (a) not sit below the frontier
+                # band and (b) pass a yes/no relevance bind against
+                # the agent's own current objective. Revalidation
+                # still rejects transit states on the next restore.
+                by_id = {x.anchor_id: x for x in archive.anchors}
+                cand = by_id.get(drill_last_bank[i][0])
+                if cand is not None:
+                    ok = drill_rel.get(cand.anchor_id)
+                    if ok is None:
+                        try:
+                            img = np.asarray(Image.open(
+                                archive.root / cand.frame_file
+                            ).convert("RGB"))
+                            ok = system2.relevant(img)
+                        except Exception:
+                            ok = True
+                        drill_rel[cand.anchor_id] = ok
+                        write_event(events, {
+                            "t": time.time(), "env": i,
+                            "event": "drill", "kind": "lateral-gate",
+                            "anchor": cand.anchor_id, "ok": bool(ok)})
+                    if ok:
+                        promoted = cand
             if ended:
                 # only ground gained ABOVE the start resets rotation
                 # pressure: lateral banks kept a10482 grinding for 19
@@ -1679,6 +1810,8 @@ def main(argv: list[str]) -> int:
         leg_banks[i] = 0
         leg_peak_axis[i] = 0.0
         leg_bonus[i] = 0.0
+        leg_new_cells[i] = 0
+        drill_last_bank[i] = None
         base_counter[i] = -1
         last_bank_t[i] = 0.0
         new_since_bank[i] = 0
@@ -1750,14 +1883,18 @@ def main(argv: list[str]) -> int:
                 slots[i].explore = (drill_dry[i] > 0
                                     and drill_dry[i] % 4 == 3)
                 if slots[i].explore:
+                    side = "LEFT" if drill_att[i] % 2 else "RIGHT"
                     slots[i].status_note += (
-                        " EXPLORATION ATTEMPT: deliberately try an "
-                        "unusual route or technique this time.")
+                        " EXPLORATION ATTEMPT: deliberately try a "
+                        f"route to the {side} of your usual approach "
+                        "this time.")
                 with system2.routes_lock:
                     rn = system2.routes.get(str(a.anchor_id))
                 if rn:
                     slots[i].status_note += (
-                        f" ROUTE NOTE for this position: {rn}")
+                        f" ROUTE PLAN for this position: {rn} -- "
+                        "follow it and report STEP: <n> in your "
+                        "replies.")
 
     log(f"fleet up: {n_envs} envs; System 2 armed")
     pool.start()
@@ -2312,6 +2449,7 @@ def main(argv: list[str]) -> int:
                 if m_nov is not None:
                     if m_nov["new"]:
                         new_since_bank[i] += 1
+                        leg_new_cells[i] += 1
                     # streak 40 / 10s spacing / 4 per leg: at 15/3s/8
                     # ordinary walking in thinly-covered rooms banked
                     # 42 anchors in 4.5 min (fuse2) -- the agent's own
@@ -2365,6 +2503,7 @@ def main(argv: list[str]) -> int:
                                     or val > drill_best_new[i][0]):
                                 drill_best_new[i] = (val,
                                                      a_new.anchor_id)
+                            drill_last_bank[i] = (a_new.anchor_id, val)
                             if drill_peak is None or val > drill_peak:
                                 drill_peak = val
                                 log(f"*** DRILL PEAK {val:.1f} "
@@ -2440,7 +2579,8 @@ def main(argv: list[str]) -> int:
                     reward_window.append(reward)
                     # restart_leg owns the trail handoff now (the old
                     # clear here let reject-restarts leak rows)
-                if film and phase[i] == "PLAY":
+                if film and phase[i] == "PLAY" \
+                        and leg_t[i] % film_stride == 0:
                     image = Image.fromarray(result.pixels).convert("RGB")
                     draw = ImageDraw.Draw(image)
                     if drive_mode:
@@ -2511,7 +2651,10 @@ def main(argv: list[str]) -> int:
                     [f[1] for f in rows])).float().to(device)
                 return x, c
 
-            if len(comp_replay) >= 1024:
+            if len(comp_replay) >= 1024 and iter_n % 2 == 0:
+                # every OTHER iteration: full-rate training dragged
+                # the loop to ~5 Hz wall (terrain-smoke1); ~15 steps/s
+                # is still two orders above the starved regime
                 for _ in range(2):
                     idx = rng.integers(len(comp_replay), size=256)
                     rows = [comp_replay[k] for k in idx]
