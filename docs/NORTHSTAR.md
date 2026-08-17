@@ -447,5 +447,32 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   from the validated high anchors if the drill stalls two sessions
   running. (e) Keep L-39: every route word in the prompts today is
   either the model's own plan or generic technique elicitation.
+- **LATE ADDENDUM (same evening): THE BRIDGE.** The owner reviewed
+  the record film and ruled the behavior unintelligent — and the
+  instruments agreed: compliance 0.42 vs a 0.375 chance floor (the
+  wire was statistically untrained), the box channel lit 4.5% of the
+  time, a single-frame input that cannot represent motion, and a
+  learning stack taking ~4 starved gradient steps/minute against a
+  babble-anchored KL. Cures, all shipped: (1) L-49 THE EXECUTOR IS A
+  SUPERVISED PROBLEM: every commanded decision is a reusable label;
+  replay buffers + steps every loop iteration ≈ 38x pressure (19 ->
+  1,232 updates in comparable time). (2) L-50 MAKE THE MAPPING
+  REPRESENTABLE: cmd->stick is a lookup table; a zero-init skip path
+  (cmd -> stick/A logits) learns in dozens of steps what fc1's zeroed
+  columns took thousands to surface. (3) The KL anchor to the babble
+  donor is REMOVED (it was A2C-era; anchoring the executor to
+  randomness fought the bridge); entropy floors are the brake (global
+  0.35, bridge 0.15). (4) A gray temporal-difference MOTION channel
+  (zero-wired) so sliding/boulders/momentum are perceivable at all.
+  (5) Scaffold stand-and-look rows no longer harvested (they taught
+  standing). Result (bridge-smoke2, 12 min): compliance 0.42-chance
+  -> 0.65 mean / 0.86 windowed / per-env EMAs 0.94, and ON FILM a
+  135-degree GO reversal turns Mario within ~0.8s
+  (`runs/ge/bridge-smoke2/e3-obedience.mp4`). Honest side-effect: an
+  OBEDIENT walker stops minting accidental novelty (banks 2/12min) —
+  System 2 must now explore on purpose; expected, and the seam where
+  RL (advantage-weighted imitation first) enters next. bc-t6-format
+  checkpoints no longer load into the new 5-channel Net outside
+  init_from_bc transplant.
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.

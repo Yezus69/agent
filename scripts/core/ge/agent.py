@@ -108,20 +108,26 @@ def write_event(handle, row: dict) -> None:
 
 
 class Net(nn.Module):
-    """BC trunk, 4-channel input (pixels + intent-box mask), FUSED with
-    System 2's directive: the command (direction + jump + grab) enters
-    the trunk as an embedding, zero-wired at init so the BC donor's
-    behavior is exactly preserved until training moves the new weights.
-    Before this wire existed the driver's commands bypassed the net as
-    scripted stick overrides -- the controller literally could not know
-    what System 2 wanted (owner's film review, 2026-08-16)."""
+    """BC trunk, 5-channel input (pixels + MOTION + intent-box mask),
+    FUSED with System 2's directive: the command (direction + jump +
+    grab) enters the trunk as an embedding, zero-wired at init so the
+    BC donor's behavior is exactly preserved until training moves the
+    new weights. Before this wire existed the driver's commands
+    bypassed the net as scripted stick overrides -- the controller
+    literally could not know what System 2 wanted (owner's film
+    review, 2026-08-16). The MOTION channel (gray temporal difference
+    vs the previous decision's frame, also zero-wired) exists because
+    a single frame cannot represent sliding, an approaching boulder,
+    or the policy's own momentum -- reflexes are System 1's job (L-40)
+    and were unlearnable from a static input (owner's clip review,
+    2026-08-16 evening)."""
 
     CMD_DIM = 11    # [stop, 8 direction sectors, jump, grab]
 
     def __init__(self) -> None:
         super().__init__()
         self.conv = nn.Sequential(
-            nn.Conv2d(4, 32, 4, 2, 1), nn.SiLU(),
+            nn.Conv2d(5, 32, 4, 2, 1), nn.SiLU(),
             nn.Conv2d(32, 64, 4, 2, 1), nn.SiLU(),
             nn.Conv2d(64, 128, 4, 2, 1), nn.SiLU(),
             nn.Conv2d(128, 192, 4, 2, 1), nn.SiLU(),
@@ -131,6 +137,19 @@ class Net(nn.Module):
         self.fc1 = nn.Linear(192 * 36 + 64, 512)
         self.heads = nn.ModuleDict({
             name: nn.Linear(512, size) for name, size in HEAD_SIZES.items()})
+        # THE SKIP PATH: command -> logits directly, zero-initialised.
+        # cmd -> stick is a LOOKUP TABLE (sector -> category), but
+        # buried behind 6912 pixel dims and zeroed fc1 columns it took
+        # thousands of starved steps to surface (measured: 19 updates
+        # moved compliance 0.45 -> 0.49). An 11x25 direct path learns
+        # it in dozens. Pixels still modulate through the trunk -- the
+        # skip only makes obedience REPRESENTABLE cheaply.
+        self.skip = nn.ModuleDict({
+            "stick": nn.Linear(self.CMD_DIM, HEAD_SIZES["stick"]),
+            "A": nn.Linear(self.CMD_DIM, HEAD_SIZES["A"])})
+        for lin in self.skip.values():
+            nn.init.zeros_(lin.weight)
+            nn.init.zeros_(lin.bias)
         self.value = nn.Linear(512, 1)
 
     def features(self, x: torch.Tensor, cmd: torch.Tensor) -> torch.Tensor:
@@ -139,8 +158,13 @@ class Net(nn.Module):
 
     def forward(self, x: torch.Tensor, cmd: torch.Tensor):
         z = self.features(x, cmd)
-        return ({n: h(z) for n, h in self.heads.items()},
-                self.value(z).squeeze(-1))
+        out = {}
+        for n, h in self.heads.items():
+            o = h(z)
+            if n in self.skip:
+                o = o + self.skip[n](cmd)
+            out[n] = o
+        return out, self.value(z).squeeze(-1)
 
     def init_from_bc(self, bc_path: str, device) -> None:
         donor = PolicyNet()
@@ -148,6 +172,8 @@ class Net(nn.Module):
             bc_path, map_location=device, weights_only=False)["model"])
         with torch.no_grad():
             self.conv[0].weight[:, :3] = donor.conv[0].weight
+            # motion (3) and mask (4) channels start silent: the donor
+            # acts exactly as trained until gradients speak
             self.conv[0].weight[:, 3:].zero_()
             self.conv[0].bias.copy_(donor.conv[0].bias)
             for i in (2, 4, 6):
@@ -919,6 +945,19 @@ def box_mask(box, size: int = 96) -> np.ndarray:
     return mask
 
 
+NO_MOTION = np.full((96, 96, 1), 128, dtype=np.uint8)
+
+
+def motion_ch(cur: np.ndarray, prev: np.ndarray) -> np.ndarray:
+    """Gray temporal difference, 128 = still. One decision apart
+    (100 ms), so slide drift, boulder approach and the policy's own
+    momentum are all visible in it."""
+
+    d = (cur.mean(axis=2).astype(np.int16)
+         - prev.mean(axis=2).astype(np.int16))
+    return np.clip(d + 128, 0, 255).astype(np.uint8)[..., None]
+
+
 def main(argv: list[str]) -> int:
     def arg(name: str, default=None):
         return argv[argv.index(name) + 1] if name in argv else default
@@ -1104,14 +1143,10 @@ def main(argv: list[str]) -> int:
         net.init_from_bc(init, device)
         log(f"trunk initialised from {init}")
     optim = torch.optim.Adam(net.parameters(), lr=5e-5)
-    # the KL anchor: a frozen copy of the initialisation. An entropy
-    # bonus stops binding once softmax saturates (its gradient vanishes
-    # exactly when it is needed); KL to a living reference never does.
-    ref = Net().to(device)
-    ref.load_state_dict(net.state_dict())
-    ref.eval()
-    for p in ref.parameters():
-        p.requires_grad_(False)
+    # NO KL anchor to the donor anymore: that was an A2C-era safeguard
+    # (L-21) and the donor's prior is BABBLE -- anchoring the executor
+    # to randomness was measured fighting the bridge (owner's review,
+    # 2026-08-16 evening). The entropy floors are the collapse brake.
 
     config = Config()
     adapter = load_adapter(config.game)
@@ -1206,6 +1241,9 @@ def main(argv: list[str]) -> int:
               for _ in range(n_envs)]
     settle = [False] * n_envs
     obs = [None] * n_envs
+    motion = [NO_MOTION.copy() for _ in range(n_envs)]  # gray temporal
+    # difference vs the previous decision; reset to still on every
+    # restore so a teleport never reads as movement
     leg_t = [0] * n_envs
     phi_prev = [0.0] * n_envs
     phi_time = [0.0] * n_envs         # when phi_prev was last FRESH
@@ -1254,9 +1292,22 @@ def main(argv: list[str]) -> int:
     # that killed seven A2C runs. Success is the label; silence teaches
     # nothing; scaffolding steps in a successful trail are worth
     # imitating too.
-    seq: list[list] = [[] for _ in range(n_envs)]   # (obs4, cmd, act)
-    train_batch: list[tuple] = []                    # (obs4, cmd, act)
-    neg_batch: list[tuple] = []   # the last seconds BEFORE EACH DEATH:
+    seq: list[list] = [[] for _ in range(n_envs)]   # (obs5, cmd, act)
+    # THE TRAINING ENGINE IS REPLAYED AND SUSTAINED. The old design
+    # took ONE gradient step per fresh batch and discarded the data:
+    # ~4 steps/minute on a 4M-param net at lr 5e-5 -- starvation by
+    # construction (measured: 19 compliance updates moved 0.45 ->
+    # 0.49 while the 4090 sat idle). Supervised labels are reusable;
+    # the buffers below feed steps EVERY loop iteration.
+    succ_replay: list[tuple] = []   # (obs5, cmd, act): harvested
+    # trails that arrived, banked, or advanced the counter (L-22/23)
+    comp_replay: list[tuple] = []   # (obs5, cmd, stick, jumpflag):
+    # THE BRIDGE -- every decision with a live command is a label;
+    # 115 min of drilling left compliance at 0.42 vs a 0.375 chance
+    # floor under the sparse regime (owner's clip review)
+    comp_updates = 0
+    comp_ent_window: list[float] = []
+    neg_replay: list[tuple] = []  # the last seconds BEFORE EACH DEATH:
     # deaths must teach System 1 too (guarded unlikelihood -- only
     # actions the policy is still confident of get pushed down)
     seg_actions: list[list] = [[] for _ in range(n_envs)]  # replayable leg
@@ -1353,8 +1404,6 @@ def main(argv: list[str]) -> int:
             drill_last[i] = (f"ended by {reason} after {dur}s; "
                              + ("it BANKED new ground"
                                 if gained else "no new ground"))
-            if ended:
-                drill_dry[i] = 0 if gained else drill_dry[i] + 1
             prev = drill_anchor[i]
             promoted = None
             if (drill_best_new[i] is not None and prev is not None
@@ -1362,6 +1411,12 @@ def main(argv: list[str]) -> int:
                     > drill_value(prev) + 40.0):
                 by_id = {x.anchor_id: x for x in archive.anchors}
                 promoted = by_id.get(drill_best_new[i][1])
+            if ended:
+                # only ground gained ABOVE the start resets rotation
+                # pressure: lateral banks kept a10482 grinding for 19
+                # attempts past the 8-try rotation (proof-run leak)
+                drill_dry[i] = 0 if promoted is not None \
+                    else drill_dry[i] + 1
             if promoted is not None:
                 drill_anchor[i] = promoted
                 drill_att[i] = 0
@@ -1493,11 +1548,13 @@ def main(argv: list[str]) -> int:
         verifier.start()
     started = time.time()
     last_report = time.time()
+    iter_n = 0
     try:
         while time.time() - started < minutes * 60:
             if stop_file.exists():
                 log("stop file")
                 break
+            iter_n += 1
             iter_t = time.perf_counter()
             # -- act ----------------------------------------------------
             act_input = []
@@ -1540,7 +1597,8 @@ def main(argv: list[str]) -> int:
                                   c_stick)
                     mask = box_mask(s_int.box if s_int is not None
                                     and s_int.fresh() else None)
-                    act_input.append(np.concatenate([obs[i], mask], axis=2))
+                    act_input.append(np.concatenate(
+                        [obs[i], motion[i], mask], axis=2))
                     act_cmd.append(cmd_vec(c_stick, j_left > 0, b_left > 0))
                     act_index.append(i)
             acts_taken = {}
@@ -1575,6 +1633,12 @@ def main(argv: list[str]) -> int:
                         comp_hits_w += int(hit)
                         comp_total_w += 1
                         comp_ema[i] = 0.98 * comp_ema[i] + 0.02 * float(hit)
+                        # the bridge label: what the command asks for,
+                        # on every commanded step, success or not
+                        comp_replay.append((act_input[bi], act_cmd[bi],
+                                           c_stick,
+                                           1 if j_left > 0 else -1))
+                        del comp_replay[:-20000]
                     now_a = time.time()
                     p_follow = max(0.15, 0.6 - 0.5 * comp_ema[i])
                     if drive_mode and now_a < u_until:
@@ -1680,11 +1744,15 @@ def main(argv: list[str]) -> int:
                 if settle[i]:
                     settle[i] = False
                     obs[i] = obs_small(result.pixels)
+                    motion[i] = NO_MOTION.copy()
                     with slots[i].lock:
                         slots[i].frame = result.pixels
                         slots[i].stamp = time.time()
                     continue
-                obs[i] = obs_small(result.pixels)
+                new_obs = obs_small(result.pixels)
+                motion[i] = (motion_ch(new_obs, obs[i])
+                             if obs[i] is not None else NO_MOTION.copy())
+                obs[i] = new_obs
                 st = states[i]
                 # transits fade the screen: doors fade DARK, painting
                 # warps fade WHITE. Both are arrival evidence and
@@ -1730,7 +1798,8 @@ def main(argv: list[str]) -> int:
                     # THE GAME'S OWN REWARD IS THE LOUDEST TEACHER:
                     # triple-harvest the whole trail, remember the
                     # place, and tell the strategist
-                    train_batch.extend(seq[i][-120:] * 3)
+                    succ_replay.extend(seq[i][-120:] * 3)
+                    del succ_replay[:-20000]
                     seq[i] = []
                     remember("star", "SUCCESS: the progress counter "
                              "increased here",
@@ -1755,7 +1824,8 @@ def main(argv: list[str]) -> int:
                                 "SCENE CHANGED: Mario has entered a "
                                 "different area.")
                         # a scene entry is a SUCCESS: harvest the trail
-                        train_batch.extend(seq[i][-60:])
+                        succ_replay.extend(seq[i][-60:])
+                        del succ_replay[:-20000]
                         seq[i] = []
                         # BANK a scarce scene entry: savestate + the
                         # replayable segment from the leg's start anchor.
@@ -2028,7 +2098,8 @@ def main(argv: list[str]) -> int:
                         new_since_bank[i] = 0
                         # a banked climb is a SUCCESS: harvest the trail
                         # (with its commands) for the wire's curriculum
-                        train_batch.extend(seq[i][-60:])
+                        succ_replay.extend(seq[i][-60:])
+                        del succ_replay[:-20000]
                         seq[i] = []
                         log(f"*** BANKED novel view as anchor "
                             f"a{a_new.anchor_id} (env {i}, scene "
@@ -2080,7 +2151,8 @@ def main(argv: list[str]) -> int:
                     # the agent's own name for a place it verifiably
                     # reached, keyed by the view's cell
                     # harvest the successful trail for imitation
-                    train_batch.extend(seq[i][-60:])
+                    succ_replay.extend(seq[i][-60:])
+                    del succ_replay[:-20000]
                     seq[i] = []
                 if not states[i].alive:
                     reward -= 0.5
@@ -2092,12 +2164,19 @@ def main(argv: list[str]) -> int:
                              "Mario DIED here"
                              + (f" heading to '{d_tgt}'" if d_tgt else ""),
                              vec, st.scene)
-                    neg_batch.extend(seq[i][-20:])
+                    neg_replay.extend(seq[i][-20:])
+                    del neg_replay[:-4000]
                 elif leg_t[i] >= leg_len:
                     done = True
                 if i in acts_taken:
-                    o4, cmd_row, act_row, value, own = acts_taken[i]
-                    seq[i].append((o4, cmd_row, act_row))
+                    o5, cmd_row, act_row, value, own = acts_taken[i]
+                    # scaffold stand-and-look rows teach the executor
+                    # to stand still; the deliberation pause is the
+                    # scaffold's job, not a skill to imitate
+                    is_stand = ((not own) and act_row[0] == 0
+                                and cmd_row[0] >= 0.5)
+                    if not is_stand:
+                        seq[i].append((o5, cmd_row, act_row))
                     del seq[i][:-240]
                     reward_window.append(reward)
                     if done:
@@ -2157,19 +2236,58 @@ def main(argv: list[str]) -> int:
                                 "Mario DIED and restarted from a saved "
                                 "position; re-orient from the screenshot.")
 
-            # -- learn: imitate the trails that arrived -----------------
-            if len(train_batch) >= 128:
-                flat, train_batch = train_batch, []
+            # -- THE TRAINING ENGINE: replayed, sustained ---------------
+            # Supervised labels are reusable. Steps run every loop
+            # iteration against the buffers instead of once per fresh
+            # batch: ~30 steps/s of pressure where the old design
+            # managed ~4/min. The bridge (compliance) trains hardest;
+            # success-imitation and death-unlikelihood keep their
+            # cadence and their guards. No KL to the babble donor
+            # anywhere -- the floors are the brake.
+            def _stack(rows):
                 x = torch.from_numpy(np.stack(
-                    [f[0] for f in flat])).permute(0, 3, 1, 2) \
+                    [f[0] for f in rows])).permute(0, 3, 1, 2) \
                     .float().to(device)
-                cmds = torch.from_numpy(np.stack(
-                    [f[1] for f in flat])).float().to(device)
+                c = torch.from_numpy(np.stack(
+                    [f[1] for f in rows])).float().to(device)
+                return x, c
+
+            if len(comp_replay) >= 1024:
+                for _ in range(2):
+                    idx = rng.integers(len(comp_replay), size=256)
+                    rows = [comp_replay[k] for k in idx]
+                    x, cmds = _stack(rows)
+                    sticks = torch.from_numpy(np.array(
+                        [f[2] for f in rows], dtype=np.int64)).to(device)
+                    jumps = torch.from_numpy(np.array(
+                        [f[3] for f in rows], dtype=np.int64)).to(device)
+                    logits, _ = net(x, cmds)
+                    loss = F.cross_entropy(logits["stick"], sticks)
+                    jm = jumps >= 0
+                    if bool(jm.any()):
+                        loss = loss + 0.5 * F.cross_entropy(
+                            logits["A"][jm], jumps[jm])
+                    dist = torch.distributions.Categorical(
+                        logits=logits["stick"])
+                    c_ent = float(dist.entropy().mean().item())
+                    comp_ent_window.append(c_ent)
+                    del comp_ent_window[:-50]
+                    if np.mean(comp_ent_window) < 0.15:
+                        break     # command-conditioned sharpening is
+                        # the goal, but not past this floor
+                    optim.zero_grad()
+                    loss.backward()
+                    nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+                    optim.step()
+                    comp_updates += 1
+
+            if len(succ_replay) >= 512 and iter_n % 5 == 0:
+                idx = rng.integers(len(succ_replay), size=192)
+                rows = [succ_replay[k] for k in idx]
+                x, cmds = _stack(rows)
                 acts = torch.from_numpy(np.array(
-                    [f[2] for f in flat], dtype=np.int64)).to(device)
+                    [f[2] for f in rows], dtype=np.int64)).to(device)
                 logits, _ = net(x, cmds)
-                with torch.no_grad():
-                    ref_logits, _ = ref(x, cmds)
                 loss = 0.0
                 ent = 0.0
                 for hi, name in enumerate(HEAD_ORDER):
@@ -2180,15 +2298,6 @@ def main(argv: list[str]) -> int:
                     dist = torch.distributions.Categorical(
                         logits=logits[name])
                     ent = ent + dist.entropy().mean()
-                    # the KL anchor, WIRED (the audit found it built
-                    # and never used): an entropy bonus's gradient
-                    # vanishes at saturation; KL to the frozen init
-                    # never does (L-21). Clamped per sample.
-                    ref_p = F.softmax(ref_logits[name], dim=-1)
-                    kl = (ref_p * (F.log_softmax(ref_logits[name], -1)
-                                   - F.log_softmax(logits[name], -1))
-                          ).sum(-1).clamp(max=10.0).mean()
-                    loss = loss + 0.05 * kl
                 loss = loss - 0.01 * ent
                 ent_window.append(float(ent.item()) / 5.0)
                 del ent_window[:-50]
@@ -2203,16 +2312,12 @@ def main(argv: list[str]) -> int:
                     updates += 1
                     losses.append(float(loss.item()))
 
-            # -- learn from deaths: guarded unlikelihood ----------------
-            if len(neg_batch) >= 60:
-                flat, neg_batch = neg_batch, []
-                x = torch.from_numpy(np.stack(
-                    [f[0] for f in flat])).permute(0, 3, 1, 2) \
-                    .float().to(device)
-                cmds = torch.from_numpy(np.stack(
-                    [f[1] for f in flat])).float().to(device)
+            if len(neg_replay) >= 256 and iter_n % 20 == 0:
+                idx = rng.integers(len(neg_replay), size=128)
+                rows = [neg_replay[k] for k in idx]
+                x, cmds = _stack(rows)
                 acts = torch.from_numpy(np.array(
-                    [f[2] for f in flat], dtype=np.int64)).to(device)
+                    [f[2] for f in rows], dtype=np.int64)).to(device)
                 logits, _ = net(x, cmds)
                 loss = 0.0
                 ent = 0.0
@@ -2259,6 +2364,10 @@ def main(argv: list[str]) -> int:
                        "reward_mean": round(rmean, 4),
                        "s2_calls": system2.calls, "updates": updates,
                        "neg_updates": neg_updates,
+                       "comp_updates": comp_updates,
+                       "comp_ent": (round(float(
+                           np.mean(comp_ent_window)), 3)
+                           if comp_ent_window else None),
                        "stuck_ev": stuck_events,
                        "revisits": revisit_events,
                        "giveups": giveups,
