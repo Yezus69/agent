@@ -388,155 +388,95 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-16 ~19:30, after the drill session)
+## 6. STATE AT HANDOFF (2026-08-17 ~11:45, after the marathon session)
 
-- **THE WALL FELL. NO STAR YET.** The mountain frontier that had
-  never moved past y~824 (3.46M explorer decisions; star4's 175 min)
-  moved in one 115-min drill run to REACHED y=1877, SETTLED-STANDING
-  y=1815, BANKED y=1576 (`runs/ge/drill-main2`; films
-  `e1-record-attempt.mp4` — the y=1877 attempt — and `e1-full.mp4`).
-  peak_counter 0, honestly: the summit and the boss are still above.
-  Frontier curve inside the run: 921 @1.5min, 1220 @4, 1486 @6.5,
-  1570 @17, settled 1593 @38, 1815 @80, consolidation after.
-- **THE DRILL is the mechanism** (`agent.py --drill <scene>`, §3 for
-  the incantation). Every leg starts at the top of ONE scene's
-  frontier pool ranked by SETTLED value; an env RETRIES the SAME
-  anchor inside the same pinned conversation, and each retry's STATUS
-  carries a machine digest — attempt number, how the last one ended,
-  the driver's own command tally, "you did not command JUMP even
-  once." Banked ground RATCHETS the start (+40 on the axis); dry
-  starts rotate (--drill-tries); every adopted anchor is revalidated
-  by a 2.5s settle check (L-44 — 115 liars rejected in the proof
-  run); give-up time is leg-local (L-46); the verifier holds fire
-  while ground is being gained (L-47). The three learners run at
-  three timescales: the transcript adapts within minutes, the archive
-  ratchet never gives ground back, the wire distills command-labeled
-  climbs continuously. Ledger: `ge/drill_report.py`.
-- Numbers of record (drill-main2, 115 min, 4 envs): 416 attempts,
-  99.6% time in 9-1 (star4: 26.4%); 224 banks, 63 ratchets, 115
-  rejects, 21 deaths, 12 arrivals, **0 give-ups** (star4: 465);
-  3,780 drive replies at 50% JUMP (0% before L-48's cure); 770
-  memory recalls, 149 plan revisions, 78 wire updates, ent 0.79 at
-  end, no collapse. Within-anchor learning: 22 of 31 drilled anchors
-  improved or held attempt-over-attempt (a10381 +467, a10386 +250,
-  a10331 +175 — the a10331 line is the record lineage).
-- **The slide-zone census** (free, from the reject ledger): the bands
-  ~830-1300 and ~1300-1600 are transit-only — everything banked there
-  settles onto shelves near ~750 / ~1050 / ~1300 / ~1600 / 1815. The
-  mountain is climbed shelf to shelf, and the drill converts each
-  conquered shelf into the next start line automatically.
-- Known leak (minor, next session): LATERAL banks reset the dry
-  counter, so an env can grind one anchor past --drill-tries
-  (a10482: 19 attempts). Rotation should reset only on banks ABOVE
-  the anchor's own value.
-- Cures shipped to BOTH modes with the drill: white fades are transit
-  evidence and banking poison exactly like dark fades (L-45); the
-  drive prompt gained terrain mode and retry-aware restart wording
-  (prompts are data — sm64-agent.json).
-- VLM server: unchanged (5 slots x 16k, convs 0-3, reflect pin 4,
-  L-11/L-12). The gguf lives in the HF cache
-  (`models--ggml-org--gemma-4-26b-a4b-it-GGUF/snapshots/bb45...`),
-  NOT under tools/llamacpp (only the exe is there).
-- Next session's obvious moves: (a) KEEP DRILLING — the ratchet was
-  still moving at cutoff; longer --minutes, ship the dry-counter fix
-  first. (b) The summit endgame: telemetry already carries a
-  MARIO_HOLDS_BOSS flag that is dropped at the Ring2Sample boundary —
-  when the drill stands on the summit shelf, that flag is the
-  antechamber instrument for the throw-the-boss skill. (c) The owed
-  scene-reached evals (eval_policy.py). (d) Explorer block seeded
-  from the validated high anchors if the drill stalls two sessions
-  running. (e) Keep L-39: every route word in the prompts today is
-  either the model's own plan or generic technique elicitation.
-- **LATE ADDENDUM (same evening): THE BRIDGE.** The owner reviewed
-  the record film and ruled the behavior unintelligent — and the
-  instruments agreed: compliance 0.42 vs a 0.375 chance floor (the
-  wire was statistically untrained), the box channel lit 4.5% of the
-  time, a single-frame input that cannot represent motion, and a
-  learning stack taking ~4 starved gradient steps/minute against a
-  babble-anchored KL. Cures, all shipped: (1) L-49 THE EXECUTOR IS A
-  SUPERVISED PROBLEM: every commanded decision is a reusable label;
-  replay buffers + steps every loop iteration ≈ 38x pressure (19 ->
-  1,232 updates in comparable time). (2) L-50 MAKE THE MAPPING
-  REPRESENTABLE: cmd->stick is a lookup table; a zero-init skip path
-  (cmd -> stick/A logits) learns in dozens of steps what fc1's zeroed
-  columns took thousands to surface. (3) The KL anchor to the babble
-  donor is REMOVED (it was A2C-era; anchoring the executor to
-  randomness fought the bridge); entropy floors are the brake (global
-  0.35, bridge 0.15). (4) A gray temporal-difference MOTION channel
-  (zero-wired) so sliding/boulders/momentum are perceivable at all.
-  (5) Scaffold stand-and-look rows no longer harvested (they taught
-  standing). Result (bridge-smoke2, 12 min): compliance 0.42-chance
-  -> 0.65 mean / 0.86 windowed / per-env EMAs 0.94, and ON FILM a
-  135-degree GO reversal turns Mario within ~0.8s
-  (`runs/ge/bridge-smoke2/e3-obedience.mp4`). Honest side-effect: an
-  OBEDIENT walker stops minting accidental novelty (banks 2/12min) —
-  System 2 must now explore on purpose; expected, and the seam where
-  RL (advantage-weighted imitation first) enters next. bc-t6-format
-  checkpoints no longer load into the new 5-channel Net outside
-  init_from_bc transplant.
-- **LATER STILL (same night): THE HARMONY PASS** (commit 6295c96),
-  after the owner ruled obedience is not intelligence and named the
-  target: compression. (1) ROUTE NOTES: the model rewrites a tiny
-  memo per drill anchor from each attempt — its own compression of
-  trials into route knowledge — persisted in `runs/ge/main/
-  routes.json`, injected on every retry, inherited up the ratchet.
-  Working the first night: memos identify backtracking as waste and
-  plan next variations; command churn fell from ~every-reply to ~0%.
-  (2) SAMPLE-EFFICIENT RL: advantage-weighted imitation on SAME-START
-  attempts — the drill's repeated trials give critic-free advantages
-  vs each anchor's own trailing baseline (exp(adv/150), clipped);
-  fixation traps get advantage ~0 by construction. (3) JUMP WAS
-  MECHANICALLY BROKEN: consecutive A decisions are one held jump;
-  chains need press-release edges (odd counts press). The agent could
-  never chain-jump a slope before this. (4) MOVED feedback: every
-  drive turn reports pixel-motion since the last command. (5)
-  Scheduled exploration: every 4th dry attempt runs hot (stick T
-  1.4). (6) The L-20 guard now watches the FREE heads only (A/B/Z,
-  floor 0.15): the bridge's intended stick sharpening had frozen
-  every success update through the old 5-head floor. Measured
-  (harmony-smoke2, 18 min): 4,114 bridge + 831 AWR updates, 20 memo
-  writes, 0 deaths, jump chains on film (`e2-harmony.mp4`).
-- **AND THE TERRAIN PASS** (commit bb352b7), after the owner ruled
-  the memos were compressing the wrong thing. They were: command
-  tallies ("F x7, B x5") -- a seismograph of churn, not a route. Now
-  the memo-writer receives the attempt's START/FARTHEST/END frames
-  and must answer in LANDMARKS AND MOVES (button counts forbidden);
-  first memos read "a cliffside blocks the path ahead -- focus on
-  reaching the elevated ridge." The driver's screenshot carries a
-  filmstrip bar of its own last ~8 s (three past views composited
-  into ONE image -- same token cost; single-image is this model's
-  preferred shape per its card, which also confirms our temp 1.0 /
-  top_p 0.95 / top_k 64 and 256K ctx headroom). BLOCKED escalation
-  ships as a backstop and never fires -- MOVED feedback already
-  makes the driver drop a dead command after ONE strike.
-  terrain-smoke1 (22 min): banks 2 -> 12, stand 1624, best real
-  climb +356 from a validated crest on film (`e3-climb-1660.mp4`),
-  20 terrain memos, 0 deaths. bc-t7 trained (14k steps, loss 2.68,
-  full course-heavy archive) -- next run inits from it. STILL OWED:
-  the 1600-band wall, the summit, the star; the loop runs ~5 Hz
-  wall under training load (game time intact -- pace or thread the
-  training engine); route memos -> STEP-PROGRAMS (Gemma authors
-  numbered waypoint plans, the machine tracks the current step; its
-  Codeforces-1718 coding strength is the warrant); thinking-mode
-  for strategist/route calls (L-11 budgets apply).
-- **NIGHT (same session): PROOF, AUDIT, LAUNCH.** proof1 (90 min,
-  directed frontier): compliance 0.55 -> 0.764 within-run, +409
-  frontier with 10 gated ratchets, 47 verified arrivals, 1 death, 0
-  give-ups — a learning system, still gated by the 1600 band. A
-  26-agent adversarial audit then confirmed 20 defects (3 fatal)
-  that would have broken a 12-24 h run; all fixed in commit 63a4e35
-  (stick-entropy brake + gauge, AWR zero-teaches-zero with absolute
-  normalization, per-leg star gate, PERMANENT star replay,
-  mario_holds_boss leg bonus, verifier epoch guard, async relevance
-  gate, slot split — server now `--parallel 6 -c 98304`, atomic
-  locked save_meta, crash-resume loader + hourly snapshots, n_cells
-  gauge + capacity raised 700k -> 1.2M, STEP in the reply grammar).
-  night-smoke verified every fix live (resume carried compliance
-  0.899; stick brake correctly holding). THE FIRST 12-HOUR RUN
-  (`runs/ge/night1`, owner-authorized, launched ~23:59) inits from
-  the day's learned net. Known open: STEP reports still 0 (plans
-  injected, model does not echo step numbers — diagnose morning);
-  the model's own boss plan says "jump on his head" (its belief;
-  L-39 forbids correcting it — its own attempts must teach it).
-- The owner instructs the next session directly. This document is the
-  context; the mission in §1 is the goal; the laws in §5 are binding.
+One session (2026-08-16 afternoon -> 08-17 noon) took the frontier
+from y=824 -- unmoved through 3.46M explorer decisions -- to REACHED
+y=2046 / VALIDATED-STANDING y=1896, through ~20 hours of live
+training. peak_counter 0: NO STAR, NO BOSS ENGAGEMENT. The owner
+ended training; this is the honest ledger.
+
+### What now exists (all committed, all green)
+- THE DRILL (`agent.py --drill <scene>`, SS3): frontier practice with
+  same-anchor retry inside pinned conversations; settled-value
+  revalidation (L-44); ratchet promotion (uphill +40; lateral gated
+  by >=25 new cells AND frontier band AND a yes/no relevance bind
+  against the agent's own plan objective -- novelty proposes, the
+  objective disposes); dry rotation; per-attempt events; ledgers
+  `drill_report.py` + `drill_trend.py`.
+- THE BRIDGE: System 2 commands are supervised labels on every
+  commanded step, replay-trained (~15 steps/s) through a zero-init
+  cmd->logits skip path; compliance 0.37-chance -> 0.965. Jump
+  chains work (press-release edges; held-A was ONE jump -- L-48's
+  mirror plus this mechanical fix took JUMP 0% -> ~50%).
+- COMPRESSION LAYERS: per-anchor ROUTE PLANS written by the model
+  from attempt frames (start/farthest/end; landmarks and moves,
+  never button counts), persisted (`runs/ge/main/routes.json`, 543
+  plans), injected on retries, inherited up the ratchet. Filmstrip
+  bar in the driver's screenshot (3 past views, one composite image
+  -- this model's preferred single-image shape). MOVED-since-last-
+  command feedback; BLOCKED backstop (never fires -- one strike
+  self-correction). Strategist plan + lessons memory as before.
+- LEARNING ENGINE: three replayed losses on one net -- compliance CE
+  (own 0.15 floor), advantage-weighted attempt imitation (per-anchor
+  trailing baselines; zero advantage teaches ZERO; absolute weight
+  normalization; stick term gated by its own 0.5-nat window -- the
+  audit's fatal), guarded death-unlikelihood (own window). Permanent
+  star replay awaits the first star. Death quarters only the CELL
+  score term (night1's cure: banks and ground gained pay full).
+  Motion (temporal-difference) channel, zero-wired at init.
+- OPS FOR LONG RUNS: crash-resume (`--init` takes live Net
+  checkpoints), hourly snapshots, atomic locked archive saves,
+  verifier epoch guard, async relevance gate, server slot split
+  (`--parallel 6 -c 98304`; verifier on slot n_envs, reflect/route/
+  relevance on n_envs+1), n_cells gauge + capacity alarm (store
+  447k/1.2M), `--film-stride`. A 26-agent adversarial audit
+  confirmed 20 defects (3 fatal); all fixed (commit 63a4e35).
+
+### What ~20h of training PROVED (the owner's criteria)
+- Learns: compliance 0.37->0.965; loss 3.4->0.63; frontier curve
+  824 -> 1815 (day) -> 1896 stood / 2046 reached (night). Stable at
+  8h+ scale: no entropy collapse, no drift, no crash in 1,388
+  unattended legs (night1), floors resting exactly at their gates.
+- Remembers / stops repeating mistakes: 0 give-ups in 618+ real
+  attempts (was 465 per 3h); 3,630 tolerant place-memory recalls;
+  543 route plans that visibly redirect retries; 502 plan revisions.
+- Behaves with intent ON FILM: held headings, jump-chained climbs,
+  landmark targets, one-strike self-correction
+  (`runs/ge/night1/e3-record-2046.mp4` is the record climb).
+
+### What it did NOT do, and the standing walls
+- NO STAR, NO BOSS. The wall above ~1896 KILLS (326 deaths, ~45/hr,
+  the boulder zone): attempts reach 2046 and die. night1 exposed a
+  score asymmetry (cured in 9af178e) but the deeper gap is MOTOR
+  REFLEX: dodge-under-fire has only death-unlikelihood to learn
+  from; nothing pulls toward successful evasion (L-40 half-done).
+- STEP echo never engaged (0/618 attempts report plan-step numbers
+  despite grammar + injection) -- plan-following works, its
+  telemetry does not. Diagnose before trusting plan metrics.
+- The summit's altitude is unknown in this y-scale; 2046 is the
+  highest ever reached. The boss fight (grab/throw; the model's own
+  plan wrongly believes "jump on his head" -- L-39 forbids
+  correcting it, its own attempts must) is untouched territory.
+  `mario_holds_boss` pays +600 when it first fires.
+
+### Next session's obvious moves
+(a) The death wall is a REFLEX curriculum problem: drill anchors
+JUST BELOW the boulder zone with short legs; harvest survival-past-
+hazard trails (positive), not only death trails (negative).
+(b) Diagnose STEP echo (log raw replies for one smoke).
+(c) The bank flood at 1400 anchors/night is curriculum smog -- raise
+the drill streak bar or gate banks on relevance like laterals.
+(d) Consider explorer block seeded from the 1800+ anchors.
+(e) The whole stack remains game-blind outside `rl/games/sm64.py`
+and `prompts/sm64-agent.json`: porting to game #2 is those two
+files. That claim is now testable and SHOULD be tested.
+
+### Where everything is
+Runs: `runs/ge/night1` (8.4h, the record), `runs/ge/night2` (3.2h,
+cured scoring, comp 0.965), `runs/ge/proof1`, films in each. Weights:
+`runs/ge/night2/policy-latest.pt` (newest), hourly `policy-h*.pt`,
+donors `bc/bc-t7.pt`. Archive: 12k+ anchors, 447k cells, 543 route
+plans, all resumable. VLM server: DOWN (relaunch per SS3, 6 slots).
+The owner instructs the next session directly. This document is the
+context; the mission in SS1 is the goal; the laws in SS5 are binding.
