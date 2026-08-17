@@ -269,14 +269,34 @@ class Archive:
                 if self.anchors else None),
         }
 
-    def save_meta(self) -> None:
-        rows = [a.meta() for a in self.anchors]
-        (self.root / "anchors-snapshot.json").write_text(
-            json.dumps({"snapshot": self.snapshot(), "anchors": rows}),
-            encoding="ascii")
-        np.savez_compressed(self.root / "cells.npz",
-                            centroids=self.centroids[:self.n_cells],
-                            visits=self.visits[:self.n_cells])
+    def save_meta(self, block: bool = False) -> None:
+        # concurrency + atomicity (audit 2026-08-16): overlapping
+        # daemon saves interleaving on the same paths corrupt the
+        # program-level archive; a daemon dying mid-write at process
+        # exit truncates it. Non-blocking skip when a save is already
+        # running; tmp + os.replace so readers never see a torn file.
+        lock = getattr(self, "_save_lock", None)
+        if lock is None:
+            import threading
+            lock = self._save_lock = threading.Lock()
+        if not lock.acquire(blocking=block):
+            return
+        try:
+            import os
+            rows = [a.meta() for a in self.anchors]
+            tmp_j = self.root / "anchors-snapshot.json.tmp"
+            tmp_j.write_text(
+                json.dumps({"snapshot": self.snapshot(),
+                            "anchors": rows}), encoding="ascii")
+            os.replace(tmp_j, self.root / "anchors-snapshot.json")
+            tmp_c = self.root / "cells.npz.tmp"
+            with open(tmp_c, "wb") as fh:
+                np.savez_compressed(
+                    fh, centroids=self.centroids[:self.n_cells],
+                    visits=self.visits[:self.n_cells])
+            os.replace(tmp_c, self.root / "cells.npz")
+        finally:
+            lock.release()
 
     @classmethod
     def load(cls, root: Path, require_cells: bool = True,

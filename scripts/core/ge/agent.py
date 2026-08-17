@@ -986,6 +986,7 @@ class Verifier(threading.Thread):
             with slot.lock:
                 frame = None if slot.frame is None else slot.frame.copy()
                 target = slot.target
+                epoch = slot.epoch
             if frame is None or not target:
                 return
             if self.is_surface(target):
@@ -1014,6 +1015,12 @@ class Verifier(threading.Thread):
                     (box[2]-box[0]) * (box[3]-box[1]) > 0.92:
                 box = None            # full-frame box is a non-answer
             with slot.lock:
+                if slot.epoch != epoch:
+                    self._miss[i] = None   # the leg died mid-call: a
+                    return  # box from a dead leg's frame must not
+                    # install fresh-stamped geometry into the new leg
+                    # (audit: the driver thread has carried this guard
+                    # all along; the verifier never did)
                 if slot.target != target:
                     self._miss[i] = None   # stale count must not carry
                     return    # the driver moved on mid-call
@@ -1371,8 +1378,19 @@ def main(argv: list[str]) -> int:
 
     net = Net().to(device)
     if init:
-        net.init_from_bc(init, device)
-        log(f"trunk initialised from {init}")
+        ck = torch.load(init, map_location=device, weights_only=False)
+        sd = ck.get("model", ck)
+        w0 = sd.get("conv.0.weight") if hasattr(sd, "get") else None
+        if w0 is not None and w0.shape[1] == 5:
+            # CRASH RESUME: a live 5-channel Net checkpoint (e.g. a
+            # previous run's policy-latest.pt) loads whole -- a 24 h
+            # run must not restart its learning from the donor
+            # (audit: nothing consumed the 30 s checkpoints)
+            net.load_state_dict(sd)
+            log(f"net RESUMED from {init}")
+        else:
+            net.init_from_bc(init, device)
+            log(f"trunk initialised from {init}")
     optim = torch.optim.Adam(net.parameters(), lr=5e-5)
     # NO KL anchor to the donor anymore: that was an A2C-era safeguard
     # (L-21) and the donor's prior is BABBLE -- anchoring the executor
@@ -1456,7 +1474,11 @@ def main(argv: list[str]) -> int:
                       plan_text=plan_text, reflect=reflect_template,
                       plan_path=plan_live,
                       plan_hist=run / "plan-history.jsonl",
-                      reflect_slot=n_envs)
+                      reflect_slot=n_envs + 1)
+    # slot split (audit): the verifier's 2.5 s cadence was serializing
+    # behind 300-token reflections and 3-image route memos on ONE
+    # shared slot. Verifier owns slot n_envs; reflect/route/relevance
+    # share n_envs+1. The server must run --parallel (envs + 2).
     system2.lessons.extend(mem_seed)   # past runs speak first
     # ROUTE NOTES: the model's own compression of attempts at one
     # spot into reusable words. Persisted at archive level; inherited
@@ -1550,6 +1572,10 @@ def main(argv: list[str]) -> int:
     # floor under the sparse regime (owner's clip review)
     comp_updates = 0
     comp_ent_window: list[float] = []
+    stick_ent_window: list[float] = []   # the AWR stick brake's gauge
+    neg_ent_window: list[float] = []     # neg batches measure a
+    # different statistic; mixing them into the succ gate drifted the
+    # collapse guard (audit)
     neg_replay: list[tuple] = []  # the last seconds BEFORE EACH DEATH:
     # deaths must teach System 1 too (guarded unlikelihood -- only
     # actions the policy is still confident of get pushed down)
@@ -1562,6 +1588,9 @@ def main(argv: list[str]) -> int:
     # is made of -- does attempt N+1 climb higher than attempt N?
     base_counter = [-1] * n_envs  # leg-start counter value (restored
     # savestates carry counters; only EARNED increases fire)
+    leg_counter_done = [False] * n_envs  # once per leg
+    leg_boss_done = [False] * n_envs     # held-boss bonus, once per leg
+    star_replay: list[tuple] = []        # permanent star-trail replay
     last_bank_t = [0.0] * n_envs  # spacing, like the explorer's gap
     new_since_bank = [0] * n_envs  # new-cell streak: the currency that
     # still moves when 362k cells blanket the mountain's VIEWS (the
@@ -1570,6 +1599,9 @@ def main(argv: list[str]) -> int:
     banked = 0
     peak_counter = 0
     last_save = time.time()
+    last_snap = time.time()
+    snap_n = 0
+    drill_rel_pending: set = set()
     comp_hits = 0                 # policy chose the commanded sector
     comp_total = 0                # decisions with a live direction
     comp_hits_w = 0               # windowed copies: lifetime ratios
@@ -1613,25 +1645,42 @@ def main(argv: list[str]) -> int:
         tally_s = (", ".join(f"{k} x{n}"
                              for k, n in cmd_tally.most_common(4))
                    or "none")
-        score_v, base_v, aw = 0.0, 0.0, 1.0
+        score_v, base_v, aw = 0.0, 0.0, 0.0
         if drill and ended and drill_anchor[i] is not None:
             base_a = drill_anchor[i]
             # direction-agnostic progress: new ground minted against
             # the GLOBAL archive (the spiral path scores), plus banks,
             # plus uphill gain clipped at zero (ending lower is not
-            # punished -- the route sometimes descends)
-            score_v = (8.0 * leg_new_cells[i]
+            # punished -- the route sometimes descends). A death
+            # QUARTERS the novelty terms: the audit's laziest-score
+            # behavior was a cliff dive that mints cells and banks,
+            # then dies free.
+            died = reason == "death"
+            nov_f = 0.25 if died else 1.0
+            score_v = (8.0 * min(leg_new_cells[i], 80) * nov_f
                        + max(0.0, leg_peak_axis[i] - drill_value(base_a))
-                       + 120.0 * leg_banks[i] + leg_bonus[i])
+                       + 120.0 * leg_banks[i] * nov_f + leg_bonus[i])
             hist = drill_scores.setdefault(base_a.anchor_id, [])
-            base_v = float(np.mean(hist)) if len(hist) >= 2 else score_v
-            adv = score_v - base_v
-            aw = float(np.clip(np.exp(adv / 150.0), 0.25, 4.0))
+            # ZERO ADVANTAGE TEACHES ZERO: exp(adv/T)-1, floored at 0.
+            # The old clip [0.25,4] plus sum-normalization made
+            # at-baseline batches train as plain behavior cloning of
+            # fixated behavior -- the treadmill the docstring claimed
+            # could not happen (audit, confirmed). Only attempts that
+            # BEAT their own anchor's baseline teach (L-22's spirit).
+            if len(hist) >= 2:
+                base_v = float(np.mean(hist))
+                adv = score_v - base_v
+                aw = float(np.clip(np.exp(adv / 150.0) - 1.0, 0.0, 4.0))
+            else:
+                base_v = score_v
+                aw = 0.5      # cold start: modest teaching until the
+                # anchor has its own baseline
             hist.append(score_v)
             del hist[:-8]
-            rows = attempt_trail[i][-240:]
-            succ_replay.extend((o, c, a, aw) for (o, c, a) in rows)
-            del succ_replay[:-20000]
+            if aw > 0.02:
+                rows = attempt_trail[i][-240:]
+                succ_replay.extend((o, c, a, aw) for (o, c, a) in rows)
+                del succ_replay[:-20000]
         if ended:
             # the ending leg reports to the strategist: what was
             # reached, abandoned, banked, and how it ended
@@ -1723,20 +1772,33 @@ def main(argv: list[str]) -> int:
                 cand = by_id.get(drill_last_bank[i][0])
                 if cand is not None:
                     ok = drill_rel.get(cand.anchor_id)
-                    if ok is None:
-                        try:
-                            img = np.asarray(Image.open(
-                                archive.root / cand.frame_file
-                            ).convert("RGB"))
-                            ok = system2.relevant(img)
-                        except Exception:
-                            ok = True
-                        drill_rel[cand.anchor_id] = ok
-                        write_event(events, {
-                            "t": time.time(), "env": i,
-                            "event": "drill", "kind": "lateral-gate",
-                            "anchor": cand.anchor_id, "ok": bool(ok)})
-                    if ok:
+                    if ok is None and cand.anchor_id \
+                            not in drill_rel_pending:
+                        # the bind runs OFF the main thread: an 8 s
+                        # VLM call inside restart_leg froze all four
+                        # envs at every ratchet decision (audit). The
+                        # verdict lands for the NEXT attempt; the
+                        # ratchet is not latency-critical.
+                        drill_rel_pending.add(cand.anchor_id)
+
+                        def _gate(aid=cand.anchor_id,
+                                  ff=cand.frame_file, env_i=i):
+                            verdict = True
+                            try:
+                                img = np.asarray(Image.open(
+                                    archive.root / ff).convert("RGB"))
+                                verdict = system2.relevant(img)
+                            except Exception:
+                                verdict = True
+                            drill_rel[aid] = verdict
+                            write_event(events, {
+                                "t": time.time(), "env": env_i,
+                                "event": "drill",
+                                "kind": "lateral-gate",
+                                "anchor": aid, "ok": bool(verdict)})
+                        threading.Thread(target=_gate,
+                                         daemon=True).start()
+                    elif ok:
                         promoted = cand
             if ended:
                 # only ground gained ABOVE the start resets rotation
@@ -1813,6 +1875,8 @@ def main(argv: list[str]) -> int:
         leg_new_cells[i] = 0
         drill_last_bank[i] = None
         base_counter[i] = -1
+        leg_counter_done[i] = False
+        leg_boss_done[i] = False
         last_bank_t[i] = 0.0
         new_since_bank[i] = 0
         phase[i] = "PLAY"
@@ -2098,6 +2162,21 @@ def main(argv: list[str]) -> int:
                 if not has_frame or parsed is None:
                     continue
                 states[i] = adapter.read(Ring2Sample.from_telem_v1(parsed))
+                # THE BOSS IS THE STAR'S ANTECHAMBER: the wire carries
+                # a held-boss flag that the ring drops; at the summit
+                # the axis saturates and cells deplete, so grabbing
+                # the boss is the one dense pre-star signal there.
+                # Reward-side telemetry, same ring as the counter.
+                if (drill and not leg_boss_done[i]
+                        and getattr(parsed, "mario_holds_boss", False)):
+                    leg_boss_done[i] = True
+                    leg_bonus[i] += 600.0
+                    log(f"*** BOSS GRABBED (env {i}) ***")
+                    write_event(events, {"t": time.time(), "env": i,
+                                         "event": "boss-grab"})
+                    system2.enqueue_report(
+                        "THE BOSS WAS GRABBED -- a major success; "
+                        "throw the boss to win the fight.")
                 if phase[i] == "RESET":
                     if scripts[i].done and not scripts[i].failed:
                         restart_leg(i)
@@ -2147,9 +2226,15 @@ def main(argv: list[str]) -> int:
                     base_counter[i] = int(st.counters[0])
                 if (st.valid and st.counters
                         and int(st.counters[0]) > max(base_counter[i], 0)
-                        and int(st.counters[0]) > peak_counter):
-                    peak_counter = int(st.counters[0])
-                    log(f"*** PROGRESS COUNTER UP: {peak_counter} "
+                        and not leg_counter_done[i]):
+                    # PER-LEG gate: the old global-peak gate paid the
+                    # star ONCE per process lifetime -- a second env
+                    # earning it, or any re-earn from a pre-star
+                    # anchor, was silent (audit). Every earn pays now;
+                    # peak_counter stays as the global instrument.
+                    leg_counter_done[i] = True
+                    peak_counter = max(peak_counter, int(st.counters[0]))
+                    log(f"*** PROGRESS COUNTER UP: {int(st.counters[0])} "
                         f"(env {i}, scene {list(st.scene)}) ***")
                     # the crown jewel banks UNCONDITIONALLY and saves
                     # now: a star state must survive anything
@@ -2176,6 +2261,14 @@ def main(argv: list[str]) -> int:
                     succ_replay.extend(
                         (o, c, ar, 4.0) for (o, c, ar) in seq[i][-120:])
                     del succ_replay[:-20000]
+                    # THE STAR IS FOREVER: counter trails also enter a
+                    # PERMANENT replay (the audit measured them evicted
+                    # from the 20k ring within ~25 minutes -- the most
+                    # important data the system will ever collect must
+                    # not age out)
+                    star_replay.extend(
+                        (o, c, ar, 4.0) for (o, c, ar) in seq[i][-120:])
+                    del star_replay[:-3000]
                     leg_bonus[i] += 2000.0
                     remember("star", "SUCCESS: the progress counter "
                              "increased here",
@@ -2684,8 +2777,14 @@ def main(argv: list[str]) -> int:
                     comp_updates += 1
 
             if len(succ_replay) >= 512 and iter_n % 5 == 0:
-                idx = rng.integers(len(succ_replay), size=192)
+                idx = rng.integers(len(succ_replay), size=168)
                 rows = [succ_replay[k] for k in idx]
+                if star_replay:
+                    # star trails ride EVERY success batch: permanent,
+                    # never evicted, never diluted away (audit: they
+                    # aged out of the 20k ring within ~25 minutes)
+                    sidx = rng.integers(len(star_replay), size=24)
+                    rows = rows + [star_replay[k] for k in sidx]
                 x, cmds = _stack(rows)
                 acts = torch.from_numpy(np.array(
                     [f[2] for f in rows], dtype=np.int64)).to(device)
@@ -2694,31 +2793,44 @@ def main(argv: list[str]) -> int:
                     dtype=np.float32)).to(device)
                 logits, _ = net(x, cmds)
                 loss = 0.0
+                w_sum = float(w_adv.sum().item())
+                # stick has its OWN brake here: the bridge floor gates
+                # only the compliance loss, and advantage-weighted
+                # self-imitation could sharpen stick unconditionally
+                # forever -- the exact L-20 one-way ratchet, invisible
+                # in the A/B/Z ent column (fatal audit finding)
+                s_dist = torch.distributions.Categorical(
+                    logits=logits["stick"])
+                stick_ent_window.append(
+                    float(s_dist.entropy().mean().item()))
+                del stick_ent_window[:-50]
+                stick_ok = float(np.mean(stick_ent_window)) >= 0.5
                 ent = 0.0
+                # ABSOLUTE weight normalization: dividing by w.sum()
+                # made weights purely relative -- an all-low-weight
+                # batch trained at full magnitude (audit). A weight
+                # of 0.5 now means half a normal step, and a batch
+                # with almost no advantage is skipped outright.
+                denom = max(w_sum, 96.0)
                 for hi, name in enumerate(HEAD_ORDER):
                     if name == "Start":
                         continue
+                    if name == "stick" and not stick_ok:
+                        continue
                     ce = F.cross_entropy(logits[name], acts[:, hi],
                                          reduction="none")
-                    # advantage-weighted: attempts that beat their own
-                    # anchor's baseline teach harder; below-baseline
-                    # attempts fade to a whisper
-                    loss = loss + (w_adv * ce).sum() / w_adv.sum()
+                    loss = loss + (w_adv * ce).sum() / denom
                     if name in ("A", "B", "Z"):
-                        # the collapse guard watches the FREE heads
-                        # only: the bridge is SUPPOSED to sharpen
-                        # stick under command (its own 0.15 floor
-                        # guards it), and stick sharpening dragged
-                        # the old 5-head mean under 0.35 -- every
-                        # success update skipped, one log line per
-                        # second (harmony smoke 1, 20:22)
                         dist = torch.distributions.Categorical(
                             logits=logits[name])
                         ent = ent + dist.entropy().mean()
                 loss = loss - 0.01 * ent
                 ent_window.append(float(ent.item()) / 3.0)
                 del ent_window[:-50]
-                if ent_window and np.mean(ent_window) < 0.15:
+                if w_sum < 8.0:
+                    pass          # nothing beat its baseline: silence
+                    # teaches nothing (L-21's silent-batch law)
+                elif ent_window and np.mean(ent_window) < 0.15:
                     if iter_n % 300 == 0:
                         log("ENTROPY FLOOR: skipping update (collapse "
                             "guard, L-20)")
@@ -2760,8 +2872,8 @@ def main(argv: list[str]) -> int:
                         logits=logits[name])
                     ent = ent + dist.entropy().mean()
                 loss = loss - 0.01 * ent
-                ent_window.append(float(ent.item()) / 5.0)
-                del ent_window[:-50]
+                neg_ent_window.append(float(ent.item()) / 5.0)
+                del neg_ent_window[:-50]
                 optim.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), 5.0)
@@ -2832,6 +2944,15 @@ def main(argv: list[str]) -> int:
                     row["ratchets"] = ratchets
                     row["routes"] = len(system2.routes)
                     row["route_w"] = system2.route_writes
+                    row["stick_ent"] = (round(float(
+                        np.mean(stick_ent_window)), 3)
+                        if stick_ent_window else None)
+                    row["n_cells"] = archive.n_cells
+                    row["star_rows"] = len(star_replay)
+                    if archive.n_cells > archive.capacity - 50000:
+                        log("WARNING: cell store within 50k of "
+                            "capacity - minting will stop (raise "
+                            "capacity in params.json)")
                     row["drill"] = [
                         [(drill_anchor[k].anchor_id
                           if drill_anchor[k] is not None else -1),
@@ -2843,6 +2964,16 @@ def main(argv: list[str]) -> int:
                 log(" ".join(f"{k}={v}" for k, v in row.items()))
                 torch.save({"model": net.state_dict()},
                            out / "policy-latest.pt")
+                if now - last_snap > 3600:
+                    # hourly immutable snapshots: latest-only was the
+                    # sole artifact of a day's learning (audit); keep 6
+                    last_snap = now
+                    snap_n += 1
+                    torch.save({"model": net.state_dict()},
+                               out / f"policy-h{snap_n:03d}.pt")
+                    old_snap = out / f"policy-h{snap_n - 6:03d}.pt"
+                    if old_snap.exists():
+                        old_snap.unlink()
                 if banked and now - last_save > 300:
                     last_save = now
                     threading.Thread(target=archive.save_meta,
@@ -2873,7 +3004,8 @@ def main(argv: list[str]) -> int:
         events.close()
         metrics.close()
         if banked:
-            archive.save_meta()
+            archive.save_meta(block=True)   # shutdown save waits for
+            # any in-flight daemon save, then writes atomically
         try:
             pool.close()
         except Exception as error:
