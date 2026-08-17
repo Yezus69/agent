@@ -519,5 +519,24 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   numbered waypoint plans, the machine tracks the current step; its
   Codeforces-1718 coding strength is the warrant); thinking-mode
   for strategist/route calls (L-11 budgets apply).
+- **NIGHT (same session): PROOF, AUDIT, LAUNCH.** proof1 (90 min,
+  directed frontier): compliance 0.55 -> 0.764 within-run, +409
+  frontier with 10 gated ratchets, 47 verified arrivals, 1 death, 0
+  give-ups — a learning system, still gated by the 1600 band. A
+  26-agent adversarial audit then confirmed 20 defects (3 fatal)
+  that would have broken a 12-24 h run; all fixed in commit 63a4e35
+  (stick-entropy brake + gauge, AWR zero-teaches-zero with absolute
+  normalization, per-leg star gate, PERMANENT star replay,
+  mario_holds_boss leg bonus, verifier epoch guard, async relevance
+  gate, slot split — server now `--parallel 6 -c 98304`, atomic
+  locked save_meta, crash-resume loader + hourly snapshots, n_cells
+  gauge + capacity raised 700k -> 1.2M, STEP in the reply grammar).
+  night-smoke verified every fix live (resume carried compliance
+  0.899; stick brake correctly holding). THE FIRST 12-HOUR RUN
+  (`runs/ge/night1`, owner-authorized, launched ~23:59) inits from
+  the day's learned net. Known open: STEP reports still 0 (plans
+  injected, model does not echo step numbers — diagnose morning);
+  the model's own boss plan says "jump on his head" (its belief;
+  L-39 forbids correcting it — its own attempts must teach it).
 - The owner instructs the next session directly. This document is the
   context; the mission in §1 is the goal; the laws in §5 are binding.
