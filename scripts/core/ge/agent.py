@@ -1643,6 +1643,8 @@ def main(argv: list[str]) -> int:
     comp_updates = 0
     comp_ent_window: list[float] = []
     stick_ent_window: list[float] = []   # the AWR stick brake's gauge
+    head_ent_window: dict = {}    # per-head spring gauges (succ)
+    drv_head_ent: dict = {}       # per-head spring gauges (driver)
     neg_ent_window: list[float] = []     # neg batches measure a
     # different statistic; mixing them into the succ gate drifted the
     # collapse guard (audit)
@@ -2979,13 +2981,21 @@ def main(argv: list[str]) -> int:
                     optim.step()
                     comp_updates += 1
 
-            if len(drive_replay) >= 256 and iter_n % 2 == 1:
+            if len(drive_replay) >= 1024 and iter_n % 2 == 1:
                 # THE DISTILLATION STEP: the driver heads learn to BE
                 # the commander -- pixels + previous command in,
                 # Gemma's command out, advantage-weighted. This is the
                 # channel that turns borrowed intelligence into the
                 # agent's own; fresh-boot competence (the bar's first
                 # test) is measured through exactly these heads.
+                # Min buffer 1024, not 256: smoke-cure1 measured the
+                # go head collapsing 1.75 -> 0.16 nats in 105 updates
+                # of 192-row batches over a ~260-row buffer of
+                # low-entropy summit commands (~62 visits per row).
+                # Springs, not walls, here too: smoothed CE optima
+                # (go 0.274, jump/grab 0.117) sit above the floors
+                # (0.20 / 0.08); a head below floor keeps only its
+                # entropy bonus until it recovers.
                 idx = rng.integers(len(drive_replay), size=192)
                 rows = [drive_replay[k] for k in idx]
                 x, cmds = _stack(rows)
@@ -2996,29 +3006,37 @@ def main(argv: list[str]) -> int:
                 logits, _ = net(x, cmds, drive=True)
                 denom = w_d.sum().clamp(min=144.0)
                 loss = 0.0
+                ent_d = 0.0
                 for col, name in enumerate(("go", "jump", "grab")):
-                    ce = F.cross_entropy(logits["drv_" + name],
-                                         labs[:, col], reduction="none")
-                    scale = 1.0 if name == "go" else 0.5
-                    loss = loss + scale * (w_d * ce).sum() / denom
-                d_dist = torch.distributions.Categorical(
-                    logits=logits["drv_go"])
-                drv_ent_window.append(
-                    float(d_dist.entropy().mean().item()))
-                del drv_ent_window[:-50]
-                if np.mean(drv_ent_window) >= 0.30:
-                    # the driver must keep options: a collapsed go
-                    # head would command one direction forever (the
-                    # same disease as L-20, one level up)
-                    optim.zero_grad()
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(net.parameters(), 5.0)
-                    optim.step()
-                    drv_updates += 1
-                elif iter_n % 300 == 1:
-                    log("DRIVER ENTROPY FLOOR: distillation paused "
-                        "(collapse guard)")   # a silent stall is worse
-                    # than a loud one (L-30)
+                    lg = logits["drv_" + name]
+                    dist = torch.distributions.Categorical(logits=lg)
+                    h_ent = dist.entropy().mean()
+                    ent_d = ent_d + h_ent
+                    if name == "go":
+                        drv_ent_window.append(float(h_ent.item()))
+                        del drv_ent_window[:-50]
+                        win = drv_ent_window
+                        floor = 0.20
+                    else:
+                        win = drv_head_ent.setdefault(name, [])
+                        win.append(float(h_ent.item()))
+                        del win[:-50]
+                        floor = 0.08
+                    if float(np.mean(win)) >= floor:
+                        ce = F.cross_entropy(
+                            lg, labs[:, col], reduction="none",
+                            label_smoothing=0.05)
+                        scale = 1.0 if name == "go" else 0.5
+                        loss = loss + scale * (w_d * ce).sum() / denom
+                    elif name == "go" and iter_n % 300 == 1:
+                        log("DRIVER go-head below floor: CE paused, "
+                            "entropy spring active")   # loud, L-30
+                loss = loss - 0.01 * ent_d
+                optim.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+                optim.step()
+                drv_updates += 1
 
             if len(succ_replay) >= 512 and iter_n % 4 == 0:
                 idx = rng.integers(len(succ_replay), size=168)
@@ -3038,18 +3056,32 @@ def main(argv: list[str]) -> int:
                 logits, _ = net(x, cmds)
                 loss = 0.0
                 w_sum = float(w_adv.sum().item())
-                # stick has its OWN brake here: the bridge floor gates
-                # only the compliance loss, and advantage-weighted
-                # self-imitation could sharpen stick unconditionally
-                # forever -- the exact L-20 one-way ratchet, invisible
-                # in the A/B/Z ent column (fatal audit finding)
+                # FLOORS ARE SPRINGS, NOT WALLS (smoke-cure1 autopsy,
+                # 2026-08-17): the old design gated the WHOLE update on
+                # entropy windows, and blocking the update also blocked
+                # the entropy bonus -- the only pressure that could
+                # lift a head back above its floor. Measured terminal
+                # state: stick CE skipped 100% of the smoke (0.2-0.33
+                # nats under a 0.5 floor -- command-conditioned
+                # SHARPNESS, not collapse), A/B/Z throttled to ~11%
+                # duty at 0.15, and night2's "floors resting exactly
+                # at their gates" was this deadlock: the proven
+                # improver (L-22) has been mostly inert in the live
+                # loop. Now: label smoothing (0.05) bounds every
+                # head's CE optimum ABOVE its floor (stick 0.345 vs
+                # 0.25; binary heads 0.117 vs 0.08; C 0.214 vs 0.08),
+                # so imitation ALONE can never reach a floor -- L-20
+                # protection by construction; a head below floor drops
+                # only ITS CE while every head's entropy bonus stays
+                # in the loss, so a trip recovers instead of resting.
                 s_dist = torch.distributions.Categorical(
                     logits=logits["stick"])
                 stick_ent_window.append(
                     float(s_dist.entropy().mean().item()))
                 del stick_ent_window[:-50]
-                stick_ok = float(np.mean(stick_ent_window)) >= 0.5
+                stick_ok = float(np.mean(stick_ent_window)) >= 0.25
                 ent = 0.0
+                ent_abz = 0.0
                 # ABSOLUTE weight normalization: dividing by w.sum()
                 # made weights purely relative -- an all-low-weight
                 # batch trained at full magnitude (audit). A weight
@@ -3059,26 +3091,31 @@ def main(argv: list[str]) -> int:
                 for hi, name in enumerate(HEAD_ORDER):
                     if name == "Start":
                         continue
-                    if name == "stick" and not stick_ok:
-                        continue
-                    ce = F.cross_entropy(logits[name], acts[:, hi],
-                                         reduction="none")
-                    loss = loss + (w_adv * ce).sum() / denom
+                    dist = torch.distributions.Categorical(
+                        logits=logits[name])
+                    h_ent = dist.entropy().mean()
+                    ent = ent + h_ent
                     if name in ("A", "B", "Z"):
-                        dist = torch.distributions.Categorical(
-                            logits=logits[name])
-                        ent = ent + dist.entropy().mean()
+                        ent_abz = ent_abz + h_ent
+                    if name == "stick":
+                        ok = stick_ok
+                    else:
+                        win = head_ent_window.setdefault(name, [])
+                        win.append(float(h_ent.item()))
+                        del win[:-50]
+                        ok = float(np.mean(win)) >= 0.08
+                    if ok:
+                        ce = F.cross_entropy(
+                            logits[name], acts[:, hi],
+                            reduction="none", label_smoothing=0.05)
+                        loss = loss + (w_adv * ce).sum() / denom
                 loss = loss - 0.01 * ent
-                ent_window.append(float(ent.item()) / 3.0)
+                ent_window.append(float(ent_abz.item()) / 3.0)
                 del ent_window[:-50]
-                if w_sum < 8.0:
-                    pass          # nothing beat its baseline: silence
-                    # teaches nothing (L-21's silent-batch law)
-                elif ent_window and np.mean(ent_window) < 0.15:
-                    if iter_n % 300 == 0:
-                        log("ENTROPY FLOOR: skipping update (collapse "
-                            "guard, L-20)")
-                else:
+                if w_sum >= 8.0:
+                    # a silent batch still teaches nothing (L-21's
+                    # silent-batch law); everything else steps -- the
+                    # smoothing and the bonus are the brake now
                     optim.zero_grad()
                     loss.backward()
                     nn.utils.clip_grad_norm_(net.parameters(), 5.0)

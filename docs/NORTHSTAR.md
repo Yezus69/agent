@@ -445,6 +445,27 @@ behavioral. The bar below stands unchanged and unmet.
    walking through a dangerous place, which is the wanted skill).
    Heartbeat: `surv`.
 
+### The smoke's findings (smoke-cure1, 12 min, 2026-08-17 14:30 --
+### each paid for in exactly the way a smoke is supposed to pay)
+- CONFIRMED WORKING: survival channel (40 harvests at the wall),
+  compliance annealing (comp_hot False at 90 s, ZERO wasted comp
+  updates at 0.974 compliance, self-corrects on dips), driver labels
+  flowing, replay persisting, ratchet/banks/arrivals normal.
+- DISEASE 5, THE FLOOR DEADLOCK (now cured): entropy floors gated
+  the WHOLE update, and blocking the update also blocked the entropy
+  bonus -- the only pressure that could lift a head back. Measured:
+  stick CE skipped 100% of the smoke (0.2-0.33 nats under a 0.5
+  floor: command-conditioned SHARPNESS, not collapse), A/B/Z at ~11%
+  duty, night2's "floors resting at their gates" was this deadlock
+  -- THE PROVEN IMPROVER (L-22) HAS BEEN MOSTLY INERT IN EVERY LIVE
+  RUN. And the fresh driver go-head collapsed 1.75 -> 0.16 nats in
+  105 updates over a ~260-row buffer, then deadlocked the same way.
+  CURE (springs, not walls): label smoothing 0.05 bounds every CE
+  optimum ABOVE its floor (stick 0.345/0.25, go 0.274/0.20, binary
+  0.117/0.08, C 0.214/0.08) so imitation alone can never reach a
+  floor; a head below floor drops only ITS CE while every entropy
+  bonus stays live, so trips recover; driver min-buffer 1024.
+
 ### What is NOT fixed (open, ranked)
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
    STEP echo 0/618, wrong boss belief self-correctable only by its
