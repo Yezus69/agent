@@ -321,13 +321,25 @@ class WorldModel(nn.Module):
         target = (batch["pixels"].float() / 127.5 - 1.0).permute(0, 1, 4, 2, 3)
         recon_loss = ((recon - target) ** 2).sum((-3, -2, -1))
 
+        # Magnitude-weighted CE: the rows that carry the mission (a star,
+        # a death, a scene entry) are 1-in-1e2..1e5; an unweighted head
+        # fits the zero-reward marginal and treats them as noise
+        # (measured 2026-08-18: constant ~0 predictions, corr 0.08 after
+        # 1k updates). Weighting each row by 1 + 2|symlog r| makes rare
+        # magnitudes worth fitting while leaving the dense rows' scale
+        # intact (mean weight ~1 on ordinary batches).
         rew_logits = self.reward_head(feats)
         rew_target = self.twohot.encode(rewards.float())
-        reward_loss = -(rew_target
-                        * torch.log_softmax(rew_logits, -1)).sum(-1)
+        rew_weight = 1.0 + 2.0 * symlog_t(rewards.float()).abs()
+        reward_loss = rew_weight * -(rew_target
+                                     * torch.log_softmax(rew_logits, -1)
+                                     ).sum(-1)
 
+        # Same imbalance, same cure: a terminal row is the one the
+        # continuation head exists for.
         cont_logits = self.cont_head(feats).squeeze(-1)
-        cont_loss = F.binary_cross_entropy_with_logits(
+        cont_weight = 1.0 + 9.0 * terminals.float()
+        cont_loss = cont_weight * F.binary_cross_entropy_with_logits(
             cont_logits, 1.0 - terminals.float(), reduction="none")
 
         # KL balance with per-step free bits (clamp == max(free, kl):
@@ -338,7 +350,16 @@ class WorldModel(nn.Module):
         kl_loss = (float(self.cfg.wm_kl_dyn_scale) * l_dyn
                    + float(self.cfg.wm_kl_rep_scale) * l_rep)
 
-        step_loss = recon_loss + reward_loss + cont_loss + kl_loss
+        # Head scales: the recon term is a SUM over 3*S*S pixels (~1e2)
+        # while reward/cont are single CE terms, and the events that
+        # matter (a star, a death) are 1-in-1e3..1e5 rows. Unscaled, the
+        # gradient budget starves exactly the heads the mission is about
+        # (measured 2026-08-18: reward-head death separation 0.01 after
+        # 1.5k updates; the Dreamer lineage's own remedy is head scales).
+        reward_scale = float(getattr(self.cfg, "wm_reward_scale", 1.0))
+        cont_scale = float(getattr(self.cfg, "wm_cont_scale", 1.0))
+        step_loss = (recon_loss + reward_scale * reward_loss
+                     + cont_scale * cont_loss + kl_loss)
         model_loss = (step_loss * w).sum() / denom
 
         # ensemble: predict the NEXT posterior sample from stop-grad

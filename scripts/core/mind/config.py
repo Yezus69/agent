@@ -60,9 +60,24 @@ class MindConfig(Config):
     persist_every_ticks: int = 1000      # vec-steps between shard flushes
 
     # ---- learner (wm_*/ac_*/batch_* inherited from Config) -------------
+    # Head loss scales: recon is a per-pixel SUM (~1e2 per step) while a
+    # star or a death is one CE term on a 1-in-1e3..1e5 row; unscaled,
+    # the model underfits exactly the events the mission is about
+    # (measured: death separation 0.01 after 1.5k updates, then 10x/5x).
+    wm_reward_scale: float = 10.0
+    wm_cont_scale: float = 5.0
     wm_ensemble: int = 4                 # dynamics heads for disagreement
     expl_beta: float = 0.1               # disagreement weight IN IMAGINATION
     actor_temp: float = 1.0
+    # Commitment bursts (L-4: novelty momentum / launch-heading bursts).
+    # Per-step independent sampling is a random walk (~sqrt(T) reach);
+    # with probability eps a full-magnitude stick heading is HELD for
+    # min..max decisions on the EXECUTED action stream. The actor trains
+    # in imagination, so bursts never enter the policy gradient; the
+    # world model learns from executed actions either way (honest).
+    expl_burst_eps: float = 0.03
+    expl_burst_min: int = 4
+    expl_burst_max: int = 16
 
     # ---- place memory ---------------------------------------------------
     memory_cell: float = 200.0           # voxel edge, world units

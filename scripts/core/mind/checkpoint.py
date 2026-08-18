@@ -170,8 +170,9 @@ def load_checkpoint(target: Path, *, wm, ac, opt_wm, opt_actor, opt_critic,
     bank = bank_loader(target / "goals")
     ring = ring_loader(target / "ring")
     director.load(target / "director")
-    replay.load()
-    replay.restore(state.get("replay_state", {}))
+    if replay.out_dir is not None:      # eval stacks carry no replay
+        replay.load()
+        replay.restore(state.get("replay_state", {}))
 
     boot_anchors: dict[int, bytes] = {}
     anchors = target / "anchors"

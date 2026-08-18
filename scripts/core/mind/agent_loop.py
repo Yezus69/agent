@@ -93,6 +93,9 @@ class MindAgent:
         self._prev_action: list[np.ndarray | None] = [None] * n
         self._prev_state: list[GameState | None] = [None] * n
         self._pending_disagreement: list[float | None] = [None] * n
+        self._burst: list[tuple[int, int]] = [(0, 0)] * n   # (stick, left)
+        self._rngs = [np.random.default_rng(cfg.seed * 577 + i)
+                      for i in range(n)]
         self._is_first = [True] * n
         self._pending_restart = [False] * n
         self.goal_ref = [-1] * n
@@ -111,6 +114,7 @@ class MindAgent:
         self._prev_action[env] = None
         self._prev_state[env] = None
         self._pending_disagreement[env] = None
+        self._burst[env] = (0, 0)        # a teleport ends any launched burst
         self._is_first[env] = True
         self._pending_restart[env] = False
         self.records[env] = None
@@ -213,6 +217,26 @@ class MindAgent:
                 self.wm.disagreement(feats, onehot).reshape(-1)[0])
 
         idx = indices.reshape(-1).cpu().numpy().astype(np.int16)
+
+        # Commitment burst (L-4): hold a launched heading on the EXECUTED
+        # stream. Recorded as executed — the model learns what happened;
+        # the actor's imagination gradient never sees it.
+        eps = float(getattr(cfg, "expl_burst_eps", 0.0))
+        if eps > 0.0:
+            burst_rng = rng if rng is not None else self._rngs[env]
+            stick_held, left = self._burst[env]
+            if left > 0:
+                idx[0] = stick_held
+                self._burst[env] = (stick_held, left - 1)
+            elif float(burst_rng.random()) < eps:
+                direction = int(burst_rng.integers(0, 8))
+                stick_held = 1 + direction * 3 + 2      # full magnitude
+                hold = int(burst_rng.integers(
+                    getattr(cfg, "expl_burst_min", 4),
+                    getattr(cfg, "expl_burst_max", 16) + 1))
+                idx[0] = stick_held
+                self._burst[env] = (stick_held, hold - 1)
+
         action = indices_to_action(idx, allow_c=cfg.mind_allow_c)
 
         # 6. the record the trainer persists (one honest transition)

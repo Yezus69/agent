@@ -71,14 +71,21 @@ def onehot_batch(indices: np.ndarray) -> np.ndarray:
 
 
 def pick_device(name: str = "auto") -> torch.device:
+    """A 4090 BY NAME with the most free memory (the VLM server owns one
+    of them — landing the learner beside a 14 GB model re-buys L-12)."""
+
     if name not in ("auto", "") and name != "cpu":
         return torch.device(name)
     if name == "cpu" or not torch.cuda.is_available():
         return torch.device("cpu")
+    best, best_free = None, -1
     for i in range(torch.cuda.device_count()):
-        if "4090" in torch.cuda.get_device_name(i):
-            return torch.device(f"cuda:{i}")
-    return torch.device("cuda:0")
+        if "4090" not in torch.cuda.get_device_name(i):
+            continue
+        free, _total = torch.cuda.mem_get_info(i)
+        if free > best_free:
+            best, best_free = i, free
+    return torch.device(f"cuda:{best}" if best is not None else "cuda:0")
 
 
 def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
@@ -95,8 +102,7 @@ def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
     rng = np.random.default_rng(cfg.seed)
     adapter = load_adapter(cfg.game) if cfg.game != "mock" else None
     wm = WorldModel(cfg).to(device)
-    feat_dim = cfg.wm_deter + cfg.wm_stoch * cfg.wm_classes
-    ac = ActorCritic(cfg, feat_dim).to(device)
+    ac = ActorCritic(cfg, wm.feat_dim).to(device)
     opt_wm = torch.optim.Adam(wm.parameters(), lr=cfg.wm_lr, eps=cfg.wm_eps)
     opt_actor = torch.optim.Adam(ac.actor.parameters(), lr=cfg.ac_lr,
                                  eps=cfg.ac_eps)
@@ -121,8 +127,10 @@ def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
     replay = SequenceReplay(cfg.n_envs, cfg.replay_capacity, cfg.obs_size,
                             vec_dim=65,
                             protected_capacity=cfg.protected_capacity,
-                            out_dir=(None if eval_mode else out / "replay"),
-                            seed=cfg.seed)
+                            out_dir=(None if eval_mode else out),
+                            seed=cfg.seed,
+                            protected_window=cfg.batch_length,
+                            protected_fraction=cfg.protected_fraction)
     relabeler = HindsightRelabeler(
         cfg.n_envs, replay.capacity_per_env, channels=3,
         potential=potential, bank=bank, goal_bonus=cfg.reward_goal_bonus,
@@ -203,6 +211,7 @@ class Learner(threading.Thread):
                 self.log(f"learner ERROR: {error!r}")
                 self.metrics["learner_error"] = repr(error)
                 time.sleep(1.0)
+        self.idle.set()          # a stopped learner must not stall shutdown
 
     def _one_step(self) -> None:
         s, cfg = self.s, self.s.cfg
@@ -249,7 +258,9 @@ class Learner(threading.Thread):
         }
         reward_t = torch.from_numpy(rewards).to(device)
         terminal_t = torch.from_numpy(terminals).to(device)
-        weight = torch.ones_like(reward_t)
+        # source 0 = never-written gap rows (crash recovery); masked (L-42)
+        weight = torch.from_numpy(
+            (batch["source"] != 0).astype(np.float32)).to(device)
 
         loss, wm_metrics, post = s.wm.observe(tensors, reward_t, terminal_t,
                                               weight)
@@ -355,13 +366,28 @@ class Trainer:
         self._rebuild_relabeler_mirror()
 
     def _rebuild_relabeler_mirror(self) -> None:
-        """The mirror is derived state: rebuild it from loaded replay rows."""
+        """The mirror is derived state: rebuild it from loaded replay rows.
 
-        rows = self.s.replay.mirror_rows()
-        for env, slot, state, goal_ref, base, terminated in rows:
-            self.s.relabeler.record(env, slot, state, goal_ref, base,
-                                    terminated)
-        self.log(f"relabeler mirror rebuilt from {len(rows)} rows")
+        The replay persists position/scene/base/terminated per slot, so
+        the relabeler's parallel arrays are reconstructable exactly; a
+        checkpoint therefore never ships them twice.
+        """
+
+        from rl.adapter import GameState
+        count = 0
+        for env, slot, row in self.s.replay.iter_rows():
+            state = GameState(
+                valid=True,
+                position=tuple(float(v) for v in row["position"]),
+                counters=(0,),
+                scene=tuple(int(v) for v in row["scene"]),
+                alive=True, frozen=False, in_world=True)
+            self.s.relabeler.record(env, slot, state,
+                                    int(row["goal_ref"]),
+                                    float(row["base"]),
+                                    bool(row["terminated"]))
+            count += 1
+        self.log(f"relabeler mirror rebuilt from {count} rows")
 
     # -- leg lifecycle ------------------------------------------------------
     def _start_leg(self, env: int) -> None:
@@ -391,7 +417,7 @@ class Trainer:
         self._start_leg(env)
 
     # -- the run --------------------------------------------------------------
-    def run(self, minutes: float) -> None:
+    def run(self, minutes: float, max_vec_steps: int | None = None) -> None:
         cfg = self.cfg
         out = self.out
         stop_file = out / "STOP"
@@ -408,6 +434,9 @@ class Trainer:
         t_start = time.time()
         try:
             while time.time() < deadline:
+                if max_vec_steps is not None \
+                        and self.counters["vec_steps"] >= max_vec_steps:
+                    break
                 if stop_file.exists():
                     self.log("STOP file honored")
                     break
@@ -499,13 +528,15 @@ class Trainer:
                 terminated=record.terminated, truncated=record.truncated,
                 is_first=record.is_first,
                 position=np.asarray(record.position, dtype=np.float32),
-                scene=np.asarray(record.scene, dtype=np.int32), source=0)
+                scene=np.asarray(record.scene, dtype=np.int32),
+                source=1)                      # 1 = the policy's own choice
             self.s.relabeler.record(env, slot, record.state,
                                     record.goal_ref, record.base,
                                     record.terminated)
-            if record.terminated and record.reason in (
-                    "counter", "death", "scene_advance"):
-                self.s.replay.protect(env, slot)
+            kind = {"counter": "counter", "death": "death",
+                    "scene_advance": "scene"}.get(record.reason)
+            if record.terminated and kind is not None:
+                self.s.replay.protect(env, slot, kind=kind)
 
         if "counter" in record.components:
             self.counters["stars"] += 1
@@ -565,7 +596,7 @@ class Trainer:
             "fps": round(self.counters["vec_steps"] * self.cfg.n_envs
                          / elapsed, 1),
             "replay": self.s.replay.size,
-            "nodes": self.s.graph.node_count,
+            "nodes": self.s.graph.node_count(),
             "scenes": self.s.scenes.scenes,
             "goals": len(self.s.bank),
             "ring": len(self.s.ring),
@@ -575,8 +606,9 @@ class Trainer:
         if self.annotator is not None:
             row["vlm"] = self.annotator.report()
         self.instruments.metrics(row)
-        ent = {k[7:]: v for k, v in learner.metrics.items()
-               if k.startswith("ac_ent_")}
+        ent = {k[len("ac_entropy_"):]: round(v, 2)
+               for k, v in learner.metrics.items()
+               if k.startswith("ac_entropy_")}
         self.log(
             f"[mind] t={row['t']:.0f}s vec={row['vec_steps']} "
             f"fps={row['fps']} legs={row['legs']} stars={row['stars']} "
