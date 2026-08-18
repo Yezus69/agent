@@ -275,9 +275,16 @@ class ChatSession:
     """
 
     def __init__(self, base_url: str, slot_id: int, preamble: str,
-                 budget_tokens: int = 12000, timeout: float = 25.0):
+                 budget_tokens: int = 6500, timeout: float = 25.0):
         # timeout 25s, not 300: a lost turn costs 1.5s of steering; a
-        # hung request used to stall every env's driver for 5 minutes
+        # hung request used to stall every env's driver for 5 minutes.
+        # budget 6500: THE BUDGET MUST FIT THE SLOT. The old 12000
+        # default sat above llama-server's per-slot context, so every
+        # session grew until the server 400'd it (152 wasted calls +
+        # a hard transcript drop per ~2 min per env, measured
+        # smoke-audit1) -- the client must reset, with lessons, BEFORE
+        # the slot ceiling. Size the server >= ~8k/slot (-c 8192 x
+        # slots); the budget stays under it with headroom.
         self.base_url = base_url.rstrip("/")
         self.slot_id = int(slot_id)
         self.preamble = preamble
@@ -288,6 +295,9 @@ class ChatSession:
         self.turns = 0
         self.resets = 0
         self.fails = 0              # consecutive transport failures
+        self.ctx_fails = 0          # 400s: the slot rejected the size
+        self.last_lessons = ""      # carried through EVERY reset path:
+        # the failure-path drop used to erase the digest silently
         self.last_prompt_n = -1     # tokens actually prefilled last call
         self.last_ms = 0.0
 
@@ -318,6 +328,7 @@ class ChatSession:
         self.resets += 1
         self.messages = []
         self.approx_tokens = 0
+        self.last_lessons = lessons
         text = self.preamble
         if lessons:
             text += "\nLessons from earlier attempts: " + lessons
@@ -336,7 +347,7 @@ class ChatSession:
         import urllib.request
 
         if not self.messages:
-            self.reset()
+            self.reset(self.last_lessons)
         content = []
         if image is not None:
             content.append(self._encode_image(image))
@@ -361,12 +372,24 @@ class ChatSession:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 data = _json.loads(resp.read())
-        except Exception:
+        except urllib.error.HTTPError as err:
             # ROLL BACK the un-answered user turn: leaving it made the
             # transcript non-alternating, poisoning every later call on
-            # this slot (audited 2026-08-16: one failure = one env
-            # undriven for the rest of a run). Three in a row means the
-            # transcript itself may be the problem - drop it.
+            # this slot (audited 2026-08-16).
+            self.messages.pop()
+            self.fails += 1
+            if err.code == 400 or self.fails >= 3:
+                # a 400 is the slot rejecting the transcript's SIZE --
+                # retrying the same transcript wastes two more calls
+                # (measured: 152 wasted calls, smoke-audit1). Drop NOW;
+                # the next send re-seeds preamble + carried lessons.
+                self.ctx_fails += int(err.code == 400)
+                self.messages = []
+                self.approx_tokens = 0
+            raise
+        except Exception:
+            # transport failure (timeout etc): three in a row means the
+            # transcript itself may be the problem - drop it
             self.messages.pop()
             self.fails += 1
             if self.fails >= 3:

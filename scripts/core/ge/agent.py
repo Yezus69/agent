@@ -345,6 +345,13 @@ def make_segments(picks: list, rng, seg_len: int = SEG_LEN) -> tuple:
 
     if not picks:
         return [], 0
+    # one short trail must not collapse the whole batch's horizon:
+    # when two or more picks can carry a long segment, the short ones
+    # wait for a draw among their own kind (they still train -- short
+    # batches happen whenever short trails dominate a draw)
+    long = [t for t in picks if t[0].shape[0] >= 64]
+    if len(long) >= 2:
+        picks = long
     L = int(min(seg_len, min(t[0].shape[0] for t in picks)))
     wins = []
     for t in picks:
@@ -507,10 +514,13 @@ def train_step_sequences(net, optim, wins: list, L: int, device,
     loss = loss - 0.01 * ent_bonus
     optim.zero_grad()
     loss.backward()
-    nn.utils.clip_grad_norm_(net.parameters(), clip)
+    gn = nn.utils.clip_grad_norm_(net.parameters(), clip)
     optim.step()
     stats["stepped"] = True
     stats["loss"] = float(loss.item())
+    stats["gnorm"] = float(gn)   # pre-clip total norm: the live
+    # gradient instrument (L-30) -- a norm pinned at the clip means
+    # the engine is fighting itself; near-zero means starvation
     return stats
 
 
@@ -1038,7 +1048,11 @@ class System2(threading.Thread):
             # resets align to ATTEMPT boundaries: a mid-climb reset
             # wipes the tactical context the retry loop exists to
             # accumulate. Hard cap only as a last resort.
-            if not sess.messages or sess.approx_tokens > 14000 \
+            # hard cap 7800: the budget must fit the server slot
+            # (~8k) or the slot 400s every send until a hard drop --
+            # 152 wasted calls and silent mid-leg amnesia, measured
+            # (smoke-audit1). Attempt-boundary resets still preferred.
+            if not sess.messages or sess.approx_tokens > 7800 \
                     or (sess.over_budget()
                         and note.startswith("PRACTICE")):
                 sess.reset("; ".join(self.lessons[-10:]))
@@ -1651,6 +1665,11 @@ def main(argv: list[str]) -> int:
     # Own action -> own outcome -> the same outcome-weighted losses:
     # the Sutton loop, and the exact distribution the fresh-boot
     # eval measures.
+    seq_cap = max(SEQ_CAP, leg_len)   # the live trail must hold a
+    # WHOLE leg or no attempt trail ever starts at the leg's first
+    # decision and the t0 truth the sequence engine trains on
+    # disappears (smoke-audit1: --leg 900 left t0=0 across every
+    # persisted success trail)
     hz = float(arg("--hz", 0))    # decision-rate cap: HARMONY IS A RATE
     init = arg("--init")          # MATCH. Headless the fleet runs ~3x
     # real time, and the world outruns every bind (measured 20:05:
@@ -2151,6 +2170,13 @@ def main(argv: list[str]) -> int:
         drill_scores.update({int(k): list(v)[-8:] for k, v in
                              _sc.get("anchors", {}).items()})
         global_scores = list(_sc.get("global", []))[-200:]
+        # pool hygiene persists: smoke-audit1 spent ~14% of fleet
+        # time re-proving 264 apex-liars the revalidator had already
+        # convicted -- a blacklist and the honest settled values are
+        # paid-for knowledge, not run-local state
+        drill_bad.update(int(v) for v in _sc.get("bad", []))
+        drill_val.update({int(k): float(v) for k, v in
+                          _sc.get("settled", {}).items()})
     except Exception:
         pass
 
@@ -2158,13 +2184,16 @@ def main(argv: list[str]) -> int:
         """Snapshot trails + baselines. Rows copied on the caller's
         thread; serialization on a worker unless block=True."""
 
-        succ_rows = cream_trails(succ_replay, 6000)
+        succ_rows = cream_trails(succ_replay, 9000)
         star_rows = list(star_replay)
         neg_rows = list(neg_replay)
         sc_blob = json.dumps({
             "anchors": {str(k): v[-8:] for k, v in
                         drill_scores.items()},
-            "global": global_scores[-200:]})
+            "global": global_scores[-200:],
+            "bad": sorted(drill_bad),
+            "settled": {str(k): round(float(v), 1) for k, v in
+                        drill_val.items()}})
 
         def _write() -> None:
             try:
@@ -2937,10 +2966,10 @@ def main(argv: list[str]) -> int:
                         labels_n += 1
                     seq[i].append(row_l)
                     obs_ring[i].append((stmp, row_l))
-                    if len(seq[i]) > SEQ_CAP:
+                    if len(seq[i]) > seq_cap:
                         seq_t0[i] = False   # row 0 is no longer the
                         # leg's first decision: h=0 is a lie here
-                        del seq[i][:-SEQ_CAP]
+                        del seq[i][:-seq_cap]
                 st = states[i]
                 # transits fade the screen: doors fade DARK, painting
                 # warps fade WHITE. Both are arrival evidence and
@@ -3574,7 +3603,8 @@ def main(argv: list[str]) -> int:
                         # the goal, but not past this floor
                     optim.zero_grad()
                     loss.backward()
-                    nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+                    _gauge(gauges, "comp_gnorm", float(
+                        nn.utils.clip_grad_norm_(net.parameters(), 5.0)))
                     optim.step()
                     comp_updates += 1
 
@@ -3603,6 +3633,10 @@ def main(argv: list[str]) -> int:
                         updates += 1
                         losses.append(st_s.get("loss", 0.0))
                         del losses[:-200]
+                        _gauge(gauges, "seq_gnorm", st_s["gnorm"])
+                        _gauge(gauges, "seq_lab",
+                               float(st_s.get("lab_n", 0)))
+                        _gauge(gauges, "seq_len", float(seg_l))
 
             if iter_n % 20 == 0 and trail_rows(neg_replay) >= 256:
                 wins, seg_l = make_segments(
@@ -3633,6 +3667,10 @@ def main(argv: list[str]) -> int:
                        "labels": labels_n,
                        "trail_rows": trail_rows(succ_replay),
                        "drv_ent": g_mean("go"),
+                       "seq_gnorm": g_mean("seq_gnorm"),
+                       "comp_gnorm": g_mean("comp_gnorm"),
+                       "seq_lab": g_mean("seq_lab"),
+                       "seq_len": g_mean("seq_len"),
                        "surv": surv_harvests,
                        "comp_hot": comp_hot,
                        "self_legs": self_legs_n,

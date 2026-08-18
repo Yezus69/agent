@@ -106,11 +106,16 @@ change); game-specific CODE is not.
 ### Commands
 
 ```
-# VLM server (verify placement by pid->uuid join, ALWAYS):
+# VLM server (verify placement by pid->uuid join, ALWAYS).
+# SIZE THE SLOTS TO THE CLIENT: --parallel = envs + 2 (verifier +
+# reflect), and -c = 8192 x parallel -- ChatSession's budget (6500,
+# hard 7800) must fit UNDER the per-slot context or every session
+# grows to the ceiling and 400s (152 wasted calls + silent mid-leg
+# amnesia, measured smoke-audit1 on 4096/slot):
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
   C:/Users/Asav/tools/llamacpp/llama-server.exe \
   -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj> --port 8090 \
-  --jinja --device CUDA0 -ngl 999 -c 16384 --parallel 4 --cont-batching
+  --jinja --device CUDA0 -ngl 999 -c 49152 --parallel 6 --cont-batching
 
 # the archive explorer (search / curriculum machine):
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
@@ -695,6 +700,55 @@ additions, all green, none run yet:
   2x, so the echo solution can never be sufficient; DAgger stays the
   structural backstop on self legs.
 
+### THE FIRST SMOKE OF THE CURED SYSTEM (smoke-audit1, 40 min,
+### 2026-08-18 02:11 -- drill 9-1, 4 envs, init night2 + fresh
+### driver/GRU; and THE FIRST ENTITLEMENT NUMBER, bar #1, positive)
+- TRAINING WAS HEALTHY END TO END: 4,366 sequence updates, loss
+  1.211 -> 1.150 (half vs half), driver-go entropy settled in a
+  1.4-1.7 band (never near the 0.20 floor; visibly SPRINGS -- rose
+  when new labels diversified), seq grad-norm 3.6-3.9 with brief
+  clip touches on fresh high-advantage trails, comp grad-norm ~2.8,
+  stick entropy RECOVERED 0.53 -> 0.92 (the springs repaired
+  night2's baked-in over-sharpening live), 1,117 driver labels at
+  ZERO stamp-join drops, 111 survival harvests, 45 plan revisions
+  (3 rejected), 84 route memos, compliance ~0.90 with comp_hot
+  annealing and re-heating itself on dips. Loop held the 10 Hz
+  pacer (30.0-30.2 s heartbeats throughout).
+- THE ENTITLEMENT TEST RAN (first time ever) under eval metric v2,
+  fresh boots, seed 21, 4 envs x 1500 ticks: SELF-DRIVE
+  policy-latest med max-displacement 7,988 / med max-alt 1,209 vs
+  bc-t6 3,204 / 928 vs babble 3,226 / 815. The 40-minute student
+  SELF-DRIVES 2.5x ITS DONOR AND CONTROL; its worst env (5,292)
+  beats both baseline medians. bc-t6 == babble under v2 -- the old
+  recorded BC edge was partly teleport inflation, which is what v2
+  exists to expose. No scene changes/stars in 150 s legs; no claim.
+- THE DRILL AT 9-1: 36 banks, 4 peaks (best banked 1262), standing
+  frontier settled at 1998, best single attempt reached axis 1899
+  (a12173). 264 REJECTS vs 272 adopts: the pre-cure pool's top band
+  is largely flight-apex liars and the revalidator burned them
+  permanently (~14% of fleet time -- now persisted, see below). 16
+  verified arrivals vs 22 unverified claims rejected.
+- SMOKE-FOUND DEFECTS, ALL CURED SAME SESSION:
+  (a) SESSION BUDGET vs SLOT CONTEXT: ChatSession budget (12000)
+  sat above the server slot (4096) -- sessions grew to the ceiling,
+  400'd, burned 2 extra calls, then hard-dropped the transcript
+  WITHOUT the lessons digest (152 wasted calls; L-34's memory was
+  amputated every ~2 min/env all run). CURE: budget 6500 / hard
+  7800 sized under 8k slots (server relaunched -c 49152 parallel
+  6); a 400 drops the transcript immediately (1 wasted call, not
+  3); EVERY reset path re-seeds the carried lessons.
+  (b) T0 STARVATION: --leg 900 vs the 600-row live cap meant NO
+  attempt trail started at its leg's first decision -- the zero-h
+  truth the sequence engine trains on existed only in short death
+  trails. CURE: the live cap follows leg length; disk cream 9000.
+  (c) POOL HYGIENE IS PAID-FOR KNOWLEDGE: drill_bad and settled
+  values were run-local, so every run re-buys ~14% hygiene tax.
+  CURE: both persist in replay/scores.json.
+- STILL UNEXERCISED (gated, by design): self-drive legs + DAgger
+  (labels_n 5000 gate is ~3 h of drive time at the measured ~25
+  labels/min), neg engine (246 of 256 rows -- most summit deaths
+  are sub-16-row post-restore falls that store nothing).
+
 ### What is NOT fixed (open, ranked)
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
    STEP echo 0/618, wrong boss belief self-correctable only by its
@@ -723,25 +777,30 @@ additions, all green, none run yet:
 4. TRANSFER: game #2 via only `rl/games/<game>.py` + prompts.
 
 ### Next session, in order
-1. Owner's go, then a DRIVE RUN (drill or free) to populate
-   drive_replay and train the driver heads; watch `drv_ent`,
-   `drv_updates`, `surv`, `comp_hot` in the 30 s heartbeat.
-2. THE ENTITLEMENT TEST against the run's policy-latest.pt vs
-   babble and bc-t6 -- minutes. This number re-ranks everything.
-   ALL arms re-measured under eval metric v2 (R-5): the recorded
-   babble/bc numbers are v1 and no longer comparable.
-3. If self-drive shows ANY competence, iterate the loop: run,
-   distill, eval -- the improvement-with-experience curve of the
-   AGENT (not the archive) is the mission's own metric.
+1. The smoke is green and the entitlement delta is positive: the
+   long run is EARNED. Owner's go, then a LONG DRIVE RUN (the 40-min
+   smoke config scaled up; watch seq_gnorm, drv_ent, ctx-400s ~0,
+   labels toward the 5000 self-drive gate, deaths/h at fixed band).
+2. RE-RUN THE ENTITLEMENT TEST at hours-of-experience checkpoints
+   (same seed, metric v2, all three arms): the
+   improvement-with-experience curve of the AGENT is the mission's
+   own metric. First point exists: 40 min -> 7,988 vs 3,204/3,226.
+3. When labels cross the gate, watch the FIRST self-drive legs +
+   DAgger labels live (self_legs, dagger in the heartbeat) -- the
+   own-command AWR channel gets its first real data.
 
 ### Where everything is
-Runs: `runs/ge/night1` (8.4h, the record), `runs/ge/night2` (3.2h,
-cured scoring, comp 0.965), `runs/ge/proof1`, films in each. Weights:
-`runs/ge/night2/policy-latest.pt` (newest; its driver heads are
-untrained -- resume loads it strict=False, new heads fresh), hourly
-`policy-h*.pt`, donors `bc/bc-t7.pt`. Archive: 12k+ anchors, 447k
-cells, 543 route plans, all resumable. Persistent replay will appear
-at `runs/ge/main/replay/` after the first run. VLM server: DOWN
-(relaunch per SS3, 6 slots). The owner instructs the next session
-directly. This document is the context; the mission in SS1 is the
-goal; the laws in SS5 are binding.
+Runs: `runs/ge/smoke-audit1` (the cured system's first run, 40 min,
+film + metrics), `runs/ge/night1` (8.4h), `runs/ge/night2` (3.2h),
+`runs/ge/proof1`. Weights: `runs/ge/smoke-audit1/policy-latest.pt`
+(NEWEST -- trained driver heads + GRU, the 7,988 eval artifact),
+`runs/ge/night2/policy-latest.pt`, donors `bc/bc-t6.pt`/`bc-t7.pt`.
+Evals: `runs/ge/eval-v2-{smokepol,bct6,babble}/eval.json` (metric
+v2, seed 21 -- the baseline triplet every later checkpoint compares
+against). Archive: 12.6k anchors, 468k cells, 680 route plans.
+Persistent replay LIVE at `runs/ge/main/replay/` (succ 6k rows /
+144 labels, neg 246 rows, scores + blacklist). VLM server: UP
+(pid-verified on the serving 4090, 6 slots x 8192 -- the SS3
+sizing). The owner instructs the next session directly. This
+document is the context; the mission in SS1 is the goal; the laws
+in SS5 are binding.

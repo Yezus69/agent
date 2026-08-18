@@ -234,6 +234,12 @@ def test_sequence_engine() -> None:
                               seg_len=64)
     assert neg_step_sequences(net, optim, wins3, L3,
                               torch.device("cpu"), {})
+    # a short trail must not collapse a long batch's horizon
+    mixed = [_mk_trail(rng, 100, 1.0, 1.0, 0.0, SRC_TEACHER),
+             _mk_trail(rng, 80, 1.0, 1.0, 0.0, SRC_TEACHER),
+             _mk_trail(rng, 20, 1.0, 1.0, 0.0, SRC_TEACHER)]
+    wins4, L4 = make_segments(list(mixed), rng)
+    assert L4 >= 64, L4
     print("PASS sequence engine: steps, driver grads, zero-adv silence")
 
 
