@@ -89,10 +89,14 @@ def test_directive_ttl_and_epoch() -> None:
     # jump: press-release-press over five decisions
     presses = [controls["A"]] + [teacher.controls(0)["A"] for _ in range(4)]
     assert presses == [1, 0, 1, 0, 1], presses
-    assert teacher.controls(0)["A"] is None      # countdown consumed
-    # TTL: a stale directive stops steering
+    # countdown consumed; while the directive is fresh the teacher
+    # drives EVERY head — no stray presses over the demonstration
+    after = teacher.controls(0)
+    assert after["A"] == 0 and after["B"] == 0
+    assert after["stick"] == go_stick("forward")
+    # TTL: a stale directive stops steering entirely
     stale = teacher.controls(0, now=time.monotonic() + 60.0)
-    assert stale["stick"] is None
+    assert stale["stick"] is None and stale["A"] is None
     # epoch: a new leg kills the directive outright
     teacher._envs[0].stick_at = time.monotonic()
     teacher._envs[0].stick = go_stick("left")
@@ -157,6 +161,34 @@ def test_drive_view_and_strip() -> None:
     print("PASS drive_view_and_strip")
 
 
+def test_follow_through() -> None:
+    """L-37: after REACHED, the arriving heading keeps pushing ~2.5 s
+    (25 decisions), even past the TTL; a newer command cancels it."""
+
+    replies = ["GO: forward JUMP: NO GRAB: NO TARGET: door REACHED: NO",
+               "GO: stop JUMP: NO GRAB: NO TARGET: door REACHED: YES",
+               "GO: left JUMP: NO GRAB: NO TARGET: tree REACHED: NO"]
+    teacher, sessions, _ = make_teacher([replies])
+    teacher.stop()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    teacher.submit_frame(0, frame, now=0.0)
+    assert teacher._drive_once(0)                 # heading: forward
+    teacher.submit_frame(0, frame, now=1.0)
+    assert teacher._drive_once(0)                 # REACHED on the door
+    # the stop command would normally halt; follow-through keeps the
+    # ARRIVING azimuth pushing, even at a stale wall-clock
+    late = time.monotonic() + 60.0
+    for _ in range(25):
+        controls = teacher.controls(0, now=late)
+        assert controls["stick"] == go_stick("forward"), controls
+    assert teacher.controls(0, now=late)["stick"] is None   # spent
+    # a newer command owns the wheel immediately
+    teacher.submit_frame(0, frame, now=2.0)
+    assert teacher._drive_once(0)
+    assert teacher.controls(0)["stick"] == go_stick("left")
+    print("PASS follow_through")
+
+
 def test_notes_and_report() -> None:
     replies = ["GO: forward JUMP: NO GRAB: NO TARGET: door REACHED: YES"]
     teacher, sessions, _ = make_teacher([replies])
@@ -180,5 +212,6 @@ if __name__ == "__main__":
     test_epoch_guards_stale_reply()
     test_moved_and_blocked_status()
     test_drive_view_and_strip()
+    test_follow_through()
     test_notes_and_report()
     print("ALL PASS mind teacher")

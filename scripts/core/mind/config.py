@@ -85,9 +85,14 @@ class MindConfig(Config):
 
     # ---- director --------------------------------------------------------
     goal_hold_ticks: int = 150           # 15 s before a stalled goal rotates
-    mind_allow_c: bool = True            # the camera is a decision, not a mask
-                                         # (position-keyed rewards remove the
-                                         # view-spin currency L-18 priced)
+    # L-18, RE-BOUGHT AND RE-PAID (run2, 2026-08-18): with C free the
+    # student pressed camera buttons at random all hour (C entropy
+    # ~1.2-1.6), scrambling the screen-relative drive contract ("forward
+    # walks away from the camera") — the teacher's arrival rate ran
+    # 4-7x BELOW the GE line's with the same Gemma. The camera stays
+    # pinned for policies; the auto-cam behind Mario is what makes
+    # every steering channel in this repo mean what it says.
+    mind_allow_c: bool = False
 
     # ---- bounded VLM (empty url = fully inert) --------------------------
     vlm_url: str = ""

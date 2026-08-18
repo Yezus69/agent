@@ -119,8 +119,9 @@ class _EnvDrive:
 
     __slots__ = ("lock", "epoch", "frame", "frame_at", "strip", "strip_at",
                  "note", "stick", "stick_at", "jump_left", "grab_left",
-                 "target", "in_flight", "moved_acc", "moved_n", "last_gray",
-                 "prev_go", "block_go", "block_n", "commands", "arrivals")
+                 "follow_left", "target", "in_flight", "moved_acc",
+                 "moved_n", "last_gray", "prev_go", "block_go", "block_n",
+                 "commands", "arrivals")
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -134,6 +135,7 @@ class _EnvDrive:
         self.stick_at = 0.0
         self.jump_left = 0
         self.grab_left = 0
+        self.follow_left = 0
         self.target = ""
         self.in_flight = False
         self.moved_acc = 0.0
@@ -203,6 +205,7 @@ class Teacher:
             slot.stick = None
             slot.jump_left = 0
             slot.grab_left = 0
+            slot.follow_left = 0
             slot.note = note
             slot.frame = None
             slot.strip.clear()
@@ -237,15 +240,35 @@ class Teacher:
 
     def controls(self, env: int, now: float | None = None) -> dict:
         """One decision's override: {'stick': cat|None, 'A': 0/1|None,
-        'B': 1|None}. Consumes jump/grab countdowns (press-release-press:
-        odd counts press A, even counts force the release edge)."""
+        'B': 0/1|None}.
+
+        WHILE A DIRECTIVE IS FRESH THE TEACHER DRIVES EVERY HEAD: the
+        stick holds the commanded heading, A runs the press-release
+        jump chain (else 0), B runs the grab hold (else 0). run2 paid
+        for the half-measure: overriding only the stick left the
+        untrained student mashing A/B/Z at ~50% per decision UNDER the
+        teacher's steering — arrivals ran 4-7x below the GE line's and
+        the BC prior faithfully learned 'hold a heading and mash'.
+        A demonstration the student scribbles over is not a
+        demonstration. Follow-through (L-37): after REACHED, the last
+        heading keeps pushing ~2.5 s — the GE line's near-arrival ->
+        entry converter (the courtyard was entered exactly this way);
+        a NEWER command cancels it.
+        """
 
         now = time.monotonic() if now is None else float(now)
         slot = self._envs[env]
         out: dict = {"stick": None, "A": None, "B": None}
         with slot.lock:
-            if slot.stick is not None and now - slot.stick_at <= self.ttl:
+            fresh = (slot.stick is not None
+                     and now - slot.stick_at <= self.ttl)
+            following = slot.follow_left > 0
+            if following:
+                slot.follow_left -= 1
+            if fresh or following:
                 out["stick"] = slot.stick
+                out["A"] = 0
+                out["B"] = 0
             if slot.jump_left > 0:
                 out["A"] = slot.jump_left % 2
                 slot.jump_left -= 1
@@ -328,9 +351,11 @@ class Teacher:
             with slot.lock:
                 if slot.epoch != epoch:
                     return True          # the leg died mid-call
+                previous_stick = slot.stick
                 slot.stick = stick
                 slot.stick_at = time.monotonic()
                 slot.prev_go = command["go"]
+                slot.follow_left = 0     # a newer command owns the wheel
                 if command["jump"]:
                     slot.jump_left = 5   # three spaced jumps
                 if command["grab"]:
@@ -339,6 +364,12 @@ class Teacher:
                 slot.commands += 1
                 if command["reached"]:
                     slot.arrivals += 1
+                    # FOLLOW-THROUGH (L-37): an arrival is not an entry;
+                    # keep pushing the azimuth that got here ~2.5 s
+                    # (the GE courtyard was entered exactly this way).
+                    if previous_stick:
+                        slot.stick = previous_stick
+                        slot.follow_left = 25
             return True
         finally:
             with slot.lock:

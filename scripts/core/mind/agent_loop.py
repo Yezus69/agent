@@ -244,6 +244,7 @@ class MindAgent:
         if override is not None:            # the teacher's hands win
             if override.get("stick") is not None:
                 idx[0] = int(override["stick"])
+                idx[3] = 0                  # no stray Z under steering
                 self._burst[env] = (0, 0)
             if override.get("A") is not None:
                 idx[1] = int(override["A"])
