@@ -1,15 +1,20 @@
-"""GOLDEN — ge.agent Net + sequence engine + replay v2 + scoring.
+"""GOLDEN — ge.agent Net + sequence engine + replay v3 + scoring.
 
 The load-bearing checks: (1) init_from_bc preserves the donor EXACTLY
 through every widening (channels, past views, command wire, driver
 heads, GRU) -- zero-wired means behavior-identical until gradients
 speak, and that includes independence from the hidden state at init;
-(2) widen_ckpt migrates old checkpoints losslessly; (3) the sequence
-engine steps on CPU, gives the driver heads gradient, and refuses to
-learn from zero-advantage own commands (the own-outcome credit rule);
-(4) trails round-trip bit-exact and cream stratifies by source;
-(5) attempt_weight pays nothing for cold-start failures (the aw=0.5
-free-credit hole, closed). CPU-only, no emulator.
+(2) widen_ckpt migrates old checkpoints losslessly; (3) the batched
+segment unroll is numerically identical to sequential forward() calls
+on a RANDOMIZED net (not just a zero-wired one); (4) the reactive
+forward gives exactly zero gradient to the GRU and to every head's
+memory columns -- compliance must not sculpt the memory; (5) the
+sequence engine steps, gives the driver heads gradient, refuses to
+learn from zero-advantage own commands, and STILL steps (entropy-only)
+when every CE is floor-gated -- the floor deadlock stays dead; (6)
+trails round-trip bit-exact (amask + t0 included) and cream stratifies
+by source; (7) attempt_weight pays nothing for cold-start failures.
+CPU-only, no emulator.
 """
 
 from __future__ import annotations
@@ -26,8 +31,9 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from ge.agent import (Net, SEQ_W, cmd_vec, drv_label, drv_stick,  # noqa: E402
-                      make_trail, neg_step_sequences, sample_windows,
+from ge.agent import (FLOORS, Net, SEQ_W, _unroll, cmd_vec,  # noqa: E402
+                      drv_label, drv_stick, make_segments, make_trail,
+                      neg_step_sequences, pick_trails,
                       train_step_sequences, widen_ckpt)
 from ge.bc import HEAD_SIZES, PolicyNet  # noqa: E402
 from ge.replay_store import (SRC_SELF, SRC_TEACHER, cream_trails,  # noqa: E402
@@ -37,6 +43,13 @@ from ge.scoring import attempt_score, attempt_weight  # noqa: E402
 
 def _x8(rng, n=2):
     return rng.integers(0, 256, (n, 96, 96, 8)).astype(np.uint8)
+
+
+def _randomize(net, seed=7):
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        for p in net.parameters():
+            p.copy_(torch.randn_like(p) * 0.1)
 
 
 def test_donor_preserved() -> None:
@@ -114,7 +127,8 @@ def test_label_maps() -> None:
     print("PASS label/stick inversion")
 
 
-def _mk_trail(rng, n, w_act, w_cmd, w_self, src, lab_src=None):
+def _mk_trail(rng, n, w_act, w_cmd, w_self, src, lab_src=None,
+              t0=False):
     rows = []
     for t in range(n):
         lab = None
@@ -126,9 +140,63 @@ def _mk_trail(rng, n, w_act, w_cmd, w_self, src, lab_src=None):
                      cmd_vec(int(rng.integers(0, 25)), False, False),
                      [int(rng.integers(0, HEAD_SIZES.get(h, 2)))
                       for h in ("stick", "A", "B", "Z", "Start", "C")],
-                     lab, ls])
-    t = make_trail(rows, w_act, w_cmd, w_self, src)
-    return t
+                     lab, ls, int(t % 7 != 0)])
+    return make_trail(rows, w_act, w_cmd, w_self, src, t0=t0)
+
+
+def test_unroll_matches_forward() -> None:
+    """The batched segment unroll (one conv pass + GRUCell chain) is
+    the training engine's whole forward; it must equal L sequential
+    net() calls exactly, on a RANDOMIZED net where the memory columns
+    are live."""
+
+    net = Net()
+    _randomize(net)
+    rng = np.random.default_rng(6)
+    trail = _mk_trail(rng, 20, 1.0, 1.0, 0.0, SRC_TEACHER,
+                      lab_src=SRC_TEACHER, t0=True)
+    L = 12
+    wins = [(trail, 3, 8)]
+    with torch.no_grad():
+        out, ct = _unroll(net, wins, L, torch.device("cpu"), True)
+        h = None
+        seq_logits = {k: [] for k in out}
+        for t in range(L):
+            x = torch.from_numpy(trail[0][3 + t][None]) \
+                .permute(0, 3, 1, 2).float()
+            c = torch.from_numpy(trail[1][3 + t][None]).float()
+            o, h = net(x, c, h, drive=True)
+            for k in o:
+                seq_logits[k].append(o[k])
+    for k in out:
+        want = torch.cat(seq_logits[k], dim=0)
+        assert torch.allclose(out[k], want, atol=1e-4), k
+    print("PASS batched unroll == sequential forward (live memory)")
+
+
+def test_reactive_isolates_memory() -> None:
+    """The compliance path must give ZERO gradient to the GRU and to
+    every head's memory columns -- shuffled one-step batches were
+    training a reset-every-sample memory at the stack's highest
+    cadence (the audited regression)."""
+
+    net = Net()
+    _randomize(net)
+    rng = np.random.default_rng(8)
+    x = torch.from_numpy(_x8(rng)).permute(0, 3, 1, 2).float()
+    c = torch.from_numpy(np.stack(
+        [cmd_vec(14, True, False), cmd_vec(5, False, False)])).float()
+    out, h2 = net(x, c, reactive=True)
+    assert float(h2.abs().sum()) == 0.0
+    loss = out["stick"].sum() + out["A"].sum()
+    loss.backward()
+    for name, p in net.gru.named_parameters():
+        assert p.grad is None or float(p.grad.abs().sum()) == 0.0, name
+    for name, hd in net.heads.items():
+        g = hd.weight.grad
+        if g is not None:
+            assert float(g[:, 512:].abs().sum()) == 0.0, name
+    print("PASS reactive forward: zero gradient to memory")
 
 
 def test_sequence_engine() -> None:
@@ -137,49 +205,80 @@ def test_sequence_engine() -> None:
     net = Net()
     optim = torch.optim.Adam(net.parameters(), lr=1e-4)
     trails = [_mk_trail(rng, 40, 1.5, 1.5, 0.0, SRC_TEACHER,
-                        lab_src=SRC_TEACHER) for _ in range(3)]
+                        lab_src=SRC_TEACHER, t0=(k == 0))
+              for k in range(3)]
     g: dict = {}
-    wins = sample_windows(trails, 6, rng)
-    assert wins and all(t[0][s:s + SEQ_W].shape[0] == SEQ_W
-                        for t, s in wins)
+    picks = pick_trails(trails, 4, rng)
+    wins, L = make_segments(picks, rng)
+    assert wins and L >= SEQ_W
+    assert all(t[0][s:s + L].shape[0] == L for t, s, _ in wins)
     before = {k: v.clone() for k, v in net.named_parameters()
               if k.startswith("driver")}
-    st = train_step_sequences(net, optim, wins, torch.device("cpu"), g)
+    st = train_step_sequences(net, optim, wins, L,
+                              torch.device("cpu"), g)
     assert st.get("stepped"), st
     assert st["lab_n"] > 0
     moved = any(not torch.allclose(before[k], dict(
         net.named_parameters())[k]) for k in before)
-    assert moved, "driver heads got no gradient from labeled windows"
+    assert moved, "driver heads got no gradient from labeled segments"
     # ZERO-ADVANTAGE OWN COMMANDS TEACH NOTHING: a self trail with
-    # w_self=0 and w_act=0 must not step at all
+    # w_self=0 and w_act=0 must not step at all (entropies healthy)
     lazy = [_mk_trail(rng, 40, 0.0, 0.0, 0.0, SRC_SELF,
                       lab_src=SRC_SELF)]
-    st2 = train_step_sequences(net, optim,
-                               sample_windows(lazy, 4, rng),
+    wins2, L2 = make_segments(pick_trails(lazy, 4, rng), rng)
+    st2 = train_step_sequences(net, optim, wins2, L2,
                                torch.device("cpu"), {})
     assert not st2.get("stepped"), "zero-advantage self data trained"
-    neg = [_mk_trail(rng, 32, 1.0, 0.0, 0.0, SRC_TEACHER)]
-    assert neg_step_sequences(net, optim,
-                              sample_windows(neg, 3, rng),
+    neg = [_mk_trail(rng, 64, 1.0, 0.0, 0.0, SRC_TEACHER)]
+    wins3, L3 = make_segments(pick_trails(neg, 3, rng), rng,
+                              seg_len=64)
+    assert neg_step_sequences(net, optim, wins3, L3,
                               torch.device("cpu"), {})
     print("PASS sequence engine: steps, driver grads, zero-adv silence")
+
+
+def test_entropy_recovery() -> None:
+    """THE FLOOR DEADLOCK STAYS DEAD (third occurrence, audit
+    2026-08-18): with every head's entropy gauge under its floor,
+    every CE is gated -- but the entropy bonus must STILL step, or
+    nothing can ever lift a head back over its gate."""
+
+    torch.manual_seed(9)
+    rng = np.random.default_rng(9)
+    net = Net()
+    optim = torch.optim.Adam(net.parameters(), lr=1e-4)
+    trails = [_mk_trail(rng, 40, 1.5, 1.5, 0.0, SRC_TEACHER,
+                        lab_src=SRC_TEACHER, t0=True)]
+    g = {name: [0.0] * 50 for name in FLOORS}   # gauges pinned under
+    # every floor: the deadlock state, reproduced
+    wins, L = make_segments(pick_trails(trails, 3, rng), rng)
+    before = {k: v.clone() for k, v in net.named_parameters()}
+    st = train_step_sequences(net, optim, wins, L,
+                              torch.device("cpu"), g)
+    assert st.get("stepped"), "deadlock: no step with valid data"
+    moved = any(not torch.allclose(before[k], v)
+                for k, v in net.named_parameters())
+    assert moved, "recovery step changed nothing"
+    print("PASS entropy recovery: floors cannot deadlock the engine")
 
 
 def test_trails_round_trip() -> None:
     rng = np.random.default_rng(5)
     trails = [_mk_trail(rng, 20, 1.0, 1.5, 0.5, SRC_TEACHER,
-                        lab_src=SRC_TEACHER),
+                        lab_src=SRC_TEACHER, t0=True),
               _mk_trail(rng, 24, 2.0, 0.0, 2.0, SRC_SELF,
                         lab_src=SRC_SELF)]
+    assert trails[0][5].min() == 0    # amask carries the stand rows
     with tempfile.TemporaryDirectory() as td:
         path = Path(td) / "t.npz"
         assert save_trails(path, trails) == 2
         back = load_trails(path)
         assert len(back) == 2
         for a, b in zip(trails, back):
-            for k in range(5):
+            for k in range(6):
                 assert np.array_equal(a[k], b[k]), k
-            assert a[5:] == b[5:]
+            assert a[6:] == b[6:]
+        assert back[0][10] and not back[1][10]   # t0 survives
         assert load_trails(Path(td) / "missing.npz") == []
     big = [_mk_trail(rng, 20, float(w), 1.0, 0.0, SRC_TEACHER)
            for w in (1, 5, 3)] \
@@ -187,7 +286,7 @@ def test_trails_round_trip() -> None:
            for w in (2, 4)]
     kept = cream_trails(big, 60)
     assert trail_rows(kept) <= 60
-    assert any(int(t[8]) == SRC_SELF for t in kept), \
+    assert any(int(t[9]) == SRC_SELF for t in kept), \
         "stratification lost the self trails"
     print("PASS trails round-trip and stratified cream")
 
@@ -214,7 +313,10 @@ if __name__ == "__main__":
     test_donor_preserved()
     test_widen_ckpt()
     test_label_maps()
+    test_unroll_matches_forward()
+    test_reactive_isolates_memory()
     test_sequence_engine()
+    test_entropy_recovery()
     test_trails_round_trip()
     test_attempt_weight_cold_start()
     print("ALL PASS test_ge_agent_net")

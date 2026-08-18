@@ -1,4 +1,4 @@
-"""Persistent experience: replay rows that survive the process.
+"""Persistent experience: replay trails that survive the process.
 
 Before this module, every replay buffer was a Python list that died
 with the process: star_replay's own docstring promised "the star is
@@ -7,11 +7,32 @@ from an empty buffer -- 20 hours of drilling left nothing durable but
 weights under active interference. Experience is the data of learning;
 an agent that discards it re-buys it with compute.
 
-Row schemas (both stored as one compressed npz per buffer, atomically):
-  action rows: (obs uint8 [96,96,5], cmd float32 [11], act ints [6], w)
-  driver rows: (obs uint8 [96,96,5], cmd float32 [11], lab ints [3], w)
-The act/lab column width is whatever the caller passed; load returns
-rows in the exact tuple shape the training engine already consumes.
+A TRAIL (v3) is an ORDERED slice of one leg's decisions -- the unit a
+recurrent student trains on (burn-in + BPTT over real sequences),
+which flat shuffled rows cannot provide (owner's audit, 2026-08-18).
+Tuple, positional:
+  0 obs    uint8 [T,96,96,8]
+  1 cmd    f32   [T,11]
+  2 act    int16 [T,6]
+  3 lab    int16 [T,3]   (-1 = no driver label at this step)
+  4 lab_src int8 [T]     (-1 none, 0 teacher, 1 dagger, 2 self)
+  5 amask  int8  [T]     (1 = the action is a training target; 0 =
+                          scaffold stand-and-look, kept ONLY for
+                          temporal continuity -- the recurrent student
+                          must see time unbroken, but must not learn
+                          to stand; audit 2026-08-18)
+  6 w_act  f32           (attempt-advantage weight on actions)
+  7 w_cmd  f32           (teacher/DAgger label weight)
+  8 w_self f32           (own-command label weight, pure advantage)
+  9 src    uint8         (leg mode: teacher / dagger / self)
+  10 t0    bool          (row 0 IS the leg's first decision: h=0 is
+                          TRUE there and a lie everywhere else -- the
+                          sequence engine burns in longer when t0 is
+                          False; audit 2026-08-18)
+Ragged persistence: arrays concatenated over trails + a ptr index.
+v2 files (no amask/t0) load with amask=1, t0=False. v1 flat-row files
+fail the key check and load as empty -- their driver labels carried
+the pre-cure 1.7 s skew and cream destroyed their ordering.
 """
 
 from __future__ import annotations
@@ -20,51 +41,6 @@ import os
 from pathlib import Path
 
 import numpy as np
-
-
-def save_rows(path: Path, rows: list[tuple]) -> int:
-    """Serialize (obs, cmd, act, w) tuples; atomic replace on Windows."""
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if not rows:
-        return 0
-    obs = np.stack([np.asarray(r[0], dtype=np.uint8) for r in rows])
-    cmd = np.stack([np.asarray(r[1], dtype=np.float32) for r in rows])
-    act = np.asarray([list(r[2]) for r in rows], dtype=np.int16)
-    w = np.asarray([float(r[3]) for r in rows], dtype=np.float32)
-    tmp = path.with_suffix(".tmp.npz")
-    np.savez_compressed(tmp, obs=obs, cmd=cmd, act=act, w=w)
-    os.replace(tmp, path)
-    return len(rows)
-
-
-def load_rows(path: Path) -> list[tuple]:
-    """Inverse of save_rows; a missing or corrupt file is an empty
-    buffer, never a crash -- persistence must not be able to kill a
-    run that could otherwise learn."""
-
-    if not path.exists():
-        return []
-    try:
-        blob = np.load(path)
-        obs, cmd = blob["obs"], blob["cmd"]
-        act, w = blob["act"], blob["w"]
-        return [(obs[k], cmd[k], [int(v) for v in act[k]], float(w[k]))
-                for k in range(len(w))]
-    except Exception:
-        return []
-
-
-# -- v2: TRAILS -------------------------------------------------------
-# A trail is an ORDERED slice of one leg's decisions -- the unit a
-# recurrent student trains on (burn-in + BPTT window), which flat
-# shuffled rows cannot provide (owner's audit, 2026-08-18). Tuple:
-#   (obs  uint8 [T,96,96,8],   cmd  f32 [T,11],   act int16 [T,6],
-#    lab  int16 [T,3] (-1 = no label),   lab_src int8 [T] (-1 none,
-#    0 teacher, 1 dagger, 2 self),
-#    w_act f32,   w_cmd f32 (teacher/dagger labels),
-#    w_self f32 (own-command labels),   src uint8 (leg mode))
-# Ragged persistence: arrays concatenated over trails + a ptr index.
 
 SRC_TEACHER, SRC_DAGGER, SRC_SELF = 0, 1, 2
 
@@ -84,29 +60,38 @@ def save_trails(path: Path, trails: list[tuple]) -> int:
         act=np.concatenate([t[2] for t in trails]),
         lab=np.concatenate([t[3] for t in trails]),
         lab_src=np.concatenate([t[4] for t in trails]),
-        w_act=np.asarray([t[5] for t in trails], dtype=np.float32),
-        w_cmd=np.asarray([t[6] for t in trails], dtype=np.float32),
-        w_self=np.asarray([t[7] for t in trails], dtype=np.float32),
-        src=np.asarray([t[8] for t in trails], dtype=np.uint8))
+        amask=np.concatenate([t[5] for t in trails]),
+        w_act=np.asarray([t[6] for t in trails], dtype=np.float32),
+        w_cmd=np.asarray([t[7] for t in trails], dtype=np.float32),
+        w_self=np.asarray([t[8] for t in trails], dtype=np.float32),
+        src=np.asarray([t[9] for t in trails], dtype=np.uint8),
+        t0=np.asarray([t[10] for t in trails], dtype=np.uint8))
     os.replace(tmp, path)
     return len(trails)
 
 
 def load_trails(path: Path) -> list[tuple]:
-    """Missing/corrupt/old-format file -> empty, never a crash."""
+    """Missing/corrupt/old-format file -> empty, never a crash. v2
+    files (no amask/t0) load with amask=1, t0=False."""
 
     if not path.exists():
         return []
     try:
         z = np.load(path)
         ptr = z["ptr"]
+        n_rows = int(ptr[-1])
+        amask = (z["amask"] if "amask" in z.files
+                 else np.ones(n_rows, dtype=np.int8))
+        t0 = (z["t0"] if "t0" in z.files
+              else np.zeros(len(ptr) - 1, dtype=np.uint8))
         out = []
         for k in range(len(ptr) - 1):
             a, b = int(ptr[k]), int(ptr[k + 1])
             out.append((z["obs"][a:b], z["cmd"][a:b], z["act"][a:b],
-                        z["lab"][a:b], z["lab_src"][a:b],
+                        z["lab"][a:b], z["lab_src"][a:b], amask[a:b],
                         float(z["w_act"][k]), float(z["w_cmd"][k]),
-                        float(z["w_self"][k]), int(z["src"][k])))
+                        float(z["w_self"][k]), int(z["src"][k]),
+                        bool(t0[k])))
         return out
     except Exception:
         return []
@@ -129,10 +114,10 @@ def cream_trails(trails: list[tuple], keep_rows: int,
     quota = quota or {SRC_TEACHER: 0.6, SRC_DAGGER: 0.2, SRC_SELF: 0.2}
 
     def worth(t):
-        return max(float(t[5]), float(t[6]), float(t[7]))
+        return max(float(t[6]), float(t[7]), float(t[8]))
     by_src: dict = {}
     for t in trails:
-        by_src.setdefault(int(t[8]), []).append(t)
+        by_src.setdefault(int(t[9]), []).append(t)
     for rows in by_src.values():
         rows.sort(key=worth, reverse=True)
     # quota-weighted round-robin, best-first within each source: a
@@ -166,31 +151,3 @@ def cream_trails(trails: list[tuple], keep_rows: int,
         if not progressed:
             break
     return kept
-
-
-def widen_rows(rows: list[tuple], channels: int = 8) -> list[tuple]:
-    """Migrate 5-channel-era rows to the widened observation: the
-    three past-view channels are filled with the row's own gray (a
-    standing-still assumption -- the honest default when history was
-    never recorded). New-format rows pass through untouched."""
-
-    out = []
-    for (o, c, a, w) in rows:
-        if o.shape[2] < channels:
-            g = o[:, :, :3].mean(axis=2, keepdims=True).astype(o.dtype)
-            o = np.concatenate([o] + [g] * (channels - o.shape[2]),
-                               axis=2)
-        out.append((o, c, a, w))
-    return out
-
-
-def cream(rows: list[tuple], keep: int) -> list[tuple]:
-    """The rows worth carrying across runs: highest advantage first,
-    recency breaking ties -- the frontier's best trails, not the
-    average wander."""
-
-    if len(rows) <= keep:
-        return list(rows)
-    order = sorted(range(len(rows)),
-                   key=lambda k: (float(rows[k][3]), k), reverse=True)
-    return [rows[k] for k in sorted(order[:keep])]

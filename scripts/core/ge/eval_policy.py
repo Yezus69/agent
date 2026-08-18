@@ -84,6 +84,10 @@ def main(argv: list[str]) -> int:
     device = None
     if checkpoint:
         import torch
+        torch.manual_seed(seed)   # a sampled policy is part of the
+        # measurement: an unseeded eval cannot be reproduced, so two
+        # runs of the same checkpoint were two different experiments
+        # (audit 2026-08-18)
         device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         blob = torch.load(checkpoint, map_location=device, weights_only=False)
         sd = blob.get("model", blob)
@@ -146,6 +150,7 @@ def main(argv: list[str]) -> int:
               for _ in range(n_envs)]
     playing = [False] * n_envs
     played = [0] * n_envs
+    was_alive = [True] * n_envs
     series: list[list[dict]] = [[] for _ in range(n_envs)]
     frame_dirs = []
     for i in range(n_envs):
@@ -256,6 +261,28 @@ def main(argv: list[str]) -> int:
             results = pool.step(controls)
             telem = tap.drain()
             for i, result in enumerate(results):
+                if getattr(result, "restarted", False):
+                    # a crashed emulator comes back as a FRESH BOOT:
+                    # the reset script must run again, memory and
+                    # command state are meaningless, and the break
+                    # must be visible to the scorer -- the old loop
+                    # kept scoring a rebooting console as gameplay
+                    # (audit 2026-08-18)
+                    log(f"e{i}: process restarted - rebooting")
+                    playing[i] = False
+                    scripts[i].reset()
+                    last_obs[i] = None
+                    motion[i] = None
+                    past[i].clear()
+                    cmd_state[i] = [0, 0, 0, -999]
+                    if hid is not None:
+                        hid[i] = 0.0
+                    if series[i]:
+                        series[i].append({"t": played[i], "pos": None,
+                                          "scene": None,
+                                          "alive": False,
+                                          "counter": None})
+                    continue
                 has_frame = (result.loss_mask == 1.0
                              and result.pixels is not None)
                 parsed = telem.get(i)
@@ -273,13 +300,39 @@ def main(argv: list[str]) -> int:
                 if not playing[i]:
                     if scripts[i].done and not scripts[i].failed:
                         playing[i] = True
+                        was_alive[i] = True
+                        cmd_state[i] = [0, 0, 0, -999]
                         if hid is not None:
                             hid[i] = 0.0   # the world starts here
+                        if net is not None:
+                            # a fresh leg has no filmstrip history
+                            # and no motion -- the live loop's settle
+                            # semantics, mirrored
+                            g0 = gray96(new96)
+                            past[i].clear()
+                            past[i].extend([g0, g0.copy(), g0.copy()])
+                            motion[i] = NO_MOTION.copy()
                         log(f"e{i}: in world after "
                             f"{scripts[i].report()['ticks']} decisions")
                     elif scripts[i].failed:
                         scripts[i].reset()
                     continue
+                if was_alive[i] and not states[i].alive:
+                    # death -> respawn is a TELEPORT: the live agent
+                    # never carries hidden state across one (legs
+                    # restart on death, restores zero h), so the eval
+                    # must not either -- the old loop walked a stale
+                    # memory and a stale command through the respawn
+                    # (audit 2026-08-18)
+                    cmd_state[i] = [0, 0, 0, -999]
+                    if hid is not None:
+                        hid[i] = 0.0
+                    if net is not None:
+                        motion[i] = NO_MOTION.copy()
+                        g0 = gray96(new96)
+                        past[i].clear()
+                        past[i].extend([g0, g0.copy(), g0.copy()])
+                was_alive[i] = bool(states[i].alive)
                 if played[i] < ticks:
                     played[i] += 1
                     if video:
@@ -294,6 +347,9 @@ def main(argv: list[str]) -> int:
                         "scene": ([int(v) for v in state.scene]
                                   if state.valid else None),
                         "alive": bool(state.alive),
+                        "counter": (int(state.counters[0])
+                                    if state.valid and state.counters
+                                    else None),
                     })
             if all(playing) and all(played[i] >= ticks
                                     for i in range(n_envs)):
@@ -310,20 +366,58 @@ def main(argv: list[str]) -> int:
         if not pts:
             rows.append({"env": i, "reached_world": False})
             continue
-        first = np.array(pts[0]["pos"])
-        disp = [float(np.linalg.norm(np.array(r["pos"]) - first))
-                for r in pts]
+        # displacement is scored WITHIN alive, same-scene segments: a
+        # death respawn, a menu, a process restart, or a scene warp
+        # is a TELEPORT, and the old single-reference metric paid it
+        # as travel -- dying off a cliff could out-score walking
+        # (audit 2026-08-18). Cross-scene progress is what
+        # scenes_visited and counter_gain are for.
+        segs: list[list] = []
+        cur: list = []
+        prev = None
+        for r in series[i]:
+            if r["pos"] is None or not r["alive"]:
+                if cur:
+                    segs.append(cur)
+                cur, prev = [], None
+                continue
+            if prev is not None and r["scene"] != prev["scene"]:
+                segs.append(cur)
+                cur = []
+            cur.append(r)
+            prev = r
+        if cur:
+            segs.append(cur)
+        max_disp, final_disp, path_len = 0.0, 0.0, 0.0
+        for sg in segs:
+            first = np.array(sg[0]["pos"])
+            d = [float(np.linalg.norm(np.array(r["pos"]) - first))
+                 for r in sg]
+            max_disp = max(max_disp, max(d))
+            final_disp = d[-1]
+            if len(d) > 1:
+                path_len += float(np.sum(np.abs(np.diff(d))))
         scenes = []
         for r in pts:
             key = "-".join(str(v) for v in (r["scene"] or []))
             if key and (not scenes or scenes[-1] != key):
                 scenes.append(key)
+        counters = [r["counter"] for r in series[i]
+                    if r.get("counter") is not None]
+        alt = [r["pos"][1] for r in series[i]
+               if r["pos"] is not None and r["alive"]]
         rows.append({
             "env": i, "reached_world": True, "decisions": len(pts),
-            "max_displacement": round(max(disp), 1),
-            "final_displacement": round(disp[-1], 1),
-            "path_length": round(float(np.sum(np.abs(np.diff(disp)))), 1),
+            "max_displacement": round(max_disp, 1),
+            "final_displacement": round(final_disp, 1),
+            "path_length": round(path_len, 1),
             "scenes_visited": scenes,
+            # the bar's own numbers: the star counter and course
+            # altitude were invisible to the instrument built to
+            # measure exactly them (audit 2026-08-18)
+            "counter_gain": (int(max(counters) - counters[0])
+                             if counters else 0),
+            "max_altitude": round(max(alt), 1) if alt else None,
             "deaths": sum(1 for a, b in zip(pts, pts[1:])
                           if a["alive"] and not b["alive"]),
             **({"self_cmds": self_cmds[i]} if net is not None else {}),
@@ -348,12 +442,23 @@ def main(argv: list[str]) -> int:
             if r.get("reached_world")
             and len(set(r["scenes_visited"])) > 1)
             / max(1, sum(1 for r in rows if r.get("reached_world"))), 3)),
+        "counter_gain_total": sum(r.get("counter_gain", 0)
+                                  for r in rows),
+        "deaths_total": sum(r.get("deaths", 0) for r in rows),
+        "median_max_altitude": (round(float(np.median(
+            [r["max_altitude"] for r in rows
+             if r.get("max_altitude") is not None])), 1)
+            if any(r.get("max_altitude") is not None for r in rows)
+            else None),
         "rows": rows,
         "disclosure": ("fresh boots, pixels-only policy input; commands "
                        "self-generated by the checkpoint's driver heads"
                        if net is not None else
                        "fresh boots, pixels-only policy input")
-                      + "; telemetry used evaluator-side for scoring only",
+                      + "; telemetry used evaluator-side for scoring "
+                        "only; displacement scored within alive "
+                        "same-scene segments (metric v2, 2026-08-18 -- "
+                        "not comparable to earlier eval.json numbers)",
     }
     (out / "eval.json").write_text(json.dumps(report, indent=1),
                                    encoding="ascii")

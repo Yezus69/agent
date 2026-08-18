@@ -198,11 +198,24 @@ class Net(nn.Module):
         return F.silu(self.fc1(torch.cat([z, self.cmd(cmd)], dim=1)))
 
     def forward(self, x: torch.Tensor, cmd: torch.Tensor,
-                h: torch.Tensor | None = None, drive: bool = False):
+                h: torch.Tensor | None = None, drive: bool = False,
+                reactive: bool = False):
         z = self.features(x, cmd)
-        if h is None:
-            h = z.new_zeros(z.shape[0], self.HID)
-        h2 = self.gru(z, h)
+        if reactive:
+            # REACTIVE PATH (compliance training): the GRU is not in
+            # the graph and every head reads zeros in its recurrent
+            # columns, so single-step shuffled batches give exactly
+            # ZERO gradient to the memory. The old path ran gru(z, 0)
+            # per sample -- the stack's highest-cadence loss training
+            # a reset-every-sample memory against the sequence
+            # engine's long-horizon objective (audit 2026-08-18:
+            # head memory-column grad 2.37, GRU grad 0.0117 after a
+            # single compliance update, both measured).
+            h2 = z.new_zeros(z.shape[0], self.HID)
+        else:
+            if h is None:
+                h = z.new_zeros(z.shape[0], self.HID)
+            h2 = self.gru(z, h)
         zc = torch.cat([z, h2], dim=1)
         out = {}
         for n, hd in self.heads.items():
@@ -268,17 +281,32 @@ def widen_ckpt(sd: dict) -> dict:
 
 
 # -- sequence training: the recurrent student's whole engine ---------
-SEQ_W = 16       # BPTT window (1.6 s of decisions)
-SEQ_BURN = 8     # burn-in: hidden state forms, no loss
+SEQ_W = 16        # minimum trail length worth training on
+SEQ_BURN = 8      # burn-in at a TRUE leg start (h=0 is real there)
+SEQ_BURN_MID = 24  # burn-in mid-trail: h=0 is a lie there, and the
+# burn must rebuild a plausible hidden state before any loss applies
+SEG_LEN = 96      # exposure horizon per segment (9.6 s of decisions).
+# THE HORIZON CURE (audit 2026-08-18): the old engine trained on
+# 16-step windows whose hidden state started at ZERO at arbitrary
+# mid-leg points -- it could learn sub-second motion context, never
+# minute-scale task phase, and presenting h=0 everywhere actively
+# rewarded ignoring the memory. Segments now run 9.6 s of real,
+# stateful evolution with full BPTT; h=0 is presented only where it
+# is TRUE (a trail whose first row is the leg's first decision, the
+# t0 flag), and everywhere else a long burn-in rebuilds a plausible
+# state first. Act-time hidden state still runs a whole leg -- the
+# residual gap is bounded and known, not structural.
+SEQ_CAP = 600     # live rows kept per leg (60 s at 10 Hz -- a full
+# default leg, so attempt trails can genuinely start at leg start)
 FLOORS = {"stick": 0.25, "A": 0.08, "B": 0.08, "Z": 0.08, "C": 0.08,
           "go": 0.20, "jump": 0.08, "grab": 0.08}
 
 
 def make_trail(rows: list, w_act: float, w_cmd: float, w_self: float,
-               src: int) -> tuple:
-    """Ordered seq rows [obs, cmd, act, lab, lab_src] -> a trail (the
-    replay_store v2 unit). Copies into arrays, so later label writes
-    to the live seq do not mutate harvested history."""
+               src: int, t0: bool = False) -> tuple:
+    """Ordered seq rows [obs, cmd, act, lab, lab_src, a_ok] -> a trail
+    (the replay_store v3 unit). Copies into arrays, so later label
+    writes to the live seq do not mutate harvested history."""
 
     n = len(rows)
     obs = np.stack([r[0] for r in rows])
@@ -286,31 +314,49 @@ def make_trail(rows: list, w_act: float, w_cmd: float, w_self: float,
     act = np.asarray([r[2] for r in rows], dtype=np.int16)
     lab = np.full((n, 3), -1, dtype=np.int16)
     lsrc = np.full(n, -1, dtype=np.int8)
+    amask = np.asarray([r[5] for r in rows], dtype=np.int8)
     for t, r in enumerate(rows):
         if r[3] is not None:
             lab[t] = r[3]
             lsrc[t] = r[4]
-    return (obs, cmd, act, lab, lsrc, float(w_act), float(w_cmd),
-            float(w_self), int(src))
+    return (obs, cmd, act, lab, lsrc, amask, float(w_act),
+            float(w_cmd), float(w_self), int(src), bool(t0))
 
 
-def sample_windows(trails: list, k: int, rng) -> list:
-    """Worth-biased window draws: advantage and labels attract
-    training attention; every window is exactly SEQ_W steps."""
+def pick_trails(trails: list, k: int, rng) -> list:
+    """Worth-biased trail draws: advantage and labels attract
+    training attention."""
 
     pool = [t for t in trails if t[0].shape[0] >= SEQ_W]
     if not pool:
         return []
-    w = np.array([0.25 + t[5] + 0.5 * t[6] + t[7]
+    w = np.array([0.25 + t[6] + 0.5 * t[7] + t[8]
                   + (0.5 if (t[4] >= 0).any() else 0.0)
                   for t in pool], dtype=np.float64)
     w /= w.sum()
-    out = []
-    for _ in range(k):
-        t = pool[int(rng.choice(len(pool), p=w))]
-        s = int(rng.integers(0, t[0].shape[0] - SEQ_W + 1))
-        out.append((t, s))
-    return out
+    return [pool[int(rng.choice(len(pool), p=w))] for _ in range(k)]
+
+
+def make_segments(picks: list, rng, seg_len: int = SEG_LEN) -> tuple:
+    """Equal-length stateful segments from chosen trails. A segment
+    starts at row 0 (true h=0 when the trail's t0 flag says its first
+    row began the leg) or at a random offset with the longer mid-
+    trail burn-in. Returns (wins, L): wins = [(trail, start, burn)]."""
+
+    if not picks:
+        return [], 0
+    L = int(min(seg_len, min(t[0].shape[0] for t in picks)))
+    wins = []
+    for t in picks:
+        n = t[0].shape[0]
+        if n == L or (t[10] and rng.random() < 0.5):
+            s = 0
+        else:
+            s = int(rng.integers(0, n - L + 1))
+        burn = (SEQ_BURN if (s == 0 and t[10])
+                else min(SEQ_BURN_MID, L - 8))
+        wins.append((t, s, burn))
+    return wins, L
 
 
 def _gauge(g: dict, key: str, val: float) -> float:
@@ -320,139 +366,181 @@ def _gauge(g: dict, key: str, val: float) -> float:
     return float(np.mean(win))
 
 
-def _win_batch(wins: list, device):
-    obs = np.stack([t[0][s:s + SEQ_W] for t, s in wins])
-    cmd = np.stack([t[1][s:s + SEQ_W] for t, s in wins])
-    x = torch.from_numpy(obs).permute(0, 1, 4, 2, 3).float().to(device)
-    c = torch.from_numpy(cmd).float().to(device)
-    return x, c
+def _unroll(net, wins: list, L: int, device, drive: bool):
+    """Batched recurrent unroll: ONE conv pass over every frame of
+    every segment, then the GRUCell chain, then one head pass --
+    numerically identical to L sequential forward() calls and an
+    order of magnitude cheaper (the old engine's ~320 sequential
+    conv passes per training step were the 5-7 Hz wall's biggest
+    bill). Returns t-major flat logits [L*B, ...] per head plus the
+    t-major flat cmd [L*B, 11]."""
+
+    B = len(wins)
+    obs = np.stack([t[0][s:s + L] for t, s, _ in wins])
+    cmd = np.stack([t[1][s:s + L] for t, s, _ in wins])
+    n_ch = obs.shape[-1]
+    # uint8 crosses the bus, float32 is minted on the GPU: the other
+    # order was measured at 44 ms of pure copy per step (4x the bytes)
+    x = torch.from_numpy(obs).to(device) \
+        .permute(0, 1, 4, 2, 3).reshape(B * L, n_ch, 96, 96).float()
+    c = torch.from_numpy(cmd).float().to(device)          # [B, L, 11]
+    z = net.features(x, c.reshape(B * L, -1)).view(B, L, -1)
+    h = z.new_zeros(B, net.HID)
+    hs = []
+    for t in range(L):
+        h = net.gru(z[:, t], h)
+        hs.append(h)
+    hcat = torch.stack(hs, dim=0)                          # [L, B, H]
+    zc = torch.cat([z.transpose(0, 1), hcat], dim=2) \
+        .reshape(L * B, -1)
+    ct = c.transpose(0, 1).reshape(L * B, -1)
+    out = {}
+    for n, hd in net.heads.items():
+        o = hd(zc)
+        if n in net.skip:
+            o = o + net.skip[n](ct)
+        out[n] = o
+    if drive:
+        for n, hd in net.driver.items():
+            out["drv_" + n] = hd(zc)
+    return out, ct
 
 
-def _t_major(a: np.ndarray) -> np.ndarray:
-    """[B, T, ...] train-half -> [(T-BURN)*B, ...] in t-major order,
-    matching torch.cat over per-step outputs."""
+def _seg_cols(wins: list, L: int, device):
+    """Per-step columns of a segment batch, t-major flattened."""
 
-    tr = a[:, SEQ_BURN:]
-    return np.concatenate([tr[:, t] for t in range(tr.shape[1])])
+    def col(idx, dtype):
+        arr = np.stack([np.asarray(t[idx][s:s + L])
+                        for t, s, _ in wins]).astype(dtype)
+        ten = torch.from_numpy(arr).to(device)
+        return ten.transpose(0, 1).reshape(L * len(wins),
+                                           *ten.shape[2:])
+    burn = torch.tensor([b for _, _, b in wins], device=device)
+    m = (torch.arange(L, device=device)[None, :]
+         >= burn[:, None]).float()
+    mf = m.transpose(0, 1).reshape(-1)
+    return col, mf
 
 
-def train_step_sequences(net, optim, wins: list, device, g: dict,
-                         lr_clip: float = 5.0) -> dict:
-    """One optimizer step of the unified recurrent loss: advantage-
-    weighted action imitation on the window's train half + driver-
-    head CE at labeled steps (teacher/dagger at w_cmd, own commands
-    at w_self -- own-outcome credit), per-head entropy springs
-    throughout. Burn-in forms the hidden state; BPTT spans the
-    window."""
+def train_step_sequences(net, optim, wins: list, L: int, device,
+                         g: dict, clip: float = 5.0) -> dict:
+    """One optimizer step of the unified recurrent loss over stateful
+    segments: advantage-weighted action imitation (amask-gated: the
+    scaffold's stand-and-look rows keep time unbroken but teach
+    nothing) + driver-head CE at labeled steps (teacher/DAgger at
+    w_cmd, own commands at w_self -- zero advantage teaches zero),
+    per-head smoothed-CE + entropy springs throughout.
 
-    x, c = _win_batch(wins, device)
-    act = torch.from_numpy(_t_major(np.stack(
-        [t[2][s:s + SEQ_W] for t, s in wins])).astype(np.int64)) \
-        .to(device)
-    lab = torch.from_numpy(_t_major(np.stack(
-        [t[3][s:s + SEQ_W] for t, s in wins])).astype(np.int64)) \
-        .to(device)
-    lsrc = torch.from_numpy(_t_major(np.stack(
-        [t[4][s:s + SEQ_W] for t, s in wins])).astype(np.int64)) \
-        .to(device)
-    n_tr = SEQ_W - SEQ_BURN
-    w_act = np.array([t[5] for t, _ in wins], dtype=np.float32)
-    w_a = torch.from_numpy(np.tile(w_act, n_tr)).to(device)
-    w_c = torch.from_numpy(np.tile(
-        np.array([t[6] for t, _ in wins], dtype=np.float32),
-        n_tr)).to(device)
-    w_s = torch.from_numpy(np.tile(
-        np.array([t[7] for t, _ in wins], dtype=np.float32),
-        n_tr)).to(device)
-    h = None
-    outs = []
-    for t in range(SEQ_W):
-        o, h = net(x[:, t], c[:, t], h, drive=True)
-        if t >= SEQ_BURN:
-            outs.append(o)
+    Two paid-for guards live here. (1) THE ECHO DAMPER: the command
+    in force is part of the net's INPUT, and a persistent teacher's
+    label usually equals it -- echoing the input reaches low CE
+    without consulting pixels, and the closed self-drive loop turns
+    that echo into self-confirmation (the compliance trap one level
+    up; found 2026-08-18). Steps where the teacher CHANGED the
+    command weigh double, so the echo solution can never be
+    sufficient. (2) THE FLOOR DEADLOCK, third occurrence: if every
+    CE gates off while some head sits under its floor, the entropy
+    bonus STILL steps -- the old early return blocked the only force
+    that could lift a head back over its gate."""
 
-    def flat(name):
-        return torch.cat([o[name] for o in outs], dim=0)
-
+    B = len(wins)
+    out, ct = _unroll(net, wins, L, device, drive=True)
+    col, mf = _seg_cols(wins, L, device)
+    actf = col(2, np.int64)
+    labf = col(3, np.int64)
+    lsrcf = col(4, np.int64)
+    amf = col(5, np.float32)
+    w_a = torch.from_numpy(np.tile(np.array(
+        [t[6] for t, _, _ in wins], dtype=np.float32), L)).to(device)
+    w_c = torch.from_numpy(np.tile(np.array(
+        [t[7] for t, _, _ in wins], dtype=np.float32), L)).to(device)
+    w_s = torch.from_numpy(np.tile(np.array(
+        [t[8] for t, _, _ in wins], dtype=np.float32), L)).to(device)
     loss = None
-    ent_bonus = 0.0
+    ent_bonus = None
     stats: dict = {"lab_n": 0}
-    act_sum = float(w_a.sum().item())
+    aw = w_a * mf * amf
+    act_sum = float(aw.sum().item())
+    m_n = mf.sum().clamp(min=1.0)
     for hi, name in enumerate(HEAD_ORDER):
         if name == "Start":
             continue
-        lg = flat(name)
-        h_ent = torch.distributions.Categorical(
-            logits=lg).entropy().mean()
-        ent_bonus = ent_bonus + h_ent
+        lg = out[name]
+        h_ent = (torch.distributions.Categorical(logits=lg).entropy()
+                 * mf).sum() / m_n
+        ent_bonus = h_ent if ent_bonus is None else ent_bonus + h_ent
         stats["ent_" + name] = _gauge(g, name, float(h_ent.item()))
         if stats["ent_" + name] >= FLOORS[name] and act_sum >= 8.0:
-            ce = F.cross_entropy(lg, act[:, hi], reduction="none",
+            ce = F.cross_entropy(lg, actf[:, hi], reduction="none",
                                  label_smoothing=0.05)
-            term = (w_a * ce).sum() / max(act_sum, 64.0)
+            term = (aw * ce).sum() / max(act_sum, 64.0)
             loss = term if loss is None else loss + term
-    lm = lsrc >= 0
+    lm = (lsrcf >= 0) & (mf > 0)
     lab_n = int(lm.sum().item())
     stats["lab_n"] = lab_n
-    w_l = torch.where(lsrc == 2, w_s, w_c)
-    for col, name in enumerate(("go", "jump", "grab")):
-        lg = flat("drv_" + name)
-        h_ent = torch.distributions.Categorical(
-            logits=lg).entropy().mean()
+    w_l = torch.where(lsrcf == 2, w_s, w_c)   # 2 = SRC_SELF
+    # the command in force at each step, read from the input itself
+    prev = {"go": ct[:, :9].argmax(dim=1),
+            "jump": (ct[:, 9] > 0.5).long(),
+            "grab": (ct[:, 10] > 0.5).long()}
+    for ci, name in enumerate(("go", "jump", "grab")):
+        lg = out["drv_" + name]
+        h_ent = (torch.distributions.Categorical(logits=lg).entropy()
+                 * mf).sum() / m_n
         ent_bonus = ent_bonus + h_ent
         stats["ent_" + name] = _gauge(g, name, float(h_ent.item()))
         if lab_n and stats["ent_" + name] >= FLOORS[name]:
-            wl = w_l[lm]
+            tgt = labf[lm][:, ci]
+            wl = w_l[lm] * (1.0 + (tgt != prev[name][lm]).float())
             if float(wl.sum().item()) < 0.5:
                 continue      # zero-advantage self labels: silence
-            ce = F.cross_entropy(lg[lm], lab[lm][:, col],
-                                 reduction="none",
+            ce = F.cross_entropy(lg[lm], tgt, reduction="none",
                                  label_smoothing=0.05)
             scale = 1.0 if name == "go" else 0.5
             term = scale * (wl * ce).sum() / wl.sum().clamp(min=16.0)
             loss = term if loss is None else loss + term
     if loss is None:
-        return stats
+        if all(stats.get("ent_" + n, 9.9) >= FLOORS[n]
+               for n in FLOORS):
+            return stats      # nothing to teach, nothing to recover
+        loss = ent_bonus.new_zeros(())   # entropy-only recovery step
     loss = loss - 0.01 * ent_bonus
     optim.zero_grad()
     loss.backward()
-    nn.utils.clip_grad_norm_(net.parameters(), lr_clip)
+    nn.utils.clip_grad_norm_(net.parameters(), clip)
     optim.step()
     stats["stepped"] = True
     stats["loss"] = float(loss.item())
     return stats
 
 
-def neg_step_sequences(net, optim, wins: list, device, g: dict) -> bool:
-    """Guarded unlikelihood on pre-death windows: push down only what
-    the policy would still repeat (floor at half-uniform), entropy
-    bonus keeps the springs honest."""
+def neg_step_sequences(net, optim, wins: list, L: int, device,
+                       g: dict) -> bool:
+    """Guarded unlikelihood on pre-death segments: push down only
+    what the policy would still repeat (floor at half-uniform),
+    scaffold rows amask-gated out, entropy bonus keeps the springs
+    honest."""
 
-    x, c = _win_batch(wins, device)
-    act = torch.from_numpy(_t_major(np.stack(
-        [t[2][s:s + SEQ_W] for t, s in wins])).astype(np.int64)) \
-        .to(device)
-    h = None
-    outs = []
-    for t in range(SEQ_W):
-        o, h = net(x[:, t], c[:, t], h)
-        if t >= SEQ_BURN:
-            outs.append(o)
+    out, _ = _unroll(net, wins, L, device, drive=False)
+    col, mf = _seg_cols(wins, L, device)
+    actf = col(2, np.int64)
+    sel_m = mf * col(5, np.float32)
+    m_n = mf.sum().clamp(min=1.0)
     loss = 0.0
     ent = 0.0
     for hi, name in enumerate(HEAD_ORDER):
         if name == "Start":
             continue
-        lg = torch.cat([o[name] for o in outs], dim=0)
+        lg = out[name]
         logp = F.log_softmax(lg, dim=-1)
-        taken = logp.gather(1, act[:, hi:hi + 1]).squeeze(1)
+        taken = logp.gather(1, actf[:, hi:hi + 1]).squeeze(1)
         size = HEAD_SIZES.get(name, 2)
         floor = float(np.log(max(0.5 / size, 0.05)))
-        mask = (taken > floor).float()
-        loss = loss + 0.3 * (taken * mask).sum() \
-            / mask.sum().clamp(min=1.0)
-        ent = ent + torch.distributions.Categorical(
-            logits=lg).entropy().mean()
+        sel = (taken > floor).float() * sel_m
+        loss = loss + 0.3 * (taken * sel).sum() \
+            / sel.sum().clamp(min=1.0)
+        ent = ent + (torch.distributions.Categorical(logits=lg)
+                     .entropy() * mf).sum() / m_n
     loss = loss - 0.01 * ent
     optim.zero_grad()
     loss.backward()
@@ -1492,12 +1580,17 @@ def servo_stick(box) -> int:
     return 1 + spec_index * 3 + 2    # max magnitude
 
 
-def box_mask(box, size: int = 96) -> np.ndarray:
-    mask = np.zeros((size, size, 1), dtype=np.uint8)
-    if box is not None:
-        x0, y0, x1, y1 = (int(max(0, min(size - 1, v * size))) for v in box)
-        mask[y0:y1 + 1, x0:x1 + 1] = 255
-    return mask
+NO_BOX = np.zeros((96, 96, 1), dtype=np.uint8)   # the intent-box
+# mask channel is RETIRED as a net input. At train time it correlated
+# with the GO answer wherever the verifier had the target boxed; at
+# fresh-boot eval it is structurally all-zero; and the shortcut
+# between those two facts produced high training success with no
+# autonomous competence TWICE (disease 7, and its regression when the
+# sequence rebuild kept teacher rows mask-lit -- audit 2026-08-18).
+# The channel stays in the observation for checkpoint-shape compat,
+# permanently zero everywhere: act, train, persisted replay (scrubbed
+# on load), eval. Boxes remain scaffolding (servo overrides, arrival
+# gates, film) -- they are no longer an input the student can lean on.
 
 
 def drive_view(frame: np.ndarray, strip: list) -> np.ndarray:
@@ -1981,9 +2074,13 @@ def main(argv: list[str]) -> int:
     # nothing; scaffolding steps in a successful trail are worth
     # imitating too.
     seq: list[list] = [[] for _ in range(n_envs)]   # ordered rows
-    # [obs8, cmd, act, lab|None, lab_src] -- labels are written
+    # [obs8, cmd, act, lab|None, lab_src, a_ok] -- labels are written
     # IN PLACE by the stamp join, so any harvested slice carries
     # its labels naturally
+    seq_t0 = [True] * n_envs      # row 0 of seq[i] IS the leg's first
+    # decision (true zero-hidden-state point); goes False the moment
+    # the cap trims history -- the sequence engine must never be told
+    # h=0 where it was not (audit 2026-08-18)
     # THE TRAINING ENGINE IS REPLAYED AND SUSTAINED. The old design
     # took ONE gradient step per fresh batch and discarded the data:
     # ~4 steps/minute on a 4M-param net at lr 5e-5 -- starvation by
@@ -2003,6 +2100,10 @@ def main(argv: list[str]) -> int:
     succ_replay: list[tuple] = load_trails(replay_dir / "succ.npz")
     star_replay: list[tuple] = load_trails(replay_dir / "star.npz")
     neg_replay: list[tuple] = load_trails(replay_dir / "neg.npz")
+    for _t in (*succ_replay, *star_replay, *neg_replay):
+        _t[0][:, :, :, 4] = 0    # the retired mask channel: rows
+        # persisted by any earlier run must not re-import the
+        # box-shortcut into training (audit 2026-08-18)
     labels_n = sum(int((t[4] >= 0).sum()) for t in succ_replay)
     if succ_replay or star_replay or neg_replay:
         log(f"replay loaded: succ={trail_rows(succ_replay)} rows, "
@@ -2011,10 +2112,14 @@ def main(argv: list[str]) -> int:
     elif (replay_dir / "succ.npz").exists():
         log("v1 replay on disk is not sequence-aware: starting fresh")
     comp_replay: list[tuple] = []   # (obs8, cmd, stick, jumpflag):
-    # THE BRIDGE -- every decision with a live command is a label;
-    # single-step at h=0 is sound: the recurrent columns start zero
-    # and h=0 gives them zero gradient, so compliance trains exactly
-    # the reactive pathway it always did
+    # THE BRIDGE -- every decision with a live command is a label,
+    # trained through the REACTIVE forward (no GRU in the graph, head
+    # memory-columns read zeros). The old h=0 claim of harmlessness
+    # was FALSE: gru(z, 0) is nonzero, so shuffled one-step batches
+    # were training a reset-every-sample memory at the stack's
+    # highest cadence, against the sequence engine (measured: head
+    # column grad 2.37, GRU grad 0.0117 per update -- audit
+    # 2026-08-18)
     comp_updates = 0
     comp_ent_window: list[float] = []
     gauges: dict = {}             # per-head entropy spring windows,
@@ -2131,7 +2236,9 @@ def main(argv: list[str]) -> int:
         # called it (time limit, death, or a mid-frame reject) -- the
         # old done-path clear let reject-restarts leak rows across legs
         attempt_trail[i] = seq[i][:]
+        att_t0 = seq_t0[i]
         seq[i] = []
+        seq_t0[i] = True
         with slots[i].lock:
             cmd_tally = collections.Counter(slots[i].cmds)
             slots[i].cmds = []
@@ -2174,11 +2281,12 @@ def main(argv: list[str]) -> int:
             # purely by advantage -- own-outcome credit at the
             # decision layer, the loop the audits demanded closed.
             has_lab = any(r[3] is not None for r in attempt_trail[i])
-            if (aw > 0.02 or has_lab)                     and len(attempt_trail[i]) >= SEQ_W:
-                trail = make_trail(attempt_trail[i][-400:], aw,
+            if (aw > 0.02 or has_lab) \
+                    and len(attempt_trail[i]) >= SEQ_W:
+                trail = make_trail(attempt_trail[i], aw,
                                    1.0 + min(aw, 1.5), min(aw, 2.5),
                                    SRC_SELF if was_self
-                                   else SRC_TEACHER)
+                                   else SRC_TEACHER, t0=att_t0)
                 succ_replay.append(trail)
                 while trail_rows(succ_replay) > 20000:
                     succ_replay.pop(0)
@@ -2538,11 +2646,9 @@ def main(argv: list[str]) -> int:
                     act_ctx[i] = (s_int, f_box, f_until, g_dir, g_at,
                                   j_left, b_left, f_dir, u_until, u_dir,
                                   c_stick)
-                    mask = box_mask(s_int.box if s_int is not None
-                                    and s_int.fresh() else None)
                     pg = past_gray[i]
                     act_input.append(np.concatenate(
-                        [obs[i], motion[i], mask,
+                        [obs[i], motion[i], NO_BOX,
                          pg[-1], pg[-2] if len(pg) > 1 else pg[-1],
                          pg[-3] if len(pg) > 2 else pg[-1]], axis=2))
                     act_cmd.append(cmd_vec(c_stick, j_left > 0, b_left > 0))
@@ -2736,6 +2842,7 @@ def main(argv: list[str]) -> int:
                     scripts[i].reset()
                     seg_actions[i] = []
                     seq[i] = []
+                    seq_t0[i] = True
                     hid[i] = 0.0
                     leg_parent[i] = -1
                     obs[i] = None
@@ -2814,22 +2921,26 @@ def main(argv: list[str]) -> int:
                     # rarest labels were the corrupt ones).
                     (o5c, cmd_row, act_row, own_c, stmp,
                      slab) = acts_taken[i]
-                    # scaffold stand-and-look rows teach the executor
-                    # to stand still; the deliberation pause is the
-                    # scaffold's job, not a skill to imitate
+                    # scaffold stand-and-look rows stay in the trail
+                    # -- a recurrent student must see time unbroken
+                    # (the old skip put invisible gaps in every
+                    # sequence the GRU trained on) -- but at amask 0:
+                    # the deliberation pause is the scaffold's job,
+                    # not a skill to imitate
                     is_stand = ((not own_c) and act_row[0] == 0
                                 and cmd_row[0] >= 0.5)
-                    if not is_stand:
-                        row_l = [o5c, cmd_row, act_row,
-                                 (list(slab) if slab else None),
-                                 (SRC_SELF if slab else -1)]
-                        if slab:
-                            row_l[0] = o5c.copy()
-                            row_l[0][:, :, 4] = 0   # mask-blind
-                            labels_n += 1
-                        seq[i].append(row_l)
-                        obs_ring[i].append((stmp, row_l))
-                    del seq[i][:-400]
+                    row_l = [o5c, cmd_row, act_row,
+                             (list(slab) if slab else None),
+                             (SRC_SELF if slab else -1),
+                             0 if is_stand else 1]
+                    if slab:
+                        labels_n += 1
+                    seq[i].append(row_l)
+                    obs_ring[i].append((stmp, row_l))
+                    if len(seq[i]) > SEQ_CAP:
+                        seq_t0[i] = False   # row 0 is no longer the
+                        # leg's first decision: h=0 is a lie here
+                        del seq[i][:-SEQ_CAP]
                 st = states[i]
                 # transits fade the screen: doors fade DARK, painting
                 # warps fade WHITE. Both are arrival evidence and
@@ -2885,7 +2996,8 @@ def main(argv: list[str]) -> int:
                     if len(seq[i]) >= SEQ_W:
                         succ_replay.append(make_trail(
                             seq[i][-120:], 4.0, 1.0, 1.0,
-                            SRC_SELF if self_leg[i] else SRC_TEACHER))
+                            SRC_SELF if self_leg[i] else SRC_TEACHER,
+                            t0=(seq_t0[i] and len(seq[i]) <= 120)))
                         while trail_rows(succ_replay) > 20000:
                             succ_replay.pop(0)
                     # THE STAR IS FOREVER: counter trails also enter a
@@ -2896,7 +3008,8 @@ def main(argv: list[str]) -> int:
                     if len(seq[i]) >= SEQ_W:
                         star_replay.append(make_trail(
                             seq[i][-120:], 4.0, 1.0, 1.0,
-                            SRC_SELF if self_leg[i] else SRC_TEACHER))
+                            SRC_SELF if self_leg[i] else SRC_TEACHER,
+                            t0=(seq_t0[i] and len(seq[i]) <= 120)))
                         while trail_rows(star_replay) > 3000:
                             star_replay.pop(0)
                     leg_bonus[i] += 2000.0
@@ -2929,15 +3042,19 @@ def main(argv: list[str]) -> int:
                         # wandering into new pixels scored highly;
                         # semantic progress must outrank novelty)
                         leg_bonus[i] += 400.0
-                        if not drill:
-                            if len(seq[i]) >= SEQ_W:
-                                succ_replay.append(make_trail(
-                                    seq[i][-60:], 1.0, 1.0, 1.0,
-                                    SRC_SELF if self_leg[i]
-                                    else SRC_TEACHER))
-                                while trail_rows(succ_replay) > 20000:
-                                    succ_replay.pop(0)
-                            seq[i] = []
+                        if not drill and len(seq[i]) >= SEQ_W:
+                            # harvest a COPY; the leg's sequence runs
+                            # on unbroken (the old clear snapped every
+                            # trail at the very moments -- transits --
+                            # the memory exists to carry across, while
+                            # act-time hidden state kept flowing)
+                            succ_replay.append(make_trail(
+                                seq[i][-60:], 1.0, 1.0, 1.0,
+                                SRC_SELF if self_leg[i]
+                                else SRC_TEACHER,
+                                t0=(seq_t0[i] and len(seq[i]) <= 60)))
+                            while trail_rows(succ_replay) > 20000:
+                                succ_replay.pop(0)
                         # BANK a scarce scene entry: savestate + the
                         # replayable segment from the leg's start anchor.
                         # One painting entry becomes a permanent start.
@@ -3120,7 +3237,8 @@ def main(argv: list[str]) -> int:
                             succ_replay.append(make_trail(
                                 seq[i][-60:], 1.5, 1.0, 1.0,
                                 SRC_SELF if self_leg[i]
-                                else SRC_TEACHER))
+                                else SRC_TEACHER,
+                                t0=(seq_t0[i] and len(seq[i]) <= 60)))
                             while trail_rows(succ_replay) > 20000:
                                 succ_replay.pop(0)
                         write_event(events, {"t": now_t, "env": i,
@@ -3252,15 +3370,14 @@ def main(argv: list[str]) -> int:
                         # scores the ATTEMPT (120/bank) and the whole
                         # trail is weighted at attempt end; legacy mode
                         # keeps the immediate harvest
-                        if not drill:
-                            if len(seq[i]) >= SEQ_W:
-                                succ_replay.append(make_trail(
-                                    seq[i][-60:], 1.0, 1.0, 1.0,
-                                    SRC_SELF if self_leg[i]
-                                    else SRC_TEACHER))
-                                while trail_rows(succ_replay) > 20000:
-                                    succ_replay.pop(0)
-                            seq[i] = []
+                        if not drill and len(seq[i]) >= SEQ_W:
+                            succ_replay.append(make_trail(
+                                seq[i][-60:], 1.0, 1.0, 1.0,
+                                SRC_SELF if self_leg[i]
+                                else SRC_TEACHER,
+                                t0=(seq_t0[i] and len(seq[i]) <= 60)))
+                            while trail_rows(succ_replay) > 20000:
+                                succ_replay.pop(0)
                         log(f"*** BANKED novel view as anchor "
                             f"a{a_new.anchor_id} (env {i}, scene "
                             f"{list(st.scene)}) ***")
@@ -3309,15 +3426,14 @@ def main(argv: list[str]) -> int:
                     leg_marks[i][cur_key] = credit   # the self-made map:
                     # the agent's own name for a place it verifiably
                     # reached, keyed by the view's cell
-                    if not drill:
-                        if len(seq[i]) >= SEQ_W:
-                            succ_replay.append(make_trail(
-                                seq[i][-60:], 1.0, 1.0, 1.0,
-                                SRC_SELF if self_leg[i]
-                                else SRC_TEACHER))
-                            while trail_rows(succ_replay) > 20000:
-                                succ_replay.pop(0)
-                        seq[i] = []
+                    if not drill and len(seq[i]) >= SEQ_W:
+                        succ_replay.append(make_trail(
+                            seq[i][-60:], 1.0, 1.0, 1.0,
+                            SRC_SELF if self_leg[i]
+                            else SRC_TEACHER,
+                            t0=(seq_t0[i] and len(seq[i]) <= 60)))
+                        while trail_rows(succ_replay) > 20000:
+                            succ_replay.pop(0)
                 if not states[i].alive:
                     deaths += 1
                     done = True
@@ -3330,9 +3446,14 @@ def main(argv: list[str]) -> int:
                              + (f" heading to '{d_tgt}'" if d_tgt else ""),
                              vec, st.scene)
                     if len(seq[i]) >= SEQ_W:
+                        # 64 pre-death rows (was 32): the segment
+                        # engine burns 24 mid-trail before loss, and
+                        # unlikelihood should see the approach, not
+                        # just the final second
                         neg_replay.append(make_trail(
-                            seq[i][-32:], 1.0, 0.0, 0.0,
-                            SRC_SELF if self_leg[i] else SRC_TEACHER))
+                            seq[i][-64:], 1.0, 0.0, 0.0,
+                            SRC_SELF if self_leg[i] else SRC_TEACHER,
+                            t0=(seq_t0[i] and len(seq[i]) <= 64)))
                         while trail_rows(neg_replay) > 4000:
                             neg_replay.pop(0)
                 elif leg_t[i] >= leg_len:
@@ -3405,9 +3526,10 @@ def main(argv: list[str]) -> int:
             # cadence and their guards. No KL to the babble donor
             # anywhere -- the floors are the brake.
             def _stack(rows):
+                # uint8 crosses the bus, float32 is minted on the GPU
                 x = torch.from_numpy(np.stack(
-                    [f[0] for f in rows])).permute(0, 3, 1, 2) \
-                    .float().to(device)
+                    [f[0] for f in rows])).to(device) \
+                    .permute(0, 3, 1, 2).float()
                 c = torch.from_numpy(np.stack(
                     [f[1] for f in rows])).float().to(device)
                 return x, c
@@ -3434,7 +3556,9 @@ def main(argv: list[str]) -> int:
                         [f[2] for f in rows], dtype=np.int64)).to(device)
                     jumps = torch.from_numpy(np.array(
                         [f[3] for f in rows], dtype=np.int64)).to(device)
-                    logits, _ = net(x, cmds)
+                    # REACTIVE forward: obedience is a stateless skill
+                    # and must not sculpt the memory (audit 2026-08-18)
+                    logits, _ = net(x, cmds, reactive=True)
                     loss = F.cross_entropy(logits["stick"], sticks)
                     jm = jumps >= 0
                     if bool(jm.any()):
@@ -3462,23 +3586,28 @@ def main(argv: list[str]) -> int:
             # (train_step_sequences). Replaces the flat succ/drv
             # blocks: a recurrent student cannot learn its memory
             # from shuffled single rows.
-            if iter_n % 2 == 1 and trail_rows(succ_replay) >= 1200:
-                wins = sample_windows(succ_replay, 18, rng)
+            # cadence 3: one segment step is 98 ms on the 4090
+            # (measured 2026-08-18, B=4 L=96, uint8-transfer path) --
+            # every-other-iteration would eat the 10 Hz pacer whole
+            if iter_n % 3 == 1 and trail_rows(succ_replay) >= 1200:
+                picks = pick_trails(succ_replay, 3, rng)
                 if star_replay:
                     # star trails ride every batch: permanent,
                     # never diluted away
-                    wins += sample_windows(star_replay, 6, rng)
+                    picks += pick_trails(star_replay, 1, rng)
+                wins, seg_l = make_segments(picks, rng)
                 if wins:
                     st_s = train_step_sequences(net, optim, wins,
-                                                device, gauges)
+                                                seg_l, device, gauges)
                     if st_s.get("stepped"):
                         updates += 1
                         losses.append(st_s.get("loss", 0.0))
                         del losses[:-200]
 
             if iter_n % 20 == 0 and trail_rows(neg_replay) >= 256:
-                wins = sample_windows(neg_replay, 8, rng)
-                if wins and neg_step_sequences(net, optim, wins,
+                wins, seg_l = make_segments(
+                    pick_trails(neg_replay, 4, rng), rng, seg_len=64)
+                if wins and neg_step_sequences(net, optim, wins, seg_l,
                                                device, gauges):
                     neg_updates += 1
 

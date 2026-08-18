@@ -391,7 +391,7 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-17 evening, after the architecture cure)
+## 6. STATE AT HANDOFF (2026-08-18, after the pre-flight audit cure)
 
 The owner's charge this session: ~20 h of training produced search
 that stores progress but an agent that learns almost nothing -- find
@@ -627,6 +627,74 @@ additions, all green, none run yet:
   transcript-rich teacher (stateless labels trade context for
   truthfulness); the historical archive census.
 
+### THE FIFTH ROUND: the pre-flight audit (2026-08-18 -- an outside
+### engineer graded the built system NO-GO before any compute was
+### spent; every claim verified against the code, five confirmed,
+### one more found by our own pass, all cured, all green, still no
+### run)
+- R-1 THE MASK SHORTCUT WAS BACK (disease 7's regression): the
+  sequence rebuild left TEACHER-labeled driver rows mask-lit; only
+  self rows were zeroed, and the training block no longer scrubbed
+  the channel. CURE, terminal this time: the intent-box mask channel
+  is RETIRED as a net input -- all-zero at act, train, and eval
+  (NO_BOX), persisted replay scrubbed on load. The channel stays in
+  the observation for checkpoint-shape compat only; boxes remain
+  scaffolding (servo, arrival gates, film). No code path can relight
+  it.
+- R-2 COMPLIANCE WAS TRAINING THE MEMORY IT CLAIMED NOT TO TOUCH:
+  net(x, cmd) ran gru(z, 0) per shuffled one-step sample and heads
+  read cat(z, h2) -- measured: head memory-column grad 2.37, GRU
+  grad 0.0117 after one update, at the stack's highest cadence,
+  against the sequence engine. CURE: the REACTIVE forward
+  (reactive=True) -- no GRU in the graph, memory columns read zeros,
+  gradient to memory exactly zero (golden-tested).
+- R-3 THE GRU TRAINED AT THE WRONG HORIZON: random 16-step windows
+  presenting h=0 at arbitrary mid-leg points (which actively rewards
+  IGNORING memory), 8-step burn-in, a 400-row live cap that meant NO
+  trail ever started at a leg start, and mid-leg harvests that
+  cleared seq -- snapping training sequences exactly at the transits
+  memory exists to carry across, while act-time h flowed on. CURE:
+  stateful 96-step segments with full BPTT; h=0 presented only where
+  it is TRUE (per-trail t0 flag; live cap raised to a full 600-row
+  leg and t0 tracked through every trim); 24-step burn-in mid-trail;
+  harvests copy without clearing; scaffold stand-rows kept for
+  temporal continuity at amask=0 (replay v3: amask + t0; v2 loads
+  with amask=1/t0=False; no real run has produced replay yet, so
+  nothing is lost). The engine now runs ONE batched conv pass + a
+  GRUCell chain, numerically identical to sequential forwards
+  (golden-tested) -- 98 ms/step on the 4090 at B=4 L=96 (uint8
+  crosses the bus, float32 minted on-GPU), cadence every 3rd
+  iteration. Residual, honestly: act-time h runs 600-900 decisions
+  vs 96-step training exposure over <=600-row trails -- reduced from
+  structural to bounded; watch long-leg behavior in the first smoke.
+- R-4 THE FLOOR DEADLOCK, THIRD OCCURRENCE: with every CE gated the
+  function returned BEFORE its entropy bonus -- zero optimizer step
+  on valid labeled data, reproduced. CURE: the springs step whenever
+  any head sits under its floor (entropy-only recovery step,
+  golden-tested). A gate that also blocks its own recovery force is
+  now a named disease class; audit any new gate against it.
+- R-5 THE EVALUATOR WAS UNTRUSTWORTHY: displacement paid death/menu/
+  warp teleports as travel (dying off a cliff could out-score
+  walking), the star counter and course altitude were absent from
+  the instrument built to measure exactly them, process restarts
+  were scored as gameplay, hidden state and command state walked
+  through deaths, and policy sampling was unseeded. CURE:
+  displacement within alive same-scene segments (METRIC V2 -- not
+  comparable to any earlier eval.json; every arm including babble/
+  bc-t6 must be RE-MEASURED under v2 before the entitlement
+  comparison), counter_gain + max_altitude per env and in summary,
+  restarted-process handling, h/cmd/filmstrip resets at death and
+  world entry mirroring live-loop semantics, torch.manual_seed.
+- R-6 (our pass, beyond the engineer's list) THE ECHO SHORTCUT IN
+  DRIVER DISTILLATION: the command in force is net INPUT, and a
+  persistent teacher's next label usually EQUALS it -- echoing the
+  input reaches low CE without ever consulting pixels, and the
+  closed self-drive loop turns that echo into self-confirmation (the
+  compliance trap one level up; same family as R-1 and disease 6).
+  CURE: driver-CE steps where the teacher CHANGED the command weigh
+  2x, so the echo solution can never be sufficient; DAgger stays the
+  structural backstop on self legs.
+
 ### What is NOT fixed (open, ranked)
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
    STEP echo 0/618, wrong boss belief self-correctable only by its
@@ -660,6 +728,8 @@ additions, all green, none run yet:
    `drv_updates`, `surv`, `comp_hot` in the 30 s heartbeat.
 2. THE ENTITLEMENT TEST against the run's policy-latest.pt vs
    babble and bc-t6 -- minutes. This number re-ranks everything.
+   ALL arms re-measured under eval metric v2 (R-5): the recorded
+   babble/bc numbers are v1 and no longer comparable.
 3. If self-drive shows ANY competence, iterate the loop: run,
    distill, eval -- the improvement-with-experience curve of the
    AGENT (not the archive) is the mission's own metric.
