@@ -1,0 +1,348 @@
+"""THE TEACHER: Gemma drives; the mind learns from what actually happens.
+
+run1's lesson, stated by the owner: the honest learner fed only its own
+random experience circles in place, while the one component that KNOWS
+this game sat idle. The GE line proved the drive channel live (L-32/33:
+screen-relative GO beats boxes, direction outlives geometry; L-37
+arrivals; a courtyard entry banked from the driver's own walk). What it
+never had was a student that could learn from consequences. The mind
+has that learner — and a world model does not care WHO acted: teacher-
+driven transitions carry executed actions and environment rewards into
+the same replay, the same model, the same critic; imagination then
+propagates star/scene/death values through states the teacher reached
+and the actor learns to go there for the RIGHT reason. Behavior cloning
+rides along only as a small auxiliary prior on teacher rows (the audit's
+allowance), never as the objective.
+
+Mechanics, all inherited from the paid-for GE machinery:
+  * one persistent ChatSession per driven env (slot-pinned KV cache,
+    L-34), reset on attempt boundaries with a lessons digest (L-35);
+  * the model BRIEFS ITSELF (plan_request -> its own route plan, L-39)
+    and drives via the sm64-agent.json contract: GO/JUMP/GRAB/TARGET/
+    REACHED on one line, location-first, danger-reactive;
+  * drive_view = NOW + a three-thumb PAST strip (a one-frame driver
+    cannot see itself being stuck);
+  * MOVED/BLOCKED feedback computed from pixels between commands (two
+    near-zero moves in one direction = a wall; say the intelligent
+    thing);
+  * one in-flight send per env (L-53), directives live ~5 s (L-32),
+    jump is PRESS-RELEASE-PRESS (5 decisions = three spaced jumps),
+    grab holds B for 3;
+  * an epoch guard: a reply computed from a dead leg's frame must not
+    steer the new leg (audit 2026-08-16).
+
+The trainer asks `controls(env)` every decision and applies the fresh
+directive as an override on the EXECUTED stream — exactly like the
+commitment bursts: the actor's imagination gradient never sees it, the
+world model learns it, and eval remains student-only.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+GO_DIRS = {"right": 0, "forward-right": 1, "forward": 2, "forward-left": 3,
+           "left": 4, "back-left": 5, "back": 6, "back-right": 7}
+_GO = re.compile(r"GO:\s*([a-z\-]+)", re.IGNORECASE)
+_TGT = re.compile(r"TARGET:\s*(.+?)\s*(?:REACHED:|$)",
+                  re.IGNORECASE | re.DOTALL)
+_REACHED = re.compile(r"REACHED:\s*YES", re.IGNORECASE)
+_JUMP = re.compile(r"JUMP:\s*YES", re.IGNORECASE)
+_GRAB = re.compile(r"GRAB:\s*YES", re.IGNORECASE)
+
+
+def go_stick(direction: str) -> int:
+    """Screen-relative direction -> full-magnitude stick category (the
+    auto camera sits behind Mario: screen-forward is stick N)."""
+
+    return 1 + GO_DIRS[direction] * 3 + 2
+
+
+def drive_view(frame: np.ndarray, strip: list) -> np.ndarray:
+    """NOW on top, the last ~8 s as three small PAST views below."""
+
+    if not strip:
+        return frame
+    h, w = frame.shape[:2]
+    canvas = np.zeros((h + 62, w, 3), dtype=np.uint8)
+    canvas[:h] = frame
+    x = 1
+    for thumb in strip[-3:]:
+        t = np.asarray(Image.fromarray(thumb).resize((104, 60),
+                                                     Image.BILINEAR))
+        canvas[h + 1:h + 61, x:x + 104] = t
+        x += 105
+    return canvas
+
+
+def parse_drive(reply: str) -> dict | None:
+    """One-line drive reply -> {'go','jump','grab','target','reached'}.
+
+    Fuzzy direction salvage ('forwards' etc.) keeps TARGET/JUMP riding
+    along instead of discarding the reply.
+    """
+
+    m = _GO.search(reply or "")
+    if m is None:
+        return None
+    go = m.group(1).lower().strip("-")
+    if go != "stop" and go not in GO_DIRS:
+        if go.rstrip("s") in GO_DIRS:            # 'forwards' etc.
+            go = go.rstrip("s")
+        elif go[:4] == "stop":
+            go = "stop"
+        else:
+            cands = [k for k in GO_DIRS if k.startswith(go[:4])]
+            if len(cands) != 1:
+                return None
+            go = cands[0]
+    tm = _TGT.search(reply)
+    return {
+        "go": go,
+        "jump": bool(_JUMP.search(reply)),
+        "grab": bool(_GRAB.search(reply)),
+        "target": (tm.group(1).strip().strip(".")[:60] if tm else ""),
+        "reached": bool(_REACHED.search(reply)),
+    }
+
+
+class _EnvDrive:
+    """One driven env's shared state (lock-guarded)."""
+
+    __slots__ = ("lock", "epoch", "frame", "frame_at", "strip", "strip_at",
+                 "note", "stick", "stick_at", "jump_left", "grab_left",
+                 "target", "in_flight", "moved_acc", "moved_n", "last_gray",
+                 "prev_go", "block_go", "block_n", "commands", "arrivals")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.epoch = 0
+        self.frame = None
+        self.frame_at = 0.0
+        self.strip: deque = deque(maxlen=3)
+        self.strip_at = 0.0
+        self.note = ""
+        self.stick: int | None = None
+        self.stick_at = 0.0
+        self.jump_left = 0
+        self.grab_left = 0
+        self.target = ""
+        self.in_flight = False
+        self.moved_acc = 0.0
+        self.moved_n = 0
+        self.last_gray = None
+        self.prev_go: str | None = None
+        self.block_go: str | None = None
+        self.block_n = 0
+        self.commands = 0
+        self.arrivals = 0
+
+
+class Teacher:
+    """Gemma's hands on the wheel, one conversation per driven env."""
+
+    def __init__(self, cfg, n_envs: int, prompts_path: str, out: Path,
+                 log=print, session_factory=None, planner=None) -> None:
+        self.cfg = cfg
+        self.n_envs = int(n_envs)
+        self.log = log
+        self.ttl = float(getattr(cfg, "teacher_ttl_s", 5.0))
+        prompts = json.loads(Path(prompts_path).read_text(encoding="utf-8"))
+        self._plan_request = prompts["plan_request"]
+        self._drive_template = prompts["drive"]
+        self.lessons: list[str] = []
+        self.calls = 0
+        self.parse_fails = 0
+        self.errors = 0
+        self._envs = [_EnvDrive() for _ in range(self.n_envs)]
+        self._stop = threading.Event()
+
+        if session_factory is None or planner is None:
+            from vlm import ChatSession, LlamaVLM
+            base = cfg.vlm_url
+            vlm = LlamaVLM(base_url=base, thinking=False, timeout=45.0)
+            if planner is None:
+                planner = lambda: (vlm._generate(         # noqa: E731
+                    [], self._plan_request, 400,
+                    salt=f"plan-{time.time_ns()}", no_cache=True) or "")
+            if session_factory is None:
+                def session_factory(slot, preamble):
+                    return ChatSession(base, slot_id=slot, preamble=preamble,
+                                       budget_tokens=6500, timeout=25.0)
+
+        # THE AGENT BRIEFS ITSELF (L-39): the route comes from the
+        # driver model's own weights, logged beside the run.
+        plan = (planner() or "").strip()
+        (Path(out) / "plan.txt").write_text(plan, encoding="utf-8")
+        log(f"teacher: self-briefed plan ({len(plan)} chars)")
+        drive = self._drive_template.replace("{plan}", plan)
+        self.sessions = [session_factory(i, drive)
+                         for i in range(self.n_envs)]
+        self._threads = [threading.Thread(target=self._drive_loop,
+                                          args=(i,), daemon=True)
+                         for i in range(self.n_envs)]
+        for thread in self._threads:
+            thread.start()
+
+    # -- trainer-facing -------------------------------------------------
+    def begin_leg(self, env: int, note: str) -> None:
+        """New leg: bump the epoch (stale replies must not steer), clear
+        the directive, and queue the STATUS note for the next send."""
+
+        slot = self._envs[env]
+        with slot.lock:
+            slot.epoch += 1
+            slot.stick = None
+            slot.jump_left = 0
+            slot.grab_left = 0
+            slot.note = note
+            slot.frame = None
+            slot.strip.clear()
+            slot.last_gray = None
+            slot.moved_acc, slot.moved_n = 0.0, 0
+
+    def note(self, env: int, text: str) -> None:
+        slot = self._envs[env]
+        with slot.lock:
+            slot.note = (slot.note + " " + text).strip()[:300]
+
+    def submit_frame(self, env: int, frame: np.ndarray, now: float | None
+                     = None) -> None:
+        """Latest native frame (copied by the caller). Maintains the PAST
+        strip (2.5 s stride) and the per-command MOVED accumulator."""
+
+        now = time.monotonic() if now is None else float(now)
+        slot = self._envs[env]
+        gray = np.asarray(
+            Image.fromarray(frame).convert("L").resize((32, 24)),
+            dtype=np.float32) / 255.0
+        with slot.lock:
+            slot.frame = frame
+            slot.frame_at = now
+            if slot.last_gray is not None:
+                slot.moved_acc += float(np.abs(gray - slot.last_gray).mean())
+                slot.moved_n += 1
+            slot.last_gray = gray
+            if now - slot.strip_at >= 2.5 or not slot.strip:
+                slot.strip.append(frame)
+                slot.strip_at = now
+
+    def controls(self, env: int, now: float | None = None) -> dict:
+        """One decision's override: {'stick': cat|None, 'A': 0/1|None,
+        'B': 1|None}. Consumes jump/grab countdowns (press-release-press:
+        odd counts press A, even counts force the release edge)."""
+
+        now = time.monotonic() if now is None else float(now)
+        slot = self._envs[env]
+        out: dict = {"stick": None, "A": None, "B": None}
+        with slot.lock:
+            if slot.stick is not None and now - slot.stick_at <= self.ttl:
+                out["stick"] = slot.stick
+            if slot.jump_left > 0:
+                out["A"] = slot.jump_left % 2
+                slot.jump_left -= 1
+            if slot.grab_left > 0:
+                out["B"] = 1
+                slot.grab_left -= 1
+        return out
+
+    def report(self) -> dict:
+        return {"calls": self.calls, "parse_fails": self.parse_fails,
+                "errors": self.errors,
+                "commands": sum(e.commands for e in self._envs),
+                "arrivals": sum(e.arrivals for e in self._envs),
+                "lessons": len(self.lessons)}
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    # -- the drive loop (one thread per env: L-53's rate match) ----------
+    def _drive_loop(self, env: int) -> None:
+        while not self._stop.is_set():
+            try:
+                if not self._drive_once(env):
+                    time.sleep(0.1)
+            except Exception as error:
+                self.errors += 1
+                self.log(f"teacher env {env} ERROR: {error!r}")
+                time.sleep(2.0)
+
+    def _drive_once(self, env: int) -> bool:
+        slot = self._envs[env]
+        with slot.lock:
+            if slot.frame is None or slot.in_flight:
+                return False
+            frame = slot.frame
+            strip = list(slot.strip)
+            epoch = slot.epoch
+            note = slot.note
+            slot.note = ""
+            moved_acc, moved_n = slot.moved_acc, slot.moved_n
+            slot.moved_acc, slot.moved_n = 0.0, 0
+            prev_go = slot.prev_go
+            slot.in_flight = True
+        try:
+            status = note or "continuing"
+            rate = moved_acc / moved_n if moved_n >= 4 else None
+            if rate is not None:
+                word = ("none" if rate < 0.010 else
+                        "barely" if rate < 0.028 else
+                        "some" if rate < 0.075 else "a lot")
+                status += f" [MOVED: {word} since your last command]"
+            # BLOCKED escalation (2 strikes in one direction = a wall)
+            if rate is not None and prev_go:
+                if rate < 0.028 and slot.block_go == prev_go:
+                    slot.block_n += 1
+                elif rate < 0.028:
+                    slot.block_go, slot.block_n = prev_go, 1
+                else:
+                    slot.block_go, slot.block_n = None, 0
+                if slot.block_n >= 2:
+                    status = (f"BLOCKED: your last {slot.block_n} "
+                              f"'{prev_go}' commands moved Mario almost "
+                              "nowhere. That way is a wall or an "
+                              "unclimbable slope from HERE. Do NOT repeat "
+                              "it. Pick a DIFFERENT direction and look "
+                              "for a path, ramp, or ledge AROUND the "
+                              "obstacle. ") + status
+            sess = self.sessions[env]
+            if not getattr(sess, "messages", True) \
+                    or getattr(sess, "approx_tokens", 0) > 7800:
+                sess.reset("; ".join(self.lessons[-10:]))
+            reply = sess.send(drive_view(frame, strip),
+                              f"STATUS: {status}", 48) or ""
+            self.calls += 1
+            command = parse_drive(reply)
+            if command is None:
+                self.parse_fails += 1
+                return True
+            stick = 0 if command["go"] == "stop" else go_stick(command["go"])
+            with slot.lock:
+                if slot.epoch != epoch:
+                    return True          # the leg died mid-call
+                slot.stick = stick
+                slot.stick_at = time.monotonic()
+                slot.prev_go = command["go"]
+                if command["jump"]:
+                    slot.jump_left = 5   # three spaced jumps
+                if command["grab"]:
+                    slot.grab_left = 3
+                slot.target = command["target"] or slot.target
+                slot.commands += 1
+                if command["reached"]:
+                    slot.arrivals += 1
+            return True
+        finally:
+            with slot.lock:
+                slot.in_flight = False
+
+
+__all__ = ["GO_DIRS", "Teacher", "drive_view", "go_stick", "parse_drive"]

@@ -134,7 +134,11 @@ class MindAgent:
 
     # -- the one act path --------------------------------------------------
     def act(self, env: int, frame_raw: np.ndarray, sample,
-            rng=None) -> FactoredAction:
+            rng=None, override: dict | None = None) -> FactoredAction:
+        """`override` ({'stick'|'A'|'B': value|None}) lands on the
+        EXECUTED stream — the teacher's hands, like the bursts: recorded
+        as what happened, invisible to the imagination gradient. Eval
+        never passes one."""
         cfg = self.cfg
         state = self.adapter.read(sample)
         if not self.managed and self._pending_restart[env]:
@@ -236,6 +240,15 @@ class MindAgent:
                     getattr(cfg, "expl_burst_max", 16) + 1))
                 idx[0] = stick_held
                 self._burst[env] = (stick_held, hold - 1)
+
+        if override is not None:            # the teacher's hands win
+            if override.get("stick") is not None:
+                idx[0] = int(override["stick"])
+                self._burst[env] = (0, 0)
+            if override.get("A") is not None:
+                idx[1] = int(override["A"])
+            if override.get("B") is not None:
+                idx[2] = int(override["B"])
 
         action = indices_to_action(idx, allow_c=cfg.mind_allow_c)
 

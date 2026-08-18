@@ -1,0 +1,184 @@
+"""GOLDEN — mind.teacher: the drive channel's plumbing. CPU-only, no
+emulator, no VLM server (fake sessions throughout).
+
+Load-bearing claims: the one-line drive contract parses (with fuzzy
+direction salvage), directives steer for exactly the TTL and die with
+the leg's epoch (a reply computed from a dead leg's frame must not
+steer the new leg), jump is press-release-press (5 decisions = three
+spaced jumps), grab holds B for 3, one send in flight per env, and the
+MOVED/BLOCKED status math matches the GE line's measured thresholds.
+"""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[3]
+for entry in (REPO / "scripts" / "core", REPO / "src"):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
+
+import numpy as np                                        # noqa: E402
+
+from mind.config import MindConfig                        # noqa: E402
+from mind.teacher import (Teacher, drive_view, go_stick,  # noqa: E402
+                          parse_drive)
+
+PROMPTS = REPO / "scripts" / "core" / "ge" / "prompts" / "sm64-agent.json"
+
+
+class FakeSession:
+    """Scripted replies; records every send."""
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.sent = []
+        self.messages = ["seeded"]
+        self.approx_tokens = 100
+        self.resets = 0
+
+    def reset(self, lessons=""):
+        self.resets += 1
+
+    def send(self, image, text, max_tokens=48):
+        self.sent.append((np.asarray(image).shape, text))
+        return self.replies.pop(0) if self.replies else ""
+
+
+def make_teacher(replies_per_env, n_envs=1):
+    tmp = Path(tempfile.mkdtemp())
+    sessions = [FakeSession(replies_per_env[i]) for i in range(n_envs)]
+    teacher = Teacher(MindConfig(), n_envs, str(PROMPTS), tmp,
+                      log=lambda m: None,
+                      session_factory=lambda slot, pre: sessions[slot],
+                      planner=lambda: "1. Enter the castle. CURRENT: 1")
+    return teacher, sessions, tmp
+
+
+def test_parse_drive() -> None:
+    cmd = parse_drive("GO: forward JUMP: YES GRAB: NO "
+                      "TARGET: the castle door REACHED: NO")
+    assert cmd == {"go": "forward", "jump": True, "grab": False,
+                   "target": "the castle door", "reached": False}
+    assert parse_drive("GO: forwards JUMP: NO GRAB: NO")["go"] == "forward"
+    assert parse_drive("GO: stop JUMP: NO GRAB: NO")["go"] == "stop"
+    assert parse_drive("I think we should go left") is None
+    # ambiguous prefixes are DISCARDED, exactly as the GE parser does
+    # ('backw' could be back, back-left, or back-right)
+    assert parse_drive("GO: backwards JUMP: NO GRAB: NO") is None
+    assert parse_drive("GO: back JUMP: NO GRAB: NO")["go"] == "back"
+    reached = parse_drive("GO: right JUMP: NO GRAB: YES TARGET: tree "
+                          "REACHED: YES")
+    assert reached["reached"] and reached["grab"]
+    assert go_stick("forward") == 1 + 2 * 3 + 2
+    print("PASS parse_drive")
+
+
+def test_directive_ttl_and_epoch() -> None:
+    reply = "GO: forward JUMP: YES GRAB: NO TARGET: door REACHED: NO"
+    teacher, sessions, _ = make_teacher([[reply]])
+    teacher.stop()                       # drive manually, no thread races
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    teacher.submit_frame(0, frame, now=0.0)
+    assert teacher._drive_once(0)
+    controls = teacher.controls(0, now=time.monotonic())
+    assert controls["stick"] == go_stick("forward")
+    # jump: press-release-press over five decisions
+    presses = [controls["A"]] + [teacher.controls(0)["A"] for _ in range(4)]
+    assert presses == [1, 0, 1, 0, 1], presses
+    assert teacher.controls(0)["A"] is None      # countdown consumed
+    # TTL: a stale directive stops steering
+    stale = teacher.controls(0, now=time.monotonic() + 60.0)
+    assert stale["stick"] is None
+    # epoch: a new leg kills the directive outright
+    teacher._envs[0].stick_at = time.monotonic()
+    teacher._envs[0].stick = go_stick("left")
+    teacher.begin_leg(0, "PRACTICE RESTART")
+    assert teacher.controls(0)["stick"] is None
+    print("PASS directive_ttl_and_epoch")
+
+
+def test_epoch_guards_stale_reply() -> None:
+    reply = "GO: right JUMP: NO GRAB: NO TARGET: tree REACHED: NO"
+    teacher, sessions, _ = make_teacher([[reply]])
+    teacher.stop()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    teacher.submit_frame(0, frame, now=0.0)
+    # the leg dies while the call is notionally in flight: bump epoch
+    # between snapshot and reply by monkey-patching send
+    real_send = sessions[0].send
+
+    def send_with_leg_death(image, text, max_tokens=48):
+        teacher._envs[0].epoch += 1
+        return real_send(image, text, max_tokens)
+
+    sessions[0].send = send_with_leg_death
+    assert teacher._drive_once(0)
+    assert teacher.controls(0)["stick"] is None   # stale reply refused
+    print("PASS epoch_guards_stale_reply")
+
+
+def test_moved_and_blocked_status() -> None:
+    replies = ["GO: forward JUMP: NO GRAB: NO TARGET: wall REACHED: NO"] * 3
+    teacher, sessions, _ = make_teacher([replies])
+    teacher.stop()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    # first command
+    teacher.submit_frame(0, frame, now=0.0)
+    assert teacher._drive_once(0)
+    # identical frames => MOVED: none; after two such commands in the
+    # same direction, BLOCKED escalates
+    for i in range(6):
+        teacher.submit_frame(0, frame, now=1.0 + i)
+    assert teacher._drive_once(0)
+    assert "[MOVED: none" in sessions[0].sent[-1][1]
+    for i in range(6):
+        teacher.submit_frame(0, frame, now=10.0 + i)
+    assert teacher._drive_once(0)
+    assert sessions[0].sent[-1][1].startswith("STATUS: BLOCKED")
+    print("PASS moved_and_blocked_status")
+
+
+def test_drive_view_and_strip() -> None:
+    teacher, sessions, _ = make_teacher(
+        [["GO: forward JUMP: NO GRAB: NO TARGET: x REACHED: NO"]])
+    teacher.stop()
+    frame = np.full((240, 320, 3), 60, dtype=np.uint8)
+    for i in range(4):
+        teacher.submit_frame(0, frame, now=i * 3.0)   # > 2.5 s stride
+    assert len(teacher._envs[0].strip) == 3
+    view = drive_view(frame, list(teacher._envs[0].strip))
+    assert view.shape == (302, 320, 3)
+    assert teacher._drive_once(0)
+    assert sessions[0].sent[0][0] == (302, 320, 3)
+    print("PASS drive_view_and_strip")
+
+
+def test_notes_and_report() -> None:
+    replies = ["GO: forward JUMP: NO GRAB: NO TARGET: door REACHED: YES"]
+    teacher, sessions, _ = make_teacher([replies])
+    teacher.stop()
+    teacher.begin_leg(0, "PRACTICE RESTART from the start position")
+    teacher.note(0, "Mario DIED.")
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    teacher.submit_frame(0, frame, now=0.0)
+    assert teacher._drive_once(0)
+    status = sessions[0].sent[0][1]
+    assert "PRACTICE RESTART" in status and "Mario DIED." in status
+    report = teacher.report()
+    assert report["commands"] == 1 and report["arrivals"] == 1
+    assert report["parse_fails"] == 0
+    print("PASS notes_and_report")
+
+
+if __name__ == "__main__":
+    test_parse_drive()
+    test_directive_ttl_and_epoch()
+    test_epoch_guards_stale_reply()
+    test_moved_and_blocked_status()
+    test_drive_view_and_strip()
+    test_notes_and_report()
+    print("ALL PASS mind teacher")

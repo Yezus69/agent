@@ -94,6 +94,20 @@ class MindConfig(Config):
     vlm_every_s: float = 30.0
     vlm_concepts: str = ""               # prompts json path (game data)
 
+    # ---- THE TEACHER (Gemma drives; the mind learns from what happens) --
+    # run1's owner verdict: an honest learner fed only its own random
+    # experience circles in place while the component that KNOWS the
+    # game idles. Teacher-driven envs put Gemma's proven drive channel
+    # (L-32/33/37) on the executed stream; the world model and critic
+    # learn from those transitions like any others (a world model does
+    # not care who acted), and a small BC prior on teacher rows gives
+    # the actor a head start (audit item 3's allowance). Eval remains
+    # student-only. Active only when vlm_url is set.
+    teacher_envs: int = 4                # envs 0..k-1 are Gemma-driven
+    teacher_ttl_s: float = 5.0           # a directive steers this long (L-32)
+    teacher_prompts: str = ""            # default: ge/prompts/sm64-agent.json
+    bc_weight: float = 0.3               # CE prior on teacher rows; 0 = off
+
     # ---- evaluation -------------------------------------------------------
     eval_seed: int = 21
     eval_ticks: int = 3000

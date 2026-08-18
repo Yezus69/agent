@@ -274,6 +274,36 @@ class Learner(threading.Thread):
         merged = {f"wm_{k}": round(float(v), 5) for k, v in wm_metrics.items()}
         merged.update({f"ac_{k}": round(float(v), 5)
                        for k, v in ac_metrics.items()})
+
+        # BC prior on teacher rows (audit item 3's allowance): a small
+        # CE toward what Gemma's hands executed, on posterior feats
+        # (detached — only the actor moves). The critic and imagination
+        # remain the objective; this is a head start, not supervision.
+        bc_weight = float(getattr(cfg, "bc_weight", 0.0))
+        taught = batch["source"] == 2
+        if bc_weight > 0.0 and taught.any():
+            import torch.nn.functional as F
+            feats = torch.cat(
+                [post["deter"],
+                 post["stoch"].reshape(post["deter"].shape[0], -1)], -1)
+            mask = torch.from_numpy(taught.reshape(-1)).to(device)
+            logits = s.ac.actor(feats[mask])
+            actions = torch.from_numpy(
+                batch["action"].reshape(-1, 5).astype(np.int64)
+            ).to(device)[mask]
+            offset, bc_loss = 0, 0.0
+            for head, size in enumerate(POLICY_HEAD_SIZES):
+                bc_loss = bc_loss + F.cross_entropy(
+                    logits[:, offset:offset + size], actions[:, head])
+                offset += size
+            bc_loss = bc_weight * bc_loss
+            s.opt_actor.zero_grad(set_to_none=True)
+            bc_loss.backward()
+            torch.nn.utils.clip_grad_norm_(s.ac.actor.parameters(),
+                                           cfg.ac_clip)
+            s.opt_actor.step()
+            merged["bc_loss"] = round(float(bc_loss.detach()), 5)
+            merged["bc_rows"] = int(mask.sum())
         merged["train_steps"] = self.steps_done + 1
         self.metrics = merged
 
@@ -303,6 +333,9 @@ class Trainer:
                                self.s.novelty, self.s.scenes,
                                self.s.potential, managed=True)
         self.annotator = self._build_annotator()
+        self.teacher = self._build_teacher()
+        self.teacher_envs = (min(int(cfg.teacher_envs), int(cfg.n_envs))
+                             if self.teacher is not None else 0)
         # per-env leg state
         n = cfg.n_envs
         self.phase = ["RESET"] * n
@@ -320,6 +353,10 @@ class Trainer:
     def _build_annotator(self):
         if not self.cfg.vlm_url:
             return None
+        if int(self.cfg.teacher_envs) > 0 and self.cfg.game != "mock":
+            # The teacher owns the VLM: unpinned bind calls would evict
+            # the drive sessions' slot KV caches (L-34's whole value).
+            return None
         from mind.vlm_role import Annotator, RealBinder, load_concepts
         concepts = load_concepts(self.cfg.vlm_concepts or str(
             Path(__file__).parent / "prompts" / "sm64.json"))
@@ -335,6 +372,17 @@ class Trainer:
 
         return Annotator(RealBinder(self.cfg.vlm_url), concepts,
                          self.cfg.vlm_every_s, on_labels, log=self.log)
+
+    def _build_teacher(self):
+        if not self.cfg.vlm_url or int(self.cfg.teacher_envs) <= 0 \
+                or self.cfg.game == "mock":
+            return None
+        from mind.teacher import Teacher
+        prompts = self.cfg.teacher_prompts or str(
+            REPO / "scripts" / "core" / "ge" / "prompts" / "sm64-agent.json")
+        return Teacher(self.cfg,
+                       min(int(self.cfg.teacher_envs), int(self.cfg.n_envs)),
+                       prompts, self.out, log=self.log)
 
     def _resume(self) -> None:
         target = latest_checkpoint(self.out)
@@ -408,6 +456,12 @@ class Trainer:
         self.pending[env] = NEUTRAL
         self.leg_t[env] = 0
         self.counters["legs"] += 1
+        if self.teacher is not None and env < self.teacher_envs:
+            kind = ("the start position" if decision["kind"] == "spawn"
+                    else "a saved position (may differ from your last "
+                         "attempt)")
+            self.teacher.begin_leg(env, f"PRACTICE RESTART from {kind} "
+                                        "-- re-orient from the image.")
 
     def _end_leg(self, env: int, reason: str) -> None:
         record = self.agent.records[env]
@@ -458,6 +512,8 @@ class Trainer:
             learner.stop_flag = True
             if self.annotator is not None:
                 self.annotator.stop()
+            if self.teacher is not None:
+                self.teacher.stop()
             self._checkpoint(learner, final=True)
             self._log_metrics(learner, t_start)
             self.instruments.close()
@@ -515,11 +571,20 @@ class Trainer:
         if result.frame is None or state is None or not state.valid:
             self.pending[env] = NEUTRAL          # frozen instrument (L-42)
             return
-        action = self.agent.act(env, result.frame, sample)
+        override = None
+        taught = self.teacher is not None and env < self.teacher_envs
+        if taught:
+            controls = self.teacher.controls(env)
+            if any(v is not None for v in controls.values()):
+                override = controls
+        action = self.agent.act(env, result.frame, sample,
+                                override=override)
         self.pending[env] = action
         record = self.agent.records[env]
         self.counters["decisions"] += 1
         self.leg_t[env] += 1
+        if taught and self.leg_t[env] % 3 == 0:
+            self.teacher.submit_frame(env, result.frame.copy())
 
         with self.lock:
             slot = self.s.replay.add(
@@ -530,7 +595,7 @@ class Trainer:
                 is_first=record.is_first,
                 position=np.asarray(record.position, dtype=np.float32),
                 scene=np.asarray(record.scene, dtype=np.int32),
-                source=1)                      # 1 = the policy's own choice
+                source=2 if override is not None else 1)   # 2 = teacher
             self.s.relabeler.record(env, slot, record.state,
                                     record.goal_ref, record.base,
                                     record.terminated)
@@ -542,14 +607,20 @@ class Trainer:
         if "counter" in record.components:
             self.counters["stars"] += 1
             self.instruments.event("STAR", env=env, scene=list(record.scene))
+            if taught:
+                self.teacher.note(env, "Mario COLLECTED A STAR!")
         if "death" in record.components:
             self.counters["deaths"] += 1
             self.instruments.event("death", env=env,
                                    scene=list(record.scene))
+            if taught:
+                self.teacher.note(env, "Mario DIED.")
         if record.reason == "scene_advance":
             self.counters["scene_entries"] += 1
             self.instruments.event("scene", env=env,
                                    scene=list(record.scene))
+            if taught:
+                self.teacher.note(env, "Mario ENTERED A NEW AREA.")
 
         mint = self.s.director.on_step(env, state, self.agent._prev_state[env],
                                        record.pixels, record,
@@ -606,17 +677,24 @@ class Trainer:
         }
         if self.annotator is not None:
             row["vlm"] = self.annotator.report()
+        if self.teacher is not None:
+            row["teacher"] = self.teacher.report()
         self.instruments.metrics(row)
         ent = {k[len("ac_entropy_"):]: round(v, 2)
                for k, v in learner.metrics.items()
                if k.startswith("ac_entropy_")}
+        teach = ""
+        if self.teacher is not None:
+            report = row["teacher"]
+            teach = (f" tch={report['commands']}c/{report['arrivals']}a"
+                     f"/{report['parse_fails']}pf")
         self.log(
             f"[mind] t={row['t']:.0f}s vec={row['vec_steps']} "
             f"fps={row['fps']} legs={row['legs']} stars={row['stars']} "
             f"deaths={row['deaths']} scenes={row['scene_entries']} "
             f"nodes={row['nodes']} goals={row['goals']} ring={row['ring']} "
-            f"replay={row['replay']} train={learner.steps_done} "
-            f"ent={ent if ent else '-'}")
+            f"replay={row['replay']} train={learner.steps_done}"
+            f"{teach} ent={ent if ent else '-'}")
 
     def _checkpoint(self, learner: Learner, final: bool = False) -> None:
         learner.pause_flag = True
