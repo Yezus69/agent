@@ -1,0 +1,126 @@
+"""MindConfig — one flat frozen dataclass, plus the reward-economy audit.
+
+Extends rl.config.Config (the v3 learner's tuned Dreamer hyperparameters
+were measured on this box — batch 32x64 replays ~2815 steps/s — and are
+kept as-is). New fields cover what v3 never had: the ensemble/disagreement
+exploration channel, the protected rare-event replay stratum, the place
+memory, the director's goal cadence, the bounded VLM, and the sealed
+evaluation protocol.
+
+THE ECONOMY AUDIT (L-49, L-25). Every dense term must be dominated by the
+semantic outcomes at its laziest satisfaction. `economy_report` computes
+the bounds from the config itself and the golden test asserts them, so a
+scoring change that makes wandering profitable fails the suite instead of
+costing a night run (night4's autopsy priced this law: novelty farming
+out-scored the run's best summit push 1237:858).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from rl import REPO
+from rl.config import Config
+
+
+@dataclass(frozen=True)
+class MindConfig(Config):
+    # ---- identity ----------------------------------------------------
+    runs_root: str = str(REPO / "runs" / "mind")
+    seed: int = 20260818
+
+    # ---- environment -------------------------------------------------
+    n_envs: int = 6
+    obs_size: int = 96
+
+    # ---- episodes ------------------------------------------------------
+    episode_max_ticks: int = 1200        # 2 min of game time per leg
+
+    # ---- reward economy (rl.reward.RewardSpec reads these) ------------
+    gamma: float = 0.997
+    reward_step_cost: float = 0.002
+    reward_death_penalty: float = 5.0    # a death must out-cost a leg of farming
+    reward_counter_bonus: float = 50.0   # THE STAR: dominates everything
+    reward_scene_bonus: float = 15.0     # decays 1/sqrt(entries) in the engine
+    reward_goal_bonus: float = 10.0
+    reward_novelty_weight: float = 0.03  # decays 1/sqrt(visits); the audit
+                                         # below bounds a 1200-tick loop at
+                                         # 7.2 < one goal bonus (0.05 gave 12
+                                         # and FAILED it — the audit works)
+    reward_novelty_cell: float = 200.0
+    reward_clip: float = 60.0            # must exceed the counter bonus
+    reward_progress_weight: float = 0.0  # no hand-picked targets in this stack
+    reward_displacement_weight: float = 0.0  # the moat lesson stays learned
+    spawn_start_fraction: float = 0.35   # L-54: practice what the bar measures
+
+    # ---- replay ---------------------------------------------------------
+    replay_capacity: int = 96_000        # recency rings, total across envs
+    protected_capacity: int = 24_000     # rare-event reservoir, total
+    protected_fraction: float = 0.3      # sampling share from the reservoir
+    persist_every_ticks: int = 1000      # vec-steps between shard flushes
+
+    # ---- learner (wm_*/ac_*/batch_* inherited from Config) -------------
+    wm_ensemble: int = 4                 # dynamics heads for disagreement
+    expl_beta: float = 0.1               # disagreement weight IN IMAGINATION
+    actor_temp: float = 1.0
+
+    # ---- place memory ---------------------------------------------------
+    memory_cell: float = 200.0           # voxel edge, world units
+    frontier_top: int = 16
+
+    # ---- director --------------------------------------------------------
+    goal_hold_ticks: int = 150           # 15 s before a stalled goal rotates
+    mind_allow_c: bool = True            # the camera is a decision, not a mask
+                                         # (position-keyed rewards remove the
+                                         # view-spin currency L-18 priced)
+
+    # ---- bounded VLM (empty url = fully inert) --------------------------
+    vlm_url: str = ""
+    vlm_every_s: float = 30.0
+    vlm_concepts: str = ""               # prompts json path (game data)
+
+    # ---- evaluation -------------------------------------------------------
+    eval_seed: int = 21
+    eval_ticks: int = 3000
+    eval_envs: int = 4
+
+    # ---- films / checkpoints ---------------------------------------------
+    film: bool = False
+    film_stride: int = 3
+    checkpoint_keep: int = 3
+    mind_schema: int = 1
+
+
+def economy_report(cfg: MindConfig) -> dict:
+    """Bound every farmable currency below one semantic outcome.
+
+    The laziest behaviors and what they earn per episode:
+      * novelty looping: after burn-in (25 visits per cell) a loop pays
+        novelty_weight / sqrt(25) per decision at best.
+      * step refund: there is none (step cost is negative).
+      * scene shuttling: the engine decays 1/sqrt(entries) and counts an
+        episode's own start scene, so a doorway pays ~2 * bonus/sqrt(n).
+    """
+
+    steady_novelty_per_tick = cfg.reward_novelty_weight / 5.0   # 1/sqrt(25)
+    loop_yield = steady_novelty_per_tick * cfg.episode_max_ticks
+    doorway_pair = 2.0 * cfg.reward_scene_bonus / (10.0 ** 0.5)  # 10th entries
+    report = {
+        "loop_yield_per_episode": round(loop_yield, 3),
+        "doorway_pair_10th_entry": round(doorway_pair, 3),
+        "goal_bonus": cfg.reward_goal_bonus,
+        "scene_bonus_first": cfg.reward_scene_bonus,
+        "counter_bonus": cfg.reward_counter_bonus,
+        "death_penalty": cfg.reward_death_penalty,
+    }
+    report["ok"] = bool(
+        loop_yield < cfg.reward_goal_bonus
+        and cfg.reward_goal_bonus <= cfg.reward_scene_bonus
+        and cfg.reward_scene_bonus < cfg.reward_counter_bonus
+        and cfg.reward_clip > cfg.reward_counter_bonus
+        and cfg.reward_death_penalty > 4 * steady_novelty_per_tick * 100
+        and doorway_pair < cfg.reward_counter_bonus)
+    return report
+
+
+__all__ = ["MindConfig", "economy_report"]
