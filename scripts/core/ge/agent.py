@@ -317,11 +317,14 @@ class Slot:
         self.explore = False          # this attempt runs hot on purpose
         self.step_max = 0             # highest route-plan step the
         # driver reported this attempt (its own mistake-localization)
-        self.cmd_label: list[int] | None = None   # the newest drive
-        # command as a driver-head training label, consumed by the
-        # main loop (paired there with the frame + the PREVIOUS
-        # command -- pairing it with the current command would put
-        # the answer inside the input, the compliance trap again)
+        self.cmd_label: tuple | None = None   # the newest drive
+        # command as ([go, jump, grab], judged-frame stamp): a
+        # driver-head training label, consumed by the main loop,
+        # which joins it against its observation ring ON THE STAMP
+        # (the frame the model judged, not the frame at reply time
+        # ~1.7 s later) and pairs it with the command in force THEN
+        # -- pairing with the current command would put the answer
+        # inside the input, the compliance trap again
         self.lock = threading.Lock()  # has not changed (System 1 ->
         # System 2, felt every drive turn instead of at 6s escalation)
 
@@ -597,6 +600,7 @@ class System2(threading.Thread):
         slot = self.slots[i]
         with slot.lock:
             frame = None if slot.frame is None else slot.frame.copy()
+            f_stamp = slot.stamp
             strip = list(slot.strip)
             note = slot.status_note
             slot.status_note = ""
@@ -690,9 +694,12 @@ class System2(threading.Thread):
                 slot.go_at = time.time()
                 # every command the driver issues is a distillation
                 # label: (what was on screen, what the commander said).
-                # This is the one channel that moves System 2's
-                # judgment INTO the weights instead of past them.
-                slot.cmd_label = drv_label(stick, jump, grab)
+                # The label carries the STAMP of the frame the model
+                # actually judged: median drive latency is 1,690 ms
+                # (measured, night3b) -- pairing the label with the
+                # frame at reply time mislabels by ~17 decisions of
+                # walking. The main loop joins on the stamp instead.
+                slot.cmd_label = (drv_label(stick, jump, grab), f_stamp)
                 if jump:
                     # PRESS-RELEASE-PRESS: consecutive A decisions are
                     # one HELD A (3 native frames each) = one jump.
@@ -1659,7 +1666,14 @@ def main(argv: list[str]) -> int:
     drive_seen = len(drive_replay)   # lifetime rows offered, for the
     # reservoir below
     drive_seq: list[list] = [[] for _ in range(n_envs)]
-    prev_cmd = [cmd_vec(0, False, False) for _ in range(n_envs)]
+    # the observation ring: (stamp, obs5, cmd) for the last ~2.5 s per
+    # env, so a driver label lands on the frame the teacher JUDGED
+    # (stamp join), paired with the command in force at that moment --
+    # not the frame at reply time, 1,690 ms of walking later
+    obs_ring: list = [collections.deque(maxlen=25)
+                      for _ in range(n_envs)]
+    drv_drops = 0                 # labels with no ring match (settle/
+    # babble frames, or a leg boundary) -- dropped, and counted
     drv_updates = 0
     drv_ent_window: list[float] = []
     # SURVIVAL PAYS (the night1 bottleneck: 4,806 negative updates,
@@ -2027,7 +2041,7 @@ def main(argv: list[str]) -> int:
         hazard_deadline[i] = 0.0
         hazard_seen[i] = set()
         leg_surv[i] = 0
-        prev_cmd[i] = cmd_vec(0, False, False)
+        obs_ring[i].clear()
         phase[i] = "PLAY"
         settle[i] = True
         leg_t[i] = 0
@@ -2154,6 +2168,7 @@ def main(argv: list[str]) -> int:
                         u_dir = slots[i].unstick_dir
                         lab = slots[i].cmd_label
                         slots[i].cmd_label = None
+                        stamp_i = slots[i].stamp
                     now_c = time.time()
                     # THE WIRE: System 2's live directive is net INPUT.
                     if now_c < u_until:
@@ -2174,14 +2189,32 @@ def main(argv: list[str]) -> int:
                     act_cmd.append(cmd_vec(c_stick, j_left > 0, b_left > 0))
                     act_index.append(i)
                     if lab is not None:
-                        # distillation row: what was on screen and what
-                        # the PREVIOUS command was -> what the
-                        # commander said to do next. Weighted at leg
-                        # end by the attempt's advantage.
-                        drive_seq[i].append((act_input[-1],
-                                             prev_cmd[i], lab))
-                        del drive_seq[i][:-400]
-                    prev_cmd[i] = act_cmd[-1]
+                        # distillation row, joined ON THE STAMP: the
+                        # obs the teacher judged + the command in
+                        # force then -> what it said to do next.
+                        # Weighted at leg end by attempt advantage.
+                        lab_vals, lab_stamp = lab
+                        best, bd = None, 0.35
+                        for entry in obs_ring[i]:
+                            d = abs(entry[0] - lab_stamp)
+                            if d < bd:
+                                best, bd = entry, d
+                        if best is not None:
+                            o5 = best[1].copy()
+                            # the mask channel is a VLM artifact that
+                            # is all-zero at fresh-boot eval: leaving
+                            # it in driver rows offers a train-time
+                            # shortcut (the box azimuth ~ the GO
+                            # answer) that evaporates exactly when it
+                            # matters. Driver rows train mask-blind.
+                            o5[:, :, 4] = 0
+                            drive_seq[i].append((o5, best[2],
+                                                 lab_vals))
+                            del drive_seq[i][:-400]
+                        else:
+                            drv_drops += 1
+                    obs_ring[i].append((stamp_i, act_input[-1],
+                                        act_cmd[-1]))
             acts_taken = {}
             if act_index:
                 x = torch.from_numpy(np.stack(act_input)).permute(
@@ -2999,6 +3032,11 @@ def main(argv: list[str]) -> int:
                 idx = rng.integers(len(drive_replay), size=192)
                 rows = [drive_replay[k] for k in idx]
                 x, cmds = _stack(rows)
+                # retroactive scrub: rows harvested before the
+                # mask-blind rule (night3a/b's first hours) still
+                # carry lit masks; zeroing at train time cleans the
+                # whole reservoir, disk rows included
+                x[:, 4] = 0.0
                 labs = torch.from_numpy(np.array(
                     [f[2] for f in rows], dtype=np.int64)).to(device)
                 w_d = torch.from_numpy(np.array(
@@ -3177,6 +3215,7 @@ def main(argv: list[str]) -> int:
                        "neg_updates": neg_updates,
                        "comp_updates": comp_updates,
                        "drv_updates": drv_updates,
+                       "drv_drops": drv_drops,
                        "drive_rows": len(drive_replay),
                        "drv_ent": (round(float(
                            np.mean(drv_ent_window)), 3)
