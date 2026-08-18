@@ -9,9 +9,17 @@ order (2026-08-15) so sessions stay focused. History lives in git.
 
 ## The tree
 - `docs/NORTHSTAR.md` — the one document.
-- `scripts/core/ge/` — the stack (archive explorer, live-harmony
-  agent, cloning, evals, films). Game-agnostic; prompts are the only
-  game-specific data (`ge/prompts/sm64.json`).
+- `scripts/core/mind/` — THE LEARNING AGENT (2026-08-18 rebuild): one
+  honest act path for practice and evaluation; RSSM world model +
+  imagination actor-critic; transition replay with hindsight goals and
+  a protected rare-event reservoir; position-keyed place graph the
+  policy consults at act time; Go-Explore director (savestate legs,
+  goal selection, outcome ledger); bounded VLM annotator; complete
+  continual-state checkpoints; sealed eval (`run_eval.py`); synthetic
+  proof world (`mockworld.py`). Game data in `mind/prompts/sm64.json`.
+- `scripts/core/ge/` — the previous stack (archive explorer,
+  live-harmony agent, cloning, evals, films). Game-agnostic; prompts
+  are the only game-specific data (`ge/prompts/sm64.json`).
 - `scripts/core/rl/` — thin kept layer: adapter contract, the one
   SM64-knowing file (`rl/games/sm64.py`: telemetry mapping, reset
   script, action mask), config, ring-2 observation discipline,
