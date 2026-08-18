@@ -136,6 +136,10 @@ class Archive:
         out = []
         dists = self._distances(vecs.astype(np.float32))
         minted: list[int] = []
+        batch_anchor: list[int] = []   # cells this CALL declared
+        # anchor-worthy: spacing must count them too, or two frames
+        # 1.5 units apart in one fleet step both earn anchor=True
+        # under anchor_tau=3 (owner's audit, reproduced)
         for b in range(vecs.shape[0]):
             row = dists[b] if dists.shape[1] else np.array([np.inf])
             best = int(np.argmin(row)) if dists.shape[1] else -1
@@ -166,6 +170,15 @@ class Archive:
                 # and every anchor IS a cell -- no recompute
                 anchor_far = bool(
                     float(np.min(row[self.anchor_cells])) > self.anchor_tau)
+            if anchor_far:
+                for idx in batch_anchor:
+                    if float(np.linalg.norm(
+                            vecs[b].astype(np.float32)
+                            - self.centroids[idx])) <= self.anchor_tau:
+                        anchor_far = False
+                        break
+            if anchor_far:
+                batch_anchor.append(cell)
             out.append({"cell": cell, "new": True, "anchor": anchor_far,
                         "dist": best_d, "anchor_gap": np.inf})
         return out

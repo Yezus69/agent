@@ -99,16 +99,13 @@ def main(argv: list[str]) -> int:
             # feeds its own command input. No VLM, no savestates, no
             # boxes: whatever intelligence shows is IN THE WEIGHTS.
             from ge.agent import (NO_MOTION, PAST_STRIDE, Net, cmd_vec,
-                                  drv_stick, gray96, motion_ch)
+                                  drv_stick, gray96, motion_ch,
+                                  widen_ckpt)
             net = Net().to(device)
-            if w0.shape[1] == 5:
-                # a 5-channel-era checkpoint widens losslessly: the
-                # past-view channels start zero-wired (silent)
-                sd = dict(sd)
-                w8 = torch.zeros(w0.shape[0], 8, *w0.shape[2:])
-                w8[:, :5] = w0
-                sd["conv.0.weight"] = w8
-            gaps = net.load_state_dict(sd, strict=False)
+            # widen_ckpt migrates any older checkpoint shape
+            # losslessly (5ch conv, 512-wide heads, no GRU)
+            gaps = net.load_state_dict(widen_ckpt(dict(sd)),
+                                       strict=False)
             if gaps.missing_keys:
                 log(f"WARNING: checkpoint lacks "
                     f"{sorted({k.split('.')[0] for k in gaps.missing_keys})}"
@@ -167,6 +164,7 @@ def main(argv: list[str]) -> int:
     # tick of the last self-command]
     cmd_state = [[0, 0, 0, -999] for _ in range(n_envs)]
     self_cmds = [0] * n_envs
+    hid = None    # recurrent state, net arm only
     CMD_EVERY = 15    # ~1.5 s at 10 Hz: the drive cadence the command
     # wire was trained under; commanding faster would feed the net a
     # distribution it has never seen
@@ -189,6 +187,8 @@ def main(argv: list[str]) -> int:
                     actions.append(action_from_indices(babbles[i].next()))
             if obs_index and net is not None:
                 import torch
+                if hid is None:
+                    hid = torch.zeros(n_envs, Net.HID, device=device)
                 xs, cs = [], []
                 for i in obs_index:
                     m = motion[i] if motion[i] is not None else NO_MOTION
@@ -202,8 +202,10 @@ def main(argv: list[str]) -> int:
                 x = torch.from_numpy(np.stack(xs)).permute(
                     0, 3, 1, 2).float().to(device)
                 c = torch.from_numpy(np.stack(cs)).float().to(device)
+                idx_t = torch.as_tensor(obs_index, device=device)
                 with torch.no_grad():
-                    logits = net(x, c, drive=True)
+                    logits, h2 = net(x, c, hid[idx_t], drive=True)
+                    hid[idx_t] = h2
 
                 def pick(name: str, bi: int) -> int:
                     lg = logits[name][bi]
@@ -271,6 +273,8 @@ def main(argv: list[str]) -> int:
                 if not playing[i]:
                     if scripts[i].done and not scripts[i].failed:
                         playing[i] = True
+                        if hid is not None:
+                            hid[i] = 0.0   # the world starts here
                         log(f"e{i}: in world after "
                             f"{scripts[i].report()['ticks']} decisions")
                     elif scripts[i].failed:

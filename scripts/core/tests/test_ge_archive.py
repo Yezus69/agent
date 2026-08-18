@@ -44,9 +44,19 @@ def test_batch_duplicates_share_a_cell() -> None:
         out2 = arch.match(v[:1])
         assert out2[0]["new"] is False
         assert out2[0]["cell"] == out[0]["cell"]
+        # anchor SPACING must also see same-batch mints: two new
+        # cells 1.2 apart (above tau=1.0, inside anchor_tau=1.4)
+        # must not both be anchor-worthy (owner's audit, reproduced)
+        w = np.array([[100.0, 0.0, 0.0, 0.0],
+                      [101.2, 0.0, 0.0, 0.0]], dtype=np.float32)
+        out3 = arch.match(w)
+        assert out3[0]["new"] and out3[1]["new"]
+        assert out3[0]["anchor"] is True
+        assert out3[1]["anchor"] is False, \
+            "same-batch anchors ignore spacing"
         arch.actions_log.close()   # Windows: TemporaryDirectory
         # cannot remove a file the archive still holds open
-    print("PASS batch duplicates share a cell")
+    print("PASS batch duplicates share a cell; anchor spacing holds")
 
 
 if __name__ == "__main__":

@@ -556,15 +556,76 @@ additions, all green, none run yet:
   return optimization; seven instrumented A2C failures are the
   paid-for evidence here).
 
-### THE DECLARED NEXT MILESTONE (not attempted tonight, on purpose)
-A RECURRENT, GOAL-CONDITIONED STUDENT: GRU state over the trunk,
-goal/plan-step conditioning, trained on ordered trail chunks with
-burn-in (the buffers already store ordered trails). This is the
-honest cure for the teacher's remaining hidden context (transcript,
-plan, target identity) -- rushing it into a night run untested is
-exactly the half-baked-code failure mode the laws forbid. It begins
-after the entitlement eval produces its first number, so the wider
-hypothesis class has a baseline to beat.
+### THE FOURTH ROUND: the system completed BEFORE any run (owner's
+### order, 2026-08-18 -- "everything built, no shortcuts"; seven
+### claims graded, five confirmed + fixed, the student rebuilt)
+- THE RECURRENT STUDENT EXISTS. Net: GRUCell(512->192) over the
+  fused trunk; every head (actions AND driver) reads
+  cat(features, h) through columns that START AT ZERO -- behavior
+  identical until gradients give memory meaning (golden-tested:
+  outputs independent of h at init; donor preserved). Hidden state
+  zeroed on restore/settle/process-restart (a teleport has no
+  history), carried across every decision of a leg at act time and
+  at eval. widen_ckpt migrates EVERY older checkpoint losslessly
+  (5ch conv, 512 heads, no GRU); the value head is deleted for
+  good. This is the cure for "identical views need different
+  actions depending on task phase": the phase now lives in h.
+- SEQUENCE REPLAY (replay_store v2): trails -- ordered rows
+  [obs, cmd, act, label|None, label_src] with per-trail
+  w_act/w_cmd/w_self and source (teacher/dagger/self) -- ragged
+  npz persistence, quota-stratified cream (minorities first: the
+  audit measured teacher rows crowding self rows out of cross-run
+  retention). v1 flat rows are dropped on load with a note (their
+  driver labels carried the pre-cure skew and cream destroyed
+  their ordering).
+- THE SEQUENCE ENGINE: one unified loss over 16-step BPTT windows
+  (8 burn-in): advantage-weighted action CE + driver CE at labeled
+  steps (teacher/DAgger at w_cmd >= 1; OWN commands at pure
+  advantage w_self -- zero teaches zero, golden-tested), per-head
+  smoothed-CE + entropy springs throughout; guarded unlikelihood
+  runs on pre-death windows. Labels are written INTO live rows by
+  the stamp join, so every harvest carries its labels.
+- SCORING CURES (ge/scoring.py, testable): cold-start attempts
+  with no per-anchor baseline are judged against the GLOBAL
+  trailing distribution -- a failure teaches zero from the first
+  leg (the old aw=0.5 default paid three identical zero-score
+  failures 0.5/0.5/0.0, reproduced by the audit). Baselines
+  PERSIST (replay/scores.json). Scores are mode-independent
+  machine outcomes only: cells (death-quartered) + banks + scene
+  entry 400 (ALL modes now; a self-driven transit through the
+  correct door used to score zero) + boss 600 (all modes) +
+  counter 2000; VLM-claimed arrivals pay nothing (they made
+  teacher and self legs incomparable under one baseline, and
+  REACHED was once an arrival farm).
+- DAGGER IS STATELESS: labels come from a one-shot observer call
+  (objective + route note + the student's ACTUAL recent commands),
+  leaving the drive transcript untouched -- the old path wrote
+  advice into the persistent conversation as if executed, and
+  later labels reasoned from a fictional trajectory (audit,
+  confirmed in vlm.py send semantics).
+- ARCHIVE: same-batch anchor SPACING now enforced (two mints 1.2
+  apart under anchor_tau no longer both anchor-worthy;
+  golden-tested). NOT done: migrating the historical 447k-cell
+  store's accumulated duplicates -- resumable data, working
+  matcher, migration is a separate offline tool if census numbers
+  ever matter more than they do.
+- STABILITY FOR 12-24 H (the owner's standing question): every CE
+  is label-smoothed so its optimum sits ABOVE its entropy floor
+  (collapse unreachable by imitation alone); all weights are
+  capped (aw<=4, w_cmd<=2.5, w_self<=2.5) and denominators
+  floored; grad-clip 5.0, lr 5e-5 Adam unchanged; GRU gates bound
+  h intrinsically; buffers are hard row-capped; baselines are
+  trailing windows so score drift self-normalizes; compliance
+  anneals on LIVE measurement (comp_ema), so if recurrent drift
+  ever degrades obedience, comp_hot re-heats by itself. KNOWN
+  WATCH ITEMS for the first smoke: train-horizon (16) vs
+  act-horizon (a whole leg) hidden-state drift, and the sequence
+  engine's wall-clock cost (~320 conv passes/step at cadence 2).
+- STILL OPEN, HONESTLY: explicit goal INPUT (the mission is
+  single-objective today, so task phase in h suffices; game #2 or
+  multi-star needs goal conditioning); DAgger label quality vs the
+  transcript-rich teacher (stateless labels trade context for
+  truthfulness); the historical archive census.
 
 ### What is NOT fixed (open, ranked)
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
