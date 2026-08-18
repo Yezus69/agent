@@ -466,6 +466,26 @@ behavioral. The bar below stands unchanged and unmet.
   floor; a head below floor drops only ITS CE while every entropy
   bonus stays live, so trips recover; driver min-buffer 1024.
 
+### The owner's mid-run review (2026-08-17 ~22:00; two more cures)
+- DISEASE 6, LABEL SKEW: driver labels were paired with the frame at
+  VLM reply time -- 1,690 ms median (measured) after the frame the
+  teacher judged, ~17 decisions of walking. CURE: labels carry the
+  judged frame's stamp and join a per-env observation ring; no match
+  within 0.35 s -> dropped and counted (drv_drops). Not retroactive:
+  night3a/b's ~10k driver rows keep the skew and wash out of the
+  reservoir over time.
+- DISEASE 7, MASK SHORTCUT: the intent-box mask channel correlates
+  with the GO answer at train time and is all-zero at fresh-boot
+  eval. CURE: driver rows harvest mask-blind AND the training block
+  zeros the channel, which scrubs the already-stored rows too.
+- Acknowledged limits, deliberately NOT changed mid-run: the student
+  is feed-forward and cannot represent the teacher's transcript/plan
+  context (it learns the marginal, view-keyed policy -- recurrence is
+  the next architecture step, after the entitlement number exists);
+  the learning stack is outcome-weighted imitation, not TD RL, by
+  L-21's paid-for verdict; telemetry stays on the curriculum/scoring
+  side per the ring-2 boundary (L-6, L-41), never in observations.
+
 ### What is NOT fixed (open, ranked)
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
    STEP echo 0/618, wrong boss belief self-correctable only by its
