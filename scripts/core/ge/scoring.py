@@ -27,12 +27,21 @@ import numpy as np
 def attempt_score(new_cells: int, banks: int, bonus: float,
                   died: bool, axis_gain: float = 0.0) -> float:
     """Machine-verified outcomes only. bonus carries scene entries
-    (+400), boss (+600) and counter (+2000) credited by the loop;
-    axis_gain is the drill's uphill term (0 elsewhere)."""
+    (+800), boss (+800) and counter (+2000) credited by the loop;
+    axis_gain is the drill's uphill term (0 elsewhere).
+
+    THE ECONOMY PAYS FOR WHAT IT PRICES (night4, disease 8): at
+    8/cell + 120/bank, novelty farming on fresh low terrain
+    out-scored the run's best summit push 1237 to 858, and 184
+    advantage-guided ratchets rationally walked the practice
+    downhill for six hours. Novelty is now a TIEBREAKER (max 120)
+    and a bank is a checkpoint (30), so no farmable combination
+    (<=330) can outweigh a single semantic outcome (scene entry
+    800): the search can only win by playing the game."""
 
     nov_f = 0.25 if died else 1.0
-    return (8.0 * min(new_cells, 80) * nov_f
-            + 120.0 * banks + max(0.0, axis_gain) + bonus)
+    return (2.0 * min(new_cells, 60) * nov_f
+            + 30.0 * banks + max(0.0, axis_gain) + bonus)
 
 
 def attempt_weight(score: float, hist: list[float],

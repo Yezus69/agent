@@ -59,7 +59,7 @@ from sm64rl.env.telemetry import parse_telem_v1
 from ge.archive import Archive
 from ge.babble import Babble
 from ge.bc import HEAD_SIZES, PolicyNet
-from ge.cells import CellParams, cell_key
+from ge.cells import CellParams
 from ge.scoring import attempt_score, attempt_weight
 from ge.explore import (HEADS, NEUTRAL, NEUTRAL_IDX, Tap,
                         action_from_indices, frame_vec, jpg_bytes,
@@ -766,6 +766,9 @@ class System2(threading.Thread):
         # must not stall the fleet at a ratchet decision
         self.vlm_quick = None
         self.last_send_ok = [0.0] * len(slots)   # staleness gauges
+        self._busy = [False] * len(slots)   # one in-flight send per
+        # env: the dispatcher is the only writer of True, the worker
+        # the only writer of False
         self._observe_t = [0.0] * len(slots)     # DAGGER cadence: on
         # self-drive legs the teacher watches at half rate and labels
         # WITHOUT steering -- correction on the exact states the
@@ -980,13 +983,17 @@ class System2(threading.Thread):
     ROUTE_EVERY = 8.0
 
     def _drive_cycle(self) -> None:
-        """GEMMA DRIVES, WITH MEMORY: each env holds a persistent
-        conversation (one server slot each). Every turn appends the new
-        frame plus a STATUS line (deaths, restarts, scene changes) and
-        the model answers steer + buttons + target + reached. The
-        transcript carries the episode -- failed doors, hazards, its own
-        recent commands -- so the driver can change what does not work.
-        Sessions reset at a token budget, carrying a lessons digest."""
+        """GEMMA DRIVES EVERY ENV IN PARALLEL, WITH MEMORY: each env
+        holds a persistent conversation on its own server slot, and
+        each gets its OWN in-flight send. The old single-file round-
+        robin delivered one command per env every ~7 s at 4 envs
+        while directives persist 5 s -- the fleet outran its brain by
+        construction and the thinker ran at a quarter of its server's
+        capacity (night4, measured; L-31's other half). The
+        dispatcher launches one worker per ready env; per-env
+        transcripts, sessions, and block-state make the workers
+        independent. Sessions reset at a token budget, carrying a
+        lessons digest."""
 
         now = time.time()
         # THE STRATEGIST: after legs end, fold what happened back into
@@ -1004,11 +1011,13 @@ class System2(threading.Thread):
             self._routing = True
             threading.Thread(target=self._route_once,
                              daemon=True).start()
-        task_i = None
+        launched = False
         self._rr = (self._rr + 1) % len(self.slots)
         order = [(self._rr + k) % len(self.slots)
                  for k in range(len(self.slots))]
         for i in order:
+            if self._busy[i]:
+                continue
             s = self.slots[i]
             with s.lock:
                 ready = (s.frame is not None
@@ -1017,12 +1026,20 @@ class System2(threading.Thread):
                               or (s.self_mode
                                   and now - self._observe_t[i] > 3.0)))
             if ready:
-                task_i = i
-                break
-        if task_i is None:
+                self._busy[i] = True
+                threading.Thread(target=self._drive_env, args=(i,),
+                                 daemon=True).start()
+                launched = True
+        if not launched:
             time.sleep(0.03)
-            return
-        i = task_i
+
+    def _drive_env(self, i: int) -> None:
+        try:
+            self._drive_env_body(i)
+        finally:
+            self._busy[i] = False
+
+    def _drive_env_body(self, i: int) -> None:
         slot = self.slots[i]
         with slot.lock:
             frame = None if slot.frame is None else slot.frame.copy()
@@ -1649,6 +1666,45 @@ def motion_ch(cur: np.ndarray, prev: np.ndarray) -> np.ndarray:
     return np.clip(d + 128, 0, 255).astype(np.uint8)[..., None]
 
 
+class LegMap:
+    """Tolerant per-leg place memory. EXACT KEYS ARE BLIND (L-1,
+    convicted a third time by night4: 4 revisit warnings and 0
+    give-ups across six hours of filmed circling -- under a free
+    camera an exact cell key never recurs, so the circling detector,
+    the give-up clock, and every 'you have been here' signal were
+    structurally dead, and the agent wandered because nothing could
+    SEE it wandering). A place is the leader of a view cluster;
+    recall is a nearest-neighbour test at cell tolerance. This map
+    is also the leg's PROGRESS instrument: a leg still minting
+    leg-new places is going somewhere (footholds, the leg clock);
+    one that stopped is circling (give-up)."""
+
+    def __init__(self, tau: float) -> None:
+        self.tau = float(tau)
+        self.vecs = np.zeros((0, 192), dtype=np.float32)
+        self.seen: list[float] = []      # last visit per place
+        self.marks: dict[int, str] = {}  # place -> arrival name
+
+    def observe(self, vec: np.ndarray, now: float):
+        """-> (is_new, prev_seen|None, mark|None, place_idx)."""
+
+        if self.seen:
+            d = np.linalg.norm(self.vecs - vec[None, :], axis=1)
+            j = int(np.argmin(d))
+            if float(d[j]) <= self.tau:
+                prev = self.seen[j]
+                self.seen[j] = now
+                return False, prev, self.marks.get(j), j
+        self.vecs = np.vstack([self.vecs,
+                               vec.astype(np.float32)[None, :]])
+        self.seen.append(now)
+        return True, None, None, len(self.seen) - 1
+
+    def mark(self, idx: int, name: str) -> None:
+        if 0 <= idx < len(self.seen):
+            self.marks[idx] = name
+
+
 def main(argv: list[str]) -> int:
     def arg(name: str, default=None):
         return argv[argv.index(name) + 1] if name in argv else default
@@ -1665,11 +1721,12 @@ def main(argv: list[str]) -> int:
     # Own action -> own outcome -> the same outcome-weighted losses:
     # the Sutton loop, and the exact distribution the fresh-boot
     # eval measures.
-    seq_cap = max(SEQ_CAP, leg_len)   # the live trail must hold a
-    # WHOLE leg or no attempt trail ever starts at the leg's first
-    # decision and the t0 truth the sequence engine trains on
-    # disappears (smoke-audit1: --leg 900 left t0=0 across every
-    # persisted success trail)
+    seq_cap = max(SEQ_CAP, 2 * leg_len)   # the live trail must hold
+    # a WHOLE leg (including clock extensions, hard cap 2x) or no
+    # attempt trail ever starts at the leg's first decision and the
+    # t0 truth the sequence engine trains on disappears
+    # (smoke-audit1: --leg 900 left t0=0 across every persisted
+    # success trail)
     hz = float(arg("--hz", 0))    # decision-rate cap: HARMONY IS A RATE
     init = arg("--init")          # MATCH. Headless the fleet runs ~3x
     # real time, and the world outruns every bind (measured 20:05:
@@ -1815,6 +1872,31 @@ def main(argv: list[str]) -> int:
     leg_new_cells = [0] * n_envs
     drill_last_bank: list = [None] * n_envs   # (anchor_id, axis) of
     # the LAST bank this attempt -- the deepest point of new ground
+
+    # attempt-score baselines + pool hygiene survive the process
+    # (owner's audit: in-memory baselines reset every run; night4:
+    # ~14% of fleet time re-proved apex-liars the revalidator had
+    # already convicted). Loaded HERE so the drill pool respects the
+    # blacklist from its very first draw. SCORE HISTORIES ARE
+    # CURRENCY-VERSIONED: baselines recorded under an older economy
+    # would mislabel every new attempt's advantage, so they drop on
+    # version change; the blacklist and settled values are axis
+    # truths and always load.
+    global_scores: list[float] = []
+    try:
+        _sc = json.loads((run / "replay" / "scores.json")
+                         .read_text(encoding="ascii"))
+        drill_bad.update(int(v) for v in _sc.get("bad", []))
+        drill_val.update({int(k): float(v) for k, v in
+                          _sc.get("settled", {}).items()})
+        if _sc.get("v") == 2:
+            drill_scores.update({int(k): list(v)[-8:] for k, v in
+                                 _sc.get("anchors", {}).items()})
+            global_scores = list(_sc.get("global", []))[-200:]
+        else:
+            log("score baselines: old currency, starting fresh (v2)")
+    except Exception:
+        pass
 
     def drill_frame_ok(a) -> bool:
         """A near-uniform stored frame is a TRANSIT state -- a warp's
@@ -2063,9 +2145,16 @@ def main(argv: list[str]) -> int:
     view_anchor = [None] * n_envs
     view_since = [0.0] * n_envs
     stuck_last_note = [0.0] * n_envs
-    leg_cells: list[dict] = [dict() for _ in range(n_envs)]
-    leg_marks: list[dict] = [dict() for _ in range(n_envs)]
     stuck_tau = 1.35                  # L-1: between noise floor and walk
+    leg_map = [LegMap(stuck_tau) for _ in range(n_envs)]
+    # sustained leg-novelty stretch: the pixel-legal FOOTHOLD currency
+    # (night4: archive-novelty streaks can never fire on explorer-
+    # covered ground, so no checkpoint minted above 1489 all night and
+    # every summit attempt re-climbed 500 units against the clock). A
+    # leg that keeps finding leg-new places for 12 s is genuinely
+    # moving through space -- bankable wherever it happens.
+    legnov_start = [0.0] * n_envs
+    legnov_last = [0.0] * n_envs
     stuck_events = 0
     revisit_events = 0
     # THE GIVE-UP RULE: pursue-time accrues only on frames whose view
@@ -2160,25 +2249,8 @@ def main(argv: list[str]) -> int:
     hazard_seen: list[set] = [set() for _ in range(n_envs)]
     leg_surv = [0] * n_envs
     surv_harvests = 0
-    # attempt-score baselines survive the process too (owner's audit:
-    # in-memory baselines reset every run, re-opening the cold-start
-    # free-credit hole attempt_weight closes)
-    global_scores: list[float] = []
-    try:
-        _sc = json.loads((replay_dir / "scores.json")
-                         .read_text(encoding="ascii"))
-        drill_scores.update({int(k): list(v)[-8:] for k, v in
-                             _sc.get("anchors", {}).items()})
-        global_scores = list(_sc.get("global", []))[-200:]
-        # pool hygiene persists: smoke-audit1 spent ~14% of fleet
-        # time re-proving 264 apex-liars the revalidator had already
-        # convicted -- a blacklist and the honest settled values are
-        # paid-for knowledge, not run-local state
-        drill_bad.update(int(v) for v in _sc.get("bad", []))
-        drill_val.update({int(k): float(v) for k, v in
-                          _sc.get("settled", {}).items()})
-    except Exception:
-        pass
+    # (attempt-score baselines + pool hygiene load EARLY, before the
+    # drill pool builds -- see the block above drill_frame_ok)
 
     def persist_replays(block: bool = False) -> None:
         """Snapshot trails + baselines. Rows copied on the caller's
@@ -2188,6 +2260,7 @@ def main(argv: list[str]) -> int:
         star_rows = list(star_replay)
         neg_rows = list(neg_replay)
         sc_blob = json.dumps({
+            "v": 2,   # the scoring currency (L-49 economy)
             "anchors": {str(k): v[-8:] for k, v in
                         drill_scores.items()},
             "global": global_scores[-200:],
@@ -2394,7 +2467,11 @@ def main(argv: list[str]) -> int:
             elif (drill_last_bank[i] is not None and prev is not None
                     and leg_new_cells[i] >= 25
                     and drill_last_bank[i][1]
-                    >= drill_value(prev) - 150.0):
+                    >= drill_value(prev)):
+                # NO DOWNHILL RATCHETS (night4, disease 8): the old
+                # -150 tolerance compounded over 184 ratchets into a
+                # six-hour walk AWAY from the objective. Lateral is
+                # fine; below the start never promotes.
                 # THE LATERAL RATCHET, GATED TWICE: a substantial push
                 # into new ground advances the start even at constant
                 # altitude -- the spiral path is progress the axis
@@ -2484,6 +2561,13 @@ def main(argv: list[str]) -> int:
             drill_attempts[a.anchor_id] = \
                 drill_attempts.get(a.anchor_id, 0) + 1
             drill_best_new[i] = None
+        if a is None and drive_mode and not drill \
+                and rng.random() < 0.35:
+            # THE ROUTE IS THE CURRICULUM (night4): the entitlement
+            # bar measures the route from power-on, and the run that
+            # never practiced it never improved on it. A third of
+            # route-mode legs start where the eval starts.
+            a = spawn_anchors[int(rng.integers(len(spawn_anchors)))]
         if a is None and arrive_scenes and rng.random() < 0.5:
             # AIMED STARTS: start where progress is happening -- the
             # scenes of recent verified arrivals, deepest lineage half.
@@ -2534,8 +2618,9 @@ def main(argv: list[str]) -> int:
         view_anchor[i] = None
         view_since[i] = 0.0
         stuck_last_note[i] = 0.0
-        leg_cells[i] = dict()
-        leg_marks[i] = dict()
+        leg_map[i] = LegMap(stuck_tau)
+        legnov_start[i] = time.time()
+        legnov_last[i] = time.time()
         tgt_norep[i] = dict()
         leg_giveup[i] = set()
         last_obs_t[i] = 0.0
@@ -2895,7 +2980,7 @@ def main(argv: list[str]) -> int:
                 if (not leg_boss_done[i]
                         and getattr(parsed, "mario_holds_boss", False)):
                     leg_boss_done[i] = True
-                    leg_bonus[i] += 600.0
+                    leg_bonus[i] += 800.0
                     log(f"*** BOSS GRABBED (env {i}) ***")
                     write_event(events, {"t": time.time(), "env": i,
                                          "event": "boss-grab"})
@@ -3069,8 +3154,9 @@ def main(argv: list[str]) -> int:
                         # audit: a self-driven transit through the
                         # correct known door scored ZERO while
                         # wandering into new pixels scored highly;
-                        # semantic progress must outrank novelty)
-                        leg_bonus[i] += 400.0
+                        # semantic progress must outrank novelty --
+                        # 800 > the maximum farmable score, L-49)
+                        leg_bonus[i] += 800.0
                         if not drill and len(seq[i]) >= SEQ_W:
                             # harvest a COPY; the leg's sequence runs
                             # on unbroken (the old clear snapped every
@@ -3219,11 +3305,14 @@ def main(argv: list[str]) -> int:
                     stuck_last_note[i] = 0.0
                     write_event(events, {"t": now_t, "env": i,
                                          "event": "unstick"})
-                cur_key = cell_key(result.pixels, cell_params)
-                seen_at = leg_cells[i].get(cur_key)
-                leg_cells[i][cur_key] = now_t
-                if seen_at is None:
+                (is_lnew, seen_at, place_mark,
+                 place_i) = leg_map[i].observe(vec, now_t)
+                if is_lnew:
                     leg_new_t[i] = now_t   # leg-local novelty clock
+                    if now_t - legnov_last[i] > 2.5:
+                        legnov_start[i] = now_t   # stretch broken:
+                        # a new sustained-motion window begins
+                    legnov_last[i] = now_t
                 if len(mem_vec_texts) and now_t - mem_note_t[i] > 30.0:
                     d_mem = np.linalg.norm(mem_vecs - vec[None, :],
                                            axis=1)
@@ -3275,14 +3364,13 @@ def main(argv: list[str]) -> int:
                 if seen_at is not None and now_t - seen_at > 25.0 \
                         and stuck_s < 6.0:
                     revisit_events += 1
-                    mark = leg_marks[i].get(cur_key)
                     with slots[i].lock:
                         if not slots[i].status_note:
                             slots[i].status_note = (
                                 "MAP: this view matches a place Mario "
                                 "already visited this leg"
-                                + (f" (near '{mark}', already reached)"
-                                   if mark else "")
+                                + (f" (near '{place_mark}', already "
+                                   "reached)" if place_mark else "")
                                 + " - he has circled back. Choose a "
                                 "different direction or target.")
                     write_event(events, {"t": now_t, "env": i,
@@ -3378,8 +3466,19 @@ def main(argv: list[str]) -> int:
                     # cap damp the flood; the revalidator above owns
                     # correctness
                     streak_bar = 12 if drill else 40
+                    # THE PIXEL-LEGAL FOOTHOLD (night4): a leg that
+                    # has minted leg-new places continuously for 12 s
+                    # is genuinely traversing space -- bankable even
+                    # where the archive knows every view (no
+                    # checkpoint could form above 1489 all night; the
+                    # summit died to the clock, never the wall)
+                    sustained = (legnov_last[i] - legnov_start[i]
+                                 >= 12.0
+                                 and now_t - legnov_last[i] <= 2.5
+                                 and now_t - leg_started[i] > 20.0)
                     if (m_nov["anchor"]
-                            or new_since_bank[i] >= streak_bar) \
+                            or new_since_bank[i] >= streak_bar
+                            or sustained) \
                             and leg_banks[i] < (3 if drill else 4) \
                             and now_t - last_bank_t[i] > 10.0 \
                             and len(archive.anchors) \
@@ -3395,6 +3494,8 @@ def main(argv: list[str]) -> int:
                         leg_banks[i] += 1
                         last_bank_t[i] = now_t
                         new_since_bank[i] = 0
+                        legnov_start[i] = now_t   # the next foothold
+                        # needs its own fresh 12 s of real motion
                         # a banked climb is a SUCCESS: in drill mode it
                         # scores the ATTEMPT (120/bank) and the whole
                         # trail is weighted at attempt end; legacy mode
@@ -3452,9 +3553,9 @@ def main(argv: list[str]) -> int:
                              vec, st.scene)
                     arrive_scenes.append(tuple(st.scene))
                     del arrive_scenes[:-6]
-                    leg_marks[i][cur_key] = credit   # the self-made map:
-                    # the agent's own name for a place it verifiably
-                    # reached, keyed by the view's cell
+                    leg_map[i].mark(place_i, credit)  # the self-made
+                    # map: the agent's own name for a place it
+                    # verifiably reached, recalled tolerantly
                     if not drill and len(seq[i]) >= SEQ_W:
                         succ_replay.append(make_trail(
                             seq[i][-60:], 1.0, 1.0, 1.0,
@@ -3475,17 +3576,26 @@ def main(argv: list[str]) -> int:
                              + (f" heading to '{d_tgt}'" if d_tgt else ""),
                              vec, st.scene)
                     if len(seq[i]) >= SEQ_W:
-                        # 64 pre-death rows (was 32): the segment
-                        # engine burns 24 mid-trail before loss, and
-                        # unlikelihood should see the approach, not
-                        # just the final second
+                        # 128 pre-death rows: night4's deaths cluster
+                        # on the slides (median altitude 1190), where
+                        # the fatal commitment happens many seconds
+                        # before the kill -- a 6.4 s window trained
+                        # 6,042 updates with zero measured death
+                        # decline because the cause was outside it
                         neg_replay.append(make_trail(
-                            seq[i][-64:], 1.0, 0.0, 0.0,
+                            seq[i][-128:], 1.0, 0.0, 0.0,
                             SRC_SELF if self_leg[i] else SRC_TEACHER,
-                            t0=(seq_t0[i] and len(seq[i]) <= 64)))
+                            t0=(seq_t0[i] and len(seq[i]) <= 128)))
                         while trail_rows(neg_replay) > 4000:
                             neg_replay.pop(0)
-                elif leg_t[i] >= leg_len:
+                elif leg_t[i] >= leg_len and (
+                        now_t - leg_new_t[i] > 6.0
+                        or leg_t[i] >= 2 * leg_len):
+                    # THE CLOCK MUST NOT KILL A WORKING CLIMB
+                    # (night4: the run's best attempts -- 1958, near
+                    # the boss -- ended by time limit with ZERO
+                    # summit deaths). A leg still finding leg-new
+                    # places keeps its clock, to a hard 2x.
                     done = True
                 if film and phase[i] == "PLAY" \
                         and leg_t[i] % film_stride == 0:
@@ -3588,11 +3698,17 @@ def main(argv: list[str]) -> int:
                     # REACTIVE forward: obedience is a stateless skill
                     # and must not sculpt the memory (audit 2026-08-18)
                     logits, _ = net(x, cmds, reactive=True)
-                    loss = F.cross_entropy(logits["stick"], sticks)
+                    # label smoothing: springs, not walls -- every
+                    # other CE has it; the unsmoothed comp CE spent
+                    # night4 pinned against its own 0.15 entropy
+                    # brake in a standoff
+                    loss = F.cross_entropy(logits["stick"], sticks,
+                                           label_smoothing=0.05)
                     jm = jumps >= 0
                     if bool(jm.any()):
                         loss = loss + 0.5 * F.cross_entropy(
-                            logits["A"][jm], jumps[jm])
+                            logits["A"][jm], jumps[jm],
+                            label_smoothing=0.05)
                     dist = torch.distributions.Categorical(
                         logits=logits["stick"])
                     c_ent = float(dist.entropy().mean().item())
@@ -3640,7 +3756,7 @@ def main(argv: list[str]) -> int:
 
             if iter_n % 20 == 0 and trail_rows(neg_replay) >= 256:
                 wins, seg_l = make_segments(
-                    pick_trails(neg_replay, 4, rng), rng, seg_len=64)
+                    pick_trails(neg_replay, 4, rng), rng, seg_len=96)
                 if wins and neg_step_sequences(net, optim, wins, seg_l,
                                                device, gauges):
                     neg_updates += 1

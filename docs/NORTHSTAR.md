@@ -124,19 +124,16 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   --bias-weight 5.0 --recency-pool 400 \
   --bias-prompts scripts/core/ge/prompts/sm64.json
 
-# the live-harmony agent:
+# THE ROUTE RUN (the mission's own config -- L-54: practice what
+# the bar measures; 35% of legs start at spawn):
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   .venv/Scripts/python.exe scripts/core/ge/agent.py --run runs/ge/main \
   --out runs/ge/<name> --envs 4 --minutes N --film \
-  --init runs/ge/main/bc/bc-t4.pt
+  --init runs/ge/night4/policy-latest.pt \
+  --prompts scripts/core/ge/prompts/sm64-agent.json --hz 10
 
-# THE DRILL (frontier practice; the mechanism that broke the wall):
-CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
-  .venv/Scripts/python.exe scripts/core/ge/agent.py --run runs/ge/main \
-  --out runs/ge/<name> --envs 4 --minutes N --film \
-  --init runs/ge/main/bc/bc-t6.pt \
-  --prompts scripts/core/ge/prompts/sm64-agent.json \
-  --drill 9-1 --leg 900 --hz 10
+# the drill (a TOOL for one known wall, not the default -- L-49/50
+# were priced in it): add --drill <scene> --leg 900
 # drill ledger: scripts/core/ge/drill_report.py --out runs/ge/<name>
 
 # cloning / evals / films:
@@ -396,460 +393,115 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   collapse was visible in a 30-s column that the first needed an
   autopsy to find.
 
-## 6. STATE AT HANDOFF (2026-08-18, after the pre-flight audit cure)
+### Night4 and its autopsy (2026-08-18; the system was stable for
+### hours and aimed at nothing -- each law priced in a full run)
+- L-49 AN ECONOMY PAYS FOR WHAT IT PRICES: at 8/cell + 120/bank,
+  novelty farming out-scored the run's best summit push 1237:858,
+  and 184 advantage-guided ratchets rationally walked six hours of
+  practice DOWNHILL, away from the objective. Semantic outcomes must
+  dominate every farmable currency (now: cells 2/ea cap 60, banks
+  30, scene entry 800, boss 800, counter 2000; downhill ratchets
+  forbidden). Audit any scoring change by computing the maximum
+  farmable score and keeping it below ONE semantic outcome.
+- L-50 FOOTHOLDS MUST BE MINTABLE ON COVERED GROUND: archive-novelty
+  bank gates freeze wherever exploration already blanketed the views
+  -- no checkpoint minted above 1489 all night while the best
+  attempts (1958, the boss' doorstep) ended by TIME LIMIT with zero
+  summit deaths. The pixel-legal checkpoint currency is SUSTAINED
+  LEG-LOCAL novelty: 12 s of leg-new places at tolerant match banks
+  anywhere the agent genuinely traverses space.
+- L-51 THE CLOCK MUST NOT KILL A WORKING CLIMB, leg edition (L-46
+  one level up): a leg still minting leg-new places keeps its clock,
+  to a hard 2x cap.
+- L-52 EXACT KEYS ARE BLIND -- THIRD CONVICTION (after L-1 and the
+  give-up audit): the leg map used exact cell keys, so six hours of
+  filmed circling produced 4 revisit warnings and 0 give-ups -- the
+  agent wandered because nothing could SEE it wandering. Every
+  place-recall goes through the tolerant LegMap; there is NO valid
+  use of an exact pixel key under a free camera.
+- L-53 SYSTEM 2 RUNS PARALLEL ACROSS ENVS (L-31's other half): one
+  round-robin thread delivered one command per env per ~7 s at 4
+  envs while directives persist 5 s -- the fleet outran its brain
+  and the VLM server idled at quarter capacity. One in-flight send
+  per env restores the rate match.
+- L-54 THE PRACTICE DISTRIBUTION IS THE PRODUCT: six stable hours of
+  drill data moved the fresh-boot entitlement number not at all
+  (7,988 -> 7,534) because the practiced distribution (the course
+  wall) was not the measured one (the route from power-on). Practice
+  what the bar measures; the bar is the mission.
 
-The owner's charge this session: ~20 h of training produced search
-that stores progress but an agent that learns almost nothing -- find
-the CORE causes independently and fix them. The audit found four
-structural defects. All four are fixed, all green; no fleet was run
-(owner's instruction), so every claim here is code-level, not
-behavioral. The bar below stands unchanged and unmet.
+## 6. STATE (2026-08-18, after night4's autopsy and the aim cures)
 
-### THE FOUR DEFECTS (each names its evidence; all fixed this session)
-1. NO PATH FOR JUDGMENT INTO THE WEIGHTS. Every "what to do"
-   decision was Gemma's; the net's dominant loss (compliance, ~8:1
-   gradient pressure) taught it to reproduce the commanded sector
-   GIVEN THE COMMAND AS INPUT -- the label sat inside the input, via
-   a skip path built to make that mapping trivial. Nothing anywhere
-   trained "given these pixels, what should be commanded". That is
-   why compliance hit 0.965 while every other capability stayed
-   flat: obedience was the only thing the architecture could learn.
-   FIX: DRIVER HEADS on the Net (go 9-way / jump / grab) trained on
-   every drive command as a supervised label -- (frame, PREVIOUS
-   command) in, Gemma's command out, advantage-weighted at leg end
-   (commands from attempts that beat their anchor's baseline teach
-   up to 2.5x). System 2 is now a teacher being distilled, not just
-   a puppeteer. Heartbeat: `drv_updates`, `drive_rows`, `drv_ent`
-   (0.30-nat floor, L-20 one level up).
-2. THE ENTITLEMENT TEST WAS UNRUNNABLE. eval_policy.py could only
-   load the 3-channel BC PolicyNet; policy-latest.pt (the artifact
-   of all training) could not be fresh-boot evaluated at all. FIX:
-   eval_policy auto-detects a 5-channel Net and runs SELF-DRIVE --
-   the driver heads command the net's own (0.965-proven) command
-   wire every ~1.5 s, jump chains via the same press-release
-   executor, camera pinned, no VLM, no savestates. Bar #1 is now a
-   minutes-long command instead of a structural impossibility.
-3. EXPERIENCE DIED WITH THE PROCESS. succ/star/comp replay were
-   Python lists; star_replay's "forever" ended at exit; every run
-   re-learned from empty buffers. FIX: `ge/replay_store.py` --
-   succ (top-6k by advantage), star (all), drive (newest 8k) load
-   at start and save hourly + at shutdown (atomic, corrupt-safe:
-   a bad file is an empty buffer, never a crash). Experience is
-   the data of learning; it now accumulates across runs.
-4. COMPLIANCE NEVER ANNEALED, AND DEATHS ONLY PUNISHED. The solved
-   skill kept full training cadence (also the biggest load behind
-   the 5-7 Hz wall, old bottleneck 5); survival that WORKED paid
-   nothing (old bottleneck 1: 4,806 neg updates, deaths/hour flat
-   at ~45 for 8 h). FIX: compliance drops to 1/4 cadence at >=0.90
-   measured compliance and snaps back if obedience decays
-   (heartbeat: `comp_hot`); SURVIVAL-PAST-HAZARD -- standing where
-   a remembered death happened arms a 6 s clock, and being alive
-   AND moving when it fires harvests the trail into succ_replay at
-   weight 1.5, once per zone per leg, 4/leg cap (loitering fails
-   the moving test -- L-25 audited: the laziest paid behavior is
-   walking through a dangerous place, which is the wanted skill).
-   Heartbeat: `surv`.
+### The two facts every session must hold
+1. THE MACHINE WORKS. night4 ran 6.1 h continuously: every entropy
+   spring held (drv_ent 0.98-1.6 band, stick recovered, no
+   collapse), self-drive legs + DAgger labels + the neg engine all
+   went live at scale (177 self legs, 2,624 DAgger labels, 6,042
+   neg updates), zero context-400s, zero crashes, experience and
+   baselines persisted across processes. Stability is no longer the
+   question.
+2. THE AGENT IS NOT YET GETTING SMARTER WITH EXPERIENCE. The
+   entitlement curve -- THE metric -- reads: 40 min -> 7,988; 6 h
+   -> 7,534 (flat; both ~2.3x babble 3,226 / bc-t6 3,204; eval
+   metric v2, seed 21, runs/ge/eval-v2-*). Stars from power-on: 0.
+   Castle entries from power-on: 0. Every session exists to bend
+   this curve. Anything that does not serve it is scaffolding work
+   and gets deferred.
 
-### The smoke's findings (smoke-cure1, 12 min, 2026-08-17 14:30 --
-### each paid for in exactly the way a smoke is supposed to pay)
-- CONFIRMED WORKING: survival channel (40 harvests at the wall),
-  compliance annealing (comp_hot False at 90 s, ZERO wasted comp
-  updates at 0.974 compliance, self-corrects on dips), driver labels
-  flowing, replay persisting, ratchet/banks/arrivals normal.
-- DISEASE 5, THE FLOOR DEADLOCK (now cured): entropy floors gated
-  the WHOLE update, and blocking the update also blocked the entropy
-  bonus -- the only pressure that could lift a head back. Measured:
-  stick CE skipped 100% of the smoke (0.2-0.33 nats under a 0.5
-  floor: command-conditioned SHARPNESS, not collapse), A/B/Z at ~11%
-  duty, night2's "floors resting at their gates" was this deadlock
-  -- THE PROVEN IMPROVER (L-22) HAS BEEN MOSTLY INERT IN EVERY LIVE
-  RUN. And the fresh driver go-head collapsed 1.75 -> 0.16 nats in
-  105 updates over a ~260-row buffer, then deadlocked the same way.
-  CURE (springs, not walls): label smoothing 0.05 bounds every CE
-  optimum ABOVE its floor (stick 0.345/0.25, go 0.274/0.20, binary
-  0.117/0.08, C 0.214/0.08) so imitation alone can never reach a
-  floor; a head below floor drops only ITS CE while every entropy
-  bonus stays live, so trips recover; driver min-buffer 1024.
+### Cured after night4 (all green; NONE validated live yet)
+- The L-49 economy (scoring.py + scene/boss bonuses); the score
+  store is currency-versioned (v2) so stale baselines drop on load,
+  and it loads BEFORE the drill pool builds.
+- LegMap (L-52): tolerant per-leg place memory -- revisit warnings,
+  give-up clocks, and arrival marks now actually fire.
+- Pixel-legal footholds (L-50) and the leg-clock extension (L-51,
+  seq_cap follows 2x leg).
+- Parallel System 2 (L-53): per-env in-flight drive sends.
+- No downhill ratchets (L-49); neg window 128 rows / 96-step
+  segments (deaths commit seconds before they kill); compliance CE
+  label-smoothed (springs, not walls); 35% of route-mode legs start
+  at spawn (L-54).
 
-### The owner's mid-run review (2026-08-17 ~22:00; two more cures)
-- DISEASE 6, LABEL SKEW: driver labels were paired with the frame at
-  VLM reply time -- 1,690 ms median (measured) after the frame the
-  teacher judged, ~17 decisions of walking. CURE: labels carry the
-  judged frame's stamp and join a per-env observation ring; no match
-  within 0.35 s -> dropped and counted (drv_drops). Not retroactive:
-  night3a/b's ~10k driver rows keep the skew and wash out of the
-  reservoir over time.
-- DISEASE 7, MASK SHORTCUT: the intent-box mask channel correlates
-  with the GO answer at train time and is all-zero at fresh-boot
-  eval. CURE: driver rows harvest mask-blind AND the training block
-  zeros the channel, which scrubs the already-stored rows too.
-- Acknowledged limits, deliberately NOT changed mid-run: the student
-  is feed-forward and cannot represent the teacher's transcript/plan
-  context (it learns the marginal, view-keyed policy -- recurrence is
-  the next architecture step, after the entitlement number exists);
-  the learning stack is outcome-weighted imitation, not TD RL, by
-  L-21's paid-for verdict; telemetry stays on the curriculum/scoring
-  side per the ring-2 boundary (L-6, L-41), never in observations.
-
-### The owner's second review -> the student rebuilt (2026-08-17 late)
-Owner stopped the fleet: fix the code first. Three structural
-additions, all green, none run yet:
-- TEACHER-CONTEXT PARITY: the Net input widened 5 -> 8 channels --
-  three past gray views at the teacher's own filmstrip cadence
-  (2.5 s stride). The teacher judges from now + 3 past views; the
-  student judged from an instant, so part of every distillation
-  label was unpredictable in principle. Zero-wired; 5ch-era
-  checkpoints widen losslessly (resume and eval both); persisted
-  replay rows migrate via widen_rows (standing-still fill).
-- SELF-DRIVE PRACTICE LEGS (--self-frac, default 0.25): once the
-  driver heads are trained (gate: drv_updates>1500 or 6k+ persisted
-  labels), a fraction of legs are commanded by the agent's OWN
-  driver heads -- System 2 does not steer them. Film stamps
-  SELF-DRIVING; heartbeat: self_legs, self_cmds.
-- SPAWN COVERAGE: 15% of free-drive legs start from the
-  shallowest-lineage anchors (the spawn region), where the
-  entitlement eval starts.
-
-### The third audit -> the agency loop actually closed (2026-08-17,
-### after midnight; every claim graded against the code, five real)
-- D-8 THE LOOP WAS STILL OPEN AT THE DECISION LAYER (the audit's
-  fatal, reproduced by their no_grad test and by ours): self-drive
-  sampled the driver heads under no_grad, harvested no labels, and
-  outcomes trained only the ACTION heads -- the driver heads
-  learned exclusively from Gemma. The first self-drive design's
-  "own action -> own outcome -> update" claim was FALSE as written.
-  CURE, two channels, both verified at the gradient level:
-  (a) OWN-COMMAND AWR -- every self-issued command is recorded on
-  the exact obs it was chosen from and flushed at leg end weighted
-  PURELY by attempt advantage (min(aw,2.5); zero advantage teaches
-  zero -- the teacher's judgment floors at 1.0, the student's own
-  choices only pay when they BEAT the start's baseline); (b) DAGGER
-  -- on self-drive legs the teacher watches at half cadence and
-  labels WITHOUT steering (no go_dir, no target, no intent, no
-  arrival credit), so correction lands on the exact states the
-  student's own mistakes produce. Compounding imitation error and
-  teacher-forcing exposure bias are both addressed by (b) + own-
-  command inputs in (a). Heartbeat: dagger.
-- D-9 THE CAUSAL ACTION WAS MISSING FROM ITS OWN HARVEST: the
-  just-executed action was appended to seq AFTER event processing,
-  so the action that entered the door, grabbed the star, banked
-  the cell, or caused the death was absent from the exact replay
-  rows built to teach it -- and leaked into the NEXT segment as
-  its first row. The rarest labels were the corrupt ones. CURE:
-  the (state, action) row is stored the moment its consequence
-  frame arrives, before any harvest reads seq.
-- D-10 NO FULL-ROUTE OUTCOME LEARNING: outside the drill, good and
-  bad legs all flushed at weight 1.0. CURE: EVERY drive-mode leg
-  is scored (cells x death-quarter + banks + 150/arrival + bonus;
-  axis term drill-only) against its start anchor's trailing
-  baseline -- one AWR rule for drill practice, route legs, and
-  self legs alike.
-- D-11 ARCHIVE BATCH MATCHING WAS BLIND TO ITS OWN MINTS
-  (reproduced): the batch distance matrix predates cells minted
-  in the same call, so identical frames in one fleet step minted
-  duplicate cells -- inflating novelty, scores, and the store.
-  CURE in archive.py + a golden suite (test_ge_archive.py).
-- HONESTY CUTS: the value head and the phi shaping reward are
-  DELETED (computed-and-consumed-by-nothing was a costume, not a
-  channel; L-21 retired the critic and the doc now says what the
-  learner IS: outcome-weighted imitation + unlikelihood).
-- Claims graded and REJECTED, with reasons: "telemetry use breaks
-  pixels-only" (the ring-2 boundary is observations-only by
-  design and golden-tested; the scoreboard may read the world --
-  L-6/L-41 -- and bar #4 is where generality is tested); "needs a
-  critic to be an agent" (episodic outcome-weighted regression IS
-  return optimization; seven instrumented A2C failures are the
-  paid-for evidence here).
-
-### THE FOURTH ROUND: the system completed BEFORE any run (owner's
-### order, 2026-08-18 -- "everything built, no shortcuts"; seven
-### claims graded, five confirmed + fixed, the student rebuilt)
-- THE RECURRENT STUDENT EXISTS. Net: GRUCell(512->192) over the
-  fused trunk; every head (actions AND driver) reads
-  cat(features, h) through columns that START AT ZERO -- behavior
-  identical until gradients give memory meaning (golden-tested:
-  outputs independent of h at init; donor preserved). Hidden state
-  zeroed on restore/settle/process-restart (a teleport has no
-  history), carried across every decision of a leg at act time and
-  at eval. widen_ckpt migrates EVERY older checkpoint losslessly
-  (5ch conv, 512 heads, no GRU); the value head is deleted for
-  good. This is the cure for "identical views need different
-  actions depending on task phase": the phase now lives in h.
-- SEQUENCE REPLAY (replay_store v2): trails -- ordered rows
-  [obs, cmd, act, label|None, label_src] with per-trail
-  w_act/w_cmd/w_self and source (teacher/dagger/self) -- ragged
-  npz persistence, quota-stratified cream (minorities first: the
-  audit measured teacher rows crowding self rows out of cross-run
-  retention). v1 flat rows are dropped on load with a note (their
-  driver labels carried the pre-cure skew and cream destroyed
-  their ordering).
-- THE SEQUENCE ENGINE: one unified loss over 16-step BPTT windows
-  (8 burn-in): advantage-weighted action CE + driver CE at labeled
-  steps (teacher/DAgger at w_cmd >= 1; OWN commands at pure
-  advantage w_self -- zero teaches zero, golden-tested), per-head
-  smoothed-CE + entropy springs throughout; guarded unlikelihood
-  runs on pre-death windows. Labels are written INTO live rows by
-  the stamp join, so every harvest carries its labels.
-- SCORING CURES (ge/scoring.py, testable): cold-start attempts
-  with no per-anchor baseline are judged against the GLOBAL
-  trailing distribution -- a failure teaches zero from the first
-  leg (the old aw=0.5 default paid three identical zero-score
-  failures 0.5/0.5/0.0, reproduced by the audit). Baselines
-  PERSIST (replay/scores.json). Scores are mode-independent
-  machine outcomes only: cells (death-quartered) + banks + scene
-  entry 400 (ALL modes now; a self-driven transit through the
-  correct door used to score zero) + boss 600 (all modes) +
-  counter 2000; VLM-claimed arrivals pay nothing (they made
-  teacher and self legs incomparable under one baseline, and
-  REACHED was once an arrival farm).
-- DAGGER IS STATELESS: labels come from a one-shot observer call
-  (objective + route note + the student's ACTUAL recent commands),
-  leaving the drive transcript untouched -- the old path wrote
-  advice into the persistent conversation as if executed, and
-  later labels reasoned from a fictional trajectory (audit,
-  confirmed in vlm.py send semantics).
-- ARCHIVE: same-batch anchor SPACING now enforced (two mints 1.2
-  apart under anchor_tau no longer both anchor-worthy;
-  golden-tested). NOT done: migrating the historical 447k-cell
-  store's accumulated duplicates -- resumable data, working
-  matcher, migration is a separate offline tool if census numbers
-  ever matter more than they do.
-- STABILITY FOR 12-24 H (the owner's standing question): every CE
-  is label-smoothed so its optimum sits ABOVE its entropy floor
-  (collapse unreachable by imitation alone); all weights are
-  capped (aw<=4, w_cmd<=2.5, w_self<=2.5) and denominators
-  floored; grad-clip 5.0, lr 5e-5 Adam unchanged; GRU gates bound
-  h intrinsically; buffers are hard row-capped; baselines are
-  trailing windows so score drift self-normalizes; compliance
-  anneals on LIVE measurement (comp_ema), so if recurrent drift
-  ever degrades obedience, comp_hot re-heats by itself. KNOWN
-  WATCH ITEMS for the first smoke: train-horizon (16) vs
-  act-horizon (a whole leg) hidden-state drift, and the sequence
-  engine's wall-clock cost (~320 conv passes/step at cadence 2).
-- STILL OPEN, HONESTLY: explicit goal INPUT (the mission is
-  single-objective today, so task phase in h suffices; game #2 or
-  multi-star needs goal conditioning); DAgger label quality vs the
-  transcript-rich teacher (stateless labels trade context for
-  truthfulness); the historical archive census.
-
-### THE FIFTH ROUND: the pre-flight audit (2026-08-18 -- an outside
-### engineer graded the built system NO-GO before any compute was
-### spent; every claim verified against the code, five confirmed,
-### one more found by our own pass, all cured, all green, still no
-### run)
-- R-1 THE MASK SHORTCUT WAS BACK (disease 7's regression): the
-  sequence rebuild left TEACHER-labeled driver rows mask-lit; only
-  self rows were zeroed, and the training block no longer scrubbed
-  the channel. CURE, terminal this time: the intent-box mask channel
-  is RETIRED as a net input -- all-zero at act, train, and eval
-  (NO_BOX), persisted replay scrubbed on load. The channel stays in
-  the observation for checkpoint-shape compat only; boxes remain
-  scaffolding (servo, arrival gates, film). No code path can relight
-  it.
-- R-2 COMPLIANCE WAS TRAINING THE MEMORY IT CLAIMED NOT TO TOUCH:
-  net(x, cmd) ran gru(z, 0) per shuffled one-step sample and heads
-  read cat(z, h2) -- measured: head memory-column grad 2.37, GRU
-  grad 0.0117 after one update, at the stack's highest cadence,
-  against the sequence engine. CURE: the REACTIVE forward
-  (reactive=True) -- no GRU in the graph, memory columns read zeros,
-  gradient to memory exactly zero (golden-tested).
-- R-3 THE GRU TRAINED AT THE WRONG HORIZON: random 16-step windows
-  presenting h=0 at arbitrary mid-leg points (which actively rewards
-  IGNORING memory), 8-step burn-in, a 400-row live cap that meant NO
-  trail ever started at a leg start, and mid-leg harvests that
-  cleared seq -- snapping training sequences exactly at the transits
-  memory exists to carry across, while act-time h flowed on. CURE:
-  stateful 96-step segments with full BPTT; h=0 presented only where
-  it is TRUE (per-trail t0 flag; live cap raised to a full 600-row
-  leg and t0 tracked through every trim); 24-step burn-in mid-trail;
-  harvests copy without clearing; scaffold stand-rows kept for
-  temporal continuity at amask=0 (replay v3: amask + t0; v2 loads
-  with amask=1/t0=False; no real run has produced replay yet, so
-  nothing is lost). The engine now runs ONE batched conv pass + a
-  GRUCell chain, numerically identical to sequential forwards
-  (golden-tested) -- 98 ms/step on the 4090 at B=4 L=96 (uint8
-  crosses the bus, float32 minted on-GPU), cadence every 3rd
-  iteration. Residual, honestly: act-time h runs 600-900 decisions
-  vs 96-step training exposure over <=600-row trails -- reduced from
-  structural to bounded; watch long-leg behavior in the first smoke.
-- R-4 THE FLOOR DEADLOCK, THIRD OCCURRENCE: with every CE gated the
-  function returned BEFORE its entropy bonus -- zero optimizer step
-  on valid labeled data, reproduced. CURE: the springs step whenever
-  any head sits under its floor (entropy-only recovery step,
-  golden-tested). A gate that also blocks its own recovery force is
-  now a named disease class; audit any new gate against it.
-- R-5 THE EVALUATOR WAS UNTRUSTWORTHY: displacement paid death/menu/
-  warp teleports as travel (dying off a cliff could out-score
-  walking), the star counter and course altitude were absent from
-  the instrument built to measure exactly them, process restarts
-  were scored as gameplay, hidden state and command state walked
-  through deaths, and policy sampling was unseeded. CURE:
-  displacement within alive same-scene segments (METRIC V2 -- not
-  comparable to any earlier eval.json; every arm including babble/
-  bc-t6 must be RE-MEASURED under v2 before the entitlement
-  comparison), counter_gain + max_altitude per env and in summary,
-  restarted-process handling, h/cmd/filmstrip resets at death and
-  world entry mirroring live-loop semantics, torch.manual_seed.
-- R-6 (our pass, beyond the engineer's list) THE ECHO SHORTCUT IN
-  DRIVER DISTILLATION: the command in force is net INPUT, and a
-  persistent teacher's next label usually EQUALS it -- echoing the
-  input reaches low CE without ever consulting pixels, and the
-  closed self-drive loop turns that echo into self-confirmation (the
-  compliance trap one level up; same family as R-1 and disease 6).
-  CURE: driver-CE steps where the teacher CHANGED the command weigh
-  2x, so the echo solution can never be sufficient; DAgger stays the
-  structural backstop on self legs.
-
-### THE FIRST SMOKE OF THE CURED SYSTEM (smoke-audit1, 40 min,
-### 2026-08-18 02:11 -- drill 9-1, 4 envs, init night2 + fresh
-### driver/GRU; and THE FIRST ENTITLEMENT NUMBER, bar #1, positive)
-- TRAINING WAS HEALTHY END TO END: 4,366 sequence updates, loss
-  1.211 -> 1.150 (half vs half), driver-go entropy settled in a
-  1.4-1.7 band (never near the 0.20 floor; visibly SPRINGS -- rose
-  when new labels diversified), seq grad-norm 3.6-3.9 with brief
-  clip touches on fresh high-advantage trails, comp grad-norm ~2.8,
-  stick entropy RECOVERED 0.53 -> 0.92 (the springs repaired
-  night2's baked-in over-sharpening live), 1,117 driver labels at
-  ZERO stamp-join drops, 111 survival harvests, 45 plan revisions
-  (3 rejected), 84 route memos, compliance ~0.90 with comp_hot
-  annealing and re-heating itself on dips. Loop held the 10 Hz
-  pacer (30.0-30.2 s heartbeats throughout).
-- THE ENTITLEMENT TEST RAN (first time ever) under eval metric v2,
-  fresh boots, seed 21, 4 envs x 1500 ticks: SELF-DRIVE
-  policy-latest med max-displacement 7,988 / med max-alt 1,209 vs
-  bc-t6 3,204 / 928 vs babble 3,226 / 815. The 40-minute student
-  SELF-DRIVES 2.5x ITS DONOR AND CONTROL; its worst env (5,292)
-  beats both baseline medians. bc-t6 == babble under v2 -- the old
-  recorded BC edge was partly teleport inflation, which is what v2
-  exists to expose. No scene changes/stars in 150 s legs; no claim.
-- THE DRILL AT 9-1: 36 banks, 4 peaks (best banked 1262), standing
-  frontier settled at 1998, best single attempt reached axis 1899
-  (a12173). 264 REJECTS vs 272 adopts: the pre-cure pool's top band
-  is largely flight-apex liars and the revalidator burned them
-  permanently (~14% of fleet time -- now persisted, see below). 16
-  verified arrivals vs 22 unverified claims rejected.
-- SMOKE-FOUND DEFECTS, ALL CURED SAME SESSION:
-  (a) SESSION BUDGET vs SLOT CONTEXT: ChatSession budget (12000)
-  sat above the server slot (4096) -- sessions grew to the ceiling,
-  400'd, burned 2 extra calls, then hard-dropped the transcript
-  WITHOUT the lessons digest (152 wasted calls; L-34's memory was
-  amputated every ~2 min/env all run). CURE: budget 6500 / hard
-  7800 sized under 8k slots (server relaunched -c 49152 parallel
-  6); a 400 drops the transcript immediately (1 wasted call, not
-  3); EVERY reset path re-seeds the carried lessons.
-  (b) T0 STARVATION: --leg 900 vs the 600-row live cap meant NO
-  attempt trail started at its leg's first decision -- the zero-h
-  truth the sequence engine trains on existed only in short death
-  trails. CURE: the live cap follows leg length; disk cream 9000.
-  (c) POOL HYGIENE IS PAID-FOR KNOWLEDGE: drill_bad and settled
-  values were run-local, so every run re-buys ~14% hygiene tax.
-  CURE: both persist in replay/scores.json.
-- STILL UNEXERCISED (gated, by design): self-drive legs + DAgger
-  (labels_n 5000 gate is ~3 h of drive time at the measured ~25
-  labels/min), neg engine (246 of 256 rows -- most summit deaths
-  are sub-16-row post-restore falls that store nothing).
-
-### NIGHT4 (2026-08-18, 6.1 h of a planned 12, stopped by the owner
-### on a measured disease -- the system passed its stability test and
-### failed its usefulness test, and both verdicts carry numbers)
-- STABILITY: PASSED. 42,663 updates over 6.1 h; every entropy spring
-  held (drv_ent oscillated 0.98-1.6, never within 4x of its floor;
-  stick/ABZ healthy); gradient clipping bounded the DAgger-era load;
-  10 Hz pacer exact all night; ZERO context-400s (the slot-sizing
-  cure held); no crash, no leak (GPU 5.7 GB steady). The self-drive
-  gate opened at hour 3 exactly as designed: 177 self legs, 4,763
-  own commands, 2,624 DAgger labels, 6,042 neg updates -- every
-  previously-unexercised channel ran for hours. Deaths/h 30, 25,
-  12, 28, 23: NO decline (bar #2 unmet, reported as the zero it is).
-- USEFULNESS: FAILED FLAT. Entitlement eval (metric v2, seed 21):
-  night4 policy 7,534 median displacement / 989 altitude vs the
-  40-minute policy's 7,988 / 1,209 -- WITHIN NOISE. Six hours of
-  experience added nothing to fresh-boot competence (still ~2.3x
-  babble/bc-t6; no regression either -- the weights did not decay).
-  Scene changes from power-on: 0. Stars: 0.
-- DISEASE 8, THE DOWNHILL RATCHET ECONOMY (the cause, quantified):
-  attempt best-altitude by thirds 1434 -> 1388 -> 1340 while
-  attempt SCORES rose 393 -> 1237; 34 summit-band (>=1600)
-  attempts in hour 0 decayed to 2/h by hour 4; 184 ratchets walked
-  the starts downhill; banks hit 266/h farming fresh low terrain.
-  Root: cells (8/ea) + banks (120/ea) pay novelty wherever it is
-  cheapest (L-25), the axis term pays 1/unit, and the lateral
-  ratchet accepts anchors 150 BELOW the start -- compounded for six
-  hours. AND the summit is unreachable by construction: the top-5
-  high attempts (best 1958, near the boss) ended by TIME LIMIT not
-  death, while no bank can mint above 1489 (pixel-novelty streaks
-  cannot fire on explorer-covered views), so no foothold ever forms
-  and every attempt re-climbs 500 units against a 90 s clock.
-  Deaths cluster at altitude ~1190 (the slides), not the summit:
-  the wall is a CLOCK+CHECKPOINT problem, not a skill problem.
-- THE PRACTICE-EVAL GAP, said plainly: the drill trains course-
-  segment behavior; the entitlement bar measures the route from
-  power-on (castle grounds -> castle -> painting). Drill data
-  cannot bend that curve until the route itself is practiced --
-  spawn coverage exists only in free-drive mode and was 0% of this
-  run's legs.
-- CURES OWED (next session, before any long run):
-  1. Drill economy: axis term x5-10; NO downhill ratchets (bank
-     must be >= start value to promote); position-novelty banks --
-     standing above the previous frontier stand IS bankable novelty
-     (curriculum-side telemetry, ring-2 legal) so footholds can
-     form on covered ground; a leg actively gaining altitude earns
-     clock (L-46 applied to the leg timer).
-  2. Split or re-aim practice at the route the bar measures: legs
-     from spawn-region anchors driving castle -> painting (the
-     mission's own route), so distillation covers what fresh-boot
-     evals measure.
-  3. Cosmetic: the drill-pool banner prints before the persisted
-     blacklist loads (adoption already uses it).
-1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
-   STEP echo 0/618, wrong boss belief self-correctable only by its
-   own attempts (L-39), thinking-mode unused for strategist/route.
-2. CURRICULUM SMOG (was bottleneck 4): banks mint faster than
-   drilling validates; raise the streak bar or relevance-gate all
-   banks, spend attempts deeper per anchor.
-3. The driver heads start FRESH -- no offline data exists to warm
-   them (comp/drive rows were never persisted before). They fill
-   only during live drive runs (~10k labels/h at 4 envs, and
-   drive_replay persists from now on).
+### Open architecture items, ranked by leverage
+1. THE POLICY CONSULTS NO MAP AT ACT TIME. The GRU is the only room
+   for spatial memory (trained to 9.6 s exposure); the archive is
+   secretly a topological map that only the scheduler reads. If
+   route practice + LegMap-informed System 2 do not bend the curve,
+   this is the next architecture step -- discussed with the owner
+   first.
+2. Goal conditioning (the mission is single-objective today).
+3. Strategist thinking-mode (needs 12-16k slots; L-11 sizing).
 
 ### THE BAR (unchanged; agreed with the owner 2026-08-17)
-1. FRESH-BOOT COMPETENCE (the entitlement test, still OWED): from
-   power-on, no restores, no VLM, the policy alone must beat its
-   own babble/bc-t6 baselines on scenes-reached and course
-   altitude. NOW RUNNABLE: `eval_policy.py --checkpoint
-   <policy-latest.pt>` self-drives. Until this number exists, only
-   "the system found and stored progress" may be claimed.
-2. A DECLINING DEATH RATE at a fixed hazard band (was flat at ~45/h
-   across 8 night hours = zero reflex learning). Watch `surv` > 0
-   and the curve bending.
-3. FULL-STACK OBJECTIVE PROGRESS a human can watch: stand above
-   1896, boss engagement (`boss-grab`), the star (counter-up).
-   Frontier-by-ratchet alone is search, not skill.
-4. TRANSFER: game #2 via only `rl/games/<game>.py` + prompts.
+1. FRESH-BOOT COMPETENCE: the entitlement curve must RISE with
+   experience (points: 7,988 @ 40 min; 7,534 @ 6 h).
+2. A DECLINING DEATH RATE at a fixed hazard band (night4: flat).
+3. FULL-STACK OBJECTIVE PROGRESS a human can watch: castle entry
+   from power-on, painting entry, boss-grab, the star.
+4. TRANSFER: game #2 via only rl/games/<game>.py + prompts.
 
 ### Next session, in order
-1. IMPLEMENT DISEASE 8's CURES (economy + route practice, above) --
-   smoke them in minutes, watch attempt best-altitude STOP drifting
-   down and a bank form above 1489.
-2. Then a long run is re-earned. The curve that must bend:
-   entitlement eval (metric v2, seed 21) -- 40 min: 7,988; 6 h:
-   7,534 (flat). The third point must be higher, or the next
-   autopsy starts at the distillation channel, not the scheduler.
-3. Bar #2 watch continues: deaths/h showed no decline over 6 h at
-   the drill band.
+1. Owner's go -> ROUTE-MODE SMOKE (agent.py with prompts, NO
+   --drill; minutes). Concrete acceptance: per-env command cadence
+   ~2 s (L-53); revisits and give-ups fire at believable rates
+   (L-52); at least one foothold mints on covered ground (L-50);
+   max farmable attempt score < one scene entry in the ledger
+   (L-49); a leg at the clock with leg-new places still flowing
+   survives to <=2x (L-51).
+2. Then a route run of hours -> the curve's THIRD point (same
+   protocol: metric v2, seed 21, all arms). If it does not move,
+   the autopsy goes to the distillation channel next.
+3. Bar #2 watch: deaths/h under the 128-row neg window.
 
 ### Where everything is
-Runs: `runs/ge/smoke-audit1` (the cured system's first run, 40 min,
-film + metrics), `runs/ge/night1` (8.4h), `runs/ge/night2` (3.2h),
-`runs/ge/proof1`. Weights: `runs/ge/smoke-audit1/policy-latest.pt`
-(NEWEST -- trained driver heads + GRU, the 7,988 eval artifact),
-`runs/ge/night2/policy-latest.pt`, donors `bc/bc-t6.pt`/`bc-t7.pt`.
-Evals: `runs/ge/eval-v2-{smokepol,bct6,babble}/eval.json` (metric
-v2, seed 21 -- the baseline triplet every later checkpoint compares
-against). Archive: 12.6k anchors, 468k cells, 680 route plans.
-Persistent replay LIVE at `runs/ge/main/replay/` (succ 6k rows /
-144 labels, neg 246 rows, scores + blacklist). VLM server: UP
-(pid-verified on the serving 4090, 6 slots x 8192 -- the SS3
-sizing). The owner instructs the next session directly. This
+Runs: runs/ge/night4 (6.1 h + film), runs/ge/smoke-audit1 (40 min),
+older: night1/night2/proof1. Weights: runs/ge/night4/policy-latest.pt
+(newest), smoke-audit1/policy-latest.pt (the 7,988 artifact), donors
+bc/bc-t6.pt, bc-t7.pt. Evals: runs/ge/eval-v2-{smokepol,night4,bct6,
+babble}/eval.json -- the curve's points, one protocol. Archive:
+~13.3k anchors, ~470k cells, ~700 route plans. Replay:
+runs/ge/main/replay/ (v3 trails + versioned scores + blacklist).
+VLM server: UP on the serving 4090 (pid-verified), 6 slots x 8192
+per SS3 sizing. Session history lives in git, not here. This
 document is the context; the mission in SS1 is the goal; the laws
 in SS5 are binding.

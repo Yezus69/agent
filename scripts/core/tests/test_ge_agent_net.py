@@ -31,9 +31,9 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from ge.agent import (FLOORS, Net, SEQ_W, _unroll, cmd_vec,  # noqa: E402
-                      drv_label, drv_stick, make_segments, make_trail,
-                      neg_step_sequences, pick_trails,
+from ge.agent import (FLOORS, LegMap, Net, SEQ_W, _unroll,  # noqa: E402
+                      cmd_vec, drv_label, drv_stick, make_segments,
+                      make_trail, neg_step_sequences, pick_trails,
                       train_step_sequences, widen_ckpt)
 from ge.bc import HEAD_SIZES, PolicyNet  # noqa: E402
 from ge.replay_store import (SRC_SELF, SRC_TEACHER, cream_trails,  # noqa: E402
@@ -309,10 +309,40 @@ def test_attempt_weight_cold_start() -> None:
     assert attempt_weight(100.0, [400.0, 400.0], glob) == 0.0
     assert attempt_weight(700.0, [400.0, 400.0], glob) > 0.5
     # deaths quarter only the cell term
-    full = attempt_score(80, 2, 400.0, died=False)
-    dead = attempt_score(80, 2, 400.0, died=True)
-    assert dead == full - 0.75 * 8.0 * 80
-    print("PASS attempt weighting: cold-start failures pay zero")
+    full = attempt_score(80, 2, 800.0, died=False)
+    dead = attempt_score(80, 2, 800.0, died=True)
+    assert dead == full - 0.75 * 2.0 * 60
+    # THE ECONOMY LAW (L-49): the maximum farmable score -- capped
+    # cells plus a full leg of banks -- must not outweigh ONE
+    # semantic outcome (scene entry 800)
+    assert attempt_score(10_000, 4, 0.0, died=False) < 800.0
+    print("PASS attempt weighting: cold-start zero, farming < semantics")
+
+
+def test_leg_map_tolerant() -> None:
+    """EXACT KEYS ARE BLIND (L-52): place recall must fire on views
+    within cell tolerance, not on bit-identical frames -- night4
+    measured 4 revisit warnings and 0 give-ups across six hours of
+    filmed circling on the exact-key map."""
+
+    rng = np.random.default_rng(11)
+    m = LegMap(tau=1.35)
+    v1 = rng.normal(0, 1, 192).astype(np.float32)
+    new, prev, mark, i1 = m.observe(v1, 100.0)
+    assert new and prev is None
+    # a nearby view (small camera drift) is the SAME place
+    v1b = v1 + rng.normal(0, 0.02, 192).astype(np.float32)
+    new, prev, mark, i2 = m.observe(v1b, 130.0)
+    assert not new and i2 == i1 and prev == 100.0
+    m.mark(i2, "the door")
+    # a genuinely different view is a new place
+    v2 = rng.normal(0, 1, 192).astype(np.float32)
+    new, _, _, i3 = m.observe(v2, 131.0)
+    assert new and i3 != i1
+    # returning to place 1 recalls its mark and last-seen time
+    new, prev, mark, _ = m.observe(v1 + 0.01, 200.0)
+    assert not new and mark == "the door" and prev == 130.0
+    print("PASS LegMap: tolerant recall, marks, last-seen")
 
 
 if __name__ == "__main__":
@@ -325,4 +355,5 @@ if __name__ == "__main__":
     test_entropy_recovery()
     test_trails_round_trip()
     test_attempt_weight_cold_start()
+    test_leg_map_tolerant()
     print("ALL PASS test_ge_agent_net")
