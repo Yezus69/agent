@@ -54,6 +54,37 @@ change); game-specific CODE is not.
 
 ## 3. WHAT EXISTS (all of it kept, all of it runs)
 
+- `scripts/core/mind/` — THE LEARNING AGENT (2026-08-18 rebuild on the
+  owner's audit; the Sutton loop, whole). One honest deployment
+  contract: the policy sees pixels + a goal IMAGE + a declared vector
+  (prev executed action, prev reward, event flags, goal meta, place-
+  memory retrieval) built by ONE code path at practice and at eval
+  (`agent_loop.py`). Organs: RSSM world model with reward/continuation
+  heads and an ensemble for disagreement (`worldmodel.py`);
+  imagination actor-critic, lambda returns, percentile normalization
+  (`policy.py`); transition-centric sequence replay + stratified
+  rare-event reservoir, persisted continuously (`replay.py`);
+  position-keyed place graph consulted AT ACT TIME — nodes, edges,
+  hazards, frontier direction (`placegraph.py`); Go-Explore director
+  (savestate legs incl. 35% spawn per L-54, goal choice from the
+  frontier, outcome ledger) (`director.py`); bounded VLM that NAMES
+  AND BINDS only (`vlm_role.py`, L-7); complete continual-state
+  checkpoints — models, optimizers, RNG, counters, replay, graph,
+  banks; resume is loss-identical (`checkpoint.py`); sealed fresh-boot
+  eval (`evaluate.py` + `run_eval.py`); a synthetic proof world
+  (`mockworld.py`) on which the e2e golden test asserts LEARNING.
+  Reuses the paid-for rl/ layer (RewardEngine, GoalBank/Hindsight,
+  SavestateRing/minters). Game data: `mind/prompts/sm64.json`.
+
+  ```
+  # train (the emulator; --mock for the synthetic world):
+  .venv/Scripts/python.exe scripts/core/mind/trainer.py \
+    --out runs/mind/<name> --minutes N --envs 6 [--resume] [--set k=v]
+  # sealed fresh-boot eval of a checkpoint:
+  .venv/Scripts/python.exe scripts/core/mind/run_eval.py \
+    --out runs/mind/eval-<tag> --checkpoint runs/mind/<name> [--video]
+  ```
+
 - `src/sm64rl/` — the emulator harness: N native SM64 processes, one
   pool per machine (a named singleton mutex per PYTHON PROCESS — two
   fleets never coexist), SAVEB/LOADB savestates (~3.7 ms, 6.6 MB),
@@ -370,6 +401,29 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   0% -> 48% jump rate within one restart, 50% sustained over 3,780
   replies, and the frontier curve turned upward the same minute.
 
+### The mind's rebuild (2026-08-18; paid in e2e iterations on the
+### synthetic world, each diagnosed with probes before the cure)
+- L-55 RARE MAGNITUDES STARVE UNWEIGHTED HEADS: the reward head fit
+  the zero-reward marginal and priced a death at 0.00 separation
+  after 1k updates (deaths are 0.3% of rows; recon is a 1e2-scale
+  sum). Cure: magnitude-weighted CE (1 + 2|symlog r|; terminals x10
+  on the continuation head) plus head scales. A star is 1-in-1e5 —
+  this law is the mission's own reward channel.
+- L-56 THE POSTERIOR DROPS WHAT RECON DOES NOT PRICE (L-25 in ELBO
+  form): with a 5px agent sprite, a linear probe separated death at
+  1.00 on the EMBED and 0.04 on the LATENT — the model satisfied its
+  loss by predicting the static scene and encoding nothing per-step,
+  KL pinned at the free-bits floor. Diagnose representation loss by
+  probing embed vs feats; fix the OBSERVABILITY (the real game's
+  Mario/death-anim dominate the frame; a synthetic world must too).
+- L-57 PER-STEP RESAMPLING IS A RANDOM WALK (L-4, actor edition):
+  independent 10 Hz head-sampling reaches ~sqrt(T); the agent could
+  not cross 2800 units inside a leg. Commitment bursts (eps 0.03,
+  hold 4-16, full-magnitude heading) on the EXECUTED stream cured it
+  — scene entries 0-1 -> 8-17, stars 0 -> 7-13 per e2e budget. The
+  actor trains in imagination, so bursts never touch the policy
+  gradient; the world model learns executed actions either way.
+
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
   process). Fresh pool root per session. Restarted instances need the
@@ -430,78 +484,77 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   wall) was not the measured one (the route from power-on). Practice
   what the bar measures; the bar is the mission.
 
-## 6. STATE (2026-08-18, after night4's autopsy and the aim cures)
+## 6. STATE (2026-08-18 evening: THE MIND EXISTS)
+
+### What happened this session
+The owner commissioned an independent architecture audit and directed
+a rebuild: the outcome-weighted cloning line cannot learn
+action -> consequence -> changed choice (night4: flat entitlement,
+collapsed driver, proxies optimized). `scripts/core/mind/` (SS3) was
+built WHOLE in one session on the owner's order: world model +
+imagination actor-critic, transition replay with hindsight goals,
+place-graph memory at act time, Go-Explore director, bounded VLM,
+complete continual-state checkpoints, sealed eval, and a synthetic
+proof world. The ge/ line is untouched and remains the comparison arm.
 
 ### The two facts every session must hold
-1. THE MACHINE WORKS. night4 ran 6.1 h continuously: every entropy
-   spring held (drv_ent 0.98-1.6 band, stick recovered, no
-   collapse), self-drive legs + DAgger labels + the neg engine all
-   went live at scale (177 self legs, 2,624 DAgger labels, 6,042
-   neg updates), zero context-400s, zero crashes, experience and
-   baselines persisted across processes. Stability is no longer the
-   question.
-2. THE AGENT IS NOT YET GETTING SMARTER WITH EXPERIENCE. The
-   entitlement curve -- THE metric -- reads: 40 min -> 7,988; 6 h
-   -> 7,534 (flat; both ~2.3x babble 3,226 / bc-t6 3,204; eval
-   metric v2, seed 21, runs/ge/eval-v2-*). Stars from power-on: 0.
-   Castle entries from power-on: 0. Every session exists to bend
-   this curve. Anything that does not serve it is scaffolding work
-   and gets deferred.
+1. THE LOOP IS PROVEN TO LEARN — on the synthetic world, inside the
+   green suite (test_mind_learning_e2e, ~15 min of it): the death rate
+   falls with experience (2.87 -> 2.33 per 1k decisions within one
+   test budget), the reward model separates death by 4.72, stars are
+   collected from the agent's own play (13 in 43k decisions: explore
+   -> portal -> star, the whole objective chain), the place graph is
+   a real map, and a checkpoint resume is LOSS-IDENTICAL (21 training
+   metrics). The critic's death pricing is an INSTRUMENT, not yet a
+   proof — it chains behind the prior's death dynamics and needs
+   long-run scale; watch it live.
+2. NOTHING IS PROVEN ON SM64 YET. The 8-minute emulator smoke
+   (runs/mind/smoke1, 2 envs) was healthy end to end — fleet up 2.1 s,
+   reset scripts handed over, 17,586 decisions at ~39 vec-steps/s,
+   16 legs with savestate restores, 21 ring anchors minted (novelty),
+   83 goals banked, 595 place nodes from real telemetry, 681 train
+   steps on the free 4090 beside the VLM server, entropies live and
+   gently shaping (stick 3.22 -> 3.19), 4 rolling checkpoints + clean
+   final save, zero crashes, zero restarts — but stars, castle
+   entries, and the entitlement curve from the mind are all
+   UNMEASURED. Behavior is the scoreboard; the long run earns it.
 
-### Cured after night4 (all green; NONE validated live yet)
-- The L-49 economy (scoring.py + scene/boss bonuses); the score
-  store is currency-versioned (v2) so stale baselines drop on load,
-  and it loads BEFORE the drill pool builds.
-- LegMap (L-52): tolerant per-leg place memory -- revisit warnings,
-  give-up clocks, and arrival marks now actually fire.
-- Pixel-legal footholds (L-50) and the leg-clock extension (L-51,
-  seq_cap follows 2x leg).
-- Parallel System 2 (L-53): per-env in-flight drive sends.
-- No downhill ratchets (L-49); neg window 128 rows / 96-step
-  segments (deaths commit seconds before they kill); compliance CE
-  label-smoothed (springs, not walls); 35% of route-mode legs start
-  at spawn (L-54).
-
-### Open architecture items, ranked by leverage
-1. THE POLICY CONSULTS NO MAP AT ACT TIME. The GRU is the only room
-   for spatial memory (trained to 9.6 s exposure); the archive is
-   secretly a topological map that only the scheduler reads. If
-   route practice + LegMap-informed System 2 do not bend the curve,
-   this is the next architecture step -- discussed with the owner
-   first.
-2. Goal conditioning (the mission is single-objective today).
-3. Strategist thinking-mode (needs 12-16k slots; L-11 sizing).
-
-### THE BAR (unchanged; agreed with the owner 2026-08-17)
-1. FRESH-BOOT COMPETENCE: the entitlement curve must RISE with
-   experience (points: 7,988 @ 40 min; 7,534 @ 6 h).
-2. A DECLINING DEATH RATE at a fixed hazard band (night4: flat).
-3. FULL-STACK OBJECTIVE PROGRESS a human can watch: castle entry
-   from power-on, painting entry, boss-grab, the star.
-4. TRANSFER: game #2 via only rl/games/<game>.py + prompts.
+### The deployment contract (the audit's cure, now structural)
+One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
+eval. The policy sees: pixels, a goal IMAGE, previous executed action,
+previous reward (the agent's own RewardEngine runs at eval too), event
+flags, goal meta, and 16 place-memory features. The place graph keys
+on telemetry position INSIDE the memory system (the hippocampus, not
+the eyes; the owner's 2026-08-18 directive resolved open item #1 in
+favor of the map-at-act-time). Raw telemetry never enters the vec.
+Known open flags: `mind_allow_c=True` lets the policy steer the camera
+(position-keyed rewards remove the view-spin currency, but L-18 has
+not been re-priced under the mind — watch pursuit-like failures);
+trainer-side film is not wired (films come from run_eval --video).
 
 ### Next session, in order
-1. Owner's go -> ROUTE-MODE SMOKE (agent.py with prompts, NO
-   --drill; minutes). Concrete acceptance: per-env command cadence
-   ~2 s (L-53); revisits and give-ups fire at believable rates
-   (L-52); at least one foothold mints on covered ground (L-50);
-   max farmable attempt score < one scene entry in the ledger
-   (L-49); a leg at the clock with leg-new places still flowing
-   survives to <=2x (L-51).
-2. Then a route run of hours -> the curve's THIRD point (same
-   protocol: metric v2, seed 21, all arms). If it does not move,
-   the autopsy goes to the distillation channel next.
-3. Bar #2 watch: deaths/h under the 128-row neg window.
+1. Owner's go -> THE FIRST MIND LONG RUN: 6 envs, hours,
+   `trainer.py --out runs/mind/run1 --minutes N` (VLM off for the
+   pure-RL baseline). Watch live: reward-head event separation, the
+   critic's value gaps, deaths/h, scene entries, node/goal growth
+   rates, per-head entropy bands, learner pace vs actor pace.
+2. Sealed evals at checkpoints (`run_eval.py`, seed 21, 4+ envs,
+   3000 ticks) — the mind's OWN entitlement curve, reported beside
+   the old bar's displacement number for continuity, plus stars,
+   scenes, unique nodes, path length, deaths.
+3. If the curve moves: second arm with the VLM annotator on
+   (--set vlm_url=http://127.0.0.1:8090) — outcomes in the director's
+   ledger decide what the labels are worth (audit item 8).
+4. If it does not move: the autopsy has instruments waiting — L-55/56
+   probes (embed-vs-feats separation on real frames), the critic gap,
+   and the director's outcome ledger say WHICH organ failed.
 
 ### Where everything is
-Runs: runs/ge/night4 (6.1 h + film), runs/ge/smoke-audit1 (40 min),
-older: night1/night2/proof1. Weights: runs/ge/night4/policy-latest.pt
-(newest), smoke-audit1/policy-latest.pt (the 7,988 artifact), donors
-bc/bc-t6.pt, bc-t7.pt. Evals: runs/ge/eval-v2-{smokepol,night4,bct6,
-babble}/eval.json -- the curve's points, one protocol. Archive:
-~13.3k anchors, ~470k cells, ~700 route plans. Replay:
-runs/ge/main/replay/ (v3 trails + versioned scores + blacklist).
-VLM server: UP on the serving 4090 (pid-verified), 6 slots x 8192
-per SS3 sizing. Session history lives in git, not here. This
-document is the context; the mission in SS1 is the goal; the laws
-in SS5 are binding.
+Mind smoke: runs/mind/smoke1 (checkpoints + 263 MB replay shards +
+metrics/events jsonl). Green: 17 suites via
+scripts/core/tests/run_all.py (includes the e2e learning proof).
+Old line unchanged: runs/ge/* as recorded in the previous state;
+weights runs/ge/night4/policy-latest.pt; the eval-v2 curve points
+stand. VLM server: UP on the serving 4090 (6 slots x 8192). Session
+history lives in git, not here. This document is the context; the
+mission in SS1 is the goal; the laws in SS5 are binding.
