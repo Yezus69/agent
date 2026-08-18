@@ -486,6 +486,28 @@ behavioral. The bar below stands unchanged and unmet.
   L-21's paid-for verdict; telemetry stays on the curriculum/scoring
   side per the ring-2 boundary (L-6, L-41), never in observations.
 
+### The owner's second review -> the student rebuilt (2026-08-17 late)
+Owner stopped the fleet: fix the code first. Three structural
+additions, all green, none run yet:
+- TEACHER-CONTEXT PARITY: the Net input widened 5 -> 8 channels --
+  three past gray views at the teacher's own filmstrip cadence
+  (2.5 s stride). The teacher judges from now + 3 past views; the
+  student judged from an instant, so part of every distillation
+  label was unpredictable in principle. Zero-wired; 5ch-era
+  checkpoints widen losslessly (resume and eval both); persisted
+  replay rows migrate via widen_rows (standing-still fill).
+- SELF-DRIVE PRACTICE LEGS (--self-frac, default 0.25): once the
+  driver heads are trained (gate: drv_updates>1500 or 6k+ persisted
+  labels), a fraction of legs are commanded by the agent's OWN
+  driver heads -- System 2 does not steer them; outcomes (banks,
+  arrivals, deaths, survival, attempt scores) teach through the
+  same channels. Own action -> own outcome -> update: the closed
+  loop the fresh-boot eval measures, now inside training. Film
+  stamps SELF-DRIVING; heartbeat: self_legs, self_cmds.
+- SPAWN COVERAGE: 15% of free-drive legs start from the
+  shallowest-lineage anchors (the spawn region), where the
+  entitlement eval starts.
+
 ### What is NOT fixed (open, ranked)
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
    STEP echo 0/618, wrong boss belief self-correctable only by its

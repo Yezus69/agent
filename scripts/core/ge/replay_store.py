@@ -55,6 +55,22 @@ def load_rows(path: Path) -> list[tuple]:
         return []
 
 
+def widen_rows(rows: list[tuple], channels: int = 8) -> list[tuple]:
+    """Migrate 5-channel-era rows to the widened observation: the
+    three past-view channels are filled with the row's own gray (a
+    standing-still assumption -- the honest default when history was
+    never recorded). New-format rows pass through untouched."""
+
+    out = []
+    for (o, c, a, w) in rows:
+        if o.shape[2] < channels:
+            g = o[:, :, :3].mean(axis=2, keepdims=True).astype(o.dtype)
+            o = np.concatenate([o] + [g] * (channels - o.shape[2]),
+                               axis=2)
+        out.append((o, c, a, w))
+    return out
+
+
 def cream(rows: list[tuple], keep: int) -> list[tuple]:
     """The rows worth carrying across runs: highest advantage first,
     recency breaking ties -- the frontier's best trails, not the

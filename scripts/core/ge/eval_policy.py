@@ -9,7 +9,7 @@ checkpoint-vs-babble, repeated as experience grows, is the
 improvement-with-experience measurement.
 
 Two checkpoint kinds are auto-detected: a BC PolicyNet (3-channel)
-acts directly; a live-harmony Net (5-channel) runs SELF-DRIVE -- its
+acts directly; a live-harmony Net (5/8-channel) runs SELF-DRIVE -- its
 driver heads command its own command input every ~1.5 s, no VLM
 anywhere. The self-drive arm is the entitlement test of NORTHSTAR's
 bar: what the weights can do alone, from power-on.
@@ -23,6 +23,7 @@ Usage (the emulator fleet must be free -- one pool per machine):
 
 from __future__ import annotations
 
+import collections
 import json
 import subprocess
 import sys
@@ -87,9 +88,9 @@ def main(argv: list[str]) -> int:
         blob = torch.load(checkpoint, map_location=device, weights_only=False)
         sd = blob.get("model", blob)
         w0 = sd.get("conv.0.weight") if hasattr(sd, "get") else None
-        if w0 is not None and w0.shape[1] == 5:
+        if w0 is not None and w0.shape[1] in (5, 8):
             # THE LIVE-HARMONY NET, SELF-DRIVEN. Until this branch
-            # existed the trained 5-channel Net could not be fresh-boot
+            # existed the trained live Net could not be fresh-boot
             # evaluated at all -- the entitlement test (the bar's first
             # number) was structurally unrunnable against the actual
             # artifact of training. Here the net commands ITSELF: every
@@ -97,9 +98,16 @@ def main(argv: list[str]) -> int:
             # heads predict a command from pixels, and that command
             # feeds its own command input. No VLM, no savestates, no
             # boxes: whatever intelligence shows is IN THE WEIGHTS.
-            from ge.agent import (NO_MOTION, Net, cmd_vec, drv_stick,
-                                  motion_ch)
+            from ge.agent import (NO_MOTION, PAST_STRIDE, Net, cmd_vec,
+                                  drv_stick, gray96, motion_ch)
             net = Net().to(device)
+            if w0.shape[1] == 5:
+                # a 5-channel-era checkpoint widens losslessly: the
+                # past-view channels start zero-wired (silent)
+                sd = dict(sd)
+                w8 = torch.zeros(w0.shape[0], 8, *w0.shape[2:])
+                w8[:, :5] = w0
+                sd["conv.0.weight"] = w8
             gaps = net.load_state_dict(sd, strict=False)
             if gaps.missing_keys:
                 log(f"WARNING: checkpoint lacks "
@@ -152,6 +160,8 @@ def main(argv: list[str]) -> int:
     log(f"fleet up: {n_envs} boots, arm={arm}")
     last_obs: list = [None] * n_envs
     motion: list = [None] * n_envs    # gray temporal difference (net arm)
+    past: list = [collections.deque(maxlen=3) for _ in range(n_envs)]
+    # the student's filmstrip (3 past gray views, teacher cadence)
     mask0 = np.zeros((96, 96, 1), dtype=np.uint8)   # no boxes fresh-boot
     # self-command state per env: [stick_cat, jump_left, grab_left,
     # tick of the last self-command]
@@ -182,8 +192,11 @@ def main(argv: list[str]) -> int:
                 xs, cs = [], []
                 for i in obs_index:
                     m = motion[i] if motion[i] is not None else NO_MOTION
-                    xs.append(np.concatenate([last_obs[i], m, mask0],
-                                             axis=2))
+                    pg = past[i]
+                    xs.append(np.concatenate(
+                        [last_obs[i], m, mask0,
+                         pg[-1], pg[-2] if len(pg) > 1 else pg[-1],
+                         pg[-3] if len(pg) > 2 else pg[-1]], axis=2))
                     sc = cmd_state[i]
                     cs.append(cmd_vec(sc[0], sc[1] > 0, sc[2] > 0))
                 x = torch.from_numpy(np.stack(xs)).permute(
@@ -252,6 +265,8 @@ def main(argv: list[str]) -> int:
                     motion[i] = (motion_ch(new96, last_obs[i])
                                  if last_obs[i] is not None
                                  else NO_MOTION.copy())
+                    if played[i] % PAST_STRIDE == 0 or not past[i]:
+                        past[i].append(gray96(new96))
                 last_obs[i] = new96
                 if not playing[i]:
                     if scripts[i].done and not scripts[i].failed:

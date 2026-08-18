@@ -108,26 +108,32 @@ def write_event(handle, row: dict) -> None:
 
 
 class Net(nn.Module):
-    """BC trunk, 5-channel input (pixels + MOTION + intent-box mask),
-    FUSED with System 2's directive: the command (direction + jump +
-    grab) enters the trunk as an embedding, zero-wired at init so the
-    BC donor's behavior is exactly preserved until training moves the
-    new weights. Before this wire existed the driver's commands
-    bypassed the net as scripted stick overrides -- the controller
-    literally could not know what System 2 wanted (owner's film
-    review, 2026-08-16). The MOTION channel (gray temporal difference
-    vs the previous decision's frame, also zero-wired) exists because
-    a single frame cannot represent sliding, an approaching boulder,
-    or the policy's own momentum -- reflexes are System 1's job (L-40)
-    and were unlearnable from a static input (owner's clip review,
-    2026-08-16 evening)."""
+    """BC trunk, 8-channel input (pixels + MOTION + intent-box mask +
+    THREE PAST VIEWS), FUSED with System 2's directive: the command
+    (direction + jump + grab) enters the trunk as an embedding,
+    zero-wired at init so the BC donor's behavior is exactly preserved
+    until training moves the new weights. Before this wire existed the
+    driver's commands bypassed the net as scripted stick overrides --
+    the controller literally could not know what System 2 wanted
+    (owner's film review, 2026-08-16). The MOTION channel (gray
+    temporal difference vs the previous decision's frame, also
+    zero-wired) exists because a single frame cannot represent
+    sliding, an approaching boulder, or the policy's own momentum --
+    reflexes are System 1's job (L-40) and were unlearnable from a
+    static input (owner's clip review, 2026-08-16 evening). The PAST
+    VIEWS (gray, at 2.5 s spacing -- the teacher strip's own cadence)
+    exist because the TEACHER judges from now + 3 past views and the
+    student judged from an instant: a distillation target the student
+    cannot see is label noise (owner's review, 2026-08-17 night).
+    Same contract as every widening before it: new channels zero-
+    wired, behavior identical until gradients speak."""
 
     CMD_DIM = 11    # [stop, 8 direction sectors, jump, grab]
 
     def __init__(self) -> None:
         super().__init__()
         self.conv = nn.Sequential(
-            nn.Conv2d(5, 32, 4, 2, 1), nn.SiLU(),
+            nn.Conv2d(8, 32, 4, 2, 1), nn.SiLU(),
             nn.Conv2d(32, 64, 4, 2, 1), nn.SiLU(),
             nn.Conv2d(64, 128, 4, 2, 1), nn.SiLU(),
             nn.Conv2d(128, 192, 4, 2, 1), nn.SiLU(),
@@ -277,7 +283,7 @@ class Slot:
                  "unstick_until", "unstick_dir", "blackout_at",
                  "scene_changed_at", "view_age", "epoch", "cmds",
                  "moved_acc", "moved_n", "explore", "step_max",
-                 "cmd_label", "lock")
+                 "cmd_label", "self_mode", "lock")
 
     def __init__(self) -> None:
         self.frame = None             # latest native frame (np.ndarray)
@@ -317,6 +323,10 @@ class Slot:
         self.explore = False          # this attempt runs hot on purpose
         self.step_max = 0             # highest route-plan step the
         # driver reported this attempt (its own mistake-localization)
+        self.self_mode = False        # SELF-DRIVE LEG: the net's own
+        # driver heads command this leg; System 2 does not steer it,
+        # and its outcomes teach through the same channels -- the
+        # agent practicing alone, the loop the eval measures
         self.cmd_label: tuple | None = None   # the newest drive
         # command as ([go, jump, grab], judged-frame stamp): a
         # driver-head training label, consumed by the main loop,
@@ -590,7 +600,8 @@ class System2(threading.Thread):
         for i in order:
             s = self.slots[i]
             with s.lock:
-                if s.frame is not None and now - s.go_at > self.DRIVE_REFRESH:
+                if s.frame is not None and not s.self_mode \
+                        and now - s.go_at > self.DRIVE_REFRESH:
                     task_i = i
                     break
         if task_i is None:
@@ -1113,6 +1124,7 @@ class Verifier(threading.Thread):
 
 GO_DIRS = {"right": 0, "forward-right": 1, "forward": 2, "forward-left": 3,
            "left": 4, "back-left": 5, "back": 6, "back-right": 7}
+GO_NAMES = {v: k for k, v in GO_DIRS.items()}
 _GO = re.compile(r"GO:\s*([a-z\-]+)", re.IGNORECASE)
 _TGT = re.compile(r"TARGET:\s*(.+?)\s*(?:REACHED:|$)",
                   re.IGNORECASE | re.DOTALL)
@@ -1197,6 +1209,14 @@ def drive_view(frame: np.ndarray, strip: list) -> np.ndarray:
 
 NO_MOTION = np.full((96, 96, 1), 128, dtype=np.uint8)
 
+PAST_STRIDE = 25    # decisions between stored past views (2.5 s at
+# 10 Hz) -- the same cadence as the teacher's filmstrip, so student
+# and teacher judge from the same visual context window
+
+
+def gray96(obs: np.ndarray) -> np.ndarray:
+    return obs.mean(axis=2, keepdims=True).astype(np.uint8)
+
 
 def motion_ch(cur: np.ndarray, prev: np.ndarray) -> np.ndarray:
     """Gray temporal difference, 128 = still. One decision apart
@@ -1218,6 +1238,12 @@ def main(argv: list[str]) -> int:
     minutes = float(arg("--minutes", 10))
     leg_len = int(arg("--leg", 600))
     scarce = float(arg("--scarce", 0.5))   # fraction of legs from scarce
+    self_frac = float(arg("--self-frac", 0.25))   # fraction of legs
+    # the agent drives ITSELF (own driver heads command its own wire),
+    # once the heads have trained enough to be worth practicing with.
+    # Own action -> own outcome -> the same outcome-weighted losses:
+    # the Sutton loop, and the exact distribution the fresh-boot
+    # eval measures.
     hz = float(arg("--hz", 0))    # decision-rate cap: HARMONY IS A RATE
     init = arg("--init")          # MATCH. Headless the fleet runs ~3x
     # real time, and the world outruns every bind (measured 20:05:
@@ -1308,6 +1334,12 @@ def main(argv: list[str]) -> int:
     scarce_w = np.array([(0.05 + a.bias) / scene_count[tuple(a.scene_eval)]
                          for a in anchors], dtype=np.float64)
     scarce_w /= scarce_w.sum()
+    # SPAWN COVERAGE: the entitlement eval starts from power-on, and
+    # the shallowest-lineage anchors are the spawn region -- a slice
+    # of legs starts exactly where the eval will, or the route's
+    # first steps stay the least-practiced part of the whole map
+    spawn_anchors = sorted(anchors, key=lambda x: x.depth)[
+        :max(16, len(anchors) // 50)]
     log(f"{len(anchors)} start anchors over scenes "
         f"{ {'-'.join(map(str, k)): v for k, v in scene_count.items()} }")
 
@@ -1432,15 +1464,24 @@ def main(argv: list[str]) -> int:
         ck = torch.load(init, map_location=device, weights_only=False)
         sd = ck.get("model", ck)
         w0 = sd.get("conv.0.weight") if hasattr(sd, "get") else None
-        if w0 is not None and w0.shape[1] == 5:
-            # CRASH RESUME: a live 5-channel Net checkpoint (e.g. a
-            # previous run's policy-latest.pt) loads whole -- a 24 h
-            # run must not restart its learning from the donor
-            # (audit: nothing consumed the 30 s checkpoints).
-            # strict=False: checkpoints from before the driver heads
-            # existed still resume; the new heads start fresh.
+        if w0 is not None and w0.shape[1] in (5, 8):
+            # CRASH RESUME: a live Net checkpoint (e.g. a previous
+            # run's policy-latest.pt) loads whole -- a 24 h run must
+            # not restart its learning from the donor (audit: nothing
+            # consumed the 30 s checkpoints). strict=False:
+            # checkpoints from before the driver heads existed still
+            # resume; the new heads start fresh. A 5-channel-era
+            # checkpoint widens losslessly: the past-view channels
+            # start at zero (the standing zero-wire contract), so
+            # everything already learned carries into the wider net.
+            if w0.shape[1] == 5:
+                sd = dict(sd)
+                w8 = torch.zeros(w0.shape[0], 8, *w0.shape[2:])
+                w8[:, :5] = w0
+                sd["conv.0.weight"] = w8
             gaps = net.load_state_dict(sd, strict=False)
             log(f"net RESUMED from {init}"
+                + (" (input widened 5->8ch)" if w0.shape[1] == 5 else "")
                 + (f" (fresh: {sorted({k.split('.')[0] for k in gaps.missing_keys})})"
                    if gaps.missing_keys else ""))
         else:
@@ -1578,6 +1619,10 @@ def main(argv: list[str]) -> int:
     motion = [NO_MOTION.copy() for _ in range(n_envs)]  # gray temporal
     # difference vs the previous decision; reset to still on every
     # restore so a teleport never reads as movement
+    past_gray: list = [collections.deque(maxlen=3)
+                       for _ in range(n_envs)]   # the student's
+    # filmstrip: 3 past gray views at PAST_STRIDE spacing, reset to
+    # the current view on restore (a teleport has no history)
     leg_t = [0] * n_envs
     phi_prev = [0.0] * n_envs
     phi_time = [0.0] * n_envs         # when phi_prev was last FRESH
@@ -1638,9 +1683,10 @@ def main(argv: list[str]) -> int:
     # every run re-learned from empty lists and star_replay's
     # "forever" ended at process exit -- experience is the data of
     # learning, and the system was discarding its data nightly.
-    from ge.replay_store import cream, load_rows, save_rows
+    from ge.replay_store import cream, load_rows, save_rows, widen_rows
     replay_dir = run / "replay"
-    succ_replay: list[tuple] = load_rows(replay_dir / "succ.npz")
+    succ_replay: list[tuple] = widen_rows(
+        load_rows(replay_dir / "succ.npz"))
     # (obs5, cmd, act, w): harvested trails that arrived, banked, or
     # advanced the counter (L-22/23)
     comp_replay: list[tuple] = []   # (obs5, cmd, stick, jumpflag):
@@ -1662,7 +1708,8 @@ def main(argv: list[str]) -> int:
     # -- one row per drive command, the commander's judgment as a
     # supervised label. Weighted at leg end by the attempt's own
     # advantage so commands that WORKED teach hardest.
-    drive_replay: list[tuple] = load_rows(replay_dir / "drive.npz")
+    drive_replay: list[tuple] = widen_rows(
+        load_rows(replay_dir / "drive.npz"))
     drive_seen = len(drive_replay)   # lifetime rows offered, for the
     # reservoir below
     drive_seq: list[list] = [[] for _ in range(n_envs)]
@@ -1676,6 +1723,10 @@ def main(argv: list[str]) -> int:
     # babble frames, or a leg boundary) -- dropped, and counted
     drv_updates = 0
     drv_ent_window: list[float] = []
+    self_leg = [False] * n_envs   # this leg runs on the agent's own
+    self_cmd_t = [-999] * n_envs  # driver heads (see --self-frac)
+    self_legs_n = 0
+    self_cmds_n = 0
     # SURVIVAL PAYS (the night1 bottleneck: 4,806 negative updates,
     # zero positive ones for evasion that worked, deaths/hour flat at
     # ~45 for 8 hours). Crossing a remembered death zone and being
@@ -1695,7 +1746,8 @@ def main(argv: list[str]) -> int:
     # savestates carry counters; only EARNED increases fire)
     leg_counter_done = [False] * n_envs  # once per leg
     leg_boss_done = [False] * n_envs     # held-boss bonus, once per leg
-    star_replay: list[tuple] = load_rows(replay_dir / "star.npz")
+    star_replay: list[tuple] = widen_rows(
+        load_rows(replay_dir / "star.npz"))
     # permanent star-trail replay -- and PERMANENT now means across
     # processes, not until exit
     if succ_replay or star_replay or drive_replay:
@@ -1761,7 +1813,7 @@ def main(argv: list[str]) -> int:
                 film_n[i] = int(old[-1].stem.split("-f")[1])
 
     def restart_leg(i: int, reason: str = "start") -> None:
-        nonlocal legs, ratchets, drive_seen
+        nonlocal legs, ratchets, drive_seen, self_legs_n
         ended = leg_started[i] > 0
         dur = int(time.time() - leg_started[i]) if ended else 0
         gained = leg_banks[i] > 0
@@ -2020,6 +2072,9 @@ def main(argv: list[str]) -> int:
                 cands.sort(key=lambda x: x.depth)
                 deep = cands[len(cands) // 2:]
                 a = deep[int(rng.integers(len(deep)))]
+        if a is None and rng.random() < 0.15:
+            # start where the eval starts (spawn coverage)
+            a = spawn_anchors[int(rng.integers(len(spawn_anchors)))]
         if a is None and rng.random() < scarce:
             a = anchors[int(rng.choice(len(anchors), p=scarce_w))]
         elif a is None:
@@ -2057,11 +2112,20 @@ def main(argv: list[str]) -> int:
         last_obs_t[i] = 0.0
         leg_started[i] = time.time()
         leg_new_t[i] = time.time()
-        eps_babble[i] = (not drill) and rng.random() < 0.1
+        self_leg[i] = (drive_mode
+                       and (drv_updates > 1500
+                            or len(drive_replay) >= 6000)
+                       and rng.random() < self_frac)
+        if self_leg[i]:
+            self_legs_n += 1
+        self_cmd_t[i] = -999
+        eps_babble[i] = ((not drill) and not self_leg[i]
+                         and rng.random() < 0.1)
         if eps_babble[i]:
             babbles[i].start_burst(15)
         with slots[i].lock:
             slots[i].epoch += 1   # stale VLM replies die at this line
+            slots[i].self_mode = self_leg[i]
             slots[i].cmd_label = None   # a dead leg's command must not
             # pair with the new leg's first frame as a distillation row
             slots[i].intent = None
@@ -2184,8 +2248,11 @@ def main(argv: list[str]) -> int:
                                   c_stick)
                     mask = box_mask(s_int.box if s_int is not None
                                     and s_int.fresh() else None)
+                    pg = past_gray[i]
                     act_input.append(np.concatenate(
-                        [obs[i], motion[i], mask], axis=2))
+                        [obs[i], motion[i], mask,
+                         pg[-1], pg[-2] if len(pg) > 1 else pg[-1],
+                         pg[-3] if len(pg) > 2 else pg[-1]], axis=2))
                     act_cmd.append(cmd_vec(c_stick, j_left > 0, b_left > 0))
                     act_index.append(i)
                     if lab is not None:
@@ -2221,11 +2288,14 @@ def main(argv: list[str]) -> int:
                     0, 3, 1, 2).float().to(device)
                 c = torch.from_numpy(np.stack(act_cmd)).float().to(device)
                 with torch.no_grad():
-                    logits, value = net(x, c)
+                    logits, value = net(x, c, drive=True)
                 for bi, i in enumerate(act_index):
                     row = {}
                     hot = slots[i].explore
                     for name in logits:
+                        if name.startswith("drv_"):
+                            continue    # driver heads command, they
+                            # do not act
                         lg = logits[name][bi]
                         if hot and name == "stick":
                             lg = lg / 1.4   # scheduled exploration:
@@ -2236,6 +2306,36 @@ def main(argv: list[str]) -> int:
                             logits=lg).sample())
                     row["Start"] = 0
                     row["C"] = 0
+                    if drive_mode and self_leg[i] \
+                            and leg_t[i] - self_cmd_t[i] >= 15:
+                        # SELF-DRIVE: the agent commands itself from
+                        # its own driver heads, through the same
+                        # execution machinery as the teacher's
+                        # commands (effective next decision, the same
+                        # 100 ms lag the eval accepts). No labels
+                        # harvest here -- there is no teacher; the
+                        # leg teaches through outcomes only.
+                        self_cmd_t[i] = leg_t[i]
+                        s_go = int(torch.distributions.Categorical(
+                            logits=logits["drv_go"][bi]).sample())
+                        s_jump = int(torch.distributions.Categorical(
+                            logits=logits["drv_jump"][bi]).sample())
+                        s_grab = int(torch.distributions.Categorical(
+                            logits=logits["drv_grab"][bi]).sample())
+                        with slots[i].lock:
+                            slots[i].go_dir = drv_stick(s_go)
+                            slots[i].go_at = time.time()
+                            if s_jump:
+                                slots[i].jump_left = 5
+                            if s_grab:
+                                slots[i].grab_left = 3
+                            slots[i].cmds.append(
+                                ("stop" if s_go <= 0
+                                 else GO_NAMES[s_go - 1])
+                                + ("+J" if s_jump else "")
+                                + ("+G" if s_grab else ""))
+                            del slots[i].cmds[:-200]
+                        self_cmds_n += 1
                     own = True
                     (s_int, f_box, f_until, g_dir, g_at, j_left, b_left,
                      f_dir, u_until, u_dir, c_stick) = act_ctx[i]
@@ -2386,6 +2486,9 @@ def main(argv: list[str]) -> int:
                     settle[i] = False
                     obs[i] = obs_small(result.pixels)
                     motion[i] = NO_MOTION.copy()
+                    g0 = gray96(obs[i])
+                    past_gray[i].clear()
+                    past_gray[i].extend([g0, g0.copy(), g0.copy()])
                     if drill:
                         att_frames[i] = [result.pixels.copy()]
                         att_best_at[i] = 0.0
@@ -2397,6 +2500,8 @@ def main(argv: list[str]) -> int:
                 motion[i] = (motion_ch(new_obs, obs[i])
                              if obs[i] is not None else NO_MOTION.copy())
                 obs[i] = new_obs
+                if leg_t[i] % PAST_STRIDE == 0 or not past_gray[i]:
+                    past_gray[i].append(gray96(new_obs))
                 with slots[i].lock:
                     slots[i].moved_acc += float(np.abs(
                         motion[i].astype(np.int16) - 128).mean()) / 128.0
@@ -2914,7 +3019,10 @@ def main(argv: list[str]) -> int:
                             b = f_int.box
                             draw.rectangle([b[0]*w, b[1]*h, b[2]*w, b[3]*h],
                                            outline="#33ff66", width=2)
-                        if f_tgt:
+                        if self_leg[i]:
+                            draw.text((6, 6), "SELF-DRIVING",
+                                      fill="#ff66ff")
+                        elif f_tgt:
                             draw.text((6, 6), f"target: {f_tgt[:36]}",
                                       fill="#ffff33")
                         elif f_gat > 0:
@@ -3222,6 +3330,8 @@ def main(argv: list[str]) -> int:
                            if drv_ent_window else None),
                        "surv": surv_harvests,
                        "comp_hot": comp_hot,
+                       "self_legs": self_legs_n,
+                       "self_cmds": self_cmds_n,
                        "comp_ent": (round(float(
                            np.mean(comp_ent_window)), 3)
                            if comp_ent_window else None),
