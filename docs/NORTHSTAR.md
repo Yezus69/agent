@@ -499,14 +499,72 @@ additions, all green, none run yet:
 - SELF-DRIVE PRACTICE LEGS (--self-frac, default 0.25): once the
   driver heads are trained (gate: drv_updates>1500 or 6k+ persisted
   labels), a fraction of legs are commanded by the agent's OWN
-  driver heads -- System 2 does not steer them; outcomes (banks,
-  arrivals, deaths, survival, attempt scores) teach through the
-  same channels. Own action -> own outcome -> update: the closed
-  loop the fresh-boot eval measures, now inside training. Film
-  stamps SELF-DRIVING; heartbeat: self_legs, self_cmds.
+  driver heads -- System 2 does not steer them. Film stamps
+  SELF-DRIVING; heartbeat: self_legs, self_cmds.
 - SPAWN COVERAGE: 15% of free-drive legs start from the
   shallowest-lineage anchors (the spawn region), where the
   entitlement eval starts.
+
+### The third audit -> the agency loop actually closed (2026-08-17,
+### after midnight; every claim graded against the code, five real)
+- D-8 THE LOOP WAS STILL OPEN AT THE DECISION LAYER (the audit's
+  fatal, reproduced by their no_grad test and by ours): self-drive
+  sampled the driver heads under no_grad, harvested no labels, and
+  outcomes trained only the ACTION heads -- the driver heads
+  learned exclusively from Gemma. The first self-drive design's
+  "own action -> own outcome -> update" claim was FALSE as written.
+  CURE, two channels, both verified at the gradient level:
+  (a) OWN-COMMAND AWR -- every self-issued command is recorded on
+  the exact obs it was chosen from and flushed at leg end weighted
+  PURELY by attempt advantage (min(aw,2.5); zero advantage teaches
+  zero -- the teacher's judgment floors at 1.0, the student's own
+  choices only pay when they BEAT the start's baseline); (b) DAGGER
+  -- on self-drive legs the teacher watches at half cadence and
+  labels WITHOUT steering (no go_dir, no target, no intent, no
+  arrival credit), so correction lands on the exact states the
+  student's own mistakes produce. Compounding imitation error and
+  teacher-forcing exposure bias are both addressed by (b) + own-
+  command inputs in (a). Heartbeat: dagger.
+- D-9 THE CAUSAL ACTION WAS MISSING FROM ITS OWN HARVEST: the
+  just-executed action was appended to seq AFTER event processing,
+  so the action that entered the door, grabbed the star, banked
+  the cell, or caused the death was absent from the exact replay
+  rows built to teach it -- and leaked into the NEXT segment as
+  its first row. The rarest labels were the corrupt ones. CURE:
+  the (state, action) row is stored the moment its consequence
+  frame arrives, before any harvest reads seq.
+- D-10 NO FULL-ROUTE OUTCOME LEARNING: outside the drill, good and
+  bad legs all flushed at weight 1.0. CURE: EVERY drive-mode leg
+  is scored (cells x death-quarter + banks + 150/arrival + bonus;
+  axis term drill-only) against its start anchor's trailing
+  baseline -- one AWR rule for drill practice, route legs, and
+  self legs alike.
+- D-11 ARCHIVE BATCH MATCHING WAS BLIND TO ITS OWN MINTS
+  (reproduced): the batch distance matrix predates cells minted
+  in the same call, so identical frames in one fleet step minted
+  duplicate cells -- inflating novelty, scores, and the store.
+  CURE in archive.py + a golden suite (test_ge_archive.py).
+- HONESTY CUTS: the value head and the phi shaping reward are
+  DELETED (computed-and-consumed-by-nothing was a costume, not a
+  channel; L-21 retired the critic and the doc now says what the
+  learner IS: outcome-weighted imitation + unlikelihood).
+- Claims graded and REJECTED, with reasons: "telemetry use breaks
+  pixels-only" (the ring-2 boundary is observations-only by
+  design and golden-tested; the scoreboard may read the world --
+  L-6/L-41 -- and bar #4 is where generality is tested); "needs a
+  critic to be an agent" (episodic outcome-weighted regression IS
+  return optimization; seven instrumented A2C failures are the
+  paid-for evidence here).
+
+### THE DECLARED NEXT MILESTONE (not attempted tonight, on purpose)
+A RECURRENT, GOAL-CONDITIONED STUDENT: GRU state over the trunk,
+goal/plan-step conditioning, trained on ordered trail chunks with
+burn-in (the buffers already store ordered trails). This is the
+honest cure for the teacher's remaining hidden context (transcript,
+plan, target identity) -- rushing it into a night run untested is
+exactly the half-baked-code failure mode the laws forbid. It begins
+after the entitlement eval produces its first number, so the wider
+hypothesis class has a baseline to beat.
 
 ### What is NOT fixed (open, ranked)
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):

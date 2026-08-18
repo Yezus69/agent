@@ -44,8 +44,8 @@ def test_donor_preserved() -> None:
     cmd = np.stack([cmd_vec(14, True, False), cmd_vec(0, False, True)])
     with torch.no_grad():
         want = donor(torch.from_numpy(x3).permute(0, 3, 1, 2).float())
-        got, _ = net(torch.from_numpy(x8).permute(0, 3, 1, 2).float(),
-                     torch.from_numpy(cmd).float())
+        got = net(torch.from_numpy(x8).permute(0, 3, 1, 2).float(),
+                  torch.from_numpy(cmd).float())
     for name in HEAD_SIZES:
         assert torch.allclose(want[name], got[name], atol=1e-5), name
     print("PASS donor preserved through motion/mask/past/cmd wiring")
@@ -71,8 +71,8 @@ def test_widen_5ch_checkpoint() -> None:
     x8b[:, :, :, 5:] = 0    # past channels differ; outputs must not
     c = torch.zeros(2, Net.CMD_DIM)
     with torch.no_grad():
-        a, _ = net2(torch.from_numpy(x8).permute(0, 3, 1, 2).float(), c)
-        b, _ = net2(torch.from_numpy(x8b).permute(0, 3, 1, 2).float(), c)
+        a = net2(torch.from_numpy(x8).permute(0, 3, 1, 2).float(), c)
+        b = net2(torch.from_numpy(x8b).permute(0, 3, 1, 2).float(), c)
     for name in HEAD_SIZES:
         assert torch.allclose(a[name], b[name], atol=1e-5), name
     print("PASS 5ch checkpoint widens with silent past channels")
@@ -82,10 +82,11 @@ def test_driver_heads() -> None:
     net = Net()
     x = torch.zeros(3, 8, 96, 96)
     c = torch.zeros(3, Net.CMD_DIM)
-    out, _ = net(x, c)
+    out = net(x, c)
     assert not any(k.startswith("drv_") for k in out), \
         "driver heads must not leak into the act path"
-    out, _ = net(x, c, drive=True)
+    assert "value" not in out    # no critic costume (owner's audit)
+    out = net(x, c, drive=True)
     assert out["drv_go"].shape == (3, 9)
     assert out["drv_jump"].shape == (3, 2)
     assert out["drv_grab"].shape == (3, 2)

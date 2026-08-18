@@ -135,10 +135,21 @@ class Archive:
 
         out = []
         dists = self._distances(vecs.astype(np.float32))
+        minted: list[int] = []
         for b in range(vecs.shape[0]):
             row = dists[b] if dists.shape[1] else np.array([np.inf])
             best = int(np.argmin(row)) if dists.shape[1] else -1
             best_d = float(row[best]) if dists.shape[1] else np.inf
+            # cells minted EARLIER IN THIS CALL are cells too: the
+            # batch distance matrix predates them, so without this
+            # check two identical frames in one fleet step mint two
+            # cells (audit 2026-08-17, reproduced) -- inflating
+            # novelty counts, attempt scores, and the store itself
+            for idx in minted:
+                d = float(np.linalg.norm(
+                    vecs[b].astype(np.float32) - self.centroids[idx]))
+                if d < best_d:
+                    best, best_d = idx, d
             if best_d <= self.tau:
                 self.visits[best] += 1
                 gap = np.inf
@@ -148,6 +159,7 @@ class Archive:
                             "dist": best_d, "anchor_gap": gap})
                 continue
             cell = self._mint_cell(vecs[b])
+            minted.append(cell)
             anchor_far = len(self.anchors) < self.max_anchors
             if anchor_far and self.anchor_cells and dists.shape[1]:
                 # the row already holds distances to every existing cell,

@@ -203,7 +203,7 @@ def main(argv: list[str]) -> int:
                     0, 3, 1, 2).float().to(device)
                 c = torch.from_numpy(np.stack(cs)).float().to(device)
                 with torch.no_grad():
-                    logits, _ = net(x, c, drive=True)
+                    logits = net(x, c, drive=True)
 
                 def pick(name: str, bi: int) -> int:
                     lg = logits[name][bi]
