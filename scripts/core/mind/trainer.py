@@ -50,7 +50,8 @@ from mind.obs import (ACTION_DIM, POLICY_HEAD_SIZES, VEC_GOAL,  # noqa: E402
                       goal_meta_hindsight)
 from rl.adapter import load_adapter                             # noqa: E402
 from rl.config import parse_set_args                            # noqa: E402
-from rl.goals import GoalBank, GoalPotential, HindsightRelabeler  # noqa: E402
+from rl.goals import (Goal, GoalBank, GoalPotential,  # noqa: E402
+                      HindsightRelabeler)
 from rl.reward import NoveltyCounts, SceneCounts                # noqa: E402
 from rl.rings import GoalMinter, RingMinter, SavestateRing      # noqa: E402
 from sm64rl.env.actions import FactoredAction                   # noqa: E402
@@ -279,9 +280,11 @@ class Learner(threading.Thread):
         # CE toward what Gemma's hands executed, on posterior feats
         # (detached — only the actor moves). The critic and imagination
         # remain the objective; this is a head start, not supervision.
-        bc_weight = float(getattr(cfg, "bc_weight", 0.0))
+        half_life = max(1, int(getattr(cfg, "bc_half_life", 2000)))
+        bc_weight = float(getattr(cfg, "bc_weight", 0.0)) \
+            * 0.5 ** (self.steps_done / half_life)
         taught = batch["source"] == 2
-        if bc_weight > 0.0 and taught.any():
+        if bc_weight > 1e-4 and taught.any():
             import torch.nn.functional as F
             feats = torch.cat(
                 [post["deter"],
@@ -297,6 +300,12 @@ class Learner(threading.Thread):
                     logits[:, offset:offset + size], actions[:, head])
                 offset += size
             bc_loss = bc_weight * bc_loss
+            # The graduation signal: does the student's own policy pick
+            # the teacher's stick unprompted? The trainer anneals the
+            # override probability on this.
+            merged["bc_agreement"] = round(float(
+                (logits[:, :25].argmax(-1) == actions[:, 0])
+                .float().mean()), 4)
             s.opt_actor.zero_grad(set_to_none=True)
             bc_loss.backward()
             torch.nn.utils.clip_grad_norm_(s.ac.actor.parameters(),
@@ -304,6 +313,7 @@ class Learner(threading.Thread):
             s.opt_actor.step()
             merged["bc_loss"] = round(float(bc_loss.detach()), 5)
             merged["bc_rows"] = int(mask.sum())
+            merged["bc_weight_now"] = round(bc_weight, 5)
         merged["train_steps"] = self.steps_done + 1
         self.metrics = merged
 
@@ -336,6 +346,8 @@ class Trainer:
         self.teacher = self._build_teacher()
         self.teacher_envs = (min(int(cfg.teacher_envs), int(cfg.n_envs))
                              if self.teacher is not None else 0)
+        self.follow_p = 1.0                  # teacher drives until earned
+        self.follow_rng = np.random.default_rng(cfg.seed * 31 + 7)
         # per-env leg state
         n = cfg.n_envs
         self.phase = ["RESET"] * n
@@ -575,7 +587,14 @@ class Trainer:
         taught = self.teacher is not None and env < self.teacher_envs
         if taught:
             controls = self.teacher.controls(env)
-            if any(v is not None for v in controls.values()):
+            if any(v is not None for v in controls.values()) \
+                    and float(self.follow_rng.random()) < self.follow_p:
+                # THE GRADUATION GATE: as the student's own policy
+                # starts choosing the teacher's actions unprompted
+                # (bc_agreement, measured by the learner), the wheel
+                # transfers — the student drives with the teacher
+                # watching, and its mistakes draw corrective
+                # directives (real DAgger, not a fixed split).
                 override = controls
         action = self.agent.act(env, result.frame, sample,
                                 override=override)
@@ -643,6 +662,28 @@ class Trainer:
                     "env": env, "node": key,
                     "goal_ref": record.goal_ref})
 
+        # GROUNDING: a teacher-confirmed arrival at a NAMED place enters
+        # the agent's own organs — the node is annotated and the place
+        # is banked as a named REASONER goal (scarce-protected in the
+        # bank; the director's ledger prices what the name delivers).
+        # Gemma's semantics become the agent's map and outlive her.
+        if taught:
+            name = self.teacher.consume_arrival(env)
+            if name:
+                self.s.graph.annotate(self._node_key(record), name)
+                if self.s.goal_minter.separated(record.state.position,
+                                                record.state.scene):
+                    goal = Goal(
+                        pixels=np.array(record.pixels, copy=True),
+                        position=tuple(record.state.position),
+                        scene=tuple(record.state.scene),
+                        source="reasoner", label=name,
+                        tick=self.counters["vec_steps"])
+                    index = self.s.bank.add(goal)
+                    self.s.director.annotate_goal(index, name)
+                self.instruments.event("grounded", env=env, name=name,
+                                       scene=list(record.scene))
+
         if record.terminated or record.truncated \
                 or self.leg_t[env] >= cfg.episode_max_ticks:
             reason = record.reason or "cap"
@@ -678,7 +719,16 @@ class Trainer:
         if self.annotator is not None:
             row["vlm"] = self.annotator.report()
         if self.teacher is not None:
+            agreement = learner.metrics.get("bc_agreement")
+            if agreement is not None:
+                # Wheel transfer: full override below 50% agreement,
+                # annealing to 0.5 as the student earns it. Floor 0.5:
+                # the teacher never fully lets go inside a run — the
+                # student's solo practice lives on the untaught envs.
+                self.follow_p = float(np.clip(1.5 - float(agreement),
+                                              0.5, 1.0))
             row["teacher"] = self.teacher.report()
+            row["follow_p"] = round(self.follow_p, 3)
         self.instruments.metrics(row)
         ent = {k[len("ac_entropy_"):]: round(v, 2)
                for k, v in learner.metrics.items()

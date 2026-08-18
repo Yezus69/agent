@@ -189,6 +189,34 @@ def test_follow_through() -> None:
     print("PASS follow_through")
 
 
+def test_grounding_and_mirror() -> None:
+    """Named arrivals are consumable knowledge; the third arrival at one
+    name with no entry holds up the mirror (L-48)."""
+
+    reach = "GO: forward JUMP: NO GRAB: NO TARGET: the castle door " \
+            "REACHED: YES"
+    teacher, sessions, _ = make_teacher([[reach, reach, reach]])
+    teacher.stop()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    for i in range(3):
+        teacher.submit_frame(0, frame, now=float(i))
+        assert teacher._drive_once(0)
+    names = []
+    while True:
+        name = teacher.consume_arrival(0)
+        if name is None:
+            break
+        names.append(name)
+    assert names == ["the castle door"] * 3, names
+    assert teacher.consume_arrival(0) is None
+    # the mirror fired once, into the next STATUS
+    note = teacher._envs[0].note
+    assert "REACHED on 'the castle door' 3 times" in note
+    assert "KEEP PUSHING" in note
+    assert teacher.current_target(0) == "the castle door"
+    print("PASS grounding_and_mirror")
+
+
 def test_notes_and_report() -> None:
     replies = ["GO: forward JUMP: NO GRAB: NO TARGET: door REACHED: YES"]
     teacher, sessions, _ = make_teacher([replies])
@@ -213,5 +241,6 @@ if __name__ == "__main__":
     test_moved_and_blocked_status()
     test_drive_view_and_strip()
     test_follow_through()
+    test_grounding_and_mirror()
     test_notes_and_report()
     print("ALL PASS mind teacher")

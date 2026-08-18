@@ -121,7 +121,8 @@ class _EnvDrive:
                  "note", "stick", "stick_at", "jump_left", "grab_left",
                  "follow_left", "target", "in_flight", "moved_acc",
                  "moved_n", "last_gray", "prev_go", "block_go", "block_n",
-                 "commands", "arrivals")
+                 "commands", "arrivals", "arrival_names", "name_counts",
+                 "mirrored")
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -146,6 +147,9 @@ class _EnvDrive:
         self.block_n = 0
         self.commands = 0
         self.arrivals = 0
+        self.arrival_names: deque = deque()   # (name,) consumable by trainer
+        self.name_counts: dict = {}           # target name -> arrivals
+        self.mirrored: set = set()            # names already mirrored
 
 
 class Teacher:
@@ -277,6 +281,20 @@ class Teacher:
                 slot.grab_left -= 1
         return out
 
+    def consume_arrival(self, env: int) -> str | None:
+        """The oldest unconsumed named arrival, or None. The trainer
+        grounds each one into the place graph and the goal bank."""
+
+        slot = self._envs[env]
+        with slot.lock:
+            return (slot.arrival_names.popleft()
+                    if slot.arrival_names else None)
+
+    def current_target(self, env: int) -> str:
+        slot = self._envs[env]
+        with slot.lock:
+            return slot.target
+
     def report(self) -> dict:
         return {"calls": self.calls, "parse_fails": self.parse_fails,
                 "errors": self.errors,
@@ -364,6 +382,29 @@ class Teacher:
                 slot.commands += 1
                 if command["reached"]:
                     slot.arrivals += 1
+                    name = (slot.target or "").strip().lower()
+                    if name:
+                        # GROUNDING: a confirmed arrival at a NAMED place
+                        # is knowledge; the trainer banks it into the
+                        # place graph and the goal bank so it outlives
+                        # this conversation (the fusion the owner asked
+                        # for: Gemma's semantics become the agent's map).
+                        slot.arrival_names.append(name)
+                        count = slot.name_counts.get(name, 0) + 1
+                        slot.name_counts[name] = count
+                        # THE MIRROR (L-48): repeated arrivals with no
+                        # entry mean the follow-through is not landing;
+                        # say the intelligent thing once per name.
+                        if count >= 3 and name not in slot.mirrored:
+                            slot.mirrored.add(name)
+                            slot.note = (
+                                f"You reported REACHED on '{name}' "
+                                f"{count} times but never entered "
+                                "anywhere new. If it leads somewhere, "
+                                "walk INTO it and KEEP PUSHING forward "
+                                "several seconds; if it does not, stop "
+                                "targeting it and pick a different "
+                                "route. " + slot.note)[:300]
                     # FOLLOW-THROUGH (L-37): an arrival is not an entry;
                     # keep pushing the azimuth that got here ~2.5 s
                     # (the GE courtyard was entered exactly this way).

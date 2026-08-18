@@ -112,6 +112,12 @@ class MindConfig(Config):
     teacher_ttl_s: float = 5.0           # a directive steers this long (L-32)
     teacher_prompts: str = ""            # default: ge/prompts/sm64-agent.json
     bc_weight: float = 0.3               # CE prior on teacher rows; 0 = off
+    # BC IS SCAFFOLDING, NOT IDENTITY (owner's directive, 2026-08-18):
+    # the prior halves every bc_half_life train steps, so the actor's
+    # asymptotic objective is the IMAGINED ENVIRONMENT RETURN alone —
+    # RL owns the endgame; Gemma seeds it (data quality, named goals,
+    # curriculum) and graduates to coach via the follow_p gate.
+    bc_half_life: int = 2000
 
     # ---- evaluation -------------------------------------------------------
     eval_seed: int = 21
