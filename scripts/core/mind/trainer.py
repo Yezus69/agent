@@ -1,0 +1,651 @@
+"""THE WHOLE LOOP: act, remember, imagine, learn, bank, persist.
+
+One process runs: an actor loop stepping the fleet at its natural ~10 Hz
+(the agent acts through mind.agent_loop.MindAgent — the same object
+evaluation runs), a learner thread training the world model and the
+imagination actor-critic from sequence replay with hindsight relabelling,
+a Director choosing goals and leg starts (Go-Explore savestates: the
+scaffolding SEARCHES, the agent LEARNS — and everything the scaffolding
+finds reaches the agent only through experience it actually lives), an
+optional bounded VLM annotator, and full continual-learning checkpoints.
+
+Leg lifecycle per env: RESET (the adapter's script; plumbing) ->
+capture the boot anchor -> PLAY legs. A leg ends on the engine's
+terminal (death, star, first scene entry), truncation, or the tick cap;
+the next leg restores a ring savestate or the boot anchor
+(cfg.spawn_start_fraction — L-54: practice what the bar measures), with
+the one-decision settle discipline and a zeroed belief (a teleport has
+no history). Reset-script and settle decisions NEVER enter replay: the
+replay holds only the policy's own choices (L-21).
+
+Instruments live in their own columns (L-30): a metrics.jsonl row and a
+console line every log_every_ticks vec-steps, entropy per head included,
+plus an events.jsonl for the moments that matter (stars, new scenes,
+deaths, mints, goal switches). <out>/STOP stops the run cleanly.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO = Path(__file__).resolve().parents[3]
+for _entry in (REPO / "scripts" / "core", REPO / "src"):
+    if str(_entry) not in sys.path:
+        sys.path.insert(0, str(_entry))
+
+import numpy as np                                              # noqa: E402
+import torch                                                    # noqa: E402
+
+from mind.agent_loop import MindAgent                           # noqa: E402
+from mind.checkpoint import (latest_checkpoint, load_checkpoint,  # noqa: E402
+                             save_checkpoint)
+from mind.config import MindConfig, economy_report              # noqa: E402
+from mind.obs import (ACTION_DIM, POLICY_HEAD_SIZES, VEC_GOAL,  # noqa: E402
+                      goal_meta_hindsight)
+from rl.adapter import load_adapter                             # noqa: E402
+from rl.config import parse_set_args                            # noqa: E402
+from rl.goals import GoalBank, GoalPotential, HindsightRelabeler  # noqa: E402
+from rl.reward import NoveltyCounts, SceneCounts                # noqa: E402
+from rl.rings import GoalMinter, RingMinter, SavestateRing      # noqa: E402
+from sm64rl.env.actions import FactoredAction                   # noqa: E402
+
+NEUTRAL = FactoredAction(stick_index=0, a=False, b=False, z=False,
+                         start=False, c_index=0)
+_HEAD_OFFSETS = np.cumsum([0] + list(POLICY_HEAD_SIZES))[:-1]
+
+
+def onehot_batch(indices: np.ndarray) -> np.ndarray:
+    """[..., 5] head indices -> [..., 36] f32 one-hots, vectorized."""
+
+    flat = indices.reshape(-1, len(POLICY_HEAD_SIZES)).astype(np.int64)
+    out = np.zeros((flat.shape[0], ACTION_DIM), dtype=np.float32)
+    for head, offset in enumerate(_HEAD_OFFSETS):
+        out[np.arange(flat.shape[0]), offset + flat[:, head]] = 1.0
+    return out.reshape(indices.shape[:-1] + (ACTION_DIM,))
+
+
+def pick_device(name: str = "auto") -> torch.device:
+    if name not in ("auto", "") and name != "cpu":
+        return torch.device(name)
+    if name == "cpu" or not torch.cuda.is_available():
+        return torch.device("cpu")
+    for i in range(torch.cuda.device_count()):
+        if "4090" in torch.cuda.get_device_name(i):
+            return torch.device(f"cuda:{i}")
+    return torch.device("cuda:0")
+
+
+def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
+                log=print) -> SimpleNamespace:
+    """Every organ, wired once. Shared by the trainer and the evaluator."""
+
+    from mind.director import Director
+    from mind.placegraph import PlaceGraph
+    from mind.policy import ActorCritic
+    from mind.replay import SequenceReplay
+    from mind.worldmodel import WorldModel
+
+    torch.manual_seed(cfg.seed)
+    rng = np.random.default_rng(cfg.seed)
+    adapter = load_adapter(cfg.game) if cfg.game != "mock" else None
+    wm = WorldModel(cfg).to(device)
+    feat_dim = cfg.wm_deter + cfg.wm_stoch * cfg.wm_classes
+    ac = ActorCritic(cfg, feat_dim).to(device)
+    opt_wm = torch.optim.Adam(wm.parameters(), lr=cfg.wm_lr, eps=cfg.wm_eps)
+    opt_actor = torch.optim.Adam(ac.actor.parameters(), lr=cfg.ac_lr,
+                                 eps=cfg.ac_eps)
+    opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.ac_lr,
+                                  eps=cfg.ac_eps)
+    graph = PlaceGraph(cfg.memory_cell)
+    bank = GoalBank(cfg.obs_size, cfg.goal_bank_capacity)
+    ring = SavestateRing("mind", cfg.ring_capacity, protect_given=True)
+    novelty = NoveltyCounts(cfg.reward_novelty_cell)
+    scenes = SceneCounts()
+    goal_minter = GoalMinter(bank, cell=cfg.reward_novelty_cell,
+                             min_separation=cfg.goal_min_separation)
+    ring_minter = RingMinter(cell=cfg.reward_novelty_cell,
+                             every_ticks=cfg.ring_mint_every_ticks,
+                             novel_only=cfg.ring_mint_novel_only)
+    director = Director(cfg=cfg, bank=bank, ring=ring,
+                        goal_minter=goal_minter, ring_minter=ring_minter,
+                        graph=graph, scenes=scenes, rng=rng,
+                        eval_mode=eval_mode)
+    potential = GoalPotential(metric=None, reach_scale=cfg.goal_reach_scale,
+                              fallback_scale=cfg.goal_fallback_scale)
+    replay = SequenceReplay(cfg.n_envs, cfg.replay_capacity, cfg.obs_size,
+                            vec_dim=65,
+                            protected_capacity=cfg.protected_capacity,
+                            out_dir=(None if eval_mode else out / "replay"),
+                            seed=cfg.seed)
+    relabeler = HindsightRelabeler(
+        cfg.n_envs, replay.capacity_per_env, channels=3,
+        potential=potential, bank=bank, goal_bonus=cfg.reward_goal_bonus,
+        goal_radius=cfg.goal_reached_radius,
+        progress_weight=cfg.reward_goal_weight,
+        step_cost=cfg.reward_step_cost, clip=cfg.reward_clip,
+        fraction=cfg.hindsight_fraction, seed=cfg.seed)
+    return SimpleNamespace(
+        cfg=cfg, device=device, rng=rng, adapter=adapter, wm=wm, ac=ac,
+        opt_wm=opt_wm, opt_actor=opt_actor, opt_critic=opt_critic,
+        graph=graph, bank=bank, ring=ring, novelty=novelty, scenes=scenes,
+        goal_minter=goal_minter, ring_minter=ring_minter, director=director,
+        potential=potential, replay=replay, relabeler=relabeler)
+
+
+class Instruments:
+    """The run's eyes (L-30): their own columns, never blind, threadsafe."""
+
+    def __init__(self, out: Path) -> None:
+        self._lock = threading.Lock()
+        self._metrics = (out / "metrics.jsonl").open("a", encoding="ascii")
+        self._events = (out / "events.jsonl").open("a", encoding="ascii")
+
+    def metrics(self, row: dict) -> None:
+        with self._lock:
+            self._metrics.write(json.dumps(row, sort_keys=True) + "\n")
+            self._metrics.flush()
+
+    def event(self, kind: str, **fields) -> None:
+        with self._lock:
+            self._events.write(json.dumps(
+                {"t": round(time.time(), 2), "kind": kind, **fields},
+                sort_keys=True) + "\n")
+            self._events.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            self._metrics.close()
+            self._events.close()
+
+
+class Learner(threading.Thread):
+    """World model + actor-critic updates, paced to the actor's clock."""
+
+    def __init__(self, stack, lock: threading.Lock, log=print) -> None:
+        super().__init__(daemon=True)
+        self.s = stack
+        self.lock = lock            # guards replay/relabeler arrays
+        self.log = log
+        self.stop_flag = False
+        self.pause_flag = False
+        self.idle = threading.Event()
+        self.idle.set()
+        self.vec_steps = 0          # actor publishes; learner paces to it
+        self.steps_done = 0
+        self.metrics: dict = {}
+        self.np_rng = np.random.default_rng(stack.cfg.seed * 977 + 5)
+
+    def target_steps(self) -> int:
+        return self.vec_steps // max(1, self.s.cfg.train_every_ticks)
+
+    def run(self) -> None:
+        cfg = self.s.cfg
+        prefill = cfg.prefill_ticks * cfg.n_envs
+        while not self.stop_flag:
+            ready = (not self.pause_flag
+                     and self.s.replay.size >= prefill
+                     and self.steps_done < self.target_steps())
+            if not ready:
+                self.idle.set()
+                time.sleep(0.01)
+                continue
+            self.idle.clear()
+            try:
+                self._one_step()
+                self.steps_done += 1
+            except Exception as error:            # instrument, never die blind
+                self.log(f"learner ERROR: {error!r}")
+                self.metrics["learner_error"] = repr(error)
+                time.sleep(1.0)
+
+    def _one_step(self) -> None:
+        s, cfg = self.s, self.s.cfg
+        with self.lock:
+            batch = s.replay.sample(cfg.batch_size, cfg.batch_length,
+                                    self.np_rng)
+            rewards = batch["reward"].astype(np.float32).copy()
+            terminals = batch["terminated"].astype(bool).copy()
+            vec = batch["vec"].astype(np.float32).copy()
+            protected = np.asarray(batch.get(
+                "protected", np.zeros(cfg.batch_size, dtype=bool)))
+            live = ~protected
+            goal_images = np.zeros_like(batch["pixels"])
+            if live.any():
+                res = s.relabeler.relabel(
+                    batch["envs"][live], batch["rows"][live],
+                    batch["is_first"][live])
+                rewards[live] = res["reward"]
+                terminals[live] = res["terminal"]
+                hind = goal_meta_hindsight()
+                for j, b in enumerate(np.flatnonzero(live)):
+                    row = int(res["goal_row"][j])
+                    ref = int(res["goal_bank"][j])
+                    if row >= 0:
+                        goal_images[b] = batch["pixels"][b, row][None]
+                        vec[b, :, VEC_GOAL] = hind
+                    elif 0 <= ref < len(s.bank):
+                        goal_images[b] = s.bank.image(ref)[None]
+            for b in np.flatnonzero(protected):
+                ref = int(batch["goal_ref"][b, 0])
+                if 0 <= ref < len(s.bank):
+                    goal_images[b] = s.bank.image(ref)[None]
+
+        is_first = batch["is_first"].copy()
+        is_first[:, 0] = True
+        device = s.device
+        tensors = {
+            "pixels": torch.from_numpy(batch["pixels"]).to(device),
+            "goal": torch.from_numpy(goal_images).to(device),
+            "vec": torch.from_numpy(vec).to(device),
+            "action": torch.from_numpy(onehot_batch(batch["action"]))
+                      .to(device),
+            "is_first": torch.from_numpy(is_first).to(device),
+        }
+        reward_t = torch.from_numpy(rewards).to(device)
+        terminal_t = torch.from_numpy(terminals).to(device)
+        weight = torch.ones_like(reward_t)
+
+        loss, wm_metrics, post = s.wm.observe(tensors, reward_t, terminal_t,
+                                              weight)
+        s.opt_wm.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(s.wm.parameters(), cfg.wm_clip)
+        s.opt_wm.step()
+
+        ac_metrics = s.ac.train_step(s.wm, post, s.opt_actor, s.opt_critic,
+                                     cfg)
+        merged = {f"wm_{k}": round(float(v), 5) for k, v in wm_metrics.items()}
+        merged.update({f"ac_{k}": round(float(v), 5)
+                       for k, v in ac_metrics.items()})
+        merged["train_steps"] = self.steps_done + 1
+        self.metrics = merged
+
+
+class Trainer:
+    def __init__(self, cfg: MindConfig, out: Path, fleet, adapter,
+                 resume: bool, log=print) -> None:
+        self.cfg = cfg
+        self.out = out
+        self.fleet = fleet
+        self.log = log
+        self.device = pick_device(cfg.device)
+        self.s = build_stack(cfg, self.device, out, eval_mode=False, log=log)
+        if adapter is not None:
+            self.s.adapter = adapter
+        self.instruments = Instruments(out)
+        self.lock = threading.Lock()
+        self.counters = {"vec_steps": 0, "decisions": 0, "legs": 0,
+                         "stars": 0, "deaths": 0, "scene_entries": 0,
+                         "mints": 0, "resets": 0}
+        self.boot_anchors: dict[int, bytes] = {}
+        if resume:
+            self._resume()
+        self.agent = MindAgent(cfg, self.s.wm, self.s.ac, self.s.graph,
+                               self.s.director, self.s.adapter, self.device,
+                               self.s.novelty, self.s.scenes,
+                               self.s.potential, managed=True)
+        self.annotator = self._build_annotator()
+        # per-env leg state
+        n = cfg.n_envs
+        self.phase = ["RESET"] * n
+        self.scripts = [self.s.adapter.new_reset_script(cfg)
+                        for _ in range(n)]
+        for i, script in enumerate(self.scripts):
+            script.seed = cfg.seed * 131 + i
+            script.reset()
+        self.pending = [NEUTRAL] * n
+        self.leg_t = [0] * n
+        self.last_state = [None] * n
+        self.last_vlm = [0.0] * n
+
+    # -- construction helpers --------------------------------------------
+    def _build_annotator(self):
+        if not self.cfg.vlm_url:
+            return None
+        from mind.vlm_role import Annotator, RealBinder, load_concepts
+        concepts = load_concepts(self.cfg.vlm_concepts or str(
+            Path(__file__).parent / "prompts" / "sm64.json"))
+        graph, director = self.s.graph, self.s.director
+
+        def on_labels(meta, labels):
+            for label in labels:
+                graph.annotate(meta["node"], label)
+                if meta.get("goal_ref", -1) >= 0:
+                    director.annotate_goal(meta["goal_ref"], label)
+            self.instruments.event("vlm_labels", env=meta["env"],
+                                   labels=labels)
+
+        return Annotator(RealBinder(self.cfg.vlm_url), concepts,
+                         self.cfg.vlm_every_s, on_labels, log=self.log)
+
+    def _resume(self) -> None:
+        target = latest_checkpoint(self.out)
+        if target is None:
+            self.log("resume requested but no checkpoint found; fresh start")
+            return
+        result = load_checkpoint(
+            target, wm=self.s.wm, ac=self.s.ac, opt_wm=self.s.opt_wm,
+            opt_actor=self.s.opt_actor, opt_critic=self.s.opt_critic,
+            graph=self.s.graph,
+            bank_loader=lambda d: GoalBank.load(
+                d, capacity=self.cfg.goal_bank_capacity),
+            ring_loader=lambda d: SavestateRing.load(
+                d, self.cfg.ring_capacity),
+            director=self.s.director, replay=self.s.replay,
+            novelty=self.s.novelty, scenes=self.s.scenes, rng=self.s.rng,
+            device=self.device, log=self.log)
+        if result["bank"] is not None:
+            self.s.bank.goals = result["bank"].goals
+            self.s.bank.pixels[:len(result["bank"].goals)] = \
+                result["bank"].pixels[:len(result["bank"].goals)]
+            self.s.goal_minter.bank = self.s.bank
+            self.s.director.bank = self.s.bank
+            self.s.relabeler.bank = self.s.bank
+        if result["ring"] is not None:
+            self.s.ring.entries = result["ring"].entries
+            self.s.ring.minted = result["ring"].minted
+        self.counters.update(result["counters"])
+        self.boot_anchors = dict(result["boot_anchors"])
+        self._rebuild_relabeler_mirror()
+
+    def _rebuild_relabeler_mirror(self) -> None:
+        """The mirror is derived state: rebuild it from loaded replay rows."""
+
+        rows = self.s.replay.mirror_rows()
+        for env, slot, state, goal_ref, base, terminated in rows:
+            self.s.relabeler.record(env, slot, state, goal_ref, base,
+                                    terminated)
+        self.log(f"relabeler mirror rebuilt from {len(rows)} rows")
+
+    # -- leg lifecycle ------------------------------------------------------
+    def _start_leg(self, env: int) -> None:
+        decision = self.s.director.begin_leg(env)
+        payload = None
+        if decision["kind"] == "ring":
+            payload = decision["entry"].payload
+        elif env in self.boot_anchors:
+            payload = self.boot_anchors[env]
+        if payload is not None:
+            self.fleet.restore(env, payload)
+            self.phase[env] = "SETTLE"
+        else:
+            # No anchor yet (first leg right after reset): play from here.
+            self.phase[env] = "BEGIN"
+        self.agent.reset_env(env)
+        self.pending[env] = NEUTRAL
+        self.leg_t[env] = 0
+        self.counters["legs"] += 1
+
+    def _end_leg(self, env: int, reason: str) -> None:
+        record = self.agent.records[env]
+        reached = bool(record and "goal" in record.components)
+        goal = self.agent.goal[env]
+        self.s.director.on_leg_end(env, reason, reached,
+                                   goal.source if goal is not None else "")
+        self._start_leg(env)
+
+    # -- the run --------------------------------------------------------------
+    def run(self, minutes: float) -> None:
+        cfg = self.cfg
+        out = self.out
+        stop_file = out / "STOP"
+        report = economy_report(cfg)
+        assert report["ok"], f"economy audit failed: {report}"
+        (out / "config.json").write_text(
+            json.dumps(cfg.to_dict(), indent=1, sort_keys=True),
+            encoding="ascii")
+        learner = Learner(self.s, self.lock, log=self.log)
+        learner.start()
+        deadline = time.time() + minutes * 60.0
+        last_log = 0
+        last_ckpt = 0
+        t_start = time.time()
+        try:
+            while time.time() < deadline:
+                if stop_file.exists():
+                    self.log("STOP file honored")
+                    break
+                steps = self.fleet.step(self.pending)
+                self.counters["vec_steps"] += 1
+                learner.vec_steps = self.counters["vec_steps"]
+                for env, result in enumerate(steps):
+                    self._process(env, result)
+                if self.counters["vec_steps"] - last_log \
+                        >= cfg.log_every_ticks:
+                    last_log = self.counters["vec_steps"]
+                    self._log_metrics(learner, t_start)
+                if self.counters["vec_steps"] - last_ckpt \
+                        >= cfg.checkpoint_every_ticks:
+                    last_ckpt = self.counters["vec_steps"]
+                    self._checkpoint(learner)
+        finally:
+            learner.stop_flag = True
+            if self.annotator is not None:
+                self.annotator.stop()
+            self._checkpoint(learner, final=True)
+            self._log_metrics(learner, t_start)
+            self.instruments.close()
+            self.fleet.close()
+            self.log(f"run over: {json.dumps(self.counters, sort_keys=True)}")
+
+    # -- one env's decision ---------------------------------------------------
+    def _process(self, env: int, result) -> None:
+        cfg = self.cfg
+        if result.restarted:
+            self.log(f"env {env}: fresh console; full reset")
+            self.counters["resets"] += 1
+            self.phase[env] = "RESET"
+            self.scripts[env].reset()
+            self.agent.reset_env(env)
+            self.boot_anchors.pop(env, None)
+            self.pending[env] = NEUTRAL
+            return
+        sample = result.sample
+        state = self.s.adapter.read(sample) if sample.valid else None
+        if state is not None:
+            self.last_state[env] = state
+
+        if self.phase[env] == "RESET":
+            script = self.scripts[env]
+            if script.done and not script.failed and state is not None \
+                    and state.in_world:
+                self.boot_anchors[env] = self.fleet.capture(env)
+                self.instruments.event("boot_anchor", env=env)
+                self._start_leg(env)
+                return
+            if script.failed:
+                script.reset()
+            probe = state if state is not None else \
+                self._invalid_state()
+            self.pending[env] = script.act(probe)
+            return
+
+        if self.phase[env] == "SETTLE":
+            # One neutral decision after a restore; its frame seeds nothing.
+            self.phase[env] = "BEGIN"
+            self.pending[env] = NEUTRAL
+            return
+
+        if self.phase[env] == "BEGIN":
+            if state is None or not state.in_world:
+                self.pending[env] = NEUTRAL
+                return
+            self.agent.begin_episode(env, state)
+            self.phase[env] = "PLAY"
+            self.pending[env] = NEUTRAL
+            return
+
+        # PLAY
+        if result.frame is None or state is None or not state.valid:
+            self.pending[env] = NEUTRAL          # frozen instrument (L-42)
+            return
+        action = self.agent.act(env, result.frame, sample)
+        self.pending[env] = action
+        record = self.agent.records[env]
+        self.counters["decisions"] += 1
+        self.leg_t[env] += 1
+
+        with self.lock:
+            slot = self.s.replay.add(
+                env, pixels=record.pixels, goal_ref=record.goal_ref,
+                vec=record.vec, action=record.action,
+                reward=record.reward, base=record.base,
+                terminated=record.terminated, truncated=record.truncated,
+                is_first=record.is_first,
+                position=np.asarray(record.position, dtype=np.float32),
+                scene=np.asarray(record.scene, dtype=np.int32), source=0)
+            self.s.relabeler.record(env, slot, record.state,
+                                    record.goal_ref, record.base,
+                                    record.terminated)
+            if record.terminated and record.reason in (
+                    "counter", "death", "scene_advance"):
+                self.s.replay.protect(env, slot)
+
+        if "counter" in record.components:
+            self.counters["stars"] += 1
+            self.instruments.event("STAR", env=env, scene=list(record.scene))
+        if "death" in record.components:
+            self.counters["deaths"] += 1
+            self.instruments.event("death", env=env,
+                                   scene=list(record.scene))
+        if record.reason == "scene_advance":
+            self.counters["scene_entries"] += 1
+            self.instruments.event("scene", env=env,
+                                   scene=list(record.scene))
+
+        mint = self.s.director.on_step(env, state, self.agent._prev_state[env],
+                                       record.pixels, record,
+                                       self.counters["vec_steps"])
+        if mint.get("mint_savestate"):
+            payload = self.fleet.capture(env)
+            self.s.director.filed_savestate(env, payload, state,
+                                            mint["mint_savestate"],
+                                            self.counters["vec_steps"])
+            self.counters["mints"] += 1
+            self.instruments.event("mint", env=env,
+                                   provenance=mint["mint_savestate"])
+
+        if self.annotator is not None:
+            now = time.monotonic()
+            if now - self.last_vlm[env] >= self.cfg.vlm_every_s:
+                self.last_vlm[env] = now
+                key = self._node_key(record)
+                self.annotator.submit(record.pixels.copy(), {
+                    "env": env, "node": key,
+                    "goal_ref": record.goal_ref})
+
+        if record.terminated or record.truncated \
+                or self.leg_t[env] >= cfg.episode_max_ticks:
+            reason = record.reason or "cap"
+            self._end_leg(env, reason)
+
+    def _node_key(self, record) -> tuple:
+        cell = self.cfg.memory_cell
+        level, area = (list(record.scene) + [0, 0])[:2]
+        x, y, z = record.position
+        return (int(level), int(area), int(np.floor(x / cell)),
+                int(np.floor(y / cell)), int(np.floor(z / cell)))
+
+    def _invalid_state(self):
+        from rl.adapter import GameState
+        return GameState.invalid()
+
+    # -- instruments / checkpoints ---------------------------------------------
+    def _log_metrics(self, learner: Learner, t_start: float) -> None:
+        elapsed = max(1e-6, time.time() - t_start)
+        row = {
+            "t": round(elapsed, 1),
+            "vec_steps": self.counters["vec_steps"],
+            "fps": round(self.counters["vec_steps"] * self.cfg.n_envs
+                         / elapsed, 1),
+            "replay": self.s.replay.size,
+            "nodes": self.s.graph.node_count,
+            "scenes": self.s.scenes.scenes,
+            "goals": len(self.s.bank),
+            "ring": len(self.s.ring),
+            **{k: v for k, v in self.counters.items()},
+            **learner.metrics,
+        }
+        if self.annotator is not None:
+            row["vlm"] = self.annotator.report()
+        self.instruments.metrics(row)
+        ent = {k[7:]: v for k, v in learner.metrics.items()
+               if k.startswith("ac_ent_")}
+        self.log(
+            f"[mind] t={row['t']:.0f}s vec={row['vec_steps']} "
+            f"fps={row['fps']} legs={row['legs']} stars={row['stars']} "
+            f"deaths={row['deaths']} scenes={row['scene_entries']} "
+            f"nodes={row['nodes']} goals={row['goals']} ring={row['ring']} "
+            f"replay={row['replay']} train={learner.steps_done} "
+            f"ent={ent if ent else '-'}")
+
+    def _checkpoint(self, learner: Learner, final: bool = False) -> None:
+        learner.pause_flag = True
+        learner.idle.wait(timeout=30.0)
+        try:
+            with self.lock:
+                tag = f"step-{self.counters['vec_steps']:08d}" \
+                    + ("-final" if final else "")
+                save_checkpoint(
+                    self.out, tag, cfg=self.cfg, wm=self.s.wm, ac=self.s.ac,
+                    opt_wm=self.s.opt_wm, opt_actor=self.s.opt_actor,
+                    opt_critic=self.s.opt_critic, graph=self.s.graph,
+                    bank=self.s.bank, ring=self.s.ring,
+                    director=self.s.director, replay=self.s.replay,
+                    novelty=self.s.novelty, scenes=self.s.scenes,
+                    rng=self.s.rng, counters=dict(self.counters),
+                    boot_anchors=self.boot_anchors,
+                    keep=self.cfg.checkpoint_keep, log=self.log)
+        finally:
+            learner.pause_flag = False
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="the mind's trainer")
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--minutes", type=float, default=30.0)
+    parser.add_argument("--envs", type=int, default=None)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--mock", action="store_true")
+    parser.add_argument("--film", action="store_true")
+    args, rest = parser.parse_known_args(argv)
+    overrides = parse_set_args(rest)
+    if args.envs is not None:
+        overrides["n_envs"] = args.envs
+    if args.film:
+        overrides["film"] = True
+    if args.mock:
+        overrides["game"] = "mock"
+    cfg = MindConfig.from_overrides(overrides)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+
+    def log(message: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')} {message}"
+        print(line, flush=True)
+        with (out / "run.log").open("a", encoding="ascii",
+                                    errors="replace") as fh:
+            fh.write(line + "\n")
+
+    if args.mock:
+        from mind.mockworld import MockAdapter, MockFleet
+        fleet = MockFleet(cfg.n_envs, seed=cfg.seed, obs=cfg.obs_size)
+        adapter = MockAdapter()
+    else:
+        from mind.fleet import Sm64Fleet
+        fleet = Sm64Fleet(out, cfg.n_envs, cfg.connect_timeout_s,
+                          cfg.transport_watchdog_s, log=log)
+        adapter = load_adapter(cfg.game)
+    trainer = Trainer(cfg, out, fleet, adapter, resume=args.resume, log=log)
+    trainer.run(args.minutes)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
