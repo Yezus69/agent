@@ -294,6 +294,7 @@ class Trainer:
         self.counters = {"vec_steps": 0, "decisions": 0, "legs": 0,
                          "stars": 0, "deaths": 0, "scene_entries": 0,
                          "mints": 0, "resets": 0}
+        self._first_checkpoint_saved = resume   # resumed runs have one
         self.boot_anchors: dict[int, bytes] = {}
         if resume:
             self._resume()
@@ -624,6 +625,9 @@ class Trainer:
             with self.lock:
                 tag = f"step-{self.counters['vec_steps']:08d}" \
                     + ("-final" if final else "")
+                if not self._first_checkpoint_saved:
+                    self._first_checkpoint_saved = True
+                    tag = "first-" + tag
                 save_checkpoint(
                     self.out, tag, cfg=self.cfg, wm=self.s.wm, ac=self.s.ac,
                     opt_wm=self.s.opt_wm, opt_actor=self.s.opt_actor,

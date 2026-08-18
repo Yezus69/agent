@@ -423,6 +423,22 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   — scene entries 0-1 -> 8-17, stars 0 -> 7-13 per e2e budget. The
   actor trains in imagination, so bursts never touch the policy
   gradient; the world model learns executed actions either way.
+- L-58 A GOAL ASSIGNED WHERE YOU STAND IS AN ARRIVAL FARM (L-25 +
+  L-37, director edition; priced by run1, the mind's first authorized
+  hour, 2026-08-18): legs RESTORE to ring anchors, ring goals are
+  minted AT those anchors, and the un-refused director paid 2,169
+  instant arrivals against 4 misses (99.8%) — practice returns rose
+  0.88 -> 1.15 while fresh-boot displacement HALVED (5,447 -> 2,088,
+  non-overlapping CI90s): the policy learned to hover where it wakes.
+  The OUTCOME LEDGER caught it in one hour; the previous line needed
+  a six-hour autopsy for its equivalent. Cure: choose_goal refuses
+  any goal within max(goal_min_separation, 2x reach radius) of the
+  current state, in candidates AND fallback; all-pre-satisfied ->
+  no goal (no goal beats a free one). Validated the same day at
+  smoke scale: ring reach 99.8% -> 12.5%, assignment churn
+  3,507/h -> ~1,236/h equivalent. The first checkpoint of a run is
+  now rotation-proof ("first-" tag) so the next curve has its zero
+  point.
 
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
@@ -508,16 +524,20 @@ proof world. The ge/ line is untouched and remains the comparison arm.
    metrics). The critic's death pricing is an INSTRUMENT, not yet a
    proof — it chains behind the prior's death dynamics and needs
    long-run scale; watch it live.
-2. NOTHING IS PROVEN ON SM64 YET. The 8-minute emulator smoke
-   (runs/mind/smoke1, 2 envs) was healthy end to end — fleet up 2.1 s,
-   reset scripts handed over, 17,586 decisions at ~39 vec-steps/s,
-   16 legs with savestate restores, 21 ring anchors minted (novelty),
-   83 goals banked, 595 place nodes from real telemetry, 681 train
-   steps on the free 4090 beside the VLM server, entropies live and
-   gently shaping (stick 3.22 -> 3.19), 4 rolling checkpoints + clean
-   final save, zero crashes, zero restarts — but stars, castle
-   entries, and the entitlement curve from the mind are all
-   UNMEASURED. Behavior is the scoreboard; the long run earns it.
+2. RUN1 (the owner-authorized first hour, 6 envs, 2026-08-18) RAN
+   CLEAN AND TOLD THE TRUTH: 180,066 decisions, 156 legs, 76 mints,
+   4,608 place nodes, 3,819 updates, zero crashes; entropies shaped
+   without collapse (stick 3.22 -> 2.82, A 0.69 -> 0.43). Practice
+   returns ROSE (0.88 -> 1.15) while the sealed fresh-boot number
+   FELL vs a zero-experience baseline under the identical protocol
+   (median max displacement 5,447 -> 2,088, CI90s non-overlapping;
+   nodes 225 -> 100; stars/scenes 0 both arms). The OUTCOME LEDGER
+   named the disease the same hour: the ring-goal arrival farm
+   (L-58), cured and validated at smoke scale the same day. The
+   learner optimized exactly what it was paid — the economy, not the
+   learner, was wrong, and the instruments caught it in one hour.
+   Stars, castle entries, and a RISING curve remain unmeasured; the
+   next run is the first with an honest goal economy.
 
 ### The deployment contract (the audit's cure, now structural)
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
@@ -533,21 +553,23 @@ not been re-priced under the mind — watch pursuit-like failures);
 trainer-side film is not wired (films come from run_eval --video).
 
 ### Next session, in order
-1. Owner's go -> THE FIRST MIND LONG RUN: 6 envs, hours,
-   `trainer.py --out runs/mind/run1 --minutes N` (VLM off for the
-   pure-RL baseline). Watch live: reward-head event separation, the
-   critic's value gaps, deaths/h, scene entries, node/goal growth
-   rates, per-head entropy bands, learner pace vs actor pace.
-2. Sealed evals at checkpoints (`run_eval.py`, seed 21, 4+ envs,
-   3000 ticks) — the mind's OWN entitlement curve, reported beside
-   the old bar's displacement number for continuity, plus stars,
-   scenes, unique nodes, path length, deaths.
-3. If the curve moves: second arm with the VLM annotator on
-   (--set vlm_url=http://127.0.0.1:8090) — outcomes in the director's
-   ledger decide what the labels are worth (audit item 8).
-4. If it does not move: the autopsy has instruments waiting — L-55/56
-   probes (embed-vs-feats separation on real frames), the critic gap,
-   and the director's outcome ledger say WHICH organ failed.
+1. Owner's go -> RUN2, the first run under the honest goal economy
+   (L-58 refusal in): fresh out dir, 6 envs, hours,
+   `trainer.py --out runs/mind/run2 --minutes N` (VLM off). The
+   "first-" checkpoint now survives rotation, so the curve gets its
+   zero point for free.
+2. Sealed evals: `run_eval.py` on the first- checkpoint AND the
+   final (seed 21, 4+ envs, 3000 ticks, --video on the final) — the
+   entitlement question is trained-vs-own-zero-point under one
+   protocol. Watch during the run: the LEDGER's reach rates (ring
+   should sit well under 50%; a re-inflation is a new farm), reward-
+   head separation, critic gaps, deaths/h, entropy bands.
+3. If the curve rises: the VLM annotator arm
+   (--set vlm_url=http://127.0.0.1:8090); the ledger prices the
+   labels (audit item 8).
+4. If it does not: instruments are waiting — L-55/56 probes on real
+   frames, the critic gap, the ledger, and the goal-reach rates say
+   WHICH organ failed. No more runs that end in a shrug.
 
 ### Where everything is
 Mind smoke: runs/mind/smoke1 (checkpoints + 263 MB replay shards +

@@ -206,6 +206,8 @@ class Director:
                     continue
                 if len(goal.position) != len(position):
                     continue
+                if self._pre_satisfied(state, goal):
+                    continue
                 gap = distance(goal.position, position)
                 if gap < nearest_d:
                     nearest, nearest_d = index, gap
@@ -225,14 +227,43 @@ class Director:
             index = int(ranked[int(self.rng.choice(len(ranked), p=probs))][0])
         else:
             weights = np.array(
-                [1.0 / math.sqrt(max(1, self.scenes.counts.get(
-                    tuple(goal.scene), 0))) for goal in self.bank.goals],
+                [0.0 if self._pre_satisfied(state, goal)
+                 else 1.0 / math.sqrt(max(1, self.scenes.counts.get(
+                     tuple(goal.scene), 0))) for goal in self.bank.goals],
                 dtype=np.float64)
+            if weights.sum() <= 0.0:
+                # Every banked picture is under the agent's feet: no goal
+                # beats a free one (L-25 / L-58).
+                self._current.pop(env, None)
+                return -1, None
             weights /= weights.sum()
             index = int(self.rng.choice(len(self.bank.goals), p=weights))
         goal = self.bank.goals[index]
         self._assign(env, index, goal)
         return index, goal
+
+    def _pre_satisfied(self, state: GameState, goal: Goal) -> bool:
+        """A goal assigned where the agent stands is an arrival farm.
+
+        Measured on run1 (2026-08-18, the mind's first hour): legs
+        RESTORE to ring anchors, ring goals are minted AT those anchors,
+        and the un-refused director paid 2,169 instant arrivals against
+        4 misses -- 99.8% "reached" -- while fresh-boot displacement
+        HALVED (the policy learned to hover where it wakes). The v3
+        config wrote the rule down and this stack now enforces it: a
+        goal must be at least `goal_min_separation` of real walking
+        away, or it is not a goal.
+        """
+
+        if not state.valid or not goal.position:
+            return False
+        if tuple(state.scene) != tuple(goal.scene):
+            return False
+        if len(state.position) != len(goal.position):
+            return False
+        radius = max(float(self.cfg.goal_min_separation),
+                     2.0 * float(self.cfg.goal_reached_radius))
+        return distance(state.position, goal.position) <= radius
 
     def _assign(self, env: int, index: int, goal: Goal) -> None:
         key = self._goal_key(goal)

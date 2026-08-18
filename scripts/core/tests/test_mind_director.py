@@ -290,11 +290,41 @@ def test_save_load_roundtrip() -> None:
     print("PASS save_load_roundtrip")
 
 
+def test_refuses_pre_satisfied_goals() -> None:
+    """L-58: a goal assigned where the agent stands is an arrival farm.
+
+    run1 (2026-08-18): legs restore to ring anchors, ring goals are
+    minted at those anchors, and the un-refused director paid 2,169
+    instant arrivals against 4 misses while fresh-boot displacement
+    halved. A goal must be a real walk away, or it is not a goal.
+    """
+
+    at_feet = make_goal((50, 0, 0), source="ring", tick=1)
+    far = make_goal((2000, 0, 0), tick=2)
+    # The frontier points AT the at-feet goal with a huge score: without
+    # the refusal it would win outright.
+    nodes = [{"key": (16, 1, 0, 0, 0), "position": (60.0, 0.0, 0.0),
+              "scene": (16, 1), "score": 99.0}]
+    director = build(nodes=nodes, goals=[at_feet, far])
+    for _ in range(20):
+        index, goal = director.choose_goal(0, gs((0, 0, 0)))
+        assert goal is not None
+        assert goal.position == (2000.0, 0.0, 0.0), goal.position
+    # Standing far away, the same picture becomes a legitimate goal.
+    index, goal = director.choose_goal(0, gs((3000, 0, 0)))
+    assert goal is not None and goal.position == (50.0, 0.0, 0.0)
+    # Every banked goal under the agent's feet: no goal beats a free one.
+    only_here = build(goals=[at_feet])
+    assert only_here.choose_goal(0, gs((0, 0, 0))) == (-1, None)
+    print("PASS refuses_pre_satisfied_goals")
+
+
 if __name__ == "__main__":
     test_spawn_fraction()
     test_scarce_scene_weighting()
     test_goal_near_frontier()
     test_fallback_scarcity()
+    test_refuses_pre_satisfied_goals()
     test_hold_expiry_rotation()
     test_ledger_weights_move_with_outcomes()
     test_annotation_bonus()

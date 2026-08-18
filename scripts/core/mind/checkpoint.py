@@ -115,7 +115,11 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
     (root / "LATEST.tmp").write_text(tag, encoding="ascii")
     (root / "LATEST.tmp").replace(root / "LATEST")
 
-    kept = sorted((d for d in root.iterdir() if d.is_dir()),
+    # The FIRST checkpoint of a run is the entitlement curve's zero
+    # point; rotation never eats it (run1's early points were pruned and
+    # the baseline had to be rebuilt by hand — once was enough).
+    kept = sorted((d for d in root.iterdir()
+                   if d.is_dir() and not d.name.startswith("first-")),
                   key=lambda d: d.stat().st_mtime)
     for stale in kept[:-max(1, int(keep))]:
         shutil.rmtree(stale, ignore_errors=True)
