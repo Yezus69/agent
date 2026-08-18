@@ -546,6 +546,28 @@ proof world. The ge/ line is untouched and remains the comparison arm.
    HISTORY — run1 (teacherless): practice returns rose via the
    ring-goal arrival farm while fresh-boot displacement halved; the
    outcome ledger caught it in one hour; cured (L-58).
+   EVENING (owner-directed deepening; run3 was stopped at 95 s on the
+   owner's order to build instead of re-run): (a) STEERING CURES —
+   C re-pinned (L-18 re-paid: a free C head scrambled the screen-
+   relative drive contract all of run2; arrivals ran 4-7x under the
+   GE line's), the teacher drives EVERY head while a directive is
+   fresh (a demonstration the student scribbles over is not a
+   demonstration), follow-through ported (L-37); validated in a
+   10-min smoke (buttons quiet: A 0.12, B/Z 0.07, C 0.0).
+   (b) THE FUSION — mission.py: the self-briefed plan is PARSED into
+   steps that accumulate place-bindings from the agent's own grounded
+   arrivals (named REASONER goals + node annotations), current-step
+   tracking from the driver's STEP reports (environment-vetoed),
+   persistent across legs, resumes, and replans; the director AIMS at
+   it (goals speaking the current step's words outscore scenery; ring
+   draws concentrate 3:1 near its bound places — L-43); the CRITIC
+   prices every candidate goal from the live belief
+   (MindAgent.goal_values -> director.value_fn) so learned
+   environment value arbitrates the reasoner's advice at act time;
+   the wheel transfers by measured BC agreement (follow_p anneals
+   1.0 -> 0.5); and the BC prior HALVES every 2k train steps —
+   RL owns the endgame, structurally (owner's directive: the agent
+   must never be a mere cloner). All 19 golden suites pass.
 
 ### The deployment contract (the audit's cure, now structural)
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
@@ -561,21 +583,22 @@ not been re-priced under the mind — watch pursuit-like failures);
 trainer-side film is not wired (films come from run_eval --video).
 
 ### Next session, in order (the door is the frontier)
-1. Displacement is saturated inside castle_grounds; the bar's next
-   number is a SCENE ENTRY from power-on. Owner's go -> a taught
-   run aimed at the door: same command as run2, PLUS the L-43 lesson
-   (concentration beats coverage at a known wall) applied through
-   the existing knobs — raise spawn_start_fraction toward the door
-   distribution and/or seed ring draws by scene scarcity once any
-   interior anchor exists; and L-37's follow-through (the GE line's
-   near-arrival -> entry converter) is NOT yet in the mind's teacher:
-   port it (keep walking the last azimuth ~2.5 s after REACHED).
-2. Watch: teacher arrivals at door-like targets, scene_entries (the
-   ONE number), ledger reach rates (ring < 50%), deaths/h, nodes.
-3. Sealed evals as run2 (first- vs final; nodes + path length are
-   the live curve signals until a second scene exists).
+1. Owner's go -> THE FUSED RUN (all evening cures in):
+   `trainer.py --out runs/mind/run4 --minutes N --envs 6
+    --set vlm_url=http://127.0.0.1:8090`
+   The one number that matters: a SCENE ENTRY from power-on
+   (displacement is saturated at the grounds' radius). The mission
+   should visibly climb: watch `mission` in metrics.jsonl (current
+   step, bound steps), `grounded` events naming the door, ring draws
+   concentrating near it, follow_p falling as the student earns the
+   wheel, bc_weight_now halving away.
+2. Watch beside it: teacher arrivals/parse fails, ledger reach rates
+   (ring well under 50%), deaths/h, per-head entropies (quiet
+   buttons, decisive stick, C pinned at 0).
+3. Sealed evals: first- vs final (+ --video); nodes and path length
+   are the live curve signals until a second scene exists.
 4. Nulls have instruments waiting: L-55/56 probes, the critic gap,
-   the ledger, per-target arrival stats.
+   the ledger, the mission's own bound/step trace.
 
 ### Where everything is
 Mind smoke: runs/mind/smoke1 (checkpoints + 263 MB replay shards +
