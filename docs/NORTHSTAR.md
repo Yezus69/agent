@@ -524,20 +524,28 @@ proof world. The ge/ line is untouched and remains the comparison arm.
    metrics). The critic's death pricing is an INSTRUMENT, not yet a
    proof — it chains behind the prior's death dynamics and needs
    long-run scale; watch it live.
-2. RUN1 (the owner-authorized first hour, 6 envs, 2026-08-18) RAN
-   CLEAN AND TOLD THE TRUTH: 180,066 decisions, 156 legs, 76 mints,
-   4,608 place nodes, 3,819 updates, zero crashes; entropies shaped
-   without collapse (stick 3.22 -> 2.82, A 0.69 -> 0.43). Practice
-   returns ROSE (0.88 -> 1.15) while the sealed fresh-boot number
-   FELL vs a zero-experience baseline under the identical protocol
-   (median max displacement 5,447 -> 2,088, CI90s non-overlapping;
-   nodes 225 -> 100; stars/scenes 0 both arms). The OUTCOME LEDGER
-   named the disease the same hour: the ring-goal arrival farm
-   (L-58), cured and validated at smoke scale the same day. The
-   learner optimized exactly what it was paid — the economy, not the
-   learner, was wrong, and the instruments caught it in one hour.
-   Stars, castle entries, and a RISING curve remain unmeasured; the
-   next run is the first with an honest goal economy.
+2. THE TAUGHT HOUR BENT THE CURVE (run2, 2026-08-18 evening; run1's
+   history below it). THE TEACHER exists (mind/teacher.py): Gemma
+   drives 4 of 6 envs through the proven conversation-drive contract
+   on the EXECUTED stream; the world model/critic learn from those
+   transitions; a 0.3 BC prior on teacher rows seeds the actor; eval
+   stays student-only. run2: 157,360 decisions, 4,374 drive commands,
+   89 arrivals, 5 parse fails, 6,420 nodes, 31 deaths, zero crashes;
+   every head differentiated (A 0.31, B 0.32, Z 0.35, stick 0.99 —
+   the teacher taught WHEN to jump). Sealed student-only protocol
+   (seed 21, 4 envs, 3000 ticks), median max displacement:
+     untrained 5,447 [4,026-7,100]  -> run2 final 7,909 [6,763-8,582]
+     (run1's farm hour: 2,088 — the teacher + honest economy undid it)
+   run2 first-checkpoint (4 min) already 8,786: displacement
+   SATURATES at the castle grounds' radius (~8-9k) — the bar's live
+   signals are now nodes 225 -> 440 and path length 81k -> 112k,
+   both up. Old-line context (their protocol): babble 3,226, night4
+   six-hour 7,534. STARS AND CASTLE ENTRIES REMAIN ZERO in practice
+   and eval — the next frontier is THE DOOR, and displacement can no
+   longer measure progress toward it.
+   HISTORY — run1 (teacherless): practice returns rose via the
+   ring-goal arrival farm while fresh-boot displacement halved; the
+   outcome ledger caught it in one hour; cured (L-58).
 
 ### The deployment contract (the audit's cure, now structural)
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
@@ -552,24 +560,22 @@ Known open flags: `mind_allow_c=True` lets the policy steer the camera
 not been re-priced under the mind — watch pursuit-like failures);
 trainer-side film is not wired (films come from run_eval --video).
 
-### Next session, in order
-1. Owner's go -> RUN2, the first run under the honest goal economy
-   (L-58 refusal in): fresh out dir, 6 envs, hours,
-   `trainer.py --out runs/mind/run2 --minutes N` (VLM off). The
-   "first-" checkpoint now survives rotation, so the curve gets its
-   zero point for free.
-2. Sealed evals: `run_eval.py` on the first- checkpoint AND the
-   final (seed 21, 4+ envs, 3000 ticks, --video on the final) — the
-   entitlement question is trained-vs-own-zero-point under one
-   protocol. Watch during the run: the LEDGER's reach rates (ring
-   should sit well under 50%; a re-inflation is a new farm), reward-
-   head separation, critic gaps, deaths/h, entropy bands.
-3. If the curve rises: the VLM annotator arm
-   (--set vlm_url=http://127.0.0.1:8090); the ledger prices the
-   labels (audit item 8).
-4. If it does not: instruments are waiting — L-55/56 probes on real
-   frames, the critic gap, the ledger, and the goal-reach rates say
-   WHICH organ failed. No more runs that end in a shrug.
+### Next session, in order (the door is the frontier)
+1. Displacement is saturated inside castle_grounds; the bar's next
+   number is a SCENE ENTRY from power-on. Owner's go -> a taught
+   run aimed at the door: same command as run2, PLUS the L-43 lesson
+   (concentration beats coverage at a known wall) applied through
+   the existing knobs — raise spawn_start_fraction toward the door
+   distribution and/or seed ring draws by scene scarcity once any
+   interior anchor exists; and L-37's follow-through (the GE line's
+   near-arrival -> entry converter) is NOT yet in the mind's teacher:
+   port it (keep walking the last azimuth ~2.5 s after REACHED).
+2. Watch: teacher arrivals at door-like targets, scene_entries (the
+   ONE number), ledger reach rates (ring < 50%), deaths/h, nodes.
+3. Sealed evals as run2 (first- vs final; nodes + path length are
+   the live curve signals until a second scene exists).
+4. Nulls have instruments waiting: L-55/56 probes, the critic gap,
+   the ledger, per-target arrival stats.
 
 ### Where everything is
 Mind smoke: runs/mind/smoke1 (checkpoints + 263 MB replay shards +
