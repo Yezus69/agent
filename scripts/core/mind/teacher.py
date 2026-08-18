@@ -57,6 +57,7 @@ _TGT = re.compile(r"TARGET:\s*(.+?)\s*(?:REACHED:|$)",
 _REACHED = re.compile(r"REACHED:\s*YES", re.IGNORECASE)
 _JUMP = re.compile(r"JUMP:\s*YES", re.IGNORECASE)
 _GRAB = re.compile(r"GRAB:\s*YES", re.IGNORECASE)
+_STEP = re.compile(r"STEP:\s*(\d+)", re.IGNORECASE)
 
 
 def go_stick(direction: str) -> int:
@@ -105,12 +106,14 @@ def parse_drive(reply: str) -> dict | None:
                 return None
             go = cands[0]
     tm = _TGT.search(reply)
+    sm = _STEP.search(reply)
     return {
         "go": go,
         "jump": bool(_JUMP.search(reply)),
         "grab": bool(_GRAB.search(reply)),
         "target": (tm.group(1).strip().strip(".")[:60] if tm else ""),
         "reached": bool(_REACHED.search(reply)),
+        "step": int(sm.group(1)) if sm else 0,
     }
 
 
@@ -122,7 +125,7 @@ class _EnvDrive:
                  "follow_left", "target", "in_flight", "moved_acc",
                  "moved_n", "last_gray", "prev_go", "block_go", "block_n",
                  "commands", "arrivals", "arrival_names", "name_counts",
-                 "mirrored")
+                 "mirrored", "step_max")
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -150,6 +153,7 @@ class _EnvDrive:
         self.arrival_names: deque = deque()   # (name,) consumable by trainer
         self.name_counts: dict = {}           # target name -> arrivals
         self.mirrored: set = set()            # names already mirrored
+        self.step_max = 0                     # driver's own STEP claims
 
 
 class Teacher:
@@ -295,6 +299,13 @@ class Teacher:
         with slot.lock:
             return slot.target
 
+    def step_report(self, env: int) -> int:
+        """The driver's highest STEP claim so far (advisory)."""
+
+        slot = self._envs[env]
+        with slot.lock:
+            return slot.step_max
+
     def report(self) -> dict:
         return {"calls": self.calls, "parse_fails": self.parse_fails,
                 "errors": self.errors,
@@ -380,6 +391,8 @@ class Teacher:
                     slot.grab_left = 3
                 slot.target = command["target"] or slot.target
                 slot.commands += 1
+                if command["step"] > slot.step_max:
+                    slot.step_max = command["step"]
                 if command["reached"]:
                     slot.arrivals += 1
                     name = (slot.target or "").strip().lower()

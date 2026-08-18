@@ -106,6 +106,19 @@ class Director:
         # env -> the live assignment {index, goal, key, source, annotated}.
         # Runtime state, deliberately NOT persisted: legs restart on load.
         self._current: dict[int, dict] = {}
+        # THE FUSION HOOKS (owner's directive, 2026-08-18 evening), both
+        # optional and set by the trainer after construction:
+        #   mission  -- mind.mission.Mission: the reasoner's plan as
+        #               grounded agent state; goals matching the CURRENT
+        #               step score higher, and leg starts concentrate
+        #               near its bound places (L-43).
+        #   value_fn -- value_fn(env, [goal images]) -> np.float32[K]:
+        #               the CRITIC prices each candidate goal from the
+        #               live belief state. Learned environment value
+        #               arbitrates the advice — RL decides, Gemma
+        #               proposes (audit item 8, closed at act time).
+        self.mission = None
+        self.value_fn = None
 
     # -- identity (bank indices renumber; keys do not) -------------------
     @staticmethod
@@ -171,6 +184,21 @@ class Director:
             weights = np.array(
                 [1.0 / math.sqrt(shares[candidate.scene])
                  for candidate in entries], dtype=np.float64)
+            # CONCENTRATION (L-43): starts near the current mission
+            # step's bound places outweigh coverage 3:1. The bindings
+            # came from the agent's own grounded arrivals — this aims
+            # the ratchet at the wall the plan says is next.
+            aims = (self.mission.current_positions()
+                    if self.mission is not None else [])
+            if aims:
+                for i, candidate in enumerate(entries):
+                    for aim in aims:
+                        if len(aim) != len(candidate.position):
+                            continue
+                        if distance(tuple(candidate.position),
+                                    tuple(aim)) <= 1500.0:
+                            weights[i] *= 3.0
+                            break
             weights /= weights.sum()
             entry = entries[int(self.rng.choice(len(entries), p=weights))]
         self.counters["ring_legs"] += 1
@@ -219,16 +247,38 @@ class Director:
                 best_by_index[nearest] = score
         if best_by_index:
             ranked = sorted(best_by_index.items(),
-                            key=lambda kv: -kv[1])[:_TOP_CANDIDATES]
+                            key=lambda kv: -kv[1])[:6]
             scores = np.array([s for _, s in ranked], dtype=np.float64)
-            scores -= scores.max()
-            probs = np.exp(scores)
+            # THE MISSION'S PULL: a candidate whose name/labels overlap
+            # the current plan step outscores scenery.
+            for j, (idx, _s) in enumerate(ranked):
+                scores[j] += self._mission_bonus(self.bank.goals[idx])
+            # THE CRITIC'S SAY: learned environment value prices each
+            # candidate from the live belief. RL arbitrates the advice.
+            if self.value_fn is not None and len(ranked) > 1:
+                try:
+                    values = self.value_fn(
+                        env, [self.bank.image(idx) for idx, _ in ranked])
+                except Exception:
+                    values = None
+                if values is not None and len(values) == len(ranked):
+                    values = np.asarray(values, dtype=np.float64)
+                    spread = float(values.std())
+                    if spread > 1e-6:
+                        scores += float(getattr(
+                            self.cfg, "goal_value_weight", 1.0)) \
+                            * (values - values.mean()) / spread
+            order = np.argsort(-scores)[:_TOP_CANDIDATES]
+            top = scores[order] - scores[order].max()
+            probs = np.exp(top)
             probs /= probs.sum()
-            index = int(ranked[int(self.rng.choice(len(ranked), p=probs))][0])
+            pick = int(order[int(self.rng.choice(len(order), p=probs))])
+            index = int(ranked[pick][0])
         else:
             weights = np.array(
                 [0.0 if self._pre_satisfied(state, goal)
-                 else 1.0 / math.sqrt(max(1, self.scenes.counts.get(
+                 else (1.0 + 2.0 * (self._mission_bonus(goal) > 0.0))
+                 / math.sqrt(max(1, self.scenes.counts.get(
                      tuple(goal.scene), 0))) for goal in self.bank.goals],
                 dtype=np.float64)
             if weights.sum() <= 0.0:
@@ -241,6 +291,27 @@ class Director:
         goal = self.bank.goals[index]
         self._assign(env, index, goal)
         return index, goal
+
+    def _mission_bonus(self, goal: Goal) -> float:
+        """+2 when the goal's name/labels speak the current step's words;
+        +3 more when it sits at one of the step's bound places."""
+
+        if self.mission is None:
+            return 0.0
+        step_tokens = self.mission.current_tokens()
+        if not step_tokens:
+            return 0.0
+        from mind.mission import tokens as name_tokens
+        words = name_tokens(goal.label or "")
+        for label in self._annotations.get(self._goal_key(goal), []):
+            words |= name_tokens(label)
+        bonus = 2.0 if words & step_tokens else 0.0
+        for position in self.mission.current_positions():
+            if len(position) == len(goal.position) and distance(
+                    tuple(goal.position), tuple(position)) <= 800.0:
+                bonus += 3.0
+                break
+        return bonus
 
     def _pre_satisfied(self, state: GameState, goal: Goal) -> bool:
         """A goal assigned where the agent stands is an arrival farm.

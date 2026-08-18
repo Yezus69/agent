@@ -62,7 +62,11 @@ def test_parse_drive() -> None:
     cmd = parse_drive("GO: forward JUMP: YES GRAB: NO "
                       "TARGET: the castle door REACHED: NO")
     assert cmd == {"go": "forward", "jump": True, "grab": False,
-                   "target": "the castle door", "reached": False}
+                   "target": "the castle door", "reached": False,
+                   "step": 0}
+    stepped = parse_drive("GO: forward JUMP: NO GRAB: NO TARGET: door "
+                          "REACHED: NO STEP: 3")
+    assert stepped["step"] == 3
     assert parse_drive("GO: forwards JUMP: NO GRAB: NO")["go"] == "forward"
     assert parse_drive("GO: stop JUMP: NO GRAB: NO")["go"] == "stop"
     assert parse_drive("I think we should go left") is None

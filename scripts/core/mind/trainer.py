@@ -45,6 +45,7 @@ import torch                                                    # noqa: E402
 from mind.agent_loop import MindAgent                           # noqa: E402
 from mind.checkpoint import (latest_checkpoint, load_checkpoint,  # noqa: E402
                              save_checkpoint)
+from mind.mission import Mission                                # noqa: E402
 from mind.config import MindConfig, economy_report              # noqa: E402
 from mind.obs import (ACTION_DIM, POLICY_HEAD_SIZES, VEC_GOAL,  # noqa: E402
                       goal_meta_hindsight)
@@ -336,6 +337,7 @@ class Trainer:
                          "mints": 0, "resets": 0}
         self._first_checkpoint_saved = resume   # resumed runs have one
         self.boot_anchors: dict[int, bytes] = {}
+        self._mission_ckpt: Path | None = None
         if resume:
             self._resume()
         self.agent = MindAgent(cfg, self.s.wm, self.s.ac, self.s.graph,
@@ -348,6 +350,18 @@ class Trainer:
                              if self.teacher is not None else 0)
         self.follow_p = 1.0                  # teacher drives until earned
         self.follow_rng = np.random.default_rng(cfg.seed * 31 + 7)
+        # THE MISSION: the reasoner's plan as grounded, persistent agent
+        # state. Bindings survive resumes AND replans (token-merge).
+        self.mission = Mission()
+        if self._mission_ckpt is not None:
+            self.mission.load(self._mission_ckpt)
+        if self.teacher is not None and (out / "plan.txt").exists():
+            self.mission.load_plan(
+                (out / "plan.txt").read_text(encoding="utf-8"))
+        # THE FUSION HOOKS: the director aims at the mission and asks
+        # the critic to price candidate goals from the live belief.
+        self.s.director.mission = self.mission
+        self.s.director.value_fn = self.agent.goal_values
         # per-env leg state
         n = cfg.n_envs
         self.phase = ["RESET"] * n
@@ -424,6 +438,8 @@ class Trainer:
             self.s.ring.minted = result["ring"].minted
         self.counters.update(result["counters"])
         self.boot_anchors = dict(result["boot_anchors"])
+        if (target / "mission.json").exists():
+            self._mission_ckpt = target / "mission.json"
         self._rebuild_relabeler_mirror()
 
     def _rebuild_relabeler_mirror(self) -> None:
@@ -625,6 +641,7 @@ class Trainer:
 
         if "counter" in record.components:
             self.counters["stars"] += 1
+            self.mission.observe_star()
             self.instruments.event("STAR", env=env, scene=list(record.scene))
             if taught:
                 self.teacher.note(env, "Mario COLLECTED A STAR!")
@@ -636,6 +653,7 @@ class Trainer:
                 self.teacher.note(env, "Mario DIED.")
         if record.reason == "scene_advance":
             self.counters["scene_entries"] += 1
+            self.mission.observe_scene_entry()
             self.instruments.event("scene", env=env,
                                    scene=list(record.scene))
             if taught:
@@ -671,6 +689,7 @@ class Trainer:
             name = self.teacher.consume_arrival(env)
             if name:
                 self.s.graph.annotate(self._node_key(record), name)
+                bank_index = -1
                 if self.s.goal_minter.separated(record.state.position,
                                                 record.state.scene):
                     goal = Goal(
@@ -679,9 +698,12 @@ class Trainer:
                         scene=tuple(record.state.scene),
                         source="reasoner", label=name,
                         tick=self.counters["vec_steps"])
-                    index = self.s.bank.add(goal)
-                    self.s.director.annotate_goal(index, name)
+                    bank_index = self.s.bank.add(goal)
+                    self.s.director.annotate_goal(bank_index, name)
+                step = self.mission.ground(name, record.state.position,
+                                           record.state.scene, bank_index)
                 self.instruments.event("grounded", env=env, name=name,
+                                       step=step,
                                        scene=list(record.scene))
 
         if record.terminated or record.truncated \
@@ -719,6 +741,19 @@ class Trainer:
         if self.annotator is not None:
             row["vlm"] = self.annotator.report()
         if self.teacher is not None:
+            # the driver's own STEP claims feed the mission's aim, and
+            # every so often the STATUS reminds it which step is live
+            for env in range(self.teacher_envs):
+                self.mission.observe_step_report(
+                    self.teacher.step_report(env))
+            if self.counters["vec_steps"] % max(
+                    1, self.cfg.mission_status_every_ticks) \
+                    < self.cfg.log_every_ticks:
+                line = self.mission.status_line()
+                if line:
+                    for env in range(self.teacher_envs):
+                        self.teacher.note(env, line)
+            row["mission"] = self.mission.report()
             agreement = learner.metrics.get("bc_agreement")
             if agreement is not None:
                 # Wheel transfer: full override below 50% agreement,
@@ -756,7 +791,7 @@ class Trainer:
                 if not self._first_checkpoint_saved:
                     self._first_checkpoint_saved = True
                     tag = "first-" + tag
-                save_checkpoint(
+                target = save_checkpoint(
                     self.out, tag, cfg=self.cfg, wm=self.s.wm, ac=self.s.ac,
                     opt_wm=self.s.opt_wm, opt_actor=self.s.opt_actor,
                     opt_critic=self.s.opt_critic, graph=self.s.graph,
@@ -766,6 +801,7 @@ class Trainer:
                     rng=self.s.rng, counters=dict(self.counters),
                     boot_anchors=self.boot_anchors,
                     keep=self.cfg.checkpoint_keep, log=self.log)
+                self.mission.save(target / "mission.json")
         finally:
             learner.pause_flag = False
 

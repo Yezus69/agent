@@ -273,5 +273,40 @@ class MindAgent:
             self._pending_restart[env] = True
         return action
 
+    # -- the critic prices candidate goals (the director's value_fn) -----
+    def goal_values(self, env: int, goal_images: list) -> np.ndarray | None:
+        """V(current belief | each candidate goal), from the live RSSM
+        state — learned environment value arbitrating the reasoner's
+        proposals at act time. Pure function: the acting state is copied,
+        never advanced."""
+
+        record = self.records[env]
+        if record is None or not goal_images:
+            return None
+        count = len(goal_images)
+        with torch.no_grad():
+            pixels = torch.from_numpy(
+                np.repeat(record.pixels[None], count, 0)).to(self.device)
+            goals = torch.from_numpy(
+                np.stack([np.asarray(g, dtype=np.uint8)
+                          for g in goal_images])).to(self.device)
+            vec = torch.from_numpy(
+                np.repeat(record.vec[None], count, 0)).to(self.device)
+            embed = self.wm.embed(pixels, goals, vec)
+            prev = self._prev_action[env]
+            onehot = (onehot_action(prev) if prev is not None
+                      else np.zeros(ACTION_DIM, dtype=np.float32))
+            prev_t = torch.from_numpy(
+                np.repeat(onehot[None], count, 0)).to(self.device)
+            state = {key: value[env:env + 1].repeat(
+                count, *([1] * (value.dim() - 1)))
+                for key, value in self.rssm.items()}
+            post = self.wm.obs_step(
+                state, prev_t, embed,
+                torch.zeros(count, dtype=torch.bool, device=self.device))
+            feats = torch.cat(
+                [post["deter"], post["stoch"].reshape(count, -1)], -1)
+            return self.ac.value(feats).detach().cpu().numpy()
+
 
 __all__ = ["MindAgent", "StepRecord"]

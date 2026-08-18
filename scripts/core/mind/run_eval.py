@@ -114,6 +114,14 @@ def main(argv: list[str]) -> int:
     agent = MindAgent(cfg, stack.wm, stack.ac, stack.graph, stack.director,
                       adapter, device, stack.novelty, stack.scenes,
                       stack.potential, managed=False)
+    # The full agent travels: the mission's grounded bindings and the
+    # critic's goal pricing run at eval exactly as in practice.
+    from mind.mission import Mission
+    mission = Mission()
+    if (target / "mission.json").exists():
+        mission.load(target / "mission.json")
+    stack.director.mission = mission
+    stack.director.value_fn = agent.goal_values
     try:
         report = evaluate(cfg, agent, adapter, fleet, out, ticks=ticks,
                           seed=seed, log=log, film=args.video)

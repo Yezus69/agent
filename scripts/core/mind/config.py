@@ -111,6 +111,11 @@ class MindConfig(Config):
     teacher_envs: int = 4                # envs 0..k-1 are Gemma-driven
     teacher_ttl_s: float = 5.0           # a directive steers this long (L-32)
     teacher_prompts: str = ""            # default: ge/prompts/sm64-agent.json
+    # THE CRITIC'S SAY in goal choice: weight on the z-scored value the
+    # critic assigns each candidate goal from the live belief. RL
+    # arbitrates the reasoner's proposals (audit item 8, at act time).
+    goal_value_weight: float = 1.0
+    mission_status_every_ticks: int = 300  # remind the driver of its step
     bc_weight: float = 0.3               # CE prior on teacher rows; 0 = off
     # BC IS SCAFFOLDING, NOT IDENTITY (owner's directive, 2026-08-18):
     # the prior halves every bc_half_life train steps, so the actor's
