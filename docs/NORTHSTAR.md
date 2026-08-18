@@ -749,7 +749,58 @@ additions, all green, none run yet:
   labels/min), neg engine (246 of 256 rows -- most summit deaths
   are sub-16-row post-restore falls that store nothing).
 
-### What is NOT fixed (open, ranked)
+### NIGHT4 (2026-08-18, 6.1 h of a planned 12, stopped by the owner
+### on a measured disease -- the system passed its stability test and
+### failed its usefulness test, and both verdicts carry numbers)
+- STABILITY: PASSED. 42,663 updates over 6.1 h; every entropy spring
+  held (drv_ent oscillated 0.98-1.6, never within 4x of its floor;
+  stick/ABZ healthy); gradient clipping bounded the DAgger-era load;
+  10 Hz pacer exact all night; ZERO context-400s (the slot-sizing
+  cure held); no crash, no leak (GPU 5.7 GB steady). The self-drive
+  gate opened at hour 3 exactly as designed: 177 self legs, 4,763
+  own commands, 2,624 DAgger labels, 6,042 neg updates -- every
+  previously-unexercised channel ran for hours. Deaths/h 30, 25,
+  12, 28, 23: NO decline (bar #2 unmet, reported as the zero it is).
+- USEFULNESS: FAILED FLAT. Entitlement eval (metric v2, seed 21):
+  night4 policy 7,534 median displacement / 989 altitude vs the
+  40-minute policy's 7,988 / 1,209 -- WITHIN NOISE. Six hours of
+  experience added nothing to fresh-boot competence (still ~2.3x
+  babble/bc-t6; no regression either -- the weights did not decay).
+  Scene changes from power-on: 0. Stars: 0.
+- DISEASE 8, THE DOWNHILL RATCHET ECONOMY (the cause, quantified):
+  attempt best-altitude by thirds 1434 -> 1388 -> 1340 while
+  attempt SCORES rose 393 -> 1237; 34 summit-band (>=1600)
+  attempts in hour 0 decayed to 2/h by hour 4; 184 ratchets walked
+  the starts downhill; banks hit 266/h farming fresh low terrain.
+  Root: cells (8/ea) + banks (120/ea) pay novelty wherever it is
+  cheapest (L-25), the axis term pays 1/unit, and the lateral
+  ratchet accepts anchors 150 BELOW the start -- compounded for six
+  hours. AND the summit is unreachable by construction: the top-5
+  high attempts (best 1958, near the boss) ended by TIME LIMIT not
+  death, while no bank can mint above 1489 (pixel-novelty streaks
+  cannot fire on explorer-covered views), so no foothold ever forms
+  and every attempt re-climbs 500 units against a 90 s clock.
+  Deaths cluster at altitude ~1190 (the slides), not the summit:
+  the wall is a CLOCK+CHECKPOINT problem, not a skill problem.
+- THE PRACTICE-EVAL GAP, said plainly: the drill trains course-
+  segment behavior; the entitlement bar measures the route from
+  power-on (castle grounds -> castle -> painting). Drill data
+  cannot bend that curve until the route itself is practiced --
+  spawn coverage exists only in free-drive mode and was 0% of this
+  run's legs.
+- CURES OWED (next session, before any long run):
+  1. Drill economy: axis term x5-10; NO downhill ratchets (bank
+     must be >= start value to promote); position-novelty banks --
+     standing above the previous frontier stand IS bankable novelty
+     (curriculum-side telemetry, ring-2 legal) so footholds can
+     form on covered ground; a leg actively gaining altitude earns
+     clock (L-46 applied to the leg timer).
+  2. Split or re-aim practice at the route the bar measures: legs
+     from spawn-region anchors driving castle -> painting (the
+     mission's own route), so distillation covers what fresh-boot
+     evals measure.
+  3. Cosmetic: the drill-pool banner prints before the persisted
+     blacklist loads (adoption already uses it).
 1. SYSTEM 2'S DEPTH IS CAPPED BY THE HARNESS (was bottleneck 3):
    STEP echo 0/618, wrong boss belief self-correctable only by its
    own attempts (L-39), thinking-mode unused for strategist/route.
@@ -777,17 +828,15 @@ additions, all green, none run yet:
 4. TRANSFER: game #2 via only `rl/games/<game>.py` + prompts.
 
 ### Next session, in order
-1. The smoke is green and the entitlement delta is positive: the
-   long run is EARNED. Owner's go, then a LONG DRIVE RUN (the 40-min
-   smoke config scaled up; watch seq_gnorm, drv_ent, ctx-400s ~0,
-   labels toward the 5000 self-drive gate, deaths/h at fixed band).
-2. RE-RUN THE ENTITLEMENT TEST at hours-of-experience checkpoints
-   (same seed, metric v2, all three arms): the
-   improvement-with-experience curve of the AGENT is the mission's
-   own metric. First point exists: 40 min -> 7,988 vs 3,204/3,226.
-3. When labels cross the gate, watch the FIRST self-drive legs +
-   DAgger labels live (self_legs, dagger in the heartbeat) -- the
-   own-command AWR channel gets its first real data.
+1. IMPLEMENT DISEASE 8's CURES (economy + route practice, above) --
+   smoke them in minutes, watch attempt best-altitude STOP drifting
+   down and a bank form above 1489.
+2. Then a long run is re-earned. The curve that must bend:
+   entitlement eval (metric v2, seed 21) -- 40 min: 7,988; 6 h:
+   7,534 (flat). The third point must be higher, or the next
+   autopsy starts at the distillation channel, not the scheduler.
+3. Bar #2 watch continues: deaths/h showed no decline over 6 h at
+   the drill band.
 
 ### Where everything is
 Runs: `runs/ge/smoke-audit1` (the cured system's first run, 40 min,
