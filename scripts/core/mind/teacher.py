@@ -219,6 +219,13 @@ class Teacher:
             slot.strip.clear()
             slot.last_gray = None
             slot.moved_acc, slot.moved_n = 0.0, 0
+            # a dead leg's knowledge must not steer, ground, or coach
+            # the next one (adversarial review: a late arrival banked by
+            # the drive thread was grounded at the NEW leg's position)
+            slot.arrival_names.clear()
+            slot.target = ""
+            slot.prev_go = None
+            slot.block_go, slot.block_n = None, 0
 
     def note(self, env: int, text: str) -> None:
         slot = self._envs[env]
@@ -271,12 +278,18 @@ class Teacher:
             fresh = (slot.stick is not None
                      and now - slot.stick_at <= self.ttl)
             following = slot.follow_left > 0
+            if not (fresh or following):
+                # a chain must not outlive its directive: a stray A
+                # press on the student's own stick is the inversion of
+                # the no-mashing contract (adversarial review)
+                slot.jump_left = 0
+                slot.grab_left = 0
+                return out
             if following:
                 slot.follow_left -= 1
-            if fresh or following:
-                out["stick"] = slot.stick
-                out["A"] = 0
-                out["B"] = 0
+            out["stick"] = slot.stick
+            out["A"] = 0
+            out["B"] = 0
             if slot.jump_left > 0:
                 out["A"] = slot.jump_left % 2
                 slot.jump_left -= 1
@@ -305,6 +318,16 @@ class Teacher:
         slot = self._envs[env]
         with slot.lock:
             return slot.step_max
+
+    def lesson(self, env: int, text: str) -> None:
+        """A lesson that survives session resets (L-35's digest)."""
+
+        slot = self._envs[env]
+        with slot.lock:
+            target = slot.target
+        self.lessons.append(f"{text} (target was '{target}')"
+                            if target else text)
+        del self.lessons[:-40]
 
     def report(self) -> dict:
         return {"calls": self.calls, "parse_fails": self.parse_fails,
@@ -375,6 +398,11 @@ class Teacher:
             command = parse_drive(reply)
             if command is None:
                 self.parse_fails += 1
+                if note:
+                    # the note must reach the driver: re-queue it for
+                    # the next send instead of losing 'Mario DIED.'
+                    with slot.lock:
+                        slot.note = (note + " " + slot.note).strip()[:300]
                 return True
             stick = 0 if command["go"] == "stop" else go_stick(command["go"])
             with slot.lock:
@@ -421,8 +449,14 @@ class Teacher:
                     # FOLLOW-THROUGH (L-37): an arrival is not an entry;
                     # keep pushing the azimuth that got here ~2.5 s
                     # (the GE courtyard was entered exactly this way).
+                    # The restored heading drives via follow_left ONLY:
+                    # its stick_at is back-dated past the TTL, or the
+                    # freshness branch would double the push to ~50
+                    # decisions and swallow the reply's own command
+                    # (measured by the adversarial review).
                     if previous_stick:
                         slot.stick = previous_stick
+                        slot.stick_at = time.monotonic() - self.ttl - 1.0
                         slot.follow_left = 25
             return True
         finally:

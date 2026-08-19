@@ -246,28 +246,31 @@ class Director:
             if score > best_by_index.get(nearest, float("-inf")):
                 best_by_index[nearest] = score
         if best_by_index:
+            # THE MISSION'S PULL lands BEFORE truncation: a mission-
+            # matched goal ranked 7th by frontier score must still be
+            # reachable (review finding — the +2/+3 were applied after
+            # the top-6 cut and could never rescue a candidate).
+            for idx in best_by_index:
+                best_by_index[idx] += self._mission_bonus(
+                    self.bank.goals[idx])
             ranked = sorted(best_by_index.items(),
                             key=lambda kv: -kv[1])[:6]
             scores = np.array([s for _, s in ranked], dtype=np.float64)
-            # THE MISSION'S PULL: a candidate whose name/labels overlap
-            # the current plan step outscores scenery.
-            for j, (idx, _s) in enumerate(ranked):
-                scores[j] += self._mission_bonus(self.bank.goals[idx])
             # THE CRITIC'S SAY: learned environment value prices each
             # candidate from the live belief. RL arbitrates the advice.
             if self.value_fn is not None and len(ranked) > 1:
                 try:
-                    values = self.value_fn(
-                        env, [self.bank.image(idx) for idx, _ in ranked])
+                    values = np.asarray(self.value_fn(
+                        env, [self.bank.image(idx) for idx, _ in ranked]),
+                        dtype=np.float64).reshape(-1)
+                    if values.shape[0] == len(ranked):
+                        spread = float(values.std())
+                        if spread > 1e-6:
+                            scores += float(getattr(
+                                self.cfg, "goal_value_weight", 1.0)) \
+                                * (values - values.mean()) / spread
                 except Exception:
-                    values = None
-                if values is not None and len(values) == len(ranked):
-                    values = np.asarray(values, dtype=np.float64)
-                    spread = float(values.std())
-                    if spread > 1e-6:
-                        scores += float(getattr(
-                            self.cfg, "goal_value_weight", 1.0)) \
-                            * (values - values.mean()) / spread
+                    pass    # an unpriced choice beats a dead trainer
             order = np.argsort(-scores)[:_TOP_CANDIDATES]
             top = scores[order] - scores[order].max()
             probs = np.exp(top)
@@ -302,7 +305,12 @@ class Director:
         if not step_tokens:
             return 0.0
         from mind.mission import tokens as name_tokens
-        words = name_tokens(goal.label or "")
+        # Only NAMES count: reasoner goals carry Gemma's arrival names;
+        # minted goals carry generic evidence sentences whose ordinary
+        # words ('place', 'start', 'kept') would match half of any plan
+        # (review finding). Annotations are always names.
+        words = (name_tokens(goal.label or "")
+                 if goal.source == "reasoner" else set())
         for label in self._annotations.get(self._goal_key(goal), []):
             words |= name_tokens(label)
         bonus = 2.0 if words & step_tokens else 0.0

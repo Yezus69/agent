@@ -49,12 +49,20 @@ class Mission:
         self.reported_step = 0        # driver's own claim (advisory)
         self.scene_entries = 0        # environment's hard confirmations
         self.stars = 0
+        # THE MILESTONE REGISTRY: token-sets of arrival names already
+        # paid. Keyed by the NAME, not the step — plan text is unstable
+        # across replans (a rephrased step must neither re-pay nor burn
+        # a genuinely new milestone; adversarial review 2026-08-18
+        # found both failure modes in the per-step counter).
+        self.paid: list[list[str]] = []
 
     # -- construction -----------------------------------------------------
     def load_plan(self, plan_text: str) -> int:
-        """Parse numbered lines into steps. Reloading a NEW plan keeps
-        old bindings where step tokens still match (knowledge survives
-        replanning)."""
+        """Parse numbered lines into steps. Reloading a NEW plan carries
+        each OLD step's knowledge to its single best-matching new step
+        (most shared tokens; never duplicated across steps — the
+        any-overlap merge doubled bindings on every resume, measured to
+        128 copies in 8 cycles by the adversarial review)."""
 
         old = self.steps
         self.plan_text = str(plan_text)
@@ -64,24 +72,38 @@ class Mission:
             if not m:
                 continue
             text = _DONE_MARK.sub("", m.group(2)).strip()
-            step = {"index": int(m.group(1)), "text": text,
-                    "tokens": sorted(_tokens(text)), "bindings": [],
-                    "arrivals": 0}
-            for previous in old:
-                if set(previous["tokens"]) & set(step["tokens"]):
-                    step["bindings"].extend(previous["bindings"])
-                    step["arrivals"] += previous["arrivals"]
-            self.steps.append(step)
+            self.steps.append({"index": int(m.group(1)), "text": text,
+                               "tokens": sorted(_tokens(text)),
+                               "bindings": [], "arrivals": 0})
         self.steps.sort(key=lambda s: s["index"])
+        for previous in old:
+            best, best_score = None, (0, 0)
+            for step in self.steps:
+                overlap = len(set(previous["tokens"]) & set(step["tokens"]))
+                same = 1 if step["index"] == previous["index"] else 0
+                if overlap > 0 and (overlap, same) > best_score:
+                    best, best_score = step, (overlap, same)
+            if best is not None:
+                best["bindings"].extend(previous["bindings"])
+                del best["bindings"][:-8]
+                best["arrivals"] = max(best["arrivals"],
+                                       int(previous["arrivals"]))
+        if self.steps:
+            self.reported_step = min(self.reported_step,
+                                     self.steps[-1]["index"])
         return len(self.steps)
 
     # -- grounding (the agent's own lived confirmations) ------------------
-    def ground(self, name: str, position, scene, bank_index: int) -> int | None:
-        """Bind a named arrival to the best-matching step; -> step index.
+    def ground(self, name: str, position, scene, bank_index: int) -> dict | None:
+        """Bind a named arrival to the best-matching step.
 
-        Match = token overlap between the arrival's name and a step's
-        text. Bindings are (position, scene, bank goal index at bind
-        time, name); the director re-resolves bank indices by identity.
+        -> {"step": index, "first_arrival": bool} or None. Match = token
+        overlap between the arrival's name and a step's text. Bindings
+        are (position, scene, bank goal index at bind time, name); the
+        director re-resolves bank indices by identity. `first_arrival`
+        is True exactly once per step EVER — the milestone the reward
+        loop pays (a semantic event the game itself never announces,
+        inferred from the interaction; unfarmable by construction).
         """
 
         arrival_tokens = _tokens(name)
@@ -102,7 +124,14 @@ class Mission:
         })
         del best["bindings"][:-8]          # newest 8 per step
         best["arrivals"] += 1
-        return int(best["index"])
+        # The milestone is once per NAMED PLACE ever (the paid registry
+        # persists through checkpoints and replans): unfarmable, and a
+        # rephrased plan can neither re-earn nor forfeit it.
+        first = all(not (arrival_tokens & set(entry))
+                    for entry in self.paid)
+        if first:
+            self.paid.append(sorted(arrival_tokens))
+        return {"step": int(best["index"]), "first_arrival": first}
 
     def observe_step_report(self, step: int) -> None:
         """The driver's own STEP: n claim — advisory, monotone."""
@@ -161,7 +190,8 @@ class Mission:
     def to_dict(self) -> dict:
         return {"plan_text": self.plan_text, "steps": self.steps,
                 "reported_step": self.reported_step,
-                "scene_entries": self.scene_entries, "stars": self.stars}
+                "scene_entries": self.scene_entries, "stars": self.stars,
+                "paid": self.paid}
 
     def from_dict(self, state: dict) -> None:
         self.plan_text = str(state.get("plan_text", ""))
@@ -171,6 +201,7 @@ class Mission:
         self.reported_step = int(state.get("reported_step", 0))
         self.scene_entries = int(state.get("scene_entries", 0))
         self.stars = int(state.get("stars", 0))
+        self.paid = [list(entry) for entry in state.get("paid", [])]
 
     def save(self, path: Path) -> None:
         path = Path(path)

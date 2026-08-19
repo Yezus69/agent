@@ -71,7 +71,8 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
                     opt_critic, graph, bank, ring, director, replay,
                     novelty, scenes, rng: np.random.Generator,
                     counters: dict, boot_anchors: dict[int, bytes],
-                    keep: int = 3, log=print) -> Path:
+                    keep: int = 3, log=print,
+                    extra_files: dict | None = None) -> Path:
     root = Path(out) / "ckpt"
     target = root / tag
     if target.exists():
@@ -112,6 +113,11 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
         "scenes": _scenes_state(scenes),
         "replay_state": replay.state(),
     })
+    # extra files land BEFORE the LATEST pointer flips: a checkpoint
+    # must never be findable while still missing a part (review finding
+    # — a crash in the gap orphaned mission.json and re-paid milestones)
+    for name, payload in (extra_files or {}).items():
+        _write_json(target / name, payload)
     (root / "LATEST.tmp").write_text(tag, encoding="ascii")
     (root / "LATEST.tmp").replace(root / "LATEST")
 

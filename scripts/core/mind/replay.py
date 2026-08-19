@@ -522,6 +522,7 @@ class SequenceReplay:
                     "goal_ref": int(self.goal_ref[env, slot]),
                     "base": float(self.base[env, slot]),
                     "terminated": bool(self.terminated[env, slot]),
+                    "source": int(self.source[env, slot]),
                 }
 
     def state(self) -> dict:

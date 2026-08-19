@@ -48,7 +48,7 @@ from mind.checkpoint import (latest_checkpoint, load_checkpoint,  # noqa: E402
 from mind.mission import Mission                                # noqa: E402
 from mind.config import MindConfig, economy_report              # noqa: E402
 from mind.obs import (ACTION_DIM, POLICY_HEAD_SIZES, VEC_GOAL,  # noqa: E402
-                      goal_meta_hindsight)
+                      VEC_REWARD, goal_meta_hindsight)
 from rl.adapter import load_adapter                             # noqa: E402
 from rl.config import parse_set_args                            # noqa: E402
 from rl.goals import (Goal, GoalBank, GoalPotential,  # noqa: E402
@@ -246,6 +246,15 @@ class Learner(threading.Thread):
                 ref = int(batch["goal_ref"][b, 0])
                 if 0 <= ref < len(s.bank):
                     goal_images[b] = s.bank.image(ref)[None]
+            # the contract's reward channel must tell the story the
+            # heads train on: relabelled windows carry relabelled
+            # rewards in vec too (review finding — the observation said
+            # one series while the targets said another)
+            live_idx = np.flatnonzero(live)
+            if live_idx.size:
+                r = rewards[live_idx]
+                vec[live_idx, :, VEC_REWARD] = \
+                    np.sign(r) * np.log1p(np.abs(r))
 
         is_first = batch["is_first"].copy()
         is_first[:, 0] = True
@@ -453,12 +462,14 @@ class Trainer:
         from rl.adapter import GameState
         count = 0
         for env, slot, row in self.s.replay.iter_rows():
+            live = int(row.get("source", 1)) != 0
             state = GameState(
-                valid=True,
+                valid=live,     # crash-gap rows must not become
+                                # hindsight goals at the origin (review)
                 position=tuple(float(v) for v in row["position"]),
                 counters=(0,),
                 scene=tuple(int(v) for v in row["scene"]),
-                alive=True, frozen=False, in_world=True)
+                alive=True, frozen=False, in_world=live)
             self.s.relabeler.record(env, slot, state,
                                     int(row["goal_ref"]),
                                     float(row["base"]),
@@ -510,7 +521,13 @@ class Trainer:
             json.dumps(cfg.to_dict(), indent=1, sort_keys=True),
             encoding="ascii")
         learner = Learner(self.s, self.lock, log=self.log)
+        # a resumed run must not grind vec_steps/8 catch-up updates on
+        # a static replay (review finding): restore the learner's clock
+        learner.steps_done = int(self.counters.get(
+            "train_steps",
+            self.counters["vec_steps"] // max(1, cfg.train_every_ticks)))
         learner.start()
+        self._fps_base = self.counters["vec_steps"]
         deadline = time.time() + minutes * 60.0
         last_log = 0
         last_ckpt = 0
@@ -558,6 +575,12 @@ class Trainer:
             self.scripts[env].reset()
             self.agent.reset_env(env)
             self.boot_anchors.pop(env, None)
+            if self.teacher is not None and env < self.teacher_envs:
+                # the drive thread must not keep judging the dead
+                # console's frozen frame through the whole reset script
+                self.teacher.begin_leg(
+                    env, "The console RESTARTED; a fresh game is "
+                         "booting -- wait for the next screenshot.")
             self.pending[env] = NEUTRAL
             return
         sample = result.sample
@@ -601,16 +624,18 @@ class Trainer:
             return
         override = None
         taught = self.teacher is not None and env < self.teacher_envs
-        if taught:
+        if taught and float(self.follow_rng.random()) < self.follow_p:
+            # THE GRADUATION GATE: as the student's own policy starts
+            # choosing the teacher's actions unprompted (bc_agreement,
+            # measured by the learner), the wheel transfers — the
+            # student drives with the teacher watching, its mistakes
+            # drawing corrective directives (real DAgger). The coin is
+            # rolled BEFORE controls(): controls() consumes jump/grab/
+            # follow countdowns, and a rejected roll must pause a chain,
+            # never burn it (adversarial review: at follow_p 0.5 the
+            # press-release jump lost two of three presses).
             controls = self.teacher.controls(env)
-            if any(v is not None for v in controls.values()) \
-                    and float(self.follow_rng.random()) < self.follow_p:
-                # THE GRADUATION GATE: as the student's own policy
-                # starts choosing the teacher's actions unprompted
-                # (bc_agreement, measured by the learner), the wheel
-                # transfers — the student drives with the teacher
-                # watching, and its mistakes draw corrective
-                # directives (real DAgger, not a fixed split).
+            if any(v is not None for v in controls.values()):
                 override = controls
         action = self.agent.act(env, result.frame, sample,
                                 override=override)
@@ -630,7 +655,12 @@ class Trainer:
                 is_first=record.is_first,
                 position=np.asarray(record.position, dtype=np.float32),
                 scene=np.asarray(record.scene, dtype=np.int32),
-                source=2 if override is not None else 1)   # 2 = teacher
+                # source 2 = the teacher STEERED (stick override): only
+                # those rows are demonstrations for BC/agreement — a
+                # countdown tail on the student's own stick is not one
+                source=2 if (override is not None
+                             and override.get("stick") is not None)
+                else 1)
             self.s.relabeler.record(env, slot, record.state,
                                     record.goal_ref, record.base,
                                     record.terminated)
@@ -651,6 +681,7 @@ class Trainer:
                                    scene=list(record.scene))
             if taught:
                 self.teacher.note(env, "Mario DIED.")
+                self.teacher.lesson(env, "Mario died")   # L-35 digest
         if record.reason == "scene_advance":
             self.counters["scene_entries"] += 1
             self.mission.observe_scene_entry()
@@ -659,9 +690,12 @@ class Trainer:
             if taught:
                 self.teacher.note(env, "Mario ENTERED A NEW AREA.")
 
-        mint = self.s.director.on_step(env, state, self.agent._prev_state[env],
-                                       record.pixels, record,
-                                       self.counters["vec_steps"])
+        with self.lock:
+            # the minters mutate the GoalBank the learner reads under
+            # this same lock (bank.add shifts arrays in place)
+            mint = self.s.director.on_step(
+                env, state, self.agent._prev_state[env],
+                record.pixels, record, self.counters["vec_steps"])
         if mint.get("mint_savestate"):
             payload = self.fleet.capture(env)
             self.s.director.filed_savestate(env, payload, state,
@@ -698,13 +732,29 @@ class Trainer:
                         scene=tuple(record.state.scene),
                         source="reasoner", label=name,
                         tick=self.counters["vec_steps"])
-                    bank_index = self.s.bank.add(goal)
+                    with self.lock:      # bank writes vs learner reads
+                        bank_index = self.s.bank.add(goal)
                     self.s.director.annotate_goal(bank_index, name)
-                step = self.mission.ground(name, record.state.position,
-                                           record.state.scene, bank_index)
-                self.instruments.event("grounded", env=env, name=name,
-                                       step=step,
-                                       scene=list(record.scene))
+                grounded = self.mission.ground(
+                    name, record.state.position, record.state.scene,
+                    bank_index)
+                leg_ending = (record.terminated or record.truncated
+                              or self.leg_t[env] >=
+                              self.cfg.episode_max_ticks)
+                if grounded is not None and grounded["first_arrival"] \
+                        and not leg_ending:
+                    # the milestone: Gemma confirmed a named place for
+                    # the first time ever — pay it into THIS leg (a
+                    # bonus must never cross into the next leg's first
+                    # step at an unrelated position; review finding)
+                    self.agent.engines[env].external_bonus += float(
+                        self.cfg.mission_step_bonus)
+                self.instruments.event(
+                    "grounded", env=env, name=name,
+                    step=(grounded or {}).get("step"),
+                    milestone=bool(grounded
+                                   and grounded["first_arrival"]),
+                    scene=list(record.scene))
 
         if record.terminated or record.truncated \
                 or self.leg_t[env] >= cfg.episode_max_ticks:
@@ -728,8 +778,9 @@ class Trainer:
         row = {
             "t": round(elapsed, 1),
             "vec_steps": self.counters["vec_steps"],
-            "fps": round(self.counters["vec_steps"] * self.cfg.n_envs
-                         / elapsed, 1),
+            "fps": round((self.counters["vec_steps"]
+                          - getattr(self, "_fps_base", 0))
+                         * self.cfg.n_envs / elapsed, 1),
             "replay": self.s.replay.size,
             "nodes": self.s.graph.node_count(),
             "scenes": self.s.scenes.scenes,
@@ -798,10 +849,12 @@ class Trainer:
                     bank=self.s.bank, ring=self.s.ring,
                     director=self.s.director, replay=self.s.replay,
                     novelty=self.s.novelty, scenes=self.s.scenes,
-                    rng=self.s.rng, counters=dict(self.counters),
+                    rng=self.s.rng,
+                    counters={**self.counters,
+                              "train_steps": learner.steps_done},
                     boot_anchors=self.boot_anchors,
-                    keep=self.cfg.checkpoint_keep, log=self.log)
-                self.mission.save(target / "mission.json")
+                    keep=self.cfg.checkpoint_keep, log=self.log,
+                    extra_files={"mission.json": self.mission.to_dict()})
         finally:
             learner.pause_flag = False
 

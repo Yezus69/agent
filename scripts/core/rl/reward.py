@@ -297,6 +297,7 @@ class RewardEngine:
         # `.learned`. None = the whole goal term is off.
         self.goal_potential = goal_potential
         self.goal = None
+        self.external_bonus = 0.0
         self.goal_phi: float | None = None
         # Which units `goal_phi` was measured in. A metric that finishes
         # training MID-EPISODE (reach_online is on by default, and it
@@ -378,6 +379,7 @@ class RewardEngine:
         self.previous = state if state.valid else None
         self.episode_return = 0.0
         self.episode_ticks = 0
+        self.external_bonus = 0.0     # an event bonus never crosses legs
         self.closest_distance = float("inf")
         self.reached_target = False
         self.field = None
@@ -449,6 +451,17 @@ class RewardEngine:
         terminated = False
         truncated = False
         reason = ""
+
+        # EXTERNAL EVENT BONUS: a semantic event the game itself does not
+        # announce, injected by the practice loop (2026-08-18: a mission
+        # step's first grounded confirmation — progress inferred from the
+        # interaction, per the owner's sparse-reward directive). Read
+        # once, cleared, non-terminal; the injector owns the anti-farm
+        # discipline (milestones are once-ever by construction).
+        if self.external_bonus:
+            reward += self.external_bonus
+            components["external"] = self.external_bonus
+            self.external_bonus = 0.0
 
         scene_changed = previous.scene != state.scene
         played_on = False        # crossed into a known scene and kept going

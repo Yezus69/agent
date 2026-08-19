@@ -120,6 +120,7 @@ class MindAgent:
         self.records[env] = None
 
     def begin_episode(self, env: int, state: GameState) -> None:
+        self._burst[env] = (0, 0)     # a respawn ends any launched burst
         self.graph.begin_episode(env)
         goal_ref, goal = (-1, None)
         if self.director is not None:
@@ -216,16 +217,17 @@ class MindAgent:
             feats = torch.cat(
                 [new_state["deter"],
                  new_state["stoch"].reshape(1, -1)], dim=-1)
-            indices, onehot, _ent = self.ac.act(feats, temp=cfg.actor_temp)
-            self._pending_disagreement[env] = float(
-                self.wm.disagreement(feats, onehot).reshape(-1)[0])
+            indices, _onehot, _ent = self.ac.act(feats, temp=cfg.actor_temp)
 
         idx = indices.reshape(-1).cpu().numpy().astype(np.int16)
 
         # Commitment burst (L-4): hold a launched heading on the EXECUTED
         # stream. Recorded as executed — the model learns what happened;
-        # the actor's imagination gradient never sees it.
-        eps = float(getattr(cfg, "expl_burst_eps", 0.0))
+        # the actor's imagination gradient never sees it. PRACTICE ONLY:
+        # at eval a burst is displacement the policy did not earn (review
+        # finding — a neutral actor still scored on bursts alone).
+        eps = float(getattr(cfg, "expl_burst_eps", 0.0)) \
+            if self.managed else 0.0
         if eps > 0.0:
             burst_rng = rng if rng is not None else self._rngs[env]
             stick_held, left = self._burst[env]
@@ -250,6 +252,15 @@ class MindAgent:
                 idx[1] = int(override["A"])
             if override.get("B") is not None:
                 idx[2] = int(override["B"])
+
+        # curiosity is banked for the EXECUTED action, not the sampled
+        # hypothetical (review finding: teacher-driven envs were mapping
+        # disagreement for actions that never happened)
+        with torch.no_grad():
+            executed = torch.from_numpy(
+                onehot_action(idx)[None]).to(self.device)
+            self._pending_disagreement[env] = float(
+                self.wm.disagreement(feats, executed).reshape(-1)[0])
 
         action = indices_to_action(idx, allow_c=cfg.mind_allow_c)
 

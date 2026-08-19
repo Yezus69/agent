@@ -44,12 +44,15 @@ def test_parse_and_tokens() -> None:
 def test_grounding_binds_by_words() -> None:
     mission = Mission()
     mission.load_plan(PLAN)
-    step = mission.ground("the castle door", (100, 0, 200), (16, 1), 7)
-    assert step == 2, step                       # door matches step 2 best
-    step = mission.ground("stone bridge", (50, 0, 60), (16, 1), -1)
-    assert step == 1, step
+    grounded = mission.ground("the castle door", (100, 0, 200), (16, 1), 7)
+    assert grounded == {"step": 2, "first_arrival": True}, grounded
+    grounded = mission.ground("stone bridge", (50, 0, 60), (16, 1), -1)
+    assert grounded == {"step": 1, "first_arrival": True}, grounded
     assert mission.ground("zzz qqq", (0, 0, 0), (16, 1), -1) is None
     assert mission.steps[1]["bindings"][0]["bank_index"] == 7
+    # THE MILESTONE IS ONCE PER STEP EVER (the reward loop pays on it)
+    again = mission.ground("castle door", (101, 0, 201), (16, 1), 8)
+    assert again == {"step": 2, "first_arrival": False}, again
     # binding cap: newest 8 kept
     for i in range(12):
         mission.ground("castle door", (i, 0, 0), (16, 1), i)

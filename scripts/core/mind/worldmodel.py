@@ -299,12 +299,22 @@ class WorldModel(nn.Module):
         w = weight.float()
         denom = w.sum().clamp(min=1.0)
 
+        # ACTION ALIGNMENT (adversarial review, 2026-08-18): replay row t
+        # stores the action CHOSEN AT obs t (executed on the next fleet
+        # step). The posterior at obs t must be conditioned on the action
+        # that PRODUCED obs t — row t-1's — exactly as act time feeds
+        # _prev_action. Feeding action[:, i] here leaked each
+        # observation's own action into the prior that predicts it and
+        # trained imagination dynamics one step out of phase with acting.
+        prev_action = torch.cat(
+            [torch.zeros_like(action[:, :1]), action[:, :-1]], dim=1)
+
         emb = self.embed(batch["pixels"], batch["goal"], batch["vec"])
         state = self.initial(b, device)
         deters, stochs, prior_ls, post_ls = [], [], [], []
         for i in range(t):
             state, prior_l, post_l = self._obs_step(
-                state, action[:, i], emb[:, i], is_first[:, i])
+                state, prev_action[:, i], emb[:, i], is_first[:, i])
             deters.append(state["deter"])
             stochs.append(state["stoch"])
             prior_ls.append(prior_l)
@@ -363,10 +373,11 @@ class WorldModel(nn.Module):
         model_loss = (step_loss * w).sum() / denom
 
         # ensemble: predict the NEXT posterior sample from stop-grad
-        # feats + the action that produced it (action[:, i+1] is the
-        # prev-action of step i+1). Episode boundaries are excluded.
+        # feats + the action taken FROM step i (row i's stored action is
+        # the transition o_i -> o_{i+1}). Episode boundaries excluded.
         if t > 1 and len(self.ensemble) > 0:
-            ens_in = torch.cat([feats[:, :-1].detach(), action[:, 1:]], -1)
+            ens_in = torch.cat([feats[:, :-1].detach(),
+                                action[:, :-1]], -1)
             ens_target = stoch[:, 1:].detach()            # one-hot sample
             ens_mask = (w[:, :-1] * w[:, 1:]
                         * (1.0 - is_first[:, 1:].float()))

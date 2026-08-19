@@ -116,6 +116,12 @@ class MindConfig(Config):
     # arbitrates the reasoner's proposals (audit item 8, at act time).
     goal_value_weight: float = 1.0
     mission_status_every_ticks: int = 300  # remind the driver of its step
+    # MISSION MILESTONES (the owner's sparse-reward directive): the game
+    # announces almost nothing, so progress is INFERRED from the
+    # interaction — the first time EVER an arrival grounds a plan step,
+    # this bonus flows into the env reward. Once-per-step-ever: at most
+    # ~n_steps payments per run, unfarmable, below scene (15) per event.
+    mission_step_bonus: float = 10.0
     bc_weight: float = 0.3               # CE prior on teacher rows; 0 = off
     # BC IS SCAFFOLDING, NOT IDENTITY (owner's directive, 2026-08-18):
     # the prior halves every bc_half_life train steps, so the actor's
