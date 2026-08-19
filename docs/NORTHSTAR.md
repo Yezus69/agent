@@ -524,50 +524,32 @@ proof world. The ge/ line is untouched and remains the comparison arm.
    metrics). The critic's death pricing is an INSTRUMENT, not yet a
    proof — it chains behind the prior's death dynamics and needs
    long-run scale; watch it live.
-2. THE TAUGHT HOUR BENT THE CURVE (run2, 2026-08-18 evening; run1's
-   history below it). THE TEACHER exists (mind/teacher.py): Gemma
-   drives 4 of 6 envs through the proven conversation-drive contract
-   on the EXECUTED stream; the world model/critic learn from those
-   transitions; a 0.3 BC prior on teacher rows seeds the actor; eval
-   stays student-only. run2: 157,360 decisions, 4,374 drive commands,
-   89 arrivals, 5 parse fails, 6,420 nodes, 31 deaths, zero crashes;
-   every head differentiated (A 0.31, B 0.32, Z 0.35, stick 0.99 —
-   the teacher taught WHEN to jump). Sealed student-only protocol
-   (seed 21, 4 envs, 3000 ticks), median max displacement:
-     untrained 5,447 [4,026-7,100]  -> run2 final 7,909 [6,763-8,582]
-     (run1's farm hour: 2,088 — the teacher + honest economy undid it)
-   run2 first-checkpoint (4 min) already 8,786: displacement
-   SATURATES at the castle grounds' radius (~8-9k) — the bar's live
-   signals are now nodes 225 -> 440 and path length 81k -> 112k,
-   both up. Old-line context (their protocol): babble 3,226, night4
-   six-hour 7,534. STARS AND CASTLE ENTRIES REMAIN ZERO in practice
-   and eval — the next frontier is THE DOOR, and displacement can no
-   longer measure progress toward it.
-   HISTORY — run1 (teacherless): practice returns rose via the
-   ring-goal arrival farm while fresh-boot displacement halved; the
-   outcome ledger caught it in one hour; cured (L-58).
-   EVENING (owner-directed deepening; run3 was stopped at 95 s on the
-   owner's order to build instead of re-run): (a) STEERING CURES —
-   C re-pinned (L-18 re-paid: a free C head scrambled the screen-
-   relative drive contract all of run2; arrivals ran 4-7x under the
-   GE line's), the teacher drives EVERY head while a directive is
-   fresh (a demonstration the student scribbles over is not a
-   demonstration), follow-through ported (L-37); validated in a
-   10-min smoke (buttons quiet: A 0.12, B/Z 0.07, C 0.0).
-   (b) THE FUSION — mission.py: the self-briefed plan is PARSED into
-   steps that accumulate place-bindings from the agent's own grounded
-   arrivals (named REASONER goals + node annotations), current-step
-   tracking from the driver's STEP reports (environment-vetoed),
-   persistent across legs, resumes, and replans; the director AIMS at
-   it (goals speaking the current step's words outscore scenery; ring
-   draws concentrate 3:1 near its bound places — L-43); the CRITIC
-   prices every candidate goal from the live belief
-   (MindAgent.goal_values -> director.value_fn) so learned
-   environment value arbitrates the reasoner's advice at act time;
-   the wheel transfers by measured BC agreement (follow_p anneals
-   1.0 -> 0.5); and the BC prior HALVES every 2k train steps —
-   RL owns the endgame, structurally (owner's directive: the agent
-   must never be a mere cloner). All 19 golden suites pass.
+2. RUN4 ENTERED THE CASTLE (2026-08-18, the fused, verified hour).
+   36 scene entries between castle_grounds (16,1) and the castle
+   interior (6,1) — the first non-scripted entries in the mind's
+   history, and they CASCADED (enter -> bank -> start deeper: 6 by
+   minute 22, 36 by the hour). The mission climbed to step 7 of 9:
+   milestones paid for the castle gate, the foyer, the doorway, and
+   THE PAINTING — 'large painting' confirmed 12x, 'bob-omb
+   battlefield painting' bound with 8 places. THE AGENT STOOD AT THE
+   FIRST COURSE'S DOOR REPEATEDLY. No star: the painting WARP needs a
+   descending jump arc onto the canvas (L-41's probe fact); standing
+   and walking never fire it, and the mirror had only begun pushing
+   ('you reached large painting 12 times without entering'). The
+   graduation worked: bc_agreement 0.82 -> follow_p 0.676 (the
+   student drove a third of steered decisions by the end),
+   bc_weight annealed 0.30 -> 0.097 — RL held the wheel on schedule.
+   Teacher: 3,812 commands, 60 arrivals, 1 parse fail, 0 crashes.
+   Sealed student-only exams (seed 21, 4 envs, 3000 ticks):
+     untrained 5,447 -> run2 7,909 -> run4 first- 11,174 / final
+     9,922 median max displacement (both roughly 2x baseline,
+     CIs overlapping each other); nodes ~300-325 vs baseline 225.
+   The student ALONE did not re-enter the castle at fresh boot and
+   stars are 0 everywhere — the honest zeros. The wall is now ONE
+   SPECIFIC ACT: the jump into the canvas.
+   HISTORY: run1 = the arrival-farm lesson (L-58). run2 = the taught
+   curve bend + the steering diagnosis. run3 = stopped by owner order
+   at 95 s to build the fusion instead of re-running.
 
 ### The deployment contract (the audit's cure, now structural)
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
@@ -582,23 +564,23 @@ Known open flags: `mind_allow_c=True` lets the policy steer the camera
 not been re-priced under the mind — watch pursuit-like failures);
 trainer-side film is not wired (films come from run_eval --video).
 
-### Next session, in order (the door is the frontier)
-1. Owner's go -> THE FUSED RUN (all evening cures in):
-   `trainer.py --out runs/mind/run4 --minutes N --envs 6
-    --set vlm_url=http://127.0.0.1:8090`
-   The one number that matters: a SCENE ENTRY from power-on
-   (displacement is saturated at the grounds' radius). The mission
-   should visibly climb: watch `mission` in metrics.jsonl (current
-   step, bound steps), `grounded` events naming the door, ring draws
-   concentrating near it, follow_p falling as the student earns the
-   wheel, bc_weight_now halving away.
-2. Watch beside it: teacher arrivals/parse fails, ledger reach rates
-   (ring well under 50%), deaths/h, per-head entropies (quiet
-   buttons, decisive stick, C pinned at 0).
-3. Sealed evals: first- vs final (+ --video); nodes and path length
-   are the live curve signals until a second scene exists.
-4. Nulls have instruments waiting: L-55/56 probes, the critic gap,
-   the ledger, the mission's own bound/step trace.
+### Next session, in order (the canvas is the wall)
+1. The frontier is one act: a DESCENDING JUMP ARC onto the painting
+   canvas. The mirror already names the failure; Gemma knows this
+   game's warp mechanics from its own weights (its plans say so) —
+   a longer taught run gives the mirror + JUMP commands at the
+   painting their chance. Owner's go ->
+   `trainer.py --out runs/mind/run5 --minutes N --envs 6
+    --set vlm_url=http://127.0.0.1:8090` (N >= 120 recommended: the
+   castle fell at minute 19; the course needs its own ratchet time).
+2. Watch: mission step 5+ arrivals (inside the course), stars, the
+   ledger, follow_p (should keep falling), deaths/h inside.
+3. Sealed evals as before; the student-alone castle re-entry at
+   fresh boot is the next entitlement milestone after displacement
+   (~2x baseline, saturated beyond the grounds).
+4. If the canvas still refuses: film the painting-room legs
+   (--film), read the JUMP command rate at 'painting' targets
+   (events.jsonl), and only then consider mechanism work.
 
 ### Where everything is
 Mind smoke: runs/mind/smoke1 (checkpoints + 263 MB replay shards +
