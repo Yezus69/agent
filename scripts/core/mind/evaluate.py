@@ -337,8 +337,14 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
             if film_counts[i] == 0:
                 continue
             try:
+                # TRUE-SPEED FILMS: frames are saved every film_stride
+                # decisions of a 10 Hz world, so the assembly rate must
+                # be 10/stride or the film plays stride-times fast (the
+                # owner watched a 3x film and reasonably read running +
+                # camera swoops as 'flying'; 2026-08-18).
                 subprocess.run(
-                    ["ffmpeg", "-y", "-framerate", "10",
+                    ["ffmpeg", "-y", "-framerate",
+                     str(round(10.0 / film_stride, 3)),
                      "-i", str(frame_dirs[i] / "f%05d.jpg"),
                      "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23",
                      str(out / f"e{i:02d}.mp4")],
