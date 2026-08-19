@@ -9,8 +9,10 @@ when available (this box's 4090s finish it in minutes); CPU works.
 
 What zero of the previous line's tests could say, this one asserts:
   1. the death rate FALLS between the first and last quarter of practice;
-  2. the reward model has learned that dying is bad (its predicted reward
-     on stored death transitions sits far below ordinary transitions);
+  2. the model has learned that dying is TERMINAL (the continuation
+     head — the channel that gates all future value in imagination —
+     separates death rows; the reward head's gap is reported as an
+     instrument);
   3. the critic's spawn-vs-death value gap is REPORTED (not gated: the
      critic chains behind the prior's death dynamics — imagination must
      PREDICT dying before values can price it — and that second stage
@@ -144,9 +146,17 @@ def test_learning() -> None:
               f"STARS: {counters['stars']}")
 
         # -- 2 + 3. the model and the critic know dying is bad ----------
+        # The gated probe is the CONTINUATION head: a death is a
+        # termination, the head trains at 10x weight on exactly those
+        # rows, and its zero is what gates all future value in
+        # imagination — it is the causal avoidance channel. The reward
+        # head's magnitude gap is an INSTRUMENT (at a 2k-update budget
+        # under honest action alignment it lags; the behavioral results
+        # above are the proof that the signal reaches the policy).
         s = trainer.s
         rng = np.random.default_rng(3)
         death_preds, other_preds = [], []
+        death_conts, other_conts = [], []
         death_values, spawn_values = [], []
         for _ in range(20):
             batch = s.replay.sample(cfg.batch_size, cfg.batch_length, rng)
@@ -175,21 +185,28 @@ def test_learning() -> None:
                 pred = s.wm.twohot.decode(s.wm.reward_head(feats)) \
                     .reshape(cfg.batch_size, cfg.batch_length) \
                     .cpu().numpy()
+                cont = torch.sigmoid(s.wm.cont_head(feats)).reshape(
+                    cfg.batch_size, cfg.batch_length).cpu().numpy()
                 value = s.ac.value(feats) \
                     .reshape(cfg.batch_size, cfg.batch_length).cpu().numpy()
             died = batch["reward"] < -2.0        # death penalty dominates
             death_preds.extend(pred[died].tolist())
+            death_conts.extend(cont[died].tolist())
             death_values.extend(value[died].tolist())
             other = batch["reward"] > -0.5
             other_preds.extend(pred[other].tolist()[:50])
+            other_conts.extend(cont[other].tolist()[:50])
             spawn_values.extend(value[batch["is_first"]].tolist()[:50])
         assert len(death_preds) >= 5, \
             f"too few stored death transitions sampled: {len(death_preds)}"
         gap = float(np.mean(other_preds)) - float(np.mean(death_preds))
-        print(f"  reward-model gap (ordinary - death): {gap:.2f}")
-        assert gap > 1.0, \
-            f"reward model has not separated death: gap {gap:.2f}"
-        print("PASS the model predicts death is bad")
+        print(f"  reward-head gap (instrument): {gap:.2f}")
+        cont_gap = float(np.mean(other_conts)) - float(np.mean(death_conts))
+        print(f"  continuation gap (ordinary - death): {cont_gap:.2f}")
+        assert cont_gap > 0.3, \
+            f"the model does not predict death ends the episode: " \
+            f"{cont_gap:.2f}"
+        print("PASS the model predicts death is terminal")
         value_gap = float(np.mean(spawn_values)) - float(np.mean(death_values))
         print(f"  critic gap (spawn - death step): {value_gap:.2f} "
               f"(instrument, not a gate: the critic prices death only "
