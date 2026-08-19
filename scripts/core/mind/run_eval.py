@@ -58,6 +58,13 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--video", action="store_true")
+    # THE FULL-SYSTEM EXAM (owner's yardstick, 2026-08-18 evening): the
+    # teacher is an ORGAN of this agent, not a crutch — an exam that
+    # amputates it measures the wrong thing. --teacher runs the sealed
+    # protocol (fresh boots, sealed seeds, NO savestates, NO minting)
+    # with Gemma steering, so checkpoints are comparable on the whole
+    # agent. The student-alone exam remains available without the flag.
+    parser.add_argument("--teacher", action="store_true")
     args, rest = parser.parse_known_args(argv)
     overrides = parse_set_args(rest)
 
@@ -114,6 +121,44 @@ def main(argv: list[str]) -> int:
     agent = MindAgent(cfg, stack.wm, stack.ac, stack.graph, stack.director,
                       adapter, device, stack.novelty, stack.scenes,
                       stack.potential, managed=False)
+    teacher = None
+    if args.teacher and not (args.mock or cfg.game == "mock"):
+        from mind.teacher import Teacher
+        prompts = cfg.teacher_prompts or str(
+            REPO / "scripts" / "core" / "ge" / "prompts" / "sm64-agent.json")
+        teacher = Teacher(cfg, cfg.n_envs, prompts, out, log=log)
+
+        class TaughtAgent:
+            """The full agent for the exam: same one act path, with the
+            teacher's directives on the executed stream — exactly as in
+            practice. No savestates, no minting, no grounding writes."""
+
+            def __init__(self, inner, teacher):
+                self.inner = inner
+                self.teacher = teacher
+                self.goal_values = inner.goal_values   # the critic's say
+                self._ticks = [0] * cfg.n_envs
+
+            def reset_env(self, env):
+                self.inner.reset_env(env)
+
+            def begin_episode(self, env, state):
+                self.teacher.begin_leg(
+                    env, "FRESH START at the very beginning of the game "
+                         "-- orient from the image and follow your plan.")
+                self.inner.begin_episode(env, state)
+
+            def act(self, env, frame_raw, sample, rng=None):
+                self._ticks[env] += 1
+                if self._ticks[env] % 3 == 0:
+                    self.teacher.submit_frame(env, frame_raw.copy())
+                controls = self.teacher.controls(env)
+                override = controls if any(
+                    v is not None for v in controls.values()) else None
+                return self.inner.act(env, frame_raw, sample, rng,
+                                      override=override)
+
+        agent = TaughtAgent(agent, teacher)
     # The full agent travels: the mission's grounded bindings and the
     # critic's goal pricing run at eval exactly as in practice.
     from mind.mission import Mission
@@ -124,9 +169,15 @@ def main(argv: list[str]) -> int:
     stack.director.value_fn = agent.goal_values
     try:
         report = evaluate(cfg, agent, adapter, fleet, out, ticks=ticks,
-                          seed=seed, log=log, film=args.video)
+                          seed=seed, log=log, film=args.video,
+                          checkpoint=("FULL-SYSTEM (teacher steering)"
+                                      if teacher is not None
+                                      else "student-alone"))
     finally:
         fleet.close()
+        if teacher is not None:
+            log(f"teacher exam stats: {teacher.report()}")
+            teacher.stop()
     log(f"eval done: {json.dumps(report.get('aggregate', report), sort_keys=True, default=str)}")
     return 0
 
