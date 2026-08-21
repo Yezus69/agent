@@ -45,19 +45,62 @@ def test_grounding_binds_by_words() -> None:
     mission = Mission()
     mission.load_plan(PLAN)
     grounded = mission.ground("the castle door", (100, 0, 200), (16, 1), 7)
-    assert grounded == {"step": 2, "first_arrival": True}, grounded
+    assert grounded == {"step": 2, "first_arrival": True,
+                        "confirmations": 1}, grounded
     grounded = mission.ground("stone bridge", (50, 0, 60), (16, 1), -1)
-    assert grounded == {"step": 1, "first_arrival": True}, grounded
+    assert grounded == {"step": 1, "first_arrival": True,
+                        "confirmations": 1}, grounded
     assert mission.ground("zzz qqq", (0, 0, 0), (16, 1), -1) is None
     assert mission.steps[1]["bindings"][0]["bank_index"] == 7
     # THE MILESTONE IS ONCE PER STEP EVER (the reward loop pays on it)
     again = mission.ground("castle door", (101, 0, 201), (16, 1), 8)
-    assert again == {"step": 2, "first_arrival": False}, again
+    assert again == {"step": 2, "first_arrival": False,
+                     "confirmations": 2}, again
     # binding cap: newest 8 kept
     for i in range(12):
         mission.ground("castle door", (i, 0, 0), (16, 1), i)
     assert len(mission.steps[1]["bindings"]) == 8
     print("PASS grounding_binds_by_words")
+
+
+def test_milestone_needs_corroboration() -> None:
+    """L-64: language may PROPOSE progress; it cannot CERTIFY it.
+
+    At HEAD 96fc95c a single token match paid a milestone. All six of
+    run4's payments (+60, more than a star is worth) fired outdoors on
+    one utterance apiece, 659 seconds before the agent had ever entered
+    the castle, while the driver's own reported_step reached 9 ("Collect
+    the Star") with 0 stars. A milestone now needs the same name
+    confirmed at the same place, in the same scene, `confirm` times.
+    """
+
+    mission = Mission()
+    mission.load_plan(PLAN)
+    # one utterance is not a milestone
+    first = mission.ground("castle door", (100, 0, 200), (16, 1), 0,
+                           confirm=3, radius=400.0)
+    assert first["first_arrival"] is False and first["confirmations"] == 1
+    # a second sighting FAR AWAY does not corroborate the first
+    far = mission.ground("castle door", (9000, 0, 9000), (16, 1), 1,
+                         confirm=3, radius=400.0)
+    assert far["confirmations"] == 1, far
+    # nor does one in another scene
+    other = mission.ground("castle door", (120, 0, 210), (6, 1), 2,
+                           confirm=3, radius=400.0)
+    assert other["confirmations"] == 1, other
+    # three sightings of one place, in one scene, DO
+    second = mission.ground("castle door", (120, 0, 210), (16, 1), 3,
+                            confirm=3, radius=400.0)
+    assert second["confirmations"] == 2 and not second["first_arrival"]
+    third = mission.ground("castle door", (90, 0, 190), (16, 1), 4,
+                           confirm=3, radius=400.0)
+    assert third["confirmations"] == 3 and third["first_arrival"] is True
+    assert mission.paid == [["castle", "door"]]
+    # and it is paid exactly once, ever
+    fourth = mission.ground("castle door", (95, 0, 195), (16, 1), 5,
+                            confirm=3, radius=400.0)
+    assert fourth["first_arrival"] is False
+    print("PASS milestone needs corroboration (L-64)")
 
 
 def test_current_step_logic() -> None:
@@ -103,6 +146,7 @@ def test_replan_merge_and_persistence() -> None:
 if __name__ == "__main__":
     test_parse_and_tokens()
     test_grounding_binds_by_words()
+    test_milestone_needs_corroboration()
     test_current_step_logic()
     test_replan_merge_and_persistence()
     print("ALL PASS mind mission")

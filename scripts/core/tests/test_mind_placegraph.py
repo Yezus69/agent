@@ -66,7 +66,7 @@ def test_node_and_edge_accounting() -> None:
     # disagreement EMA, rate 0.05 from 0: 0.05*0.2, then +0.05*(0.2-that)
     first = 0.05 * 0.2
     second = first + 0.05 * (0.2 - first)
-    assert abs(node_a["disagreement"] - second) < 1e-12
+    assert abs(node_a["novelty"] - second) < 1e-12
     assert graph.node_count() == 2 and graph.scene_count() == 1
     stats = graph.stats()
     assert stats["nodes"] == 2 and stats["edges"] == 2
@@ -103,27 +103,34 @@ def test_heading_and_egocentric_rotation() -> None:
     graph.observe(1, None, state(150, 0, 700), False, 0, None, tick=99)
 
     feats = graph.features(0, prev)              # agent at (150, 0, 100)
-    assert abs(feats[8] - 1.0) < 1e-6 and abs(feats[9]) < 1e-6  # heading east
     # THE CONVENTION: heading +x, frontier +z => cos = 0, sin = +1
     assert abs(feats[5]) < 1e-6
     assert abs(feats[6] - 1.0) < 1e-6
     expected_dist = math.log1p(600.0 / CELL) / 5.0
     assert abs(feats[7] - expected_dist) < 1e-6
 
+    # L-71: slots 8/9 are FRAME-INVARIANT now -- commitment (|heading
+    # EMA|) and speed -- not the world-frame compass they used to be
+    # (a direction in a frame the screen-relative controls do not
+    # share, in a vector whose own docstring promised no raw position).
+    assert abs(feats[8] - 1.0) < 1e-6            # ten strides, one line
+    speed_ema = 5.0 * (1.0 - 0.8 ** 10)
+    assert abs(feats[9] - speed_ema / 50.0) < 1e-6
+
     # sub-threshold drift (speed <= 1) must not update the heading
     crawl = state(150.5, 0, 100)
     graph.observe(0, prev, crawl, False, 0, None, tick=11)
     feats = graph.features(0, crawl)
-    assert abs(feats[8] - 1.0) < 1e-6 and abs(feats[9]) < 1e-6
+    assert abs(feats[8] - 1.0) < 1e-6
 
-    # one northward stride: EMA h = 0.7*(1,0) + 0.3*(0,1), normalized
+    # one northward stride: EMA h = 0.7*(1,0) + 0.3*(0,1); the agent has
+    # stopped holding a line, so COMMITMENT falls below 1
     north = state(150.5, 0, 105)
     graph.observe(0, crawl, north, False, 0, None, tick=12)
-    norm = math.hypot(0.7, 0.3)
     feats = graph.features(0, north)
-    assert abs(feats[8] - 0.7 / norm) < 1e-6
-    assert abs(feats[9] - 0.3 / norm) < 1e-6
-    print("PASS heading EMA and egocentric rotation convention")
+    assert abs(feats[8] - math.hypot(0.7, 0.3)) < 1e-6
+    assert feats[8] < 1.0
+    print("PASS heading EMA, egocentric rotation, commitment + speed")
 
 
 def test_frontier_ordering() -> None:

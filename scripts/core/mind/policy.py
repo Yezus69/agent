@@ -14,10 +14,24 @@ imagined lambda-returns. The laws that shaped this file:
   instead of noise amplified to unit size. The replay feeding imagination
   contains only the policy's own executed actions (scaffolding never
   enters the gradient).
-* L-25/L-49 (the economy): Plan2Explore curiosity - ensemble
-  disagreement times cfg.expl_beta - is added to the reward HERE, inside
+* L-25/L-49 (the economy): curiosity - the world model's NORMALIZED RND
+  novelty times cfg.expl_beta - is added to the reward HERE, inside
   imagination, and nowhere else. It never touches the environment reward
-  or the replay buffer, so it is not a farmable currency.
+  or the replay buffer, so it is not a farmable currency. (The old
+  ensemble-disagreement channel measured 4.4e-05 against a 0.002 step
+  cost and could not recover: four heads trained on identical inputs,
+  targets and loss are one head. L-66.)
+* L-67 (2026-08-21): the entropy bonus is PER HEAD, normalized by
+  log(head_size), so a 2-way button head feels the same restoring force
+  as the 25-way stick. Summed raw, the stick's ~3.2 nats own the term
+  and a collapsed A/B/Z head contributes nothing to the gradient: B and
+  Z were measured pinned within 18% of the hard unimix floor, single
+  argmax on 100% of states, with the entropy gradient's restoring force
+  at 1.68e-06 against a behavior-clone's 5.97e-04.
+* L-60: the teacher's clone is an OPTIONAL TERM OF THIS ACTOR LOSS, not
+  a second Adam step. Run separately it carried a gradient norm 33x the
+  RL gradient's and near-orthogonal to it - the clone was the policy and
+  RL was the noise.
 * L-18: the C head is forced to category 0 (additive -1e9 mask applied
   before sampling AND before entropy) unless cfg.mind_allow_c; a masked
   head contributes ~zero entropy and ~zero gradient.
@@ -35,6 +49,7 @@ buffers because continual learning must not reset its own normalizer
 from __future__ import annotations
 
 import copy
+import math
 
 import torch
 from torch import nn
@@ -52,6 +67,8 @@ _OFFSETS = tuple(sum(POLICY_HEAD_SIZES[:i])
                  for i in range(len(POLICY_HEAD_SIZES)))
 _HEAD_SLICES = tuple(slice(off, off + size)
                      for off, size in zip(_OFFSETS, POLICY_HEAD_SIZES))
+#: 1/log(size): every head's entropy is worth the same to the bonus.
+_ENTROPY_NORM = tuple(1.0 / math.log(size) for size in POLICY_HEAD_SIZES)
 
 
 def lambda_returns(reward: torch.Tensor, discount: torch.Tensor,
@@ -234,11 +251,20 @@ class ActorCritic(nn.Module):
 
     # ---- learning -------------------------------------------------------------
     def train_step(self, wm, start_states, opt_actor, opt_critic,
-                   cfg=None) -> dict:
+                   cfg=None, bc=None) -> dict:
         """One imagination rollout -> one actor update + one critic update.
 
         `cfg` defaults to the constructor's config (the design-8 signature
         omits it; the pinned one passes it - both call shapes work).
+
+        `bc` is the teacher's optional clone term, folded into THIS
+        actor loss so one clip and one Adam step govern both objectives
+        (L-60): {"feats" [N,F] detached, "actions" long [N,5],
+        "heads" (indices the teacher actually chose), "weight" float}.
+        Heads the teacher did not choose are never cloned - a row is
+        tagged 'taught' because its STICK was overridden, and cloning
+        the harness-forced Z head off such a row is how Z reached
+        exactly 0.00% pressed across 77,147 'demonstrations'.
         """
 
         cfg = self._cfg if cfg is None else cfg
@@ -249,10 +275,10 @@ class ActorCritic(nn.Module):
         action = traj["action"].detach()                   # [H, N, 36]
         reward_pred = _hn(_field(traj, "reward", "reward_pred"))
         cont = _hn(_field(traj, "cont", "cont_pred"))
-        disagreement = _hn(_field(traj, "disagreement"))
+        novelty = _hn(_field(traj, "novelty", "disagreement"))
 
-        # Plan2Explore: curiosity is spent INSIDE imagination only.
-        reward = reward_pred + cfg.expl_beta * disagreement
+        # Curiosity is spent INSIDE imagination only (L-25/L-49).
+        reward = reward_pred + cfg.expl_beta * novelty
         discount = cfg.gamma * cont
 
         with torch.no_grad():
@@ -274,16 +300,37 @@ class ActorCritic(nn.Module):
         logp = torch.zeros_like(advantage)
         entropy_sum = torch.zeros_like(advantage)
         entropy_by_head: dict[str, torch.Tensor] = {}
-        for name, sl, logits in zip(POLICY_HEAD_NAMES, _HEAD_SLICES,
-                                    head_logits):
+        for name, sl, norm, logits in zip(POLICY_HEAD_NAMES, _HEAD_SLICES,
+                                          _ENTROPY_NORM, head_logits):
             dist = torch.distributions.Categorical(logits=logits)
             taken = action[..., sl].argmax(-1)
             logp = logp + dist.log_prob(taken)
             entropy = dist.entropy()
-            entropy_sum = entropy_sum + entropy
+            entropy_sum = entropy_sum + norm * entropy   # L-67
             entropy_by_head[name] = entropy.detach()
         actor_loss = (-(weight * advantage * logp).mean()
                       - cfg.ac_entropy * (weight * entropy_sum).mean())
+
+        # THE TEACHER'S CLONE, inside this loss (L-60).
+        bc_metrics: dict = {}
+        if bc is not None and float(bc.get("weight", 0.0)) > 0.0 \
+                and bc["feats"].shape[0] > 0:
+            bc_logits = self.actor(bc["feats"])
+            bc_actions = bc["actions"]
+            bc_loss = 0.0
+            for head in bc.get("heads", range(len(POLICY_HEAD_SIZES))):
+                bc_loss = bc_loss + F.cross_entropy(
+                    bc_logits[:, _HEAD_SLICES[head]], bc_actions[:, head])
+            actor_loss = actor_loss + float(bc["weight"]) * bc_loss
+            bc_metrics = {
+                "bc_loss": float(bc_loss.detach()),
+                "bc_rows": int(bc_actions.shape[0]),
+                "bc_weight_now": float(bc["weight"]),
+                "bc_agreement": float(
+                    (bc_logits[:, _HEAD_SLICES[0]].argmax(-1)
+                     == bc_actions[:, 0]).float().mean()),
+            }
+
         opt_actor.zero_grad()
         actor_loss.backward()
         nn.utils.clip_grad_norm_(self.actor.parameters(), cfg.ac_clip)
@@ -312,7 +359,17 @@ class ActorCritic(nn.Module):
             return_scale=float(scale),
             actor_loss=float(actor_loss.detach()),
             critic_loss=float(critic_loss.detach()),
-            disagreement_mean=float(disagreement.mean()))
+            novelty_mean=float(novelty.mean()),
+            novelty_max=float(novelty.max()),
+            # THE HORIZON THE AGENT ACTUALLY PLANS OVER (L-61's
+            # instrument): gamma is a config constant and cont is a
+            # learned output, and nothing here ever multiplied them --
+            # so a discount collapsed to 0.9306 (1.4 s) under an
+            # advertised 0.997 (33.3 s) was invisible in every log.
+            cont_mean=float(cont.mean()),
+            horizon_decisions=float(
+                1.0 / max(1e-6, 1.0 - float(discount.mean()))))
+        metrics.update(bc_metrics)
         return metrics
 
 

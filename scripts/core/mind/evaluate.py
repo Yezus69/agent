@@ -74,11 +74,21 @@ def _voxel_key(pos, scene, cell: float) -> tuple:
 
 def _env_metrics(env: int, series: list, played: int, reached: bool,
                  restarts: int, cell: float) -> dict:
-    """Score one env's telemetry stream under metric v2.
+    """Score one env's telemetry stream under metric v3.
 
     `series` rows are per play decision; a restart marker row (pos None,
     restart True) breaks segmentation but is excluded from the play
     stream, so a console reboot is neither travel nor a death.
+
+    L-68 (2026-08-21) -- THE HEADLINE IS THE MISSION, NOT THE WALK.
+    `max_displacement` re-anchors at every scene change (it must: two
+    scenes are two coordinate frames), and the castle interior's whole
+    extent is 2,624 units against a grounds ceiling of 14,171 -- so
+    ENTERING THE CASTLE LOWERED THE SCORE. Measured on the one sealed
+    env that ever did: 7,964 against an outdoor sibling's 12,353. The
+    scoreboard was anti-aligned with the mission it was selecting for.
+    Displacement stays, as a LOCOMOTION instrument; `scene_entries` and
+    `stars` are the mission columns and the aggregate leads with them.
     """
 
     play_rows = [r for r in series if not r.get("restart")]
@@ -124,6 +134,34 @@ def _env_metrics(env: int, series: list, played: int, reached: bool,
     deaths = int(sum(1 for a, b in zip(play_rows, play_rows[1:])
                      if a["alive"] and not b["alive"]))
 
+    # THE MISSION COLUMN: how many times the agent crossed into a
+    # structurally new place. Unlike `scenes_visited` this counts
+    # RE-entries too, because entering the castle six times is six
+    # demonstrations of the act the mission is about.
+    scene_entries = 0
+    previous = None
+    for row in play_rows:
+        if row["scene"] is None or not row["alive"]:
+            continue
+        current = tuple(row["scene"])
+        if previous is not None and current != previous:
+            scene_entries += 1
+        previous = current
+
+    # Displacement inside the FIRST scene only: the one number that is
+    # comparable across every env whatever it went on to enter.
+    origin_scene = next((r["scene"] for r in play_rows
+                         if r["scene"] is not None), None)
+    first_scene = [r for r in play_rows
+                   if r["pos"] is not None and r["alive"]
+                   and r["scene"] == origin_scene] \
+        if origin_scene is not None else []
+    if first_scene:
+        pts = np.asarray([r["pos"] for r in first_scene], dtype=np.float64)
+        entry_disp = float(np.linalg.norm(pts - pts[0], axis=1).max())
+    else:
+        entry_disp = 0.0
+
     keys = [_voxel_key(r["pos"], r["scene"], cell) for r in play_rows
             if r["pos"] is not None and r["alive"]]
     tail = keys[-500:]
@@ -139,6 +177,8 @@ def _env_metrics(env: int, series: list, played: int, reached: bool,
         "scenes_visited": scenes,
         "stars": stars,
         "deaths": deaths,
+        "scene_entries": scene_entries,
+        "first_scene_displacement": round(entry_disp, 1),
         "nodes": int(len(set(keys))),
         "revisit_ratio": round(float(revisit), 4),
     }
@@ -162,6 +202,85 @@ def _bootstrap_ci_median(values: list, rng: np.random.Generator,
     medians = np.median(arr[picks], axis=1)
     return [round(float(np.percentile(medians, 5.0)), 1),
             round(float(np.percentile(medians, 95.0)), 1)]
+
+
+def wilson_interval(successes: int, trials: int, z: float = 1.645) -> list:
+    """90% Wilson score interval for a proportion (L-68's error bar).
+
+    The audit's power calculation, made standing: at run4's own
+    teacher-driven castle-entry rate, P(observe 0 entries in 4 sealed
+    envs | the student matches the teacher) = 0.44. A zero was the modal
+    outcome under BOTH hypotheses, so the exam could not distinguish
+    "learned nothing" from "learned everything". An interval printed
+    beside every rate makes that visible instead of inferable.
+    """
+
+    if trials <= 0:
+        return [0.0, 1.0]
+    p = successes / trials
+    d = 1.0 + z * z / trials
+    centre = (p + z * z / (2 * trials)) / d
+    half = z * math.sqrt(p * (1.0 - p) / trials
+                         + z * z / (4 * trials * trials)) / d
+    return [round(max(0.0, centre - half), 4),
+            round(min(1.0, centre + half), 4)]
+
+
+def pool_reports(reports: list, seed: int) -> dict:
+    """Pool R sealed repeats into one report with error bars (L-68).
+
+    n=4 with no replicates cannot distinguish "learned nothing" from
+    "learned everything": at run4's own teacher-driven entry rate,
+    P(observe 0 castle entries | the student matches the teacher) =
+    0.44, so a zero was the modal outcome under both hypotheses. Every
+    env of every repeat is one sealed observation and they pool.
+    """
+
+    rows = [row for report in reports for row in report["rows"]]
+    scored = [r for r in rows if r["reached_world"]]
+    rng = np.random.default_rng(seed * 9973 + 7)
+
+    def _agg(name: str) -> dict:
+        values = [r[name] for r in scored]
+        med, iqr = _median_iqr(values)
+        return {"median": med, "iqr": iqr,
+                "mean": (round(float(np.mean(values)), 3)
+                         if values else None),
+                "ci90_median": _bootstrap_ci_median(values, rng)}
+
+    return {
+        "module": "mind.evaluate",
+        "rows": rows,
+        "repeats": len(reports),
+        "envs_scored": len(scored),
+        # THE MISSION COLUMNS FIRST.
+        "headline": {
+            "stars_total": int(sum(r["stars"] for r in scored)),
+            "scene_entries": _agg("scene_entries"),
+            "envs_with_second_scene": int(sum(
+                1 for r in scored if len(r["scenes_visited"]) > 1)),
+            "envs_scored": len(scored),
+            "ci90_second_scene_rate": wilson_interval(
+                sum(1 for r in scored if len(r["scenes_visited"]) > 1),
+                len(scored)),
+        },
+        "locomotion": {
+            "max_displacement": _agg("max_displacement"),
+            "first_scene_displacement": _agg("first_scene_displacement"),
+            "path_length": _agg("path_length"),
+            "nodes": _agg("nodes"),
+        },
+        "deaths_total": int(sum(r["deaths"] for r in scored)),
+        "protocol": {
+            "seeds": [r["protocol"]["seed"] for r in reports],
+            "ticks": reports[0]["protocol"]["ticks"] if reports else 0,
+            "envs": sum(r["protocol"]["envs"] for r in reports),
+            "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "checkpoint": (reports[0]["protocol"]["checkpoint"]
+                           if reports else ""),
+            "disclosure": DISCLOSURE,
+        },
+    }
 
 
 def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
@@ -311,6 +430,13 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
             "iqr_nodes": iqr_nodes,
             "stars_total": int(sum(r["stars"] for r in scored)),
             "deaths_total": int(sum(r["deaths"] for r in scored)),
+            "scene_entries_total": int(sum(r["scene_entries"]
+                                           for r in scored)),
+            "envs_with_second_scene": int(sum(
+                1 for r in scored if len(r["scenes_visited"]) > 1)),
+            "ci90_second_scene_rate": wilson_interval(
+                sum(1 for r in scored if len(r["scenes_visited"]) > 1),
+                len(scored)),
             "scenes_total": int(sum(len(r["scenes_visited"])
                                     for r in scored)),
             "ci90_median_max_displacement": _bootstrap_ci_median(
@@ -354,4 +480,5 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
     return report
 
 
-__all__ = ["DISCLOSURE", "NEUTRAL", "evaluate"]
+__all__ = ["DISCLOSURE", "NEUTRAL", "evaluate", "pool_reports",
+           "wilson_interval"]

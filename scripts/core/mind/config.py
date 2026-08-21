@@ -17,6 +17,7 @@ out-scored the run's best summit push 1237:858).
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from rl import REPO
@@ -66,8 +67,24 @@ class MindConfig(Config):
     # (measured: death separation 0.01 after 1.5k updates, then 10x/5x).
     wm_reward_scale: float = 10.0
     wm_cont_scale: float = 5.0
-    wm_ensemble: int = 4                 # dynamics heads for disagreement
-    expl_beta: float = 0.1               # disagreement weight IN IMAGINATION
+    # L-55's terminal upweighting (a terminal row is 1-in-1e3..1e5), and
+    # L-72's correction: the same factor is removed from the LOGIT
+    # wherever the probability is consumed, because cont is not an
+    # ordinary head -- it IS the discount.
+    wm_cont_terminal_weight: float = 9.0
+    # L-56: the vec (the agent's self-knowledge) is a reconstruction
+    # target. Recon is a SUM over 3*S*S pixels (~1e3 at init); the vec
+    # sum over 65 dims needs a scale to be visible at all, and this one
+    # puts it at a few percent of the trunk gradient - enough that KL
+    # cannot drop the block, small enough that pixels still dominate the
+    # representation (the world model is the best organ in this repo).
+    wm_vec_scale: float = 10.0
+    # L-66: normalized RND novelty (0 at the running mean, up to 5 sd),
+    # spent ONLY in imagination. 0.05 puts a genuinely new transition at
+    # up to 0.25/step against a 0.002 step cost and an ordinary one at
+    # exactly 0 - a live channel that still cannot outbid a goal (10) or
+    # a scene entry (15) over any horizon the agent plans on.
+    expl_beta: float = 0.05
     actor_temp: float = 1.0
     # Commitment bursts (L-4: novelty momentum / launch-heading bursts).
     # Per-step independent sampling is a random walk (~sqrt(T) reach);
@@ -121,7 +138,13 @@ class MindConfig(Config):
     # interaction — the first time EVER an arrival grounds a plan step,
     # this bonus flows into the env reward. Once-per-step-ever: at most
     # ~n_steps payments per run, unfarmable, below scene (15) per event.
-    mission_step_bonus: float = 10.0
+    # L-64: a milestone must be CORROBORATED (the same name at the same
+    # place, this many times) and it DECAYS 1/sqrt(k), so a whole plan's
+    # milestones cannot out-earn one star. run4 paid +60 on six single
+    # utterances -- more than a star is worth -- every one of them
+    # outdoors, before the agent had ever entered the castle.
+    mission_step_bonus: float = 5.0
+    mission_confirm_arrivals: int = 3
     bc_weight: float = 0.3               # CE prior on teacher rows; 0 = off
     # BC IS SCAFFOLDING, NOT IDENTITY (owner's directive, 2026-08-18):
     # the prior halves every bc_half_life train steps, so the actor's
@@ -134,12 +157,21 @@ class MindConfig(Config):
     eval_seed: int = 21
     eval_ticks: int = 3000
     eval_envs: int = 4
+    # L-68: n=4 with no replicates cannot distinguish "learned nothing"
+    # from "learned everything". At run4's own teacher-driven entry rate
+    # P(observe 0 castle entries | the student matches the teacher) =
+    # 0.44, so a zero was the modal outcome under BOTH hypotheses. Each
+    # repeat is a fresh sealed protocol at seed + k, pooled.
+    eval_repeats: int = 3
 
     # ---- films / checkpoints ---------------------------------------------
     film: bool = False
     film_stride: int = 3
     checkpoint_keep: int = 3
-    mind_schema: int = 1
+    # 2 (2026-08-21): action-conditioned outcome heads, vec
+    # reconstruction, RND novelty, LayerNorm trunks, stable goal-bank
+    # slots. Schema-1 checkpoints do not load into schema-2 modules.
+    mind_schema: int = 2
 
 
 def economy_report(cfg: MindConfig) -> dict:
@@ -164,8 +196,13 @@ def economy_report(cfg: MindConfig) -> dict:
         "counter_bonus": cfg.reward_counter_bonus,
         "death_penalty": cfg.reward_death_penalty,
     }
+    # The whole plan's milestone ladder, decayed 1/sqrt(k) over a
+    # generous 12 steps: sum(1/sqrt(k), k=1..n) ~ 2*sqrt(n) - 1.46.
+    milestone_total = cfg.mission_step_bonus * (2.0 * math.sqrt(12) - 1.46)
+    report["milestone_total_12"] = round(milestone_total, 3)
     report["ok"] = bool(
-        loop_yield < cfg.reward_goal_bonus
+        milestone_total < cfg.reward_counter_bonus
+        and loop_yield < cfg.reward_goal_bonus
         and cfg.reward_goal_bonus <= cfg.reward_scene_bonus
         and cfg.reward_scene_bonus < cfg.reward_counter_bonus
         and cfg.reward_clip > cfg.reward_counter_bonus

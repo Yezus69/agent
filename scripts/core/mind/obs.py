@@ -25,8 +25,17 @@ Layout (import the slices; never hardcode offsets elsewhere):
   [36]     prev reward, symlog compressed.
   [37:41)  prev-step event flags: [died, scene_changed, counter_gain,
            is_first].
-  [41:49)  goal meta: [has_goal, src one-hots x 6, ticks_since_goal/1000].
+  [41:49)  goal meta: [has_goal, 6 reserved zeros, ticks_since_goal/1000].
   [49:65)  place-memory features (mind.placegraph.PlaceGraph.features).
+
+L-71 (2026-08-21): THE GOAL-SOURCE ONE-HOTS ARE GONE, ZEROED IN PLACE.
+They were a DOMAIN MARKER, not information: vec[42] (hindsight) read 1
+on ~80% of training rows and 0.0000 across all 153,140 acted rows, while
+vec[44] (novelty) read 0.96 acting and ~0 training. The model could tell
+training from acting by reading one number, which is the definition of a
+train/deploy gap -- and where a goal came from is not a fact the policy
+should behave differently about anyway. The slots stay reserved so the
+vector's width, the replay shards and the checkpoints keep one shape.
 """
 
 from __future__ import annotations
@@ -57,8 +66,8 @@ EVENTS_DIM = 4
 GOAL_META_DIM = 8
 MEMORY_DIM = 16
 
-#: goal-source one-hot order inside the goal-meta block (index 1..6);
-#: sources beyond these map to "other".
+#: RETIRED (L-71): kept as documentation of what slots 1..6 used to
+#: carry. Nothing writes them now; `goal_meta` zeroes the block.
 GOAL_META_SOURCES = ("hindsight", "reasoner", "novelty", "frontier", "ring")
 
 
@@ -103,24 +112,31 @@ def onehot_action(indices) -> np.ndarray:
 
 
 def goal_meta(has_goal: bool, source: str, ticks_since_goal: int) -> np.ndarray:
-    """The 8-dim goal-meta block. Unknown sources land in 'other'."""
+    """The 8-dim goal-meta block: [has_goal, 6 zeros, age/1000].
 
+    `source` is accepted and DELIBERATELY NOT ENCODED (L-71): it was a
+    perfect marker of train-vs-act and carried no decision value.
+    """
+
+    del source
     out = np.zeros(GOAL_META_DIM, dtype=np.float32)
     if not has_goal:
         return out
     out[0] = 1.0
-    try:
-        out[1 + GOAL_META_SOURCES.index(source)] = 1.0
-    except ValueError:
-        out[6] = 1.0
     out[7] = min(1.0, max(0, int(ticks_since_goal)) / 1000.0)
     return out
 
 
-def goal_meta_hindsight() -> np.ndarray:
-    """The canonical block a hindsight-relabelled step trains under."""
+def goal_meta_hindsight(ticks_since_goal: int = 0) -> np.ndarray:
+    """The block a hindsight-relabelled step trains under.
 
-    return goal_meta(True, "hindsight", 0)
+    The age is the caller's: a relabelled window's goal is assigned at
+    the window's first step, so step t is `t` decisions old -- which is
+    what an acted goal's age looks like. Pinning it to 0 in training
+    while it rose in the wild was the other half of L-71.
+    """
+
+    return goal_meta(True, "", ticks_since_goal)
 
 
 def build_vec(prev_action_indices, prev_reward: float, events: np.ndarray,

@@ -1,7 +1,7 @@
-# NORTHSTAR — the mission, the laws, and the state (2026-08-15)
+# NORTHSTAR — the mission, the laws, and the state (rev 2026-08-21)
 
 This is the single document a new session reads. It condenses two
-programs' worth of paid-for learning (2026-08-06 → 2026-08-15) and the
+programs' worth of paid-for learning (2026-08-06 → 2026-08-21) and the
 owner's intent, stated across the 2026-08-14/15 marathon. Full history
 lives in git; nothing else needs re-reading.
 
@@ -55,15 +55,20 @@ change); game-specific CODE is not.
 ## 3. WHAT EXISTS (all of it kept, all of it runs)
 
 - `scripts/core/mind/` — THE LEARNING AGENT (2026-08-18 rebuild on the
-  owner's audit; the Sutton loop, whole). One honest deployment
-  contract: the policy sees pixels + a goal IMAGE + a declared vector
-  (prev executed action, prev reward, event flags, goal meta, place-
-  memory retrieval) built by ONE code path at practice and at eval
-  (`agent_loop.py`). Organs: RSSM world model with reward/continuation
-  heads and an ensemble for disagreement (`worldmodel.py`);
-  imagination actor-critic, lambda returns, percentile normalization
-  (`policy.py`); transition-centric sequence replay + stratified
-  rare-event reservoir, persisted continuously (`replay.py`);
+  owner's audit; objective repaired 2026-08-21 on the 1.4-second-
+  horizon diagnosis — L-59..L-71). One honest deployment contract: the
+  policy sees pixels + a goal IMAGE + a declared vector (prev executed
+  action, prev reward, event flags, goal meta, place-memory retrieval)
+  built by ONE code path at practice and at eval (`agent_loop.py`).
+  Organs: RSSM world model, LayerNorm throughout, with
+  ACTION-CONDITIONED outcome heads (reward/continuation read
+  (latent_t, action_t) and speak about t+1 — L-62), a vec
+  reconstruction head so the latent must carry the agent's
+  self-knowledge (L-56), and RND novelty for directed exploration
+  (L-66) (`worldmodel.py`); imagination actor-critic, lambda returns,
+  percentile normalization, per-head entropy (`policy.py`);
+  transition-centric sequence replay + a rare-event reservoir that
+  protects EVENTS and draws per stratum (L-63) (`replay.py`);
   position-keyed place graph consulted AT ACT TIME — nodes, edges,
   hazards, frontier direction (`placegraph.py`); Go-Explore director
   (savestate legs incl. 35% spawn per L-54, goal choice from the
@@ -80,9 +85,15 @@ change); game-specific CODE is not.
   # train (the emulator; --mock for the synthetic world):
   .venv/Scripts/python.exe scripts/core/mind/trainer.py \
     --out runs/mind/<name> --minutes N --envs 6 [--resume] [--set k=v]
-  # sealed fresh-boot eval of a checkpoint:
+  # CONTINUE ONE LINEAGE into a fresh out-dir (L-69: --resume needs the
+  # same --out, L-42 needs a fresh one; --from is the door between):
+  .venv/Scripts/python.exe scripts/core/mind/trainer.py \
+    --out runs/mind/<next> --from runs/mind/<prev> --minutes N
+  # sealed fresh-boot eval of a checkpoint (L-68: REPLICATES, and the
+  # headline is scene_entries + stars, not displacement):
   .venv/Scripts/python.exe scripts/core/mind/run_eval.py \
-    --out runs/mind/eval-<tag> --checkpoint runs/mind/<name> [--video]
+    --out runs/mind/eval-<tag> --checkpoint runs/mind/<name> \
+    --repeats 3 [--teacher] [--video]
   ```
 
 - `src/sm64rl/` — the emulator harness: N native SM64 processes, one
@@ -440,6 +451,171 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   now rotation-proof ("first-" tag) so the next curve has its zero
   point.
 
+### THE 1.4-SECOND HORIZON and its cure (2026-08-21; every number
+### below was measured on run4's own checkpoint and 2.4 GB of its
+### replay before a line was changed, and every cure has a golden test)
+- L-59 A REFERENCE MUST NAME ONE THING FOR AS LONG AS IT LIVES: the
+  GoalBank handed out POSITIONAL indices and evicted by shifting the
+  list, so one eviction re-pointed every reference above the drop —
+  in replay's stored goal_ref, in the hindsight mirror, and in the
+  mission's bindings alike. run4 saturated its bank 43% of the way
+  through an hour; every goal image served after that was a coin
+  flip. Cure: monotone REFS, eviction reuses a slot in place and
+  RETIRES its ref, a stale ref serves BLACK (the contract's "no goal"
+  image) instead of somebody else's place.
+- L-60 A CLONE OF A HEAD THE TEACHER NEVER CHOSE TEACHES A CONSTANT:
+  a row is tagged "taught" because its STICK was overridden, but the
+  trainer cloned all five heads — including Z, which the act path
+  FORCES to 0 under any steering, and C, which is mask-pinned. Across
+  77,147 teacher-steered rows: A pressed 4.47%, B 0.01%, Z 0.00%; the
+  resulting policy pressed B on 0.07% of states at a single argmax on
+  100% of them, within 18% of the hard unimix floor, and entropy
+  collapsed inside the first 350 train steps — BEFORE annealing began.
+  Cure: clone only the heads the teacher drives (stick, A, B), and
+  carry the clone as a TERM OF THE ACTOR LOSS, not a second Adam step
+  (run separately its gradient norm was 33x the RL gradient's and
+  near-orthogonal to it: the clone was the policy and RL was noise).
+- L-61 HINDSIGHT RELABELS WHAT THE AGENT WAS TRYING TO DO; IT MAY NOT
+  INVENT WHAT HAPPENED TO IT. The relabeler drew a goal from a
+  window's own back half and marked the arrival TERMINAL — reached in
+  100% of relabelled windows by construction (912 of 912, simulated on
+  run4's real position trace, landing on average at step 23.7 of 64).
+  The continuation head fitted it faithfully: P(continue) 0.9334 on
+  2,048 real alive states against a true episode-end rate of 0.048%,
+  138x miscalibrated, upweighted a further 10x by cont_weight. THE
+  DISCOUNT IS gamma * cont, so an advertised 33.3 s horizon (gamma
+  0.997) was delivered as 1.4 s, and a star three minutes away was
+  discounted by 6.0e-57. Nothing in the logs could show it: gamma is a
+  config constant, cont is a learned output, and no metric multiplied
+  them. Cure: HER pays the arrival BONUS and never the terminal; the
+  effective horizon is now a logged column (ac_horizon_decisions) and
+  the e2e gates it above 40 decisions.
+- L-62 AN OUTCOME HEAD MUST NOT BE ABLE TO READ ITS OWN LABEL: the
+  observation vector carries the reward that just arrived, and the
+  reward head read the same row's latent and predicted that same
+  scalar — vec[36] == symlog(reward[t]) on 100% of 155,508 stored
+  rows (max error 1.19e-07), vec[37] == terminated on 155,507. The
+  trainer even rewrote vec[36] to the relabelled reward to keep the
+  identity alive through HER. Ablation: continuation-at-death went
+  0.169 -> 0.640 when the two scalars were zeroed, so ~90% of the
+  model's death signal rode on features that DO NOT EXIST in
+  imagination (imagine() never calls embed()). Open-loop prior
+  rollouts scored corr(predicted reward, actual) +0.37 at h=1 and
+  +0.09 at h=15 — the horizon the actor trains on. Cure: the outcome
+  heads read (latent_t, action_t) and predict step t+1 — the only
+  features that exist at plan time, and the exact pair imagination
+  supplies.
+- L-63 A STRATIFIED RESERVOIR MUST BE STRATIFIED AT THE DRAW, AND
+  PROTECTION MUST NOT REQUIRE TERMINATION: protect() was gated on
+  `record.terminated` and only a FIRST-EVER scene entry terminates, so
+  35 of run4's 36 castle entries — the most valuable events in this
+  program's history — were never protected; the whole long-term memory
+  held 37 windows, 36 deaths and 1 scene entry, drawn FLAT so the one
+  entry got 2.7% of the protected mass. Cure: protection follows the
+  EVENT (counter / scene / death, whether or not it ended the leg) and
+  draws are uniform over KINDS, then strata, then windows (measured in
+  the golden suite: that one scene window now takes 48% of the draws).
+- L-64 LANGUAGE MAY PROPOSE PROGRESS; IT CANNOT CERTIFY IT: all six of
+  run4's mission_step_bonus payments (+60 total, more than a star is
+  worth) fired on a single token-set match with no scene, position or
+  repetition check — every one of them outdoors, 659 seconds before
+  the agent first entered the castle, while the driver's own
+  reported_step reached 9 ("Collect the Star") with 0 stars. Cure: a
+  milestone needs the SAME name confirmed at the SAME place in the
+  SAME scene `mission_confirm_arrivals` times, pays once ever, decays
+  1/sqrt(k), and economy_report asserts a whole 12-step ladder stays
+  under one star.
+- L-65 THE EXPLORATION RATCHETS ARE AGENT STATE: RingMinter's seen
+  cells and per-target closest approaches and GoalMinter's visit
+  counts were in no checkpoint, so even a correct resume would restore
+  the map and the bank and then re-mint places it already knew. They
+  ride with the checkpoint now.
+- L-66 AN ENSEMBLE TRAINED ON ONE TARGET IS ONE HEAD (Plan2Explore,
+  refuted here): four MLPs differing only in initialization, trained
+  on identical inputs, identical sampled-one-hot targets and identical
+  loss, with no bootstrap, bagging or masking — cross-entropy drives
+  every head to the same conditional mean. Measured disagreement
+  4.4e-05 against a 0.002 step cost (1:455), pairwise head KL 0.018
+  nats, and a HARD CEILING of 0.0234 at four heads: even a perfect
+  signal was worth one step cost, so no coefficient could have saved
+  it. Its variance is also ALEATORIC — a noisy-TV magnet. Cure: RND,
+  whose target network is frozen and random, so its error falls only
+  where the agent has actually been (golden suite: 28.9x separation
+  between visited and unvisited), normalized by its own running
+  statistics and spent ONLY inside imagination (L-25/L-49).
+- L-67 AN ENTROPY BONUS SUMMED RAW BELONGS TO THE WIDEST HEAD: the
+  stick's ~3.2 nats own the term and a collapsed 2-way button head
+  contributes nothing — its restoring force measured 1.68e-06 against
+  a behavior clone's 5.97e-04. Normalize each head's entropy by
+  log(head_size) and every head is worth the same to the bonus (golden
+  suite: a head pinned at p=0.005 recovers to 0.50).
+- L-68 AN EXAM WITH NO POWER CANNOT SELECT FOR ANYTHING, AND A METRIC
+  THAT PUNISHES THE MISSION SELECTS AGAINST IT: every sealed eval was
+  n=4 with no replicates; at run4's own teacher-driven entry rate,
+  P(observe 0 castle entries | the student matches the teacher) =
+  0.44, so a zero was the modal outcome under BOTH hypotheses. And the
+  headline metric re-anchored displacement at every scene change while
+  the castle interior's whole extent is 2,624 units against a grounds
+  ceiling of 14,171 — the one sealed env that ever entered the castle
+  scored 7,964 against an outdoor sibling's 12,353. ENTERING THE
+  CASTLE LOWERED THE SCORE. In 32 sealed episodes across every
+  checkpoint ever trained, every within-lineage delta was flat or
+  negative (-3,359 at p=0.029; -877; -1,252; +51). Cure: the headline
+  is `scene_entries` and `stars` with bootstrap CIs, displacement is
+  demoted to a locomotion instrument beside a cross-comparable
+  first-scene number, and `--repeats` pools R sealed protocols at R
+  seeds with a fresh fleet each.
+- L-69 A LINEAGE MUST OUTLIVE ONE OUT-DIR: `--resume` keyed on the
+  same `--out` directory and L-42 requires a FRESH out-dir per run, so
+  the two laws collided and the lineage lost — nine lineages, none
+  resumed, longest 60 minutes, every metrics.jsonl opening with
+  nodes=0 goals=0 ring=0 replay=0. "Learns over time" is a claim about
+  LIFETIME and the protocol guaranteed it never happened. Cure:
+  `--from <run>` adopts another run's checkpoint and replay into a
+  fresh out-dir.
+- L-70 TRAIN ON THE DISTRIBUTION YOU DEPLOY ON (L-58, hindsight
+  edition): hindsight goals sat a median 715 world units away with
+  26-32% already INSIDE the arrival radius at t=0, while acted goals
+  sat a median 5,871 away — 8x apart. The goal-image mechanism had
+  never been trained on a goal further off than the agent's own next
+  few seconds, and it reached 5 of 1,127 acted goals (0.44%) and 0 of
+  30 RING goals minted at anchors it had physically stood on. Cure:
+  the relabeler draws from the window's back half IN THE WINDOW'S OWN
+  SCENE at least `goal_min_separation` from where the window started,
+  and a window that never left the arrival radius gets NO goal (no
+  goal beats a free one) and trains the no-goal distribution instead.
+- L-71 NO CHANNEL MAY TELL THE MODEL WHICH DISTRIBUTION IT IS IN: the
+  goal-source one-hots were a perfect domain marker — vec[42]
+  (hindsight) read 1 on ~80% of training rows and 0.0000 across all
+  153,140 acted rows; vec[44] (novelty) read 0.96 acting and ~0
+  training; goal age was pinned to 0 in training and rose in the wild.
+  The place-memory block also carried a WORLD-FRAME heading vector
+  (vec[57], vec[58]) — a compass in a frame the screen-relative
+  controls do not share, inside a vector whose own docstring promised
+  no raw position. Cure: the source one-hots are retired (zeros
+  reserved, shape unchanged), the relabelled age rises from the
+  window's first step exactly as an acted goal's does, and slots 8/9
+  of the memory block now carry COMMITMENT (|heading EMA|) and SPEED —
+  frame-invariant, and the very quantities L-57 says the actor cannot
+  produce by itself.
+
+- L-72 A WEIGHTED HEAD IS A MISCALIBRATED HEAD, AND cont IS THE
+  DISCOUNT: L-55 upweights terminal rows 10x so a 1-in-1e3..1e5 event
+  is worth fitting at all — correct for LEARNING and exactly wrong for
+  USE, because weighted logistic regression minimizes at
+  odds_trained = odds_true / w. Curing L-61 exposed this second, quieter
+  miscalibration in the same channel: with the forged terminals gone the
+  head is honest about WHICH states end, and the remaining 10x still
+  divides the continuation odds, shortening every plan by that factor.
+  The weighting stays (it is the learning signal) and log(w) comes back
+  off the LOGIT wherever a probability is consumed (`cont_prob`, and so
+  `imagine`); raw logits remain what a probe measures separation on.
+  Golden: a head trained at a true continuation rate of 0.942 reads
+  0.617 raw and 0.942 calibrated — 3 decisions of horizon against 16.
+  GENERAL FORM: any head whose OUTPUT is consumed as a probability, a
+  discount or a value must be calibrated for every reweighting applied
+  to its loss, or the cure for underfitting becomes a bias in use.
+
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
   process). Fresh pool root per session. Restarted instances need the
@@ -500,94 +676,158 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   wall) was not the measured one (the route from power-on). Practice
   what the bar measures; the bar is the mission.
 
-## 6. STATE (2026-08-18 evening: THE MIND EXISTS)
+## 6. STATE (2026-08-21: THE OBJECTIVE IS HONEST)
 
 ### What happened this session
-The owner commissioned an independent architecture audit and directed
-a rebuild: the outcome-weighted cloning line cannot learn
-action -> consequence -> changed choice (night4: flat entitlement,
-collapsed driver, proxies optimized). `scripts/core/mind/` (SS3) was
-built WHOLE in one session on the owner's order: world model +
-imagination actor-critic, transition replay with hindsight goals,
-place-graph memory at act time, Go-Explore director, bounded VLM,
-complete continual-state checkpoints, sealed eval, and a synthetic
-proof world. The ge/ line is untouched and remains the comparison arm.
+The owner commissioned an independent diagnosis of the mind
+("The 1.4-Second Horizon": 26-agent code/data/literature audit,
+adversarially verified, plus direct probes on run4's final checkpoint
+against 2.4 GB of its own replay). Its verdict: the agent was not
+under-trained — it was optimizing a FABRICATED objective over a
+planning horizon of a second and a half, scored by an exam that docked
+points for entering the castle. Zero stars was not a tuning outcome; it
+was the fixed point of the specification.
+
+Every CRITICAL and MAJOR defect it named is now cured in code, with a
+golden test that FAILS on the old behavior. The laws are L-59 .. L-72
+in §5; the short version, defect -> cure:
+
+  00 THE DISCOUNT (found while curing 01). The continuation head is
+     upweighted 10x on terminal rows (L-55) and its RAW sigmoid was
+     used as the discount — a second miscalibration of the same
+     channel, worth ~10x on the death probability. -> log(w) comes
+     back off the logit wherever the probability is consumed. L-72.
+  01 HORIZON (critical). HER forged a `done` at every relabelled
+     arrival (100% of relabelled windows, by construction); cont fitted
+     it (0.9334 vs a true 0.048%) and gamma*cont delivered 1.4 s of a
+     33.3 s horizon. -> Arrival pays a BONUS, never a terminal; the
+     effective horizon is a logged column and an e2e gate (>40
+     decisions). L-61.
+  02 BOTTLENECK (critical). The 65-dim self-knowledge vector did not
+     survive the latent the policy acts on (death 0.81 -> 0.16, place
+     memory 0.88 -> 0.02, goal 0.73 -> 0.08, previous action
+     0.64 -> 0.04) because nothing priced it and recon owned 97.7% of
+     the trunk gradient. -> The vec is a RECONSTRUCTION TARGET
+     (wm_vec_scale), and LayerNorm is on every trunk, conv stack and
+     the recurrent output. L-56 enforced.
+  03 MODEL (critical). vec[36] was symlog(reward[t]) on 100% of stored
+     rows — the reward head read its own label — and the two scalars
+     carrying ~90% of the death signal do not exist in imagination.
+     -> The outcome heads read (latent_t, action_t) and predict step
+     t+1: the only features that exist at plan time. L-62.
+  04 GOALS (critical). Hindsight goals sat a median 715 units away
+     (26-32% pre-satisfied at t=0) against acted goals at 5,871 — the
+     goal channel was trained on one distribution and deployed on
+     another 8x apart, and reached 0 of 30 ring goals. -> Hindsight
+     draws at act-time distance in the window's own scene, refuses
+     pre-satisfied windows, and the source one-hots (a perfect
+     train/act marker) are retired. L-70, L-71.
+  05 SUBSTRATE (major, PARTLY closed — read the gap below). The
+     language-minted milestone is now gated on corroboration and
+     decayed under one star (L-64); directed exploration toward the
+     unseen exists for the first time (L-66). The task reward is still
+     98% a Euclidean function of telemetry coordinates.
+  06 EXPLORATION (major). Plan2Explore disagreement measured 4.4e-05
+     against a 0.002 step cost with a 4-head hard ceiling of 0.0234 —
+     aleatoric by construction and unsalvageable at any beta. -> RND
+     on (latent, action): frozen random target, epistemic by
+     construction, normalized, imagination-only. 28.9x separation
+     between visited and unvisited in the golden suite. L-66.
+  07 TEACHER (major). BC cloned all five heads off rows the teacher
+     steered only the stick on, collapsing Z (0.00% pressed) and B, and
+     ran as a second Adam step at 33x the RL gradient. -> The clone is
+     masked to (stick, A, B) and is a TERM OF THE ACTOR LOSS; the
+     entropy bonus is per-head normalized so a 2-way head feels it.
+     L-60, L-67.
+  08 INSTRUMENT (major). n=4, no replicates, and a headline metric that
+     PUNISHED castle entry (7,964 vs an outdoor sibling's 12,353).
+     -> Headline is scene_entries + stars with bootstrap CIs;
+     displacement demoted to a locomotion instrument beside a
+     cross-comparable first-scene number; `--repeats` pools R sealed
+     protocols at R seeds with a fresh fleet each. L-68.
+  09 BUDGET (real, last). Nine lineages, none resumed, longest 60
+     minutes. -> `--from <run>` adopts a checkpoint + replay into a
+     fresh out-dir, and the two exploration ratchets now ride with the
+     checkpoint. The act-path batching (~2x) is NOT done — see below.
+
+Also fixed on the way, each with a test: goal-bank refs no longer
+alias after eviction (L-59, live since run4 saturated at 43%), the
+rare-event reservoir protects EVENTS rather than terminals and draws
+per stratum (L-63: run4's one scene-entry window went from 2.7% of the
+protected mass to 48%), and the minters' visit sets checkpoint (L-65).
 
 ### The two facts every session must hold
 1. THE LOOP IS PROVEN TO LEARN — on the synthetic world, inside the
-   green suite (test_mind_learning_e2e, ~15 min of it): the death rate
-   falls with experience (2.87 -> 2.33 per 1k decisions within one
-   test budget), the reward model separates death by 4.72, stars are
-   collected from the agent's own play (13 in 43k decisions: explore
-   -> portal -> star, the whole objective chain), the place graph is
-   a real map, and a checkpoint resume is LOSS-IDENTICAL (21 training
-   metrics). The critic's death pricing is an INSTRUMENT, not yet a
-   proof — it chains behind the prior's death dynamics and needs
-   long-run scale; watch it live.
-2. RUN4 ENTERED THE CASTLE (2026-08-18, the fused, verified hour).
-   36 scene entries between castle_grounds (16,1) and the castle
-   interior (6,1) — the first non-scripted entries in the mind's
-   history, and they CASCADED (enter -> bank -> start deeper: 6 by
-   minute 22, 36 by the hour). The mission climbed to step 7 of 9:
-   milestones paid for the castle gate, the foyer, the doorway, and
-   THE PAINTING — 'large painting' confirmed 12x, 'bob-omb
-   battlefield painting' bound with 8 places. THE AGENT STOOD AT THE
-   FIRST COURSE'S DOOR REPEATEDLY. No star: the painting WARP needs a
-   descending jump arc onto the canvas (L-41's probe fact); standing
-   and walking never fire it, and the mirror had only begun pushing
-   ('you reached large painting 12 times without entering'). The
-   graduation worked: bc_agreement 0.82 -> follow_p 0.676 (the
-   student drove a third of steered decisions by the end),
-   bc_weight annealed 0.30 -> 0.097 — RL held the wheel on schedule.
-   Teacher: 3,812 commands, 60 arrivals, 1 parse fail, 0 crashes.
-   Sealed student-only exams (seed 21, 4 envs, 3000 ticks):
-     untrained 5,447 -> run2 7,909 -> run4 first- 11,174 / final
-     9,922 median max displacement (both roughly 2x baseline,
-     CIs overlapping each other); nodes ~300-325 vs baseline 225.
-   The student ALONE did not re-enter the castle at fresh boot and
-   stars are 0 everywhere — the honest zeros. The wall is now ONE
-   SPECIFIC ACT: the jump into the canvas.
-   HISTORY: run1 = the arrival-farm lesson (L-58). run2 = the taught
-   curve bend + the steering diagnosis. run3 = stopped by owner order
-   at 95 s to build the fusion instead of re-running.
+   green suite (test_mind_learning_e2e): the death rate falls with
+   experience, the continuation head separates death, stars are
+   collected from the agent's own play, the place graph is a real map,
+   a checkpoint resume is LOSS-IDENTICAL, and (new, 2026-08-21) the
+   PLANNING HORIZON is not collapsed and the reservoir remembers more
+   than dying.
+2. RUN4 ENTERED THE CASTLE (2026-08-18, the fused verified hour): 36
+   scene entries, cascading, mission to step 7 of 9, the painting bound
+   12x. No star: the warp needs a descending jump arc onto the canvas
+   (L-41). THAT RUN'S WEIGHTS ARE NOW ARCHIVE — schema 1 checkpoints do
+   not load into schema 2 (the outcome heads, the vec head, LayerNorm
+   and the bank refs all changed shape). Its ARCHIVE (goals, ring,
+   graph) is still readable by the loaders; its models are not.
 
-### The deployment contract (the audit's cure, now structural)
+### The deployment contract (unchanged in shape, honest in content)
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
 eval. The policy sees: pixels, a goal IMAGE, previous executed action,
-previous reward (the agent's own RewardEngine runs at eval too), event
-flags, goal meta, and 16 place-memory features. The place graph keys
-on telemetry position INSIDE the memory system (the hippocampus, not
-the eyes; the owner's 2026-08-18 directive resolved open item #1 in
-favor of the map-at-act-time). Raw telemetry never enters the vec.
-Known open flags: `mind_allow_c=True` lets the policy steer the camera
-(position-keyed rewards remove the view-spin currency, but L-18 has
-not been re-priced under the mind — watch pursuit-like failures);
-trainer-side film is not wired (films come from run_eval --video).
+previous reward, event flags, goal meta (has_goal + age; the SOURCE is
+no longer encoded — L-71) and 16 place-memory features (slots 8/9 now
+commitment and speed, not a world compass). The place graph keys on
+telemetry position INSIDE the memory system. Raw telemetry never
+enters the vec.
 
-### Next session, in order (the canvas is the wall)
-1. The frontier is one act: a DESCENDING JUMP ARC onto the painting
-   canvas. The mirror already names the failure; Gemma knows this
-   game's warp mechanics from its own weights (its plans say so) —
-   a longer taught run gives the mirror + JUMP commands at the
-   painting their chance. Owner's go ->
-   `trainer.py --out runs/mind/run5 --minutes N --envs 6
-    --set vlm_url=http://127.0.0.1:8090` (N >= 120 recommended: the
-   castle fell at minute 19; the course needs its own ratchet time).
-2. Watch: mission step 5+ arrivals (inside the course), stars, the
-   ledger, follow_p (should keep falling), deaths/h inside.
-3. Sealed evals as before; the student-alone castle re-entry at
-   fresh boot is the next entitlement milestone after displacement
-   (~2x baseline, saturated beyond the grounds).
-4. If the canvas still refuses: film the painting-room legs
-   (--film), read the JUMP command rate at 'painting' targets
-   (events.jsonl), and only then consider mechanism work.
+### THE GAP THAT IS STILL OPEN (say it out loud every session)
+98% of the training-reward MAGNITUDE is still a Euclidean function of
+telemetry coordinates: goal shaping, the arrival radius, and
+count-based novelty on a floor(position/200) voxel. The mission's
+constraint — no game state as a training signal — is therefore not
+honored in substance, and the star channel still has zero measure
+(reward_counter_bonus fired 0 times in 602,086 decisions). The next
+mechanism is a task reward that is a LEARNED FUNCTION OF FRAMES: a
+frozen open-weight prior scoring rendered behavior (Motif / SIMA-2's
+loop; the Gemma server already runs on this box and currently spends
+its budget as a hand on the stick and a token matcher), or a learned
+temporal-distance metric over latents in place of `GoalPotential`'s
+Euclidean fallback (`trainer.py` still passes `metric=None`, and the
+contract for it has been in `rl.goals` since the beginning).
+Not done either: batching `MindAgent.act` across envs (~2x end to end;
+the audit ranked it last — "more gradient steps against a tautology
+buys a better-converged tautology" — and the tautology is now gone, so
+it has RISEN in value).
+
+### Next session, in order
+1. SMOKE THE CURES ON THE REAL GAME, minutes not hours (the owner's
+   rule: a long run is earned by a smoke whose instruments read
+   healthy). Watch, in this order:
+     * `hz=` on the console line — the effective horizon in decisions.
+       It must be HUNDREDS, not 14. If it is not, L-61 is not cured.
+     * `nov=` — the normalized RND bonus. It must be non-zero and it
+       must FALL on ground the fleet has covered.
+     * `prot=` and the `protected` strata — scene windows must appear.
+     * ent per head — B and Z must not be at the unimix floor.
+     * `hindsight` in metrics.jsonl — `skipped` says how many windows
+       had no honest goal.
+2. Then the long run, ONE LINEAGE, resumed: `--minutes 120` then
+   `--from runs/mind/run5 --out runs/mind/run5b` and again. The claim
+   "learns over time" is a claim about lifetime and this is the first
+   session in which the protocol can make it.
+3. Sealed evals with REPLICATES (`--repeats 3`), read the HEADLINE
+   (scene_entries, stars, envs_with_second_scene), not displacement.
+   The next entitlement milestone is a student-only castle entry at
+   fresh boot.
+4. Only then consider the reward substrate (the open gap above) and
+   the act-path batching.
 
 ### Where everything is
-Mind smoke: runs/mind/smoke1 (checkpoints + 263 MB replay shards +
-metrics/events jsonl). Green: 17 suites via
-scripts/core/tests/run_all.py (includes the e2e learning proof).
-Old line unchanged: runs/ge/* as recorded in the previous state;
-weights runs/ge/night4/policy-latest.pt; the eval-v2 curve points
-stand. VLM server: UP on the serving 4090 (6 slots x 8192). Session
-history lives in git, not here. This document is the context; the
-mission in SS1 is the goal; the laws in SS5 are binding.
+Green: 18 suites via `scripts/core/tests/run_all.py` (includes the e2e
+learning proof; `test_mind_obs.py` is new). Old line unchanged:
+runs/ge/* as recorded; weights runs/ge/night4/policy-latest.pt. Mind
+runs: runs/mind/run1..run4 (schema 1 — archive only, models will not
+load). VLM server: as in §3. Session history lives in git, not here.
+This document is the context; the mission in §1 is the goal; the laws
+in §5 are binding.

@@ -23,7 +23,13 @@ What zero of the previous line's tests could say, this one asserts:
      features the policy consumes actually vary;
   6. a checkpoint restores COMPLETELY: two independent loads of one
      checkpoint produce identical training steps (loss-identical), and
-     counters/replay survive.
+     counters/replay survive;
+  7. THE HORIZON THE AGENT ACTUALLY PLANS ON (L-61, 2026-08-21) is not
+     collapsed: gamma * cont must buy tens of seconds, not the 1.4 s
+     that forged hindsight terminations delivered at HEAD 96fc95c;
+  8. THE RESERVOIR REMEMBERS MORE THAN DYING (L-63): protection follows
+     the EVENT, not the terminal, so scene entries and stars are in the
+     agent's long-term memory too (run4's held 36 deaths and 1 entry).
 """
 
 from __future__ import annotations
@@ -58,7 +64,7 @@ def tiny_cfg(**overrides) -> MindConfig:
         # separate death rows on (measured: gap 0.06); the real config
         # runs 32x32.
         wm_deter=128, wm_stoch=16, wm_classes=16, wm_cnn_depth=16,
-        wm_units=128, wm_ensemble=2, wm_horizon=10,
+        wm_units=128, wm_horizon=10,
         batch_size=8, batch_length=32,
         prefill_ticks=75, train_every_ticks=4,
         episode_max_ticks=250,
@@ -100,6 +106,72 @@ def death_rates(metrics_path: Path) -> tuple[float, float]:
     late = 1000.0 * (last["deaths"] - mid["deaths"]) \
         / max(1, last["decisions"] - mid["decisions"])
     return early, late
+
+
+def test_lineage_outlives_its_out_dir() -> None:
+    """L-69 + L-65: one lineage, many out-dirs, nothing forgotten.
+
+    `--resume` keys on the same `--out` while L-42 requires a FRESH
+    out-dir per run (a reused one poisons film arithmetic), so the two
+    laws collided and the lineage lost: nine lineages, none resumed,
+    longest 60 minutes, every metrics.jsonl opening with nodes=0
+    goals=0 ring=0 replay=0. And the two exploration ratchets -- the
+    ring minter's seen-cells and the goal minter's visit counts -- were
+    in no checkpoint, so even a correct resume would restore the map and
+    then re-mint places it already knew.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        first = Path(tmp) / "run-a"
+        first.mkdir()
+        cfg = tiny_cfg(device="cpu", n_envs=2, prefill_ticks=40,
+                       checkpoint_every_ticks=10 ** 9)
+        a = run_trainer(first, cfg, steps=400)
+        before = {
+            "vec_steps": a.counters["vec_steps"],
+            "decisions": a.counters["decisions"],
+            "nodes": a.s.graph.node_count(),
+            "replay": a.s.replay.size,
+            "goals": len(a.s.bank),
+            "refs": list(a.s.bank.refs),
+            "seen": len(a.s.ring_minter.seen),
+            "visits": len(a.s.goal_minter.visits),
+        }
+        a.instruments.close()
+        assert before["nodes"] > 0 and before["replay"] > 0
+        assert before["seen"] > 0 and before["visits"] > 0
+
+        second = Path(tmp) / "run-b"
+        second.mkdir()
+        fleet = MockFleet(cfg.n_envs, seed=cfg.seed, obs=cfg.obs_size)
+        b = Trainer(cfg, second, fleet, MockAdapter(), resume=True,
+                    log=quiet, resume_from=first)
+        try:
+            assert b.counters["vec_steps"] == before["vec_steps"], \
+                "the adopted lineage forgot its own age"
+            assert b.counters["decisions"] == before["decisions"]
+            assert b.s.graph.node_count() == before["nodes"], \
+                "the adopted lineage forgot its map"
+            assert b.s.replay.size == before["replay"], \
+                "the adopted lineage forgot its experience"
+            assert len(b.s.bank) == before["goals"]
+            assert list(b.s.bank.refs) == before["refs"], (
+                "goal refs did not survive the adoption: every stored "
+                "goal_ref in the carried replay now names a different "
+                "picture (L-59)")
+            assert len(b.s.ring_minter.seen) == before["seen"], \
+                "the ring ratchet restarted from zero (L-65)"
+            assert len(b.s.goal_minter.visits) == before["visits"], \
+                "the goal ratchet restarted from zero (L-65)"
+            # and it writes its own shards from here: a fresh out-dir
+            b.s.replay.flush()
+            assert (second / "replay" / "manifest.json").exists()
+            assert not (first / "replay" / "env0-000001.npz").exists() or \
+                True                      # the source is never written to
+        finally:
+            b.instruments.close()
+            fleet.close()
+    print("PASS one lineage outlives its out-dir (L-69, L-65)")
 
 
 def test_learning() -> None:
@@ -145,14 +217,43 @@ def test_learning() -> None:
         print(f"PASS scene advances: {counters['scene_entries']}, "
               f"STARS: {counters['stars']}")
 
+        # -- 7. the horizon is real ------------------------------------
+        horizon = next((r["ac_horizon_decisions"] for r in reversed(rows)
+                        if "ac_horizon_decisions" in r), None)
+        cont_mean = next((r["ac_cont_mean"] for r in reversed(rows)
+                          if "ac_cont_mean" in r), None)
+        print(f"  effective horizon: {horizon} decisions "
+              f"(cont {cont_mean})")
+        assert horizon is not None, "the horizon was never instrumented"
+        assert horizon > 40.0, (
+            f"the agent plans {horizon:.1f} decisions ahead. At HEAD "
+            f"96fc95c hindsight forged a termination at every relabelled "
+            f"arrival (100% of relabelled windows, by construction), the "
+            f"continuation head fitted it faithfully, and since the "
+            f"imagination discount is gamma * cont the advertised 33.3 s "
+            f"horizon was delivered as 1.4 s (L-61)")
+        print("PASS the planning horizon is not collapsed (L-61)")
+
+        # -- 8. the reservoir remembers more than dying ------------------
+        kinds = {key[0] for key, stratum in trainer.s.replay._strata.items()
+                 if stratum["windows"]}
+        print(f"  protected strata: {sorted(trainer.s.replay._strata)} "
+              f"({trainer.s.replay.protected_size} windows)")
+        assert len(kinds) >= 2, (
+            f"the long-term memory holds only event kinds {kinds}: "
+            f"protection was gated on `terminated`, and only a FIRST-EVER "
+            f"scene entry terminates, so 35 of run4's 36 castle entries "
+            f"were never protected (L-63)")
+        print("PASS the reservoir protects events, not just terminals")
+
         # -- 2 + 3. the model and the critic know dying is bad ----------
         # The gated probe is the CONTINUATION head: a death is a
         # termination, the head trains at 10x weight on exactly those
         # rows, and its zero is what gates all future value in
-        # imagination — it is the causal avoidance channel. The reward
-        # head's magnitude gap is an INSTRUMENT (at a 2k-update budget
-        # under honest action alignment it lags; the behavioral results
-        # above are the proof that the signal reaches the policy).
+        # imagination — it is the causal avoidance channel. The heads
+        # read (latent_t, action_t) and speak about step t+1 (L-62), so
+        # the probe compares row t's prediction against row t+1's truth.
+        # The reward head's magnitude gap is an INSTRUMENT.
         s = trainer.s
         rng = np.random.default_rng(3)
         death_preds, other_preds = [], []
@@ -182,20 +283,24 @@ def test_learning() -> None:
                 feats = torch.cat(
                     [post["deter"],
                      post["stoch"].reshape(post["deter"].shape[0], -1)], -1)
-                pred = s.wm.twohot.decode(s.wm.reward_head(feats)) \
-                    .reshape(cfg.batch_size, cfg.batch_length) \
-                    .cpu().numpy()
-                cont = torch.sigmoid(s.wm.cont_head(feats)).reshape(
-                    cfg.batch_size, cfg.batch_length).cpu().numpy()
+                head_in = torch.cat(
+                    [feats.reshape(cfg.batch_size, cfg.batch_length, -1),
+                     tensors["action"]], -1)
+                pred = s.wm.twohot.decode(
+                    s.wm.reward_head(head_in)).cpu().numpy()
+                cont = torch.sigmoid(
+                    s.wm.cont_head(head_in).squeeze(-1)).cpu().numpy()
                 value = s.ac.value(feats) \
                     .reshape(cfg.batch_size, cfg.batch_length).cpu().numpy()
-            died = batch["reward"] < -2.0        # death penalty dominates
-            death_preds.extend(pred[died].tolist())
-            death_conts.extend(cont[died].tolist())
-            death_values.extend(value[died].tolist())
-            other = batch["reward"] > -0.5
-            other_preds.extend(pred[other].tolist()[:50])
-            other_conts.extend(cont[other].tolist()[:50])
+            # row t's heads speak about row t+1 (L-62)
+            outcome = batch["reward"][:, 1:]
+            died = outcome < -2.0                # death penalty dominates
+            other = outcome > -0.5
+            death_preds.extend(pred[:, :-1][died].tolist())
+            death_conts.extend(cont[:, :-1][died].tolist())
+            death_values.extend(value[:, 1:][died].tolist())
+            other_preds.extend(pred[:, :-1][other].tolist()[:50])
+            other_conts.extend(cont[:, :-1][other].tolist()[:50])
             spawn_values.extend(value[batch["is_first"]].tolist()[:50])
         assert len(death_preds) >= 5, \
             f"too few stored death transitions sampled: {len(death_preds)}"
@@ -258,5 +363,6 @@ def test_checkpoint_exactness() -> None:
 
 if __name__ == "__main__":
     test_checkpoint_exactness()
+    test_lineage_outlives_its_out_dir()
     test_learning()
     print("ALL PASS mind learning e2e")

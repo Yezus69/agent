@@ -52,11 +52,13 @@ from mind.obs import MEMORY_DIM, symlog
 from rl.adapter import GameState
 from rl.reward import SceneCounts
 
-SCHEMA = 1
+SCHEMA = 2
 
 #: EMA rates and windows, pinned by the design contract (section 7).
 HEADING_RATE = 0.3            # per-sample EMA rate of the heading vector
-DISAGREEMENT_RATE = 0.05      # per-visit EMA rate of node disagreement
+NOVELTY_RATE = 0.05           # per-visit EMA rate of node model-novelty
+SPEED_RATE = 0.2              # per-sample EMA rate of travel speed
+SPEED_SCALE = 50.0            # units/tick that reads as "full speed"
 MIN_HEADING_SPEED = 1.0       # units/tick below which no heading update
 STUCK_WINDOW = 100            # recent observations the stuck score reads
 STUCK_MIN = 20                # below this many observations, score is 0
@@ -77,7 +79,7 @@ class _Node:
     dict so the npz arrays stay purely numeric."""
 
     __slots__ = ("visits", "first_tick", "last_tick", "deaths",
-                 "star_events", "scene_events", "dis", "position")
+                 "star_events", "scene_events", "nov", "position")
 
     def __init__(self, tick: int, position) -> None:
         self.visits = 0
@@ -86,19 +88,20 @@ class _Node:
         self.deaths = 0            # deaths observed AT this node
         self.star_events = 0       # counter gains observed at this node
         self.scene_events = 0      # scene transitions LAUNCHED from here
-        self.dis = 0.0             # disagreement EMA (rate 0.05, from 0)
+        self.nov = 0.0             # model-novelty EMA (rate 0.05, from 0)
         self.position = tuple(float(v) for v in position)
 
 
 class _Track:
     """One env's transient stream state (a leg, not the world)."""
 
-    __slots__ = ("prev_key", "heading", "episode_keys", "revisits",
+    __slots__ = ("prev_key", "heading", "speed", "episode_keys", "revisits",
                  "recent")
 
     def __init__(self) -> None:
         self.prev_key: tuple | None = None
         self.heading: list[float] | None = None      # raw EMA, un-normalized
+        self.speed = 0.0                             # units/tick, EMA
         self.episode_keys: set = set()
         self.revisits: deque = deque(maxlen=STUCK_WINDOW)
         self.recent: deque = deque(maxlen=STUCK_WINDOW)
@@ -146,7 +149,7 @@ class PlaceGraph:
         return track
 
     def observe(self, env: int, prev: GameState | None, state: GameState,
-                died: bool, counter_gain: int, disagreement: float | None,
+                died: bool, counter_gain: int, novelty: float | None,
                 tick: int) -> tuple | None:
         """Fold one decision into the map. Returns the current node key,
         or None (and breaks the env's edge stream) when the state is
@@ -171,8 +174,8 @@ class PlaceGraph:
             node.deaths += 1
         if counter_gain is not None and int(counter_gain) > 0:
             node.star_events += int(counter_gain)
-        if disagreement is not None:
-            node.dis += DISAGREEMENT_RATE * (float(disagreement) - node.dis)
+        if novelty is not None:
+            node.nov += NOVELTY_RATE * (float(novelty) - node.nov)
         self._scene_visits[scene] = self._scene_visits.get(scene, 0) + 1
         self._observations += 1
         self._since_refresh += 1
@@ -208,6 +211,8 @@ class PlaceGraph:
             dx = float(state.position[0]) - float(prev.position[0])
             dz = float(state.position[2]) - float(prev.position[2])
             speed = math.hypot(dx, dz)
+            if speed <= TELEPORT_SPEED:
+                track.speed += SPEED_RATE * (speed - track.speed)
             if MIN_HEADING_SPEED < speed <= TELEPORT_SPEED:
                 ux, uz = dx / speed, dz / speed
                 if track.heading is None:
@@ -263,14 +268,24 @@ class PlaceGraph:
                 hx, hz = heading
                 out[5] = max(-1.0, min(1.0, hx * dx + hz * dz))
                 out[6] = max(-1.0, min(1.0, hx * dz - hz * dx))
-        if heading is not None:
-            out[8] = max(-1.0, min(1.0, heading[0]))
-            out[9] = max(-1.0, min(1.0, heading[1]))
+        # L-71 (2026-08-21): slots 8 and 9 used to carry the WORLD-FRAME
+        # heading unit vector -- a compass read off consecutive telemetry
+        # positions, in a frame the policy's screen-relative controls do
+        # not share, while obs.py asserted "raw position never appears
+        # here". They now carry two frame-INVARIANT facts the agent
+        # genuinely needs: COMMITMENT (|heading EMA|: 1 = holding a line,
+        # 0 = wandering -- the exact quantity L-57 says the actor cannot
+        # produce by itself) and SPEED.
+        if track is not None:
+            if track.heading is not None:
+                out[8] = min(1.0, math.hypot(track.heading[0],
+                                             track.heading[1]))
+            out[9] = min(1.0, max(0.0, track.speed / SPEED_SCALE))
 
         out[10] = min(1.0, math.log1p(self._scene_visits.get(scene, 0)) / 10.0)
         out[11] = min(1.0, math.log1p(self._scene_nodes.get(scene, 0)) / 10.0)
         if node is not None:
-            out[12] = max(0.0, min(1.0, node.dis))
+            out[12] = max(0.0, min(1.0, node.nov))
         out[13] = self._stuck(track)
         out[14] = 1.0 if self._scene_visits.get(scene, 0) <= 1 else 0.0
         if node is not None and (node.star_events > 0
@@ -308,7 +323,14 @@ class PlaceGraph:
     def _score(self, key: tuple, node: _Node,
                scene_counts: SceneCounts | None) -> float:
         score = (self._unexplored_fraction(key) * 2.0
-                 + 1.0 / math.sqrt(node.visits) + node.dis)
+                 + 1.0 / math.sqrt(node.visits)
+                 # CLAMPED (2026-08-21): the model-novelty channel used
+                 # to be ensemble disagreement at ~4e-05 -- a term that
+                 # could not move a score built from quantities of size
+                 # 1-3. RND novelty is normalized in standard deviations
+                 # and reaches 5, so unclamped it would OWN the
+                 # frontier. One vote each, like every other term.
+                 + min(1.0, node.nov))
         if scene_counts is not None:
             entries = scene_counts.counts.get(key[:-3], 0)
             score += 2.0 / math.sqrt(max(1, entries))    # L-6 scarcity
@@ -330,7 +352,7 @@ class PlaceGraph:
 
     def frontier(self, top: int, scene_counts: SceneCounts) -> list:
         """Top `top` nodes by frontier score: unexplored-neighbor
-        fraction * 2 + 1/sqrt(visits) + disagreement +
+        fraction * 2 + 1/sqrt(visits) + min(1, model-novelty) +
         2/sqrt(scene entries). Deterministic (ties break on the key)."""
 
         scored = sorted((-self._score(k, n, scene_counts), k)
@@ -367,7 +389,7 @@ class PlaceGraph:
                 "last_tick": record.last_tick, "deaths": record.deaths,
                 "star_events": record.star_events,
                 "scene_events": record.scene_events,
-                "disagreement": record.dis, "position": record.position}
+                "novelty": record.nov, "position": record.position}
 
     def edge(self, key_a, key_b) -> dict | None:
         """Read-only snapshot of one directed edge (None when unknown)."""
@@ -430,7 +452,8 @@ class PlaceGraph:
                                      dtype=np.int64),
             "node_scene_events": np.asarray([n.scene_events for n in nodes],
                                             dtype=np.int64),
-            "node_dis": np.asarray([n.dis for n in nodes], dtype=np.float64),
+            "node_novelty": np.asarray([n.nov for n in nodes],
+                                       dtype=np.float64),
             "node_pos": positions,
             "edge_src": _key_array([a for a, _ in edge_keys]),
             "edge_dst": _key_array([b for _, b in edge_keys]),
@@ -484,7 +507,7 @@ class PlaceGraph:
                 node.deaths = int(data["node_deaths"][i])
                 node.star_events = int(data["node_stars"][i])
                 node.scene_events = int(data["node_scene_events"][i])
-                node.dis = float(data["node_dis"][i])
+                node.nov = float(data["node_novelty"][i])
                 self._nodes[key] = node
                 scene = key[:-3]
                 self._scene_nodes[scene] = self._scene_nodes.get(scene, 0) + 1

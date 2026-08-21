@@ -250,20 +250,40 @@ def test_eval_mode_mints_nothing() -> None:
     print("PASS eval_mode_mints_nothing")
 
 
-def test_current_goal_reresolves_after_evict() -> None:
+def test_refs_survive_eviction() -> None:
+    """L-59: a bank ref names one picture for as long as it is banked.
+
+    The old bank handed out POSITIONAL indices and evicted by shifting,
+    so one eviction silently re-pointed EVERY reference above the drop
+    -- in the replay's stored goal_ref, in the hindsight mirror and in
+    the mission's bindings alike. run4 saturated its bank 43% of the way
+    through an hour, and every goal image served after that was a
+    coin-flip.
+    """
+
     goals = [make_goal((1000.0 * i + 1000.0, 0, 0), tick=i + 1)
              for i in range(4)]
     director = build(goals=goals, bank_capacity=4,
                      nodes=[{"key": 0, "position": (4000.0, 0.0, 0.0),
                              "scene": (16, 1), "score": 1.0}])
-    index, goal = director.choose_goal(0, gs((0, 0, 0)))
-    assert index == 3 and goal is goals[3]
-    # a fifth goal evicts index 0 and renumbers everything above it
-    director.bank.add(make_goal((9000, 0, 0), tick=9))
-    new_index, same_goal = director.current_goal(0)
-    assert same_goal is goals[3] and new_index == 2
-    assert director.bank.get(new_index) is goals[3]
-    print("PASS current_goal_reresolves_after_evict")
+    ref, goal = director.choose_goal(0, gs((0, 0, 0)))
+    assert goal is goals[3]
+    before = {r: director.bank.get(r) for r in director.bank.refs}
+    # a fifth goal evicts the OLDEST self-minted goal, in place
+    fresh = director.bank.add(make_goal((9000, 0, 0), tick=9))
+    for old_ref, old_goal in before.items():
+        now = director.bank.get(old_ref)
+        assert now is old_goal or now is None, \
+            "a live ref changed which picture it names"
+    assert sum(1 for g in before.values()
+               if director.bank.get(0) is g) <= 1
+    assert director.bank.get(0) is None, "the evicted ref must RETIRE"
+    assert director.bank.get(fresh) is not None and fresh not in before
+    # the leg's own assignment still resolves to the goal it was given
+    same_ref, same_goal = director.current_goal(0)
+    assert same_goal is goals[3] and same_ref == ref
+    assert director.bank.get(same_ref) is goals[3]
+    print("PASS refs_survive_eviction")
 
 
 def test_save_load_roundtrip() -> None:
@@ -330,6 +350,6 @@ if __name__ == "__main__":
     test_annotation_bonus()
     test_mint_plumbing()
     test_eval_mode_mints_nothing()
-    test_current_goal_reresolves_after_evict()
+    test_refs_survive_eviction()
     test_save_load_roundtrip()
     print("ALL PASS mind director")

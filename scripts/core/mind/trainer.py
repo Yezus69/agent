@@ -48,7 +48,7 @@ from mind.checkpoint import (latest_checkpoint, load_checkpoint,  # noqa: E402
 from mind.mission import Mission                                # noqa: E402
 from mind.config import MindConfig, economy_report              # noqa: E402
 from mind.obs import (ACTION_DIM, POLICY_HEAD_SIZES, VEC_GOAL,  # noqa: E402
-                      VEC_REWARD, goal_meta_hindsight)
+                      VEC_REWARD, goal_meta, goal_meta_hindsight)
 from rl.adapter import load_adapter                             # noqa: E402
 from rl.config import parse_set_args                            # noqa: E402
 from rl.goals import (Goal, GoalBank, GoalPotential,  # noqa: E402
@@ -60,6 +60,16 @@ from sm64rl.env.actions import FactoredAction                   # noqa: E402
 NEUTRAL = FactoredAction(stick_index=0, a=False, b=False, z=False,
                          start=False, c_index=0)
 _HEAD_OFFSETS = np.cumsum([0] + list(POLICY_HEAD_SIZES))[:-1]
+
+#: THE HEADS THE TEACHER ACTUALLY CHOOSES (L-60). `Teacher.controls`
+#: drives stick, A and B together whenever a directive is fresh; Z is
+#: FORCED to 0 by the act path under any steering and C is mask-pinned,
+#: so cloning those two heads off a "demonstration" teaches the student
+#: a constant the teacher never decided. Measured at HEAD 96fc95c across
+#: 77,147 teacher-steered rows: Z pressed 0.00% of the time, and the
+#: resulting policy pressed B on 0.07% of states at a single argmax on
+#: 100% of them, pinned within 18% of the hard unimix floor.
+TEACHER_HEADS = (0, 1, 2)
 
 
 def onehot_batch(indices: np.ndarray) -> np.ndarray:
@@ -139,7 +149,8 @@ def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
         goal_radius=cfg.goal_reached_radius,
         progress_weight=cfg.reward_goal_weight,
         step_cost=cfg.reward_step_cost, clip=cfg.reward_clip,
-        fraction=cfg.hindsight_fraction, seed=cfg.seed)
+        fraction=cfg.hindsight_fraction,
+        min_separation=cfg.goal_min_separation, seed=cfg.seed)
     return SimpleNamespace(
         cfg=cfg, device=device, rng=rng, adapter=adapter, wm=wm, ac=ac,
         opt_wm=opt_wm, opt_actor=opt_actor, opt_critic=opt_critic,
@@ -227,25 +238,41 @@ class Learner(threading.Thread):
                 "protected", np.zeros(cfg.batch_size, dtype=bool)))
             live = ~protected
             goal_images = np.zeros_like(batch["pixels"])
+            # L-71: a relabelled window's goal is assigned at its FIRST
+            # step, so its age rises exactly the way an acted goal's
+            # does (it was pinned to 0 in training and rose in the wild
+            # -- one of three channels that told the model which
+            # distribution it was in), and its SOURCE is not encoded.
+            hind = np.stack([goal_meta_hindsight(t)
+                             for t in range(cfg.batch_length)])
+            no_goal = goal_meta(False, "", 0)
             if live.any():
                 res = s.relabeler.relabel(
                     batch["envs"][live], batch["rows"][live],
                     batch["is_first"][live])
                 rewards[live] = res["reward"]
                 terminals[live] = res["terminal"]
-                hind = goal_meta_hindsight()
                 for j, b in enumerate(np.flatnonzero(live)):
                     row = int(res["goal_row"][j])
                     ref = int(res["goal_bank"][j])
                     if row >= 0:
                         goal_images[b] = batch["pixels"][b, row][None]
                         vec[b, :, VEC_GOAL] = hind
-                    elif 0 <= ref < len(s.bank):
+                    elif s.bank.get(ref) is not None:
                         goal_images[b] = s.bank.image(ref)[None]
+                    else:
+                        # No honest goal in this window (L-70): train the
+                        # NO-GOAL distribution, which is exactly what a
+                        # fresh boot with an empty bank looks like.
+                        vec[b, :, VEC_GOAL] = no_goal
             for b in np.flatnonzero(protected):
                 ref = int(batch["goal_ref"][b, 0])
-                if 0 <= ref < len(s.bank):
+                if s.bank.get(ref) is not None:
                     goal_images[b] = s.bank.image(ref)[None]
+                else:
+                    # A retired ref is a black frame (L-59); the vector
+                    # must not keep claiming a goal the model cannot see.
+                    vec[b, :, VEC_GOAL] = no_goal
             # the contract's reward channel must tell the story the
             # heads train on: relabelled windows carry relabelled
             # rewards in vec too (review finding — the observation said
@@ -280,61 +307,55 @@ class Learner(threading.Thread):
         torch.nn.utils.clip_grad_norm_(s.wm.parameters(), cfg.wm_clip)
         s.opt_wm.step()
 
-        ac_metrics = s.ac.train_step(s.wm, post, s.opt_actor, s.opt_critic,
-                                     cfg)
-        merged = {f"wm_{k}": round(float(v), 5) for k, v in wm_metrics.items()}
-        merged.update({f"ac_{k}": round(float(v), 5)
-                       for k, v in ac_metrics.items()})
-
         # BC prior on teacher rows (audit item 3's allowance): a small
-        # CE toward what Gemma's hands executed, on posterior feats
-        # (detached — only the actor moves). The critic and imagination
-        # remain the objective; this is a head start, not supervision.
+        # CE toward what Gemma's hands CHOSE, on posterior feats
+        # (detached — only the actor moves), masked to the heads she
+        # actually drove (L-60) and carried as a TERM OF THE ACTOR LOSS
+        # so one clip and one Adam step govern both objectives. The
+        # critic and imagination remain the objective; this is a head
+        # start, not supervision.
         half_life = max(1, int(getattr(cfg, "bc_half_life", 2000)))
         bc_weight = float(getattr(cfg, "bc_weight", 0.0)) \
             * 0.5 ** (self.steps_done / half_life)
         taught = batch["source"] == 2
+        bc = None
         if bc_weight > 1e-4 and taught.any():
-            import torch.nn.functional as F
             feats = torch.cat(
                 [post["deter"],
                  post["stoch"].reshape(post["deter"].shape[0], -1)], -1)
             mask = torch.from_numpy(taught.reshape(-1)).to(device)
-            logits = s.ac.actor(feats[mask])
-            actions = torch.from_numpy(
-                batch["action"].reshape(-1, 5).astype(np.int64)
-            ).to(device)[mask]
-            offset, bc_loss = 0, 0.0
-            for head, size in enumerate(POLICY_HEAD_SIZES):
-                bc_loss = bc_loss + F.cross_entropy(
-                    logits[:, offset:offset + size], actions[:, head])
-                offset += size
-            bc_loss = bc_weight * bc_loss
-            # The graduation signal: does the student's own policy pick
-            # the teacher's stick unprompted? The trainer anneals the
-            # override probability on this.
-            merged["bc_agreement"] = round(float(
-                (logits[:, :25].argmax(-1) == actions[:, 0])
-                .float().mean()), 4)
-            s.opt_actor.zero_grad(set_to_none=True)
-            bc_loss.backward()
-            torch.nn.utils.clip_grad_norm_(s.ac.actor.parameters(),
-                                           cfg.ac_clip)
-            s.opt_actor.step()
-            merged["bc_loss"] = round(float(bc_loss.detach()), 5)
-            merged["bc_rows"] = int(mask.sum())
-            merged["bc_weight_now"] = round(bc_weight, 5)
+            bc = {
+                "feats": feats[mask].detach(),
+                "actions": torch.from_numpy(
+                    batch["action"].reshape(-1, 5).astype(np.int64)
+                ).to(device)[mask],
+                "heads": TEACHER_HEADS,
+                "weight": bc_weight,
+            }
+
+        ac_metrics = s.ac.train_step(s.wm, post, s.opt_actor, s.opt_critic,
+                                     cfg, bc=bc)
+        merged = {f"wm_{k}": round(float(v), 5) for k, v in wm_metrics.items()}
+        merged.update({f"ac_{k}": round(float(v), 5)
+                       for k, v in ac_metrics.items()})
+        # The graduation signal (does the student pick the teacher's
+        # stick unprompted?) is measured inside the actor update.
+        for key in ("bc_loss", "bc_rows", "bc_weight_now", "bc_agreement"):
+            if f"ac_{key}" in merged:
+                merged[key] = merged.pop(f"ac_{key}")
         merged["train_steps"] = self.steps_done + 1
         self.metrics = merged
 
 
 class Trainer:
     def __init__(self, cfg: MindConfig, out: Path, fleet, adapter,
-                 resume: bool, log=print) -> None:
+                 resume: bool, log=print, resume_from: Path | None = None
+                 ) -> None:
         self.cfg = cfg
         self.out = out
         self.fleet = fleet
         self.log = log
+        self.resume_from = Path(resume_from) if resume_from else None
         self.device = pick_device(cfg.device)
         self.s = build_stack(cfg, self.device, out, eval_mode=False, log=log)
         if adapter is not None:
@@ -420,7 +441,24 @@ class Trainer:
                        prompts, self.out, log=self.log)
 
     def _resume(self) -> None:
+        """Restore the lineage. `--resume` reads THIS out-dir; `--from`
+        adopts another run's checkpoint and replay into this fresh one.
+
+        The second door exists because two laws collided and the lineage
+        lost: L-42 says out-dirs are fresh per run (a reused one poisons
+        film arithmetic), and continual learning says the agent's whole
+        state must carry across. Nine lineages, none resumed, longest 60
+        minutes -- "learns over time" is a claim about LIFETIME, and the
+        protocol guaranteed it never happened.
+        """
+
         target = latest_checkpoint(self.out)
+        replay_dir = None
+        if target is None and self.resume_from is not None:
+            target = latest_checkpoint(self.resume_from)
+            replay_dir = self.resume_from
+            if target is not None:
+                self.log(f"adopting lineage from {self.resume_from}")
         if target is None:
             self.log("resume requested but no checkpoint found; fresh start")
             return
@@ -434,11 +472,11 @@ class Trainer:
                 d, self.cfg.ring_capacity),
             director=self.s.director, replay=self.s.replay,
             novelty=self.s.novelty, scenes=self.s.scenes, rng=self.s.rng,
-            device=self.device, log=self.log)
+            device=self.device, goal_minter=self.s.goal_minter,
+            ring_minter=self.s.ring_minter, replay_dir=replay_dir,
+            log=self.log)
         if result["bank"] is not None:
-            self.s.bank.goals = result["bank"].goals
-            self.s.bank.pixels[:len(result["bank"].goals)] = \
-                result["bank"].pixels[:len(result["bank"].goals)]
+            self.s.bank.adopt(result["bank"])
             self.s.goal_minter.bank = self.s.bank
             self.s.director.bank = self.s.bank
             self.s.relabeler.bank = self.s.bank
@@ -449,6 +487,15 @@ class Trainer:
         self.boot_anchors = dict(result["boot_anchors"])
         if (target / "mission.json").exists():
             self._mission_ckpt = target / "mission.json"
+        if replay_dir is not None:
+            # An adopted lineage writes its own shards from here on: the
+            # cursors keep counting, the shard files start at 0 in the
+            # NEW dir, and the first flush persists everything the ring
+            # currently holds.
+            self.s.replay._shards = [0] * self.cfg.n_envs
+            self.s.replay._flushed = [
+                max(0, total - min(total, self.s.replay.capacity_per_env))
+                for total in self.s.replay._total]
         self._rebuild_relabeler_mirror()
 
     def _rebuild_relabeler_mirror(self) -> None:
@@ -664,9 +711,16 @@ class Trainer:
             self.s.relabeler.record(env, slot, record.state,
                                     record.goal_ref, record.base,
                                     record.terminated)
-            kind = {"counter": "counter", "death": "death",
-                    "scene_advance": "scene"}.get(record.reason)
-            if record.terminated and kind is not None:
+            # L-63: PROTECTION IS ABOUT THE EVENT, NOT THE TERMINAL.
+            # Only a FIRST-EVER scene entry terminates, so 35 of run4's
+            # 36 castle entries — the most valuable events in this
+            # program's history — were never protected, and the whole
+            # long-term memory of what worked held 36 deaths against
+            # exactly 1 scene entry.
+            kind = ("counter" if "counter" in record.components
+                    else "scene" if "scene" in record.components
+                    else "death" if "death" in record.components else None)
+            if kind is not None:
                 self.s.replay.protect(env, slot, kind=kind)
 
         if "counter" in record.components:
@@ -735,23 +789,39 @@ class Trainer:
                     with self.lock:      # bank writes vs learner reads
                         bank_index = self.s.bank.add(goal)
                     self.s.director.annotate_goal(bank_index, name)
+                # L-64: LANGUAGE MAY PROPOSE PROGRESS; IT CANNOT
+                # CERTIFY IT. At HEAD 96fc95c every one of the six
+                # milestone payments (+60 total, more than a star is
+                # worth) fired on a single token-set match with no
+                # scene, position or repetition check — all six
+                # outdoors, 659 seconds before the agent first entered
+                # the castle. A milestone now needs the SAME name
+                # confirmed at the SAME place, in the same scene,
+                # `mission_confirm_arrivals` separate times.
                 grounded = self.mission.ground(
                     name, record.state.position, record.state.scene,
-                    bank_index)
+                    bank_index,
+                    confirm=int(self.cfg.mission_confirm_arrivals),
+                    radius=2.0 * float(self.cfg.memory_cell))
                 leg_ending = (record.terminated or record.truncated
                               or self.leg_t[env] >=
                               self.cfg.episode_max_ticks)
                 if grounded is not None and grounded["first_arrival"] \
                         and not leg_ending:
-                    # the milestone: Gemma confirmed a named place for
-                    # the first time ever — pay it into THIS leg (a
-                    # bonus must never cross into the next leg's first
-                    # step at an unrelated position; review finding)
-                    self.agent.engines[env].external_bonus += float(
-                        self.cfg.mission_step_bonus)
+                    # the milestone: a named place the agent has now
+                    # stood at repeatedly, paid ONCE ever and decayed
+                    # 1/sqrt(k) so a whole plan's milestones cannot
+                    # out-earn one star (economy_report asserts it).
+                    # Paid into THIS leg (a bonus must never cross into
+                    # the next leg's first step at an unrelated
+                    # position; review finding).
+                    self.agent.engines[env].external_bonus += (
+                        float(self.cfg.mission_step_bonus)
+                        / max(1.0, float(len(self.mission.paid))) ** 0.5)
                 self.instruments.event(
                     "grounded", env=env, name=name,
                     step=(grounded or {}).get("step"),
+                    confirmations=(grounded or {}).get("confirmations", 0),
                     milestone=bool(grounded
                                    and grounded["first_arrival"]),
                     scene=list(record.scene))
@@ -785,6 +855,8 @@ class Trainer:
             "nodes": self.s.graph.node_count(),
             "scenes": self.s.scenes.scenes,
             "goals": len(self.s.bank),
+            "protected": self.s.replay.protected_size,
+            "hindsight": self.s.relabeler.report(),
             "ring": len(self.s.ring),
             **{k: v for k, v in self.counters.items()},
             **learner.metrics,
@@ -824,12 +896,21 @@ class Trainer:
             report = row["teacher"]
             teach = (f" tch={report['commands']}c/{report['arrivals']}a"
                      f"/{report['parse_fails']}pf")
+        # THE HORIZON, IN ITS OWN COLUMN (L-30 + L-61): gamma is a
+        # config constant and cont is a learned output, and nothing ever
+        # multiplied them — so a 33.3 s advertised horizon delivered as
+        # 1.4 s was invisible in every log this program has written.
+        horizon = learner.metrics.get("ac_horizon_decisions")
+        hz = f" hz={horizon:.0f}d" if horizon else ""
+        nov = learner.metrics.get("ac_novelty_mean")
+        nv = f" nov={nov:.3f}" if nov is not None else ""
         self.log(
             f"[mind] t={row['t']:.0f}s vec={row['vec_steps']} "
             f"fps={row['fps']} legs={row['legs']} stars={row['stars']} "
             f"deaths={row['deaths']} scenes={row['scene_entries']} "
             f"nodes={row['nodes']} goals={row['goals']} ring={row['ring']} "
-            f"replay={row['replay']} train={learner.steps_done}"
+            f"replay={row['replay']} prot={self.s.replay.protected_size} "
+            f"train={learner.steps_done}{hz}{nv}"
             f"{teach} ent={ent if ent else '-'}")
 
     def _checkpoint(self, learner: Learner, final: bool = False) -> None:
@@ -849,7 +930,8 @@ class Trainer:
                     bank=self.s.bank, ring=self.s.ring,
                     director=self.s.director, replay=self.s.replay,
                     novelty=self.s.novelty, scenes=self.s.scenes,
-                    rng=self.s.rng,
+                    rng=self.s.rng, goal_minter=self.s.goal_minter,
+                    ring_minter=self.s.ring_minter,
                     counters={**self.counters,
                               "train_steps": learner.steps_done},
                     boot_anchors=self.boot_anchors,
@@ -865,6 +947,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--minutes", type=float, default=30.0)
     parser.add_argument("--envs", type=int, default=None)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--from", dest="resume_from", default=None,
+                        help="adopt another run's checkpoint + replay "
+                             "into this fresh out-dir (one lineage, "
+                             "many out-dirs; L-42 stays honored)")
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--film", action="store_true")
     args, rest = parser.parse_known_args(argv)
@@ -895,7 +981,9 @@ def main(argv: list[str]) -> int:
         fleet = Sm64Fleet(out, cfg.n_envs, cfg.connect_timeout_s,
                           cfg.transport_watchdog_s, log=log)
         adapter = load_adapter(cfg.game)
-    trainer = Trainer(cfg, out, fleet, adapter, resume=args.resume, log=log)
+    trainer = Trainer(cfg, out, fleet, adapter,
+                      resume=args.resume or bool(args.resume_from), log=log,
+                      resume_from=args.resume_from)
     trainer.run(args.minutes)
     return 0
 

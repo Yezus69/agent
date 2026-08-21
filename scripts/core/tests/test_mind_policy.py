@@ -25,11 +25,12 @@ class FakeWM:
     action the actor_fn actually chose (canned imagination, no RSSM)."""
 
     def __init__(self, feat_dim: int, n: int, reward_fn,
-                 disagreement: float = 0.0) -> None:
+                 novelty: float = 0.0, cont: float = 1.0) -> None:
         self.feat_dim = int(feat_dim)
         self.n = int(n)
         self.reward_fn = reward_fn
-        self.disagreement = float(disagreement)
+        self.novelty = float(novelty)
+        self.cont = float(cont)
 
     def imagine(self, actor_fn, start_states, horizon: int) -> dict:
         del start_states
@@ -43,9 +44,8 @@ class FakeWM:
         return {"feats": feats,
                 "action": torch.stack(actions),
                 "reward": torch.stack(rewards),
-                "cont": torch.ones(horizon, self.n),
-                "disagreement": torch.full((horizon, self.n),
-                                           self.disagreement)}
+                "cont": torch.full((horizon, self.n), self.cont),
+                "novelty": torch.full((horizon, self.n), self.novelty)}
 
 
 def _small_cfg(**kwargs) -> MindConfig:
@@ -114,7 +114,7 @@ def test_metrics_log_all_five_heads() -> None:
     ac = ActorCritic(cfg, FEAT)
     wm = FakeWM(FEAT, 8,
                 lambda oh: oh[:, :25].argmax(-1).float() * 0.1,
-                disagreement=0.5)
+                novelty=0.5)
     opt_a, opt_c = _opts(ac)
     metrics = ac.train_step(wm, None, opt_a, opt_c, cfg)
     for name in ("stick", "A", "B", "Z", "C"):
@@ -122,10 +122,117 @@ def test_metrics_log_all_five_heads() -> None:
         assert key in metrics and np.isfinite(metrics[key]), key
     assert metrics["entropy_stick"] > 1.0        # uniform init ~ ln 25
     for key in ("return_mean", "value_mean", "return_scale", "actor_loss",
-                "critic_loss", "disagreement_mean"):
+                "critic_loss", "novelty_mean", "cont_mean",
+                "horizon_decisions"):
         assert key in metrics and np.isfinite(metrics[key]), key
-    assert abs(metrics["disagreement_mean"] - 0.5) < 1e-6
+    assert abs(metrics["novelty_mean"] - 0.5) < 1e-6
     print("PASS train_step logs entropies for all 5 heads + core metrics")
+
+
+def test_horizon_is_an_instrument() -> None:
+    """L-61's instrument: the discount the agent ACTUALLY plans on.
+
+    gamma is a config constant and cont is a learned output. Nothing in
+    this repo ever multiplied them, so an advertised 33.3 s horizon
+    delivered as 1.4 s (cont 0.9334 against a true episode-end rate of
+    0.048%) was invisible in every log the program has written, and a
+    star three minutes away was discounted by 6.0e-57.
+    """
+
+    torch.manual_seed(5)
+    cfg = _small_cfg()
+    ac = ActorCritic(cfg, FEAT)
+    opt_a, opt_c = _opts(ac)
+    honest = FakeWM(FEAT, 8, lambda oh: torch.zeros(oh.shape[0]), cont=1.0)
+    metrics = ac.train_step(honest, None, opt_a, opt_c, cfg)
+    assert abs(metrics["horizon_decisions"] - 1.0 / (1.0 - cfg.gamma)) < 1.0
+
+    forged = FakeWM(FEAT, 8, lambda oh: torch.zeros(oh.shape[0]),
+                    cont=0.9334)          # run4-final, measured
+    metrics = ac.train_step(forged, None, opt_a, opt_c, cfg)
+    assert 10.0 < metrics["horizon_decisions"] < 20.0, metrics
+    print(f"PASS the horizon is an instrument "
+          f"({metrics['horizon_decisions']:.1f} decisions at cont 0.9334)")
+
+
+def test_entropy_bonus_is_per_head() -> None:
+    """L-67: a 2-way button head must feel the same restoring force as
+    the 25-way stick. Summed raw, the stick's ~3.2 nats own the term and
+    a collapsed A/B/Z contributes nothing -- B and Z were measured
+    pinned within 18% of the hard unimix floor, single argmax on 100% of
+    states, entropy gradient 1.68e-06 against a clone's 5.97e-04.
+    """
+
+    import math
+    from mind.policy import _ENTROPY_NORM
+    from mind.obs import POLICY_HEAD_SIZES
+
+    for norm, size in zip(_ENTROPY_NORM, POLICY_HEAD_SIZES):
+        assert abs(norm * math.log(size) - 1.0) < 1e-9
+
+    # a fully collapsed A head must still move the actor loss
+    torch.manual_seed(6)
+    cfg = _small_cfg(ac_entropy=1.0)
+    ac = ActorCritic(cfg, FEAT)
+    with torch.no_grad():                      # drive A hard to one side
+        ac.actor[-1].bias[25] = -8.0
+        ac.actor[-1].bias[26] = 8.0
+    wm = FakeWM(FEAT, 16, lambda oh: torch.zeros(oh.shape[0]))
+    opt_a, opt_c = _opts(ac, lr=5e-3)
+    probe = torch.ones(1, FEAT)
+    before = float(ac.policy_probs(probe)["A"][0, 0])
+    for _ in range(150):
+        ac.train_step(wm, None, opt_a, opt_c, cfg)
+    after = float(ac.policy_probs(probe)["A"][0, 0])
+    # a head starting at p=0.005 (the unimix floor's neighbourhood)
+    # recovers all the way to its own maximum-entropy point
+    assert after > 4.0 * before, (before, after)
+    assert abs(after - 0.5) < 0.15, after
+    print(f"PASS the entropy bonus reaches a collapsed head "
+          f"(p(A=0) {before:.4f} -> {after:.4f})")
+
+
+def test_teacher_clone_is_masked_to_the_heads_it_drove() -> None:
+    """L-60: cloning a head the teacher never chose teaches a constant.
+
+    A row is tagged 'taught' because its STICK was overridden; Z is
+    FORCED to 0 by the act path under any steering and C is mask-pinned.
+    Measured at HEAD over 77,147 teacher-steered rows: Z pressed 0.00%,
+    B 0.01%, and the student's resulting policy pressed B on 0.07% of
+    states at a single argmax on 100% of them.
+    """
+
+    rows = 32
+    actions = torch.zeros(rows, 5, dtype=torch.long)
+    actions[:, 0] = 11        # the teacher's stick
+    actions[:, 3] = 0         # Z: FORCED by the act path, never chosen
+
+    def run(heads):
+        torch.manual_seed(7)
+        cfg = _small_cfg(ac_entropy=0.0)
+        ac = ActorCritic(cfg, FEAT)
+        wm = FakeWM(FEAT, 8, lambda oh: torch.zeros(oh.shape[0]))
+        opt_a, opt_c = _opts(ac, lr=5e-3)
+        bc = {"feats": torch.ones(rows, FEAT), "actions": actions,
+              "heads": heads, "weight": 1.0}
+        for _ in range(40):
+            metrics = ac.train_step(wm, None, opt_a, opt_c, cfg, bc=bc)
+        probe = torch.ones(1, FEAT)
+        probs = ac.policy_probs(probe)
+        return (float(probs["stick"][0, 11]), float(probs["Z"][0, 0]),
+                metrics)
+
+    stick_all, z_all, _ = run((0, 1, 2, 3, 4))     # what HEAD used to do
+    stick_masked, z_masked, metrics = run((0, 1, 2))
+
+    assert stick_masked > 0.5, stick_masked        # the clone still lands
+    assert z_all > 0.97, z_all                     # the old way COLLAPSES Z
+    assert abs(z_masked - 0.5) < 0.02, z_masked    # the new way leaves it
+    assert metrics["bc_rows"] == rows and metrics["bc_loss"] > 0.0
+    assert 0.0 <= metrics["bc_agreement"] <= 1.0
+    print(f"PASS the clone is masked to the driven heads "
+          f"(stick -> {stick_masked:.3f}; Z {z_all:.3f} cloned vs "
+          f"{z_masked:.3f} masked)")
 
 
 def test_learning_direction_on_canned_reward() -> None:
@@ -180,6 +287,9 @@ if __name__ == "__main__":
     test_scale_floors_at_one_on_constant_returns()
     test_masked_c_forces_index_zero()
     test_metrics_log_all_five_heads()
+    test_horizon_is_an_instrument()
+    test_entropy_bonus_is_per_head()
+    test_teacher_clone_is_masked_to_the_heads_it_drove()
     test_learning_direction_on_canned_reward()
     test_slow_critic_moves_toward_online()
     print("ALL PASS mind policy")

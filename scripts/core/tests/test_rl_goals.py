@@ -71,25 +71,52 @@ def test_goal_rejects_anything_that_is_not_an_image() -> None:
 
 
 def test_goal_bank_round_trip_and_eviction() -> None:
+    """L-59: a REF names one picture for as long as it is banked.
+
+    The bank used to hand out positional indices and evict by shifting
+    the list, so ONE eviction re-pointed every reference above the drop:
+    replay's stored goal_ref, the hindsight mirror's, and the mission's
+    bindings alike. run4 saturated its bank 43% of the way through an
+    hour, and every goal image served after that was a coin flip.
+    """
+
     bank = GoalBank(SIZE, capacity=3)
-    for index in range(3):
-        assert bank.add(_goal(index * 100.0)) == index
-    assert len(bank) == 3
+    refs = [bank.add(_goal(index * 100.0)) for index in range(3)]
+    assert refs == [0, 1, 2] and len(bank) == 3
+    pictures = {ref: np.array(bank.image(ref)) for ref in refs}
     # Full: the oldest NON-reasoner goal goes, because a proposed goal is
     # scarcer than one the agent minted for itself.
-    bank.goals[1] = Goal(pixels=bank.image(1), position=(100.0, 0.0, 0.0),
+    bank.goals[1] = Goal(pixels=bank.image(refs[1]),
+                         position=(100.0, 0.0, 0.0),
                          scene=(16, 1), source="reasoner")
-    bank.add(_goal(999.0))
+    fresh = bank.add(_goal(999.0))
     assert len(bank) == 3
     assert any(g.source == "reasoner" for g in bank.goals), \
         "eviction threw away the reasoner's goal first"
+    assert fresh not in refs, "a retired ref was handed out again"
+    retired = [r for r in refs if bank.get(r) is None]
+    assert len(retired) == 1, "exactly one ref should have been retired"
+    for ref in refs:
+        if ref in retired:
+            assert not bank.image(ref).any(), \
+                "a retired ref must serve BLACK, never another place"
+            continue
+        assert np.array_equal(bank.image(ref), pictures[ref]), \
+            "a live ref changed which picture it names"
 
     with tempfile.TemporaryDirectory() as directory:
         bank.save(Path(directory))
         restored = GoalBank.load(Path(directory))
     assert restored is not None and len(restored) == len(bank)
     assert restored.goals[0].position == bank.goals[0].position
-    assert np.array_equal(restored.image(0), bank.image(0))
+    for ref in refs + [fresh]:
+        here, there = bank.get(ref), restored.get(ref)
+        assert (here is None) == (there is None), ref
+        if here is not None:
+            assert here.position == there.position
+            assert np.array_equal(bank.image(ref), restored.image(ref))
+    assert restored.add(_goal(1.0)) > fresh, \
+        "a reloaded bank must not re-issue refs it has already spent"
 
 
 def test_potential_falls_back_to_euclidean_without_a_metric() -> None:
@@ -141,10 +168,57 @@ def test_hindsight_picks_a_goal_the_window_actually_reached() -> None:
         "a hindsight goal must come from the BACK of the window, or most of "
         "the window is not 'before' it and the shaping term shapes nothing")
     assert bool(answer["relabelled"][0]) is True
-    assert bool(answer["terminal"][0, goal_row]), \
-        "the step the goal was taken from IS the step it is reached at"
-    assert answer["terminal"][0].sum() == 1, "arrival is paid once"
     assert float(answer["reward"][0, goal_row]) > 9.0, "no arrival bonus"
+    assert int(answer["terminal"][0].sum()) == 0, (
+        "L-61: hindsight FORGED a termination. A goal drawn from a "
+        "window's own future is reached in 100% of relabelled windows by "
+        "construction; calling that arrival terminal taught the "
+        "continuation head an episode-end rate of 1.25% against a true "
+        "0.048%, and since the imagination discount is gamma * cont, an "
+        "advertised 33.3 s horizon was delivered as 1.4 s")
+
+
+def test_hindsight_goals_are_at_act_time_distance() -> None:
+    """L-70: train on the distribution you deploy on.
+
+    Measured at HEAD 96fc95c: hindsight goals sat a median 715 world
+    units away with 26-32% ALREADY INSIDE the arrival radius at t=0,
+    while acted goals sat a median 5,871 away -- 8x apart. The
+    goal-image mechanism had never been trained on a goal further off
+    than the agent's own next few seconds, and it reached 5 of 1,127
+    acted goals (0 of 30 ring goals, at anchors it had stood on).
+    """
+
+    relabeler = _relabeler(min_separation=400.0)
+    length = 16
+    for slot in range(length):
+        relabeler.record(0, slot, _state(slot * 200.0), base_reward=-0.002)
+    rows = np.arange(length, dtype=np.int64)[None, :]
+    is_first = np.zeros((1, length), dtype=bool)
+    is_first[0, 0] = True
+    for _ in range(25):
+        answer = relabeler.relabel(np.array([0]), rows, is_first)
+        row = int(answer["goal_row"][0])
+        assert row >= 0
+        assert row * 200.0 >= 400.0, (
+            f"drew a goal {row * 200.0} units away: the director refuses "
+            f"a goal it is standing on (L-58) and the relabeler must too")
+
+    # A window that never leaves the arrival radius has NO honest goal:
+    # relabelling it would be an arrival farm with the agent standing
+    # still. No goal beats a free one.
+    hover = _relabeler(min_separation=400.0)
+    for slot in range(length):
+        hover.record(1, slot, _state(slot * 2.0), base_reward=-0.002)
+    answer = hover.relabel(np.array([1]), rows, is_first)
+    assert int(answer["goal_row"][0]) == -1
+    assert int(answer["goal_bank"][0]) == -1
+    assert not bool(answer["relabelled"][0])
+    assert abs(float(answer["reward"][0].sum()) + 0.002 * length) < 1e-4, (
+        "a goalless window must still carry exactly what the environment "
+        "paid it")
+    assert hover.report()["skipped"] == 1
+    print("PASS hindsight goals sit at act-time distance (L-70)")
 
 
 def test_a_loop_is_worth_exactly_the_step_cost() -> None:

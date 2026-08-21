@@ -8,10 +8,22 @@ no savestates, no minting, no VLM.
 
     .venv/Scripts/python.exe scripts/core/mind/run_eval.py \
         --out runs/mind/eval-<tag> --checkpoint runs/mind/<run> \
-        [--envs 4 --ticks 3000 --seed 21 --mock --video]
+        [--envs 4 --ticks 3000 --seed 21 --repeats 3 --mock --video]
 
 --checkpoint accepts a run dir (its ckpt/LATEST is used) or a specific
 ckpt/<tag> dir. The out dir must be fresh (L-42).
+
+REPLICATES (L-68). `--repeats R` runs the sealed protocol R times at
+seeds seed, seed+1000, ... each with its OWN FRESH FLEET (a second
+sealed run on a console already mid-game is not a fresh boot), writes
+each into `<out>/rep{k}/eval.json`, and pools them into
+`<out>/eval.json` with bootstrap CIs and a Wilson interval on the
+second-scene rate. Films are written for the first repeat only. READ
+THE HEADLINE -- scene entries, stars, envs_with_second_scene -- not
+the displacement: it re-anchors at every scene change and the castle
+interior is smaller than the grounds, so it PUNISHES the mission
+(measured: the one env that ever entered scored 7,964 against an
+outdoor sibling's 12,353).
 """
 
 from __future__ import annotations
@@ -32,7 +44,7 @@ import torch                                                     # noqa: E402
 from mind.agent_loop import MindAgent                            # noqa: E402
 from mind.checkpoint import latest_checkpoint, load_checkpoint   # noqa: E402
 from mind.config import MindConfig                               # noqa: E402
-from mind.evaluate import evaluate                               # noqa: E402
+from mind.evaluate import evaluate, pool_reports                 # noqa: E402
 from mind.trainer import build_stack, pick_device                # noqa: E402
 from rl.config import parse_set_args                             # noqa: E402
 from rl.goals import GoalBank                                    # noqa: E402
@@ -65,6 +77,11 @@ def main(argv: list[str]) -> int:
     # with Gemma steering, so checkpoints are comparable on the whole
     # agent. The student-alone exam remains available without the flag.
     parser.add_argument("--teacher", action="store_true")
+    # L-68: REPLICATES OR IT IS NOT A MEASUREMENT. Every repeat is a
+    # separate sealed protocol at its own seed with its own fresh fleet;
+    # the pooled report carries the error bars that four unreplicated
+    # envs never could.
+    parser.add_argument("--repeats", type=int, default=None)
     args, rest = parser.parse_known_args(argv)
     overrides = parse_set_args(rest)
 
@@ -76,6 +93,8 @@ def main(argv: list[str]) -> int:
     envs = args.envs if args.envs is not None else cfg.eval_envs
     ticks = args.ticks if args.ticks is not None else cfg.eval_ticks
     seed = args.seed if args.seed is not None else cfg.eval_seed
+    repeats = max(1, int(args.repeats if args.repeats is not None
+                         else cfg.eval_repeats))
     cfg = cfg.replace(n_envs=envs)
 
     out = Path(args.out)
@@ -99,30 +118,37 @@ def main(argv: list[str]) -> int:
         director=stack.director, replay=stack.replay, novelty=stack.novelty,
         scenes=stack.scenes, rng=stack.rng, device=device, log=log)
     if result["bank"] is not None:
-        stack.bank.goals = result["bank"].goals
-        stack.bank.pixels[:len(result["bank"].goals)] = \
-            result["bank"].pixels[:len(result["bank"].goals)]
+        stack.bank.adopt(result["bank"])
         stack.director.bank = stack.bank
     stack.wm.eval()
     stack.ac.eval()
     torch.manual_seed(seed)
 
-    if args.mock or cfg.game == "mock":
-        from mind.mockworld import MockAdapter, MockFleet
-        fleet = MockFleet(cfg.n_envs, seed=seed, obs=cfg.obs_size)
+    mock = bool(args.mock or cfg.game == "mock")
+
+    def new_fleet(rep_seed: int):
+        """A fresh fleet per repeat: the protocol says FRESH BOOT, and
+        a second sealed run on a console already mid-game is not one."""
+
+        if mock:
+            from mind.mockworld import MockFleet
+            return MockFleet(cfg.n_envs, seed=rep_seed, obs=cfg.obs_size)
+        from mind.fleet import Sm64Fleet
+        return Sm64Fleet(out, cfg.n_envs, cfg.connect_timeout_s,
+                         cfg.transport_watchdog_s, log=log)
+
+    if mock:
+        from mind.mockworld import MockAdapter
         adapter = MockAdapter()
     else:
-        from mind.fleet import Sm64Fleet
         from rl.adapter import load_adapter
-        fleet = Sm64Fleet(out, cfg.n_envs, cfg.connect_timeout_s,
-                          cfg.transport_watchdog_s, log=log)
         adapter = load_adapter(cfg.game)
 
     agent = MindAgent(cfg, stack.wm, stack.ac, stack.graph, stack.director,
                       adapter, device, stack.novelty, stack.scenes,
                       stack.potential, managed=False)
     teacher = None
-    if args.teacher and not (args.mock or cfg.game == "mock"):
+    if args.teacher and not mock:
         from mind.teacher import Teacher
         prompts = cfg.teacher_prompts or str(
             REPO / "scripts" / "core" / "ge" / "prompts" / "sm64-agent.json")
@@ -167,18 +193,35 @@ def main(argv: list[str]) -> int:
         mission.load(target / "mission.json")
     stack.director.mission = mission
     stack.director.value_fn = agent.goal_values
+    label = ("FULL-SYSTEM (teacher steering)" if teacher is not None
+             else "student-alone")
+    reports = []
     try:
-        report = evaluate(cfg, agent, adapter, fleet, out, ticks=ticks,
-                          seed=seed, log=log, film=args.video,
-                          checkpoint=("FULL-SYSTEM (teacher steering)"
-                                      if teacher is not None
-                                      else "student-alone"))
+        for rep in range(repeats):
+            rep_seed = seed + 1000 * rep
+            rep_out = out if repeats == 1 else out / f"rep{rep:02d}"
+            fleet = new_fleet(rep_seed)
+            try:
+                for env in range(cfg.n_envs):
+                    agent.reset_env(env)
+                torch.manual_seed(rep_seed)
+                reports.append(evaluate(
+                    cfg, agent, adapter, fleet, rep_out, ticks=ticks,
+                    seed=rep_seed, log=log,
+                    film=args.video and rep == 0, checkpoint=label))
+            finally:
+                fleet.close()
     finally:
-        fleet.close()
         if teacher is not None:
             log(f"teacher exam stats: {teacher.report()}")
             teacher.stop()
-    log(f"eval done: {json.dumps(report.get('aggregate', report), sort_keys=True, default=str)}")
+    pooled = pool_reports(reports, seed) if repeats > 1 else reports[0]
+    if repeats > 1:
+        (out / "eval.json").write_text(
+            json.dumps(pooled, indent=1, sort_keys=True), encoding="ascii")
+    log("eval done: " + json.dumps(
+        pooled.get("headline", pooled.get("aggregate", {})),
+        sort_keys=True, default=str))
     return 0
 
 

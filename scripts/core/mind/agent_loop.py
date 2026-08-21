@@ -16,9 +16,9 @@ Per decision:
   4. rotate the goal through the Director (reached / hold expired),
   5. build the contract observation (pixels, goal image, vec),
   6. advance the recurrent belief (RSSM posterior) and sample actions,
-  7. measure the world model's disagreement on the taken action and
-     bank it into the place graph at the next step (the map remembers
-     where the model is uncertain — frontier food).
+  7. measure the world model's NOVELTY (normalized RND error) on the
+     taken action and bank it into the place graph at the next step (the
+     map remembers where the model is surprised — frontier food).
 
 The trainer manages legs (savestate restores) itself (`managed=True`);
 the evaluator runs unmanaged: when the environment ends an episode
@@ -92,7 +92,7 @@ class MindAgent:
                                    dtype=np.uint8)
         self._prev_action: list[np.ndarray | None] = [None] * n
         self._prev_state: list[GameState | None] = [None] * n
-        self._pending_disagreement: list[float | None] = [None] * n
+        self._pending_novelty: list[float | None] = [None] * n
         self._burst: list[tuple[int, int]] = [(0, 0)] * n   # (stick, left)
         self._rngs = [np.random.default_rng(cfg.seed * 577 + i)
                       for i in range(n)]
@@ -113,7 +113,7 @@ class MindAgent:
             self.rssm[key][env:env + 1] = fresh[key]
         self._prev_action[env] = None
         self._prev_state[env] = None
-        self._pending_disagreement[env] = None
+        self._pending_novelty[env] = None
         self._burst[env] = (0, 0)        # a teleport ends any launched burst
         self._is_first[env] = True
         self._pending_restart[env] = False
@@ -163,7 +163,7 @@ class MindAgent:
         # 2. memory: observe, then retrieve
         self.graph.observe(env, self._prev_state[env], state, died,
                            int(components.get("counter", 0.0) > 0.0),
-                           self._pending_disagreement[env], self.tick)
+                           self._pending_novelty[env], self.tick)
         memory = self.graph.features(env, state)
 
         # 3. goal rotation (reached once per goal, or hold expired)
@@ -255,12 +255,12 @@ class MindAgent:
 
         # curiosity is banked for the EXECUTED action, not the sampled
         # hypothetical (review finding: teacher-driven envs were mapping
-        # disagreement for actions that never happened)
+        # novelty for actions that never happened)
         with torch.no_grad():
             executed = torch.from_numpy(
                 onehot_action(idx)[None]).to(self.device)
-            self._pending_disagreement[env] = float(
-                self.wm.disagreement(feats, executed).reshape(-1)[0])
+            self._pending_novelty[env] = float(
+                self.wm.novelty(feats, executed).reshape(-1)[0])
 
         action = indices_to_action(idx, allow_c=cfg.mind_allow_c)
 

@@ -220,7 +220,8 @@ def test_schema() -> None:
     assert len(report["rows"]) == 2
     row_keys = {"env", "reached_world", "decisions", "restarts",
                 "max_displacement", "path_length", "scenes_visited",
-                "stars", "deaths", "nodes", "revisit_ratio"}
+                "stars", "deaths", "nodes", "revisit_ratio",
+                "scene_entries", "first_scene_displacement"}
     for row in report["rows"]:
         assert set(row) == row_keys
     agg = report["aggregate"]
@@ -228,7 +229,8 @@ def test_schema() -> None:
         "median_max_displacement", "iqr_max_displacement",
         "median_path_length", "iqr_path_length", "median_nodes",
         "iqr_nodes", "stars_total", "deaths_total", "scenes_total",
-        "ci90_median_max_displacement"}
+        "scene_entries_total", "envs_with_second_scene",
+        "ci90_second_scene_rate", "ci90_median_max_displacement"}
     ci = agg["ci90_median_max_displacement"]
     assert isinstance(ci, list) and len(ci) == 2 and ci[0] <= ci[1]
     proto = report["protocol"]

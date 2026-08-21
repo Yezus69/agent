@@ -34,10 +34,11 @@ measurement behind each:
     every write path is inert (the sealed fresh-boot protocol forbids
     curriculum writes) and `choose_goal` alone still answers.
 
-GoalBank indices RENUMBER on evict (GoalBank.add shifts the list), so
-nothing here stores a bare index as truth: goals are tracked by an
-identity key (tick, source, rounded position) and re-resolved through
-`bank.get` before any stored index is used (`current_goal`).
+GoalBank REFS are stable for as long as a goal is banked and are
+RETIRED (never reused) on eviction (L-59, structural since 2026-08-21),
+so a stored ref either names the picture it always named or resolves to
+None. Annotations are still keyed by goal IDENTITY (tick, source,
+rounded position), because a label belongs to the place, not the slot.
 """
 
 from __future__ import annotations
@@ -223,13 +224,14 @@ class Director:
             self._current.pop(env, None)
             return -1, None
         reach = 4.0 * float(self.cfg.memory_cell)
+        banked = self.bank.refs_by_slot()
         best_by_index: dict[int, float] = {}
         for node in self.graph.frontier(int(self.cfg.frontier_top),
                                         self.scenes):
             scene = tuple(int(v) for v in node["scene"])
             position = tuple(float(v) for v in node["position"])
-            nearest, nearest_d = -1, float("inf")
-            for index, goal in enumerate(self.bank.goals):
+            nearest, nearest_d, nearest_goal = -1, float("inf"), None
+            for ref, goal in banked:
                 if tuple(goal.scene) != scene:
                     continue
                 if len(goal.position) != len(position):
@@ -238,11 +240,11 @@ class Director:
                     continue
                 gap = distance(goal.position, position)
                 if gap < nearest_d:
-                    nearest, nearest_d = index, gap
+                    nearest, nearest_d, nearest_goal = ref, gap, goal
             if nearest < 0 or nearest_d > reach:
                 continue
             score = float(node["score"]) \
-                + self.annotation_bonus(self.bank.goals[nearest])
+                + self.annotation_bonus(nearest_goal)
             if score > best_by_index.get(nearest, float("-inf")):
                 best_by_index[nearest] = score
         if best_by_index:
@@ -252,7 +254,7 @@ class Director:
             # the top-6 cut and could never rescue a candidate).
             for idx in best_by_index:
                 best_by_index[idx] += self._mission_bonus(
-                    self.bank.goals[idx])
+                    self.bank.get(idx))
             ranked = sorted(best_by_index.items(),
                             key=lambda kv: -kv[1])[:6]
             scores = np.array([s for _, s in ranked], dtype=np.float64)
@@ -282,7 +284,7 @@ class Director:
                 [0.0 if self._pre_satisfied(state, goal)
                  else (1.0 + 2.0 * (self._mission_bonus(goal) > 0.0))
                  / math.sqrt(max(1, self.scenes.counts.get(
-                     tuple(goal.scene), 0))) for goal in self.bank.goals],
+                     tuple(goal.scene), 0))) for _ref, goal in banked],
                 dtype=np.float64)
             if weights.sum() <= 0.0:
                 # Every banked picture is under the agent's feet: no goal
@@ -290,8 +292,12 @@ class Director:
                 self._current.pop(env, None)
                 return -1, None
             weights /= weights.sum()
-            index = int(self.rng.choice(len(self.bank.goals), p=weights))
-        goal = self.bank.goals[index]
+            index = int(banked[int(self.rng.choice(len(banked),
+                                                   p=weights))][0])
+        goal = self.bank.get(index)
+        if goal is None:
+            self._current.pop(env, None)
+            return -1, None
         self._assign(env, index, goal)
         return index, goal
 
@@ -356,24 +362,15 @@ class Director:
                               "source": goal.source, "annotated": annotated}
 
     def current_goal(self, env: int) -> tuple[int, Goal | None]:
-        """The env's live assignment, index RE-RESOLVED by identity.
-
-        The bank renumbers on evict, so the stored index is a hint, not
-        truth: it is checked against the goal's identity key via
-        bank.get and re-searched when stale. (-1, goal) means the goal
-        was evicted from the bank but the leg still chases its picture.
-        """
+        """The env's live assignment: (ref, Goal), or (-1, goal) once the
+        ref has been retired (the leg still chases the picture it was
+        given; the bank simply no longer serves it)."""
 
         current = self._current.get(int(env))
         if current is None:
             return -1, None
-        banked = self.bank.get(current["index"])
-        if banked is not None and self._goal_key(banked) == current["key"]:
+        if self.bank.get(current["index"]) is not None:
             return current["index"], current["goal"]
-        for index, goal in enumerate(self.bank.goals):
-            if self._goal_key(goal) == current["key"]:
-                current["index"] = index
-                return index, current["goal"]
         return -1, current["goal"]
 
     def maybe_switch_goal(self, env: int, state: GameState, reached: bool,

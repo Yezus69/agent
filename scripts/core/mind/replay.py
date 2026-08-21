@@ -19,7 +19,13 @@ it has ever seen within half an hour, and the reward head trains on a
 signal that is almost everywhere zero. protect() copies the window
 around an event into a separate reservoir, stratified by
 (event kind, level) so one hazard's deaths cannot evict the only star
-window, reservoir-sampled per stratum so the cap is unbiased over time.
+window, reservoir-sampled per stratum so the cap is unbiased over time,
+and DRAWN per stratum (L-63, 2026-08-21): a flat draw over windows gave
+run4's single scene-entry window 1/37 of the protected mass against 36
+deaths, so the rarest and most valuable data in the buffer was served
+least. Draws are uniform over KINDS present, then over that kind's
+strata, then within -- a star window and a death window are worth the
+same number of gradient steps.
 Protected windows are served WITHOUT hindsight relabelling (stored
 rewards kept, envs/rows returned as -1 sentinels, `protected` flag set):
 the relabeler's mirror does not cover the reservoir, and a wrong relabel
@@ -268,6 +274,28 @@ class SequenceReplay:
             index -= len(windows)
         raise IndexError("protected index out of range")
 
+    def _draw_protected(self, rng: np.random.Generator) -> dict:
+        """One protected window, STRATIFIED (L-63).
+
+        Uniform over event kinds that hold anything, then over that
+        kind's (kind, level) strata, then within. A stratified reservoir
+        that is sampled flat is not stratified: the cap protects the
+        rare window from eviction and the draw then never serves it.
+        """
+
+        by_kind: dict[int, list] = {}
+        for key in sorted(self._strata):
+            windows = self._strata[key]["windows"]
+            if windows:
+                by_kind.setdefault(key[0], []).append(windows)
+        kinds = sorted(by_kind)
+        if not kinds:
+            raise IndexError("protected reservoir is empty")
+        kind = kinds[int(rng.integers(0, len(kinds)))]
+        strata = by_kind[kind]
+        windows = strata[int(rng.integers(0, len(strata)))]
+        return windows[int(rng.integers(0, len(windows)))]
+
     @property
     def protected_size(self) -> int:
         return sum(len(s["windows"]) for s in self._strata.values())
@@ -323,8 +351,7 @@ class SequenceReplay:
             protected = prot_ok and (
                 not eligible or float(rng.random()) < self.protected_fraction)
             if protected:
-                window = self._protected_at(
-                    int(rng.integers(0, self.protected_size)))
+                window = self._draw_protected(rng)
                 for name in _ROW_FIELDS:
                     out[name][b] = window[name][tail]
                 out["protected"][b] = True

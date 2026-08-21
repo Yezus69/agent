@@ -94,16 +94,23 @@ class Mission:
         return len(self.steps)
 
     # -- grounding (the agent's own lived confirmations) ------------------
-    def ground(self, name: str, position, scene, bank_index: int) -> dict | None:
+    def ground(self, name: str, position, scene, bank_index: int,
+               confirm: int = 1, radius: float = 400.0) -> dict | None:
         """Bind a named arrival to the best-matching step.
 
-        -> {"step": index, "first_arrival": bool} or None. Match = token
-        overlap between the arrival's name and a step's text. Bindings
-        are (position, scene, bank goal index at bind time, name); the
-        director re-resolves bank indices by identity. `first_arrival`
-        is True exactly once per step EVER — the milestone the reward
-        loop pays (a semantic event the game itself never announces,
-        inferred from the interaction; unfarmable by construction).
+        -> {"step", "first_arrival", "confirmations"} or None. Match =
+        token overlap between the arrival's name and a step's text.
+        Bindings are (position, scene, bank ref at bind time, name).
+
+        L-64 -- LANGUAGE MAY PROPOSE PROGRESS; IT CANNOT CERTIFY IT.
+        `first_arrival` (the milestone the reward loop pays) now needs
+        the same name confirmed `confirm` times within `radius` of each
+        other IN ONE SCENE. At HEAD 96fc95c a single utterance paid, and
+        all six payments of run4 fired outdoors on a token match, 659
+        seconds before the agent first entered the castle, while
+        reported_step reached 9 ("Collect the Star") with 0 stars.
+        Repetition at one place is the cheapest evidence that a name
+        describes somewhere the agent actually keeps arriving.
         """
 
         arrival_tokens = _tokens(name)
@@ -116,22 +123,39 @@ class Mission:
                 best, best_overlap = step, overlap
         if best is None:
             return None
+        here = [float(v) for v in position]
         best["bindings"].append({
             "name": str(name)[:60],
-            "position": [float(v) for v in position],
+            "position": here,
             "scene": [int(v) for v in scene],
             "bank_index": int(bank_index),
         })
         del best["bindings"][:-8]          # newest 8 per step
         best["arrivals"] += 1
+        # THE CORROBORATION (L-64): how many times this same name has
+        # been confirmed at THIS place, in THIS scene. The binding just
+        # appended counts as one.
+        scene_key = [int(v) for v in scene]
+        confirmations = 0
+        for entry in best["bindings"]:
+            if entry["scene"] != scene_key:
+                continue
+            if not (arrival_tokens & _tokens(entry["name"])):
+                continue
+            gap = sum((float(a) - float(b)) ** 2
+                      for a, b in zip(entry["position"], here)) ** 0.5
+            if gap <= float(radius):
+                confirmations += 1
         # The milestone is once per NAMED PLACE ever (the paid registry
         # persists through checkpoints and replans): unfarmable, and a
         # rephrased plan can neither re-earn nor forfeit it.
-        first = all(not (arrival_tokens & set(entry))
-                    for entry in self.paid)
+        first = (confirmations >= max(1, int(confirm))
+                 and all(not (arrival_tokens & set(entry))
+                         for entry in self.paid))
         if first:
             self.paid.append(sorted(arrival_tokens))
-        return {"step": int(best["index"]), "first_arrival": first}
+        return {"step": int(best["index"]), "first_arrival": first,
+                "confirmations": confirmations}
 
     def observe_step_report(self, step: int) -> None:
         """The driver's own STEP: n claim — advisory, monotone."""

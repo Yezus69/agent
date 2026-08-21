@@ -151,6 +151,38 @@ def test_protected_sampling_flag_and_stored_rewards() -> None:
     print("PASS protected sampling: flag, sentinels, stored rewards kept")
 
 
+def test_protected_draw_is_stratified() -> None:
+    """L-63: a stratified reservoir that is SAMPLED FLAT is not stratified.
+
+    run4's whole long-term memory held 37 windows: 36 deaths and exactly
+    one scene entry -- the most valuable event in this program's history
+    -- and a flat draw served it 1/37 of the protected mass. Draws are
+    uniform over event KINDS present, then over that kind's strata, then
+    within, so a star window and a death window are worth the same
+    number of gradient steps.
+    """
+
+    rep = SequenceReplay(1, 512, SIZE, VDIM, protected_capacity=512,
+                         seed=1, protected_window=4,
+                         protected_fraction=1.0)
+    for a in range(400):
+        rep.add(0, **_row(a))
+    for slot in range(20, 56):                 # 36 deaths, like run4
+        rep.protect(0, slot, kind="death")
+    rep.protect(0, 100, kind="scene")          # and one scene entry
+    assert rep.protected_size == 37
+
+    rng = np.random.default_rng(0)
+    kinds = [int(k) for k in
+             rep.sample(600, 4, rng)["event_kind"]]
+    scenes = kinds.count(EVENT_SCENE) / len(kinds)
+    assert 0.35 < scenes < 0.65, (
+        f"the single scene window got {scenes:.1%} of the protected draws; "
+        f"a flat draw over 37 windows would give it 2.7%")
+    print(f"PASS protected draws are stratified "
+          f"(1 scene window vs 36 deaths -> {scenes:.0%} of draws)")
+
+
 def test_event_kind_inference() -> None:
     rep = SequenceReplay(1, 32, SIZE, VDIM, protected_capacity=24, seed=2,
                          protected_window=4)
@@ -268,6 +300,7 @@ if __name__ == "__main__":
     test_sample_excludes_unwritten_slots()
     test_protected_stratification_and_cap()
     test_protected_sampling_flag_and_stored_rewards()
+    test_protected_draw_is_stratified()
     test_event_kind_inference()
     test_flush_load_roundtrip_exact()
     test_deterministic_sampling_under_seeded_rng()

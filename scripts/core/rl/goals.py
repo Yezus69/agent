@@ -116,11 +116,21 @@ class Goal:
 
 
 class GoalBank:
-    """Goal images addressable by index, with their ring-2 states beside.
+    """Goal images addressable by a STABLE REFERENCE, states beside.
 
     The pixel array is kept CONTIGUOUS and separate so the learner can be
     handed it whole, as images and nothing else. The states live in a
     parallel list that never leaves this module's side of the boundary.
+
+    L-59, PAID FOR AND NOW STRUCTURAL (2026-08-21). This bank used to
+    hand out POSITIONAL indices and evict by shifting the list, so every
+    reference above the dropped slot silently started naming a different
+    picture the moment the bank saturated (run4 saturated 43% of the way
+    through an hour, and every stored goal_ref in replay, in the
+    hindsight mirror and in the mission's bindings had been aliasing
+    since). References are now monotone REF ids that never change
+    meaning: eviction reuses one slot in place and RETIRES that slot's
+    ref, so a stale reference resolves to None instead of to a lie.
 
     A bank saves and loads, which is how goals ride with a checkpoint
     into a ring-1 claim run: at claim time a goal image is pixels-derived
@@ -128,7 +138,8 @@ class GoalBank:
     telemetry anywhere in that path.
     """
 
-    __slots__ = ("obs_size", "capacity", "pixels", "goals")
+    __slots__ = ("obs_size", "capacity", "pixels", "goals", "refs",
+                 "_slot_of", "_next_ref")
 
     def __init__(self, obs_size: int, capacity: int = 512) -> None:
         self.obs_size = int(obs_size)
@@ -136,47 +147,104 @@ class GoalBank:
         self.pixels = np.zeros(
             (self.capacity, self.obs_size, self.obs_size, 3), dtype=np.uint8)
         self.goals: list[Goal] = []
+        self.refs: list[int] = []            # slot -> ref (parallel)
+        self._slot_of: dict[int, int] = {}   # ref -> slot
+        self._next_ref = 0
 
     def __len__(self) -> int:
         return len(self.goals)
 
     def add(self, goal: Goal) -> int:
+        """File a goal; -> its REF (stable for as long as it is banked)."""
+
         if goal.pixels.shape[0] != self.obs_size:
             raise ValueError(
                 f"goal image is {goal.pixels.shape[0]}px, bank is "
                 f"{self.obs_size}px")
-        if len(self.goals) >= self.capacity:
-            # FIFO on the oldest goal the agent MINTED FOR ITSELF. A goal
+        if len(self.goals) < self.capacity:
+            slot = len(self.goals)
+            self.goals.append(goal)
+            self.refs.append(-1)
+        else:
+            # Evict the oldest goal the agent MINTED FOR ITSELF. A goal
             # somebody proposed, or one replayed out of a corpus, is
             # scarce: the minter emits hundreds per hour and will
             # otherwise evict every seeded goal in the bank within about
             # an hour of a long run -- measured 2026-08-12, 215 minted in
             # 31 minutes against a 512 bank holding 96 replayed goals
             # that were the run's only objectives ahead of experience.
-            drop = next((i for i, g in enumerate(self.goals)
-                         if g.source not in _SCARCE_GOAL_SOURCES), 0)
-            self.goals.pop(drop)
-            self.pixels[drop:len(self.goals)] = \
-                self.pixels[drop + 1:len(self.goals) + 1]
-        index = len(self.goals)
-        self.pixels[index] = goal.pixels
-        self.goals.append(goal)
-        return index
+            slot, oldest = -1, None
+            for i, banked in enumerate(self.goals):
+                if banked.source in _SCARCE_GOAL_SOURCES:
+                    continue
+                if oldest is None or int(banked.tick) < oldest:
+                    slot, oldest = i, int(banked.tick)
+            if slot < 0:                     # every slot is scarce
+                slot = 0
+            self._slot_of.pop(self.refs[slot], None)
+            self.goals[slot] = goal
+        ref = self._next_ref
+        self._next_ref += 1
+        self.refs[slot] = ref
+        self._slot_of[ref] = slot
+        self.pixels[slot] = goal.pixels
+        return ref
 
-    def get(self, index: int) -> Goal | None:
-        if 0 <= index < len(self.goals):
-            return self.goals[index]
-        return None
+    def slot_of(self, ref: int) -> int:
+        """-> the pixel row `ref` lives in, or -1 once it is retired."""
 
-    def image(self, index: int) -> np.ndarray:
-        return self.pixels[int(index)]
+        return int(self._slot_of.get(int(ref), -1))
+
+    def get(self, ref: int) -> Goal | None:
+        slot = self.slot_of(ref)
+        return self.goals[slot] if slot >= 0 else None
+
+    def image(self, ref: int) -> np.ndarray:
+        """The goal's picture, or a black frame once its ref is retired.
+
+        Black is the contract's "no goal" image, so a stale reference
+        degrades to no-goal instead of to somebody else's place.
+        """
+
+        slot = self.slot_of(ref)
+        if slot < 0:
+            return np.zeros((self.obs_size, self.obs_size, 3),
+                            dtype=np.uint8)
+        return self.pixels[slot]
+
+    def refs_by_slot(self):
+        """(ref, goal) for every banked goal, in slot order."""
+
+        return list(zip(self.refs, self.goals))
+
+    def adopt(self, other: "GoalBank") -> None:
+        """Take another bank's contents WHOLE, refs included.
+
+        A loader builds a detached bank; the live stack has one already
+        wired into the director, the minter and the relabeler. Copying
+        only goals+pixels (what the trainer and the evaluator used to
+        do) would leave the refs behind, and every stored goal_ref in
+        replay would then name a picture at random.
+        """
+
+        count = len(other.goals)
+        if count > self.capacity:
+            raise ValueError(f"bank of {count} into capacity {self.capacity}")
+        self.goals = list(other.goals)
+        self.refs = list(other.refs)
+        self.pixels[:count] = other.pixels[:count]
+        self._slot_of = {int(ref): slot
+                         for slot, ref in enumerate(self.refs)}
+        self._next_ref = max([self._next_ref]
+                             + [int(r) + 1 for r in self.refs])
 
     def positions(self) -> np.ndarray:
         return np.array([g.position for g in self.goals], dtype=np.float64) \
             if self.goals else np.zeros((0, 0))
 
     def by_source(self, source: str) -> list[int]:
-        return [i for i, g in enumerate(self.goals) if g.source == source]
+        return [ref for ref, g in zip(self.refs, self.goals)
+                if g.source == source]
 
     def save(self, directory: Path) -> Path:
         directory = Path(directory)
@@ -184,8 +252,10 @@ class GoalBank:
         np.savez_compressed(directory / "goals.npz",
                             pixels=self.pixels[:len(self.goals)])
         (directory / "goals.jsonl").write_text(
-            "".join(json.dumps(g.meta(), sort_keys=True) + "\n"
-                    for g in self.goals), encoding="ascii")
+            "".join(json.dumps({**g.meta(), "ref": int(ref)},
+                               sort_keys=True) + "\n"
+                    for ref, g in zip(self.refs, self.goals)),
+            encoding="ascii")
         return directory
 
     @classmethod
@@ -202,12 +272,22 @@ class GoalBank:
         for row, line in zip(pixels, index.read_text(
                 encoding="ascii").splitlines()):
             meta = json.loads(line)
+            slot = len(bank.goals)
             bank.add(Goal(pixels=np.asarray(row, dtype=np.uint8),
                           position=tuple(float(v) for v in meta["position"]),
                           scene=tuple(int(v) for v in meta["scene"]),
                           source=str(meta["source"]),
                           label=str(meta.get("label", "")),
                           tick=int(meta.get("tick", 0))))
+            # REFS ARE AGENT STATE: a resumed run's stored goal_refs (in
+            # replay, in the hindsight mirror, in the mission bindings)
+            # must keep naming the same picture across the checkpoint.
+            ref = meta.get("ref")
+            if ref is not None:
+                bank._slot_of.pop(bank.refs[slot], None)
+                bank.refs[slot] = int(ref)
+                bank._slot_of[int(ref)] = slot
+                bank._next_ref = max(bank._next_ref, int(ref) + 1)
         return bank
 
 
@@ -306,13 +386,14 @@ class HindsightRelabeler:
     __slots__ = ("n_envs", "capacity", "channels", "position", "scene",
                  "valid", "goal_ref", "base", "terminated", "potential",
                  "spec", "bank", "fraction", "rng", "relabels", "calls",
-                 "_scene_ids", "_scene_next")
+                 "skipped", "_scene_ids", "_scene_next")
 
     def __init__(self, n_envs: int, capacity: int, channels: int,
                  potential: GoalPotential, bank: GoalBank,
                  goal_bonus: float = 10.0, goal_radius: float = 150.0,
                  progress_weight: float = 1.0, step_cost: float = 0.002,
                  clip: float = 20.0, fraction: float = 0.8,
+                 min_separation: float = 400.0,
                  seed: int = 0) -> None:
         self.n_envs = int(n_envs)
         self.capacity = int(capacity)
@@ -339,11 +420,22 @@ class HindsightRelabeler:
                      "goal_radius": float(goal_radius),
                      "progress_weight": float(progress_weight),
                      "step_cost": float(step_cost),
-                     "clip": float(clip)}
+                     "clip": float(clip),
+                     # L-58 MIRRORED INTO HINDSIGHT (L-70): the director
+                     # refuses a goal it is standing on; the relabeler
+                     # did not, and drew from the window's own back half
+                     # -- median 715 world units against a median 5,871
+                     # at act time, with 26-32% already inside the
+                     # arrival radius at t=0. The goal channel was
+                     # trained on one distribution and deployed on
+                     # another 8x apart.
+                     "min_separation": max(float(min_separation),
+                                           2.0 * float(goal_radius))}
         self.fraction = float(fraction)
         self.rng = np.random.default_rng(seed)
         self.relabels = 0
         self.calls = 0
+        self.skipped = 0
         # Opaque scene tuples <-> dense ids, so the mirror can be a plain
         # integer array. Growing, never typed.
         self._scene_ids: dict[tuple, int] = {}
@@ -388,7 +480,8 @@ class HindsightRelabeler:
 
     # -- reading ----------------------------------------------------------
     def _reward_series(self, positions, scene_ids, goal_position, goal_scene,
-                       is_first, base=None, terminated=None) -> tuple:
+                       is_first, base=None, terminated=None,
+                       goal_terminal: bool = False) -> tuple:
         """Per-step reward and terminal for one window against one goal.
 
         Starts from what the environment ALREADY PAID minus its goal
@@ -430,7 +523,20 @@ class HindsightRelabeler:
         if near.size:
             first = int(near[0])
             reward[first] += self.spec["goal_bonus"]
-            terminal[first] = True
+            # L-61, THE MOST EXPENSIVE DEFECT THIS PROGRAM HAS MEASURED
+            # (2026-08-21). Hindsight relabels what the agent was TRYING
+            # to do; it may not invent what HAPPENED to it. A goal drawn
+            # from a window's own future is reached in 100% of relabelled
+            # windows BY CONSTRUCTION, so marking that arrival terminal
+            # taught the continuation head an episode-end rate of 1.25%
+            # against a true 0.048% -- 138x miscalibrated, upweighted a
+            # further 10x by cont_weight. Since the imagination discount
+            # is gamma * cont, an advertised 33.3 s horizon was delivered
+            # as 1.4 s and a star three minutes away was discounted by
+            # 6.0e-57. Arrival is a REWARD; only the environment ends an
+            # episode.
+            if goal_terminal:
+                terminal[first] = True
         clip = self.spec["clip"]
         return np.clip(reward, -clip, clip), terminal
 
@@ -442,10 +548,12 @@ class HindsightRelabeler:
         ring, `is_first` is [B, T]. Returns, for each sequence:
 
           goal_row   index inside the window whose frame IS the goal, or
-                     -1 when the stored goal is kept
-          goal_bank  bank index when goal_row is -1, else -1
+                     -1 when the stored goal is kept (or none is honest)
+          goal_bank  bank REF when goal_row is -1, else -1
           reward     [B, T] recomputed for whichever goal was chosen
-          terminal   [B, T] true where the goal is first reached
+          terminal   [B, T] the ENVIRONMENT'S OWN terminals, untouched --
+                     hindsight relabels what the agent was trying to do,
+                     never what happened to it (L-61)
           relabelled [B] bool
 
         The learner gathers the goal PIXELS itself: for goal_row >= 0 it
@@ -474,24 +582,38 @@ class HindsightRelabeler:
             # the goal and the shaping term has something to shape.
             use_hindsight = self.rng.random() < self.fraction
             stored = int(self.goal_ref[env, slots[0]])
-            if not use_hindsight and self.bank.get(stored) is not None:
-                goal = self.bank.get(stored)
+            banked = self.bank.get(stored)
+            if not use_hindsight and banked is not None:
                 goal_bank[b] = stored
-                goal_position = np.asarray(goal.position, dtype=np.float32)
-                goal_scene = goal.scene
+                goal_position = np.asarray(banked.position, dtype=np.float32)
+                goal_scene = banked.scene
             else:
-                candidates = np.flatnonzero(valid[max(1, length // 2):]) \
-                    + max(1, length // 2)
-                if candidates.size == 0:
-                    candidates = np.flatnonzero(valid)
-                    if candidates.size == 0:
+                pick = self._draw_hindsight(positions, scene_ids, valid,
+                                            length)
+                if pick < 0:
+                    # Every state this window reached is under the
+                    # agent's own feet: no goal beats a free one
+                    # (L-25 / L-58 / L-70). The window still trains --
+                    # on the no-goal distribution, which is exactly
+                    # what a fresh boot with an empty bank looks like.
+                    self.skipped += 1
+                    if banked is not None:
+                        goal_bank[b] = stored
+                        goal_position = np.asarray(banked.position,
+                                                   dtype=np.float32)
+                        goal_scene = banked.scene
+                    else:
+                        reward[b] = np.clip(
+                            self.base[env, slots], -self.spec["clip"],
+                            self.spec["clip"])
+                        terminal[b] = self.terminated[env, slots]
                         continue
-                pick = int(candidates[self.rng.integers(0, candidates.size)])
-                goal_row[b] = pick
-                relabelled[b] = True
-                self.relabels += 1
-                goal_position = positions[pick]
-                goal_scene = self.scene_tuple(int(scene_ids[pick]))
+                else:
+                    goal_row[b] = pick
+                    relabelled[b] = True
+                    self.relabels += 1
+                    goal_position = positions[pick]
+                    goal_scene = self.scene_tuple(int(scene_ids[pick]))
             reward[b], terminal[b] = self._reward_series(
                 positions, scene_ids, goal_position, goal_scene, is_first[b],
                 base=self.base[env, slots],
@@ -500,8 +622,48 @@ class HindsightRelabeler:
                 "reward": reward, "terminal": terminal,
                 "relabelled": relabelled}
 
+    def _draw_hindsight(self, positions, scene_ids, valid,
+                        length: int) -> int:
+        """A hindsight goal at ACT-TIME DISTANCE, or -1 (L-70).
+
+        Candidates are states this window actually reached, in the
+        window's OWN starting scene (a cross-scene Euclidean gap is not
+        a statement about anything, so such a goal can never be
+        approached OR arrived at), from the back half so most of the
+        window is genuinely "before" the goal, and at least
+        `min_separation` of real walking away from where the window
+        started. With nothing that far, the FARTHEST candidate is taken
+        provided it is outside the arrival radius; otherwise there is no
+        honest goal in this window at all.
+        """
+
+        live = np.flatnonzero(valid)
+        if live.size == 0:
+            return -1
+        start = int(live[0])
+        origin = positions[start]
+        origin_scene = int(scene_ids[start])
+        half = max(1, length // 2)
+        same = valid & (scene_ids == origin_scene)
+        pool = np.flatnonzero(same)
+        pool = pool[pool >= half]
+        if pool.size == 0:
+            pool = np.flatnonzero(same)
+            pool = pool[pool > start]
+        if pool.size == 0:
+            return -1
+        gaps = np.linalg.norm(positions[pool] - origin[None, :], axis=1)
+        far = pool[gaps >= self.spec["min_separation"]]
+        if far.size:
+            return int(far[self.rng.integers(0, far.size)])
+        best = int(np.argmax(gaps))
+        if float(gaps[best]) <= self.spec["goal_radius"]:
+            return -1
+        return int(pool[best])
+
     def report(self) -> dict:
         return {"calls": self.calls, "relabels": self.relabels,
+                "skipped": self.skipped,
                 "fraction": self.fraction,
                 "learned_metric": bool(self.potential.learned),
                 "bank": len(self.bank),

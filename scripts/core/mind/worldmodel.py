@@ -18,11 +18,45 @@ program has already paid for:
   * FREE BITS + KL BALANCE -- without a floor the posterior collapses
     into the prior early and the model stops reading its observations;
     without the dyn/rep split the prior chases a moving posterior.
-  * ENSEMBLE DISAGREEMENT (Plan2Explore) -- purposeful exploration is an
-    audit mandate, but L-25/L-49 price every farmable currency: the
-    disagreement bonus therefore exists ONLY inside imagine() and never
-    enters env reward or replay. The ensemble trains on STOP-GRAD
-    features, so curiosity cannot warp the representation it measures.
+  * ACTION-CONDITIONED OUTCOME HEADS (L-62, 2026-08-21) -- reward and
+    continuation are predicted from (latent_t, action_t) and trained
+    against step t+1's outcome. Two diseases die at once. (a) THE LABEL
+    LEAK: the observation vector carries the reward that just arrived,
+    so a head reading feats_t and predicting reward_t was reading its
+    own training label off an input channel (measured at HEAD 96fc95c:
+    exact identity on 100% of 155,508 stored rows, and ~90% of the
+    model's death signal rode on two scalars that do not exist in
+    imagination). (b) PLAN-TIME AVAILABILITY: the actor must ask "what
+    does THIS action cost me", and the only features that exist at plan
+    time are the current latent and the candidate action.
+  * VEC RECONSTRUCTION (L-56, in force) -- the posterior drops what
+    recon does not price. The 65-dim self-knowledge block (executed
+    action, reward, events, goal meta, place memory) measured 0.02-0.16
+    linear-probe separability in the latent against 0.64-0.88 in the
+    encoder embedding: the policy could not see anything the agent knew
+    about itself. It is now a reconstruction TARGET, so KL cannot
+    discard it for free.
+  * RND NOVELTY, NOT ENSEMBLE DISAGREEMENT (L-66) -- four MLPs trained
+    on identical inputs, identical targets and identical loss are
+    ALEATORIC by construction; measured disagreement 4.4e-05 against a
+    0.002 step cost (1:455), with a 4-head hard ceiling of 0.0234. RND's
+    target network is frozen and random, so its error is EPISTEMIC by
+    construction and falls only where the agent has actually been. The
+    bonus is normalized by its own running statistics and lives ONLY
+    inside imagine() (L-25/L-49: never a farmable env currency).
+  * LAYER NORM EVERYWHERE (conv stacks, MLP trunks, the recurrent
+    output) -- DreamerV3 attributes its cross-domain robustness to
+    exactly this, and none of it was present here.
+  * A WEIGHTED HEAD IS A MISCALIBRATED HEAD, AND cont IS THE DISCOUNT
+    (L-72). L-55 upweights terminal rows 10x so the rare event is worth
+    fitting -- correct for LEARNING, and exactly wrong for USE: weighted
+    logistic regression minimizes at odds_trained = odds_true / w, so a
+    10x weight shortens the agent's planning horizon by ~10x on the
+    death probability. cont is not an ordinary head; it IS the discount
+    (gamma * cont). The weighting stays and the LOGIT IS CORRECTED BY
+    log(w) wherever the probability is consumed (`cont_prob`, and so
+    imagine()); the raw logits remain the training signal, so the
+    separation a probe measures is untouched.
   * PER-STEP WEIGHTS -- L-42: telemetry-invalid or settle steps arrive
     with weight 0 and are masked out of every loss term, never trained
     on; the golden test proves a weight-0 step's reward cannot move the
@@ -35,6 +69,8 @@ the latent -- and therefore imagination -- is goal-conditioned for free.
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -45,6 +81,9 @@ UNIMIX = 0.01          # uniform mixture weight on every categorical
 EMBED_DIM = 1024       # encoder output width (pinned by the contract)
 VEC_HIDDEN = 128       # vec branch width (pinned by the contract)
 TWOHOT_BINS = 255
+RND_DIM = 128          # width of the frozen random projection
+RND_EMA = 0.01         # running-statistics rate for the novelty bonus
+RND_CLIP = 5.0         # bonus ceiling, in standard deviations
 
 
 def symlog_t(x: torch.Tensor) -> torch.Tensor:
@@ -100,11 +139,18 @@ class TwoHot:
 
 
 class _MLP(nn.Module):
-    """Linear -> SiLU -> Linear; the contract's 'MLP' everywhere here."""
+    """Linear -> LayerNorm -> SiLU -> Linear: the contract's 'MLP'.
+
+    The LayerNorm is not decoration. DreamerV3 credits normalization on
+    every trunk for its cross-domain robustness, and this stack had none
+    of it while its reward loss sat flat (1.998 -> 1.685 over an hour)
+    under a recon term owning 97.7% of the shared gradient.
+    """
 
     def __init__(self, inp: int, hidden: int, out: int) -> None:
         super().__init__()
-        self.net = nn.Sequential(nn.Linear(inp, hidden), nn.SiLU(),
+        self.net = nn.Sequential(nn.Linear(inp, hidden),
+                                 nn.LayerNorm(hidden), nn.SiLU(),
                                  nn.Linear(hidden, out))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -112,7 +158,7 @@ class _MLP(nn.Module):
 
 
 class WorldModel(nn.Module):
-    """RSSM world model + reward/cont heads + Plan2Explore ensemble.
+    """RSSM world model + action-conditioned outcome heads + RND.
 
     Everything is float32. All randomness draws from torch's global RNG
     (the trainer seeds it); numpy never enters this module.
@@ -137,13 +183,15 @@ class WorldModel(nn.Module):
         # -- encoder: (pixels 3ch + goal 3ch) stacked -> 6ch conv stack;
         #    normalization (/127.5 - 1) happens INSIDE embed().
         self.enc_conv = nn.Sequential(
-            nn.Conv2d(6, d, 4, 2, 1), nn.SiLU(),
-            nn.Conv2d(d, 2 * d, 4, 2, 1), nn.SiLU(),
-            nn.Conv2d(2 * d, 4 * d, 4, 2, 1), nn.SiLU(),
-            nn.Conv2d(4 * d, 8 * d, 4, 2, 1), nn.SiLU())
+            nn.Conv2d(6, d, 4, 2, 1), nn.GroupNorm(1, d), nn.SiLU(),
+            nn.Conv2d(d, 2 * d, 4, 2, 1), nn.GroupNorm(1, 2 * d), nn.SiLU(),
+            nn.Conv2d(2 * d, 4 * d, 4, 2, 1), nn.GroupNorm(1, 4 * d),
+            nn.SiLU(),
+            nn.Conv2d(4 * d, 8 * d, 4, 2, 1), nn.GroupNorm(1, 8 * d),
+            nn.SiLU())
         conv_flat = 8 * d * self._spatial * self._spatial
         self.enc_vec = nn.Sequential(nn.Linear(VEC_DIM, VEC_HIDDEN),
-                                     nn.SiLU())
+                                     nn.LayerNorm(VEC_HIDDEN), nn.SiLU())
         self.enc_out = nn.Sequential(
             nn.Linear(conv_flat + VEC_HIDDEN, EMBED_DIM),
             nn.LayerNorm(EMBED_DIM))
@@ -152,24 +200,43 @@ class WorldModel(nn.Module):
         self.gru_in = nn.Sequential(
             nn.Linear(stoch_flat + ACTION_DIM, units), nn.SiLU())
         self.gru = nn.GRUCell(units, self._deter_dim)
+        self.deter_norm = nn.LayerNorm(self._deter_dim)
         self.prior_mlp = _MLP(self._deter_dim, units, stoch_flat)
         self.post_mlp = _MLP(self._deter_dim + EMBED_DIM, units, stoch_flat)
 
         # -- heads on feats = [deter, stoch_flat].
         self.dec_in = nn.Linear(self.feat_dim, conv_flat)
         self.dec_conv = nn.Sequential(
-            nn.ConvTranspose2d(8 * d, 4 * d, 4, 2, 1), nn.SiLU(),
-            nn.ConvTranspose2d(4 * d, 2 * d, 4, 2, 1), nn.SiLU(),
-            nn.ConvTranspose2d(2 * d, d, 4, 2, 1), nn.SiLU(),
+            nn.ConvTranspose2d(8 * d, 4 * d, 4, 2, 1),
+            nn.GroupNorm(1, 4 * d), nn.SiLU(),
+            nn.ConvTranspose2d(4 * d, 2 * d, 4, 2, 1),
+            nn.GroupNorm(1, 2 * d), nn.SiLU(),
+            nn.ConvTranspose2d(2 * d, d, 4, 2, 1), nn.GroupNorm(1, d),
+            nn.SiLU(),
             nn.ConvTranspose2d(d, 3, 4, 2, 1))
-        self.reward_head = _MLP(self.feat_dim, units, TWOHOT_BINS)
-        self.cont_head = _MLP(self.feat_dim, units, 1)
+        # OUTCOME HEADS read (latent, action) and speak about the NEXT
+        # step -- the only features that exist at plan time (L-62).
+        self.reward_head = _MLP(self.feat_dim + ACTION_DIM, units,
+                                TWOHOT_BINS)
+        self.cont_head = _MLP(self.feat_dim + ACTION_DIM, units, 1)
+        # L-72: the exact inverse of the terminal upweighting, applied
+        # to the LOGIT wherever a probability is consumed.
+        self._cont_bias = math.log(
+            1.0 + float(getattr(cfg, "wm_cont_terminal_weight", 9.0)))
+        # The latent must PAY for the agent's self-knowledge (L-56).
+        self.vec_head = _MLP(self.feat_dim, units, VEC_DIM)
         self.twohot = TwoHot()
 
-        # -- dynamics ensemble: [feats, action] -> next stoch logits.
-        self.ensemble = nn.ModuleList(
-            _MLP(self.feat_dim + ACTION_DIM, units, stoch_flat)
-            for _ in range(int(cfg.wm_ensemble)))
+        # -- RND: a frozen random projection of (latent, action) and a
+        #    predictor chasing it. The error is high where the pair is
+        #    new and falls only with real visitation.
+        self.rnd_target = _MLP(self.feat_dim + ACTION_DIM, units, RND_DIM)
+        for param in self.rnd_target.parameters():
+            param.requires_grad_(False)
+        self.rnd_pred = _MLP(self.feat_dim + ACTION_DIM, units, RND_DIM)
+        self.register_buffer("_rnd_mean", torch.zeros(()))
+        self.register_buffer("_rnd_var", torch.ones(()))
+        self.register_buffer("_rnd_inited", torch.zeros(()))
 
     # ------------------------------------------------------------------
     # state plumbing
@@ -239,7 +306,7 @@ class WorldModel(nn.Module):
 
         x = self.gru_in(torch.cat([stoch.reshape(stoch.shape[0], -1),
                                    action], -1))
-        deter = self.gru(x, deter)
+        deter = self.deter_norm(self.gru(x, deter))
         return self.prior_mlp(deter), deter
 
     def _obs_step(self, state: dict, prev_action: torch.Tensor,
@@ -331,26 +398,60 @@ class WorldModel(nn.Module):
         target = (batch["pixels"].float() / 127.5 - 1.0).permute(0, 1, 4, 2, 3)
         recon_loss = ((recon - target) ** 2).sum((-3, -2, -1))
 
-        # Magnitude-weighted CE: the rows that carry the mission (a star,
-        # a death, a scene entry) are 1-in-1e2..1e5; an unweighted head
-        # fits the zero-reward marginal and treats them as noise
-        # (measured 2026-08-18: constant ~0 predictions, corr 0.08 after
-        # 1k updates). Weighting each row by 1 + 2|symlog r| makes rare
-        # magnitudes worth fitting while leaving the dense rows' scale
-        # intact (mean weight ~1 on ordinary batches).
-        rew_logits = self.reward_head(feats)
-        rew_target = self.twohot.encode(rewards.float())
-        rew_weight = 1.0 + 2.0 * symlog_t(rewards.float()).abs()
-        reward_loss = rew_weight * -(rew_target
-                                     * torch.log_softmax(rew_logits, -1)
-                                     ).sum(-1)
+        # SELF-KNOWLEDGE IS A RECONSTRUCTION TARGET (L-56). Without a
+        # term that prices it, the only thing the latent must carry is
+        # pixels, and KL drops the rest: measured 0.02-0.16 probe
+        # separability in the latent for death / place memory / goal /
+        # previous action against 0.64-0.88 in the embedding. The policy
+        # reads the LATENT, so this is the channel that decides whether
+        # the agent can see anything it knows about itself.
+        vec_target = batch["vec"].float()
+        vec_loss = ((self.vec_head(feats) - vec_target) ** 2).sum(-1)
 
-        # Same imbalance, same cure: a terminal row is the one the
-        # continuation head exists for.
-        cont_logits = self.cont_head(feats).squeeze(-1)
-        cont_weight = 1.0 + 9.0 * terminals.float()
-        cont_loss = cont_weight * F.binary_cross_entropy_with_logits(
-            cont_logits, 1.0 - terminals.float(), reduction="none")
+        # THE OUTCOME HEADS (L-62): (latent_t, action_t) -> step t+1.
+        # Row t stores the action CHOSEN at obs t; the reward and the
+        # terminal it causes arrive at row t+1. Predicting t from t is
+        # what let the head read its own label off vec[36] (exact
+        # identity on 100% of stored rows) and what made imagination
+        # fiction: imagine() never calls embed(), so the two scalars
+        # carrying ~90% of the death signal did not exist at plan time.
+        # A window seam (row t+1 begins a new episode) is not a
+        # transition and pays nothing.
+        head_in = torch.cat([feats, action], -1)
+        reward_scale = float(getattr(self.cfg, "wm_reward_scale", 1.0))
+        cont_scale = float(getattr(self.cfg, "wm_cont_scale", 1.0))
+        if t > 1:
+            r_next = rewards.float()[:, 1:]
+            term_next = terminals.float()[:, 1:]
+            w_out = (w[:, :-1] * w[:, 1:]
+                     * (1.0 - is_first[:, 1:].float()))
+            out_denom = w_out.sum().clamp(min=1.0)
+            out_in = head_in[:, :-1]
+            # Magnitude-weighted CE: the rows that carry the mission (a
+            # star, a death, a scene entry) are 1-in-1e2..1e5; an
+            # unweighted head fits the zero-reward marginal and treats
+            # them as noise (measured 2026-08-18: constant ~0
+            # predictions, corr 0.08 after 1k updates).
+            rew_target = self.twohot.encode(r_next)
+            rew_weight = 1.0 + 2.0 * symlog_t(r_next).abs()
+            reward_loss = rew_weight * -(
+                rew_target
+                * torch.log_softmax(self.reward_head(out_in), -1)).sum(-1)
+            # Same imbalance, same cure: a terminal row is the one the
+            # continuation head exists for.
+            cont_weight = 1.0 + float(getattr(
+                self.cfg, "wm_cont_terminal_weight", 9.0)) * term_next
+            cont_loss = cont_weight * F.binary_cross_entropy_with_logits(
+                self.cont_head(out_in).squeeze(-1), 1.0 - term_next,
+                reduction="none")
+            outcome_loss = ((reward_scale * reward_loss
+                             + cont_scale * cont_loss)
+                            * w_out).sum() / out_denom
+        else:
+            zero = torch.zeros_like(w[:, :0])
+            reward_loss = cont_loss = w_out = zero
+            out_denom = torch.ones((), device=device)
+            outcome_loss = torch.zeros((), device=device)
 
         # KL balance with per-step free bits (clamp == max(free, kl):
         # zero gradient inside the floor, which is the point).
@@ -360,51 +461,63 @@ class WorldModel(nn.Module):
         kl_loss = (float(self.cfg.wm_kl_dyn_scale) * l_dyn
                    + float(self.cfg.wm_kl_rep_scale) * l_rep)
 
-        # Head scales: the recon term is a SUM over 3*S*S pixels (~1e2)
-        # while reward/cont are single CE terms, and the events that
-        # matter (a star, a death) are 1-in-1e3..1e5 rows. Unscaled, the
-        # gradient budget starves exactly the heads the mission is about
-        # (measured 2026-08-18: reward-head death separation 0.01 after
-        # 1.5k updates; the Dreamer lineage's own remedy is head scales).
-        reward_scale = float(getattr(self.cfg, "wm_reward_scale", 1.0))
-        cont_scale = float(getattr(self.cfg, "wm_cont_scale", 1.0))
-        step_loss = (recon_loss + reward_scale * reward_loss
-                     + cont_scale * cont_loss + kl_loss)
-        model_loss = (step_loss * w).sum() / denom
+        # HEAD SCALES, the whole reason they exist: recon is a SUM over
+        # 3*S*S pixels while every other term is a handful of scalars on
+        # rows that are 1-in-1e3..1e5. Unscaled, the gradient budget
+        # starves exactly the channels the mission is about -- measured
+        # at HEAD 96fc95c on the shared trunk: recon 97.7%, reward 1.5%,
+        # continuation 0.2%, and over run4's hour wm_loss_recon fell
+        # 13,494 -> 983 while wm_loss_reward sat flat (1.998 -> 1.685).
+        # The only thing that trained was the pixel decoder.
+        vec_scale = float(getattr(self.cfg, "wm_vec_scale", 10.0))
+        step_loss = recon_loss + vec_scale * vec_loss + kl_loss
+        model_loss = (step_loss * w).sum() / denom + outcome_loss
 
-        # ensemble: predict the NEXT posterior sample from stop-grad
-        # feats + the action taken FROM step i (row i's stored action is
-        # the transition o_i -> o_{i+1}). Episode boundaries excluded.
-        if t > 1 and len(self.ensemble) > 0:
-            ens_in = torch.cat([feats[:, :-1].detach(),
-                                action[:, :-1]], -1)
-            ens_target = stoch[:, 1:].detach()            # one-hot sample
-            ens_mask = (w[:, :-1] * w[:, 1:]
-                        * (1.0 - is_first[:, 1:].float()))
-            ens_denom = ens_mask.sum().clamp(min=1.0)
-            per_head = []
-            for head in self.ensemble:
-                logits = head(ens_in).reshape(
-                    b, t - 1, self._stoch, self._classes)
-                ce = -(ens_target
-                       * torch.log_softmax(logits, -1)).sum(-1).sum(-1)
-                per_head.append((ce * ens_mask).sum() / ens_denom)
-            ensemble_loss = torch.stack(per_head).mean()
-        else:
-            ensemble_loss = torch.zeros((), device=device)
+        # RND: a predictor chasing a FROZEN random projection of the
+        # same (latent, action) pair the outcome heads read. Trained on
+        # DETACHED features (L-25: curiosity may not warp the
+        # representation it measures) and normalized by its own running
+        # statistics, so the bonus has a defined size against the step
+        # cost instead of the measured 1:455.
+        rnd_in = head_in.detach()
+        with torch.no_grad():
+            rnd_target = self.rnd_target(rnd_in)
+        rnd_err = ((self.rnd_pred(rnd_in) - rnd_target) ** 2).mean(-1)
+        rnd_loss = (rnd_err * w).sum() / denom
+        with torch.no_grad():
+            # A read-only probe must not move the agent's statistics
+            # (L-30: an instrument that perturbs its subject is a bug).
+            live = (rnd_err.detach()[w > 0] if torch.is_grad_enabled()
+                    else rnd_err[:0])
+            if live.numel() > 1:
+                mean = live.mean()
+                var = live.var(unbiased=False).clamp(min=1e-12)
+                if not bool(self._rnd_inited):
+                    self._rnd_mean.copy_(mean)
+                    self._rnd_var.copy_(var)
+                    self._rnd_inited.fill_(1.0)
+                else:
+                    self._rnd_mean.lerp_(mean, RND_EMA)
+                    self._rnd_var.lerp_(var, RND_EMA)
 
-        loss = model_loss + ensemble_loss
+        loss = model_loss + rnd_loss
 
         def _wmean(x: torch.Tensor) -> float:
             return float(((x * w).sum() / denom).detach())
 
+        def _omean(x: torch.Tensor) -> float:
+            if x.numel() == 0:
+                return 0.0
+            return float(((x * w_out).sum() / out_denom).detach())
+
         metrics = {
             "loss": float(loss.detach()),
             "loss_recon": _wmean(recon_loss),
-            "loss_reward": _wmean(reward_loss),
-            "loss_cont": _wmean(cont_loss),
+            "loss_vec": _wmean(vec_loss),
+            "loss_reward": _omean(reward_loss),
+            "loss_cont": _omean(cont_loss),
             "loss_kl": _wmean(kl_loss),
-            "loss_ensemble": float(ensemble_loss.detach()),
+            "loss_rnd": float(rnd_loss.detach()),
             "kl_dyn": _wmean(l_dyn),
             "kl_rep": _wmean(l_rep),
             "prior_entropy": _wmean(self._entropy(prior_logits)),
@@ -420,26 +533,49 @@ class WorldModel(nn.Module):
     # ------------------------------------------------------------------
     # imagination
     # ------------------------------------------------------------------
-    def disagreement(self, feats: torch.Tensor,
-                     action: torch.Tensor) -> torch.Tensor:
-        """Mean over class-dims of the across-ensemble variance of the
-        predicted next-stoch probs -> [...] (>0 for distinct heads)."""
+    def cont_prob(self, feats: torch.Tensor,
+                  action: torch.Tensor) -> torch.Tensor:
+        """P(the episode continues after `action` in `feats`) -> [...].
+
+        THE CALIBRATION (L-72): the head trains with terminal rows
+        upweighted w-fold (L-55: a 1-in-1e3..1e5 event is otherwise
+        noise to it), and weighted logistic regression minimizes at
+        odds_trained = odds_true / w. Consuming the raw sigmoid would
+        shorten every plan by that factor -- in the same channel that
+        already cost this program a 33.3 s horizon delivered as 1.4 s.
+        """
 
         x = torch.cat([feats, action], -1)
-        probs = torch.stack([
-            torch.softmax(head(x).reshape(
-                x.shape[:-1] + (self._stoch, self._classes)), -1)
-            for head in self.ensemble])
-        return probs.var(0, unbiased=False).mean((-2, -1))
+        return torch.sigmoid(self.cont_head(x).squeeze(-1)
+                             + self._cont_bias)
+
+    def novelty(self, feats: torch.Tensor,
+                action: torch.Tensor) -> torch.Tensor:
+        """Normalized RND error for (latent, action) -> [...] in [0, 5].
+
+        Zero at the running mean and rising in standard deviations, so
+        an ordinary transition pays nothing and a genuinely new one pays
+        a bounded amount. This is the agent's ONLY directed-exploration
+        signal and it is epistemic: the target network never trains, so
+        the error can only fall where the predictor has seen data.
+        """
+
+        x = torch.cat([feats, action], -1)
+        err = ((self.rnd_pred(x) - self.rnd_target(x)) ** 2).mean(-1)
+        std = self._rnd_var.clamp(min=1e-12).sqrt()
+        return ((err - self._rnd_mean) / std).clamp(0.0, RND_CLIP)
 
     def imagine(self, actor_fn, start_states: dict, horizon: int) -> dict:
         """Roll the PRIOR for `horizon` steps from detached start states.
 
         actor_fn(feats [N,F]) -> (action onehot [N,36], extras). Returns
         {feats [H+1,N,F], action [H,N,36], reward [H,N] decoded,
-        cont [H,N] probs, disagreement [H,N]}. The disagreement channel
-        lives here and ONLY here (L-25: intrinsic reward in imagination,
-        never in the environment economy).
+        cont [H,N] probs, novelty [H,N]}. reward[h] and cont[h] are the
+        OUTCOME OF ACTION h, read off (feats[h], action[h]) -- the same
+        pair the heads trained on, so imagination and training speak one
+        language. The novelty channel lives here and ONLY here (L-25:
+        intrinsic reward in imagination, never in the environment
+        economy).
         """
 
         stoch = start_states["stoch"].detach()
@@ -447,24 +583,26 @@ class WorldModel(nn.Module):
             stoch = stoch.reshape(-1, self._stoch, self._classes)
         state = {"deter": start_states["deter"].detach(), "stoch": stoch}
         feats_seq = [self._feat(state)]
-        actions, disagreements = [], []
+        actions, novelties = [], []
         for _ in range(int(horizon)):
             feat = feats_seq[-1]
             action, _extras = actor_fn(feat)
-            disagreements.append(
-                self.disagreement(feat.detach(), action.detach()))
+            novelties.append(self.novelty(feat.detach(), action.detach()))
             state = self._img_step(state, action)
             feats_seq.append(self._feat(state))
             actions.append(action)
         feats = torch.stack(feats_seq)                    # [H+1,N,F]
-        tail = feats[1:]
+        act = torch.stack(actions)                        # [H,N,36]
+        head_in = torch.cat([feats[:-1], act], -1)
         return {
             "feats": feats,
-            "action": torch.stack(actions),              # [H,N,36]
-            "reward": self.twohot.decode(self.reward_head(tail)),
-            "cont": torch.sigmoid(self.cont_head(tail).squeeze(-1)),
-            "disagreement": torch.stack(disagreements),  # [H,N]
+            "action": act,
+            "reward": self.twohot.decode(self.reward_head(head_in)),
+            "cont": torch.sigmoid(self.cont_head(head_in).squeeze(-1)
+                                  + self._cont_bias),
+            "novelty": torch.stack(novelties),           # [H,N]
         }
 
 
-__all__ = ["TWOHOT_BINS", "TwoHot", "WorldModel", "symexp_t", "symlog_t"]
+__all__ = ["RND_CLIP", "TWOHOT_BINS", "TwoHot", "WorldModel",
+           "symexp_t", "symlog_t"]
