@@ -165,8 +165,16 @@ class MindConfig(Config):
     eval_repeats: int = 3
 
     # ---- films / checkpoints ---------------------------------------------
+    # PRACTICE FILM (2026-08-21): the verification standard is a human
+    # watching gameplay, and until now the only footage came from
+    # run_eval --video — so nobody could watch the agent LEARN, only
+    # the frozen checkpoints it left behind. `--film` writes native
+    # frames from the first `film_envs` envs and assembles them at
+    # TRUE SPEED (10/film_stride; a 3x-fast film once made honest
+    # running read as flying).
     film: bool = False
-    film_stride: int = 3
+    film_stride: int = 5
+    film_envs: int = 1
     checkpoint_keep: int = 3
     # 2 (2026-08-21): action-conditioned outcome heads, vec
     # reconstruction, RND novelty, LayerNorm trunks, stable goal-bank

@@ -404,6 +404,13 @@ class Trainer:
         self.leg_t = [0] * n
         self.last_state = [None] * n
         self.last_vlm = [0.0] * n
+        # practice film: native frames, first `film_envs` envs only
+        self.film_envs = (min(int(cfg.film_envs), n) if cfg.film else 0)
+        self.film_counts = [0] * n
+        self.film_dirs = [out / "frames" / f"e{i:02d}"
+                          for i in range(self.film_envs)]
+        for directory in self.film_dirs:
+            directory.mkdir(parents=True, exist_ok=True)
 
     # -- construction helpers --------------------------------------------
     def _build_annotator(self):
@@ -610,6 +617,7 @@ class Trainer:
             self._log_metrics(learner, t_start)
             self.instruments.close()
             self.fleet.close()
+            self._assemble_films()
             self.log(f"run over: {json.dumps(self.counters, sort_keys=True)}")
 
     # -- one env's decision ---------------------------------------------------
@@ -690,6 +698,9 @@ class Trainer:
         record = self.agent.records[env]
         self.counters["decisions"] += 1
         self.leg_t[env] += 1
+        if env < self.film_envs and \
+                self.counters["vec_steps"] % max(1, cfg.film_stride) == 0:
+            self._film_frame(env, result.frame)
         if taught and self.leg_t[env] % 3 == 0:
             self.teacher.submit_frame(env, result.frame.copy())
 
@@ -830,6 +841,47 @@ class Trainer:
                 or self.leg_t[env] >= cfg.episode_max_ticks:
             reason = record.reason or "cap"
             self._end_leg(env, reason)
+
+    # -- the practice film ------------------------------------------------
+    def _film_frame(self, env: int, frame) -> None:
+        """One native frame to disk. Never fails the run (a film is a
+        convenience; its absence must not stop practice)."""
+
+        try:
+            from PIL import Image
+            self.film_counts[env] += 1
+            Image.fromarray(np.asarray(frame, dtype=np.uint8)).save(
+                self.film_dirs[env] / f"f{self.film_counts[env]:06d}.jpg",
+                quality=85)
+        except Exception as error:
+            if self.film_counts[env] <= 1:
+                self.log(f"film disabled for env {env}: {error!r}")
+            self.film_envs = min(self.film_envs, env)
+
+    def _assemble_films(self) -> None:
+        """TRUE-SPEED assembly (L-42's sibling): frames are saved every
+        film_stride decisions of a 10 Hz world, so the rate is
+        10/film_stride or the film plays stride-times fast."""
+
+        import shutil
+        import subprocess
+        if not shutil.which("ffmpeg"):
+            return
+        for env in range(len(self.film_dirs)):
+            if self.film_counts[env] == 0:
+                continue
+            try:
+                subprocess.run(
+                    ["ffmpeg", "-y", "-framerate",
+                     str(round(10.0 / max(1, self.cfg.film_stride), 3)),
+                     "-i", str(self.film_dirs[env] / "f%06d.jpg"),
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "23",
+                     str(self.out / f"practice-e{env:02d}.mp4")],
+                    check=True, capture_output=True)
+                self.log(f"film: practice-e{env:02d}.mp4 "
+                         f"({self.film_counts[env]} frames)")
+            except Exception as error:
+                self.log(f"film assembly failed for env {env}: {error!r}")
 
     def _node_key(self, record) -> tuple:
         cell = self.cfg.memory_cell
