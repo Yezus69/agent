@@ -758,12 +758,27 @@ protected mass to 48%), and the minters' visit sets checkpoint (L-65).
 
 ### The two facts every session must hold
 1. THE LOOP IS PROVEN TO LEARN — on the synthetic world, inside the
-   green suite (test_mind_learning_e2e): the death rate falls with
-   experience, the continuation head separates death, stars are
-   collected from the agent's own play, the place graph is a real map,
-   a checkpoint resume is LOSS-IDENTICAL, and (new, 2026-08-21) the
-   PLANNING HORIZON is not collapsed and the reservoir remembers more
-   than dying.
+   green suite (test_mind_learning_e2e, 43,550 decisions / 1,997 train
+   steps, measured 2026-08-21 AFTER the cures; the 2026-08-18 numbers
+   for the same budget are in brackets):
+     deaths per 1k decisions   1.98 -> 0.15   [2.87 -> 2.33]
+     stars from its own play   25             [13]
+     scene advances            23
+     effective horizon         80.3 decisions (cont 0.9905) — the
+                               number that read 14.4 at run4-final
+     continuation gap          0.71 (ordinary - death)
+     protected reservoir       79 windows over THREE event kinds
+                               (counter, scene, death) [run4 in the
+                               wild: 37 windows, 36 deaths + 1 entry]
+     place graph               697 nodes, 4,135 edges
+     checkpoint resume         LOSS-IDENTICAL on 25 training metrics
+   Two INSTRUMENTS moved the other way and are reported, not hidden:
+   the reward head's death-magnitude gap is 1.28 [4.72] and the
+   critic's spawn-vs-death gap is -0.27. Both are now HARDER
+   quantities: the heads no longer read the death flag off the row
+   they are scoring, they must predict it from (latent, action) one
+   step early (L-62). The behaviour is the scoreboard, and the
+   behaviour is deaths down 92% and stars up 1.9x.
 2. RUN4 ENTERED THE CASTLE (2026-08-18, the fused verified hour): 36
    scene entries, cascading, mission to step 7 of 9, the painting bound
    12x. No star: the warp needs a descending jump arc onto the canvas
