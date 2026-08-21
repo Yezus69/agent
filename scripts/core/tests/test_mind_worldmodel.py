@@ -464,6 +464,58 @@ def test_running_statistics_update_only_while_learning() -> None:
     print("PASS running statistics update on learning, freeze on probes")
 
 
+def test_the_novelty_bonus_is_not_identically_zero() -> None:
+    """L-75. The channel must still EXIST after the model has trained.
+
+    Two bugs in one session made this bonus exactly 0.0000 on 100% of
+    transitions, and both looked healthy from outside:
+
+      1. the running statistics never updated at all, because the guard
+         read `torch.is_grad_enabled()` from inside `torch.no_grad()`;
+      2. once they did update, the bonus was a Z-SCORE clamped below at
+         zero -- and a predictor that is LEARNING has a monotonically
+         falling error, so the trailing mean (0.260) sat permanently
+         above the live error (0.145) and the clamp annihilated it.
+
+    The old ensemble channel this replaced measured 4.4e-05 against a
+    0.002 step cost. Zero is not an improvement on 4.4e-05. A test that
+    only asserts `max >= 0` passes all three of these.
+    """
+
+    torch.manual_seed(5)
+    model = _model()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    batch, rewards, terminals, weight = _batch(9)
+    for _ in range(30):                       # let the predictor LEARN
+        loss, _, post = model.observe(batch, rewards, terminals, weight)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+    feats = torch.cat(
+        [post["deter"], post["stoch"].reshape(post["deter"].shape[0], -1)],
+        -1).detach()
+    action = batch["action"].reshape(-1, ACTION_DIM)
+    with torch.no_grad():
+        seen = model.novelty(feats, action)
+        # somewhere the agent has never been
+        strange = model.novelty(torch.randn_like(feats) * 4.0, action)
+
+    assert float(model._rnd_inited) == 1.0
+    assert float(seen.mean()) > 0.0, (
+        "the exploration bonus is identically zero after training: the "
+        "channel does not exist (L-75)")
+    assert float(seen.max()) > 0.0 and float(seen.min()) >= 0.0
+    assert float(strange.mean()) > float(seen.mean()), (
+        "unfamiliar states do not pay more than familiar ones: the "
+        "bonus is not measuring novelty")
+    ratio = float(strange.mean()) / max(1e-9, float(seen.mean()))
+    assert ratio > 1.5, f"novelty barely discriminates: {ratio:.2f}x"
+    print(f"PASS the novelty bonus exists after training "
+          f"(seen {float(seen.mean()):.3f}, unseen "
+          f"{float(strange.mean()):.3f}, {ratio:.1f}x)")
+
+
 def test_optimizer_step_reduces_loss() -> None:
     model = _model()
     batch, rewards, terminals, weight = _batch(3)
@@ -518,6 +570,7 @@ if __name__ == "__main__":
     test_imagine_shapes_and_novelty()
     test_novelty_is_epistemic()
     test_running_statistics_update_only_while_learning()
+    test_the_novelty_bonus_is_not_identically_zero()
     test_optimizer_step_reduces_loss()
     test_determinism()
     print("ALL PASS mind worldmodel")

@@ -36,6 +36,17 @@ program has already paid for:
     encoder embedding: the policy could not see anything the agent knew
     about itself. It is now a reconstruction TARGET, so KL cannot
     discard it for free.
+  * L-75: THE BONUS IS A RATIO TO THE RUNNING MEAN, NOT A Z-SCORE. The
+    first cut centered the RND error on its own EMA and clamped below at
+    zero -- and a predictor that is LEARNING has a monotonically falling
+    error, so a trailing mean sits permanently ABOVE the live value and
+    the clamp annihilated the whole channel. Measured: running mean
+    0.260 against a live error of 0.145, novelty exactly 0.0000 on
+    100% of transitions, real and imagined alike. A bonus normalized
+    against a lagging baseline of itself is not small, it is zero.
+    err / mean is dimensionless, strictly positive, ~1 on ordinary
+    transitions (a constant offset cancels in a centered advantage) and
+    large exactly where the agent is surprised.
   * RND NOVELTY, NOT ENSEMBLE DISAGREEMENT (L-66) -- four MLPs trained
     on identical inputs, identical targets and identical loss are
     ALEATORIC by construction; measured disagreement 4.4e-05 against a
@@ -84,6 +95,7 @@ TWOHOT_BINS = 255
 RND_DIM = 128          # width of the frozen random projection
 RND_EMA = 0.01         # running-statistics rate for the novelty bonus
 RND_CLIP = 5.0         # bonus ceiling, in standard deviations
+RND_FLOOR = 1e-8       # the running mean is a divisor; it is never 0
 TERM_EMA = 0.01        # rate for the terminal-rate trackers (L-72)
 TERM_FLOOR = 1e-6      # a rate of exactly 0 has no odds
 CONT_BIAS_MAX = 12.0   # nats; a calibration may correct, never invent
@@ -609,19 +621,30 @@ class WorldModel(nn.Module):
 
     def novelty(self, feats: torch.Tensor,
                 action: torch.Tensor) -> torch.Tensor:
-        """Normalized RND error for (latent, action) -> [...] in [0, 5].
+        """RND error as a RATIO to its running mean -> [...] in [0, 5].
 
-        Zero at the running mean and rising in standard deviations, so
-        an ordinary transition pays nothing and a genuinely new one pays
-        a bounded amount. This is the agent's ONLY directed-exploration
-        signal and it is epistemic: the target network never trains, so
-        the error can only fall where the predictor has seen data.
+        ~1 on an ordinary transition, large where the agent is
+        surprised. This is the agent's ONLY directed-exploration signal
+        and it is epistemic: the target network never trains, so the
+        error can only fall where the predictor has actually seen data.
+
+        L-75 -- NOT A Z-SCORE. Centering on the running mean and
+        clamping below at zero looks like the obvious normalization and
+        is fatal here: the predictor LEARNS, so its error falls
+        monotonically and a trailing mean sits permanently above the
+        live value. Measured on the mock world: mean 0.260 against a
+        live error of 0.145, bonus exactly 0.0000 on 100% of
+        transitions. A ratio cannot be annihilated that way, and a
+        constant ~1 offset cancels in a centered advantage anyway, so
+        only the DIFFERENTIAL steers.
         """
 
         x = torch.cat([feats, action], -1)
         err = ((self.rnd_pred(x) - self.rnd_target(x)) ** 2).mean(-1)
-        std = self._rnd_var.clamp(min=1e-12).sqrt()
-        return ((err - self._rnd_mean) / std).clamp(0.0, RND_CLIP)
+        if not bool(self._rnd_inited):
+            return torch.zeros_like(err)
+        return (err / self._rnd_mean.clamp(min=RND_FLOOR)).clamp(
+            0.0, RND_CLIP)
 
     def imagine(self, actor_fn, start_states: dict, horizon: int) -> dict:
         """Roll the PRIOR for `horizon` steps from detached start states.
