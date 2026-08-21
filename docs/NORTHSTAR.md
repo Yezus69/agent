@@ -810,6 +810,63 @@ rare-event reservoir protects EVENTS rather than terminals and draws
 per stratum (L-63: run4's one scene-entry window went from 2.7% of the
 protected mass to 48%), and the minters' visit sets checkpoint (L-65).
 
+### RUN7 — THE FIRST WITHIN-LINEAGE IMPROVEMENT THIS PROGRAM HAS
+### MEASURED (2026-08-21, 60 min, 6 envs, Gemma on 4 of them)
+Sealed exam, STUDENT ALONE, fresh boot, no teacher, no savestates, two
+repeats of the protocol pooled (8 envs per checkpoint), first checkpoint
+(2,000 vec-steps = 4 minutes of training) against final (24,848):
+
+                 2nd scene   CI90            displacement  CI90               nodes  CI90        stars
+  FIRST  (4min)  0/8         [0.00, 0.253]   7,616         [6,054,  9,677]    228    [181, 262]  0
+  FINAL  (60min) 2/8         [0.087, 0.540]  12,787        [11,001, 14,186]   347    [321, 389]  0
+  one-sided Fisher exact on the second-scene rate: p = 0.233
+
+SIGNIFICANT: displacement and node coverage, both with DISJOINT 90%
+CIs. Every previous within-lineage delta in this program was flat or
+negative (-3,359 at p=0.029, -877, -1,252 at p=0.200, +51 at p=0.886).
+NOT SIGNIFICANT: the mission headline. Two envs reached a second scene
+alone at fresh boot — run4's student managed that 0 times in 24 sealed
+env-runs — but 8 envs cannot make 0/8 -> 2/8 a result. Suggestive and
+underpowered, exactly as L-68 said it would be.
+STILL ZERO: stars, everywhere, every checkpoint.
+
+In practice run7 reached a THIRD scene (26-1, the courtyard) at minute
+50; run4's whole hour moved between two. 42 scene entries, 14 deaths,
+4,237 teacher commands / 161 arrivals / 1 parse fail (2.7x run4's
+arrival rate). Two corroborated milestones, both correctly placed —
+'castle entrance' x3 outdoors and 'large circular stone door' x3
+INSIDE the castle (run5's interior milestones were all named from
+outside). Films: runs/mind/run7/practice-e00.mp4 (the hour) and
+runs/mind/exam-run7-{first,final}/rep00/*.mp4 (the sealed exams).
+
+### THE TWO OPEN DISEASES, both measured, neither cured
+1. THE CONTINUATION HEAD'S COVARIATE SHIFT. `hz` degraded 332 -> 90
+   across run7 as the reservoir filled 4 -> 38 windows. L-72's
+   calibration tracked the PRIOR shift exactly and arithmetically
+   (term_env flat at 0.00012 all run, term_batch climbing 42x to
+   0.00297, bias rising 2.30 -> 5.64 = log(10) + log(24.8)) and the
+   horizon still fell. The reason: the reservoir does not only shift
+   the class prior, it shifts the STATE distribution — it
+   over-represents the states AROUND events (thresholds, ledges, death
+   spots) — and no global logit bias can undo a state-conditional
+   error. That is covariate shift, not prior shift. THE PROPOSED CURE,
+   deliberately not implemented this session: train the continuation
+   head on UNBIASED rows only, and let the reservoir serve the reward
+   head (which needs it for L-55's rare magnitudes) and the decoder.
+   At batch 32x64 with ~70% live rows that is ~0.17 terminals per
+   train step, thin but honest, and the existing 10x upweight plus
+   L-72's calibration were built for exactly that rarity.
+2. B AND Z SLIDE TOWARD THE UNIMIX FLOOR. Final entropies: stick 0.784,
+   A 0.186, B 0.065, Z 0.138, against a hard floor of 0.0315. B is the
+   GRAB button King Bob-omb requires and Z is the crouch/long-jump. The
+   clone is no longer the cause (L-60 masked it, and Z sat at 0.691 =
+   maximum entropy at minute 7 before RL pulled it down): plain RL
+   learns those buttons do not pay on the castle grounds, which is
+   locally correct and globally fatal. The per-head entropy bonus
+   (L-67) fights it and loses. The audit's prescription is a KL anchor
+   to a frozen prior (VPT's RL fine-tune keeps one); it is not
+   implemented.
+
 ### The two facts every session must hold
 1. THE LOOP IS PROVEN TO LEARN — on the synthetic world, inside the
    green suite (test_mind_learning_e2e, 43,550 decisions / 1,997 train
@@ -833,13 +890,17 @@ protected mass to 48%), and the minters' visit sets checkpoint (L-65).
    they are scoring, they must predict it from (latent, action) one
    step early (L-62). The behaviour is the scoreboard, and the
    behaviour is deaths down 92% and stars up 1.9x.
-2. RUN4 ENTERED THE CASTLE (2026-08-18, the fused verified hour): 36
-   scene entries, cascading, mission to step 7 of 9, the painting bound
-   12x. No star: the warp needs a descending jump arc onto the canvas
-   (L-41). THAT RUN'S WEIGHTS ARE NOW ARCHIVE — schema 1 checkpoints do
-   not load into schema 2 (the outcome heads, the vec head, LayerNorm
-   and the bank refs all changed shape). Its ARCHIVE (goals, ring,
-   graph) is still readable by the loaders; its models are not.
+2. THE STUDENT MOVED, ALONE, AND IT IS MEASURED (run7, above): the
+   first within-lineage improvement in this program's history, on
+   displacement and coverage, with disjoint 90% CIs — and 2 of 8 sealed
+   envs reached a second scene at fresh boot with no teacher and no
+   savestates, which run4's student did 0 times in 24 env-runs. Stars
+   remain 0 everywhere. run4's own hour (36 scene entries, mission to
+   step 7 of 9, the painting bound 12x, no star — the warp needs a
+   descending jump arc onto the canvas, L-41) is now ARCHIVE: schema 1
+   checkpoints do not load into schema 2 (the outcome heads, the vec
+   head, LayerNorm and the bank refs all changed shape). Its ARCHIVE
+   (goals, ring, graph) still loads; its models do not.
 
 ### The deployment contract (unchanged in shape, honest in content)
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
@@ -870,7 +931,13 @@ buys a better-converged tautology" — and the tautology is now gone, so
 it has RISEN in value).
 
 ### Next session, in order
-1. SMOKE THE CURES ON THE REAL GAME, minutes not hours (the owner's
+0. THE TWO OPEN DISEASES ABOVE, in that order — the continuation
+   head's covariate shift (train `cont` on unbiased rows only) and the
+   B/Z entropy slide (a KL anchor to a frozen prior). The first is why
+   `hz` still degrades over an hour; the second is why the buttons the
+   first star needs are dying. Both have a measurement and a proposed
+   cure written down; neither has code.
+1. THEN re-smoke on the real game, minutes not hours (the owner's
    rule: a long run is earned by a smoke whose instruments read
    healthy). Watch, in this order:
      * `hz=` on the console line — the effective horizon in decisions.
