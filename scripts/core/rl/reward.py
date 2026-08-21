@@ -315,6 +315,8 @@ class RewardEngine:
         self.origin_scene: tuple[int, ...] | None = None
         self.max_reach = 0.0
         self.scene_legs = 0
+        # L-73: (from_scene, to_scene) pairs already paid THIS EPISODE.
+        self.scene_pairs_paid: set = set()
 
     # -- potential ----------------------------------------------------
     def potential(self, state: GameState) -> float:
@@ -385,6 +387,7 @@ class RewardEngine:
         self.field = None
         self.field_carry = 0.0
         self.scene_legs = 0
+        self.scene_pairs_paid = set()      # L-73, reset per EPISODE
         self.set_goal(goal)
         self._begin_leg(state)
         # An episode STARTING in a scene is familiarity with it, exactly
@@ -523,11 +526,28 @@ class RewardEngine:
         if scene_changed and state.in_world:
             count = self.scenes.enter(state.scene) if self.scenes is not None \
                 else 1
-            bonus = spec.scene_bonus / math.sqrt(count)
-            reward += bonus
-            components["scene"] = bonus
-            components["scene_entries"] = float(count)
+            # L-73 -- A DOORWAY PAYS ONCE PER LEG (L-37's rule, scene
+            # edition; L-25's sixth conviction). Measured live on run5
+            # (2026-08-21): with re-entries non-terminal, two envs
+            # shuttled across the castle threshold every 2-4 seconds and
+            # took scene_entries from 1 to 13 in ninety seconds. The
+            # 1/sqrt(entries) decay bounds the SCORE (economy_report
+            # certified it) and does nothing about the RATE: at the 13th
+            # entry a crossing still paid 4.2 against a step cost of
+            # 0.002, every two seconds, while the agent stood in the
+            # doorway going nowhere. A crossing is progress the first
+            # time a leg makes it and a tic thereafter.
+            pair = (tuple(previous.scene), tuple(state.scene))
             reason = "scene_advance"
+            if pair in self.scene_pairs_paid:
+                components["scene_repeat"] = 1.0
+                components["scene_entries"] = float(count)
+            else:
+                self.scene_pairs_paid.add(pair)
+                bonus = spec.scene_bonus / math.sqrt(count)
+                reward += bonus
+                components["scene"] = bonus
+                components["scene_entries"] = float(count)
             first_ever = count <= 1
             if spec.terminate_on_scene_change and (
                     first_ever or not spec.terminate_on_new_scene_only):

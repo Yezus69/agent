@@ -142,7 +142,8 @@ def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
                             out_dir=(None if eval_mode else out),
                             seed=cfg.seed,
                             protected_window=cfg.batch_length,
-                            protected_fraction=cfg.protected_fraction)
+                            protected_fraction=cfg.protected_fraction,
+                            protected_warmup=cfg.protected_warmup)
     relabeler = HindsightRelabeler(
         cfg.n_envs, replay.capacity_per_env, channels=3,
         potential=potential, bank=bank, goal_bonus=cfg.reward_goal_bonus,
@@ -299,9 +300,16 @@ class Learner(threading.Thread):
         # source 0 = never-written gap rows (crash recovery); masked (L-42)
         weight = torch.from_numpy(
             (batch["source"] != 0).astype(np.float32)).to(device)
+        # L-72: rows the protected reservoir did NOT over-sample are the
+        # only honest estimate of the WORLD's terminal rate, and the gap
+        # between that and the batch's rate is what the continuation
+        # head must be calibrated against before it becomes a discount.
+        unbiased = torch.from_numpy(
+            np.repeat((~protected).astype(np.float32)[:, None],
+                      cfg.batch_length, axis=1)).to(device)
 
         loss, wm_metrics, post = s.wm.observe(tensors, reward_t, terminal_t,
-                                              weight)
+                                              weight, unbiased=unbiased)
         s.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(s.wm.parameters(), cfg.wm_clip)

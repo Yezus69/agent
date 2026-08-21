@@ -616,6 +616,49 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   discount or a value must be calibrated for every reweighting applied
   to its loss, or the cure for underfitting becomes a bias in use.
 
+### RUN5, STOPPED AT MINUTE 16 (2026-08-21) — the cures had cures.
+### The first live hour of the repaired objective found three more
+### diseases, two of them introduced by the repair itself. Every number
+### below is from runs/mind/run5, read while it was running.
+- L-73 A DOORWAY PAYS ONCE PER LEG (L-37's rule, scene edition; L-25's
+  SIXTH conviction): with re-entries deliberately non-terminal, two
+  envs shuttled across the castle threshold every 2-4 seconds and took
+  scene_entries from 1 to 13 in ninety seconds. The 1/sqrt(entries)
+  decay bounds the SCORE — economy_report certified the config as ok —
+  and says nothing about the RATE: at the 13th entry a crossing still
+  paid 4.2 against a step cost of 0.002, every two seconds, while the
+  agent stood in the doorway going nowhere. An audit that bounds
+  yield-per-episode does not bound yield-per-second. Cure: the reward
+  engine pays a (from_scene, to_scene) pair once per LEG; the crossing
+  is still reported (`scene_repeat`) so the instruments see the shuttle
+  even though it earns nothing.
+- L-74 A RARE-EVENT RESERVOIR MUST EARN ITS SHARE OF THE BATCH: 30% of
+  every batch drawn from a reservoir holding THREE distinct windows is
+  not rare-event replay, it is memorising three moments at 10x weight,
+  thirty times a batch. Measured: the effective horizon fell 332 -> 34
+  decisions the moment `prot` went 0 -> 1, and climbed back to 109 as
+  the reservoir filled to 16. Cure: the protected draw ramps with the
+  number of DISTINCT windows held (`protected_warmup`), so the
+  configured share is earned rather than assumed.
+- L-72 EXTENDED — THE RESERVOIR IS THE OTHER REWEIGHTING. The law as
+  first written ("calibrate for every reweighting applied to the loss")
+  was correct and its implementation corrected exactly one of the two:
+  the terminal upweighting. The protected reservoir EXISTS to
+  over-sample rare events, so the batch's terminal prior is not the
+  world's, and a head fitted on the batch and consumed as a discount
+  carries that shift into every plan. Cure: track the terminal rate over
+  UNBIASED rows (those the reservoir did not over-sample) and over the
+  batch, and correct the continuation logit by
+  log(w) + log(odds_env / odds_batch), clamped — a calibration may
+  correct a known reweighting, never invent confidence.
+  COROLLARY, paid for the same hour: `with torch.no_grad():` followed by
+  `if torch.is_grad_enabled():` is FALSE BY CONSTRUCTION. That guard was
+  written to keep read-only probes from moving the running statistics,
+  and instead froze them permanently — the "normalized" novelty bonus
+  was raw error for an entire live run and nothing said so. Read the
+  flag before entering the context, and A GUARD WITH NO TEST IS A COIN
+  FLIP.
+
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
   process). Fresh pool root per session. Restarted instances need the
@@ -689,8 +732,19 @@ points for entering the castle. Zero stars was not a tuning outcome; it
 was the fixed point of the specification.
 
 Every CRITICAL and MAJOR defect it named is now cured in code, with a
-golden test that FAILS on the old behavior. The laws are L-59 .. L-72
+golden test that FAILS on the old behavior. The laws are L-59 .. L-74
 in §5; the short version, defect -> cure:
+
+THEN THE CURES HAD CURES. run5 (the first live hour of the repaired
+objective, 2026-08-21) was STOPPED AT MINUTE 16 by its own instruments:
+the effective horizon fell 332 -> 34 decisions the moment the protected
+reservoir took its first window, and two envs were shuttling across the
+castle threshold every 2-4 seconds. Two of the three diseases were
+introduced by the repair itself (L-73, L-74, and L-72's second source);
+all three are cured and tested. THE INSTRUMENT THAT CAUGHT THEM IS THE
+ONE THIS SESSION ADDED — `hz` in its own column. Without it the run
+would have completed, reported more scene entries than run4, and been
+believed.
 
   00 THE DISCOUNT (found while curing 01). The continuation head is
      upweighted 10x on terminal rows (L-55) and its RAW sigmoid was

@@ -198,7 +198,10 @@ class FakeAgent:
 
 
 def run_once(out_dir, seed=21, film=False):
-    cfg = MindConfig()
+    # stride pinned HERE: this suite tests the stride MECHANISM, and a
+    # default that moves for the practice film (cfg.film_stride went
+    # 3 -> 5) must not silently rewrite an arithmetic assertion.
+    cfg = MindConfig(film_stride=3)
     agent = FakeAgent()
     adapter = FakeAdapter([FakeScript(handover_after=3),
                            FakeScript(handover_after=3, fail_first=True)])

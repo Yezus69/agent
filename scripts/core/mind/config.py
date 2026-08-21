@@ -58,6 +58,10 @@ class MindConfig(Config):
     replay_capacity: int = 96_000        # recency rings, total across envs
     protected_capacity: int = 24_000     # rare-event reservoir, total
     protected_fraction: float = 0.3      # sampling share from the reservoir
+    # L-74: ramp that share by how many DISTINCT windows the reservoir
+    # holds. 30% of every batch drawn from three windows is memorisation,
+    # not rare-event replay (measured live on run5: hz 332 -> 34).
+    protected_warmup: int = 32
     persist_every_ticks: int = 1000      # vec-steps between shard flushes
 
     # ---- learner (wm_*/ac_*/batch_* inherited from Config) -------------

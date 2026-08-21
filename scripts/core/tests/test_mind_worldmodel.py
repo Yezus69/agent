@@ -269,6 +269,85 @@ def test_cont_is_calibrated_after_upweighting() -> None:
           f"{1 / (1 - gamma * calibrated):.0f} decisions)")
 
 
+def test_cont_bias_corrects_the_reservoir_prior_shift() -> None:
+    """L-72, SECOND SOURCE. Measured LIVE on run5, 2026-08-21.
+
+    The loss weighting is not the only reweighting this head sees. The
+    protected reservoir EXISTS to over-sample rare events, so the
+    batch's terminal prior is not the world's -- and a head fitted on
+    the batch and then consumed as a discount carries that shift
+    straight into every plan. On the real emulator the effective horizon
+    fell from 332 decisions to 34 the moment the reservoir went from 0
+    to 1 window, and climbed back to 109 as it filled to 16. Three
+    windows drawn at 30% of every batch, at 10x weight, is not rare-
+    event replay; it is memorising three moments.
+
+    Rows the reservoir did not over-sample are the only honest estimate
+    of the world's rate, and the gap is corrected on the logit.
+    """
+
+    import math as _math
+
+    model = _model()
+    b, t, s = 2, 8, CFG.obs_size
+    rng = np.random.default_rng(11)
+    batch = {
+        "pixels": torch.from_numpy(
+            rng.integers(0, 256, (b, t, s, s, 3), dtype=np.uint8)),
+        "goal": torch.from_numpy(
+            rng.integers(0, 256, (b, t, s, s, 3), dtype=np.uint8)),
+        "vec": torch.from_numpy(
+            rng.standard_normal((b, t, VEC_DIM)).astype(np.float32)),
+        "action": torch.from_numpy(np.eye(ACTION_DIM, dtype=np.float32)[
+            rng.integers(0, ACTION_DIM, (b, t))]),
+        "is_first": torch.zeros(b, t, dtype=torch.bool),
+    }
+    batch["is_first"][:, 0] = True          # no mid-window seams
+    rewards = torch.zeros(b, t)
+    weight = torch.ones(b, t)
+
+    # row 0 is the UNBIASED sample of the world: 1 terminal in 7 targets.
+    # row 1 stands in for the reservoir: 3 terminals in its 7.
+    terminals = torch.zeros(b, t)
+    terminals[0, 6] = 1.0
+    terminals[1, 2] = terminals[1, 4] = terminals[1, 6] = 1.0
+    unbiased = torch.zeros(b, t)
+    unbiased[0] = 1.0
+
+    _, metrics, _ = model.observe(batch, rewards, terminals, weight,
+                                  unbiased=unbiased)
+    p_env, p_batch = 1.0 / 7.0, 4.0 / 14.0
+    assert abs(metrics["term_env"] - p_env) < 1e-6, metrics["term_env"]
+    assert abs(metrics["term_batch"] - p_batch) < 1e-6, metrics["term_batch"]
+
+    want = (_math.log(CFG.wm_cont_terminal_weight + 1.0)
+            + _math.log((1 - p_env) / p_env)
+            - _math.log((1 - p_batch) / p_batch))
+    got = float(model.cont_bias())
+    assert abs(got - want) < 1e-4, (got, want)
+    assert got > _math.log(CFG.wm_cont_terminal_weight + 1.0), (
+        "the reservoir over-sampled terminals and the correction did not "
+        "push the continuation probability back up")
+
+    # With no unbiased subset declared, the two priors coincide and only
+    # the loss weighting is corrected -- the old behaviour, unchanged.
+    plain = _model()
+    plain.observe(batch, rewards, terminals, weight)
+    assert abs(float(plain.cont_bias())
+               - _math.log(CFG.wm_cont_terminal_weight + 1.0)) < 1e-5
+
+    # A calibration may CORRECT a known reweighting, never invent one.
+    model._term_env.fill_(0.5)
+    model._term_batch.fill_(1e-9)
+    assert float(model.cont_bias()) >= 0.0
+    model._term_env.fill_(1e-9)
+    model._term_batch.fill_(0.5)
+    assert float(model.cont_bias()) <= 12.0 + 1e-6
+    print(f"PASS the cont bias corrects the reservoir prior shift "
+          f"(log(w)={_math.log(10.0):.2f} -> {want:.2f} at "
+          f"p_env {p_env:.3f} vs p_batch {p_batch:.3f})")
+
+
 def test_imagine_shapes_and_novelty() -> None:
     model = _model()
     batch, rewards, terminals, weight = _batch()
@@ -354,6 +433,37 @@ def test_novelty_is_epistemic() -> None:
     print(f"PASS novelty is epistemic (unseen/seen = {ratio:.1f}x)")
 
 
+def test_running_statistics_update_only_while_learning() -> None:
+    """The guard must guard, and the update must update.
+
+    Both trackers here (RND's error statistics and L-72's terminal
+    priors) exist to normalize things the agent CONSUMES, so a read-only
+    probe must not move them -- and this is exactly where that reasoning
+    went wrong once: the check was written as
+    `with torch.no_grad(): if torch.is_grad_enabled():`, which is false
+    by construction, so the statistics silently never updated at all and
+    the "normalized" novelty bonus was raw error for a whole live run.
+    A guard with no test is a coin flip.
+    """
+
+    model = _model()
+    batch, rewards, terminals, weight = _batch()
+
+    before = (float(model._rnd_mean), float(model._rnd_var),
+              float(model._rnd_inited), float(model._term_inited))
+    with torch.no_grad():                      # a probe
+        model.observe(batch, rewards, terminals, weight)
+    after_probe = (float(model._rnd_mean), float(model._rnd_var),
+                   float(model._rnd_inited), float(model._term_inited))
+    assert after_probe == before, (before, after_probe)
+
+    model.observe(batch, rewards, terminals, weight)   # a train step
+    assert float(model._rnd_inited) == 1.0, "RND statistics never updated"
+    assert float(model._rnd_mean) > 0.0
+    assert float(model._term_inited) == 1.0, "terminal priors never updated"
+    print("PASS running statistics update on learning, freeze on probes")
+
+
 def test_optimizer_step_reduces_loss() -> None:
     model = _model()
     batch, rewards, terminals, weight = _batch(3)
@@ -404,8 +514,10 @@ if __name__ == "__main__":
     test_outcome_heads_speak_about_the_next_step()
     test_vec_is_a_reconstruction_target()
     test_cont_is_calibrated_after_upweighting()
+    test_cont_bias_corrects_the_reservoir_prior_shift()
     test_imagine_shapes_and_novelty()
     test_novelty_is_epistemic()
+    test_running_statistics_update_only_while_learning()
     test_optimizer_step_reduces_loss()
     test_determinism()
     print("ALL PASS mind worldmodel")

@@ -180,6 +180,50 @@ def test_death_counter_and_scene_semantics() -> None:
     assert "scene" not in outcome.components
 
 
+def test_a_doorway_pays_once_per_leg() -> None:
+    """L-73: a crossing is progress the first time, a tic thereafter.
+
+    Measured LIVE on run5 (2026-08-21, stopped at minute 16): with
+    re-entries non-terminal, two envs shuttled across the castle
+    threshold every 2-4 seconds and drove scene_entries from 1 to 13 in
+    ninety seconds. The 1/sqrt(entries) decay bounds the SCORE -- and
+    economy_report certified it -- while doing nothing about the RATE:
+    at the 13th entry a crossing still paid 4.2 against a step cost of
+    0.002, every two seconds, with the agent going nowhere. L-25's
+    sixth conviction: a signal is satisfied by the cheapest means.
+    """
+
+    inside, outside = (6, 1), (16, 1)
+    scenes = SceneCounts()
+    engine = RewardEngine(bare(), scenes=scenes)
+    engine.begin(state(0.0, scene=outside), None)
+
+    paid, repeats = [], 0
+    for i in range(6):                       # three round trips
+        where = inside if i % 2 == 0 else outside
+        step = engine.step(state(10.0 * i, scene=where))
+        assert step.reason == "scene_advance", "a crossing is still a crossing"
+        if "scene" in step.components:
+            paid.append(round(step.components["scene"], 3))
+        else:
+            repeats += 1
+            assert step.components.get("scene_repeat") == 1.0
+            assert "scene" not in step.components, \
+                "a repeat crossing must not pay for crossing"
+
+    assert len(paid) == 2, f"paid {len(paid)} times for two doorways: {paid}"
+    assert repeats == 4, repeats
+    # Under the old rule all six crossings paid; the shuttle's whole
+    # yield is now the two first-crossings and nothing more.
+    assert sum(paid) < 3.0 * min(paid), \
+        f"the shuttle still out-earns two honest crossings: {paid}"
+    # a NEW leg may earn each doorway again -- entering is still progress
+    engine.begin(state(0.0, scene=outside), None)
+    again = engine.step(state(1.0, scene=inside))
+    assert "scene" in again.components and again.components["scene"] > 0.0
+    print(f"PASS a doorway pays once per leg (2 paid, {repeats} repeats free)")
+
+
 def test_shaping_gamma_pays_nothing_for_standing_still() -> None:
     """The defect this knob closes, measured on the previous settings.
 

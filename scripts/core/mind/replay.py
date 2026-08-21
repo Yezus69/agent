@@ -88,7 +88,8 @@ class SequenceReplay:
                  vec_dim: int, protected_capacity: int = 0,
                  out_dir=None, seed: int = 0,
                  protected_window: int = 64,
-                 protected_fraction: float = 0.3) -> None:
+                 protected_fraction: float = 0.3,
+                 protected_warmup: int = 32) -> None:
         self.n_envs = int(n_envs)
         self.capacity_per_env = int(capacity) // self.n_envs
         if self.capacity_per_env < 2:
@@ -97,6 +98,13 @@ class SequenceReplay:
         self.vec_dim = int(vec_dim)
         self.protected_window = int(protected_window)
         self.protected_fraction = float(protected_fraction)
+        # L-74 (2026-08-21, measured live on run5): 30% of every batch
+        # drawn from a reservoir holding THREE distinct windows is not
+        # rare-event replay, it is memorising three moments at 10x
+        # weight. hz fell 332 -> 34 decisions while prot was 1..3 and
+        # recovered to 109 by prot=16. The draw ramps with how much
+        # DISTINCT protected data exists.
+        self.protected_warmup = max(1, int(protected_warmup))
         protected_per_env = int(protected_capacity) // self.n_envs
         # Cap counted in ROWS per stratum, stored as whole windows.
         self._stratum_cap = (protected_per_env // self.protected_window
@@ -303,6 +311,13 @@ class SequenceReplay:
     # ------------------------------------------------------------------
     # sampling
     # ------------------------------------------------------------------
+    def protected_share(self) -> float:
+        """The live protected draw rate: the configured fraction, ramped
+        by how many DISTINCT windows the reservoir actually holds."""
+
+        return self.protected_fraction * min(
+            1.0, self.protected_size / self.protected_warmup)
+
     def sample(self, batch: int, length: int, rng: np.random.Generator) -> dict:
         """Contiguous windows of one env each, plus protected replays.
 
@@ -323,6 +338,7 @@ class SequenceReplay:
                     if min(self._total[e], C) >= length + 1]
         prot_n = self.protected_size
         prot_ok = prot_n > 0 and self.protected_window >= length
+        prot_share = self.protected_share()
         if not eligible and not prot_ok:
             raise ValueError("sample: no env holds length+1 rows and the "
                              "protected reservoir is empty")
@@ -349,7 +365,7 @@ class SequenceReplay:
         tail = slice(self.protected_window - length, self.protected_window)
         for b in range(B):
             protected = prot_ok and (
-                not eligible or float(rng.random()) < self.protected_fraction)
+                not eligible or float(rng.random()) < prot_share)
             if protected:
                 window = self._draw_protected(rng)
                 for name in _ROW_FIELDS:

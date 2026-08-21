@@ -84,6 +84,9 @@ TWOHOT_BINS = 255
 RND_DIM = 128          # width of the frozen random projection
 RND_EMA = 0.01         # running-statistics rate for the novelty bonus
 RND_CLIP = 5.0         # bonus ceiling, in standard deviations
+TERM_EMA = 0.01        # rate for the terminal-rate trackers (L-72)
+TERM_FLOOR = 1e-6      # a rate of exactly 0 has no odds
+CONT_BIAS_MAX = 12.0   # nats; a calibration may correct, never invent
 
 
 def symlog_t(x: torch.Tensor) -> torch.Tensor:
@@ -221,8 +224,21 @@ class WorldModel(nn.Module):
         self.cont_head = _MLP(self.feat_dim + ACTION_DIM, units, 1)
         # L-72: the exact inverse of the terminal upweighting, applied
         # to the LOGIT wherever a probability is consumed.
-        self._cont_bias = math.log(
-            1.0 + float(getattr(cfg, "wm_cont_terminal_weight", 9.0)))
+        self._cont_weight = 1.0 + float(getattr(
+            cfg, "wm_cont_terminal_weight", 9.0))
+        # L-72, SECOND SOURCE (2026-08-21, measured live on run5): the
+        # loss weighting is not the only reweighting this head sees. The
+        # protected reservoir exists to OVER-SAMPLE rare events, so the
+        # batch's terminal prior is not the world's, and a head fitted on
+        # the batch and consumed as a probability carries that shift
+        # straight into the discount. Measured: hz fell 332 -> 34
+        # decisions the moment `prot` went 0 -> 1, and recovered to 109
+        # as the reservoir filled. These two trackers hold the world
+        # prior (over UNBIASED rows only) and the batch prior; the gap
+        # between them is corrected on the logit.
+        self.register_buffer("_term_env", torch.zeros(()))
+        self.register_buffer("_term_batch", torch.zeros(()))
+        self.register_buffer("_term_inited", torch.zeros(()))
         # The latent must PAY for the agent's self-knowledge (L-56).
         self.vec_head = _MLP(self.feat_dim, units, VEC_DIM)
         self.twohot = TwoHot()
@@ -348,17 +364,44 @@ class WorldModel(nn.Module):
     # ------------------------------------------------------------------
     # training
     # ------------------------------------------------------------------
+    def cont_bias(self) -> torch.Tensor:
+        """The full calibration for the continuation logit (L-72).
+
+        log(w) undoes the terminal upweighting; log(odds_env/odds_batch)
+        undoes the protected reservoir's prior shift. Clamped: a
+        calibration may CORRECT a known reweighting, never invent
+        confidence the data has not earned.
+        """
+
+        bias = torch.log(torch.tensor(
+            self._cont_weight, device=self._term_env.device))
+        if bool(self._term_inited):
+            p_env = self._term_env.clamp(TERM_FLOOR, 0.5)
+            p_batch = self._term_batch.clamp(TERM_FLOOR, 0.5)
+            bias = bias + (torch.log((1.0 - p_env) / p_env)
+                           - torch.log((1.0 - p_batch) / p_batch))
+        return bias.clamp(0.0, CONT_BIAS_MAX)
+
     def observe(self, batch: dict, rewards: torch.Tensor,
-                terminals: torch.Tensor, weight: torch.Tensor):
+                terminals: torch.Tensor, weight: torch.Tensor,
+                unbiased: torch.Tensor | None = None):
         """One world-model loss over a [B, T] batch.
 
         batch: pixels/goal u8 [B,T,S,S,3], vec f32 [B,T,VEC_DIM], action
         onehot f32 [B,T,36], is_first bool [B,T]. rewards/terminals/weight
         are [B,T]; weight 0 masks a step out of every loss term (L-42).
+        `unbiased` [B,T] marks rows drawn WITHOUT the protected
+        reservoir's over-sampling; they are what the world's terminal
+        rate is estimated from (L-72). Defaults to `weight`.
         Returns (loss tensor, metrics dict of floats, post_states dict
         with deter/stoch flattened to [B*T, ...] and detached).
         """
 
+        # A read-only probe must not move the agent's running statistics
+        # (L-30: an instrument that perturbs its subject is a bug). The
+        # flag has to be read HERE: inside `with torch.no_grad()` it is
+        # false by construction, which silently froze both trackers.
+        learning = torch.is_grad_enabled()
         action = batch["action"].float()
         is_first = batch["is_first"]
         b, t = action.shape[0], action.shape[1]
@@ -439,8 +482,23 @@ class WorldModel(nn.Module):
                 * torch.log_softmax(self.reward_head(out_in), -1)).sum(-1)
             # Same imbalance, same cure: a terminal row is the one the
             # continuation head exists for.
-            cont_weight = 1.0 + float(getattr(
-                self.cfg, "wm_cont_terminal_weight", 9.0)) * term_next
+            cont_weight = 1.0 + (self._cont_weight - 1.0) * term_next
+            # the two priors this head must be calibrated against
+            with torch.no_grad():
+                if learning:
+                    u_out = w_out * (unbiased[:, 1:].float()
+                                     if unbiased is not None else 1.0)
+                    u_denom = u_out.sum()
+                    if u_denom > 0:
+                        p_env = (term_next * u_out).sum() / u_denom
+                        p_batch = (term_next * w_out).sum() / out_denom
+                        if not bool(self._term_inited):
+                            self._term_env.copy_(p_env)
+                            self._term_batch.copy_(p_batch)
+                            self._term_inited.fill_(1.0)
+                        else:
+                            self._term_env.lerp_(p_env, TERM_EMA)
+                            self._term_batch.lerp_(p_batch, TERM_EMA)
             cont_loss = cont_weight * F.binary_cross_entropy_with_logits(
                 self.cont_head(out_in).squeeze(-1), 1.0 - term_next,
                 reduction="none")
@@ -485,10 +543,7 @@ class WorldModel(nn.Module):
         rnd_err = ((self.rnd_pred(rnd_in) - rnd_target) ** 2).mean(-1)
         rnd_loss = (rnd_err * w).sum() / denom
         with torch.no_grad():
-            # A read-only probe must not move the agent's statistics
-            # (L-30: an instrument that perturbs its subject is a bug).
-            live = (rnd_err.detach()[w > 0] if torch.is_grad_enabled()
-                    else rnd_err[:0])
+            live = rnd_err.detach()[w > 0] if learning else rnd_err[:0]
             if live.numel() > 1:
                 mean = live.mean()
                 var = live.var(unbiased=False).clamp(min=1e-12)
@@ -518,6 +573,9 @@ class WorldModel(nn.Module):
             "loss_cont": _omean(cont_loss),
             "loss_kl": _wmean(kl_loss),
             "loss_rnd": float(rnd_loss.detach()),
+            "term_env": float(self._term_env),
+            "term_batch": float(self._term_batch),
+            "cont_bias": float(self.cont_bias()),
             "kl_dyn": _wmean(l_dyn),
             "kl_rep": _wmean(l_rep),
             "prior_entropy": _wmean(self._entropy(prior_logits)),
@@ -547,7 +605,7 @@ class WorldModel(nn.Module):
 
         x = torch.cat([feats, action], -1)
         return torch.sigmoid(self.cont_head(x).squeeze(-1)
-                             + self._cont_bias)
+                             + self.cont_bias())
 
     def novelty(self, feats: torch.Tensor,
                 action: torch.Tensor) -> torch.Tensor:
@@ -599,7 +657,7 @@ class WorldModel(nn.Module):
             "action": act,
             "reward": self.twohot.decode(self.reward_head(head_in)),
             "cont": torch.sigmoid(self.cont_head(head_in).squeeze(-1)
-                                  + self._cont_bias),
+                                  + self.cont_bias()),
             "novelty": torch.stack(novelties),           # [H,N]
         }
 

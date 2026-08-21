@@ -134,7 +134,8 @@ def test_protected_stratification_and_cap() -> None:
 
 def test_protected_sampling_flag_and_stored_rewards() -> None:
     rep = SequenceReplay(1, 16, SIZE, VDIM, protected_capacity=8, seed=0,
-                         protected_window=4, protected_fraction=1.0)
+                         protected_window=4, protected_fraction=1.0,
+                         protected_warmup=1)   # L-74 ramp not under test
     for a in range(12):
         rep.add(0, **_row(a))
     assert rep.protect(0, 11, kind="scene")          # window abs 8..11
@@ -164,7 +165,7 @@ def test_protected_draw_is_stratified() -> None:
 
     rep = SequenceReplay(1, 512, SIZE, VDIM, protected_capacity=512,
                          seed=1, protected_window=4,
-                         protected_fraction=1.0)
+                         protected_fraction=1.0, protected_warmup=1)
     for a in range(400):
         rep.add(0, **_row(a))
     for slot in range(20, 56):                 # 36 deaths, like run4
@@ -181,6 +182,35 @@ def test_protected_draw_is_stratified() -> None:
         f"a flat draw over 37 windows would give it 2.7%")
     print(f"PASS protected draws are stratified "
           f"(1 scene window vs 36 deaths -> {scenes:.0%} of draws)")
+
+
+def test_protected_draw_ramps_with_distinct_windows() -> None:
+    """L-74: 30% of every batch from three windows is memorisation.
+
+    Measured live on run5: hz fell 332 -> 34 decisions the moment the
+    reservoir went from 0 to 1 window and recovered to 109 by 16 -- the
+    continuation head was fitting three moments at 10x weight, thirty
+    times a batch. The configured share is earned as DISTINCT protected
+    data accumulates.
+    """
+
+    rep = SequenceReplay(1, 4096, SIZE, VDIM, protected_capacity=4096,
+                         seed=1, protected_window=4,
+                         protected_fraction=0.3, protected_warmup=8)
+    for a in range(200):
+        rep.add(0, **_row(a))
+    assert rep.protected_share() == 0.0, "an empty reservoir draws nothing"
+
+    shares = []
+    for n, slot in enumerate(range(20, 32), start=1):
+        rep.protect(0, slot, kind="death")
+        shares.append(round(rep.protected_share(), 4))
+    assert shares[0] < 0.05, shares[0]                 # 1/8 of 0.3
+    assert shares == sorted(shares), shares            # monotone
+    assert abs(shares[-1] - 0.3) < 1e-9, shares[-1]    # saturates, never over
+    assert abs(shares[3] - 0.3 * 4 / 8) < 1e-9, shares[3]
+    print(f"PASS the protected draw ramps with distinct windows "
+          f"({shares[0]:.3f} at 1 window -> {shares[-1]:.3f} at 8+)")
 
 
 def test_event_kind_inference() -> None:
@@ -301,6 +331,7 @@ if __name__ == "__main__":
     test_protected_stratification_and_cap()
     test_protected_sampling_flag_and_stored_rewards()
     test_protected_draw_is_stratified()
+    test_protected_draw_ramps_with_distinct_windows()
     test_event_kind_inference()
     test_flush_load_roundtrip_exact()
     test_deterministic_sampling_under_seeded_rng()
