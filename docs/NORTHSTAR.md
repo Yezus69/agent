@@ -905,8 +905,8 @@ actual uncapped vec-step rate.
 No batch, cadence, or teacher-count override is therefore automatic: changing
 them would change the training distribution, and changing `train_every_ticks`
 also breaks scheduler parity on cross-machine resume. The first visible native
-run keeps PC defaults and reports vec Hz, learner lag, replay rate and VLM
-latency before any runtime tuning is accepted.
+run therefore kept the PC defaults; its measured result is recorded below
+before any runtime tuning is accepted.
 
 New checkpoints bind raw boot/ring savestates to the exact native artifact and
 platform. A foreign build keeps model/Adam/replay/graph/goals but discards only
@@ -938,6 +938,20 @@ SM64 proof returned 320x240 RGB and TELEMv1 with `star_count=0`; a 4,327,624-byt
 SAVEB exported by process A restored in process B, whose next frame, tick, and
 24 telemetry bytes exactly matched process A. That is integration/savestate
 evidence, not evidence that the policy collected a star.
+
+The requested visible full-system run then completed normally for 607.7
+measured seconds with six OpenGL game processes, the production 32x64 learner
+on MPS, four teacher envs, and six 8,192-token llama.cpp-Metal slots. It ended
+with 115 learner updates, 7,134 real decisions/replay rows, 425/425 successful
+Gemma commands, 10 grounded arrivals, 100 goals, 464 graph nodes, and a final
+checkpoint. Exact game outcomes were `stars=0`, `scene_entries=0`, `deaths=0`,
+`resets=0`. The film shows real play from Peach's letter through castle grounds
+and into the moat; it does not show a star. Under the maximally shared visible
+GPU load, macOS printed four transient MPS command-buffer warnings marked
+`ImpactingInteractivity`; every time learning resumed, no `learner_error` was
+recorded, and the run exited zero. This is a real integration/performance result
+and also an honest warning that simultaneous full-size MPS + Metal leaves
+little headroom on this 64 GiB M1 Max.
 
 ### What happened this session
 The owner commissioned an independent diagnosis of the mind
