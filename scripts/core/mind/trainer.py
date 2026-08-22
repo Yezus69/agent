@@ -71,6 +71,33 @@ _HEAD_OFFSETS = np.cumsum([0] + list(POLICY_HEAD_SIZES))[:-1]
 #: 100% of them, pinned within 18% of the hard unimix floor.
 TEACHER_HEADS = (0, 1, 2)
 
+#: L-78 -- DRIVEN IS NOT THE SAME AS INFORMATIVE, AND THE DIFFERENCE IS
+#: MEASURABLE. L-60 masked the clone to the heads the teacher DRIVES,
+#: by assumption. run8 measured the consequence: B is nominally driven
+#: and the teacher presses it on ~0.01% of steered rows, so cloning it
+#: is not teaching a policy, it is teaching "never press this" with a
+#: weight (bc 0.3) that buries the L-77 anchor (3e-4). Over an hour B
+#: sat at 0.060 nats against a floor of 0.0315 WITH the anchor, while Z
+#: -- identical in every way except that it is NOT cloned -- recovered
+#: to 0.294. B is the GRAB the first star's boss requires.
+#: A head is therefore cloned only while the teacher's own choices on
+#: it carry at least this much entropy, in nats, IN THIS BATCH.
+#: Degenerate heads drop out automatically and rejoin the moment the
+#: teacher starts using them, so nothing is hard-coded about which
+#: button matters -- which is the whole point of L-60 done by
+#: measurement instead of by assumption.
+BC_MIN_TEACHER_ENTROPY = 0.05
+
+
+def _teacher_entropy(actions, size: int) -> float:
+    """Entropy (nats) of the teacher's own choices on one head, over
+    the rows in this batch. A head it never varies carries no policy
+    to clone (L-78)."""
+
+    counts = torch.bincount(actions, minlength=int(size)).float()
+    probs = counts / counts.sum().clamp(min=1.0)
+    return float(-(probs * (probs + 1e-12).log()).sum())
+
 
 def onehot_batch(indices: np.ndarray) -> np.ndarray:
     """[..., 5] head indices -> [..., 36] f32 one-hots, vectorized."""
@@ -332,17 +359,21 @@ class Learner(threading.Thread):
                 [post["deter"],
                  post["stoch"].reshape(post["deter"].shape[0], -1)], -1)
             mask = torch.from_numpy(taught.reshape(-1)).to(device)
-            bc = {
-                "feats": feats[mask].detach(),
-                "actions": torch.from_numpy(
-                    batch["action"].reshape(-1, 5).astype(np.int64)
-                ).to(device)[mask],
-                "heads": TEACHER_HEADS,
-                "weight": bc_weight,
-            }
+            actions = torch.from_numpy(
+                batch["action"].reshape(-1, 5).astype(np.int64)
+            ).to(device)[mask]
+            heads = tuple(
+                head for head in TEACHER_HEADS
+                if _teacher_entropy(actions[:, head],
+                                    POLICY_HEAD_SIZES[head])
+                >= BC_MIN_TEACHER_ENTROPY)                    # L-78
+            bc = {"feats": feats[mask].detach(), "actions": actions,
+                  "heads": heads, "weight": bc_weight} if heads else None
 
         ac_metrics = s.ac.train_step(s.wm, post, s.opt_actor, s.opt_critic,
                                      cfg, bc=bc)
+        if bc is not None:
+            ac_metrics["bc_heads"] = len(bc["heads"])
         merged = {f"wm_{k}": round(float(v), 5) for k, v in wm_metrics.items()}
         merged.update({f"ac_{k}": round(float(v), 5)
                        for k, v in ac_metrics.items()})

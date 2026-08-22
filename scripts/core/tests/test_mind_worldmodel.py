@@ -270,21 +270,32 @@ def test_cont_is_calibrated_after_upweighting() -> None:
 
 
 def test_the_reservoir_never_reaches_the_discount() -> None:
-    """L-76. Measured on run7: hz degraded 332 -> 90 decisions across an
-    hour as the reservoir filled 4 -> 38 windows, while L-72's
-    prior-shift correction tracked the class prior EXACTLY and
-    arithmetically (term_env flat at 0.00012, term_batch climbing 42x,
-    bias 2.30 -> 5.64 = log(10) + log(24.8)). A global logit bias
-    corrects a prior shift; the reservoir also shifts the STATE
-    distribution -- it over-represents the states AROUND events -- and
-    no scalar can undo a state-conditional error.
+    """L-72 restored, and L-76 REFUTED BY ITS OWN RUN.
 
-    So the reservoir must not reach this head at all. It still serves
-    the REWARD head, which is what it was built for (L-55: rare
-    magnitudes). The test: a terminal on a protected row moves the
-    reward-side loss and CANNOT move the continuation loss, while the
-    same flip on an unbiased row moves both.
+    The continuation head is trained on a batch whose terminal prior is
+    not the world's, because the protected reservoir deliberately
+    over-samples rare events. Two cures were tried on the emulator:
+
+      L-72  correct the PRIOR shift on the logit, keep the rows.
+      L-76  drop the reservoir's rows from this head's loss entirely.
+
+    L-76 lost, at every reservoir size above 8. Measured as the
+    fraction of a perfectly-calibrated horizon achieved, controlling
+    for each run's own true terminal rate, over prot bands
+    1-8 / 9-16 / 17-24 / 25-33: run7 (L-72) ~100 / 99 / 94 / 85%,
+    run8 (L-76) ~99 / 83 / 73 / 49%. Removing the reservoir removed the
+    only REPEATED examples of what an episode-ending state looks like,
+    and the head lost state-conditional structure faster than it gained
+    calibration.
+
+    So the rows stay, and this pins what that means: the reservoir's
+    terminals DO train the head, the two priors DIVERGE, and the bias
+    carries the correction. The residual -- the covariate half, which
+    no scalar can fix -- is the open problem; importance weighting is
+    the untried cure.
     """
+
+    import math as _math
 
     model = _model()
     b, t, s = 2, 8, CFG.obs_size
@@ -316,31 +327,31 @@ def test_the_reservoir_never_reaches_the_discount() -> None:
     torch.manual_seed(4)
     _, prot, _ = model.observe(batch, rewards, protected_flip, weight,
                                unbiased=unbiased)
-    assert abs(prot["loss_cont"] - base["loss_cont"]) < 1e-9, (
-        "a protected row moved the continuation loss: the reservoir is "
-        "still reaching the discount (L-76)")
-    assert prot["term_all"] > base["term_all"], \
-        "the instrument must still SEE the reservoir's terminals"
-    assert abs(prot["term_batch"] - base["term_batch"]) < 1e-12, \
-        "the cont head's training prior must not move with the reservoir"
+    assert prot["loss_cont"] != base["loss_cont"], (
+        "the reservoir's terminals must still TRAIN this head -- "
+        "removing them was L-76 and it measured worse")
+    assert prot["term_batch"] > base["term_batch"], \
+        "the batch prior must move with the reservoir"
+    assert abs(prot["term_env"] - base["term_env"]) < 1e-12, \
+        "the WORLD prior must be estimated from unbiased rows only"
 
-    live_flip = base_t.clone()
-    live_flip[0, 5] = 1.0             # the same flip on an UNBIASED row
-    torch.manual_seed(4)
-    _, live, _ = model.observe(batch, rewards, live_flip, weight,
-                               unbiased=unbiased)
-    assert live["loss_cont"] != base["loss_cont"], \
-        "an honest terminal must still train the continuation head"
-    assert live["term_batch"] > base["term_batch"]
+    # the two priors diverge, and the bias carries exactly that gap
+    model._term_env.fill_(1.0 / 7.0)
+    model._term_batch.fill_(4.0 / 14.0)
+    model._term_inited.fill_(1.0)
+    want = (_math.log(CFG.wm_cont_terminal_weight + 1.0)
+            + _math.log(6.0) - _math.log(2.5))
+    assert abs(float(model.cont_bias()) - want) < 1e-4, float(model.cont_bias())
 
-    # and with the mask in place the prior-shift correction is exactly
-    # the loss weighting again -- no residual, by construction
-    import math as _math
-    assert abs(float(model.cont_bias())
-               - _math.log(CFG.wm_cont_terminal_weight + 1.0)) < 1e-5, (
-        "the prior-shift term should vanish once cont trains on the "
-        "world's own distribution")
-    print("PASS the reservoir serves the reward head, never the discount")
+    # a calibration may CORRECT a known reweighting, never invent one
+    model._term_env.fill_(1e-9)
+    model._term_batch.fill_(0.5)
+    assert float(model.cont_bias()) <= 12.0 + 1e-6
+    model._term_env.fill_(0.5)
+    model._term_batch.fill_(1e-9)
+    assert float(model.cont_bias()) >= 0.0
+    print("PASS the reservoir trains cont and the prior shift is "
+          "corrected (L-72; L-76 refuted)")
 
 
 def test_imagine_shapes_and_novelty() -> None:

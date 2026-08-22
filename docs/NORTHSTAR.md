@@ -659,6 +659,21 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   flag before entering the context, and A GUARD WITH NO TEST IS A COIN
   FLIP.
 
+- L-78 DRIVEN IS NOT THE SAME AS INFORMATIVE, AND THE DIFFERENCE IS
+  MEASURABLE. L-60 masked the behaviour clone to the heads the teacher
+  DRIVES -- by assumption. run8 measured what the assumption costs: B
+  is nominally driven and the teacher presses it on ~0.01% of steered
+  rows, so cloning it does not teach a policy, it teaches "never press
+  this" at a weight (bc 0.3) that buries the L-77 anchor (3e-4). Over
+  an hour B sat at 0.060 nats against a floor of 0.0315 WITH the
+  anchor, while Z -- identical in every way except that it is not
+  cloned -- recovered to 0.294. B is the GRAB the first star's boss
+  requires. Cure: a head is cloned only while the teacher's own choices
+  on it carry at least BC_MIN_TEACHER_ENTROPY nats IN THIS BATCH, so
+  degenerate heads drop out and rejoin the moment the teacher starts
+  using them. Nothing is hard-coded about which button matters, which
+  is L-60 done by measurement instead of by assumption.
+
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
   process). Fresh pool root per session. Restarted instances need the
@@ -867,6 +882,51 @@ runs/mind/exam-run7-{first,final}/rep00/*.mp4 (the sealed exams).
    to a frozen prior (VPT's RL fine-tune keeps one); it is not
    implemented.
 
+### RUN8 — L-76 REFUTED BY ITS OWN RUN, L-77 HALF-CONFIRMED
+### (2026-08-21, 60 min, 6 envs). The run that was supposed to validate
+### the last two cures falsified one of them and split the other.
+
+CONFOUND, DECLARED FIRST: Gemma's self-brief this run was a WORSE plan
+than run7's ("run toward the courtyard, dive into the fountain to enter
+the Bob-omb Battlefield painting" -- the painting is inside the castle,
+not in the fountain). The agent drowned instead of entering: 32 deaths
+against run7's 15, and 1 scene entry against 42. Route quality varies
+run to run because the plan comes from the driver's own weights (L-39),
+so NO behavioural number here is comparable to run7's. The learner
+numbers below are, because they are controlled for each run's own true
+terminal rate.
+
+L-76 IS REFUTED. Masking the continuation loss to unbiased rows made
+calibration WORSE at every reservoir size above 8. Measured as the
+fraction of a perfectly-calibrated horizon achieved, where
+hz_ideal = 1/(1 - gamma*(1 - term_env)):
+
+  prot band     1-8     9-16    17-24   25-33
+  run7 (L-72)  ~100%     99%     94%     85%
+  run8 (L-76)   ~99%     83%     73%     49%
+
+Removing the reservoir's terminals removed the only REPEATED examples
+of what an episode-ending state looks like, and the head lost
+state-conditional structure faster than it gained calibration: a
+measurable bias traded for an unmeasurable variance. The masking is
+REVERTED; L-72's prior-shift calibration is restored as the better of
+two imperfect options. THE OPEN CURE IS IMPORTANCE WEIGHTING -- keep
+the reservoir rows in the loss and weight each by its true-to-sampled
+frequency ratio, correcting the shift AND retaining the examples. It is
+deliberately NOT implemented: this channel has now failed live twice
+and the third attempt should be measured before it is believed.
+
+L-77 IS HALF-CONFIRMED, and the half that failed produced L-78:
+
+                     B: min -> final    Z: min -> final   last-quarter
+  run7 (no anchor)   0.054 -> 0.065     0.124 -> 0.138    B .066 Z .155
+  run8 (anchor)      0.052 -> 0.056     0.195 -> 0.318    B .060 Z .294
+
+Z, which is NOT cloned, roughly doubled and was still rising at the
+buzzer. B, which IS cloned, did not move at all -- because the teacher
+presses B on ~0.01% of steered rows and a clone at weight 0.3 buries an
+anchor at 3e-4. The anchor works wherever the clone is not fighting it.
+
 ### The two facts every session must hold
 1. THE LOOP IS PROVEN TO LEARN — on the synthetic world, inside the
    green suite (test_mind_learning_e2e, 43,550 decisions / 1,997 train
@@ -931,12 +991,26 @@ buys a better-converged tautology" — and the tautology is now gone, so
 it has RISEN in value).
 
 ### Next session, in order
-0. THE TWO OPEN DISEASES ABOVE, in that order — the continuation
-   head's covariate shift (train `cont` on unbiased rows only) and the
-   B/Z entropy slide (a KL anchor to a frozen prior). The first is why
-   `hz` still degrades over an hour; the second is why the buttons the
-   first star needs are dying. Both have a measurement and a proposed
-   cure written down; neither has code.
+0. THE CONTINUATION HEAD, THIRD ATTEMPT — and only with a measurement
+   in hand before it is believed. Two cures have now been tried live:
+   L-72's prior-shift calibration (keeps ~85-100% of an ideal horizon,
+   degrading with reservoir size) and L-76's masking (REFUTED: 49-99%,
+   worse at every prot band above 8). L-72 is what ships. The untried
+   cure is IMPORTANCE WEIGHTING: keep the reservoir's rows in the
+   continuation loss and weight each by its true-to-sampled frequency
+   ratio, which corrects the covariate half AND retains the examples
+   that L-76 proved this head cannot do without. The ratio is
+   computable -- `replay.protected_share()` and `protected_size` are
+   both known at sample time. VALIDATE ON THE SAME CONTROLLED
+   COMPARISON used for run7 vs run8: fraction of hz_ideal achieved per
+   prot band, normalized by each run's own term_env. A raw hz curve
+   cannot answer this and twice looked as though it could.
+1. WATCH L-78 ON ITS FIRST RUN: `bc_heads` should read 2 while the
+   teacher never grabs and 3 once it does, and B should then behave
+   like Z did in run8 (0.195 -> 0.318 rather than pinned at 0.060).
+   If B still does not move with the clone off it, the anchor is not
+   the answer for B either and the next suspect is the reward: nothing
+   on the castle grounds pays for grabbing.
 1. THEN re-smoke on the real game, minutes not hours (the owner's
    rule: a long run is earned by a smoke whose instruments read
    healthy). Watch, in this order:

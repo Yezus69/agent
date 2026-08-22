@@ -238,6 +238,62 @@ def test_notes_and_report() -> None:
     print("PASS notes_and_report")
 
 
+def test_a_head_the_teacher_never_varies_is_not_cloned() -> None:
+    """L-78: DRIVEN is not the same as INFORMATIVE.
+
+    L-60 masked the clone to the heads the teacher DRIVES, by
+    assumption. run8 measured what that assumption costs: B is
+    nominally driven and the teacher presses it on ~0.01% of steered
+    rows, so cloning it teaches "never press this" at a weight (bc 0.3)
+    that buries the L-77 anchor (3e-4). Over an hour B sat at 0.060
+    nats against a floor of 0.0315 WITH the anchor, while Z -- the same
+    in every way except that it is not cloned -- recovered to 0.294. B
+    is the GRAB the first star's boss requires.
+
+    The rule is now measured per batch, so a head rejoins the clone the
+    moment the teacher starts using it and nothing is hard-coded about
+    which button matters.
+    """
+
+    import torch
+    from mind.trainer import (BC_MIN_TEACHER_ENTROPY, TEACHER_HEADS,
+                              _teacher_entropy)
+    from mind.obs import POLICY_HEAD_SIZES
+
+    rows = 4096
+    never = torch.zeros(rows, dtype=torch.long)              # B, in the wild
+    assert _teacher_entropy(never, 2) < 1e-6
+
+    one_in_ten_thousand = never.clone()
+    one_in_ten_thousand[0] = 1                               # B, measured
+    assert _teacher_entropy(one_in_ten_thousand, 2) < BC_MIN_TEACHER_ENTROPY
+
+    jumps = never.clone()
+    jumps[:int(rows * 0.0447)] = 1                           # A, measured
+    assert _teacher_entropy(jumps, 2) > BC_MIN_TEACHER_ENTROPY
+
+    stick = torch.randint(0, 25, (rows,))                    # the stick
+    assert _teacher_entropy(stick, 25) > BC_MIN_TEACHER_ENTROPY
+
+    # the selection the learner makes, on those very columns
+    actions = torch.zeros(rows, 5, dtype=torch.long)
+    actions[:, 0] = stick
+    actions[:, 1] = jumps
+    actions[:, 2] = one_in_ten_thousand
+    kept = tuple(h for h in TEACHER_HEADS
+                 if _teacher_entropy(actions[:, h], POLICY_HEAD_SIZES[h])
+                 >= BC_MIN_TEACHER_ENTROPY)
+    assert kept == (0, 1), f"cloned a head the teacher never varies: {kept}"
+
+    # ...and it comes BACK when the teacher starts grabbing
+    actions[:int(rows * 0.05), 2] = 1
+    kept = tuple(h for h in TEACHER_HEADS
+                 if _teacher_entropy(actions[:, h], POLICY_HEAD_SIZES[h])
+                 >= BC_MIN_TEACHER_ENTROPY)
+    assert kept == (0, 1, 2), kept
+    print("PASS a head the teacher never varies is not cloned (L-78)")
+
+
 if __name__ == "__main__":
     test_parse_drive()
     test_directive_ttl_and_epoch()
@@ -247,4 +303,5 @@ if __name__ == "__main__":
     test_follow_through()
     test_grounding_and_mirror()
     test_notes_and_report()
+    test_a_head_the_teacher_never_varies_is_not_cloned()
     print("ALL PASS mind teacher")
