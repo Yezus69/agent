@@ -7,7 +7,6 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
-
 TELEMETRY_WIRE_TELEMV1 = "TELEMv1"
 TELEMV1_BYTES = 24
 
@@ -62,6 +61,26 @@ class NativeArtifact:
         return self
 
 
+@dataclass(frozen=True, slots=True)
+class NativeLauncher:
+    """A manifest-attested platform launcher for a native artifact."""
+
+    platform: str
+    path: Path
+    sha256: str
+
+    def verify(self) -> "NativeLauncher":
+        if not self.path.is_file():
+            raise FileNotFoundError(self.path)
+        digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        if digest != self.sha256:
+            raise RuntimeError(
+                f"native launcher hash mismatch for {self.path.name}: "
+                f"manifest={self.sha256}, actual={digest}"
+            )
+        return self
+
+
 class NativeArtifacts:
     def __init__(
         self,
@@ -72,6 +91,7 @@ class NativeArtifacts:
         source_revision: str,
         builder_source_revision: str,
         builder_script_sha256: str,
+        launcher: NativeLauncher | None = None,
     ) -> None:
         self.artifacts = dict(artifacts)
         self.manifest = Path(manifest)
@@ -82,6 +102,7 @@ class NativeArtifacts:
         self.source_revision = str(source_revision)
         self.builder_source_revision = str(builder_source_revision)
         self.builder_script_sha256 = str(builder_script_sha256)
+        self.launcher = launcher
 
     @property
     def artifact_sha256s(self) -> dict[str, str]:
@@ -96,7 +117,8 @@ class NativeArtifacts:
         if not manifest.is_file():
             raise FileNotFoundError(
                 f"native build manifest is missing: {manifest}; run "
-                "scripts/build_sm64_port.ps1 -Mode all"
+                "scripts/build_sm64_port.ps1 -Mode all (Windows) or "
+                "scripts/build_sm64_port.sh --mode all (macOS)"
             )
         raw_manifest = manifest.read_bytes()
         value = json.loads(raw_manifest.decode("utf-8-sig"))
@@ -118,6 +140,37 @@ class NativeArtifacts:
             raise ValueError("native manifest does not attest a clean builder revision")
         if not _is_hex(builder_script_sha256, (64,)):
             raise ValueError("native manifest has no valid builder script digest")
+        launcher_value = value.get("launcher")
+        launcher: NativeLauncher | None = None
+        if launcher_value is not None:
+            if not isinstance(launcher_value, dict):
+                raise ValueError("native manifest launcher must be an object")
+            missing_launcher_fields = {
+                "file",
+                "platform",
+                "sha256",
+            } - launcher_value.keys()
+            if missing_launcher_fields:
+                raise ValueError(
+                    "native manifest launcher is missing fields: "
+                    f"{sorted(missing_launcher_fields)}"
+                )
+            launcher_path = (root / str(launcher_value["file"])).resolve()
+            if launcher_path.parent != root.resolve():
+                raise ValueError("native launcher path escapes binaries directory")
+            launcher_platform = str(launcher_value["platform"])
+            if launcher_platform != "darwin":
+                raise ValueError(
+                    f"unsupported native launcher platform {launcher_platform!r}"
+                )
+            launcher_sha256 = str(launcher_value["sha256"])
+            if not _is_hex(launcher_sha256, (64,)):
+                raise ValueError("native launcher has no valid SHA-256 digest")
+            launcher = NativeLauncher(
+                platform=launcher_platform,
+                path=launcher_path,
+                sha256=launcher_sha256,
+            )
         artifacts: dict[str, NativeArtifact] = {}
         for row in value.get("artifacts", []):
             tag = str(row["tag"])
@@ -192,7 +245,24 @@ class NativeArtifacts:
             source_revision=source_revision,
             builder_source_revision=builder_source_revision,
             builder_script_sha256=builder_script_sha256,
+            launcher=launcher,
         )
+
+    def require_launcher(self, platform: str) -> NativeLauncher:
+        """Return the verified launcher required by ``platform``."""
+
+        if not isinstance(platform, str) or not platform:
+            raise ValueError("native launcher platform must be explicit")
+        if self.launcher is None:
+            raise RuntimeError(
+                f"native manifest has no launcher for platform {platform!r}"
+            )
+        if self.launcher.platform != platform:
+            raise RuntimeError(
+                f"native launcher targets {self.launcher.platform!r}, "
+                f"required {platform!r}"
+            )
+        return self.launcher.verify()
 
     def require(
         self,
@@ -255,6 +325,7 @@ class NativeArtifacts:
 __all__ = [
     "NativeArtifact",
     "NativeArtifacts",
+    "NativeLauncher",
     "TELEMETRY_WIRE_TELEMV1",
     "TELEMV1_BYTES",
 ]

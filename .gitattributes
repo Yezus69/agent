@@ -4,3 +4,6 @@
 *.npz -text
 *.bin -text
 *.pt -text
+# Unified diffs encode their own one-character context/deletion markers, so
+# blank context lines and source whitespace must be preserved verbatim.
+*.patch -whitespace

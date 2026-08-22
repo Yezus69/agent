@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import json
 import os
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
 from uuid import UUID, uuid4
@@ -342,14 +343,22 @@ class ProductionSm64ProcessFactory:
         ):
             raise ValueError("connect_timeout_seconds must be positive")
         self.repo_root = Path(repo_root)
-        self.artifact: NativeArtifact = NativeArtifacts.load(
-            self.repo_root / "binaries"
-        ).require(
+        artifacts = NativeArtifacts.load(self.repo_root / "binaries")
+        self.artifact: NativeArtifact = artifacts.require(
             artifact_tag,
             pixels=True,
             telemetry=TELEMETRY_WIRE_TELEMV1,
             telem_bytes=TELEMV1_BYTES,
             seed_handshake=True,
+        )
+        launcher = (
+            artifacts.require_launcher("darwin")
+            if sys.platform == "darwin"
+            else None
+        )
+        self.launcher = launcher.path if launcher is not None else None
+        self.launcher_sha256 = (
+            launcher.sha256 if launcher is not None else None
         )
         self.connect_timeout_seconds = float(connect_timeout_seconds)
 
@@ -372,6 +381,7 @@ class ProductionSm64ProcessFactory:
         return Sm64Process(
             Path(directory),
             executable=self.artifact.path,
+            launcher=self.launcher,
             headless=True,
             visible=False,
             fast=True,

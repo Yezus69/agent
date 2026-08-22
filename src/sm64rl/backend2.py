@@ -228,9 +228,11 @@ class Sm64Process:
         exclusive: bool = True,
         environment_seed: int | None = None,
         telemetry: bool = False,
+        launcher: Path | None = None,
     ) -> None:
         self.instance_dir = Path(instance_dir)
         self.executable = Path(executable) if executable else default_executable(headless=headless)
+        self.launcher = Path(launcher) if launcher is not None else None
         self.headless = headless
         self.visible = bool(visible)
         self.fast = fast
@@ -281,6 +283,12 @@ class Sm64Process:
         self.bridge_hello: dict[str, Any] | None = None
 
     # -- lifecycle ---------------------------------------------------------
+    def _launch_command(self) -> list[str]:
+        command = [str(self.executable)]
+        if self.launcher is not None:
+            command.insert(0, str(self.launcher))
+        return command
+
     def _launch_environment(self, port: int) -> dict[str, str]:
         """Build the authoritative native-process environment."""
 
@@ -382,7 +390,7 @@ class Sm64Process:
                 self.instance_dir / "sm64.log", "w", encoding="utf-8"
             )
             self.proc = subprocess.Popen(
-                [str(self.executable)],
+                self._launch_command(),
                 cwd=str(self.instance_dir),
                 env=env,
                 stdout=self._log_handle,

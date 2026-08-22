@@ -27,16 +27,15 @@ order (2026-08-15) so sessions stay focused. History lives in git.
 - `scripts/core/vlm.py`, `scripts/core/harness.py` — VLM client and
   the reset script's babble donor.
 - `src/sm64rl/` + `extern/sm64-port` + `binaries/` +
-  `scripts/patches/` + `scripts/build_sm64_port.ps1` — the emulator
-  harness and Windows native build. A fresh clone is blocked until custom
-  submodule commit `0eea99a990c3dbb29ea9911dd0f17e8f0a126661` is recovered;
-  upstream no longer serves it, and macOS still needs a native renderer/
-  savestate port after recovery.
+  `scripts/patches/` + `scripts/build_sm64_port.{ps1,sh}` — the emulator
+  harness and attested Windows/macOS native builds. The custom native commit
+  is `0eea99a990c3dbb29ea9911dd0f17e8f0a126661`; upstream does not serve it,
+  so a fresh clone needs the verified handoff bundle.
 - `scripts/core/tests/` — golden suites for the kept tree
   (`run_all.py` is the green command).
 - `.venv` for all Python (`.venv/bin/python` on macOS/Linux,
-  `.venv/Scripts/python.exe` on Windows); `.venv-vlm26` is the isolated
-  MLX-VLM runtime on Apple Silicon. The NVIDIA VLM remains llama.cpp.
+  `.venv/Scripts/python.exe` on Windows). The VLM is llama.cpp on both
+  platforms: CUDA on NVIDIA and Metal on Apple Silicon.
 
 ## Commands
 All run/eval/server commands, with the placement and safety

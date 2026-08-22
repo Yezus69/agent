@@ -3,6 +3,8 @@ __pycache__/
 *.py[cod]
 .venv/
 .venv-vlm26/
+.DS_Store
+
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

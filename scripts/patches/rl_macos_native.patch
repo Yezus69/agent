@@ -1,0 +1,1255 @@
+diff --git a/Makefile b/Makefile
+index 3594afd..b12850d 100644
+--- a/Makefile
++++ b/Makefile
+@@ -36,15 +36,27 @@ ifeq ($(TARGET_N64),0)
+   NON_MATCHING := 1
+   GRUCODE := f3dex2e
+   TARGET_WINDOWS := 0
++  TARGET_LINUX := 0
++  TARGET_MACOS := 0
++  HOST_OS := $(shell uname -s)
+   ifeq ($(TARGET_WEB),0)
+     ifeq ($(OS),Windows_NT)
+       TARGET_WINDOWS := 1
++    else ifeq ($(HOST_OS),Darwin)
++      TARGET_MACOS := 1
+     else
+-      # TODO: Detect Mac OS X, BSD, etc. For now, assume Linux
+       TARGET_LINUX := 1
+     endif
+   endif
+ 
++  # Some Command Line Tools releases ship libc++ headers only in the SDK.
++  # Exporting this path is harmless when clang already finds them and keeps
++  # the bundled C++ asset tools buildable on those installations.
++  ifeq ($(TARGET_MACOS),1)
++    export CPLUS_INCLUDE_PATH := $(shell xcrun --show-sdk-path)/usr/include/c++/v1$(if $(CPLUS_INCLUDE_PATH),:$(CPLUS_INCLUDE_PATH))
++    TOOLS_MAKE_ENV := CPLUS_INCLUDE_PATH=$(CPLUS_INCLUDE_PATH)
++  endif
++
+   ifeq ($(ENABLE_GFX_DUMMY),1)
+     # Headless bridge builds use the dummy renderer.
+   else ifeq ($(TARGET_WINDOWS),1)
+@@ -258,7 +270,7 @@ ifeq ($(filter clean distclean print-%,$(MAKECMDGOALS)),)
+   # Make sure assets exist
+   NOEXTRACT ?= 0
+   ifeq ($(NOEXTRACT),0)
+-    DUMMY != $(PYTHON) extract_assets.py $(VERSION) >&2 || echo FAIL
++    DUMMY := $(shell $(PYTHON) extract_assets.py $(VERSION) >&2 || echo FAIL)
+     ifeq ($(DUMMY),FAIL)
+       $(error Failed to extract assets)
+     endif
+@@ -266,7 +278,7 @@ ifeq ($(filter clean distclean print-%,$(MAKECMDGOALS)),)
+ 
+   # Make tools if out of date
+   $(info Building tools...)
+-  DUMMY != $(MAKE) -s -C $(TOOLS_DIR) $(if $(filter-out ido0,$(COMPILER)$(USE_QEMU_IRIX)),all-except-recomp,) >&2 || echo FAIL
++  DUMMY := $(shell $(TOOLS_MAKE_ENV) $(MAKE) -s -C $(TOOLS_DIR) $(if $(filter-out ido0,$(COMPILER)$(USE_QEMU_IRIX)),all-except-recomp,) >&2 || echo FAIL)
+     ifeq ($(DUMMY),FAIL)
+       $(error Failed to build tools)
+     endif
+@@ -296,6 +308,10 @@ else ifeq ($(TARGET_WINDOWS),1)
+ else
+   EXE := $(BUILD_DIR)/$(TARGET)
+ endif
++ifeq ($(TARGET_MACOS),1)
++  MACOS_LAUNCHER := $(BUILD_DIR)/sm64-darwin-noaslr
++  MACOS_AS_TARGET := $(shell uname -m)-linux-gnu
++endif
+ ROM            := $(BUILD_DIR)/$(TARGET).z64
+ ELF            := $(BUILD_DIR)/$(TARGET).elf
+ LIBULTRA       := $(BUILD_DIR)/libultra.a
+@@ -383,9 +399,9 @@ DEP_FILES := $(O_FILES:.o=.d) $(ULTRA_O_FILES:.o=.d) $(GODDARD_O_FILES:.o=.d) $(
+ # Files with GLOBAL_ASM blocks
+ ifeq ($(NON_MATCHING),0)
+   ifeq ($(VERSION),sh)
+-    GLOBAL_ASM_C_FILES != grep -rl 'GLOBAL_ASM(' $(wildcard src/**/*.c) $(wildcard lib/src/*.c)
++    GLOBAL_ASM_C_FILES := $(shell grep -rl GLOBAL_ASM $(wildcard src/**/*.c) $(wildcard lib/src/*.c))
+   else
+-    GLOBAL_ASM_C_FILES != grep -rl 'GLOBAL_ASM(' $(wildcard src/**/*.c)
++    GLOBAL_ASM_C_FILES := $(shell grep -rl GLOBAL_ASM $(wildcard src/**/*.c))
+   endif
+ GLOBAL_ASM_O_FILES = $(foreach file,$(GLOBAL_ASM_C_FILES),$(BUILD_DIR)/$(file:.c=.o))
+ GLOBAL_ASM_DEP = $(BUILD_DIR)/src/audio/non_matching_dep
+@@ -494,6 +510,10 @@ ifeq ($(TARGET_LINUX),1)
+   PLATFORM_CFLAGS  := -DTARGET_LINUX `pkg-config --cflags libusb-1.0`
+   PLATFORM_LDFLAGS := -lm -lpthread `pkg-config --libs libusb-1.0` -lasound -lpulse -no-pie
+ endif
++ifeq ($(TARGET_MACOS),1)
++  PLATFORM_CFLAGS  := -DTARGET_MACOS $(shell sdl2-config --cflags)
++  PLATFORM_LDFLAGS := -lm -lpthread $(shell sdl2-config --libs)
++endif
+ ifeq ($(TARGET_WEB),1)
+   PLATFORM_CFLAGS  := -DTARGET_WEB
+   PLATFORM_LDFLAGS := -lm -no-pie -s TOTAL_MEMORY=20MB -g4 --source-map-base http://localhost:8080/ -s "EXTRA_EXPORTED_RUNTIME_METHODS=['callMain']"
+@@ -501,11 +521,11 @@ endif
+ 
+ PLATFORM_CFLAGS += -DNO_SEGMENTED_MEMORY -DUSE_SYSTEM_MALLOC
+ 
+-# In-process savestate support for legacy RL experiments (Windows only; see
+-# src/pc/rl_savestate.c). STRICT_RL=1 builds the certification binary without
++# In-process savestate support for RL experiments. STRICT_RL=1 builds the
++# certification binary without
+ # savestate code and rejects every command except ACTFRAME, RTSTART (whose
+ # payload is the strict binary real-time protocol), and QUIT.
+-ifeq ($(TARGET_WINDOWS),1)
++ifneq ($(filter 1,$(TARGET_WINDOWS) $(TARGET_MACOS)),)
+   ifeq ($(STRICT_RL),1)
+     PLATFORM_CFLAGS += -DRL_STRICT_ONLY
+   else
+@@ -525,6 +545,10 @@ ifeq ($(ENABLE_OPENGL),1)
+     GFX_CFLAGS  += $(shell sdl2-config --cflags)
+     GFX_LDFLAGS += -lGL $(shell sdl2-config --libs) -lX11 -lXrandr
+   endif
++  ifeq ($(TARGET_MACOS),1)
++    GFX_CFLAGS  += -DGL_SILENCE_DEPRECATION
++    GFX_LDFLAGS += -framework OpenGL
++  endif
+   ifeq ($(TARGET_WEB),1)
+     GFX_CFLAGS  += -s USE_SDL=2
+     GFX_LDFLAGS += -lGL -lSDL2
+@@ -623,7 +647,13 @@ ifeq ($(COMPARE),1)
+ 	@$(SHA1SUM) --quiet -c $(TARGET).sha1 && $(PRINT) "$(TARGET): $(GREEN)OK$(NO_COL)\n" || ($(PRINT) "$(YELLOW)Building the ROM file has succeeded, but does not match the original ROM.\nThis is expected, and not an error, if you are making modifications.\nTo silence this message, use 'make COMPARE=0.' $(NO_COL)\n" && false)
+ endif
+ else
+-all: $(EXE)
++all: $(EXE) $(MACOS_LAUNCHER)
++endif
++
++ifeq ($(TARGET_MACOS),1)
++$(MACOS_LAUNCHER): $(TOOLS_DIR)/rl_macos_launcher.c
++	$(call print,Compiling:,$<,$@)
++	$(V)$(CC) -std=c11 -O2 -Wall -Wextra $< -o $@
+ endif
+ 
+ clean:
+@@ -688,7 +718,7 @@ endif
+ ALL_DIRS := $(BUILD_DIR) $(addprefix $(BUILD_DIR)/,$(SRC_DIRS) $(GODDARD_SRC_DIRS) $(ULTRA_SRC_DIRS) $(ULTRA_BIN_DIRS) $(BIN_DIRS) $(TEXTURE_DIRS) $(TEXT_DIRS) $(SOUND_SAMPLE_DIRS) $(addprefix levels/,$(LEVEL_DIRS)) rsp include) $(MIO0_DIR) $(addprefix $(MIO0_DIR)/,$(VERSION)) $(SOUND_BIN_DIR) $(SOUND_BIN_DIR)/sequences/$(VERSION)
+ 
+ # Make sure build directory exists before compiling anything
+-DUMMY != mkdir -p $(ALL_DIRS)
++DUMMY := $(shell mkdir -p $(ALL_DIRS))
+ 
+ $(BUILD_DIR)/include/text_strings.h: $(BUILD_DIR)/include/text_menu_strings.h
+ $(BUILD_DIR)/src/menu/file_select.o: $(BUILD_DIR)/include/text_strings.h
+@@ -801,7 +831,12 @@ $(SOUND_BIN_DIR)/sequences_header: $(SOUND_BIN_DIR)/sequences.bin
+ 
+ $(SOUND_BIN_DIR)/%.m64: $(SOUND_BIN_DIR)/%.o
+ 	$(call print,Converting to M64:,$<,$@)
++ifeq ($(TARGET_MACOS),1)
++	$(V)$(OBJDUMP) -s -j .rodata $< | awk '/^[[:space:]][[:xdigit:]]+[[:space:]]/ { for (i = 2; i <= 5 && $$i ~ /^[[:xdigit:]]+$$/; i++) printf "%s", $$i }' | xxd -r -p > $@
++	$(V)test -s $@
++else
+ 	$(V)$(OBJCOPY) -j .rodata $< -O binary $@
++endif
+ 
+ 
+ #==============================================================================#
+@@ -931,7 +966,11 @@ endif
+ # Assemble assembly code
+ $(BUILD_DIR)/%.o: %.s
+ 	$(call print,Assembling:,$<,$@)
++ifeq ($(TARGET_MACOS),1)
++	$(V)$(CPP) $(CPPFLAGS) $< | $(CC) --target=$(MACOS_AS_TARGET) -x assembler -c -o $@ -
++else
+ 	$(V)$(CPP) $(CPPFLAGS) $< | $(AS) $(ASFLAGS) -MD $(BUILD_DIR)/$*.d -o $@
++endif
+ 
+ # Assemble RSP assembly code
+ $(BUILD_DIR)/rsp/%.bin $(BUILD_DIR)/rsp/%_data.bin: rsp/%.s
+diff --git a/Makefile.split b/Makefile.split
+index 4aa49d8..fc0a8a4 100644
+--- a/Makefile.split
++++ b/Makefile.split
+@@ -152,7 +152,7 @@ $(BUILD_DIR)/levels/%/leveldata.elf: SEGMENT_ADDRESS := 0x07000000
+ 
+ # TODO: Generate these rules from the level configs?
+ 
+-define level_rules = 
++define level_rules
+     $(1)_SEG7_FILES     := $$(patsubst %.png,%.inc.c,$$(wildcard levels/$(1)/*.png))
+     $$(BUILD_DIR)/levels/$(1)/leveldata.o: $$(addprefix $$(BUILD_DIR)/,$$($(1)_SEG7_FILES))
+     $$(BUILD_DIR)/levels/$(1)/leveldata.elf: TEXTURE_BIN := $(2)
+diff --git a/include/PR/os_libc.h b/include/PR/os_libc.h
+index 94111c0..1b2ea88 100644
+--- a/include/PR/os_libc.h
++++ b/include/PR/os_libc.h
+@@ -4,6 +4,12 @@
+ #include "ultratypes.h"
+ 
+ // Old deprecated functions from strings.h, replaced by memcpy/memset.
++#ifdef bcopy
++#undef bcopy
++#endif
++#ifdef bzero
++#undef bzero
++#endif
+ extern void bcopy(const void *, void *, size_t);
+ extern void bzero(void *, size_t);
+ 
+diff --git a/lib/src/bstring.h b/lib/src/bstring.h
+index 01486d9..d92715b 100644
+--- a/lib/src/bstring.h
++++ b/lib/src/bstring.h
+@@ -25,6 +25,12 @@ extern "C" {
+ 
+ #ident "$Revision: 1.4 $"
+ 
++#ifdef bcopy
++#undef bcopy
++#endif
++#ifdef bzero
++#undef bzero
++#endif
+ extern void    bcopy(const void *, void *, size_t);
+ extern int    bcmp(const void *, const void *, int);
+ extern void    bzero(void *, size_t);
+diff --git a/src/pc/audio/audio_sdl.c b/src/pc/audio/audio_sdl.c
+index 3f020f9..84effe4 100644
+--- a/src/pc/audio/audio_sdl.c
++++ b/src/pc/audio/audio_sdl.c
+@@ -2,13 +2,16 @@
+ 
+ #ifdef __MINGW32__
+ #include "SDL.h"
++#elif defined(__APPLE__)
++#include <SDL.h>
+ #else
+ #include "SDL2/SDL.h"
+ #endif
+ 
+ #include "audio_api.h"
++#include "../rl_state.h"
+ 
+-static SDL_AudioDeviceID dev;
++RL_NOSAVE static SDL_AudioDeviceID dev;
+ 
+ static bool audio_sdl_init(void) {
+     if (SDL_Init(SDL_INIT_AUDIO) != 0) {
+diff --git a/src/pc/controller/controller_keyboard.c b/src/pc/controller/controller_keyboard.c
+index a49b86a..1780384 100644
+--- a/src/pc/controller/controller_keyboard.c
++++ b/src/pc/controller/controller_keyboard.c
+@@ -8,10 +8,11 @@
+ #endif
+ 
+ #include "../configfile.h"
++#include "../rl_state.h"
+ 
+-static int keyboard_buttons_down;
++RL_NOSAVE static int keyboard_buttons_down;
+ 
+-static int keyboard_mapping[13][2];
++RL_NOSAVE static int keyboard_mapping[13][2];
+ 
+ static int keyboard_map_scancode(int scancode) {
+     int ret = 0;
+diff --git a/src/pc/controller/controller_recorded_tas.c b/src/pc/controller/controller_recorded_tas.c
+index 4f5c1bb..2128716 100644
+--- a/src/pc/controller/controller_recorded_tas.c
++++ b/src/pc/controller/controller_recorded_tas.c
+@@ -2,8 +2,9 @@
+ #include <ultra64.h>
+ 
+ #include "controller_api.h"
++#include "../rl_state.h"
+ 
+-static FILE *fp;
++RL_NOSAVE static FILE *fp;
+ 
+ static void tas_init(void) {
+     fp = fopen("cont.m64", "rb");
+diff --git a/src/pc/controller/controller_sdl.c b/src/pc/controller/controller_sdl.c
+index f6880e7..9f8fbc6 100644
+--- a/src/pc/controller/controller_sdl.c
++++ b/src/pc/controller/controller_sdl.c
+@@ -5,16 +5,21 @@
+ #include <stdbool.h>
+ #include <math.h>
+ 
++#if defined(__APPLE__)
++#include <SDL.h>
++#else
+ #include <SDL2/SDL.h>
++#endif
+ 
+ #include <ultra64.h>
+ 
+ #include "controller_api.h"
++#include "../rl_state.h"
+ 
+ #define DEADZONE 4960
+ 
+-static bool init_ok;
+-static SDL_GameController *sdl_cntrl;
++RL_NOSAVE static bool init_ok;
++RL_NOSAVE static SDL_GameController *sdl_cntrl;
+ 
+ static void controller_sdl_init(void) {
+     if (SDL_Init(SDL_INIT_GAMECONTROLLER) != 0) {
+diff --git a/src/pc/controller/wup.c b/src/pc/controller/wup.c
+index 9de54c1..65e6943 100644
+--- a/src/pc/controller/wup.c
++++ b/src/pc/controller/wup.c
+@@ -1,4 +1,4 @@
+-#if !defined(__MINGW32__) && !defined(__BSD__) && !defined(TARGET_WEB)
++#if defined(__linux__)
+ // See LICENSE for license
+ 
+ #define _XOPEN_SOURCE 600
+diff --git a/src/pc/dlmalloc.c b/src/pc/dlmalloc.c
+index 549ad50..5606bb1 100644
+--- a/src/pc/dlmalloc.c
++++ b/src/pc/dlmalloc.c
+@@ -1,10 +1,17 @@
+-// Windows has terrible malloc/free performance, so use dlmalloc
+-// instead. This makes malloc/free time per frame go from order of
+-// milliseconds to tens of microseconds.
+-#ifdef _WIN32
++// Windows uses dlmalloc for performance. Savestate builds also require it so
++// every game allocation comes from the fixed, snapshotted RL arena.
++#if defined(_WIN32) || defined(RL_SAVESTATE)
+ #include <errno.h>
++#if defined(_WIN32)
+ #define FORCEINLINE // define this to nothing to make gcc happy
++#endif
++#if defined(RL_SAVESTATE) && defined(__APPLE__)
++/* Game allocation is single-threaded. Avoid serializing pthread mutex internals
++ * into cross-process savestates on macOS. */
++#define USE_LOCKS 0
++#else
+ #define USE_LOCKS 1
++#endif
+ 
+ #ifdef RL_SAVESTATE
+ /* Savestate support: route ALL dlmalloc segment allocation through a
+@@ -588,7 +595,7 @@ MAX_RELEASE_CHECK_RATE   default: 4095 unless not HAVE_MMAP
+ #endif /*MMAP_CLEARS */
+ #endif  /* WIN32 */
+ 
+-#if defined(DARWIN) || defined(_DARWIN)
++#if defined(DARWIN) || defined(_DARWIN) || defined(__APPLE__)
+ /* Mac OSX docs advise not to use sbrk; it seems better to use mmap */
+ #ifndef HAVE_MORECORE
+ #define HAVE_MORECORE 0
+diff --git a/src/pc/gfx/gfx_dummy.c b/src/pc/gfx/gfx_dummy.c
+index db83d98..a64e8e4 100644
+--- a/src/pc/gfx/gfx_dummy.c
++++ b/src/pc/gfx/gfx_dummy.c
+@@ -11,6 +11,7 @@
+ 
+ #include "gfx_window_manager_api.h"
+ #include "gfx_rendering_api.h"
++#include "../rl_state.h"
+ 
+ static void gfx_dummy_wm_init(const char *game_name, bool start_in_fullscreen) {
+ }
+@@ -46,7 +47,7 @@ static void gfx_dummy_wm_swap_buffers_begin(void) {
+ }
+ 
+ static bool gfx_dummy_fast_mode(void) {
+-    static int cached = -1;
++    RL_NOSAVE static int cached = -1;
+     const char *value;
+ 
+     if (cached != -1) {
+@@ -93,15 +94,21 @@ static void gfx_dummy_wm_swap_buffers_end(void) {
+ #if defined(_WIN32) || defined(_WIN64)
+     Sleep(33);
+ #else
+-    static struct timespec prev;
++    RL_NOSAVE static struct timespec prev;
+     struct timespec t;
+     clock_gettime(CLOCK_MONOTONIC, &t);
+     struct timespec diff = gfx_dummy_wm_timediff(t, prev);
+     if (diff.tv_sec == 0 && diff.tv_nsec < 1000000000 / 30) {
+         struct timespec add = {0, 1000000000 / 30};
+         struct timespec next = gfx_dummy_wm_timeadd(prev, add);
++#if defined(__APPLE__)
++        struct timespec remaining = gfx_dummy_wm_timediff(next, t);
++        while (nanosleep(&remaining, &remaining) != 0 && errno == EINTR) {
++        }
++#else
+         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) {
+         }
++#endif
+         prev = next;
+     } else {
+         prev = t;
+diff --git a/src/pc/gfx/gfx_opengl.c b/src/pc/gfx/gfx_opengl.c
+index 7bc9745..8c17546 100644
+--- a/src/pc/gfx/gfx_opengl.c
++++ b/src/pc/gfx/gfx_opengl.c
+@@ -20,13 +20,20 @@
+ #define GL_GLEXT_PROTOTYPES 1
+ #include "SDL_opengl.h"
+ #else
++#if defined(__APPLE__)
++#include <SDL.h>
++#define GL_GLEXT_PROTOTYPES 1
++#include <SDL_opengl.h>
++#else
+ #include <SDL2/SDL.h>
+ #define GL_GLEXT_PROTOTYPES 1
+ #include <SDL2/SDL_opengles2.h>
+ #endif
++#endif
+ 
+ #include "gfx_cc.h"
+ #include "gfx_rendering_api.h"
++#include "../rl_state.h"
+ 
+ struct ShaderProgram {
+     uint32_t shader_id;
+@@ -42,12 +49,12 @@ struct ShaderProgram {
+     GLint window_height_location;
+ };
+ 
+-static struct ShaderProgram shader_program_pool[64];
+-static uint8_t shader_program_pool_size;
+-static GLuint opengl_vbo;
++RL_NOSAVE static struct ShaderProgram shader_program_pool[64];
++RL_NOSAVE static uint8_t shader_program_pool_size;
++RL_NOSAVE static GLuint opengl_vbo;
+ 
+-static uint32_t frame_count;
+-static uint32_t current_height;
++RL_NOSAVE static uint32_t frame_count;
++RL_NOSAVE static uint32_t current_height;
+ 
+ static bool gfx_opengl_z_is_from_0_to_1(void) {
+     return false;
+@@ -135,6 +142,7 @@ static const char *shader_item_to_str(uint32_t item, bool with_alpha, bool only_
+                 return "texVal1.a";
+         }
+     }
++    return "";
+ }
+ 
+ static void append_formula(char *buf, size_t *len, uint8_t c[2][4], bool do_single, bool do_multiply, bool do_mix, bool with_alpha, bool only_alpha, bool opt_alpha) {
+diff --git a/src/pc/gfx/gfx_pc.c b/src/pc/gfx/gfx_pc.c
+index 3263f98..bdd7b1c 100644
+--- a/src/pc/gfx/gfx_pc.c
++++ b/src/pc/gfx/gfx_pc.c
+@@ -240,7 +240,7 @@ static void gfx_generate_cc(struct ColorCombiner *comb, uint32_t cc_id) {
+ }
+ 
+ static struct ColorCombiner *gfx_lookup_or_create_color_combiner(uint32_t cc_id) {
+-    static struct ColorCombiner *prev_combiner;
++    static struct ColorCombiner *prev_combiner RL_NOSAVE;
+     if (prev_combiner != NULL && prev_combiner->cc_id == cc_id) {
+         return prev_combiner;
+     }
+diff --git a/src/pc/gfx/gfx_sdl2.c b/src/pc/gfx/gfx_sdl2.c
+index 80e1e7f..19e3b0e 100644
+--- a/src/pc/gfx/gfx_sdl2.c
++++ b/src/pc/gfx/gfx_sdl2.c
+@@ -14,27 +14,34 @@
+ #define GL_GLEXT_PROTOTYPES 1
+ #include "SDL_opengl.h"
+ #else
++#if defined(__APPLE__)
++#include <SDL.h>
++#define GL_GLEXT_PROTOTYPES 1
++#include <SDL_opengl.h>
++#else
+ #include <SDL2/SDL.h>
+ #define GL_GLEXT_PROTOTYPES 1
+ #include <SDL2/SDL_opengles2.h>
+ #endif
++#endif
+ 
+ #include "gfx_window_manager_api.h"
+ #include "gfx_screen_config.h"
+ #include "../rl_bridge.h"
++#include "../rl_state.h"
+ 
+ #define GFX_API_NAME "SDL2 - OpenGL"
+ 
+-static SDL_Window *wnd;
+-static int inverted_scancode_table[512];
+-static int vsync_enabled = 0;
+-static unsigned int window_width = DESIRED_SCREEN_WIDTH;
+-static unsigned int window_height = DESIRED_SCREEN_HEIGHT;
+-static bool fullscreen_state;
+-static void (*on_fullscreen_changed_callback)(bool is_now_fullscreen);
+-static bool (*on_key_down_callback)(int scancode);
+-static bool (*on_key_up_callback)(int scancode);
+-static void (*on_all_keys_up_callback)(void);
++RL_NOSAVE static SDL_Window *wnd;
++RL_NOSAVE static int inverted_scancode_table[512];
++RL_NOSAVE static int vsync_enabled = 0;
++RL_NOSAVE static unsigned int window_width = DESIRED_SCREEN_WIDTH;
++RL_NOSAVE static unsigned int window_height = DESIRED_SCREEN_HEIGHT;
++RL_NOSAVE static bool fullscreen_state;
++RL_NOSAVE static void (*on_fullscreen_changed_callback)(bool is_now_fullscreen);
++RL_NOSAVE static bool (*on_key_down_callback)(int scancode);
++RL_NOSAVE static bool (*on_key_up_callback)(int scancode);
++RL_NOSAVE static void (*on_all_keys_up_callback)(void);
+ 
+ const SDL_Scancode windows_scancode_table[] =
+ { 
+@@ -110,7 +117,7 @@ static void set_fullscreen(bool on, bool call_callback) {
+     }
+ }
+ 
+-int test_vsync(void) {
++static void test_vsync(void) {
+     // Even if SDL_GL_SetSwapInterval succeeds, it doesn't mean that VSync actually works.
+     // A 60 Hz monitor should have a swap interval of 16.67 milliseconds.
+     // Try to detect the length of a vsync by swapping buffers some times.
+@@ -153,7 +160,7 @@ int test_vsync(void) {
+     }
+ }
+ 
+-static bool rl_fast_mode = false;
++RL_NOSAVE static bool rl_fast_mode = false;
+ 
+ static void gfx_sdl_init(const char *game_name, bool start_in_fullscreen) {
+     SDL_Init(SDL_INIT_VIDEO);
+@@ -165,7 +172,7 @@ static void gfx_sdl_init(const char *game_name, bool start_in_fullscreen) {
+     //SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
+ 
+     char title[512];
+-    int len = sprintf(title, "%s (%s)", game_name, GFX_API_NAME);
++    snprintf(title, sizeof(title), "%s (%s)", game_name, GFX_API_NAME);
+ 
+     /* RL pixel training: small hidden window, uncapped frame rate */
+     {
+@@ -221,8 +228,8 @@ static void gfx_sdl_init(const char *game_name, bool start_in_fullscreen) {
+     }
+ 
+     for (size_t i = 0; i < sizeof(scancode_rmapping_nonextended) / sizeof(scancode_rmapping_nonextended[0]); i++) {
+-        inverted_scancode_table[scancode_rmapping_extended[i][0]] = inverted_scancode_table[scancode_rmapping_extended[i][1]];
+-        inverted_scancode_table[scancode_rmapping_extended[i][1]] += 0x100;
++        inverted_scancode_table[scancode_rmapping_nonextended[i][0]] = inverted_scancode_table[scancode_rmapping_nonextended[i][1]];
++        inverted_scancode_table[scancode_rmapping_nonextended[i][1]] += 0x100;
+     }
+ }
+ 
+@@ -309,7 +316,7 @@ static bool gfx_sdl_start_frame(void) {
+ static void sync_framerate_with_timer(void) {
+     // Number of milliseconds a frame should take (30 fps)
+     const Uint32 FRAME_TIME = 1000 / 30;
+-    static Uint32 last_time;
++    RL_NOSAVE static Uint32 last_time;
+     Uint32 elapsed = SDL_GetTicks() - last_time;
+ 
+     if (elapsed < FRAME_TIME)
+diff --git a/src/pc/pc_main.c b/src/pc/pc_main.c
+index adb523f..c944306 100644
+--- a/src/pc/pc_main.c
++++ b/src/pc/pc_main.c
+@@ -30,6 +30,7 @@
+ 
+ #include "configfile.h"
+ #include "rl_bridge.h"
++#include "rl_state.h"
+ 
+ #include <string.h>
+ #include "compat.h"
+@@ -45,9 +46,9 @@ s8 gDebugLevelSelect;
+ s8 gShowProfiler;
+ s8 gShowDebugText;
+ 
+-static struct AudioAPI *audio_api;
+-static struct GfxWindowManagerAPI *wm_api;
+-static struct GfxRenderingAPI *rendering_api;
++RL_NOSAVE static struct AudioAPI *audio_api;
++RL_NOSAVE static struct GfxWindowManagerAPI *wm_api;
++RL_NOSAVE static struct GfxRenderingAPI *rendering_api;
+ 
+ extern void gfx_run(Gfx *commands);
+ extern void thread5_game_loop(void *arg);
+@@ -60,7 +61,7 @@ void dispatch_audio_sptask(UNUSED struct SPTask *spTask) {
+ void set_vblank_handler(UNUSED s32 index, UNUSED struct VblankHandler *handler, UNUSED OSMesgQueue *queue, UNUSED OSMesg *msg) {
+ }
+ 
+-static uint8_t inited = 0;
++RL_NOSAVE static uint8_t inited = 0;
+ 
+ #include "game/game_init.h" // for gGlobalTimer
+ void exec_display_list(struct SPTask *spTask) {
+@@ -89,7 +90,7 @@ void exec_display_list(struct SPTask *spTask) {
+  * Bridge processes already play into audio_null, so the two
+  * create_next_audio_buffer calls per frame are pure wasted CPU. Audio never
+  * feeds back into game logic (it has its own RNG), so replays are unaffected. */
+-static int rl_no_audio = -1;
++RL_NOSAVE static int rl_no_audio = -1;
+ 
+ void produce_one_frame(void) {
+     gfx_start_frame();
+@@ -252,7 +253,7 @@ void main_func(void) {
+         audio_api = &audio_alsa;
+     }
+ #endif
+-#ifdef TARGET_WEB
++#if defined(TARGET_WEB) || defined(TARGET_MACOS)
+     if (audio_api == NULL && audio_sdl.init()) {
+         audio_api = &audio_sdl;
+     }
+diff --git a/src/pc/rl_arena.c b/src/pc/rl_arena.c
+index ccf42d2..cd1a5df 100644
+--- a/src/pc/rl_arena.c
++++ b/src/pc/rl_arena.c
+@@ -1,8 +1,14 @@
+-#if defined(RL_SAVESTATE) && defined(_WIN32)
++#if defined(RL_SAVESTATE) && (defined(_WIN32) || defined(__APPLE__))
+ 
++#include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
++#if defined(_WIN32)
+ #include <windows.h>
++#else
++#include <sys/mman.h>
++#endif
+ 
+ #include "rl_arena.h"
+ #include "rl_state.h"
+@@ -26,7 +32,9 @@ static int rl_arena_init_once(void) {
+         return 0;
+     }
+ 
+-    base = VirtualAlloc((void *)RL_ARENA_BASE_ADDR, RL_ARENA_RESERVE, MEM_RESERVE, PAGE_READWRITE);
++#if defined(_WIN32)
++    base = VirtualAlloc((void *)RL_ARENA_BASE_ADDR, RL_ARENA_RESERVE,
++                        MEM_RESERVE, PAGE_READWRITE);
+     if (base != NULL) {
+         sArenaFixedBase = 1;
+     } else {
+@@ -41,6 +49,27 @@ static int rl_arena_init_once(void) {
+         }
+         fprintf(stderr, "RL_ARENA: WARNING fixed base unavailable, got %p; blobs not portable\n", base);
+     }
++#else
++    /* Passing an address without MAP_FIXED is a safe exact-address probe: the
++     * kernel may choose another address, but it can never replace an existing
++     * mapping. Raw savestate pointers require the requested address exactly,
++     * so fail loudly instead of accepting a relocatable arena. */
++    base = mmap((void *)RL_ARENA_BASE_ADDR, RL_ARENA_RESERVE, PROT_NONE,
++                MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (base == MAP_FAILED) {
++        fprintf(stderr, "RL_ARENA: fixed reserve failed: %s\n", strerror(errno));
++        sArenaFailed = 1;
++        return 0;
++    }
++    if (base != (void *)RL_ARENA_BASE_ADDR) {
++        fprintf(stderr, "RL_ARENA: fixed reserve returned %p, required %p\n",
++                base, (void *)RL_ARENA_BASE_ADDR);
++        munmap(base, RL_ARENA_RESERVE);
++        sArenaFailed = 1;
++        return 0;
++    }
++    sArenaFixedBase = 1;
++#endif
+     sArenaBase = (uint8_t *)base;
+     return 1;
+ }
+@@ -57,10 +86,17 @@ void *rl_arena_mmap(size_t size) {
+         return (void *)(size_t)-1;
+     }
+     ptr = sArenaBase + sArenaWatermark;
++#if defined(_WIN32)
+     if (VirtualAlloc(ptr, size, MEM_COMMIT, PAGE_READWRITE) == NULL) {
+         fprintf(stderr, "RL_ARENA: commit failed (%lu)\n", (unsigned long)GetLastError());
+         return (void *)(size_t)-1;
+     }
++#else
++    if (mprotect(ptr, size, PROT_READ | PROT_WRITE) != 0) {
++        fprintf(stderr, "RL_ARENA: commit failed: %s\n", strerror(errno));
++        return (void *)(size_t)-1;
++    }
++#endif
+     sArenaWatermark += size;
+     return ptr;
+ }
+@@ -92,9 +128,17 @@ int rl_arena_ensure(size_t watermark) {
+     }
+     if (watermark > sArenaWatermark) {
+         size_t add = watermark - sArenaWatermark;
+-        if (VirtualAlloc(sArenaBase + sArenaWatermark, add, MEM_COMMIT, PAGE_READWRITE) == NULL) {
++#if defined(_WIN32)
++        if (VirtualAlloc(sArenaBase + sArenaWatermark, add,
++                         MEM_COMMIT, PAGE_READWRITE) == NULL) {
++            return 0;
++        }
++#else
++        if (mprotect(sArenaBase + sArenaWatermark, add,
++                     PROT_READ | PROT_WRITE) != 0) {
+             return 0;
+         }
++#endif
+         sArenaWatermark = watermark;
+     }
+     return 1;
+@@ -104,4 +148,4 @@ int rl_arena_is_fixed_base(void) {
+     return sArenaFixedBase;
+ }
+ 
+-#endif /* RL_SAVESTATE && _WIN32 */
++#endif /* RL_SAVESTATE && (_WIN32 || __APPLE__) */
+diff --git a/src/pc/rl_bridge.c b/src/pc/rl_bridge.c
+index 005d299..7c3c3f7 100644
+--- a/src/pc/rl_bridge.c
++++ b/src/pc/rl_bridge.c
+@@ -19,6 +19,10 @@ typedef SOCKET rl_socket_t;
+ #include <sys/socket.h>
+ #include <time.h>
+ #include <unistd.h>
++#if defined(__APPLE__)
++#include <mach-o/loader.h>
++extern const struct mach_header_64 _mh_execute_header;
++#endif
+ typedef int rl_socket_t;
+ #define RL_INVALID_SOCKET (-1)
+ #define SOCKET_ERROR (-1)
+@@ -58,10 +62,20 @@ extern struct SaveBuffer gSaveBuffer;
+ #define RL_PLAY_MODE_PAUSED 2
+ #endif
+ 
+-#if defined(RL_SAVESTATE) && defined(_WIN32)
++#if defined(RL_SAVESTATE) && (defined(_WIN32) || defined(__APPLE__))
+ #include "rl_arena.h"
+ #endif
+ 
++static uintptr_t rl_executable_base(void) {
++#if defined(_WIN32) || defined(_WIN64)
++    return (uintptr_t)GetModuleHandleA(NULL);
++#elif defined(__APPLE__)
++    return (uintptr_t)&_mh_execute_header;
++#else
++    return 0;
++#endif
++}
++
+ /* True if `p` points into a region where a live game object could legitimately
+  * reside: the dlmalloc arena (all objects) or the exe image (.data/.bss list
+  * heads). A savestate restore reproduces Mario's observable state exactly but
+@@ -73,7 +87,7 @@ static int rl_ptr_in_object_space(const void *p) {
+     if ((a & 0x3) != 0) {
+         return 0;
+     }
+-#if defined(RL_SAVESTATE) && defined(_WIN32)
++#if defined(RL_SAVESTATE) && (defined(_WIN32) || defined(__APPLE__))
+     uintptr_t arena = (uintptr_t) rl_arena_base();
+     /* Bound to the COMMITTED watermark, not the full 1GB reservation — pages
+      * beyond the watermark are reserved-but-not-committed and dereferencing
+@@ -83,8 +97,8 @@ static int rl_ptr_in_object_space(const void *p) {
+         return 1;
+     }
+ #endif
+-    uintptr_t img = (uintptr_t) GetModuleHandleA(NULL);
+-    if (a >= img && a < img + (32u * 1024u * 1024u)) {
++    uintptr_t img = rl_executable_base();
++    if (img != 0 && a >= img && a < img + (32u * 1024u * 1024u)) {
+         return 1;
+     }
+     return 0;
+@@ -467,7 +481,7 @@ RL_NOSAVE static unsigned char rl_rt_frame_b[RL_FRAME_MAX_BYTES];
+ static bool env_flag_enabled(const char *name);
+ 
+ int rl_pixels_enabled(void) {
+-    static int v = -1;
++    RL_NOSAVE static int v = -1;
+     if (v < 0) {
+         v = env_flag_enabled("SM64_RL_PIXELS") ? 1 : 0;
+     }
+@@ -1784,7 +1798,9 @@ static bool rl_send_command_line(
+ 
+ static bool rl_handle_client(rl_socket_t client, void (*run_one_game_iter)(void)) {
+     char line[RL_LINE_CAP];
++#if defined(RL_STRICT_ONLY)
+     bool rt_only = env_flag_enabled("SM64_RL_RT_ONLY");
++#endif
+ #if defined(RL_TELEM) && RL_TELEM
+     bool seeded = false;
+ #endif
+@@ -1978,7 +1994,7 @@ static bool rl_handle_client(rl_socket_t client, void (*run_one_game_iter)(void)
+             if (!rl_send_frame(client)) {
+                 return false;
+             }
+-#if defined(RL_SAVESTATE) && defined(_WIN32)
++#if defined(RL_SAVESTATE) && (defined(_WIN32) || defined(__APPLE__))
+         } else if (sscanf(line, "SAVE %d", &slot) == 1) {
+             int rc = rl_savestate_save(slot);
+             if (rc != 0) {
+@@ -2085,7 +2101,8 @@ static bool rl_handle_client(rl_socket_t client, void (*run_one_game_iter)(void)
+             rl_send_line(client, "{\"type\":\"bye\"}\n");
+             return true;
+         } else {
+-            if (!rl_send_command_line(client, line, "{\"type\":\"error\",\"message\":\"unknown command\"}\n")) {
++            if (!rl_send_command_line(client, line,
++                    "{\"type\":\"error\",\"message\":\"unknown command\"}\n")) {
+                 return false;
+             }
+         }
+@@ -2101,7 +2118,7 @@ void rl_bridge_run(void (*run_one_game_iter)(void)) {
+ 
+     rl_controller_enable(true);
+ 
+-#if defined(RL_SAVESTATE) && defined(_WIN32)
++#if defined(RL_SAVESTATE) && (defined(_WIN32) || defined(__APPLE__))
+     rl_savestate_init();
+ #endif
+ 
+diff --git a/src/pc/rl_savestate.c b/src/pc/rl_savestate.c
+index 8a07f0b..6f030f3 100644
+--- a/src/pc/rl_savestate.c
++++ b/src/pc/rl_savestate.c
+@@ -1,9 +1,18 @@
+-#if defined(RL_SAVESTATE) && defined(_WIN32)
++#if defined(RL_SAVESTATE) && (defined(_WIN32) || defined(__APPLE__))
+ 
++#include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#if defined(_WIN32)
+ #include <windows.h>
++#else
++#include <mach-o/getsect.h>
++#include <mach-o/loader.h>
++#include <sys/mman.h>
++
++extern const struct mach_header_64 _mh_execute_header;
++#endif
+ 
+ #include "rl_arena.h"
+ #include "rl_savestate.h"
+@@ -43,6 +52,7 @@ RL_NOSAVE static int sInited = 0;
+ RL_NOSAVE static uint8_t *sStaging = NULL;
+ RL_NOSAVE static size_t sStagingCap = 0;
+ 
++#if defined(_WIN32)
+ /* Writable sections we know about. .data/.bss are snapshotted; the others are
+  * loader/CRT-managed write-once state that must NOT be rolled back; .rlstate
+  * is our own excluded state. Any OTHER writable section means the toolchain
+@@ -61,19 +71,58 @@ static int section_name_in(const char *name, const char *const *list, size_t n)
+     }
+     return 0;
+ }
++#endif
++
++static uint8_t *rl_image_base(void) {
++#if defined(_WIN32)
++    return (uint8_t *)GetModuleHandleA(NULL);
++#else
++    return (uint8_t *)(uintptr_t)&_mh_execute_header;
++#endif
++}
++
++static void *rl_vm_alloc(size_t size) {
++#if defined(_WIN32)
++    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++#else
++    void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE,
++                     MAP_PRIVATE | MAP_ANON, -1, 0);
++    return ptr == MAP_FAILED ? NULL : ptr;
++#endif
++}
++
++static void rl_vm_free(void *ptr, size_t size) {
++    if (ptr == NULL) {
++        return;
++    }
++#if defined(_WIN32)
++    (void)size;
++    VirtualFree(ptr, 0, MEM_RELEASE);
++#else
++    munmap(ptr, size);
++#endif
++}
+ 
+ int rl_savestate_init(void) {
++#if defined(_WIN32)
+     uint8_t *image;
+     IMAGE_DOS_HEADER *dos;
+     IMAGE_NT_HEADERS *nt;
+     IMAGE_SECTION_HEADER *sec;
+     int i;
++#else
++    unsigned long data_size = 0;
++    unsigned long bss_size = 0;
++    unsigned long common_size = 0;
++    uint8_t *common_base;
++#endif
+ 
+     if (sInited) {
+         return 0;
+     }
+ 
+-    image = (uint8_t *)GetModuleHandleA(NULL);
++#if defined(_WIN32)
++    image = rl_image_base();
+     dos = (IMAGE_DOS_HEADER *)image;
+     nt = (IMAGE_NT_HEADERS *)(image + dos->e_lfanew);
+     sec = IMAGE_FIRST_SECTION(nt);
+@@ -103,6 +152,38 @@ int rl_savestate_init(void) {
+             sBssSec.size = sec[i].Misc.VirtualSize;
+         }
+     }
++#else
++    if ((uintptr_t)rl_image_base() != 0x100000000ULL) {
++        fprintf(stderr,
++                "RL_SS: FATAL ASLR active (image=%p expected=0x100000000)\n",
++                (void *)rl_image_base());
++        fflush(stderr);
++        abort();
++    }
++    sDataSec.base = getsectiondata(
++        &_mh_execute_header, "__DATA", "__data", &data_size);
++    sDataSec.size = (size_t)data_size;
++    sBssSec.base = getsectiondata(
++        &_mh_execute_header, "__DATA", "__bss", &bss_size);
++    sBssSec.size = (size_t)bss_size;
++    common_base = getsectiondata(
++        &_mh_execute_header, "__DATA", "__common", &common_size);
++    if (sBssSec.base != NULL && common_base != NULL && common_size != 0) {
++        uint8_t *bss_end = sBssSec.base + sBssSec.size;
++        uint8_t *common_end = common_base + common_size;
++        if (common_base < bss_end) {
++            fprintf(stderr,
++                    "RL_SS: FATAL overlapping Mach-O __bss/__common\n");
++            fflush(stderr);
++            abort();
++        }
++        /* The linker places zero-filled __bss and __common consecutively at
++         * the end of __DATA (possibly with alignment padding). Treat them as
++         * one snapshot range so the v1 blob layout remains identical on
++         * Windows while covering every mutable zero-initialized game global. */
++        sBssSec.size = (size_t)(common_end - sBssSec.base);
++    }
++#endif
+ 
+     if (sDataSec.base == NULL || sBssSec.base == NULL) {
+         fprintf(stderr, "RL_SS: FATAL .data/.bss not found\n");
+@@ -111,7 +192,8 @@ int rl_savestate_init(void) {
+     }
+ 
+     printf("RL_SS: image=%p .data=%p+0x%zx .bss=%p+0x%zx arena=%p fixed=%d\n",
+-           (void *)image, (void *)sDataSec.base, sDataSec.size, (void *)sBssSec.base,
++           (void *)rl_image_base(), (void *)sDataSec.base, sDataSec.size,
++           (void *)sBssSec.base,
+            sBssSec.size, (void *)rl_arena_base(), rl_arena_is_fixed_base());
+     fflush(stdout);
+ 
+@@ -129,11 +211,11 @@ static int slot_reserve(SaveSlot *slot, size_t total) {
+         return 0;
+     }
+     if (slot->buffer != NULL) {
+-        VirtualFree(slot->buffer, 0, MEM_RELEASE);
++        rl_vm_free(slot->buffer, slot->capacity);
+         slot->buffer = NULL;
+         slot->capacity = 0;
+     }
+-    slot->buffer = (uint8_t *)VirtualAlloc(NULL, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    slot->buffer = (uint8_t *)rl_vm_alloc(total);
+     if (slot->buffer == NULL) {
+         return -1;
+     }
+@@ -218,9 +300,9 @@ const uint8_t *rl_savestate_export(size_t *out_size) {
+ 
+     if (sStaging == NULL || sStagingCap < total) {
+         if (sStaging != NULL) {
+-            VirtualFree(sStaging, 0, MEM_RELEASE);
++            rl_vm_free(sStaging, sStagingCap);
+         }
+-        sStaging = (uint8_t *)VirtualAlloc(NULL, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++        sStaging = (uint8_t *)rl_vm_alloc(total);
+         if (sStaging == NULL) {
+             return NULL;
+         }
+@@ -230,7 +312,7 @@ const uint8_t *rl_savestate_export(size_t *out_size) {
+     memset(&header, 0, sizeof(header));
+     memcpy(header.magic, RL_SS_MAGIC, 8);
+     header.version = RL_SS_VERSION;
+-    header.image_base = (uint64_t)(uintptr_t)GetModuleHandleA(NULL);
++    header.image_base = (uint64_t)(uintptr_t)rl_image_base();
+     header.arena_base = (uint64_t)(uintptr_t)rl_arena_base();
+     header.data_size = sDataSec.size;
+     header.bss_size = sBssSec.size;
+@@ -254,9 +336,9 @@ const uint8_t *rl_savestate_export(size_t *out_size) {
+ uint8_t *rl_savestate_import_buffer(size_t size) {
+     if (sStaging == NULL || sStagingCap < size) {
+         if (sStaging != NULL) {
+-            VirtualFree(sStaging, 0, MEM_RELEASE);
++            rl_vm_free(sStaging, sStagingCap);
+         }
+-        sStaging = (uint8_t *)VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++        sStaging = (uint8_t *)rl_vm_alloc(size);
+         if (sStaging == NULL) {
+             return NULL;
+         }
+@@ -277,7 +359,7 @@ int rl_savestate_import(const uint8_t *bytes, size_t size) {
+         return -3;
+     }
+     if (header.data_size != sDataSec.size || header.bss_size != sBssSec.size
+-        || header.image_base != (uint64_t)(uintptr_t)GetModuleHandleA(NULL)
++        || header.image_base != (uint64_t)(uintptr_t)rl_image_base()
+         || header.arena_base != (uint64_t)(uintptr_t)rl_arena_base()) {
+         return -4;
+     }
+@@ -313,7 +395,7 @@ int rl_savestate_save_file(const char *path) {
+     memset(&header, 0, sizeof(header));
+     memcpy(header.magic, RL_SS_MAGIC, 8);
+     header.version = RL_SS_VERSION;
+-    header.image_base = (uint64_t)(uintptr_t)GetModuleHandleA(NULL);
++    header.image_base = (uint64_t)(uintptr_t)rl_image_base();
+     header.arena_base = (uint64_t)(uintptr_t)rl_arena_base();
+     header.data_size = sDataSec.size;
+     header.bss_size = sBssSec.size;
+@@ -353,7 +435,7 @@ int rl_savestate_load_file(const char *path) {
+         return -3;
+     }
+     if (header.data_size != sDataSec.size || header.bss_size != sBssSec.size
+-        || header.image_base != (uint64_t)(uintptr_t)GetModuleHandleA(NULL)
++        || header.image_base != (uint64_t)(uintptr_t)rl_image_base()
+         || header.arena_base != (uint64_t)(uintptr_t)rl_arena_base()) {
+         fprintf(stderr, "RL_SS: blob layout mismatch (built from a different binary?)\n");
+         fclose(fp);
+@@ -363,9 +445,9 @@ int rl_savestate_load_file(const char *path) {
+     total = (size_t)(header.data_size + header.bss_size + header.arena_mark);
+     if (sStaging == NULL || sStagingCap < total) {
+         if (sStaging != NULL) {
+-            VirtualFree(sStaging, 0, MEM_RELEASE);
++            rl_vm_free(sStaging, sStagingCap);
+         }
+-        sStaging = (uint8_t *)VirtualAlloc(NULL, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++        sStaging = (uint8_t *)rl_vm_alloc(total);
+         if (sStaging == NULL) {
+             fclose(fp);
+             return -5;
+@@ -394,4 +476,4 @@ int rl_savestate_load_file(const char *path) {
+     return 0;
+ }
+ 
+-#endif /* RL_SAVESTATE && _WIN32 */
++#endif /* RL_SAVESTATE && (_WIN32 || __APPLE__) */
+diff --git a/src/pc/rl_state.h b/src/pc/rl_state.h
+index 0e6efaf..cf97faa 100644
+--- a/src/pc/rl_state.h
++++ b/src/pc/rl_state.h
+@@ -2,13 +2,15 @@
+ #define RL_STATE_H
+ 
+ /* Marks mutable statics owned by the RL bridge/savestate machinery.
+- * Variables in the ".rlstate" PE section are EXCLUDED from savestate
++ * Variables in the dedicated PE/Mach-O section are EXCLUDED from savestate
+  * snapshots, so they survive LOAD operations. Do NOT put const data in
+  * this section (gcc section type conflict). Every mutable file-scope
+  * variable in bridge/savestate/arena code MUST carry this attribute,
+  * otherwise it lands in .data/.bss and gets rolled back by LOAD. */
+ #if defined(RL_SAVESTATE) && defined(_WIN32)
+ #define RL_NOSAVE __attribute__((section(".rlstate")))
++#elif defined(RL_SAVESTATE) && defined(__APPLE__)
++#define RL_NOSAVE __attribute__((section("__DATA,__rlstate")))
+ #else
+ #define RL_NOSAVE
+ #endif
+diff --git a/tools/rl_macos_launcher.c b/tools/rl_macos_launcher.c
+new file mode 100644
+index 0000000..bcf3fcd
+--- /dev/null
++++ b/tools/rl_macos_launcher.c
+@@ -0,0 +1,198 @@
++/* Launch a Mach-O executable at its unslid image address.
++ *
++ * arm64 macOS executables are always PIE, even when linked with -no_pie.
++ * SM64's cross-process savestates contain raw pointers into the executable,
++ * so every fleet process must be started with the same image slide. Darwin's
++ * private POSIX spawn flag below is the mechanism used by debuggers for that
++ * purpose. Keep this launcher outside the game executable: it changes process
++ * placement only, not game or learning behavior.
++ */
++
++#if !defined(__APPLE__)
++#error "rl_macos_launcher is only supported on macOS"
++#endif
++
++#include <errno.h>
++#include <signal.h>
++#include <spawn.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++extern char **environ;
++
++/* Present in Darwin/XNU but intentionally omitted from the public SDK. */
++#ifndef _POSIX_SPAWN_DISABLE_ASLR
++#define _POSIX_SPAWN_DISABLE_ASLR ((short)0x0100)
++#endif
++
++static volatile sig_atomic_t sChildPid = -1;
++
++#define RL_TERMINATION_GRACE_SECONDS 2
++
++static const int kForwardedSignals[] = {
++    SIGHUP,
++    SIGINT,
++    SIGQUIT,
++    SIGTERM,
++    SIGUSR1,
++    SIGUSR2,
++};
++
++static void forward_signal(int signal_number) {
++    pid_t child = (pid_t)sChildPid;
++    if (child > 0) {
++        /* The child is its own process-group leader. */
++        (void)kill(-child, signal_number);
++        if (signal_number == SIGHUP || signal_number == SIGINT
++            || signal_number == SIGQUIT || signal_number == SIGTERM) {
++            /* backend2 escalates after three seconds. Kill the whole child
++             * group first so a wedged game can never outlive its launcher. */
++            (void)alarm(RL_TERMINATION_GRACE_SECONDS);
++        }
++    }
++}
++
++static void force_child_exit(int signal_number) {
++    pid_t child = (pid_t)sChildPid;
++    (void)signal_number;
++    if (child > 0) {
++        (void)kill(-child, SIGKILL);
++    }
++}
++
++static int build_signal_set(sigset_t *set) {
++    size_t i;
++
++    if (sigemptyset(set) != 0) {
++        return -1;
++    }
++    for (i = 0; i < sizeof(kForwardedSignals) / sizeof(kForwardedSignals[0]); i++) {
++        if (sigaddset(set, kForwardedSignals[i]) != 0) {
++            return -1;
++        }
++    }
++    return 0;
++}
++
++static int install_signal_handlers(void) {
++    struct sigaction action;
++    struct sigaction alarm_action;
++    size_t i;
++
++    memset(&action, 0, sizeof(action));
++    action.sa_handler = forward_signal;
++    if (sigemptyset(&action.sa_mask) != 0) {
++        return -1;
++    }
++    for (i = 0; i < sizeof(kForwardedSignals) / sizeof(kForwardedSignals[0]); i++) {
++        if (sigaction(kForwardedSignals[i], &action, NULL) != 0) {
++            return -1;
++        }
++    }
++    memset(&alarm_action, 0, sizeof(alarm_action));
++    alarm_action.sa_handler = force_child_exit;
++    if (sigemptyset(&alarm_action.sa_mask) != 0
++        || sigaction(SIGALRM, &alarm_action, NULL) != 0) {
++        return -1;
++    }
++    return 0;
++}
++
++static int exit_like_child(int status) {
++    if (WIFEXITED(status)) {
++        return WEXITSTATUS(status);
++    }
++    if (WIFSIGNALED(status)) {
++        int signal_number = WTERMSIG(status);
++        struct sigaction action;
++        sigset_t unblocked;
++
++        memset(&action, 0, sizeof(action));
++        action.sa_handler = SIG_DFL;
++        (void)sigemptyset(&action.sa_mask);
++        (void)sigaction(signal_number, &action, NULL);
++
++        (void)sigemptyset(&unblocked);
++        (void)sigaddset(&unblocked, signal_number);
++        (void)sigprocmask(SIG_UNBLOCK, &unblocked, NULL);
++        (void)raise(signal_number);
++
++        /* A non-default inherited disposition may make raise return. */
++        return 128 + signal_number;
++    }
++    return 125;
++}
++
++int main(int argc, char **argv) {
++    posix_spawnattr_t attributes;
++    sigset_t forwarded;
++    sigset_t original_mask;
++    pid_t child;
++    short spawn_flags;
++    int attributes_initialized;
++    int error;
++    int status;
++
++    if (argc < 2) {
++        fprintf(stderr, "usage: %s PROGRAM [ARG ...]\n", argv[0]);
++        return 64;
++    }
++    if (build_signal_set(&forwarded) != 0
++        || sigprocmask(SIG_BLOCK, &forwarded, &original_mask) != 0
++        || install_signal_handlers() != 0) {
++        fprintf(stderr, "rl_macos_launcher: signal setup failed: %s\n",
++                strerror(errno));
++        return 125;
++    }
++
++    error = posix_spawnattr_init(&attributes);
++    attributes_initialized = error == 0;
++    spawn_flags = _POSIX_SPAWN_DISABLE_ASLR
++                | POSIX_SPAWN_SETPGROUP
++                | POSIX_SPAWN_SETSIGDEF
++                | POSIX_SPAWN_SETSIGMASK;
++    if (error == 0) {
++        error = posix_spawnattr_setflags(&attributes, spawn_flags);
++    }
++    if (error == 0) {
++        error = posix_spawnattr_setpgroup(&attributes, 0);
++    }
++    if (error == 0) {
++        error = posix_spawnattr_setsigdefault(&attributes, &forwarded);
++    }
++    if (error == 0) {
++        error = posix_spawnattr_setsigmask(&attributes, &original_mask);
++    }
++    if (error == 0) {
++        error = posix_spawnp(&child, argv[1], NULL, &attributes,
++                             &argv[1], environ);
++    }
++    if (attributes_initialized) {
++        (void)posix_spawnattr_destroy(&attributes);
++    }
++
++    if (error != 0) {
++        (void)sigprocmask(SIG_SETMASK, &original_mask, NULL);
++        fprintf(stderr, "rl_macos_launcher: cannot launch '%s': %s\n",
++                argv[1], strerror(error));
++        return error == ENOENT ? 127 : 126;
++    }
++
++    sChildPid = (sig_atomic_t)child;
++    (void)sigprocmask(SIG_SETMASK, &original_mask, NULL);
++
++    do {
++        error = waitpid(child, &status, 0) < 0 ? errno : 0;
++    } while (error == EINTR);
++    sChildPid = -1;
++    (void)alarm(0);
++
++    if (error != 0) {
++        fprintf(stderr, "rl_macos_launcher: waitpid failed: %s\n",
++                strerror(error));
++        return 125;
++    }
++    return exit_like_child(status);
++}

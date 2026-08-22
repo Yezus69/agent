@@ -92,10 +92,8 @@ change); game-specific CODE is not.
   # train (the emulator; --mock for the synthetic world):
   python scripts/core/mind/trainer.py \
     --out runs/mind/<name> --minutes N --envs 6 [--resume] [--set k=v]
-  # planned M1 Max command AFTER the native Mac port is available: request a
-  # window for instance 0 while preserving strict pixels, savestates,
-  # telemetry, fast mode, and every other instance. Accelerator and VLM paths
-  # are measured; window creation is not yet native-verified:
+  # M1 Max observed run: instance 0 is visible while every instance keeps
+  # strict pixels, savestates, telemetry, and fast mode:
   python scripts/core/mind/trainer.py --out runs/mind/<name> \
     --minutes 10 --envs 6 --show-window --film \
     --set vlm_url=http://127.0.0.1:8090
@@ -179,15 +177,15 @@ Commands below use the activated environment's `python`. Accelerator choice is
 automatic: CUDA first (the existing 4090 routing is preserved), then Apple MPS,
 then CPU. `SM64RL_DEVICE=cpu` covers the learner and GE tools, and
 `--set device=cpu` is the mind trainer/evaluator CLI form. On an M1 Max the
-PyTorch-MPS learner and an MLX-VLM server share one GPU and unified memory; use
-the CPU override or a remote VLM if the two workloads do not fit.
+PyTorch-MPS learner and llama.cpp-Metal VLM share the GPU and unified memory;
+use the CPU override, fewer VLM slots with the same per-slot context, or a
+remote llama-server if the workloads do not fit.
 
-**Native source prerequisite (both Windows and macOS):** a fresh clone cannot
-currently build or run the emulator. Its gitlink names custom sm64-port commit
-`0eea99a990c3dbb29ea9911dd0f17e8f0a126661`, which the configured remote does
-not serve. Recover that object from the original PC before using any
-emulator-dependent command below. `--mock` and every Python/MPS test are
-independent of it. macOS renderer/savestate work remains after recovery.
+**Native source prerequisite (both Windows and macOS):** the gitlink names
+custom sm64-port commit `0eea99a990c3dbb29ea9911dd0f17e8f0a126661`, which the
+configured upstream does not serve. The verified delta bundle restores it on
+top of public upstream `2b17d08`; `--mock` and the Python accelerator tests are
+independent of it.
 
 Recover on the original PC, then copy `sm64-port-rl.bundle` and the legal
 `baserom.us.z64`:
@@ -195,6 +193,10 @@ Recover on the original PC, then copy `sm64-port-rl.bundle` and the legal
 ```
 git -C extern/sm64-port branch mac-port-source 0eea99a990c3dbb29ea9911dd0f17e8f0a126661
 git -C extern/sm64-port bundle create ../../sm64-port-rl.bundle mac-port-source
+
+# macOS: from a clean builder/native tree, build and attest all variants.
+./scripts/build_sm64_port.sh --mode all \
+  --baserom 'extern/Super Mario 64 (USA).z64'
 ```
 
 The multiline examples use POSIX shell continuation (`\`), suitable for
@@ -215,14 +217,26 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
   -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj> --port 8090 \
   --jinja --device CUDA0 -ngl 999 -c 49152 --parallel 6 --cont-batching
 
-# macOS VLM: MLX stays behind the same OpenAI-compatible HTTP boundary.
-# Export SM64RL_VLM_MODEL in the server AND trainer shells.
-python3.10 -m venv .venv-vlm26
-.venv-vlm26/bin/python -m pip install -U mlx-vlm jinja2
-export SM64RL_VLM_MODEL=mlx-community/gemma-4-26b-a4b-it-4bit
-.venv-vlm26/bin/python -m mlx_vlm.server \
-  --model "$SM64RL_VLM_MODEL" --host 127.0.0.1 --port 8090 \
-  --max-num-seqs 6 --max-kv-size 8192 --vision-cache-size 20
+# macOS VLM: the same llama-server protocol, built with Metal. The client
+# depends on llama.cpp's id_slot + cache_prompt fields; MLX-VLM is incompatible.
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git extern/llama.cpp
+git -C extern/llama.cpp checkout --detach b21e4de74567f5eef213765c9476a843c2e43f0d
+sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
+cmake -S extern/llama.cpp -B extern/llama.cpp/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON \
+  -DCMAKE_CXX_FLAGS="-isystem $sdk_path/usr/include/c++/v1"
+cmake --build extern/llama.cpp/build --target llama-server -j10
+.venv/bin/hf download ggml-org/gemma-4-26B-A4B-it-GGUF \
+  gemma-4-26B-A4B-it-Q4_0.gguf mmproj-gemma-4-26B-A4B-it-Q8_0.gguf \
+  --revision bb4531cda34d1ea09d9814959ed4d5833cf2a4c8 \
+  --local-dir extern/llama.cpp/models/gemma-4-26B-A4B-it-GGUF
+extern/llama.cpp/build/bin/llama-server \
+  --model extern/llama.cpp/models/gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-Q4_0.gguf \
+  --mmproj extern/llama.cpp/models/gemma-4-26B-A4B-it-GGUF/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf \
+  --alias gemma-4-26b-a4b-gguf --host 127.0.0.1 --port 8090 --jinja \
+  --device MTL0 --mmproj-device MTL0 --n-gpu-layers all \
+  --ctx-size 49152 --parallel 6 --cont-batching --cache-prompt \
+  --slots --metrics --no-webui --threads 8 --threads-batch 8
 
 # the archive explorer (search / curriculum machine). On Mac, omit the two
 # CUDA assignments and start with `python`:
@@ -873,10 +887,10 @@ python scripts/core/ge/lineage_video.py --run runs/ge/main --deepest
 ### Platform state (2026-08-22)
 
 The architecture remains one PyTorch implementation: CUDA on NVIDIA, MPS on
-Apple Silicon, CPU only as a fallback. MLX is NOT a PyTorch device; using it for
-the learner would require a second world model, policy, optimizer and checkpoint
-implementation. MLX therefore serves only the VLM behind the existing HTTP
-boundary. On this M1 Max, the unchanged FP32 learner on PyTorch 2.13 measured
+Apple Silicon, CPU only as a fallback. The VLM remains the existing llama.cpp
+HTTP service—CUDA on NVIDIA and Metal on Apple Silicon—because its pinned
+`id_slot` + `cache_prompt` contract is load-bearing. On this M1 Max, the
+unchanged FP32 learner on PyTorch 2.13 measured
 4.39 updates/s versus 1.13 on CPU and 1.67 on the old PyTorch 2.4 MPS runtime.
 During the full-budget synthetic proof, 20 half-second hardware samples averaged
 72.3% GPU utilization (60-77%). These are compute measurements, NOT real-game
@@ -886,8 +900,8 @@ when its saved accelerator is unavailable.
 
 Production-shape profiling measured 0.467 updates/s at the PC batch 32x64.
 Smaller batches traded optimizer cadence against sampled replay volume; under
-simultaneous MLX load the result also depends on the native fleet's ACTUAL
-uncapped vec-step rate, which cannot be measured until the native Mac port runs.
+simultaneous llama.cpp-Metal load the result also depends on the native fleet's
+actual uncapped vec-step rate.
 No batch, cadence, or teacher-count override is therefore automatic: changing
 them would change the training distribution, and changing `train_every_ticks`
 also breaks scheduler parity on cross-machine resume. The first visible native
@@ -901,25 +915,29 @@ Legacy untyped native states remain accepted only by the original Windows line.
 Cross-backend continuation is checkpoint-compatible, not claimed bit/loss-
 identical: CUDA and Metal kernels and device RNG streams are different.
 
-The production HTTP client was exercised against the real MLX 4-bit Gemma 4
-26B-A4B model: a reference game frame was described correctly, a two-turn
-`ChatSession` retained the visible words with zero failures (1.60 s then 1.13 s),
-and four simultaneous vision requests all completed. This verifies the VLM
-transport only; it is not native-game evidence. MLX does not honor llama.cpp's
-pinned `id_slot`: an eight-turn multimodal history grew from 3.5 s to 8.9 s
-with zero prefix-cache hits even when MLX APC was enabled. This exceeds the
-teacher's 5 s directive lifetime and is an OPEN blocker for full teacher parity;
-the teacher/session architecture is deliberately unchanged.
+MLX-VLM was rejected after real testing: it silently ignored llama.cpp's slot
+pinning fields and re-encoded growing multimodal histories, so keeping it would
+change runtime semantics and exceed the teacher's directive lifetime. The
+production `vlm.py` transport is unchanged. A golden transport probe now asserts
+that every conversation request carries a fixed `id_slot`, `cache_prompt=true`,
+and a monotonically extended message prefix with no MLX-only model field. The
+pinned llama.cpp Metal build then proved the real behavior on a native SM64
+frame: turn 1 named the `Super Mario 64` title (`cache_n=0`, `prompt_n=108`,
+1.969 s); a pure-prefix turn 2 on `id_slot=0` returned in 0.257 s with
+`cache_n=103`, `prompt_n=41`. Server logs selected slot 0 both times. This is
+VLM transport/cache evidence, not evidence of gameplay progress.
 
-The native game cannot be rebuilt from a fresh clone on either OS. The
-repository gitlink requires custom sm64-port commit
-`0eea99a990c3dbb29ea9911dd0f17e8f0a126661`, but the configured upstream no
-longer serves that object and current upstream lacks the entire RL bridge base
-expected by four tracked patches. Recover that exact commit from the original
-PC and push or bundle it; the existing Windows build can then be reproduced,
-while macOS still needs the D3D11/Windows savestate and capture layer ported to
-SDL/OpenGL + Mach-O. Retargeting to upstream master would silently remove bridge
-functionality and is forbidden.
+The native handoff bundle restored exact source revision
+`0eea99a990c3dbb29ea9911dd0f17e8f0a126661`. The tracked macOS patch adds only
+platform plumbing: Darwin build/link rules, SDL desktop OpenGL capture, a
+fixed-address mmap arena, Mach-O snapshot ranges, process-owned renderer state
+outside snapshots, and a tiny attested launcher that starts arm64 PIE binaries
+with a stable image base. Windows behavior and the learner architecture are
+unchanged. Pix, strict, and dummy variants all compile on arm64. A real hidden
+SM64 proof returned 320x240 RGB and TELEMv1 with `star_count=0`; a 4,327,624-byte
+SAVEB exported by process A restored in process B, whose next frame, tick, and
+24 telemetry bytes exactly matched process A. That is integration/savestate
+evidence, not evidence that the policy collected a star.
 
 ### What happened this session
 The owner commissioned an independent diagnosis of the mind
@@ -1222,7 +1240,7 @@ it has RISEN in value).
 Green: all 23 suites via `scripts/core/tests/run_all.py` on the stable tree. The
 original behavioral assertions are intact; the full 11,000-step MPS proof is
 synthetic MockWorld evidence only. Platform tests cover real MPS training/RNG
-state, CUDA routing, MLX-compatible HTTP model selection, native artifact
+state, CUDA routing, llama.cpp slot-cache payloads, native artifact/launcher
 identity, and default-off visible-slot wiring. Old line unchanged:
 runs/ge/* as recorded; weights runs/ge/night4/policy-latest.pt. Mind
 runs: runs/mind/run1..run4 (schema 1 — archive only, models will not

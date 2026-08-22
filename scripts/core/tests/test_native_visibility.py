@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
 import tempfile
 from pathlib import Path
@@ -15,6 +17,8 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 
 from mind import fleet as fleet_module  # noqa: E402
 from mind.trainer import _native_state_compatible  # noqa: E402
+
+from sm64rl.artifacts import NativeArtifacts  # noqa: E402
 from sm64rl.backend2 import Sm64Process  # noqa: E402
 from sm64rl.env import eval_process_factory as factories  # noqa: E402
 
@@ -33,11 +37,13 @@ def test_visible_instance_validation_precedes_native_loading() -> None:
 def test_native_savestate_identity_is_platform_strict() -> None:
     windows = {"platform": "win32", "artifact_sha256": "a" * 64}
     mac = {"platform": "darwin", "artifact_sha256": "b" * 64}
+    other_launcher = dict(mac, launcher_sha256="c" * 64)
     assert _native_state_compatible(None, None)
     assert _native_state_compatible(windows, dict(windows))
     assert _native_state_compatible(None, windows)  # legacy Windows lineage
     assert not _native_state_compatible(None, mac)
     assert not _native_state_compatible(windows, mac)
+    assert not _native_state_compatible(mac, other_launcher)
     print("PASS foreign raw savestates cannot cross native builds")
 
 
@@ -56,6 +62,71 @@ def test_visible_strict_process_environment() -> None:
     print("PASS visible-slot env keeps strict pixels + fast mode")
 
 
+def test_native_launcher_prepends_without_changing_executable() -> None:
+    process = Sm64Process(
+        Path("/tmp/instance"), executable=Path("/native/sm64"),
+        launcher=Path("/native/sm64-darwin-noaslr"))
+    assert process._launch_command() == [
+        "/native/sm64-darwin-noaslr",
+        "/native/sm64",
+    ]
+    direct = Sm64Process(
+        Path("/tmp/instance"), executable=Path("/native/sm64"))
+    assert direct._launch_command() == ["/native/sm64"]
+    print("PASS launcher prepend is optional and preserves direct launches")
+
+
+def test_native_launcher_is_manifest_attested() -> None:
+    artifact_bytes = b"native-artifact"
+    launcher_bytes = b"darwin-launcher"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "sm64.us.pix").write_bytes(artifact_bytes)
+        launcher_path = root / "sm64-darwin-noaslr"
+        launcher_path.write_bytes(launcher_bytes)
+        manifest = {
+            "version": 4,
+            "source_revision": "a" * 40,
+            "source_clean": True,
+            "builder_source_revision": "b" * 40,
+            "builder_source_clean": True,
+            "builder_script_sha256": "c" * 64,
+            "launcher": {
+                "file": launcher_path.name,
+                "platform": "darwin",
+                "sha256": hashlib.sha256(launcher_bytes).hexdigest(),
+            },
+            "artifacts": [{
+                "tag": "pix",
+                "file": "sm64.us.pix",
+                "sha256": hashlib.sha256(artifact_bytes).hexdigest(),
+                "protocol": 2,
+                "pixels": True,
+                "renderer": "opengl",
+                "strict_build": False,
+                "savestate": True,
+                "realtime": True,
+                "rt_protocol": 4,
+                "telemetry": "TELEMv1",
+                "telem_bytes": 24,
+                "seed_handshake": True,
+            }],
+        }
+        (root / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8")
+        artifacts = NativeArtifacts.load(root)
+        assert artifacts.require("pix", savestate=True).path.is_file()
+        assert artifacts.require_launcher("darwin").path == launcher_path.resolve()
+        launcher_path.write_bytes(b"tampered")
+        try:
+            artifacts.require_launcher("darwin")
+        except RuntimeError as error:
+            assert "launcher hash mismatch" in str(error)
+        else:
+            raise AssertionError("tampered Darwin launcher was accepted")
+    print("PASS Darwin launcher identity is sealed by the native manifest")
+
+
 def test_only_selected_instance_is_visible_across_restarts() -> None:
     captured = []
 
@@ -65,6 +136,8 @@ def test_only_selected_instance_is_visible_across_restarts() -> None:
 
     factory = object.__new__(factories.EvalSavestateSm64ProcessFactory)
     factory.artifact = SimpleNamespace(path=Path("/native/sm64"))
+    factory.launcher = Path("/native/sm64-darwin-noaslr")
+    factory.launcher_sha256 = "a" * 64
     factory.connect_timeout_seconds = 10.0
     factory.sealed_environment_seeds_by_instance = None
     factory.visible_instance_id = 0
@@ -73,6 +146,10 @@ def test_only_selected_instance_is_visible_across_restarts() -> None:
         factory(1, 0, Path("/tmp/e1-g0"), uuid4())
         factory(0, 1, Path("/tmp/e0-g1"), uuid4())
     assert [kwargs["visible"] for _path, kwargs in captured] == [True, False, True]
+    assert all(
+        kwargs["launcher"] == Path("/native/sm64-darwin-noaslr")
+        for _path, kwargs in captured
+    )
     assert all(kwargs["strict_pixels"] for _path, kwargs in captured)
     assert all(kwargs["fast"] for _path, kwargs in captured)
     print("PASS only instance 0 is configured visible across restarts")
@@ -98,6 +175,8 @@ if __name__ == "__main__":
     test_visible_instance_validation_precedes_native_loading()
     test_native_savestate_identity_is_platform_strict()
     test_visible_strict_process_environment()
+    test_native_launcher_prepends_without_changing_executable()
+    test_native_launcher_is_manifest_attested()
     test_only_selected_instance_is_visible_across_restarts()
     test_fleet_forwards_watched_slot_without_booting_native()
     print("ALL PASS native visibility")

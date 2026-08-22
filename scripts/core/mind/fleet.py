@@ -26,9 +26,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-
 from rl import REPO
 from rl.ring2 import Ring2Sample
+
 from sm64rl.env.actions import FactoredAction
 from sm64rl.env.env_pool import ControllerState
 from sm64rl.env.eval_process_factory import (
@@ -85,6 +85,8 @@ class Sm64Fleet:
             "rt_protocol": artifact.rt_protocol,
             "telemetry": artifact.telemetry,
         }
+        if factory.launcher_sha256 is not None:
+            self.native_identity["launcher_sha256"] = factory.launcher_sha256
         ledger = BootLineageLedger(root / "boot-lineages.jsonl")
         self._pool = EvalSavestateEnvironmentPool.for_size(
             root / "instances", size=self.size, process_factory=factory,
