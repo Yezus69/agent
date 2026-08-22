@@ -15,6 +15,13 @@ The same code/pipeline must move to other games (eventually FPS-class)
 with minimal change; per-game content lives in PROMPTS and thin
 adapters only.
 
+"Without reading game state" is a PORTABILITY requirement, not an
+etiquette one, and L-79 states it precisely: Minecraft and Fortnite
+will not hand you the character's coordinates, so anything that leans
+on SM64's will not survive the move. The stack does not honor this
+today — the inventory of what violates it, and the order to rebuild in,
+is in L-79.
+
 **The agent is: an active decision-making entity that learns by
 interacting with a dynamic environment to maximize a cumulative reward
 signal.** Search that remembers is scaffolding, not the agent. The
@@ -673,6 +680,73 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   degenerate heads drop out and rejoin the moment the teacher starts
   using them. Nothing is hard-coded about which button matters, which
   is L-60 done by measurement instead of by assumption.
+
+### THE PORTABILITY CONSTRAINT (the owner's ruling, 2026-08-22).
+### Read this before designing any new channel.
+- L-79 THE ARCHITECTURE MAY ONLY DEPEND ON WHAT THE NEXT GAME WILL ALSO
+  GIVE IT. The goal is ONE agent that works across many 3-D games --
+  Minecraft, Fortnite, whatever is next. None of them hand you the
+  character's coordinates. So a mechanism that reads position out of
+  game memory is not a shortcut that happens to be unsporting; it is a
+  DEPENDENCY THAT WILL NOT EXIST IN THE NEXT GAME, and an architecture
+  resting on it is a one-game architecture wearing a general one's
+  clothes. The owner's words: "the same architecture will need to work
+  on other games, and if we cannot access the character's coordinates
+  in a new game then our architecture will not work -- and that is not
+  the goal."
+
+  THE TEST, applied to every new mechanism before it is built: drop
+  this stack into a 3-D game that gives you the screen and a controller
+  and NOTHING ELSE. Does the mechanism still function? If it needs a
+  number the game does not display, it is scaffolding with a deadline,
+  not architecture.
+
+  THE MEASUREMENT IS PART OF THE ARCHITECTURE. An eval metric built on
+  coordinates cannot score a new game either, so a coordinate-based
+  scoreboard does not merely flatter the agent -- it removes the
+  ability to find out whether any of this transferred at all.
+
+  WHAT THIS INVALIDATES TODAY (traced 2026-08-22; all of it reduces to
+  three lines in rl_telem_v1.patch that ship gMarioState->pos over the
+  wire, mapped to GameState.position at rl/games/sm64.py:109):
+
+    reward.py:327,495,639   Euclidean distance to target/goal -- the
+                            shaping reward the actor actually optimises
+    reward.py:104           floor(pos/cell) -- the novelty bonus's
+                            visit counts
+    placegraph.py:136       floor(pos/200) voxel keys -- and therefore
+                            the 16 memory features INSIDE the policy's
+                            observation vector
+    rl/goals.py (11 sites)  GoalPotential's distance, the 150-unit
+                            arrival radius, the hindsight goal draw and
+                            its separation rule -- the success bit every
+                            Director posterior is built on
+    rl/rings.py (9 sites)   which savestates are minted, which goals
+                            count as separated -- the curriculum itself
+    evaluate.py             the displacement metric the entitlement
+                            curve was reported on
+
+  WHAT ALREADY SURVIVES THE TEST, and is therefore what the rebuild
+  stands on: the pixel path end to end -- encoder, RSSM, decoder, the
+  goal IMAGE, the reward and continuation heads reading (latent,
+  action), and RND novelty, which runs on latents and never touches a
+  coordinate. Open-weight priors remain allowed (SS1): a frozen VLM
+  scoring rendered frames is not privileged access, it is a second pair
+  of eyes on the same screen.
+
+  WHAT THE RULE DOES NOT FORBID. Engineering probes and the record may
+  still read anything (L-41: a probe may repair the MACHINE and the
+  record, never the agent). Telemetry may stay in the harness as
+  scaffolding while each channel is replaced -- but every channel above
+  now carries a debt, and nothing new may be built on it.
+
+  THE ORDER OF THE REBUILD, hardest currency first: the SUCCESS BIT
+  (what "arrived" means without a radius), then the REWARD (a learned
+  function of frames -- Motif/SIMA-2 shape, or a temporal-distance
+  metric over latents, for which GoalPotential has always accepted a
+  `metric` argument and always been passed None), then PLACE MEMORY
+  (the ge/ line's tolerant pixel cell identity already exists and is
+  camera-proof by L-1/L-2/L-52), then the EXAM.
 
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
