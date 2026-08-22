@@ -35,6 +35,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "scripts" / "core"))
 
+from torch_device import pick_device
 from PIL import Image
 
 from rl.adapter import GameState, load_adapter
@@ -88,7 +89,7 @@ def main(argv: list[str]) -> int:
         # measurement: an unseeded eval cannot be reproduced, so two
         # runs of the same checkpoint were two different experiments
         # (audit 2026-08-18)
-        device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        device = pick_device()
         blob = torch.load(checkpoint, map_location=device, weights_only=False)
         sd = blob.get("model", blob)
         w0 = sd.get("conv.0.weight") if hasattr(sd, "get") else None

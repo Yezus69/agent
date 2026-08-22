@@ -40,6 +40,7 @@ for _entry in (REPO / "scripts" / "core", REPO / "src"):
         sys.path.insert(0, str(_entry))
 
 import numpy as np                                              # noqa: E402
+from torch_device import pick_device as pick_torch_device       # noqa: E402
 import torch                                                    # noqa: E402
 
 from mind.agent_loop import MindAgent                           # noqa: E402
@@ -89,6 +90,19 @@ TEACHER_HEADS = (0, 1, 2)
 BC_MIN_TEACHER_ENTROPY = 0.05
 
 
+def _native_state_compatible(saved: dict | None,
+                             current: dict | None) -> bool:
+    """Whether raw SAVEB payloads are safe to restore on this fleet."""
+
+    if saved == current:
+        return True
+    # Every pre-identity real checkpoint in this lineage came from the
+    # original Windows build. Preserve its local resume behavior, but never
+    # feed those untyped bytes to a future non-Windows native build.
+    return saved is None and bool(
+        current and str(current.get("platform", "")).startswith("win"))
+
+
 def _teacher_entropy(actions, size: int) -> float:
     """Entropy (nats) of the teacher's own choices on one head, over
     the rows in this batch. A head it never varies carries no policy
@@ -110,21 +124,13 @@ def onehot_batch(indices: np.ndarray) -> np.ndarray:
 
 
 def pick_device(name: str = "auto") -> torch.device:
-    """A 4090 BY NAME with the most free memory (the VLM server owns one
-    of them — landing the learner beside a 14 GB model re-buys L-12)."""
+    """Choose the existing CUDA route, Apple MPS, or CPU in that order."""
 
-    if name not in ("auto", "") and name != "cpu":
-        return torch.device(name)
-    if name == "cpu" or not torch.cuda.is_available():
-        return torch.device("cpu")
-    best, best_free = None, -1
-    for i in range(torch.cuda.device_count()):
-        if "4090" not in torch.cuda.get_device_name(i):
-            continue
-        free, _total = torch.cuda.mem_get_info(i)
-        if free > best_free:
-            best, best_free = i, free
-    return torch.device(f"cuda:{best}" if best is not None else "cuda:0")
+    return pick_torch_device(
+        name,
+        prefer_cuda_name="4090",
+        prefer_free_cuda=True,
+    )
 
 
 def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
@@ -521,6 +527,21 @@ class Trainer:
             device=self.device, goal_minter=self.s.goal_minter,
             ring_minter=self.s.ring_minter, replay_dir=replay_dir,
             log=self.log)
+        current_native = getattr(self.fleet, "native_identity", None)
+        native_compatible = _native_state_compatible(
+            result.get("native_identity"), current_native)
+        if not native_compatible:
+            self.log("checkpoint: foreign native savestates discarded; "
+                     "learning state preserved")
+            result["ring"] = None
+            result["boot_anchors"] = {}
+            minter = self.s.ring_minter
+            minter.seen.clear()
+            minter.scenes.clear()
+            minter.best_approach.clear()
+            minter.minted_approach.clear()
+            minter.last_mint_tick = -10 ** 9
+            minter.last_approach_tick = -10 ** 9
         if result["bank"] is not None:
             self.s.bank.adopt(result["bank"])
             self.s.goal_minter.bank = self.s.bank
@@ -1026,6 +1047,8 @@ class Trainer:
                     counters={**self.counters,
                               "train_steps": learner.steps_done},
                     boot_anchors=self.boot_anchors,
+                    native_identity=getattr(
+                        self.fleet, "native_identity", None),
                     keep=self.cfg.checkpoint_keep, log=self.log,
                     extra_files={"mission.json": self.mission.to_dict()})
         finally:
@@ -1044,7 +1067,11 @@ def main(argv: list[str]) -> int:
                              "many out-dirs; L-42 stays honored)")
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--film", action="store_true")
+    parser.add_argument("--show-window", action="store_true",
+                        help="show native instance 0 for an observed test run")
     args, rest = parser.parse_known_args(argv)
+    if args.mock and args.show_window:
+        parser.error("--show-window requires the native game")
     overrides = parse_set_args(rest)
     if args.envs is not None:
         overrides["n_envs"] = args.envs
@@ -1070,7 +1097,8 @@ def main(argv: list[str]) -> int:
     else:
         from mind.fleet import Sm64Fleet
         fleet = Sm64Fleet(out, cfg.n_envs, cfg.connect_timeout_s,
-                          cfg.transport_watchdog_s, log=log)
+                          cfg.transport_watchdog_s,
+                          show_window=args.show_window, log=log)
         adapter = load_adapter(cfg.game)
     trainer = Trainer(cfg, out, fleet, adapter,
                       resume=args.resume or bool(args.resume_from), log=log,

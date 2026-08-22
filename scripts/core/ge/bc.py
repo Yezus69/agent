@@ -30,6 +30,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "scripts" / "core"))
 
+from torch_device import pick_device
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -109,7 +110,7 @@ def main(argv: list[str]) -> int:
     batch = int(arg("--batch", 192))
     out = Path(arg("--out", run / "bc" / "bc-latest.pt"))
     out.parent.mkdir(parents=True, exist_ok=True)
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = pick_device()
 
     rollouts = load_rollouts(run)
     if not rollouts:

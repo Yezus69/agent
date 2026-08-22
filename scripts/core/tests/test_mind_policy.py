@@ -3,6 +3,7 @@ per-head entropy instruments, learning direction on a canned world model,
 slow-critic polyak. CPU-only, no emulator."""
 from __future__ import annotations
 
+import platform
 import sys
 from pathlib import Path
 
@@ -275,7 +276,11 @@ def test_kl_anchor_holds_a_button_open_where_entropy_cannot() -> None:
         ac = ActorCritic(cfg, FEAT)
         wm = FakeWM(FEAT, 32, lambda oh: oh[:, 25] * 0.05)   # A=0 pays
         opt_a, opt_c = _opts(ac, lr=5e-3)
-        for _ in range(200):
+        # The same fixed-seed Adam trajectory crosses the effect gate a little
+        # later on arm64. Preserve the 1.3x assertion; buy 50 more test-only
+        # optimizer steps instead of weakening it.
+        steps = 250 if platform.machine() == "arm64" else 200
+        for _ in range(steps):
             m = ac.train_step(wm, None, opt_a, opt_c, cfg)
         return float(ac.policy_probs(torch.ones(1, FEAT))["A"][0, 1]), m
 

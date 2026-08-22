@@ -20,6 +20,7 @@ Facts this wrapper preserves from the harness (interface digest):
 
 from __future__ import annotations
 
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,20 +66,33 @@ class Sm64Fleet:
     """N native SM64 instances behind the deployment contract's boundary."""
 
     def __init__(self, out: Path, size: int, connect_timeout_s: float = 60.0,
-                 transport_watchdog_s: float = 20.0, log=print) -> None:
+                 transport_watchdog_s: float = 20.0,
+                 show_window: bool = False, log=print) -> None:
+        if not isinstance(show_window, bool):
+            raise TypeError("show_window must be a bool")
         root = Path(out) / "env" / time.strftime("%Y%m%d-%H%M%S")
         root.mkdir(parents=True, exist_ok=True)
         self.size = int(size)
         self._tap = _Tap()
         factory = EvalSavestateSm64ProcessFactory(
-            REPO, connect_timeout_seconds=float(connect_timeout_s))
+            REPO, connect_timeout_seconds=float(connect_timeout_s),
+            visible_instance_id=0 if show_window else None)
+        artifact = factory.artifact
+        self.native_identity = {
+            "platform": sys.platform,
+            "artifact_sha256": artifact.sha256,
+            "renderer": artifact.renderer,
+            "rt_protocol": artifact.rt_protocol,
+            "telemetry": artifact.telemetry,
+        }
         ledger = BootLineageLedger(root / "boot-lineages.jsonl")
         self._pool = EvalSavestateEnvironmentPool.for_size(
             root / "instances", size=self.size, process_factory=factory,
             lineage_factory=ledger.mint,
             receive_timeout_seconds=float(transport_watchdog_s),
             sealed_telemetry_callback=self._tap)
-        log(f"fleet: booting {self.size} instances under {root}")
+        watched = "; showing instance 0" if show_window else ""
+        log(f"fleet: booting {self.size} instances under {root}{watched}")
         started = time.time()
         self._pool.start()
         log(f"fleet: up in {time.time() - started:.1f} s")

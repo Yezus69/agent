@@ -110,7 +110,7 @@ class Config:
 
     # ---- learner -----------------------------------------------------
     algo: str = "dreamer"               # "dreamer" | "ppo" (M0 decides)
-    device: str = "auto"                # "auto" picks a 4090 BY NAME
+    device: str = "auto"                # CUDA (4090 preferred), MPS, then CPU
     # world model
     wm_deter: int = 512
     wm_stoch: int = 32

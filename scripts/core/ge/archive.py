@@ -99,13 +99,13 @@ class Archive:
             return False
         if self._torch is None:
             try:
+                from torch_device import pick_device
                 import torch
             except Exception:
                 self._torch = False
                 return False
             self._torch = torch
-            self._gpu = torch.device(
-                "cuda:0" if torch.cuda.is_available() else "cpu")
+            self._gpu = pick_device()
             # preallocated at capacity: minting is an in-place row write,
             # never a rebuild (a rebuild per mint is quadratic in cells)
             self._live_t = torch.zeros((self.capacity, self.dim),

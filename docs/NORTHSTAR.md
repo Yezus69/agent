@@ -90,15 +90,22 @@ change); game-specific CODE is not.
 
   ```
   # train (the emulator; --mock for the synthetic world):
-  .venv/Scripts/python.exe scripts/core/mind/trainer.py \
+  python scripts/core/mind/trainer.py \
     --out runs/mind/<name> --minutes N --envs 6 [--resume] [--set k=v]
+  # planned M1 Max command AFTER the native Mac port is available: request a
+  # window for instance 0 while preserving strict pixels, savestates,
+  # telemetry, fast mode, and every other instance. Accelerator and VLM paths
+  # are measured; window creation is not yet native-verified:
+  python scripts/core/mind/trainer.py --out runs/mind/<name> \
+    --minutes 10 --envs 6 --show-window --film \
+    --set vlm_url=http://127.0.0.1:8090
   # CONTINUE ONE LINEAGE into a fresh out-dir (L-69: --resume needs the
   # same --out, L-42 needs a fresh one; --from is the door between):
-  .venv/Scripts/python.exe scripts/core/mind/trainer.py \
+  python scripts/core/mind/trainer.py \
     --out runs/mind/<next> --from runs/mind/<prev> --minutes N
   # sealed fresh-boot eval of a checkpoint (L-68: REPLICATES, and the
   # headline is scene_entries + stars, not displacement):
-  .venv/Scripts/python.exe scripts/core/mind/run_eval.py \
+  python scripts/core/mind/run_eval.py \
     --out runs/mind/eval-<tag> --checkpoint runs/mind/<name> \
     --repeats 3 [--teacher] [--video]
   ```
@@ -154,8 +161,50 @@ change); game-specific CODE is not.
 
 ### Commands
 
+Use Python 3.10 or newer. Create and install the environment once:
+
 ```
-# VLM server (verify placement by pid->uuid join, ALWAYS).
+# macOS / Linux
+python3.10 -m venv .venv
+.venv/bin/python -m pip install -e .
+source .venv/bin/activate
+
+# Windows PowerShell
+py -3.11 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\Activate.ps1
+```
+
+Commands below use the activated environment's `python`. Accelerator choice is
+automatic: CUDA first (the existing 4090 routing is preserved), then Apple MPS,
+then CPU. `SM64RL_DEVICE=cpu` covers the learner and GE tools, and
+`--set device=cpu` is the mind trainer/evaluator CLI form. On an M1 Max the
+PyTorch-MPS learner and an MLX-VLM server share one GPU and unified memory; use
+the CPU override or a remote VLM if the two workloads do not fit.
+
+**Native source prerequisite (both Windows and macOS):** a fresh clone cannot
+currently build or run the emulator. Its gitlink names custom sm64-port commit
+`0eea99a990c3dbb29ea9911dd0f17e8f0a126661`, which the configured remote does
+not serve. Recover that object from the original PC before using any
+emulator-dependent command below. `--mock` and every Python/MPS test are
+independent of it. macOS renderer/savestate work remains after recovery.
+
+Recover on the original PC, then copy `sm64-port-rl.bundle` and the legal
+`baserom.us.z64`:
+
+```
+git -C extern/sm64-port branch mac-port-source 0eea99a990c3dbb29ea9911dd0f17e8f0a126661
+git -C extern/sm64-port bundle create ../../sm64-port-rl.bundle mac-port-source
+```
+
+The multiline examples use POSIX shell continuation (`\`), suitable for
+macOS/Linux or Git Bash on Windows. In PowerShell, join each continued command
+onto one line. For the NVIDIA server prefix, set
+`$env:CUDA_DEVICE_ORDER='PCI_BUS_ID'` and
+`$env:CUDA_VISIBLE_DEVICES='2'` first, then invoke `llama-server.exe`.
+
+```
+# VLM server on the NVIDIA PC (verify placement by pid->uuid join, ALWAYS).
 # SIZE THE SLOTS TO THE CLIENT: --parallel = envs + 2 (verifier +
 # reflect), and -c = 8192 x parallel -- ChatSession's budget (6500,
 # hard 7800) must fit UNDER the per-slot context or every session
@@ -166,17 +215,28 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
   -m <gemma-4-26B-A4B Q4_0.gguf> --mmproj <mmproj> --port 8090 \
   --jinja --device CUDA0 -ngl 999 -c 49152 --parallel 6 --cont-batching
 
-# the archive explorer (search / curriculum machine):
+# macOS VLM: MLX stays behind the same OpenAI-compatible HTTP boundary.
+# Export SM64RL_VLM_MODEL in the server AND trainer shells.
+python3.10 -m venv .venv-vlm26
+.venv-vlm26/bin/python -m pip install -U mlx-vlm jinja2
+export SM64RL_VLM_MODEL=mlx-community/gemma-4-26b-a4b-it-4bit
+.venv-vlm26/bin/python -m mlx_vlm.server \
+  --model "$SM64RL_VLM_MODEL" --host 127.0.0.1 --port 8090 \
+  --max-num-seqs 6 --max-kv-size 8192 --vision-cache-size 20
+
+# the archive explorer (search / curriculum machine). On Mac, omit the two
+# CUDA assignments and start with `python`:
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
-  .venv/Scripts/python.exe scripts/core/ge/explore.py --out runs/ge/<name> \
+  python scripts/core/ge/explore.py --out runs/ge/<name> \
   [--resume] --envs 10 --minutes N --rollout 320 --hold-max 26 \
   --bias-weight 5.0 --recency-pool 400 \
   --bias-prompts scripts/core/ge/prompts/sm64.json
 
 # THE ROUTE RUN (the mission's own config -- L-54: practice what
-# the bar measures; 35% of legs start at spawn):
+# the bar measures; 35% of legs start at spawn). On Mac, omit the two
+# CUDA assignments and start with `python`:
 CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
-  .venv/Scripts/python.exe scripts/core/ge/agent.py --run runs/ge/main \
+  python scripts/core/ge/agent.py --run runs/ge/main \
   --out runs/ge/<name> --envs 4 --minutes N --film \
   --init runs/ge/night4/policy-latest.pt \
   --prompts scripts/core/ge/prompts/sm64-agent.json --hz 10
@@ -186,15 +246,15 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
 # drill ledger: scripts/core/ge/drill_report.py --out runs/ge/<name>
 
 # cloning / evals / films:
-.venv/Scripts/python.exe scripts/core/ge/bc.py --run runs/ge/main --steps N --out <pt>
-.venv/Scripts/python.exe scripts/core/ge/eval_policy.py --run runs/ge/main \
+python scripts/core/ge/bc.py --run runs/ge/main --steps N --out <pt>
+python scripts/core/ge/eval_policy.py --run runs/ge/main \
   --checkpoint <pt>|--arm babble --out runs/ge/<tag> --envs 6 --ticks 2000 [--video]
 # a 5-channel Net checkpoint (policy-latest.pt) is auto-detected and
 # runs SELF-DRIVE: its driver heads command its own command wire every
 # ~1.5 s, no VLM, no savestates -- the entitlement test of the bar
-.venv/Scripts/python.exe scripts/core/ge/lineage_video.py --run runs/ge/main --deepest
+python scripts/core/ge/lineage_video.py --run runs/ge/main --deepest
 
-# green: .venv/Scripts/python.exe scripts/core/tests/run_all.py
+# green: python scripts/core/tests/run_all.py
 # stop any run: <out>/STOP. Fresh pool root per session (automatic).
 ```
 
@@ -808,7 +868,58 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
   wall) was not the measured one (the route from power-on). Practice
   what the bar measures; the bar is the mission.
 
-## 6. STATE (2026-08-21: THE OBJECTIVE IS HONEST)
+## 6. STATE (2026-08-22: APPLE-SILICON PORTABILITY)
+
+### Platform state (2026-08-22)
+
+The architecture remains one PyTorch implementation: CUDA on NVIDIA, MPS on
+Apple Silicon, CPU only as a fallback. MLX is NOT a PyTorch device; using it for
+the learner would require a second world model, policy, optimizer and checkpoint
+implementation. MLX therefore serves only the VLM behind the existing HTTP
+boundary. On this M1 Max, the unchanged FP32 learner on PyTorch 2.13 measured
+4.39 updates/s versus 1.13 on CPU and 1.67 on the old PyTorch 2.4 MPS runtime.
+During the full-budget synthetic proof, 20 half-second hardware samples averaged
+72.3% GPU utilization (60-77%). These are compute measurements, NOT real-game
+behavioral evidence. No silent MPS-to-CPU fallback is enabled. Checkpoints
+persist MPS RNG state, and evaluation falls back to local auto-selection only
+when its saved accelerator is unavailable.
+
+Production-shape profiling measured 0.467 updates/s at the PC batch 32x64.
+Smaller batches traded optimizer cadence against sampled replay volume; under
+simultaneous MLX load the result also depends on the native fleet's ACTUAL
+uncapped vec-step rate, which cannot be measured until the native Mac port runs.
+No batch, cadence, or teacher-count override is therefore automatic: changing
+them would change the training distribution, and changing `train_every_ticks`
+also breaks scheduler parity on cross-machine resume. The first visible native
+run keeps PC defaults and reports vec Hz, learner lag, replay rate and VLM
+latency before any runtime tuning is accepted.
+
+New checkpoints bind raw boot/ring savestates to the exact native artifact and
+platform. A foreign build keeps model/Adam/replay/graph/goals but discards only
+the incompatible raw savestates and rebuilds that scaffold from a fresh boot.
+Legacy untyped native states remain accepted only by the original Windows line.
+Cross-backend continuation is checkpoint-compatible, not claimed bit/loss-
+identical: CUDA and Metal kernels and device RNG streams are different.
+
+The production HTTP client was exercised against the real MLX 4-bit Gemma 4
+26B-A4B model: a reference game frame was described correctly, a two-turn
+`ChatSession` retained the visible words with zero failures (1.60 s then 1.13 s),
+and four simultaneous vision requests all completed. This verifies the VLM
+transport only; it is not native-game evidence. MLX does not honor llama.cpp's
+pinned `id_slot`: an eight-turn multimodal history grew from 3.5 s to 8.9 s
+with zero prefix-cache hits even when MLX APC was enabled. This exceeds the
+teacher's 5 s directive lifetime and is an OPEN blocker for full teacher parity;
+the teacher/session architecture is deliberately unchanged.
+
+The native game cannot be rebuilt from a fresh clone on either OS. The
+repository gitlink requires custom sm64-port commit
+`0eea99a990c3dbb29ea9911dd0f17e8f0a126661`, but the configured upstream no
+longer serves that object and current upstream lacks the entire RL bridge base
+expected by four tracked patches. Recover that exact commit from the original
+PC and push or bundle it; the existing Windows build can then be reproduced,
+while macOS still needs the D3D11/Windows savestate and capture layer ported to
+SDL/OpenGL + Mach-O. Retargeting to upstream master would silently remove bridge
+functionality and is forbidden.
 
 ### What happened this session
 The owner commissioned an independent diagnosis of the mind
@@ -1108,8 +1219,11 @@ it has RISEN in value).
    the act-path batching.
 
 ### Where everything is
-Green: 18 suites via `scripts/core/tests/run_all.py` (includes the e2e
-learning proof; `test_mind_obs.py` is new). Old line unchanged:
+Green: all 23 suites via `scripts/core/tests/run_all.py` on the stable tree. The
+original behavioral assertions are intact; the full 11,000-step MPS proof is
+synthetic MockWorld evidence only. Platform tests cover real MPS training/RNG
+state, CUDA routing, MLX-compatible HTTP model selection, native artifact
+identity, and default-off visible-slot wiring. Old line unchanged:
 runs/ge/* as recorded; weights runs/ge/night4/policy-latest.pt. Mind
 runs: runs/mind/run1..run4 (schema 1 — archive only, models will not
 load). VLM server: as in §3. Session history lives in git, not here.

@@ -232,8 +232,6 @@ class Sm64Process:
         self.instance_dir = Path(instance_dir)
         self.executable = Path(executable) if executable else default_executable(headless=headless)
         self.headless = headless
-        if visible and strict_pixels:
-            raise ValueError("strict pixel sessions cannot create a visible window")
         self.visible = bool(visible)
         self.fast = fast
         self.connect_timeout = connect_timeout
@@ -247,7 +245,7 @@ class Sm64Process:
         self.pixels = bool(pixels or strict_pixels)
         if self.pixels and self.headless and not self.visible and not self.fast:
             raise ValueError(
-                "hidden D3D pixel sessions cannot use compositor vsync; "
+                "hidden pixel sessions cannot use compositor vsync; "
                 "use fast native Present with RTSTART for fixed 30 Hz"
             )
         self.extra_env = {

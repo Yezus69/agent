@@ -37,6 +37,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "scripts" / "core"))
 
+from torch_device import pick_device
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -131,7 +132,7 @@ def main(argv: list[str]) -> int:
     film = int(arg("--film", 0))
     out.mkdir(parents=True, exist_ok=True)
     stop_file = out / "STOP"
-    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    device = pick_device()
     rng = np.random.default_rng(seed)
     params = CellParams(16, 12, 8)
 

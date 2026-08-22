@@ -6,7 +6,7 @@ travels; the world is fresh, the mind is not) and runs the one act path
 under the sealed protocol in mind.evaluate: fresh boots, sealed seeds,
 no savestates, no minting, no VLM.
 
-    .venv/Scripts/python.exe scripts/core/mind/run_eval.py \
+    python scripts/core/mind/run_eval.py \
         --out runs/mind/eval-<tag> --checkpoint runs/mind/<run> \
         [--envs 4 --ticks 3000 --seed 21 --repeats 3 --mock --video]
 
@@ -88,6 +88,14 @@ def main(argv: list[str]) -> int:
     target = resolve_checkpoint(Path(args.checkpoint))
     saved = json.loads((target / "state.json").read_text(encoding="ascii"))
     config_fields = dict(saved.get("config", {}))
+    # Keep an intentional CPU/GPU choice when this host can honor it.  Only a
+    # foreign or missing accelerator (cuda:N on Mac, MPS on PC, stale ordinal)
+    # falls back to local auto-selection; an explicit CLI override still wins.
+    saved_device = config_fields.get("device", "auto")
+    try:
+        pick_device(saved_device)
+    except (RuntimeError, TypeError, ValueError):
+        config_fields["device"] = "auto"
     config_fields.update(overrides)
     cfg = MindConfig(**config_fields)
     envs = args.envs if args.envs is not None else cfg.eval_envs

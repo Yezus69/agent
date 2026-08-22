@@ -182,7 +182,10 @@ def test_learning() -> None:
         # The critic chains behind the reward head (its imagined returns
         # only turn informative once reward predictions do), so the
         # budget covers both stages.
-        steps = 11000 if torch.cuda.is_available() else 1800
+        mps = getattr(torch.backends, "mps", None)
+        accelerated = torch.cuda.is_available() or bool(
+            mps is not None and mps.is_available())
+        steps = 11000 if accelerated else 1800
         trainer = run_trainer(out, cfg, steps)
         counters = trainer.counters
         print(f"  counters: {json.dumps(counters, sort_keys=True)}")

@@ -44,6 +44,7 @@ class EvalSavestateSm64ProcessFactory:
         *,
         connect_timeout_seconds: float,
         sealed_environment_seeds_by_instance: Mapping[int, int] | None = None,
+        visible_instance_id: int | None = None,
     ) -> None:
         if (
             isinstance(connect_timeout_seconds, bool)
@@ -51,7 +52,14 @@ class EvalSavestateSm64ProcessFactory:
             or connect_timeout_seconds <= 0
         ):
             raise ValueError("connect_timeout_seconds must be positive")
+        if visible_instance_id is not None and (
+            isinstance(visible_instance_id, bool)
+            or not isinstance(visible_instance_id, int)
+            or visible_instance_id < 0
+        ):
+            raise ValueError("visible_instance_id must be nonnegative or None")
         self.repo_root = Path(repo_root)
+        self.visible_instance_id = visible_instance_id
         if sealed_environment_seeds_by_instance is None:
             self.sealed_environment_seeds_by_instance = None
         else:
@@ -113,11 +121,12 @@ class EvalSavestateSm64ProcessFactory:
                 raise ValueError(
                     f"instance {instance_id} has no sealed environment seed"
                 ) from error
+        visible = instance_id == self.visible_instance_id
         return Sm64Process(
             Path(directory),
             executable=self.artifact.path,
             headless=True,
-            visible=False,
+            visible=visible,
             fast=True,
             connect_timeout=self.connect_timeout_seconds,
             keep_dir=True,

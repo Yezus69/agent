@@ -26,6 +26,36 @@ import numpy as np
 import torch
 
 
+def _mps_available() -> bool:
+    backend = getattr(torch.backends, "mps", None)
+    return bool(backend is not None and backend.is_available())
+
+
+def _torch_rng_state() -> dict:
+    return {
+        "torch_cpu": torch.get_rng_state(),
+        "torch_cuda": (torch.cuda.get_rng_state_all()
+                       if torch.cuda.is_available() else []),
+        "torch_mps": (torch.mps.get_rng_state()
+                      if _mps_available() else None),
+    }
+
+
+def _restore_torch_rng_state(state: dict, log=print) -> None:
+    torch.set_rng_state(state["torch_cpu"])
+    if torch.cuda.is_available() and state.get("torch_cuda"):
+        try:
+            torch.cuda.set_rng_state_all(state["torch_cuda"])
+        except RuntimeError:
+            log("checkpoint: cuda rng not restored (device count changed)")
+    mps_state = state.get("torch_mps")
+    if _mps_available() and mps_state is not None:
+        try:
+            torch.mps.set_rng_state(mps_state)
+        except RuntimeError:
+            log("checkpoint: mps rng not restored (backend changed)")
+
+
 def _write_json(path: Path, payload: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=1, sort_keys=True),
@@ -146,6 +176,7 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
                     novelty, scenes, rng: np.random.Generator,
                     counters: dict, boot_anchors: dict[int, bytes],
                     goal_minter=None, ring_minter=None,
+                    native_identity: dict | None = None,
                     keep: int = 3, log=print,
                     extra_files: dict | None = None) -> Path:
     root = Path(out) / "ckpt"
@@ -162,9 +193,7 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
         "opt_critic": opt_critic.state_dict(),
     }, target / "models.pt")
     torch.save({
-        "torch_cpu": torch.get_rng_state(),
-        "torch_cuda": (torch.cuda.get_rng_state_all()
-                       if torch.cuda.is_available() else []),
+        **_torch_rng_state(),
         "numpy": rng.bit_generator.state,
         "python": random.getstate(),
     }, target / "rng.pt")
@@ -187,6 +216,7 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
         "novelty": _novelty_state(novelty),
         "scenes": _scenes_state(scenes),
         "minters": _minters_state(goal_minter, ring_minter),
+        "native_identity": native_identity,
         "replay_state": replay.state(),
     })
     # extra files land BEFORE the LATEST pointer flips: a checkpoint
@@ -241,12 +271,7 @@ def load_checkpoint(target: Path, *, wm, ac, opt_wm, opt_actor, opt_critic,
 
     rng_blob = torch.load(target / "rng.pt", map_location="cpu",
                           weights_only=False)
-    torch.set_rng_state(rng_blob["torch_cpu"])
-    if torch.cuda.is_available() and rng_blob["torch_cuda"]:
-        try:
-            torch.cuda.set_rng_state_all(rng_blob["torch_cuda"])
-        except RuntimeError:
-            log("checkpoint: cuda rng not restored (device count changed)")
+    _restore_torch_rng_state(rng_blob, log=log)
     rng.bit_generator.state = rng_blob["numpy"]
     random.setstate(rng_blob["python"])
 
@@ -271,7 +296,8 @@ def load_checkpoint(target: Path, *, wm, ac, opt_wm, opt_actor, opt_critic,
         f"(schema {state.get('schema')}, counters {state.get('counters')})")
     return {"counters": state.get("counters", {}), "bank": bank,
             "ring": ring, "boot_anchors": boot_anchors,
-            "config": state.get("config", {})}
+            "config": state.get("config", {}),
+            "native_identity": state.get("native_identity")}
 
 
 __all__ = ["latest_checkpoint", "load_checkpoint", "save_checkpoint"]

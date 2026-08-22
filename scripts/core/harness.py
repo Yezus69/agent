@@ -144,6 +144,11 @@ def _kill_survivors() -> None:
     """WMI-terminate surviving native game processes (do-not-relearn
     kill discipline: TaskStop/kill does not kill bash trees). Moved
     here from lane.py at the 2026-08-08 Phase-1 cleanup."""
+    if not sys.platform.startswith("win"):
+        # POSIX children are terminated directly by Sm64Process.close(); WMI
+        # exists only for the detached MSYS2 process trees on Windows.
+        return
+
     import subprocess
 
     ps = ("Get-CimInstance Win32_Process | "

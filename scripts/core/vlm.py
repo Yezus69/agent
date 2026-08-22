@@ -20,6 +20,19 @@ GEMMA_ID = "google/gemma-4-12b-it"
 CACHE_DIR = Path(__file__).resolve().parents[2] / "runs" / "vlm_cache"
 
 
+def _add_api_model(payload: dict) -> dict:
+    """Add the model required by multi-model OpenAI-compatible servers."""
+    import os
+
+    model = os.environ.get("SM64RL_VLM_MODEL", "").strip()
+    if model:
+        payload["model"] = model
+        template = payload.get("chat_template_kwargs") or {}
+        if "enable_thinking" in template:
+            payload["enable_thinking"] = bool(template["enable_thinking"])
+    return payload
+
+
 def _cache_read(key: Path) -> str | None:
     """Self-healing cache read: a corrupted entry is a miss."""
     try:
@@ -353,7 +366,7 @@ class ChatSession:
             content.append(self._encode_image(image))
         content.append({"type": "text", "text": text})
         self.messages.append({"role": "user", "content": content})
-        payload = {
+        payload = _add_api_model({
             "messages": self.messages,
             "max_tokens": max_tokens,
             "temperature": 1.0,
@@ -362,7 +375,7 @@ class ChatSession:
             "cache_prompt": True,
             "id_slot": self.slot_id,
             "chat_template_kwargs": {"enable_thinking": False},
-        }
+        })
         req = urllib.request.Request(
             f"{self.base_url}/v1/chat/completions",
             data=_json.dumps(payload).encode(),
@@ -423,8 +436,11 @@ class LlamaVLM(VLM):
     def __init__(self, base_url: str = "http://127.0.0.1:8090",
                  model_tag: str = "gemma-4-26b-a4b-gguf",
                  thinking: bool = False, timeout: float = 300.0):
+        import os
+
         self.base_url = base_url.rstrip("/")
-        self.model_id = model_tag
+        self.model_id = os.environ.get("SM64RL_VLM_MODEL", "").strip() \
+            or model_tag
         self.thinking = thinking
         self.timeout = timeout
         self.max_new_tokens = 512
@@ -480,14 +496,14 @@ class LlamaVLM(VLM):
 
         # gemma-4 degenerates under greedy decoding; use its recommended
         # sampling (temp 1.0, top-p 0.95, top-k 64).
-        payload = {
+        payload = _add_api_model({
             "messages": [{"role": "user", "content": content}],
             "max_tokens": max_new_tokens,
             "temperature": 1.0,
             "top_p": 0.95,
             "top_k": 64,
             "chat_template_kwargs": {"enable_thinking": self.thinking},
-        }
+        })
         if slot_id is not None:
             # statless side-calls pin to a dedicated slot so they never
             # evict a pinned conversation's KV cache

@@ -1,6 +1,6 @@
 """M1-GREEN runner: one command runs every golden test.
 
-Run: .venv/Scripts/python.exe scripts/core/tests/run_all.py
+Run inside the activated venv: python scripts/core/tests/run_all.py
 GREEN = one "PASS <suite>" line per test_*.py file, then
 "ALL GOLDEN TESTS PASS (<n> suites)". Any failure prints the suite's
 output and exits nonzero.
