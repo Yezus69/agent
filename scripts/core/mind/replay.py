@@ -560,6 +560,7 @@ class SequenceReplay:
             for abs_i in range(total - min(total, C), total):
                 slot = abs_i % C
                 yield env, slot, {
+                    "pixels": self.pixels[env, slot],
                     "position": self.position[env, slot],
                     "scene": self.scene[env, slot],
                     "goal_ref": int(self.goal_ref[env, slot]),

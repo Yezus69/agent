@@ -24,13 +24,30 @@ from typing import Protocol, runtime_checkable
 from rl.ring2 import Ring2Sample
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class GameState:
-    """The generic projection of one telemetry sample.
+    """The generic projection of one telemetry sample, plus the VIEW.
 
-    Everything downstream of an adapter -- reward, ring minting, target
-    selection, claim scoring -- speaks only this type. Nothing in it
-    names a game.
+    Everything downstream of an adapter -- reward, ring minting, goal
+    machinery -- speaks only this type. Nothing in it names a game.
+
+    THE PORTABILITY SPLIT (L-79, 2026-08-22). Two state vectors ride
+    here and they are not interchangeable:
+
+      * `position` is TELEMETRY: privileged coordinates the current
+        game's harness happens to expose. It is RECORD AND HARNESS
+        material only (reset scripts, engineering probes, eval
+        cross-checks, logs). No reward the learner optimizes, no
+        observation the policy sees, no curriculum decision may measure
+        with it — the next game will not supply it.
+      * `view` is the PIXEL STATE (rl.view.view_vec of the observation
+        frame), attached by the act path — a fixed function of the one
+        thing every game gives you, the screen. It is the vector the
+        goal/ring/graph machinery measures with.
+
+    `view` is None until the act path attaches it; consumers that
+    measure must treat a viewless state as unmeasurable, never fall
+    back to `position`.
     """
 
     valid: bool
@@ -40,6 +57,7 @@ class GameState:
     alive: bool
     frozen: bool
     in_world: bool
+    view: object = None            # np.float32[rl.view.VIEW_DIM] | None
 
     @classmethod
     def invalid(cls, n_counters: int = 1, n_channels: int = 3) -> "GameState":

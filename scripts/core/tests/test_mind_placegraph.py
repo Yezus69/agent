@@ -1,16 +1,28 @@
 """GOLDEN — mind.placegraph: the persistent place memory the policy
-consults at act time (owner directive 2026-08-18, NORTHSTAR open item #1).
+consults at act time (owner directive 2026-08-18, NORTHSTAR open item #1),
+rebuilt 2026-08-22 under L-79: place identity is VISUAL.
 
-The load-bearing properties: voxel-tolerant node/edge accounting (L-52),
-the egocentric rotation CONVENTION (heading +x, frontier +z => sin = +1;
-a sign flip here silently mirrors every direction hint the policy ever
-sees), frontier ordering with L-6 scarcity, the stuck score, and an
-EXACT save/load roundtrip (the map is continual-learning state; a lossy
-restore is amnesia). CPU-only, no emulator, no torch.
+The load-bearing properties: keys are (scene..., place_id) minted by
+tolerant leader clustering of pooled view vectors (L-1/L-52: a jittered
+revisit must resolve to the SAME node, never mint), node/edge accounting
+on those keys, the teleport gate (L-42: a view jump records NO edge and
+never steers the flow EMA), scene partition + portal marking, the 16
+feature slots (frontier-ness by out-degree, hop proximities on the lazy
+refresh cadence, view-flow commitment/speed, stuck score), frontier rows
+that carry leader VIEWS and no positions, and an EXACT save/load
+roundtrip including the place index (the map is continual-learning
+state; a lossy restore is amnesia). A schema-2 (voxel-era) file must
+refuse to load. CPU-only, no emulator, no torch.
+
+Views here are STRUCTURED: each 'place' is a smooth cosine-harmonic
+pattern (distinct places exactly SEP apart in L2), and jitters ride an
+orthogonal sin harmonic — nearby poses of one place, the L-2 picture.
+Pixel-style noise pools flat and is deliberately absent.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import sys
 import tempfile
@@ -24,33 +36,102 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 import numpy as np  # noqa: E402
 
 from mind.obs import MEMORY_DIM  # noqa: E402
-from mind.placegraph import PlaceGraph  # noqa: E402
+from mind.placegraph import SCHEMA, PlaceGraph  # noqa: E402
 from rl.adapter import GameState  # noqa: E402
 from rl.reward import SceneCounts  # noqa: E402
+from rl.view import VIEW_DIM, PlaceIndex  # noqa: E402
 
-CELL = 200.0
+TAU = 0.5                     # place tolerance (a granularity, like a cell)
+SEP = 2.0                     # L2 gap between distinct place base views
+AMP = SEP / math.sqrt(2.0)    # orthogonal pair at amp A sits A*sqrt(2) apart
+
 SCENE = (16, 1)
+SCENE2 = (5, 1)
+
+_T = np.arange(VIEW_DIM, dtype=np.float64)
 
 
-def state(x, y=0.0, z=0.0, *, scene=SCENE, valid=True, in_world=True,
-          alive=True, stars=0) -> GameState:
-    return GameState(valid=valid, position=(float(x), float(y), float(z)),
+def unit_cos(k: int) -> np.ndarray:
+    pattern = np.cos(2.0 * math.pi * k * _T / VIEW_DIM)
+    return pattern / np.linalg.norm(pattern)
+
+
+def unit_sin(k: int) -> np.ndarray:
+    pattern = np.sin(2.0 * math.pi * k * _T / VIEW_DIM)
+    return pattern / np.linalg.norm(pattern)
+
+
+def place_view(k: int, jitter: float = 0.0, jk: int = 70,
+               amp: float = AMP) -> np.ndarray:
+    """Smooth 192-dim view of 'place' k. Distinct k (1..95) sit exactly
+    amp*sqrt(2) apart; `jitter` moves exactly that far along a sin
+    harmonic orthogonal to every base — a nearby pose of the same place."""
+
+    view = 0.5 + amp * unit_cos(k)
+    if jitter:
+        view = view + float(jitter) * unit_sin(jk)
+    return view.astype(np.float32)
+
+
+def st(view, *, scene=SCENE, valid=True, in_world=True, alive=True,
+       stars=0) -> GameState:
+    return GameState(valid=valid, position=(0.0, 0.0, 0.0),
                      counters=(stars,), scene=scene, alive=alive,
-                     frozen=False, in_world=in_world)
+                     frozen=False, in_world=in_world, view=view)
+
+
+def make() -> PlaceGraph:
+    return PlaceGraph(PlaceIndex(TAU), teleport_delta=2.5, speed_scale=0.4)
+
+
+def test_keys_tolerance_and_minting() -> None:
+    graph = make()
+    # viewless / invalid states have no identity
+    assert graph.key(st(None)) is None
+    assert graph.key(GameState.invalid()) is None
+    assert graph.peek_key(st(None)) is None
+    a = st(place_view(1))
+    # peek before anything exists: no key, and nothing minted
+    assert graph.peek_key(a) is None and len(graph.index) == 0
+    ka = graph.key(a)
+    assert ka == SCENE + (0,) and len(graph.index) == 1
+    # L-52: a jittered revisit resolves to the SAME place, minting nothing
+    near = st(place_view(1, jitter=0.05))
+    assert graph.key(near) == ka and len(graph.index) == 1
+    assert graph.peek_key(near) == ka
+    # a view SEP away is a different place (ids global and monotone)
+    kb = graph.key(st(place_view(2)))
+    assert kb == SCENE + (1,) and len(graph.index) == 2
+    # peek never resolves beyond tau and never mints
+    assert graph.peek_key(st(place_view(3))) is None
+    assert len(graph.index) == 2
+    # observe(key=...) honors the precomputed key: the index is not
+    # re-asked (one decision assigns once)
+    graph.begin_episode(0)
+    visits_before = list(graph.index.visits)
+    assert graph.observe(0, None, a, False, 0, None, tick=0, key=ka) == ka
+    assert graph.index.visits == visits_before   # no second assign
+    assert graph.node(ka)["visits"] == 1
+    # without a precomputed key, observe assigns (index tally moves)
+    graph.observe(0, a, near, False, 0, None, tick=1)
+    assert graph.index.visits[0] == visits_before[0] + 1
+    print("PASS keys: visual identity, L-52 tolerance, peek vs mint")
 
 
 def test_node_and_edge_accounting() -> None:
-    graph = PlaceGraph(CELL)
+    graph = make()
     graph.begin_episode(0)
-    a = state(100, 0, 100)     # voxel (0, 0, 0)
-    b = state(300, 0, 100)     # voxel (1, 0, 0)
+    a = st(place_view(1))
+    b = st(place_view(2))
     ka = graph.observe(0, None, a, False, 0, 0.2, tick=0)
-    assert ka == (16, 1, 0, 0, 0)
+    assert ka == SCENE + (0,)
     kb = graph.observe(0, a, b, False, 0, None, tick=1)
-    assert kb == (16, 1, 1, 0, 0)
-    assert graph.observe(0, b, a, False, 0, 0.2, tick=2) == ka
+    assert kb == SCENE + (1,)
+    # a tolerant revisit lands on the SAME node and closes the edge back
+    back = st(place_view(1, jitter=0.05))
+    assert graph.observe(0, b, back, False, 0, 0.2, tick=2) == ka
     # death observed on arrival at b: node deaths AND edge deaths
-    assert graph.observe(0, a, b, True, 0, None, tick=3) == kb
+    assert graph.observe(0, back, b, True, 0, None, tick=3) == kb
     # star collected back at a
     assert graph.observe(0, b, a, False, 1, None, tick=4) == ka
 
@@ -70,247 +151,451 @@ def test_node_and_edge_accounting() -> None:
     assert graph.node_count() == 2 and graph.scene_count() == 1
     stats = graph.stats()
     assert stats["nodes"] == 2 and stats["edges"] == 2
+    assert stats["scenes"] == 1 and stats["places"] == 2
     assert stats["observations"] == 5 and stats["deaths"] == 1
-    print("PASS node and edge accounting")
+    assert stats["star_events"] == 1
+
+    feats_a = graph.features(0, a)
+    assert abs(feats_a[0] - math.log1p(3) / 10.0) < 1e-6   # visits log
+    assert feats_a[1] == 0.0                               # not first visit
+    assert abs(feats_a[2] - 3.0 / 5.0) < 1e-6              # 0,0,1,1,1
+    assert feats_a[3] == 0.0                               # no deaths at a
+    assert abs(feats_a[12] - second) < 1e-6                # novelty EMA
+    assert feats_a[15] == 1.0                              # star node flag
+    assert abs(feats_a[10] - math.log1p(5) / 10.0) < 1e-6  # scene visits
+    assert abs(feats_a[11] - math.log1p(2) / 10.0) < 1e-6  # scene nodes
+    assert feats_a[14] == 0.0                              # scene well-known
+    feats_b = graph.features(0, b)
+    assert abs(feats_b[3] - 0.5) < 1e-6                    # 1 death/2 visits
+    assert feats_b[15] == 0.0
+    # first-visit flag: a brand-new place raises it, one revisit drops it
+    c = st(place_view(3))
+    graph.observe(0, a, c, False, 0, None, tick=5)
+    assert graph.features(0, c)[1] == 1.0
+    graph.observe(0, c, c, False, 0, None, tick=6)
+    assert graph.features(0, c)[1] == 0.0
+    print("PASS node and edge accounting on visual keys")
+
+
+def test_teleport_gate() -> None:
+    graph = make()
+    graph.begin_episode(0)
+    a = st(place_view(1))
+    far = st(place_view(5, amp=2.5))       # ~2.87 view units away: a JUMP
+    ka = graph.observe(0, None, a, False, 0, None, tick=0)
+    kf = graph.observe(0, a, far, False, 0, None, tick=1)
+    assert kf is not None and kf != ka     # the landing still gets a node
+    assert graph.edge(ka, kf) is None      # L-42: teleports mint no edge
+    assert graph.stats()["edges"] == 0
+    feats = graph.features(0, far)
+    assert feats[8] == 0.0 and feats[9] == 0.0   # a jump never steers flow
+    # the stream resumes FROM the landing node: the next smooth step
+    # (0.6 view units, above tau, below teleport_delta) records its edge
+    g = st(place_view(5, jitter=0.6, jk=9, amp=2.5))
+    kg = graph.observe(0, far, g, False, 0, None, tick=2)
+    assert kg not in (ka, kf)
+    assert graph.edge(kf, kg) == {"tries": 1, "deaths": 0}
+    assert graph.edge(ka, kf) is None
+    print("PASS teleport gate: a view jump records no edge")
+
+
+def test_a_scene_fade_is_a_transit_not_a_teleport() -> None:
+    """L-42 vs L-45, resolved: the teleport gate applies WITHIN a scene
+    only. Across scenes a huge view delta is the transit's own evidence
+    (SM64's doors fade dark, warps fade white) — suppressing it would
+    leave every portal unmarked and the portal proximity feature dead."""
+
+    graph = make()
+    graph.begin_episode(0)
+    a = st(place_view(1))
+    # far view in ANOTHER scene, ~2.87 view units away (fade-sized)
+    b = st(place_view(5, amp=2.5), scene=SCENE2)
+    ka = graph.observe(0, None, a, False, 0, None, tick=0)
+    kb = graph.observe(0, a, b, False, 0, None, tick=1)
+    assert kb is not None and kb[:-1] == SCENE2
+    assert graph.edge(ka, kb) == {"tries": 1, "deaths": 0}, (
+        "a cross-scene fade must still record the transit edge")
+    assert graph.node(ka)["scene_events"] == 1, (
+        "the launch node must be marked as a portal")
+    feats = graph.features(0, b)
+    assert feats[8] == 0.0 and feats[9] == 0.0   # flow stays same-scene
+    print("PASS a scene fade is a transit, not a teleport (L-45)")
 
 
 def test_invalid_breaks_stream() -> None:
-    graph = PlaceGraph(CELL)
+    graph = make()
     graph.begin_episode(0)
-    a = state(100, 0, 100)
-    b = state(300, 0, 100)
+    a = st(place_view(1))
+    b = st(place_view(2))
     ka = graph.observe(0, None, a, False, 0, None, tick=0)
-    bad = GameState.invalid()
-    assert graph.observe(0, a, bad, False, 0, None, tick=1) is None
+    assert graph.observe(0, a, GameState.invalid(), False, 0, None,
+                         tick=1) is None
     kb = graph.observe(0, None, b, False, 0, None, tick=2)
-    assert graph.edge(ka, kb) is None      # the stream was broken
-    # out-of-world also breaks it
-    menu = state(100, 0, 100, in_world=False)
+    assert graph.edge(ka, kb) is None            # the stream was broken
+    # out-of-world breaks it too, even with a perfectly good view
+    menu = st(place_view(2), in_world=False)
     assert graph.observe(0, b, menu, False, 0, None, tick=3) is None
-    print("PASS invalid states break the stream")
+    assert graph.observe(0, None, a, False, 0, None, tick=4) == ka
+    assert graph.edge(kb, ka) is None
+    # a viewless-but-valid state is unmeasurable: same break
+    assert graph.observe(0, a, st(None), False, 0, None, tick=5) is None
+    assert graph.observe(0, None, b, False, 0, None, tick=6) == kb
+    assert graph.edge(ka, kb) is None
+    print("PASS invalid/out-of-world/viewless states break the stream")
 
 
-def test_heading_and_egocentric_rotation() -> None:
-    graph = PlaceGraph(CELL)
+def test_scene_partition_and_portals() -> None:
+    graph = make()
     graph.begin_episode(0)
-    prev = state(100, 0, 100)
+    view = place_view(1)
+    here = st(view)
+    there = st(view, scene=SCENE2)               # the SAME view, other scene
+    k1 = graph.observe(0, None, here, False, 0, None, tick=0)
+    k2 = graph.observe(0, here, there, False, 0, None, tick=1)
+    assert k1 == SCENE + (0,)
+    assert k2 == SCENE2 + (1,)                   # scenes partition the index
+    assert graph.node_count() == 2 and graph.scene_count() == 2
+    assert len(graph.index) == 2
+    # the cross-scene edge exists and marks the LAUNCH node as a portal
+    assert graph.edge(k1, k2) == {"tries": 1, "deaths": 0}
+    assert graph.node(k1)["scene_events"] == 1
+    assert graph.node(k2)["scene_events"] == 0
+    feats1 = graph.features(0, here)
+    feats2 = graph.features(0, there)
+    assert feats1[15] == 1.0 and feats2[15] == 0.0   # portal node flag
+    assert feats1[6] == 1.0                          # standing ON the portal
+    assert abs(feats2[6] - 7.0 / 8.0) < 1e-6         # one hop out
+    # each scene has exactly one visit: both read as first-scene
+    assert feats1[14] == 1.0 and feats2[14] == 1.0
+    print("PASS scene partition + portal marking")
+
+
+def test_frontierness_and_hazard_proximity() -> None:
+    # frontier-ness ([4]): 1 - out_degree/6, read LIVE off the graph
+    graph = make()
+    x = st(place_view(1))
+    graph.begin_episode(0)
+    graph.observe(0, None, x, False, 0, None, tick=0)
+    assert graph.features(0, x)[4] == 1.0
+    for j, harmonic in enumerate((2, 3, 4)):
+        graph.begin_episode(0)                   # break the stream: only
+        graph.observe(0, None, x, False, 0, None, tick=10 + 2 * j)
+        graph.observe(0, x, st(place_view(harmonic)), False, 0, None,
+                      tick=11 + 2 * j)           # ...outbound edges from x
+        expected = 1.0 - (j + 1) / 6.0
+        assert abs(graph.features(0, x)[4] - expected) < 1e-6
+
+    # hazard hop-proximity ([5]) on a chain A -> B -> C(deadly), with the
+    # REFRESH CADENCE pinned: the BFS maps rebuild with the frontier
+    # cache — immediately when none exists, then only after 50 more
+    # observations.
+    graph = make()
+    graph.begin_episode(0)
+    a = st(place_view(1))
+    b = st(place_view(2))
+    c = st(place_view(3))
+    graph.observe(0, None, a, False, 0, None, tick=0)
+    graph.observe(0, a, b, False, 0, None, tick=1)
+    assert graph.features(0, b)[5] == 0.0        # builds cache: no hazard yet
+    kc = graph.observe(0, b, c, True, 0, None, tick=2)
+    assert graph.node(kc)["deaths"] == 1
+    assert graph.features(0, b)[5] == 0.0        # STALE: 1 obs since refresh
+    graph.begin_episode(0)
+    for i in range(50):                          # age the cache past 50 obs
+        graph.observe(0, None, a, False, 0, None, tick=10 + i)
+    fa = graph.features(0, a)
+    fb = graph.features(0, b)
+    fc = graph.features(0, c)
+    assert fc[5] == 1.0                          # standing on the hazard
+    assert abs(fb[5] - 7.0 / 8.0) < 1e-6         # one hop away
+    assert abs(fa[5] - 6.0 / 8.0) < 1e-6         # two hops away
+    assert fb[5] > fa[5] > 0.0                   # danger fades with hops
+    assert fa[6] == 0.0                          # no portal anywhere
+    assert fa[7] == 1.0                          # tiny graph: all frontier
+    print("PASS frontier-ness + hazard hop proximity (lazy refresh)")
+
+
+def test_flow_commitment_and_speed() -> None:
+    graph = make()                               # speed_scale 0.4
+    graph.begin_episode(0)
+    base = 0.5 + AMP * unit_cos(1)               # float64 master pattern
+    drift = unit_sin(3)                          # smooth orthogonal drift
+    prev = st(base.astype(np.float32))
     graph.observe(0, None, prev, False, 0, None, tick=0)
-    for i in range(1, 11):                       # walk due +x (east)
-        cur = state(100 + 5 * i, 0, 100)
+    for i in range(1, 13):                       # 12 straight 0.05 strides
+        cur = st((base + 0.05 * i * drift).astype(np.float32))
         graph.observe(0, prev, cur, False, 0, None, tick=i)
         prev = cur
-    # a lone frontier node due +z (north) in the same scene, other env
-    graph.observe(1, None, state(150, 0, 700), False, 0, None, tick=99)
+    feats = graph.features(0, prev)
+    assert feats[8] > 0.999                      # holding one line
+    speed = 0.05 * (1.0 - 0.8 ** 12)             # SPEED_RATE=0.2 EMA
+    assert abs(feats[9] - speed / 0.4) < 1e-4
+    # a death frame is not locomotion: neither EMA moves, but the edge
+    # stream itself is broken only by JUMPS, not deaths
+    dead = st((base + 0.05 * 13 * drift).astype(np.float32))
+    graph.observe(0, prev, dead, True, 0, None, tick=13)
+    after = graph.features(0, dead)
+    assert after[9] == feats[9] and after[8] == feats[8]
 
-    feats = graph.features(0, prev)              # agent at (150, 0, 100)
-    # THE CONVENTION: heading +x, frontier +z => cos = 0, sin = +1
-    assert abs(feats[5]) < 1e-6
-    assert abs(feats[6] - 1.0) < 1e-6
-    expected_dist = math.log1p(600.0 / CELL) / 5.0
-    assert abs(feats[7] - expected_dist) < 1e-6
-
-    # L-71: slots 8/9 are FRAME-INVARIANT now -- commitment (|heading
-    # EMA|) and speed -- not the world-frame compass they used to be
-    # (a direction in a frame the screen-relative controls do not
-    # share, in a vector whose own docstring promised no raw position).
-    assert abs(feats[8] - 1.0) < 1e-6            # ten strides, one line
-    speed_ema = 5.0 * (1.0 - 0.8 ** 10)
-    assert abs(feats[9] - speed_ema / 50.0) < 1e-6
-
-    # sub-threshold drift (speed <= 1) must not update the heading
-    crawl = state(150.5, 0, 100)
-    graph.observe(0, prev, crawl, False, 0, None, tick=11)
-    feats = graph.features(0, crawl)
-    assert abs(feats[8] - 1.0) < 1e-6
-
-    # one northward stride: EMA h = 0.7*(1,0) + 0.3*(0,1); the agent has
-    # stopped holding a line, so COMMITMENT falls below 1
-    north = state(150.5, 0, 105)
-    graph.observe(0, crawl, north, False, 0, None, tick=12)
-    feats = graph.features(0, north)
-    assert abs(feats[8] - math.hypot(0.7, 0.3)) < 1e-6
-    assert feats[8] < 1.0
-    print("PASS heading EMA, egocentric rotation, commitment + speed")
-
-
-def test_frontier_ordering() -> None:
-    graph = PlaceGraph(CELL)
-    graph.begin_episode(0)
-    center = state(500, 500, 500)                # voxel (2, 2, 2)
-    for i in range(30):
-        graph.observe(0, None, center, False, 0, None, tick=i)
-    neighbors = [(300, 500, 500), (700, 500, 500), (500, 300, 500),
-                 (500, 700, 500), (500, 500, 300), (500, 500, 700)]
-    for j, pos in enumerate(neighbors):
-        graph.observe(0, None, state(*pos), False, 0, None, tick=50 + j)
-    lone_key = graph.observe(0, None, state(5000, 500, 500), False, 0, None,
-                             tick=90)
-    scenes = SceneCounts()
-    scenes.enter(SCENE)
-    ranked = graph.frontier(50, scenes)
-    assert len(ranked) == 8
-    # the unvisited-neighbor-rich isolated node wins; the surrounded,
-    # heavily-visited center comes dead last
-    assert ranked[0]["key"] == lone_key == (16, 1, 25, 2, 2)
-    assert ranked[-1]["key"] == (16, 1, 2, 2, 2)
-    assert ranked[0]["score"] > ranked[1]["score"]
-    assert ranked[0]["position"] == (5000.0, 500.0, 500.0)
-    assert ranked[0]["scene"] == SCENE
-
-    # L-6 scarcity: identical geometry, rarer scene wins
-    graph2 = PlaceGraph(CELL)
-    graph2.begin_episode(0)
-    graph2.begin_episode(1)
-    graph2.observe(0, None, state(100, 0, 100, scene=(16, 1)), False, 0,
-                   None, tick=0)
-    graph2.observe(1, None, state(100, 0, 100, scene=(5, 1)), False, 0,
-                   None, tick=0)
-    counts = SceneCounts()
-    for _ in range(25):
-        counts.enter((16, 1))
-    counts.enter((5, 1))
-    ranked = graph2.frontier(2, counts)
-    assert ranked[0]["scene"] == (5, 1)
-    print("PASS frontier ordering and scarcity")
+    # a still stream: zero speed, zero commitment
+    graph.begin_episode(1)
+    still = st(place_view(9))
+    graph.observe(1, None, still, False, 0, None, tick=0)
+    for i in range(1, 11):
+        graph.observe(1, still, still, False, 0, None, tick=i)
+    feats = graph.features(1, still)
+    assert feats[8] == 0.0 and feats[9] == 0.0
+    print("PASS view-flow commitment and speed")
 
 
 def test_stuck_score() -> None:
-    graph = PlaceGraph(CELL)
+    graph = make()
     graph.begin_episode(0)
-    a = state(100, 0, 100)
-    b = state(300, 0, 100)
+    a = st(place_view(1))
+    b = st(place_view(2))
     for i in range(10):                          # below the 20-obs floor
         graph.observe(0, None, a if i % 2 else b, False, 0, None, tick=i)
     assert graph.features(0, a)[13] == 0.0
-    for i in range(60):                          # tight two-voxel loop
+    for i in range(60):                          # tight two-place loop
         graph.observe(0, None, a if i % 2 else b, False, 0, None,
                       tick=10 + i)
     stuck = graph.features(0, a)[13]
     assert stuck > 0.9                           # 1 - 2/70
     assert abs(stuck - (1.0 - 2.0 / 70.0)) < 1e-6
 
-    walk = PlaceGraph(CELL)
+    walk = make()
     walk.begin_episode(0)
-    for i in range(60):                          # 60 distinct voxels
-        walk.observe(0, None, state(100 + 200 * i, 0, 100), False, 0, None,
-                     tick=i)
-    assert walk.features(0, state(100 + 200 * 59, 0, 100))[13] == 0.0
+    for i in range(60):                          # 60 distinct places
+        walk.observe(0, None, st(place_view(i + 1)), False, 0, None, tick=i)
+    assert walk.features(0, st(place_view(60)))[13] == 0.0
     print("PASS stuck score: high on a loop, zero on a straight walk")
 
 
 def test_begin_episode_resets_env_local_state() -> None:
-    graph = PlaceGraph(CELL)
+    graph = make()
     graph.begin_episode(0)
-    a = state(100, 0, 100)
+    base = 0.5 + AMP * unit_cos(1)
+    drift = unit_sin(3)
+    a = st(base.astype(np.float32))
     prev = a
     graph.observe(0, None, a, False, 0, None, tick=0)
-    for i in range(1, 25):                       # revisits + heading east
-        cur = state(100 + 2 * i, 0, 100)         # stays inside voxel 0
+    for i in range(1, 25):                       # slow drift INSIDE place 0
+        cur = st((base + 0.02 * i * drift).astype(np.float32))
         graph.observe(0, prev, cur, False, 0, None, tick=i)
         prev = cur
+    assert graph.node_count() == 1               # 0.48 < tau: same place
     feats = graph.features(0, prev)
-    assert feats[2] > 0.5                        # episode revisit ratio
-    assert feats[8] > 0.99                       # heading known
+    assert feats[2] > 0.9                        # 24 of 25 were revisits
+    assert feats[8] > 0.999 and feats[9] > 0.0   # flow known
     graph.begin_episode(0)
     feats = graph.features(0, prev)
     assert feats[2] == 0.0 and feats[13] == 0.0  # windows cleared
-    assert feats[8] == 0.0 and feats[9] == 0.0   # heading cleared
+    assert feats[8] == 0.0 and feats[9] == 0.0   # flow cleared
     assert feats[0] > 0.0                        # the MAP survives
     graph.observe(0, None, a, False, 0, None, tick=100)
     assert graph.features(0, a)[2] == 0.0        # first touch, no revisit
     print("PASS begin_episode clears legs, keeps the map")
 
 
-def test_save_load_roundtrip() -> None:
-    graph = PlaceGraph(CELL)
+def test_frontier_ordering() -> None:
+    graph = make()
+    center = st(place_view(1))
+    for j, harmonic in enumerate((2, 3, 4, 5, 6, 7)):
+        graph.begin_episode(0)                   # outbound edges only:
+        graph.observe(0, None, center, False, 0, None, tick=2 * j)
+        graph.observe(0, center, st(place_view(harmonic)), False, 0, None,
+                      tick=2 * j + 1)            # center saturates (degree 6)
     graph.begin_episode(0)
-    prev = state(100, 0, 100)
-    graph.observe(0, None, prev, False, 0, 0.3, tick=0)
+    for i in range(24):                          # center: 30 visits total
+        graph.observe(0, None, center, False, 0, None, tick=50 + i)
+    lone_view = place_view(10)
+    lone = st(lone_view, scene=SCENE2)
+    graph.begin_episode(1)
+    lone_key = graph.observe(1, None, lone, False, 0, None, tick=90)
+    scenes = SceneCounts()
+    for _ in range(25):
+        scenes.enter(SCENE)
+    scenes.enter(SCENE2)
+    ranked = graph.frontier(50, scenes)
+    assert len(ranked) == 8
+    # rows carry the leader VIEW, never a position
+    assert set(ranked[0]) == {"key", "scene", "view", "score"}
+    assert ranked[0]["key"] == lone_key == SCENE2 + (7,)
+    assert ranked[0]["scene"] == SCENE2
+    assert np.array_equal(ranked[0]["view"], lone_view)   # index centroid
+    assert ranked[-1]["key"] == SCENE + (0,)     # saturated, visited center
+    assert ranked[0]["score"] > ranked[1]["score"]
+    # frontier-ness*2 + 1/sqrt(visits) + novelty + 2/sqrt(scene entries)
+    assert abs(ranked[0]["score"] - (2.0 + 1.0 + 2.0)) < 1e-9
+
+    # L-6 scarcity: identical stats, rarer scene wins
+    graph2 = make()
+    graph2.begin_episode(0)
+    graph2.begin_episode(1)
+    view = place_view(1)
+    graph2.observe(0, None, st(view), False, 0, None, tick=0)
+    graph2.observe(1, None, st(view, scene=SCENE2), False, 0, None, tick=0)
+    counts = SceneCounts()
+    for _ in range(25):
+        counts.enter(SCENE)
+    counts.enter(SCENE2)
+    ranked = graph2.frontier(2, counts)
+    assert ranked[0]["scene"] == SCENE2
+    print("PASS frontier ordering, leader views, L-6 scarcity")
+
+
+def test_annotations() -> None:
+    graph = make()
+    key = graph.key(st(place_view(1)))
+    graph.annotate(key, "door")
+    graph.annotate(key, "door")                  # dedupe
+    graph.annotate(key, "   ")                   # blank: dropped
+    for i in range(10):
+        graph.annotate(key, f"label{i}")         # cap at 8 total
+    assert graph.annotations(key) == ["door"] + [f"label{i}"
+                                                 for i in range(7)]
+    assert graph.annotations(None) == []
+    graph.annotate(None, "nowhere")              # no-op, no crash
+    assert graph.stats()["annotations"] == 8
+    print("PASS annotations bind, dedupe, cap")
+
+
+def test_save_load_roundtrip() -> None:
+    graph = make()
+    graph.begin_episode(0)
     rng = np.random.default_rng(7)
-    for i in range(1, 120):
-        cur = state(100 + 60 * i + rng.integers(0, 20), 0,
-                    100 + (30 * i) % 900)
-        died = i % 37 == 0
-        graph.observe(0, prev, cur, died, int(i % 53 == 0),
+    bases = [place_view(k) for k in range(1, 9)]
+    first = st(bases[0])
+    key0 = graph.observe(0, None, first, False, 0, 0.3, tick=0)
+    prev = first
+    for i in range(1, 121):                      # jittered walk, 2 scenes
+        view = (bases[int(rng.integers(0, 8))]
+                + 0.1 * float(rng.random()) * unit_sin(60 + i % 5)
+                ).astype(np.float32)
+        cur = st(view, scene=SCENE if i % 5 else SCENE2)
+        graph.observe(0, prev, cur, i % 37 == 0, int(i % 53 == 0),
                       float(rng.random()), tick=i)
         prev = cur
-    # a cross-scene hop marks the launch node with a scene event
-    portal = state(50, 0, 50, scene=(5, 1))
-    graph.observe(0, prev, portal, False, 0, None, tick=200)
-    key0 = graph.key(state(100, 0, 100))
     graph.annotate(key0, "door")
-    graph.annotate(key0, "door")                 # dedupe
-    for i in range(10):
-        graph.annotate(key0, f"label{i}")        # cap at 8 total
-    assert graph.annotations(key0) == ["door"] + [f"label{i}"
-                                                  for i in range(7)]
+    graph.annotate(key0, "door")
+    graph.annotate(graph.key(st(bases[1])), "lift")
+    assert graph.stats()["deaths"] > 0 and graph.scene_count() == 2
 
     with tempfile.TemporaryDirectory() as tmp:
         graph.save(tmp)
-        other = PlaceGraph(1.0)                  # wrong cell: load adopts
+        other = PlaceGraph(PlaceIndex(9.9), teleport_delta=99.0,
+                           speed_scale=9.0)      # wrong config: load adopts
         other.load(tmp)
-    assert other.cell == CELL
+    assert other.index.tau == TAU
+    assert other.teleport_delta == 2.5 and other.speed_scale == 0.4
     assert other.stats() == graph.stats()
     assert other.node_count() == graph.node_count()
     assert other.scene_count() == graph.scene_count()
+    assert len(other.index) == len(graph.index)
     counts = SceneCounts()
-    counts.enter((16, 1))
-    counts.enter((5, 1))
+    counts.enter(SCENE)
+    counts.enter(SCENE2)
     before = graph.frontier(10_000, counts)
     after = other.frontier(10_000, counts)
-    assert before == after                       # keys, positions, scores
-    for entry in before:
-        assert graph.node(entry["key"]) == other.node(entry["key"])
-    assert other.annotations(key0) == graph.annotations(key0)
-    assert other.edge(graph.key(prev), graph.key(portal)) == \
-        graph.edge(graph.key(prev), graph.key(portal))
+    assert len(before) == len(after) == graph.node_count()
+    for mine, theirs in zip(before, after):
+        assert mine["key"] == theirs["key"]
+        assert mine["scene"] == theirs["scene"]
+        assert mine["score"] == theirs["score"]  # exact, not approximate
+        assert np.array_equal(mine["view"], theirs["view"])
+    keys = [row["key"] for row in before]
+    for src in keys:
+        assert graph.node(src) == other.node(src)
+        for dst in keys:                         # the FULL edge set survives
+            assert graph.edge(src, dst) == other.edge(src, dst)
+    assert other.annotations(key0) == graph.annotations(key0) == ["door"]
+    # the index survived: an old view still resolves to its old place id
+    probe = st(place_view(1, jitter=0.04, jk=80))
+    assert other.peek_key(probe) == graph.peek_key(probe) == key0
     # features for a FRESH env id match exactly (no leg state involved)
-    probe = state(700, 0, 400)
-    assert np.array_equal(graph.features(9, probe), other.features(9, probe))
+    assert np.array_equal(graph.features(9, probe),
+                          other.features(9, probe))
 
     # empty-graph roundtrip must also be exact
-    empty = PlaceGraph(CELL)
+    empty = make()
     with tempfile.TemporaryDirectory() as tmp:
         empty.save(tmp)
-        reload = PlaceGraph(CELL)
+        reload = make()
         reload.load(tmp)
     assert reload.stats() == empty.stats() and reload.node_count() == 0
-    print("PASS save/load exact roundtrip")
+    print("PASS save/load exact roundtrip (graph + place index)")
+
+
+def test_schema_mismatch_raises() -> None:
+    graph = make()
+    graph.begin_episode(0)
+    graph.observe(0, None, st(place_view(1)), False, 0, None, tick=0)
+    with tempfile.TemporaryDirectory() as tmp:
+        graph.save(tmp)
+        meta_path = Path(tmp) / "placegraph.json"
+        meta = json.loads(meta_path.read_text(encoding="ascii"))
+        assert meta["schema"] == SCHEMA == 3
+        meta["schema"] = 2                       # a voxel-era file
+        meta_path.write_text(json.dumps(meta), encoding="ascii")
+        fresh = make()
+        try:
+            fresh.load(tmp)
+        except ValueError as err:
+            assert "schema" in str(err)
+        else:
+            raise AssertionError("schema-2 load must raise, not adopt")
+    print("PASS schema mismatch raises")
 
 
 def test_features_contract() -> None:
-    graph = PlaceGraph(CELL)
+    graph = make()
     graph.begin_episode(0)
     rng = np.random.default_rng(3)
-    prev = state(100, 0, 100)
+    bases = [place_view(k) for k in range(11, 23)]
+    prev = st(bases[0])
     graph.observe(0, None, prev, False, 0, float(rng.random()), tick=0)
     for i in range(1, 200):
-        cur = state(float(rng.uniform(0, 3000)), float(rng.uniform(0, 600)),
-                    float(rng.uniform(0, 3000)),
-                    scene=(16, 1) if i % 5 else (5, 1))
+        view = (bases[int(rng.integers(0, 12))]
+                + 0.08 * float(rng.random()) * unit_sin(50 + i % 7)
+                ).astype(np.float32)
+        cur = st(view, scene=SCENE if i % 5 else SCENE2)
         graph.observe(0, prev, cur, i % 31 == 0, int(i % 47 == 0),
                       float(rng.random() * 2.0), tick=i)
         feats = graph.features(0, cur)
         assert feats.shape == (MEMORY_DIM,) and feats.dtype == np.float32
         assert np.all(np.isfinite(feats))
-        assert np.all(feats >= -1.0) and np.all(feats <= 1.0)
+        assert np.all(feats >= 0.0) and np.all(feats <= 1.0)
         prev = cur
-    # invalid and out-of-world states yield all-zero features
+    # invalid, out-of-world and viewless states yield all-zero features
     assert not graph.features(0, GameState.invalid()).any()
-    assert not graph.features(0, state(1, 0, 1, in_world=False)).any()
+    assert not graph.features(0, st(bases[0], in_world=False)).any()
+    assert not graph.features(0, st(None)).any()
+    # an unseen view resolves to no place: zeros, and nothing minted
+    nodes = graph.node_count()
+    places = len(graph.index)
+    assert not graph.features(0, st(place_view(60))).any()
+    assert graph.node_count() == nodes and len(graph.index) == places
     # a never-seen env id is safe: zeros for leg features, map intact
     fresh = graph.features(5, prev)
-    assert fresh[2] == 0.0 and fresh[8] == 0.0 and fresh[13] == 0.0
+    assert fresh[2] == 0.0 and fresh[8] == 0.0 and fresh[9] == 0.0
+    assert fresh[13] == 0.0 and fresh[0] > 0.0
     print("PASS features shape/dtype/range contract")
 
 
 if __name__ == "__main__":
+    test_keys_tolerance_and_minting()
     test_node_and_edge_accounting()
+    test_teleport_gate()
+    test_a_scene_fade_is_a_transit_not_a_teleport()
     test_invalid_breaks_stream()
-    test_heading_and_egocentric_rotation()
-    test_frontier_ordering()
+    test_scene_partition_and_portals()
+    test_frontierness_and_hazard_proximity()
+    test_flow_commitment_and_speed()
     test_stuck_score()
     test_begin_episode_resets_env_local_state()
+    test_frontier_ordering()
+    test_annotations()
     test_save_load_roundtrip()
+    test_schema_mismatch_raises()
     test_features_contract()
     print("ALL PASS mind placegraph")

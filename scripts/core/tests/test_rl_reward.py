@@ -8,6 +8,15 @@ twice below, once for the TARGET term and once for the GOAL term, because
 they are the same shaping over two different distances and a defect in
 either costs a night of GPU time to discover in a run.
 
+L-79 (2026-08-22): telemetry coordinates left every training signal.
+The GOAL half now lives entirely in VIEW space (rl.view): a goal carries
+a view and a DECK of views, arrival is a deck match at a fixed tau, the
+shaping distance comes only from a learned metric (rl.reach) and is FLAT
+until one is ready — there is no Euclidean fallback to coordinates — and
+the novelty term counts on a PLACE KEY the caller passes, not on a
+coordinate grid. The TARGET machinery above it is ge-line legacy, still
+coordinate-based, unused by the mind, and pinned here unchanged.
+
 The goal half also carries a hazard the target half never had: its
 distance is a LEARNED metric that retrains live (rl.reach), so the ruler
 itself can change between two decisions of one episode. Everything from
@@ -32,45 +41,100 @@ from rl.config import Config  # noqa: E402
 from rl.goals import Goal, GoalPotential  # noqa: E402
 from rl.reward import (  # noqa: E402
     NoveltyCounts, RewardEngine, RewardSpec, SceneCounts, Target, distance)
+from rl.view import VIEW_DIM  # noqa: E402
 
 SCENE = (16, 1)
 
-
-def state(x, y=0.0, z=0.0, *, alive=True, stars=0, scene=SCENE,
-          valid=True, in_world=True, frozen=False) -> GameState:
-    return GameState(valid=valid, position=(x, y, z), counters=(stars,),
-                     scene=scene, alive=alive, frozen=frozen,
-                     in_world=in_world)
+#: The one coordinate of the 192-dim view vector these tests vary.
+_VIEW_AXIS = 5
 
 
-def goal(x, y=0.0, z=0.0, *, scene=SCENE, source="hindsight") -> Goal:
-    """A goal the engine can measure. The picture is never read here --
-    that half goes to the policy (rl.ring2), not to the reward."""
+def view_at(v: float) -> np.ndarray:
+    """A view state on a straight LINE in view space.
 
-    return Goal(pixels=np.zeros((8, 8, 3), dtype=np.uint8),
-                position=(x, y, z), scene=scene, source=source, label="g")
-
-
-class TrainableRuler:
-    """A reachability metric that finishes training MID-EPISODE.
-
-    `ready` is the flag `GoalPotential.learned` reads. Distances here are
-    |dx| / 10 "decisions", so the SAME geometry reports a wildly different
-    number the moment the flag flips -- which is the point: the difference
-    across the flip is a change of ruler, not travel.
+    One component of the pooled-frame vector varies and the rest stay
+    zero, so ||view_at(a) - view_at(b)|| == |a - b| EXACTLY and every
+    quantitative assertion below is exact arithmetic. (Do NOT build test
+    views from pixel noise: noise pools to a flat mean and every view
+    collapses onto every other. Real pooling is test_rl_view's problem;
+    here a view is just a point in R^192 whose distances we control.)
     """
 
-    def __init__(self, ready: bool = False) -> None:
+    view = np.zeros(VIEW_DIM, dtype=np.float32)
+    view[_VIEW_AXIS] = np.float32(v)
+    return view
+
+
+def state(x, y=0.0, z=0.0, *, alive=True, stars=0, scene=SCENE,
+          valid=True, in_world=True, frozen=False, view=None) -> GameState:
+    return GameState(valid=valid, position=(x, y, z), counters=(stars,),
+                     scene=scene, alive=alive, frozen=frozen,
+                     in_world=in_world, view=view)
+
+
+def seen(v, *, x=0.0, scene=SCENE, alive=True, stars=0,
+         in_world=True) -> GameState:
+    """A state DEFINED by its view-line coordinate `v` (L-79).
+
+    Telemetry position defaults to a constant so no goal-side assertion
+    can accidentally lean on it; the tests that need coordinates (the
+    target legacy, the displacement ratchet) pass `x=` explicitly.
+    """
+
+    return state(x, scene=scene, alive=alive, stars=stars,
+                 in_world=in_world, view=view_at(v))
+
+
+def goal(v, *, scene=SCENE, source="hindsight", deck=None,
+         position=()) -> Goal:
+    """A goal the engine can measure: a view (and deck) in view space.
+
+    The pixels are a formality -- the policy's half, never read by the
+    reward -- and passing view= explicitly keeps them out of the math.
+    `position` is record metadata only (L-41 / L-79): one test below
+    proves standing on it means nothing.
+    """
+
+    return Goal(pixels=np.zeros((8, 8, 3), dtype=np.uint8),
+                scene=scene, source=source, label="g",
+                view=view_at(v), deck=deck, position=position)
+
+
+class StubMetric:
+    """A reachability metric over VIEW states, rl.reach's exact contract.
+
+    `ready` is the flag `GoalPotential.learned` reads, and it can flip
+    MID-EPISODE (rl.reach trains online, every 20 vec-steps). Distances
+    are 10 * ||view - goal_view|| "decisions" per row, and a pair in
+    different scenes is NaN — two scenes are not two views of one frame,
+    and rl.reach.ReachMetric.distance says so the same way.
+    """
+
+    def __init__(self, ready: bool = True) -> None:
         self.ready = ready
-        self.scenes = self          # the metric owns its own scene table
+        self.scenes = self          # the metric owns its own scene vocab
+        self._ids: dict[tuple, int] = {}
 
     def lookup(self, scene) -> int:
-        return 0                    # one row for every scene
+        key = tuple(int(v) for v in scene)
+        return self._ids.setdefault(key, len(self._ids))
 
-    def distance(self, from_positions, from_scenes, to_positions, to_scenes):
-        a = np.asarray(from_positions, dtype=np.float64)
-        b = np.asarray(to_positions, dtype=np.float64)
-        return np.linalg.norm(a - b, axis=1) / 10.0
+    def distance(self, views, scene_ids, goal_views, goal_scene_ids):
+        views = np.atleast_2d(np.asarray(views, dtype=np.float32))
+        target = np.asarray(goal_views[0], dtype=np.float32)
+        out = (10.0 * np.linalg.norm(views - target[None, :], axis=1)
+               ).astype(np.float64)
+        out[np.asarray(scene_ids, dtype=np.int64)
+            != int(goal_scene_ids[0])] = np.nan
+        return out
+
+
+def ruler(ready: bool = True) -> GoalPotential:
+    """A goal potential over the stub metric: Phi = -gap in view units
+    (d = 10*gap decisions, reach_scale 10), so the numbers below read
+    directly off the view line."""
+
+    return GoalPotential(StubMetric(ready), reach_scale=10.0)
 
 
 def spec(**kwargs) -> RewardSpec:
@@ -349,18 +413,19 @@ def test_the_locomotion_term_stands_down_for_a_target_or_a_goal() -> None:
     assert chasing.step(state(8700.0)).components["displacement"] > 0.0
 
     # A GOAL is a directed signal too, and stands the ratchet down the
-    # same way -- otherwise the goal arm inherits the moat.
-    conditioned = RewardEngine(
-        spec(**settings),
-        goal_potential=GoalPotential(None, fallback_scale=100.0))
-    conditioned.begin(state(8000.0), None, goal(0.0))
-    out = conditioned.step(state(8300.0))            # travelled, wrong way
+    # same way -- otherwise the goal arm inherits the moat. The goal's
+    # direction lives in VIEW space now (L-79): walking the view line
+    # away from the goal's view is the wrong way.
+    conditioned = RewardEngine(spec(**settings), goal_potential=ruler())
+    conditioned.begin(seen(80.0, x=8000.0), None, goal(0.0))
+    out = conditioned.step(seen(83.0, x=8300.0))     # travelled, wrong way
     assert "displacement" not in out.components, (
         "the ratchet ran beside a goal: undirected travel is satisfied by "
         "the cheapest travel a 3D game sells, which is falling")
     assert out.components["goal_progress"] < 0.0
     conditioned.set_goal(None)
-    assert conditioned.step(state(8700.0)).components["displacement"] > 0.0
+    assert conditioned.step(
+        seen(87.0, x=8700.0)).components["displacement"] > 0.0
 
 
 def test_a_known_scene_is_walked_through_not_stopped_at() -> None:
@@ -499,13 +564,70 @@ def test_step_cost_and_clip() -> None:
     assert engine.step(state(0.0, stars=1)).reward == 7.0
 
 
-def test_novelty_decays_with_revisits() -> None:
-    counts = NoveltyCounts(cell=100.0)
-    first = counts.visit(state(0.0))
-    second = counts.visit(state(10.0))     # same cell
-    third = counts.visit(state(500.0))     # new cell
-    assert first == 1.0 and second < first and third == 1.0
+# ---------------------------------------------------------------------
+# NOVELTY (L-79 form)
+#
+# RETIRED HERE (L-79, 2026-08-22): the tests of NoveltyCounts.key(state)
+# and the floor(position / cell) grid. That grid was a coordinate key
+# the next game cannot supply; the method is gone and the `cell` ctor
+# argument is accepted-and-ignored for one transition. The CALLER now
+# passes an opaque place key (the mind passes the place graph's visual
+# key) and this class only counts.
+# ---------------------------------------------------------------------
+def test_novelty_counts_on_the_callers_key() -> None:
+    counts = NoveltyCounts(cell=100.0)     # legacy arg: accepted, ignored
+    first = counts.visit(("A", 1, 0))
+    second = counts.visit(["A", 1, 0])     # normalized to the same tuple
+    third = counts.visit(("A", 2, 0))
+    assert first == 1.0
+    assert abs(second - 1.0 / math.sqrt(2.0)) < 1e-12
+    assert third == 1.0
     assert counts.cells == 2
+
+
+def test_the_novelty_term_pays_only_on_a_passed_key() -> None:
+    """engine.step(state, place_key=...) pays novelty_weight/sqrt(count)
+    per KEY; a decision that arrives without a key pays no novelty at
+    all -- the engine no longer has any way to invent a place identity
+    of its own, which is the point of L-79.
+    """
+
+    weight = Config().reward_novelty_weight
+    counts = NoveltyCounts()
+    engine = RewardEngine(spec(reward_step_cost=0.0), novelty=counts)
+    engine.begin(state(0.0), None)
+
+    bald = engine.step(state(10.0))
+    assert "novelty" not in bald.components and bald.reward == 0.0, (
+        "novelty paid without a place key: the engine invented a place")
+
+    first = engine.step(state(20.0), place_key=("A", 1, 0))
+    assert abs(first.components["novelty"] - weight) < 1e-12
+    again = engine.step(state(30.0), place_key=("A", 1, 0))
+    assert abs(again.components["novelty"]
+               - weight / math.sqrt(2.0)) < 1e-12
+    fresh = engine.step(state(40.0), place_key=("A", 2, 0))
+    assert abs(fresh.components["novelty"] - weight) < 1e-12
+
+    # Counts are CAMPAIGN state, not episode state: a new episode keeps
+    # decaying, so re-treading ground never pays like discovery again.
+    engine.begin(state(0.0), None)
+    later = engine.step(state(10.0), place_key=("A", 1, 0))
+    assert abs(later.components["novelty"]
+               - weight / math.sqrt(3.0)) < 1e-12
+
+    # ... and shared across ENGINES handed the same counts (the fleet
+    # keeps one book).
+    sibling = RewardEngine(spec(reward_step_cost=0.0), novelty=counts)
+    sibling.begin(state(0.0), None)
+    kin = sibling.step(state(5.0), place_key=("A", 2, 0))
+    assert abs(kin.components["novelty"] - weight / math.sqrt(2.0)) < 1e-12
+
+    # No counts object -> the key is inert; no crash, no payment.
+    keyless = RewardEngine(spec(reward_step_cost=0.0))
+    keyless.begin(state(0.0), None)
+    out = keyless.step(state(1.0), place_key=("A", 1, 0))
+    assert "novelty" not in out.components
 
 
 def test_target_requires_provenance() -> None:
@@ -528,14 +650,17 @@ def test_closest_distance_tracks_best_approach() -> None:
 
 
 # ---------------------------------------------------------------------
-# THE GOAL TERM
+# THE GOAL TERM (L-79 form)
 #
 # The general case the three mechanisms above it are instances of: the
-# same potential-based shaping, over a distance that becomes expected
-# DECISIONS the moment rl.reach trains and is Euclidean -- the portal
-# potential exactly -- until then. What is tested here is what the ENGINE
-# does with it: what it pays, what it suppresses, and what it refuses to
-# pay twice. The potential's own arithmetic lives in test_rl_goals.
+# same potential-based shaping, over a distance measured in VIEW space
+# by a learned metric (rl.reach) -- expected DECISIONS once one is
+# trained, and FLAT until then: there is no Euclidean fallback to
+# telemetry, because the next game will not supply telemetry. Arrival is
+# a deck match at a fixed tau (goal_reached_tau), judged on the screen.
+# What is tested here is what the ENGINE does with all that: what it
+# pays, what it suppresses, and what it refuses to pay twice. The
+# potential's own arithmetic lives in test_rl_goals.
 # ---------------------------------------------------------------------
 def test_the_goal_term_needs_both_a_goal_and_a_potential() -> None:
     """Every arm that predates goals must reproduce line for line.
@@ -546,11 +671,9 @@ def test_the_goal_term_needs_both_a_goal_and_a_potential() -> None:
     attributable to the goal instead of to a config drift.
     """
 
-    euclidean = GoalPotential(None, fallback_scale=100.0)
-
-    def silent(potential, target, what: str) -> None:
+    def silent(potential, objective, what: str) -> None:
         engine = RewardEngine(bare(), goal_potential=potential)
-        engine.begin(state(0.0), None, target)
+        engine.begin(state(0.0), None, objective)
         out = engine.step(state(100.0))
         assert "goal_progress" not in out.components, (
             f"the goal term shaped with {what}: every pre-goal arm's reward "
@@ -559,8 +682,53 @@ def test_the_goal_term_needs_both_a_goal_and_a_potential() -> None:
             f"an arrival bonus was paid with {what} to measure it against")
 
     silent(None, None, "neither")
-    silent(euclidean, None, "a potential but no goal")
-    silent(None, goal(1000.0), "a goal but no potential")
+    silent(GoalPotential(None), None, "a potential but no goal")
+    silent(None, goal(10.0), "a goal but no potential")
+
+
+def test_without_a_metric_the_goal_term_is_flat() -> None:
+    """The honest cold start (L-79): no learned metric, no shaping.
+
+    The Euclidean fallback that used to run here measured telemetry
+    coordinates the next game will not supply; it is gone, and until
+    rl.reach is ready the potential is FLAT -- goal_progress is zero, in
+    every direction. Two things do NOT wait for the metric, and both are
+    view-space facts: the closest-approach instrument, and ARRIVAL --
+    the deck match is a fixed-tau test on the screen, so the success bit
+    works from the first minute of a fresh game.
+    """
+
+    assert bare().goal_tau == Config().goal_reached_tau  # the L-79 rename
+    assert spec(goal_reached_tau=0.5).goal_tau == 0.5
+
+    # `fallback_scale` is the legacy ctor arg: accepted and ignored.
+    potential = GoalPotential(None, fallback_scale=100.0)
+    assert potential.learned is False
+    engine = RewardEngine(bare(), goal_potential=potential)
+    engine.begin(seen(0.0), None, goal(50.0))
+    assert abs(engine.closest_goal_distance - 50.0) < 1e-9
+    for v in (10.0, 25.0, 10.0):
+        out = engine.step(seen(v))
+        assert out.components.get("goal_progress", 0.0) == 0.0, (
+            f"a metric-less engine paid {out.components} for walking: the "
+            f"flat cold start shaped on something, and the only something "
+            f"left is telemetry")
+    assert abs(engine.closest_goal_distance - 25.0) < 1e-9
+
+    arrival = engine.step(seen(49.5))          # deck gap 0.5 <= tau 0.9
+    assert arrival.components["goal"] == Config().reward_goal_bonus
+    assert arrival.reason == "goal" and engine.reached_goal, (
+        "arrival waited for the metric: the success bit must be a fixed "
+        "deck match, or a fresh game has no goal signal at all")
+    assert abs(engine.closest_goal_distance - 0.5) < 1e-9
+
+    # A metric that EXISTS but is not ready is the same cold start.
+    unready = RewardEngine(bare(),
+                           goal_potential=GoalPotential(
+                               StubMetric(ready=False), reach_scale=10.0))
+    unready.begin(seen(0.0), None, goal(50.0))
+    assert unready.step(
+        seen(10.0)).components.get("goal_progress", 0.0) == 0.0
 
 
 def test_a_loop_through_the_goal_potential_telescopes() -> None:
@@ -570,88 +738,112 @@ def test_a_loop_through_the_goal_potential_telescopes() -> None:
     direction -- standing still paid (shaping_gamma below 1), aiming paid
     (the prominence field), falling paid (the ratchet beside a target) --
     and each one cost a night of GPU time to find out. At shaping_gamma
-    1 the sum telescopes exactly, so only NET APPROACH pays.
+    1 the sum telescopes exactly, so only NET APPROACH pays. The ruler
+    is the trained stub: d = 10 * view gap, Phi = -gap.
     """
 
-    potential = GoalPotential(None, fallback_scale=100.0)
-    engine = RewardEngine(bare(), goal_potential=potential)
-    where = goal(1000.0)
+    engine = RewardEngine(bare(), goal_potential=ruler())
+    where = goal(10.0)
 
-    engine.begin(state(0.0), None, where)
-    toward = engine.step(state(100.0))
+    engine.begin(seen(0.0), None, where)
+    toward = engine.step(seen(1.0))
     assert abs(toward.components["goal_progress"] - 1.0) < 1e-9, toward
-    away = engine.step(state(0.0))
+    away = engine.step(seen(0.0))
     assert abs(away.components["goal_progress"] + 1.0) < 1e-9, away
 
-    engine.begin(state(0.0), None, where)
-    loop = sum(engine.step(state(x)).components["goal_progress"]
-               for x in (200.0, 500.0, 900.0, 500.0, 200.0, 0.0))
+    engine.begin(seen(0.0), None, where)
+    loop = sum(engine.step(seen(v)).components["goal_progress"]
+               for v in (2.0, 5.0, 8.0, 5.0, 2.0, 0.0))
     assert abs(loop) < 1e-9, (
         f"a walk out and back earned {loop}: the goal term is farmable by "
         f"pacing, which is the cheapest thing a policy can learn to do")
 
-    engine.begin(state(8079.0), None, where)
-    standing = engine.step(state(8079.0)).components["goal_progress"]
+    engine.begin(seen(80.0), None, where)
+    standing = engine.step(seen(80.0)).components["goal_progress"]
     assert abs(standing) < 1e-12, (
-        f"standing 8079 units from the goal paid {standing} a decision -- "
+        f"standing 70 view units from the goal paid {standing} a decision -- "
         f"the shaping_gamma defect, reintroduced on the goal term")
 
 
-def test_arrival_is_a_state_space_fact_paid_once_per_goal() -> None:
+def test_arrival_is_a_view_space_fact_paid_once_per_goal() -> None:
     """The success bit every posterior and every relabel is built on.
 
-    Measured in the adapter's STATE space on purpose: a learned metric
-    with a bug could declare arrival anywhere. Paid once per GOAL rather
-    than once per episode, because an episode handed a second picture has
-    done two things, not one.
+    Judged against the goal's DECK at a fixed tau, on purpose twice
+    over: a learned metric with a bug could declare arrival anywhere
+    (so the metric never judges it), and telemetry coordinates are not
+    in the next game (so position never judges it, L-79). Paid once per
+    GOAL rather than once per episode, because an episode handed a
+    second picture has done two things, not one.
     """
 
-    potential = GoalPotential(None, fallback_scale=100.0)
-    engine = RewardEngine(bare(), goal_potential=potential)
-    engine.begin(state(0.0), None, goal(1000.0))
-    near = engine.step(state(1000.0 - Config().goal_reached_radius - 1.0))
+    engine = RewardEngine(bare(), goal_potential=ruler())
+    engine.begin(seen(0.0), None, goal(10.0))
+    near = engine.step(seen(10.0 - Config().goal_reached_tau - 0.1))
     assert "goal" not in near.components and not engine.reached_goal
-    arrival = engine.step(state(990.0))
+
+    # The view matches the deck; the coordinates are NONSENSE. Reached.
+    arrival = engine.step(seen(9.5, x=123456.0))
     assert arrival.components["goal"] == Config().reward_goal_bonus
     assert arrival.reason == "goal" and engine.reached_goal
     assert not arrival.terminated, (
         "arrival ended the episode: a goal is a place to act FROM by "
         "default, exactly as a nominated target is")
-    loitering = engine.step(state(990.0))
+    loitering = engine.step(seen(9.5))
     assert "goal" not in loitering.components, (
         "the arrival bonus is payable twice -- standing on the goal is then "
         "the highest-scoring policy there is")
-    assert abs(engine.closest_goal_distance - 10.0) < 1e-6
+    assert abs(engine.closest_goal_distance - 0.5) < 1e-9
 
-    engine.set_goal(goal(2000.0))
+    engine.set_goal(goal(30.0))
     assert not engine.reached_goal, (
         "a second goal inherited the first one's success bit; the Director "
         "would read one arrival as two and the episode as twice as good")
-    assert engine.closest_goal_distance == 1010.0
-    assert engine.step(state(1990.0)).components["goal"] > 0.0
+    assert abs(engine.closest_goal_distance - 20.5) < 1e-9
+    assert engine.step(seen(29.5)).components["goal"] > 0.0
+
+    # The converse: standing AT the goal's recorded coordinates with a
+    # DIFFERENT view is not arrival. The position field is metadata
+    # (L-41); the screen is the judge.
+    posed = goal(10.0, position=(777.0, 0.0, 0.0))
+    other = RewardEngine(bare(), goal_potential=ruler())
+    other.begin(seen(40.0, x=777.0), None, posed)
+    out = other.step(seen(40.0, x=777.0))
+    assert "goal" not in out.components and not other.reached_goal, (
+        "arrival fired on the goal's coordinates: a training signal just "
+        "read telemetry (L-79)")
+
+    # ... and it still terminates for anyone who asks it to.
+    strict = RewardEngine(spec(reward_step_cost=0.0,
+                               reward_novelty_weight=0.0,
+                               terminate_on_target=True),
+                          goal_potential=ruler())
+    strict.begin(seen(0.0), None, goal(10.0))
+    assert strict.step(seen(9.8)).terminated
 
 
 def test_a_goal_in_another_room_is_flat_not_wrong() -> None:
-    """With no learned metric there is no honest cross-scene number.
+    """A cross-scene pair is unmeasurable, and the metric says so.
 
-    Two rooms are not two views of one coordinate frame. The potential
-    returns NaN, the engine pays zero -- and, the part that actually
-    costs something if it breaks, ARRIVAL is scene-checked, so an agent
-    standing on the goal's coordinates in the wrong room has achieved
-    nothing and must not be recorded as having achieved it.
+    Two rooms are not two views of one coordinate frame: rl.reach
+    returns NaN for the pair (the stub mirrors that contract), the
+    engine pays zero -- and, the part that actually costs something if
+    it breaks, ARRIVAL is scene-checked BEFORE the deck is consulted, so
+    an agent whose screen happens to match the goal's deck in the wrong
+    room has achieved nothing and must not be recorded as having
+    achieved it.
     """
 
-    potential = GoalPotential(None, fallback_scale=100.0)
-    engine = RewardEngine(bare(), goal_potential=potential)
-    engine.begin(state(0.0), None, goal(0.0, scene=(6, 1)))
-    for x in (100.0, 400.0, 50.0):
-        out = engine.step(state(x))
+    engine = RewardEngine(bare(), goal_potential=ruler())
+    # The goal's VIEW is identical to the agent's own -- but in (6, 1).
+    engine.begin(seen(0.0), None, goal(0.0, scene=(6, 1)))
+    for v in (10.0, 40.0, 5.0, 0.0):
+        out = engine.step(seen(v))
         paid = out.components.get("goal_progress", 0.0)
         assert paid == 0.0, (
             f"walking around a DIFFERENT room paid {paid} toward the goal: "
-            f"two coordinate frames were subtracted from each other")
+            f"two scenes were measured as one view frame")
     assert not engine.reached_goal, (
-        "arrival fired on the goal's coordinates in the wrong scene")
+        "arrival fired on a deck match in the wrong scene")
     assert engine.closest_goal_distance == float("inf")
 
 
@@ -660,28 +852,30 @@ def test_a_change_of_ruler_is_not_progress() -> None:
     metric can go from not-ready to ready between two decisions of one
     episode.
 
-    Phi is -d/scale in both regimes, but d means different things -- world
-    units before, expected DECISIONS after -- and the difference across
-    the swap is not travel. Here it would enter the sum as -71 against the
-    +1 a real decision of walking pays: an episode's worth of reward,
-    handed out at an arbitrary moment, for standing still.
+    Before the flip the potential is FLAT (the L-79 cold start pays
+    nothing); after it, Phi is -d/scale in expected DECISIONS. The
+    difference across the flip is not travel -- here it would enter the
+    sum as -98 against the +1 a real decision of walking pays: an
+    episode's worth of reward, handed out at an arbitrary moment, for
+    standing still.
     """
 
-    metric = TrainableRuler(ready=False)
-    potential = GoalPotential(metric, reach_scale=1.0, fallback_scale=100.0)
+    metric = StubMetric(ready=False)
+    potential = GoalPotential(metric, reach_scale=10.0)
     engine = RewardEngine(bare(), goal_potential=potential)
-    engine.begin(state(0.0), None, goal(1000.0))
-    walked = engine.step(state(100.0)).components["goal_progress"]
-    assert abs(walked - 1.0) < 1e-9, walked
+    engine.begin(seen(0.0), None, goal(100.0))
+    walked = engine.step(seen(1.0)).components["goal_progress"]
+    assert walked == 0.0, (
+        f"the cold start paid {walked} with no metric ready")
 
-    metric.ready = True                    # d is now DECISIONS, |dx| / 10
-    swap = engine.step(state(200.0))
+    metric.ready = True                    # d is now DECISIONS, 10 * gap
+    swap = engine.step(seen(2.0))
     assert "goal_progress" not in swap.components, (
         f"the ruler changed under a running episode and the difference was "
         f"paid as travel: {swap.components.get('goal_progress')}")
 
-    after = engine.step(state(300.0))
-    assert abs(after.components["goal_progress"] - 10.0) < 1e-9, (
+    after = engine.step(seen(3.0))
+    assert abs(after.components["goal_progress"] - 1.0) < 1e-9, (
         "a suppressed decision left a debt behind: goal_phi must re-anchor "
         "in the new units, so the swap costs exactly one decision of shaping")
 
@@ -699,30 +893,29 @@ def test_a_clipped_goal_jump_pays_itself_back() -> None:
 
     import dataclasses
 
-    metric = TrainableRuler(ready=True)              # d = |dx| / 10
-    potential = GoalPotential(metric, reach_scale=1.0)
+    potential = ruler()                              # Phi = -view gap
     clipped = dataclasses.replace(bare(), goal_clip=3.0)
 
     engine = RewardEngine(clipped, goal_potential=potential)
-    engine.begin(state(0.0), None, goal(1000.0))
-    total = sum(engine.step(state(x)).components["goal_progress"]
-                for x in (20.0, 40.0, 60.0, 80.0, 100.0))   # +2 each, under
+    engine.begin(seen(0.0), None, goal(200.0))
+    total = sum(engine.step(seen(v)).components["goal_progress"]
+                for v in (2.0, 4.0, 6.0, 8.0, 10.0))      # +2 each, under
     assert abs(total - 10.0) < 1e-9, total
-    total += engine.step(state(0.0)).components["goal_progress"]   # the snap
+    total += engine.step(seen(0.0)).components["goal_progress"]   # the snap
     assert engine.goal_carry < 0.0, (
         "a clipped loss vanished instead of being carried: gain slowly under "
         "the clip, snap away once, keep the difference forever")
     for _ in range(4):
-        total += engine.step(state(0.0)).components["goal_progress"]
+        total += engine.step(seen(0.0)).components["goal_progress"]
     assert abs(total) < 1e-9, (
         f"the round trip banked {total} through the clip; the goal term only "
         f"telescopes if the clipped remainder is paid back")
     assert engine.goal_carry == 0.0
 
-    engine.begin(state(0.0), None, goal(1000.0))
-    engine.step(state(500.0))                        # raw +50, clipped to +3
+    engine.begin(seen(0.0), None, goal(200.0))
+    engine.step(seen(50.0))                          # raw +50, clipped to +3
     assert engine.goal_carry > 0.0
-    out = engine.step(state(500.0, scene=(1, 0), in_world=False))
+    out = engine.step(seen(50.0, scene=(1, 0), in_world=False))
     assert out.truncated and "goal_carry" in out.components, (
         "the episode closed holding an unpaid remainder: provoke a jump, end "
         "on the debt, and the clipped half is never given back")
@@ -730,22 +923,54 @@ def test_a_clipped_goal_jump_pays_itself_back() -> None:
 
 
 def test_a_goal_and_a_target_are_not_alternatives() -> None:
-    """A target is a coordinate the reward side picked; a goal is a
-    picture the POLICY is shown as well. An episode may carry either,
-    both, or neither, and the two terms are SUMMED, not chosen between.
+    """A target is a coordinate the reward side picked (ge-line legacy);
+    a goal is a picture the POLICY is shown as well, measured in view
+    space. An episode may carry either, both, or neither, and the two
+    terms are SUMMED, not chosen between.
     """
 
-    potential = GoalPotential(None, fallback_scale=100.0)
-    engine = RewardEngine(bare(), goal_potential=potential)
-    engine.begin(state(0.0), Target((1000.0, 0.0, 0.0), SCENE, "portal:x"),
-                 goal(-1000.0))
-    out = engine.step(state(100.0))
+    engine = RewardEngine(bare(), goal_potential=ruler())
+    engine.begin(seen(0.0, x=0.0),
+                 Target((1000.0, 0.0, 0.0), SCENE, "portal:x"),
+                 goal(-50.0))
+    out = engine.step(seen(1.0, x=100.0))
     assert out.components["progress"] > 0.0          # toward the target
     assert out.components["goal_progress"] < 0.0     # away from the goal
     assert abs(out.reward - (out.components["progress"]
                              + out.components["goal_progress"])) < 1e-9, (
         "one shaping term overwrote the other; an episode carrying both "
         "would silently be shaped by only one of them")
+
+
+def test_closest_goal_distance_is_a_view_instrument() -> None:
+    """The instrument the Director reads: min VIEW distance to the
+    goal's deck, metric-free, scene-gated, immune to viewless samples.
+    """
+
+    deck = np.stack([view_at(10.0), view_at(20.0)])
+    engine = RewardEngine(bare(), goal_potential=GoalPotential(None))
+    engine.begin(seen(0.0), None, goal(10.0, deck=deck))
+    assert abs(engine.closest_goal_distance - 10.0) < 1e-9
+
+    engine.step(seen(17.0))       # 7 from one deck card, 3 from the other
+    assert abs(engine.closest_goal_distance - 3.0) < 1e-9, (
+        "the instrument read one view instead of the deck: pose-poisoned "
+        "again (L-24)")
+
+    engine.step(state(999.0))     # a viewless sample cannot move it
+    assert abs(engine.closest_goal_distance - 3.0) < 1e-9
+
+    engine.step(seen(11.0, scene=(6, 1)))   # wrong room: not comparable
+    assert abs(engine.closest_goal_distance - 3.0) < 1e-9, (
+        "a view in ANOTHER scene moved the instrument")
+
+    # set_goal re-anchors it on the new goal, from the standing state.
+    engine2 = RewardEngine(bare(), goal_potential=GoalPotential(None))
+    engine2.begin(seen(4.0), None, goal(10.0))
+    engine2.set_goal(goal(30.0))
+    assert abs(engine2.closest_goal_distance - 26.0) < 1e-9
+    engine2.set_goal(None)
+    assert engine2.closest_goal_distance == float("inf")
 
 
 if __name__ == "__main__":

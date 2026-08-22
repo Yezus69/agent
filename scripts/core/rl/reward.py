@@ -56,6 +56,7 @@ import math
 from dataclasses import dataclass, field
 
 from rl.adapter import GameState
+from rl.view import deck_distance as _deck_gap
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,29 +85,32 @@ def distance(a: tuple[float, ...], b: tuple[float, ...]) -> float:
 
 
 class NoveltyCounts:
-    """Count-based visit counts over a coarse grid of the state vector.
+    """Count-based visit counts over PLACE keys, shared across a campaign.
 
-    Shared across a campaign (not reset per episode) so the bonus decays
-    as the agent re-treads ground. Purely a function of the abstract
-    state vector, so it moves to a new game unchanged.
+    L-79 (2026-08-22): the key used to be floor(position / cell) — a
+    coordinate grid the next game cannot supply. The caller now supplies
+    the key itself, and in the mind stack that key is the place graph's
+    visual place identity ((scene..., place_id) from tolerant view
+    clustering, rl.view.PlaceIndex). This class only counts; it no
+    longer knows how places are defined — which is exactly what makes it
+    portable.
+
+    Not reset per episode, so the bonus decays as the agent re-treads
+    ground.
     """
 
-    __slots__ = ("cell", "counts")
+    __slots__ = ("counts",)
 
-    def __init__(self, cell: float) -> None:
-        if not (cell > 0):
-            raise ValueError("novelty cell size must be positive")
-        self.cell = float(cell)
+    def __init__(self, cell: float | None = None) -> None:
+        # `cell` accepted and ignored for one transition: the coordinate
+        # grid it sized is gone (L-79).
+        del cell
         self.counts: dict[tuple, int] = {}
 
-    def key(self, state: GameState) -> tuple:
-        return (state.scene,) + tuple(
-            int(math.floor(v / self.cell)) for v in state.position)
+    def visit(self, key) -> float:
+        """Record a visit to `key`; return 1/sqrt(count) after it."""
 
-    def visit(self, state: GameState) -> float:
-        """Record a visit; return 1/sqrt(count) after recording it."""
-
-        key = self.key(state)
+        key = tuple(key)
         count = self.counts.get(key, 0) + 1
         self.counts[key] = count
         return 1.0 / math.sqrt(count)
@@ -220,15 +224,17 @@ class RewardSpec:
     # predictor, never as a matter of course.
     field_clip: float = 1e9
     # THE GOAL TERM (rl.goals). Weight on shaping toward the goal the
-    # policy is currently being shown, its arrival bonus, and the radius
-    # -- in the adapter's STATE space, never in the learned metric --
-    # inside which the goal counts as achieved. These are live numbers
-    # rather than a default-off knob because the term gates on the GOAL,
-    # not on the weight: with no goal and no potential nothing here runs,
-    # and every arm that predates goals reproduces exactly.
+    # policy is currently being shown, its arrival bonus, and the VIEW
+    # tolerance -- against the goal's deck at a fixed tau, never in the
+    # learned metric -- within which the goal counts as achieved (L-79:
+    # the old 150-unit coordinate radius is gone; arrival is judged on
+    # the screen because the screen is what every game supplies). These
+    # are live numbers rather than a default-off knob because the term
+    # gates on the GOAL, not on the weight: with no goal and no
+    # potential nothing here runs.
     goal_weight: float = 1.0
     goal_bonus: float = 10.0
-    goal_radius: float = 150.0
+    goal_tau: float = 0.9
     # A learned metric is a NETWORK, and a network can step. It is also
     # retrained live (config.reach_train_every_ticks), so d(s, g) moves
     # under a standing agent in a way a Euclidean distance never did.
@@ -268,7 +274,7 @@ class RewardSpec:
             field_clip=float(getattr(config, "reward_field_clip", 1.0)),
             goal_weight=float(getattr(config, "reward_goal_weight", 1.0)),
             goal_bonus=float(getattr(config, "reward_goal_bonus", 10.0)),
-            goal_radius=float(getattr(config, "goal_reached_radius", 150.0)),
+            goal_tau=float(getattr(config, "goal_reached_tau", 0.9)),
             goal_clip=float(getattr(config, "reward_goal_clip",
                                     getattr(config, "reward_clip", 20.0))),
         )
@@ -364,9 +370,9 @@ class RewardEngine:
         if goal is None or previous is None or not previous.valid:
             return
         self.goal_phi = self.goal_phi_at(previous)
-        if tuple(previous.scene) == tuple(goal.scene):
-            self.closest_goal_distance = distance(previous.position,
-                                                  goal.position)
+        if previous.view is not None \
+                and tuple(previous.scene) == tuple(goal.scene):
+            self.closest_goal_distance = _deck_gap(previous.view, goal.deck)
 
     def begin(self, state: GameState, target: Target | None,
               goal=None) -> None:
@@ -436,7 +442,12 @@ class RewardEngine:
                                              target.position)
 
     # -- one decision --------------------------------------------------
-    def step(self, state: GameState, field: float | None = None) -> RewardStep:
+    def step(self, state: GameState, field: float | None = None,
+             place_key=None) -> RewardStep:
+        """Score one transition. `place_key` is the caller's place
+        identity for `state` (the graph's visual key); the novelty term
+        counts on it and pays nothing without one."""
+
         spec = self.spec
         if not state.valid:
             # No frame this decision: the instance contributes nothing.
@@ -501,16 +512,16 @@ class RewardEngine:
                 if spec.terminate_on_target:
                     terminated = True
 
-        # Arriving at the GOAL. Measured by the potential, which measures
-        # it in the STATE space on purpose (rl.goals.GoalPotential.reached)
-        # -- a learned metric with a bug could declare arrival anywhere,
-        # and this bit is what the Director's posteriors and every
-        # hindsight relabel are built on. Paid once per goal, and it
-        # terminates or not by the same rule the target term follows.
+        # Arriving at the GOAL. Judged against the goal's view DECK at a
+        # FIXED tolerance (rl.goals.GoalPotential.reached) -- a learned
+        # metric with a bug could declare arrival anywhere, and this bit
+        # is what the Director's posteriors and every hindsight relabel
+        # are built on. Paid once per goal, and it terminates or not by
+        # the same rule the target term follows.
         if (self.goal is not None and self.goal_potential is not None
                 and not self.reached_goal and not scene_changed
                 and self.goal_potential.reached(state, self.goal,
-                                                spec.goal_radius)):
+                                                spec.goal_tau)):
             self.reached_goal = True
             reward += spec.goal_bonus
             components["goal"] = spec.goal_bonus
@@ -631,12 +642,11 @@ class RewardEngine:
             components["goal_progress"] = shaped
         self.goal_phi = goal_phi
         self.goal_learned = goal_learned
-        if (self.goal is not None
-                and tuple(state.scene) == tuple(self.goal.scene)
-                and len(state.position) == len(self.goal.position)):
+        if (self.goal is not None and state.view is not None
+                and tuple(state.scene) == tuple(self.goal.scene)):
             self.closest_goal_distance = min(
                 self.closest_goal_distance,
-                distance(state.position, self.goal.position))
+                _deck_gap(state.view, self.goal.deck))
 
         # PAY FOR LOCOMOTION -- BUT ONLY WHEN THERE IS NOTHING TO WALK
         # TOWARD. A one-way ratchet on the furthest the agent has got
@@ -672,8 +682,9 @@ class RewardEngine:
                 reward += gain
                 components["displacement"] = gain
 
-        if self.novelty is not None and spec.novelty_weight > 0.0:
-            intrinsic = spec.novelty_weight * self.novelty.visit(state)
+        if self.novelty is not None and spec.novelty_weight > 0.0 \
+                and place_key is not None:
+            intrinsic = spec.novelty_weight * self.novelty.visit(place_key)
             reward += intrinsic
             components["novelty"] = intrinsic
 

@@ -18,9 +18,13 @@ adapters only.
 "Without reading game state" is a PORTABILITY requirement, not an
 etiquette one, and L-79 states it precisely: Minecraft and Fortnite
 will not hand you the character's coordinates, so anything that leans
-on SM64's will not survive the move. The stack does not honor this
-today — the inventory of what violates it, and the order to rebuild in,
-is in L-79.
+on SM64's will not survive the move. As of 2026-08-22 the stack
+honors this in code: every training signal, act-time input and
+curriculum decision measures in the PIXEL state space (views, decks,
+places, temporal distance), coordinates survive only as record/harness
+scaffolding, and a golden suite (test_l79_portability) proves the
+signals identical under lying coordinates. The rebuild record and the
+remaining debts are in L-79.
 
 **The agent is: an active decision-making entity that learns by
 interacting with a dynamic environment to maximize a cumulative reward
@@ -780,47 +784,87 @@ python scripts/core/ge/lineage_video.py --run runs/ge/main --deepest
   scoreboard does not merely flatter the agent -- it removes the
   ability to find out whether any of this transferred at all.
 
-  WHAT THIS INVALIDATES TODAY (traced 2026-08-22; all of it reduces to
-  three lines in rl_telem_v1.patch that ship gMarioState->pos over the
-  wire, mapped to GameState.position at rl/games/sm64.py:109):
+  THE REBUILD (2026-08-22, this session; every channel below has a
+  golden test, and test_l79_portability asserts end to end that the
+  learner's and the policy's numbers are IDENTICAL under lying
+  coordinates while changing the screen changes them). The currency
+  that replaced world position everywhere is the ge/ line's proven one:
+  the 192-dim pooled-gray VIEW vector (rl/view.py, fixed function of
+  the obs frame forever, so stored state can never go stale), tolerant
+  leader clustering over it for PLACE identity (rl.view.PlaceIndex,
+  scene-partitioned, L-1/L-52), and DECKS of views for arrival
+  (L-24's recorded fix, built):
 
-    reward.py:327,495,639   Euclidean distance to target/goal -- the
-                            shaping reward the actor actually optimises
-    reward.py:104           floor(pos/cell) -- the novelty bonus's
-                            visit counts
-    placegraph.py:136       floor(pos/200) voxel keys -- and therefore
-                            the 16 memory features INSIDE the policy's
-                            observation vector
-    rl/goals.py (11 sites)  GoalPotential's distance, the 150-unit
-                            arrival radius, the hindsight goal draw and
-                            its separation rule -- the success bit every
-                            Director posterior is built on
-    rl/rings.py (9 sites)   which savestates are minted, which goals
-                            count as separated -- the curriculum itself
-    evaluate.py             the displacement metric the entitlement
-                            curve was reported on
+    THE SUCCESS BIT   GoalPotential.reached = same scene AND the
+                      current view within goal_reached_tau of the
+                      goal's DECK; decks grow on confirmed arrival
+                      (director) and, for hindsight goals, from
+                      temporal adjacency around the pick. Fixed
+                      function, never the learned metric.
+    THE REWARD        shaping = a learned TEMPORAL-DISTANCE metric
+                      over views (rl/reach.py — the metric
+                      GoalPotential always accepted): expected
+                      decisions between views, trained online from the
+                      same sampled windows the world model eats, NaN
+                      across scenes, FLAT until `ready` (no Euclidean
+                      fallback exists any more; the cold start runs on
+                      events + step cost + imagination RND), saturating
+                      at its window horizon. The count-novelty term now
+                      counts visual place keys the act path assigns.
+    PLACE MEMORY      placegraph SCHEMA 3: (scene..., place_id) keys;
+                      edges/hazards/portals unchanged in meaning;
+                      geometric features replaced by topological ones
+                      (frontier-ness = graph degree; hop proximities to
+                      hazard/portal/frontier); commitment/speed now
+                      view-flow (L-57/L-71 in pixel currency);
+                      view-jump teleport gate (L-42).
+    HINDSIGHT         the relabeler mirrors VIEWS (rebuilt from stored
+                      pixels on resume — the replay's position column
+                      is record-only now); the L-70 draw refuses picks
+                      still matching the window's start deck.
+    THE CURRICULUM    minters key on place ids; goal separation is
+                      view-deck distance; ring/goal entries carry
+                      views+decks; the coordinate APPROACH and
+                      DISPLACEMENT ratchets are RETIRED, not ported
+                      (their view translation would rank by pose, L-2;
+                      rebuild them on the reach metric only after its
+                      live behavior is measured). Director: annotations
+                      keyed by bank REF (the old key was a rounded
+                      coordinate), L-58 refusal and frontier pairing
+                      and L-43 concentration all in view space; L-64
+                      mission corroboration is a view match (errs SAFE:
+                      under-counts across poses; over-paying was the
+                      disease).
+    THE EXAM          the locomotion instrument is PLACES (distinct
+                      tolerant view clusters per sealed episode);
+                      displacement/path-length demoted to a
+                      telemetry_record block — rows only, no
+                      aggregates, no comparisons.
 
-  WHAT ALREADY SURVIVES THE TEST, and is therefore what the rebuild
-  stands on: the pixel path end to end -- encoder, RSSM, decoder, the
-  goal IMAGE, the reward and continuation heads reading (latent,
-  action), and RND novelty, which runs on latents and never touches a
-  coordinate. Open-weight priors remain allowed (SS1): a frozen VLM
-  scoring rendered frames is not privileged access, it is a second pair
-  of eyes on the same screen.
+  TAUS ARE GRANULARITIES, calibrated per frame pipeline (rl/config.py
+  records the mock-64px measurement: floor 0.000, sprint step 0.37,
+  ~200 units 0.99, ~400 units 1.64, saturation ~2.35; defaults chosen
+  to reproduce the old radii: place_tau 1.0 ~ the 200-unit cell,
+  goal_reached_tau 0.9 ~ the 150-unit radius, goal_separation_tau 1.8
+  ~ the 400-unit rule). SM64-native frames move more per pixel (free
+  camera; the ge/ line's working tau there was 1.35 on the same
+  vector): THE FIRST REAL-GAME SMOKE MUST RE-READ THE TAUS on native
+  frames before any number from it is believed.
 
-  WHAT THE RULE DOES NOT FORBID. Engineering probes and the record may
-  still read anything (L-41: a probe may repair the MACHINE and the
-  record, never the agent). Telemetry may stay in the harness as
-  scaffolding while each channel is replaced -- but every channel above
-  now carries a debt, and nothing new may be built on it.
-
-  THE ORDER OF THE REBUILD, hardest currency first: the SUCCESS BIT
-  (what "arrived" means without a radius), then the REWARD (a learned
-  function of frames -- Motif/SIMA-2 shape, or a temporal-distance
-  metric over latents, for which GoalPotential has always accepted a
-  `metric` argument and always been passed None), then PLACE MEMORY
-  (the ge/ line's tolerant pixel cell identity already exists and is
-  camera-proof by L-1/L-2/L-52), then the EXAM.
+  WHAT THE RULE DOES NOT FORBID, unchanged: engineering probes and the
+  record may read anything (L-41); telemetry stays in the harness as
+  scaffolding. THE REMAINING DEBTS, named: scene ids and the
+  death/star/scene event flags are still telemetry-derived (each is a
+  screen-visible fact — fades, HUD counter, death animation — and a
+  pixel event-detector is buildable when a game without telemetry
+  demands it); the reset scripts read telemetry (harness plumbing by
+  charter); the VLM-scored task reward (Motif/SIMA-2 shape) remains
+  unbuilt. Known risks carried into the first smoke: a false deck
+  arrival ADDS the aliased view to the deck (self-reinforcing at that
+  alias; bounded by once-per-goal payment and rotation, but watch the
+  reached-rate ledger), and the reach metric retrains live under a
+  standing agent (the goal-term carry/clip machinery bounds it, as it
+  always did for a live metric).
 
 ### Harness and operations
 - L-26 One native fleet per machine (singleton mutex per python
@@ -1144,7 +1188,89 @@ buzzer. B, which IS cloned, did not move at all -- because the teacher
 presses B on ~0.01% of steered rows and a clone at weight 0.3 buries an
 anchor at 3e-4. The anchor works wherever the clone is not fighting it.
 
-### The two facts every session must hold
+### THE L-79 REBUILD SESSION (2026-08-22, this Mac, after the
+### Apple-Silicon port): the coordinate objective is gone from the code
+The owner's directive for the session: fix the architecture's
+dependence on game state (the portability constraint) — game-specific
+prompts are cheap, a coordinate-fed architecture is a one-game
+architecture. What was done is the L-79 block in §5 (the rebuild
+record); how it is enforced is `test_l79_portability` (every learner
+and policy signal identical under lying coordinates; the screen the
+live channel); what it measures to is the e2e re-run below. The
+coordinate approach/displacement ratchets were retired rather than
+ported (their view translation would rank by pose, L-2) — rebuild them
+on the reach metric only after its live behavior is measured. The
+director's annotations are REF-keyed now (the old identity was a
+rounded coordinate and not even unique). One law refinement paid for
+in review: a cross-scene view jump is a TRANSIT (the fade is the
+portal's own evidence, L-45), only a same-scene jump is a teleport
+(L-42) — the first draft suppressed cross-scene edges and would have
+left every real-game portal unmarked (the mock's un-faded cuts hid
+it; the golden now pins it).
+
+THE PROOF RE-RUN (test_mind_learning_e2e, 11,000 vec steps / 1,523
+train steps / 43,512 decisions on MPS, the SAME budget and gates as
+the 2026-08-21 numbers in brackets):
+     deaths per 1k decisions   2.66 -> 1.16   [1.98 -> 0.15]
+     stars from its own play   21             [25]
+     scene advances            19             [23]
+     effective horizon         281 decisions (cont 0.99944)  [80.3]
+     continuation gap          0.55           [0.71]
+     protected reservoir       71 windows, 3 event kinds     [79]
+     place graph               468 visual places, 2,869 edges
+     checkpoint resume         LOSS-IDENTICAL on 33 metrics  [25]
+The loop still learns with the coordinates gone: the star chain closes
+from pixels alone, and the horizon is the healthiest this program has
+recorded. Honest deltas, not hidden: the late-half death rate (1.16)
+sits above the old line's 0.15 and stars/scenes run ~15% under the
+coordinate objective's — the flat cold start (no shaping until the
+reach metric readies) and the new arrival currency plausibly both
+contribute; the live smoke will say. The reach metric itself, on its
+own golden: it reads true temporal gaps 3/10/24 as 4.3/11.7/24.6
+decisions, prices pose changes below real travel, and returns NaN
+across scenes.
+
+THE ADVERSARIAL REVIEW AND ITS BILL (same session; 36 findings, 10
+refuted, 26 confirmed with reproductions — every confirmed one either
+fixed the same hour or on the ledger below). Fixed, each with a
+golden: (1) CRITICAL — the reach metric's training gather indexed the
+relabeler mirror with the protected reservoir's -1 sentinels; numpy's
+negative wrapping turned every protected batch row into T copies of
+one arbitrary view, teaching the ruler that a view is tens of
+decisions from itself — silently, and only on runs long enough for a
+ring lap, exactly where the short proof cannot see (live rows only
+now). (2) Hindsight neighborhood decks crossed leg seams and skipped
+the start-separation guard, paying the +10 arrival at the SPAWN when
+a window straddled two legs launched from one anchor — the L-58 farm
+rebuilt inside hindsight (decks are now same-leg and separation-
+checked; the review's reproduction is the golden). (3) Arrival and
+shaping scans now skip crash-gap rows. (4) Deck growth is ANCHORED to
+the goal's lead view (creep refused). (5) A frameless BEGIN tick no
+longer starts a viewless leg (L-58 stays armed). (6) The checkpoint
+pause race (serialize mid-optimizer-step) is closed and a hung
+learner now SKIPS the checkpoint loudly. (7) The metric's saturation
+bin was untrainable at horizon==batch_length (now batch_length-1).
+(8) The place graph's full-sort+BFS cache refresh scales its cadence
+with map size. Plus: retired-ref annotations pruned at persistence,
+weak goldens hardened (separation band, seam pairs, ring persistence
+offsets, old-bank upgrade, economy audit, resume of the metric's age
+and ring views).
+
+THE DEBT LEDGER FROM THE REVIEW (known, measured or reasoned, not yet
+paid — read before the live smoke): (a) cross-scene goal shaping
+re-anchors at 0 and suppresses boundary steps, so a doorway loop can
+re-harvest in-scene approach without paying the exit — inherited from
+the old Euclidean design, bounded by clip/carry, watch goal_progress
+beside scene_repeat in the smoke; (b) leg-end double-credits a reach
+that fires on the leg's last decision (ledger blemish, pre-existing);
+(c) the milestone economy models 12 steps but the paid registry is
+per-NAME (bounded by plan vocabulary; the 1/sqrt(paid) decay is the
+real cap); (d) Mission.ground's own confirm default is 1 — the L-64
+gate lives in the trainer's explicit confirm=cfg wiring, which no
+golden exercises end to end; (e) the eval `places` gates are
+order-of-magnitude only, and fade frames near scene changes mint
+places; (f) the director's mission/value_fn fusion hooks have no
+goldens (pre-existing gap).
 1. THE LOOP IS PROVEN TO LEARN — on the synthetic world, inside the
    green suite (test_mind_learning_e2e, 43,550 decisions / 1,997 train
    steps, measured 2026-08-21 AFTER the cures; the 2026-08-18 numbers
@@ -1183,31 +1309,45 @@ anchor at 3e-4. The anchor works wherever the clone is not fighting it.
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
 eval. The policy sees: pixels, a goal IMAGE, previous executed action,
 previous reward, event flags, goal meta (has_goal + age; the SOURCE is
-no longer encoded — L-71) and 16 place-memory features (slots 8/9 now
-commitment and speed, not a world compass). The place graph keys on
-telemetry position INSIDE the memory system. Raw telemetry never
-enters the vec.
+no longer encoded — L-71) and 16 place-memory features. Since the L-79
+rebuild the place graph keys on TOLERANT VIEW CLUSTERS of the same
+pixels the policy sees (its memory features are topological — hop
+proximities, degree, view-flow commitment/speed — not geometric), and
+no coordinate exists anywhere in the act path or the training loop.
+Raw telemetry never enters the vec, and now never enters the reward,
+the goals, the curriculum, or the exam's aggregates either.
 
-### THE GAP THAT IS STILL OPEN (say it out loud every session)
-98% of the training-reward MAGNITUDE is still a Euclidean function of
-telemetry coordinates: goal shaping, the arrival radius, and
-count-based novelty on a floor(position/200) voxel. The mission's
-constraint — no game state as a training signal — is therefore not
-honored in substance, and the star channel still has zero measure
-(reward_counter_bonus fired 0 times in 602,086 decisions). The next
-mechanism is a task reward that is a LEARNED FUNCTION OF FRAMES: a
-frozen open-weight prior scoring rendered behavior (Motif / SIMA-2's
-loop; the Gemma server already runs on this box and currently spends
-its budget as a hand on the stick and a token matcher), or a learned
-temporal-distance metric over latents in place of `GoalPotential`'s
-Euclidean fallback (`trainer.py` still passes `metric=None`, and the
-contract for it has been in `rl.goals` since the beginning).
-Not done either: batching `MindAgent.act` across envs (~2x end to end;
-the audit ranked it last — "more gradient steps against a tautology
-buys a better-converged tautology" — and the tautology is now gone, so
-it has RISEN in value).
+### THE GAP, RE-STATED AFTER THE L-79 REBUILD (2026-08-22)
+The 98%-Euclidean training reward is GONE from the code: goal shaping
+is the reach metric (temporal distance over views), arrival is a deck
+match, novelty counts visual places, and the golden suite proves the
+training signal coordinate-blind. What this session did NOT do: run
+the real game (no live fleet without the owner's go; the native taus
+must be recalibrated first — L-79 block). So the rebuilt objective is
+proven to LEARN on the synthetic world and proven PORTABLE by test,
+but its live SM64 behavior is unmeasured — the smoke in §"Next
+session" is the bill. Still open beyond that: the star channel's zero
+measure (reward_counter_bonus fired 0 times in 602,086 decisions
+before the rebuild; unchanged by it) and the VLM-scored task reward
+(Motif / SIMA-2's loop) as the mechanism aimed at it. Not done
+either: batching `MindAgent.act` across envs (~2x end to end).
 
 ### Next session, in order
+-1. THE L-79 SMOKE ON THE REAL GAME (with the owner's go for the
+   fleet): first RECALIBRATE THE TAUS on native frames (a probe run
+   measuring the identical-state floor, per-decision view deltas and
+   known-place separations on the 96px obs pipeline; the ge/ line's
+   1.35 on native pooling is the prior), set them via --set, then
+   minutes-scale smoke. Watch, besides the standing list below:
+     * `reach=` on the console line — updates count and the * that
+       marks ready; reach_loss falling in metrics.jsonl.
+     * `places=` — the index must grow with travel, not with camera
+       jitter (if places explode while the film shows standing,
+       place_tau is too small).
+     * the hindsight report's `skipped` — all-skipped means the
+       separation tau is too wide for real windows.
+     * the director ledger's reached rates — near-100% again means
+       the deck arrival is aliasing (L-58's farm in a new coat).
 0. THE CONTINUATION HEAD, THIRD ATTEMPT — and only with a measurement
    in hand before it is believed. Two cures have now been tried live:
    L-72's prior-shift calibration (keeps ~85-100% of an ideal horizon,
@@ -1251,11 +1391,16 @@ it has RISEN in value).
    the act-path batching.
 
 ### Where everything is
-Green: all 23 suites via `scripts/core/tests/run_all.py` on the stable tree. The
-original behavioral assertions are intact; the full 11,000-step MPS proof is
-synthetic MockWorld evidence only. Platform tests cover real MPS training/RNG
-state, CUDA routing, llama.cpp slot-cache payloads, native artifact/launcher
-identity, and default-off visible-slot wiring. Old line unchanged:
+Green: all 26 suites via `scripts/core/tests/run_all.py` on the stable tree
+(three new since the L-79 rebuild: test_rl_view — the pixel state space and
+its measured calibration; test_rl_reach — the temporal metric learns time,
+absorbs pose, NaNs across scenes; test_l79_portability — the law itself:
+signals identical under lying coordinates). The behavioral suites for goals,
+reward, placegraph, director and mission were REWRITTEN to pin the view
+currency; the 11,000-step MPS proof is synthetic MockWorld evidence only.
+Platform tests cover real MPS training/RNG state, CUDA routing, llama.cpp
+slot-cache payloads, native artifact/launcher identity, and default-off
+visible-slot wiring. Old line unchanged:
 runs/ge/* as recorded; weights runs/ge/night4/policy-latest.pt. Mind
 runs: runs/mind/run1..run4 (schema 1 — archive only, models will not
 load). VLM server: as in §3. Session history lives in git, not here.

@@ -184,8 +184,11 @@ class FakeAgent:
     def reset_env(self, env):
         self.reset_calls.append(env)
 
-    def begin_episode(self, env, state):
+    def begin_episode(self, env, state, frame=None):
         assert state.valid and state.in_world
+        # the protocol hands the handover frame along so the leg-start
+        # state can carry its VIEW (L-58's refusal needs it; L-79)
+        assert frame is not None and frame.dtype == np.uint8
         self.begin_calls.append((env, tuple(state.scene)))
 
     def act(self, env, frame, sample, rng):
@@ -221,20 +224,26 @@ def test_schema() -> None:
         report, _ = run_once(tmp)
     assert set(report) == {"module", "rows", "aggregate", "protocol"}
     assert len(report["rows"]) == 2
+    # L-79: `places` (tolerant view clusters) is the locomotion
+    # instrument; the telemetry displacement numbers ride as RECORD
+    # cross-checks only.
     row_keys = {"env", "reached_world", "decisions", "restarts",
-                "max_displacement", "path_length", "scenes_visited",
-                "stars", "deaths", "nodes", "revisit_ratio",
-                "scene_entries", "first_scene_displacement"}
+                "places", "revisit_ratio", "scenes_visited",
+                "stars", "deaths", "scene_entries",
+                "max_displacement", "path_length",
+                "first_scene_displacement"}
     for row in report["rows"]:
         assert set(row) == row_keys
     agg = report["aggregate"]
     assert set(agg) == {
+        "stars_total", "scene_entries_total", "envs_with_second_scene",
+        "ci90_second_scene_rate", "scenes_total", "deaths_total",
+        "median_places", "iqr_places", "ci90_median_places",
+        "telemetry_record"}
+    assert set(agg["telemetry_record"]) == {
         "median_max_displacement", "iqr_max_displacement",
-        "median_path_length", "iqr_path_length", "median_nodes",
-        "iqr_nodes", "stars_total", "deaths_total", "scenes_total",
-        "scene_entries_total", "envs_with_second_scene",
-        "ci90_second_scene_rate", "ci90_median_max_displacement"}
-    ci = agg["ci90_median_max_displacement"]
+        "median_path_length", "iqr_path_length"}
+    ci = agg["ci90_median_places"]
     assert isinstance(ci, list) and len(ci) == 2 and ci[0] <= ci[1]
     proto = report["protocol"]
     assert proto["seed"] == 21 and proto["ticks"] == TICKS
@@ -256,8 +265,11 @@ def test_displacement_excludes_teleports() -> None:
     assert e0["path_length"] == 240.0, e0        # 90 + 60 + 90
     assert e0["scenes_visited"] == ["16-1", "5-1"]
     assert e0["stars"] == 1
-    assert e0["nodes"] == 2                      # one voxel per scene
-    assert 0.0 < e0["revisit_ratio"] < 1.0
+    # L-79: places are tolerant VIEW clusters counted from the frames
+    # (the fake fleet's frames drift, so multiple places mint); death
+    # rows (alive=False) never assign one.
+    assert e0["places"] >= 2, e0
+    assert 0.0 <= e0["revisit_ratio"] < 1.0
     assert e0["reached_world"] is True and e0["decisions"] == TICKS
     assert e0["restarts"] == 0
     e1 = report["rows"][1]
@@ -267,10 +279,12 @@ def test_displacement_excludes_teleports() -> None:
     assert e1["path_length"] == 280.0, e1        # 30 + 250
     assert e1["restarts"] == 1 and e1["deaths"] == 0
     assert e1["decisions"] == TICKS
+    assert e1["places"] >= 1, e1
     agg = report["aggregate"]
     assert agg["stars_total"] == 1 and agg["deaths_total"] == 1
     assert agg["scenes_total"] == 3
-    print("PASS displacement excludes teleports")
+    assert agg["median_places"] is not None
+    print("PASS displacement excludes teleports; places count from frames")
 
 
 def test_deaths_are_rising_edges() -> None:

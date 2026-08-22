@@ -94,23 +94,30 @@ class Mission:
         return len(self.steps)
 
     # -- grounding (the agent's own lived confirmations) ------------------
-    def ground(self, name: str, position, scene, bank_index: int,
-               confirm: int = 1, radius: float = 400.0) -> dict | None:
+    def ground(self, name: str, view, scene, bank_index: int,
+               confirm: int = 1, radius: float = 1.2) -> dict | None:
         """Bind a named arrival to the best-matching step.
 
         -> {"step", "first_arrival", "confirmations"} or None. Match =
         token overlap between the arrival's name and a step's text.
-        Bindings are (position, scene, bank ref at bind time, name).
+        Bindings are (view, scene, bank ref at bind time, name); `view`
+        is the arrival's pooled view vector (rl.view) and `radius` is a
+        VIEW tolerance — L-79 retired the coordinate radius: "same
+        place" is now judged on the screen, the only evidence the next
+        game will also supply. A viewless arrival binds but can never
+        corroborate.
 
         L-64 -- LANGUAGE MAY PROPOSE PROGRESS; IT CANNOT CERTIFY IT.
-        `first_arrival` (the milestone the reward loop pays) now needs
-        the same name confirmed `confirm` times within `radius` of each
+        `first_arrival` (the milestone the reward loop pays) needs the
+        same name confirmed `confirm` times within `radius` of each
         other IN ONE SCENE. At HEAD 96fc95c a single utterance paid, and
         all six payments of run4 fired outdoors on a token match, 659
         seconds before the agent first entered the castle, while
         reported_step reached 9 ("Collect the Star") with 0 stars.
         Repetition at one place is the cheapest evidence that a name
-        describes somewhere the agent actually keeps arriving.
+        describes somewhere the agent actually keeps arriving. A view
+        match under-counts across poses (L-2) and that errs SAFE: a
+        milestone under-paid is a milestone, over-paid was the disease.
         """
 
         arrival_tokens = _tokens(name)
@@ -123,10 +130,11 @@ class Mission:
                 best, best_overlap = step, overlap
         if best is None:
             return None
-        here = [float(v) for v in position]
+        here = ([round(float(v), 4) for v in view]
+                if view is not None else None)
         best["bindings"].append({
             "name": str(name)[:60],
-            "position": here,
+            "view": here,
             "scene": [int(v) for v in scene],
             "bank_index": int(bank_index),
         })
@@ -142,8 +150,11 @@ class Mission:
                 continue
             if not (arrival_tokens & _tokens(entry["name"])):
                 continue
+            other = entry.get("view")
+            if here is None or other is None:
+                continue
             gap = sum((float(a) - float(b)) ** 2
-                      for a, b in zip(entry["position"], here)) ** 0.5
+                      for a, b in zip(other, here)) ** 0.5
             if gap <= float(radius):
                 confirmations += 1
         # The milestone is once per NAMED PLACE ever (the paid registry
@@ -186,15 +197,16 @@ class Mission:
                 return step
         return self.steps[0]
 
-    def current_positions(self) -> list:
-        """The current step's bound positions (newest first) — the
-        concentration targets for leg starts (L-43)."""
+    def current_views(self) -> list:
+        """The current step's bound VIEWS (newest first) — the
+        concentration targets for leg starts (L-43), in the pixel state
+        space (L-79)."""
 
         step = self.current_step()
         if step is None:
             return []
-        return [binding["position"] for binding in
-                reversed(step["bindings"])]
+        return [binding["view"] for binding in reversed(step["bindings"])
+                if binding.get("view") is not None]
 
     def current_tokens(self) -> set:
         step = self.current_step()

@@ -1,42 +1,43 @@
-"""Practice rings and targets, both minted from the agent's own play.
+"""Practice rings and goals, both minted from the agent's own play.
 
-Architecture v3 §7. A ring is a bag of savestates the agent itself
-reached; a target is a state the agent itself stood in. Neither is ever
-hand-typed -- rule 3 -- and every entry records the provenance that
-made it eligible, so a run's curriculum is auditable back to experience.
+Architecture v3 §7, rebuilt under L-79 (2026-08-22). A ring is a bag of
+savestates the agent itself reached; a goal is a place it can be SENT.
+Neither is ever hand-typed -- rule 3 -- and every entry records the
+provenance that made it eligible, so a run's curriculum is auditable
+back to experience.
 
-Minting triggers (all adapter-independent, computed on the abstract
-state vector):
-  novel      the coarse novelty cell has not been seen before
-  frontier   a new furthest point from where this episode started
-  approach   a new CLOSEST approach to whatever this run is chasing --
-             the reverse curriculum's ratchet. Practising a long
-             traverse is hopeless if every episode has to start at the
-             beginning of it; minting the best approach so far turns the
-             ring into a ladder, and the Director's `sample_near` draw
-             then starts most episodes on the top rung. Because an
-             approach must beat the record by at least one novelty cell,
-             the number of approach mints over a whole run is bounded by
-             (initial distance / cell), which is why this trigger can
-             safely jump the rate limit that protects the fleet.
+WHAT CHANGED AND WHY. The minting triggers used to be computed on
+telemetry coordinates: floor(position/cell) novelty cells, an
+episode-origin displacement ratchet, and a closest-approach ratchet in
+world units. The next game will not supply coordinates (L-79), so:
+
+  * NOVELTY now keys on the PLACE identity the caller supplies — the
+    place graph's tolerant view cluster ((scene..., place_id),
+    rl.view.PlaceIndex; L-52: every place-recall is tolerant). The
+    trigger is the same "first sighting mints"; only the key changed.
+  * NEW SCENE is unchanged — a scene id is an event the screen also
+    announces (the fade), carried by the harness as scaffolding.
+  * The APPROACH and DISPLACEMENT ratchets are RETIRED, not ported:
+    both ranked states by coordinate distance, and their view-space
+    translation would rank by pose (L-2) — a camera turn would beat a
+    stride. When the reachability metric (rl.reach) has measured live
+    behavior behind it, a temporal-distance approach ratchet can be
+    rebuilt on it; nothing new may be built on coordinates meanwhile.
 
 Savestate payloads are large (~6.6 MB each on SM64), so rings are small
 and rate-limited, and they persist to runs/ between sessions -- practice
 that compounds is the whole point of the layer.
 
-The same idea, once more, for GOALS. A savestate is a place the agent can
-be PUT BACK; a goal (rl.goals) is a place it can be SENT. Both are mined
-from the agent's own play by the same generic triggers on the same
-abstract state vector, and neither is ever a coordinate somebody typed.
-`GoalMinter` at the bottom of this file is the goal half; it costs an
-image instead of a savestate, so it is bounded by geometry rather than by
-a clock -- see its own header for why that is the right bound.
+Goals cost an image instead of a savestate, so the GoalMinter's bound is
+GEOMETRIC in VIEW space, not temporal: a new goal must sit at least
+`min_separation_tau` of view distance from every goal already banked in
+the same scene, which caps the queue at the number of visually
+separated places the agent has actually stood in.
 """
 
 from __future__ import annotations
 
 import json
-import math
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
@@ -45,23 +46,25 @@ import numpy as np
 
 from rl.adapter import GameState
 from rl.goals import Goal, GoalBank
-from rl.reward import Target, distance
+from rl.view import VIEW_DIM, as_deck, deck_distance
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class RingEntry:
-    """One savestate plus the abstract state it was captured in."""
+    """One savestate plus the state evidence it was captured in.
+
+    `view`/`deck` are the pixel state (what the curriculum may measure
+    with); `position` is telemetry riding as record metadata (L-41).
+    """
 
     payload: bytes
-    position: tuple[float, ...]
     scene: tuple[int, ...]
     counters: tuple[int, ...]
     source: str
     minted_at: int
-
-    def as_target(self) -> Target:
-        return Target(position=self.position, scene=self.scene,
-                      source=self.source)
+    view: object = None            # np.float32[VIEW_DIM] | None
+    deck: object = None            # np.float32[K, VIEW_DIM] | None
+    position: tuple[float, ...] = ()
 
     def meta(self) -> dict:
         return {
@@ -103,15 +106,10 @@ class SavestateRing:
         330-minute arm: a 192-entry ring seeded with 64 replayed states
         inside the deepest logged scene took 417 mints over the run, and
         **ZERO of the 64 survived**. The ring ended 164 entries in the
-        shallow scene against 28 in the deep one, and the run spent 525
-        of its 812 scene entries in the shallow one -- so the replayed
-        start states, which were the entire point of putting them there,
-        were diluted out of the curriculum by about the third hour.
-
-        This is the same defect as the goal bank's FIFO, which was fixed
-        the same day; the ring was missed because `deque(maxlen=...)`
-        evicts silently and there was no counter that would have shown
-        it. `ring_scenes()` is now that counter.
+        shallow scene against 28 in the deep one -- the replayed start
+        states were diluted out of the curriculum by about the third
+        hour. Same defect as the goal bank's FIFO; `ring_scenes()` is
+        the counter it hid behind.
         """
 
         if len(self.entries) >= self.capacity:
@@ -147,38 +145,6 @@ class SavestateRing:
             return None
         return self.entries[int(rng.integers(0, len(self.entries)))]
 
-    def sample_near(self, position: tuple[float, ...], scene: tuple[int, ...],
-                    limit: int, rng: np.random.Generator) \
-            -> RingEntry | None:
-        """Draw a start state from the `limit` entries nearest a target.
-
-        The reverse curriculum: practising a move is only cheap if the
-        episode starts near where the move happens. Which target that is
-        comes from the nominator (rl.bridge), so this stays generic --
-        it is "start close to whatever we are practising", nothing more.
-        """
-
-        rows = [entry for entry in self.entries
-                if entry.scene == tuple(scene)
-                and len(entry.position) == len(position)]
-        if not rows:
-            return None
-        rows.sort(key=lambda entry: distance(entry.position, position))
-        near = rows[:max(1, int(limit))]
-        return near[int(rng.integers(0, len(near)))]
-
-    def furthest_from(self, origin: tuple[float, ...]) -> RingEntry | None:
-        """The entry deepest into the state space -- a frontier target."""
-
-        best, best_distance = None, -1.0
-        for entry in self.entries:
-            if len(entry.position) != len(origin):
-                continue
-            d = distance(entry.position, origin)
-            if d > best_distance:
-                best, best_distance = entry, d
-        return best
-
     # -- persistence ---------------------------------------------------
     def save(self, directory: Path) -> int:
         directory = Path(directory)
@@ -186,9 +152,23 @@ class SavestateRing:
         for stale in directory.glob("entry-*.state"):
             stale.unlink()
         index = []
+        views = np.zeros((len(self.entries), VIEW_DIM), dtype=np.float32)
+        has_view = np.zeros(len(self.entries), dtype=bool)
+        decks: list[np.ndarray] = []
         for slot, entry in enumerate(self.entries):
             (directory / f"entry-{slot:03d}.state").write_bytes(entry.payload)
             index.append(entry.meta())
+            if entry.view is not None:
+                views[slot] = np.asarray(entry.view, dtype=np.float32)
+                has_view[slot] = True
+            decks.append(as_deck(entry.deck) if entry.deck is not None
+                         else np.zeros((0, VIEW_DIM), dtype=np.float32))
+        deck_lens = np.asarray([d.shape[0] for d in decks], dtype=np.int64)
+        deck_rows = (np.concatenate(decks, axis=0) if decks
+                     else np.zeros((0, VIEW_DIM), dtype=np.float32))
+        np.savez_compressed(directory / "views.npz", views=views,
+                            has_view=has_view, deck_rows=deck_rows,
+                            deck_lens=deck_lens)
         (directory / "index.json").write_text(
             json.dumps({"ring_id": self.ring_id, "minted": self.minted,
                         "entries": index}, indent=1), encoding="ascii")
@@ -202,92 +182,80 @@ class SavestateRing:
         if not index_path.exists():
             return None
         index = json.loads(index_path.read_text(encoding="ascii"))
+        views = has_view = deck_rows = deck_lens = None
+        views_path = directory / "views.npz"
+        if views_path.exists():
+            blob = np.load(views_path)
+            views = blob["views"]
+            has_view = blob["has_view"]
+            deck_rows = blob["deck_rows"]
+            deck_lens = blob["deck_lens"]
         ring = cls(index.get("ring_id", directory.name), capacity,
                    protect_given=protect_given)
+        offset = 0
         for slot, meta in enumerate(index.get("entries", [])):
             path = directory / f"entry-{slot:03d}.state"
+            length = int(deck_lens[slot]) if deck_lens is not None else 0
+            deck = (np.asarray(deck_rows[offset:offset + length],
+                               dtype=np.float32) if length else None)
+            offset += length
             if not path.exists():
                 continue
             ring.entries.append(RingEntry(
                 payload=path.read_bytes(),
-                position=tuple(float(v) for v in meta["position"]),
                 scene=tuple(int(v) for v in meta["scene"]),
                 counters=tuple(int(v) for v in meta["counters"]),
                 source=str(meta["source"]),
                 minted_at=int(meta["minted_at"]),
+                view=(np.asarray(views[slot], dtype=np.float32)
+                      if has_view is not None and bool(has_view[slot])
+                      else None),
+                deck=deck,
+                position=tuple(float(v) for v in meta.get("position", [])),
             ))
         ring.minted = int(index.get("minted", len(ring.entries)))
         return ring
 
 
 class RingMinter:
-    """Decides WHEN a state is worth a savestate. Rate limited."""
+    """Decides WHEN a state is worth a savestate. Rate limited.
 
-    def __init__(self, cell: float, every_ticks: int,
-                 novel_only: bool = True,
+    Triggers (the caller supplies the visual place key; nothing here
+    reads a coordinate):
+      new_scene  a scene the agent has never stood in — the rarest event
+                 and the only start state from which the NEXT scene is
+                 reachable. Jumps the rate limit; nothing else does.
+      novel      the place key has not been seen before (L-52 tolerant
+                 identity via rl.view.PlaceIndex, keyed by the caller).
+    """
+
+    def __init__(self, cell: float | None = None,
+                 every_ticks: int = 400, novel_only: bool = True,
                  approach_every_ticks: int | None = None) -> None:
-        self.cell = float(cell)
+        # `cell` and `approach_every_ticks` accepted and ignored for one
+        # transition: the coordinate grid and the approach ratchet they
+        # configured are gone (L-79; see the module header). `novel_only`
+        # is likewise INERT now: its False branch admitted the retired
+        # displacement-frontier trigger, so with that gone, novel places
+        # are the only rate-limited trigger either way.
+        del cell, approach_every_ticks
         self.every_ticks = int(every_ticks)
         self.novel_only = bool(novel_only)
-        # An approach record is rare by construction but the FIRST few
-        # are not, so the ratchet keeps its own, much shorter, floor
-        # rather than none at all.
-        self.approach_every_ticks = int(
-            approach_every_ticks if approach_every_ticks is not None
-            else max(1, self.every_ticks // 8))
         self.seen: set[tuple] = set()
         self.scenes: set[tuple] = set()
         self.last_mint_tick = -10 ** 9
-        self.last_approach_tick = -10 ** 9
-        self.episode_origin: dict[int, tuple[float, ...]] = {}
-        self.episode_best: dict[int, float] = {}
-        # target label -> the closest any episode has ever got to it.
-        # `best_approach` is the INSTRUMENT: updated for every known
-        # target on every played decision, whatever the episode is
-        # chasing. `minted_approach` is the RATCHET: the record the
-        # savestate ladder has actually captured, which only moves when a
-        # state is minted.
-        self.best_approach: dict[str, float] = {}
-        self.minted_approach: dict[str, float] = {}
 
     def begin_episode(self, env_index: int, state: GameState) -> None:
-        if state.valid:
-            self.episode_origin[env_index] = state.position
-        else:
-            self.episode_origin.pop(env_index, None)
-        self.episode_best[env_index] = 0.0
+        """Kept for call-site stability; the displacement ratchet that
+        consumed the leg origin is retired (module header)."""
 
-    def cell_key(self, state: GameState) -> tuple:
-        return (state.scene,) + tuple(
-            int(math.floor(v / self.cell)) for v in state.position)
-
-    def watch(self, state: GameState, targets) -> None:
-        """Record the closest approach to `targets`, minting nothing.
-
-        THE INSTRUMENT MUST NOT DEPEND ON THE CURRICULUM. `best_approach`
-        used to be updated only for the target an episode was chasing, so
-        when the Director stopped scheduling that target the trace froze
-        -- and reported the agent stuck at 5941 units through five hours
-        in which it actually reached 1783 (measured 2026-08-12). A
-        progress number that goes blank when the mechanism is switched
-        off is worse than no number: it reads as a flat line.
-        """
-
-        if not state.valid or not state.in_world:
-            return
-        for target in targets:
-            if target is None or tuple(state.scene) != tuple(target.scene):
-                continue
-            if len(state.position) != len(target.position):
-                continue
-            reach = distance(state.position, target.position)
-            if reach < self.best_approach.get(target.source, float("inf")):
-                self.best_approach[target.source] = reach
+        del env_index, state
 
     def consider(self, env_index: int, state: GameState, tick: int,
-                 target: Target | None = None) -> str | None:
+                 place_key=None) -> str | None:
         """-> a provenance string when this state should be captured."""
 
+        del env_index
         if not state.valid or not state.in_world or state.frozen:
             return None
         # BOOKKEEPING FIRST, always. Every early return below used to be
@@ -295,68 +263,22 @@ class RingMinter:
         # later decision in the same scene look like a first visit.
         new_scene = state.scene not in self.scenes
         self.scenes.add(state.scene)
-        key = self.cell_key(state)
-        novel = key not in self.seen
-        self.seen.add(key)
-        # A scene the agent has never stood in is the rarest thing that
-        # can happen and the only start state from which the NEXT scene
-        # is reachable. It jumps the rate limit; nothing else does.
+        novel = False
+        if place_key is not None:
+            key = tuple(place_key)
+            novel = key not in self.seen
+            self.seen.add(key)
         if new_scene:
             self.last_mint_tick = tick
-            self.episode_best[env_index] = 0.0
             return "new_scene"
-        # The reverse curriculum's ratchet, checked before the novelty
-        # rate limit because a record approach is worth more than any
-        # novel cell and is bounded in number by its own margin rule.
-        if (target is not None and tuple(state.scene) == tuple(target.scene)
-                and len(state.position) == len(target.position)):
-            reach = distance(state.position, target.position)
-            record = self.minted_approach.get(target.source, float("inf"))
-            if reach < record - self.cell and (
-                    tick - self.last_approach_tick
-                    >= self.approach_every_ticks):
-                # The record is only consumed when the state is actually
-                # captured; a rate-limited record stands so the next
-                # decision can still mint it.
-                self.minted_approach[target.source] = reach
-                self.last_approach_tick = tick
-                self.last_mint_tick = tick
-                return "approach"
-        origin = self.episode_origin.get(env_index)
-        frontier = False
-        if origin is not None and len(origin) == len(state.position):
-            reach = distance(state.position, origin)
-            if reach > self.episode_best.get(env_index, 0.0) + self.cell:
-                self.episode_best[env_index] = reach
-                frontier = True
-        eligible = novel if self.novel_only else (novel or frontier)
-        if not eligible:
+        if not novel:
             return None
         # A SAVEB stalls the whole fleet, so the limit is global, and a
         # skipped candidate is simply not minted.
         if tick - self.last_mint_tick < self.every_ticks:
             return None
         self.last_mint_tick = tick
-        if novel and frontier:
-            return "novel+frontier"
-        return "novel" if novel else "frontier"
-
-
-def frontier_target(ring: SavestateRing, anchor: tuple[float, ...] | None) \
-        -> Target | None:
-    """Propose the deepest state in a ring as a reach target.
-
-    Provenance is the ring entry's own: this is a place the agent stood.
-    """
-
-    if anchor is None or not len(ring):
-        return None
-    entry = ring.furthest_from(anchor)
-    if entry is None:
-        return None
-    return Target(position=entry.position, scene=entry.scene,
-                  source=f"ring:{ring.ring_id}:{entry.source}"
-                         f"@{entry.minted_at}")
+        return "novel"
 
 
 # ---------------------------------------------------------------------------
@@ -366,152 +288,95 @@ class GoalMinter:
     """Decides WHEN a state the agent is standing in is worth a GOAL.
 
     Same provenance rule as everything above -- the agent's own play,
-    never a typed coordinate (rule 3) -- and a deliberately different
-    trigger policy, because the two costs are nothing alike.
+    never a typed coordinate (rule 3). RingMinter is rate limited in
+    TIME (a savestate stalls the fleet); a goal is one obs_size image,
+    so the bound here is GEOMETRIC in view space: a new goal must sit at
+    least `min_separation_tau` from every goal already banked IN THE
+    SAME SCENE (separation across scenes says nothing — two scenes are
+    not two views of one frame — so a goal in a scene that has none yet
+    is always admitted).
 
-    RingMinter is rate limited in TIME: a savestate is ~6.6 MB and a
-    SAVEB stalls the whole fleet, so it mints at most one per
-    `ring_mint_every_ticks` decisions and a skipped candidate is simply
-    lost. A goal is one obs_size image -- already downscaled, already in
-    the batch, 27 KB at 96x96 -- so time is not the scarce thing here.
-    REDUNDANCY is. A 512-slot bank holding 512 views of one spot is a
-    queue with one entry in it, and the Director would fund the same
-    episode over and over. So the bound is GEOMETRIC, not temporal: a new
-    goal must sit at least `goal_min_separation` from every goal already
-    banked IN THE SAME SCENE, which caps the queue at the number of
-    separated places the agent has actually stood in. That is the same
-    shape of argument that bounds the approach ratchet above -- a margin
-    rule, not a clock -- and it is why this class takes no every_ticks.
-
-    Separation is measured within a scene only. Two scenes are not two
-    views of one coordinate frame, so a cross-scene distance is not a
-    statement about duplication; a goal in a scene that has none yet is
-    always admitted, which stops a newly discovered room from inheriting
-    the saturation of the room behind it.
-
-    Triggers, in the order they are tested, all computed on the abstract
-    state vector, none of them knowing a game:
-
-      frontier  a new closest approach to something the run already knows
-                -- a portal, a rung, another goal. The deepest the agent
-                has ever pushed toward a named place is the best evidence
-                it owns about where "onward" is. Bounded by its own
-                margin: a record must beat the previous one by a whole
-                novelty cell, so the number of frontier goals per target
-                is at most (initial distance / cell).
+    Triggers, all on the caller-supplied place key, none knowing a game:
       ring      the decision a savestate was just minted on. A start
                 state and a goal are two halves of one reverse
-                curriculum -- where an episode may BEGIN and where it may
-                be SENT -- and a state worth 6.6 MB is worth 27 KB.
-      novelty   a coarse novelty cell the agent has hardly visited. This
-                is the COLD-START trigger and the only one that needs
-                nothing to exist first: on a fresh game, with an empty
-                bank, an empty portal memory and no targets at all, the
-                first in-world decision with a frame mints goal 0.
-
-    The bank is held rather than handed back a goal to file, because the
-    separation rule is a statement about the bank as it stands: a minter
-    that proposed and let somebody else file would answer the question
-    against a bank one mint out of date, and near-duplicates would enter
-    in pairs.
+                curriculum, and a state worth 6.6 MB is worth 27 KB.
+      novelty   a place the agent has hardly visited. The COLD-START
+                trigger: on a fresh game, with an empty bank and no
+                targets at all, the first in-world decision with a
+                frame mints goal 0.
+    (The coordinate closest-approach "frontier" trigger is retired with
+    the ratchets; see the module header.)
     """
 
-    __slots__ = ("bank", "cell", "min_separation", "novelty_visits",
-                 "visits", "best", "considered", "minted", "by_source",
+    __slots__ = ("bank", "min_separation_tau", "novelty_visits",
+                 "visits", "considered", "minted", "by_source",
                  "rejected_separation", "rejected_frame")
 
-    def __init__(self, bank: GoalBank, cell: float, min_separation: float,
+    def __init__(self, bank: GoalBank, cell: float | None = None,
+                 min_separation: float | None = None,
+                 min_separation_tau: float = 1.8,
                  novelty_visits: int = 1) -> None:
-        if not (cell > 0):
-            raise ValueError("goal novelty cell size must be positive")
+        # `cell`/`min_separation` (world units) accepted and ignored for
+        # one transition (L-79).
+        del cell, min_separation
         self.bank = bank
-        self.cell = float(cell)
-        self.min_separation = float(min_separation)
-        # "Hardly visited" in cell entries. 1 = the cell's first sighting.
+        self.min_separation_tau = float(min_separation_tau)
+        # "Hardly visited" in place visits. 1 = the place's first sighting.
         self.novelty_visits = int(novelty_visits)
         self.visits: dict[tuple, int] = {}
-        # target source -> the closest this minter has ever seen. Its own
-        # record, not RingMinter's: the two ratchets mint different things
-        # under different rules and sharing one would couple them.
-        self.best: dict[str, float] = {}
         self.considered = 0
         self.minted = 0
         self.by_source: dict[str, int] = {}
         self.rejected_separation = 0
         self.rejected_frame = 0
 
-    def cell_key(self, state: GameState) -> tuple:
-        return (state.scene,) + tuple(
-            int(math.floor(v / self.cell)) for v in state.position)
+    def separated(self, view, scene) -> bool:
+        """Is this view far enough from every banked goal in the scene?"""
 
-    def separated(self, position: tuple[float, ...], scene) -> bool:
-        """Is this far enough from every banked goal in the same scene?"""
-
+        if view is None:
+            return False
         scene = tuple(int(v) for v in scene)
         for goal in self.bank.goals:
             if tuple(goal.scene) != scene:
                 continue
-            if len(goal.position) != len(position):
-                continue
-            if distance(goal.position, position) < self.min_separation:
+            if deck_distance(view, goal.deck) < self.min_separation_tau:
                 return False
         return True
 
-    def consider(self, state: GameState, targets=(),
+    def consider(self, state: GameState, place_key=None,
                  ring_provenance: str | None = None) -> str | None:
         """-> a provenance string when this state is worth a goal.
 
-        Pure decision plus bookkeeping; mints nothing. `targets` is
-        whatever the run already knows about (rungs, portals, banked
-        goals as targets) -- the frontier trigger measures against all of
-        them, never only the one being practised, for the reason written
-        over RingMinter.watch.
+        Pure decision plus bookkeeping; mints nothing.
         """
 
         if not state.valid or not state.in_world or state.frozen:
             return None
         # BOOKKEEPING FIRST, always. This file has already paid once for
-        # an early return that skipped it (see RingMinter.consider).
+        # an early return that skipped it.
         self.considered += 1
-        key = self.cell_key(state)
-        visits = self.visits.get(key, 0) + 1
-        self.visits[key] = visits
-        record = False
-        for target in targets or ():
-            if target is None or tuple(state.scene) != tuple(target.scene):
-                continue
-            if len(state.position) != len(target.position):
-                continue
-            reach = distance(state.position, target.position)
-            previous = self.best.get(target.source)
-            if previous is None:
-                # First sighting of this target SEEDS the record. It is
-                # not a new closest approach -- there is nothing yet for
-                # it to be closer than -- and calling it one would label
-                # the first decision after every nomination "frontier".
-                self.best[target.source] = reach
-            elif reach < previous - self.cell:
-                self.best[target.source] = reach
-                record = True
-        if record:
-            return "frontier"
+        visits = None
+        if place_key is not None:
+            key = tuple(place_key)
+            visits = self.visits.get(key, 0) + 1
+            self.visits[key] = visits
         if ring_provenance:
             return "ring"
-        if visits <= self.novelty_visits:
+        if visits is not None and visits <= self.novelty_visits:
             return "novelty"
         return None
 
-    def mint(self, state: GameState, frame, tick: int, targets=(),
-             ring_provenance: str | None = None) -> tuple[int, Goal] | None:
-        """Consider, then file. -> (bank index, goal) or None.
+    def mint(self, state: GameState, frame, tick: int, place_key=None,
+             ring_provenance: str | None = None,
+             deck=None) -> tuple[int, Goal] | None:
+        """Consider, then file. -> (bank REF, goal) or None.
 
-        The index is the goal_ref an episode is assigned by; it is the
-        bank's CURRENT index and the bank renumbers when it evicts, so
-        nothing may store it without a way to re-resolve it (the Director
-        re-resolves on every queue sync).
+        `deck` is the caller's recent-view evidence of this place (the
+        act path's last seconds of same-scene views); the goal's own
+        view always leads it.
         """
 
-        source = self.consider(state, targets=targets,
+        source = self.consider(state, place_key=place_key,
                                ring_provenance=ring_provenance)
         if source is None:
             return None
@@ -521,18 +386,21 @@ class GoalMinter:
             # "the agent found nothing worth a goal".
             self.rejected_frame += 1
             return None
-        if not self.separated(state.position, state.scene):
+        if state.view is None or not self.separated(state.view, state.scene):
             self.rejected_separation += 1
             return None
         goal = Goal(
             pixels=np.array(frame, dtype=np.uint8, copy=True),
-            position=tuple(float(v) for v in state.position),
             scene=tuple(int(v) for v in state.scene),
-            source=source, label=_GOAL_LABELS[source], tick=int(tick))
-        index = self.bank.add(goal)
+            source=source,
+            view=np.asarray(state.view, dtype=np.float32),
+            deck=(as_deck(deck) if deck is not None else None),
+            position=tuple(float(v) for v in state.position),
+            label=_GOAL_LABELS[source], tick=int(tick))
+        ref = self.bank.add(goal)
         self.minted += 1
         self.by_source[source] = self.by_source.get(source, 0) + 1
-        return index, goal
+        return ref, goal
 
     def _usable(self, frame) -> bool:
         if not isinstance(frame, np.ndarray) or frame.dtype != np.uint8:
@@ -546,18 +414,15 @@ class GoalMinter:
         return {
             "considered": self.considered, "minted": self.minted,
             "by_source": dict(self.by_source),
-            "banked": len(self.bank), "cells": len(self.visits),
+            "banked": len(self.bank), "places": len(self.visits),
             "rejected_separation": self.rejected_separation,
             "rejected_frame": self.rejected_frame,
-            "records": {k: round(v, 1) for k, v in self.best.items()},
         }
 
 
 # Labels ride with a goal into whatever names it later (a reasoner deck,
 # a report). They describe the EVIDENCE, never the game.
 _GOAL_LABELS = {
-    "frontier": "a place this run got closer to something it knows than "
-                "it ever had before",
     "ring": "a place this run kept a start state in",
     "novelty": "a place the agent has hardly been",
 }
@@ -568,5 +433,4 @@ __all__ = [
     "RingEntry",
     "RingMinter",
     "SavestateRing",
-    "frontier_target",
 ]

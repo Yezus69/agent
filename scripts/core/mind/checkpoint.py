@@ -68,56 +68,54 @@ def _scene_key(scene) -> str:
 
 
 def _novelty_state(novelty) -> dict:
-    """rl.reward.NoveltyCounts -> json-able (keys are ((scene), i, j, k))."""
+    """rl.reward.NoveltyCounts -> json-able.
 
-    rows = []
-    for key, count in novelty.counts.items():
-        scene, rest = key[0], key[1:]
-        rows.append([_scene_key(scene), [int(v) for v in rest], int(count)])
-    return {"cell": novelty.cell, "rows": rows}
+    Schema 2 (L-79): keys are the place graph's visual place keys —
+    flat int tuples (scene..., place_id) — not coordinate voxels.
+    """
+
+    rows = [[[int(v) for v in key], int(count)]
+            for key, count in novelty.counts.items()]
+    return {"schema": 2, "rows": rows}
 
 
 def _restore_novelty(novelty, state: dict) -> None:
     novelty.counts.clear()
-    for scene_key, rest, count in state["rows"]:
-        scene = tuple(int(v) for v in scene_key.split(",")) if scene_key else ()
-        novelty.counts[(scene,) + tuple(rest)] = int(count)
+    if int(state.get("schema", 1)) != 2:
+        # Schema-1 rows were coordinate voxels; under visual place
+        # identity they name nothing. Old checkpoints are schema-gated
+        # out before this matters; an empty count table is the honest
+        # restore for anything that slips through.
+        return
+    for key, count in state["rows"]:
+        novelty.counts[tuple(int(v) for v in key)] = int(count)
 
 
 def _minters_state(goal_minter, ring_minter) -> dict:
     """THE TWO EXPLORATION RATCHETS (2026-08-21).
 
     Both minters carry the only record of WHERE THE AGENT HAS ALREADY
-    LOOKED -- the ring minter's seen-cells and per-target closest
-    approaches, the goal minter's visit counts and approach records --
-    and neither was in the checkpoint. A resumed lineage therefore
-    restored its map and its bank and then re-minted places it already
-    knew, which is not continual learning; it is a fresh run wearing an
-    old coat.
+    LOOKED -- the ring minter's seen-places and the goal minter's visit
+    counts -- and neither used to be in the checkpoint. A resumed
+    lineage therefore restored its map and its bank and then re-minted
+    places it already knew, which is not continual learning; it is a
+    fresh run wearing an old coat.
+
+    Schema 2 (L-79): keys are visual place keys (flat int tuples); the
+    coordinate approach records are retired with their ratchets.
     """
 
-    def _cells(counts) -> list:
-        return [[_scene_key(key[0]), [int(v) for v in key[1:]], int(value)]
-                for key, value in counts.items()]
-
-    out = {"schema": 1}
+    out = {"schema": 2}
     if ring_minter is not None:
         out["ring"] = {
-            "seen": [[_scene_key(k[0]), [int(v) for v in k[1:]]]
-                     for k in ring_minter.seen],
-            "scenes": [_scene_key(s) for s in ring_minter.scenes],
-            "best_approach": {str(k): float(v)
-                              for k, v in ring_minter.best_approach.items()},
-            "minted_approach": {
-                str(k): float(v)
-                for k, v in ring_minter.minted_approach.items()},
+            "seen": [[int(v) for v in k] for k in sorted(ring_minter.seen)],
+            "scenes": [_scene_key(s) for s in sorted(ring_minter.scenes)],
             "last_mint_tick": int(ring_minter.last_mint_tick),
-            "last_approach_tick": int(ring_minter.last_approach_tick),
         }
     if goal_minter is not None:
         out["goal"] = {
-            "visits": _cells(goal_minter.visits),
-            "best": {str(k): float(v) for k, v in goal_minter.best.items()},
+            "visits": [[[int(v) for v in key], int(count)]
+                       for key, count in sorted(goal_minter.visits.items())],
             "considered": int(goal_minter.considered),
             "minted": int(goal_minter.minted),
             "by_source": {str(k): int(v)
@@ -127,31 +125,20 @@ def _minters_state(goal_minter, ring_minter) -> dict:
 
 
 def _restore_minters(goal_minter, ring_minter, state: dict) -> None:
-    def _key(scene_key, rest) -> tuple:
-        scene = tuple(int(v) for v in scene_key.split(",")) if scene_key \
-            else ()
-        return (scene,) + tuple(int(v) for v in rest)
-
+    if int(state.get("schema", 1)) != 2:
+        return          # coordinate-keyed ratchets name nothing now
     ring = state.get("ring") or {}
     if ring_minter is not None and ring:
-        ring_minter.seen = {_key(s, rest) for s, rest in ring.get("seen", [])}
+        ring_minter.seen = {tuple(int(v) for v in k)
+                            for k in ring.get("seen", [])}
         ring_minter.scenes = {
             tuple(int(v) for v in s.split(",")) if s else ()
             for s in ring.get("scenes", [])}
-        ring_minter.best_approach = {
-            str(k): float(v) for k, v in (ring.get("best_approach") or {}).items()}
-        ring_minter.minted_approach = {
-            str(k): float(v)
-            for k, v in (ring.get("minted_approach") or {}).items()}
         ring_minter.last_mint_tick = int(ring.get("last_mint_tick", -10 ** 9))
-        ring_minter.last_approach_tick = int(
-            ring.get("last_approach_tick", -10 ** 9))
     goal = state.get("goal") or {}
     if goal_minter is not None and goal:
-        goal_minter.visits = {_key(s, rest): int(c)
-                              for s, rest, c in goal.get("visits", [])}
-        goal_minter.best = {str(k): float(v)
-                            for k, v in (goal.get("best") or {}).items()}
+        goal_minter.visits = {tuple(int(v) for v in key): int(c)
+                              for key, c in goal.get("visits", [])}
         goal_minter.considered = int(goal.get("considered", 0))
         goal_minter.minted = int(goal.get("minted", 0))
         goal_minter.by_source = {str(k): int(v)
@@ -175,7 +162,7 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
                     opt_critic, graph, bank, ring, director, replay,
                     novelty, scenes, rng: np.random.Generator,
                     counters: dict, boot_anchors: dict[int, bytes],
-                    goal_minter=None, ring_minter=None,
+                    goal_minter=None, ring_minter=None, metric=None,
                     native_identity: dict | None = None,
                     keep: int = 3, log=print,
                     extra_files: dict | None = None) -> Path:
@@ -202,6 +189,10 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
     bank.save(target / "goals")
     ring.save(target / "ring")
     director.save(target / "director")
+    if metric is not None:
+        # The reach metric (rl.reach) is agent state like everything
+        # else: net, optimizer, scene vocab, update count.
+        (target / "reach.pt").write_bytes(metric.state_blob())
     replay.flush()
 
     anchors = target / "anchors"
@@ -251,7 +242,7 @@ def latest_checkpoint(out: Path) -> Path | None:
 def load_checkpoint(target: Path, *, wm, ac, opt_wm, opt_actor, opt_critic,
                     graph, bank_loader, ring_loader, director, replay,
                     novelty, scenes, rng: np.random.Generator,
-                    device, goal_minter=None, ring_minter=None,
+                    device, goal_minter=None, ring_minter=None, metric=None,
                     replay_dir=None, log=print) -> dict:
     """Restore everything in place; returns {counters, boot_anchors, ...}.
 
@@ -279,6 +270,8 @@ def load_checkpoint(target: Path, *, wm, ac, opt_wm, opt_actor, opt_critic,
     _restore_novelty(novelty, state["novelty"])
     _restore_scenes(scenes, state["scenes"])
     _restore_minters(goal_minter, ring_minter, state.get("minters") or {})
+    if metric is not None and (target / "reach.pt").exists():
+        metric.load_blob((target / "reach.pt").read_bytes())
     graph.load(target / "graph")
     bank = bank_loader(target / "goals")
     ring = ring_loader(target / "ring")

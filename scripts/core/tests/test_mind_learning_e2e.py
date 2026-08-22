@@ -71,7 +71,8 @@ def tiny_cfg(**overrides) -> MindConfig:
         replay_capacity=24_000, protected_capacity=4_000,
         checkpoint_every_ticks=10 ** 9, log_every_ticks=400,
         ring_mint_every_ticks=300,
-        memory_cell=200.0, reward_novelty_cell=200.0,
+        # view-space taus ride at their calibrated defaults (L-79): the
+        # mock's 64px pipeline is exactly what they were measured on
         goal_hold_ticks=100, frontier_top=8,
     )
     base.update(overrides)
@@ -136,10 +137,16 @@ def test_lineage_outlives_its_out_dir() -> None:
             "refs": list(a.s.bank.refs),
             "seen": len(a.s.ring_minter.seen),
             "visits": len(a.s.goal_minter.visits),
+            "reach_updates": a.s.metric.updates,
+            "ring_views": [None if e.view is None
+                           else np.asarray(e.view).tolist()
+                           for e in a.s.ring.entries],
         }
         a.instruments.close()
         assert before["nodes"] > 0 and before["replay"] > 0
         assert before["seen"] > 0 and before["visits"] > 0
+        assert before["reach_updates"] > 0, \
+            "the reach metric never trained in 400 steps"
 
         second = Path(tmp) / "run-b"
         second.mkdir()
@@ -163,6 +170,17 @@ def test_lineage_outlives_its_out_dir() -> None:
                 "the ring ratchet restarted from zero (L-65)"
             assert len(b.s.goal_minter.visits) == before["visits"], \
                 "the goal ratchet restarted from zero (L-65)"
+            # The reach metric is agent state like everything else: the
+            # ruler must not forget its own training age (L-65's rule,
+            # reach edition), and ring entries keep their VIEWS — the
+            # deck evidence the curriculum measures with.
+            assert b.s.metric.updates == before["reach_updates"], \
+                "the reach metric's training age was forgotten on adopt"
+            adopted_views = [None if e.view is None
+                             else np.asarray(e.view).tolist()
+                             for e in b.s.ring.entries]
+            assert adopted_views == before["ring_views"], \
+                "ring entry views did not survive the checkpoint"
             # and it writes its own shards from here: a fresh out-dir
             b.s.replay.flush()
             assert (second / "replay" / "manifest.json").exists()

@@ -97,6 +97,16 @@ def main(argv: list[str]) -> int:
     except (RuntimeError, TypeError, ValueError):
         config_fields["device"] = "auto"
     config_fields.update(overrides)
+    # Config keys retired by a schema change (e.g. the L-79 rebuild's
+    # coordinate radii) must not crash the loader before the schema gate
+    # can explain the real incompatibility.
+    known = set(MindConfig.__dataclass_fields__)
+    retired = sorted(k for k in config_fields if k not in known)
+    if retired:
+        print(f"run_eval: dropping retired config keys {retired}",
+              flush=True)
+        config_fields = {k: v for k, v in config_fields.items()
+                         if k in known}
     cfg = MindConfig(**config_fields)
     envs = args.envs if args.envs is not None else cfg.eval_envs
     ticks = args.ticks if args.ticks is not None else cfg.eval_ticks
@@ -124,7 +134,8 @@ def main(argv: list[str]) -> int:
         bank_loader=lambda d: GoalBank.load(d, capacity=cfg.goal_bank_capacity),
         ring_loader=lambda d: SavestateRing.load(d, cfg.ring_capacity),
         director=stack.director, replay=stack.replay, novelty=stack.novelty,
-        scenes=stack.scenes, rng=stack.rng, device=device, log=log)
+        scenes=stack.scenes, rng=stack.rng, device=device,
+        metric=stack.metric, log=log)
     if result["bank"] is not None:
         stack.bank.adopt(result["bank"])
         stack.director.bank = stack.bank
@@ -176,11 +187,11 @@ def main(argv: list[str]) -> int:
             def reset_env(self, env):
                 self.inner.reset_env(env)
 
-            def begin_episode(self, env, state):
+            def begin_episode(self, env, state, frame=None):
                 self.teacher.begin_leg(
                     env, "FRESH START at the very beginning of the game "
                          "-- orient from the image and follow your plan.")
-                self.inner.begin_episode(env, state)
+                self.inner.begin_episode(env, state, frame=frame)
 
             def act(self, env, frame_raw, sample, rng=None):
                 self._ticks[env] += 1

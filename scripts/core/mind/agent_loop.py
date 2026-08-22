@@ -28,7 +28,8 @@ place — the world went on, and so does it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections import deque
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import torch
@@ -45,7 +46,12 @@ from mind.obs import (
 )
 from rl.adapter import GameState
 from rl.reward import RewardEngine, RewardSpec
+from rl.view import deck_extend, view_vec
 from sm64rl.env.actions import FactoredAction
+
+#: Recent same-scene views kept per env — the deck evidence a minted
+#: goal or savestate starts from (~2 s at 10 Hz).
+_RECENT_VIEWS = 20
 
 
 @dataclass
@@ -63,8 +69,9 @@ class StepRecord:
     truncated: bool
     reason: str
     components: dict
-    position: tuple
+    position: tuple               # telemetry, RECORD ONLY (L-79)
     scene: tuple
+    place_key: tuple | None = None  # the graph's visual place identity
     state: GameState = field(repr=False, default=None)
 
 
@@ -92,6 +99,8 @@ class MindAgent:
                                    dtype=np.uint8)
         self._prev_action: list[np.ndarray | None] = [None] * n
         self._prev_state: list[GameState | None] = [None] * n
+        self._recent_views: list[deque] = [deque(maxlen=_RECENT_VIEWS)
+                                           for _ in range(n)]
         self._pending_novelty: list[float | None] = [None] * n
         self._burst: list[tuple[int, int]] = [(0, 0)] * n   # (stick, left)
         self._rngs = [np.random.default_rng(cfg.seed * 577 + i)
@@ -113,13 +122,24 @@ class MindAgent:
             self.rssm[key][env:env + 1] = fresh[key]
         self._prev_action[env] = None
         self._prev_state[env] = None
+        self._recent_views[env].clear()
         self._pending_novelty[env] = None
         self._burst[env] = (0, 0)        # a teleport ends any launched burst
         self._is_first[env] = True
         self._pending_restart[env] = False
         self.records[env] = None
 
-    def begin_episode(self, env: int, state: GameState) -> None:
+    def begin_episode(self, env: int, state: GameState,
+                      frame: np.ndarray | None = None) -> None:
+        # The leg-start state carries its VIEW when the caller has a
+        # frame: L-58's refusal (a goal under the agent's feet is an
+        # arrival farm) is judged on it, so a viewless leg start would
+        # disarm the refusal exactly where run1 measured the farm.
+        if frame is not None and state.view is None:
+            pixels = (frame if frame.shape[:2]
+                      == (self.cfg.obs_size, self.cfg.obs_size)
+                      else downscale(frame, self.cfg.obs_size))
+            state = replace(state, view=view_vec(pixels))
         self._burst[env] = (0, 0)     # a respawn ends any launched burst
         self.graph.begin_episode(env)
         goal_ref, goal = (-1, None)
@@ -142,16 +162,27 @@ class MindAgent:
         never passes one."""
         cfg = self.cfg
         state = self.adapter.read(sample)
+        pixels = (frame_raw if frame_raw.shape[:2] ==
+                  (cfg.obs_size, cfg.obs_size)
+                  else downscale(frame_raw, cfg.obs_size))
+        # THE VIEW (L-79): the one state vector the goal/ring/graph
+        # machinery may measure with — a fixed function of the frame the
+        # policy also sees. Attached here, on the one act path, so
+        # practice and eval carry it identically.
+        if state.valid:
+            state = replace(state, view=view_vec(pixels))
         if not self.managed and self._pending_restart[env]:
             self.begin_episode(env, state)
 
         is_first = self._is_first[env]
-        pixels = (frame_raw if frame_raw.shape[:2] ==
-                  (cfg.obs_size, cfg.obs_size)
-                  else downscale(frame_raw, cfg.obs_size))
 
-        # 1. the agent's own reward sense (same engine at train and eval)
-        step = self.engines[env].step(state)
+        # 1. place identity, assigned ONCE per decision and shared by
+        # the novelty term, the map, and the minters (rl.view tolerant
+        # clustering, L-52).
+        place_key = self.graph.key(state)
+
+        # 2. the agent's own reward sense (same engine at train and eval)
+        step = self.engines[env].step(state, place_key=place_key)
         components = step.components
         died = "death" in components
         events = np.array([float(died),
@@ -160,11 +191,15 @@ class MindAgent:
                            float(is_first)], dtype=np.float32)
         assert events.shape == (EVENTS_DIM,)
 
-        # 2. memory: observe, then retrieve
+        # 3. memory: observe, then retrieve
         self.graph.observe(env, self._prev_state[env], state, died,
                            int(components.get("counter", 0.0) > 0.0),
-                           self._pending_novelty[env], self.tick)
-        memory = self.graph.features(env, state)
+                           self._pending_novelty[env], self.tick,
+                           key=place_key)
+        memory = self.graph.features(env, state, key=place_key)
+        if state.view is not None:
+            self._recent_views[env].append(
+                (tuple(state.scene), state.view))
 
         # 3. goal rotation (reached once per goal, or hold expired)
         reached = "goal" in components
@@ -275,7 +310,7 @@ class MindAgent:
             terminated=bool(step.terminated), truncated=bool(step.truncated),
             reason=step.reason, components=dict(components),
             position=tuple(state.position), scene=tuple(state.scene),
-            state=state)
+            place_key=place_key, state=state)
         self._prev_action[env] = idx
         self._prev_state[env] = state
         self._is_first[env] = False
@@ -283,6 +318,21 @@ class MindAgent:
         if not self.managed and (step.terminated or step.truncated):
             self._pending_restart[env] = True
         return action
+
+    def recent_deck(self, env: int, scene) -> np.ndarray | None:
+        """The env's last ~2 s of same-scene views, spread-filtered — the
+        deck evidence a goal or savestate minted NOW starts from (L-24:
+        one view is a pose; the recent stream is the coordinate-free
+        source of more of them)."""
+
+        scene = tuple(int(v) for v in scene)
+        deck = None
+        for held_scene, view in reversed(self._recent_views[int(env)]):
+            if held_scene != scene:
+                continue
+            deck = (view[None, :].copy() if deck is None
+                    else deck_extend(deck, view, min_gap=0.25, cap=4))
+        return deck
 
     # -- the critic prices candidate goals (the director's value_fn) -----
     def goal_values(self, env: int, goal_images: list) -> np.ndarray | None:

@@ -47,8 +47,13 @@ class MindConfig(Config):
     reward_novelty_weight: float = 0.03  # decays 1/sqrt(visits); the audit
                                          # below bounds a 1200-tick loop at
                                          # 7.2 < one goal bonus (0.05 gave 12
-                                         # and FAILED it — the audit works)
-    reward_novelty_cell: float = 200.0
+                                         # and FAILED it — the audit works).
+                                         # Counted on visual PLACE keys now
+                                         # (L-79); the laziest satisfaction
+                                         # is camera-spinning new views at
+                                         # one spot, bounded per spot by the
+                                         # finite view cells there and
+                                         # decayed 1/sqrt like everything.
     reward_clip: float = 60.0            # must exceed the counter bonus
     reward_progress_weight: float = 0.0  # no hand-picked targets in this stack
     reward_displacement_weight: float = 0.0  # the moat lesson stays learned
@@ -108,9 +113,23 @@ class MindConfig(Config):
     expl_burst_min: int = 4
     expl_burst_max: int = 16
 
-    # ---- place memory ---------------------------------------------------
-    memory_cell: float = 200.0           # voxel edge, world units
+    # ---- place memory (visual identity; taus inherited from rl.Config:
+    # place_tau, goal_*_tau — L-79) ---------------------------------------
     frontier_top: int = 16
+    # A single-tick VIEW change above this is a teleport (death tint,
+    # scene fade, savestate restore), not locomotion: it breaks the
+    # place graph's edge stream and never steers the flow EMA (L-42's
+    # rule in view units; the mock's death tint measures ~4-6, a
+    # walking step ~0.05-0.3).
+    view_teleport_delta: float = 2.5
+    # View delta per decision that reads as "full speed" in the memory
+    # features (slot 9); the mock's full sprint measures 0.37/decision.
+    view_speed_scale: float = 0.4
+    # "Same place" for mission corroboration (L-64) and leg-start
+    # concentration (L-43), in view units (1.6 ~ the old 400 units on
+    # the mock's pipeline).
+    mission_confirm_tau: float = 1.6
+    mission_near_tau: float = 1.5
 
     # ---- director --------------------------------------------------------
     goal_hold_ticks: int = 150           # 15 s before a stalled goal rotates

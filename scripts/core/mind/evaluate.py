@@ -28,8 +28,14 @@ Laws priced into this file:
     and the tick is not counted as a play decision.
   * L-26/L-29: `<out>/STOP` is honored every fleet decision; results
     are FILES (eval.json, frames, mp4), never pipes.
-  * L-52 kinship: the node/revisit metrics are voxel-keyed at
-    cfg.memory_cell, the same tolerant key the place memory uses.
+  * L-79 (2026-08-22): THE MEASUREMENT IS PART OF THE ARCHITECTURE. A
+    scoreboard built on coordinates cannot score the next game, so the
+    locomotion instrument is now PLACES — distinct tolerant view
+    clusters visited (rl.view, the same identity the place memory
+    keys on; L-52 kinship kept, in the pixel currency). The telemetry
+    displacement numbers still ride in the per-env rows as RECORD
+    cross-checks (L-41: the record may read anything) but no aggregate
+    is built on them.
 
 Per-env flow: reset-script phase (script.act until done; failed =>
 script.reset(); restarted => the whole phase restarts and the metrics
@@ -52,8 +58,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from mind.obs import downscale
 from rl.adapter import GameState
 from rl.ring2 import Ring2Sample
+from rl.view import PlaceIndex, view_vec
 from sm64rl.env.actions import FactoredAction
 
 #: The idle action: stick centered, nothing pressed. Sent during the
@@ -65,15 +73,8 @@ NEUTRAL = FactoredAction(stick_index=0, a=False, b=False, z=False,
 DISCLOSURE = "fresh-boot, sealed seeds, no savestates, no VLM"
 
 
-def _voxel_key(pos, scene, cell: float) -> tuple:
-    """The place memory's tolerant key (L-52): scene + floor(pos/cell)."""
-
-    scene_part = tuple(int(v) for v in (scene or ()))
-    return scene_part + tuple(int(math.floor(float(c) / cell)) for c in pos)
-
-
 def _env_metrics(env: int, series: list, played: int, reached: bool,
-                 restarts: int, cell: float) -> dict:
+                 restarts: int, place_keys: list) -> dict:
     """Score one env's telemetry stream under metric v3.
 
     `series` rows are per play decision; a restart marker row (pos None,
@@ -162,9 +163,10 @@ def _env_metrics(env: int, series: list, played: int, reached: bool,
     else:
         entry_disp = 0.0
 
-    keys = [_voxel_key(r["pos"], r["scene"], cell) for r in play_rows
-            if r["pos"] is not None and r["alive"]]
-    tail = keys[-500:]
+    # PLACES (L-79): distinct tolerant view clusters visited — the
+    # pixel-legal coverage number, computed in the play loop from the
+    # frames the policy itself saw.
+    tail = place_keys[-500:]
     revisit = (1.0 - len(set(tail)) / len(tail)) if tail else 0.0
 
     return {
@@ -172,15 +174,17 @@ def _env_metrics(env: int, series: list, played: int, reached: bool,
         "reached_world": bool(reached),
         "decisions": int(played),
         "restarts": int(restarts),
-        "max_displacement": round(max_disp, 1),
-        "path_length": round(path_len, 1),
+        "places": int(len(set(place_keys))),
+        "revisit_ratio": round(float(revisit), 4),
         "scenes_visited": scenes,
         "stars": stars,
         "deaths": deaths,
         "scene_entries": scene_entries,
+        # Telemetry cross-checks, RECORD ONLY (L-41/L-79): no aggregate
+        # or comparison is built on these three.
+        "max_displacement": round(max_disp, 1),
+        "path_length": round(path_len, 1),
         "first_scene_displacement": round(entry_disp, 1),
-        "nodes": int(len(set(keys))),
-        "revisit_ratio": round(float(revisit), 4),
     }
 
 
@@ -265,10 +269,15 @@ def pool_reports(reports: list, seed: int) -> dict:
                 len(scored)),
         },
         "locomotion": {
+            "places": _agg("places"),
+        },
+        # Telemetry cross-checks (record only, L-41/L-79): kept so a
+        # human can sanity-check the pixel numbers against the harness's
+        # shadow telemetry on THIS game; never a comparison column.
+        "telemetry_record": {
             "max_displacement": _agg("max_displacement"),
             "first_scene_displacement": _agg("first_scene_displacement"),
             "path_length": _agg("path_length"),
-            "nodes": _agg("nodes"),
         },
         "deaths_total": int(sum(r["deaths"] for r in scored)),
         "protocol": {
@@ -319,6 +328,12 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
     played = [0] * n
     restarts = [0] * n
     series: list[list[dict]] = [[] for _ in range(n)]
+    # PLACES (L-79): one fresh tolerant index per env, fed the same
+    # obs-size frames the policy sees. Coverage in the pixel currency.
+    place_tau = float(getattr(cfg, "place_tau", 1.0))
+    obs_size = int(getattr(cfg, "obs_size", 96))
+    place_index = [PlaceIndex(place_tau) for _ in range(n)]
+    place_keys: list[list] = [[] for _ in range(n)]
 
     film_stride = max(1, int(getattr(cfg, "film_stride", 3)))
     film_counts = [0] * n
@@ -382,7 +397,10 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
                     playing[i] = True
                     reached[i] = True
                     agent.reset_env(i)
-                    agent.begin_episode(i, states[i])
+                    # the frame rides along so the leg-start state
+                    # carries its VIEW (L-58's refusal needs it)
+                    agent.begin_episode(i, states[i],
+                                        frame=last_frame[i])
                     log(f"evaluate: e{i} in world after "
                         f"{scripts[i].ticks} reset decisions")
                 elif scripts[i].failed:
@@ -391,6 +409,14 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
             if decided[i]:
                 played[i] += 1
                 state = states[i]
+                if step.frame is not None and state.valid and state.alive:
+                    pixels = (step.frame if step.frame.shape[:2]
+                              == (obs_size, obs_size)
+                              else downscale(step.frame, obs_size))
+                    pid, _new, _d = place_index[i].assign(
+                        view_vec(pixels), state.scene)
+                    place_keys[i].append(
+                        tuple(int(v) for v in state.scene) + (int(pid),))
                 series[i].append({
                     "t": played[i],
                     "pos": ([float(v) for v in state.position]
@@ -411,25 +437,19 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
         if all(p >= ticks for p in played):
             break
 
-    cell = float(getattr(cfg, "memory_cell", 200.0))
     rows = [_env_metrics(i, series[i], played[i], reached[i], restarts[i],
-                         cell) for i in range(n)]
+                         place_keys[i]) for i in range(n)]
     scored = [r for r in rows if r["reached_world"]]
+    med_places, iqr_places = _median_iqr([r["places"] for r in scored])
     med_disp, iqr_disp = _median_iqr([r["max_displacement"] for r in scored])
     med_path, iqr_path = _median_iqr([r["path_length"] for r in scored])
-    med_nodes, iqr_nodes = _median_iqr([r["nodes"] for r in scored])
     report = {
         "module": "mind.evaluate",
         "rows": rows,
         "aggregate": {
-            "median_max_displacement": med_disp,
-            "iqr_max_displacement": iqr_disp,
-            "median_path_length": med_path,
-            "iqr_path_length": iqr_path,
-            "median_nodes": med_nodes,
-            "iqr_nodes": iqr_nodes,
+            # THE MISSION COLUMNS FIRST (L-68), then the pixel-legal
+            # locomotion instrument (L-79).
             "stars_total": int(sum(r["stars"] for r in scored)),
-            "deaths_total": int(sum(r["deaths"] for r in scored)),
             "scene_entries_total": int(sum(r["scene_entries"]
                                            for r in scored)),
             "envs_with_second_scene": int(sum(
@@ -439,9 +459,19 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
                 len(scored)),
             "scenes_total": int(sum(len(r["scenes_visited"])
                                     for r in scored)),
-            "ci90_median_max_displacement": _bootstrap_ci_median(
-                [r["max_displacement"] for r in scored],
+            "deaths_total": int(sum(r["deaths"] for r in scored)),
+            "median_places": med_places,
+            "iqr_places": iqr_places,
+            "ci90_median_places": _bootstrap_ci_median(
+                [r["places"] for r in scored],
                 np.random.default_rng(seed * 9973 + 7)),
+            # Telemetry cross-checks, record only (L-41/L-79).
+            "telemetry_record": {
+                "median_max_displacement": med_disp,
+                "iqr_max_displacement": iqr_disp,
+                "median_path_length": med_path,
+                "iqr_path_length": iqr_path,
+            },
         },
         "protocol": {
             "seed": seed,

@@ -62,7 +62,6 @@ class Config:
     reward_progress_scale: float = 500.0   # world units per reward unit
     reward_progress_weight: float = 1.0
     reward_novelty_weight: float = 0.05
-    reward_novelty_cell: float = 200.0     # world units per novelty cell
     reward_clip: float = 20.0
     # A reach task's goal: standing within this many state-space units of
     # the target counts as reaching it. This is the success bit M1 is
@@ -190,7 +189,6 @@ class Config:
     # it is the one an agent cannot satisfy by aiming.
     portals_path: str = ""              # seed memory to merge in at start
     portal_targets: bool = True         # portals supply the reach targets
-    portal_merge_radius: float = 400.0  # two observations this close are one
     # The largest step a body could take between two decisions. Used to
     # find the last CONTINUOUS telemetry sample before a scene tears
     # down, so a portal is never minted from a degenerate one.
@@ -210,13 +208,37 @@ class Config:
     hindsight_fraction: float = 0.8
     reward_goal_weight: float = 1.0
     reward_goal_bonus: float = 10.0
-    goal_reached_radius: float = 150.0
+    # THE PIXEL STATE SPACE'S TOLERANCES (L-79, 2026-08-22). The old
+    # radii were world units of telemetry position, a currency the next
+    # game will not supply; these are L2 distances over the pooled view
+    # vector (rl.view: 192-dim, /255), the ge/ line's proven place
+    # currency. Granularities, like cell sizes: calibrated per frame
+    # pipeline (the golden suite calibrates them on the mock world; the
+    # first real-game smoke must re-read them on native frames).
+    #   goal_reached_tau     arrival: current view within this of the
+    #                        goal's DECK (L-24: a deck, never one view)
+    #   goal_separation_tau  bank de-duplication AND the hindsight
+    #                        start-separation (L-58/L-70 mirror)
+    #   goal_pair_tau        frontier-node <-> banked-goal pairing
+    #   place_tau            place identity granularity (PlaceIndex
+    #                        leader clustering; L-1's tolerant match)
+    # Defaults measured on the mock world's 64px pipeline (2026-08-22:
+    # sprint step 0.37, ~100 units 0.63, ~200 units 0.99, ~400 units
+    # 1.64, saturation ~2.35, identical-state floor 0.000): tau 1.0
+    # reproduces the old 200-unit place cell, 0.9 the old 150-unit
+    # arrival radius, 1.8 the old 400-unit separation. SM64-native
+    # frames move more per pixel (free camera): the ge/ line's working
+    # value there was 1.35 — the first real smoke re-reads these.
+    goal_reached_tau: float = 0.9
+    goal_separation_tau: float = 1.8
+    goal_pair_tau: float = 2.0
+    place_tau: float = 1.0
     # DECISIONS per reward unit once the reachability metric is trained.
+    # There is no fallback ruler: until the metric is ready the goal
+    # potential is FLAT (NaN pays nothing) — events, the step cost and
+    # imagination novelty carry the cold start, and the metric trains
+    # from the first stored windows.
     goal_reach_scale: float = 60.0
-    # World units per reward unit BEFORE it is -- the Euclidean fallback,
-    # which is the portal potential exactly, so an untrained stack
-    # degrades to the previous state of the art rather than to nothing.
-    goal_fallback_scale: float = 100.0
     goal_refresh_ticks: int = 2_000     # vec-steps between queue refreshes
     # Vec-steps between goal-minting attempts. Deliberately NOT tied to
     # the experience log's cadence: that log stops at `frame_log_cap`
@@ -226,7 +248,6 @@ class Config:
     # this often, since by then it has moved. Zero disables the retry and
     # leaves such an episode unshaped to its end.
     goal_retry_ticks: int = 60
-    goal_min_separation: float = 400.0  # a new goal must differ by this much
     # THE ONE VARIED COMPONENT of the goal A/B: who picks which goal the
     # Director funds next. "novelty" is the control (the agent's own
     # least-visited experience); "reasoner" asks Gemma. Everything else in
@@ -257,15 +278,14 @@ class Config:
     claim_goal_hold_ticks: int = 0
 
     # ---- the reachability metric (rl.reach; game-agnostic) -----------
-    # d(s, g) in DECISIONS, learned from the agent's own transitions. The
-    # corpus is an ACCELERANT (reach_path), never a dependency: with no
-    # metric the goal potential falls back to Euclidean.
-    reach_path: str = ""
+    # d(view_a, view_b) in DECISIONS, learned online from the agent's
+    # own stored windows (one metric update per learner step, same
+    # sampled batch). `ready` gates consumption: below reach_ready_
+    # updates the goal potential stays flat rather than shaping on
+    # noise. The metric's horizon is the replay window (batch_length).
     reach_online: bool = True
-    reach_train_every_ticks: int = 20   # vec-steps between metric updates
-    reach_batch: int = 512
-    reach_horizon: float = 1_500.0
-    reach_capacity: int = 400_000       # transitions kept for the metric
+    reach_lr: float = 1e-3
+    reach_ready_updates: int = 200
 
     # ---- the bridge (rl.bridge, rl.field; game-agnostic) -------------
     # THE ONE VARIED COMPONENT of the with/without comparison: a

@@ -54,8 +54,10 @@ from rl.adapter import load_adapter                             # noqa: E402
 from rl.config import parse_set_args                            # noqa: E402
 from rl.goals import (Goal, GoalBank, GoalPotential,  # noqa: E402
                       HindsightRelabeler)
+from rl.reach import ReachMetric                                # noqa: E402
 from rl.reward import NoveltyCounts, SceneCounts                # noqa: E402
 from rl.rings import GoalMinter, RingMinter, SavestateRing      # noqa: E402
+from rl.view import VIEW_DIM, PlaceIndex, view_vec              # noqa: E402
 from sm64rl.env.actions import FactoredAction                   # noqa: E402
 
 NEUTRAL = FactoredAction(stick_index=0, a=False, b=False, z=False,
@@ -153,22 +155,35 @@ def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
                                  eps=cfg.ac_eps)
     opt_critic = torch.optim.Adam(ac.critic.parameters(), lr=cfg.ac_lr,
                                   eps=cfg.ac_eps)
-    graph = PlaceGraph(cfg.memory_cell)
+    # THE PIXEL STATE SPACE (L-79): one shared place index keys the map,
+    # the novelty counts and the minters; the reach metric is the ruler
+    # goal shaping speaks in. Coordinates key nothing.
+    index = PlaceIndex(cfg.place_tau)
+    graph = PlaceGraph(index, teleport_delta=cfg.view_teleport_delta,
+                       speed_scale=cfg.view_speed_scale)
     bank = GoalBank(cfg.obs_size, cfg.goal_bank_capacity)
     ring = SavestateRing("mind", cfg.ring_capacity, protect_given=True)
-    novelty = NoveltyCounts(cfg.reward_novelty_cell)
+    novelty = NoveltyCounts()
     scenes = SceneCounts()
-    goal_minter = GoalMinter(bank, cell=cfg.reward_novelty_cell,
-                             min_separation=cfg.goal_min_separation)
-    ring_minter = RingMinter(cell=cfg.reward_novelty_cell,
-                             every_ticks=cfg.ring_mint_every_ticks,
+    goal_minter = GoalMinter(bank,
+                             min_separation_tau=cfg.goal_separation_tau)
+    ring_minter = RingMinter(every_ticks=cfg.ring_mint_every_ticks,
                              novel_only=cfg.ring_mint_novel_only)
     director = Director(cfg=cfg, bank=bank, ring=ring,
                         goal_minter=goal_minter, ring_minter=ring_minter,
                         graph=graph, scenes=scenes, rng=rng,
                         eval_mode=eval_mode)
-    potential = GoalPotential(metric=None, reach_scale=cfg.goal_reach_scale,
-                              fallback_scale=cfg.goal_fallback_scale)
+    # horizon = batch_length - 1: the largest gap one stored window can
+    # supply. At batch_length exactly, the ">= horizon" saturation bin
+    # could never receive a target and cross-entropy would drive its
+    # probability to zero — the promised saturation would instead
+    # UNDER-read beyond-horizon distances (review, 2026-08-22).
+    metric = ReachMetric(device, horizon=max(4, cfg.batch_length - 1),
+                         lr=cfg.reach_lr,
+                         ready_updates=cfg.reach_ready_updates,
+                         seed=cfg.seed)
+    potential = GoalPotential(metric=metric,
+                              reach_scale=cfg.goal_reach_scale)
     replay = SequenceReplay(cfg.n_envs, cfg.replay_capacity, cfg.obs_size,
                             vec_dim=65,
                             protected_capacity=cfg.protected_capacity,
@@ -178,19 +193,20 @@ def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
                             protected_fraction=cfg.protected_fraction,
                             protected_warmup=cfg.protected_warmup)
     relabeler = HindsightRelabeler(
-        cfg.n_envs, replay.capacity_per_env, channels=3,
+        cfg.n_envs, replay.capacity_per_env, channels=VIEW_DIM,
         potential=potential, bank=bank, goal_bonus=cfg.reward_goal_bonus,
-        goal_radius=cfg.goal_reached_radius,
+        goal_tau=cfg.goal_reached_tau,
         progress_weight=cfg.reward_goal_weight,
         step_cost=cfg.reward_step_cost, clip=cfg.reward_clip,
         fraction=cfg.hindsight_fraction,
-        min_separation=cfg.goal_min_separation, seed=cfg.seed)
+        min_separation_tau=cfg.goal_separation_tau, seed=cfg.seed)
     return SimpleNamespace(
         cfg=cfg, device=device, rng=rng, adapter=adapter, wm=wm, ac=ac,
         opt_wm=opt_wm, opt_actor=opt_actor, opt_critic=opt_critic,
-        graph=graph, bank=bank, ring=ring, novelty=novelty, scenes=scenes,
-        goal_minter=goal_minter, ring_minter=ring_minter, director=director,
-        potential=potential, replay=replay, relabeler=relabeler)
+        graph=graph, index=index, bank=bank, ring=ring, novelty=novelty,
+        scenes=scenes, goal_minter=goal_minter, ring_minter=ring_minter,
+        director=director, metric=metric, potential=potential,
+        replay=replay, relabeler=relabeler)
 
 
 class Instruments:
@@ -243,6 +259,13 @@ class Learner(threading.Thread):
         cfg = self.s.cfg
         prefill = cfg.prefill_ticks * cfg.n_envs
         while not self.stop_flag:
+            # idle is cleared BEFORE the pause check: cleared-then-check
+            # means a pause set after the check finds idle already
+            # down and _checkpoint's wait blocks until this step ends.
+            # The old order (check, then clear) left a window in which
+            # the checkpoint could serialize models mid-optimizer-step
+            # (review, 2026-08-22).
+            self.idle.clear()
             ready = (not self.pause_flag
                      and self.s.replay.size >= prefill
                      and self.steps_done < self.target_steps())
@@ -250,7 +273,6 @@ class Learner(threading.Thread):
                 self.idle.set()
                 time.sleep(0.01)
                 continue
-            self.idle.clear()
             try:
                 self._one_step()
                 self.steps_done += 1
@@ -316,6 +338,23 @@ class Learner(threading.Thread):
                 r = rewards[live_idx]
                 vec[live_idx, :, VEC_REWARD] = \
                     np.sign(r) * np.log1p(np.abs(r))
+            # THE REACH METRIC'S FOOD (L-79): the same sampled windows,
+            # read out of the relabeler's view mirror under the same
+            # lock. LIVE ROWS ONLY: protected reservoir elements carry
+            # envs=-1 / rows=-1 sentinels, and numpy's negative fancy
+            # indexing silently wraps them to the LAST env's LAST slot
+            # — T identical copies of one arbitrary view, which would
+            # teach the metric that a view is tens of decisions from
+            # itself (caught by the 2026-08-22 adversarial review with
+            # a reproduction; invisible to any test shorter than a
+            # ring lap).
+            reach_views = s.relabeler.view[
+                batch["envs"][:, None], batch["rows"]].copy()
+            reach_scenes = s.relabeler.scene[
+                batch["envs"][:, None], batch["rows"]].copy()
+            reach_valid = (s.relabeler.valid[
+                batch["envs"][:, None], batch["rows"]]
+                & live[:, None]).copy()
 
         is_first = batch["is_first"].copy()
         is_first[:, 0] = True
@@ -380,9 +419,22 @@ class Learner(threading.Thread):
                                      cfg, bc=bc)
         if bc is not None:
             ac_metrics["bc_heads"] = len(bc["heads"])
+
+        # THE REACH METRIC trains beside the world model, on the same
+        # windows (rl.reach): the temporal ruler goal shaping speaks in.
+        # Its own columns (L-30) — reach_loss, reach_updates — so a dead
+        # metric is visible, not silent flatness in the shaping term.
+        reach_metrics = {}
+        if getattr(cfg, "reach_online", True):
+            reach_metrics = s.metric.train_batch(
+                reach_views, reach_scenes, is_first,
+                reach_valid & (batch["source"] != 0), self.np_rng)
+
         merged = {f"wm_{k}": round(float(v), 5) for k, v in wm_metrics.items()}
         merged.update({f"ac_{k}": round(float(v), 5)
                        for k, v in ac_metrics.items()})
+        merged.update({k: round(float(v), 5)
+                       for k, v in reach_metrics.items()})
         # The graduation signal (does the student pick the teacher's
         # stick unprompted?) is measured inside the actor update.
         for key in ("bc_loss", "bc_rows", "bc_weight_now", "bc_agreement"):
@@ -525,8 +577,8 @@ class Trainer:
             director=self.s.director, replay=self.s.replay,
             novelty=self.s.novelty, scenes=self.s.scenes, rng=self.s.rng,
             device=self.device, goal_minter=self.s.goal_minter,
-            ring_minter=self.s.ring_minter, replay_dir=replay_dir,
-            log=self.log)
+            ring_minter=self.s.ring_minter, metric=self.s.metric,
+            replay_dir=replay_dir, log=self.log)
         current_native = getattr(self.fleet, "native_identity", None)
         native_compatible = _native_state_compatible(
             result.get("native_identity"), current_native)
@@ -538,10 +590,7 @@ class Trainer:
             minter = self.s.ring_minter
             minter.seen.clear()
             minter.scenes.clear()
-            minter.best_approach.clear()
-            minter.minted_approach.clear()
             minter.last_mint_tick = -10 ** 9
-            minter.last_approach_tick = -10 ** 9
         if result["bank"] is not None:
             self.s.bank.adopt(result["bank"])
             self.s.goal_minter.bank = self.s.bank
@@ -568,9 +617,11 @@ class Trainer:
     def _rebuild_relabeler_mirror(self) -> None:
         """The mirror is derived state: rebuild it from loaded replay rows.
 
-        The replay persists position/scene/base/terminated per slot, so
-        the relabeler's parallel arrays are reconstructable exactly; a
-        checkpoint therefore never ships them twice.
+        The view state is a FIXED function of the stored pixels
+        (rl.view.view_vec), so the mirror is reconstructable exactly
+        from what the replay already persists; a checkpoint never ships
+        the same arrays twice, and the replay's stored telemetry
+        position is not consulted (L-79: it is record material).
         """
 
         from rl.adapter import GameState
@@ -583,7 +634,8 @@ class Trainer:
                 position=tuple(float(v) for v in row["position"]),
                 counters=(0,),
                 scene=tuple(int(v) for v in row["scene"]),
-                alive=True, frozen=False, in_world=live)
+                alive=True, frozen=False, in_world=live,
+                view=(view_vec(row["pixels"]) if live else None))
             self.s.relabeler.record(env, slot, state,
                                     int(row["goal_ref"]),
                                     float(row["base"]),
@@ -725,10 +777,18 @@ class Trainer:
             return
 
         if self.phase[env] == "BEGIN":
-            if state is None or not state.in_world:
+            if state is None or not state.in_world \
+                    or result.frame is None:
+                # A frameless tick cannot start a leg: the leg-start
+                # state must carry its VIEW (a viewless start would
+                # disarm L-58's refusal exactly where run1 measured the
+                # arrival farm). L-42: wait, masked, for a real frame.
                 self.pending[env] = NEUTRAL
                 return
-            self.agent.begin_episode(env, state)
+            # The frame rides along so the leg-start state carries its
+            # VIEW: L-58's refusal of a goal under the agent's feet is
+            # judged on it (agent_loop.begin_episode).
+            self.agent.begin_episode(env, state, frame=result.frame)
             self.phase[env] = "PLAY"
             self.pending[env] = NEUTRAL
             return
@@ -817,15 +877,20 @@ class Trainer:
 
         with self.lock:
             # the minters mutate the GoalBank the learner reads under
-            # this same lock (bank.add shifts arrays in place)
+            # this same lock (bank.add shifts arrays in place).
+            # record.state carries the VIEW the minters measure with;
+            # record.place_key is the decision's one place assignment.
             mint = self.s.director.on_step(
-                env, state, self.agent._prev_state[env],
-                record.pixels, record, self.counters["vec_steps"])
+                env, record.state, self.agent._prev_state[env],
+                record.pixels, record, self.counters["vec_steps"],
+                place_key=record.place_key,
+                deck=self.agent.recent_deck(env, record.scene))
         if mint.get("mint_savestate"):
             payload = self.fleet.capture(env)
-            self.s.director.filed_savestate(env, payload, state,
-                                            mint["mint_savestate"],
-                                            self.counters["vec_steps"])
+            self.s.director.filed_savestate(
+                env, payload, record.state, mint["mint_savestate"],
+                self.counters["vec_steps"],
+                deck=self.agent.recent_deck(env, record.scene))
             self.counters["mints"] += 1
             self.instruments.event("mint", env=env,
                                    provenance=mint["mint_savestate"])
@@ -834,9 +899,8 @@ class Trainer:
             now = time.monotonic()
             if now - self.last_vlm[env] >= self.cfg.vlm_every_s:
                 self.last_vlm[env] = now
-                key = self._node_key(record)
                 self.annotator.submit(record.pixels.copy(), {
-                    "env": env, "node": key,
+                    "env": env, "node": record.place_key,
                     "goal_ref": record.goal_ref})
 
         # GROUNDING: a teacher-confirmed arrival at a NAMED place enters
@@ -847,15 +911,18 @@ class Trainer:
         if taught:
             name = self.teacher.consume_arrival(env)
             if name:
-                self.s.graph.annotate(self._node_key(record), name)
+                self.s.graph.annotate(record.place_key, name)
                 bank_index = -1
-                if self.s.goal_minter.separated(record.state.position,
+                if self.s.goal_minter.separated(record.state.view,
                                                 record.state.scene):
                     goal = Goal(
                         pixels=np.array(record.pixels, copy=True),
-                        position=tuple(record.state.position),
                         scene=tuple(record.state.scene),
-                        source="reasoner", label=name,
+                        source="reasoner",
+                        view=record.state.view,
+                        deck=self.agent.recent_deck(env, record.scene),
+                        position=tuple(record.state.position),
+                        label=name,
                         tick=self.counters["vec_steps"])
                     with self.lock:      # bank writes vs learner reads
                         bank_index = self.s.bank.add(goal)
@@ -864,16 +931,16 @@ class Trainer:
                 # CERTIFY IT. At HEAD 96fc95c every one of the six
                 # milestone payments (+60 total, more than a star is
                 # worth) fired on a single token-set match with no
-                # scene, position or repetition check — all six
-                # outdoors, 659 seconds before the agent first entered
-                # the castle. A milestone now needs the SAME name
-                # confirmed at the SAME place, in the same scene,
-                # `mission_confirm_arrivals` separate times.
+                # scene, place or repetition check — all six outdoors,
+                # 659 seconds before the agent first entered the
+                # castle. A milestone needs the SAME name confirmed at
+                # the SAME place (a VIEW match now — L-79), in the same
+                # scene, `mission_confirm_arrivals` separate times.
                 grounded = self.mission.ground(
-                    name, record.state.position, record.state.scene,
+                    name, record.state.view, record.state.scene,
                     bank_index,
                     confirm=int(self.cfg.mission_confirm_arrivals),
-                    radius=2.0 * float(self.cfg.memory_cell))
+                    radius=float(self.cfg.mission_confirm_tau))
                 leg_ending = (record.terminated or record.truncated
                               or self.leg_t[env] >=
                               self.cfg.episode_max_ticks)
@@ -943,13 +1010,6 @@ class Trainer:
             except Exception as error:
                 self.log(f"film assembly failed for env {env}: {error!r}")
 
-    def _node_key(self, record) -> tuple:
-        cell = self.cfg.memory_cell
-        level, area = (list(record.scene) + [0, 0])[:2]
-        x, y, z = record.position
-        return (int(level), int(area), int(np.floor(x / cell)),
-                int(np.floor(y / cell)), int(np.floor(z / cell)))
-
     def _invalid_state(self):
         from rl.adapter import GameState
         return GameState.invalid()
@@ -969,6 +1029,8 @@ class Trainer:
             "goals": len(self.s.bank),
             "protected": self.s.replay.protected_size,
             "hindsight": self.s.relabeler.report(),
+            "reach": self.s.metric.report(),
+            "places": len(self.s.index),
             "ring": len(self.s.ring),
             **{k: v for k, v in self.counters.items()},
             **learner.metrics,
@@ -1016,18 +1078,29 @@ class Trainer:
         hz = f" hz={horizon:.0f}d" if horizon else ""
         nov = learner.metrics.get("ac_novelty_mean")
         nv = f" nov={nov:.3f}" if nov is not None else ""
+        # THE RULER'S OWN COLUMN (L-30): shaping is only live once the
+        # reach metric is ready; a run must be able to say so at a
+        # glance rather than read flat shaping as flat progress.
+        reach = row["reach"]
+        rm = (f" reach={reach['updates']}u"
+              f"{'*' if reach['ready'] else ''}")
         self.log(
             f"[mind] t={row['t']:.0f}s vec={row['vec_steps']} "
             f"fps={row['fps']} legs={row['legs']} stars={row['stars']} "
             f"deaths={row['deaths']} scenes={row['scene_entries']} "
             f"nodes={row['nodes']} goals={row['goals']} ring={row['ring']} "
             f"replay={row['replay']} prot={self.s.replay.protected_size} "
-            f"train={learner.steps_done}{hz}{nv}"
+            f"train={learner.steps_done}{hz}{nv}{rm}"
             f"{teach} ent={ent if ent else '-'}")
 
     def _checkpoint(self, learner: Learner, final: bool = False) -> None:
         learner.pause_flag = True
-        learner.idle.wait(timeout=30.0)
+        if not learner.idle.wait(timeout=60.0):
+            # Serializing models mid-optimizer-step writes torn state; a
+            # loud skip is recoverable, a silent corruption is not.
+            self.log("checkpoint SKIPPED: learner did not go idle in 60s")
+            learner.pause_flag = False
+            return
         try:
             with self.lock:
                 tag = f"step-{self.counters['vec_steps']:08d}" \
@@ -1043,7 +1116,7 @@ class Trainer:
                     director=self.s.director, replay=self.s.replay,
                     novelty=self.s.novelty, scenes=self.s.scenes,
                     rng=self.s.rng, goal_minter=self.s.goal_minter,
-                    ring_minter=self.s.ring_minter,
+                    ring_minter=self.s.ring_minter, metric=self.s.metric,
                     counters={**self.counters,
                               "train_steps": learner.steps_done},
                     boot_anchors=self.boot_anchors,
