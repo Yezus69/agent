@@ -235,6 +235,62 @@ def test_teacher_clone_is_masked_to_the_heads_it_drove() -> None:
           f"{z_masked:.3f} masked)")
 
 
+def test_kl_anchor_holds_a_button_open_where_entropy_cannot() -> None:
+    """L-77. Measured on run7: B fell to 0.065 nats and Z to 0.138
+    against a hard unimix floor of 0.0315, WITH the per-head entropy
+    bonus already in place. B is the grab the first star's boss needs.
+
+    dH/dq ~ -ln q while d KL(uniform||pi)/dq ~ -1/(n q): the entropy
+    gradient vanishes exactly at saturation and the anchor's grows, so
+    the anchor is deliberately weaker near uniform and far stronger near
+    the floor. That is the property L-21 paid for and this asserts it
+    where it matters -- against a REWARD actively pushing the button
+    down, which is the situation that beat the entropy term.
+    """
+
+    import math as _math
+
+    # 1. THE MECHANISM, coefficient-free: at saturation the anchor's
+    #    restoring force dominates entropy's, and the gap GROWS as the
+    #    button dies. This is the whole reason L-21 chose KL.
+    def d_entropy(q):                      # d/dq of a 2-way entropy
+        return _math.log((1.0 - q) / q)
+
+    def d_anchor(q):                       # d/dq of KL(uniform || pi)
+        return 0.5 * (1.0 / q - 1.0 / (1.0 - q))
+
+    ratios = [d_anchor(q) / d_entropy(q) for q in (0.10, 0.02, 0.005)]
+    assert ratios == sorted(ratios), ratios          # grows toward 0
+    assert ratios[-1] > 15.0, ratios                 # ~19x at the floor
+    assert ratios[0] < 3.0, ratios                   # mild near uniform
+
+    # 2. THE EFFECT, under pressure of the size a real advantage carries
+    #    (advantages are percentile-normalized with a floor of 1, so a
+    #    reward of 1.0/step -- as an earlier draft of this test used --
+    #    is an order of magnitude larger than anything the agent sees,
+    #    and swamps every regularizer including this one).
+    def run(anchor):
+        torch.manual_seed(8)
+        cfg = _small_cfg(ac_entropy=3e-4, ac_kl_anchor=anchor)
+        ac = ActorCritic(cfg, FEAT)
+        wm = FakeWM(FEAT, 32, lambda oh: oh[:, 25] * 0.05)   # A=0 pays
+        opt_a, opt_c = _opts(ac, lr=5e-3)
+        for _ in range(200):
+            m = ac.train_step(wm, None, opt_a, opt_c, cfg)
+        return float(ac.policy_probs(torch.ones(1, FEAT))["A"][0, 1]), m
+
+    p_without, _ = run(0.0)
+    p_with, metrics = run(3e-4)
+    assert p_without < 0.25, (
+        f"the control did not decay ({p_without:.4f}); the test is not "
+        f"measuring what it claims")
+    assert p_with > 1.3 * p_without, (p_without, p_with)
+    assert "kl_anchor" in metrics and np.isfinite(metrics["kl_anchor"])
+    print(f"PASS the KL anchor outpulls entropy at saturation "
+          f"({ratios[-1]:.0f}x at q=0.005) and holds a punished button "
+          f"higher (p(A=1) {p_without:.4f} -> {p_with:.4f})")
+
+
 def test_learning_direction_on_canned_reward() -> None:
     torch.manual_seed(3)
     cfg = _small_cfg()
@@ -290,6 +346,7 @@ if __name__ == "__main__":
     test_horizon_is_an_instrument()
     test_entropy_bonus_is_per_head()
     test_teacher_clone_is_masked_to_the_heads_it_drove()
+    test_kl_anchor_holds_a_button_open_where_entropy_cannot()
     test_learning_direction_on_canned_reward()
     test_slow_critic_moves_toward_online()
     print("ALL PASS mind policy")

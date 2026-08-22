@@ -90,6 +90,14 @@ class MindConfig(Config):
     # a scene entry (15) over any horizon the agent plans on.
     expl_beta: float = 0.05
     actor_temp: float = 1.0
+    # L-77: a KL anchor to the frozen (uniform) init, per head and
+    # normalized like the entropy bonus. An entropy bonus's gradient
+    # vanishes exactly at saturation and this one does not, which is
+    # why B reached 0.065 nats over run7 with the entropy term already
+    # in place. Same coefficient as ac_entropy: it is deliberately
+    # weaker than entropy near uniform and far stronger near the floor.
+    ac_kl_anchor: float = 3e-4
+    ac_kl_clip: float = 5.0              # per-sample (L-21)
     # Commitment bursts (L-4: novelty momentum / launch-heading bursts).
     # Per-step independent sampling is a random walk (~sqrt(T) reach);
     # with probability eps a full-magnitude stick heading is HELD for

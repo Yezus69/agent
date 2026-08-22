@@ -21,6 +21,21 @@ imagined lambda-returns. The laws that shaped this file:
   ensemble-disagreement channel measured 4.4e-05 against a 0.002 step
   cost and could not recover: four heads trained on identical inputs,
   targets and loss are one head. L-66.)
+* L-77 (2026-08-21, measured on run7): AN ENTROPY BONUS CANNOT HOLD A
+  BUTTON OPEN, BECAUSE ITS GRADIENT VANISHES EXACTLY WHERE IT IS
+  NEEDED. Over an hour B fell to 0.065 nats and Z to 0.138 against a
+  hard unimix floor of 0.0315 -- B is the GRAB the first star's boss
+  requires. The clone was not the cause (L-60 masked it; Z sat at
+  maximum entropy at minute 7 before RL pulled it down): plain RL
+  learns those buttons do not pay on the castle grounds, which is
+  locally correct and globally fatal. dH/dq ~ -ln q while
+  d KL(uniform||pi)/dq ~ -1/(n q): at q = 0.008 the anchor pushes ~13x
+  harder than entropy and the ratio GROWS as q -> 0, which is the
+  property L-21 already paid for ("an entropy bonus's gradient vanishes
+  exactly at saturation; KL never does"). The reference is the frozen
+  INIT, and this actor's init IS uniform (zero-init head + unimix), so
+  the anchor needs no snapshot. Clamped per sample, per L-21's other
+  half.
 * L-67 (2026-08-21): the entropy bonus is PER HEAD, normalized by
   log(head_size), so a 2-way button head feels the same restoring force
   as the 25-way stick. Summed raw, the stick's ~3.2 nats own the term
@@ -299,6 +314,7 @@ class ActorCritic(nn.Module):
         head_logits = self._head_logits(feats[:-1], 1.0)
         logp = torch.zeros_like(advantage)
         entropy_sum = torch.zeros_like(advantage)
+        anchor_sum = torch.zeros_like(advantage)
         entropy_by_head: dict[str, torch.Tensor] = {}
         for name, sl, norm, logits in zip(POLICY_HEAD_NAMES, _HEAD_SLICES,
                                           _ENTROPY_NORM, head_logits):
@@ -308,8 +324,16 @@ class ActorCritic(nn.Module):
             entropy = dist.entropy()
             entropy_sum = entropy_sum + norm * entropy   # L-67
             entropy_by_head[name] = entropy.detach()
+            # L-77: KL(uniform || pi) per head, normalized like the
+            # entropy term and CLAMPED per sample (L-21: the reverse KL
+            # is unbounded the moment pi zeroes the reference's
+            # support). The masked C head clamps out and contributes no
+            # gradient, which is what a deliberate mask deserves.
+            kl = -logits.mean(-1) - math.log(logits.shape[-1])
+            anchor_sum = anchor_sum + norm * kl.clamp(max=cfg.ac_kl_clip)
         actor_loss = (-(weight * advantage * logp).mean()
-                      - cfg.ac_entropy * (weight * entropy_sum).mean())
+                      - cfg.ac_entropy * (weight * entropy_sum).mean()
+                      + cfg.ac_kl_anchor * (weight * anchor_sum).mean())
 
         # THE TEACHER'S CLONE, inside this loss (L-60).
         bc_metrics: dict = {}
@@ -359,6 +383,7 @@ class ActorCritic(nn.Module):
             return_scale=float(scale),
             actor_loss=float(actor_loss.detach()),
             critic_loss=float(critic_loss.detach()),
+            kl_anchor=float(anchor_sum.mean()),
             novelty_mean=float(novelty.mean()),
             novelty_max=float(novelty.max()),
             # THE HORIZON THE AGENT ACTUALLY PLANS OVER (L-61's

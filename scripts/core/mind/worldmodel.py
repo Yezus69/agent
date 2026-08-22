@@ -58,6 +58,20 @@ program has already paid for:
   * LAYER NORM EVERYWHERE (conv stacks, MLP trunks, the recurrent
     output) -- DreamerV3 attributes its cross-domain robustness to
     exactly this, and none of it was present here.
+  * THE RESERVOIR SERVES THE REWARD HEAD, NOT THE DISCOUNT (L-76). The
+    protected reservoir exists so rare MAGNITUDES are worth fitting
+    (L-55) -- that is the reward head's problem. The continuation head
+    has a different job: its output IS the discount, so it must be
+    CALIBRATED, and the reservoir over-samples not just terminals but
+    the STATES AROUND them (thresholds, ledges, death spots). L-72's
+    prior-shift correction tracked the class prior exactly and
+    arithmetically and the horizon still degraded 332 -> 90 decisions
+    across run7, because a global logit bias cannot undo a
+    state-conditional error. The cure is not a better correction, it is
+    not applying the reweighting to this head: the continuation loss is
+    masked to UNBIASED rows, so it trains on the world's own
+    distribution and the prior-shift term reduces to zero by
+    construction.
   * A WEIGHTED HEAD IS A MISCALIBRATED HEAD, AND cont IS THE DISCOUNT
     (L-72). L-55 upweights terminal rows 10x so the rare event is worth
     fitting -- correct for LEARNING, and exactly wrong for USE: weighted
@@ -96,9 +110,7 @@ RND_DIM = 128          # width of the frozen random projection
 RND_EMA = 0.01         # running-statistics rate for the novelty bonus
 RND_CLIP = 5.0         # bonus ceiling, in standard deviations
 RND_FLOOR = 1e-8       # the running mean is a divisor; it is never 0
-TERM_EMA = 0.01        # rate for the terminal-rate trackers (L-72)
-TERM_FLOOR = 1e-6      # a rate of exactly 0 has no odds
-CONT_BIAS_MAX = 12.0   # nats; a calibration may correct, never invent
+TERM_EMA = 0.01        # rate for the terminal-rate instruments (L-76)
 
 
 def symlog_t(x: torch.Tensor) -> torch.Tensor:
@@ -238,16 +250,10 @@ class WorldModel(nn.Module):
         # to the LOGIT wherever a probability is consumed.
         self._cont_weight = 1.0 + float(getattr(
             cfg, "wm_cont_terminal_weight", 9.0))
-        # L-72, SECOND SOURCE (2026-08-21, measured live on run5): the
-        # loss weighting is not the only reweighting this head sees. The
-        # protected reservoir exists to OVER-SAMPLE rare events, so the
-        # batch's terminal prior is not the world's, and a head fitted on
-        # the batch and consumed as a probability carries that shift
-        # straight into the discount. Measured: hz fell 332 -> 34
-        # decisions the moment `prot` went 0 -> 1, and recovered to 109
-        # as the reservoir filled. These two trackers hold the world
-        # prior (over UNBIASED rows only) and the batch prior; the gap
-        # between them is corrected on the logit.
+        # INSTRUMENTS (L-76): the terminal rate the continuation head
+        # actually trains on. Reported beside `term_all` (the whole
+        # batch's rate) so the reservoir's over-sampling stays VISIBLE
+        # even though it no longer reaches the discount.
         self.register_buffer("_term_env", torch.zeros(()))
         self.register_buffer("_term_batch", torch.zeros(()))
         self.register_buffer("_term_inited", torch.zeros(()))
@@ -377,22 +383,23 @@ class WorldModel(nn.Module):
     # training
     # ------------------------------------------------------------------
     def cont_bias(self) -> torch.Tensor:
-        """The full calibration for the continuation logit (L-72).
+        """The calibration for the continuation logit: log(w) (L-72).
 
-        log(w) undoes the terminal upweighting; log(odds_env/odds_batch)
-        undoes the protected reservoir's prior shift. Clamped: a
-        calibration may CORRECT a known reweighting, never invent
-        confidence the data has not earned.
+        It undoes the terminal upweighting and NOTHING ELSE, because
+        under L-76 there is nothing else: the continuation loss is
+        masked to unbiased rows, so the head already trains on the
+        world's own terminal prior. This deliberately used to carry a
+        second term correcting the reservoir's prior shift; that term
+        tracked the class prior exactly and the horizon still degraded
+        332 -> 90 decisions across run7, because the reservoir shifts
+        the STATE distribution too and no scalar can undo a
+        state-conditional error. The cure was to stop applying the
+        reweighting to this head, which makes the correction identically
+        zero -- so it is gone rather than kept as an always-zero branch.
         """
 
-        bias = torch.log(torch.tensor(
+        return torch.log(torch.tensor(
             self._cont_weight, device=self._term_env.device))
-        if bool(self._term_inited):
-            p_env = self._term_env.clamp(TERM_FLOOR, 0.5)
-            p_batch = self._term_batch.clamp(TERM_FLOOR, 0.5)
-            bias = bias + (torch.log((1.0 - p_env) / p_env)
-                           - torch.log((1.0 - p_batch) / p_batch))
-        return bias.clamp(0.0, CONT_BIAS_MAX)
 
     def observe(self, batch: dict, rewards: torch.Tensor,
                 terminals: torch.Tensor, weight: torch.Tensor,
@@ -481,6 +488,13 @@ class WorldModel(nn.Module):
             w_out = (w[:, :-1] * w[:, 1:]
                      * (1.0 - is_first[:, 1:].float()))
             out_denom = w_out.sum().clamp(min=1.0)
+            # L-76: the REWARD head keeps the reservoir (it is there for
+            # rare magnitudes, L-55); the CONTINUATION head does not,
+            # because its output is the discount and it must be
+            # calibrated to the world, not to the sampler.
+            w_cont = w_out * (unbiased[:, 1:].float()
+                              if unbiased is not None else 1.0)
+            cont_denom = w_cont.sum().clamp(min=1.0)
             out_in = head_in[:, :-1]
             # Magnitude-weighted CE: the rows that carry the mission (a
             # star, a death, a scene entry) are 1-in-1e2..1e5; an
@@ -498,12 +512,15 @@ class WorldModel(nn.Module):
             # the two priors this head must be calibrated against
             with torch.no_grad():
                 if learning:
-                    u_out = w_out * (unbiased[:, 1:].float()
-                                     if unbiased is not None else 1.0)
-                    u_denom = u_out.sum()
+                    u_denom = w_cont.sum()
                     if u_denom > 0:
-                        p_env = (term_next * u_out).sum() / u_denom
-                        p_batch = (term_next * w_out).sum() / out_denom
+                        # the world's rate, and the rate the cont head
+                        # actually trains on. Under L-76 these coincide
+                        # by construction and the correction is 0; the
+                        # formula stays general so that removing the
+                        # mask re-arms it rather than silently lying.
+                        p_env = (term_next * w_cont).sum() / u_denom
+                        p_batch = (term_next * w_cont).sum() / u_denom
                         if not bool(self._term_inited):
                             self._term_env.copy_(p_env)
                             self._term_batch.copy_(p_batch)
@@ -514,13 +531,13 @@ class WorldModel(nn.Module):
             cont_loss = cont_weight * F.binary_cross_entropy_with_logits(
                 self.cont_head(out_in).squeeze(-1), 1.0 - term_next,
                 reduction="none")
-            outcome_loss = ((reward_scale * reward_loss
-                             + cont_scale * cont_loss)
-                            * w_out).sum() / out_denom
+            outcome_loss = (
+                (reward_scale * reward_loss * w_out).sum() / out_denom
+                + (cont_scale * cont_loss * w_cont).sum() / cont_denom)
         else:
             zero = torch.zeros_like(w[:, :0])
-            reward_loss = cont_loss = w_out = zero
-            out_denom = torch.ones((), device=device)
+            reward_loss = cont_loss = w_out = w_cont = zero
+            out_denom = cont_denom = torch.ones((), device=device)
             outcome_loss = torch.zeros((), device=device)
 
         # KL balance with per-step free bits (clamp == max(free, kl):
@@ -577,16 +594,27 @@ class WorldModel(nn.Module):
                 return 0.0
             return float(((x * w_out).sum() / out_denom).detach())
 
+        def _cmean(x: torch.Tensor) -> float:
+            if x.numel() == 0:
+                return 0.0
+            return float(((x * w_cont).sum() / cont_denom).detach())
+
         metrics = {
             "loss": float(loss.detach()),
             "loss_recon": _wmean(recon_loss),
             "loss_vec": _wmean(vec_loss),
             "loss_reward": _omean(reward_loss),
-            "loss_cont": _omean(cont_loss),
+            "loss_cont": _cmean(cont_loss),
             "loss_kl": _wmean(kl_loss),
             "loss_rnd": float(rnd_loss.detach()),
             "term_env": float(self._term_env),
             "term_batch": float(self._term_batch),
+            # INSTRUMENT (L-76): the whole batch's terminal rate against
+            # the rate the cont head trains on. The gap IS the
+            # reservoir's over-sampling, and it must no longer reach the
+            # discount.
+            "term_all": (float((terminals.float()[:, 1:] * w_out).sum()
+                               / out_denom) if t > 1 else 0.0),
             "cont_bias": float(self.cont_bias()),
             "kl_dyn": _wmean(l_dyn),
             "kl_rep": _wmean(l_rep),

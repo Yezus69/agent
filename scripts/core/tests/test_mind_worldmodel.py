@@ -269,28 +269,26 @@ def test_cont_is_calibrated_after_upweighting() -> None:
           f"{1 / (1 - gamma * calibrated):.0f} decisions)")
 
 
-def test_cont_bias_corrects_the_reservoir_prior_shift() -> None:
-    """L-72, SECOND SOURCE. Measured LIVE on run5, 2026-08-21.
+def test_the_reservoir_never_reaches_the_discount() -> None:
+    """L-76. Measured on run7: hz degraded 332 -> 90 decisions across an
+    hour as the reservoir filled 4 -> 38 windows, while L-72's
+    prior-shift correction tracked the class prior EXACTLY and
+    arithmetically (term_env flat at 0.00012, term_batch climbing 42x,
+    bias 2.30 -> 5.64 = log(10) + log(24.8)). A global logit bias
+    corrects a prior shift; the reservoir also shifts the STATE
+    distribution -- it over-represents the states AROUND events -- and
+    no scalar can undo a state-conditional error.
 
-    The loss weighting is not the only reweighting this head sees. The
-    protected reservoir EXISTS to over-sample rare events, so the
-    batch's terminal prior is not the world's -- and a head fitted on
-    the batch and then consumed as a discount carries that shift
-    straight into every plan. On the real emulator the effective horizon
-    fell from 332 decisions to 34 the moment the reservoir went from 0
-    to 1 window, and climbed back to 109 as it filled to 16. Three
-    windows drawn at 30% of every batch, at 10x weight, is not rare-
-    event replay; it is memorising three moments.
-
-    Rows the reservoir did not over-sample are the only honest estimate
-    of the world's rate, and the gap is corrected on the logit.
+    So the reservoir must not reach this head at all. It still serves
+    the REWARD head, which is what it was built for (L-55: rare
+    magnitudes). The test: a terminal on a protected row moves the
+    reward-side loss and CANNOT move the continuation loss, while the
+    same flip on an unbiased row moves both.
     """
-
-    import math as _math
 
     model = _model()
     b, t, s = 2, 8, CFG.obs_size
-    rng = np.random.default_rng(11)
+    rng = np.random.default_rng(23)
     batch = {
         "pixels": torch.from_numpy(
             rng.integers(0, 256, (b, t, s, s, 3), dtype=np.uint8)),
@@ -302,50 +300,47 @@ def test_cont_bias_corrects_the_reservoir_prior_shift() -> None:
             rng.integers(0, ACTION_DIM, (b, t))]),
         "is_first": torch.zeros(b, t, dtype=torch.bool),
     }
-    batch["is_first"][:, 0] = True          # no mid-window seams
+    batch["is_first"][:, 0] = True
     rewards = torch.zeros(b, t)
     weight = torch.ones(b, t)
-
-    # row 0 is the UNBIASED sample of the world: 1 terminal in 7 targets.
-    # row 1 stands in for the reservoir: 3 terminals in its 7.
-    terminals = torch.zeros(b, t)
-    terminals[0, 6] = 1.0
-    terminals[1, 2] = terminals[1, 4] = terminals[1, 6] = 1.0
     unbiased = torch.zeros(b, t)
-    unbiased[0] = 1.0
+    unbiased[0] = 1.0                 # row 0 live, row 1 from the reservoir
 
-    _, metrics, _ = model.observe(batch, rewards, terminals, weight,
-                                  unbiased=unbiased)
-    p_env, p_batch = 1.0 / 7.0, 4.0 / 14.0
-    assert abs(metrics["term_env"] - p_env) < 1e-6, metrics["term_env"]
-    assert abs(metrics["term_batch"] - p_batch) < 1e-6, metrics["term_batch"]
+    base_t = torch.zeros(b, t)
+    torch.manual_seed(4)
+    _, base, _ = model.observe(batch, rewards, base_t, weight,
+                               unbiased=unbiased)
 
-    want = (_math.log(CFG.wm_cont_terminal_weight + 1.0)
-            + _math.log((1 - p_env) / p_env)
-            - _math.log((1 - p_batch) / p_batch))
-    got = float(model.cont_bias())
-    assert abs(got - want) < 1e-4, (got, want)
-    assert got > _math.log(CFG.wm_cont_terminal_weight + 1.0), (
-        "the reservoir over-sampled terminals and the correction did not "
-        "push the continuation probability back up")
+    protected_flip = base_t.clone()
+    protected_flip[1, 5] = 1.0        # a terminal inside a PROTECTED window
+    torch.manual_seed(4)
+    _, prot, _ = model.observe(batch, rewards, protected_flip, weight,
+                               unbiased=unbiased)
+    assert abs(prot["loss_cont"] - base["loss_cont"]) < 1e-9, (
+        "a protected row moved the continuation loss: the reservoir is "
+        "still reaching the discount (L-76)")
+    assert prot["term_all"] > base["term_all"], \
+        "the instrument must still SEE the reservoir's terminals"
+    assert abs(prot["term_batch"] - base["term_batch"]) < 1e-12, \
+        "the cont head's training prior must not move with the reservoir"
 
-    # With no unbiased subset declared, the two priors coincide and only
-    # the loss weighting is corrected -- the old behaviour, unchanged.
-    plain = _model()
-    plain.observe(batch, rewards, terminals, weight)
-    assert abs(float(plain.cont_bias())
-               - _math.log(CFG.wm_cont_terminal_weight + 1.0)) < 1e-5
+    live_flip = base_t.clone()
+    live_flip[0, 5] = 1.0             # the same flip on an UNBIASED row
+    torch.manual_seed(4)
+    _, live, _ = model.observe(batch, rewards, live_flip, weight,
+                               unbiased=unbiased)
+    assert live["loss_cont"] != base["loss_cont"], \
+        "an honest terminal must still train the continuation head"
+    assert live["term_batch"] > base["term_batch"]
 
-    # A calibration may CORRECT a known reweighting, never invent one.
-    model._term_env.fill_(0.5)
-    model._term_batch.fill_(1e-9)
-    assert float(model.cont_bias()) >= 0.0
-    model._term_env.fill_(1e-9)
-    model._term_batch.fill_(0.5)
-    assert float(model.cont_bias()) <= 12.0 + 1e-6
-    print(f"PASS the cont bias corrects the reservoir prior shift "
-          f"(log(w)={_math.log(10.0):.2f} -> {want:.2f} at "
-          f"p_env {p_env:.3f} vs p_batch {p_batch:.3f})")
+    # and with the mask in place the prior-shift correction is exactly
+    # the loss weighting again -- no residual, by construction
+    import math as _math
+    assert abs(float(model.cont_bias())
+               - _math.log(CFG.wm_cont_terminal_weight + 1.0)) < 1e-5, (
+        "the prior-shift term should vanish once cont trains on the "
+        "world's own distribution")
+    print("PASS the reservoir serves the reward head, never the discount")
 
 
 def test_imagine_shapes_and_novelty() -> None:
@@ -566,7 +561,7 @@ if __name__ == "__main__":
     test_outcome_heads_speak_about_the_next_step()
     test_vec_is_a_reconstruction_target()
     test_cont_is_calibrated_after_upweighting()
-    test_cont_bias_corrects_the_reservoir_prior_shift()
+    test_the_reservoir_never_reaches_the_discount()
     test_imagine_shapes_and_novelty()
     test_novelty_is_epistemic()
     test_running_statistics_update_only_while_learning()
