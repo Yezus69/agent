@@ -327,10 +327,15 @@ class ActorCritic(nn.Module):
             # L-77: KL(uniform || pi) per head, normalized like the
             # entropy term and CLAMPED per sample (L-21: the reverse KL
             # is unbounded the moment pi zeroes the reference's
-            # support). The masked C head clamps out and contributes no
-            # gradient, which is what a deliberate mask deserves.
-            kl = -logits.mean(-1) - math.log(logits.shape[-1])
-            anchor_sum = anchor_sum + norm * kl.clamp(max=cfg.ac_kl_clip)
+            # support). A DELIBERATELY masked head is skipped outright
+            # rather than left to clamp: it carries no gradient either
+            # way, and pinned at the clamp it contributed 5/log(5) =
+            # 3.107 of a 3.143 reading, so the instrument reported a
+            # constant instead of the heads it exists to watch (L-30).
+            if not (name == "C" and not cfg.mind_allow_c):
+                kl = -logits.mean(-1) - math.log(logits.shape[-1])
+                anchor_sum = anchor_sum + norm * kl.clamp(
+                    max=cfg.ac_kl_clip)
         actor_loss = (-(weight * advantage * logp).mean()
                       - cfg.ac_entropy * (weight * entropy_sum).mean()
                       + cfg.ac_kl_anchor * (weight * anchor_sum).mean())

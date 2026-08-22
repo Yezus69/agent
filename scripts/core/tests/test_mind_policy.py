@@ -279,6 +279,21 @@ def test_kl_anchor_holds_a_button_open_where_entropy_cannot() -> None:
             m = ac.train_step(wm, None, opt_a, opt_c, cfg)
         return float(ac.policy_probs(torch.ones(1, FEAT))["A"][0, 1]), m
 
+    # 3. THE INSTRUMENT MUST WATCH THE HEADS, NOT THE MASK (L-30). A
+    #    freshly-initialized actor is exactly uniform, so the anchor
+    #    reads ~0 -- unless the mask-pinned C head is left to clamp, in
+    #    which case it alone contributes 5/log(5) = 3.107 and the column
+    #    reports a constant forever. Measured on a live smoke: 3.143.
+    torch.manual_seed(9)
+    fresh_cfg = _small_cfg(ac_kl_anchor=3e-4)
+    fresh = ActorCritic(fresh_cfg, FEAT)
+    quiet = FakeWM(FEAT, 8, lambda oh: torch.zeros(oh.shape[0]))
+    o_a, o_c = _opts(fresh)
+    at_uniform = fresh.train_step(quiet, None, o_a, o_c, fresh_cfg)
+    assert at_uniform["kl_anchor"] < 0.05, (
+        f"the anchor reads {at_uniform['kl_anchor']:.3f} on a uniform "
+        f"actor: the masked head is drowning the instrument")
+
     p_without, _ = run(0.0)
     p_with, metrics = run(3e-4)
     assert p_without < 0.25, (
