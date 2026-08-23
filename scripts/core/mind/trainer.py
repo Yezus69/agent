@@ -249,6 +249,7 @@ class Learner(threading.Thread):
         self.idle.set()
         self.vec_steps = 0          # actor publishes; learner paces to it
         self.steps_done = 0
+        self.nan_skips = 0          # the NaN fuse's own column (L-30)
         self.metrics: dict = {}
         self.np_rng = np.random.default_rng(stack.cfg.seed * 977 + 5)
 
@@ -382,10 +383,38 @@ class Learner(threading.Thread):
 
         loss, wm_metrics, post = s.wm.observe(tensors, reward_t, terminal_t,
                                               weight, unbiased=unbiased)
+        # THE NaN FUSE (run9-smoke1, 2026-08-22): one MPS command-buffer
+        # fault under full GPU load poisoned enc_conv.0.weight and the
+        # run died at act time 200 steps later. A non-finite loss or
+        # gradient SKIPS the optimizer step — one bad op costs one
+        # batch, never the weights — and the skip counter is the
+        # instrument (a climbing counter = real divergence, stop the
+        # run; L-30: never die blind).
+        if not torch.isfinite(loss):
+            self.nan_skips += 1
+            self.metrics["learner_nan_skips"] = self.nan_skips
+            self.log(f"learner: NON-FINITE LOSS skipped "
+                     f"(#{self.nan_skips})")
+            return
         s.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(s.wm.parameters(), cfg.wm_clip)
+        grad_norm = torch.nn.utils.clip_grad_norm_(
+            s.wm.parameters(), cfg.wm_clip)
+        if not torch.isfinite(grad_norm):
+            self.nan_skips += 1
+            self.metrics["learner_nan_skips"] = self.nan_skips
+            self.log(f"learner: NON-FINITE GRADIENT skipped "
+                     f"(#{self.nan_skips})")
+            s.opt_wm.zero_grad(set_to_none=True)
+            return
         s.opt_wm.step()
+        if not torch.isfinite(post["deter"]).all():
+            # a poisoned posterior must not reach the actor-critic
+            self.nan_skips += 1
+            self.metrics["learner_nan_skips"] = self.nan_skips
+            self.log(f"learner: NON-FINITE POSTERIOR, actor step "
+                     f"skipped (#{self.nan_skips})")
+            return
 
         # BC prior on teacher rows (audit item 3's allowance): a small
         # CE toward what Gemma's hands CHOSE, on posterior feats
@@ -1031,6 +1060,8 @@ class Trainer:
             "hindsight": self.s.relabeler.report(),
             "reach": self.s.metric.report(),
             "places": len(self.s.index),
+            "act_nan": int(getattr(self.s.ac, "act_nan_count", 0)),
+            "act_faults": int(getattr(self.agent, "act_fault_count", 0)),
             "ring": len(self.s.ring),
             **{k: v for k, v in self.counters.items()},
             **learner.metrics,

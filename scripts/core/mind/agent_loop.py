@@ -232,29 +232,46 @@ class MindAgent:
         obs = MindObs(pixels=np.ascontiguousarray(pixels),
                       goal=np.ascontiguousarray(goal_image), vec=vec)
 
-        # 5. belief update + action
-        with torch.no_grad():
-            pix_t = torch.from_numpy(obs.pixels[None]).to(self.device)
-            goal_t = torch.from_numpy(obs.goal[None]).to(self.device)
-            vec_t = torch.from_numpy(obs.vec[None]).to(self.device)
-            embed = self.wm.embed(pix_t, goal_t, vec_t)
-            prev = self._prev_action[env]
-            prev_onehot = torch.from_numpy(
-                onehot_action(prev)[None] if prev is not None
-                else np.zeros((1, ACTION_DIM), dtype=np.float32)
-            ).to(self.device)
-            first_t = torch.tensor([is_first], device=self.device)
-            slice_state = {k: v[env:env + 1] for k, v in self.rssm.items()}
-            new_state = self.wm.obs_step(slice_state, prev_onehot, embed,
-                                         first_t)
-            for key in self.rssm:
-                self.rssm[key][env:env + 1] = new_state[key]
-            feats = torch.cat(
-                [new_state["deter"],
-                 new_state["stoch"].reshape(1, -1)], dim=-1)
-            indices, _onehot, _ent = self.ac.act(feats, temp=cfg.actor_temp)
-
-        idx = indices.reshape(-1).cpu().numpy().astype(np.int16)
+        # 5. belief update + action. The WHOLE torch block is a fault
+        # boundary: on this M1 Max a Metal command-buffer fault under
+        # full load surfaces as AcceleratorError from WHATEVER op syncs
+        # next (run9-smoke1/2 both died here — smoke2 inside the very
+        # isfinite() check meant to guard it). The device recovers on
+        # later ops, so one faulted decision costs one uniform action
+        # and a stale belief, never the run. act_fault_count is the
+        # instrument (L-30): climbing continuously = stop the run.
+        feats = None
+        try:
+            with torch.no_grad():
+                pix_t = torch.from_numpy(obs.pixels[None]).to(self.device)
+                goal_t = torch.from_numpy(obs.goal[None]).to(self.device)
+                vec_t = torch.from_numpy(obs.vec[None]).to(self.device)
+                embed = self.wm.embed(pix_t, goal_t, vec_t)
+                prev = self._prev_action[env]
+                prev_onehot = torch.from_numpy(
+                    onehot_action(prev)[None] if prev is not None
+                    else np.zeros((1, ACTION_DIM), dtype=np.float32)
+                ).to(self.device)
+                first_t = torch.tensor([is_first], device=self.device)
+                slice_state = {k: v[env:env + 1]
+                               for k, v in self.rssm.items()}
+                new_state = self.wm.obs_step(slice_state, prev_onehot,
+                                             embed, first_t)
+                for key in self.rssm:
+                    self.rssm[key][env:env + 1] = new_state[key]
+                feats = torch.cat(
+                    [new_state["deter"],
+                     new_state["stoch"].reshape(1, -1)], dim=-1)
+                indices, _onehot, _ent = self.ac.act(
+                    feats, temp=cfg.actor_temp)
+            idx = indices.reshape(-1).cpu().numpy().astype(np.int16)
+        except RuntimeError:
+            self.act_fault_count = getattr(self, "act_fault_count", 0) + 1
+            fallback = self._rngs[env]
+            idx = np.array(
+                [int(fallback.integers(0, size))
+                 for size in (25, 2, 2, 2, 5)], dtype=np.int16)
+            idx[4] = 0 if not cfg.mind_allow_c else idx[4]
 
         # Commitment burst (L-4): hold a launched heading on the EXECUTED
         # stream. Recorded as executed — the model learns what happened;
@@ -290,12 +307,18 @@ class MindAgent:
 
         # curiosity is banked for the EXECUTED action, not the sampled
         # hypothetical (review finding: teacher-driven envs were mapping
-        # novelty for actions that never happened)
-        with torch.no_grad():
-            executed = torch.from_numpy(
-                onehot_action(idx)[None]).to(self.device)
-            self._pending_novelty[env] = float(
-                self.wm.novelty(feats, executed).reshape(-1)[0])
+        # novelty for actions that never happened). Same fault boundary
+        # as the belief update; a faulted decision banks no novelty.
+        try:
+            if feats is None:
+                raise RuntimeError("no feats: act forward faulted")
+            with torch.no_grad():
+                executed = torch.from_numpy(
+                    onehot_action(idx)[None]).to(self.device)
+                self._pending_novelty[env] = float(
+                    self.wm.novelty(feats, executed).reshape(-1)[0])
+        except RuntimeError:
+            self._pending_novelty[env] = None
 
         action = indices_to_action(idx, allow_c=cfg.mind_allow_c)
 

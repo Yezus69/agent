@@ -1305,6 +1305,90 @@ goldens (pre-existing gap).
    head, LayerNorm and the bank refs all changed shape). Its ARCHIVE
    (goals, ring, graph) still loads; its models do not.
 
+### RUN9 — THE L-79 OBJECTIVE'S FIRST LIVE RUN, AND THE FIRST LIVE
+### SM64 ON THIS MAC (2026-08-22 evening, owner's go; 180 min, 6 envs,
+### Gemma on 4, film at runs/mind/run9/practice-e00.mp4)
+THE ROAD THERE, paid in three 10-minute smokes (each stopped by its
+own instruments, per the owner's rule):
+  * TAUS RECALIBRATED ON NATIVE FRAMES first (L-41 probe; the probe
+    itself found that the reset script hands over INSIDE the intro
+    cutscene — input dead, camera panning — and that a savestate can
+    restore into a frozen textbox; both now handled by
+    verify-by-motion in the probe). The native numbers, 96px obs
+    pipeline: floor 0.000 exactly (L-28 holds on this Mac); idle
+    wander 0.78 over 8 s; sprint step 0.24; sep ~290 units 2.04;
+    saturation ~3.0; TURNING 1.55 PER DECISION (L-2 in numbers: pose
+    churn dwarfs travel; a full circle re-matches no closer than
+    1.01; walk-out-and-return reads 4.07 at 235 units — opposite
+    facing is maximal distance). Chosen: place_tau 1.2,
+    goal_reached_tau 1.1, goal_separation_tau 2.2, goal_pair_tau 2.0,
+    view_teleport_delta 3.0, mission_confirm_tau 2.0,
+    mission_near_tau 2.4 (passed via --set; config defaults remain
+    the mock calibration).
+  * L-80 A SHARED GPU FAULTS UNDER FULL LOAD, AND A FAULT MUST COST A
+    BATCH, NEVER THE RUN: with 6 native games + Metal Gemma + the MPS
+    learner on one M1 Max, Metal command-buffer faults surface as
+    AcceleratorError from WHATEVER torch op syncs next — smoke1 died
+    with NaN baked into enc_conv.0.weight (loss falling normally
+    right up to the fault); smoke2 died INSIDE the isfinite() check
+    meant to guard it (a value test cannot catch a device fault).
+    Cures, all live in run9: learner NaN fuses (non-finite loss or
+    grad SKIPS the step, own counter), the act path is an exception
+    boundary (a faulted decision costs one uniform action and a stale
+    belief, own counter), and the checkpoint pause race is closed
+    (idle cleared before the ready check; a hung learner SKIPS the
+    checkpoint loudly). run9: 3 hours, act_faults 0, nan_skips 0,
+    zero crashes — the fuses were armed and never needed, which is
+    what armed should look like.
+  * THE MAC PROFILE, measured then adopted: batch 16x64 (all else
+    PC-identical) doubled the data rate and near-tripled the training
+    rate on this shared GPU. The keep-PC-defaults stricture above
+    protected cross-machine RESUME parity, and schema 3 already
+    started a fresh lineage (old models cannot load) — so this is a
+    recorded profile for the schema-3 line, not a silent tune. CPU
+    was measured first and lost (0.051 steps/s vs 0.10 contended
+    MPS). Throughput settled at ~5-7 decisions/s under sustained
+    load (the PC does ~300): this Mac buys ~1/12 of a PC hour per
+    hour, which is the budget context for every number below.
+
+WHAT PRACTICE DID (the full system, run9's own three hours):
+54,500 decisions, 1,199 train steps, 12 deaths (all protected),
+4,210 visual places, 512 goals (bank saturated at min ~170), 23
+savestates, 6,660 teacher commands / 359 grounded arrivals / 7 parse
+fails, and SIX SCENE ENTRIES — the first at minute 88: env 1 WALKED
+INTO THE CASTLE ([6,1]), the entry was protected in replay (L-63) and
+minted a new_scene savestate the same tick (L-38); the L-6
+scarce-scene draw then funded interior legs, and by minute 155 envs 1
+and 4 were traversing the door in BOTH directions minutes apart
+(genuine traversal, not the L-73 shuttle — repeat pairs pay nothing).
+The reach metric went READY at minute ~35 and priced goal shaping in
+learned temporal distance for the remaining 80% of the run — the
+first time this program's reward has been paid with no coordinate
+anywhere in the loop. hz held 294-333 all run; nov spiked to ~1.0 on
+the castle entry exactly as the channel should; B and Z entropies
+finished at 0.66/0.60, far off the floor (L-77/L-78 behaving).
+
+THE SEALED EXAMS (student-alone, fresh boot, --repeats 3, 12 envs per
+checkpoint, first-step-00002000 vs step-00009594-final):
+                 2nd scene  CI90        places med  disp med  CI90
+  FIRST (4 min)  0/12       [0, 0.184]  468.5       4,515   [2,590, 6,243]
+  FINAL (3 h)    0/12       [0, 0.184]  467.5       9,615   [9,486, 10,797]
+THE HONEST READ: the mission headline is FLAT (no student-alone castle
+entry at either checkpoint; run7 needed 25k train steps for 2/8 — this
+line has 1.2k). Locomotion DOUBLED with disjoint CI90s — the same
+instrument run7's first within-lineage improvement showed, at 1/20 of
+its training budget, now earned by a coordinate-free objective. And an
+instrument lesson the exam taught for free: PLACES stayed flat while
+displacement doubled — the final policy commits to long straight runs
+(fewer pose-cells per stretch) where the infant policy wanders in
+place minting poses; places measures VIEW coverage, not travel (L-2/
+L-3 surfacing in the exam), so the two locomotion numbers are
+complements, not substitutes. Films: runs/mind/run9/practice-e00.mp4
+and runs/mind/exam-run9-{first,final}/rep00/e*.mp4. Next: `--from
+runs/mind/run9` continues this lineage (L-69); the entitlement bar is
+a student-alone castle entry, and the lifetime claim now has a
+protocol that can make it.
+
 ### The deployment contract (unchanged in shape, honest in content)
 One act path (`agent_loop.MindAgent.act`) serves practice AND sealed
 eval. The policy sees: pixels, a goal IMAGE, previous executed action,
@@ -1333,21 +1417,18 @@ before the rebuild; unchanged by it) and the VLM-scored task reward
 either: batching `MindAgent.act` across envs (~2x end to end).
 
 ### Next session, in order
--1. THE L-79 SMOKE ON THE REAL GAME (with the owner's go for the
-   fleet): first RECALIBRATE THE TAUS on native frames (a probe run
-   measuring the identical-state floor, per-decision view deltas and
-   known-place separations on the 96px obs pipeline; the ge/ line's
-   1.35 on native pooling is the prior), set them via --set, then
-   minutes-scale smoke. Watch, besides the standing list below:
-     * `reach=` on the console line — updates count and the * that
-       marks ready; reach_loss falling in metrics.jsonl.
-     * `places=` — the index must grow with travel, not with camera
-       jitter (if places explode while the film shows standing,
-       place_tau is too small).
-     * the hindsight report's `skipped` — all-skipped means the
-       separation tau is too wide for real windows.
-     * the director ledger's reached rates — near-100% again means
-       the deck arrival is aliasing (L-58's farm in a new coat).
+-1. DONE 2026-08-22 (see RUN9 above): taus recalibrated on native
+   frames, three smokes cured L-80's faults, and the 3-hour live run
+   completed with every instrument healthy. THE STANDING ORDER NOW:
+   continue ONE LINEAGE — `--from runs/mind/run9` with the recorded
+   native taus (they ride in run9's checkpointed config) — and read
+   the sealed headline each session. Locomotion already doubled with
+   disjoint CIs at 1.2k train steps; the entitlement bar is a
+   student-alone castle entry. Watch the standing list plus:
+   `reach=`'s * stays lit on resume, places-vs-displacement TOGETHER
+   (they measure different things — RUN9's lesson), the director
+   ledger's reached rates (near-100% = deck aliasing), and the
+   act_faults / nan_skips fuse counters (climbing = stop, L-80).
 0. THE CONTINUATION HEAD, THIRD ATTEMPT — and only with a measurement
    in hand before it is believed. Two cures have now been tried live:
    L-72's prior-shift calibration (keeps ~85-100% of an ideal horizon,

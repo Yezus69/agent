@@ -199,6 +199,17 @@ class ActorCritic(nn.Module):
             indices, onehots, entropy = [], [], {}
             for name, size, logits in zip(POLICY_HEAD_NAMES,
                                           POLICY_HEAD_SIZES, heads):
+                if not torch.isfinite(logits).all():
+                    # A transient MPS fault must not kill a live run
+                    # (run9-smoke1 died exactly here); the fallback is
+                    # uniform and the COUNTER is the instrument — a
+                    # counter that climbs continuously means the
+                    # weights themselves are poisoned, and the fleet's
+                    # operator stops the run instead of the crash
+                    # doing it blind (L-30).
+                    self.act_nan_count = getattr(
+                        self, "act_nan_count", 0) + 1
+                    logits = torch.zeros_like(logits)
                 dist = torch.distributions.Categorical(logits=logits)
                 idx = dist.sample()
                 indices.append(idx)
