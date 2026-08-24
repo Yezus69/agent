@@ -128,17 +128,18 @@ def test_current_step_logic() -> None:
     # the agent has never proven it reached.
     mission.observe_step_report(3)
     assert mission.current_step()["index"] == 1
-    # A single arrival binds but does not certify.
+    # Arrivals bind and corroborate but NEVER certify: a driver repeating
+    # the same hallucination from the same spot must not move the frontier.
     mission.ground("stone bridge", v(0.0), (16, 1), 0, confirm=2)
-    assert mission.current_step()["index"] == 1
-    # Corroborated arrival certifies step 1: the frontier reaches step 2
-    # and the driver's claim of 3 clamps to it.
     mission.ground("stone bridge", v(0.01), (16, 1), 1, confirm=2)
+    assert mission.steps[0]["certified"] is False
+    assert mission.current_step()["index"] == 1
+    # A first-ever scene entry is hard evidence: it certifies the step
+    # being worked on, and the claim of 3 clamps to the new frontier.
+    mission.observe_scene_entry(certify=True)
     assert mission.steps[0]["certified"] is True
     assert mission.current_step()["index"] == 2
-    # Certify step 2 as well: the claim of 3 is now within evidence.
-    mission.ground("castle door", v(1.0), (16, 1), 2, confirm=2)
-    mission.ground("castle door", v(1.01), (16, 1), 3, confirm=2)
+    mission.observe_scene_entry(certify=True)
     assert mission.current_step()["index"] == 3
     mission.observe_step_report(99)
     assert mission.current_step()["index"] == 3     # clamped to real steps
@@ -150,6 +151,10 @@ def test_current_step_logic() -> None:
     assert mission.current_views() == [v(9.5), v(9.0)]    # newest first
     line = mission.status_line()
     assert "step 3" in line and "STEP:" in line
+    # An uncertified crossing counts but does not certify.
+    before = mission.report()["certified"]
+    mission.observe_scene_entry(certify=False)
+    assert mission.report()["certified"] == before
     print("PASS current_step_logic")
 
 

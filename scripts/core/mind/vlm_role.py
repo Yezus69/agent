@@ -57,6 +57,14 @@ class RealBinder:
     PROMPT = ("Look at this game frame. Answer with exactly YES or NO: "
               "is {concept} clearly visible? ")
 
+    #: The arrival question. Presence is not arrival: the driver's
+    #: REACHED claims routinely confuse "visible in the distance" with
+    #: "standing at", so the judge asks about PROXIMITY, not visibility.
+    AT_PROMPT = ("Look at this game frame. Answer with exactly YES or NO: "
+                 "is Mario standing right at {concept}, within a step or "
+                 "two of it? If {concept} is visible but still some "
+                 "distance away, the answer is NO.")
+
     def __init__(self, url: str, timeout_s: float = 8.0) -> None:
         from vlm import LlamaVLM  # lazy: torch-heavy module
 
@@ -70,6 +78,102 @@ class RealBinder:
         except Exception:
             return None
         return parse_bind_reply(reply)
+
+    def at(self, frame_u8: np.ndarray, concept: str) -> bool | None:
+        prompt = self.AT_PROMPT.format(concept=concept)
+        try:
+            reply = self._vlm.generate([frame_u8], prompt, 6)
+        except Exception:
+            return None
+        return parse_bind_reply(reply)
+
+
+class ArrivalJudge:
+    """Async second look that gates the driver's arrival claims.
+
+    Language proposes; the judge verifies against the claim-time frame;
+    only verified claims may ground places, mint goals, or bind mission
+    steps. submit() never blocks and never raises. Every judged claim is
+    delivered to on_verdict(meta, verdict: bool) on the worker thread —
+    the caller must hand mutations back to its own control thread. An
+    unanswerable check (error/timeout/garbled reply) is counted and
+    dropped: no verdict, no grounding.
+    """
+
+    def __init__(self, binder, on_verdict, log=print) -> None:
+        self._binder = binder
+        self._on_verdict = on_verdict
+        self._log = log
+        self._lock = threading.Lock()
+        self._counts = {"submitted": 0, "dropped": 0, "calls": 0,
+                        "yes": 0, "no": 0, "errors": 0}
+        self._queue: queue.Queue = queue.Queue(maxsize=16)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        if binder is not None:
+            self._thread = threading.Thread(
+                target=self._work, name="mind-arrival-judge", daemon=True)
+            self._thread.start()
+
+    @property
+    def inert(self) -> bool:
+        return self._thread is None
+
+    def submit(self, frame, meta: dict) -> bool:
+        """Offer one claimed arrival for judgment; True iff enqueued.
+
+        `meta` must carry 'name'; the whole dict is passed through to
+        on_verdict untouched, so callers snapshot claim-time state here.
+        """
+
+        if self._thread is None or self._stop.is_set():
+            return False
+        # copy: pool frames are read-only views whose buffer the caller
+        # may reuse before the worker gets to this item
+        item = (np.array(frame, dtype=np.uint8, copy=True), dict(meta))
+        try:
+            self._queue.put_nowait(item)
+        except queue.Full:
+            with self._lock:
+                self._counts["dropped"] += 1
+            return False
+        with self._lock:
+            self._counts["submitted"] += 1
+        return True
+
+    def _work(self) -> None:
+        while not self._stop.is_set():
+            try:
+                frame, meta = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            with self._lock:
+                self._counts["calls"] += 1
+            try:
+                verdict = self._binder.at(frame, str(meta.get("name", "")))
+            except Exception:
+                verdict = None
+            if verdict is None:
+                with self._lock:
+                    self._counts["errors"] += 1
+                continue
+            with self._lock:
+                self._counts["yes" if verdict else "no"] += 1
+            try:
+                self._on_verdict(meta, bool(verdict))
+            except Exception as err:
+                with self._lock:
+                    self._counts["errors"] += 1
+                self._log(f"arrival judge: on_verdict failed: {err!r}")
+
+    def report(self) -> dict:
+        with self._lock:
+            return dict(self._counts)
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
 
 
 class Annotator:
@@ -194,5 +298,5 @@ class Annotator:
             self._thread.join(timeout=10.0)
 
 
-__all__ = ["Annotator", "MAX_CONCEPTS_PER_SUBMISSION", "RealBinder",
-           "load_concepts", "parse_bind_reply"]
+__all__ = ["Annotator", "ArrivalJudge", "MAX_CONCEPTS_PER_SUBMISSION",
+           "RealBinder", "load_concepts", "parse_bind_reply"]

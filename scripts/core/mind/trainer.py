@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import sys
 import threading
 import time
@@ -410,7 +411,8 @@ class Trainer:
         self.lock = threading.Lock()
         self.counters = {"vec_steps": 0, "decisions": 0, "legs": 0,
                          "stars": 0, "deaths": 0, "scene_entries": 0,
-                         "mints": 0, "resets": 0}
+                         "mints": 0, "resets": 0,
+                         "arrivals_verified": 0, "arrivals_rejected": 0}
         self._first_checkpoint_saved = resume   # resumed runs have one
         self.boot_anchors: dict[int, bytes] = {}
         self._mission_ckpt: Path | None = None
@@ -424,6 +426,11 @@ class Trainer:
         self.teacher = self._build_teacher()
         self.teacher_envs = (min(int(cfg.teacher_envs), int(cfg.n_envs))
                              if self.teacher is not None else 0)
+        # Arrival claims are judged against the claim-time frame before
+        # they may ground anything; verdicts return via this queue so
+        # every mutation stays on the control thread.
+        self.judge = self._build_judge()
+        self._judged: queue.Queue = queue.Queue()
         self.follow_p = 1.0
         self.follow_rng = np.random.default_rng(cfg.seed * 31 + 7)
         # Mission bindings persist across checkpoints and replans.
@@ -446,6 +453,7 @@ class Trainer:
             script.reset()
         self.pending = [NEUTRAL] * n
         self.leg_t = [0] * n
+        self.leg_seq = [0] * n
         self.last_state = [None] * n
         self.last_vlm = [0.0] * n
         # practice film: native frames, first `film_envs` envs only
@@ -490,6 +498,24 @@ class Trainer:
         return Teacher(self.cfg,
                        min(int(self.cfg.teacher_envs), int(self.cfg.n_envs)),
                        prompts, self.out, log=self.log)
+
+    def _build_judge(self):
+        """The arrival judge: a stateless second look on the same VLM.
+
+        Only taught runs need it — without a teacher there are no
+        arrival claims. Its calls ride the server's spare slots, so the
+        drive sessions' KV caches stay untouched."""
+
+        if self.teacher is None:
+            return None
+        from mind.vlm_role import ArrivalJudge, RealBinder
+
+        def on_verdict(meta, verdict):
+            # Worker thread: never mutate trainer state here.
+            self._judged.put((meta, verdict))
+
+        return ArrivalJudge(RealBinder(self.cfg.vlm_url), on_verdict,
+                            log=self.log)
 
     def _resume(self) -> None:
         """Restore persistent state.
@@ -596,6 +622,7 @@ class Trainer:
         self.agent.reset_env(env)
         self.pending[env] = NEUTRAL
         self.leg_t[env] = 0
+        self.leg_seq[env] += 1
         self.counters["legs"] += 1
         if self.teacher is not None and env < self.teacher_envs:
             kind = ("the start position" if decision["kind"] == "spawn"
@@ -647,6 +674,12 @@ class Trainer:
                 learner.vec_steps = self.counters["vec_steps"]
                 for env, result in enumerate(steps):
                     self._process(env, result)
+                while True:
+                    try:
+                        claim, verdict = self._judged.get_nowait()
+                    except queue.Empty:
+                        break
+                    self._apply_arrival(claim, verdict)
                 if self.counters["vec_steps"] - last_log \
                         >= cfg.log_every_ticks:
                     last_log = self.counters["vec_steps"]
@@ -659,6 +692,8 @@ class Trainer:
             learner.stop_flag = True
             if self.annotator is not None:
                 self.annotator.stop()
+            if self.judge is not None:
+                self.judge.stop()
             if self.teacher is not None:
                 self.teacher.stop()
             self._checkpoint(learner, final=True)
@@ -787,7 +822,10 @@ class Trainer:
                 self.teacher.lesson(env, "Mario died")
         if record.reason == "scene_advance":
             self.counters["scene_entries"] += 1
-            self.mission.observe_scene_entry()
+            # Only a first-ever crossing certifies the mission frontier:
+            # it is the one form of progress language cannot fake.
+            self.mission.observe_scene_entry(
+                certify=record.components.get("scene_entries") == 1.0)
             self.instruments.event("scene", env=env,
                                    scene=list(record.scene))
             if taught:
@@ -821,55 +859,92 @@ class Trainer:
                     "env": env, "node": record.place_key,
                     "goal_ref": record.goal_ref})
 
-        # Ground a teacher-confirmed place name in the graph and goal bank.
+        # A teacher-claimed arrival is judged against the claim-time frame
+        # before it may ground anything: the driver routinely confuses
+        # "visible in the distance" with "standing at".
         if taught:
             name = self.teacher.consume_arrival(env)
             if name:
-                self.s.graph.annotate(record.place_key, name)
-                bank_index = -1
-                if self.s.goal_minter.separated(record.state.view,
-                                                record.state.scene):
-                    goal = Goal(
-                        pixels=np.array(record.pixels, copy=True),
-                        scene=tuple(record.state.scene),
-                        source="reasoner",
-                        view=record.state.view,
-                        deck=self.agent.recent_deck(env, record.scene),
-                        position=tuple(record.state.position),
-                        label=name,
-                        tick=self.counters["vec_steps"])
-                    with self.lock:      # synchronize with learner reads
-                        bank_index = self.s.bank.add(goal)
-                    self.s.director.annotate_goal(bank_index, name)
-                # Require repeated confirmations of the same name, visual
-                # place, and scene before language can establish a milestone.
-                grounded = self.mission.ground(
-                    name, record.state.view, record.state.scene,
-                    bank_index,
-                    confirm=int(self.cfg.mission_confirm_arrivals),
-                    radius=float(self.cfg.mission_confirm_tau))
-                leg_ending = (record.terminated or record.truncated
-                              or self.leg_t[env] >=
-                              self.cfg.episode_max_ticks)
-                if grounded is not None and grounded["first_arrival"] \
-                        and not leg_ending:
-                    # Award the milestone once in this leg. Its inverse-square-
-                    # root decay keeps the full plan below one star reward.
-                    self.agent.engines[env].add_external_bonus(
-                        float(self.cfg.mission_step_bonus)
-                        / max(1.0, float(len(self.mission.paid))) ** 0.5)
-                self.instruments.event(
-                    "grounded", env=env, name=name,
-                    step=(grounded or {}).get("step"),
-                    confirmations=(grounded or {}).get("confirmations", 0),
-                    milestone=bool(grounded
-                                   and grounded["first_arrival"]),
-                    scene=list(record.scene))
+                claim = {
+                    "env": env, "name": name,
+                    "view": record.state.view,
+                    "scene": tuple(record.state.scene),
+                    "place_key": record.place_key,
+                    "pixels": np.array(record.pixels, copy=True),
+                    "deck": self.agent.recent_deck(env, record.scene),
+                    "position": tuple(record.state.position),
+                    "tick": self.counters["vec_steps"],
+                    "leg_seq": self.leg_seq[env],
+                }
+                if self.judge is not None:
+                    self.judge.submit(result.frame, claim)
+                else:
+                    # No judge attached (tests): claims ground directly.
+                    self._apply_arrival(claim, True)
 
         if record.terminated or record.truncated \
                 or self.leg_t[env] >= cfg.episode_max_ticks:
             reason = record.reason or "cap"
             self._end_leg(env, reason)
+
+    def _apply_arrival(self, claim: dict, verdict: bool) -> None:
+        """Ground one judged arrival claim, on the control thread.
+
+        `claim` is the claim-time snapshot. A rejected claim grounds
+        nothing and teaches the driver that the screen disagreed; a
+        verified one runs the full grounding: graph annotation, a
+        reasoner goal when visually separated, mission binding, and the
+        one-time milestone bonus (paid only into the claiming leg).
+        """
+
+        env = int(claim["env"])
+        name = claim["name"]
+        if not verdict:
+            self.counters["arrivals_rejected"] += 1
+            if self.teacher is not None and env < self.teacher_envs:
+                self.teacher.note(
+                    env, f"CHECK from the screen: Mario is NOT at "
+                         f"'{name}' -- it is still some distance away. "
+                         "Walk all the way to it before reporting "
+                         "REACHED.")
+            self.instruments.event("arrival_rejected", env=env, name=name,
+                                   scene=list(claim["scene"]))
+            return
+        self.counters["arrivals_verified"] += 1
+        self.s.graph.annotate(claim["place_key"], name)
+        bank_index = -1
+        if self.s.goal_minter.separated(claim["view"], claim["scene"]):
+            goal = Goal(
+                pixels=claim["pixels"],
+                scene=tuple(claim["scene"]),
+                source="reasoner",
+                view=claim["view"],
+                deck=claim["deck"],
+                position=tuple(claim["position"]),
+                label=name,
+                tick=int(claim["tick"]))
+            with self.lock:      # synchronize with learner reads
+                bank_index = self.s.bank.add(goal)
+            self.s.director.annotate_goal(bank_index, name)
+        # Require repeated confirmations of the same name, visual
+        # place, and scene before language can establish a milestone.
+        grounded = self.mission.ground(
+            name, claim["view"], claim["scene"], bank_index,
+            confirm=int(self.cfg.mission_confirm_arrivals),
+            radius=float(self.cfg.mission_confirm_tau))
+        if grounded is not None and grounded["first_arrival"] \
+                and self.leg_seq[env] == int(claim["leg_seq"]):
+            # Award the milestone once in this leg. Its inverse-square-
+            # root decay keeps the full plan below one star reward.
+            self.agent.engines[env].add_external_bonus(
+                float(self.cfg.mission_step_bonus)
+                / max(1.0, float(len(self.mission.paid))) ** 0.5)
+        self.instruments.event(
+            "grounded", env=env, name=name,
+            step=(grounded or {}).get("step"),
+            confirmations=(grounded or {}).get("confirmations", 0),
+            milestone=bool(grounded and grounded["first_arrival"]),
+            scene=list(claim["scene"]))
 
     # -- the practice film ------------------------------------------------
     def _film_frame(self, env: int, frame) -> None:
@@ -961,6 +1036,8 @@ class Trainer:
                                               0.5, 1.0))
             row["teacher"] = self.teacher.report()
             row["follow_p"] = round(self.follow_p, 3)
+        if self.judge is not None:
+            row["judge"] = self.judge.report()
         self.instruments.metrics(row)
         ent = {k[len("ac_entropy_"):]: round(v, 2)
                for k, v in learner.metrics.items()

@@ -15,7 +15,7 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 import numpy as np  # noqa: E402
 
 from mind.vlm_role import (  # noqa: E402
-    Annotator, MAX_CONCEPTS_PER_SUBMISSION, load_concepts,
+    Annotator, ArrivalJudge, MAX_CONCEPTS_PER_SUBMISSION, load_concepts,
     parse_bind_reply)
 
 FRAME = np.zeros((8, 8, 3), dtype=np.uint8)
@@ -209,6 +209,66 @@ def test_prompts_json_is_a_concept_list() -> None:
     print("PASS prompts json loads as nonempty concept strings")
 
 
+class ScriptedAtBinder:
+    """at() answers from a name -> True/False/None table."""
+
+    def __init__(self, script: dict) -> None:
+        self.script = script
+        self.asked: list[str] = []
+        self._lock = threading.Lock()
+
+    def at(self, frame, name):
+        assert isinstance(frame, np.ndarray) and frame.dtype == np.uint8
+        with self._lock:
+            self.asked.append(name)
+        return self.script.get(name, False)
+
+
+def test_arrival_judge_delivers_both_verdicts_meta_intact() -> None:
+    """Every answerable claim gets a verdict; the claim snapshot rides
+    through untouched so grounding uses claim-time state."""
+
+    binder = ScriptedAtBinder({"castle door": True, "king bob-omb": False})
+    verdicts: list = []
+    judge = ArrivalJudge(binder, lambda m, v: verdicts.append((m, v)))
+    assert not judge.inert
+    assert judge.submit(FRAME, {"env": 0, "name": "castle door",
+                                "leg_seq": 7})
+    assert judge.submit(FRAME, {"env": 1, "name": "king bob-omb"})
+    assert _wait(lambda: len(verdicts) == 2)
+    judge.stop()
+    by_name = {m["name"]: (m, v) for m, v in verdicts}
+    meta, verdict = by_name["castle door"]
+    assert verdict is True and meta["leg_seq"] == 7
+    assert by_name["king bob-omb"][1] is False
+    report = judge.report()
+    assert report["yes"] == 1 and report["no"] == 1
+    assert report["errors"] == 0
+    print("PASS arrival judge delivers verdicts with intact meta")
+
+
+def test_arrival_judge_unanswerable_claims_never_ground() -> None:
+    """None (error/garbled) means no verdict at all: unverifiable
+    language must not become a place."""
+
+    binder = ScriptedAtBinder({"ghost": None})
+    verdicts: list = []
+    judge = ArrivalJudge(binder, lambda m, v: verdicts.append((m, v)))
+    assert judge.submit(FRAME, {"env": 0, "name": "ghost"})
+    assert _wait(lambda: judge.report()["errors"] == 1)
+    judge.stop()
+    assert verdicts == []
+    print("PASS unanswerable claims are counted, never delivered")
+
+
+def test_arrival_judge_inert_without_binder() -> None:
+    judge = ArrivalJudge(None, lambda m, v: None)
+    assert judge.inert
+    assert judge.submit(FRAME, {"env": 0, "name": "x"}) is False
+    judge.stop()
+    print("PASS judge is inert without a binder")
+
+
 if __name__ == "__main__":
     test_rate_limit_per_env_on_injected_clock()
     test_only_yes_labels_delivered_and_none_is_error()
@@ -220,4 +280,7 @@ if __name__ == "__main__":
     test_inert_without_binder()
     test_parse_bind_reply()
     test_prompts_json_is_a_concept_list()
+    test_arrival_judge_delivers_both_verdicts_meta_intact()
+    test_arrival_judge_unanswerable_claims_never_ground()
+    test_arrival_judge_inert_without_binder()
     print("ALL PASS mind vlm_role")

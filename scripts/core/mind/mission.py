@@ -136,10 +136,6 @@ class Mission:
             if gap <= float(radius):
                 confirmations += 1
         confirmed = confirmations >= max(1, int(confirm))
-        if confirmed:
-            # Corroborated arrival is the evidence that certifies a step:
-            # the driver's own claims can never advance past this frontier.
-            best["certified"] = True
         # Award each named place once across checkpoints and replans. Names
         # must match exactly as token sets: one hallucinated 'king bob-omb'
         # must not consume the genuine 'bob-omb battlefield' milestone.
@@ -156,8 +152,22 @@ class Mission:
 
         self.reported_step = max(self.reported_step, int(step))
 
-    def observe_scene_entry(self) -> None:
+    def observe_scene_entry(self, certify: bool = False) -> None:
+        """Count a crossing; when `certify`, mark the current step done.
+
+        A first-ever scene entry is the one form of progress language
+        cannot fake, so it — and only it — certifies the evidence
+        frontier. Repeated arrival reports bind places and pay
+        milestones, but a driver hallucinating the same claim from the
+        same spot must never move the frontier (observed: 'castle
+        entrance' corroborated x3 from a hillside nowhere near it).
+        """
+
         self.scene_entries += 1
+        if certify:
+            step = self.current_step()
+            if step is not None:
+                step["certified"] = True
 
     def observe_star(self) -> None:
         self.stars += 1
@@ -166,10 +176,11 @@ class Mission:
     def frontier_step(self) -> dict | None:
         """The first step past the last evidence-certified one.
 
-        Language proposes progress; corroborated arrivals certify it. The
-        frontier is where practice belongs no matter what the driver
-        claims — an uncertified claim of step 8 must not aim the whole
-        curriculum at places the agent has never proven it reached.
+        Language proposes progress; only hard environment events certify
+        it (observe_scene_entry with certify=True). The frontier is where
+        practice belongs no matter what the driver claims — an
+        uncertified claim of step 8 must not aim the whole curriculum at
+        places the agent has never proven it reached.
         """
 
         if not self.steps:
@@ -186,12 +197,13 @@ class Mission:
     def current_step(self) -> dict | None:
         """The step to aim at: the driver's reported position in its own
         plan, clamped to the evidence frontier; before any report, the
-        first step with bindings, else the first step."""
+        first step with bindings, else the first step. Only the driver's
+        claim is clamped — bindings are judged arrivals, real evidence."""
 
         if not self.steps:
             return None
-        frontier = self.frontier_step()
         if self.reported_step > 0:
+            frontier = self.frontier_step()
             for step in self.steps:
                 if step["index"] >= self.reported_step:
                     return (step if step["index"] <= frontier["index"]
@@ -199,8 +211,7 @@ class Mission:
             return frontier
         for step in self.steps:
             if step["bindings"]:
-                return (step if step["index"] <= frontier["index"]
-                        else frontier)
+                return step
         return self.steps[0]
 
     def current_views(self) -> list:
