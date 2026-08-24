@@ -10,7 +10,7 @@ from sm64rl.env.contracts import ContractError, require_exact_fields
 
 
 ACTION_HEAD_NAMES = ("stick", "A", "B", "Z", "Start", "C")
-"""Factored heads in the normative table order."""
+"""Factored action heads in their fixed serialized order."""
 
 ACTION_HEAD_CARDINALITIES: Mapping[str, int] = MappingProxyType(
     {
@@ -27,10 +27,10 @@ ACTION_HEAD_CARDINALITIES: Mapping[str, int] = MappingProxyType(
 BERNOULLI_ACTION_HEADS = ("A", "B", "Z", "Start")
 
 STICK_DIRECTION_NAMES = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
-"""Appendix A6's direction order; north is positive stick Y."""
+"""Stick direction order; north is positive stick Y."""
 
 STICK_NATIVE_MAGNITUDES = (44, 89, 127)
-"""Appendix A6's integer magnitudes for the three radial categories."""
+"""Native integer magnitudes for the three radial categories."""
 
 NATIVE_FRAMES_PER_ACTION_DECISION = 3
 
@@ -61,7 +61,7 @@ C_BUTTON_MASKS = (
 """Native masks in the exact C-head category order."""
 
 STICK_DIAGONAL_COMPONENTS = (31, 63, 90)
-"""Pinned results of ``int(round(magnitude * sqrt(2) / 2))``."""
+"""Rounded diagonal components for each native stick magnitude."""
 
 
 def _require_category_index(
@@ -84,7 +84,7 @@ def _require_category_index(
 
 @dataclass(frozen=True, slots=True)
 class StickCategory:
-    """Semantic decomposition of one pinned stick-head category."""
+    """Semantic decomposition of one stick-head category."""
 
     index: int
     direction_index: int | None
@@ -116,7 +116,7 @@ class StickCategory:
         )
         if actual != expected:
             raise ContractError(
-                "stick category fields do not match the Appendix A6 index"
+                "stick category fields do not match the category index"
             )
 
     @property
@@ -152,7 +152,7 @@ def decode_stick_category(value: object) -> StickCategory:
 
 
 def decode_stick_axes(value: object) -> tuple[int, int]:
-    """Map one stick category to the pinned native integer axes."""
+    """Map one stick category to its native integer axes."""
 
     category = decode_stick_category(value)
     if category.neutral:
@@ -216,10 +216,10 @@ def encode_native_controller(
 
 
 def validate_factored_action(value: object) -> Mapping[str, object]:
-    """Validate one selected factored action in the pinned native ordering.
+    """Validate one selected factored action in native ordering.
 
     Stick 0 is neutral; non-neutral values follow ``1 + direction * 3 +
-    magnitude`` with A6's direction and magnitude order. C is an index from
+    magnitude`` using the declared direction and magnitude order. C ranges from
     0 through 4. The four Bernoulli selections must be actual booleans.
     """
 
@@ -248,7 +248,7 @@ def validate_factored_action(value: object) -> Mapping[str, object]:
 
 @dataclass(frozen=True, slots=True)
 class FactoredAction:
-    """Typed action using the pinned native stick and C category indices."""
+    """Typed action using native stick and C category indices."""
 
     stick_index: int
     a: bool
@@ -261,7 +261,7 @@ class FactoredAction:
         validate_factored_action(self.as_dict())
 
     def as_dict(self) -> dict[str, object]:
-        """Return the action keyed and ordered like the normative table."""
+        """Return the action in its fixed key order."""
 
         result: dict[str, object] = {
             "stick": self.stick_index,
@@ -286,7 +286,7 @@ class FactoredAction:
         stick_y: object,
         buttons: object,
     ) -> FactoredAction:
-        """Construct an action only from its exact canonical native encoding."""
+        """Construct an action from an exact supported native encoding."""
 
         action = decode_native_controller(stick_x, stick_y, buttons)
         if cls is FactoredAction:
@@ -312,10 +312,10 @@ def decode_native_controller(
     stick_y: object,
     buttons: object,
 ) -> FactoredAction:
-    """Invert an exact canonical ``(stick_x, stick_y, buttons)`` encoding.
+    """Invert a supported ``(stick_x, stick_y, buttons)`` encoding.
 
     Native axes are accepted only when they exactly equal one of the 25
-    pinned stick encodings. Button masks may contain the four Bernoulli bits
+    defined stick encodings. Button masks may contain the four Bernoulli bits
     and zero or one C-button bit; every other representation fails closed.
     """
 
@@ -327,7 +327,7 @@ def decode_native_controller(
         stick_index = _STICK_INDEX_BY_NATIVE_AXES[native_axes]
     except KeyError as exc:
         raise ContractError(
-            "native controller stick axes are not a canonical V5 encoding: "
+            "native controller stick axes are not a supported encoding: "
             f"{native_axes}"
         ) from exc
 

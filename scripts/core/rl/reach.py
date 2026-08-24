@@ -134,9 +134,8 @@ class ReachMetric:
         """Draw training pairs (t, t+k) inside each window: both rows
         valid, in ONE scene, with no episode seam (is_first) crossing
         the gap. k=0 pairs (a view against itself) anchor the near end.
-        Exposed separately so the exclusion rules are directly testable
-        (a leaked cross-seam pair ties a teleport's two ends together
-        at k=1 — review, 2026-08-22).
+        Exposed separately so tests can verify that no training pair crosses
+        an episode seam.
 
         -> (idx_a [N,2], idx_b [N,2], gaps [N])."""
 

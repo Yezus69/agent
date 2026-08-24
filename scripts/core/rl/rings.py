@@ -22,8 +22,8 @@ from rl.view import VIEW_DIM, as_deck, deck_distance
 class RingEntry:
     """One savestate plus the state evidence it was captured in.
 
-    `view`/`deck` are the pixel state (what the curriculum may measure
-    with); `position` is telemetry riding as record metadata (L-41).
+    `view` and `deck` are the visual state used by the curriculum.
+    `position` is metadata and is never used for comparisons.
     """
 
     payload: bytes
@@ -43,9 +43,7 @@ class RingEntry:
         }
 
 
-#: Ring provenances the eviction must not spend first: start states that
-#: were GIVEN (replayed out of a corpus, or otherwise injected) rather
-#: than minted from the agent's own play.
+#: Sources preserved ahead of states minted during ordinary play.
 _SCARCE_RING_SOURCES = frozenset({"replay"})
 
 
@@ -57,9 +55,7 @@ class SavestateRing:
         self.ring_id = ring_id
         self.capacity = int(capacity)
         self.protect_given = bool(protect_given)
-        # NO maxlen: `add` owns eviction, because a maxlen deque
-        # would silently drop the oldest entry before `add` could
-        # choose which one to spend.
+        # `add` selects which entry to evict, so the deque has no maxlen.
         self.entries: deque[RingEntry] = deque()
         self.minted = 0
 
@@ -67,19 +63,7 @@ class SavestateRing:
         return len(self.entries)
 
     def add(self, entry: RingEntry) -> None:
-        """Append, evicting the oldest state the agent MINTED FOR ITSELF.
-
-        A blind FIFO throws away a GIVEN start state -- one replayed out
-        of a corpus, or otherwise injected -- as readily as one the agent
-        just minted, and the agent mints hundreds. MEASURED on the first
-        330-minute arm: a 192-entry ring seeded with 64 replayed states
-        inside the deepest logged scene took 417 mints over the run, and
-        **ZERO of the 64 survived**. The ring ended 164 entries in the
-        shallow scene against 28 in the deep one -- the replayed start
-        states were diluted out of the curriculum by about the third
-        hour. Same defect as the goal bank's FIFO; `ring_scenes()` is
-        the counter it hid behind.
-        """
+        """Append an entry, preferring ordinary minted states for eviction."""
 
         if len(self.entries) >= self.capacity:
             drop = None
@@ -93,12 +77,7 @@ class SavestateRing:
         self.minted += 1
 
     def scenes(self) -> dict:
-        """How many start states this ring holds per scene, by provenance.
-
-        The instrument the dilution above hid behind. A curriculum whose
-        composition drifts is a different curriculum, and a run must be
-        able to say so.
-        """
+        """Count retained start states by scene and source category."""
 
         counts: dict[str, int] = {}
         for entry in self.entries:
@@ -187,26 +166,16 @@ class SavestateRing:
 
 
 class RingMinter:
-    """Decides WHEN a state is worth a savestate. Rate limited.
+    """Select visual places worth retaining as reusable start states.
 
-    Triggers (the caller supplies the visual place key; nothing here
-    reads a coordinate):
-      new_scene  a scene the agent has never stood in — the rarest event
-                 and the only start state from which the NEXT scene is
-                 reachable. Jumps the rate limit; nothing else does.
-      novel      the place key has not been seen before (L-52 tolerant
-                 identity via rl.view.PlaceIndex, keyed by the caller).
+    A first visit to a scene bypasses the rate limit. Other captures require
+    a new caller-supplied visual place key and respect the global rate limit.
     """
 
     def __init__(self, cell: float | None = None,
                  every_ticks: int = 400, novel_only: bool = True,
                  approach_every_ticks: int | None = None) -> None:
-        # `cell` and `approach_every_ticks` accepted and ignored for one
-        # transition: the coordinate grid and the approach ratchet they
-        # configured are gone (L-79; see the module header). `novel_only`
-        # is likewise INERT now: its False branch admitted the retired
-        # displacement-frontier trigger, so with that gone, novel places
-        # are the only rate-limited trigger either way.
+        # Minting is visual; these coordinate-based options have no effect.
         del cell, approach_every_ticks
         self.every_ticks = int(every_ticks)
         self.novel_only = bool(novel_only)
@@ -215,8 +184,7 @@ class RingMinter:
         self.last_mint_tick = -10 ** 9
 
     def begin_episode(self, env_index: int, state: GameState) -> None:
-        """Kept for call-site stability; the displacement ratchet that
-        consumed the leg origin is retired (module header)."""
+        """Accept the episode hook; minting has no per-episode state."""
 
         del env_index, state
 
@@ -227,9 +195,7 @@ class RingMinter:
         del env_index
         if not state.valid or not state.in_world or state.frozen:
             return None
-        # BOOKKEEPING FIRST, always. Every early return below used to be
-        # able to skip it, which left the scene unregistered and made a
-        # later decision in the same scene look like a first visit.
+        # Register every valid observation before applying trigger filters.
         new_scene = state.scene not in self.scenes
         self.scenes.add(state.scene)
         novel = False
@@ -254,27 +220,11 @@ class RingMinter:
 # goals the agent mints for itself
 # ---------------------------------------------------------------------------
 class GoalMinter:
-    """Decides WHEN a state the agent is standing in is worth a GOAL.
+    """Select visually distinct states as goals.
 
-    Same provenance rule as everything above -- the agent's own play,
-    never a typed coordinate (rule 3). RingMinter is rate limited in
-    TIME (a savestate stalls the fleet); a goal is one obs_size image,
-    so the bound here is GEOMETRIC in view space: a new goal must sit at
-    least `min_separation_tau` from every goal already banked IN THE
-    SAME SCENE (separation across scenes says nothing — two scenes are
-    not two views of one frame — so a goal in a scene that has none yet
-    is always admitted).
-
-    Triggers, all on the caller-supplied place key, none knowing a game:
-      ring      the decision a savestate was just minted on. A start
-                state and a goal are two halves of one reverse
-                curriculum, and a state worth 6.6 MB is worth 27 KB.
-      novelty   a place the agent has hardly visited. The COLD-START
-                trigger: on a fresh game, with an empty bank and no
-                targets at all, the first in-world decision with a
-                frame mints goal 0.
-    (The coordinate closest-approach "frontier" trigger is retired with
-    the ratchets; see the module header.)
+    A candidate must be at least `min_separation_tau` from banked goals in
+    the same scene. A state is considered when it also produced a savestate
+    or when its visual place has been visited at most `novelty_visits` times.
     """
 
     __slots__ = ("bank", "min_separation_tau", "novelty_visits",
@@ -285,8 +235,7 @@ class GoalMinter:
                  min_separation: float | None = None,
                  min_separation_tau: float = 1.8,
                  novelty_visits: int = 1) -> None:
-        # `cell`/`min_separation` (world units) accepted and ignored for
-        # one transition (L-79).
+        # Goal separation is measured in view space, not world coordinates.
         del cell, min_separation
         self.bank = bank
         self.min_separation_tau = float(min_separation_tau)
@@ -321,8 +270,7 @@ class GoalMinter:
 
         if not state.valid or not state.in_world or state.frozen:
             return None
-        # BOOKKEEPING FIRST, always. This file has already paid once for
-        # an early return that skipped it.
+        # Count each valid candidate before selecting a trigger.
         self.considered += 1
         visits = None
         if place_key is not None:

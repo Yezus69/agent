@@ -28,10 +28,10 @@ the thin adapter and prompts; the learning system stays game-agnostic.
 - `extern/sm64-port`, `scripts/patches/`, and the two
   `scripts/build_sm64_port` scripts are the pinned native source and build
   path. Generated executables and `binaries/manifest.json` stay local.
-- `scripts/core/tests/` contains the golden suites. `runs/` contains local
+- `scripts/core/tests/` contains the regression suites. `runs/` contains local
   experiments, films, replay, and checkpoints and is never committed.
 
-## Safety and evidence rules
+## Operating rules
 
 - Pixels are the primary observation. The policy also receives its previous
   action and reward plus narrow event/reset signals; raw native telemetry is
@@ -78,7 +78,7 @@ The submodule is pinned to custom commit
 that commit, so a fresh checkout needs the verified native handoff bundle from
 the project owner. Mock training and the Python tests do not need native SM64.
 
-Native evidence builds require a clean main repository, a clean pinned
+Native builds require a clean main repository, a clean pinned
 submodule, and a legal ROM. The build scripts validate the ROM and emit local
 artifacts plus `binaries/manifest.json`.
 
@@ -109,7 +109,7 @@ python scripts/core/mind/trainer.py --mock --out runs/mind/smoke \
   --minutes 2 --envs 4 --set device=cpu
 ```
 
-Run native practice only after the safety gate above:
+Run native practice only after the checks above:
 
 ```bash
 python scripts/core/mind/trainer.py --out runs/mind/<name> \
@@ -135,7 +135,7 @@ python scripts/core/mind/run_eval.py --out runs/mind/eval-<tag> \
 Add `--teacher` only when deliberately measuring the full VLM-guided system;
 without it, the exam is student-alone. The output directory must be fresh.
 
-Run every golden suite with:
+Run every test suite with:
 
 ```bash
 python scripts/core/tests/run_all.py
@@ -147,13 +147,9 @@ The Python stack learns in the synthetic proof world, the portability suites
 verify that training signals do not change when coordinate telemetry lies, and
 the patched native transport has been exercised on Windows and Apple Silicon.
 
-The last recorded live run (run9, 2026-08-22) produced 54,500 decisions and six
-practice scene entries, including entering the castle, with optional VLM
-guidance and exploration scaffolding. Its final student-alone fresh-boot exam
-still entered the castle **0/12** times, so it could not collect a star. Median
-locomotion increased from 4,515 to 9,615 in that lineage, but the mission result
-remained zero.
+The latest recorded live run entered the castle during VLM-guided practice,
+but its student-alone fresh-boot evaluation entered the castle **0/12** times
+and collected no star.
 
-The next entitlement bar is a repeatable student-alone castle entry in sealed
-fresh-boot evaluation after continued training on one lineage. The next mission
-bar is the first Power Star. Neither has been achieved yet.
+The next validation target is repeatable student-alone castle entry. The next
+mission target is the first Power Star. Neither has been achieved yet.

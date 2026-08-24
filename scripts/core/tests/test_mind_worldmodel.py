@@ -1,13 +1,4 @@
-"""GOLDEN — mind.worldmodel: RSSM end-to-end shapes, the exported
-symlog/two-hot codec (encode->decode invertible across magnitudes), the
-KL free-bits floor, weight-0 steps unable to move the loss (L-42),
-imagination rollout shapes with no grad into start states, strictly
-positive RND novelty, THE OUTCOME HEADS' TIME ALIGNMENT (L-62: they
-speak about step t+1 from (latent_t, action_t), so a row's own reward
-cannot be its own label), one-batch learning (optimizer steps reduce
-the loss and the encoder receives gradient), and bitwise determinism
-under fixed seeds. CPU-only, no emulator.
-"""
+"""Test RSSM training, prediction alignment, imagination, and novelty."""
 
 from __future__ import annotations
 
@@ -110,7 +101,7 @@ def test_observe_shapes() -> None:
 
 
 def test_weight_masks_loss() -> None:
-    """A weight-0 step's reward must be invisible to the loss (L-42)."""
+    """A zero-weight step cannot affect the loss."""
 
     batch, rewards, terminals, weight = _batch()
     weight[0, 3] = 0.0
@@ -139,21 +130,7 @@ def test_kl_free_bits_floor() -> None:
 
 
 def test_outcome_heads_speak_about_the_next_step() -> None:
-    """L-62: reward_head(latent_t, action_t) predicts step t+1.
-
-    The old head read feats_t and predicted reward_t -- and the
-    observation vector carries the reward that just arrived, so the head
-    was reading its own training label off an input channel (measured at
-    HEAD 96fc95c: vec[36] == symlog(reward[t]) on 100% of 155,508 stored
-    rows, max error 1.19e-07; vec[37] == terminated on 155,507). The
-    consequences did not exist in imagination either, because imagine()
-    never calls embed(): ~90% of the model's death signal rode on two
-    scalars the actor could never see at plan time.
-
-    The test that pins it: row 0's reward and terminal are targets for
-    NOBODY (there is no row -1), so the loss must be exactly invariant
-    to them -- while row 1's must move it.
-    """
+    """Outcome heads predict step t+1 from latent_t and action_t."""
 
     model = _model()
     batch, rewards, terminals, weight = _batch()
@@ -192,17 +169,11 @@ def test_outcome_heads_speak_about_the_next_step() -> None:
         rb = model.reward_head(torch.cat([feats, b], -1))
     assert not torch.equal(ra, rb), \
         "the outcome head ignores the action it is asked about"
-    print("PASS outcome heads speak about the next step (L-62)")
+    print("PASS outcome heads speak about the next step")
 
 
 def test_vec_is_a_reconstruction_target() -> None:
-    """L-56: the latent must PAY for the agent's self-knowledge.
-
-    Measured at HEAD: linear probes separated death at 0.81 on the
-    encoder embedding and 0.16 on the latent the actor consumes; place
-    memory 0.88 -> 0.02; goal 0.73 -> 0.08; previous action 0.64 -> 0.04.
-    Nothing priced the vec and KL dropped it for free.
-    """
+    """Vector reconstruction keeps policy metadata in the latent state."""
 
     model = _model()
     batch, rewards, terminals, weight = _batch()
@@ -214,21 +185,11 @@ def test_vec_is_a_reconstruction_target() -> None:
     loss.backward()
     grad = model.vec_head.net[0].weight.grad
     assert grad is not None and float(grad.abs().sum()) > 0.0
-    print("PASS the vec is a reconstruction target (L-56)")
+    print("PASS the vec is a reconstruction target")
 
 
 def test_cont_is_calibrated_after_upweighting() -> None:
-    """L-72: cont is not an ordinary head -- it IS the discount.
-
-    L-55 upweights terminal rows so a 1-in-1e3..1e5 event is worth
-    fitting at all. Weighted logistic regression minimizes at
-    odds_trained = odds_true / w, so consuming the raw sigmoid shortens
-    every plan by that factor -- in exactly the channel where forged
-    hindsight terminations had already cost this program a 33.3 s
-    horizon delivered as 1.4 s. The weighting stays (it is the learning
-    signal); log(w) comes back off the LOGIT wherever a probability is
-    consumed.
-    """
+    """Continuation probabilities undo the bias from terminal upweighting."""
 
     import torch.nn.functional as F
 
@@ -270,30 +231,7 @@ def test_cont_is_calibrated_after_upweighting() -> None:
 
 
 def test_the_reservoir_never_reaches_the_discount() -> None:
-    """L-72 restored, and L-76 REFUTED BY ITS OWN RUN.
-
-    The continuation head is trained on a batch whose terminal prior is
-    not the world's, because the protected reservoir deliberately
-    over-samples rare events. Two cures were tried on the emulator:
-
-      L-72  correct the PRIOR shift on the logit, keep the rows.
-      L-76  drop the reservoir's rows from this head's loss entirely.
-
-    L-76 lost, at every reservoir size above 8. Measured as the
-    fraction of a perfectly-calibrated horizon achieved, controlling
-    for each run's own true terminal rate, over prot bands
-    1-8 / 9-16 / 17-24 / 25-33: run7 (L-72) ~100 / 99 / 94 / 85%,
-    run8 (L-76) ~99 / 83 / 73 / 49%. Removing the reservoir removed the
-    only REPEATED examples of what an episode-ending state looks like,
-    and the head lost state-conditional structure faster than it gained
-    calibration.
-
-    So the rows stay, and this pins what that means: the reservoir's
-    terminals DO train the head, the two priors DIVERGE, and the bias
-    carries the correction. The residual -- the covariate half, which
-    no scalar can fix -- is the open problem; importance weighting is
-    the untried cure.
-    """
+    """Protected terminals train continuation while prior bias is corrected."""
 
     import math as _math
 
@@ -328,8 +266,7 @@ def test_the_reservoir_never_reaches_the_discount() -> None:
     _, prot, _ = model.observe(batch, rewards, protected_flip, weight,
                                unbiased=unbiased)
     assert prot["loss_cont"] != base["loss_cont"], (
-        "the reservoir's terminals must still TRAIN this head -- "
-        "removing them was L-76 and it measured worse")
+        "the reservoir's terminals must still train this head")
     assert prot["term_batch"] > base["term_batch"], \
         "the batch prior must move with the reservoir"
     assert abs(prot["term_env"] - base["term_env"]) < 1e-12, \
@@ -350,8 +287,7 @@ def test_the_reservoir_never_reaches_the_discount() -> None:
     model._term_env.fill_(0.5)
     model._term_batch.fill_(1e-9)
     assert float(model.cont_bias()) >= 0.0
-    print("PASS the reservoir trains cont and the prior shift is "
-          "corrected (L-72; L-76 refuted)")
+    print("PASS the reservoir trains continuation with prior correction")
 
 
 def test_imagine_shapes_and_novelty() -> None:
@@ -372,12 +308,7 @@ def test_imagine_shapes_and_novelty() -> None:
         assert torch.isfinite(value).all(), f"NaN/inf in imagine {key}"
     assert float(traj["cont"].min()) >= 0.0
     assert float(traj["cont"].max()) <= 1.0
-    # The bonus is normalized against its own running statistics: 0 at
-    # an ordinary transition, bounded above at RND_CLIP sd. (L-66: the
-    # old 4-head ensemble measured 4.4e-05 against a 0.002 step cost,
-    # with a hard 4-head ceiling of 0.0234 -- it could not have worked
-    # at any beta, because heads trained on identical inputs, identical
-    # targets and identical loss are one head.)
+    # Novelty is nonnegative and bounded by the normalized RND clip.
     assert float(traj["novelty"].min()) >= 0.0
     assert float(traj["novelty"].max()) > 0.0
     assert float(traj["novelty"].max()) <= 5.0
@@ -393,15 +324,7 @@ def test_imagine_shapes_and_novelty() -> None:
 
 
 def test_novelty_is_epistemic() -> None:
-    """L-66: the bonus must FALL where the agent has actually been.
-
-    That is the whole difference between RND and the ensemble it
-    replaces. An ensemble trained on one sampled target learns the
-    conditional mean and its variance measures the WORLD's noise
-    (aleatoric, unlearnable, a noisy-TV magnet); a predictor chasing a
-    FROZEN random projection can only improve where it has seen data,
-    so its error is a statement about the AGENT's ignorance.
-    """
+    """RND error falls on visited states while unseen states remain novel."""
 
     model = _model()
     batch, rewards, terminals, weight = _batch()
@@ -440,17 +363,7 @@ def test_novelty_is_epistemic() -> None:
 
 
 def test_running_statistics_update_only_while_learning() -> None:
-    """The guard must guard, and the update must update.
-
-    Both trackers here (RND's error statistics and L-72's terminal
-    priors) exist to normalize things the agent CONSUMES, so a read-only
-    probe must not move them -- and this is exactly where that reasoning
-    went wrong once: the check was written as
-    `with torch.no_grad(): if torch.is_grad_enabled():`, which is false
-    by construction, so the statistics silently never updated at all and
-    the "normalized" novelty bonus was raw error for a whole live run.
-    A guard with no test is a coin flip.
-    """
+    """Running statistics update during learning but not read-only probes."""
 
     model = _model()
     batch, rewards, terminals, weight = _batch()
@@ -471,22 +384,7 @@ def test_running_statistics_update_only_while_learning() -> None:
 
 
 def test_the_novelty_bonus_is_not_identically_zero() -> None:
-    """L-75. The channel must still EXIST after the model has trained.
-
-    Two bugs in one session made this bonus exactly 0.0000 on 100% of
-    transitions, and both looked healthy from outside:
-
-      1. the running statistics never updated at all, because the guard
-         read `torch.is_grad_enabled()` from inside `torch.no_grad()`;
-      2. once they did update, the bonus was a Z-SCORE clamped below at
-         zero -- and a predictor that is LEARNING has a monotonically
-         falling error, so the trailing mean (0.260) sat permanently
-         above the live error (0.145) and the clamp annihilated it.
-
-    The old ensemble channel this replaced measured 4.4e-05 against a
-    0.002 step cost. Zero is not an improvement on 4.4e-05. A test that
-    only asserts `max >= 0` passes all three of these.
-    """
+    """Training leaves a positive bonus that distinguishes unseen states."""
 
     torch.manual_seed(5)
     model = _model()
@@ -510,7 +408,7 @@ def test_the_novelty_bonus_is_not_identically_zero() -> None:
     assert float(model._rnd_inited) == 1.0
     assert float(seen.mean()) > 0.0, (
         "the exploration bonus is identically zero after training: the "
-        "channel does not exist (L-75)")
+        "channel does not exist")
     assert float(seen.max()) > 0.0 and float(seen.min()) >= 0.0
     assert float(strange.mean()) > float(seen.mean()), (
         "unfamiliar states do not pay more than familiar ones: the "

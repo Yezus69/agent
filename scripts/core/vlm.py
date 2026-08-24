@@ -1,4 +1,4 @@
-"""Call llama.cpp for stateless vision requests and slot-pinned conversations."""
+"""Call llama.cpp for stateless vision requests and slot-bound conversations."""
 
 from __future__ import annotations
 
@@ -63,7 +63,7 @@ def _complete(base_url: str, payload: dict, timeout: float) -> dict:
 
 
 class ChatSession:
-    """A slot-pinned conversation whose monotone prefix retains its KV cache."""
+    """A slot-bound conversation whose monotone prefix retains its KV cache."""
 
     def __init__(self, base_url: str, slot_id: int, preamble: str,
                  budget_tokens: int = 6500, timeout: float = 25.0):

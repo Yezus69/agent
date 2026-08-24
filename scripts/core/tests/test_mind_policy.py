@@ -1,6 +1,4 @@
-"""GOLDEN — mind.policy: lambda-returns exact, L-21 scale floor, C mask,
-per-head entropy instruments, learning direction on a canned world model,
-slow-critic polyak. CPU-only, no emulator."""
+"""Test policy returns, regularization, action masks, and critic updates."""
 from __future__ import annotations
 
 import platform
@@ -131,14 +129,7 @@ def test_metrics_log_all_five_heads() -> None:
 
 
 def test_horizon_is_an_instrument() -> None:
-    """L-61's instrument: the discount the agent ACTUALLY plans on.
-
-    gamma is a config constant and cont is a learned output. Nothing in
-    this repo ever multiplied them, so an advertised 33.3 s horizon
-    delivered as 1.4 s (cont 0.9334 against a true episode-end rate of
-    0.048%) was invisible in every log the program has written, and a
-    star three minutes away was discounted by 6.0e-57.
-    """
+    """Reported horizon includes both configured and learned discounts."""
 
     torch.manual_seed(5)
     cfg = _small_cfg()
@@ -149,7 +140,7 @@ def test_horizon_is_an_instrument() -> None:
     assert abs(metrics["horizon_decisions"] - 1.0 / (1.0 - cfg.gamma)) < 1.0
 
     forged = FakeWM(FEAT, 8, lambda oh: torch.zeros(oh.shape[0]),
-                    cont=0.9334)          # run4-final, measured
+                    cont=0.9334)
     metrics = ac.train_step(forged, None, opt_a, opt_c, cfg)
     assert 10.0 < metrics["horizon_decisions"] < 20.0, metrics
     print(f"PASS the horizon is an instrument "
@@ -157,12 +148,7 @@ def test_horizon_is_an_instrument() -> None:
 
 
 def test_entropy_bonus_is_per_head() -> None:
-    """L-67: a 2-way button head must feel the same restoring force as
-    the 25-way stick. Summed raw, the stick's ~3.2 nats own the term and
-    a collapsed A/B/Z contributes nothing -- B and Z were measured
-    pinned within 18% of the hard unimix floor, single argmax on 100% of
-    states, entropy gradient 1.68e-06 against a clone's 5.97e-04.
-    """
+    """Entropy normalization gives each action head equal influence."""
 
     import math
     from mind.policy import _ENTROPY_NORM
@@ -194,14 +180,7 @@ def test_entropy_bonus_is_per_head() -> None:
 
 
 def test_teacher_clone_is_masked_to_the_heads_it_drove() -> None:
-    """L-60: cloning a head the teacher never chose teaches a constant.
-
-    A row is tagged 'taught' because its STICK was overridden; Z is
-    FORCED to 0 by the act path under any steering and C is mask-pinned.
-    Measured at HEAD over 77,147 teacher-steered rows: Z pressed 0.00%,
-    B 0.01%, and the student's resulting policy pressed B on 0.07% of
-    states at a single argmax on 100% of them.
-    """
+    """Behavior cloning ignores heads the teacher did not control."""
 
     rows = 32
     actions = torch.zeros(rows, 5, dtype=torch.long)
@@ -223,11 +202,11 @@ def test_teacher_clone_is_masked_to_the_heads_it_drove() -> None:
         return (float(probs["stick"][0, 11]), float(probs["Z"][0, 0]),
                 metrics)
 
-    stick_all, z_all, _ = run((0, 1, 2, 3, 4))     # what HEAD used to do
+    stick_all, z_all, _ = run((0, 1, 2, 3, 4))
     stick_masked, z_masked, metrics = run((0, 1, 2))
 
     assert stick_masked > 0.5, stick_masked        # the clone still lands
-    assert z_all > 0.97, z_all                     # the old way COLLAPSES Z
+    assert z_all > 0.97, z_all                     # unmasked cloning collapses Z
     assert abs(z_masked - 0.5) < 0.02, z_masked    # the new way leaves it
     assert metrics["bc_rows"] == rows and metrics["bc_loss"] > 0.0
     assert 0.0 <= metrics["bc_agreement"] <= 1.0
@@ -237,23 +216,11 @@ def test_teacher_clone_is_masked_to_the_heads_it_drove() -> None:
 
 
 def test_kl_anchor_holds_a_button_open_where_entropy_cannot() -> None:
-    """L-77. Measured on run7: B fell to 0.065 nats and Z to 0.138
-    against a hard unimix floor of 0.0315, WITH the per-head entropy
-    bonus already in place. B is the grab the first star's boss needs.
-
-    dH/dq ~ -ln q while d KL(uniform||pi)/dq ~ -1/(n q): the entropy
-    gradient vanishes exactly at saturation and the anchor's grows, so
-    the anchor is deliberately weaker near uniform and far stronger near
-    the floor. That is the property L-21 paid for and this asserts it
-    where it matters -- against a REWARD actively pushing the button
-    down, which is the situation that beat the entropy term.
-    """
+    """A uniform KL anchor restores a saturated action head."""
 
     import math as _math
 
-    # 1. THE MECHANISM, coefficient-free: at saturation the anchor's
-    #    restoring force dominates entropy's, and the gap GROWS as the
-    #    button dies. This is the whole reason L-21 chose KL.
+    # The anchor's restoring force overtakes entropy near saturation.
     def d_entropy(q):                      # d/dq of a 2-way entropy
         return _math.log((1.0 - q) / q)
 
@@ -265,30 +232,20 @@ def test_kl_anchor_holds_a_button_open_where_entropy_cannot() -> None:
     assert ratios[-1] > 15.0, ratios                 # ~19x at the floor
     assert ratios[0] < 3.0, ratios                   # mild near uniform
 
-    # 2. THE EFFECT, under pressure of the size a real advantage carries
-    #    (advantages are percentile-normalized with a floor of 1, so a
-    #    reward of 1.0/step -- as an earlier draft of this test used --
-    #    is an order of magnitude larger than anything the agent sees,
-    #    and swamps every regularizer including this one).
+    # Check the effect under a representative normalized advantage.
     def run(anchor):
         torch.manual_seed(8)
         cfg = _small_cfg(ac_entropy=3e-4, ac_kl_anchor=anchor)
         ac = ActorCritic(cfg, FEAT)
         wm = FakeWM(FEAT, 32, lambda oh: oh[:, 25] * 0.05)   # A=0 pays
         opt_a, opt_c = _opts(ac, lr=5e-3)
-        # The same fixed-seed Adam trajectory crosses the effect gate a little
-        # later on arm64. Preserve the 1.3x assertion; buy 50 more test-only
-        # optimizer steps instead of weakening it.
+        # ARM64 needs a few more optimizer steps for the same fixed-seed effect.
         steps = 250 if platform.machine() == "arm64" else 200
         for _ in range(steps):
             m = ac.train_step(wm, None, opt_a, opt_c, cfg)
         return float(ac.policy_probs(torch.ones(1, FEAT))["A"][0, 1]), m
 
-    # 3. THE INSTRUMENT MUST WATCH THE HEADS, NOT THE MASK (L-30). A
-    #    freshly-initialized actor is exactly uniform, so the anchor
-    #    reads ~0 -- unless the mask-pinned C head is left to clamp, in
-    #    which case it alone contributes 5/log(5) = 3.107 and the column
-    #    reports a constant forever. Measured on a live smoke: 3.143.
+    # Masked heads must not contribute a constant offset to the metric.
     torch.manual_seed(9)
     fresh_cfg = _small_cfg(ac_kl_anchor=3e-4)
     fresh = ActorCritic(fresh_cfg, FEAT)

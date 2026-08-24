@@ -1,19 +1,4 @@
-"""GOLDEN — mind.replay: the ring never lies and the rare never fades.
-
-Load-bearing properties:
-  * (env, slot) addresses are STABLE ring positions — the hindsight
-    relabeler mirrors them, so add() must return wrapping slots exactly.
-  * sampled windows are contiguous absolute history: never an unwritten
-    slot, never a seam across the write cursor, wraparound included.
-  * the protected reservoir stratifies by (event kind, level), honors
-    its per-stratum cap, and serves stored rewards unrelabelled with
-    envs/rows == -1 sentinels and the `protected` flag set.
-  * flush()/load() restore rings, cursors and reservoir EXACTLY — the
-    replay is continual-learning state, not a cache.
-  * sampling is a pure function of the injected rng.
-
-CPU-only, no emulator, no network.
-"""
+"""Replay preserves contiguous history and protects rare event windows."""
 
 from __future__ import annotations
 
@@ -133,7 +118,7 @@ def test_protected_stratification_and_cap() -> None:
 def test_protected_sampling_flag_and_stored_rewards() -> None:
     rep = SequenceReplay(1, 16, SIZE, VDIM, protected_capacity=8, seed=0,
                          protected_window=4, protected_fraction=1.0,
-                         protected_warmup=1)   # L-74 ramp not under test
+                         protected_warmup=1)
     for a in range(12):
         rep.add(0, **_row(a))
     assert rep.protect(0, 11, kind="scene")          # window abs 8..11
@@ -151,22 +136,14 @@ def test_protected_sampling_flag_and_stored_rewards() -> None:
 
 
 def test_protected_draw_is_stratified() -> None:
-    """L-63: a stratified reservoir that is SAMPLED FLAT is not stratified.
-
-    run4's whole long-term memory held 37 windows: 36 deaths and exactly
-    one scene entry -- the most valuable event in this program's history
-    -- and a flat draw served it 1/37 of the protected mass. Draws are
-    uniform over event KINDS present, then over that kind's strata, then
-    within, so a star window and a death window are worth the same
-    number of gradient steps.
-    """
+    """Protected sampling balances event kinds despite unequal counts."""
 
     rep = SequenceReplay(1, 512, SIZE, VDIM, protected_capacity=512,
                          seed=1, protected_window=4,
                          protected_fraction=1.0, protected_warmup=1)
     for a in range(400):
         rep.add(0, **_row(a))
-    for slot in range(20, 56):                 # 36 deaths, like run4
+    for slot in range(20, 56):                 # 36 death windows
         rep.protect(0, slot, kind="death")
     rep.protect(0, 100, kind="scene")          # and one scene entry
     assert rep.protected_size == 37
@@ -183,14 +160,7 @@ def test_protected_draw_is_stratified() -> None:
 
 
 def test_protected_draw_ramps_with_distinct_windows() -> None:
-    """L-74: 30% of every batch from three windows is memorisation.
-
-    Measured live on run5: hz fell 332 -> 34 decisions the moment the
-    reservoir went from 0 to 1 window and recovered to 109 by 16 -- the
-    continuation head was fitting three moments at 10x weight, thirty
-    times a batch. The configured share is earned as DISTINCT protected
-    data accumulates.
-    """
+    """Protected sampling reaches its configured share only after warmup."""
 
     rep = SequenceReplay(1, 4096, SIZE, VDIM, protected_capacity=4096,
                          seed=1, protected_window=4,

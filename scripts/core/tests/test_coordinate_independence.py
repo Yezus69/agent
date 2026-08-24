@@ -1,22 +1,8 @@
-"""GOLDEN — L-79: the agent's signals are COORDINATE-BLIND.
+"""Agent learning signals depend on pixels rather than coordinates.
 
-THE TEST, from the law's own words: drop this stack into a 3-D game
-that gives you the screen and a controller and NOTHING ELSE — does the
-mechanism still function? Here that is made mechanical: every quantity
-the learner optimizes or the policy observes is computed twice, under
-telemetry positions that LIE differently each time while the frames
-tell one truth. If any number differs, a coordinate leaked into the
-training signal and the architecture is a one-game architecture
-wearing a general one's clothes.
-
-The converse gate keeps the test honest: changing the VIEWS (the
-screen) must change the signals — a test a dead channel would also
-pass is not a test.
-
-Covered end to end: RewardEngine (goal shaping, arrival, novelty),
-PlaceGraph (keys, features — the policy's memory block), the goal /
-ring minters, the Director's L-58 refusal, and the hindsight
-relabeler's rewards.
+Each signal is computed with identical frames and different telemetry
+positions. The results must match. A complementary check changes the
+frames to verify that the visual channels remain active.
 """
 
 from __future__ import annotations
@@ -43,13 +29,7 @@ from rl.view import PlaceIndex, VIEW_DIM, view_vec    # noqa: E402
 
 
 def _frames(count: int, seed: int) -> list:
-    """A walk of frames whose pooled views drift smoothly.
-
-    The background carries structure AT POOLED SCALE (a per-seed block
-    pattern upsampled to the frame), the way a real place's backdrop
-    does — pixel-level noise alone pools to one flat mean and would
-    make every scene one view.
-    """
+    """Return frames whose pooled views drift smoothly."""
 
     rng = np.random.default_rng(seed)
     blocks = rng.integers(30, 220, size=(8, 8, 3)).astype(np.uint8)
@@ -58,7 +38,7 @@ def _frames(count: int, seed: int) -> list:
     for t in range(count):
         frame = base.copy()
         col = 4 + (t * 2) % 56
-        frame[20:34, col:col + 8] = 255      # a bright sprite that moves
+        frame[20:34, col:col + 8] = 255      # moving bright sprite
         frames.append(frame)
     return frames
 
@@ -125,14 +105,14 @@ def test_training_signal_ignores_lying_coordinates() -> None:
     a = _run_signals(frames, honest, goal_frame)
     b = _run_signals(frames, lying, goal_frame)
     assert a == b, (
-        "a signal differed under lying coordinates: a coordinate is "
-        "still inside the training loop (L-79)")
+        "a signal differed under lying coordinates: coordinates entered "
+        "the training loop")
     print("PASS every learner/policy signal is identical under lying "
           "coordinates")
 
 
 def test_the_screen_still_matters() -> None:
-    """The converse gate: different FRAMES must change the signals."""
+    """Different frames must change visual signals."""
 
     frames = _frames(40, seed=1)
     other = _frames(40, seed=99)
@@ -149,9 +129,7 @@ def test_the_screen_still_matters() -> None:
 
 
 def test_hindsight_rewards_are_coordinate_free() -> None:
-    """The relabeler mirrors VIEWS; positions cannot enter it at all —
-    asserted through the public API by recording states whose positions
-    lie and checking the relabelled rewards depend on views alone."""
+    """Relabelled rewards must depend on views alone."""
 
     frames = _frames(64, seed=2)
     potential = GoalPotential(metric=None)
@@ -174,14 +152,12 @@ def test_hindsight_rewards_are_coordinate_free() -> None:
 
     honest = _mirror([(10.0 * t, 0.0, 0.0) for t in range(64)])
     lying = _mirror([(1e6 - 999.0 * t, -5.0, 3.14 * t) for t in range(64)])
-    assert honest == lying, "hindsight consumed a coordinate (L-79)"
+    assert honest == lying, "hindsight consumed a coordinate"
     print("PASS hindsight relabelling is coordinate-free")
 
 
-def test_l58_refusal_runs_on_the_screen() -> None:
-    """The pre-satisfied refusal (a goal under the agent's feet is an
-    arrival farm) must fire on VIEW evidence — same frame, any
-    coordinates — and release on a different frame."""
+def test_pre_satisfied_refusal_uses_the_screen() -> None:
+    """A visually pre-satisfied goal is refused regardless of coordinates."""
 
     from mind.director import Director
 
@@ -201,14 +177,11 @@ def test_l58_refusal_runs_on_the_screen() -> None:
     away = _state((123456.0, -1.0, 8.8), (16, 1), _frames(4, seed=77)[0])
     assert not director._pre_satisfied(away, goal), (
         "a different view at the same coordinates must be assignable")
-    print("PASS L-58's refusal is judged on the screen")
+    print("PASS pre-satisfied goals are judged on the screen")
 
 
-def test_the_economy_audit_still_binds() -> None:
-    """config.py's header promises a golden asserts economy_report; this
-    is it (the runtime assert in Trainer.run is a second line, not the
-    first). The default economy must bound every farmable currency
-    below one semantic outcome, exactly as L-49 demands."""
+def test_default_reward_economy_is_bounded() -> None:
+    """Default repeatable rewards stay below semantic outcomes."""
 
     from mind.config import economy_report
 
@@ -216,13 +189,13 @@ def test_the_economy_audit_still_binds() -> None:
     assert report["ok"] is True, report
     assert report["loop_yield_per_episode"] < report["goal_bonus"]
     assert report["milestone_total_12"] < report["counter_bonus"]
-    print("PASS the economy audit binds on the default config")
+    print("PASS the default reward economy is bounded")
 
 
 if __name__ == "__main__":
     test_training_signal_ignores_lying_coordinates()
     test_the_screen_still_matters()
     test_hindsight_rewards_are_coordinate_free()
-    test_l58_refusal_runs_on_the_screen()
-    test_the_economy_audit_still_binds()
-    print("ALL PASS l79 portability")
+    test_pre_satisfied_refusal_uses_the_screen()
+    test_default_reward_economy_is_bounded()
+    print("ALL PASS coordinate independence")

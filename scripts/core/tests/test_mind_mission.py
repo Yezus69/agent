@@ -1,15 +1,4 @@
-"""GOLDEN — mind.mission: the reasoner's plan as grounded agent state.
-CPU-only, no emulator, no VLM.
-
-Load-bearing claims: numbered plans parse (with [DONE] marks stripped),
-arrivals bind to the step whose words they share, corroboration (L-64)
-is judged in VIEW space (L-79: same scene, same name-tokens, view L2
-gap <= radius; a viewless arrival binds but never corroborates), the
-current step follows the driver's own reports (clamped to real steps)
-with a bindings fallback before any report, bindings SURVIVE a replan
-whose steps still speak the same words, and the whole structure
-round-trips through disk exactly.
-"""
+"""Mission plans bind named arrivals to steps and persist grounded state."""
 
 from __future__ import annotations
 
@@ -33,10 +22,7 @@ Lessons: none yet.
 
 
 def v(offset: float) -> list:
-    """A 192-dim view as a plain list: [offset] * 192. The L2 gap
-    between v(a) and v(b) is |a-b| * sqrt(192) ~= 13.86 * |a-b|, so
-    offsets 0.01 apart sit well inside radius 1.0 and offsets 1.0
-    apart sit far outside it."""
+    """Return a uniform 192-dimensional view for distance checks."""
 
     return [float(offset)] * 192
 
@@ -66,7 +52,7 @@ def test_grounding_binds_by_words() -> None:
     binding = mission.steps[1]["bindings"][0]
     assert binding["bank_index"] == 7
     assert binding["view"] == v(1.0) and binding["scene"] == [16, 1]
-    # THE MILESTONE IS ONCE PER NAMED PLACE EVER (the reward loop pays it)
+    # A named-place milestone is paid once.
     again = mission.ground("castle door", v(1.01), (16, 1), 8)
     assert again == {"step": 2, "first_arrival": False,
                      "confirmations": 2}, again
@@ -78,32 +64,23 @@ def test_grounding_binds_by_words() -> None:
 
 
 def test_milestone_needs_corroboration() -> None:
-    """L-64: language may PROPOSE progress; it cannot CERTIFY it.
-
-    At HEAD 96fc95c a single token match paid a milestone. All six of
-    run4's payments (+60, more than a star is worth) fired outdoors on
-    one utterance apiece, 659 seconds before the agent had ever entered
-    the castle, while the driver's own reported_step reached 9 ("Collect
-    the Star") with 0 stars. A milestone now needs the same name
-    confirmed at the same place, in the same scene, `confirm` times —
-    with "same place" judged in VIEW space (L-79).
-    """
+    """A milestone needs repeated visual evidence from the same scene."""
 
     mission = Mission()
     mission.load_plan(PLAN)
-    # one utterance is not a milestone
+    # One report is not enough.
     first = mission.ground("castle door", v(0.0), (16, 1), 0,
                            confirm=3, radius=1.0)
     assert first["first_arrival"] is False and first["confirmations"] == 1
-    # a second sighting with a FAR view does not corroborate the first
+    # A distant view does not corroborate the first report.
     far = mission.ground("castle door", v(5.0), (16, 1), 1,
                          confirm=3, radius=1.0)
     assert far["confirmations"] == 1, far
-    # nor does a near view in another scene
+    # A nearby view from another scene does not corroborate it either.
     other = mission.ground("castle door", v(0.02), (6, 1), 2,
                            confirm=3, radius=1.0)
     assert other["confirmations"] == 1, other
-    # three near-view sightings, in one scene, DO
+    # Three nearby views in one scene do corroborate it.
     second = mission.ground("castle door", v(0.02), (16, 1), 3,
                             confirm=3, radius=1.0)
     assert second["confirmations"] == 2 and not second["first_arrival"]
@@ -111,17 +88,15 @@ def test_milestone_needs_corroboration() -> None:
                            confirm=3, radius=1.0)
     assert third["confirmations"] == 3 and third["first_arrival"] is True
     assert mission.paid == [["castle", "door"]]
-    # and it is paid exactly once, ever
+    # The milestone is paid exactly once.
     fourth = mission.ground("castle door", v(0.015), (16, 1), 5,
                             confirm=3, radius=1.0)
     assert fourth["first_arrival"] is False
-    print("PASS milestone needs corroboration (L-64)")
+    print("PASS milestone needs visual corroboration")
 
 
 def test_viewless_arrival_binds_but_never_corroborates() -> None:
-    """L-79: a None view binds (the arrival is real) but cannot claim
-    'same place' — it never counts toward corroboration, its own or
-    a later viewed arrival's."""
+    """A viewless arrival binds but cannot corroborate a place."""
 
     mission = Mission()
     mission.load_plan(PLAN)
@@ -131,17 +106,17 @@ def test_viewless_arrival_binds_but_never_corroborates() -> None:
                      "confirmations": 0}, blind
     assert mission.steps[1]["bindings"][0]["view"] is None
     assert mission.steps[1]["arrivals"] == 1
-    # a viewed arrival cannot pair with the blind one...
+    # A viewed arrival cannot pair with the viewless one.
     seen = mission.ground("castle door", v(0.0), (16, 1), 1,
                           confirm=2, radius=1.0)
     assert seen["confirmations"] == 1 and seen["first_arrival"] is False
-    # ...but two near viewed arrivals corroborate each other
+    # Two nearby viewed arrivals can corroborate each other.
     near = mission.ground("castle door", v(0.01), (16, 1), 2,
                           confirm=2, radius=1.0)
     assert near["confirmations"] == 2 and near["first_arrival"] is True
-    # current_views() skips the blind binding (newest first)
+    # current_views() skips viewless bindings and returns newest first.
     assert mission.current_views() == [v(0.01), v(0.0)]
-    print("PASS viewless arrival binds but never corroborates (L-79)")
+    print("PASS viewless arrival binds but never corroborates")
 
 
 def test_current_step_logic() -> None:
@@ -172,7 +147,7 @@ def test_replan_merge_and_persistence() -> None:
     mission.ground("castle door", None, (16, 1), 3)     # viewless persists too
     mission.observe_step_report(2)
     mission.observe_scene_entry()
-    # a REPLAN with reworded steps keeps knowledge where words survive
+    # Reworded steps keep bindings when their tokens still match.
     mission.load_plan("1. Approach the castle.\n2. Go through the door.\n")
     door_step = mission.steps[1]
     assert door_step["bindings"], "door binding lost across replan"

@@ -1,22 +1,4 @@
-"""GOLDEN — mind.obs: the deployment contract's ONE observation shape.
-
-The property this file exists to defend is not the arithmetic; it is
-that the vector a training row carries and the vector an acting decision
-carries are DRAWN FROM ONE DISTRIBUTION. Measured at HEAD 96fc95c, three
-channels of the goal-meta block told the model which one it was in:
-
-  vec[42] (hindsight source)  1 on ~80% of training rows,
-                              0.0000 across all 153,140 acted rows
-  vec[44] (novelty source)    ~0 training, 0.96 acting
-  vec[48] (goal age)          pinned to 0 in training, rising in the wild
-
-A model that can read its own distribution off an input channel is not
-being evaluated on what it was trained for. L-71 retires the source
-one-hots entirely (where a goal came from is not a fact the policy
-should behave differently about) and makes the age honest on both sides.
-
-CPU-only, no torch, no emulator.
-"""
+"""Training rows and acting decisions share one observation layout."""
 
 from __future__ import annotations
 
@@ -36,7 +18,7 @@ from mind.obs import (  # noqa: E402
     goal_meta_hindsight, onehot_action, symlog)
 
 def test_acting_and_hindsight_share_goal_metadata() -> None:
-    """L-71: no channel may distinguish training from acting."""
+    """Goal metadata must not reveal whether a row was relabelled."""
 
     reference = goal_meta(True, 50)
     assert np.array_equal(goal_meta_hindsight(50), reference), (
@@ -44,7 +26,7 @@ def test_acting_and_hindsight_share_goal_metadata() -> None:
         "an acted decision carries")
     assert not reference[1:7].any(), "slots 1..6 must be reserved zeros"
     assert reference[0] == 1.0
-    print("PASS the goal source is not encoded (L-71)")
+    print("PASS the goal source is not encoded")
 
 
 def test_goal_age_is_honest_on_both_sides() -> None:

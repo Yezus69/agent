@@ -16,14 +16,14 @@ from torch import nn
 from mind.obs import ACTION_DIM, VEC_DIM
 
 UNIMIX = 0.01          # uniform mixture weight on every categorical
-EMBED_DIM = 1024       # encoder output width (pinned by the contract)
-VEC_HIDDEN = 128       # vec branch width (pinned by the contract)
+EMBED_DIM = 1024       # encoder output width
+VEC_HIDDEN = 128       # vector branch width
 TWOHOT_BINS = 255
 RND_DIM = 128          # width of the frozen random projection
 RND_EMA = 0.01         # running-statistics rate for the novelty bonus
 RND_CLIP = 5.0         # bonus ceiling, in standard deviations
 RND_FLOOR = 1e-8       # the running mean is a divisor; it is never 0
-TERM_EMA = 0.01        # rate for the terminal-rate trackers (L-72)
+TERM_EMA = 0.01        # rate for the terminal-rate trackers
 TERM_FLOOR = 1e-6      # a rate of exactly 0 has no odds
 CONT_BIAS_MAX = 12.0   # nats; a calibration may correct, never invent
 
@@ -44,11 +44,8 @@ class TwoHot:
     """Two-hot scalar codec over evenly spaced bins in SYMLOG space.
 
     encode(y) places linear-interpolation mass on the two bins bracketing
-    symlog(y), so decode(log(encode(y))) recovers y exactly (up to float
-    noise) for |symlog(y)| <= high -- the invertibility the golden test
-    asserts. decode(logits) is the softmax expectation mapped back
-    through symexp. Shared by the reward head here and the critic in
-    mind.policy.
+    symlog(y). Decoding takes the softmax expectation and maps it back through
+    symexp. The reward head and policy critic share this codec.
     """
 
     def __init__(self, bins: int = TWOHOT_BINS, low: float = -20.0,
@@ -81,13 +78,7 @@ class TwoHot:
 
 
 class _MLP(nn.Module):
-    """Linear -> LayerNorm -> SiLU -> Linear: the contract's 'MLP'.
-
-    The LayerNorm is not decoration. DreamerV3 credits normalization on
-    every trunk for its cross-domain robustness, and this stack had none
-    of it while its reward loss sat flat (1.998 -> 1.685 over an hour)
-    under a recon term owning 97.7% of the shared gradient.
-    """
+    """Linear -> LayerNorm -> SiLU -> Linear prediction block."""
 
     def __init__(self, inp: int, hidden: int, out: int) -> None:
         super().__init__()
@@ -156,23 +147,18 @@ class WorldModel(nn.Module):
             nn.ConvTranspose2d(2 * d, d, 4, 2, 1), nn.GroupNorm(1, d),
             nn.SiLU(),
             nn.ConvTranspose2d(d, 3, 4, 2, 1))
-        # OUTCOME HEADS read (latent, action) and speak about the NEXT
-        # step -- the only features that exist at plan time (L-62).
+        # Outcome heads predict the next step from the current latent/action.
         self.reward_head = _MLP(self.feat_dim + ACTION_DIM, units,
                                 TWOHOT_BINS)
         self.cont_head = _MLP(self.feat_dim + ACTION_DIM, units, 1)
-        # L-72: the exact inverse of the terminal upweighting, applied
-        # to the LOGIT wherever a probability is consumed.
+        # Correct terminal upweighting whenever continuation is consumed.
         self._cont_weight = 1.0 + float(getattr(
             cfg, "wm_cont_terminal_weight", 9.0))
-        # INSTRUMENTS (L-76): the terminal rate the continuation head
-        # actually trains on. Reported beside `term_all` (the whole
-        # batch's rate) so the reservoir's over-sampling stays VISIBLE
-        # even though it no longer reaches the discount.
+        # Track unbiased and sampled terminal rates to expose replay skew.
         self.register_buffer("_term_env", torch.zeros(()))
         self.register_buffer("_term_batch", torch.zeros(()))
         self.register_buffer("_term_inited", torch.zeros(()))
-        # The latent must PAY for the agent's self-knowledge (L-56).
+        # Reconstruct agent state so the latent retains nonvisual information.
         self.vec_head = _MLP(self.feat_dim, units, VEC_DIM)
         self.twohot = TwoHot()
 
@@ -298,18 +284,12 @@ class WorldModel(nn.Module):
     # training
     # ------------------------------------------------------------------
     def cont_bias(self) -> torch.Tensor:
-        """The calibration for the continuation logit (L-72).
+        """Return the continuation-logit correction for sampling bias.
 
         log(w) undoes the terminal upweighting; log(odds_env/odds_batch)
-        undoes the PRIOR half of the protected reservoir's shift.
-        Clamped: a calibration may CORRECT a known reweighting, never
-        invent confidence the data has not earned.
-
-        This corrects the prior and NOT the covariate shift, and it is
-        knowingly incomplete -- the horizon still degrades over an hour.
-        The alternative of removing the reservoir from this head's loss
-        entirely was tried (L-76) and measured WORSE at every reservoir
-        size above 8. The open cure is importance weighting.
+        corrects the prior shift introduced by protected replay sampling. The
+        clamp prevents the calibration from adding unbounded confidence. It
+        does not correct covariate shift.
         """
 
         bias = torch.log(torch.tensor(
@@ -328,18 +308,16 @@ class WorldModel(nn.Module):
 
         batch: pixels/goal u8 [B,T,S,S,3], vec f32 [B,T,VEC_DIM], action
         onehot f32 [B,T,36], is_first bool [B,T]. rewards/terminals/weight
-        are [B,T]; weight 0 masks a step out of every loss term (L-42).
+        are [B,T]; weight 0 masks a step out of every loss term.
         `unbiased` [B,T] marks rows drawn WITHOUT the protected
         reservoir's over-sampling; they are what the world's terminal
-        rate is estimated from (L-72). Defaults to `weight`.
+        rate is estimated from. Defaults to `weight`.
         Returns (loss tensor, metrics dict of floats, post_states dict
         with deter/stoch flattened to [B*T, ...] and detached).
         """
 
-        # A read-only probe must not move the agent's running statistics
-        # (L-30: an instrument that perturbs its subject is a bug). The
-        # flag has to be read HERE: inside `with torch.no_grad()` it is
-        # false by construction, which silently froze both trackers.
+        # Read-only probes must not update running statistics. Capture the
+        # gradient state before entering any no-grad blocks below.
         learning = torch.is_grad_enabled()
         action = batch["action"].float()
         is_first = batch["is_first"]
@@ -348,13 +326,8 @@ class WorldModel(nn.Module):
         w = weight.float()
         denom = w.sum().clamp(min=1.0)
 
-        # ACTION ALIGNMENT (adversarial review, 2026-08-18): replay row t
-        # stores the action CHOSEN AT obs t (executed on the next fleet
-        # step). The posterior at obs t must be conditioned on the action
-        # that PRODUCED obs t — row t-1's — exactly as act time feeds
-        # _prev_action. Feeding action[:, i] here leaked each
-        # observation's own action into the prior that predicts it and
-        # trained imagination dynamics one step out of phase with acting.
+        # Replay row t stores the action chosen at observation t. Condition
+        # each posterior on row t-1's action, which produced observation t.
         prev_action = torch.cat(
             [torch.zeros_like(action[:, :1]), action[:, :-1]], dim=1)
 
@@ -380,25 +353,13 @@ class WorldModel(nn.Module):
         target = (batch["pixels"].float() / 127.5 - 1.0).permute(0, 1, 4, 2, 3)
         recon_loss = ((recon - target) ** 2).sum((-3, -2, -1))
 
-        # SELF-KNOWLEDGE IS A RECONSTRUCTION TARGET (L-56). Without a
-        # term that prices it, the only thing the latent must carry is
-        # pixels, and KL drops the rest: measured 0.02-0.16 probe
-        # separability in the latent for death / place memory / goal /
-        # previous action against 0.64-0.88 in the embedding. The policy
-        # reads the LATENT, so this is the channel that decides whether
-        # the agent can see anything it knows about itself.
+        # The vector reconstruction target keeps agent state available to the
+        # policy after the encoder embedding is compressed into the latent.
         vec_target = batch["vec"].float()
         vec_loss = ((self.vec_head(feats) - vec_target) ** 2).sum(-1)
 
-        # THE OUTCOME HEADS (L-62): (latent_t, action_t) -> step t+1.
-        # Row t stores the action CHOSEN at obs t; the reward and the
-        # terminal it causes arrive at row t+1. Predicting t from t is
-        # what let the head read its own label off vec[36] (exact
-        # identity on 100% of stored rows) and what made imagination
-        # fiction: imagine() never calls embed(), so the two scalars
-        # carrying ~90% of the death signal did not exist at plan time.
-        # A window seam (row t+1 begins a new episode) is not a
-        # transition and pays nothing.
+        # Predict row t+1 outcomes from (latent_t, action_t). A new-episode
+        # seam is not a transition and contributes no outcome loss.
         head_in = torch.cat([feats, action], -1)
         reward_scale = float(getattr(self.cfg, "wm_reward_scale", 1.0))
         cont_scale = float(getattr(self.cfg, "wm_cont_scale", 1.0))
@@ -408,39 +369,28 @@ class WorldModel(nn.Module):
             w_out = (w[:, :-1] * w[:, 1:]
                      * (1.0 - is_first[:, 1:].float()))
             out_denom = w_out.sum().clamp(min=1.0)
-            # L-76 REVERTED: both heads train on the whole batch. The
-            # reservoir's terminal examples are worth more to this head
-            # than the covariate shift costs it (measured, run7 vs
-            # run8). `w_cont` stays as the UNBIASED subset used only to
-            # estimate the world's terminal rate for L-72's correction.
+            # Train both heads on the full batch. Use the unbiased subset only
+            # to estimate the environment's terminal rate for calibration.
             w_cont = w_out * (unbiased[:, 1:].float()
                               if unbiased is not None else 1.0)
             cont_denom = w_cont.sum().clamp(min=1.0)
             out_in = head_in[:, :-1]
-            # Magnitude-weighted CE: the rows that carry the mission (a
-            # star, a death, a scene entry) are 1-in-1e2..1e5; an
-            # unweighted head fits the zero-reward marginal and treats
-            # them as noise (measured 2026-08-18: constant ~0
-            # predictions, corr 0.08 after 1k updates).
+            # Magnitude weighting keeps rare nonzero rewards from disappearing
+            # under the zero-reward majority.
             rew_target = self.twohot.encode(r_next)
             rew_weight = 1.0 + 2.0 * symlog_t(r_next).abs()
             reward_loss = rew_weight * -(
                 rew_target
                 * torch.log_softmax(self.reward_head(out_in), -1)).sum(-1)
-            # Same imbalance, same cure: a terminal row is the one the
-            # continuation head exists for.
+            # Upweight rare terminal rows for the continuation head.
             cont_weight = 1.0 + (self._cont_weight - 1.0) * term_next
-            # the two priors this head must be calibrated against
+            # Estimate the two terminal priors used for calibration.
             with torch.no_grad():
                 if learning:
                     u_denom = w_cont.sum()
                     if u_denom > 0:
-                        # the WORLD's rate (unbiased rows only) and the
-                        # rate the cont head actually trains on (the
-                        # whole batch). The gap is the reservoir's
-                        # over-sampling; L-72 corrects the prior part of
-                        # it on the logit, which is measurably better
-                        # than removing the rows (L-76, refuted).
+                        # Compare the unbiased environment rate with the full
+                        # batch rate seen by the continuation head.
                         p_env = (term_next * w_cont).sum() / u_denom
                         p_batch = (term_next * w_out).sum() / out_denom
                         if not bool(self._term_inited):
@@ -470,24 +420,14 @@ class WorldModel(nn.Module):
         kl_loss = (float(self.cfg.wm_kl_dyn_scale) * l_dyn
                    + float(self.cfg.wm_kl_rep_scale) * l_rep)
 
-        # HEAD SCALES, the whole reason they exist: recon is a SUM over
-        # 3*S*S pixels while every other term is a handful of scalars on
-        # rows that are 1-in-1e3..1e5. Unscaled, the gradient budget
-        # starves exactly the channels the mission is about -- measured
-        # at HEAD 96fc95c on the shared trunk: recon 97.7%, reward 1.5%,
-        # continuation 0.2%, and over run4's hour wm_loss_recon fell
-        # 13,494 -> 983 while wm_loss_reward sat flat (1.998 -> 1.685).
-        # The only thing that trained was the pixel decoder.
+        # Pixel reconstruction sums over many values, so scale the compact
+        # vector target explicitly to keep it represented in shared gradients.
         vec_scale = float(getattr(self.cfg, "wm_vec_scale", 10.0))
         step_loss = recon_loss + vec_scale * vec_loss + kl_loss
         model_loss = (step_loss * w).sum() / denom + outcome_loss
 
-        # RND: a predictor chasing a FROZEN random projection of the
-        # same (latent, action) pair the outcome heads read. Trained on
-        # DETACHED features (L-25: curiosity may not warp the
-        # representation it measures) and normalized by its own running
-        # statistics, so the bonus has a defined size against the step
-        # cost instead of the measured 1:455.
+        # RND predicts a frozen projection of detached latent/action pairs, so
+        # curiosity measures rather than reshapes the representation.
         rnd_in = head_in.detach()
         with torch.no_grad():
             rnd_target = self.rnd_target(rnd_in)
@@ -531,10 +471,7 @@ class WorldModel(nn.Module):
             "loss_rnd": float(rnd_loss.detach()),
             "term_env": float(self._term_env),
             "term_batch": float(self._term_batch),
-            # INSTRUMENT (L-76): the whole batch's terminal rate against
-            # the rate the cont head trains on. The gap IS the
-            # reservoir's over-sampling, and it must no longer reach the
-            # discount.
+            # Full-batch terminal rate makes protected-sampling skew visible.
             "term_all": (float((terminals.float()[:, 1:] * w_out).sum()
                                / out_denom) if t > 1 else 0.0),
             "cont_bias": float(self.cont_bias()),
@@ -557,12 +494,8 @@ class WorldModel(nn.Module):
                   action: torch.Tensor) -> torch.Tensor:
         """P(the episode continues after `action` in `feats`) -> [...].
 
-        THE CALIBRATION (L-72): the head trains with terminal rows
-        upweighted w-fold (L-55: a 1-in-1e3..1e5 event is otherwise
-        noise to it), and weighted logistic regression minimizes at
-        odds_trained = odds_true / w. Consuming the raw sigmoid would
-        shorten every plan by that factor -- in the same channel that
-        already cost this program a 33.3 s horizon delivered as 1.4 s.
+        Terminal rows are upweighted during training, so `cont_bias` restores
+        their prior odds before the probability is consumed.
         """
 
         x = torch.cat([feats, action], -1)
@@ -571,22 +504,12 @@ class WorldModel(nn.Module):
 
     def novelty(self, feats: torch.Tensor,
                 action: torch.Tensor) -> torch.Tensor:
-        """RND error as a RATIO to its running mean -> [...] in [0, 5].
+        """Return RND error divided by its running mean, clipped to [0, 5].
 
-        ~1 on an ordinary transition, large where the agent is
-        surprised. This is the agent's ONLY directed-exploration signal
-        and it is epistemic: the target network never trains, so the
-        error can only fall where the predictor has actually seen data.
-
-        L-75 -- NOT A Z-SCORE. Centering on the running mean and
-        clamping below at zero looks like the obvious normalization and
-        is fatal here: the predictor LEARNS, so its error falls
-        monotonically and a trailing mean sits permanently above the
-        live value. Measured on the mock world: mean 0.260 against a
-        live error of 0.145, bonus exactly 0.0000 on 100% of
-        transitions. A ratio cannot be annihilated that way, and a
-        constant ~1 offset cancels in a centered advantage anyway, so
-        only the DIFFERENTIAL steers.
+        Ordinary transitions stay near one and unfamiliar transitions rise.
+        Ratio normalization is important because the predictor's falling error
+        can remain below a trailing mean, which would collapse a centered,
+        lower-clipped score to zero.
         """
 
         x = torch.cat([feats, action], -1)
@@ -604,9 +527,8 @@ class WorldModel(nn.Module):
         cont [H,N] probs, novelty [H,N]}. reward[h] and cont[h] are the
         OUTCOME OF ACTION h, read off (feats[h], action[h]) -- the same
         pair the heads trained on, so imagination and training speak one
-        language. The novelty channel lives here and ONLY here (L-25:
-        intrinsic reward in imagination, never in the environment
-        economy).
+        language. Novelty is used only during imagination and never enters the
+        environment reward.
         """
 
         stoch = start_states["stoch"].detach()

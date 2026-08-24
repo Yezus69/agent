@@ -17,7 +17,7 @@ from rl.adapter import GameState
 from rl.ring2 import Ring2Sample
 from sm64rl.env.actions import FactoredAction, decode_stick_axes
 
-# -- the map (tests cite these constants; do not tune casually) ----------
+# -- map ----------------------------------------------------------------
 SCENE_A = (16, 1)               # level/area of the hazard-and-portal field
 SCENE_B = (5, 1)                # level/area of the star room
 FIRST_PLAYABLE = 4              # mirrors rl.games.sm64.FIRST_PLAYABLE_LEVEL
@@ -49,10 +49,6 @@ AGENT_RGB = (255, 255, 255)
 GRID_STEP = 500.0
 STAR_GLYPH_PX = 8               # drawn size (touch radius stays STAR_R)
 AGENT_HALF_PX = 5               # 11px square -- Mario-scale at obs 64
-                                # (a 5px dot cost recon ~nothing to ignore
-                                # and the posterior dropped the agent
-                                # entirely; measured 2026-08-18, linear
-                                # probe: embed sep 1.00 -> feats 0.04)
 HEADING_TICK_PX = 4
 DEATH_TINT_RGB = (200, 24, 16)  # the death anim dominates the screen,
 DEATH_TINT_ALPHA = 0.5          # exactly as the real game's does
@@ -217,8 +213,7 @@ class MockFleet:
 
     def __init__(self, n_envs: int, seed: int, obs_size: int = 96,
                  obs: int | None = None) -> None:
-        # `obs=` accepted as an alias so both spellings in the design
-        # coordinate docs construct the same fleet.
+        # Accept `obs` as a compact alias for `obs_size`.
         if obs is not None:
             obs_size = obs
         self.size = int(n_envs)
@@ -302,7 +297,7 @@ class MockAdapter:
     name = "mock"
     counter_names = ("stars",)
     channel_names = ("x", "y", "z")
-    policy_action_mask = {"Start": 0}     # L-18: the menu button is not play
+    policy_action_mask = {"Start": 0}     # Menu input is not a play action.
 
     def read(self, sample: Ring2Sample) -> GameState:
         if not sample.valid:

@@ -1,13 +1,4 @@
-"""GOLDEN — the pixel state space (rl.view) and its calibration.
-
-L-79: the goal/ring/graph machinery measures with the pooled view
-vector now. These tests pin (1) the vector's contract, (2) the DISTANCE
-REGIMES on the mock world's frame pipeline — the identical-state floor
-at exactly 0, walking steps far below place_tau, distinct places above
-it — which is the calibration the config defaults encode (L-1's
-structure: a threshold separates the noise floor from movement), and
-(3) the PlaceIndex/deck mechanics every consumer builds on.
-"""
+"""Test pooled visual states, distance calibration, and place decks."""
 
 from __future__ import annotations
 
@@ -56,11 +47,7 @@ def test_view_vec_contract() -> None:
 
 
 def test_distance_regimes_on_the_mock_pipeline() -> None:
-    """The calibration the config defaults are built on (measured
-    2026-08-22): floor 0.000, sprint step ~0.37, ~200 units ~1.0,
-    ~400 units ~1.6. place_tau (1.0) must sit ABOVE a sprint step and
-    BELOW two places ~400 units apart, or place identity is either
-    minted every step or never."""
+    """place_tau separates adjacent frames from distinct mock-world places."""
 
     fleet = MockFleet(1, seed=7, obs=64)
     east = _full_east()

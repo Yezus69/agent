@@ -52,12 +52,8 @@ class SequenceReplay:
         self.vec_dim = int(vec_dim)
         self.protected_window = int(protected_window)
         self.protected_fraction = float(protected_fraction)
-        # L-74 (2026-08-21, measured live on run5): 30% of every batch
-        # drawn from a reservoir holding THREE distinct windows is not
-        # rare-event replay, it is memorising three moments at 10x
-        # weight. hz fell 332 -> 34 decisions while prot was 1..3 and
-        # recovered to 109 by prot=16. The draw ramps with how much
-        # DISTINCT protected data exists.
+        # Ramp protected sampling with the number of distinct windows so a
+        # tiny reservoir cannot dominate early training.
         self.protected_warmup = max(1, int(protected_warmup))
         protected_per_env = int(protected_capacity) // self.n_envs
         # Cap counted in ROWS per stratum, stored as whole windows.
@@ -142,7 +138,7 @@ class SequenceReplay:
     def _infer_kind(self, env: int, abs_event: int) -> int:
         """Best-effort event kind when the trainer does not pass one.
 
-        Thresholds sit between the economy's pinned magnitudes
+        Thresholds sit between the configured reward magnitudes
         (counter 50 > scene first-entry 15 > 0 > death -5, MindConfig):
         base >= 20 can only be a counter; a scene-id change against the
         previous row is a scene entry; everything else on a terminated
@@ -220,12 +216,10 @@ class SequenceReplay:
         return False
 
     def _draw_protected(self, rng: np.random.Generator) -> dict:
-        """One protected window, STRATIFIED (L-63).
+        """Draw one protected window with event and level stratification.
 
-        Uniform over event kinds that hold anything, then over that
-        kind's (kind, level) strata, then within. A stratified reservoir
-        that is sampled flat is not stratified: the cap protects the
-        rare window from eviction and the draw then never serves it.
+        Draw uniformly over populated event kinds, then their level strata,
+        then windows. This preserves rare strata during both storage and use.
         """
 
         by_kind: dict[int, list] = {}
@@ -340,8 +334,7 @@ class SequenceReplay:
             total = self._total[e]
             if total <= self._flushed[e]:
                 continue
-            # Rows overwritten before ever flushing are gone; shard what
-            # the ring still holds (load() leaves the gap masked, L-42).
+            # Rows overwritten before flushing are gone; persist what remains.
             start = max(self._flushed[e], total - min(total, C))
             slots = np.arange(start, total) % C
             arrays = {name: getattr(self, name)[e, slots]

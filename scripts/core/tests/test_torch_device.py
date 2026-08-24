@@ -1,4 +1,4 @@
-"""GOLDEN — accelerator routing is portable and keeps CUDA policy."""
+"""Accelerator routing is portable and preserves CUDA behavior."""
 
 from __future__ import annotations
 
@@ -129,9 +129,9 @@ def test_real_mps_rng_resume() -> None:
     _restore_torch_rng_state(state, log=lambda _message: None)
     actual = torch.rand(16, device=device).cpu()
     assert torch.equal(actual, expected)
-    legacy = {"torch_cpu": torch.get_rng_state(), "torch_cuda": []}
-    _restore_torch_rng_state(legacy, log=lambda _message: None)
-    print("PASS MPS RNG resumes exactly and legacy checkpoints remain valid")
+    cpu_only = {"torch_cpu": torch.get_rng_state(), "torch_cuda": []}
+    _restore_torch_rng_state(cpu_only, log=lambda _message: None)
+    print("PASS MPS RNG resumes exactly and CPU-only checkpoints remain valid")
 
 
 if __name__ == "__main__":

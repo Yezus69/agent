@@ -34,7 +34,6 @@ FRONTIER_REFRESH_EVERY = 50   # observe() calls between cache refreshes
 ANNOTATION_CAP = 8            # labels per node (deduped; extras dropped)
 PROXIMITY_DEPTH = 8           # BFS hop cap for the proximity features
 NEIGHBOR_SATURATION = 6       # out-degree at which a node reads "explored"
-                              # (the old voxel had 6 face neighbors)
 
 
 class _Node:
@@ -168,7 +167,7 @@ class PlaceGraph:
         self._observations += 1
         self._since_refresh += 1
 
-        # episode-local revisit tracking (place-keyed, L-52 tolerant)
+        # Episode-local revisit tracking uses tolerant visual places.
         track.revisits.append(1.0 if key in track.episode_keys else 0.0)
         track.episode_keys.add(key)
         track.recent.append(key)
@@ -180,11 +179,8 @@ class PlaceGraph:
         big_delta = (delta is not None
                      and float(np.linalg.norm(delta)) > self.teleport_delta)
         prev_key = track.prev_key
-        # The teleport gate applies WITHIN a scene only (L-42: a death
-        # tint, camera cut or restore is not locomotion). ACROSS scenes
-        # a huge view delta is not a lie — it is the transit's own
-        # evidence (SM64's doors fade dark and warps fade white, L-45),
-        # and suppressing it would leave every portal unmarked.
+        # Suppress large within-scene visual jumps caused by cuts or restores.
+        # Cross-scene jumps remain valid evidence of a portal transition.
         same_scene = prev_key is not None and prev_key[:-1] == scene
         jump = big_delta and same_scene
 
@@ -261,8 +257,7 @@ class PlaceGraph:
         out[6] = self._proximity_feature("portal", key)
         out[7] = self._proximity_feature("frontier", key)
 
-        # COMMITMENT and SPEED in view flow (L-57 / L-71): 1 = holding a
-        # line / moving at full view speed, 0 = wandering / still.
+        # View-flow consistency and speed summarize committed motion.
         if track is not None:
             if track.flow is not None:
                 out[8] = min(1.0, float(np.linalg.norm(track.flow)))
@@ -280,9 +275,7 @@ class PlaceGraph:
         return out
 
     def _frontierness(self, key: tuple) -> float:
-        """1 = departures from here keep finding new places; 0 = the
-        neighborhood is saturated. The voxel version counted missing
-        face neighbors; the graph version reads its own degree."""
+        """Map outgoing degree to 1 for open and 0 for saturated places."""
 
         return max(0.0, 1.0 - self._out_degree.get(key, 0)
                    / float(NEIGHBOR_SATURATION))
@@ -316,11 +309,8 @@ class PlaceGraph:
         return hops
 
     def _refresh_caches_if_due(self) -> None:
-        # The refresh sorts every node and floods three BFS maps, so its
-        # cadence DEGRADES with map size (a 100k-node graph refreshed
-        # every 50 fleet decisions would spend a measurable slice of
-        # the act path re-ranking a frontier that moves far slower than
-        # that; review 2026-08-22). Small maps stay fresh at 50.
+        # Cache refresh cost grows with the graph, so refresh large maps less
+        # often while keeping small maps responsive.
         due = max(FRONTIER_REFRESH_EVERY, len(self._nodes) // 20)
         if self._cache is not None and self._since_refresh < due:
             return
@@ -340,22 +330,19 @@ class PlaceGraph:
     def _score(self, key: tuple, node: _Node, scene_counts) -> float:
         score = (self._frontierness(key) * 2.0
                  + 1.0 / math.sqrt(node.visits)
-                 # CLAMPED (2026-08-21): RND novelty is normalized in
-                 # standard deviations and reaches 5; unclamped it would
-                 # OWN the frontier. One vote each.
+                 # Give normalized RND novelty at most one vote.
                  + min(1.0, node.nov))
         if scene_counts is not None:
             entries = scene_counts.counts.get(key[:-1], 0)
-            score += 2.0 / math.sqrt(max(1, entries))    # L-6 scarcity
+            score += 2.0 / math.sqrt(max(1, entries))
         return score
 
     def frontier(self, top: int, scene_counts) -> list:
         """Top `top` nodes by frontier score: frontier-ness * 2 +
         1/sqrt(visits) + min(1, model-novelty) + 2/sqrt(scene entries).
         Each row carries the node's leader VIEW (the index centroid) so
-        the director can pair it with banked goal views — the visual
-        replacement for the old coordinate pairing. Deterministic (ties
-        break on the key)."""
+        the director can pair it with banked goal views. Ties break on the key
+        for deterministic ordering."""
 
         scored = sorted((-self._score(k, n, scene_counts), k)
                         for k, n in self._nodes.items())
@@ -367,7 +354,7 @@ class PlaceGraph:
                         "score": float(-negscore)})
         return out
 
-    # -- annotations (bound names from the VLM; L-7: stored, never ranked)
+    # -- annotations (stored labels never affect rank directly) ---------
     def annotate(self, key, label: str) -> None:
         if key is None:
             return

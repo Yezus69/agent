@@ -15,25 +15,18 @@ import numpy as np
 from rl.adapter import GameState
 from rl.view import VIEW_DIM, as_deck, deck_distance, deck_extend, view_vec
 
-#: Provenances the FIFO must not spend first: everything that was GIVEN
-#: rather than minted from the agent's own play.
+#: Sources preserved ahead of goals minted during ordinary play.
 _SCARCE_GOAL_SOURCES = frozenset(
     {"reasoner", "frontier-reasoner", "replay"})
 
-#: Views one goal's deck may hold. Small on purpose: a deck is poses of
-#: ONE place, not an album.
+#: Maximum camera views retained for one place.
 DECK_MAX = 8
 
-#: A new deck view must differ from every held view by this much, in
-#: view units, or it is the same pose again.
+#: Minimum view-space distance between deck members.
 DECK_MIN_GAP = 0.25
 
-#: A deck member admitted at ARRIVAL time must also sit within this of
-#: the goal's ORIGINAL lead view. Without the anchor, each arrival can
-#: sit goal_tau from the previous member and the arrival region CREEPS
-#: away from the pictured place, chain-link by chain-link (review,
-#: 2026-08-22). Arrival-grown members are all within one goal_tau hop
-#: of the existing deck anyway, so the anchor costs no genuine pose.
+#: Maximum distance from the lead view for arrival-grown deck members.
+#: This prevents repeated extensions from drifting away from the goal place.
 DECK_ANCHOR_GAP = 2.0
 
 
@@ -41,11 +34,9 @@ DECK_ANCHOR_GAP = 2.0
 class Goal:
     """One goal: an image, the view state it reduces to, its provenance.
 
-    `pixels` is the ONLY field the policy is ever given. `view` and
-    `deck` are computed from pixels when not supplied, so every Goal —
-    including ones minted by older tools that only know pixels — is
-    view-bearing by construction. `position` is record metadata and is
-    never measured with.
+    The policy receives only `pixels`. `view` and `deck` are derived from
+    pixels when omitted. `position` is metadata and is never used for
+    distance or arrival tests.
     """
 
     pixels: np.ndarray
@@ -84,21 +75,11 @@ class Goal:
 
 
 class GoalBank:
-    """Goal images addressable by a STABLE REFERENCE, view states beside.
+    """Store goal pixels and views behind stable references.
 
-    The pixel array is kept CONTIGUOUS and separate so the learner can be
-    handed it whole, as images and nothing else. Views and decks live in
-    parallel arrays that never cross the learner boundary.
-
-    L-59, PAID FOR AND NOW STRUCTURAL (2026-08-21). This bank used to
-    hand out POSITIONAL indices and evict by shifting the list, so every
-    reference above the dropped slot silently started naming a different
-    picture the moment the bank saturated (run4 saturated 43% of the way
-    through an hour, and every stored goal_ref in replay, in the
-    hindsight mirror and in the mission's bindings had been aliasing
-    since). References are monotone REF ids that never change meaning:
-    eviction reuses one slot in place and RETIRES that slot's ref, so a
-    stale reference resolves to None instead of to a lie.
+    Pixels remain contiguous for learner batches. References are monotone
+    identifiers independent of storage slots: eviction retires a reference
+    instead of letting it resolve to a different goal.
     """
 
     __slots__ = ("obs_size", "capacity", "pixels", "goals", "refs",
@@ -129,13 +110,8 @@ class GoalBank:
             self.goals.append(goal)
             self.refs.append(-1)
         else:
-            # Evict the oldest goal the agent MINTED FOR ITSELF. A goal
-            # somebody proposed, or one replayed out of a corpus, is
-            # scarce: the minter emits hundreds per hour and will
-            # otherwise evict every seeded goal in the bank within about
-            # an hour of a long run -- measured 2026-08-12, 215 minted in
-            # 31 minutes against a 512 bank holding 96 replayed goals
-            # that were the run's only objectives ahead of experience.
+            # Prefer evicting the oldest goal minted during ordinary play;
+            # proposed and replayed goals are comparatively scarce.
             slot, oldest = -1, None
             for i, banked in enumerate(self.goals):
                 if banked.source in _SCARCE_GOAL_SOURCES:
@@ -264,9 +240,8 @@ class GoalBank:
         pixels = stored["pixels"]
         if pixels.shape[0] == 0:
             return None
-        # Banks written before the view rebuild hold pixels only; the
-        # Goal constructor recomputes views from them (a view is a FIXED
-        # function of pixels, so this is exact, not approximate).
+        # Checkpoints may contain only pixels. Goal derives missing views
+        # deterministically from those pixels.
         views = stored["views"] if "views" in stored else None
         decks = stored["decks"] if "decks" in stored else None
         deck_lens = stored["deck_lens"] if "deck_lens" in stored else None
@@ -289,9 +264,8 @@ class GoalBank:
                                          for v in meta.get("position", [])),
                           label=str(meta.get("label", "")),
                           tick=int(meta.get("tick", 0))))
-            # REFS ARE AGENT STATE: a resumed run's stored goal_refs (in
-            # replay, in the hindsight mirror, in the mission bindings)
-            # must keep naming the same picture across the checkpoint.
+            # Restore reference identities so replay and active goals keep
+            # naming the same pictures after a checkpoint is loaded.
             ref = meta.get("ref")
             if ref is not None:
                 bank._slot_of.pop(bank.refs[slot], None)
@@ -305,20 +279,11 @@ class GoalBank:
 # the potential
 # --------------------------------------------------------------------------
 class GoalPotential:
-    """Phi(s | g) = -d(s, g) / scale, d in EXPECTED DECISIONS (rl.reach).
+    """Compute Phi(s | g) from learned visual reachability.
 
-    With a trained reachability metric d respects traversability: the
-    moat is temporally far from the door it sits under, and two views of
-    one place under different cameras are temporally near (L-2, learned
-    away instead of engineered away). WITHOUT a trained metric the
-    potential is FLAT — an unmeasurable pair returns NaN and pays
-    nothing. The old fallback measured Euclidean distance in telemetry
-    coordinates, which no next game will supply (L-79); a flat potential
-    is the honest cold start, and the metric trains from the first
-    windows the agent stores.
-
-    The reward engine takes exact potential differences, so the sum
-    telescopes: a loop and standing still are worth zero.
+    Distance is measured in expected decisions. Until the metric is ready,
+    pairs are unmeasurable and contribute no shaping. Exact potential
+    differences telescope, so loops and standing still yield no net progress.
     """
 
     __slots__ = ("metric", "reach_scale")
@@ -360,11 +325,10 @@ class GoalPotential:
         return -float(raw) / self.reach_scale
 
     def reached(self, state: GameState, goal: Goal, tau: float) -> bool:
-        """Is the goal achieved? Judged against the goal's DECK, at a
-        FIXED tolerance, never in the learned metric: a metric with a
-        bug could declare arrival anywhere, and the success bit is what
-        every posterior in the Director is built on. L-24's null and its
-        recorded fix: one view is pose-poisoned; a deck is a place.
+        """Test arrival against the goal's view deck at a fixed tolerance.
+
+        The learned metric shapes progress but never decides success. A deck
+        covers multiple camera poses of the same place.
         """
 
         if not state.valid or goal is None or state.view is None:
@@ -419,11 +383,7 @@ class HindsightRelabeler:
         self.scene = np.zeros(shape, dtype=np.int64)
         self.valid = np.zeros(shape, dtype=bool)
         self.goal_ref = np.full(shape, -1, dtype=np.int64)
-        # WHAT THE ENVIRONMENT PAID THAT HAS NOTHING TO DO WITH THE GOAL:
-        # the progress counter (the STAR), the death penalty, the scene
-        # bonus, novelty, the step cost. Relabelling swaps the GOAL terms
-        # and must leave these alone (measured 2026-08-12: without this a
-        # star was worth zero to the reward head and dying cost nothing).
+        # Preserve all reward terms independent of the selected goal.
         self.base = np.zeros(shape, dtype=np.float32)
         self.terminated = np.zeros(shape, dtype=bool)
         self.potential = potential
@@ -433,12 +393,9 @@ class HindsightRelabeler:
                      "progress_weight": float(progress_weight),
                      "step_cost": float(step_cost),
                      "clip": float(clip),
-                     # L-58 MIRRORED INTO HINDSIGHT (L-70): the director
-                     # refuses a goal under the agent's feet; the
-                     # relabeler must refuse a pick that is still the
-                     # place the window started at. In view units now:
-                     # a pick must sit clear of the start deck by the
-                     # larger of the separation tau and twice arrival.
+                     # A hindsight goal must be separated from the start
+                     # deck by both the configured threshold and twice the
+                     # arrival tolerance.
                      "min_separation": max(float(min_separation_tau),
                                            2.0 * float(goal_tau))}
         self.fraction = float(fraction)
@@ -495,10 +452,9 @@ class HindsightRelabeler:
                        terminated=None) -> tuple:
         """Per-step reward and terminal for one window against one goal.
 
-        Starts from what the environment ALREADY PAID minus its goal
-        terms, and adds this goal's. Anything that is not about a goal
-        passes through untouched, because relabelling changes what the
-        agent was TRYING to do and not what happened to it (L-61).
+        Starts with the environment reward minus its goal terms, then adds
+        terms for the replacement goal. Goal-independent events pass through
+        unchanged.
         Rows the mirror never saw (`valid` False — crash gaps) are
         unmeasurable: they pay no shaping and can never be an arrival.
         """
@@ -529,9 +485,7 @@ class HindsightRelabeler:
             if np.isfinite(before) and np.isfinite(after):
                 reward[t] += self.spec["progress_weight"] * float(
                     after - before)
-        # Arrival: judged against the goal's DECK at fixed tolerance,
-        # once, at the first VALID step that matches (L-24's deck rule;
-        # the learned metric never judges arrival).
+        # Pay arrival once, at the first valid view that matches the deck.
         deck = as_deck(goal_deck)
         gaps = np.min(np.linalg.norm(
             views[:, None, :] - deck[None, :, :], axis=2), axis=1)
@@ -541,10 +495,8 @@ class HindsightRelabeler:
         if near.size:
             first = int(near[0])
             reward[first] += self.spec["goal_bonus"]
-            # L-61, THE MOST EXPENSIVE DEFECT THIS PROGRAM HAS MEASURED
-            # (2026-08-21): hindsight relabels what the agent was TRYING
-            # to do; it may not invent what HAPPENED to it. Arrival is a
-            # REWARD; only the environment ends an episode.
+            # Arrival changes reward only; environment events control episode
+            # termination.
         clip = self.spec["clip"]
         return np.clip(reward, -clip, clip), terminal
 
@@ -559,8 +511,7 @@ class HindsightRelabeler:
                      -1 when the stored goal is kept (or none is honest)
           goal_bank  bank REF when goal_row is -1, else -1
           reward     [B, T] recomputed for whichever goal was chosen
-          terminal   [B, T] the ENVIRONMENT'S OWN terminals, untouched
-                     (L-61)
+          terminal   [B, T] environment terminals, untouched
           relabelled [B] bool
 
         The learner gathers the goal PIXELS itself: for goal_row >= 0 it
@@ -598,11 +549,8 @@ class HindsightRelabeler:
             else:
                 pick = self._draw_hindsight(views, scene_ids, valid, length)
                 if pick < 0:
-                    # Every state this window reached is under the
-                    # agent's own feet: no goal beats a free one
-                    # (L-25 / L-58 / L-70). The window still trains --
-                    # on the no-goal distribution, which is exactly
-                    # what a fresh boot with an empty bank looks like.
+                    # If no reached state is separated from the start, train
+                    # the window without inventing a hindsight goal.
                     self.skipped += 1
                     if banked is not None:
                         goal_bank[b] = stored
@@ -635,22 +583,10 @@ class HindsightRelabeler:
 
     def _neighborhood_deck(self, views, scene_ids, valid, pick: int,
                            seam, start_deck) -> np.ndarray:
-        """The pick's deck: temporally adjacent same-scene, SAME-LEG
-        views, each as clear of the window's start as the pick itself.
+        """Build a goal deck from nearby views in the same episode segment.
 
-        The agent WAS at the goal place for the decisions around the
-        pick, so their views are poses of it — temporal adjacency is the
-        coordinate-free deck source (L-24's fix without a radius). Two
-        guards, both paid for by the 2026-08-22 adversarial review with
-        reproductions:
-          * `seam` (cumsum of is_first): a neighbor on the other side of
-            an episode boundary is a different LEG — often the restore
-            anchor — and admitting it paid the +10 arrival bonus for
-            standing at the spawn (the L-58 farm rebuilt inside
-            hindsight).
-          * `start_deck`: every member must honor the same
-            min_separation the pick honored, or the arrival scan is
-            judged against views the L-70 guard never checked.
+        `seam` excludes views across episode boundaries. `start_deck` applies
+        the hindsight separation requirement to every admitted member.
         """
 
         length = views.shape[0]
@@ -688,16 +624,12 @@ class HindsightRelabeler:
         return views[rows] if rows else views[start][None, :]
 
     def _draw_hindsight(self, views, scene_ids, valid, length: int) -> int:
-        """A hindsight goal clear of the window's start, or -1 (L-70).
+        """Choose a hindsight goal separated from the window start.
 
         Candidates are states this window actually reached, in the
-        window's OWN starting scene, from the back half so most of the
-        window is genuinely "before" the goal, and at least
-        `min_separation` of VIEW distance clear of where the window
-        started (a pick still matching the start deck is the L-58
-        arrival farm in miniature). With nothing that far, the FARTHEST
-        candidate is taken provided it is outside the arrival tolerance;
-        otherwise there is no honest goal in this window at all.
+        starting scene. Prefer the back half so most steps precede the goal.
+        If none meets `min_separation`, accept the farthest candidate only
+        when it lies outside the arrival tolerance; otherwise return -1.
         """
 
         live = np.flatnonzero(valid)
@@ -705,8 +637,7 @@ class HindsightRelabeler:
             return -1
         start = int(live[0])
         origin_scene = int(scene_ids[start])
-        # The start DECK: the window's first few valid views. One start
-        # view is a pose, not a place (L-2); three cover the launch.
+        # Several initial views cover camera variation at the start place.
         start_deck = self._start_deck(views, scene_ids, valid)
         half = max(1, length // 2)
         same = valid & (scene_ids == origin_scene)

@@ -1,16 +1,4 @@
-"""GOLDEN -- mind.mockworld: the proof world's physics, telemetry, and
-fleet contract. CPU-only, no emulator.
-
-Load-bearing claims: same seed + same actions give identical pixels AND
-telemetry (exact, not statistical); a savestate restore is bit-exact
-continuation; the hazard emits an is_death_anim rising edge, freezes
-position for exactly 8 ticks, then respawns at spawn; the A burst
-crosses the strip where walking dies (the world contains a learnable
-survival skill); the portal changes scene; the star pays its counter
-exactly once and returns on restore; and MockAdapter/TrivialScript
-satisfy the rl.adapter protocols so the trainer boots against the mock
-unchanged.
-"""
+"""Test deterministic mock-world physics, telemetry, and fleet behavior."""
 
 from __future__ import annotations
 
@@ -44,7 +32,7 @@ def _act(stick: int = 0, a: bool = False) -> FactoredAction:
 
 
 def _place(fleet: MockFleet, env: int, **overrides) -> bytes:
-    """Craft a state via the pinned pickled-dict savestate format."""
+    """Create a state through the mock savestate format."""
 
     state = pickle.loads(fleet.capture(env))
     state.update(overrides)
@@ -183,7 +171,7 @@ def test_walls_clamp() -> None:
 def test_fleet_contract() -> None:
     default = MockFleet(1, seed=0)
     assert default.step([NEUTRAL])[0].frame.shape == (96, 96, 3)
-    alias = MockFleet(1, seed=0, obs=48)     # the design's other spelling
+    alias = MockFleet(1, seed=0, obs=48)     # supported alias
     assert alias.step([NEUTRAL])[0].frame.shape == (48, 48, 3)
     fleet = MockFleet(2, seed=0, obs_size=OBS)
     assert fleet.size == 2
@@ -237,7 +225,7 @@ def test_adapter_and_reset_script_contract() -> None:
     assert isinstance(script, TrivialScript)
     assert isinstance(script, ResetScript)
     assert hasattr(script, "seed")
-    script.seed = 42 * 131 + 1               # the harness assigns this
+    script.seed = 42 * 131 + 1
     assert not script.done and not script.failed and script.ticks == 0
     assert script.act(state) == NEUTRAL
     assert not script.done

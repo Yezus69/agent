@@ -1,30 +1,4 @@
-"""GOLDEN — rl.goals: a goal is a picture, and hindsight makes the data.
-
-L-79 form (2026-08-22): every measurement in this module is over VIEW
-vectors (rl.view, the 192-dim pooled-gray frame state) and DECKS of
-views of one place. Telemetry position rides on Goal and GameState as
-record metadata only; nothing here is allowed to measure with it.
-RETIRED under L-79, tests deleted with the mechanisms: the Euclidean
-coordinate fallback in GoalPotential (shaping is FLAT without a trained
-metric now), coordinate-radius arrival (arrival is a same-scene deck
-match at a fixed view tolerance), and every position-array assertion.
-
-Two properties are load-bearing here.
-
-TELESCOPING. The goal term is potential-based with a shaping discount
-of 1, so a window that wanders out and comes back must be worth exactly
-the per-decision step cost and nothing else. Every dense signal this
-program built before was farmable in some direction (standing still
-paid, aiming paid, falling paid), and each one cost a night of GPU time
-to find out. With no trained metric the potential goes FLAT rather
-than inventing a number (the honest cold start).
-
-HINDSIGHT NEEDS NO HISTORY. `test_cold_start_needs_no_history` builds a
-relabeller with an empty bank, no reachability metric, and one window of
-made-up view states, and requires a usable goal and a dense reward out
-of it. On a fresh game that is the whole situation, and a component
-that silently requires a corpus is rejected in review.
-"""
+"""Goals use visual place decks; hindsight relabels recorded trajectories."""
 
 from __future__ import annotations
 
@@ -48,9 +22,9 @@ from rl.view import VIEW_DIM, deck_distance, view_vec  # noqa: E402
 
 SIZE = 16
 
-# The relabeler tolerances every test below is calibrated against.
+# Shared visual tolerances for relabeling tests.
 GOAL_TAU = 0.9
-MIN_SEPARATION = max(1.8, 2.0 * GOAL_TAU)   # the relabeler's own rule
+MIN_SEPARATION = max(1.8, 2.0 * GOAL_TAU)
 
 
 def _image(value: int) -> np.ndarray:
@@ -149,7 +123,7 @@ def test_goal_rejects_anything_that_is_not_an_image() -> None:
     except ValueError:
         pass
     else:
-        raise AssertionError("accepted a goal with no provenance")
+        raise AssertionError("accepted a goal with no source")
     # A malformed view or deck is a corrupt goal, not a quiet default.
     for bad_kwargs in ({"view": np.zeros(5, dtype=np.float32)},
                        {"deck": np.zeros((2, 5), dtype=np.float32)}):
@@ -159,14 +133,11 @@ def test_goal_rejects_anything_that_is_not_an_image() -> None:
         except ValueError:
             continue
         raise AssertionError(f"accepted a malformed {list(bad_kwargs)}")
-    print("PASS goal validation (pixels, provenance, view, deck)")
+    print("PASS goal validation (pixels, source, view, deck)")
 
 
 def test_goal_view_is_a_fixed_function_of_pixels() -> None:
-    """A Goal built from pixels alone is view-bearing by construction,
-    and the view is EXACTLY view_vec(pixels) — the fixed-function rule
-    that makes old pixel-only banks upgradeable without approximation.
-    Position is record metadata: absent is fine, present roundtrips."""
+    """Pixel-only goals derive their view exactly and preserve metadata."""
 
     blocks = (np.arange(16, dtype=np.uint8).reshape(4, 4) * 15)
     pixels = np.repeat(np.kron(blocks, np.ones((4, 4), dtype=np.uint8)
@@ -191,7 +162,7 @@ def test_goal_view_is_a_fixed_function_of_pixels() -> None:
     assert capped.deck.shape[0] == DECK_MAX, (
         "a deck is poses of ONE place, not an album")
 
-    # Record/no-position honesty: () constructs, meta roundtrips.
+    # Position is optional record metadata and round-trips when present.
     assert goal.position == ()
     rich = Goal(pixels=pixels, scene=(16, 1), source="reasoner",
                 position=(1.0, 2.0, 3.0), label="door", tick=7)
@@ -202,16 +173,7 @@ def test_goal_view_is_a_fixed_function_of_pixels() -> None:
 
 
 def test_goal_bank_round_trip_and_eviction() -> None:
-    """L-59: a REF names one picture for as long as it is banked.
-
-    The bank used to hand out positional indices and evict by shifting
-    the list, so ONE eviction re-pointed every reference above the drop:
-    replay's stored goal_ref, the hindsight mirror's, and the mission's
-    bindings alike. run4 saturated its bank 43% of the way through an
-    hour, and every goal image served after that was a coin flip.
-    L-79 addition: views and decks are agent state too and must survive
-    the checkpoint exactly.
-    """
+    """Live references stay stable across eviction and persistence."""
 
     bank = GoalBank(SIZE, capacity=3)
     refs = [bank.add(_goal(value)) for value in (10, 60, 110)]
@@ -226,13 +188,13 @@ def test_goal_bank_round_trip_and_eviction() -> None:
     assert len(bank) == 3
     assert any(g.source == "reasoner" for g in bank.goals), \
         "eviction threw away the reasoner's goal first"
-    assert fresh not in refs, "a retired ref was handed out again"
+    assert fresh not in refs, "an evicted ref was handed out again"
     retired = [r for r in refs if bank.get(r) is None]
-    assert len(retired) == 1, "exactly one ref should have been retired"
+    assert len(retired) == 1, "exactly one ref should have been evicted"
     for ref in refs:
         if ref in retired:
             assert not bank.image(ref).any(), \
-                "a retired ref must serve BLACK, never another place"
+                "an evicted ref must return a zero image, never another place"
             continue
         assert np.array_equal(bank.image(ref), pictures[ref]), \
             "a live ref changed which picture it names"
@@ -243,12 +205,7 @@ def test_goal_bank_round_trip_and_eviction() -> None:
         if goal is not None:
             assert np.array_equal(goal.view, view_vec(bank.image(ref)))
 
-    # Grow one deck before the roundtrip so the roundtrip has a deck of
-    # more than one view to preserve. Growth is ANCHORED (review,
-    # 2026-08-22): a nearby pose (within DECK_ANCHOR_GAP of the LEAD
-    # view) is admitted; a far view is refused, however it arrived —
-    # without the anchor, arrival evidence could creep away from the
-    # pictured place one goal_tau hop at a time.
+    # Nearby poses extend a deck; distant views cannot move its region.
     lead = bank.get(fresh).view
     pose = lead.copy()
     pose[:8] += 0.2                       # ~0.57 from the lead: a pose
@@ -277,14 +234,11 @@ def test_goal_bank_round_trip_and_eviction() -> None:
                 "a goal's DECK changed across the checkpoint")
     assert restored.add(_goal(1)) > fresh, \
         "a reloaded bank must not re-issue refs it has already spent"
-    print("PASS bank refs, eviction, and view/deck roundtrip (L-59)")
+    print("PASS bank refs, eviction, and view/deck roundtrip")
 
 
 def test_potential_is_flat_without_a_metric() -> None:
-    """L-79: no trained metric, no number. The old Euclidean fallback
-    measured telemetry coordinates the next game will not supply; the
-    honest cold start is a FLAT potential — zero everywhere, near or
-    far, same scene or not — never an invented distance."""
+    """Without a trained metric, the potential is zero everywhere."""
 
     potential = GoalPotential(metric=None)
     assert potential.learned is False
@@ -306,21 +260,15 @@ def test_potential_is_flat_without_a_metric() -> None:
     class _Unready:
         ready = False
     assert GoalPotential(metric=_Unready()).learned is False
-    print("PASS potential is flat without a ready metric (L-79)")
+    print("PASS potential is flat without a ready metric")
 
 
 def test_reached_is_a_same_scene_deck_match() -> None:
-    """L-24's null and its recorded fix: one view is a pose, a deck is a
-    place. Arrival is a same-scene deck match at a FIXED view
-    tolerance; coordinates play no part; extend_deck grows what the
-    goal recognizes as itself."""
+    """Arrival requires a same-scene match against the goal's visual deck."""
 
     potential = GoalPotential(metric=None)
     view_a = _bump(60)
-    # view_b: a POSE of the same place — outside the arrival tolerance
-    # (so it fails reached() until the deck holds it) but inside
-    # DECK_ANCHOR_GAP (so arrival evidence may admit it; a farther view
-    # is creep and is refused — pinned in the bank roundtrip test).
+    # view_b is outside arrival tolerance but close enough to extend the deck.
     view_b = view_a.copy()
     view_b[:36] += 0.2                     # L2 = 1.2: in the (0.9, 2.0] band
     bank = GoalBank(SIZE, capacity=4)
@@ -347,11 +295,11 @@ def test_reached_is_a_same_scene_deck_match() -> None:
     assert bank.extend_deck(ref, view_b) is True
     assert potential.reached(impostor, bank.get(ref), GOAL_TAU) is True
     assert bank.get(ref).deck.shape[0] == 2
-    # A near-duplicate pose earns no slot, and a retired/unknown ref
+    # A near-duplicate pose earns no slot, and an unknown ref
     # cannot grow anything.
     assert bank.extend_deck(ref, view_b + 1e-4) is False
     assert bank.extend_deck(9999, view_a) is False
-    print("PASS arrival is a same-scene deck match; decks grow (L-24)")
+    print("PASS arrival is a same-scene deck match; decks grow")
 
 
 def test_hindsight_picks_a_goal_the_window_actually_reached() -> None:
@@ -380,27 +328,12 @@ def test_hindsight_picks_a_goal_the_window_actually_reached() -> None:
     assert goal_row - HINDSIGHT_DECK_SPAN <= bonus_row <= goal_row, (
         "arrival paid outside the pick's own neighborhood deck")
     assert int(answer["terminal"][0].sum()) == 0, (
-        "L-61: hindsight FORGED a termination. A goal drawn from a "
-        "window's own future is reached in 100% of relabelled windows by "
-        "construction; calling that arrival terminal taught the "
-        "continuation head an episode-end rate of 1.25% against a true "
-        "0.048%, and since the imagination discount is gamma * cont, an "
-        "advertised 33.3 s horizon was delivered as 1.4 s")
+        "hindsight introduced a terminal absent from the trajectory")
     print("PASS hindsight picks a reached view, pays arrival once")
 
 
 def test_hindsight_goals_are_at_act_time_distance() -> None:
-    """L-70: train on the distribution you deploy on; L-58 mirrored: no
-    goal under the agent's own feet, measured in VIEW units against the
-    window's start deck now that coordinates are record-only.
-
-    Measured at HEAD 96fc95c (coordinate era): hindsight goals sat a
-    median 715 world units away with 26-32% ALREADY INSIDE the arrival
-    radius at t=0, while acted goals sat a median 5,871 away -- 8x
-    apart. The goal-image mechanism had never been trained on a goal
-    further off than the agent's own next few seconds, and it reached 5
-    of 1,127 acted goals.
-    """
+    """Hindsight goals satisfy the same start separation as acted goals."""
 
     relabeler = _relabeler()
     length = 16
@@ -416,8 +349,7 @@ def test_hindsight_goals_are_at_act_time_distance() -> None:
         gap = deck_distance(views[row], start_deck)
         assert gap >= MIN_SEPARATION, (
             f"drew a goal {gap:.2f} view units from the start deck: the "
-            f"director refuses a goal it is standing on (L-58) and the "
-            f"relabeler must too")
+            f"relabeler must reject goals already under the agent")
 
     # A window that never leaves the start's tolerance has NO honest
     # goal: relabelling it would be an arrival farm with the agent
@@ -444,17 +376,13 @@ def test_hindsight_goals_are_at_act_time_distance() -> None:
         "paid it")
     assert bool(answer["terminal"][0, 4]) and \
         int(answer["terminal"][0].sum()) == 1, (
-            "L-61 on the no-goal path: the environment's own terminal "
-            "must pass through, and no other may appear")
+            "the environment's terminal must pass through unchanged")
     assert hover.report()["skipped"] == 1
-    print("PASS hindsight goals sit at act-time distance (L-70)")
+    print("PASS hindsight goals satisfy act-time separation")
 
 
 def test_a_loop_pays_no_shaping_without_a_metric() -> None:
-    """The telescoping golden, translated to the flat cold start: with
-    metric=None there is NO shaping term at all, so any window -- loop
-    or line -- is worth its base rewards plus at most ONE arrival bonus
-    where its views first re-enter the goal's deck."""
+    """Without a metric, a window earns base rewards and one arrival bonus."""
 
     relabeler = _relabeler(fraction=0.0)
     bank = relabeler.bank
@@ -561,26 +489,7 @@ def test_shaping_telescopes_under_a_ready_metric() -> None:
 
 
 def test_relabelling_keeps_what_the_environment_paid() -> None:
-    """THE STAR MUST SURVIVE HINDSIGHT. Measured 2026-08-12, adversarial
-    review of the goal stack, reproduced end to end.
-
-    `_reward_series` composed a reward out of three terms -- the step
-    cost, goal shaping, and the arrival bonus -- and the learner used it
-    for EVERY sampled sequence, not only the relabelled ones. Everything
-    else the environment paid was stored in replay and then thrown away:
-    the progress counter (on this game's adapter that is the STAR, the
-    only channel the mission's objective ever fires), the death penalty,
-    the scene-discovery bonus, novelty. `is_terminal` was overwritten too,
-    so a death was neither costly nor absorbing.
-
-    An episode that took a star at step 5 (+10) and died at step 7 (-1)
-    reached the learner as eight copies of the step cost, with no
-    terminal anywhere. The cheapest behaviour under the reward it
-    actually optimised was to die immediately.
-
-    Relabelling changes what the agent was TRYING to do. It must not
-    change what happened to it (L-61).
-    """
+    """Relabeling preserves environmental rewards and terminals."""
 
     length, star_at, death_at = 12, 5, 7
     rows, is_first = _window(length)
@@ -618,11 +527,11 @@ def test_relabelling_keeps_what_the_environment_paid() -> None:
         "a death is not terminal after relabelling, so the learner "
         "bootstraps straight through it")
     assert int(happened["terminal"][0].sum()) == 1, (
-        "L-61: a terminal appeared that the environment never produced")
+        "a terminal appeared that the environment never produced")
     assert not bool(lived["terminal"][0].any()), (
         "the control window has a terminal; the test is not measuring "
         "what it claims to")
-    print("PASS relabelling keeps events and terminals (L-61)")
+    print("PASS relabelling keeps events and terminals")
 
 
 def test_cold_start_needs_no_history() -> None:
@@ -660,12 +569,7 @@ def test_invalid_steps_are_skipped_not_scored() -> None:
 
 
 def test_hindsight_deck_never_crosses_a_leg_seam() -> None:
-    """The adversarial review's reproduction (2026-08-22), as a golden:
-    a window straddling a leg boundary, both legs launched from ONE
-    anchor. Without the seam/separation guards the pick's neighborhood
-    deck absorbs the restored leg's anchor views and the +10 arrival
-    bonus is paid for STANDING AT THE SPAWN — the L-58 farm rebuilt
-    inside hindsight. The bonus must land on the genuine approach."""
+    """A hindsight goal deck cannot include views from another leg."""
 
     length = 16
     relabeler = _relabeler(min_separation_tau=1.8)
@@ -687,14 +591,12 @@ def test_hindsight_deck_never_crosses_a_leg_seam() -> None:
         "the arrival bonus fired at the anchor/spawn rows: the deck "
         "crossed the leg seam or ignored the start separation")
     assert out["terminal"][0].tolist() == [t == 10 for t in range(length)], \
-        "terminals must stay the environment's own (L-61)"
+        "terminals must stay the environment's own"
     print("PASS a hindsight deck never crosses a leg seam")
 
 
 def test_hindsight_separation_band_is_refused_for_the_draw() -> None:
-    """The 0.9..1.8 band is the load-bearing zone of min_separation:
-    a candidate there is outside arrival but NOT separated. With a
-    genuinely separated candidate available, every draw must take it."""
+    """Candidates below min_separation lose to genuinely separated goals."""
 
     length = 16
     relabeler = _relabeler(min_separation_tau=1.8)
@@ -718,10 +620,8 @@ def test_hindsight_separation_band_is_refused_for_the_draw() -> None:
           "candidate exists")
 
 
-def test_old_format_bank_upgrades_to_views() -> None:
-    """Banks written before the L-79 rebuild hold pixels only (no
-    views/decks in the npz, no refs in the jsonl). Loading one must
-    recompute views from the pictures exactly and issue fresh refs."""
+def test_pixel_only_bank_upgrades_to_views() -> None:
+    """Pixel-only bank files derive views and receive fresh references."""
 
     bank = GoalBank(SIZE, capacity=4)
     for k in range(2):
@@ -729,7 +629,7 @@ def test_old_format_bank_upgrades_to_views() -> None:
                       source="novelty", position=(float(k), 0.0, 0.0)))
     with tempfile.TemporaryDirectory() as directory:
         bank.save(Path(directory))
-        # strip the rebuild-era fields, leaving a pre-L-79 bank
+        # Remove views, decks, and references to emulate the pixel-only format.
         stored = dict(np.load(Path(directory) / "goals.npz"))
         np.savez_compressed(Path(directory) / "goals.npz",
                             pixels=stored["pixels"])
@@ -748,7 +648,7 @@ def test_old_format_bank_upgrades_to_views() -> None:
             "own picture")
         assert goal.deck.shape == (1, goal.view.shape[0])
     assert sorted(restored.refs) == [0, 1], "fresh refs were expected"
-    print("PASS a pre-L-79 bank upgrades to views on load")
+    print("PASS a pixel-only bank upgrades to views on load")
 
 
 if __name__ == "__main__":

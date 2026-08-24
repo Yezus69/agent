@@ -37,20 +37,17 @@ class Mission:
         self.reported_step = 0        # driver's own claim (advisory)
         self.scene_entries = 0        # environment's hard confirmations
         self.stars = 0
-        # THE MILESTONE REGISTRY: token-sets of arrival names already
-        # paid. Keyed by the NAME, not the step — plan text is unstable
-        # across replans (a rephrased step must neither re-pay nor burn
-        # a genuinely new milestone; adversarial review 2026-08-18
-        # found both failure modes in the per-step counter).
+        # Track awarded milestones by arrival name because step wording may
+        # change across replans.
         self.paid: list[list[str]] = []
 
     # -- construction -----------------------------------------------------
     def load_plan(self, plan_text: str) -> int:
-        """Parse numbered lines into steps. Reloading a NEW plan carries
-        each OLD step's knowledge to its single best-matching new step
-        (most shared tokens; never duplicated across steps — the
-        any-overlap merge doubled bindings on every resume, measured to
-        128 copies in 8 cycles by the adversarial review)."""
+        """Parse numbered lines and transfer prior bindings by token overlap.
+
+        Each old step maps to at most one new step so repeated reloads cannot
+        duplicate its bindings.
+        """
 
         old = self.steps
         self.plan_text = str(plan_text)
@@ -81,7 +78,7 @@ class Mission:
                                      self.steps[-1]["index"])
         return len(self.steps)
 
-    # -- grounding (the agent's own lived confirmations) ------------------
+    # -- grounding --------------------------------------------------------
     def ground(self, name: str, view, scene, bank_index: int,
                confirm: int = 1, radius: float = 1.2) -> dict | None:
         """Bind a named arrival to the best-matching step.
@@ -90,22 +87,14 @@ class Mission:
         token overlap between the arrival's name and a step's text.
         Bindings are (view, scene, bank ref at bind time, name); `view`
         is the arrival's pooled view vector (rl.view) and `radius` is a
-        VIEW tolerance — L-79 retired the coordinate radius: "same
-        place" is now judged on the screen, the only evidence the next
-        game will also supply. A viewless arrival binds but can never
-        corroborate.
+        view tolerance. Place identity comes from pixels rather than game
+        coordinates. A viewless arrival binds but cannot corroborate another
+        observation.
 
-        L-64 -- LANGUAGE MAY PROPOSE PROGRESS; IT CANNOT CERTIFY IT.
-        `first_arrival` (the milestone the reward loop pays) needs the
-        same name confirmed `confirm` times within `radius` of each
-        other IN ONE SCENE. At HEAD 96fc95c a single utterance paid, and
-        all six payments of run4 fired outdoors on a token match, 659
-        seconds before the agent first entered the castle, while
-        reported_step reached 9 ("Collect the Star") with 0 stars.
-        Repetition at one place is the cheapest evidence that a name
-        describes somewhere the agent actually keeps arriving. A view
-        match under-counts across poses (L-2) and that errs SAFE: a
-        milestone under-paid is a milestone, over-paid was the disease.
+        Language proposes progress but does not certify it. `first_arrival`
+        requires `confirm` observations with a matching name, scene, and view.
+        This conservative test prevents a single report from creating a
+        milestone reward.
         """
 
         arrival_tokens = _tokens(name)
@@ -128,9 +117,7 @@ class Mission:
         })
         del best["bindings"][:-8]          # newest 8 per step
         best["arrivals"] += 1
-        # THE CORROBORATION (L-64): how many times this same name has
-        # been confirmed at THIS place, in THIS scene. The binding just
-        # appended counts as one.
+        # Count matching observations at this visual place and scene.
         scene_key = [int(v) for v in scene]
         confirmations = 0
         for entry in best["bindings"]:
@@ -145,9 +132,7 @@ class Mission:
                       for a, b in zip(other, here)) ** 0.5
             if gap <= float(radius):
                 confirmations += 1
-        # The milestone is once per NAMED PLACE ever (the paid registry
-        # persists through checkpoints and replans): unfarmable, and a
-        # rephrased plan can neither re-earn nor forfeit it.
+        # Award each named-place milestone once across checkpoints and replans.
         first = (confirmations >= max(1, int(confirm))
                  and all(not (arrival_tokens & set(entry))
                          for entry in self.paid))
@@ -167,7 +152,7 @@ class Mission:
     def observe_star(self) -> None:
         self.stars += 1
 
-    # -- the aim ----------------------------------------------------------
+    # -- current aim ------------------------------------------------------
     def current_step(self) -> dict | None:
         """The step to aim at: the driver's reported position in its own
         plan, clamped to steps that exist; before any report, the first
@@ -186,9 +171,7 @@ class Mission:
         return self.steps[0]
 
     def current_views(self) -> list:
-        """The current step's bound VIEWS (newest first) — the
-        concentration targets for leg starts (L-43), in the pixel state
-        space (L-79)."""
+        """Return current-step view targets, newest first."""
 
         step = self.current_step()
         if step is None:

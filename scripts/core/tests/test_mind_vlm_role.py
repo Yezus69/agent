@@ -1,13 +1,4 @@
-"""GOLDEN — mind.vlm_role: the VLM stays bounded. CPU-only, no network.
-
-The load-bearing properties (L-7, audit item 8): the control loop can
-submit frames without ever blocking, raising, or exceeding its budget —
-rate limiting is per env on an injected clock, a full queue drops, and
-only YES binds ever leave the module as labels. Errors (None verdicts,
-callback failures) become counters, never exceptions. With no binder
-the whole thing is inert, which is exactly the vlm_url="" deployment.
-All tests use a fake binder object; vlm.py (torch) is never imported.
-"""
+"""VLM annotation stays asynchronous, bounded, and optional."""
 
 from __future__ import annotations
 
@@ -56,7 +47,7 @@ class ScriptedBinder:
 
 
 class BlockingBinder:
-    """First-class stall: bind() parks until release is set."""
+    """Block bind() until the test releases it."""
 
     def __init__(self) -> None:
         self.entered = threading.Event()

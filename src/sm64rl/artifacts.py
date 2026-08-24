@@ -230,7 +230,7 @@ class NativeArtifacts:
                 strict_build=bool(row["strict_build"]),
                 savestate=bool(row["savestate"]),
                 realtime=realtime,
-                # Version 2 manifests predate the exact-action FIFO contract.
+                # Missing metadata maps real-time artifacts to protocol 1.
                 rt_protocol=int(row.get("rt_protocol", 1 if realtime else 0)),
                 telemetry=telemetry,
                 telem_bytes=telem_bytes,

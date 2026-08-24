@@ -20,9 +20,8 @@ from rl.reward import SceneCounts
 from rl.rings import GoalMinter, RingEntry, RingMinter, SavestateRing
 from rl.view import deck_distance, view_distance
 
-#: One ledger row per goal provenance. `assigned`/`reached` carry the
-#: posterior weight; `missed`/`stars`/`scenes` are instruments (L-30:
-#: a frozen number is a bug, so outcomes get their own columns).
+#: One ledger row per goal source. Assignment and outcome counts determine
+#: the source weight; stars and scenes remain separate diagnostics.
 _LEDGER_KEYS = ("assigned", "reached", "missed", "stars", "scenes")
 
 #: The pseudo-source every VLM-labelled goal ALSO reports under, so the
@@ -64,22 +63,14 @@ class Director:
             "goals_assigned": 0, "switch_reached": 0, "switch_expired": 0,
             "legs_ended": 0, "savestates_filed": 0,
         }
-        # bank REF -> VLM labels bound to it (L-7: bind only).
+        # Bank reference -> VLM labels bound to that goal.
         self._annotations: dict[int, list[str]] = {}
         # env -> the live assignment {index, goal, source, annotated}.
         # Runtime state, deliberately NOT persisted: legs restart on load.
         self._current: dict[int, dict] = {}
-        # THE FUSION HOOKS (owner's directive, 2026-08-18 evening), both
-        # optional and set by the trainer after construction:
-        #   mission  -- mind.mission.Mission: the reasoner's plan as
-        #               grounded agent state; goals matching the CURRENT
-        #               step score higher, and leg starts concentrate
-        #               near its bound places (L-43).
-        #   value_fn -- value_fn(env, [goal images]) -> np.float32[K]:
-        #               the CRITIC prices each candidate goal from the
-        #               live belief state. Learned environment value
-        #               arbitrates the advice — RL decides, Gemma
-        #               proposes (audit item 8, closed at act time).
+        # Optional hooks attached by the trainer. The mission favors goals and
+        # starts relevant to its current step. The value function ranks goal
+        # images from the live belief state.
         self.mission = None
         self.value_fn = None
 
@@ -94,8 +85,8 @@ class Director:
         """(reached+1)/(assigned+2): a Beta-ish posterior over advice.
 
         Starts at 0.5 with no evidence, falls with unreached assignments,
-        rises with reached ones -- outcomes determine which advice
-        acquires value (audit item 8).
+        rises with reached ones, so outcomes determine which advice gains
+        influence.
         """
 
         entry = self.ledger.get(source, {})
@@ -112,11 +103,10 @@ class Director:
     def begin_leg(self, env: int, state: GameState | None = None) -> dict:
         """-> {"kind": "spawn"} or {"kind": "ring", "entry": RingEntry}.
 
-        Spawn with probability `spawn_start_fraction` (L-54) or when the
-        ring is empty; otherwise draw a ring entry: 25% uniformly from
-        the newest 8, else weighted 1/sqrt(entries sharing the scene)
-        (L-6). Eval mode always spawns -- the sealed protocol has no
-        savestates to restore.
+        Spawn with probability `spawn_start_fraction` or when the ring is
+        empty. Otherwise choose from recent entries 25% of the time and weight
+        the remaining draws by inverse square root of scene frequency. Eval
+        mode always spawns because the sealed protocol has no savestates.
         """
 
         env = int(env)
@@ -141,10 +131,7 @@ class Director:
             weights = np.array(
                 [1.0 / math.sqrt(shares[candidate.scene])
                  for candidate in entries], dtype=np.float64)
-            # CONCENTRATION (L-43): starts near the current mission
-            # step's bound places outweigh coverage 3:1. Nearness is a
-            # VIEW-deck match now: a ring entry whose captured view sits
-            # within `mission_near_tau` of any view bound to the step.
+            # Favor starts near views bound to the current mission step.
             aims = (self.mission.current_views()
                     if self.mission is not None else [])
             near_tau = float(getattr(self.cfg, "mission_near_tau", 1.5))
@@ -171,8 +158,8 @@ class Director:
         nothing -- the policy can only be shown what the bank holds).
         Score = node score + annotation bonus; softmax at temp 1 over
         the top 3. Fallback with no candidates: any banked goal weighted
-        1/sqrt(scene entries) (L-6 again). The assignment is ledgered by
-        goal.source and by the 'annotated' pseudo-source.
+        1/sqrt(scene entries). The assignment is ledgered by goal source and
+        by the `annotated` pseudo-source.
         """
 
         env = int(env)
@@ -204,18 +191,15 @@ class Director:
             if score > best_by_index.get(nearest, float("-inf")):
                 best_by_index[nearest] = score
         if best_by_index:
-            # THE MISSION'S PULL lands BEFORE truncation: a mission-
-            # matched goal ranked 7th by frontier score must still be
-            # reachable (review finding — the +2/+3 were applied after
-            # the top-6 cut and could never rescue a candidate).
+            # Add mission relevance before truncation so it can rescue an
+            # otherwise low-ranked frontier candidate.
             for idx in best_by_index:
                 best_by_index[idx] += self._mission_bonus(
                     idx, self.bank.get(idx))
             ranked = sorted(best_by_index.items(),
                             key=lambda kv: -kv[1])[:6]
             scores = np.array([s for _, s in ranked], dtype=np.float64)
-            # THE CRITIC'S SAY: learned environment value prices each
-            # candidate from the live belief. RL arbitrates the advice.
+            # Blend learned value with the structural candidate score.
             if self.value_fn is not None and len(ranked) > 1:
                 try:
                     values = np.asarray(self.value_fn(
@@ -243,8 +227,7 @@ class Director:
                      tuple(goal.scene), 0))) for ref, goal in banked],
                 dtype=np.float64)
             if weights.sum() <= 0.0:
-                # Every banked picture is under the agent's feet: no goal
-                # beats a free one (L-25 / L-58).
+                # Every banked picture is already satisfied, so assign none.
                 self._current.pop(env, None)
                 return -1, None
             weights /= weights.sum()
@@ -267,10 +250,8 @@ class Director:
         if not step_tokens:
             return 0.0
         from mind.mission import tokens as name_tokens
-        # Only NAMES count: reasoner goals carry Gemma's arrival names;
-        # minted goals carry generic evidence sentences whose ordinary
-        # words ('place', 'start', 'kept') would match half of any plan
-        # (review finding). Annotations are always names.
+        # Match only names. Generic minted-goal descriptions contain common
+        # words that would spuriously match many plan steps.
         words = (name_tokens(goal.label or "")
                  if goal.source == "reasoner" else set())
         for label in self._annotations.get(int(ref), []):
@@ -284,16 +265,11 @@ class Director:
         return bonus
 
     def _pre_satisfied(self, state: GameState, goal: Goal) -> bool:
-        """A goal assigned where the agent stands is an arrival farm.
+        """Return whether the agent is already within the goal's view deck.
 
-        Measured on run1 (2026-08-18, the mind's first hour): legs
-        RESTORE to ring anchors, ring goals are minted AT those anchors,
-        and the un-refused director paid 2,169 instant arrivals against
-        4 misses -- 99.8% "reached" -- while fresh-boot displacement
-        HALVED (the policy learned to hover where it wakes). The rule,
-        in view currency now: the agent's current view must sit clear of
-        the goal's DECK by the larger of the separation tau and twice
-        the arrival tolerance, or it is not a goal.
+        A valid assignment must start beyond both the configured separation
+        threshold and twice the arrival tolerance. This prevents immediate
+        success at a restored ring anchor.
         """
 
         if not state.valid or state.view is None:
@@ -343,11 +319,8 @@ class Director:
             self._credit(current, "reached")
             if not self.eval_mode:
                 self.counters["switch_reached"] += 1
-            # ARRIVAL IS DECK EVIDENCE (L-24's fix, closing the loop):
-            # the one moment the stack knows this view shows that place
-            # is the moment the success bit fires. The deck grows here,
-            # so approach from a new angle keeps getting easier to
-            # recognise.
+            # A confirmed arrival proves that this view belongs in the goal's
+            # deck, improving recognition from new approaches.
             if not self.eval_mode and state.view is not None:
                 self.bank.extend_deck(current["index"], state.view)
             return self.choose_goal(env, state)
@@ -362,9 +335,8 @@ class Director:
     def annotate_goal(self, bank_index: int, label: str) -> bool:
         """Bind a label to the goal at REF `bank_index`.
 
-        Stored per REF (stable identity, L-59). Labels never rank
-        anything by themselves (L-7): they only route the goal through
-        the 'annotated' ledger row, whose weight is earned by outcomes.
+        Labels use the stable bank reference and never rank a goal directly.
+        They route outcomes through the `annotated` ledger row.
         """
 
         goal = self.bank.get(int(bank_index))
@@ -395,7 +367,7 @@ class Director:
         graph.observe itself; this method only plumbs RingMinter and
         GoalMinter, and credits semantic outcomes (stars, scene entries)
         to the source of the goal the env was chasing when they
-        happened. -> {"mint_savestate": provenance|None}: the TRAINER
+        happened. -> {"mint_savestate": provenance|None}: the trainer
         does the SAVEB and calls `filed_savestate` with the payload.
         Eval mode is fully inert -- the sealed protocol mints nothing.
         """
@@ -456,10 +428,8 @@ class Director:
 
     # -- persistence (bank and ring save THEMSELVES; not here) -------------
     def state(self) -> dict:
-        # A retired ref's labels die with its goal: persisting them
-        # forever would grow director.json monotonically with every
-        # goal ever annotated (review, 2026-08-22). Pruned here, at the
-        # persistence boundary, so live lookups stay dict-cheap.
+        # Drop labels for retired goals at the persistence boundary so the
+        # state file does not grow indefinitely.
         self._annotations = {
             ref: labels for ref, labels in self._annotations.items()
             if self.bank.get(ref) is not None}
@@ -501,9 +471,7 @@ class Director:
             self.counters[key] = int(stored.get(key, 0))
         self._annotations = {}
         for row in blob.get("annotations", []):
-            # Schema-1 rows were keyed by (tick, source, rounded
-            # position) — a coordinate identity this rebuild retired.
-            # They are unrecoverable by design and skipped.
+            # Legacy rows lack stable bank references and cannot be restored.
             if "ref" not in row:
                 continue
             self._annotations[int(row["ref"])] = \

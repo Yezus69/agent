@@ -25,7 +25,7 @@ def _require_uuidv4(value: object, *, name: str) -> UUID:
 
 
 def derive_native_environment_seed(boot_lineage_id: UUID) -> int:
-    """Derive the pinned native u32 seed from a lineage's 16 raw bytes."""
+    """Derive the native u32 seed from a lineage's 16 raw bytes."""
 
     lineage = _require_uuidv4(
         boot_lineage_id,

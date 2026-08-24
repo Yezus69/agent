@@ -32,7 +32,7 @@ class EvalSavestateError(EnvironmentPoolError):
 
 
 class EvalSavestateSm64ProcessFactory:
-    """Construct hidden ``pix`` processes with only the ruled eval commands."""
+    """Construct hidden ``pix`` processes with the allowed eval commands."""
 
     def __init__(
         self,
@@ -109,7 +109,7 @@ class EvalSavestateSm64ProcessFactory:
 
 
 class EvalSavestateEnvironmentPool(EnvironmentPool):
-    """EnvironmentPool extension isolated to the authorized eval module."""
+    """Environment pool with evaluation-time savestate operations."""
 
     @classmethod
     def for_size(

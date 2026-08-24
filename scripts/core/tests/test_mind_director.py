@@ -1,17 +1,4 @@
-"""GOLDEN -- mind.director under L-79: leg starts honor L-54/L-6, goals
-pair with the frontier in VIEW space, L-58 refusal and L-59 refs hold in
-view currency, arrival grows the goal's deck, annotations key on bank
-REFS, eval mints nothing, and the ledger survives save/load. CPU-only,
-no emulator.
-
-L-79 RETIREMENT NOTE. The old suite's approach-ratchet assertions (the
-"approach" savestate provenance fed by the assigned goal's target) and
-the RingMinter watch/displacement tests are DELETED, not translated:
-both mechanisms ranked states by coordinate distance and were retired
-with the rebuild (rl.rings module header). Nothing here may reintroduce
-a coordinate into a curriculum decision; `position` appears only as
-record metadata riding on entries (L-41).
-"""
+"""The director selects visual goals, manages legs, and persists its ledger."""
 from __future__ import annotations
 
 import json
@@ -126,8 +113,7 @@ def test_spawn_fraction() -> None:
 
 
 def test_scarce_scene_weighting() -> None:
-    # L-6, logic unchanged by the rebuild: 2 old entries in scene B,
-    # 16 newer in scene A (recency window all A).
+    # Scene B has 2 older entries; scene A has 16 recent entries.
     cfg = MindConfig().replace(spawn_start_fraction=0.0)
     entries = [ring_entry((5, 1), i, view=pview(9)) for i in range(2)] \
         + [ring_entry((16, 1), 10 + i, view=pview(1)) for i in range(16)]
@@ -205,14 +191,7 @@ def test_fallback_scarcity() -> None:
 
 
 def test_refuses_pre_satisfied_goals() -> None:
-    """L-58 in view currency: a goal whose DECK matches the agent's
-    current view is an arrival farm.
-
-    run1 (2026-08-18): legs restore to ring anchors, ring goals are
-    minted at those anchors, and the un-refused director paid 2,169
-    instant arrivals against 4 misses while fresh-boot displacement
-    halved. A goal must be a real walk away, or it is not a goal.
-    """
+    """Goals matching the agent's current view are not assigned."""
 
     at_feet = make_goal(pview(0, 0.05), source="ring", tick=1)
     far = make_goal(pview(1), tick=2)
@@ -278,12 +257,7 @@ def test_ledger_weights_move_with_outcomes() -> None:
 
 
 def test_deck_grows_on_arrival() -> None:
-    """NEW (L-24's fix through the director): arrival is deck evidence.
-
-    The one moment the stack knows this view shows that place is the
-    moment the success bit fires, so maybe_switch_goal(reached=True)
-    grows the banked goal's deck with the arrival view before rotating.
-    """
+    """A successful arrival adds its view to the banked goal's deck."""
 
     goal = make_goal(pview(1), tick=1)
     director = build(goals=[goal])
@@ -297,14 +271,13 @@ def test_deck_grows_on_arrival() -> None:
     assert deck_distance(arrival.view, grown.deck) < 1e-6
     assert np.array_equal(grown.view, goal.view)      # the lead view holds
     assert director.counters["switch_reached"] == 1
-    # ...and the grown deck immediately feeds L-58: standing in it, the
-    # only banked goal is pre-satisfied, so the rotation finds nothing.
+    # The expanded deck makes the only goal pre-satisfied.
     assert result == (-1, None)
     print("PASS deck_grows_on_arrival")
 
 
 def test_annotation_bonus() -> None:
-    # Annotations key on the bank REF (L-59 identity), not a position.
+    # Annotations identify a stable bank reference, not a position.
     goals = [make_goal(pview(1), tick=1), make_goal(pview(2), tick=2)]
     director = build(goals=goals)
     assert director.annotation_bonus(0) == 0.0            # unlabelled
@@ -325,9 +298,7 @@ def test_annotation_bonus() -> None:
 
 
 def test_mint_plumbing() -> None:
-    # on_step plumbs place_key/deck to the minters; filed_savestate
-    # wraps the payload with the state's own view. (The approach
-    # ratchet the old suite pinned here is retired -- header note.)
+    # on_step passes place data to minters; filed savestates keep the view.
     director = build()
     frame = np.full((OBS, OBS, 3), 7, dtype=np.uint8)
     state1 = gs(view=pview(1), position=(500.0, 0.0, 0.0))
@@ -377,11 +348,7 @@ def test_eval_mode_mints_nothing() -> None:
     assert all(director.begin_leg(0)["kind"] == "spawn" for _ in range(20))
     index, goal = director.choose_goal(0, gs(view=pview(0)))
     assert index == 0 and goal is not None
-    # arrival in eval grows no deck: every write path is inert
-    # SUSPECTED MODULE BUG: maybe_switch_goal bumps the switch_reached/
-    # switch_expired counters even in eval mode (every other counter and
-    # ledger write is eval-guarded); harmless to sampling, but the eval
-    # counter report is not clean. Not asserted either way here.
+    # Arrivals do not modify goal decks during evaluation.
     director.maybe_switch_goal(0, gs(view=pview(1, 0.5)), True, 0)
     assert director.bank.goals[0].deck.shape[0] == 1
     director.on_leg_end(0, "timeout", False, "novelty")
@@ -391,15 +358,7 @@ def test_eval_mode_mints_nothing() -> None:
 
 
 def test_refs_survive_eviction() -> None:
-    """L-59: a bank ref names one picture for as long as it is banked.
-
-    The old bank handed out POSITIONAL indices and evicted by shifting,
-    so one eviction silently re-pointed EVERY reference above the drop
-    -- in the replay's stored goal_ref, in the hindsight mirror and in
-    the mission's bindings alike. run4 saturated its bank 43% of the way
-    through an hour, and every goal image served after that was a
-    coin-flip.
-    """
+    """Eviction never changes the goal identified by a live reference."""
 
     goals = [make_goal(pview(i + 1), tick=i + 1) for i in range(4)]
     director = build(goals=goals, bank_capacity=4,
@@ -408,13 +367,13 @@ def test_refs_survive_eviction() -> None:
     ref, goal = director.choose_goal(0, gs(view=pview(0)))
     assert goal is goals[3]
     before = {r: director.bank.get(r) for r in director.bank.refs}
-    # a fifth goal evicts the OLDEST self-minted goal, in place
+    # A fifth goal evicts the oldest self-minted goal in place.
     fresh = director.bank.add(make_goal(pview(6), tick=9))
     for old_ref, old_goal in before.items():
         now = director.bank.get(old_ref)
         assert now is old_goal or now is None, \
             "a live ref changed which picture it names"
-    assert director.bank.get(0) is None, "the evicted ref must RETIRE"
+    assert director.bank.get(0) is None, "the evicted ref must be unavailable"
     assert director.bank.get(fresh) is not None and fresh not in before
     # the leg's own assignment still resolves to the goal it was given
     same_ref, same_goal = director.current_goal(0)
@@ -445,8 +404,7 @@ def test_save_load_roundtrip() -> None:
         assert fresh.annotation_bonus(0) > 0.0
         assert math.isclose(fresh.annotation_bonus(0),
                             director.annotation_bonus(0))
-        # schema-1 rows carried a position key (a coordinate identity
-        # this rebuild retired); they are skipped without error
+        # Schema-1 coordinate annotations are ignored safely.
         path = Path(tmp) / "director.json"
         blob = json.loads(path.read_text(encoding="ascii"))
         blob["schema"] = 1
@@ -463,11 +421,7 @@ def test_save_load_roundtrip() -> None:
 
 
 def test_ring_persistence_roundtrips_views_and_decks() -> None:
-    """SavestateRing.save/load: per-slot views, concatenated deck rows
-    with offset arithmetic, and the missing-entry-file path. The trap
-    this pins (review, 2026-08-22): a skipped slot must still advance
-    the deck offset, or every later entry silently inherits an earlier
-    entry's deck."""
+    """Missing entries do not shift concatenated deck rows on load."""
 
     rng = np.random.default_rng(4)
     views = [rng.random(VIEW_DIM).astype(np.float32) for _ in range(3)]
@@ -495,7 +449,7 @@ def test_ring_persistence_roundtrips_views_and_decks() -> None:
         "the missing slot's deck rows leaked into a later entry: the "
         "offset did not advance over the skipped file")
     assert np.array_equal(third.deck, decks[2])
-    # a pre-rebuild ring (no views.npz) still loads, viewless
+    # A ring without views.npz still loads with viewless entries.
     with tempfile.TemporaryDirectory() as tmp:
         ring.save(Path(tmp))
         (Path(tmp) / "views.npz").unlink()

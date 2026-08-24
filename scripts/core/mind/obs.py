@@ -70,7 +70,7 @@ def onehot_action(indices) -> np.ndarray:
 def goal_meta(has_goal: bool, ticks_since_goal: int) -> np.ndarray:
     """The 8-dim goal-meta block: [has_goal, 6 zeros, age/1000].
 
-    Slots 1..6 stay zero: a goal's provenance is not a policy input.
+    Slots 1..6 remain reserved; goal source is not a policy input.
     """
 
     out = np.zeros(GOAL_META_DIM, dtype=np.float32)
@@ -84,10 +84,8 @@ def goal_meta(has_goal: bool, ticks_since_goal: int) -> np.ndarray:
 def goal_meta_hindsight(ticks_since_goal: int = 0) -> np.ndarray:
     """The block a hindsight-relabelled step trains under.
 
-    The age is the caller's: a relabelled window's goal is assigned at
-    the window's first step, so step t is `t` decisions old -- which is
-    what an acted goal's age looks like. Pinning it to 0 in training
-    while it rose in the wild was the other half of L-71.
+    A relabelled goal begins at the window's first step, so its age follows the
+    same progression as a goal present during collection.
     """
 
     return goal_meta(True, ticks_since_goal)

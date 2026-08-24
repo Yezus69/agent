@@ -1,11 +1,4 @@
-"""GOLDEN — rl.games.sm64: the adapter's declarations and reset script.
-
-The reset script is the plumbing every ring-1 claim depends on: if it
-silently stops declaring "in world" too early, every claim run scores a
-policy that is still watching a cutscene. Driven here on synthetic
-telemetry so all of its branches -- world loss, pause, budget exhaustion
--- run without an emulator.
-"""
+"""Exercise the SM64 adapter and reset script with synthetic telemetry."""
 
 from __future__ import annotations
 

@@ -20,7 +20,7 @@ from mind.worldmodel import TWOHOT_BINS, TwoHot
 
 _UNIMIX = 0.01              # probability floor per category (DreamerV3)
 _MASK_LOGIT = -1e9          # kills a category before sampling AND entropy
-_RETURN_EMA_RATE = 0.01     # percentile tracker rate (pinned)
+_RETURN_EMA_RATE = 0.01     # percentile tracker rate
 _CRITIC_BINS = TWOHOT_BINS  # the critic speaks the reward head's scale
 
 _OFFSETS = tuple(sum(POLICY_HEAD_SIZES[:i])
@@ -68,8 +68,7 @@ def _mlp(in_dim: int, units: int, out_dim: int) -> nn.Sequential:
 
 
 def _field(traj: dict, *names: str) -> torch.Tensor:
-    """First present key wins (worldmodel.imagine says reward/cont; the
-    design-6 text says reward_pred/cont_pred - accept both spellings)."""
+    """Return the first available trajectory-field alias."""
 
     for name in names:
         if name in traj:
@@ -100,8 +99,7 @@ class ActorCritic(nn.Module):
         # Raw-space codec: encode() symlogs inside, decode() symexps back
         # (mind.worldmodel.TwoHot), shared with the reward head.
         self._twohot = TwoHot()
-        # Return-range percentiles are agent state: they survive
-        # checkpoints via state_dict (continual learning, design 8).
+        # Return-range statistics persist through the module state dict.
         self.register_buffer("_ret_low", torch.zeros(()))
         self.register_buffer("_ret_high", torch.zeros(()))
         self.register_buffer("_ret_inited", torch.zeros(()))
@@ -110,9 +108,8 @@ class ActorCritic(nn.Module):
     def _head_logits(self, feats: torch.Tensor, temp: float) -> list:
         """Per-head logits after temperature, 1% unimix, and the C mask.
 
-        The mask lands AFTER unimix so the masked head's category 0 holds
-        probability ~1 exactly: sampling is forced to 0 and entropy is ~0
-        (pinned: mask before sampling AND before entropy)."""
+        The mask follows unimix so category zero receives all probability and
+        the masked head contributes no sampling variation or entropy."""
 
         raw = self.actor(feats)
         heads = []
@@ -133,9 +130,9 @@ class ActorCritic(nn.Module):
         """Sample one action per row.
 
         `rng` is accepted for the duck type but sampling uses torch's
-        global generator - the caller seeds torch (determinism rule).
+        global generator, which the caller seeds.
         Returns (indices [..., 5] long, onehot [..., 36] float32,
-        per-head entropy dict) - all five heads, every call (L-30).
+        per-head entropy dict) for all five heads.
         """
 
         del rng
@@ -145,13 +142,8 @@ class ActorCritic(nn.Module):
             for name, size, logits in zip(POLICY_HEAD_NAMES,
                                           POLICY_HEAD_SIZES, heads):
                 if not torch.isfinite(logits).all():
-                    # A transient MPS fault must not kill a live run
-                    # (run9-smoke1 died exactly here); the fallback is
-                    # uniform and the COUNTER is the instrument — a
-                    # counter that climbs continuously means the
-                    # weights themselves are poisoned, and the fleet's
-                    # operator stops the run instead of the crash
-                    # doing it blind (L-30).
+                    # Fall back to a uniform distribution and expose the fault
+                    # count instead of terminating the live run.
                     self.act_nan_count = getattr(
                         self, "act_nan_count", 0) + 1
                     logits = torch.zeros_like(logits)
@@ -175,8 +167,7 @@ class ActorCritic(nn.Module):
         return onehot, None
 
     def policy_probs(self, feats: torch.Tensor, temp: float = 1.0) -> dict:
-        """Instrument (L-30): per-head ACTING probabilities (post unimix
-        and mask) - what the sampler actually draws from."""
+        """Return the post-unimix, post-mask probabilities used for acting."""
 
         with torch.no_grad():
             heads = self._head_logits(feats, temp)
@@ -195,8 +186,7 @@ class ActorCritic(nn.Module):
     def _update_return_scale(self, returns: torch.Tensor) -> torch.Tensor:
         """EMA (rate 0.01) of the return percentiles; scale = max(1, hi-lo).
 
-        The floor of 1 is the L-21 guarantee: a silent batch (constant
-        returns) divides by 1 and stays silent instead of being amplified.
+        The floor of one prevents constant-return batches from being amplified.
         """
 
         flat = returns.detach().float().flatten()
@@ -225,17 +215,13 @@ class ActorCritic(nn.Module):
                    cfg=None, bc=None) -> dict:
         """One imagination rollout -> one actor update + one critic update.
 
-        `cfg` defaults to the constructor's config (the design-8 signature
-        omits it; the pinned one passes it - both call shapes work).
+        `cfg` defaults to the constructor's config.
 
         `bc` is the teacher's optional clone term, folded into THIS
-        actor loss so one clip and one Adam step govern both objectives
-        (L-60): {"feats" [N,F] detached, "actions" long [N,5],
+        actor loss so one clip and one Adam step govern both objectives:
+        {"feats" [N,F] detached, "actions" long [N,5],
         "heads" (indices the teacher actually chose), "weight" float}.
-        Heads the teacher did not choose are never cloned - a row is
-        tagged 'taught' because its STICK was overridden, and cloning
-        the harness-forced Z head off such a row is how Z reached
-        exactly 0.00% pressed across 77,147 'demonstrations'.
+        Heads the teacher did not choose are never cloned.
         """
 
         cfg = self._cfg if cfg is None else cfg
@@ -248,7 +234,7 @@ class ActorCritic(nn.Module):
         cont = _hn(_field(traj, "cont", "cont_pred"))
         novelty = _hn(_field(traj, "novelty", "disagreement"))
 
-        # Curiosity is spent INSIDE imagination only (L-25/L-49).
+        # Curiosity contributes only to imagined returns.
         reward = reward_pred + cfg.expl_beta * novelty
         discount = cfg.gamma * cont
 
@@ -264,7 +250,7 @@ class ActorCritic(nn.Module):
 
         scale = self._update_return_scale(returns)
         baseline = value_all[:-1]
-        advantage = ((returns - baseline) / scale).detach()  # CENTERED, L-21
+        advantage = ((returns - baseline) / scale).detach()
 
         # ---- actor: REINFORCE over the five heads ----------------------
         head_logits = self._head_logits(feats[:-1], 1.0)
@@ -278,16 +264,10 @@ class ActorCritic(nn.Module):
             taken = action[..., sl].argmax(-1)
             logp = logp + dist.log_prob(taken)
             entropy = dist.entropy()
-            entropy_sum = entropy_sum + norm * entropy   # L-67
+            entropy_sum = entropy_sum + norm * entropy
             entropy_by_head[name] = entropy.detach()
-            # L-77: KL(uniform || pi) per head, normalized like the
-            # entropy term and CLAMPED per sample (L-21: the reverse KL
-            # is unbounded the moment pi zeroes the reference's
-            # support). A DELIBERATELY masked head is skipped outright
-            # rather than left to clamp: it carries no gradient either
-            # way, and pinned at the clamp it contributed 5/log(5) =
-            # 3.107 of a 3.143 reading, so the instrument reported a
-            # constant instead of the heads it exists to watch (L-30).
+            # Clamp reverse KL because it is unbounded when policy support
+            # vanishes. Skip a deliberately masked head entirely.
             if not (name == "C" and not cfg.mind_allow_c):
                 kl = -logits.mean(-1) - math.log(logits.shape[-1])
                 anchor_sum = anchor_sum + norm * kl.clamp(
@@ -296,7 +276,7 @@ class ActorCritic(nn.Module):
                       - cfg.ac_entropy * (weight * entropy_sum).mean()
                       + cfg.ac_kl_anchor * (weight * anchor_sum).mean())
 
-        # THE TEACHER'S CLONE, inside this loss (L-60).
+        # Fold optional teacher cloning into the actor loss.
         bc_metrics: dict = {}
         if bc is not None and float(bc.get("weight", 0.0)) > 0.0 \
                 and bc["feats"].shape[0] > 0:
@@ -347,11 +327,7 @@ class ActorCritic(nn.Module):
             kl_anchor=float(anchor_sum.mean()),
             novelty_mean=float(novelty.mean()),
             novelty_max=float(novelty.max()),
-            # THE HORIZON THE AGENT ACTUALLY PLANS OVER (L-61's
-            # instrument): gamma is a config constant and cont is a
-            # learned output, and nothing here ever multiplied them --
-            # so a discount collapsed to 0.9306 (1.4 s) under an
-            # advertised 0.997 (33.3 s) was invisible in every log.
+            # Report the horizon implied by gamma and learned continuation.
             cont_mean=float(cont.mean()),
             horizon_decisions=float(
                 1.0 / max(1e-6, 1.0 - float(discount.mean()))))

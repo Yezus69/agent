@@ -47,17 +47,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--seed", type=int, default=None)
     parser.add_argument("--mock", action="store_true")
     parser.add_argument("--video", action="store_true")
-    # THE FULL-SYSTEM EXAM (owner's yardstick, 2026-08-18 evening): the
-    # teacher is an ORGAN of this agent, not a crutch — an exam that
-    # amputates it measures the wrong thing. --teacher runs the sealed
-    # protocol (fresh boots, sealed seeds, NO savestates, NO minting)
-    # with Gemma steering, so checkpoints are comparable on the whole
-    # agent. The student-alone exam remains available without the flag.
+    # Include teacher steering only when explicitly requested. Both modes keep
+    # the same sealed fresh-boot protocol.
     parser.add_argument("--teacher", action="store_true")
-    # L-68: REPLICATES OR IT IS NOT A MEASUREMENT. Every repeat is a
-    # separate sealed protocol at its own seed with its own fresh fleet;
-    # the pooled report carries the error bars that four unreplicated
-    # envs never could.
+    # Each replicate gets its own seed and fresh fleet; pooled reports include
+    # uncertainty across all environments.
     parser.add_argument("--repeats", type=int, default=None)
     args, rest = parser.parse_known_args(argv)
     overrides = parse_set_args(rest)
@@ -149,14 +143,12 @@ def main(argv: list[str]) -> int:
         teacher = Teacher(cfg, cfg.n_envs, prompts, out, log=log)
 
         class TaughtAgent:
-            """The full agent for the exam: same one act path, with the
-            teacher's directives on the executed stream — exactly as in
-            practice. No savestates, no minting, no grounding writes."""
+            """Evaluation agent with teacher directives on the action path."""
 
             def __init__(self, inner, teacher):
                 self.inner = inner
                 self.teacher = teacher
-                self.goal_values = inner.goal_values   # the critic's say
+                self.goal_values = inner.goal_values
                 self._ticks = [0] * cfg.n_envs
 
             def reset_env(self, env):
@@ -179,8 +171,7 @@ def main(argv: list[str]) -> int:
                                       override=override)
 
         agent = TaughtAgent(agent, teacher)
-    # The full agent travels: the mission's grounded bindings and the
-    # critic's goal pricing run at eval exactly as in practice.
+    # Keep persisted mission bindings and critic goal pricing active in eval.
     from mind.mission import Mission
     mission = Mission()
     if (target / "mission.json").exists():

@@ -1,15 +1,4 @@
-"""GOLDEN — the temporal-distance metric (rl.reach) learns time, not looks.
-
-The metric is the ruler goal shaping speaks in (L-79): expected
-DECISIONS between two views, learned from the agent's own windows. The
-proof world here is synthetic view trajectories: a walker on a line
-whose view is a smooth bump over the 192 dims plus pose noise. The
-gates: (1) trained distances ORDER by true temporal gap and roughly
-match it; (2) pose noise on one place prices near (L-2 learned away);
-(3) cross-scene pairs are NaN, exactly as the flat potential demands;
-(4) `ready` gates consumption; (5) the checkpoint blob roundtrips and a
-horizon mismatch refuses loudly (the bin layout is output shape).
-"""
+"""The reach metric learns decision distance between visual states."""
 
 from __future__ import annotations
 
@@ -74,7 +63,7 @@ def test_metric_learns_temporal_order() -> None:
     assert near < mid < far, "distances must order by temporal gap"
     assert near < 8.0 and 4.0 < mid < 20.0 and far > 14.0, (
         "distances must roughly match the true gaps in decisions")
-    # POSE (L-2 learned away): two noisy views of ONE place price near
+    # Two noisy views of one place remain closer than real travel.
     same = float(metric.distance(_view_of(10.0, probe)[None, :], [sid],
                                  [_view_of(10.0, probe)], [sid])[0])
     assert same < near, "a pose change must price below real travel"
@@ -103,10 +92,7 @@ def test_metric_learns_temporal_order() -> None:
 
 
 def test_pair_sampler_respects_seams_scenes_and_validity() -> None:
-    """The exclusion rules are the metric's honesty: a leaked cross-seam
-    pair ties a teleport's two ends together at k=1, a cross-scene pair
-    prices two coordinate frames as one, an invalid row is a view that
-    never existed. Pinned directly on the sampler."""
+    """Training pairs cannot cross episode seams, scenes, or invalid rows."""
 
     rng = np.random.default_rng(0)
     metric = ReachMetric(torch.device("cpu"), horizon=32, seed=0)

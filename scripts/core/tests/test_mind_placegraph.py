@@ -1,23 +1,4 @@
-"""GOLDEN — mind.placegraph: the persistent visual place memory the policy
-consults at act time.
-
-The load-bearing properties: keys are (scene..., place_id) minted by
-tolerant leader clustering of pooled view vectors (L-1/L-52: a jittered
-revisit must resolve to the SAME node, never mint), node/edge accounting
-on those keys, the teleport gate (L-42: a view jump records NO edge and
-never steers the flow EMA), scene partition + portal marking, the 16
-feature slots (frontier-ness by out-degree, hop proximities on the lazy
-refresh cadence, view-flow commitment/speed, stuck score), frontier rows
-that carry leader VIEWS and no positions, and an EXACT save/load
-roundtrip including the place index (the map is continual-learning
-state; a lossy restore is amnesia). A schema-2 (voxel-era) file must
-refuse to load. CPU-only, no emulator, no torch.
-
-Views here are STRUCTURED: each 'place' is a smooth cosine-harmonic
-pattern (distinct places exactly SEP apart in L2), and jitters ride an
-orthogonal sin harmonic — nearby poses of one place, the L-2 picture.
-Pixel-style noise pools flat and is deliberately absent.
-"""
+"""Place memory clusters visual states and records traversable transitions."""
 
 from __future__ import annotations
 
@@ -94,7 +75,7 @@ def test_keys_tolerance_and_minting() -> None:
     assert graph.peek_key(a) is None and len(graph.index) == 0
     ka = graph.key(a)
     assert ka == SCENE + (0,) and len(graph.index) == 1
-    # L-52: a jittered revisit resolves to the SAME place, minting nothing
+    # A jittered revisit resolves to the same place without minting.
     near = st(place_view(1, jitter=0.05))
     assert graph.key(near) == ka and len(graph.index) == 1
     assert graph.peek_key(near) == ka
@@ -114,7 +95,7 @@ def test_keys_tolerance_and_minting() -> None:
     # without a precomputed key, observe assigns (index tally moves)
     graph.observe(0, a, near, False, 0, None, tick=1)
     assert graph.index.visits[0] == visits_before[0] + 1
-    print("PASS keys: visual identity, L-52 tolerance, peek vs mint")
+    print("PASS keys: visual identity, tolerance, peek vs mint")
 
 
 def test_node_and_edge_accounting() -> None:
@@ -184,7 +165,7 @@ def test_teleport_gate() -> None:
     ka = graph.observe(0, None, a, False, 0, None, tick=0)
     kf = graph.observe(0, a, far, False, 0, None, tick=1)
     assert kf is not None and kf != ka     # the landing still gets a node
-    assert graph.edge(ka, kf) is None      # L-42: teleports mint no edge
+    assert graph.edge(ka, kf) is None      # teleports mint no edge
     assert graph.stats()["edges"] == 0
     feats = graph.features(0, far)
     assert feats[8] == 0.0 and feats[9] == 0.0   # a jump never steers flow
@@ -199,10 +180,7 @@ def test_teleport_gate() -> None:
 
 
 def test_a_scene_fade_is_a_transit_not_a_teleport() -> None:
-    """L-42 vs L-45, resolved: the teleport gate applies WITHIN a scene
-    only. Across scenes a huge view delta is the transit's own evidence
-    (SM64's doors fade dark, warps fade white) — suppressing it would
-    leave every portal unmarked and the portal proximity feature dead."""
+    """Cross-scene transitions remain edges despite a large visual change."""
 
     graph = make()
     graph.begin_episode(0)
@@ -218,7 +196,7 @@ def test_a_scene_fade_is_a_transit_not_a_teleport() -> None:
         "the launch node must be marked as a portal")
     feats = graph.features(0, b)
     assert feats[8] == 0.0 and feats[9] == 0.0   # flow stays same-scene
-    print("PASS a scene fade is a transit, not a teleport (L-45)")
+    print("PASS a scene fade is a transit, not a teleport")
 
 
 def test_invalid_breaks_stream() -> None:
@@ -284,10 +262,7 @@ def test_frontierness_and_hazard_proximity() -> None:
         expected = 1.0 - (j + 1) / 6.0
         assert abs(graph.features(0, x)[4] - expected) < 1e-6
 
-    # hazard hop-proximity ([5]) on a chain A -> B -> C(deadly), with the
-    # REFRESH CADENCE pinned: the BFS maps rebuild with the frontier
-    # cache — immediately when none exists, then only after 50 more
-    # observations.
+    # Hazard proximity on A -> B -> C refreshes with the frontier cache.
     graph = make()
     graph.begin_episode(0)
     a = st(place_view(1))
@@ -427,7 +402,7 @@ def test_frontier_ordering() -> None:
     # frontier-ness*2 + 1/sqrt(visits) + novelty + 2/sqrt(scene entries)
     assert abs(ranked[0]["score"] - (2.0 + 1.0 + 2.0)) < 1e-9
 
-    # L-6 scarcity: identical stats, rarer scene wins
+    # With identical node stats, the rarer scene wins.
     graph2 = make()
     graph2.begin_episode(0)
     graph2.begin_episode(1)
@@ -440,7 +415,7 @@ def test_frontier_ordering() -> None:
     counts.enter(SCENE2)
     ranked = graph2.frontier(2, counts)
     assert ranked[0]["scene"] == SCENE2
-    print("PASS frontier ordering, leader views, L-6 scarcity")
+    print("PASS frontier ordering, leader views, scene scarcity")
 
 
 def test_annotations() -> None:
@@ -508,7 +483,7 @@ def test_save_load_roundtrip() -> None:
         for dst in keys:                         # the FULL edge set survives
             assert graph.edge(src, dst) == other.edge(src, dst)
     assert other.annotations(key0) == graph.annotations(key0) == ["door"]
-    # the index survived: an old view still resolves to its old place id
+    # The saved view still resolves to its original place id.
     probe = st(place_view(1, jitter=0.04, jk=80))
     assert other.peek_key(probe) == graph.peek_key(probe) == key0
     # features for a FRESH env id match exactly (no leg state involved)
@@ -534,7 +509,7 @@ def test_schema_mismatch_raises() -> None:
         meta_path = Path(tmp) / "placegraph.json"
         meta = json.loads(meta_path.read_text(encoding="ascii"))
         assert meta["schema"] == SCHEMA == 3
-        meta["schema"] = 2                       # a voxel-era file
+        meta["schema"] = 2                       # unsupported schema
         meta_path.write_text(json.dumps(meta), encoding="ascii")
         fresh = make()
         try:

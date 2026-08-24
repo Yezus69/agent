@@ -171,9 +171,10 @@ class Annotator:
             if labels:
                 try:
                     self._on_labels(meta, labels)
-                except Exception as err:  # counted, never raised (L-7 role
-                    with self._lock:      # is advisory; the loop never dies
-                        self._counts["errors"] += 1  # for a label)
+                except Exception as err:
+                    # Annotation failure is advisory and must not stop control.
+                    with self._lock:
+                        self._counts["errors"] += 1
                     self._log(f"annotator: on_labels failed: {err!r}")
 
     def report(self) -> dict:

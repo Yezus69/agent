@@ -1,4 +1,4 @@
-"""GOLDEN — watched-run flags select one slot without weakening its wire."""
+"""Window visibility does not change native transport requirements."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def test_native_savestate_identity_is_platform_strict() -> None:
     other_launcher = dict(mac, launcher_sha256="c" * 64)
     assert _native_state_compatible(None, None)
     assert _native_state_compatible(windows, dict(windows))
-    assert _native_state_compatible(None, windows)  # legacy Windows lineage
+    assert _native_state_compatible(None, windows)  # untagged Windows state
     assert not _native_state_compatible(None, mac)
     assert not _native_state_compatible(windows, mac)
     assert not _native_state_compatible(mac, other_launcher)

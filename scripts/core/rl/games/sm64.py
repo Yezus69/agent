@@ -99,7 +99,7 @@ class MenuPolicy:
 
 
 class ArmBBabble:
-    """Measured action distribution used to escape the fixed prologue."""
+    """Random controller actions used to escape the fixed prologue."""
 
     def __init__(self, seed: int) -> None:
         self.rng = np.random.Generator(np.random.PCG64(seed))

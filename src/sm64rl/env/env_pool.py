@@ -29,7 +29,7 @@ MAX_ENVIRONMENTS = 12
 
 
 class EnvironmentPoolError(RuntimeError):
-    """The managed native fleet cannot satisfy its pinned contract."""
+    """The managed native fleet cannot satisfy its runtime contract."""
 
 
 class ManagedProcess(Protocol):
@@ -56,7 +56,7 @@ class ManagedProcess(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class ControllerState:
-    """One raw controller state held across a V5 three-frame decision."""
+    """One raw controller state held across a three-frame decision."""
 
     stick_x: int
     stick_y: int
@@ -64,7 +64,7 @@ class ControllerState:
 
     @classmethod
     def from_factored_action(cls, value: object) -> ControllerState:
-        """Convert a pinned factored action into the native pool input."""
+        """Convert a factored action into the native pool input."""
 
         return cls(*encode_native_controller(value))
 
@@ -188,7 +188,7 @@ SealedTelemetryCallback = Callable[[int, UUID, bytes], None]
 
 
 def assert_capture(value: object) -> np.ndarray:
-    """Assert the normative V5 capture boundary and return a read-only copy."""
+    """Validate a native capture and return a read-only copy."""
 
     if not isinstance(value, np.ndarray):
         raise TypeError("capture must be a numpy.ndarray")

@@ -113,7 +113,7 @@ def report(out: Path, buckets: int) -> dict:
     lines.append(f"events: {json.dumps(kinds, sort_keys=True)}")
     lines.append(f"final per-head entropy: {json.dumps(entropies, sort_keys=True)}")
     if milestones:
-        lines.append("milestones (corroborated, L-64):")
+        lines.append("corroborated milestones:")
         for m in milestones:
             lines.append(f"  step {m.get('step')} '{m.get('name')}' "
                          f"x{m.get('confirmations')} at scene "

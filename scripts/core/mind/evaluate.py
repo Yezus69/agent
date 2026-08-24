@@ -35,21 +35,15 @@ DISCLOSURE = "fresh-boot, sealed seeds, no savestates, no VLM"
 
 def _env_metrics(env: int, series: list, played: int, reached: bool,
                  restarts: int, place_keys: list) -> dict:
-    """Score one env's telemetry stream under metric v3.
+    """Score one environment's telemetry stream.
 
     `series` rows are per play decision; a restart marker row (pos None,
     restart True) breaks segmentation but is excluded from the play
     stream, so a console reboot is neither travel nor a death.
 
-    L-68 (2026-08-21) -- THE HEADLINE IS THE MISSION, NOT THE WALK.
-    `max_displacement` re-anchors at every scene change (it must: two
-    scenes are two coordinate frames), and the castle interior's whole
-    extent is 2,624 units against a grounds ceiling of 14,171 -- so
-    ENTERING THE CASTLE LOWERED THE SCORE. Measured on the one sealed
-    env that ever did: 7,964 against an outdoor sibling's 12,353. The
-    scoreboard was anti-aligned with the mission it was selecting for.
-    Displacement stays, as a LOCOMOTION instrument; `scene_entries` and
-    `stars` are the mission columns and the aggregate leads with them.
+    Scene entries and stars measure mission progress. Displacement is only a
+    locomotion diagnostic because coordinates are local to each scene, so
+    every same-scene segment is anchored independently.
     """
 
     play_rows = [r for r in series if not r.get("restart")]
@@ -95,10 +89,7 @@ def _env_metrics(env: int, series: list, played: int, reached: bool,
     deaths = int(sum(1 for a, b in zip(play_rows, play_rows[1:])
                      if a["alive"] and not b["alive"]))
 
-    # THE MISSION COLUMN: how many times the agent crossed into a
-    # structurally new place. Unlike `scenes_visited` this counts
-    # RE-entries too, because entering the castle six times is six
-    # demonstrations of the act the mission is about.
+    # Count every scene crossing, including re-entry into a known scene.
     scene_entries = 0
     previous = None
     for row in play_rows:
@@ -123,9 +114,7 @@ def _env_metrics(env: int, series: list, played: int, reached: bool,
     else:
         entry_disp = 0.0
 
-    # PLACES (L-79): distinct tolerant view clusters visited — the
-    # pixel-legal coverage number, computed in the play loop from the
-    # frames the policy itself saw.
+    # Distinct tolerant view clusters measure coverage from policy frames.
     tail = place_keys[-500:]
     revisit = (1.0 - len(set(tail)) / len(tail)) if tail else 0.0
 
@@ -140,8 +129,7 @@ def _env_metrics(env: int, series: list, played: int, reached: bool,
         "stars": stars,
         "deaths": deaths,
         "scene_entries": scene_entries,
-        # Telemetry cross-checks, RECORD ONLY (L-41/L-79): no aggregate
-        # or comparison is built on these three.
+        # Diagnostic telemetry; mission comparisons do not use these values.
         "max_displacement": round(max_disp, 1),
         "path_length": round(path_len, 1),
         "first_scene_displacement": round(entry_disp, 1),
@@ -169,15 +157,7 @@ def _bootstrap_ci_median(values: list, rng: np.random.Generator,
 
 
 def wilson_interval(successes: int, trials: int, z: float = 1.645) -> list:
-    """90% Wilson score interval for a proportion (L-68's error bar).
-
-    The audit's power calculation, made standing: at run4's own
-    teacher-driven castle-entry rate, P(observe 0 entries in 4 sealed
-    envs | the student matches the teacher) = 0.44. A zero was the modal
-    outcome under BOTH hypotheses, so the exam could not distinguish
-    "learned nothing" from "learned everything". An interval printed
-    beside every rate makes that visible instead of inferable.
-    """
+    """Return a 90% Wilson score interval for a proportion."""
 
     if trials <= 0:
         return [0.0, 1.0]
@@ -191,14 +171,7 @@ def wilson_interval(successes: int, trials: int, z: float = 1.645) -> list:
 
 
 def pool_reports(reports: list, seed: int) -> dict:
-    """Pool R sealed repeats into one report with error bars (L-68).
-
-    n=4 with no replicates cannot distinguish "learned nothing" from
-    "learned everything": at run4's own teacher-driven entry rate,
-    P(observe 0 castle entries | the student matches the teacher) =
-    0.44, so a zero was the modal outcome under both hypotheses. Every
-    env of every repeat is one sealed observation and they pool.
-    """
+    """Pool sealed repeats and report uncertainty across all environments."""
 
     rows = [row for report in reports for row in report["rows"]]
     scored = [r for r in rows if r["reached_world"]]
@@ -217,7 +190,7 @@ def pool_reports(reports: list, seed: int) -> dict:
         "rows": rows,
         "repeats": len(reports),
         "envs_scored": len(scored),
-        # THE MISSION COLUMNS FIRST.
+        # Put mission outcomes before supporting locomotion metrics.
         "headline": {
             "stars_total": int(sum(r["stars"] for r in scored)),
             "scene_entries": _agg("scene_entries"),
@@ -231,9 +204,7 @@ def pool_reports(reports: list, seed: int) -> dict:
         "locomotion": {
             "places": _agg("places"),
         },
-        # Telemetry cross-checks (record only, L-41/L-79): kept so a
-        # human can sanity-check the pixel numbers against the harness's
-        # shadow telemetry on THIS game; never a comparison column.
+        # Retain telemetry for diagnostics, not as a comparison metric.
         "telemetry_record": {
             "max_displacement": _agg("max_displacement"),
             "first_scene_displacement": _agg("first_scene_displacement"),
@@ -288,8 +259,7 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
     played = [0] * n
     restarts = [0] * n
     series: list[list[dict]] = [[] for _ in range(n)]
-    # PLACES (L-79): one fresh tolerant index per env, fed the same
-    # obs-size frames the policy sees. Coverage in the pixel currency.
+    # Each environment gets a fresh place index built from policy frames.
     place_tau = float(getattr(cfg, "place_tau", 1.0))
     obs_size = int(getattr(cfg, "obs_size", 96))
     place_index = [PlaceIndex(place_tau) for _ in range(n)]
@@ -321,7 +291,7 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
             if not playing[i]:
                 actions.append(scripts[i].act(states[i]))
             elif played[i] >= ticks or last_frame[i] is None:
-                # done envs dwell; a frameless env is masked (L-42)
+                # Finished or frameless environments remain idle.
                 actions.append(NEUTRAL)
             else:
                 actions.append(agent.act(i, last_frame[i], last_sample[i],
@@ -357,8 +327,7 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
                     playing[i] = True
                     reached[i] = True
                     agent.reset_env(i)
-                    # the frame rides along so the leg-start state
-                    # carries its VIEW (L-58's refusal needs it)
+                    # Include the frame so the episode starts with a valid view.
                     agent.begin_episode(i, states[i],
                                         frame=last_frame[i])
                     log(f"evaluate: e{i} in world after "
@@ -407,8 +376,7 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
         "module": "mind.evaluate",
         "rows": rows,
         "aggregate": {
-            # THE MISSION COLUMNS FIRST (L-68), then the pixel-legal
-            # locomotion instrument (L-79).
+            # Mission outcomes precede the supporting locomotion metric.
             "stars_total": int(sum(r["stars"] for r in scored)),
             "scene_entries_total": int(sum(r["scene_entries"]
                                            for r in scored)),
@@ -425,7 +393,7 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
             "ci90_median_places": _bootstrap_ci_median(
                 [r["places"] for r in scored],
                 np.random.default_rng(seed * 9973 + 7)),
-            # Telemetry cross-checks, record only (L-41/L-79).
+            # Diagnostic telemetry, excluded from mission comparisons.
             "telemetry_record": {
                 "median_max_displacement": med_disp,
                 "iqr_max_displacement": iqr_disp,
@@ -453,11 +421,8 @@ def evaluate(cfg, agent, adapter, fleet, out: Path, ticks: int, seed: int,
             if film_counts[i] == 0:
                 continue
             try:
-                # TRUE-SPEED FILMS: frames are saved every film_stride
-                # decisions of a 10 Hz world, so the assembly rate must
-                # be 10/stride or the film plays stride-times fast (the
-                # owner watched a 3x film and reasonably read running +
-                # camera swoops as 'flying'; 2026-08-18).
+                # Preserve real-time speed: saved frames represent every
+                # `film_stride` decision of a 10 Hz world.
                 subprocess.run(
                     ["ffmpeg", "-y", "-framerate",
                      str(round(10.0 / film_stride, 3)),

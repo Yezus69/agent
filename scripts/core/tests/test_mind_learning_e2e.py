@@ -1,36 +1,4 @@
-"""GOLDEN — the whole loop LEARNS: an environmental event becomes reward,
-a stored transition, a model prediction, a value, and a changed choice.
-
-This is the 2026-08-18 audit's demanded proof, run end to end on the
-synthetic MockFleet (no emulator, no VLM): the FULL trainer — fleet,
-agent, reward engines, place graph, director, replay, hindsight, world
-model, actor-critic, checkpoints — with a small budget. CUDA is used
-when available (this box's 4090s finish it in minutes); CPU works.
-
-What zero of the previous line's tests could say, this one asserts:
-  1. the death rate FALLS between the first and last quarter of practice;
-  2. the model has learned that dying is TERMINAL (the continuation
-     head — the channel that gates all future value in imagination —
-     separates death rows; the reward head's gap is reported as an
-     instrument);
-  3. the critic's spawn-vs-death value gap is REPORTED (not gated: the
-     critic chains behind the prior's death dynamics — imagination must
-     PREDICT dying before values can price it — and that second stage
-     needs more updates than a test budget affords; the long run's
-     instruments watch it live);
-  4. the agent discovers the portal (a scene advance from its own play);
-  5. the place graph grew a real map (nodes, edges) and the memory
-     features the policy consumes actually vary;
-  6. a checkpoint restores COMPLETELY: two independent loads of one
-     checkpoint produce identical training steps (loss-identical), and
-     counters/replay survive;
-  7. THE HORIZON THE AGENT ACTUALLY PLANS ON (L-61, 2026-08-21) is not
-     collapsed: gamma * cont must buy tens of seconds, not the 1.4 s
-     that forged hindsight terminations delivered at HEAD 96fc95c;
-  8. THE RESERVOIR REMEMBERS MORE THAN DYING (L-63): protection follows
-     the EVENT, not the terminal, so scene entries and stars are in the
-     agent's long-term memory too (run4's held 36 deaths and 1 entry).
-"""
+"""Run the complete learning loop against the synthetic mock world."""
 
 from __future__ import annotations
 
@@ -59,10 +27,7 @@ def quiet(_message: str) -> None:
 def tiny_cfg(**overrides) -> MindConfig:
     base = dict(
         game="mock", n_envs=4, obs_size=64, seed=7,
-        # stoch 16x16: an 8x8 latent (24 bits) drops rare-event bits
-        # under KL pressure and the reward head then has nothing to
-        # separate death rows on (measured: gap 0.06); the real config
-        # runs 32x32.
+        # Keep enough stochastic capacity to represent rare outcomes.
         wm_deter=128, wm_stoch=16, wm_classes=16, wm_cnn_depth=16,
         wm_units=128, wm_horizon=10,
         batch_size=8, batch_length=32,
@@ -71,8 +36,7 @@ def tiny_cfg(**overrides) -> MindConfig:
         replay_capacity=24_000, protected_capacity=4_000,
         checkpoint_every_ticks=10 ** 9, log_every_ticks=400,
         ring_mint_every_ticks=300,
-        # view-space taus ride at their calibrated defaults (L-79): the
-        # mock's 64px pipeline is exactly what they were measured on
+        # Use the visual thresholds calibrated for 64-pixel mock frames.
         goal_hold_ticks=100, frontier_top=8,
     )
     base.update(overrides)
@@ -89,14 +53,7 @@ def run_trainer(out: Path, cfg: MindConfig, steps: int,
 
 
 def death_rates(metrics_path: Path) -> tuple[float, float]:
-    """Deaths per 1000 decisions in the first vs second half of the run.
-
-    Halves, not quarters: with a Go-Explore start distribution the ring
-    keeps moving legs onto deeper, riskier ground, so late exposure is
-    HARDER than early exposure and a small sample of a narrow late
-    window under-reads avoidance. The direct causal proofs (the reward
-    model's and the critic's death separation) are asserted separately.
-    """
+    """Compare deaths per 1000 decisions across the two run halves."""
 
     rows = [json.loads(line) for line in
             metrics_path.read_text(encoding="ascii").splitlines()]
@@ -110,17 +67,7 @@ def death_rates(metrics_path: Path) -> tuple[float, float]:
 
 
 def test_lineage_outlives_its_out_dir() -> None:
-    """L-69 + L-65: one lineage, many out-dirs, nothing forgotten.
-
-    `--resume` keys on the same `--out` while L-42 requires a FRESH
-    out-dir per run (a reused one poisons film arithmetic), so the two
-    laws collided and the lineage lost: nine lineages, none resumed,
-    longest 60 minutes, every metrics.jsonl opening with nodes=0
-    goals=0 ring=0 replay=0. And the two exploration ratchets -- the
-    ring minter's seen-cells and the goal minter's visit counts -- were
-    in no checkpoint, so even a correct resume would restore the map and
-    then re-mint places it already knew.
-    """
+    """Adopting a checkpoint in a new directory preserves learner state."""
 
     with tempfile.TemporaryDirectory() as tmp:
         first = Path(tmp) / "run-a"
@@ -165,15 +112,12 @@ def test_lineage_outlives_its_out_dir() -> None:
             assert list(b.s.bank.refs) == before["refs"], (
                 "goal refs did not survive the adoption: every stored "
                 "goal_ref in the carried replay now names a different "
-                "picture (L-59)")
+                "picture")
             assert len(b.s.ring_minter.seen) == before["seen"], \
-                "the ring ratchet restarted from zero (L-65)"
+                "the ring minter restarted from zero"
             assert len(b.s.goal_minter.visits) == before["visits"], \
-                "the goal ratchet restarted from zero (L-65)"
-            # The reach metric is agent state like everything else: the
-            # ruler must not forget its own training age (L-65's rule,
-            # reach edition), and ring entries keep their VIEWS — the
-            # deck evidence the curriculum measures with.
+                "the goal minter restarted from zero"
+            # Preserve learned reach state and the views attached to ring entries.
             assert b.s.metric.updates == before["reach_updates"], \
                 "the reach metric's training age was forgotten on adopt"
             adopted_views = [None if e.view is None
@@ -181,7 +125,7 @@ def test_lineage_outlives_its_out_dir() -> None:
                              for e in b.s.ring.entries]
             assert adopted_views == before["ring_views"], \
                 "ring entry views did not survive the checkpoint"
-            # and it writes its own shards from here: a fresh out-dir
+            # New replay shards are written only in the destination directory.
             b.s.replay.flush()
             assert (second / "replay" / "manifest.json").exists()
             assert not (first / "replay" / "env0-000001.npz").exists() or \
@@ -189,7 +133,7 @@ def test_lineage_outlives_its_out_dir() -> None:
         finally:
             b.instruments.close()
             fleet.close()
-    print("PASS one lineage outlives its out-dir (L-69, L-65)")
+    print("PASS one lineage outlives its output directory")
 
 
 def test_learning() -> None:
@@ -197,9 +141,7 @@ def test_learning() -> None:
         out = Path(tmp) / "run"
         out.mkdir()
         cfg = tiny_cfg()
-        # The critic chains behind the reward head (its imagined returns
-        # only turn informative once reward predictions do), so the
-        # budget covers both stages.
+        # Allow enough updates for reward prediction and critic learning.
         mps = getattr(torch.backends, "mps", None)
         accelerated = torch.cuda.is_available() or bool(
             mps is not None and mps.is_available())
@@ -208,7 +150,7 @@ def test_learning() -> None:
         counters = trainer.counters
         print(f"  counters: {json.dumps(counters, sort_keys=True)}")
 
-        # -- the loop actually ran ------------------------------------
+        # The loop performed both collection and learning.
         assert counters["decisions"] > steps, counters
         assert trainer.s.replay.size > cfg.prefill_ticks * cfg.n_envs
         rows = [json.loads(line) for line in
@@ -219,7 +161,7 @@ def test_learning() -> None:
         print(f"PASS loop ran ({counters['decisions']} decisions, "
               f"{train_steps} train steps)")
 
-        # -- 1. deaths decline (exposure-honest: halves) -----------------
+        # Deaths decline across the run.
         early, late = death_rates(out / "metrics.jsonl")
         print(f"  death rate per 1k decisions: first half {early:.2f} "
               f"-> second half {late:.2f}")
@@ -229,7 +171,7 @@ def test_learning() -> None:
             f"death rate did not fall: {early:.2f} -> {late:.2f}"
         print("PASS death rate falls with experience")
 
-        # -- 4. intelligent outcomes from the agent's own play -----------
+        # The agent reaches both sparse outcomes through its own play.
         assert counters["scene_entries"] >= 1, \
             "no scene advance in the whole run"
         assert counters["stars"] >= 1, \
@@ -238,7 +180,7 @@ def test_learning() -> None:
         print(f"PASS scene advances: {counters['scene_entries']}, "
               f"STARS: {counters['stars']}")
 
-        # -- 7. the horizon is real ------------------------------------
+        # The learned continuation keeps the effective horizon useful.
         horizon = next((r["ac_horizon_decisions"] for r in reversed(rows)
                         if "ac_horizon_decisions" in r), None)
         cont_mean = next((r["ac_cont_mean"] for r in reversed(rows)
@@ -247,34 +189,19 @@ def test_learning() -> None:
               f"(cont {cont_mean})")
         assert horizon is not None, "the horizon was never instrumented"
         assert horizon > 40.0, (
-            f"the agent plans {horizon:.1f} decisions ahead. At HEAD "
-            f"96fc95c hindsight forged a termination at every relabelled "
-            f"arrival (100% of relabelled windows, by construction), the "
-            f"continuation head fitted it faithfully, and since the "
-            f"imagination discount is gamma * cont the advertised 33.3 s "
-            f"horizon was delivered as 1.4 s (L-61)")
-        print("PASS the planning horizon is not collapsed (L-61)")
+            f"the agent plans only {horizon:.1f} decisions ahead")
+        print("PASS the planning horizon is not collapsed")
 
-        # -- 8. the reservoir remembers more than dying ------------------
+        # Protected replay retains more than one event kind.
         kinds = {key[0] for key, stratum in trainer.s.replay._strata.items()
                  if stratum["windows"]}
         print(f"  protected strata: {sorted(trainer.s.replay._strata)} "
               f"({trainer.s.replay.protected_size} windows)")
         assert len(kinds) >= 2, (
-            f"the long-term memory holds only event kinds {kinds}: "
-            f"protection was gated on `terminated`, and only a FIRST-EVER "
-            f"scene entry terminates, so 35 of run4's 36 castle entries "
-            f"were never protected (L-63)")
+            f"the long-term memory holds only event kinds {kinds}")
         print("PASS the reservoir protects events, not just terminals")
 
-        # -- 2 + 3. the model and the critic know dying is bad ----------
-        # The gated probe is the CONTINUATION head: a death is a
-        # termination, the head trains at 10x weight on exactly those
-        # rows, and its zero is what gates all future value in
-        # imagination — it is the causal avoidance channel. The heads
-        # read (latent_t, action_t) and speak about step t+1 (L-62), so
-        # the probe compares row t's prediction against row t+1's truth.
-        # The reward head's magnitude gap is an INSTRUMENT.
+        # Outcome heads predict the next row; probe death separation accordingly.
         s = trainer.s
         rng = np.random.default_rng(3)
         death_preds, other_preds = [], []
@@ -313,7 +240,7 @@ def test_learning() -> None:
                     s.wm.cont_head(head_in).squeeze(-1)).cpu().numpy()
                 value = s.ac.value(feats) \
                     .reshape(cfg.batch_size, cfg.batch_length).cpu().numpy()
-            # row t's heads speak about row t+1 (L-62)
+            # Row t predicts the outcome stored at row t+1.
             outcome = batch["reward"][:, 1:]
             died = outcome < -2.0                # death penalty dominates
             other = outcome > -0.5
@@ -339,7 +266,7 @@ def test_learning() -> None:
               f"after the prior learns to imagine it)")
         assert np.isfinite(value_gap), "critic output is not finite"
 
-        # -- 5. the map is real ------------------------------------------
+        # Place memory grows and contributes nonconstant policy features.
         assert s.graph.node_count() > 30, s.graph.node_count()
         stats = s.graph.stats()
         print(f"  graph: {json.dumps(stats, sort_keys=True, default=str)}")

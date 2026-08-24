@@ -36,7 +36,7 @@ class FleetStep:
 
 
 class _Tap:
-    """Per-instance telemetry latch (the ge stack's Tap, kept local)."""
+    """Per-instance telemetry latch drained after each fleet step."""
 
     def __init__(self) -> None:
         self._pending: dict[int, object] = {}
@@ -50,7 +50,7 @@ class _Tap:
 
 
 class Sm64Fleet:
-    """N native SM64 instances behind the deployment contract's boundary."""
+    """N native SM64 instances behind one fleet interface."""
 
     def __init__(self, out: Path, size: int, connect_timeout_s: float = 60.0,
                  transport_watchdog_s: float = 20.0,

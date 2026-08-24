@@ -156,8 +156,7 @@ class Teacher:
                     return ChatSession(base, slot_id=slot, preamble=preamble,
                                        budget_tokens=6500, timeout=25.0)
 
-        # THE AGENT BRIEFS ITSELF (L-39): the route comes from the
-        # driver model's own weights, logged beside the run.
+        # Ask the driver model for a route and store it with the run.
         plan = (planner() or "").strip()
         (Path(out) / "plan.txt").write_text(plan, encoding="utf-8")
         log(f"teacher: self-briefed plan ({len(plan)} chars)")
@@ -187,9 +186,8 @@ class Teacher:
             slot.strip.clear()
             slot.last_gray = None
             slot.moved_acc, slot.moved_n = 0.0, 0
-            # a dead leg's knowledge must not steer, ground, or coach
-            # the next one (adversarial review: a late arrival banked by
-            # the drive thread was grounded at the NEW leg's position)
+            # Discard late state from the previous leg before the next one can
+            # steer or ground it at a new position.
             slot.arrival_names.clear()
             slot.target = ""
             slot.prev_go = None
@@ -225,18 +223,10 @@ class Teacher:
         """One decision's override: {'stick': cat|None, 'A': 0/1|None,
         'B': 0/1|None}.
 
-        WHILE A DIRECTIVE IS FRESH THE TEACHER DRIVES EVERY HEAD: the
-        stick holds the commanded heading, A runs the press-release
-        jump chain (else 0), B runs the grab hold (else 0). run2 paid
-        for the half-measure: overriding only the stick left the
-        untrained student mashing A/B/Z at ~50% per decision UNDER the
-        teacher's steering — arrivals ran 4-7x below the GE line's and
-        the BC prior faithfully learned 'hold a heading and mash'.
-        A demonstration the student scribbles over is not a
-        demonstration. Follow-through (L-37): after REACHED, the last
-        heading keeps pushing ~2.5 s — the GE line's near-arrival ->
-        entry converter (the courtyard was entered exactly this way);
-        a NEWER command cancels it.
+        While a directive is fresh, the teacher controls stick, jump, and grab
+        together so the recorded demonstration matches its decision. After a
+        reported arrival, follow-through holds the last heading for about 2.5
+        seconds; a newer command cancels it.
         """
 
         now = time.monotonic() if now is None else float(now)
@@ -247,9 +237,7 @@ class Teacher:
                      and now - slot.stick_at <= self.ttl)
             following = slot.follow_left > 0
             if not (fresh or following):
-                # a chain must not outlive its directive: a stray A
-                # press on the student's own stick is the inversion of
-                # the no-mashing contract (adversarial review)
+                # A jump or grab chain must not outlive its directive.
                 slot.jump_left = 0
                 slot.grab_left = 0
                 return out
@@ -288,7 +276,7 @@ class Teacher:
             return slot.step_max
 
     def lesson(self, env: int, text: str) -> None:
-        """A lesson that survives session resets (L-35's digest)."""
+        """Record a lesson that survives session resets."""
 
         slot = self._envs[env]
         with slot.lock:
@@ -307,7 +295,7 @@ class Teacher:
     def stop(self) -> None:
         self._stop.set()
 
-    # -- the drive loop (one thread per env: L-53's rate match) ----------
+    # -- drive loop (one thread per environment) ------------------------
     def _drive_loop(self, env: int) -> None:
         while not self._stop.is_set():
             try:
@@ -392,17 +380,13 @@ class Teacher:
                     slot.arrivals += 1
                     name = (slot.target or "").strip().lower()
                     if name:
-                        # GROUNDING: a confirmed arrival at a NAMED place
-                        # is knowledge; the trainer banks it into the
-                        # place graph and the goal bank so it outlives
-                        # this conversation (the fusion the owner asked
-                        # for: Gemma's semantics become the agent's map).
+                        # Send confirmed place names to the trainer for
+                        # persistent graph and goal-bank grounding.
                         slot.arrival_names.append(name)
                         count = slot.name_counts.get(name, 0) + 1
                         slot.name_counts[name] = count
-                        # THE MIRROR (L-48): repeated arrivals with no
-                        # entry mean the follow-through is not landing;
-                        # say the intelligent thing once per name.
+                        # Repeated arrivals without an entry trigger one route
+                        # correction for that place name.
                         if count >= 3 and name not in slot.mirrored:
                             slot.mirrored.add(name)
                             slot.note = (
@@ -413,14 +397,9 @@ class Teacher:
                                 "several seconds; if it does not, stop "
                                 "targeting it and pick a different "
                                 "route. " + slot.note)[:300]
-                    # FOLLOW-THROUGH (L-37): an arrival is not an entry;
-                    # keep pushing the azimuth that got here ~2.5 s
-                    # (the GE courtyard was entered exactly this way).
-                    # The restored heading drives via follow_left ONLY:
-                    # its stick_at is back-dated past the TTL, or the
-                    # freshness branch would double the push to ~50
-                    # decisions and swallow the reply's own command
-                    # (measured by the adversarial review).
+                    # Keep the arrival heading briefly to cross the boundary.
+                    # Back-date freshness so only `follow_left` controls the
+                    # duration and the next command can take over.
                     if previous_stick:
                         slot.stick = previous_stick
                         slot.stick_at = time.monotonic() - self.ttl - 1.0

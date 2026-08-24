@@ -91,9 +91,8 @@ class PlaceIndex:
 
     `assign(view, scene)` returns the id of the nearest leader within
     `tau` in that scene, minting a new leader otherwise. Ids are global
-    and monotone — a place id never changes meaning (the L-59 rule,
-    applied to places). The whole index is agent state and rides with
-    the checkpoint (L-65: the exploration ratchets are agent state).
+    and monotone, so a place id never changes meaning. The complete index
+    is checkpointed as agent state.
     """
 
     __slots__ = ("tau", "capacity", "vecs", "scene_of", "visits",

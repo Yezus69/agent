@@ -1,10 +1,4 @@
-"""M1-GREEN runner: one command runs every golden test.
-
-Run inside the activated venv: python scripts/core/tests/run_all.py
-GREEN = one "PASS <suite>" line per test_*.py file, then
-"ALL GOLDEN TESTS PASS (<n> suites)". Any failure prints the suite's
-output and exits nonzero.
-"""
+"""Run every standalone test module and report failures."""
 
 from __future__ import annotations
 
@@ -31,7 +25,7 @@ def main() -> int:
     if failed:
         print(f"FAILED: {failed}")
         return 1
-    print(f"ALL GOLDEN TESTS PASS ({len(suites)} suites)")
+    print(f"ALL TESTS PASS ({len(suites)} suites)")
     return 0
 
 

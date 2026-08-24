@@ -1,13 +1,4 @@
-"""GOLDEN — mind.teacher: the drive channel's plumbing. CPU-only, no
-emulator, no VLM server (fake sessions throughout).
-
-Load-bearing claims: the one-line drive contract parses (with fuzzy
-direction salvage), directives steer for exactly the TTL and die with
-the leg's epoch (a reply computed from a dead leg's frame must not
-steer the new leg), jump is press-release-press (5 decisions = three
-spaced jumps), grab holds B for 3, one send in flight per env, and the
-MOVED/BLOCKED status math matches the GE line's measured thresholds.
-"""
+"""Test bounded VLM teaching with scripted sessions and no server."""
 
 from __future__ import annotations
 
@@ -74,8 +65,7 @@ def test_parse_drive() -> None:
     assert parse_drive("GO: forwards JUMP: NO GRAB: NO")["go"] == "forward"
     assert parse_drive("GO: stop JUMP: NO GRAB: NO")["go"] == "stop"
     assert parse_drive("I think we should go left") is None
-    # ambiguous prefixes are DISCARDED, exactly as the GE parser does
-    # ('backw' could be back, back-left, or back-right)
+    # Reject ambiguous prefixes such as back, back-left, and back-right.
     assert parse_drive("GO: backwards JUMP: NO GRAB: NO") is None
     assert parse_drive("GO: back JUMP: NO GRAB: NO")["go"] == "back"
     reached = parse_drive("GO: right JUMP: NO GRAB: YES TARGET: tree "
@@ -170,8 +160,7 @@ def test_drive_view_and_strip() -> None:
 
 
 def test_follow_through() -> None:
-    """L-37: after REACHED, the arriving heading keeps pushing ~2.5 s
-    (25 decisions), even past the TTL; a newer command cancels it."""
+    """Arrival follow-through lasts 25 decisions unless superseded."""
 
     replies = ["GO: forward JUMP: NO GRAB: NO TARGET: door REACHED: NO",
                "GO: stop JUMP: NO GRAB: NO TARGET: door REACHED: YES",
@@ -198,8 +187,7 @@ def test_follow_through() -> None:
 
 
 def test_grounding_and_mirror() -> None:
-    """Named arrivals are consumable knowledge; the third arrival at one
-    name with no entry holds up the mirror (L-48)."""
+    """Repeated named arrivals produce a corrective status note."""
 
     reach = "GO: forward JUMP: NO GRAB: NO TARGET: the castle door " \
             "REACHED: YES"
@@ -243,21 +231,7 @@ def test_notes_and_report() -> None:
 
 
 def test_a_head_the_teacher_never_varies_is_not_cloned() -> None:
-    """L-78: DRIVEN is not the same as INFORMATIVE.
-
-    L-60 masked the clone to the heads the teacher DRIVES, by
-    assumption. run8 measured what that assumption costs: B is
-    nominally driven and the teacher presses it on ~0.01% of steered
-    rows, so cloning it teaches "never press this" at a weight (bc 0.3)
-    that buries the L-77 anchor (3e-4). Over an hour B sat at 0.060
-    nats against a floor of 0.0315 WITH the anchor, while Z -- the same
-    in every way except that it is not cloned -- recovered to 0.294. B
-    is the GRAB the first star's boss requires.
-
-    The rule is now measured per batch, so a head rejoins the clone the
-    moment the teacher starts using it and nothing is hard-coded about
-    which button matters.
-    """
+    """Behavior cloning includes only heads the teacher varies."""
 
     import torch
     from mind.trainer import (BC_MIN_TEACHER_ENTROPY, TEACHER_HEADS,
@@ -265,21 +239,21 @@ def test_a_head_the_teacher_never_varies_is_not_cloned() -> None:
     from mind.obs import POLICY_HEAD_SIZES
 
     rows = 4096
-    never = torch.zeros(rows, dtype=torch.long)              # B, in the wild
+    never = torch.zeros(rows, dtype=torch.long)
     assert _teacher_entropy(never, 2) < 1e-6
 
     one_in_ten_thousand = never.clone()
-    one_in_ten_thousand[0] = 1                               # B, measured
+    one_in_ten_thousand[0] = 1
     assert _teacher_entropy(one_in_ten_thousand, 2) < BC_MIN_TEACHER_ENTROPY
 
     jumps = never.clone()
-    jumps[:int(rows * 0.0447)] = 1                           # A, measured
+    jumps[:int(rows * 0.0447)] = 1
     assert _teacher_entropy(jumps, 2) > BC_MIN_TEACHER_ENTROPY
 
-    stick = torch.randint(0, 25, (rows,))                    # the stick
+    stick = torch.randint(0, 25, (rows,))
     assert _teacher_entropy(stick, 25) > BC_MIN_TEACHER_ENTROPY
 
-    # the selection the learner makes, on those very columns
+    # Select informative action heads.
     actions = torch.zeros(rows, 5, dtype=torch.long)
     actions[:, 0] = stick
     actions[:, 1] = jumps
@@ -289,13 +263,13 @@ def test_a_head_the_teacher_never_varies_is_not_cloned() -> None:
                  >= BC_MIN_TEACHER_ENTROPY)
     assert kept == (0, 1), f"cloned a head the teacher never varies: {kept}"
 
-    # ...and it comes BACK when the teacher starts grabbing
+    # A head rejoins cloning when the teacher starts varying it.
     actions[:int(rows * 0.05), 2] = 1
     kept = tuple(h for h in TEACHER_HEADS
                  if _teacher_entropy(actions[:, h], POLICY_HEAD_SIZES[h])
                  >= BC_MIN_TEACHER_ENTROPY)
     assert kept == (0, 1, 2), kept
-    print("PASS a head the teacher never varies is not cloned (L-78)")
+    print("PASS a head the teacher never varies is not cloned")
 
 
 if __name__ == "__main__":

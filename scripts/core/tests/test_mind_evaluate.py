@@ -1,10 +1,4 @@
-"""GOLDEN — mind.evaluate: the sealed fresh-boot protocol. CPU-only, no
-emulator, no torch. The fakes below script a tiny world whose events are
-KNOWN, so every metric-v2 claim is checked against a hand-computed
-number: teleports (death respawn, scene warp, console restart) must not
-pay as travel, deaths must count once per rising edge, seeds must seal,
-and eval.json must be the report exactly.
-"""
+"""Test sealed fresh-boot evaluation against a scripted world."""
 
 from __future__ import annotations
 
@@ -29,10 +23,6 @@ from sm64rl.env.actions import FactoredAction  # noqa: E402
 
 TICKS = 30
 
-
-# ---------------------------------------------------------------------------
-# inline fakes (never import sibling mind modules that are not the lead's)
-# ---------------------------------------------------------------------------
 
 class FakeScript:
     """Reset script: hands over after N act() decisions; can fail once."""
@@ -62,7 +52,7 @@ class FakeScript:
 
 
 class FakeAdapter:
-    """MockAdapter-like trivial adapter (design section 13 duck type)."""
+    """Minimal adapter for the scripted evaluation world."""
 
     name = "fake"
     counter_names = ("stars",)
@@ -186,8 +176,7 @@ class FakeAgent:
 
     def begin_episode(self, env, state, frame=None):
         assert state.valid and state.in_world
-        # the protocol hands the handover frame along so the leg-start
-        # state can carry its VIEW (L-58's refusal needs it; L-79)
+        # The handover includes the frame used to initialize visual state.
         assert frame is not None and frame.dtype == np.uint8
         self.begin_calls.append((env, tuple(state.scene)))
 
@@ -201,9 +190,7 @@ class FakeAgent:
 
 
 def run_once(out_dir, seed=21, film=False):
-    # stride pinned HERE: this suite tests the stride MECHANISM, and a
-    # default that moves for the practice film (cfg.film_stride went
-    # 3 -> 5) must not silently rewrite an arithmetic assertion.
+    # Pin the stride so frame-count assertions do not follow config defaults.
     cfg = MindConfig(film_stride=3)
     agent = FakeAgent()
     adapter = FakeAdapter([FakeScript(handover_after=3),
@@ -215,18 +202,12 @@ def run_once(out_dir, seed=21, film=False):
     return report, agent
 
 
-# ---------------------------------------------------------------------------
-# tests
-# ---------------------------------------------------------------------------
-
 def test_schema() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         report, _ = run_once(tmp)
     assert set(report) == {"module", "rows", "aggregate", "protocol"}
     assert len(report["rows"]) == 2
-    # L-79: `places` (tolerant view clusters) is the locomotion
-    # instrument; the telemetry displacement numbers ride as RECORD
-    # cross-checks only.
+    # Visual place clusters measure locomotion; telemetry remains diagnostic.
     row_keys = {"env", "reached_world", "decisions", "restarts",
                 "places", "revisit_ratio", "scenes_visited",
                 "stars", "deaths", "scene_entries",
@@ -265,9 +246,7 @@ def test_displacement_excludes_teleports() -> None:
     assert e0["path_length"] == 240.0, e0        # 90 + 60 + 90
     assert e0["scenes_visited"] == ["16-1", "5-1"]
     assert e0["stars"] == 1
-    # L-79: places are tolerant VIEW clusters counted from the frames
-    # (the fake fleet's frames drift, so multiple places mint); death
-    # rows (alive=False) never assign one.
+    # Places come from drifting frames; dead rows do not receive a place.
     assert e0["places"] >= 2, e0
     assert 0.0 <= e0["revisit_ratio"] < 1.0
     assert e0["reached_world"] is True and e0["decisions"] == TICKS

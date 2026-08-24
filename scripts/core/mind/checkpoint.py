@@ -58,11 +58,7 @@ def _scene_key(scene) -> str:
 
 
 def _novelty_state(novelty) -> dict:
-    """rl.reward.NoveltyCounts -> json-able.
-
-    Schema 2 (L-79): keys are the place graph's visual place keys —
-    flat int tuples (scene..., place_id) — not coordinate voxels.
-    """
+    """Serialize novelty counts keyed by visual place."""
 
     rows = [[[int(v) for v in key], int(count)]
             for key, count in novelty.counts.items()]
@@ -82,17 +78,9 @@ def _restore_novelty(novelty, state: dict) -> None:
 
 
 def _minters_state(goal_minter, ring_minter) -> dict:
-    """THE TWO EXPLORATION RATCHETS (2026-08-21).
+    """Serialize minter progress so resume does not remint known places.
 
-    Both minters carry the only record of WHERE THE AGENT HAS ALREADY
-    LOOKED -- the ring minter's seen-places and the goal minter's visit
-    counts -- and neither used to be in the checkpoint. A resumed
-    lineage therefore restored its map and its bank and then re-minted
-    places it already knew, which is not continual learning; it is a
-    fresh run wearing an old coat.
-
-    Schema 2 (L-79): keys are visual place keys (flat int tuples); the
-    coordinate approach records are retired with their ratchets.
+    Schema 2 uses flat visual-place keys of `(scene..., place_id)`.
     """
 
     out = {"schema": 2}
@@ -116,7 +104,7 @@ def _minters_state(goal_minter, ring_minter) -> dict:
 
 def _restore_minters(goal_minter, ring_minter, state: dict) -> None:
     if int(state.get("schema", 1)) != 2:
-        return          # coordinate-keyed ratchets name nothing now
+        return          # Legacy coordinate keys do not identify visual places.
     ring = state.get("ring") or {}
     if ring_minter is not None and ring:
         ring_minter.seen = {tuple(int(v) for v in k)
@@ -200,17 +188,14 @@ def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,
         "native_identity": native_identity,
         "replay_state": replay.state(),
     })
-    # extra files land BEFORE the LATEST pointer flips: a checkpoint
-    # must never be findable while still missing a part (review finding
-    # — a crash in the gap orphaned mission.json and re-paid milestones)
+    # Write every component before publishing the LATEST pointer so readers
+    # cannot observe a partial checkpoint.
     for name, payload in (extra_files or {}).items():
         _write_json(target / name, payload)
     (root / "LATEST.tmp").write_text(tag, encoding="ascii")
     (root / "LATEST.tmp").replace(root / "LATEST")
 
-    # The FIRST checkpoint of a run is the entitlement curve's zero
-    # point; rotation never eats it (run1's early points were pruned and
-    # the baseline had to be rebuilt by hand — once was enough).
+    # Keep the first checkpoint as a stable baseline; rotate only later ones.
     kept = sorted((d for d in root.iterdir()
                    if d.is_dir() and not d.name.startswith("first-")),
                   key=lambda d: d.stat().st_mtime)

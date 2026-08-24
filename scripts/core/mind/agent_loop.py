@@ -110,10 +110,8 @@ class MindAgent:
 
     def begin_episode(self, env: int, state: GameState,
                       frame: np.ndarray | None = None) -> None:
-        # The leg-start state carries its VIEW when the caller has a
-        # frame: L-58's refusal (a goal under the agent's feet is an
-        # arrival farm) is judged on it, so a viewless leg start would
-        # disarm the refusal exactly where run1 measured the farm.
+        # Derive the initial view when possible so goal selection can reject an
+        # already-satisfied goal.
         if frame is not None and state.view is None:
             pixels = (frame if frame.shape[:2]
                       == (self.cfg.obs_size, self.cfg.obs_size)
@@ -144,10 +142,7 @@ class MindAgent:
         pixels = (frame_raw if frame_raw.shape[:2] ==
                   (cfg.obs_size, cfg.obs_size)
                   else downscale(frame_raw, cfg.obs_size))
-        # THE VIEW (L-79): the one state vector the goal/ring/graph
-        # machinery may measure with — a fixed function of the frame the
-        # policy also sees. Attached here, on the one act path, so
-        # practice and eval carry it identically.
+        # Derive visual state from the same frame the policy sees.
         if state.valid:
             state = replace(state, view=view_vec(pixels))
         if not self.managed and self._pending_restart[env]:
@@ -155,9 +150,7 @@ class MindAgent:
 
         is_first = self._is_first[env]
 
-        # 1. place identity, assigned ONCE per decision and shared by
-        # the novelty term, the map, and the minters (rl.view tolerant
-        # clustering, L-52).
+        # Assign place identity once and share it across memory and reward.
         place_key = self.graph.key(state)
 
         # 2. the agent's own reward sense (same engine at train and eval)
@@ -203,20 +196,15 @@ class MindAgent:
                       else self._zero_goal)
         meta = goal_meta(goal is not None, self.goal_ticks[env])
 
-        # 4. the contract observation
+        # 4. policy observation
         vec = build_vec(self._prev_action[env], step.reward, events, meta,
                         memory)
         obs = MindObs(pixels=np.ascontiguousarray(pixels),
                       goal=np.ascontiguousarray(goal_image), vec=vec)
 
-        # 5. belief update + action. The WHOLE torch block is a fault
-        # boundary: on this M1 Max a Metal command-buffer fault under
-        # full load surfaces as AcceleratorError from WHATEVER op syncs
-        # next (run9-smoke1/2 both died here — smoke2 inside the very
-        # isfinite() check meant to guard it). The device recovers on
-        # later ops, so one faulted decision costs one uniform action
-        # and a stale belief, never the run. act_fault_count is the
-        # instrument (L-30): climbing continuously = stop the run.
+        # 5. Treat the full device forward pass as one fault boundary. On a
+        # transient runtime error, keep the old belief and execute a random
+        # fallback action while incrementing `act_fault_count`.
         feats = None
         try:
             with torch.no_grad():
@@ -250,11 +238,8 @@ class MindAgent:
                  for size in (25, 2, 2, 2, 5)], dtype=np.int16)
             idx[4] = 0 if not cfg.mind_allow_c else idx[4]
 
-        # Commitment burst (L-4): hold a launched heading on the EXECUTED
-        # stream. Recorded as executed — the model learns what happened;
-        # the actor's imagination gradient never sees it. PRACTICE ONLY:
-        # at eval a burst is displacement the policy did not earn (review
-        # finding — a neutral actor still scored on bursts alone).
+        # A practice-only burst holds a heading on the executed stream. Replay
+        # records the resulting action; evaluation disables this assistance.
         eps = float(getattr(cfg, "expl_burst_eps", 0.0)) \
             if self.managed else 0.0
         if eps > 0.0:
@@ -272,7 +257,7 @@ class MindAgent:
                 idx[0] = stick_held
                 self._burst[env] = (stick_held, hold - 1)
 
-        if override is not None:            # the teacher's hands win
+        if override is not None:
             if override.get("stick") is not None:
                 idx[0] = int(override["stick"])
                 idx[3] = 0                  # no stray Z under steering
@@ -282,10 +267,8 @@ class MindAgent:
             if override.get("B") is not None:
                 idx[2] = int(override["B"])
 
-        # curiosity is banked for the EXECUTED action, not the sampled
-        # hypothetical (review finding: teacher-driven envs were mapping
-        # novelty for actions that never happened). Same fault boundary
-        # as the belief update; a faulted decision banks no novelty.
+        # Measure novelty for the executed action, including any teacher
+        # override. A faulted forward pass contributes no novelty.
         try:
             if feats is None:
                 raise RuntimeError("no feats: act forward faulted")
@@ -320,10 +303,7 @@ class MindAgent:
         return action
 
     def recent_deck(self, env: int, scene) -> np.ndarray | None:
-        """The env's last ~2 s of same-scene views, spread-filtered — the
-        deck evidence a goal or savestate minted NOW starts from (L-24:
-        one view is a pose; the recent stream is the coordinate-free
-        source of more of them)."""
+        """Return a spread-filtered deck of recent same-scene views."""
 
         scene = tuple(int(v) for v in scene)
         deck = None

@@ -1,4 +1,4 @@
-"""GOLDEN — the VLM transport preserves llama.cpp slot-cache semantics."""
+"""The VLM transport preserves llama.cpp slot-cache semantics."""
 
 from __future__ import annotations
 
@@ -73,7 +73,7 @@ def test_llamacpp_slot_payload_and_monotone_history() -> None:
     assert len(second["payload"]["messages"]) == 5
     assert second["payload"]["messages"][:3] == \
         first["payload"]["messages"]
-    print("PASS llama.cpp receives a pinned slot and monotone cacheable prefix")
+    print("PASS llama.cpp receives a fixed slot and monotone cacheable prefix")
 
 
 def test_llamacpp_stateless_generate_payload() -> None:

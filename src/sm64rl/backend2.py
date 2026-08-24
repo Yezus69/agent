@@ -340,9 +340,8 @@ class Sm64Process:
             raise Sm64BridgeError("native seed handshake was already performed")
         if self.sock is None:
             raise Sm64BridgeError("bridge not connected")
-        # Compatibility-only callers that intentionally discard telemetry keep
-        # their historical constructor surface. Claim-bearing telemetry mode
-        # requires an explicit per-instance seed above.
+        # Pixels-only sessions default to seed zero. Telemetry sessions require
+        # an explicit per-instance seed.
         seed = 0 if self.environment_seed is None else self.environment_seed
         self.sock.sendall(f"SEED {seed}\n".encode("ascii"))
         self._command_counts["SEED"] = self._command_counts.get("SEED", 0) + 1
@@ -556,8 +555,8 @@ class Sm64Process:
     def command_counts(self) -> dict[str, int]:
         """Copy of bridge commands issued in this process.
 
-        This intentionally records only command names, never payloads.  It is an
-        evaluation audit trail without retaining controller trajectories.
+        Only command names are recorded, never payloads or controller
+        trajectories.
         """
         return dict(self._command_counts)
 
@@ -661,9 +660,9 @@ class Sm64Process:
     ) -> tuple[Any, int, int] | NativeFrameReply:
         """Atomic raw action -> RGB frame transition with no state observation.
 
-        Legacy mode returns ``(frame, game_tick, action_sequence)``. Sealed
-        telemetry mode returns :class:`NativeFrameReply`, whose telemetry field
-        is the exact opaque 24-byte native tail.
+        Pixels-only mode returns ``(frame, game_tick, action_sequence)``.
+        Telemetry mode returns :class:`NativeFrameReply` with the opaque
+        24-byte native telemetry tail.
         """
         self.send_act_frame(stick_x, stick_y, buttons, repeat)
         return self.recv_frame()
