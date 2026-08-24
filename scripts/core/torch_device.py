@@ -1,8 +1,4 @@
-"""Small, shared PyTorch accelerator selection.
-
-CUDA remains the first choice on NVIDIA hosts.  Apple Silicon uses the MPS
-backend, and CPU is the portable last resort.
-"""
+"""Select a usable PyTorch device while honoring explicit routing choices."""
 
 from __future__ import annotations
 

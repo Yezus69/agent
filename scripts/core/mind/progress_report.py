@@ -1,24 +1,7 @@
-"""IS IT GETTING BETTER? — a run's own timeline, bucket by bucket.
+"""Summarize whether a training run improves over time.
 
-The owner's question, made answerable without watching an hour of film:
-does the agent go DEEPER into the game as it accumulates experience, or
-does it just accumulate experience? Numbers can lie one at a time, so
-this prints the ones that would have to lie together:
-
-  scenes      scene entries in the bucket, and the deepest scene reached
-  stars       counter gains (the mission's own currency)
-  deaths/1k   hazard avoidance per 1,000 decisions
-  hz          the effective planning horizon, gamma * cont (L-61) -- the
-              number that read 14.4 decisions at run4-final while the
-              config advertised 333
-  nov         normalized RND novelty (L-66); it should FALL on covered
-              ground and spike when the agent reaches somewhere new
-  entropy     per-head, so a collapsed button head is visible (L-67)
-  milestones  grounded, corroborated plan steps (L-64)
-
-Usage:
-  .venv/Scripts/python.exe scripts/core/mind/progress_report.py \\
-      --out runs/mind/<run> [--buckets 8]
+The report buckets metrics and events to show scene and star progress, deaths,
+effective planning horizon, novelty, goal success, and protected replay usage.
 """
 
 from __future__ import annotations

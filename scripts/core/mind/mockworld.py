@@ -1,40 +1,8 @@
-"""The synthetic proof world: a fleet with consequences but no emulator.
+"""A deterministic, emulator-free world for testing the complete agent loop.
 
-WHY THIS EXISTS. The 2026-08-18 audit's core demand is a closed loop:
-an environmental event must become a reward, a transition, a value
-update, and a CHANGED CHOICE -- and that chain must be provable in a
-test, on CPU, in seconds, or the program is back to discovering design
-defects by burning GPU nights (the night4 autopsy priced one such
-defect at a full run). MockFleet is the instrument: it implements the
-EXACT duck type of mind.fleet.Sm64Fleet (size/step/capture/restore/
-close, FleetStep out) and the EXACT adapter contract of rl.games.sm64
-(GameState projection, reset script, Start masked per L-18), so the
-trainer and evaluator run against it unchanged. The world is small but
-it has every event class the reward economy prices: a hazard that
-kills (death penalty), a portal that changes scene (scene bonus), a
-star that increments a monotone counter (THE counter bonus), and a
-safe-vs-lethal crossing where a jump (the A burst) survives what
-walking dies to -- so "hazard-adjacent value < safe value" and "death
-rate falls" are decidable claims here before any console boots.
-
-Honesty constraints carried over from the real stack:
-  * telemetry is a valid Ring2Sample EVERY tick (L-42 masking paths
-    stay exercised by construction, never faked as invalid);
-  * the death animation is a real 8-tick absorbing-ish event with a
-    rising edge, like SM64's, so terminal semantics (rl.reward) see
-    the same shape of signal they see natively;
-  * the render is a PURE function of state -- same state, same pixels --
-    which is what makes determinism and savestate-roundtrip tests
-    exact instead of statistical;
-  * savestates are the whole env state (pickled dict), so restore is
-    bit-exact continuation, matching the native SAVEB/LOADB contract.
-
-Physics is deliberately trivial (stick velocity in the WORLD frame at
-magnitude*0.4 units/tick, E=+x, N=+z per the harness stick table; the
-A button arms a 3-tick x3 burst that clears the hazard) because this
-world proves the LEARNER, not the physics: spawn -> portal -> star is
-reachable in ~100 decisions by a good policy, and every currency in
-the MindConfig economy is earnable inside one episode.
+MockFleet matches the native fleet and adapter contracts while providing
+hazards, scene changes, counters, and exact savestate restoration. Its simple
+physics makes learning consequences fast and reproducible on CPU.
 """
 
 from __future__ import annotations
@@ -153,17 +121,15 @@ def _advance(state: dict, action: FactoredAction) -> None:
 
 
 def _sample(state: dict) -> Ring2Sample:
-    """Honest telemetry: valid every tick, native_frame = the tick count."""
+    """Honest telemetry for one synthetic-world decision."""
 
     level, area = SCENE_A if state["scene"] == "A" else SCENE_B
     return Ring2Sample(
-        valid=True, native_frame=int(state["tick"]),
-        level_id=level, area_id=area,
+        valid=True, level_id=level, area_id=area,
         star_count=int(state["star_count"]),
         x=float(state["x"]), y=0.0, z=float(state["z"]),
         is_paused=False,
-        is_death_anim=state["death_left"] > 0,
-        game_complete=False)
+        is_death_anim=state["death_left"] > 0)
 
 
 # -- rendering (pure function of state; static layers cached per scene) --

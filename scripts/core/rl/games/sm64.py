@@ -1,24 +1,4 @@
-"""Super Mario 64 adapter + reset script (architecture v3 §6, rule 7).
-
-This is the ONLY file in the v3 learner stack that knows what Super
-Mario 64 is. It declares:
-
-  state channels   x, y, z world position
-  progress counter star count (monotone within a file)
-  scene identity   (level_id, area_id)
-  terminal events  death animation, scene change
-  reset script     power-on -> standing on the castle grounds
-
-There are no routes here, no waypoints, and no per-star reward: the
-generic primitives in rl.reward do the arithmetic, and targets come
-from the agent's own trajectories (rl.rings).
-
-Level ids are the stock sm64 table. Only three facts about it are used,
-and all three are structural rather than task knowledge: level 0 is
-"no level", level 1 is the animated title/file-select screen (the
-findings.md trap that made pixel-side in-world detection unfixable),
-and every id >= 4 is a real playable level.
-"""
+"""Map SM64 telemetry to portable state and drive deterministic boot/reset."""
 
 from __future__ import annotations
 
@@ -28,10 +8,7 @@ from rl.adapter import GameState
 from rl.ring2 import Ring2Sample
 from sm64rl.env.actions import FactoredAction
 
-LEVEL_NONE = 0
-LEVEL_TITLE = 1                 # animated title + file select
 FIRST_PLAYABLE_LEVEL = 4
-LEVEL_CASTLE_GROUNDS = 16       # where a fresh file starts
 
 NEUTRAL_ACTION = FactoredAction(
     stick_index=0, a=False, b=False, z=False, start=False, c_index=0)
@@ -46,60 +23,9 @@ class Sm64Adapter:
     counter_names = ("stars",)
     channel_names = ("x", "y", "z")
 
-    # THE MENU BUTTON IS NOT A GAMEPLAY CONTROL, AND MEASUREMENT SAYS SO.
-    # 2026-08-12, from a savestate inside a course, four arms replaying
-    # ONE shared random action stream with one button masked out of each,
-    # 600 decisions: with everything available the agent LEFT THE COURSE
-    # at decision 398; with A masked, at 52; with Z masked, at 318; with
-    # START masked it never left, and never paused. All three exits
-    # landed at the same interior coordinate -- the pause menu's "exit
-    # course", not a death and not a fall.
-    #
-    # So the cheapest scene change in this game is one button, available
-    # from any position at any time, and it undoes every course entry the
-    # agent will ever make. This is the fifth time in this program a
-    # signal has been satisfied by the cheapest available means; it is
-    # the first one where the cheapest means was not in the game at all.
-    # START stays available to the RESET SCRIPT, whose entire job is
-    # menus (`Sm64ResetScript` below uses it), and leaves the policy's.
+    # START is reset/menu plumbing. Exposing it to the policy lets an agent
+    # leave a course through the pause menu, so the learned action is fixed off.
     policy_action_mask = {"Start": 0}
-
-    # -- historical corpora (offline mining; never in the control loop) --
-    # This repo's own pre-v3 episode logs (runs/phase1*, runs/phase2) store
-    # telemetry under these array names and DO NOT carry the area id. The
-    # mapping from one of those rows to a generic GameState is a fact
-    # about this game's logging format, so it lives here with the rest of
-    # the game-specific declarations (rule 7) rather than in the generic
-    # miner that consumes it.
-    history_fields = {"level": "level", "position": "mario",
-                      "counters": "stars", "death": "death",
-                      "paused": "paused", "area": "area"}
-    HISTORY_DEFAULT_AREA = 1
-
-    @classmethod
-    def history_state(cls, level: int, position, stars: int = 0,
-                      death: int = 0, paused: int = 0,
-                      area: int | None = None) -> GameState:
-        """One row of a pre-v3 episode log, as the generic state.
-
-        The npz generation of the logs has NO area id; the older per-tick
-        telemetry jsonl does. When it is absent the default below is
-        used, and the seeding tool discloses which corpus each record
-        came from -- a live run then re-observes the same portal with the
-        true scene tuple the first time it walks through it.
-        """
-
-        level = int(level)
-        area = cls.HISTORY_DEFAULT_AREA if area is None else int(area)
-        return GameState(
-            valid=True,
-            position=tuple(float(v) for v in position),
-            counters=(int(stars),),
-            scene=(level, area),
-            alive=not bool(death),
-            frozen=bool(paused),
-            in_world=level >= FIRST_PLAYABLE_LEVEL,
-        )
 
     def read(self, sample: Ring2Sample) -> GameState:
         if not sample.valid:
@@ -117,34 +43,8 @@ class Sm64Adapter:
     def new_reset_script(self, config: object) -> "Sm64ResetScript":
         return Sm64ResetScript(config)
 
-    # -- claim-side helpers (evaluator side; never policy inputs) -----
-    @staticmethod
-    def scene_name(scene: tuple[int, ...]) -> str:
-        if not scene:
-            return "none"
-        level = scene[0]
-        if level == LEVEL_NONE:
-            return "none"
-        if level == LEVEL_TITLE:
-            return "title"
-        if level == LEVEL_CASTLE_GROUNDS:
-            return "castle_grounds"
-        return f"level{level}"
-
-
 class MenuPolicy:
-    """Deterministic menu escape (moved here 2026-08-15 from the
-    retired director module; this is game-UI plumbing and belongs with
-    the game). Defect lineage, recorded 2026-08-08: v1's rotating
-    nudges pinned the cursor in corners; v2/v3's own logs measured the
-    REAL mechanics -- the hand cursor is free-moving, PERSISTS on
-    release, is edge-bounded, and full deflection crosses the screen in
-    well under 20 ticks, so v3's 12-tick click-holds rammed it into the
-    top edge above the clickable grid. v4: per cycle, tap START (title
-    -> UI), PIN the cursor into the top-left corner (NW full 12 ticks
-    -- edge-bounded, position known), walk it back down-right a SHORT
-    cycling k = 1 + (cyc % 6) ticks (sweeping the unknown cursor
-    speed), release (persists), click A, dwell."""
+    """Tap START, sweep the persistent cursor, click A, and dwell."""
 
     TAP = 3
     D1 = 15            # dwell after START
@@ -154,11 +54,9 @@ class MenuPolicy:
     N_SWEEP = 6
 
     def __init__(self):
-        self.i = 0
         self.cyc = 0
         self.phase = 0
         self.presses = 0
-        self.verified = 0
 
     def _k(self) -> int:
         return 1 + (self.cyc % self.N_SWEEP)
@@ -175,7 +73,6 @@ class MenuPolicy:
         b_end = b_a + self.D2
         p = self.phase
         self.phase += 1
-        self.i += 1
         if self.phase >= b_end:
             self.phase = 0
             self.cyc += 1
@@ -201,30 +98,51 @@ class MenuPolicy:
             p == self.TAP + self.D1 + self.PIN + k + self.SETTLE
 
 
+class ArmBBabble:
+    """Measured action distribution used to escape the fixed prologue."""
+
+    def __init__(self, seed: int) -> None:
+        self.rng = np.random.Generator(np.random.PCG64(seed))
+        self.hold = {"a": 0, "b": 0, "z": 0}
+        self.probability = {"a": 0.30, "b": 0.30, "z": 0.15}
+
+    def _button(self, name: str) -> bool:
+        if self.hold[name] > 0:
+            self.hold[name] = max(0, self.hold[name] - 3)
+            return True
+        if self.rng.random() < self.probability[name]:
+            self.hold[name] = int(self.rng.integers(6, 31)) - 3
+            return True
+        return False
+
+    def draw(self) -> FactoredAction:
+        stick = int(self.rng.integers(0, 25))
+        a = self._button("a")
+        b = self._button("b")
+        z = self._button("z")
+        start = bool(self.rng.random() < 0.02)
+        c_draw = self.rng.random()
+        return FactoredAction(
+            stick_index=stick,
+            a=a,
+            b=b,
+            z=z,
+            start=start,
+            c_index=(
+                0 if c_draw < 0.6
+                else 1 + min(int((c_draw - 0.6) / 0.1), 3)
+            ),
+        )
+
+
 class Sm64ResetScript:
-    """Deterministic power-on -> standing-in-world driver. PLUMBING.
+    """Drive menus until telemetry reports a stable playable world.
 
-    Donor code: MenuPolicy v4 above (the START / pin-cursor / A-click
-    press pattern whose defect lineage is recorded in its docstring),
-    the fixed-prologue babble escape, and the reprologue guard. Boot
-    and menus are reset plumbing, not agent competence -- v2 spent a
-    program making them a measured skill, and that ends here.
-
-    The one thing v3 changes is the STOP condition. v2 had to decide
-    "am I in the world?" from pixels, which the animating title screen
-    makes unfixable (findings.md). This script reads ring-2 telemetry
-    instead: legal because the reset script is not the agent. It never
-    touches the policy's observations, and by the time the policy acts
-    the script has already handed over.
-
-    Phases: MENU (MenuPolicy) -> PROLOGUE (babble) -> back to MENU ...
-    until telemetry says a playable level is live; then SETTLE (verify
-    it stays live and unpaused) -> POST (dwell) -> done.
+    Phases cycle through MENU and PROLOGUE, then SETTLE and POST before
+    handing control to the agent. This is environment plumbing, not policy.
     """
 
     def __init__(self, config: object, seed: int = 0) -> None:
-        from harness import ArmBBabble
-
         self.menu_budget = int(config.reset_menu_budget_ticks)
         self.prologue_ticks = int(config.reset_prologue_ticks)
         self.settle_ticks = int(config.reset_settle_ticks)
@@ -354,30 +272,9 @@ class Sm64ResetScript:
         return self.babbler.draw()
 
 
-def random_action(rng: np.random.Generator) -> FactoredAction:
-    """Uniform factored action -- the ring-1 random-policy baseline.
-
-    Game-agnostic in spirit but kept beside the adapter so the claim
-    runner's baselines all live with the game they are run against.
-    """
-
-    return FactoredAction(
-        stick_index=int(rng.integers(0, 25)),
-        a=bool(rng.integers(0, 2)),
-        b=bool(rng.integers(0, 2)),
-        z=bool(rng.integers(0, 2)),
-        start=bool(rng.integers(0, 2)),
-        c_index=int(rng.integers(0, 5)),
-    )
-
-
 __all__ = [
     "FIRST_PLAYABLE_LEVEL",
-    "LEVEL_CASTLE_GROUNDS",
-    "LEVEL_NONE",
-    "LEVEL_TITLE",
     "NEUTRAL_ACTION",
     "Sm64Adapter",
     "Sm64ResetScript",
-    "random_action",
 ]

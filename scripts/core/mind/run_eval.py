@@ -1,29 +1,7 @@
-"""Sealed fresh-boot evaluation runner — THE entitlement number.
+"""Command-line entry point for sealed fresh-boot evaluation.
 
-Loads a checkpoint into the COMPLETE agent (world model, actor, place
-graph, goal bank, director ledger — memory is part of the agent and
-travels; the world is fresh, the mind is not) and runs the one act path
-under the sealed protocol in mind.evaluate: fresh boots, sealed seeds,
-no savestates, no minting, no VLM.
-
-    python scripts/core/mind/run_eval.py \
-        --out runs/mind/eval-<tag> --checkpoint runs/mind/<run> \
-        [--envs 4 --ticks 3000 --seed 21 --repeats 3 --mock --video]
-
---checkpoint accepts a run dir (its ckpt/LATEST is used) or a specific
-ckpt/<tag> dir. The out dir must be fresh (L-42).
-
-REPLICATES (L-68). `--repeats R` runs the sealed protocol R times at
-seeds seed, seed+1000, ... each with its OWN FRESH FLEET (a second
-sealed run on a console already mid-game is not a fresh boot), writes
-each into `<out>/rep{k}/eval.json`, and pools them into
-`<out>/eval.json` with bootstrap CIs and a Wilson interval on the
-second-scene rate. Films are written for the first repeat only. READ
-THE HEADLINE -- scene entries, stars, envs_with_second_scene -- not
-the displacement: it re-anchors at every scene change and the castle
-interior is smaller than the grounds, so it PUNISHES the mission
-(measured: the one env that ever entered scored 7,964 against an
-outdoor sibling's 12,353).
+It loads the complete agent checkpoint, creates a fresh fleet for each seeded
+replicate, delegates scoring to mind.evaluate, and pools the reports.
 """
 
 from __future__ import annotations
@@ -43,10 +21,9 @@ import torch                                                     # noqa: E402
 
 from mind.agent_loop import MindAgent                            # noqa: E402
 from mind.checkpoint import latest_checkpoint, load_checkpoint   # noqa: E402
-from mind.config import MindConfig                               # noqa: E402
+from mind.config import MindConfig, parse_set_args               # noqa: E402
 from mind.evaluate import evaluate, pool_reports                 # noqa: E402
 from mind.trainer import build_stack, pick_device                # noqa: E402
-from rl.config import parse_set_args                             # noqa: E402
 from rl.goals import GoalBank                                    # noqa: E402
 from rl.rings import SavestateRing                               # noqa: E402
 
@@ -97,9 +74,7 @@ def main(argv: list[str]) -> int:
     except (RuntimeError, TypeError, ValueError):
         config_fields["device"] = "auto"
     config_fields.update(overrides)
-    # Config keys retired by a schema change (e.g. the L-79 rebuild's
-    # coordinate radii) must not crash the loader before the schema gate
-    # can explain the real incompatibility.
+    # Ignore retired config keys so older compatible checkpoints can load.
     known = set(MindConfig.__dataclass_fields__)
     retired = sorted(k for k in config_fields if k not in known)
     if retired:
@@ -170,7 +145,7 @@ def main(argv: list[str]) -> int:
     if args.teacher and not mock:
         from mind.teacher import Teacher
         prompts = cfg.teacher_prompts or str(
-            REPO / "scripts" / "core" / "ge" / "prompts" / "sm64-agent.json")
+            Path(__file__).parent / "prompts" / "sm64-agent.json")
         teacher = Teacher(cfg, cfg.n_envs, prompts, out, log=log)
 
         class TaughtAgent:

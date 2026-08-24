@@ -17,21 +17,11 @@ __pycache__/
 # They are NEVER committed. No exceptions, no evidence carve-outs.
 runs/
 
-# Pinned native game source (submodule) and build dependencies.
-# Only small manifests and reference fixtures are tracked below.
+# Native source/build dependencies, legal ROMs, generated binaries, and the
+# runtime capability manifest are local. The sm64-port gitlink remains tracked.
 extern/
-binaries/*
-!binaries/weights_manifest.json
-!binaries/reference/
-!binaries/reference/**
-binaries/reference/corpus_v1/
-!binaries/libjpeg-turbo/
-binaries/libjpeg-turbo/**
-!binaries/libjpeg-turbo/**/
-!binaries/libjpeg-turbo/**/*.manifest.json
-!binaries/checkpoints/
-binaries/checkpoints/*
-!binaries/checkpoints/actor_ckpt_v1.manifest.json
+binaries/
+*.z64
 
 # Claude Code local state
 .claude/

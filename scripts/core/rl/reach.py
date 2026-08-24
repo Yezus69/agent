@@ -1,38 +1,7 @@
-"""REACH: the learned temporal-distance metric over view vectors.
+"""Learn temporal distance between visual states from replay sequences.
 
-This is the metric `rl.goals.GoalPotential` has accepted since the
-beginning and was always passed None for. It answers ONE question in
-the only currency that transfers between games: given two views of the
-world, how many DECISIONS does the agent's own experience say separate
-them? (L-79: no game hands you coordinates; every game hands you the
-screen and time.)
-
-Training data is free: any two rows of one stored window, gap k, in the
-same scene with no episode seam between them, are a labelled pair
-(view_a, view_b, k). The net is a small MLP over the two 192-dim pooled
-view vectors (rl.view) with a softmax over log-spaced gap bins;
-distance is the expectation. Pose is learned away exactly the way L-2
-demands: consecutive rows under a turning camera ARE far-view/near-time
-pairs, so the metric's whole job is to price them near.
-
-Honesty rules, each inherited from a paid law:
-  * The metric prices SHAPING only. The success bit (arrival) is never
-    measured here — a metric with a bug could declare arrival anywhere,
-    and the success bit is what every Director posterior is built on
-    (rl.goals.GoalPotential.reached, unchanged rule).
-  * Cross-scene pairs are NaN, exactly as the Euclidean fallback was:
-    two scenes are not two views of one frame, and the potential goes
-    flat rather than lying.
-  * `ready` gates consumption: an untrained metric returns nothing
-    rather than noise, and the RewardEngine's ruler-change suppression
-    (goal_learned) re-anchors the potential the moment this flips.
-  * Beyond its trained horizon the metric SATURATES (top bin): shaping
-    only speaks within ~one window of experience. The bonuses and the
-    curriculum carry the rest — a bounded ruler that is honest beats an
-    unbounded one that extrapolates.
-
-The whole object (net, optimizer, scene vocab, update count) is agent
-state and rides with the checkpoint.
+The metric estimates decisions between same-scene views and supplies bounded
+goal shaping once enough experience has trained it.
 """
 
 from __future__ import annotations

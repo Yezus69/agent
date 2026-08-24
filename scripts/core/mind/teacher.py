@@ -1,40 +1,9 @@
-"""THE TEACHER: Gemma drives; the mind learns from what actually happens.
+"""Optional VLM driver that supplies experience to the learning agent.
 
-run1's lesson, stated by the owner: the honest learner fed only its own
-random experience circles in place, while the one component that KNOWS
-this game sat idle. The GE line proved the drive channel live (L-32/33:
-screen-relative GO beats boxes, direction outlives geometry; L-37
-arrivals; a courtyard entry banked from the driver's own walk). What it
-never had was a student that could learn from consequences. The mind
-has that learner — and a world model does not care WHO acted: teacher-
-driven transitions carry executed actions and environment rewards into
-the same replay, the same model, the same critic; imagination then
-propagates star/scene/death values through states the teacher reached
-and the actor learns to go there for the RIGHT reason. Behavior cloning
-rides along only as a small auxiliary prior on teacher rows (the audit's
-allowance), never as the objective.
-
-Mechanics, all inherited from the paid-for GE machinery:
-  * one persistent ChatSession per driven env (slot-pinned KV cache,
-    L-34), reset on attempt boundaries with a lessons digest (L-35);
-  * the model BRIEFS ITSELF (plan_request -> its own route plan, L-39)
-    and drives via the sm64-agent.json contract: GO/JUMP/GRAB/TARGET/
-    REACHED on one line, location-first, danger-reactive;
-  * drive_view = NOW + a three-thumb PAST strip (a one-frame driver
-    cannot see itself being stuck);
-  * MOVED/BLOCKED feedback computed from pixels between commands (two
-    near-zero moves in one direction = a wall; say the intelligent
-    thing);
-  * one in-flight send per env (L-53), directives live ~5 s (L-32),
-    jump is PRESS-RELEASE-PRESS (5 decisions = three spaced jumps),
-    grab holds B for 3;
-  * an epoch guard: a reply computed from a dead leg's frame must not
-    steer the new leg (audit 2026-08-16).
-
-The trainer asks `controls(env)` every decision and applies the fresh
-directive as an override on the EXECUTED stream — exactly like the
-commitment bursts: the actor's imagination gradient never sees it, the
-world model learns it, and eval remains student-only.
+Each environment keeps an asynchronous visual driving session whose fresh
+directive may override the executed action. Those transitions enter ordinary
+replay, with behavior cloning only as an auxiliary signal; evaluation can
+remain student-only.
 """
 
 from __future__ import annotations
@@ -180,9 +149,8 @@ class Teacher:
             base = cfg.vlm_url
             vlm = LlamaVLM(base_url=base, thinking=False, timeout=45.0)
             if planner is None:
-                planner = lambda: (vlm._generate(         # noqa: E731
-                    [], self._plan_request, 400,
-                    salt=f"plan-{time.time_ns()}", no_cache=True) or "")
+                planner = lambda: (vlm.generate(           # noqa: E731
+                    [], self._plan_request, 400) or "")
             if session_factory is None:
                 def session_factory(slot, preamble):
                     return ChatSession(base, slot_id=slot, preamble=preamble,
@@ -389,8 +357,7 @@ class Teacher:
                               "for a path, ramp, or ledge AROUND the "
                               "obstacle. ") + status
             sess = self.sessions[env]
-            if not getattr(sess, "messages", True) \
-                    or getattr(sess, "approx_tokens", 0) > 7800:
+            if not sess.messages or sess.over_budget():
                 sess.reset("; ".join(self.lessons[-10:]))
             reply = sess.send(drive_view(frame, strip),
                               f"STATUS: {status}", 48) or ""

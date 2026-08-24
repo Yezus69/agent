@@ -1,11 +1,6 @@
-"""The v3 learner stack: env -> reward -> learner -> practice -> claim.
+"""Shared goals, rewards, state projection, and game adapters.
 
-Everything in this package is GAME-AGNOSTIC except `rl.games.*`, which
-holds one adapter + reset script per game (architecture v3 rule 7).
-The package is imported as `rl.<module>` with `scripts/core` on
-sys.path; importing it puts `src/` (the sm64rl substrate) and
-`scripts/core` (the retained instruments) on the path so submodules can
-be run from anywhere.
+Importing the package also makes ``src`` available to direct core scripts.
 """
 
 from __future__ import annotations

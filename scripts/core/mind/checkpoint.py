@@ -1,18 +1,8 @@
-"""Complete continual-learning state, saved and restored EXACTLY.
+"""Save and restore the complete continual-learning state.
 
-The audit's finding: the previous line saved model weights and threw away
-optimizer state, RNG, counters, curriculum and most experience, so every
-resume forgot its lifetime and spent hours becoming ready again. Here a
-checkpoint is the WHOLE agent: models, optimizers, return-normalizer
-buffers, every RNG, every counter, the novelty/scene counts, the place
-graph, the goal bank, the savestate ring, the director's ledger, the
-boot anchors, and a pointer to the replay shards (which persist
-continuously beside it). Loading one must reproduce the next train step
-bit-for-bit on the same data — the golden e2e test asserts it.
-
-Layout under <out>/ckpt/<tag>/ with <out>/ckpt/LATEST naming the tag
-(a text pointer, because os.replace cannot swap non-empty directories on
-Windows). Old checkpoints are pruned to cfg.checkpoint_keep.
+A checkpoint carries model and optimizer state, RNGs, counters, replay
+position, learned memory, goals, curriculum, and boot anchors so resuming does
+not create a different agent.
 """
 
 from __future__ import annotations

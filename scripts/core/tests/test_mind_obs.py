@@ -35,24 +35,15 @@ from mind.obs import (  # noqa: E402
     VEC_GOAL, VEC_MEMORY, VEC_REWARD, build_vec, goal_meta,
     goal_meta_hindsight, onehot_action, symlog)
 
-SOURCES = ("hindsight", "reasoner", "novelty", "frontier", "ring",
-           "portal", "", "anything-at-all")
-
-
-def test_the_goal_source_is_not_encoded() -> None:
+def test_acting_and_hindsight_share_goal_metadata() -> None:
     """L-71: no channel may distinguish training from acting."""
 
-    blocks = [goal_meta(True, source, 50) for source in SOURCES]
-    reference = blocks[0]
-    for source, block in zip(SOURCES, blocks):
-        assert np.array_equal(block, reference), (
-            f"source {source!r} leaves a fingerprint in the goal block: "
-            f"the model can read whether it is training or acting")
+    reference = goal_meta(True, 50)
     assert np.array_equal(goal_meta_hindsight(50), reference), (
         "the block a relabelled row trains under differs from the block "
         "an acted decision carries")
-    assert not blocks[0][1:7].any(), "slots 1..6 must be reserved zeros"
-    assert blocks[0][0] == 1.0
+    assert not reference[1:7].any(), "slots 1..6 must be reserved zeros"
+    assert reference[0] == 1.0
     print("PASS the goal source is not encoded (L-71)")
 
 
@@ -61,14 +52,14 @@ def test_goal_age_is_honest_on_both_sides() -> None:
     assert ages == sorted(ages), ages
     assert ages[0] == 0.0 and ages[-1] == 1.0        # clamped at 1000
     assert abs(ages[2] - 0.1) < 1e-6
-    assert goal_meta(True, "novelty", 100)[7] == ages[2], (
+    assert goal_meta(True, 100)[7] == ages[2], (
         "an acted goal's age and a relabelled goal's age are the same "
         "quantity measured the same way")
     print("PASS goal age is honest on both sides")
 
 
 def test_no_goal_is_all_zero() -> None:
-    block = goal_meta(False, "ring", 900)
+    block = goal_meta(False, 900)
     assert block.shape == (GOAL_META_DIM,) and not block.any()
     print("PASS a goalless decision carries an all-zero goal block")
 
@@ -77,7 +68,7 @@ def test_build_vec_lays_the_contract_out_exactly() -> None:
     indices = (7, 1, 0, 1, 0)
     events = np.array([1.0, 0.0, 0.0, 1.0], dtype=np.float32)
     memory = np.linspace(-1.0, 1.0, MEMORY_DIM).astype(np.float32)
-    vec = build_vec(indices, -5.0, events, goal_meta(True, "ring", 200),
+    vec = build_vec(indices, -5.0, events, goal_meta(True, 200),
                     memory)
     assert vec.shape == (VEC_DIM,) and vec.dtype == np.float32
     assert np.array_equal(vec[VEC_ACT], onehot_action(indices))
@@ -87,7 +78,7 @@ def test_build_vec_lays_the_contract_out_exactly() -> None:
     assert np.array_equal(vec[VEC_MEMORY], memory)
     assert float(vec[VEC_GOAL][0]) == 1.0
     # first step of an episode: no previous action exists
-    fresh = build_vec(None, 0.0, events, goal_meta(False, "", 0), memory)
+    fresh = build_vec(None, 0.0, events, goal_meta(False, 0), memory)
     assert not fresh[VEC_ACT].any()
     print("PASS build_vec lays the contract out exactly")
 
@@ -95,7 +86,7 @@ def test_build_vec_lays_the_contract_out_exactly() -> None:
 def test_bad_blocks_are_refused() -> None:
     events = np.zeros(4, dtype=np.float32)
     memory = np.zeros(MEMORY_DIM, dtype=np.float32)
-    good = goal_meta(True, "ring", 0)
+    good = goal_meta(True, 0)
     for kwargs in ({"events": np.zeros(3, dtype=np.float32)},
                    {"goal": np.zeros(7, dtype=np.float32)},
                    {"memory": np.zeros(MEMORY_DIM + 1, dtype=np.float32)}):
@@ -117,7 +108,7 @@ def test_bad_blocks_are_refused() -> None:
 
 
 if __name__ == "__main__":
-    test_the_goal_source_is_not_encoded()
+    test_acting_and_hindsight_share_goal_metadata()
     test_goal_age_is_honest_on_both_sides()
     test_no_goal_is_all_zero()
     test_build_vec_lays_the_contract_out_exactly()

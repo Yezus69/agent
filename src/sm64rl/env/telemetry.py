@@ -1,30 +1,12 @@
-"""Sealed V5 telemetry records and boundary masking facts."""
+"""Decode and validate the native bridge's fixed telemetry record."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import Enum
 import math
 import struct
-from typing import Any
 
-from sm64rl.env.contracts import (
-    TELEMETRY_FIELDS,
-    ContractError,
-    require_exact_fields,
-)
-
-
-DECLARED_TELEMETRY_CONSUMERS = frozenset(
-    {
-        "training_boundary_masker",
-        "hindsight_relabeler",
-        "prefix_replay_verifier",
-        "probe_scorer",
-        "eval_harness",
-    }
-)
+from sm64rl.env.contracts import ContractError
 
 TELEMV1_SIZE = 24
 TELEMV1_FLAG_PAUSED = 1 << 0
@@ -41,12 +23,6 @@ _TELEMV1 = struct.Struct("<IhhBBhfff")
 assert _TELEMV1.size == TELEMV1_SIZE
 _I32_MIN = -(1 << 31)
 _I32_MAX = (1 << 31) - 1
-
-
-def _strict_bool(value: object, *, path: str) -> bool:
-    if not isinstance(value, bool):
-        raise ContractError(f"{path} must be a boolean")
-    return value
 
 
 def _floor_i32(value: float, *, path: str) -> int:
@@ -127,16 +103,6 @@ class NativeTelemetryV1:
     def game_complete(self) -> bool:
         return bool(self.flags & TELEMV1_FLAG_GAME_COMPLETE)
 
-    def telemetry_record(self) -> "TelemetryRecord":
-        return TelemetryRecord(
-            frame=self.native_frame_idx,
-            level_id=self.level_id,
-            area_id=self.area_id,
-            is_paused=self.is_paused,
-            is_death_anim=self.is_death_anim,
-            mario_xyz_quantized=self.mario_xyz_quantized,
-        )
-
 
 def parse_telem_v1(payload: object) -> NativeTelemetryV1:
     """Parse the exact 24-byte little-endian native telemetry wire."""
@@ -180,125 +146,7 @@ def parse_telem_v1(payload: object) -> NativeTelemetryV1:
     )
 
 
-@dataclass(frozen=True, slots=True)
-class TelemetryRecord:
-    """The exact six-field harness telemetry declaration.
-
-    ``mario_xyz_quantized`` contains the Appendix A1 per-axis
-    ``floor(f32) -> i32`` values at one game unit. The declaration keeps the
-    value typed as ``object`` because boundary consumers treat it as opaque.
-    """
-
-    frame: object
-    level_id: object
-    area_id: object
-    is_paused: bool
-    is_death_anim: bool
-    mario_xyz_quantized: object
-
-    def __post_init__(self) -> None:
-        _strict_bool(self.is_paused, path="telemetry.is_paused")
-        _strict_bool(self.is_death_anim, path="telemetry.is_death_anim")
-        if self.mario_xyz_quantized is None:
-            raise ContractError(
-                "telemetry.mario_xyz_quantized must be supplied explicitly"
-            )
-
-    @classmethod
-    def from_mapping(cls, value: object) -> "TelemetryRecord":
-        record = require_exact_fields(
-            value,
-            fields=TELEMETRY_FIELDS,
-            path="telemetry",
-        )
-        return cls(
-            frame=record["frame"],
-            level_id=record["level_id"],
-            area_id=record["area_id"],
-            is_paused=_strict_bool(
-                record["is_paused"], path="telemetry.is_paused"
-            ),
-            is_death_anim=_strict_bool(
-                record["is_death_anim"], path="telemetry.is_death_anim"
-            ),
-            mario_xyz_quantized=record["mario_xyz_quantized"],
-        )
-
-    def as_dict(self) -> dict[str, object]:
-        return {
-            "frame": self.frame,
-            "level_id": self.level_id,
-            "area_id": self.area_id,
-            "is_paused": self.is_paused,
-            "is_death_anim": self.is_death_anim,
-            "mario_xyz_quantized": self.mario_xyz_quantized,
-        }
-
-
-def require_declared_consumer(consumer: object) -> str:
-    """Fail closed for every telemetry consumer not declared by the spec."""
-
-    if consumer not in DECLARED_TELEMETRY_CONSUMERS:
-        raise PermissionError(f"undeclared telemetry consumer: {consumer!r}")
-    return str(consumer)
-
-
-class BoundaryReason(str, Enum):
-    DEATH_RISING = "death_rising"
-    NON_DEATH_LEVEL_CHANGE = "non_death_level_change"
-
-
-@dataclass(frozen=True, slots=True)
-class BoundaryEvent:
-    frame: object
-    reason: BoundaryReason
-
-
-@dataclass(slots=True)
-class BoundaryDetector:
-    """Detect daemon notification edges, not B1 interval validity.
-
-    ``BoundaryReason`` events are NOT the B1 interval-validity predicate.
-    Hindsight and temporal-distance consumers must use ``BoundaryMask`` to
-    apply the pinned adjacent-transition predicate.  One detector tracks one
-    ordered telemetry stream; transport and multiplexing are outside this
-    module.
-    """
-
-    _previous: TelemetryRecord | None = None
-
-    def observe(
-        self,
-        value: TelemetryRecord | Mapping[str, Any],
-    ) -> BoundaryEvent | None:
-        current = (
-            value
-            if isinstance(value, TelemetryRecord)
-            else TelemetryRecord.from_mapping(value)
-        )
-        previous = self._previous
-        self._previous = current
-        if previous is None:
-            return None
-        if not previous.is_death_anim and current.is_death_anim:
-            return BoundaryEvent(current.frame, BoundaryReason.DEATH_RISING)
-        if (
-            previous.level_id != current.level_id
-            and not previous.is_death_anim
-            and not current.is_death_anim
-        ):
-            return BoundaryEvent(
-                current.frame,
-                BoundaryReason.NON_DEATH_LEVEL_CHANGE,
-            )
-        return None
-
-
 __all__ = [
-    "BoundaryDetector",
-    "BoundaryEvent",
-    "BoundaryReason",
-    "DECLARED_TELEMETRY_CONSUMERS",
     "NativeTelemetryV1",
     "TELEMV1_FLAG_DEATH_ANIM",
     "TELEMV1_FLAG_GAME_COMPLETE",
@@ -306,7 +154,5 @@ __all__ = [
     "TELEMV1_FLAG_PAUSED",
     "TELEMV1_KNOWN_FLAGS",
     "TELEMV1_SIZE",
-    "TelemetryRecord",
     "parse_telem_v1",
-    "require_declared_consumer",
 ]

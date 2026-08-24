@@ -1,27 +1,9 @@
-"""THE WHOLE LOOP: act, remember, imagine, learn, bank, persist.
+"""Run the complete continual-learning loop.
 
-One process runs: an actor loop stepping the fleet at its natural ~10 Hz
-(the agent acts through mind.agent_loop.MindAgent — the same object
-evaluation runs), a learner thread training the world model and the
-imagination actor-critic from sequence replay with hindsight relabelling,
-a Director choosing goals and leg starts (Go-Explore savestates: the
-scaffolding SEARCHES, the agent LEARNS — and everything the scaffolding
-finds reaches the agent only through experience it actually lives), an
-optional bounded VLM annotator, and full continual-learning checkpoints.
-
-Leg lifecycle per env: RESET (the adapter's script; plumbing) ->
-capture the boot anchor -> PLAY legs. A leg ends on the engine's
-terminal (death, star, first scene entry), truncation, or the tick cap;
-the next leg restores a ring savestate or the boot anchor
-(cfg.spawn_start_fraction — L-54: practice what the bar measures), with
-the one-decision settle discipline and a zeroed belief (a teleport has
-no history). Reset-script and settle decisions NEVER enter replay: the
-replay holds only the policy's own choices (L-21).
-
-Instruments live in their own columns (L-30): a metrics.jsonl row and a
-console line every log_every_ticks vec-steps, entropy per head included,
-plus an events.jsonl for the moments that matter (stars, new scenes,
-deaths, mints, goal switches). <out>/STOP stops the run cleanly.
+The trainer steps the shared MindAgent, stores experience, learns the world
+model and imagination policy, manages goals and savestate legs, and checkpoints
+all persistent state. Optional teacher and VLM workers provide bounded
+scaffolding around the same action and replay paths.
 """
 
 from __future__ import annotations
@@ -47,11 +29,11 @@ from mind.agent_loop import MindAgent                           # noqa: E402
 from mind.checkpoint import (latest_checkpoint, load_checkpoint,  # noqa: E402
                              save_checkpoint)
 from mind.mission import Mission                                # noqa: E402
-from mind.config import MindConfig, economy_report              # noqa: E402
+from mind.config import (MindConfig, economy_report,            # noqa: E402
+                         parse_set_args)
 from mind.obs import (ACTION_DIM, POLICY_HEAD_SIZES, VEC_GOAL,  # noqa: E402
                       VEC_REWARD, goal_meta, goal_meta_hindsight)
 from rl.adapter import load_adapter                             # noqa: E402
-from rl.config import parse_set_args                            # noqa: E402
 from rl.goals import (Goal, GoalBank, GoalPotential,  # noqa: E402
                       HindsightRelabeler)
 from rl.reach import ReachMetric                                # noqa: E402
@@ -302,7 +284,7 @@ class Learner(threading.Thread):
             # distribution it was in), and its SOURCE is not encoded.
             hind = np.stack([goal_meta_hindsight(t)
                              for t in range(cfg.batch_length)])
-            no_goal = goal_meta(False, "", 0)
+            no_goal = goal_meta(False, 0)
             if live.any():
                 res = s.relabeler.relabel(
                     batch["envs"][live], batch["rows"][live],
@@ -568,7 +550,7 @@ class Trainer:
             return None
         from mind.teacher import Teacher
         prompts = self.cfg.teacher_prompts or str(
-            REPO / "scripts" / "core" / "ge" / "prompts" / "sm64-agent.json")
+            Path(__file__).parent / "prompts" / "sm64-agent.json")
         return Teacher(self.cfg,
                        min(int(self.cfg.teacher_envs), int(self.cfg.n_envs)),
                        prompts, self.out, log=self.log)
@@ -649,8 +631,7 @@ class Trainer:
         The view state is a FIXED function of the stored pixels
         (rl.view.view_vec), so the mirror is reconstructable exactly
         from what the replay already persists; a checkpoint never ships
-        the same arrays twice, and the replay's stored telemetry
-        position is not consulted (L-79: it is record material).
+        the same arrays twice.
         """
 
         from rl.adapter import GameState
@@ -660,7 +641,7 @@ class Trainer:
             state = GameState(
                 valid=live,     # crash-gap rows must not become
                                 # hindsight goals at the origin (review)
-                position=tuple(float(v) for v in row["position"]),
+                position=(0.0, 0.0, 0.0),
                 counters=(0,),
                 scene=tuple(int(v) for v in row["scene"]),
                 alive=True, frozen=False, in_world=live,
@@ -860,7 +841,6 @@ class Trainer:
                 reward=record.reward, base=record.base,
                 terminated=record.terminated, truncated=record.truncated,
                 is_first=record.is_first,
-                position=np.asarray(record.position, dtype=np.float32),
                 scene=np.asarray(record.scene, dtype=np.int32),
                 # source 2 = the teacher STEERED (stick override): only
                 # those rows are demonstrations for BC/agreement — a
@@ -982,7 +962,7 @@ class Trainer:
                     # Paid into THIS leg (a bonus must never cross into
                     # the next leg's first step at an unrelated
                     # position; review finding).
-                    self.agent.engines[env].external_bonus += (
+                    self.agent.engines[env].add_external_bonus(
                         float(self.cfg.mission_step_bonus)
                         / max(1.0, float(len(self.mission.paid))) ** 0.5)
                 self.instruments.event(
@@ -1139,7 +1119,7 @@ class Trainer:
                 if not self._first_checkpoint_saved:
                     self._first_checkpoint_saved = True
                     tag = "first-" + tag
-                target = save_checkpoint(
+                save_checkpoint(
                     self.out, tag, cfg=self.cfg, wm=self.s.wm, ac=self.s.ac,
                     opt_wm=self.s.opt_wm, opt_actor=self.s.opt_actor,
                     opt_critic=self.s.opt_critic, graph=self.s.graph,

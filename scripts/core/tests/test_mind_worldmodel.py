@@ -421,7 +421,7 @@ def test_novelty_is_epistemic() -> None:
             return float(((model.rnd_pred(pair)
                            - model.rnd_target(pair)) ** 2).mean())
 
-    before_seen, before_unseen = raw(seen), raw(unseen)
+    before_seen = raw(seen)
     opt = torch.optim.Adam(model.rnd_pred.parameters(), lr=1e-3)
     for _ in range(60):
         pair = torch.cat([seen, action], -1)

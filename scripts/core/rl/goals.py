@@ -1,70 +1,19 @@
-"""GOALS: the data type that replaces every hand-written reward mechanism.
+"""Represent visual goals and relabel replay with achieved future states.
 
-Read this before touching anything below it.
-
-THE FAILURE THIS EXISTS TO END. Three dense progress mechanisms were
-built in this repo, each aimed at the obstacle in front of the agent at
-the time: visual prominence for the lawn (refuted at range), a
-displacement ratchet for locomotion (satisfied by falling in the moat),
-and scene-transition portals for doorways (works, and carries exactly
-zero information about anything inside a scene). They kept coming
-because THE POLICY HAD NO GOAL INPUT: nothing about the agent's inputs
-distinguished "get to the door" from "climb the mountain", so every new
-objective needed new reward code. The acceptance test for this module is
-one sentence: A NEW OBJECTIVE MUST COST DATA, NOT CODE.
-
-WHAT A GOAL IS (L-79 form, 2026-08-22). Pixels, plus the VIEW STATE
-those pixels reduce to, plus where it came from. The pixel half is the
-only half the policy ever sees. The state half used to be telemetry
-position — a number the next game will not hand us — and is now the
-pooled view vector (rl.view) plus a DECK of views of the same place:
-  * the VIEW is what the shaping metric (rl.reach) measures distances
-    over, in expected DECISIONS;
-  * the DECK is what arrival is judged against. L-2: two views of one
-    place under different cameras are far apart in every raw visual
-    metric, so single-view goal arrival is pose-poisoned (L-24's
-    measured null, 0/40); a deck of views of one place is the recorded
-    fix, and decks accumulate as the place is revisited.
-Telemetry position may still RIDE on a goal as record metadata (L-41:
-the record may read anything); nothing in this module measures with it.
-
-HINDSIGHT IS WHAT MAKES THE DATA. The measured law is that
-goal-conditioned behaviour never emerges without goal-dependent data,
-five separate times. Hindsight MANUFACTURES that data: every window of
-every trajectory is relabelled with a state the agent actually reached
-inside it. Nothing is thrown away and no goal ever needs its own reward
-function.
-
-THE RING BOUNDARY, EXACTLY. The learner samples sequences and gets back
-per-step rewards for a goal chosen in hindsight, through the injected
-`HindsightRelabeler`. The learner never sees a view vector's meaning
-and never learns what the numbers are.
-
-COLD START. On a fresh game there is no history and no metric. The
-relabeller works from the first window the agent stores; the potential
-is FLAT until rl.reach is trained (an unmeasurable pair returns NaN and
-pays nothing — the potential goes flat rather than lying), and the
-metric trains online from the same replay within minutes. Events, the
-step cost and imagination novelty carry exploration until then.
+Goal images condition the policy, view decks recognize arrival across camera
+poses, and hindsight turns ordinary trajectories into goal-directed data.
 """
 
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from rl.adapter import GameState
 from rl.view import VIEW_DIM, as_deck, deck_distance, deck_extend, view_vec
-
-# Provenance strings. A goal must say where it came from, so a run can
-# always report which of its goals it was given and which it invented.
-GOAL_SOURCES = ("hindsight", "reasoner", "novelty", "portal", "ring",
-                "frontier", "frontier-novelty", "frontier-reasoner",
-                "replay", "claim")
-
 
 #: Provenances the FIFO must not spend first: everything that was GIVEN
 #: rather than minted from the agent's own play.
@@ -368,18 +317,13 @@ class GoalPotential:
     is the honest cold start, and the metric trains from the first
     windows the agent stores.
 
-    Potential-based by construction, and the shaping discount is 1 (see
-    rl.reward.RewardSpec.shaping_gamma): the sum telescopes, a loop is
-    worth zero, standing still is worth zero, only net approach pays.
+    The reward engine takes exact potential differences, so the sum
+    telescopes: a loop and standing still are worth zero.
     """
 
     __slots__ = ("metric", "reach_scale")
 
-    def __init__(self, metric=None, reach_scale: float = 60.0,
-                 fallback_scale: float | None = None) -> None:
-        # `fallback_scale` is accepted and ignored for one transition:
-        # the Euclidean fallback it scaled is gone (L-79).
-        del fallback_scale
+    def __init__(self, metric=None, reach_scale: float = 60.0) -> None:
         self.metric = metric
         self.reach_scale = float(reach_scale)
 
@@ -796,7 +740,6 @@ class HindsightRelabeler:
 
 __all__ = [
     "DECK_MAX",
-    "GOAL_SOURCES",
     "Goal",
     "GoalBank",
     "GoalPotential",

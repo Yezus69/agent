@@ -1,51 +1,20 @@
-"""THE PIXEL STATE SPACE (L-79): what every game gives you — the screen.
+"""Reduce frames to compact visual states for goals, places, and curriculum.
 
-The portability constraint, stated as code: Minecraft and Fortnite will
-not hand this stack the character's coordinates, so the state vector the
-goal/ring/graph machinery measures with cannot be telemetry position.
-This module is the replacement currency, and it is the ge/ line's
-proven one: the pooled-gray frame vector (12x16 gray, /255 — the same
-192-dim vector whose tolerant clustering carried the archive explorer
-into the castle; L-1: exact hashes die under a free camera, tolerant
-leader-clustering works).
-
-Three things live here, all game-agnostic, all pure numpy:
-
-  * `view_vec`     frame -> the 192-dim view vector. A FIXED function
-                   of pixels, forever: a stored view can never go stale
-                   the way a training network's embedding can (L-59's
-                   aliasing argument, applied to representations).
-  * `PlaceIndex`   leader clustering of view vectors into PLACE ids,
-                   partitioned by scene (two dark rooms in different
-                   scenes must not merge). This is the LegMap made
-                   persistent (L-52: every place-recall is tolerant;
-                   there is NO valid use of an exact pixel key under a
-                   free camera).
-  * decks          a DECK is a small set of views of one place. L-2:
-                   two views of one place under different cameras are
-                   far apart in every raw visual metric, so a
-                   single-view goal-arrival test is pose-poisoned
-                   (L-24's measured null, 0/40). Arrival is therefore
-                   judged against a deck, and decks accumulate views.
-
-Distances are plain L2 over the 192-dim vector. The working tolerances
-ride in config (they are granularities, like cell sizes, calibrated per
-frame pipeline — the golden suite calibrates them on the mock world).
+Nearby states form places; view decks let one place span several camera poses.
 """
 
 from __future__ import annotations
 
 import numpy as np
 
-#: Pooled grid — the ge/ line's calibrated shape (12 rows x 16 cols).
+#: Pooled grid shape: 12 rows by 16 columns.
 VIEW_H = 12
 VIEW_W = 16
 VIEW_DIM = VIEW_H * VIEW_W
 
 
 def _pool(gray: np.ndarray, height: int, width: int) -> np.ndarray:
-    """Mean-pool [H, W] onto [height, width] without interpolation.
-    (ge.cells._pool, kept dependency-free: rl must not import ge.)"""
+    """Mean-pool [H, W] onto [height, width] without interpolation."""
 
     h, w = gray.shape
     bh, bw = h // height, w // width

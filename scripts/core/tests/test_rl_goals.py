@@ -736,9 +736,9 @@ def test_old_format_bank_upgrades_to_views() -> None:
         lines = (Path(directory) / "goals.jsonl").read_text(
             encoding="ascii").splitlines()
         (Path(directory) / "goals.jsonl").write_text(
-            "".join(json.dumps({k: v for k, v in json.loads(l).items()
+            "".join(json.dumps({k: v for k, v in json.loads(line).items()
                                 if k != "ref"}, sort_keys=True) + "\n"
-                    for l in lines), encoding="ascii")
+                    for line in lines), encoding="ascii")
         restored = GoalBank.load(Path(directory))
     assert restored is not None and len(restored) == 2
     for slot in range(2):

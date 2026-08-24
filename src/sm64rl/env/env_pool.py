@@ -1,40 +1,31 @@
-"""Persistent V5 environment fleet built on the native batch lease.
+"""Keep a native SM64 fleet alive behind one deterministic step interface.
 
-The learner-facing result contains process identity, actions, and pixels only.
-Native counters and TELEMv1 bytes remain inside the pool: counters enforce the
-per-process FIFO and telemetry is forwarded once through a sealed callback.
+The pool pipelines controller actions, restarts failed slots, enforces reply
+ordering, and exposes telemetry only through its sealed callback.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from contextlib import contextmanager
 from dataclasses import dataclass
 import math
 from pathlib import Path
 from threading import Lock
-from time import perf_counter_ns
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
 from uuid import UUID
 
 import numpy as np
 
 from sm64rl.backend2 import NativeFrameReply, NativeProcessBatchLease
 from sm64rl.env.actions import (
-    FactoredAction,
     NATIVE_FRAMES_PER_ACTION_DECISION as NATIVE_FRAMES_PER_DECISION,
     encode_native_controller,
 )
 from sm64rl.env.process_factory import derive_native_environment_seed
 
-if TYPE_CHECKING:
-    from sm64rl.env.actor_service import ActorService
-
-
 PERSISTENT_ENVIRONMENTS = 8
 MAX_ENVIRONMENTS = 12
-MA_SMOKE_ENVIRONMENTS = 2
 
 
 class EnvironmentPoolError(RuntimeError):
@@ -172,12 +163,6 @@ class _Slot:
     last_action_sequence: int | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _ActorControl:
-    decision_index: int
-    controller_state: ControllerState
-
-
 class _SlotBootError(RuntimeError):
     """A prepared replacement failed to become a live native slot."""
 
@@ -220,7 +205,7 @@ def assert_capture(value: object) -> np.ndarray:
 
 
 class EnvironmentPool:
-    """Own eight persistent environments and bounded temporary bursts.
+    """Own a persistent fleet of native environments.
 
     A failed instance is masked and its replacement boots asynchronously, so a
     native launch cannot delay healthy results. The caller receives no partial
@@ -279,45 +264,8 @@ class EnvironmentPool:
         self._receive_executor: ThreadPoolExecutor | None = None
         self._replacement_executor: ThreadPoolExecutor | None = None
         self._initial_size = PERSISTENT_ENVIRONMENTS
-        self._actor_service: ActorService | None = None
-        self._actor_controls: dict[tuple[int, UUID], _ActorControl] = {}
-        self._last_actor_side_duration_ns: int | None = None
-        self._raw_step_used = False
         self._power_on_lock = Lock()
         self._successful_power_on_receipts: list[PowerOnReceipt] = []
-
-    @classmethod
-    def for_ma_smoke(
-        cls,
-        root: str | Path,
-        *,
-        process_factory: ProcessFactory,
-        lineage_factory: LineageFactory,
-        receive_timeout_seconds: float,
-        lease_factory: Callable[[], Any] = NativeProcessBatchLease,
-        on_restart: (
-            Callable[[int, UUID, Exception], None] | None
-        ) = None,
-        sealed_telemetry_callback: SealedTelemetryCallback | None = None,
-    ) -> "EnvironmentPool":
-        """Construct the formal M-A gate's exact two-instance fleet.
-
-        This is the sole reduced startup path. The normal constructor remains
-        pinned to eight persistent environments, and :meth:`burst` continues
-        to accept only the production 8--12 range and approved purposes.
-        """
-
-        pool = cls(
-            root,
-            process_factory=process_factory,
-            lineage_factory=lineage_factory,
-            receive_timeout_seconds=receive_timeout_seconds,
-            lease_factory=lease_factory,
-            on_restart=on_restart,
-            sealed_telemetry_callback=sealed_telemetry_callback,
-        )
-        pool._initial_size = MA_SMOKE_ENVIRONMENTS
-        return pool
 
     @property
     def active(self) -> bool:
@@ -332,12 +280,6 @@ class EnvironmentPool:
         return tuple(
             self.root / f"instance-{slot.instance_id:02d}" for slot in self._slots
         )
-
-    @property
-    def last_actor_side_duration_ns(self) -> int | None:
-        """Duration of the most recent successful actor-side step interval."""
-
-        return self._last_actor_side_duration_ns
 
     @property
     def successful_power_on_receipts(self) -> tuple[PowerOnReceipt, ...]:
@@ -372,7 +314,6 @@ class EnvironmentPool:
             raise EnvironmentPoolError("environment pool is already active")
         if self._halt_error is not None:
             raise self._halt_error
-        self._last_actor_side_duration_ns = None
         self.root.mkdir(parents=True, exist_ok=True)
         lease = self.lease_factory()
         try:
@@ -447,7 +388,6 @@ class EnvironmentPool:
             )
             self._halt_error = halt
             raise halt
-        self._discard_all_actor_lineages(errors)
         self._slots.clear()
         self._orphans.clear()
         lease, self._lease = self._lease, None
@@ -457,31 +397,6 @@ class EnvironmentPool:
             raise EnvironmentPoolError(
                 "one or more native processes failed during close"
             ) from errors[0]
-
-    def _discard_all_actor_lineages(
-        self,
-        errors: list[Exception],
-    ) -> None:
-        service = self._actor_service
-        if service is not None:
-            keys = {
-                *self._actor_controls,
-                *(
-                    (slot.instance_id, slot.boot_lineage_id)
-                    for slot in self._slots
-                ),
-            }
-            for instance_id, lineage in keys:
-                try:
-                    service.discard_lineage(
-                        instance_id=instance_id,
-                        boot_lineage_id=lineage,
-                    )
-                except Exception as error:
-                    errors.append(error)
-        self._actor_controls.clear()
-        self._actor_service = None
-        self._raw_step_used = False
 
     def _shutdown_executors(self) -> None:
         executors = (
@@ -630,100 +545,6 @@ class EnvironmentPool:
             self._slots.append(self._new_slot(available))
             self._slots.sort(key=lambda slot: slot.instance_id)
 
-    def _grow(self, target: int) -> None:
-        if not PERSISTENT_ENVIRONMENTS <= target <= MAX_ENVIRONMENTS:
-            raise ValueError(
-                f"environment target must be in "
-                f"[{PERSISTENT_ENVIRONMENTS}, {MAX_ENVIRONMENTS}]"
-            )
-        self._add_slots(target)
-
-    def _shrink(self, target: int) -> None:
-        cleanup_failures: list[tuple[int, Exception]] = []
-        excess = tuple(self._slots[target:])
-
-        # A replacement boot may still be racing for a burst-only slot. Close
-        # its launch boundary before stopping any process, then join every
-        # future that was already running.
-        retiring_futures: list[Future[None]] = []
-        for slot in excess:
-            future = self._pending_replacements.pop(
-                slot.instance_id,
-                None,
-            )
-            if future is not None and not future.cancel():
-                retiring_futures.append(future)
-
-        for slot in reversed(excess):
-            cleanup_errors, _survived = self._stop_process(slot.process)
-            cleanup_failures.extend(
-                (slot.instance_id, error) for error in cleanup_errors
-            )
-        if retiring_futures:
-            wait(retiring_futures)
-
-        survivors: list[ManagedProcess] = []
-        for slot in reversed(excess):
-            cleanup_errors, survived = self._stop_process(slot.process)
-            cleanup_failures.extend(
-                (slot.instance_id, error) for error in cleanup_errors
-            )
-            if survived:
-                survivors.append(slot.process)
-            service = self._actor_service
-            if service is not None:
-                key = (slot.instance_id, slot.boot_lineage_id)
-                try:
-                    service.discard_lineage(
-                        instance_id=slot.instance_id,
-                        boot_lineage_id=slot.boot_lineage_id,
-                    )
-                    self._actor_controls.pop(key, None)
-                except Exception as error:
-                    cleanup_failures.append((slot.instance_id, error))
-
-        del self._slots[target:]
-        self._orphans.extend(reversed(survivors))
-        if survivors:
-            halt = EnvironmentPoolError(
-                "one or more environments survived burst shrink"
-            )
-            self._halt_error = halt
-            cause = cleanup_failures[0][1] if cleanup_failures else None
-            if cause is not None:
-                raise halt from cause
-            raise halt
-        if cleanup_failures:
-            instance_id, cause = cleanup_failures[0]
-            raise EnvironmentPoolError(
-                f"environment {instance_id} failed burst cleanup"
-            ) from cause
-
-    @contextmanager
-    def burst(self, target: int, *, purpose: str) -> Iterator["EnvironmentPool"]:
-        """Temporarily grow for the two V5-approved burst workloads."""
-
-        self._require_active()
-        if purpose not in {"prefix_materialization", "assay"}:
-            raise ValueError(
-                "burst purpose must be 'prefix_materialization' or 'assay'"
-            )
-        if not PERSISTENT_ENVIRONMENTS <= target <= MAX_ENVIRONMENTS:
-            raise ValueError(
-                f"burst target must be in "
-                f"[{PERSISTENT_ENVIRONMENTS}, {MAX_ENVIRONMENTS}]"
-            )
-        original = self.size
-        try:
-            self._grow(target)
-        except Exception:
-            self._shrink(original)
-            raise
-        try:
-            yield self
-        finally:
-            self._shrink(original)
-
     def _harvest_replacements(self) -> None:
         for instance_id, future in tuple(self._pending_replacements.items()):
             if not future.done():
@@ -859,21 +680,6 @@ class EnvironmentPool:
         return capture
 
     def step(
-        self,
-        actions: Sequence[ControllerState],
-    ) -> tuple[EnvironmentStep, ...]:
-        """Pipeline caller-owned actions across the live fleet."""
-
-        if self._actor_service is not None:
-            raise EnvironmentPoolError(
-                "caller-owned steps cannot be mixed with actor-service "
-                "lockstep"
-            )
-        self._require_active()
-        self._raw_step_used = True
-        return self._step_actions(actions)
-
-    def _step_actions(
         self,
         actions: Sequence[ControllerState],
     ) -> tuple[EnvironmentStep, ...]:
@@ -1034,144 +840,12 @@ class EnvironmentPool:
             )
         return tuple(results)
 
-    def bind_actor(self, actor_service: ActorService) -> None:
-        """Irreversibly select actor-service lockstep for this lifecycle."""
-
-        from sm64rl.env.actor_service import ActorService
-
-        self._require_active()
-        if not isinstance(actor_service, ActorService):
-            raise TypeError("actor_service must be an ActorService")
-        if self._raw_step_used:
-            raise EnvironmentPoolError(
-                "actor-service lockstep cannot begin after caller-owned steps"
-            )
-        if self._actor_service is None:
-            self._actor_service = actor_service
-        elif self._actor_service is not actor_service:
-            raise EnvironmentPoolError(
-                "an active environment pool cannot switch actor services"
-            )
-
-    def step_with_actor(
-        self,
-        actor_service: ActorService,
-    ) -> tuple[EnvironmentStep, ...]:
-        """Run one lockstep pool tick and prepare the next actor actions.
-
-        Every new lineage first receives neutral decision 0 without inference.
-        The returned frame is then part of the synchronous live-slot batch that
-        chooses decision 1. Masked or pending replacement slots remain neutral
-        and never enter the actor batch.
-        """
-
-        from sm64rl.env.actor_service import ActorInferenceRequest
-
-        self.bind_actor(actor_service)
-
-        self._harvest_replacements()
-        neutral = ControllerState(0, 0, 0)
-        action_rows: list[ControllerState] = []
-        decision_rows: list[int] = []
-        for slot in self._slots:
-            control = self._actor_controls.get(
-                (slot.instance_id, slot.boot_lineage_id)
-            )
-            if control is None:
-                action_rows.append(neutral)
-                decision_rows.append(0)
-            else:
-                action_rows.append(control.controller_state)
-                decision_rows.append(control.decision_index)
-
-        results = self._step_actions(action_rows)
-        actor_side_started_ns = perf_counter_ns()
-        requests: list[ActorInferenceRequest] = []
-        for result, decision_index in zip(results, decision_rows):
-            key = (result.instance_id, result.boot_lineage_id)
-            if result.loss_mask == 1.0:
-                assert result.pixels is not None
-                requests.append(
-                    ActorInferenceRequest(
-                        instance_id=result.instance_id,
-                        boot_lineage_id=result.boot_lineage_id,
-                        decision_index=decision_index + 1,
-                        pixels=result.pixels,
-                    )
-                )
-                continue
-
-            if result.restarted:
-                actor_service.discard_lineage(
-                    instance_id=result.instance_id,
-                    boot_lineage_id=result.boot_lineage_id,
-                )
-                self._actor_controls.pop(key, None)
-                assert result.replacement_boot_lineage_id is not None
-                replacement_key = (
-                    result.instance_id,
-                    result.replacement_boot_lineage_id,
-                )
-                self._actor_controls[replacement_key] = _ActorControl(
-                    decision_index=0,
-                    controller_state=neutral,
-                )
-            else:
-                self._actor_controls.setdefault(
-                    key,
-                    _ActorControl(
-                        decision_index=0,
-                        controller_state=neutral,
-                    ),
-                )
-
-        if not requests:
-            self._last_actor_side_duration_ns = (
-                perf_counter_ns() - actor_side_started_ns
-            )
-            return results
-        try:
-            inferred = actor_service.infer(requests)
-            if (
-                not isinstance(inferred, tuple)
-                or len(inferred) != len(requests)
-                or any(
-                    not isinstance(action, FactoredAction)
-                    for action in inferred
-                )
-            ):
-                raise EnvironmentPoolError(
-                    "actor service returned invalid factored actions"
-                )
-            next_controls = tuple(
-                ControllerState.from_factored_action(action.as_dict())
-                for action in inferred
-            )
-        except Exception as error:
-            halt = EnvironmentPoolError(
-                "actor inference failed after the environment step"
-            )
-            self._halt_error = halt
-            raise halt from error
-
-        for request, controller_state in zip(requests, next_controls):
-            self._actor_controls[request.state_key] = _ActorControl(
-                decision_index=request.decision_index,
-                controller_state=controller_state,
-            )
-        self._last_actor_side_duration_ns = (
-            perf_counter_ns() - actor_side_started_ns
-        )
-        return results
-
-
 __all__ = [
     "ControllerState",
     "EnvironmentPool",
     "EnvironmentPoolError",
     "EnvironmentStep",
     "LineageFactory",
-    "MA_SMOKE_ENVIRONMENTS",
     "MAX_ENVIRONMENTS",
     "NATIVE_FRAMES_PER_DECISION",
     "PERSISTENT_ENVIRONMENTS",

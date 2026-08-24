@@ -1,54 +1,8 @@
-"""Transition-centric sequence replay with a rare-event reservoir.
+"""Sequence replay with durable coverage of rare outcomes.
 
-WHY THIS SHAPE. The 2026-08-18 audit retired outcome-weighted cloning
-because it cannot learn action -> consequence -> changed choice; the
-learner it mandated trains a world model on SEQUENCES of transitions it
-can relabel and re-value. This module stores every decision of every env
-exactly once, at a stable (env, slot) ring address, because
-rl.goals.HindsightRelabeler keeps its telemetry mirror at THE SAME
-addresses: add() returning the slot it wrote is the contract that keeps
-the two sides of the ring boundary aligned, and sample() returning
-(envs, rows) is what the trainer hands straight to relabel().
-
-WHY A PROTECTED RESERVOIR (L-6 scarcity, priced again by the economy
-audit). At 6 envs x 10 Hz the 96k-row recency ring holds under 30
-minutes of play, while the events that carry ALL of this game's
-semantics -- a counter gain, a first scene entry, a death -- arrive
-minutes to hours apart. A pure recency ring therefore forgets every star
-it has ever seen within half an hour, and the reward head trains on a
-signal that is almost everywhere zero. protect() copies the window
-around an event into a separate reservoir, stratified by
-(event kind, level) so one hazard's deaths cannot evict the only star
-window, reservoir-sampled per stratum so the cap is unbiased over time,
-and DRAWN per stratum (L-63, 2026-08-21): a flat draw over windows gave
-run4's single scene-entry window 1/37 of the protected mass against 36
-deaths, so the rarest and most valuable data in the buffer was served
-least. Draws are uniform over KINDS present, then over that kind's
-strata, then within -- a star window and a death window are worth the
-same number of gradient steps.
-Protected windows are served WITHOUT hindsight relabelling (stored
-rewards kept, envs/rows returned as -1 sentinels, `protected` flag set):
-the relabeler's mirror does not cover the reservoir, and a wrong relabel
-of the rarest data would be the most expensive lie in the buffer. The
-per-stratum cap is protected_capacity//n_envs ROWS, i.e.
-(protected_capacity // n_envs) // window whole windows, so the config's
-"total" stays a row budget.
-
-WHY FILES (L-26/L-29: long jobs write files, not pipes). Shards are
-append-only npz (`env{e}-{n:06d}.npz`), the reservoir and the ASCII
-manifest are rewritten atomically (tmp + os.replace), so a crash loses
-at most the rows since the last flush and can never corrupt what was
-flushed. load() restores the flushed rings, cursors and reservoir
-exactly: continual learning means the replay is part of the agent's
-state, not a cache (audit item: complete continual-learning state).
-
-L-42 at the edges: ring rows that were never recovered (a crash gap
-inside a wrapped ring) stay zero-initialised with source == 0, which the
-world model's loss mask treats as invalid -- absent data is masked,
-never trained on. Sampling never returns a window that overlaps the
-write cursor or unwritten slots: windows are drawn in absolute write
-coordinates, so a slot-space wrap is always contiguous history and
-never a seam between two different visits to the same slot.
+Each environment has a recent circular buffer, while stratified reservoirs
+retain windows around counter, scene, and death events. Append-only shards and
+atomic metadata make replay part of the resumable agent state.
 """
 
 from __future__ import annotations
@@ -69,10 +23,10 @@ EVENT_KINDS = {"counter": EVENT_COUNTER, "scene": EVENT_SCENE,
 #: Per-row fields, in storage order. Every field exists in the ring, in
 #: every protected window, in every shard, and in every sample() batch.
 _ROW_FIELDS = ("pixels", "goal_ref", "vec", "action", "reward", "base",
-               "terminated", "truncated", "is_first", "position", "scene",
-               "source")
+               "terminated", "truncated", "is_first", "scene", "source")
 
-_SCHEMA = 1
+_SCHEMA = 2
+_READABLE_SCHEMAS = {1, _SCHEMA}
 
 
 def _atomic_savez(path: Path, **arrays) -> None:
@@ -123,7 +77,6 @@ class SequenceReplay:
         self.terminated = np.zeros((E, C), dtype=bool)
         self.truncated = np.zeros((E, C), dtype=bool)
         self.is_first = np.zeros((E, C), dtype=bool)
-        self.position = np.zeros((E, C, 3), dtype=np.float32)
         self.scene = np.zeros((E, C, 2), dtype=np.int32)
         self.source = np.zeros((E, C), dtype=np.uint8)
 
@@ -137,8 +90,7 @@ class SequenceReplay:
     # writing
     # ------------------------------------------------------------------
     def add(self, env: int, *, pixels, goal_ref, vec, action, reward, base,
-            terminated, truncated, is_first, position, scene,
-            source) -> int:
+            terminated, truncated, is_first, scene, source) -> int:
         """Store one decision. Returns the ring slot written (0..C-1,
         wrapping), which the trainer mirrors into the HindsightRelabeler
         under the same (env, slot) address."""
@@ -156,9 +108,6 @@ class SequenceReplay:
         action = np.asarray(action, dtype=np.int16)
         if action.shape != (5,):
             raise ValueError(f"action must be (5,), got {action.shape}")
-        position = np.asarray(position, dtype=np.float32).reshape(-1)
-        if position.shape[0] < 3:
-            raise ValueError("position needs at least 3 channels")
         scene = np.asarray(scene, dtype=np.int32).reshape(-1)
         if scene.shape[0] < 2:
             raise ValueError("scene needs (level, area)")
@@ -173,7 +122,6 @@ class SequenceReplay:
         self.terminated[env, slot] = bool(terminated)
         self.truncated[env, slot] = bool(truncated)
         self.is_first[env, slot] = bool(is_first)
-        self.position[env, slot] = position[:3]
         self.scene[env, slot] = scene[:2]
         self.source[env, slot] = int(source)
         self._total[env] += 1
@@ -271,17 +219,6 @@ class SequenceReplay:
             return True
         return False
 
-    def _protected_at(self, index: int) -> dict:
-        """Flat index -> window, walked in sorted-stratum order so the
-        mapping is identical before and after a save/load."""
-
-        for key in sorted(self._strata):
-            windows = self._strata[key]["windows"]
-            if index < len(windows):
-                return windows[index]
-            index -= len(windows)
-        raise IndexError("protected index out of range")
-
     def _draw_protected(self, rng: np.random.Generator) -> dict:
         """One protected window, STRATIFIED (L-63).
 
@@ -358,7 +295,6 @@ class SequenceReplay:
             "terminated": np.zeros((B, T), dtype=bool),
             "truncated": np.zeros((B, T), dtype=bool),
             "is_first": np.zeros((B, T), dtype=bool),
-            "position": np.zeros((B, T, 3), dtype=np.float32),
             "scene": np.zeros((B, T, 2), dtype=np.int32),
             "source": np.zeros((B, T), dtype=np.uint8),
         }
@@ -469,7 +405,10 @@ class SequenceReplay:
         if not manifest.exists():
             return False
         meta = json.loads(manifest.read_text(encoding="ascii"))
-        for key, want in (("schema", _SCHEMA), ("n_envs", self.n_envs),
+        schema = int(meta.get("schema", -1))
+        if schema not in _READABLE_SCHEMAS:
+            raise ValueError(f"manifest schema={schema} is not supported")
+        for key, want in (("n_envs", self.n_envs),
                           ("capacity_per_env", self.capacity_per_env),
                           ("obs_size", self.obs_size),
                           ("vec_dim", self.vec_dim),
@@ -561,7 +500,6 @@ class SequenceReplay:
                 slot = abs_i % C
                 yield env, slot, {
                     "pixels": self.pixels[env, slot],
-                    "position": self.position[env, slot],
                     "scene": self.scene[env, slot],
                     "goal_ref": int(self.goal_ref[env, slot]),
                     "base": float(self.base[env, slot]),
@@ -586,7 +524,7 @@ class SequenceReplay:
         """Restore counters after load(); keeps reservoir fairness and
         cursor arithmetic identical across a checkpoint boundary."""
 
-        if int(state.get("schema", -1)) != _SCHEMA:
+        if int(state.get("schema", -1)) not in _READABLE_SCHEMAS:
             raise ValueError(f"replay state schema {state.get('schema')!r}")
         self._total = [int(v) for v in state["total_added"]]
         self._flushed = [int(v) for v in state["flushed"]]

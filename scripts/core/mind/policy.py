@@ -1,64 +1,9 @@
-"""The imagination actor-critic: choices and values learned INSIDE the
-world model (design section 8; DreamerV3-style, cfg ac_*).
+"""Learn actions and values from trajectories imagined by the world model.
 
-The policy never trains on real frames: the world model imagines
-cfg.wm_horizon steps under the current actor, and REINFORCE over five
-independent categorical heads (stick 25, A 2, B 2, Z 2, C 5 - Start does
-not exist in this action space at all, L-18) moves the actor toward
-imagined lambda-returns. The laws that shaped this file:
-
-* L-21 (paid for by the arm whose cloning amplified silence): advantages
-  are CENTERED by the critic's value and divided by a 5th/95th-percentile
-  RANGE with a hard floor of 1 - never std-normalized. A batch of
-  near-identical returns therefore produces a near-zero policy gradient
-  instead of noise amplified to unit size. The replay feeding imagination
-  contains only the policy's own executed actions (scaffolding never
-  enters the gradient).
-* L-25/L-49 (the economy): curiosity - the world model's NORMALIZED RND
-  novelty times cfg.expl_beta - is added to the reward HERE, inside
-  imagination, and nowhere else. It never touches the environment reward
-  or the replay buffer, so it is not a farmable currency. (The old
-  ensemble-disagreement channel measured 4.4e-05 against a 0.002 step
-  cost and could not recover: four heads trained on identical inputs,
-  targets and loss are one head. L-66.)
-* L-77 (2026-08-21, measured on run7): AN ENTROPY BONUS CANNOT HOLD A
-  BUTTON OPEN, BECAUSE ITS GRADIENT VANISHES EXACTLY WHERE IT IS
-  NEEDED. Over an hour B fell to 0.065 nats and Z to 0.138 against a
-  hard unimix floor of 0.0315 -- B is the GRAB the first star's boss
-  requires. The clone was not the cause (L-60 masked it; Z sat at
-  maximum entropy at minute 7 before RL pulled it down): plain RL
-  learns those buttons do not pay on the castle grounds, which is
-  locally correct and globally fatal. dH/dq ~ -ln q while
-  d KL(uniform||pi)/dq ~ -1/(n q): at q = 0.008 the anchor pushes ~13x
-  harder than entropy and the ratio GROWS as q -> 0, which is the
-  property L-21 already paid for ("an entropy bonus's gradient vanishes
-  exactly at saturation; KL never does"). The reference is the frozen
-  INIT, and this actor's init IS uniform (zero-init head + unimix), so
-  the anchor needs no snapshot. Clamped per sample, per L-21's other
-  half.
-* L-67 (2026-08-21): the entropy bonus is PER HEAD, normalized by
-  log(head_size), so a 2-way button head feels the same restoring force
-  as the 25-way stick. Summed raw, the stick's ~3.2 nats own the term
-  and a collapsed A/B/Z head contributes nothing to the gradient: B and
-  Z were measured pinned within 18% of the hard unimix floor, single
-  argmax on 100% of states, with the entropy gradient's restoring force
-  at 1.68e-06 against a behavior-clone's 5.97e-04.
-* L-60: the teacher's clone is an OPTIONAL TERM OF THIS ACTOR LOSS, not
-  a second Adam step. Run separately it carried a gradient norm 33x the
-  RL gradient's and near-orthogonal to it - the clone was the policy and
-  RL was the noise.
-* L-18: the C head is forced to category 0 (additive -1e9 mask applied
-  before sampling AND before entropy) unless cfg.mind_allow_c; a masked
-  head contributes ~zero entropy and ~zero gradient.
-* L-30: per-head entropies are instruments in their own columns. act()
-  and train_step() both report all five heads every call, so a collapsed
-  or frozen head is visible the tick it happens.
-
-The slow critic (polyak, cfg.ac_slow_rate) regularizes the online
-critic's twohot distribution - value stability without target-network
-staleness. The return normalizer's percentiles persist as state_dict
-buffers because continual learning must not reset its own normalizer
-(a reset would re-amplify whatever the first post-resume batch says).
+The factored actor optimizes lambda-returns with normalized advantages,
+per-head exploration safeguards, optional teacher cloning, and an
+imagination-only RND bonus. A slow critic and persistent return statistics
+stabilize continual learning.
 """
 
 from __future__ import annotations

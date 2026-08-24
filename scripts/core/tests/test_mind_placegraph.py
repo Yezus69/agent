@@ -1,6 +1,5 @@
-"""GOLDEN — mind.placegraph: the persistent place memory the policy
-consults at act time (owner directive 2026-08-18, NORTHSTAR open item #1),
-rebuilt 2026-08-22 under L-79: place identity is VISUAL.
+"""GOLDEN — mind.placegraph: the persistent visual place memory the policy
+consults at act time.
 
 The load-bearing properties: keys are (scene..., place_id) minted by
 tolerant leader clustering of pooled view vectors (L-1/L-52: a jittered

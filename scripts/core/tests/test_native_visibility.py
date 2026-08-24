@@ -67,12 +67,12 @@ def test_native_launcher_prepends_without_changing_executable() -> None:
         Path("/tmp/instance"), executable=Path("/native/sm64"),
         launcher=Path("/native/sm64-darwin-noaslr"))
     assert process._launch_command() == [
-        "/native/sm64-darwin-noaslr",
-        "/native/sm64",
+        str(Path("/native/sm64-darwin-noaslr")),
+        str(Path("/native/sm64")),
     ]
     direct = Sm64Process(
         Path("/tmp/instance"), executable=Path("/native/sm64"))
-    assert direct._launch_command() == ["/native/sm64"]
+    assert direct._launch_command() == [str(Path("/native/sm64"))]
     print("PASS launcher prepend is optional and preserves direct launches")
 
 
@@ -139,7 +139,6 @@ def test_only_selected_instance_is_visible_across_restarts() -> None:
     factory.launcher = Path("/native/sm64-darwin-noaslr")
     factory.launcher_sha256 = "a" * 64
     factory.connect_timeout_seconds = 10.0
-    factory.sealed_environment_seeds_by_instance = None
     factory.visible_instance_id = 0
     with patch.object(factories, "Sm64Process", side_effect=fake_process):
         factory(0, 0, Path("/tmp/e0-g0"), uuid4())
@@ -152,6 +151,10 @@ def test_only_selected_instance_is_visible_across_restarts() -> None:
     )
     assert all(kwargs["strict_pixels"] for _path, kwargs in captured)
     assert all(kwargs["fast"] for _path, kwargs in captured)
+    assert all(
+        kwargs["allowed_commands"] == frozenset({"ACTFRAME", "SAVEB", "LOADB"})
+        for _path, kwargs in captured
+    )
     print("PASS only instance 0 is configured visible across restarts")
 
 

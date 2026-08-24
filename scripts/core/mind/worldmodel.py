@@ -1,102 +1,13 @@
-"""The learned world model (RSSM): latent dynamics, reward, continuation.
+"""Goal-conditioned latent dynamics used to learn and imagine consequences.
 
-The 2026-08-18 audit's mandate: the agent must learn action ->
-consequence -> changed choice, which requires a model that can be asked
-about consequences it has never executed. This is DreamerV3's recipe
-(Hafner et al. 2023), kept because each part answers a failure this
-program has already paid for:
-
-  * SYMLOG TWO-HOT reward codec -- the economy spans -5 (death) to +50
-    (star) with dense terms at 0.002; a raw-scale regression head either
-    ignores the small currencies or explodes on the large ones. Two-hot
-    over symlog-spaced bins represents both without per-game tuning, and
-    the codec is exported (TwoHot, symlog_t, symexp_t) so the critic
-    speaks the same scale as the reward head.
-  * CATEGORICAL latents with UNIMIX 1% -- a softmax allowed to reach
-    zero probability makes the KL unbounded and sampling brittle; the 1%
-    uniform mix bounds both (straight-through keeps the sample crisp).
-  * FREE BITS + KL BALANCE -- without a floor the posterior collapses
-    into the prior early and the model stops reading its observations;
-    without the dyn/rep split the prior chases a moving posterior.
-  * ACTION-CONDITIONED OUTCOME HEADS (L-62, 2026-08-21) -- reward and
-    continuation are predicted from (latent_t, action_t) and trained
-    against step t+1's outcome. Two diseases die at once. (a) THE LABEL
-    LEAK: the observation vector carries the reward that just arrived,
-    so a head reading feats_t and predicting reward_t was reading its
-    own training label off an input channel (measured at HEAD 96fc95c:
-    exact identity on 100% of 155,508 stored rows, and ~90% of the
-    model's death signal rode on two scalars that do not exist in
-    imagination). (b) PLAN-TIME AVAILABILITY: the actor must ask "what
-    does THIS action cost me", and the only features that exist at plan
-    time are the current latent and the candidate action.
-  * VEC RECONSTRUCTION (L-56, in force) -- the posterior drops what
-    recon does not price. The 65-dim self-knowledge block (executed
-    action, reward, events, goal meta, place memory) measured 0.02-0.16
-    linear-probe separability in the latent against 0.64-0.88 in the
-    encoder embedding: the policy could not see anything the agent knew
-    about itself. It is now a reconstruction TARGET, so KL cannot
-    discard it for free.
-  * L-75: THE BONUS IS A RATIO TO THE RUNNING MEAN, NOT A Z-SCORE. The
-    first cut centered the RND error on its own EMA and clamped below at
-    zero -- and a predictor that is LEARNING has a monotonically falling
-    error, so a trailing mean sits permanently ABOVE the live value and
-    the clamp annihilated the whole channel. Measured: running mean
-    0.260 against a live error of 0.145, novelty exactly 0.0000 on
-    100% of transitions, real and imagined alike. A bonus normalized
-    against a lagging baseline of itself is not small, it is zero.
-    err / mean is dimensionless, strictly positive, ~1 on ordinary
-    transitions (a constant offset cancels in a centered advantage) and
-    large exactly where the agent is surprised.
-  * RND NOVELTY, NOT ENSEMBLE DISAGREEMENT (L-66) -- four MLPs trained
-    on identical inputs, identical targets and identical loss are
-    ALEATORIC by construction; measured disagreement 4.4e-05 against a
-    0.002 step cost (1:455), with a 4-head hard ceiling of 0.0234. RND's
-    target network is frozen and random, so its error is EPISTEMIC by
-    construction and falls only where the agent has actually been. The
-    bonus is normalized by its own running statistics and lives ONLY
-    inside imagine() (L-25/L-49: never a farmable env currency).
-  * LAYER NORM EVERYWHERE (conv stacks, MLP trunks, the recurrent
-    output) -- DreamerV3 attributes its cross-domain robustness to
-    exactly this, and none of it was present here.
-  * L-76 WAS REFUTED BY ITS OWN RUN, AND THE ATTEMPT IS THE LESSON.
-    Masking the continuation loss to unbiased rows -- to keep the
-    reservoir's covariate shift off the discount -- made calibration
-    WORSE at every reservoir size above 8. Measured as the fraction of
-    a perfectly-calibrated horizon achieved, controlling for each run's
-    own true terminal rate: run7 (prior-shift calibration) ~100 / 99 /
-    94 / 85% across prot bands 1-8 / 9-16 / 17-24 / 25-33, run8
-    (masking) ~99 / 83 / 73 / 49%. Removing the reservoir's terminal
-    examples removed the only REPEATED examples of what an
-    episode-ending state looks like, and the head lost state-conditional
-    structure faster than it gained calibration: a measurable bias
-    traded for an unmeasurable variance. The masking is reverted. The
-    open cure is IMPORTANCE WEIGHTING -- keep the reservoir rows and
-    weight each by its true-to-sampled frequency ratio, which corrects
-    the shift AND retains the examples -- and it is deliberately NOT
-    implemented blind, because this channel has now failed live twice.
-  * A WEIGHTED HEAD IS A MISCALIBRATED HEAD, AND cont IS THE DISCOUNT
-    (L-72). L-55 upweights terminal rows 10x so the rare event is worth
-    fitting -- correct for LEARNING, and exactly wrong for USE: weighted
-    logistic regression minimizes at odds_trained = odds_true / w, so a
-    10x weight shortens the agent's planning horizon by ~10x on the
-    death probability. cont is not an ordinary head; it IS the discount
-    (gamma * cont). The weighting stays and the LOGIT IS CORRECTED BY
-    log(w) wherever the probability is consumed (`cont_prob`, and so
-    imagine()); the raw logits remain the training signal, so the
-    separation a probe measures is untouched.
-  * PER-STEP WEIGHTS -- L-42: telemetry-invalid or settle steps arrive
-    with weight 0 and are masked out of every loss term, never trained
-    on; the golden test proves a weight-0 step's reward cannot move the
-    loss.
-
-The goal image enters the encoder channelwise beside the observation
-(rl.ring2's insight: a new objective is a new PICTURE, not new code), so
-the latent -- and therefore imagination -- is goal-conditioned for free.
+The RSSM encodes pixels and agent state, predicts action-conditioned reward and
+continuation, reconstructs observations, and rolls forward categorical latent
+states. Symlog two-hot heads handle the reward scale, while RND supplies an
+imagination-only novelty signal.
 """
 
 from __future__ import annotations
 
-import math
 
 import torch
 import torch.nn.functional as F

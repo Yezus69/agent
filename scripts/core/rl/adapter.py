@@ -1,20 +1,4 @@
-"""The per-game adapter contract (architecture v3 §6).
-
-This module is GAME-AGNOSTIC. It says what a game must declare; it says
-nothing about any particular game. One adapter per game lives in
-`rl/games/<game>.py` and is, by design, mostly declarations:
-
-  * state channels  -- a continuous vector the generic reward primitives
-                       measure distances in (position, velocity, ...);
-  * progress counters -- monotone game counters (stars, keys);
-  * terminal events -- alive / scene identity, from which the generic
-                       engine derives death, level exit, level entry;
-  * a reset script  -- power-on to standing-in-world, which is plumbing
-                       (v3 §4), not agent competence.
-
-The second-game smoke (M5) is the test of this boundary: a new game must
-need a new `rl/games/*.py` and nothing else.
-"""
+"""Define portable game state plus per-game projection and reset contracts."""
 
 from __future__ import annotations
 
@@ -26,28 +10,11 @@ from rl.ring2 import Ring2Sample
 
 @dataclass(frozen=True, slots=True, eq=False)
 class GameState:
-    """The generic projection of one telemetry sample, plus the VIEW.
+    """Portable state plus optional pixel-derived view vector.
 
-    Everything downstream of an adapter -- reward, ring minting, goal
-    machinery -- speaks only this type. Nothing in it names a game.
-
-    THE PORTABILITY SPLIT (L-79, 2026-08-22). Two state vectors ride
-    here and they are not interchangeable:
-
-      * `position` is TELEMETRY: privileged coordinates the current
-        game's harness happens to expose. It is RECORD AND HARNESS
-        material only (reset scripts, engineering probes, eval
-        cross-checks, logs). No reward the learner optimizes, no
-        observation the policy sees, no curriculum decision may measure
-        with it — the next game will not supply it.
-      * `view` is the PIXEL STATE (rl.view.view_vec of the observation
-        frame), attached by the act path — a fixed function of the one
-        thing every game gives you, the screen. It is the vector the
-        goal/ring/graph machinery measures with.
-
-    `view` is None until the act path attaches it; consumers that
-    measure must treat a viewless state as unmeasurable, never fall
-    back to `position`.
+    ``position`` is diagnostic telemetry and never a learner input or reward
+    distance. Goals, memory, and curriculum measure ``view`` instead. A
+    viewless state is unmeasurable; consumers must not fall back to position.
     """
 
     valid: bool

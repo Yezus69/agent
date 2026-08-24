@@ -1,29 +1,9 @@
-"""The ONE act path. Practice and evaluation call exactly this code.
+"""The single action path shared by training and evaluation.
 
-The audit's deepest finding was a train/eval contract violation: the
-teacher saw mission text, plans, retries and memory; the student saw
-pixels and a coarse command; evaluation ran the student alone. Here the
-whole agent — world model, actor, reward sense, goal, place memory —
-acts through one object, so nothing available in practice can silently
-vanish at fresh boot. Anything MindAgent.act reads, it reads in both.
-
-Per decision:
-  1. project telemetry through the adapter (GameState),
-  2. score the transition with the agent's OWN RewardEngine (reward is
-     the agent-environment interface; the same engine runs at eval, so
-     the reward input in the observation is honest),
-  3. update the place graph and retrieve memory features,
-  4. rotate the goal through the Director (reached / hold expired),
-  5. build the contract observation (pixels, goal image, vec),
-  6. advance the recurrent belief (RSSM posterior) and sample actions,
-  7. measure the world model's NOVELTY (normalized RND error) on the
-     taken action and bank it into the place graph at the next step (the
-     map remembers where the model is surprised — frontier food).
-
-The trainer manages legs (savestate restores) itself (`managed=True`);
-the evaluator runs unmanaged: when the environment ends an episode
-(death, first scene entry, star), the agent re-begins bookkeeping in
-place — the world went on, and so does it.
+Each decision scores the last transition, updates place memory and the current
+goal, builds the policy observation, advances the world-model belief, and
+samples an action. Training may manage savestate legs around this path;
+evaluation calls the same path from fresh boots.
 """
 
 from __future__ import annotations
@@ -69,7 +49,6 @@ class StepRecord:
     truncated: bool
     reason: str
     components: dict
-    position: tuple               # telemetry, RECORD ONLY (L-79)
     scene: tuple
     place_key: tuple | None = None  # the graph's visual place identity
     state: GameState = field(repr=False, default=None)
@@ -147,7 +126,7 @@ class MindAgent:
             goal_ref, goal = self.director.choose_goal(env, state)
         self.goal_ref[env], self.goal[env] = goal_ref, goal
         self.goal_ticks[env] = 0
-        self.engines[env].begin(state, target=None, goal=goal)
+        self.engines[env].begin(state, goal=goal)
         self._prev_state[env] = state
         self._prev_action[env] = None
         self._is_first[env] = True
@@ -222,9 +201,7 @@ class MindAgent:
         goal_image = (self.director.bank.image(self.goal_ref[env])
                       if goal is not None and self.director is not None
                       else self._zero_goal)
-        meta = goal_meta(goal is not None,
-                         goal.source if goal is not None else "",
-                         self.goal_ticks[env])
+        meta = goal_meta(goal is not None, self.goal_ticks[env])
 
         # 4. the contract observation
         vec = build_vec(self._prev_action[env], step.reward, events, meta,
@@ -332,7 +309,7 @@ class MindAgent:
                        - components.get("goal_carry", 0.0)),
             terminated=bool(step.terminated), truncated=bool(step.truncated),
             reason=step.reason, components=dict(components),
-            position=tuple(state.position), scene=tuple(state.scene),
+            scene=tuple(state.scene),
             place_key=place_key, state=state)
         self._prev_action[env] = idx
         self._prev_state[env] = state

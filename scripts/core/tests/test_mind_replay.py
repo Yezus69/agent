@@ -35,8 +35,7 @@ from mind.replay import (  # noqa: E402
 SIZE = 8
 VDIM = 6
 _FIELDS = ("pixels", "goal_ref", "vec", "action", "reward", "base",
-           "terminated", "truncated", "is_first", "position", "scene",
-           "source")
+           "terminated", "truncated", "is_first", "scene", "source")
 
 
 def _row(a: int, e: int = 0, scene=(16, 1), is_first: bool = False,
@@ -53,7 +52,6 @@ def _row(a: int, e: int = 0, scene=(16, 1), is_first: bool = False,
         terminated=terminated,
         truncated=False,
         is_first=is_first,
-        position=np.array([a, -a, 2.0 * a], dtype=np.float32),
         scene=np.array(scene, dtype=np.int32),
         source=(a % 5) + 1,
     )
@@ -249,7 +247,7 @@ def test_flush_load_roundtrip_exact() -> None:
         rep.flush()                                  # shard 1: abs 6..10
         manifest = json.loads((out / "replay" / "manifest.json")
                               .read_text(encoding="ascii"))
-        assert manifest["schema"] == 1
+        assert manifest["schema"] == 2
         assert manifest["cursors"] == [11, 4]
         assert (out / "replay" / "env0-000000.npz").exists()
         assert (out / "replay" / "env0-000001.npz").exists()
@@ -277,6 +275,38 @@ def test_flush_load_roundtrip_exact() -> None:
         empty = SequenceReplay(2, 16, SIZE, VDIM, out_dir=out / "nowhere")
         assert not empty.load()
     print("PASS flush/load roundtrip exact incl. wraparound and reservoir")
+
+
+def test_schema_one_replay_remains_readable() -> None:
+    """Schema 1 carried an extra position column; readers ignore it."""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        rep = SequenceReplay(1, 16, SIZE, VDIM, out_dir=out)
+        for a in range(4):
+            rep.add(0, **_row(a, is_first=(a == 0)))
+        rep.flush()
+
+        rdir = out / "replay"
+        shard = rdir / "env0-000000.npz"
+        with np.load(shard) as saved:
+            arrays = {name: saved[name] for name in saved.files}
+        arrays["position"] = np.zeros((4, 3), dtype=np.float32)
+        np.savez_compressed(shard, **arrays)
+        manifest_path = rdir / "manifest.json"
+        manifest = json.loads(manifest_path.read_text(encoding="ascii"))
+        manifest["schema"] = 1
+        manifest_path.write_text(json.dumps(manifest), encoding="ascii")
+
+        fresh = SequenceReplay(1, 16, SIZE, VDIM, out_dir=out)
+        assert fresh.load()
+        for name in _FIELDS:
+            assert np.array_equal(getattr(rep, name), getattr(fresh, name))
+
+        state = rep.state()
+        state["schema"] = 1
+        fresh.restore(state)
+    print("PASS schema-1 replay and checkpoint state remain readable")
 
 
 def test_deterministic_sampling_under_seeded_rng() -> None:
@@ -334,6 +364,7 @@ if __name__ == "__main__":
     test_protected_draw_ramps_with_distinct_windows()
     test_event_kind_inference()
     test_flush_load_roundtrip_exact()
+    test_schema_one_replay_remains_readable()
     test_deterministic_sampling_under_seeded_rng()
     test_state_restore_counters()
     print("ALL PASS mind replay")

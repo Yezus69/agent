@@ -22,8 +22,8 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
 
 import numpy as np                                    # noqa: E402
 
+from mind.config import MindConfig                    # noqa: E402
 from mind.mockworld import MockFleet, NEUTRAL         # noqa: E402
-from rl.config import Config                          # noqa: E402
 from rl.view import (PlaceIndex, VIEW_DIM, as_deck,   # noqa: E402
                      deck_distance, deck_extend, view_distance, view_vec)
 from sm64rl.env.actions import (FactoredAction,       # noqa: E402
@@ -81,7 +81,7 @@ def test_distance_regimes_on_the_mock_pipeline() -> None:
     assert view_distance(va, vb) == 0.0, "identical states must read 0"
 
     consec = np.linalg.norm(np.diff(views, axis=0), axis=1)
-    cfg = Config()
+    cfg = MindConfig()
     assert float(np.median(consec)) < 0.5 * cfg.place_tau, (
         "a single sprint step must not mint a new place")
     gap = max(1, int(400.0 / per_tick))

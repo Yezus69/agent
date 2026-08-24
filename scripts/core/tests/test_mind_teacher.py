@@ -27,7 +27,7 @@ from mind.config import MindConfig                        # noqa: E402
 from mind.teacher import (Teacher, drive_view, go_stick,  # noqa: E402
                           parse_drive)
 
-PROMPTS = REPO / "scripts" / "core" / "ge" / "prompts" / "sm64-agent.json"
+PROMPTS = REPO / "scripts" / "core" / "mind" / "prompts" / "sm64-agent.json"
 
 
 class FakeSession:
@@ -38,10 +38,14 @@ class FakeSession:
         self.sent = []
         self.messages = ["seeded"]
         self.approx_tokens = 100
+        self.budget = 6500
         self.resets = 0
 
     def reset(self, lessons=""):
         self.resets += 1
+
+    def over_budget(self):
+        return self.approx_tokens >= self.budget
 
     def send(self, image, text, max_tokens=48):
         self.sent.append((np.asarray(image).shape, text))

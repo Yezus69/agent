@@ -1,19 +1,7 @@
-"""THE MISSION AS AGENT STATE: Gemma's plan becomes a grounded structure.
+"""A persistent plan grounded in places the agent has actually reached.
 
-The owner's directive (2026-08-18 evening): fusing the reasoner and the
-learner is not motor mimicry — the reasoner's PLAN must become something
-the agent OWNS: parsed steps, each accumulating bindings to real places
-as the agent's own grounded arrivals confirm them, a current step that
-survives legs and checkpoints, and a director that AIMS at it (leg
-starts concentrated near the step's places — L-43: concentration beats
-coverage at a known wall — and goals preferred from its bindings).
-
-Nothing here is hand-typed game knowledge (L-39): the steps come from
-the driver model's own self-briefing, the bindings come from arrivals
-the agent actually lived, and step progress comes from the driver's own
-STEP reports — advisory structure, always vetoed by the environment
-(a step is never 'done' by words alone; scene entries and stars are the
-only hard confirmations, and they are recorded beside the claims).
+Driver-authored steps become agent state; observations bind those steps to
+visual places, while environment events provide hard progress evidence.
 """
 
 from __future__ import annotations

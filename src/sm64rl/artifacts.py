@@ -1,4 +1,4 @@
-"""Validated native artifact selection from the build capability manifest."""
+"""Load and verify native SM64 binaries from the build manifest."""
 
 from __future__ import annotations
 

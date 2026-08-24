@@ -5,15 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sm64rl"
 version = "0.6.0"
-description = "Pixel-only Super Mario 64 learning agent: native transport + core fast learner."
+description = "Visual-world learning agent with native SM64 transport and a compact core learner."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "Pillow>=12.2",
     "torch>=2.6",
-    "transformers>=4.48",
-    "safetensors>=0.4",
 ]
 
 [project.optional-dependencies]

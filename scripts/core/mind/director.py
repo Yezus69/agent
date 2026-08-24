@@ -1,41 +1,8 @@
-"""The Director: what each leg practises -- its start, its goal, its bank.
+"""Choose what each training leg starts from and tries to reach.
 
-Nothing here pays reward and nothing here knows a game (L-25: the
-director adds no dense term; it only decides which of the already-priced
-currencies an episode chases). Its three decisions, and the law or
-measurement behind each:
-
-  * LEG STARTS. A leg begins from the boot anchor with probability
-    `spawn_start_fraction` (L-54: the bar measures fresh boots, so
-    practice must keep visiting that distribution), else from a ring
-    savestate. The ring draw weights every entry by 1/sqrt(entries
-    sharing its scene) (L-6), with a 25% recency stratum over the newest
-    8 entries, and CONCENTRATES 3:1 on entries whose views sit near the
-    current mission step's bound places (L-43) — nearness judged in VIEW
-    space (L-79: coordinates are gone from every curriculum decision).
-
-  * GOALS. Candidates are banked goals whose VIEWS stand near the place
-    graph's frontier nodes' leader views -- the map proposes WHERE, the
-    bank supplies the PICTURE, and the policy is only ever shown the
-    picture (rl.goals). A VLM label enters the score solely as an
-    annotation bonus whose weight is EARNED, (reached+1)/(assigned+2)
-    over the 'annotated' pseudo-source (L-7: the reasoner binds names
-    and never ranks). A goal that stalls for `goal_hold_ticks` rotates
-    out and is ledgered as a miss.
-
-  * BANKING. RingMinter and GoalMinter own WHEN a state is worth
-    keeping; the director only plumbs them: consider -> the trainer does
-    the SAVEB -> `filed_savestate` wraps the bytes in a RingEntry. In
-    eval mode every write path is inert (the sealed fresh-boot protocol
-    forbids curriculum writes) and `choose_goal` alone still answers.
-
-GoalBank REFS are stable for as long as a goal is banked and are
-RETIRED (never reused) on eviction (L-59, structural since 2026-08-21),
-so a stored ref either names the picture it always named or resolves to
-None. Annotations are keyed by REF for the same reason (2026-08-22: the
-old identity key was a 0.1-rounded telemetry position — a coordinate,
-and not even a unique one; the ref is the identity the bank already
-guarantees, and an annotation rightly dies with its goal's eviction).
+The director selects starts and visual goals from learned banks and place
+memory, records outcomes, and coordinates banking. It defines neither reward
+nor game-specific routes, and its write paths are disabled during evaluation.
 """
 
 from __future__ import annotations
@@ -221,7 +188,7 @@ class Director:
             node_view = node.get("view")
             if node_view is None:
                 continue
-            nearest, nearest_d, nearest_goal = -1, float("inf"), None
+            nearest, nearest_d = -1, float("inf")
             for ref, goal in banked:
                 if tuple(goal.scene) != scene:
                     continue
@@ -229,7 +196,7 @@ class Director:
                     continue
                 gap = view_distance(goal.view, node_view)
                 if gap < nearest_d:
-                    nearest, nearest_d, nearest_goal = ref, gap, goal
+                    nearest, nearest_d = ref, gap
             if nearest < 0 or nearest_d > pair_tau:
                 continue
             score = float(node["score"]) \

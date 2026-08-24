@@ -1,24 +1,8 @@
-"""The BOUNDED reasoner: a VLM that names what it sees, nothing more.
+"""Bounded VLM perception that attaches names to visible concepts.
 
-L-7 priced this boundary: yes/no concept binds against a frame are
-reliable (~0.9) while rankings are at chance, so the VLM here answers
-exactly one kind of question -- "is {concept} clearly visible?" -- and
-its YES answers flow out as LABELS (to graph.annotate and the
-director's annotation table, wired by the trainer through on_labels).
-It never ranks candidates, never chooses actions, never verifies
-memory. Whether a label acquires value is decided downstream by the
-director's outcome ledger (audit item 8), never here.
-
-BOUNDED means the control loop cannot feel it: binds run on a daemon
-thread behind a bounded queue (maxsize 8), submissions are rate-limited
-per env on an injected monotonic clock, timeouts and unparseable
-replies are swallowed and counted, and without a binder the Annotator
-is fully inert -- when the VLM server is down the only observable
-difference is a counter. report() is that counter column (L-30:
-instruments live in their own columns; a frozen number is a bug).
-
-Game knowledge lives in mind/prompts/sm64.json (a concept list), not in
-code: these are perception binds, not routes (L-39-adjacent).
+A background worker asks only whether configured concepts are present and
+emits successful labels for learned memory. Rate limits, a bounded queue, and
+failure swallowing keep the control loop independent of the VLM service.
 """
 
 from __future__ import annotations
@@ -66,9 +50,8 @@ class RealBinder:
 
     Duck type (what Annotator requires of any binder):
         bind(frame_u8, concept: str) -> True | False | None
-    where None means error/timeout/unparseable. vlm.py imports torch at
-    module scope, so it is imported HERE, lazily -- tests and the
-    trainer's inert path never touch it.
+    where None means error, timeout, or an unparseable answer. The
+    transport is imported lazily so the trainer's inert path stays inert.
     """
 
     PROMPT = ("Look at this game frame. Answer with exactly YES or NO: "
@@ -83,11 +66,7 @@ class RealBinder:
     def bind(self, frame_u8: np.ndarray, concept: str) -> bool | None:
         prompt = self.PROMPT.format(concept=concept)
         try:
-            # nonce salt + no_cache: live binds must never hit the disk
-            # cache (identical requests were cache hits, Sol defect 9)
-            reply = self._vlm._generate(
-                [frame_u8], prompt, 6,
-                salt=f"bind-{time.time_ns()}", no_cache=True)
+            reply = self._vlm.generate([frame_u8], prompt, 6)
         except Exception:
             return None
         return parse_bind_reply(reply)

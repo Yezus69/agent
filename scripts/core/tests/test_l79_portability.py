@@ -92,7 +92,7 @@ def _run_signals(frames, positions, goal_frame) -> dict:
                 source="novelty")
     graph.begin_episode(0)
     state0 = _state(positions[0], scene, frames[0])
-    engine.begin(state0, target=None, goal=goal)
+    engine.begin(state0, goal=goal)
     rewards, components, features, keys = [], [], [], []
     mint_decisions = []
     prev = state0

@@ -17,21 +17,20 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
+from mind.config import MindConfig  # noqa: E402
 from rl.adapter import GameState, load_adapter  # noqa: E402
-from rl.config import Config  # noqa: E402
-from rl.games.sm64 import (  # noqa: E402
-    FIRST_PLAYABLE_LEVEL, LEVEL_CASTLE_GROUNDS, LEVEL_TITLE, Sm64Adapter,
-    random_action)
+from rl.games.sm64 import FIRST_PLAYABLE_LEVEL, Sm64Adapter  # noqa: E402
 from rl.ring2 import Ring2Sample  # noqa: E402
 from sm64rl.env.actions import FactoredAction  # noqa: E402
 
 ADAPTER = Sm64Adapter()
+TITLE = 1
+CASTLE_GROUNDS = 16
 
 
-def sample(level=LEVEL_TITLE, area=1, x=0.0, y=0.0, z=0.0, stars=0,
+def sample(level=TITLE, area=1, x=0.0, y=0.0, z=0.0, stars=0,
            death=False, paused=False) -> Ring2Sample:
-    return Ring2Sample(True, 0, level, area, stars, x, y, z, paused, death,
-                       False)
+    return Ring2Sample(True, level, area, stars, x, y, z, paused, death)
 
 
 def title() -> GameState:
@@ -39,7 +38,7 @@ def title() -> GameState:
 
 
 def world(**kwargs) -> GameState:
-    return ADAPTER.read(sample(level=LEVEL_CASTLE_GROUNDS, **kwargs))
+    return ADAPTER.read(sample(level=CASTLE_GROUNDS, **kwargs))
 
 
 def test_adapter_declarations() -> None:
@@ -53,7 +52,7 @@ def test_adapter_declarations() -> None:
     state = world(x=-1328.0, y=260.0, z=4664.0, stars=2)
     assert state.position == (-1328.0, 260.0, 4664.0)
     assert state.counters == (2,)
-    assert state.scene == (LEVEL_CASTLE_GROUNDS, 1)
+    assert state.scene == (CASTLE_GROUNDS, 1)
     assert state.in_world and state.alive and not state.frozen
     assert not title().in_world
     assert not ADAPTER.read(sample(level=FIRST_PLAYABLE_LEVEL - 1)).in_world
@@ -61,14 +60,12 @@ def test_adapter_declarations() -> None:
     assert not ADAPTER.read(Ring2Sample.missing()).valid
     assert not world(death=True).alive
     assert world(paused=True).frozen
-    assert Sm64Adapter.scene_name((LEVEL_CASTLE_GROUNDS, 1)) == "castle_grounds"
-    assert Sm64Adapter.scene_name((LEVEL_TITLE, 1)) == "title"
 
 
-def config(**kwargs) -> Config:
-    return Config(reset_menu_budget_ticks=20, reset_prologue_ticks=10,
-                  reset_settle_ticks=4, reset_post_ticks=3,
-                  reset_max_ticks=200, **kwargs)
+def config(**kwargs) -> MindConfig:
+    return MindConfig(reset_menu_budget_ticks=20, reset_prologue_ticks=10,
+                      reset_settle_ticks=4, reset_post_ticks=3,
+                      reset_max_ticks=200, **kwargs)
 
 
 def test_reaches_the_world_and_dwells() -> None:
@@ -138,19 +135,6 @@ def test_reset_is_reusable() -> None:
     assert script.failed
     script.reset()
     assert not script.failed and not script.done and script.ticks == 0
-
-
-def test_random_action_covers_the_space() -> None:
-    import numpy as np
-
-    rng = np.random.default_rng(0)
-    sticks, cs = set(), set()
-    for _ in range(500):
-        action = random_action(rng)
-        row = action.as_dict()
-        sticks.add(row["stick"])
-        cs.add(row["C"])
-    assert len(sticks) == 25 and len(cs) == 5
 
 
 if __name__ == "__main__":

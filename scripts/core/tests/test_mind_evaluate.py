@@ -121,10 +121,10 @@ class FakeFleet:
 
     def _sample(self, env):
         return Ring2Sample(
-            valid=True, native_frame=self.t, level_id=env["scene"][0],
+            valid=True, level_id=env["scene"][0],
             area_id=env["scene"][1], star_count=env["stars"],
             x=env["x"], y=0.0, z=0.0, is_paused=False,
-            is_death_anim=env["dead"], game_complete=False)
+            is_death_anim=env["dead"])
 
     def _advance(self, i, env):
         k = env["k"]

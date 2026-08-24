@@ -1,38 +1,7 @@
-"""Practice rings and goals, both minted from the agent's own play.
+"""Mint practice starts and visual goals from places the agent reaches.
 
-Architecture v3 §7, rebuilt under L-79 (2026-08-22). A ring is a bag of
-savestates the agent itself reached; a goal is a place it can be SENT.
-Neither is ever hand-typed -- rule 3 -- and every entry records the
-provenance that made it eligible, so a run's curriculum is auditable
-back to experience.
-
-WHAT CHANGED AND WHY. The minting triggers used to be computed on
-telemetry coordinates: floor(position/cell) novelty cells, an
-episode-origin displacement ratchet, and a closest-approach ratchet in
-world units. The next game will not supply coordinates (L-79), so:
-
-  * NOVELTY now keys on the PLACE identity the caller supplies — the
-    place graph's tolerant view cluster ((scene..., place_id),
-    rl.view.PlaceIndex; L-52: every place-recall is tolerant). The
-    trigger is the same "first sighting mints"; only the key changed.
-  * NEW SCENE is unchanged — a scene id is an event the screen also
-    announces (the fade), carried by the harness as scaffolding.
-  * The APPROACH and DISPLACEMENT ratchets are RETIRED, not ported:
-    both ranked states by coordinate distance, and their view-space
-    translation would rank by pose (L-2) — a camera turn would beat a
-    stride. When the reachability metric (rl.reach) has measured live
-    behavior behind it, a temporal-distance approach ratchet can be
-    rebuilt on it; nothing new may be built on coordinates meanwhile.
-
-Savestate payloads are large (~6.6 MB each on SM64), so rings are small
-and rate-limited, and they persist to runs/ between sessions -- practice
-that compounds is the whole point of the layer.
-
-Goals cost an image instead of a savestate, so the GoalMinter's bound is
-GEOMETRIC in VIEW space, not temporal: a new goal must sit at least
-`min_separation_tau` of view distance from every goal already banked in
-the same scene, which caps the queue at the number of visually
-separated places the agent has actually stood in.
+Savestate rings preserve reusable starts; goal banks preserve distinct views.
+Both stay bounded and retain their provenance.
 """
 
 from __future__ import annotations

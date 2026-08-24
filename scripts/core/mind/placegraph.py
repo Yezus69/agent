@@ -1,47 +1,9 @@
-"""Persistent place memory: the agent's hippocampus, not its eyes.
+"""Persistent visual place graph consulted by the policy at act time.
 
-The owner's 2026-08-18 directive: the policy consults the map AT ACT
-TIME. This module is that map, rebuilt 2026-08-22 under L-79: the keys
-used to be telemetry voxels (floor(position/200)), and telemetry
-position is a number the next game will not supply. Place identity is
-now VISUAL — (scene..., place_id), where place_id is a tolerant leader
-cluster over pooled-gray view vectors (rl.view.PlaceIndex), the ge/
-line's proven currency (L-1: exact hashes die under a free camera,
-tolerant clustering works; L-52: every place-recall is tolerant).
-
-Only SUMMARIES leave through `features()` — 16 floats, the VEC_MEMORY
-block of mind.obs. What changed inside them:
-  * the voxel-neighbor "unexplored fraction" is now graph-degree
-    frontier-ness (a place whose departures keep minting new places is
-    the frontier; L-3's currency, measured on the graph itself);
-  * the egocentric world-frame frontier direction is gone (it was a
-    compass in a frame the screen-relative controls do not share —
-    L-71's argument, finished); in its slots ride HOP PROXIMITIES to
-    the nearest hazard, portal and frontier node — topological facts
-    the graph actually knows, valid in any game;
-  * COMMITMENT and SPEED (L-57: the very quantities the actor cannot
-    produce by itself) are now measured in VIEW FLOW — the magnitude
-    and directional consistency of frame-to-frame view change — instead
-    of telemetry deltas.
-
-Laws still shaping every choice below:
-  * L-2 -- one view is a pose, not a place; the tolerant cluster is the
-    deck that absorbs nearby poses, and scene ids partition the index.
-  * L-6 -- scarcity is signal: the frontier score pays
-    1/sqrt(scene entries).
-  * L-7 -- the VLM binds names and nothing else: `annotate` stores
-    bounded labels; nothing here ranks by them or acts on them.
-  * L-42 -- a view JUMP (death tint, scene fade, restore) is a
-    teleport, not locomotion: it breaks the edge stream and never
-    steers the flow EMA.
-
-Per-env stream state (previous node, flow EMA, episode visit set,
-recent-key window) is transient by design: it describes a LEG, not the
-world, so `begin_episode` clears it and `save`/`load` ignore it. The
-graph itself — nodes, edges, annotations, scene tallies, the place
-index — is continual-learning state and roundtrips exactly.
-
-Pure numpy + stdlib. No torch, no game names, no coordinates.
+Places are tolerant clusters of pooled frame vectors, partitioned by scene.
+Nodes retain visits, transitions, hazards, portals, and bounded annotations;
+``features`` exposes 16 topological and view-flow summaries. Per-leg stream
+state is transient, while the graph and place index persist in checkpoints.
 """
 
 from __future__ import annotations

@@ -1,21 +1,8 @@
-"""The ONE boundary to the native pool. Nothing else imports sm64rl.env.
+"""The Mind stack's only boundary to native SM64 environments.
 
-The trainer and evaluator speak this duck type; mockworld.MockFleet
-implements the same one without an emulator, which is how the whole loop
-is provable in tests (audit item: an environmental event must become a
-reward, a transition, a value update, and a changed choice — without
-booting a console).
-
-Facts this wrapper preserves from the harness (interface digest):
-  * pool.step needs EXACTLY size actions every decision (NEUTRAL for
-    idle slots) — the caller sends FactoredAction, this encodes.
-  * telemetry is sealed: it arrives via callback during step; the Tap
-    latches the newest payload per slot and drain() empties it.
-  * restarted=True means a FRESH CONSOLE (rerun the reset script, drop
-    the leg, zero recurrent state); the caller owns that policy.
-  * SAVEB/LOADB only between steps; any savestate failure halts the
-    fleet permanently (do not retry — surface it).
-  * a fresh pool root per session (L-26); one live fleet per machine.
+It sends one action per instance, pairs frames with latched telemetry, exposes
+savestate capture and restore, and surfaces restarts or transport failures.
+MockFleet implements the same interface for emulator-free tests.
 """
 
 from __future__ import annotations

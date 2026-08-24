@@ -1,49 +1,9 @@
-"""Sealed fresh-boot evaluation: the bar's number, measured honestly.
+"""Measure a trained agent under the sealed fresh-boot protocol.
 
-This module OWNS the evaluation protocol and nothing else: it does not
-build the agent, the fleet, or the adapter (trainer.py's CLI and the
-golden tests do), and it treats the agent as a BLACK BOX -- no learning
-calls, no savestates, no minting, no VLM. What it measures is therefore
-entitlement: what the weights plus the memory the agent carries can do
-from power-on, which is the program's one scoreboard (NORTHSTAR bar;
-the 2026-08-18 audit made fresh-boot the only admissible arena after a
-trained line proved structurally unevaluatable).
-
-Laws priced into this file:
-  * Sealed seeds. A sampled policy is part of the measurement: an
-    unseeded eval cannot be reproduced, so two runs of one checkpoint
-    were two different experiments (audit 2026-08-18). Every env gets
-    np.random.default_rng(seed*331+i); reset scripts get seed*131+i;
-    the caller seeds torch before handing the agent in.
-  * Teleports are not travel (metric v2, audit 2026-08-18). A death
-    respawn, a scene warp, or a console restart moves the avatar
-    without the agent moving it, and the old single-reference
-    displacement paid dying off a cliff better than walking. Here
-    displacement and path length are scored strictly WITHIN alive,
-    same-scene segments, each re-anchored at its own first sample.
-  * Deaths are rising edges. A death animation spans several decisions
-    of alive=False; counting rows instead of edges multiplied every
-    death by its animation length.
-  * L-42: a decision with no frame is masked -- the fleet gets NEUTRAL
-    and the tick is not counted as a play decision.
-  * L-26/L-29: `<out>/STOP` is honored every fleet decision; results
-    are FILES (eval.json, frames, mp4), never pipes.
-  * L-79 (2026-08-22): THE MEASUREMENT IS PART OF THE ARCHITECTURE. A
-    scoreboard built on coordinates cannot score the next game, so the
-    locomotion instrument is now PLACES — distinct tolerant view
-    clusters visited (rl.view, the same identity the place memory
-    keys on; L-52 kinship kept, in the pixel currency). The telemetry
-    displacement numbers still ride in the per-env rows as RECORD
-    cross-checks (L-41: the record may read anything) but no aggregate
-    is built on them.
-
-Per-env flow: reset-script phase (script.act until done; failed =>
-script.reset(); restarted => the whole phase restarts and the metrics
-row notes it), then agent.reset_env + agent.begin_episode at handover,
-then EXACTLY `ticks` play decisions (one agent.act call each), then
-NEUTRAL until the whole fleet is done. A play decision eaten by a
-console restart is dropped, not counted: a fresh console ate its
-outcome, so it was never gameplay.
+Evaluation uses reproducible seeds and the normal action path, but performs no
+learning, savestate restores, or goal minting. It reports gameplay outcomes
+and visual place coverage while treating telemetry-only metrics as diagnostic
+records.
 """
 
 from __future__ import annotations

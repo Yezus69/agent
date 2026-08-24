@@ -1,14 +1,9 @@
-"""Robust process backend for the SM64 RL bridge.
+"""Launch isolated SM64 processes and speak the pipelined bridge protocol.
 
-Improvements over backend.py:
-- startup timeout covers connect + greeting + initial observation, then clears
-- per-instance working directories isolate sm64config.txt / sm64_save_file.bin
-- a process-wide lease enforces one native SM64 instance across Python workers
-- process stdout goes to a log file in the instance dir, not a pipe that can fill
-- pipelined command API (send / recv split) so a vector env can drive many
-  instances concurrently from one thread
-- SAVE/LOAD savestate commands (requires the savestate-enabled bridge build)
+A shared lease protects the native runtime while split send/receive operations
+let the environment pool advance multiple processes concurrently.
 """
+
 from __future__ import annotations
 
 import json

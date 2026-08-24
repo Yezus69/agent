@@ -1,4 +1,4 @@
-"""Pinned V5 factored-action and native-controller contracts."""
+"""Translate the agent's factored action into a native controller state."""
 
 from __future__ import annotations
 
@@ -25,8 +25,6 @@ ACTION_HEAD_CARDINALITIES: Mapping[str, int] = MappingProxyType(
 """Number of selected values exposed by each factored head."""
 
 BERNOULLI_ACTION_HEADS = ("A", "B", "Z", "Start")
-C_HEAD_VALUES = ("none", "L", "R", "U", "D")
-"""Native C-button selection indexed exactly from 0 through 4."""
 
 STICK_DIRECTION_NAMES = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
 """Appendix A6's direction order; north is positive stick Y."""
@@ -35,8 +33,6 @@ STICK_NATIVE_MAGNITUDES = (44, 89, 127)
 """Appendix A6's integer magnitudes for the three radial categories."""
 
 NATIVE_FRAMES_PER_ACTION_DECISION = 3
-ACTION_DECISIONS_PER_SECOND = 10
-ACTION_EMBEDDING_OUTPUT_DIM = 64
 
 A_BUTTON = 0x8000
 B_BUTTON = 0x4000
@@ -155,17 +151,6 @@ def decode_stick_category(value: object) -> StickCategory:
     )
 
 
-def decode_c_category(value: object) -> str:
-    """Return the Appendix A6 semantic name for one C-head category."""
-
-    index = _require_category_index(
-        value,
-        head="C",
-        cardinality=ACTION_HEAD_CARDINALITIES["C"],
-    )
-    return C_HEAD_VALUES[index]
-
-
 def decode_stick_axes(value: object) -> tuple[int, int]:
     """Map one stick category to the pinned native integer axes."""
 
@@ -234,9 +219,8 @@ def validate_factored_action(value: object) -> Mapping[str, object]:
     """Validate one selected factored action in the pinned native ordering.
 
     Stick 0 is neutral; non-neutral values follow ``1 + direction * 3 +
-    magnitude`` with A6's direction and magnitude order. C values index
-    :data:`C_HEAD_VALUES`. The four Bernoulli selections must be actual
-    :class:`bool` values rather than integer stand-ins.
+    magnitude`` with A6's direction and magnitude order. C is an index from
+    0 through 4. The four Bernoulli selections must be actual booleans.
     """
 
     action = require_exact_fields(
@@ -378,8 +362,6 @@ def decode_native_controller(
 
 
 __all__ = [
-    "ACTION_DECISIONS_PER_SECOND",
-    "ACTION_EMBEDDING_OUTPUT_DIM",
     "ACTION_HEAD_CARDINALITIES",
     "ACTION_HEAD_NAMES",
     "A_BUTTON",
@@ -387,7 +369,6 @@ __all__ = [
     "BERNOULLI_ACTION_HEADS",
     "B_BUTTON",
     "C_BUTTON_MASKS",
-    "C_HEAD_VALUES",
     "D_CBUTTONS",
     "FactoredAction",
     "L_CBUTTONS",
@@ -400,7 +381,6 @@ __all__ = [
     "StickCategory",
     "U_CBUTTONS",
     "Z_TRIG",
-    "decode_c_category",
     "decode_native_controller",
     "decode_stick_axes",
     "decode_stick_category",

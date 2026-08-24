@@ -1,22 +1,14 @@
-"""Production native-process construction and durable boot identities."""
+"""Persist each native boot identity and derive its reproducible seed."""
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 from collections.abc import Callable
 from pathlib import Path
 from threading import Lock
 from uuid import UUID, uuid4
 
-from sm64rl.artifacts import (
-    TELEMETRY_WIRE_TELEMV1,
-    TELEMV1_BYTES,
-    NativeArtifact,
-    NativeArtifacts,
-)
-from sm64rl.backend2 import Sm64Process
 from sm64rl.env.prefix import xxhash64
 
 
@@ -324,81 +316,8 @@ class BootLineageLedger:
         )
 
 
-class ProductionSm64ProcessFactory:
-    """Construct validated hidden pixel processes for a managed V5 batch."""
-
-    def __init__(
-        self,
-        repo_root: str | Path,
-        *,
-        artifact_tag: str,
-        connect_timeout_seconds: float,
-    ) -> None:
-        if not isinstance(artifact_tag, str) or not artifact_tag:
-            raise ValueError("artifact_tag must be explicit")
-        if (
-            isinstance(connect_timeout_seconds, bool)
-            or not isinstance(connect_timeout_seconds, (int, float))
-            or connect_timeout_seconds <= 0
-        ):
-            raise ValueError("connect_timeout_seconds must be positive")
-        self.repo_root = Path(repo_root)
-        artifacts = NativeArtifacts.load(self.repo_root / "binaries")
-        self.artifact: NativeArtifact = artifacts.require(
-            artifact_tag,
-            pixels=True,
-            telemetry=TELEMETRY_WIRE_TELEMV1,
-            telem_bytes=TELEMV1_BYTES,
-            seed_handshake=True,
-        )
-        launcher = (
-            artifacts.require_launcher("darwin")
-            if sys.platform == "darwin"
-            else None
-        )
-        self.launcher = launcher.path if launcher is not None else None
-        self.launcher_sha256 = (
-            launcher.sha256 if launcher is not None else None
-        )
-        self.connect_timeout_seconds = float(connect_timeout_seconds)
-
-    def __call__(
-        self,
-        instance_id: int,
-        generation: int,
-        directory: Path,
-        boot_lineage_id: UUID,
-    ) -> Sm64Process:
-        if isinstance(instance_id, bool) or not isinstance(instance_id, int):
-            raise TypeError("instance_id must be an integer")
-        if isinstance(generation, bool) or not isinstance(generation, int):
-            raise TypeError("generation must be an integer")
-        if instance_id < 0 or generation < 0:
-            raise ValueError("instance_id and generation cannot be negative")
-        environment_seed = derive_native_environment_seed(
-            boot_lineage_id
-        )
-        return Sm64Process(
-            Path(directory),
-            executable=self.artifact.path,
-            launcher=self.launcher,
-            headless=True,
-            visible=False,
-            fast=True,
-            connect_timeout=self.connect_timeout_seconds,
-            keep_dir=True,
-            allowed_commands=frozenset({"ACTFRAME"}),
-            strict_pixels=True,
-            pixels=True,
-            exclusive=False,
-            environment_seed=environment_seed,
-            telemetry=True,
-        )
-
-
 __all__ = [
     "BootLineageError",
     "BootLineageLedger",
-    "ProductionSm64ProcessFactory",
     "derive_native_environment_seed",
 ]

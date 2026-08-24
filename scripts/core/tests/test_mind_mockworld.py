@@ -80,7 +80,6 @@ def test_determinism() -> None:
             assert samples1[t][e] == samples2[t][e]
             assert isinstance(samples1[t][e], Ring2Sample)
             assert samples1[t][e].valid
-            assert samples1[t][e].native_frame == t + 1
     print("PASS determinism")
 
 
@@ -195,9 +194,7 @@ def test_fleet_contract() -> None:
         pass
     fleet.step([NEUTRAL, NEUTRAL])
     fleet.reset_power(0)                     # fresh file: counters zeroed
-    steps = fleet.step([NEUTRAL, NEUTRAL])
-    assert steps[0].sample.native_frame == 1   # reboot rewound its clock
-    assert steps[1].sample.native_frame == 2   # the other env kept its own
+    fleet.step([NEUTRAL, NEUTRAL])
     fleet.close()
     try:
         fleet.step([NEUTRAL, NEUTRAL])
@@ -215,23 +212,23 @@ def test_adapter_and_reset_script_contract() -> None:
     assert adapter.channel_names == ("x", "y", "z")
     assert adapter.policy_action_mask == {"Start": 0}
 
-    sample = Ring2Sample(valid=True, native_frame=7, level_id=16, area_id=1,
+    sample = Ring2Sample(valid=True, level_id=16, area_id=1,
                          star_count=2, x=1.5, y=0.0, z=3.5, is_paused=False,
-                         is_death_anim=False, game_complete=False)
+                         is_death_anim=False)
     state = adapter.read(sample)
     assert state.valid and state.in_world and state.alive and not state.frozen
     assert state.position == (1.5, 0.0, 3.5)
     assert state.counters == (2,)
     assert state.scene == (16, 1)
     dead = adapter.read(Ring2Sample(
-        valid=True, native_frame=8, level_id=5, area_id=1, star_count=2,
+        valid=True, level_id=5, area_id=1, star_count=2,
         x=0.0, y=0.0, z=0.0, is_paused=False, is_death_anim=True,
-        game_complete=False))
+    ))
     assert not dead.alive and dead.in_world
     title = adapter.read(Ring2Sample(
-        valid=True, native_frame=9, level_id=1, area_id=1, star_count=0,
+        valid=True, level_id=1, area_id=1, star_count=0,
         x=0.0, y=0.0, z=0.0, is_paused=False, is_death_anim=False,
-        game_complete=False))
+    ))
     assert not title.in_world                # FIRST_PLAYABLE is 4
     missing = adapter.read(Ring2Sample.missing())
     assert not missing.valid and not missing.in_world
