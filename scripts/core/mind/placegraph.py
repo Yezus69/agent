@@ -8,6 +8,7 @@ state is transient, while the graph and place index persist in checkpoints.
 
 from __future__ import annotations
 
+import heapq
 import json
 import math
 import os
@@ -336,9 +337,10 @@ class PlaceGraph:
         due = max(FRONTIER_REFRESH_EVERY, len(self._nodes) // 20)
         if self._cache is not None and self._since_refresh < due:
             return
-        scored = sorted((-self._score(k, n, None), k)
-                        for k, n in self._nodes.items())
-        self._cache = [k for _, k in scored[:FRONTIER_CACHE_TOP]]
+        scored = heapq.nsmallest(
+            FRONTIER_CACHE_TOP,
+            ((-self._score(k, n, None), k) for k, n in self._nodes.items()))
+        self._cache = [k for _, k in scored]
         self._since_refresh = 0
         hazards = [k for k, n in self._nodes.items() if n.deaths > 0]
         portals = [k for k, n in self._nodes.items() if n.scene_events > 0]
@@ -366,10 +368,12 @@ class PlaceGraph:
         the director can pair it with banked goal views. Ties break on the key
         for deterministic ordering."""
 
-        scored = sorted((-self._score(k, n, scene_counts), k)
-                        for k, n in self._nodes.items())
+        scored = heapq.nsmallest(
+            max(0, int(top)),
+            ((-self._score(k, n, scene_counts), k)
+             for k, n in self._nodes.items()))
         out = []
-        for negscore, k in scored[:max(0, int(top))]:
+        for negscore, k in scored:
             centroid = self.index.centroid(k[-1])
             out.append({"key": k, "scene": k[:-1],
                         "view": centroid,
@@ -421,6 +425,12 @@ class PlaceGraph:
 
     def scene_count(self) -> int:
         return len(self._scene_nodes)
+
+    def place_count(self) -> int:
+        return len(self.index)
+
+    def observation_count(self) -> int:
+        return self._observations
 
     def stats(self) -> dict:
         return {

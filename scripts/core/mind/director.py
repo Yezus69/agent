@@ -76,6 +76,10 @@ class Director:
         self._stall_minted: set[int] = set()
         # Route-map cache: BFS hop distances from the mission's aims.
         self._route: dict = {"sig": None, "obs": -1, "hops": None}
+        # Goal ref -> (node key, place count at compute). A goal's view is
+        # static; its nearest node moves only as the place index grows, and
+        # an uncached lookup scans every centroid in the goal's scene.
+        self._goal_nodes: dict[int, tuple] = {}
         # Optional hooks attached by the trainer. The mission favors goals and
         # starts relevant to its current step. The value function ranks goal
         # images from the live belief state.
@@ -212,7 +216,7 @@ class Director:
                 best_by_index[idx] += self._mission_bonus(
                     idx, self.bank.get(idx))
                 best_by_index[idx] += self._route_bonus(
-                    self.bank.get(idx), route, here_hops)
+                    idx, self.bank.get(idx), route, here_hops)
             ranked = sorted(best_by_index.items(),
                             key=lambda kv: -kv[1])[:6]
             scores = np.array([s for _, s in ranked], dtype=np.float64)
@@ -240,7 +244,7 @@ class Director:
             weights = np.array(
                 [0.0 if self._pre_satisfied(state, goal)
                  else (1.0 + 2.0 * (self._mission_bonus(ref, goal) > 0.0))
-                 * math.exp(self._route_bonus(goal, route, here_hops))
+                 * math.exp(self._route_bonus(ref, goal, route, here_hops))
                  / math.sqrt(max(1, self.scenes.counts.get(
                      tuple(goal.scene), 0))) for ref, goal in banked],
                 dtype=np.float64)
@@ -301,7 +305,7 @@ class Director:
             return None
         step = self.mission.current_step()
         sig = (step["index"] if step else 0, len(aims))
-        obs = self.graph.stats()["observations"]
+        obs = self.graph.observation_count()
         cached = self._route
         if cached["hops"] is not None and cached["sig"] == sig \
                 and obs - cached["obs"] < 1000:
@@ -311,7 +315,20 @@ class Director:
         self._route = {"sig": sig, "obs": obs, "hops": hops or None}
         return self._route["hops"]
 
-    def _route_bonus(self, goal: Goal | None, route: dict | None,
+    def _goal_node(self, ref: int, goal: Goal) -> tuple | None:
+        """The goal's graph node, cached against place-index growth."""
+
+        places = self.graph.place_count()
+        cached = self._goal_nodes.get(int(ref))
+        if cached is not None and places - cached[1] < 500:
+            return cached[0]
+        node = self.graph.node_of(goal.view, goal.scene)
+        if len(self._goal_nodes) > 4096:
+            self._goal_nodes.clear()
+        self._goal_nodes[int(ref)] = (node, places)
+        return node
+
+    def _route_bonus(self, ref: int, goal: Goal | None, route: dict | None,
                      here_hops: int | None) -> float:
         """Score a goal by route progress: fewer hops to the aim than the
         agent's own node is a stepping stone, more hops is backtracking.
@@ -320,7 +337,7 @@ class Director:
 
         if goal is None or route is None or here_hops is None:
             return 0.0
-        node = self.graph.node_of(goal.view, goal.scene)
+        node = self._goal_node(ref, goal)
         goal_hops = route.get(node) if node is not None else None
         if goal_hops is None:
             return 0.0

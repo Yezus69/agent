@@ -468,7 +468,6 @@ class FakeRouteGraph(FakeGraph):
     def __init__(self, nodes=(), hops=None):
         super().__init__(nodes)
         self.hops = dict(hops or {})
-        self.observations = 0
 
     def node_of(self, view, scene):
         view = np.asarray(view)
@@ -478,8 +477,11 @@ class FakeRouteGraph(FakeGraph):
     def route_map(self, targets):
         return dict(self.hops)
 
-    def stats(self):
-        return {"observations": self.observations}
+    def observation_count(self):
+        return 0
+
+    def place_count(self):
+        return 0
 
 
 def _mission_with_aim(aim_view, scene=(16, 1)):
