@@ -467,8 +467,15 @@ class Director:
         del prev_state
         if self.eval_mode:
             return {"mint_savestate": None}
+        # Recovery starts season the ring; they must not become the diet
+        # (cure6 flooded 56 of 64 slots with stall states and practice
+        # became a swimming lesson). Cap their share of capacity.
+        stall_cap = max(1, int(self.ring.capacity) // 4)
+        stall_held = sum(1 for entry in self.ring.entries
+                         if entry.source == "stall")
         want_stall = (self.stalled(env)
-                      and int(env) not in self._stall_minted)
+                      and int(env) not in self._stall_minted
+                      and stall_held < stall_cap)
         provenance = self.ring_minter.consider(int(env), state, int(tick),
                                                place_key=place_key,
                                                stalled=want_stall)

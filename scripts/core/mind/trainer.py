@@ -51,10 +51,14 @@ _HEAD_OFFSETS = np.cumsum([0] + list(POLICY_HEAD_SIZES))[:-1]
 #: and C is mask-pinned, so neither represents a teacher choice to clone.
 TEACHER_HEADS = (0, 1, 2)
 
-#: Teacher engagement on taught envs: the background hand once behavior
-#: cloning has decayed (the student has graduated), and the takeover rate
-#: while an env is stalled at its competence boundary.
-FOLLOW_FLOOR = 0.25
+#: Teacher engagement on taught envs. The floor stays HIGH while the
+#: mission is unfinished: the run that held ~0.76 follow produced the
+#: best crossing rate and the first painting entries, and halving
+#: engagement halved demonstrations — deep-route demonstrations are the
+#: distillation data, and the two untaught envs already provide the
+#: student-alone stream. The stalled rate is the takeover at the
+#: competence boundary.
+FOLLOW_FLOOR = 0.8
 FOLLOW_STALLED = 0.95
 
 #: Clone a teacher-controlled head only when its choices vary enough to carry
