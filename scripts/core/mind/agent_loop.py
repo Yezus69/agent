@@ -84,6 +84,7 @@ class MindAgent:
         self._burst: list[tuple[int, int]] = [(0, 0)] * n   # (stick, left)
         self._rngs = [np.random.default_rng(cfg.seed * 577 + i)
                       for i in range(n)]
+        self._probe = [False] * n
         self._is_first = [True] * n
         self._pending_restart = [False] * n
         self.goal_ref = [-1] * n
@@ -129,6 +130,11 @@ class MindAgent:
         self._prev_action[env] = None
         self._is_first[env] = True
         self._pending_restart[env] = False
+
+    def set_probe(self, env: int, on: bool) -> None:
+        """A probe leg measures the student alone: no practice bursts."""
+
+        self._probe[int(env)] = bool(on)
 
     # -- the one act path --------------------------------------------------
     def act(self, env: int, frame_raw: np.ndarray, sample,
@@ -239,9 +245,10 @@ class MindAgent:
             idx[4] = 0 if not cfg.mind_allow_c else idx[4]
 
         # A practice-only burst holds a heading on the executed stream. Replay
-        # records the resulting action; evaluation disables this assistance.
+        # records the resulting action; evaluation and probe legs disable
+        # this assistance.
         eps = float(getattr(cfg, "expl_burst_eps", 0.0)) \
-            if self.managed else 0.0
+            if self.managed and not self._probe[env] else 0.0
         if eps > 0.0:
             burst_rng = rng if rng is not None else self._rngs[env]
             stick_held, left = self._burst[env]

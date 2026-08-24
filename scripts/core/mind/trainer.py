@@ -14,6 +14,7 @@ import queue
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -506,6 +507,11 @@ class Trainer:
         self.leg_t = [0] * n
         self.leg_seq = [0] * n
         self._was_stalled = [False] * n
+        # Transfer probes: student-alone legs from the fresh-boot anchor.
+        self.probing = [False] * n
+        self.leg_scene_count = [0] * n
+        self.probe_results: deque = deque(maxlen=20)
+        self._legs_started = 0
         self.last_state = [None] * n
         self.last_vlm = [0.0] * n
         # practice film: native frames, first `film_envs` envs only
@@ -659,7 +665,11 @@ class Trainer:
 
     # -- leg lifecycle ------------------------------------------------------
     def _start_leg(self, env: int) -> None:
-        decision = self.s.director.begin_leg(env)
+        self._legs_started += 1
+        every = int(getattr(self.cfg, "probe_every_legs", 0))
+        probe = (every > 0 and env in self.boot_anchors
+                 and self._legs_started % every == 0)
+        decision = self.s.director.begin_leg(env, probe=probe)
         payload = None
         if decision["kind"] == "ring":
             payload = decision["entry"].payload
@@ -672,16 +682,24 @@ class Trainer:
             # No anchor yet (first leg right after reset): play from here.
             self.phase[env] = "BEGIN"
         self.agent.reset_env(env)
+        self.probing[env] = probe
+        self.agent.set_probe(env, probe)
+        self.leg_scene_count[env] = 0
         self.pending[env] = NEUTRAL
         self.leg_t[env] = 0
         self.leg_seq[env] += 1
         self.counters["legs"] += 1
         if self.teacher is not None and env < self.teacher_envs:
-            kind = ("the start position" if decision["kind"] == "spawn"
-                    else "a saved position (may differ from your last "
-                         "attempt)")
-            self.teacher.begin_leg(env, f"PRACTICE RESTART from {kind} "
-                                        "-- re-orient from the image.")
+            if probe:
+                self.teacher.begin_leg(
+                    env, "PRACTICE PROBE from the start position: the "
+                         "student plays alone; sit this one out.")
+            else:
+                kind = ("the start position" if decision["kind"] == "spawn"
+                        else "a saved position (may differ from your last "
+                             "attempt)")
+                self.teacher.begin_leg(env, f"PRACTICE RESTART from {kind} "
+                                            "-- re-orient from the image.")
 
     def _end_leg(self, env: int, reason: str) -> None:
         record = self.agent.records[env]
@@ -689,7 +707,28 @@ class Trainer:
         goal = self.agent.goal[env]
         self.s.director.on_leg_end(env, reason, reached,
                                    goal.source if goal is not None else "")
+        if self.probing[env]:
+            self._score_probe(env, reason)
         self._start_leg(env)
+
+    def _score_probe(self, env: int, reason: str) -> None:
+        """Close one transfer probe and let its outcome steer practice.
+
+        The probe's question is the exam's question: does the student
+        alone cross a scene from a fresh-boot start? Failures raise the
+        director's spawn bias so practice shifts onto the trunk the
+        student actually fails, instead of wherever novelty points."""
+
+        crossed = self.leg_scene_count[env] > 0
+        self.probe_results.append(1.0 if crossed else 0.0)
+        rate = sum(self.probe_results) / len(self.probe_results)
+        boost = float(getattr(self.cfg, "probe_spawn_boost", 0.0))
+        self.s.director.spawn_bias = boost * (1.0 - rate)
+        self.instruments.event(
+            "probe", env=env, crossed=bool(crossed), reason=str(reason),
+            ticks=self.leg_t[env], scenes=self.leg_scene_count[env],
+            cross_rate=round(rate, 3),
+            spawn_bias=round(self.s.director.spawn_bias, 3))
 
     # -- the run --------------------------------------------------------------
     def run(self, minutes: float, max_vec_steps: int | None = None) -> None:
@@ -817,7 +856,10 @@ class Trainer:
             self.pending[env] = NEUTRAL
             return
         override = None
-        taught = self.teacher is not None and env < self.teacher_envs
+        # A probe env is student-alone by definition: the teacher neither
+        # steers it nor learns from its frames until the next leg.
+        taught = (self.teacher is not None and env < self.teacher_envs
+                  and not self.probing[env])
         # The student drives; the coach takes the wheel where the student
         # demonstrably stalls — which is also where its demonstrations
         # are worth the most (recovery from the competence boundary).
@@ -887,6 +929,7 @@ class Trainer:
                 self.teacher.lesson(env, "Mario died")
         if record.reason == "scene_advance":
             self.counters["scene_entries"] += 1
+            self.leg_scene_count[env] += 1
             # Only a first-ever crossing certifies the mission frontier:
             # it is the one form of progress language cannot fake.
             self.mission.observe_scene_entry(
@@ -1077,6 +1120,14 @@ class Trainer:
             **{k: v for k, v in self.counters.items()},
             **learner.metrics,
         }
+        if self.probe_results:
+            # The online transfer signal: student-alone crossings from
+            # fresh-boot starts, and the practice shift they command.
+            row["probe"] = {
+                "legs": int(self.s.director.counters["probe_legs"]),
+                "cross_rate": round(sum(self.probe_results)
+                                    / len(self.probe_results), 3),
+                "spawn_bias": round(self.s.director.spawn_bias, 3)}
         if self.annotator is not None:
             row["vlm"] = self.annotator.report()
         if self.teacher is not None:

@@ -59,10 +59,13 @@ class Director:
         self.ledger: dict[str, dict[str, int]] = {}
         self.end_reasons: dict[str, int] = {}
         self.counters: dict[str, int] = {
-            "legs": 0, "spawn_legs": 0, "ring_legs": 0,
+            "legs": 0, "spawn_legs": 0, "ring_legs": 0, "probe_legs": 0,
             "goals_assigned": 0, "switch_reached": 0, "switch_expired": 0,
             "legs_ended": 0, "savestates_filed": 0,
         }
+        # The trainer's transfer probes raise this when the student fails
+        # alone from spawn: practice then starts from spawn more often.
+        self.spawn_bias = 0.0
         # Bank reference -> VLM labels bound to that goal.
         self._annotations: dict[int, list[str]] = {}
         # env -> the live assignment {index, goal, source, annotated}.
@@ -112,13 +115,17 @@ class Director:
             self._ledger_entry(_ANNOTATED)[kind] += 1
 
     # -- leg starts -------------------------------------------------------
-    def begin_leg(self, env: int, state: GameState | None = None) -> dict:
-        """-> {"kind": "spawn"} or {"kind": "ring", "entry": RingEntry}.
+    def begin_leg(self, env: int, state: GameState | None = None,
+                  probe: bool = False) -> dict:
+        """-> {"kind": "spawn"|"probe"} or {"kind": "ring", "entry": ...}.
 
-        Spawn with probability `spawn_start_fraction` or when the ring is
-        empty. Otherwise choose from recent entries 25% of the time and weight
-        the remaining draws by inverse square root of scene frequency. Eval
-        mode always spawns because the sealed protocol has no savestates.
+        Spawn with probability `spawn_start_fraction` plus the probe-fed
+        `spawn_bias`, or when the ring is empty. Otherwise choose from
+        recent entries 25% of the time and weight the remaining draws by
+        inverse square root of scene frequency. A `probe` leg clears
+        per-env state like any leg but always plays from the fresh-boot
+        anchor. Eval mode always spawns because the sealed protocol has
+        no savestates.
         """
 
         env = int(env)
@@ -130,8 +137,12 @@ class Director:
         if self.eval_mode:
             return {"kind": "spawn"}
         self.counters["legs"] += 1
-        if not len(self.ring) or float(self.rng.random()) \
-                < float(self.cfg.spawn_start_fraction):
+        if probe:
+            self.counters["probe_legs"] += 1
+            return {"kind": "probe"}
+        spawn_p = min(0.95, float(self.cfg.spawn_start_fraction)
+                      + max(0.0, float(self.spawn_bias)))
+        if not len(self.ring) or float(self.rng.random()) < spawn_p:
             self.counters["spawn_legs"] += 1
             return {"kind": "spawn"}
         entries = list(self.ring.entries)

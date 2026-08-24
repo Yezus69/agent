@@ -112,6 +112,34 @@ def test_spawn_fraction() -> None:
     print("PASS spawn_fraction", round(fraction, 3))
 
 
+def test_probe_legs_and_spawn_bias() -> None:
+    """A probe leg always plays from the anchor; probe failures raise
+    the spawn share of ordinary legs."""
+
+    director = build(ring_entries=[ring_entry((16, 1), i) for i in range(12)])
+    before = len(director.graph.began)
+    leg = director.begin_leg(0, probe=True)
+    assert leg["kind"] == "probe"
+    assert director.counters["probe_legs"] == 1
+    assert director.counters["legs"] == 1
+    # A probe clears per-env state like any leg start.
+    assert len(director.graph.began) == before + 1
+
+    # The bias feeds straight into the spawn probability of normal legs.
+    director.spawn_bias = 0.4
+    draws = 2000
+    spawns = sum(1 for _ in range(draws)
+                 if director.begin_leg(0)["kind"] == "spawn")
+    fraction = spawns / draws
+    assert abs(fraction - 0.75) <= 0.05, fraction
+    # Eval mode ignores probes entirely: the sealed protocol only spawns.
+    sealed = build(eval_mode=True,
+                   ring_entries=[ring_entry((16, 1), 0)])
+    assert sealed.begin_leg(0, probe=True)["kind"] == "spawn"
+    assert sealed.counters["probe_legs"] == 0
+    print("PASS probe legs and spawn bias", round(fraction, 3))
+
+
 def test_scarce_scene_weighting() -> None:
     # Scene B has 2 older entries; scene A has 16 recent entries.
     cfg = MindConfig().replace(spawn_start_fraction=0.0)
@@ -574,6 +602,7 @@ if __name__ == "__main__":
     test_stall_detection_and_recovery_minting()
     test_ring_persistence_roundtrips_views_and_decks()
     test_spawn_fraction()
+    test_probe_legs_and_spawn_bias()
     test_scarce_scene_weighting()
     test_goal_near_frontier()
     test_fallback_scarcity()

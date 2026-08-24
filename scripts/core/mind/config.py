@@ -105,6 +105,12 @@ class MindConfig:
     spawn_start_fraction: float = 0.35
     frontier_top: int = 16
     goal_hold_ticks: int = 150
+    # Transfer probes: every Nth leg starts from the env's own fresh-boot
+    # anchor with the teacher, steering, and practice bursts all off. The
+    # probe's student-alone outcome is the online transfer signal; its
+    # failure rate raises the share of practice that starts from spawn.
+    probe_every_legs: int = 25
+    probe_spawn_boost: float = 0.4
     # Route planning and stall recovery. Consecutive goal expiries in one
     # leg mark a stall; the route weight orders goal choice by place-graph
     # hop progress toward the mission's aims.
