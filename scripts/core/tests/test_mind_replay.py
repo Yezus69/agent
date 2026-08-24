@@ -61,6 +61,7 @@ def test_sample_contiguous_never_crossing_cursor() -> None:
     out = rep.sample(64, 4, np.random.default_rng(7))
     assert (out["envs"] == 0).all()                  # env1 ineligible
     assert not out["protected"].any()
+    assert (out["event_row"] == -1).all()            # live rows: no event
     wrapped = 0
     for b in range(64):
         r = out["reward"][b]                         # reward stores abs index
@@ -128,10 +129,14 @@ def test_protected_sampling_flag_and_stored_rewards() -> None:
     assert (out["event_kind"] == EVENT_SCENE).all()
     assert (out["reward"] == np.array([8, 9, 10, 11],
                                       dtype=np.float32)).all()
+    # The event (abs 11) sits at window index 3; a shorter tail slice
+    # shifts it by the dropped lead-in.
+    assert (out["event_row"] == 3).all()
     short = rep.sample(4, 3, np.random.default_rng(5))   # tail slice
     assert short["protected"].all()
     assert (short["reward"] == np.array([9, 10, 11],
                                         dtype=np.float32)).all()
+    assert (short["event_row"] == 2).all()
     print("PASS protected sampling: flag, sentinels, stored rewards kept")
 
 

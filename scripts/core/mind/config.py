@@ -134,6 +134,10 @@ class MindConfig:
     teacher_prompts: str = ""
     bc_weight: float = 0.3
     bc_half_life: int = 2_000
+    # Self-imitation: permanently clone the lead-ups inside protected
+    # SUCCESS windows (scene entries, counters). Success gates the clone,
+    # so unlike teacher cloning this weight never decays.
+    self_bc_weight: float = 0.2
 
     # Evaluation, films, and checkpoints.
     eval_seed: int = 21

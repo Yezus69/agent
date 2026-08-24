@@ -217,11 +217,12 @@ class ActorCritic(nn.Module):
 
         `cfg` defaults to the constructor's config.
 
-        `bc` is the teacher's optional clone term, folded into THIS
-        actor loss so one clip and one Adam step govern both objectives:
-        {"feats" [N,F] detached, "actions" long [N,5],
-        "heads" (indices the teacher actually chose), "weight" float}.
-        Heads the teacher did not choose are never cloned.
+        `bc` holds optional clone terms folded into THIS actor loss so
+        one clip and one Adam step govern every objective: a dict or a
+        list of dicts, each {"feats" [N,F] detached, "actions" long
+        [N,5], "heads" (indices actually chosen), "weight" float,
+        "name" (metric prefix, default "bc")}. Heads the demonstrator
+        did not choose are never cloned.
         """
 
         cfg = self._cfg if cfg is None else cfg
@@ -276,25 +277,28 @@ class ActorCritic(nn.Module):
                       - cfg.ac_entropy * (weight * entropy_sum).mean()
                       + cfg.ac_kl_anchor * (weight * anchor_sum).mean())
 
-        # Fold optional teacher cloning into the actor loss.
+        # Fold optional cloning terms into the actor loss.
         bc_metrics: dict = {}
-        if bc is not None and float(bc.get("weight", 0.0)) > 0.0 \
-                and bc["feats"].shape[0] > 0:
-            bc_logits = self.actor(bc["feats"])
-            bc_actions = bc["actions"]
+        for term in (bc if isinstance(bc, (list, tuple)) else [bc]):
+            if term is None or float(term.get("weight", 0.0)) <= 0.0 \
+                    or term["feats"].shape[0] == 0:
+                continue
+            name = str(term.get("name", "bc"))
+            bc_logits = self.actor(term["feats"])
+            bc_actions = term["actions"]
             bc_loss = 0.0
-            for head in bc.get("heads", range(len(POLICY_HEAD_SIZES))):
+            for head in term.get("heads", range(len(POLICY_HEAD_SIZES))):
                 bc_loss = bc_loss + F.cross_entropy(
                     bc_logits[:, _HEAD_SLICES[head]], bc_actions[:, head])
-            actor_loss = actor_loss + float(bc["weight"]) * bc_loss
-            bc_metrics = {
-                "bc_loss": float(bc_loss.detach()),
-                "bc_rows": int(bc_actions.shape[0]),
-                "bc_weight_now": float(bc["weight"]),
-                "bc_agreement": float(
+            actor_loss = actor_loss + float(term["weight"]) * bc_loss
+            bc_metrics.update({
+                f"{name}_loss": float(bc_loss.detach()),
+                f"{name}_rows": int(bc_actions.shape[0]),
+                f"{name}_weight_now": float(term["weight"]),
+                f"{name}_agreement": float(
                     (bc_logits[:, _HEAD_SLICES[0]].argmax(-1)
                      == bc_actions[:, 0]).float().mean()),
-            }
+            })
 
         opt_actor.zero_grad()
         actor_loss.backward()

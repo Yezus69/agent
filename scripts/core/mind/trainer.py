@@ -27,6 +27,7 @@ from torch_device import pick_device as pick_torch_device       # noqa: E402
 import torch                                                    # noqa: E402
 
 from mind.agent_loop import MindAgent                           # noqa: E402
+from mind.replay import EVENT_COUNTER, EVENT_SCENE              # noqa: E402
 from mind.checkpoint import (latest_checkpoint, load_checkpoint,  # noqa: E402
                              save_checkpoint)
 from mind.mission import Mission                                # noqa: E402
@@ -86,6 +87,28 @@ def _teacher_entropy(actions, size: int) -> float:
     counts = torch.bincount(actions, minlength=int(size)).float()
     probs = counts / counts.sum().clamp(min=1.0)
     return float(-(probs * (probs + 1e-12).log()).sum())
+
+
+def self_imitation_mask(protected: np.ndarray, event_kind: np.ndarray,
+                        event_row: np.ndarray, is_first: np.ndarray,
+                        source: np.ndarray) -> np.ndarray:
+    """[B, T] rows worth cloning: the lead-up inside a protected SUCCESS
+    window (counter or scene entry), strictly before the event row, in
+    the event's own leg segment, excluding unwritten crash gaps. Death
+    windows teach the world model, never the clone."""
+
+    batch, length = is_first.shape
+    out = np.zeros((batch, length), dtype=bool)
+    seg = np.cumsum(is_first.astype(np.int64), axis=1)
+    steps = np.arange(length)
+    for b in range(batch):
+        row = int(event_row[b])
+        if not protected[b] or not 1 <= row < length:
+            continue
+        if int(event_kind[b]) not in (EVENT_COUNTER, EVENT_SCENE):
+            continue
+        out[b] = (steps < row) & (seg[b] == seg[b, row]) & (source[b] != 0)
+    return out
 
 
 def onehot_batch(indices: np.ndarray) -> np.ndarray:
@@ -358,31 +381,47 @@ class Learner(threading.Thread):
 
         # Add a small behavior-cloning prior on informative teacher choices.
         # Detached posterior features keep this update confined to the actor.
+        feats = torch.cat(
+            [post["deter"],
+             post["stoch"].reshape(post["deter"].shape[0], -1)], -1).detach()
+        all_actions = torch.from_numpy(
+            batch["action"].reshape(-1, 5).astype(np.int64)).to(device)
         half_life = max(1, int(getattr(cfg, "bc_half_life", 2000)))
         bc_weight = float(getattr(cfg, "bc_weight", 0.0)) \
             * 0.5 ** (self.steps_done / half_life)
         taught = batch["source"] == 2
-        bc = None
+        bc_terms = []
         if bc_weight > 1e-4 and taught.any():
-            feats = torch.cat(
-                [post["deter"],
-                 post["stoch"].reshape(post["deter"].shape[0], -1)], -1)
             mask = torch.from_numpy(taught.reshape(-1)).to(device)
-            actions = torch.from_numpy(
-                batch["action"].reshape(-1, 5).astype(np.int64)
-            ).to(device)[mask]
+            actions = all_actions[mask]
             heads = tuple(
                 head for head in TEACHER_HEADS
                 if _teacher_entropy(actions[:, head],
                                     POLICY_HEAD_SIZES[head])
                 >= BC_MIN_TEACHER_ENTROPY)
-            bc = {"feats": feats[mask].detach(), "actions": actions,
-                  "heads": heads, "weight": bc_weight} if heads else None
+            if heads:
+                bc_terms.append({"feats": feats[mask], "actions": actions,
+                                 "heads": heads, "weight": bc_weight})
+
+        # Self-imitation: permanently clone the approaches that earned the
+        # agent's own semantic successes, teacher-driven or student-alone
+        # alike. Success is the filter, so this weight never decays — the
+        # rehearsed route to a door stays rehearsed at exam time.
+        self_w = float(getattr(cfg, "self_bc_weight", 0.0))
+        if self_w > 0.0:
+            clone = self_imitation_mask(
+                protected, batch["event_kind"], batch["event_row"],
+                batch["is_first"], batch["source"])
+            if clone.any():
+                cmask = torch.from_numpy(clone.reshape(-1)).to(device)
+                bc_terms.append({"name": "self_bc", "feats": feats[cmask],
+                                 "actions": all_actions[cmask],
+                                 "heads": TEACHER_HEADS, "weight": self_w})
 
         ac_metrics = s.ac.train_step(s.wm, post, s.opt_actor, s.opt_critic,
-                                     cfg, bc=bc)
-        if bc is not None:
-            ac_metrics["bc_heads"] = len(bc["heads"])
+                                     cfg, bc=bc_terms or None)
+        if bc_terms and "bc_loss" in ac_metrics:
+            ac_metrics["bc_heads"] = len(bc_terms[0].get("heads", ()))
 
         # Train the reach metric on the same windows and report it separately.
         reach_metrics = {}
@@ -397,7 +436,9 @@ class Learner(threading.Thread):
         merged.update({k: round(float(v), 5)
                        for k, v in reach_metrics.items()})
         # Actor updates measure unprompted agreement with teacher actions.
-        for key in ("bc_loss", "bc_rows", "bc_weight_now", "bc_agreement"):
+        for key in ("bc_loss", "bc_rows", "bc_weight_now", "bc_agreement",
+                    "self_bc_loss", "self_bc_rows", "self_bc_weight_now",
+                    "self_bc_agreement"):
             if f"ac_{key}" in merged:
                 merged[key] = merged.pop(f"ac_{key}")
         merged["train_steps"] = self.steps_done + 1

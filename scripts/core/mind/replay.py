@@ -280,6 +280,7 @@ class SequenceReplay:
             "rows": np.full((B, T), -1, dtype=np.int64),
             "protected": np.zeros(B, dtype=bool),
             "event_kind": np.zeros(B, dtype=np.uint8),
+            "event_row": np.full(B, -1, dtype=np.int64),
             "pixels": np.zeros((B, T, S, S, 3), dtype=np.uint8),
             "goal_ref": np.zeros((B, T), dtype=np.int32),
             "vec": np.zeros((B, T, V), dtype=np.float32),
@@ -302,6 +303,11 @@ class SequenceReplay:
                     out[name][b] = window[name][tail]
                 out["protected"][b] = True
                 out["event_kind"][b] = window["kind"]
+                # Where the event row lands inside the returned slice
+                # (-1 when a shorter slice cut it off).
+                row = int(window["event_index"]) - (self.protected_window
+                                                    - length)
+                out["event_row"][b] = row if 0 <= row < length else -1
                 continue
             e = eligible[int(rng.integers(0, len(eligible)))]
             total = self._total[e]

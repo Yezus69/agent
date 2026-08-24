@@ -215,6 +215,45 @@ def test_teacher_clone_is_masked_to_the_heads_it_drove() -> None:
           f"{z_masked:.3f} masked)")
 
 
+def test_clone_terms_compose_and_report_under_their_own_names() -> None:
+    """Teacher cloning and self-imitation train together as named terms."""
+
+    rows = 32
+    teacher = torch.zeros(rows, 5, dtype=torch.long)
+    teacher[:, 0] = 11
+    own = torch.zeros(rows, 5, dtype=torch.long)
+    own[:, 0] = 4
+
+    torch.manual_seed(10)
+    cfg = _small_cfg(ac_entropy=0.0)
+    ac = ActorCritic(cfg, FEAT)
+    wm = FakeWM(FEAT, 8, lambda oh: torch.zeros(oh.shape[0]))
+    opt_a, opt_c = _opts(ac, lr=5e-3)
+    # Distinct feature points so the two clones do not fight each other.
+    t_feats = torch.ones(rows, FEAT)
+    s_feats = -torch.ones(rows, FEAT)
+    terms = [
+        {"feats": t_feats, "actions": teacher, "heads": (0,), "weight": 1.0},
+        {"feats": s_feats, "actions": own, "heads": (0,), "weight": 1.0,
+         "name": "self_bc"},
+    ]
+    for _ in range(60):
+        metrics = ac.train_step(wm, None, opt_a, opt_c, cfg, bc=terms)
+    for key in ("bc_loss", "bc_rows", "bc_agreement", "self_bc_loss",
+                "self_bc_rows", "self_bc_agreement"):
+        assert key in metrics, sorted(metrics)
+    assert metrics["bc_rows"] == rows and metrics["self_bc_rows"] == rows
+    p_teacher = float(ac.policy_probs(t_feats[:1])["stick"][0, 11])
+    p_own = float(ac.policy_probs(s_feats[:1])["stick"][0, 4])
+    assert p_teacher > 0.5, p_teacher
+    assert p_own > 0.5, p_own
+    # The single-dict form still works and keeps its metric names.
+    single = ac.train_step(wm, None, opt_a, opt_c, cfg, bc=terms[0])
+    assert "bc_loss" in single and "self_bc_loss" not in single
+    print(f"PASS named clone terms compose (teacher stick -> "
+          f"{p_teacher:.2f}, own stick -> {p_own:.2f})")
+
+
 def test_kl_anchor_holds_a_button_open_where_entropy_cannot() -> None:
     """A uniform KL anchor restores a saturated action head."""
 
@@ -323,6 +362,7 @@ if __name__ == "__main__":
     test_horizon_is_an_instrument()
     test_entropy_bonus_is_per_head()
     test_teacher_clone_is_masked_to_the_heads_it_drove()
+    test_clone_terms_compose_and_report_under_their_own_names()
     test_kl_anchor_holds_a_button_open_where_entropy_cannot()
     test_learning_direction_on_canned_reward()
     test_slow_critic_moves_toward_online()
