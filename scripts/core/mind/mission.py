@@ -210,9 +210,9 @@ class Mission:
                             else frontier)
             return frontier
         for step in self.steps:
-            if step["bindings"]:
+            if step["bindings"] and not step.get("certified"):
                 return step
-        return self.steps[0]
+        return self.frontier_step() or self.steps[0]
 
     def current_views(self) -> list:
         """Return current-step view targets, newest first."""
@@ -222,6 +222,26 @@ class Mission:
             return []
         return [binding["view"] for binding in reversed(step["bindings"])
                 if binding.get("view") is not None]
+
+    def aim_places(self) -> list:
+        """(view, scene) aims for route planning, newest first.
+
+        The current step's bound places when it has any; otherwise the
+        NEWEST EARLIER step with viewed bindings — the launchpad. An
+        unbound frontier step still has a route to it: the route to
+        where its work begins."""
+
+        current = self.current_step()
+        if current is None:
+            return []
+        candidates = [s for s in self.steps if s["index"] <= current["index"]]
+        for step in reversed(candidates):
+            places = [(binding["view"], binding["scene"])
+                      for binding in reversed(step["bindings"])
+                      if binding.get("view") is not None]
+            if places:
+                return places
+        return []
 
     def current_tokens(self) -> set:
         step = self.current_step()

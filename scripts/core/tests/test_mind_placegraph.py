@@ -556,7 +556,36 @@ def test_features_contract() -> None:
     print("PASS features shape/dtype/range contract")
 
 
+def test_route_map_spans_the_whole_graph() -> None:
+    """Route hops must reach far past the feature BFS cap: a plan across
+    a 20-node chain is exactly what the proximity features cannot see."""
+
+    graph = make()
+    graph.begin_episode(0)
+    length = 20
+    for k in range(1, length + 1):
+        graph.observe(0, None, st(place_view(k)), False, 0, None, tick=k)
+    end = graph.node_of(place_view(length), SCENE)
+    start = graph.node_of(place_view(1), SCENE)
+    assert end is not None and start is not None
+    hops = graph.route_map([end])
+    assert hops[end] == 0
+    assert hops[start] == length - 1, (
+        "the route map must cover the full chain, not stop at the "
+        "8-hop proximity cap")
+    # Unknown targets are ignored; no known target means no map.
+    assert graph.route_map([SCENE + (9999,)]) == {}
+    assert graph.route_map([None]) == {}
+    # node_of resolves tolerantly and never mints.
+    minted = len(graph.index)
+    assert graph.node_of(place_view(1, jitter=0.05), SCENE) == start
+    assert graph.node_of(place_view(95), SCENE) is None
+    assert len(graph.index) == minted
+    print("PASS route map spans the whole graph")
+
+
 if __name__ == "__main__":
+    test_route_map_spans_the_whole_graph()
     test_keys_tolerance_and_minting()
     test_node_and_edge_accounting()
     test_teleport_gate()

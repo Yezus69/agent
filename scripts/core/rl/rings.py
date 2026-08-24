@@ -189,8 +189,15 @@ class RingMinter:
         del env_index, state
 
     def consider(self, env_index: int, state: GameState, tick: int,
-                 place_key=None) -> str | None:
-        """-> a provenance string when this state should be captured."""
+                 place_key=None, stalled: bool = False) -> str | None:
+        """-> a provenance string when this state should be captured.
+
+        `stalled` marks a state where the agent's own competence is
+        failing (goals keep expiring here). Novelty minting can never
+        reach such states — they are the opposite of novel — yet they
+        are exactly where practice belongs: recovery is learned by
+        starting legs inside the trap.
+        """
 
         del env_index
         if not state.valid or not state.in_world or state.frozen:
@@ -206,14 +213,14 @@ class RingMinter:
         if new_scene:
             self.last_mint_tick = tick
             return "new_scene"
-        if not novel:
+        if not novel and not stalled:
             return None
         # A SAVEB stalls the whole fleet, so the limit is global, and a
         # skipped candidate is simply not minted.
         if tick - self.last_mint_tick < self.every_ticks:
             return None
         self.last_mint_tick = tick
-        return "novel"
+        return "novel" if novel else "stall"
 
 
 # ---------------------------------------------------------------------------

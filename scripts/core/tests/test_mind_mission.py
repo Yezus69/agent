@@ -158,6 +158,29 @@ def test_current_step_logic() -> None:
     print("PASS current_step_logic")
 
 
+def test_aim_places_fall_back_to_the_launchpad() -> None:
+    """Route aims: the current step's bound places, else the newest
+    earlier bound step — an unbound frontier still has a route to where
+    its work begins."""
+
+    mission = Mission()
+    mission.load_plan(PLAN)
+    assert mission.aim_places() == []              # nothing bound yet
+    mission.ground("stone bridge", v(1.0), (16, 1), 0)
+    mission.ground("castle door", v(2.0), (16, 1), 1)
+    mission.observe_scene_entry(certify=True)      # step 1 done
+    mission.observe_scene_entry(certify=True)      # step 2 done
+    mission.observe_step_report(3)
+    assert mission.current_step()["index"] == 3
+    # Step 3 is unbound: aims fall back to step 2's door binding.
+    places = mission.aim_places()
+    assert places == [(v(2.0), [16, 1])], places
+    # Once the frontier step binds, its own places take over.
+    mission.ground("the painting", v(9.0), (5, 1), 2)
+    assert mission.aim_places() == [(v(9.0), [5, 1])]
+    print("PASS aim places fall back to the launchpad")
+
+
 def test_paid_names_block_exact_matches_only() -> None:
     """One paid name must not consume every future milestone that shares
     a single token: a hallucinated 'king bob-omb' cannot swallow the
@@ -207,6 +230,7 @@ if __name__ == "__main__":
     test_milestone_needs_corroboration()
     test_viewless_arrival_binds_but_never_corroborates()
     test_current_step_logic()
+    test_aim_places_fall_back_to_the_launchpad()
     test_paid_names_block_exact_matches_only()
     test_replan_merge_and_persistence()
     print("ALL PASS mind mission")

@@ -105,6 +105,11 @@ class MindConfig:
     spawn_start_fraction: float = 0.35
     frontier_top: int = 16
     goal_hold_ticks: int = 150
+    # Route planning and stall recovery. Consecutive goal expiries in one
+    # leg mark a stall; the route weight orders goal choice by place-graph
+    # hop progress toward the mission's aims.
+    goal_route_weight: float = 3.0
+    stall_expiries: int = 2
     goal_value_weight: float = 1.0
     reach_online: bool = True
     reach_lr: float = 1e-3

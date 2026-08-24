@@ -111,10 +111,17 @@ class PlaceGraph:
 
         if state is None or not state.valid or state.view is None:
             return None
-        pid, dist = self.index.lookup(state.view, state.scene)
+        return self.node_of(state.view, state.scene)
+
+    def node_of(self, view, scene) -> tuple | None:
+        """Nearest node key for a raw (view, scene) pair, without minting."""
+
+        if view is None:
+            return None
+        pid, dist = self.index.lookup(view, scene)
         if pid < 0 or dist > self.index.tau:
             return None
-        return tuple(int(v) for v in state.scene) + (int(pid),)
+        return tuple(int(v) for v in scene) + (int(pid),)
 
     # -- the per-env stream ----------------------------------------------
     def begin_episode(self, env: int) -> None:
@@ -293,20 +300,35 @@ class PlaceGraph:
             return 0.0
         return max(0.0, (PROXIMITY_DEPTH - hops) / float(PROXIMITY_DEPTH))
 
-    def _bfs_hops(self, sources: list) -> dict:
+    def _bfs_hops(self, sources: list, depth: int = PROXIMITY_DEPTH) -> dict:
         hops = {key: 0 for key in sources}
         frontier = list(sources)
-        for depth in range(1, PROXIMITY_DEPTH + 1):
+        for level in range(1, int(depth) + 1):
             nxt = []
             for key in frontier:
                 for neighbor in self._adjacency.get(key, ()):
                     if neighbor not in hops:
-                        hops[neighbor] = depth
+                        hops[neighbor] = level
                         nxt.append(neighbor)
             if not nxt:
                 break
             frontier = nxt
         return hops
+
+    def route_map(self, targets: list) -> dict:
+        """Hop distances from target node keys over the WHOLE graph.
+
+        This is the map used as a planner: a goal whose node sits fewer
+        hops from the mission's aim than the agent's own node is a
+        stepping stone along an experienced route. Unknown targets are
+        ignored; an empty result means no target is on the map."""
+
+        sources = [tuple(int(v) for v in t) for t in targets
+                   if t is not None and tuple(int(v) for v in t)
+                   in self._nodes]
+        if not sources:
+            return {}
+        return self._bfs_hops(sources, depth=len(self._nodes) + 1)
 
     def _refresh_caches_if_due(self) -> None:
         # Cache refresh cost grows with the graph, so refresh large maps less

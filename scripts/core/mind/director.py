@@ -68,6 +68,14 @@ class Director:
         # env -> the live assignment {index, goal, source, annotated}.
         # Runtime state, deliberately NOT persisted: legs restart on load.
         self._current: dict[int, dict] = {}
+        # env -> consecutive goal expiries this leg. Sustained failure to
+        # reach goals marks a stall basin: the competence boundary. The
+        # stall stands until a goal is reached or the leg ends; the mint
+        # set keeps each stall episode to one recovery savestate.
+        self._expiries: dict[int, int] = {}
+        self._stall_minted: set[int] = set()
+        # Route-map cache: BFS hop distances from the mission's aims.
+        self._route: dict = {"sig": None, "obs": -1, "hops": None}
         # Optional hooks attached by the trainer. The mission favors goals and
         # starts relevant to its current step. The value function ranks goal
         # images from the live belief state.
@@ -113,6 +121,8 @@ class Director:
         self.graph.begin_episode(env)
         self.ring_minter.begin_episode(
             env, state if state is not None else GameState.invalid())
+        self._expiries.pop(env, None)
+        self._stall_minted.discard(env)
         if self.eval_mode:
             return {"kind": "spawn"}
         self.counters["legs"] += 1
@@ -131,9 +141,8 @@ class Director:
             weights = np.array(
                 [1.0 / math.sqrt(shares[candidate.scene])
                  for candidate in entries], dtype=np.float64)
-            # Favor starts near views bound to the current mission step.
-            aims = (self.mission.current_views()
-                    if self.mission is not None else [])
+            # Favor starts near the mission's aim places.
+            aims = [view for view, _ in self._aim_places()]
             near_tau = float(getattr(self.cfg, "mission_near_tau", 1.5))
             if aims:
                 for i, candidate in enumerate(entries):
@@ -190,12 +199,20 @@ class Director:
                 + self.annotation_bonus(nearest)
             if score > best_by_index.get(nearest, float("-inf")):
                 best_by_index[nearest] = score
+        route = self._route_map()
+        here_hops = None
+        if route and state.valid and state.view is not None:
+            here = self.graph.node_of(state.view, state.scene)
+            if here is not None:
+                here_hops = route.get(here)
         if best_by_index:
             # Add mission relevance before truncation so it can rescue an
             # otherwise low-ranked frontier candidate.
             for idx in best_by_index:
                 best_by_index[idx] += self._mission_bonus(
                     idx, self.bank.get(idx))
+                best_by_index[idx] += self._route_bonus(
+                    self.bank.get(idx), route, here_hops)
             ranked = sorted(best_by_index.items(),
                             key=lambda kv: -kv[1])[:6]
             scores = np.array([s for _, s in ranked], dtype=np.float64)
@@ -223,6 +240,7 @@ class Director:
             weights = np.array(
                 [0.0 if self._pre_satisfied(state, goal)
                  else (1.0 + 2.0 * (self._mission_bonus(ref, goal) > 0.0))
+                 * math.exp(self._route_bonus(goal, route, here_hops))
                  / math.sqrt(max(1, self.scenes.counts.get(
                      tuple(goal.scene), 0))) for ref, goal in banked],
                 dtype=np.float64)
@@ -242,7 +260,7 @@ class Director:
 
     def _mission_bonus(self, ref: int, goal: Goal | None) -> float:
         """+2 when the goal's name/labels speak the current step's words;
-        +3 more when its view sits at one of the step's bound places."""
+        +3 more when its view sits at one of the mission's aim places."""
 
         if self.mission is None or goal is None:
             return 0.0
@@ -258,11 +276,56 @@ class Director:
             words |= name_tokens(label)
         bonus = 2.0 if words & step_tokens else 0.0
         near_tau = float(getattr(self.cfg, "mission_near_tau", 1.5))
-        for aim in self.mission.current_views():
+        for aim, _scene in self._aim_places():
             if deck_distance(goal.view, aim) <= near_tau:
                 bonus += 3.0
                 break
         return bonus
+
+    # -- the route: the place graph consulted as a planner ---------------
+    def _aim_places(self) -> list:
+        if self.mission is None:
+            return []
+        return self.mission.aim_places()
+
+    def _route_map(self) -> dict | None:
+        """Hop distances from the mission's aim nodes, cached.
+
+        The graph built from experience is the geometric understanding
+        this planner runs on: descending its hop distance toward the
+        aims IS the long-horizon plan; the goal-conditioned policy only
+        ever executes one stepping stone of it at a time."""
+
+        aims = self._aim_places()
+        if not aims:
+            return None
+        step = self.mission.current_step()
+        sig = (step["index"] if step else 0, len(aims))
+        obs = self.graph.stats()["observations"]
+        cached = self._route
+        if cached["hops"] is not None and cached["sig"] == sig \
+                and obs - cached["obs"] < 1000:
+            return cached["hops"]
+        targets = [self.graph.node_of(view, scene) for view, scene in aims]
+        hops = self.graph.route_map(targets)
+        self._route = {"sig": sig, "obs": obs, "hops": hops or None}
+        return self._route["hops"]
+
+    def _route_bonus(self, goal: Goal | None, route: dict | None,
+                     here_hops: int | None) -> float:
+        """Score a goal by route progress: fewer hops to the aim than the
+        agent's own node is a stepping stone, more hops is backtracking.
+        Clamped so the route orders candidates without drowning the
+        frontier and value terms."""
+
+        if goal is None or route is None or here_hops is None:
+            return 0.0
+        node = self.graph.node_of(goal.view, goal.scene)
+        goal_hops = route.get(node) if node is not None else None
+        if goal_hops is None:
+            return 0.0
+        weight = float(getattr(self.cfg, "goal_route_weight", 3.0))
+        return weight * max(-1.0, min(1.0, (here_hops - goal_hops) / 8.0))
 
     def _pre_satisfied(self, state: GameState, goal: Goal) -> bool:
         """Return whether the agent is already within the goal's view deck.
@@ -317,6 +380,8 @@ class Director:
             return None
         if reached:
             self._credit(current, "reached")
+            self._expiries[int(env)] = 0
+            self._stall_minted.discard(int(env))
             if not self.eval_mode:
                 self.counters["switch_reached"] += 1
             # A confirmed arrival proves that this view belongs in the goal's
@@ -326,10 +391,20 @@ class Director:
             return self.choose_goal(env, state)
         if int(ticks_held) >= int(self.cfg.goal_hold_ticks):
             self._credit(current, "missed")
+            self._expiries[int(env)] = self._expiries.get(int(env), 0) + 1
             if not self.eval_mode:
                 self.counters["switch_expired"] += 1
             return self.choose_goal(env, state)
         return None
+
+    def stalled(self, env: int) -> bool:
+        """Whether this env sits at its competence boundary: goals keep
+        expiring unreached in the current leg. The stall signal drives
+        both recovery minting and teacher takeover — practice starts
+        where skill fails, and the coach steps in exactly there."""
+
+        return self._expiries.get(int(env), 0) >= \
+            int(getattr(self.cfg, "stall_expiries", 2))
 
     # -- annotations (the VLM binds; the ledger earns) --------------------
     def annotate_goal(self, bank_index: int, label: str) -> bool:
@@ -375,8 +450,13 @@ class Director:
         del prev_state
         if self.eval_mode:
             return {"mint_savestate": None}
+        want_stall = (self.stalled(env)
+                      and int(env) not in self._stall_minted)
         provenance = self.ring_minter.consider(int(env), state, int(tick),
-                                               place_key=place_key)
+                                               place_key=place_key,
+                                               stalled=want_stall)
+        if provenance == "stall":
+            self._stall_minted.add(int(env))
         self.goal_minter.mint(state, frame_small, int(tick),
                               place_key=place_key,
                               ring_provenance=provenance, deck=deck)

@@ -51,6 +51,12 @@ _HEAD_OFFSETS = np.cumsum([0] + list(POLICY_HEAD_SIZES))[:-1]
 #: and C is mask-pinned, so neither represents a teacher choice to clone.
 TEACHER_HEADS = (0, 1, 2)
 
+#: Teacher engagement on taught envs: the background hand once behavior
+#: cloning has decayed (the student has graduated), and the takeover rate
+#: while an env is stalled at its competence boundary.
+FOLLOW_FLOOR = 0.25
+FOLLOW_STALLED = 0.95
+
 #: Clone a teacher-controlled head only when its choices vary enough to carry
 #: policy information. Constant heads drop out for that batch automatically.
 BC_MIN_TEACHER_ENTROPY = 0.05
@@ -454,6 +460,7 @@ class Trainer:
         self.pending = [NEUTRAL] * n
         self.leg_t = [0] * n
         self.leg_seq = [0] * n
+        self._was_stalled = [False] * n
         self.last_state = [None] * n
         self.last_vlm = [0.0] * n
         # practice film: native frames, first `film_envs` envs only
@@ -766,9 +773,22 @@ class Trainer:
             return
         override = None
         taught = self.teacher is not None and env < self.teacher_envs
-        if taught and float(self.follow_rng.random()) < self.follow_p:
-            # As agreement rises, let the student drive more often. Roll before
-            # `controls()` because it consumes multi-step action countdowns.
+        # The student drives; the coach takes the wheel where the student
+        # demonstrably stalls — which is also where its demonstrations
+        # are worth the most (recovery from the competence boundary).
+        stalled = self.s.director.stalled(env)
+        if taught and stalled and not self._was_stalled[env]:
+            self.teacher.note(
+                env, "STUCK: Mario has failed to reach several goals in "
+                     "a row from here. Take over and get him unstuck: if "
+                     "he is in water, swim to the sloped bank and climb "
+                     "out; otherwise back away and take a different "
+                     "route toward the plan.")
+        self._was_stalled[env] = stalled
+        follow = FOLLOW_STALLED if stalled else self.follow_p
+        if taught and float(self.follow_rng.random()) < follow:
+            # Roll before `controls()` because it consumes multi-step
+            # action countdowns.
             controls = self.teacher.controls(env)
             if any(v is not None for v in controls.values()):
                 override = controls
@@ -1030,10 +1050,16 @@ class Trainer:
             row["mission"] = self.mission.report()
             agreement = learner.metrics.get("bc_agreement")
             if agreement is not None:
-                # Reduce intervention as agreement rises, with a 0.5 floor on
-                # taught environments. Untaught environments remain solo.
-                self.follow_p = float(np.clip(1.5 - float(agreement),
-                                              0.5, 1.0))
+                # Reduce intervention as agreement rises. Untaught
+                # environments remain solo.
+                self.follow_p = float(np.clip(1.3 - float(agreement),
+                                              FOLLOW_FLOOR, 1.0))
+            elif learner.metrics.get("train_steps", 0) \
+                    and not learner.metrics.get("bc_rows"):
+                # BC has decayed away: the student has graduated to the
+                # background follow rate instead of freezing at the last
+                # agreement-driven value. Stalls still summon the teacher.
+                self.follow_p = FOLLOW_FLOOR
             row["teacher"] = self.teacher.report()
             row["follow_p"] = round(self.follow_p, 3)
         if self.judge is not None:

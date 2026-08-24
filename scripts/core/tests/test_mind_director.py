@@ -459,7 +459,108 @@ def test_ring_persistence_roundtrips_views_and_decks() -> None:
     print("PASS ring persistence roundtrips views and decks")
 
 
+class FakeRouteGraph(FakeGraph):
+    """FakeGraph plus the planner surface: canned node ids and hops.
+
+    node_of maps a pview to its place number via the view's unit block;
+    route_map returns the canned hop table regardless of targets."""
+
+    def __init__(self, nodes=(), hops=None):
+        super().__init__(nodes)
+        self.hops = dict(hops or {})
+        self.observations = 0
+
+    def node_of(self, view, scene):
+        view = np.asarray(view)
+        block = int(np.argmax(view[: VIEW_DIM - 1]) // 4)
+        return tuple(int(v) for v in scene) + (block,)
+
+    def route_map(self, targets):
+        return dict(self.hops)
+
+    def stats(self):
+        return {"observations": self.observations}
+
+
+def _mission_with_aim(aim_view, scene=(16, 1)):
+    from mind.mission import Mission
+    mission = Mission()
+    mission.load_plan("1. reach the far pillar.\n")
+    mission.ground("pillar", aim_view, scene, 0)
+    return mission
+
+
+def test_route_orders_goal_choice_toward_the_aim() -> None:
+    """Between equally-scored frontier goals, the one fewer graph hops
+    from the mission's aim must win: chaining stepping stones along
+    experienced routes IS the long-horizon plan."""
+
+    nodes = [{"key": (16, 1, 2), "scene": (16, 1), "view": pview(2),
+              "score": 1.0},
+             {"key": (16, 1, 3), "scene": (16, 1), "view": pview(3),
+              "score": 1.0}]
+    goals = [make_goal(pview(2)), make_goal(pview(3))]
+    picks = {2: 0, 3: 0}
+    for seed in range(40):
+        director = build(nodes=nodes, goals=goals, seed=seed)
+        director.graph = FakeRouteGraph(
+            nodes, hops={(16, 1, 5): 0, (16, 1, 3): 3, (16, 1, 2): 9,
+                         (16, 1, 1): 12})
+        director.mission = _mission_with_aim(pview(5))
+        ref, goal = director.choose_goal(0, gs(view=pview(1)))
+        assert goal is not None
+        picks[int(np.argmax(goal.view[: VIEW_DIM - 1]) // 4)] += 1
+    assert picks[3] > picks[2] * 2, (
+        f"the stepping stone closer to the aim must dominate: {picks}")
+    print("PASS route orders goal choice toward the aim", picks)
+
+
+def test_stall_detection_and_recovery_minting() -> None:
+    """Consecutive goal expiries mark a stall; the stall mints ONE
+    recovery savestate and summons nothing once cleared by a reach."""
+
+    cfg = MindConfig()
+    director = build(cfg=cfg, goals=[make_goal(pview(7))])
+    env = 0
+    director.begin_leg(env)
+    assert not director.stalled(env)
+    state = gs(view=pview(1))
+    director.choose_goal(env, state)
+    # Two unreached holds in a row: the competence boundary.
+    director.maybe_switch_goal(env, state, reached=False,
+                               ticks_held=cfg.goal_hold_ticks)
+    assert not director.stalled(env)
+    director.maybe_switch_goal(env, state, reached=False,
+                               ticks_held=cfg.goal_hold_ticks)
+    assert director.stalled(env)
+    # First on_step in the stall mints a recovery savestate...
+    frame = np.zeros((OBS, OBS, 3), dtype=np.uint8)
+    director.ring_minter.consider(env, state, 0, place_key=(16, 1, 1))
+    out = director.on_step(env, state, None, frame, None, tick=500,
+                           place_key=(16, 1, 1))
+    assert out["mint_savestate"] == "stall"
+    # ...and only one per stall episode, though the stall stands.
+    out = director.on_step(env, state, None, frame, None, tick=999,
+                           place_key=(16, 1, 1))
+    assert out["mint_savestate"] is None
+    assert director.stalled(env)
+    # Reaching a goal clears the stall and re-arms the detector.
+    director.maybe_switch_goal(env, state, reached=True, ticks_held=10)
+    assert not director.stalled(env)
+    # A new leg clears it too.
+    director.maybe_switch_goal(env, state, reached=False,
+                               ticks_held=cfg.goal_hold_ticks)
+    director.maybe_switch_goal(env, state, reached=False,
+                               ticks_held=cfg.goal_hold_ticks)
+    assert director.stalled(env)
+    director.begin_leg(env)
+    assert not director.stalled(env)
+    print("PASS stall detection and recovery minting")
+
+
 if __name__ == "__main__":
+    test_route_orders_goal_choice_toward_the_aim()
+    test_stall_detection_and_recovery_minting()
     test_ring_persistence_roundtrips_views_and_decks()
     test_spawn_fraction()
     test_scarce_scene_weighting()
