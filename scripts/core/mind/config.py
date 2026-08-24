@@ -36,7 +36,9 @@ class MindConfig:
     reward_goal_weight: float = 1.0
     reward_clip: float = 60.0
     terminate_on_counter: bool = True
-    terminate_on_scene_change: bool = True
+    # A scene crossing is the mission's most valuable event: the leg plays
+    # on through it so the interior is experienced, valued, and minted.
+    terminate_on_scene_change: bool = False
     terminate_on_new_scene_only: bool = True
     terminate_on_death: bool = True
     terminate_on_goal: bool = False

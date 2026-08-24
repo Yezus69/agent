@@ -299,8 +299,9 @@ class GoalPotential:
     def raw_distance(self, views, scenes, goal_view, goal_scene) -> np.ndarray:
         """Distance from many view states to ONE goal, in decisions.
 
-        NaN wherever the pair is unmeasurable: no trained metric, or
-        different scenes (two scenes are not two views of one frame).
+        NaN wherever the pair is unmeasurable (no trained metric).
+        Cross-scene pairs are measurable: the metric trains on in-leg
+        crossings, so shaping can slope through a doorway.
         """
 
         views = np.atleast_2d(np.asarray(views, dtype=np.float32))
@@ -626,26 +627,24 @@ class HindsightRelabeler:
     def _draw_hindsight(self, views, scene_ids, valid, length: int) -> int:
         """Choose a hindsight goal separated from the window start.
 
-        Candidates are states this window actually reached, in the
-        starting scene. Prefer the back half so most steps precede the goal.
-        If none meets `min_separation`, accept the farthest candidate only
-        when it lies outside the arrival tolerance; otherwise return -1.
+        Candidates are states this window actually reached, in ANY scene
+        it visited: a window that crossed a doorway may pick a goal
+        beyond it, which is how crossings become goal-conditioned data.
+        Prefer the back half so most steps precede the goal. If none
+        meets `min_separation`, accept the farthest candidate only when
+        it lies outside the arrival tolerance; otherwise return -1.
         """
 
         live = np.flatnonzero(valid)
         if live.size == 0:
             return -1
         start = int(live[0])
-        origin_scene = int(scene_ids[start])
         # Several initial views cover camera variation at the start place.
         start_deck = self._start_deck(views, scene_ids, valid)
         half = max(1, length // 2)
-        same = valid & (scene_ids == origin_scene)
-        pool = np.flatnonzero(same)
-        pool = pool[pool >= half]
+        pool = live[live >= half]
         if pool.size == 0:
-            pool = np.flatnonzero(same)
-            pool = pool[pool > start]
+            pool = live[live > start]
         if pool.size == 0:
             return -1
         gaps = np.min(np.linalg.norm(

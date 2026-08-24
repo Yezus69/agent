@@ -339,9 +339,13 @@ class Teacher:
                 if slot.block_n >= 2:
                     status = (f"BLOCKED: your last {slot.block_n} "
                               f"'{prev_go}' commands moved Mario almost "
-                              "nowhere. That way is a wall or an "
-                              "unclimbable slope from HERE. Do NOT repeat "
-                              "it. Pick a DIFFERENT direction and look "
+                              "nowhere. If you are pushing into a door, "
+                              "doorway, or course entrance, KEEP pushing "
+                              "INTO it -- entrances open from sustained "
+                              "contact and the screen will change. "
+                              "Otherwise that way is a wall or an "
+                              "unclimbable slope from HERE: do NOT repeat "
+                              "it, pick a DIFFERENT direction and look "
                               "for a path, ramp, or ledge AROUND the "
                               "obstacle. ") + status
             sess = self.sessions[env]

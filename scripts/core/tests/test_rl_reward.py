@@ -119,6 +119,11 @@ def test_campaign_counts_track_novelty_and_scene_history() -> None:
     assert scenes.enter(OTHER_SCENE) == 1
     assert scenes.scenes == 2
     assert scenes.meta()["order"] == [list(SCENE), list(OTHER_SCENE)]
+    # note() registers a scene without counting an entry, so a leg start
+    # inside a scene never devalues the doorway that leads to it.
+    scenes.note((9, 1))
+    assert scenes.scenes == 3 and scenes.counts[(9, 1)] == 0
+    assert scenes.enter((9, 1)) == 1
 
 
 def test_counter_death_and_scene_events_score_and_terminate() -> None:
@@ -139,7 +144,10 @@ def test_counter_death_and_scene_events_score_and_terminate() -> None:
     advance.begin(state())
     out = advance.step(state(scene=OTHER_SCENE))
     assert out.reward == 15.0
-    assert out.terminated and out.reason == "scene_advance"
+    # A crossing is the mission's best event: it pays and PLAYS ON, so
+    # the new scene is experienced instead of teleported away from.
+    assert not out.terminated and not out.truncated
+    assert out.reason == "scene_advance"
     assert out.components["scene_entries"] == 1.0
 
 
@@ -160,19 +168,26 @@ def test_a_doorway_pays_once_per_leg_and_decays_across_legs() -> None:
     engine.begin(state())
     later = engine.step(state(scene=OTHER_SCENE))
     assert np.isclose(later.components["scene"], 15 / np.sqrt(3))
+    # Leg starts registered the start scene without counting entries into
+    # it: only the one real crossing back into SCENE is on the books.
+    assert scenes.counts[SCENE] == 1
 
 
-def test_known_scenes_play_through_but_new_scenes_end_the_leg() -> None:
+def test_crossings_play_through_and_the_flag_restores_termination() -> None:
     scenes = SceneCounts()
-    scenes.enter(OTHER_SCENE)
     engine = RewardEngine(spec(), scenes=scenes)
     engine.begin(state())
-    known = engine.step(state(scene=OTHER_SCENE))
+    new = engine.step(state(scene=(9, 1)))
+    assert not new.terminated and not new.truncated
+    known = engine.step(state(scene=SCENE))
     assert not known.terminated and not known.truncated
 
-    engine.begin(state())
-    new = engine.step(state(scene=(9, 1)))
-    assert new.terminated
+    legacy = RewardEngine(spec(terminate_on_scene_change=True),
+                          scenes=SceneCounts())
+    legacy.begin(state())
+    assert legacy.step(state(scene=(9, 1))).terminated
+    legacy.begin(state())
+    assert not legacy.step(state(scene=(9, 1))).terminated
 
 
 def test_scene_exit_truncates_and_flags_can_disable_termination() -> None:

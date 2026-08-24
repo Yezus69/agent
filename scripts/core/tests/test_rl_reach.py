@@ -69,11 +69,12 @@ def test_metric_learns_temporal_order() -> None:
     assert same < near, "a pose change must price below real travel"
     print("PASS the metric learns time, orders travel, absorbs pose")
 
-    # cross-scene pairs are unmeasurable, never a number
+    # Scene labels no longer gate the estimate: the metric answers from
+    # the views alone, so shaping can slope through doorways.
     other = 1
-    nan = metric.distance(a, [sid], [_view_of(11.0, probe)], [other])
-    assert np.isnan(nan[0]), "cross-scene distance must be NaN"
-    print("PASS cross-scene pairs are NaN (the potential stays flat)")
+    across = metric.distance(a, [sid], [_view_of(11.0, probe)], [other])
+    assert np.isfinite(across[0]), "cross-scene distance must be finite"
+    print("PASS cross-scene pairs are measured, not masked")
 
     # roundtrip: same distances after save/load; horizon mismatch refuses
     blob = metric.state_blob()
@@ -91,8 +92,10 @@ def test_metric_learns_temporal_order() -> None:
     print("PASS blob roundtrip; horizon mismatch refuses loudly")
 
 
-def test_pair_sampler_respects_seams_scenes_and_validity() -> None:
-    """Training pairs cannot cross episode seams, scenes, or invalid rows."""
+def test_pair_sampler_respects_seams_and_validity_and_spans_scenes() -> None:
+    """Pairs never cross episode seams or invalid rows; a scene crossing
+    inside one leg IS a valid pair — that is how distance learns to slope
+    through doorways."""
 
     rng = np.random.default_rng(0)
     metric = ReachMetric(torch.device("cpu"), horizon=32, seed=0)
@@ -107,22 +110,38 @@ def test_pair_sampler_respects_seams_scenes_and_validity() -> None:
     idx_a, idx_b, gaps = metric.sample_pairs(scene_ids, is_first, valid,
                                              rng, pairs_per_row=64)
     assert len(gaps) > 50, "a healthy window must yield plenty of pairs"
+    crossing = 0
     for (ba, ta), (bb, tb), k in zip(idx_a, idx_b, gaps):
         assert ba == bb and tb - ta == k and k >= 0
         assert valid[ba, ta] and valid[bb, tb], "an invalid row leaked"
-        assert scene_ids[ba, ta] == scene_ids[bb, tb], (
-            "a cross-scene pair leaked into training")
         assert seam[ba, ta] == seam[bb, tb], (
             "a cross-seam pair leaked: a teleport's two ends would be "
             "tied together at small k")
-    # every same-segment stratum is actually represented
-    segments = {(scene_ids[ba, ta], seam[ba, ta])
-                for (ba, ta) in map(tuple, idx_a)}
-    assert len(segments) >= 3, segments
-    print("PASS the pair sampler excludes seams, scenes, invalid rows")
+        if scene_ids[ba, ta] != scene_ids[bb, tb]:
+            crossing += 1
+    assert crossing > 0, (
+        "the in-leg scene crossing must contribute training pairs")
+    # every seam segment is actually represented
+    segments = {seam[ba, ta] for (ba, ta) in map(tuple, idx_a)}
+    assert len(segments) >= 2, segments
+    print("PASS the pair sampler excludes seams and invalid rows, "
+          "spans in-leg scene crossings")
+
+
+def test_distance_is_finite_across_scenes() -> None:
+    """A trained metric answers for cross-scene pairs: shaping toward a
+    goal beyond a doorway needs a finite slope on the outside."""
+
+    metric = ReachMetric(torch.device("cpu"), horizon=32, seed=0)
+    a = np.zeros((1, VIEW_DIM), dtype=np.float32)
+    b = np.ones((1, VIEW_DIM), dtype=np.float32)
+    out = metric.distance(a, [0], b, [1])
+    assert np.isfinite(out).all(), "cross-scene distance must be finite"
+    print("PASS cross-scene distance is finite")
 
 
 if __name__ == "__main__":
     test_metric_learns_temporal_order()
-    test_pair_sampler_respects_seams_scenes_and_validity()
+    test_pair_sampler_respects_seams_and_validity_and_spans_scenes()
+    test_distance_is_finite_across_scenes()
     print("ALL PASS rl reach")

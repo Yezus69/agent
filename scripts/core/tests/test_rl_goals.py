@@ -332,6 +332,47 @@ def test_hindsight_picks_a_goal_the_window_actually_reached() -> None:
     print("PASS hindsight picks a reached view, pays arrival once")
 
 
+def test_hindsight_crosses_portals_and_shapes_through_them() -> None:
+    """A window that walks through a doorway may relabel to a goal beyond
+    it, and with a portal-aware metric the crossing decision itself pays
+    positive shaping — the gradient that pulls the policy through doors."""
+
+    class _PortalMetric:
+        """READY, d(a, b) = ||a - b|| * 10, measurable across scenes."""
+
+        ready = True
+
+        def __init__(self) -> None:
+            self.scenes = _FakeScenes()
+
+        def distance(self, views, scene_ids, goal_views, goal_scene_ids
+                     ) -> np.ndarray:
+            del scene_ids, goal_scene_ids
+            views = np.atleast_2d(np.asarray(views, dtype=np.float32))
+            goal = np.asarray(goal_views[0], dtype=np.float32).reshape(-1)
+            return (np.linalg.norm(views - goal[None, :], axis=1)
+                    * 10.0).astype(np.float64)
+
+    relabeler = _relabeler(fraction=1.0, metric=_PortalMetric())
+    length, crossing = 16, 8
+    views = [_bump(20.0 + 4.0 * t) for t in range(length)]
+    for slot, view in enumerate(views):
+        scene = (16, 1) if slot < crossing else (6, 1)
+        relabeler.record(0, slot, _vstate(view, scene=scene),
+                         base_reward=-0.002)
+    rows, is_first = _window(length)
+    answer = relabeler.relabel(np.array([0]), rows, is_first)
+    goal_row = int(answer["goal_row"][0])
+    assert bool(answer["relabelled"][0]) is True
+    assert goal_row >= crossing, (
+        "the hindsight goal must be allowed to sit beyond the doorway")
+    reward = answer["reward"][0]
+    assert float(reward[crossing]) > 0.0, (
+        "the crossing decision itself must pay positive shaping toward "
+        "an interior goal")
+    print("PASS hindsight crosses portals and shapes through them")
+
+
 def test_hindsight_goals_are_at_act_time_distance() -> None:
     """Hindsight goals satisfy the same start separation as acted goals."""
 

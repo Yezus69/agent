@@ -59,7 +59,8 @@ class Mission:
             text = _DONE_MARK.sub("", m.group(2)).strip()
             self.steps.append({"index": int(m.group(1)), "text": text,
                                "tokens": sorted(_tokens(text)),
-                               "bindings": [], "arrivals": 0})
+                               "bindings": [], "arrivals": 0,
+                               "certified": False})
         self.steps.sort(key=lambda s: s["index"])
         for previous in old:
             best, best_score = None, (0, 0)
@@ -73,6 +74,8 @@ class Mission:
                 del best["bindings"][:-8]
                 best["arrivals"] = max(best["arrivals"],
                                        int(previous["arrivals"]))
+                best["certified"] = (bool(best.get("certified"))
+                                     or bool(previous.get("certified")))
         if self.steps:
             self.reported_step = min(self.reported_step,
                                      self.steps[-1]["index"])
@@ -132,12 +135,19 @@ class Mission:
                       for a, b in zip(other, here)) ** 0.5
             if gap <= float(radius):
                 confirmations += 1
-        # Award each named-place milestone once across checkpoints and replans.
-        first = (confirmations >= max(1, int(confirm))
-                 and all(not (arrival_tokens & set(entry))
-                         for entry in self.paid))
+        confirmed = confirmations >= max(1, int(confirm))
+        if confirmed:
+            # Corroborated arrival is the evidence that certifies a step:
+            # the driver's own claims can never advance past this frontier.
+            best["certified"] = True
+        # Award each named place once across checkpoints and replans. Names
+        # must match exactly as token sets: one hallucinated 'king bob-omb'
+        # must not consume the genuine 'bob-omb battlefield' milestone.
+        name_key = sorted(arrival_tokens)
+        first = confirmed and all(name_key != list(entry)
+                                  for entry in self.paid)
         if first:
-            self.paid.append(sorted(arrival_tokens))
+            self.paid.append(name_key)
         return {"step": int(best["index"]), "first_arrival": first,
                 "confirmations": confirmations}
 
@@ -153,21 +163,44 @@ class Mission:
         self.stars += 1
 
     # -- current aim ------------------------------------------------------
-    def current_step(self) -> dict | None:
-        """The step to aim at: the driver's reported position in its own
-        plan, clamped to steps that exist; before any report, the first
-        step with bindings, else the first step."""
+    def frontier_step(self) -> dict | None:
+        """The first step past the last evidence-certified one.
+
+        Language proposes progress; corroborated arrivals certify it. The
+        frontier is where practice belongs no matter what the driver
+        claims — an uncertified claim of step 8 must not aim the whole
+        curriculum at places the agent has never proven it reached.
+        """
 
         if not self.steps:
             return None
+        last = 0
+        for step in self.steps:
+            if step.get("certified"):
+                last = max(last, int(step["index"]))
+        for step in self.steps:
+            if step["index"] > last:
+                return step
+        return self.steps[-1]
+
+    def current_step(self) -> dict | None:
+        """The step to aim at: the driver's reported position in its own
+        plan, clamped to the evidence frontier; before any report, the
+        first step with bindings, else the first step."""
+
+        if not self.steps:
+            return None
+        frontier = self.frontier_step()
         if self.reported_step > 0:
             for step in self.steps:
                 if step["index"] >= self.reported_step:
-                    return step
-            return self.steps[-1]
+                    return (step if step["index"] <= frontier["index"]
+                            else frontier)
+            return frontier
         for step in self.steps:
             if step["bindings"]:
-                return step
+                return (step if step["index"] <= frontier["index"]
+                        else frontier)
         return self.steps[0]
 
     def current_views(self) -> list:
@@ -184,14 +217,18 @@ class Mission:
         return set(step["tokens"]) if step is not None else set()
 
     def status_line(self) -> str:
-        """One line for the driver's STATUS: where the mission stands."""
+        """One line for the driver's STATUS: where the mission stands.
+
+        The named step is the evidence frontier: the earliest step the
+        environment has not yet confirmed. Claimed progress beyond it is
+        unproven, so that is where the work is."""
 
         step = self.current_step()
         if step is None:
             return ""
-        return (f"ROUTE PLAN: you are on step {step['index']} "
-                f"('{step['text'][:60]}'). Include STEP: <number> in "
-                "every reply.")
+        return (f"ROUTE PLAN: the next step still needing completion is "
+                f"step {step['index']} ('{step['text'][:60]}'). Work on "
+                "it and include STEP: <number> in every reply.")
 
     # -- persistence -------------------------------------------------------
     def to_dict(self) -> dict:
@@ -205,6 +242,7 @@ class Mission:
         self.steps = list(state.get("steps", []))
         for step in self.steps:
             step["tokens"] = list(step.get("tokens", []))
+            step["certified"] = bool(step.get("certified", False))
         self.reported_step = int(state.get("reported_step", 0))
         self.scene_entries = int(state.get("scene_entries", 0))
         self.stars = int(state.get("stars", 0))
@@ -230,6 +268,8 @@ class Mission:
                 "current": step["index"] if step else 0,
                 "reported": self.reported_step,
                 "bound": sum(1 for s in self.steps if s["bindings"]),
+                "certified": sum(1 for s in self.steps
+                                 if s.get("certified")),
                 "scene_entries": self.scene_entries, "stars": self.stars}
 
 

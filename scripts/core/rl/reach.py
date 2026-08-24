@@ -1,7 +1,10 @@
 """Learn temporal distance between visual states from replay sequences.
 
-The metric estimates decisions between same-scene views and supplies bounded
-goal shaping once enough experience has trained it.
+The metric estimates decisions between views and supplies bounded goal
+shaping once enough experience has trained it. Pairs may span scene
+crossings inside one leg: the walk through a doorway is a measured
+temporal distance, and shaping must slope through portals, not stop at
+them.
 """
 
 from __future__ import annotations
@@ -103,39 +106,35 @@ class ReachMetric:
                  ) -> np.ndarray:
         """[N] expected decisions from each view to its goal view.
 
-        `goal_views`/`goal_scene_ids` broadcast when length 1. A pair in
-        different scenes is NaN (an unmeasurable pair must read as
-        unmeasurable, never as zero).
+        `goal_views`/`goal_scene_ids` broadcast when length 1. Scene ids
+        are accepted for interface stability but no longer mask the
+        estimate: cross-scene pairs train on real in-leg crossings, so
+        their distances are measurements, not fabrications.
         """
 
         views = np.atleast_2d(np.asarray(views, dtype=np.float32))
         goal_views = np.atleast_2d(np.asarray(goal_views, dtype=np.float32))
-        scene_ids = np.asarray(scene_ids, dtype=np.int64).reshape(-1)
-        goal_scene_ids = np.asarray(goal_scene_ids,
-                                    dtype=np.int64).reshape(-1)
+        del scene_ids, goal_scene_ids
         n = views.shape[0]
         if goal_views.shape[0] == 1 and n > 1:
             goal_views = np.repeat(goal_views, n, axis=0)
-        if goal_scene_ids.shape[0] == 1 and n > 1:
-            goal_scene_ids = np.repeat(goal_scene_ids, n)
         with torch.no_grad():
             pairs = torch.from_numpy(
                 np.concatenate([views, goal_views], axis=1)).to(self.device)
             probs = torch.softmax(self.net(pairs), dim=-1).cpu().numpy()
-        expected = probs @ self.centers
-        expected = expected.astype(np.float64)
-        expected[scene_ids != goal_scene_ids] = np.nan
-        return expected
+        return (probs @ self.centers).astype(np.float64)
 
     # -- training --------------------------------------------------------
     def sample_pairs(self, scene_ids: np.ndarray, is_first: np.ndarray,
                      valid: np.ndarray, rng: np.random.Generator,
                      pairs_per_row: int = 4) -> tuple:
         """Draw training pairs (t, t+k) inside each window: both rows
-        valid, in ONE scene, with no episode seam (is_first) crossing
-        the gap. k=0 pairs (a view against itself) anchor the near end.
-        Exposed separately so tests can verify that no training pair crosses
-        an episode seam.
+        valid, with no episode seam (is_first) crossing the gap. A pair
+        MAY span a scene crossing — the leg physically walked from one
+        view to the other, so the gap is a true temporal distance. k=0
+        pairs (a view against itself) anchor the near end. Exposed
+        separately so tests can verify that no training pair crosses an
+        episode seam.
 
         -> (idx_a [N,2], idx_b [N,2], gaps [N])."""
 
@@ -154,8 +153,6 @@ class ReachMetric:
                                             length - i - 1) + 1))
                 j = i + k
                 if j >= length or not valid[b, j]:
-                    continue
-                if scene_ids[b, i] != scene_ids[b, j]:
                     continue
                 if seam[b, i] != seam[b, j]:
                     continue

@@ -40,6 +40,18 @@ class SceneCounts:
         self.counts[scene] = count
         return count
 
+    def note(self, scene: tuple) -> None:
+        """Register a scene as known without counting an entry.
+
+        Leg starts call this: a savestate restored inside a scene is not a
+        crossing, and counting it would devalue the real doorway bonus.
+        """
+
+        scene = tuple(scene)
+        if scene not in self.counts:
+            self.order.append(scene)
+            self.counts[scene] = 0
+
     @property
     def scenes(self) -> int:
         return len(self.counts)
@@ -168,7 +180,7 @@ class RewardEngine:
         self.scene_pairs_paid.clear()
         self.set_goal(goal)
         if self.scenes is not None and state.valid and state.in_world:
-            self.scenes.enter(state.scene)
+            self.scenes.note(state.scene)
 
     def add_external_bonus(self, amount: float) -> None:
         """Queue one non-terminal semantic bonus for the next transition."""
@@ -290,12 +302,9 @@ class RewardEngine:
             reward += intrinsic
             components["novelty"] = intrinsic
 
-        if (
-            scene_changed
-            and not terminated
-            and not played_on
-            and spec.terminate_on_scene_change
-        ):
+        if scene_changed and not terminated and not played_on:
+            # Leaving the world (menus, transitions) always ends the leg;
+            # in-world crossings either terminated or played on above.
             truncated = True
             reason = reason or "scene_exit"
 
