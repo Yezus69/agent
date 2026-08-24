@@ -21,6 +21,13 @@ class NoveltyCounts:
         key = tuple(key)
         count = self.counts.get(key, 0) + 1
         self.counts[key] = count
+        if count == 1:
+            # A place seen once is not yet a place. Representational
+            # churn (water, particles, animated texture) mints endless
+            # one-off keys; paying first sightings makes noise the
+            # best-paying region of the world. Real places re-identify
+            # within seconds and start earning then.
+            return 0.0
         return 1 / math.sqrt(count)
 
 class SceneCounts:

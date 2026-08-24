@@ -377,8 +377,13 @@ def test_frontier_ordering() -> None:
     for j, harmonic in enumerate((2, 3, 4, 5, 6, 7)):
         graph.begin_episode(0)                   # outbound edges only:
         graph.observe(0, None, center, False, 0, None, tick=2 * j)
-        graph.observe(0, center, st(place_view(harmonic)), False, 0, None,
+        satellite = st(place_view(harmonic))
+        graph.observe(0, center, satellite, False, 0, None,
                       tick=2 * j + 1)            # center saturates (degree 6)
+        # A second observation confirms the place: single-observation
+        # keys are churn and never rank as frontier.
+        graph.observe(0, satellite, satellite, False, 0, None,
+                      tick=2 * j + 1)
     graph.begin_episode(0)
     for i in range(24):                          # center: 30 visits total
         graph.observe(0, None, center, False, 0, None, tick=50 + i)
@@ -386,6 +391,7 @@ def test_frontier_ordering() -> None:
     lone = st(lone_view, scene=SCENE2)
     graph.begin_episode(1)
     lone_key = graph.observe(1, None, lone, False, 0, None, tick=90)
+    graph.observe(1, lone, lone, False, 0, None, tick=91)
     scenes = SceneCounts()
     for _ in range(25):
         scenes.enter(SCENE)
@@ -400,15 +406,18 @@ def test_frontier_ordering() -> None:
     assert ranked[-1]["key"] == SCENE + (0,)     # saturated, visited center
     assert ranked[0]["score"] > ranked[1]["score"]
     # frontier-ness*2 + 1/sqrt(visits) + novelty + 2/sqrt(scene entries)
-    assert abs(ranked[0]["score"] - (2.0 + 1.0 + 2.0)) < 1e-9
+    assert abs(ranked[0]["score"]
+               - (2.0 + 1.0 / math.sqrt(2.0) + 2.0)) < 1e-9
 
     # With identical node stats, the rarer scene wins.
     graph2 = make()
     graph2.begin_episode(0)
     graph2.begin_episode(1)
     view = place_view(1)
-    graph2.observe(0, None, st(view), False, 0, None, tick=0)
-    graph2.observe(1, None, st(view, scene=SCENE2), False, 0, None, tick=0)
+    for tick in (0, 1):
+        graph2.observe(0, None, st(view), False, 0, None, tick=tick)
+        graph2.observe(1, None, st(view, scene=SCENE2), False, 0, None,
+                       tick=tick)
     counts = SceneCounts()
     for _ in range(25):
         counts.enter(SCENE)
@@ -471,7 +480,9 @@ def test_save_load_roundtrip() -> None:
     counts.enter(SCENE2)
     before = graph.frontier(10_000, counts)
     after = other.frontier(10_000, counts)
-    assert len(before) == len(after) == graph.node_count()
+    # The frontier serves confirmed (2+ observation) nodes only, and the
+    # roundtrip must preserve exactly that set and order.
+    assert len(before) == len(after) > 0
     for mine, theirs in zip(before, after):
         assert mine["key"] == theirs["key"]
         assert mine["scene"] == theirs["scene"]

@@ -339,7 +339,8 @@ class PlaceGraph:
             return
         scored = heapq.nsmallest(
             FRONTIER_CACHE_TOP,
-            ((-self._score(k, n, None), k) for k, n in self._nodes.items()))
+            ((-self._score(k, n, None), k) for k, n in self._nodes.items()
+             if n.visits >= 2))
         self._cache = [k for _, k in scored]
         self._since_refresh = 0
         hazards = [k for k, n in self._nodes.items() if n.deaths > 0]
@@ -362,16 +363,19 @@ class PlaceGraph:
         return score
 
     def frontier(self, top: int, scene_counts) -> list:
-        """Top `top` nodes by frontier score: frontier-ness * 2 +
-        1/sqrt(visits) + min(1, model-novelty) + 2/sqrt(scene entries).
-        Each row carries the node's leader VIEW (the index centroid) so
-        the director can pair it with banked goal views. Ties break on the key
-        for deterministic ordering."""
+        """Top `top` CONFIRMED nodes by frontier score: frontier-ness * 2
+        + 1/sqrt(visits) + min(1, model-novelty) + 2/sqrt(scene entries).
+        Single-observation nodes are excluded — real traversal resolves a
+        place on consecutive decisions, so a key seen exactly once is
+        representational churn (water, particles), not a frontier. Each
+        row carries the node's leader VIEW (the index centroid) so the
+        director can pair it with banked goal views. Ties break on the
+        key for deterministic ordering."""
 
         scored = heapq.nsmallest(
             max(0, int(top)),
             ((-self._score(k, n, scene_counts), k)
-             for k, n in self._nodes.items()))
+             for k, n in self._nodes.items() if n.visits >= 2))
         out = []
         for negscore, k in scored:
             centroid = self.index.centroid(k[-1])

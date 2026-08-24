@@ -107,7 +107,9 @@ def _restore_minters(goal_minter, ring_minter, state: dict) -> None:
         return          # Legacy coordinate keys do not identify visual places.
     ring = state.get("ring") or {}
     if ring_minter is not None and ring:
-        ring_minter.seen = {tuple(int(v) for v in k)
+        # Restored keys count as confirmed: they minted or nearly minted
+        # in a previous life, and must not mint savestates again.
+        ring_minter.seen = {tuple(int(v) for v in k): 2
                             for k in ring.get("seen", [])}
         ring_minter.scenes = {
             tuple(int(v) for v in s.split(",")) if s else ()

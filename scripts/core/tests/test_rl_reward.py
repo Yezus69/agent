@@ -109,8 +109,11 @@ def test_potential_shaping_is_exact_and_telescopes() -> None:
 
 def test_campaign_counts_track_novelty_and_scene_history() -> None:
     novelty = NoveltyCounts()
-    assert novelty.visit((1, 2)) == 1.0
+    # A first sighting pays nothing: a place is not a place until it is
+    # re-identified, or churned water views become a novelty fountain.
+    assert novelty.visit((1, 2)) == 0.0
     assert np.isclose(novelty.visit((1, 2)), 1 / np.sqrt(2))
+    assert np.isclose(novelty.visit((1, 2)), 1 / np.sqrt(3))
     assert len(novelty.counts) == 1
 
     scenes = SceneCounts()
@@ -232,10 +235,14 @@ def test_novelty_only_uses_the_callers_visual_place_key() -> None:
     )
     engine.begin(state())
     assert "novelty" not in engine.step(state()).components
-    assert engine.step(state(), place_key=(7,)).components["novelty"] == 2.0
+    assert engine.step(state(), place_key=(7,)).components["novelty"] == 0.0
     assert np.isclose(
         engine.step(state(), place_key=(7,)).components["novelty"],
         np.sqrt(2),
+    )
+    assert np.isclose(
+        engine.step(state(), place_key=(7,)).components["novelty"],
+        2.0 / np.sqrt(3),
     )
 
 

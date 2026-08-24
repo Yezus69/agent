@@ -315,14 +315,21 @@ def test_mint_plumbing() -> None:
     assert filed.minted_at == 100 and filed.scene == (16, 1)
     assert filed.view is state1.view          # the state's view, verbatim
     assert director.counters["savestates_filed"] == 1
-    # a novel place inside the rate limit mints NO savestate but the
-    # novelty goal trigger still fires (goals are cheap, savestates not)
+    # A FIRST sighting mints nothing — unconfirmed keys are churn.
     out = director.on_step(0, gs(view=pview(2)), state1, frame, None,
                            tick=150, place_key=(16, 1, 7))
     assert out["mint_savestate"] is None
+    assert len(director.bank) == 1
+    # Its re-identification inside the rate limit mints NO savestate but
+    # the novelty goal trigger fires (goals are cheap, savestates not).
+    out = director.on_step(0, gs(view=pview(2)), state1, frame, None,
+                           tick=200, place_key=(16, 1, 7))
+    assert out["mint_savestate"] is None
     assert len(director.bank) == 2
     assert director.bank.goals[1].source == "novelty"
-    # past the rate limit the novel place mints again
+    # Past the rate limit a re-identified place mints a savestate too.
+    director.on_step(0, gs(view=pview(3)), state1, frame, None,
+                     tick=550, place_key=(16, 1, 8))
     out = director.on_step(0, gs(view=pview(3)), state1, frame, None,
                            tick=600, place_key=(16, 1, 8))
     assert out["mint_savestate"] == "novel"
@@ -535,8 +542,10 @@ def test_stall_detection_and_recovery_minting() -> None:
     director.maybe_switch_goal(env, state, reached=False,
                                ticks_held=cfg.goal_hold_ticks)
     assert director.stalled(env)
-    # First on_step in the stall mints a recovery savestate...
+    # First on_step in the stall mints a recovery savestate... (pre-seed
+    # the place to confirmed so the stall path, not novelty, is tested)
     frame = np.zeros((OBS, OBS, 3), dtype=np.uint8)
+    director.ring_minter.consider(env, state, 0, place_key=(16, 1, 1))
     director.ring_minter.consider(env, state, 0, place_key=(16, 1, 1))
     out = director.on_step(env, state, None, frame, None, tick=500,
                            place_key=(16, 1, 1))

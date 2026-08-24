@@ -179,7 +179,9 @@ class RingMinter:
         del cell, approach_every_ticks
         self.every_ticks = int(every_ticks)
         self.novel_only = bool(novel_only)
-        self.seen: set[tuple] = set()
+        # place key -> sighting count (capped): a place mints on its
+        # SECOND sighting, when it has proven it can be re-identified.
+        self.seen: dict[tuple, int] = {}
         self.scenes: set[tuple] = set()
         self.last_mint_tick = -10 ** 9
 
@@ -205,22 +207,26 @@ class RingMinter:
         # Register every valid observation before applying trigger filters.
         new_scene = state.scene not in self.scenes
         self.scenes.add(state.scene)
-        novel = False
+        confirmed = False
         if place_key is not None:
             key = tuple(place_key)
-            novel = key not in self.seen
-            self.seen.add(key)
+            count = self.seen.get(key, 0) + 1
+            if count <= 3:
+                self.seen[key] = count
+            # Confirmation, not first sighting: churned keys (water,
+            # particles) never resolve twice, so they never mint.
+            confirmed = count == 2
         if new_scene:
             self.last_mint_tick = tick
             return "new_scene"
-        if not novel and not stalled:
+        if not confirmed and not stalled:
             return None
         # A SAVEB stalls the whole fleet, so the limit is global, and a
         # skipped candidate is simply not minted.
         if tick - self.last_mint_tick < self.every_ticks:
             return None
         self.last_mint_tick = tick
-        return "novel" if novel else "stall"
+        return "novel" if confirmed else "stall"
 
 
 # ---------------------------------------------------------------------------
@@ -231,7 +237,9 @@ class GoalMinter:
 
     A candidate must be at least `min_separation_tau` from banked goals in
     the same scene. A state is considered when it also produced a savestate
-    or when its visual place has been visited at most `novelty_visits` times.
+    or when its visual place is first RE-identified (visit
+    `novelty_visits` + 1): a place that never resolves twice is
+    representational churn, not somewhere to send the policy.
     """
 
     __slots__ = ("bank", "min_separation_tau", "novelty_visits",
@@ -286,7 +294,9 @@ class GoalMinter:
             self.visits[key] = visits
         if ring_provenance:
             return "ring"
-        if visits is not None and visits <= self.novelty_visits:
+        # The novelty trigger fires on the first RE-identification of the
+        # place, never its first sighting: unconfirmed keys are churn.
+        if visits is not None and visits == self.novelty_visits + 1:
             return "novelty"
         return None
 
