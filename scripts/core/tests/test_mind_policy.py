@@ -254,6 +254,31 @@ def test_clone_terms_compose_and_report_under_their_own_names() -> None:
           f"{p_teacher:.2f}, own stick -> {p_own:.2f})")
 
 
+def test_row_weights_gate_what_the_clone_learns() -> None:
+    """Zero-weighted rows of a clone term teach nothing, even at the
+    same feature point as fully-weighted rows."""
+
+    rows = 32
+    actions = torch.zeros(rows, 5, dtype=torch.long)
+    actions[:16, 0] = 11                  # weighted: must be learned
+    actions[16:, 0] = 4                   # zero-weighted: must not be
+    row_w = torch.cat([torch.ones(16), torch.zeros(16)])
+    torch.manual_seed(11)
+    cfg = _small_cfg(ac_entropy=0.0)
+    ac = ActorCritic(cfg, FEAT)
+    wm = FakeWM(FEAT, 8, lambda oh: torch.zeros(oh.shape[0]))
+    opt_a, opt_c = _opts(ac, lr=5e-3)
+    term = {"feats": torch.ones(rows, FEAT), "actions": actions,
+            "heads": (0,), "weight": 1.0, "row_weight": row_w}
+    for _ in range(60):
+        ac.train_step(wm, None, opt_a, opt_c, cfg, bc=term)
+    probs = ac.policy_probs(torch.ones(1, FEAT))["stick"]
+    assert float(probs[0, 11]) > 0.5, float(probs[0, 11])
+    assert float(probs[0, 4]) < 0.1, float(probs[0, 4])
+    print(f"PASS row weights gate the clone "
+          f"(p11={float(probs[0, 11]):.2f}, p4={float(probs[0, 4]):.3f})")
+
+
 def test_kl_anchor_holds_a_button_open_where_entropy_cannot() -> None:
     """A uniform KL anchor restores a saturated action head."""
 
@@ -363,6 +388,7 @@ if __name__ == "__main__":
     test_entropy_bonus_is_per_head()
     test_teacher_clone_is_masked_to_the_heads_it_drove()
     test_clone_terms_compose_and_report_under_their_own_names()
+    test_row_weights_gate_what_the_clone_learns()
     test_kl_anchor_holds_a_button_open_where_entropy_cannot()
     test_learning_direction_on_canned_reward()
     test_slow_critic_moves_toward_online()

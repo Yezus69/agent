@@ -39,6 +39,9 @@ class FakeGraph:
     def frontier(self, top, scenes):
         return self.nodes[: int(top)]
 
+    def star_nodes(self):
+        return []
+
 
 def pview(place: int, jitter: float = 0.0) -> np.ndarray:
     """A structured float32[192] view for test place `place`.
@@ -500,9 +503,11 @@ class FakeRouteGraph(FakeGraph):
     node_of maps a pview to its place number via the view's unit block;
     route_map returns the canned hop table regardless of targets."""
 
-    def __init__(self, nodes=(), hops=None):
+    def __init__(self, nodes=(), hops=None, stars=()):
         super().__init__(nodes)
         self.hops = dict(hops or {})
+        self.stars = list(stars)
+        self.routed_targets = None
 
     def node_of(self, view, scene):
         view = np.asarray(view)
@@ -510,7 +515,11 @@ class FakeRouteGraph(FakeGraph):
         return tuple(int(v) for v in scene) + (block,)
 
     def route_map(self, targets):
+        self.routed_targets = list(targets)
         return dict(self.hops)
+
+    def star_nodes(self):
+        return list(self.stars)
 
     def observation_count(self):
         return 0
@@ -550,6 +559,69 @@ def test_route_orders_goal_choice_toward_the_aim() -> None:
     assert picks[3] > picks[2] * 2, (
         f"the stepping stone closer to the aim must dominate: {picks}")
     print("PASS route orders goal choice toward the aim", picks)
+
+
+def test_ring_draws_climb_the_ladder_toward_the_aim() -> None:
+    """Rungs at lower route cost to the aim draw more practice: the
+    savestate ladder walks its starts toward the objective."""
+
+    cfg = MindConfig().replace(spawn_start_fraction=0.0)
+    entries = [ring_entry((16, 1), 0, view=pview(2)),
+               ring_entry((16, 1), 1, view=pview(3))]
+    director = build(cfg=cfg, ring_entries=entries)
+    director.graph = FakeRouteGraph(
+        [], hops={(16, 1, 5): 0, (16, 1, 3): 3, (16, 1, 2): 9})
+    director.mission = _mission_with_aim(pview(5))
+    draws = 4000
+    deep = 0
+    for _ in range(draws):
+        leg = director.begin_leg(0)
+        assert leg["kind"] == "ring"
+        if np.array_equal(leg["entry"].view, pview(3)):
+            deep += 1
+    fraction = deep / draws
+    # Weighted draws favor the deep rung 2.4:1.2; the 25% recency slice
+    # stays uniform, so expect ~0.25*0.5 + 0.75*(2/3) = 0.625.
+    assert 0.58 < fraction < 0.67, fraction
+    print("PASS ring draws climb the ladder", round(fraction, 3))
+
+
+def test_star_nodes_are_route_beacons_without_any_mission() -> None:
+    """One observed star makes its node a permanent aim: goal choice
+    descends the cost map toward it even with no mission bound, and the
+    star-backed route outranks what a plain aim-backed route pays."""
+
+    nodes = [{"key": (16, 1, 2), "scene": (16, 1), "view": pview(2),
+              "score": 1.0},
+             {"key": (16, 1, 3), "scene": (16, 1), "view": pview(3),
+              "score": 1.0}]
+    goals = [make_goal(pview(2)), make_goal(pview(3))]
+    star = (16, 1, 5)
+    picks = {2: 0, 3: 0}
+    for seed in range(40):
+        director = build(nodes=nodes, goals=goals, seed=seed)
+        director.graph = FakeRouteGraph(
+            nodes, hops={star: 0, (16, 1, 3): 3, (16, 1, 2): 9,
+                         (16, 1, 1): 12}, stars=[star])
+        assert director.mission is None
+        ref, goal = director.choose_goal(0, gs(view=pview(1)))
+        assert goal is not None
+        assert director.graph.routed_targets[0] == star, \
+            "the star node must be a route target"
+        picks[int(np.argmax(goal.view[: VIEW_DIM - 1]) // 4)] += 1
+    assert picks[3] > picks[2] * 2, (
+        f"the stepping stone closer to the star must dominate: {picks}")
+
+    # The star-backed map doubles the route weight: located > novel.
+    director = build(nodes=nodes, goals=goals)
+    director.graph = FakeRouteGraph(nodes, hops={star: 0, (16, 1, 3): 3},
+                                    stars=[star])
+    route = director._route_map()
+    starred = director._route_bonus(0, goals[1], route, 11.0)
+    director._route["starred"] = False
+    plain = director._route_bonus(0, goals[1], route, 11.0)
+    assert abs(starred - 2.0 * plain) < 1e-9, (starred, plain)
+    print("PASS star nodes beacon the route without a mission", picks)
 
 
 def test_stall_detection_and_recovery_minting() -> None:
@@ -599,6 +671,8 @@ def test_stall_detection_and_recovery_minting() -> None:
 
 if __name__ == "__main__":
     test_route_orders_goal_choice_toward_the_aim()
+    test_ring_draws_climb_the_ladder_toward_the_aim()
+    test_star_nodes_are_route_beacons_without_any_mission()
     test_stall_detection_and_recovery_minting()
     test_ring_persistence_roundtrips_views_and_decks()
     test_spawn_fraction()

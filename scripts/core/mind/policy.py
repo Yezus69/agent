@@ -221,8 +221,9 @@ class ActorCritic(nn.Module):
         one clip and one Adam step govern every objective: a dict or a
         list of dicts, each {"feats" [N,F] detached, "actions" long
         [N,5], "heads" (indices actually chosen), "weight" float,
-        "name" (metric prefix, default "bc")}. Heads the demonstrator
-        did not choose are never cloned.
+        "name" (metric prefix, default "bc"), "row_weight" (optional
+        [N] float tensor: per-row importance, weighted-mean normalized)}.
+        Heads the demonstrator did not choose are never cloned.
         """
 
         cfg = self._cfg if cfg is None else cfg
@@ -286,10 +287,15 @@ class ActorCritic(nn.Module):
             name = str(term.get("name", "bc"))
             bc_logits = self.actor(term["feats"])
             bc_actions = term["actions"]
-            bc_loss = 0.0
+            per_row = 0.0
             for head in term.get("heads", range(len(POLICY_HEAD_SIZES))):
-                bc_loss = bc_loss + F.cross_entropy(
-                    bc_logits[:, _HEAD_SLICES[head]], bc_actions[:, head])
+                per_row = per_row + F.cross_entropy(
+                    bc_logits[:, _HEAD_SLICES[head]], bc_actions[:, head],
+                    reduction="none")
+            row_w = term.get("row_weight")
+            bc_loss = (per_row.mean() if row_w is None
+                       else (row_w * per_row).sum()
+                       / row_w.sum().clamp(min=1e-6))
             actor_loss = actor_loss + float(term["weight"]) * bc_loss
             bc_metrics.update({
                 f"{name}_loss": float(bc_loss.detach()),

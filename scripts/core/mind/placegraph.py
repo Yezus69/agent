@@ -316,20 +316,58 @@ class PlaceGraph:
             frontier = nxt
         return hops
 
-    def route_map(self, targets: list) -> dict:
-        """Hop distances from target node keys over the WHOLE graph.
+    #: Extra cost a traversal pays per observed death fraction on its
+    #: edge: a step that has killed prices like a five-step detour.
+    ROUTE_DEATH_WEIGHT = 4.0
 
-        This is the map used as a planner: a goal whose node sits fewer
-        hops from the mission's aim than the agent's own node is a
-        stepping stone along an experienced route. Unknown targets are
-        ignored; an empty result means no target is on the map."""
+    def route_map(self, targets: list) -> dict:
+        """Risk-adjusted cost from every node to the nearest target.
+
+        This is the map used as a planner AND a value function: Dijkstra
+        over experienced edges, each priced 1 + death_weight * (observed
+        deaths / tries) in its cheapest traversed direction. A goal whose
+        node sits at lower cost than the agent's own node is a stepping
+        stone along an experienced route, and a lethal shortcut prices
+        above a safe detour. Unknown targets are ignored; an empty result
+        means no target is on the map."""
 
         sources = [tuple(int(v) for v in t) for t in targets
                    if t is not None and tuple(int(v) for v in t)
                    in self._nodes]
         if not sources:
             return {}
-        return self._bfs_hops(sources, depth=len(self._nodes) + 1)
+        # Cheapest traversed direction prices each undirected pair: the
+        # reverse of an experienced edge is an estimate, not a fiction.
+        cost_of: dict[tuple, float] = {}
+        for (a, b), (tries, deaths) in self._edges.items():
+            pair = (a, b) if a <= b else (b, a)
+            cost = 1.0 + self.ROUTE_DEATH_WEIGHT * deaths / max(1, tries)
+            held = cost_of.get(pair)
+            if held is None or cost < held:
+                cost_of[pair] = cost
+        best = {key: 0.0 for key in sources}
+        frontier = [(0.0, key) for key in sources]
+        heapq.heapify(frontier)
+        while frontier:
+            cost, key = heapq.heappop(frontier)
+            if cost > best.get(key, float("inf")):
+                continue
+            for neighbor in self._adjacency.get(key, ()):
+                pair = (key, neighbor) if key <= neighbor else (neighbor,
+                                                                key)
+                total = cost + cost_of[pair]
+                if total < best.get(neighbor, float("inf")):
+                    best[neighbor] = total
+                    heapq.heappush(frontier, (total, neighbor))
+        return best
+
+    def star_nodes(self) -> list:
+        """Keys of every node where a counter gain was ever observed —
+        the objective's own locations, once experienced, are the
+        permanent aims the route map descends toward."""
+
+        return [key for key, node in self._nodes.items()
+                if node.star_events > 0]
 
     def _refresh_caches_if_due(self) -> None:
         # Cache refresh cost grows with the graph, so refresh large maps less

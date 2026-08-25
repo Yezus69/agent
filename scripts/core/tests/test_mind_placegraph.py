@@ -595,8 +595,43 @@ def test_route_map_spans_the_whole_graph() -> None:
     print("PASS route map spans the whole graph")
 
 
+def test_route_prices_lethal_edges_above_safe_detours() -> None:
+    """The route map is a value function over experience: a shortcut
+    that has killed prices above a safe detour, and one observed star
+    turns its node into a beacon star_nodes() serves."""
+
+    graph = make()
+    graph.begin_episode(0)
+    # Safe detour 1 -> 2 -> 3 -> 4, then a lethal shortcut 1 -> 9 -> 4.
+    for k in (1, 2, 3, 4):
+        graph.observe(0, None, st(place_view(k)), False, 0, None, tick=k)
+    graph.begin_episode(0)               # fresh stream: no 4 -> 1 edge
+    graph.observe(0, None, st(place_view(1)), False, 0, None, tick=10)
+    graph.observe(0, None, st(place_view(9)), False, 0, None, tick=11)
+    graph.observe(0, None, st(place_view(4)), True, 0, None, tick=12)
+
+    def key(k: int):
+        return graph.node_of(place_view(k), SCENE)
+
+    route = graph.route_map([key(4)])
+    assert route[key(4)] == 0.0
+    # The shortcut is 2 edges but its killing edge costs 1 + 4*1/1 = 5,
+    # so the 3-edge safe detour wins; node 9 itself reroutes the long
+    # way (4 -> 3 -> 2 -> 1 -> 9 = 4) rather than pay the death edge.
+    assert route[key(1)] == 3.0, route
+    assert route[key(9)] == 4.0, route
+
+    # One observed counter gain makes the node a permanent beacon.
+    assert graph.star_nodes() == []
+    graph.observe(0, None, st(place_view(4), stars=1), False, 1, None,
+                  tick=13)
+    assert graph.star_nodes() == [key(4)]
+    print("PASS lethal edges price above safe detours; stars beacon")
+
+
 if __name__ == "__main__":
     test_route_map_spans_the_whole_graph()
+    test_route_prices_lethal_edges_above_safe_detours()
     test_keys_tolerance_and_minting()
     test_node_and_edge_accounting()
     test_teleport_gate()

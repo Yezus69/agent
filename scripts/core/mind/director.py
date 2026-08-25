@@ -38,6 +38,11 @@ _RECENCY_WINDOW = 8
 #: Softmax pool for goal choice (temp 1 over the top-scored candidates).
 _TOP_CANDIDATES = 3
 
+#: Ladder pressure on ring draws: the rung at the LOWEST route cost to
+#: the current aims draws up to (1 + this) times its base weight, so
+#: practice starts climb toward the objective as deep rungs appear.
+_LADDER_WEIGHT = 2.0
+
 
 class Director:
     """Goals, leg starts, banking, and the outcome ledger for one fleet."""
@@ -167,6 +172,23 @@ class Director:
                         if deck_distance(candidate.view, aim) <= near_tau:
                             weights[i] *= 3.0
                             break
+            # The ladder climbs: rungs whose nodes sit at lower cost to
+            # the current aims (grounded mission steps, observed stars)
+            # draw more practice. This is the optimization pressure that
+            # walks practice starts toward the boss — no coordinates,
+            # only experienced routes.
+            route = self._route_map()
+            if route:
+                costs = [route.get(self.graph.node_of(c.view, c.scene))
+                         if c.view is not None else None
+                         for c in entries]
+                known = [c for c in costs if c is not None]
+                if known:
+                    span = max(known) + 1.0
+                    for i, cost in enumerate(costs):
+                        if cost is not None:
+                            weights[i] *= 1.0 + _LADDER_WEIGHT * (
+                                1.0 - cost / span)
             weights /= weights.sum()
             entry = entries[int(self.rng.choice(len(entries), p=weights))]
         self.counters["ring_legs"] += 1
@@ -304,26 +326,33 @@ class Director:
         return self.mission.aim_places()
 
     def _route_map(self) -> dict | None:
-        """Hop distances from the mission's aim nodes, cached.
+        """Risk-adjusted costs to the mission's aims AND to every node
+        a star was actually observed at, cached.
 
         The graph built from experience is the geometric understanding
-        this planner runs on: descending its hop distance toward the
-        aims IS the long-horizon plan; the goal-conditioned policy only
-        ever executes one stepping stone of it at a time."""
+        this planner runs on: descending its cost toward the aims IS the
+        long-horizon plan; the goal-conditioned policy only ever
+        executes one stepping stone of it at a time. A star node is a
+        permanent beacon — one observed collection, however achieved,
+        gives the whole experienced map a gradient toward it."""
 
         aims = self._aim_places()
-        if not aims:
+        stars = self.graph.star_nodes()
+        if not aims and not stars:
             return None
-        step = self.mission.current_step()
-        sig = (step["index"] if step else 0, len(aims))
+        step = self.mission.current_step() if self.mission is not None \
+            else None
+        sig = (step["index"] if step else 0, len(aims), len(stars))
         obs = self.graph.observation_count()
         cached = self._route
         if cached["hops"] is not None and cached["sig"] == sig \
                 and obs - cached["obs"] < 1000:
             return cached["hops"]
-        targets = [self.graph.node_of(view, scene) for view, scene in aims]
+        targets = stars + [self.graph.node_of(view, scene)
+                           for view, scene in aims]
         hops = self.graph.route_map(targets)
-        self._route = {"sig": sig, "obs": obs, "hops": hops or None}
+        self._route = {"sig": sig, "obs": obs, "hops": hops or None,
+                       "starred": bool(stars)}
         return self._route["hops"]
 
     def _goal_node(self, ref: int, goal: Goal) -> tuple | None:
@@ -340,11 +369,13 @@ class Director:
         return node
 
     def _route_bonus(self, ref: int, goal: Goal | None, route: dict | None,
-                     here_hops: int | None) -> float:
-        """Score a goal by route progress: fewer hops to the aim than the
-        agent's own node is a stepping stone, more hops is backtracking.
+                     here_hops: float | None) -> float:
+        """Score a goal by route progress: lower cost to the aim than the
+        agent's own node is a stepping stone, higher is backtracking.
         Clamped so the route orders candidates without drowning the
-        frontier and value terms."""
+        frontier and value terms — except on a STAR-BACKED map, where the
+        objective is already located and following the route outranks
+        exploring: novelty earns its keep only until the goal is found."""
 
         if goal is None or route is None or here_hops is None:
             return 0.0
@@ -353,6 +384,8 @@ class Director:
         if goal_hops is None:
             return 0.0
         weight = float(getattr(self.cfg, "goal_route_weight", 3.0))
+        if self._route.get("starred"):
+            weight *= 2.0
         return weight * max(-1.0, min(1.0, (here_hops - goal_hops) / 8.0))
 
     def _pre_satisfied(self, state: GameState, goal: Goal) -> bool:
