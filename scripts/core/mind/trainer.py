@@ -90,13 +90,26 @@ def _teacher_entropy(actions, size: int) -> float:
     return float(-(probs * (probs + 1e-12).log()).sum())
 
 
+#: Rows of lead-up the self-clone covers (~2.4 s at 10 Hz): the decisive
+#: approach. Cloning the wandering before it widens the behavioral
+#: anchor without adding evidence about what earned the success.
+SELF_BC_SPAN = 24
+
+#: Self-imitation clones every EXECUTED head, Z included — unlike the
+#: teacher's heads, Z on the agent's own rows is a live choice (crouch,
+#: ground pound), and a Z-dependent success rehearsed without Z is not
+#: rehearsed. C stays out because the mask pins it.
+SELF_BC_HEADS = (0, 1, 2, 3)
+
+
 def self_imitation_mask(protected: np.ndarray, event_kind: np.ndarray,
                         event_row: np.ndarray, is_first: np.ndarray,
-                        source: np.ndarray) -> np.ndarray:
-    """[B, T] rows worth cloning: the lead-up inside a protected SUCCESS
-    window (counter or scene entry), strictly before the event row, in
-    the event's own leg segment, excluding unwritten crash gaps. Death
-    windows teach the world model, never the clone."""
+                        source: np.ndarray,
+                        span: int = SELF_BC_SPAN) -> np.ndarray:
+    """[B, T] rows worth cloning: the last `span` rows of lead-up inside
+    a protected SUCCESS window (counter or scene entry), strictly before
+    the event row, in the event's own leg segment, excluding unwritten
+    crash gaps. Death windows teach the world model, never the clone."""
 
     batch, length = is_first.shape
     out = np.zeros((batch, length), dtype=bool)
@@ -108,7 +121,8 @@ def self_imitation_mask(protected: np.ndarray, event_kind: np.ndarray,
             continue
         if int(event_kind[b]) not in (EVENT_COUNTER, EVENT_SCENE):
             continue
-        out[b] = (steps < row) & (seg[b] == seg[b, row]) & (source[b] != 0)
+        out[b] = ((steps < row) & (steps >= row - int(span))
+                  & (seg[b] == seg[b, row]) & (source[b] != 0))
     return out
 
 
@@ -173,7 +187,10 @@ def build_stack(cfg: MindConfig, device, out: Path, eval_mode: bool,
     metric = ReachMetric(device, horizon=max(4, cfg.batch_length - 1),
                          lr=cfg.reach_lr,
                          ready_updates=cfg.reach_ready_updates,
-                         seed=cfg.seed)
+                         seed=cfg.seed,
+                         embed_tau=(cfg.place_embed_tau
+                                    if getattr(cfg, "place_embed", True)
+                                    else None))
     potential = GoalPotential(metric=metric,
                               reach_scale=cfg.goal_reach_scale)
     replay = SequenceReplay(cfg.n_envs, cfg.replay_capacity, cfg.obs_size,
@@ -417,7 +434,7 @@ class Learner(threading.Thread):
                 cmask = torch.from_numpy(clone.reshape(-1)).to(device)
                 bc_terms.append({"name": "self_bc", "feats": feats[cmask],
                                  "actions": all_actions[cmask],
-                                 "heads": TEACHER_HEADS, "weight": self_w})
+                                 "heads": SELF_BC_HEADS, "weight": self_w})
 
         ac_metrics = s.ac.train_step(s.wm, post, s.opt_actor, s.opt_critic,
                                      cfg, bc=bc_terms or None)
@@ -468,6 +485,7 @@ class Trainer:
         self._first_checkpoint_saved = resume   # resumed runs have one
         self.boot_anchors: dict[int, bytes] = {}
         self._mission_ckpt: Path | None = None
+        self._probes_ckpt: dict | None = None
         if resume:
             self._resume()
         self.agent = MindAgent(cfg, self.s.wm, self.s.ac, self.s.graph,
@@ -508,10 +526,18 @@ class Trainer:
         self.leg_seq = [0] * n
         self._was_stalled = [False] * n
         # Transfer probes: student-alone legs from the fresh-boot anchor.
+        # The smoothed outcome window and leg cadence are agent state:
+        # they resume, so a restart neither forgets a failing trunk nor
+        # slams the spawn bias off a single post-resume probe.
         self.probing = [False] * n
         self.leg_scene_count = [0] * n
         self.probe_results: deque = deque(maxlen=20)
         self._legs_started = 0
+        if self._probes_ckpt is not None:
+            self.probe_results.extend(
+                float(v) for v in self._probes_ckpt.get("results", []))
+            self._legs_started = int(self._probes_ckpt.get(
+                "legs_started", 0))
         self.last_state = [None] * n
         self.last_vlm = [0.0] * n
         # practice film: native frames, first `film_envs` envs only
@@ -629,6 +655,9 @@ class Trainer:
         self.boot_anchors = dict(result["boot_anchors"])
         if (target / "mission.json").exists():
             self._mission_ckpt = target / "mission.json"
+        if (target / "probes.json").exists():
+            self._probes_ckpt = json.loads(
+                (target / "probes.json").read_text(encoding="ascii"))
         if replay_dir is not None:
             # Adopted replay keeps its cursors but writes new shards into this
             # run's directory, starting at shard zero.
@@ -774,6 +803,14 @@ class Trainer:
                 if self.counters["vec_steps"] - last_log \
                         >= cfg.log_every_ticks:
                     last_log = self.counters["vec_steps"]
+                    # Periodically re-key place identity on the learned
+                    # temporal embedding (control thread: the act path
+                    # and the graph are only ever touched here).
+                    if self.s.metric.push_embedding(self.s.index):
+                        self.instruments.event(
+                            "place_embed",
+                            version=self.s.index.embed_version,
+                            places=len(self.s.index))
                     self._log_metrics(learner, t_start)
                 if self.counters["vec_steps"] - last_ckpt \
                         >= cfg.checkpoint_every_ticks:
@@ -908,9 +945,12 @@ class Trainer:
                                     record.goal_ref, record.base,
                                     record.terminated)
             # Protect every important event, not only terminal transitions.
-            kind = ("counter" if "counter" in record.components
-                    else "scene" if "scene" in record.components
-                    else "death" if "death" in record.components else None)
+            # Death takes priority over a co-occurring success: a crossing
+            # that killed Mario is a lesson, and self-imitation clones only
+            # non-death windows — it must never rehearse a fatal approach.
+            kind = ("death" if "death" in record.components
+                    else "counter" if "counter" in record.components
+                    else "scene" if "scene" in record.components else None)
             if kind is not None:
                 self.s.replay.protect(env, slot, kind=kind)
 
@@ -927,9 +967,13 @@ class Trainer:
             if taught:
                 self.teacher.note(env, "Mario DIED.")
                 self.teacher.lesson(env, "Mario died")
+        # Probe scoring counts every crossing by its component, so a
+        # crossing whose reason was overwritten (e.g. by a same-step
+        # death) still counts as reaching the next scene.
+        if "scene" in record.components or "scene_repeat" in record.components:
+            self.leg_scene_count[env] += 1
         if record.reason == "scene_advance":
             self.counters["scene_entries"] += 1
-            self.leg_scene_count[env] += 1
             # Only a first-ever crossing certifies the mission frontier:
             # it is the one form of progress language cannot fake.
             self.mission.observe_scene_entry(
@@ -1174,10 +1218,12 @@ class Trainer:
         hz = f" hz={horizon:.0f}d" if horizon else ""
         nov = learner.metrics.get("ac_novelty_mean")
         nv = f" nov={nov:.3f}" if nov is not None else ""
-        # Show whether the reach metric is ready to provide shaping.
+        # Show whether the reach metric is ready to provide shaping, and
+        # whether place identity keys on the learned embedding yet.
         reach = row["reach"]
         rm = (f" reach={reach['updates']}u"
-              f"{'*' if reach['ready'] else ''}")
+              f"{'*' if reach['ready'] else ''}"
+              f"{' emb' if self.s.index.embed_fn is not None else ''}")
         self.log(
             f"[mind] t={row['t']:.0f}s vec={row['vec_steps']} "
             f"fps={row['fps']} legs={row['legs']} stars={row['stars']} "
@@ -1217,7 +1263,12 @@ class Trainer:
                     native_identity=getattr(
                         self.fleet, "native_identity", None),
                     keep=self.cfg.checkpoint_keep, log=self.log,
-                    extra_files={"mission.json": self.mission.to_dict()})
+                    extra_files={
+                        "mission.json": self.mission.to_dict(),
+                        "probes.json": {
+                            "results": [float(v)
+                                        for v in self.probe_results],
+                            "legs_started": int(self._legs_started)}})
         finally:
             learner.pause_flag = False
 

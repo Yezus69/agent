@@ -13,9 +13,11 @@ the thin adapter and prompts; the learning system stays game-agnostic.
 
 - `scripts/core/mind/` is the agent. One `MindAgent.act` path serves practice
   and evaluation. It combines an RSSM world model, an imagination
-  actor-critic, transition replay with protected rare events, pixel-keyed place
-  memory, a savestate-backed exploration director, optional VLM guidance, and
-  complete checkpoints.
+  actor-critic, transition replay with protected rare events, permanent
+  self-imitation on the approaches that produced its own successes, place
+  memory keyed by a learned temporal embedding, a savestate-backed
+  exploration director steered by student-alone transfer probes, optional
+  VLM guidance, and complete checkpoints.
 - `scripts/core/rl/` is the small environment-facing layer: contracts, the
   SM64 adapter, observations, goals, reach and reward signals, and savestate
   and goal containers.

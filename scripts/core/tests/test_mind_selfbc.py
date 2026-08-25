@@ -59,6 +59,20 @@ def test_the_event_row_itself_is_not_cloned() -> None:
     print("PASS the event row and its aftermath stay out of the clone")
 
 
+def test_the_span_bounds_the_clone_to_the_decisive_approach() -> None:
+    """Only the last `span` lead-up rows are cloned: the approach that
+    earned the event, not the wandering before it."""
+
+    b = _batch([EVENT_SCENE], [6])
+    mask = self_imitation_mask(b["protected"], b["event_kind"],
+                               b["event_row"], b["is_first"], b["source"],
+                               span=2)
+    assert mask[0].tolist() == [False] * 4 + [True] * 2 + [False] * 2, mask[0]
+    # The default span covers every lead-up row of these short windows.
+    assert _mask(b)[0, :6].all()
+    print("PASS the span keeps the clone on the decisive approach")
+
+
 def test_a_leg_seam_cuts_the_clone() -> None:
     """Rows from the leg BEFORE a respawn did not lead to the success."""
 
@@ -115,6 +129,7 @@ def test_replay_hands_the_mask_exactly_what_it_needs() -> None:
 if __name__ == "__main__":
     test_only_success_lead_ups_are_cloned()
     test_the_event_row_itself_is_not_cloned()
+    test_the_span_bounds_the_clone_to_the_decisive_approach()
     test_a_leg_seam_cuts_the_clone()
     test_crash_gaps_are_excluded()
     test_replay_hands_the_mask_exactly_what_it_needs()

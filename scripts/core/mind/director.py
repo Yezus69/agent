@@ -554,6 +554,7 @@ class Director:
                        for source, entry in sorted(self.ledger.items())},
             "end_reasons": dict(sorted(self.end_reasons.items())),
             "counters": dict(self.counters),
+            "spawn_bias": round(float(self.spawn_bias), 6),
             "annotations": [
                 {"ref": int(ref), "labels": list(labels)}
                 for ref, labels in sorted(self._annotations.items())],
@@ -584,6 +585,7 @@ class Director:
         stored = blob.get("counters", {})
         for key in self.counters:
             self.counters[key] = int(stored.get(key, 0))
+        self.spawn_bias = float(blob.get("spawn_bias", 0.0))
         self._annotations = {}
         for row in blob.get("annotations", []):
             # Legacy rows lack stable bank references and cannot be restored.

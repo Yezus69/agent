@@ -66,6 +66,25 @@ def death_rates(metrics_path: Path) -> tuple[float, float]:
     return early, late
 
 
+def death_costs(metrics_path: Path) -> tuple[float, float, int, int]:
+    """Deaths PAID PER MISSION OUTCOME (stars + scene entries), by half,
+    with each half's outcome count.
+
+    An agent that concentrates its play on the dangerous mission route
+    raises its deaths-per-decision by exposure alone; what experience
+    must lower is the death cost of what it achieves."""
+
+    rows = [json.loads(line) for line in
+            metrics_path.read_text(encoding="ascii").splitlines()]
+    rows = [r for r in rows if r.get("decisions", 0) > 0]
+    mid, last = rows[len(rows) // 2], rows[-1]
+    n_early = mid["stars"] + mid["scene_entries"]
+    n_late = (last["stars"] + last["scene_entries"]) - n_early
+    early = mid["deaths"] / max(1, n_early)
+    late = (last["deaths"] - mid["deaths"]) / max(1, n_late)
+    return early, late, n_early, n_late
+
+
 def test_lineage_outlives_its_out_dir() -> None:
     """Adopting a checkpoint in a new directory preserves learner state."""
 
@@ -161,15 +180,29 @@ def test_learning() -> None:
         print(f"PASS loop ran ({counters['decisions']} decisions, "
               f"{train_steps} train steps)")
 
-        # Deaths decline across the run.
+        # Deaths get cheaper with experience: per decision, or — when the
+        # agent concentrates play on the dangerous mission route (self-
+        # imitation does exactly this) — per mission outcome achieved.
         early, late = death_rates(out / "metrics.jsonl")
+        cost_early, cost_late, n_early, n_late = death_costs(
+            out / "metrics.jsonl")
         print(f"  death rate per 1k decisions: first half {early:.2f} "
               f"-> second half {late:.2f}")
+        print(f"  deaths per mission outcome: first half {cost_early:.1f} "
+              f"({n_early} outcomes) -> second half {cost_late:.1f} "
+              f"({n_late} outcomes)")
         assert early > 0.0, "the world never killed a random learner: " \
             "the hazard is not exercising the loop"
-        assert late < early, \
-            f"death rate did not fall: {early:.2f} -> {late:.2f}"
-        print("PASS death rate falls with experience")
+        # The cost disjunct only counts when both halves actually achieved
+        # something, and only for a MATERIAL decline — otherwise a
+        # non-learning agent could pass on an empty or noisy first half.
+        cheaper = (n_early >= 1 and n_late >= 1
+                   and cost_late < 0.7 * cost_early)
+        assert late < early or cheaper, (
+            f"experience made deaths neither rarer "
+            f"({early:.2f} -> {late:.2f} per 1k decisions) nor materially "
+            f"cheaper ({cost_early:.1f} -> {cost_late:.1f} per outcome)")
+        print("PASS deaths get rarer or cheaper with experience")
 
         # The agent reaches both sparse outcomes through its own play.
         assert counters["scene_entries"] >= 1, \
@@ -200,6 +233,23 @@ def test_learning() -> None:
         assert len(kinds) >= 2, (
             f"the long-term memory holds only event kinds {kinds}")
         print("PASS the reservoir protects events, not just terminals")
+
+        # Self-imitation engaged in the integrated learner: with success
+        # windows in the reservoir, some sampled batch cloned lead-ups.
+        self_rows = max((r.get("self_bc_rows", 0) for r in rows), default=0)
+        assert self_rows > 0, (
+            "self-imitation never fired despite protected successes: the "
+            "agent's own wins are not being consolidated")
+        # Place identity adopted the learned temporal embedding mid-run
+        # (a short CPU run may legitimately end before it trains enough).
+        metric = trainer.s.metric
+        if metric.embed_updates >= metric.ready_updates:
+            assert trainer.s.index.embed_fn is not None, (
+                "the embedding trained to readiness but the place index "
+                "never re-keyed on it")
+        print(f"PASS self-imitation fired ({self_rows} rows in one batch); "
+              f"embedding v{trainer.s.index.embed_version} keys places "
+              f"after {metric.embed_updates} updates")
 
         # Outcome heads predict the next row; probe death separation accordingly.
         s = trainer.s

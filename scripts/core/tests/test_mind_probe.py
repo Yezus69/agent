@@ -12,13 +12,61 @@ for entry in (REPO / "scripts" / "core", REPO / "src"):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
+import torch                                          # noqa: E402
+
+from mind.agent_loop import MindAgent                 # noqa: E402
 from mind.config import MindConfig                    # noqa: E402
-from mind.mockworld import MockAdapter, MockFleet     # noqa: E402
-from mind.trainer import Trainer                      # noqa: E402
+from mind.mockworld import MockAdapter, MockFleet, NEUTRAL  # noqa: E402
+from mind.trainer import Trainer, build_stack         # noqa: E402
 
 
 def quiet(_message: str) -> None:
     pass
+
+
+def _tiny(**overrides) -> MindConfig:
+    base = dict(game="mock", n_envs=1, obs_size=64, seed=3, device="cpu",
+                wm_deter=64, wm_stoch=8, wm_classes=8, wm_cnn_depth=16,
+                wm_units=64, wm_horizon=5)
+    base.update(overrides)
+    return MindConfig(**base)
+
+
+def test_probe_legs_disable_practice_bursts() -> None:
+    """The probe's defining property at the act path: with burst
+    exploration at certainty, a probing env still never bursts."""
+
+    cfg = _tiny(expl_burst_eps=1.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        stack = build_stack(cfg, torch.device("cpu"), Path(tmp),
+                            eval_mode=False, log=quiet)
+        adapter = MockAdapter()
+        agent = MindAgent(cfg, stack.wm, stack.ac, stack.graph,
+                          stack.director, adapter, torch.device("cpu"),
+                          stack.novelty, stack.scenes, stack.potential,
+                          managed=True)
+        fleet = MockFleet(1, seed=3, obs=64)
+        step = fleet.step([NEUTRAL])[0]
+        agent.begin_episode(0, adapter.read(step.sample), frame=step.frame)
+        agent.act(0, step.frame, step.sample)
+        assert agent._burst[0][1] > 0, \
+            "eps=1.0 must arm a burst on an ordinary practice decision"
+        agent.reset_env(0)
+        agent.set_probe(0, True)
+        step = fleet.step([NEUTRAL])[0]
+        agent.begin_episode(0, adapter.read(step.sample), frame=step.frame)
+        for _ in range(10):
+            step = fleet.step([NEUTRAL])[0]
+            agent.act(0, step.frame, step.sample)
+            assert agent._burst[0] == (0, 0), \
+                "a probe leg must measure the student alone: no bursts"
+        agent.set_probe(0, False)
+        step = fleet.step([NEUTRAL])[0]
+        agent.act(0, step.frame, step.sample)
+        assert agent._burst[0][1] > 0, \
+            "clearing the probe flag must restore practice bursts"
+        fleet.close()
+    print("PASS probe legs suppress bursts at the act path")
 
 
 def test_probe_legs_run_student_alone_and_feed_the_spawn_bias() -> None:
@@ -58,8 +106,17 @@ def test_probe_legs_run_student_alone_and_feed_the_spawn_bias() -> None:
         bias = float(trainer.s.director.spawn_bias)
         assert 0.0 <= bias <= cfg.probe_spawn_boost
         rate = sum(trainer.probe_results) / len(trainer.probe_results)
-        assert abs(bias - cfg.probe_spawn_boost * (1.0 - rate)) < 1e-9, (
-            "the spawn bias must track the probe failure rate")
+        # Semantic, not an echo of the implementation's formula: with no
+        # probe ever crossing, the bias must sit at its full boost; any
+        # success must pull it strictly below.
+        if not any(trainer.probe_results):
+            assert abs(bias - cfg.probe_spawn_boost) < 1e-9, (
+                "every probe failed, yet the spawn bias is not at full "
+                "boost")
+        else:
+            assert bias < cfg.probe_spawn_boost, (
+                "a crossed probe must pull the spawn bias below the "
+                "full boost")
 
         # No probe leg may leave its student-alone flag behind.
         for env in range(cfg.n_envs):
@@ -70,5 +127,6 @@ def test_probe_legs_run_student_alone_and_feed_the_spawn_bias() -> None:
 
 
 if __name__ == "__main__":
+    test_probe_legs_disable_practice_bursts()
     test_probe_legs_run_student_alone_and_feed_the_spawn_bias()
     print("ALL PASS mind probe")

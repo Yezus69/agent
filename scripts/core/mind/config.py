@@ -93,6 +93,11 @@ class MindConfig:
 
     # Pixel state, goals, curriculum, and online reach metric.
     place_tau: float = 1.0
+    # Key places off the reach metric's learned temporal embedding once it
+    # is ready: same place = within ~e^tau - 1 decisions of travel. Raw
+    # pooled-pixel distance (place_tau) keys the cold start.
+    place_embed: bool = True
+    place_embed_tau: float = 1.4
     goal_reached_tau: float = 0.9
     goal_separation_tau: float = 1.8
     goal_pair_tau: float = 2.0
@@ -109,8 +114,11 @@ class MindConfig:
     # anchor with the teacher, steering, and practice bursts all off. The
     # probe's student-alone outcome is the online transfer signal; its
     # failure rate raises the share of practice that starts from spawn.
+    # The boost is a nudge, deliberately capped low: at 0.4 the mock e2e
+    # showed spawn-pinned practice starving the ring's deep starts (stars
+    # fell 13 -> 3), and the mission needs interior practice too.
     probe_every_legs: int = 25
-    probe_spawn_boost: float = 0.4
+    probe_spawn_boost: float = 0.2
     # Route planning and stall recovery. Consecutive goal expiries in one
     # leg mark a stall; the route weight orders goal choice by place-graph
     # hop progress toward the mission's aims.
@@ -142,8 +150,11 @@ class MindConfig:
     bc_half_life: int = 2_000
     # Self-imitation: permanently clone the lead-ups inside protected
     # SUCCESS windows (scene entries, counters). Success gates the clone,
-    # so unlike teacher cloning this weight never decays.
-    self_bc_weight: float = 0.2
+    # so unlike teacher cloning this weight never decays. Calibration: at
+    # 0.2 the clone visibly anchored whole-run behavior in the mock e2e
+    # (4.7x the stars, but the death-rate decline flattened); 0.1 keeps
+    # the consolidation a bias, not a lock.
+    self_bc_weight: float = 0.1
 
     # Evaluation, films, and checkpoints.
     eval_seed: int = 21
