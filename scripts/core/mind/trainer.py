@@ -512,6 +512,7 @@ class Trainer:
         self.leg_t = [0] * n
         self.leg_seq = [0] * n
         self._was_stalled = [False] * n
+        self._was_holding = [False] * n
         # Transfer probes: student-alone legs from the fresh-boot anchor.
         # The smoothed outcome window and leg cadence are agent state:
         # they resume, so a restart neither forgets a failing trunk nor
@@ -922,6 +923,19 @@ class Trainer:
                      "otherwise back away and take a different route "
                      "toward the plan.")
         self._was_stalled[env] = stalled
+        # The carry flag is the fight's decisive moment, and the driver
+        # cannot read it from a small frame: tell it exactly when to
+        # throw. Teacher scaffolding only; the policy never sees it.
+        holding = bool(getattr(sample, "holds_boss", False))
+        if holding and not self._was_holding[env]:
+            self.instruments.event("boss_grab", env=env,
+                                   scene=list(state.scene))
+            if taught:
+                self.teacher.note(
+                    env, "Mario has GRABBED the boss and is holding him! "
+                         "Press GRAB again NOW to THROW him, then back "
+                         "away before he explodes.")
+        self._was_holding[env] = holding
         if taught:
             # The teacher steers whenever its directive is fresh; a
             # stochastic follow rate proved worse than useless — random

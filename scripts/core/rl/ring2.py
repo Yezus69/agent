@@ -18,6 +18,9 @@ class Ring2Sample:
     z: float
     is_paused: bool
     is_death_anim: bool
+    #: The avatar is carrying a boss-grade object (native flag). Teacher
+    #: scaffolding only — the learned policy never reads telemetry.
+    holds_boss: bool = False
 
     @classmethod
     def missing(cls) -> "Ring2Sample":
@@ -35,6 +38,7 @@ class Ring2Sample:
             z=float(parsed.mario_z),
             is_paused=bool(parsed.is_paused),
             is_death_anim=bool(parsed.is_death_anim),
+            holds_boss=bool(parsed.mario_holds_boss),
         )
 
 
