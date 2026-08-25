@@ -63,13 +63,27 @@ class SavestateRing:
         return len(self.entries)
 
     def add(self, entry: RingEntry) -> None:
-        """Append an entry, preferring ordinary minted states for eviction."""
+        """Append an entry; evict from the MOST-represented scene first.
+
+        A busy frontier mints constantly, and age-order eviction lets its
+        flood churn out the few deep rungs from rarer scenes — observed:
+        every in-course anchor evicted by lobby-door arrivals, and the
+        ladder lost its top. Scene-share eviction keeps practice starts
+        spread across regions; scarce sources stay protected as before.
+        """
 
         if len(self.entries) >= self.capacity:
-            drop = None
-            if self.protect_given:
-                drop = next((i for i, e in enumerate(self.entries)
-                             if e.source not in _SCARCE_RING_SOURCES), None)
+            shares: dict[tuple, int] = {}
+            for held in self.entries:
+                shares[held.scene] = shares.get(held.scene, 0) + 1
+            drop, best = None, None
+            for i, held in enumerate(self.entries):
+                if self.protect_given \
+                        and held.source in _SCARCE_RING_SOURCES:
+                    continue
+                key = (-shares[held.scene], i)   # crowded scene, oldest
+                if best is None or key < best:
+                    drop, best = i, key
             if drop is None:
                 drop = 0            # an all-given ring still has to move
             del self.entries[drop]

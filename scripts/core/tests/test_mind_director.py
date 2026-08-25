@@ -458,6 +458,36 @@ def test_save_load_roundtrip() -> None:
     print("PASS save_load_roundtrip")
 
 
+def test_ring_eviction_drains_the_crowded_scene_first() -> None:
+    """A busy frontier's mint flood must never evict the few deep rungs
+    from rarer scenes (observed: every in-course anchor churned out by
+    lobby-door arrivals)."""
+
+    ring = SavestateRing("t", capacity=4)
+
+    def entry(scene, k):
+        return RingEntry(payload=bytes([k]), scene=scene, counters=(0,),
+                         source="arrival", minted_at=k)
+
+    ring.add(entry((9, 1), 0))          # the one deep rung
+    for k in range(1, 8):               # a flood from the busy scene
+        ring.add(entry((6, 1), k))
+    assert len(ring) == 4
+    assert sum(1 for e in ring.entries if e.scene == (9, 1)) == 1, \
+        "the rare scene's rung was evicted by the crowded scene's flood"
+    # Within the crowded scene, the oldest goes first.
+    lobby = [e.minted_at for e in ring.entries if e.scene == (6, 1)]
+    assert lobby == [5, 6, 7], lobby
+    # Scarce sources stay protected ahead of scene balance.
+    scarce = SavestateRing("t", capacity=2)
+    scarce.add(RingEntry(payload=b"a", scene=(6, 1), counters=(0,),
+                         source="replay", minted_at=0))
+    scarce.add(entry((6, 1), 1))
+    scarce.add(entry((6, 1), 2))
+    assert [e.source for e in scarce.entries] == ["replay", "arrival"]
+    print("PASS ring eviction drains the crowded scene first")
+
+
 def test_ring_persistence_roundtrips_views_and_decks() -> None:
     """Missing entries do not shift concatenated deck rows on load."""
 
@@ -674,6 +704,7 @@ if __name__ == "__main__":
     test_ring_draws_climb_the_ladder_toward_the_aim()
     test_star_nodes_are_route_beacons_without_any_mission()
     test_stall_detection_and_recovery_minting()
+    test_ring_eviction_drains_the_crowded_scene_first()
     test_ring_persistence_roundtrips_views_and_decks()
     test_spawn_fraction()
     test_probe_legs_and_spawn_bias()
