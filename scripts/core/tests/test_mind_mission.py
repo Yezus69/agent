@@ -22,9 +22,9 @@ Lessons: none yet.
 
 
 def v(offset: float) -> list:
-    """Return a uniform 192-dimensional view for distance checks."""
+    """Return a uniform view vector for distance checks."""
 
-    return [float(offset)] * 192
+    return [float(offset)] * 192  # mission is view-dimension agnostic
 
 
 def test_parse_and_tokens() -> None:
@@ -150,12 +150,13 @@ def test_current_step_logic() -> None:
     mission.ground("stone bridge", v(0.01), (16, 1), 1, confirm=2)
     assert mission.steps[0]["certified"] is True
     assert mission.current_step()["index"] == 2
-    # A first-ever scene entry is hard evidence too: it certifies the
-    # step being worked, and the claim of 3 clamps to the new frontier.
-    mission.observe_scene_entry(certify=True)
+    # A first-ever scene discovery is hard evidence too: it certifies
+    # the step being worked (unbound steps cannot be contradicted), and
+    # the claim of 3 clamps to the new frontier.
+    mission.observe_scene_entry(new_scene=True)
     assert mission.steps[1]["certified"] is True
     assert mission.current_step()["index"] == 3
-    mission.observe_scene_entry(certify=True)
+    mission.observe_scene_entry(new_scene=True)
     mission.observe_step_report(99)
     assert mission.current_step()["index"] == 3     # clamped to real steps
     assert mission.current_views() == []            # step 3 has no bindings
@@ -166,11 +167,38 @@ def test_current_step_logic() -> None:
     assert mission.current_views() == [v(9.5), v(9.0)]    # newest first
     line = mission.status_line()
     assert "step 3" in line and "STEP:" in line
-    # An uncertified crossing counts but does not certify.
+    # A re-crossing into a known scene counts but never certifies.
     before = mission.report()["certified"]
-    mission.observe_scene_entry(certify=False)
+    mission.observe_scene_entry(new_scene=False)
     assert mission.report()["certified"] == before
     print("PASS current_step_logic")
+
+
+def test_certification_needs_launch_attribution() -> None:
+    """A discovery certifies a BOUND step only when launched from its
+    own grounded place — the observed wrong-door courtyard entry must
+    not certify 'enter the painting'."""
+
+    mission = Mission()
+    mission.load_plan(PLAN)
+    # Bind step 3 (the painting) without certifying it.
+    mission.ground("bob-omb painting", v(9.0), (6, 1), 0, confirm=3)
+    mission.observe_step_report(3)
+    step = mission.current_step()
+    assert step["index"] == 1                      # frontier holds at 1
+    mission.observe_scene_entry(new_scene=True)    # unbound step 1: done
+    mission.observe_scene_entry(new_scene=True)    # unbound step 2: done
+    assert mission.current_step()["index"] == 3
+    # Launched far from the painting binding: somewhere else's discovery.
+    mission.observe_scene_entry(new_scene=True, launch_view=v(50.0))
+    assert mission.steps[2]["certified"] is False
+    # Launched without a view: conservative, no certification.
+    mission.observe_scene_entry(new_scene=True)
+    assert mission.steps[2]["certified"] is False
+    # Launched from the bound place itself: certified.
+    mission.observe_scene_entry(new_scene=True, launch_view=v(9.05))
+    assert mission.steps[2]["certified"] is True
+    print("PASS certification needs launch attribution")
 
 
 def test_aim_places_fall_back_to_the_launchpad() -> None:
@@ -183,8 +211,9 @@ def test_aim_places_fall_back_to_the_launchpad() -> None:
     assert mission.aim_places() == []              # nothing bound yet
     mission.ground("stone bridge", v(1.0), (16, 1), 0)
     mission.ground("castle door", v(2.0), (16, 1), 1)
-    mission.observe_scene_entry(certify=True)      # step 1 done
-    mission.observe_scene_entry(certify=True)      # step 2 done
+    # Discoveries launched from each step's own bound place certify it.
+    mission.observe_scene_entry(new_scene=True, launch_view=v(1.0))
+    mission.observe_scene_entry(new_scene=True, launch_view=v(2.0))
     mission.observe_step_report(3)
     assert mission.current_step()["index"] == 3
     # Step 3 is unbound: aims fall back to step 2's door binding.
@@ -271,6 +300,7 @@ if __name__ == "__main__":
     test_milestone_needs_corroboration()
     test_viewless_arrival_binds_but_never_corroborates()
     test_current_step_logic()
+    test_certification_needs_launch_attribution()
     test_aim_places_fall_back_to_the_launchpad()
     test_paid_names_block_exact_matches_only()
     test_stars_and_broad_numbering_advance_the_mission()

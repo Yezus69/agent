@@ -154,23 +154,43 @@ def test_counter_death_and_scene_events_score_and_terminate() -> None:
     assert out.components["scene_entries"] == 1.0
 
 
-def test_a_doorway_pays_once_per_leg_and_decays_across_legs() -> None:
+def test_a_doorway_pays_discoveries_and_starves_oscillation() -> None:
     scenes = SceneCounts()
     engine = RewardEngine(
         spec(terminate_on_scene_change=False),
         scenes=scenes,
     )
     engine.begin(state())
+    # The start scene is where the campaign has lived so far.
+    for _ in range(40):
+        engine.step(state())
     first = engine.step(state(scene=OTHER_SCENE))
-    engine.step(state(scene=SCENE))
-    repeat = engine.step(state(scene=OTHER_SCENE))
     assert first.components["scene"] == 15.0
+    assert first.components["scene_new"] == 1.0
+    # Walking straight back OUT is a regression into the lived-in scene:
+    # no pay, no discovery mark — and re-crossing forward inside the
+    # same leg is a paid pair already, so it pays nothing either.
+    back = engine.step(state(scene=SCENE))
+    assert "scene" not in back.components and "scene_new" not in back.components
+    repeat = engine.step(state(scene=OTHER_SCENE))
     assert "scene" not in repeat.components
     assert repeat.components["scene_repeat"] == 1.0
 
+    # A new leg re-opens the pair, and the crossing still points at the
+    # less-lived scene, so it pays again — decayed by its entry count.
     engine.begin(state())
+    for _ in range(40):
+        engine.step(state())
     later = engine.step(state(scene=OTHER_SCENE))
     assert np.isclose(later.components["scene"], 15 / np.sqrt(3))
+    assert "scene_new" not in later.components
+    # Once the far side is lived in as much as home, both directions of
+    # the doorway stop paying entirely.
+    for _ in range(200):
+        engine.step(state(scene=OTHER_SCENE))
+    engine.begin(state())
+    stale = engine.step(state(scene=OTHER_SCENE))
+    assert "scene" not in stale.components
     # Leg starts registered the start scene without counting entries into
     # it: only the one real crossing back into SCENE is on the books.
     assert scenes.counts[SCENE] == 1

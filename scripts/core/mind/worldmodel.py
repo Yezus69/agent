@@ -375,11 +375,14 @@ class WorldModel(nn.Module):
                               if unbiased is not None else 1.0)
             cont_denom = w_cont.sum().clamp(min=1.0)
             out_in = head_in[:, :-1]
-            # Magnitude weighting keeps rare nonzero rewards from disappearing
-            # under the zero-reward majority.
+            # No magnitude upweighting: a CE weighted by |target| shifts
+            # the head's implied distribution toward large rewards with
+            # no de-bias at decode time, and that optimism flows straight
+            # into imagined returns (the continuation head's upweighting
+            # keeps its explicit cont_bias correction; the reward head
+            # had none). Symlog two-hot already handles the scale.
             rew_target = self.twohot.encode(r_next)
-            rew_weight = 1.0 + 2.0 * symlog_t(r_next).abs()
-            reward_loss = rew_weight * -(
+            reward_loss = -(
                 rew_target
                 * torch.log_softmax(self.reward_head(out_in), -1)).sum(-1)
             # Upweight rare terminal rows for the continuation head.

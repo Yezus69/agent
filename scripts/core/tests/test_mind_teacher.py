@@ -80,7 +80,7 @@ def test_directive_ttl_and_epoch() -> None:
     teacher, sessions, _ = make_teacher([[reply]])
     teacher.stop()                       # drive manually, no thread races
     frame = np.zeros((240, 320, 3), dtype=np.uint8)
-    teacher.submit_frame(0, frame, now=0.0)
+    teacher.submit_frame(0, frame, now=time.monotonic())
     assert teacher._drive_once(0)
     controls = teacher.controls(0, now=time.monotonic())
     assert controls["stick"] == go_stick("forward")
@@ -101,6 +101,21 @@ def test_directive_ttl_and_epoch() -> None:
     teacher.begin_leg(0, "PRACTICE RESTART")
     assert teacher.controls(0)["stick"] is None
     print("PASS directive_ttl_and_epoch")
+
+
+def test_freshness_runs_from_the_frame_not_the_reply() -> None:
+    """A direction inferred from an old camera pose must not steer a
+    full TTL after the reply lands: freshness dates from the FRAME."""
+
+    reply = "GO: forward JUMP: NO GRAB: NO TARGET: door REACHED: NO"
+    teacher, sessions, _ = make_teacher([[reply]])
+    teacher.stop()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    t0 = time.monotonic()
+    teacher.submit_frame(0, frame, now=t0 - 10.0)   # ancient frame
+    assert teacher._drive_once(0)
+    assert teacher.controls(0, now=t0)["stick"] is None
+    print("PASS freshness runs from the frame")
 
 
 def test_epoch_guards_stale_reply() -> None:
@@ -180,7 +195,7 @@ def test_follow_through() -> None:
         assert controls["stick"] == go_stick("forward"), controls
     assert teacher.controls(0, now=late)["stick"] is None   # spent
     # a newer command owns the wheel immediately
-    teacher.submit_frame(0, frame, now=2.0)
+    teacher.submit_frame(0, frame, now=time.monotonic())
     assert teacher._drive_once(0)
     assert teacher.controls(0)["stick"] == go_stick("left")
     print("PASS follow_through")
@@ -211,6 +226,34 @@ def test_grounding_and_mirror() -> None:
     assert "KEEP PUSHING" in note
     assert teacher.current_target(0) == "the castle door"
     print("PASS grounding_and_mirror")
+
+
+def test_dead_end_targets_become_lessons_but_plan_names_never() -> None:
+    """Six no-entry arrivals at an OFF-PLAN target ban it via a lesson
+    that survives session resets; plan-named targets are never banned,
+    and a real scene entry clears the tallies."""
+
+    reach = ("GO: forward JUMP: NO GRAB: NO TARGET: green pipe "
+             "REACHED: YES")
+    plan_reach = reach.replace("green pipe", "castle door")
+    teacher, sessions, _ = make_teacher(
+        [[reach] * 6 + [plan_reach] * 6 + [reach] * 6])
+    teacher.stop()
+    frame = np.zeros((240, 320, 3), dtype=np.uint8)
+    for _ in range(6):
+        teacher.submit_frame(0, frame, now=time.monotonic())
+        assert teacher._drive_once(0)
+    assert any("green pipe" in les and "NEVER target" in les
+               for les in teacher.lessons), teacher.lessons
+    # 'castle door' overlaps the plan ('Enter the castle.'): no ban.
+    for _ in range(6):
+        teacher.submit_frame(0, frame, now=time.monotonic())
+        assert teacher._drive_once(0)
+    assert not any("castle door" in les for les in teacher.lessons)
+    # A crossing resets the tallies: the route was working after all.
+    teacher.scene_entered(0)
+    assert teacher._envs[0].name_counts == {}
+    print("PASS dead-end targets become lessons")
 
 
 def test_notes_and_report() -> None:
@@ -251,11 +294,13 @@ def test_the_teacher_has_no_unconditional_clone() -> None:
 if __name__ == "__main__":
     test_parse_drive()
     test_directive_ttl_and_epoch()
+    test_freshness_runs_from_the_frame_not_the_reply()
     test_epoch_guards_stale_reply()
     test_moved_and_blocked_status()
     test_drive_view_and_strip()
     test_follow_through()
     test_grounding_and_mirror()
+    test_dead_end_targets_become_lessons_but_plan_names_never()
     test_notes_and_report()
     test_the_teacher_has_no_unconditional_clone()
     print("ALL PASS mind teacher")

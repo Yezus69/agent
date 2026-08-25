@@ -171,22 +171,38 @@ class Mission:
 
         self.reported_step = max(self.reported_step, int(step))
 
-    def observe_scene_entry(self, certify: bool = False) -> None:
-        """Count a crossing; when `certify`, mark the current step done.
+    def observe_scene_entry(self, new_scene: bool = False,
+                            launch_view=None, radius: float = 1.6) -> None:
+        """Count a crossing; certify the current step only on evidence.
 
-        A first-ever scene entry is the one form of progress language
-        cannot fake, so it — and only it — certifies the evidence
-        frontier. Repeated arrival reports bind places and pay
-        milestones, but a driver hallucinating the same claim from the
-        same spot must never move the frontier (observed: 'castle
-        entrance' corroborated x3 from a hillside nowhere near it).
+        Certification needs BOTH halves of the story: the crossing must
+        discover a scene the campaign has never known (re-crossings and
+        regressions prove nothing), and it must be LAUNCHED from a place
+        already bound to the current step — otherwise the entered scene
+        is somewhere else's discovery (observed: a wrong-door courtyard
+        entry certifying 'enter the painting'). A step with no viewed
+        bindings yet cannot be contradicted, so an unbound step still
+        certifies on pure discovery.
         """
 
         self.scene_entries += 1
-        if certify:
-            step = self.current_step()
-            if step is not None:
-                step["certified"] = True
+        if not new_scene:
+            return
+        step = self.current_step()
+        if step is None:
+            return
+        views = [b["view"] for b in step["bindings"]
+                 if b.get("view") is not None]
+        if views:
+            if launch_view is None:
+                return
+            here = [float(v) for v in launch_view]
+            gap = min(sum((float(a) - float(b)) ** 2
+                          for a, b in zip(view, here)) ** 0.5
+                      for view in views)
+            if gap > float(radius):
+                return
+        step["certified"] = True
 
     def observe_star(self) -> None:
         """A collected star is the hardest evidence there is: it counts
@@ -202,10 +218,10 @@ class Mission:
         """The first step past the last evidence-certified one.
 
         Language proposes progress; only hard environment events certify
-        it (observe_scene_entry with certify=True). The frontier is where
-        practice belongs no matter what the driver claims — an
-        uncertified claim of step 8 must not aim the whole curriculum at
-        places the agent has never proven it reached.
+        it (attributed discoveries, confirmed arrivals, stars). The
+        frontier is where practice belongs no matter what the driver
+        claims — an uncertified claim of step 8 must not aim the whole
+        curriculum at places the agent has never proven it reached.
         """
 
         if not self.steps:

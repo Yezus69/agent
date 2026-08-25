@@ -234,8 +234,10 @@ class Sm64ResetScript:
                 self.phase, self.phase_left = "POST", self.post_ticks
             return NEUTRAL_ACTION
 
-        # POST: a fixed neutral dwell so any entry cutscene finishes and
-        # the first policy observation is a steady in-world frame.
+        # POST: a neutral dwell so the entry cutscene finishes and the
+        # first policy observation is a steady in-world frame. A brief A
+        # tap every ~2.5 s advances any dialog the cutscene gates on;
+        # off a dialog the tap is one harmless jump.
         self.phase_left -= 1
         if not live:
             self.menu = self._menu_policy_factory()
@@ -245,6 +247,10 @@ class Sm64ResetScript:
             return NEUTRAL_ACTION
         if self.phase_left <= 0:
             self._done = True
+        elif self.phase_left % 25 == 0 and self.phase_left > 50:
+            # No tap near handover: the boot anchor must not be mid-jump.
+            return FactoredAction(stick_index=0, a=True, b=False, z=False,
+                                  start=False, c_index=0)
         return NEUTRAL_ACTION
 
     # -- phases ----------------------------------------------------------

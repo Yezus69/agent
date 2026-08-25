@@ -89,8 +89,12 @@ def test_probe_legs_run_student_alone_and_feed_the_spawn_bias() -> None:
         legs = int(trainer.s.director.counters["legs"])
         assert probes > 0, "no probe leg ever started"
         assert probes < legs, "probes must stay the exception, not the diet"
-        assert len(trainer.probe_results) == probes if probes <= 20 \
-            else len(trainer.probe_results) == 20
+        # A probe still in flight when the run ends is started, not scored.
+        scored = len(trainer.probe_results)
+        if probes <= 20:
+            assert probes - cfg.n_envs <= scored <= probes, (scored, probes)
+        else:
+            assert scored == 20, scored
 
         events = [json.loads(line) for line in
                   (out / "events.jsonl").read_text(encoding="ascii")

@@ -132,10 +132,13 @@ def _scenes_state(scenes) -> dict:
 def _restore_scenes(scenes, state: dict) -> None:
     scenes.counts.clear()
     scenes.order.clear()
+    scenes.dwell.clear()
     for scene in state.get("order", []):
         scenes.order.append(tuple(int(v) for v in scene))
     for row in state.get("counts", []):
         scenes.counts[tuple(int(v) for v in row["scene"])] = int(row["count"])
+    for row in state.get("dwell", []):
+        scenes.dwell[tuple(int(v) for v in row["scene"])] = int(row["ticks"])
 
 
 def save_checkpoint(out: Path, tag: str, *, cfg, wm, ac, opt_wm, opt_actor,

@@ -20,7 +20,10 @@ class MindConfig:
     reset_menu_budget_ticks: int = 900
     reset_prologue_ticks: int = 600
     reset_settle_ticks: int = 25
-    reset_post_ticks: int = 40
+    # POST must outlast a game's opening cutscene: the boot anchor is
+    # captured at its end, and an anchor taken mid-cutscene replays the
+    # whole intro at the start of every restored leg and probe.
+    reset_post_ticks: int = 280
     reset_max_ticks: int = 4000
     episode_max_ticks: int = 1200
 
@@ -103,7 +106,11 @@ class MindConfig:
     goal_pair_tau: float = 2.0
     goal_reach_scale: float = 60.0
     goal_bank_capacity: int = 512
-    hindsight_fraction: float = 0.8
+    # Half the windows keep their stored (mostly unreached) goal: those
+    # are the negatives that keep the critic calibrated. At 0.8 nearly
+    # every window carried a reachable goal and the learned return
+    # detached from autonomous reality (~75 with zero real success).
+    hindsight_fraction: float = 0.5
     ring_capacity: int = 64
     ring_mint_every_ticks: int = 400
     ring_mint_novel_only: bool = True

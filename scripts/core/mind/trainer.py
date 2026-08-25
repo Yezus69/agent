@@ -49,16 +49,6 @@ NEUTRAL = FactoredAction(stick_index=0, a=False, b=False, z=False,
                          start=False, c_index=0)
 _HEAD_OFFSETS = np.cumsum([0] + list(POLICY_HEAD_SIZES))[:-1]
 
-#: Teacher engagement on taught envs. The floor stays HIGH while the
-#: mission is unfinished: the run that held ~0.76 follow produced the
-#: best crossing rate and the first painting entries — deep-route
-#: demonstrations are the distillation data (via hindsight learning and
-#: success-window self-imitation), and the untaught envs already provide
-#: the student-alone stream. The stalled rate is the takeover at the
-#: competence boundary.
-FOLLOW_FLOOR = 0.8
-FOLLOW_STALLED = 0.95
-
 
 def _native_state_compatible(saved: dict | None,
                              current: dict | None) -> bool:
@@ -495,8 +485,8 @@ class Trainer:
         # every mutation stays on the control thread.
         self.judge = self._build_judge()
         self._judged: queue.Queue = queue.Queue()
-        self.follow_p = 1.0
-        self.follow_rng = np.random.default_rng(cfg.seed * 31 + 7)
+        # name -> tick of its last arrival-anchor savestate (rate limit).
+        self._arrival_minted: dict[str, int] = {}
         # Mission bindings persist across checkpoints and replans.
         self.mission = Mission()
         if self._mission_ckpt is not None:
@@ -598,8 +588,12 @@ class Trainer:
             # Worker thread: never mutate trainer state here.
             self._judged.put((meta, verdict))
 
-        return ArrivalJudge(RealBinder(self.cfg.vlm_url), on_verdict,
-                            log=self.log)
+        # Pin the judge to the slot after the drive sessions so its
+        # one-shot calls never evict their KV caches (the server needs
+        # teacher_envs + 1 slots).
+        return ArrivalJudge(
+            RealBinder(self.cfg.vlm_url, slot_id=self.teacher_envs),
+            on_verdict, log=self.log)
 
     def _resume(self) -> None:
         """Restore persistent state.
@@ -919,22 +913,21 @@ class Trainer:
         # steers it nor learns from its frames until the next leg.
         taught = (self.teacher is not None and env < self.teacher_envs
                   and not self.probing[env])
-        # The student drives; the coach takes the wheel where the student
-        # demonstrably stalls — which is also where its demonstrations
-        # are worth the most (recovery from the competence boundary).
         stalled = self.s.director.stalled(env)
         if taught and stalled and not self._was_stalled[env]:
             self.teacher.note(
                 env, "STUCK: Mario has failed to reach several goals in "
-                     "a row from here. Take over and get him unstuck: if "
-                     "he is in water, swim to the sloped bank and climb "
-                     "out; otherwise back away and take a different "
-                     "route toward the plan.")
+                     "a row from here. Get him unstuck: if he is in "
+                     "water, swim to the sloped bank and climb out; "
+                     "otherwise back away and take a different route "
+                     "toward the plan.")
         self._was_stalled[env] = stalled
-        follow = FOLLOW_STALLED if stalled else self.follow_p
-        if taught and float(self.follow_rng.random()) < follow:
-            # Roll before `controls()` because it consumes multi-step
-            # action countdowns.
+        if taught:
+            # The teacher steers whenever its directive is fresh; a
+            # stochastic follow rate proved worse than useless — random
+            # student interjections broke exactly the sustained
+            # approach maneuvers portals demand. The student-alone
+            # stream lives on the untaught envs and the probe legs.
             controls = self.teacher.controls(env)
             if any(v is not None for v in controls.values()):
                 override = controls
@@ -970,9 +963,16 @@ class Trainer:
             # Death takes priority over a co-occurring success: a crossing
             # that killed Mario is a lesson, and self-imitation clones only
             # non-death windows — it must never rehearse a fatal approach.
+            # A crossing earns protection only while it is still a
+            # DISCOVERY (paid, and among the scene's first few entries):
+            # the last run's reservoir filled with doorway oscillation
+            # and the clone diligently rehearsed it.
+            discovery = ("scene" in record.components
+                         and record.components.get("scene_entries",
+                                                   0.0) <= 3.0)
             kind = ("death" if "death" in record.components
                     else "counter" if "counter" in record.components
-                    else "scene" if "scene" in record.components else None)
+                    else "scene" if discovery else None)
             if kind is not None:
                 self.s.replay.protect(env, slot, kind=kind)
 
@@ -989,20 +989,23 @@ class Trainer:
             if taught:
                 self.teacher.note(env, "Mario DIED.")
                 self.teacher.lesson(env, "Mario died")
-        # Probe scoring counts every crossing by its component, so a
-        # crossing whose reason was overwritten (e.g. by a same-step
-        # death) still counts as reaching the next scene.
-        if "scene" in record.components or "scene_repeat" in record.components:
+        # Crossing accounting keys on components, so a crossing whose
+        # reason was overwritten (e.g. by a same-step death) still counts.
+        if "scene_entries" in record.components:
             self.leg_scene_count[env] += 1
-        if record.reason == "scene_advance":
             self.counters["scene_entries"] += 1
-            # Only a first-ever crossing certifies the mission frontier:
-            # it is the one form of progress language cannot fake.
+            # Certification needs a first-ever discovery LAUNCHED from a
+            # place bound to the current step: crossings are hard
+            # evidence, but of where they happened, not of whatever step
+            # the plan happens to be on.
             self.mission.observe_scene_entry(
-                certify=record.components.get("scene_entries") == 1.0)
+                new_scene=record.components.get("scene_new") == 1.0,
+                launch_view=record.prev_view,
+                radius=float(self.cfg.mission_confirm_tau))
             self.instruments.event("scene", env=env,
                                    scene=list(record.scene))
             if taught:
+                self.teacher.scene_entered(env)
                 self.teacher.note(env, "Mario ENTERED A NEW AREA.")
 
         with self.lock:
@@ -1106,6 +1109,29 @@ class Trainer:
             with self.lock:      # synchronize with learner reads
                 bank_index = self.s.bank.add(goal)
             self.s.director.annotate_goal(bank_index, name)
+        # Anchor practice AT the verified place: a leg that starts one
+        # step from a portal will finish the entry that a long approach
+        # keeps fumbling. The console has moved since the claim, but the
+        # verdict is seconds old and the driver holds its heading there.
+        tick = self.counters["vec_steps"]
+        record = self.agent.records[env]
+        if self.phase[env] == "PLAY" and record is not None and (
+                bank_index >= 0 or tick - self._arrival_minted.get(
+                    name, -10 ** 9) >= int(self.cfg.ring_mint_every_ticks)):
+            self._arrival_minted[name] = tick
+            state = record.state       # capture-time state, view attached
+            try:
+                payload = self.fleet.capture(env)
+            except Exception as error:
+                self.log(f"env {env}: arrival savestate failed: {error!r}")
+                payload = None
+            if payload is not None and state is not None:
+                self.s.director.filed_savestate(
+                    env, payload, state, "arrival", tick,
+                    deck=claim["deck"])
+                self.counters["mints"] += 1
+                self.instruments.event("mint", env=env,
+                                       provenance="arrival", name=name)
         # Require repeated confirmations of the same name, visual
         # place, and scene before language can establish a milestone.
         grounded = self.mission.ground(
@@ -1219,17 +1245,7 @@ class Trainer:
                     for env in range(self.teacher_envs):
                         self.teacher.note(env, line)
             row["mission"] = self.mission.report()
-            # Ease intervention as the student proves it rehearses its
-            # own successes: agreement with the outcome-gated clone is
-            # the competence signal. Until the first success there is
-            # nothing to agree with and the teacher drives at full
-            # engagement; stalls still summon the teacher regardless.
-            agreement = learner.metrics.get("self_bc_agreement")
-            if agreement is not None:
-                self.follow_p = float(np.clip(1.3 - float(agreement),
-                                              FOLLOW_FLOOR, 1.0))
             row["teacher"] = self.teacher.report()
-            row["follow_p"] = round(self.follow_p, 3)
         if self.judge is not None:
             row["judge"] = self.judge.report()
         self.instruments.metrics(row)

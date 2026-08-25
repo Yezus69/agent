@@ -31,13 +31,19 @@ class NoveltyCounts:
         return 1 / math.sqrt(count)
 
 class SceneCounts:
-    """Campaign-wide entry counts over the adapter's opaque scene ids."""
+    """Campaign-wide entry counts and residence over opaque scene ids."""
 
-    __slots__ = ("counts", "order")
+    __slots__ = ("counts", "order", "dwell")
 
     def __init__(self) -> None:
         self.counts: dict[tuple, int] = {}
         self.order: list[tuple] = []
+        # decisions spent inside each scene, fleet-wide: the residence
+        # record that tells a regression from a discovery.
+        self.dwell: dict[tuple, int] = {}
+
+    def known(self, scene: tuple) -> bool:
+        return tuple(scene) in self.counts
 
     def enter(self, scene: tuple) -> int:
         scene = tuple(scene)
@@ -59,6 +65,10 @@ class SceneCounts:
             self.order.append(scene)
             self.counts[scene] = 0
 
+    def tick(self, scene: tuple) -> None:
+        scene = tuple(scene)
+        self.dwell[scene] = self.dwell.get(scene, 0) + 1
+
     @property
     def scenes(self) -> int:
         return len(self.counts)
@@ -69,6 +79,10 @@ class SceneCounts:
             "counts": [
                 {"scene": list(scene), "count": count}
                 for scene, count in self.counts.items()
+            ],
+            "dwell": [
+                {"scene": list(scene), "ticks": ticks}
+                for scene, ticks in self.dwell.items()
             ],
         }
 
@@ -245,10 +259,25 @@ class RewardEngine:
             terminated = terminated or spec.terminate_on_goal
 
         if scene_changed and state.in_world:
+            # Discovery-directional pay: a crossing earns its bonus only
+            # into a scene the campaign has clearly lived in LESS than the
+            # one being left (a never-known scene trivially qualifies).
+            # Leaving the frontier back toward home pays nothing, so a
+            # doorway cannot be farmed by oscillating through it — the
+            # observed failure mode that trained an agent to walk OUT of
+            # the castle as diligently as in.
+            first_ever = self.scenes is None \
+                or not self.scenes.known(state.scene)
+            if self.scenes is not None:
+                dwell_new = self.scenes.dwell.get(tuple(state.scene), 0)
+                dwell_old = self.scenes.dwell.get(tuple(previous.scene), 0)
+                deeper = first_ever or dwell_new < 0.5 * dwell_old
+            else:
+                deeper = True
             count = self.scenes.enter(state.scene) if self.scenes else 1
             pair = (tuple(previous.scene), tuple(state.scene))
             reason = "scene_advance"
-            if pair in self.scene_pairs_paid:
+            if pair in self.scene_pairs_paid or not deeper:
                 components["scene_repeat"] = 1.0
             else:
                 self.scene_pairs_paid.add(pair)
@@ -256,7 +285,8 @@ class RewardEngine:
                 reward += bonus
                 components["scene"] = bonus
             components["scene_entries"] = float(count)
-            first_ever = count == 1
+            if first_ever:
+                components["scene_new"] = 1.0
             if spec.terminate_on_scene_change and (
                 first_ever or not spec.terminate_on_new_scene_only
             ):
@@ -308,6 +338,11 @@ class RewardEngine:
             intrinsic = spec.novelty_weight * self.novelty.visit(place_key)
             reward += intrinsic
             components["novelty"] = intrinsic
+
+        if self.scenes is not None and state.in_world:
+            # Residence accrues after the crossing test, so an arrival
+            # tick never counts against its own discovery.
+            self.scenes.tick(state.scene)
 
         if scene_changed and not terminated and not played_on:
             # Leaving the world (menus, transitions) always ends the leg;

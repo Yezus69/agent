@@ -118,7 +118,7 @@ def report(out: Path, buckets: int) -> dict:
             lines.append(f"  step {m.get('step')} '{m.get('name')}' "
                          f"x{m.get('confirmations')} at scene "
                          f"{_scene_key(m.get('scene'))}")
-    for key in ("mission", "teacher", "follow_p", "hindsight"):
+    for key in ("mission", "teacher", "hindsight", "probe"):
         if key in metrics[-1]:
             lines.append(f"{key}: {json.dumps(metrics[-1][key], sort_keys=True)}")
 

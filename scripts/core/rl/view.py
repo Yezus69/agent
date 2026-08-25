@@ -5,28 +5,39 @@ Nearby states form places; view decks let one place span several camera poses.
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
-#: Pooled grid shape: 12 rows by 16 columns.
+#: Pooled grid shape: 12 rows by 16 columns, all three color channels.
+#: Color is load-bearing: portals in visual worlds differ chiefly by
+#: color field (a grayscale thumbnail cannot tell two paintings apart).
 VIEW_H = 12
 VIEW_W = 16
-VIEW_DIM = VIEW_H * VIEW_W
+VIEW_C = 3
+VIEW_DIM = VIEW_H * VIEW_W * VIEW_C
+
+#: 1/(255*sqrt(3)): per-channel scaling that keeps L2 distances between
+#: color views on the same scale as the old single-channel views, so
+#: every distance threshold keeps its calibration.
+_VIEW_SCALE = 1.0 / (255.0 * math.sqrt(VIEW_C))
 
 
-def _pool(gray: np.ndarray, height: int, width: int) -> np.ndarray:
-    """Mean-pool [H, W] onto [height, width] without interpolation."""
+def _pool(image: np.ndarray, height: int, width: int) -> np.ndarray:
+    """Mean-pool [H, W, C] onto [height, width, C] without interpolation."""
 
-    h, w = gray.shape
+    h, w = image.shape[:2]
     bh, bw = h // height, w // width
-    trimmed = gray[:bh * height, :bw * width]
-    return trimmed.reshape(height, bh, width, bw).mean(axis=(1, 3))
+    trimmed = image[:bh * height, :bw * width]
+    return trimmed.reshape(height, bh, width, bw, -1).mean(axis=(1, 3))
 
 
 def view_vec(frame: np.ndarray) -> np.ndarray:
-    """[H, W, 3] uint8 frame -> (VIEW_DIM,) float32 in [0, 1]."""
+    """[H, W, 3] uint8 frame -> (VIEW_DIM,) float32."""
 
-    gray = np.asarray(frame, dtype=np.float32).mean(axis=2)
-    return (_pool(gray, VIEW_H, VIEW_W).ravel() / 255.0).astype(np.float32)
+    frame = np.asarray(frame, dtype=np.float32)
+    return (_pool(frame, VIEW_H, VIEW_W).ravel()
+            * _VIEW_SCALE).astype(np.float32)
 
 
 def view_distance(a, b) -> float:
@@ -245,6 +256,6 @@ class PlaceIndex:
 
 
 __all__ = [
-    "PlaceIndex", "VIEW_DIM", "VIEW_H", "VIEW_W", "as_deck",
+    "PlaceIndex", "VIEW_C", "VIEW_DIM", "VIEW_H", "VIEW_W", "as_deck",
     "deck_distance", "deck_extend", "view_distance", "view_vec",
 ]

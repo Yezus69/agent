@@ -18,6 +18,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from mind.mission import tokens as _mission_tokens
+
 GO_DIRS = {"right": 0, "forward-right": 1, "forward": 2, "forward-left": 3,
            "left": 4, "back-left": 5, "back": 6, "back-right": 7}
 _GO = re.compile(r"GO:\s*([a-z\-]+)", re.IGNORECASE)
@@ -180,6 +182,7 @@ class Teacher:
                     time.sleep(5.0 * (attempt + 1))
             log(f"teacher: self-briefed plan ({len(plan)} chars)")
         (Path(out) / "plan.txt").write_text(plan, encoding="utf-8")
+        self._plan_tokens = _mission_tokens(plan)
         drive = self._drive_template.replace("{plan}", plan)
         self.sessions = [session_factory(i, drive)
                          for i in range(self.n_envs)]
@@ -274,6 +277,14 @@ class Teacher:
                 slot.grab_left -= 1
         return out
 
+    def scene_entered(self, env: int) -> None:
+        """A crossing happened: the env's recent targets DID lead
+        somewhere, so their no-entry tallies start over."""
+
+        slot = self._envs[env]
+        with slot.lock:
+            slot.name_counts.clear()
+
     def consume_arrival(self, env: int) -> str | None:
         """The oldest unconsumed named arrival, or None. The trainer
         grounds each one into the place graph and the goal bank."""
@@ -332,6 +343,7 @@ class Teacher:
             if slot.frame is None or slot.in_flight:
                 return False
             frame = slot.frame
+            frame_at = slot.frame_at
             strip = list(slot.strip)
             epoch = slot.epoch
             note = slot.note
@@ -396,7 +408,10 @@ class Teacher:
                     return True          # the leg died mid-call
                 previous_stick = slot.stick
                 slot.stick = stick
-                slot.stick_at = time.monotonic()
+                # Freshness runs from the FRAME the command describes,
+                # not the reply's arrival: a direction inferred from an
+                # old camera pose must not steer a full TTL later.
+                slot.stick_at = frame_at
                 slot.prev_go = command["go"]
                 slot.follow_left = 0     # a newer command owns the wheel
                 if command["jump"]:
@@ -428,6 +443,20 @@ class Teacher:
                                 "several seconds; if it does not, stop "
                                 "targeting it and pick a different "
                                 "route. " + slot.note)[:300]
+                        # An OFF-PLAN target reached over and over that
+                        # never leads anywhere is scenery or locked. Make
+                        # that a LESSON so the verdict survives session
+                        # resets — the observed alternative was an hour
+                        # lost to one attractive dead end. Names the plan
+                        # itself speaks of stay fair game: a hard portal
+                        # takes many arrivals before an entry succeeds.
+                        if count == 6 and not (
+                                _mission_tokens(name) & self._plan_tokens):
+                            self.lessons.append(
+                                f"'{name}' was reached {count} times and "
+                                "never led anywhere: it is scenery or "
+                                "locked, NEVER target it again")
+                            del self.lessons[:-40]
                     # Keep the arrival heading briefly to cross the boundary.
                     # Back-date freshness so only `follow_left` controls the
                     # duration and the next command can take over.
