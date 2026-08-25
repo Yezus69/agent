@@ -52,10 +52,14 @@ def test_grounding_binds_by_words() -> None:
     binding = mission.steps[1]["bindings"][0]
     assert binding["bank_index"] == 7
     assert binding["view"] == v(1.0) and binding["scene"] == [16, 1]
-    # A named-place milestone is paid once.
+    # An UNPAID milestone stays claimable (a verdict can outlive its
+    # leg); once the caller pays and marks it, exact names pay once.
+    again = mission.ground("castle door", v(1.01), (16, 1), 8)
+    assert again["first_arrival"] is True, again
+    mission.mark_paid("the castle door")
     again = mission.ground("castle door", v(1.01), (16, 1), 8)
     assert again == {"step": 2, "first_arrival": False,
-                     "confirmations": 2}, again
+                     "confirmations": 3}, again
     # binding cap: newest 8 kept
     for i in range(12):
         mission.ground("castle door", v(float(i)), (16, 1), i)
@@ -87,8 +91,11 @@ def test_milestone_needs_corroboration() -> None:
     third = mission.ground("castle door", v(0.01), (16, 1), 4,
                            confirm=3, radius=1.0)
     assert third["confirmations"] == 3 and third["first_arrival"] is True
+    # Grounding PROPOSES the milestone; only the caller's payment
+    # consumes it, so a bonus refused for a dead leg stays claimable.
+    assert mission.paid == []
+    mission.mark_paid("castle door")
     assert mission.paid == [["castle", "door"]]
-    # The milestone is paid exactly once.
     fourth = mission.ground("castle door", v(0.015), (16, 1), 5,
                             confirm=3, radius=1.0)
     assert fourth["first_arrival"] is False
@@ -114,8 +121,12 @@ def test_viewless_arrival_binds_but_never_corroborates() -> None:
     near = mission.ground("castle door", v(0.01), (16, 1), 2,
                           confirm=2, radius=1.0)
     assert near["confirmations"] == 2 and near["first_arrival"] is True
-    # current_views() skips viewless bindings and returns newest first.
-    assert mission.current_views() == [v(0.01), v(0.0)]
+    # Viewed bindings serve newest first; viewless ones never serve.
+    # (Confirmation just certified the step, so read its bindings
+    # directly — current_views has correctly moved to the next step.)
+    views = [b["view"] for b in reversed(mission.steps[1]["bindings"])
+             if b.get("view") is not None]
+    assert views == [v(0.01), v(0.0)]
     print("PASS viewless arrival binds but never corroborates")
 
 
@@ -128,19 +139,23 @@ def test_current_step_logic() -> None:
     # the agent has never proven it reached.
     mission.observe_step_report(3)
     assert mission.current_step()["index"] == 1
-    # Arrivals bind and corroborate but NEVER certify: a driver repeating
-    # the same hallucination from the same spot must not move the frontier.
+    # One arrival claim never certifies; CONFIRMED grounding does — a
+    # whole course is one scene, so without in-course certification the
+    # frontier deadlocks between the last portal and the objective. The
+    # hallucination guard lives upstream: the judge's proximity verdict
+    # plus view-consistent repeat confirmations.
     mission.ground("stone bridge", v(0.0), (16, 1), 0, confirm=2)
-    mission.ground("stone bridge", v(0.01), (16, 1), 1, confirm=2)
     assert mission.steps[0]["certified"] is False
     assert mission.current_step()["index"] == 1
-    # A first-ever scene entry is hard evidence: it certifies the step
-    # being worked on, and the claim of 3 clamps to the new frontier.
-    mission.observe_scene_entry(certify=True)
+    mission.ground("stone bridge", v(0.01), (16, 1), 1, confirm=2)
     assert mission.steps[0]["certified"] is True
     assert mission.current_step()["index"] == 2
+    # A first-ever scene entry is hard evidence too: it certifies the
+    # step being worked, and the claim of 3 clamps to the new frontier.
     mission.observe_scene_entry(certify=True)
+    assert mission.steps[1]["certified"] is True
     assert mission.current_step()["index"] == 3
+    mission.observe_scene_entry(certify=True)
     mission.observe_step_report(99)
     assert mission.current_step()["index"] == 3     # clamped to real steps
     assert mission.current_views() == []            # step 3 has no bindings
@@ -190,19 +205,45 @@ def test_paid_names_block_exact_matches_only() -> None:
     mission.load_plan(PLAN)
     first = mission.ground("king bob-omb", v(0.0), (16, 1), 0)
     assert first["first_arrival"] is True
+    mission.mark_paid("king bob-omb")
     other = mission.ground("bob-omb battlefield painting", v(4.0),
                            (16, 1), 1)
     assert other["first_arrival"] is True, (
         "a shared token must not block a different named place")
+    mission.mark_paid("bob-omb battlefield painting")
     again = mission.ground("king bob-omb", v(0.01), (16, 1), 2)
     assert again["first_arrival"] is False, "exact names still pay once"
     print("PASS paid names block exact matches only")
+
+
+def test_stars_and_broad_numbering_advance_the_mission() -> None:
+    """A star certifies the step being worked, and the parser accepts
+    the numbering styles driver models actually produce."""
+
+    mission = Mission()
+    mission.load_plan(PLAN)
+    assert mission.current_step()["index"] == 1
+    mission.observe_star()
+    assert mission.steps[0]["certified"] is True
+    assert mission.current_step()["index"] == 2
+
+    styled = Mission()
+    n = styled.load_plan("Step 1: cross the stone bridge\n"
+                         "**2.** open the castle door\n"
+                         "- 3. enter the painting\n"
+                         "4: collect the star\n")
+    assert n == 4, n
+    assert [s["index"] for s in styled.steps] == [1, 2, 3, 4]
+    assert "bridge" in styled.steps[0]["tokens"]
+    assert "star" in styled.steps[3]["tokens"]
+    print("PASS stars certify and broad numbering parses")
 
 
 def test_replan_merge_and_persistence() -> None:
     mission = Mission()
     mission.load_plan(PLAN)
     mission.ground("castle door", v(0.25), (16, 1), 2)
+    mission.mark_paid("castle door")               # the caller paid it
     mission.ground("castle door", None, (16, 1), 3)     # viewless persists too
     mission.observe_step_report(2)
     mission.observe_scene_entry()
@@ -232,5 +273,6 @@ if __name__ == "__main__":
     test_current_step_logic()
     test_aim_places_fall_back_to_the_launchpad()
     test_paid_names_block_exact_matches_only()
+    test_stars_and_broad_numbering_advance_the_mission()
     test_replan_merge_and_persistence()
     print("ALL PASS mind mission")

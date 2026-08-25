@@ -65,11 +65,13 @@ class RealBinder:
                  "two of it? If {concept} is visible but still some "
                  "distance away, the answer is NO.")
 
-    def __init__(self, url: str, timeout_s: float = 8.0) -> None:
+    def __init__(self, url: str, timeout_s: float = 8.0,
+                 slot_id: int | None = None) -> None:
         from vlm import LlamaVLM  # lazy: torch-heavy module
 
         self._vlm = LlamaVLM(base_url=url, thinking=False,
-                             timeout=float(timeout_s))
+                             timeout=float(timeout_s),
+                             slot_id=slot_id)
 
     def bind(self, frame_u8: np.ndarray, concept: str) -> bool | None:
         prompt = self.PROMPT.format(concept=concept)

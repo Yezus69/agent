@@ -609,6 +609,47 @@ def test_invalid_steps_are_skipped_not_scored() -> None:
     print("PASS invalid steps are skipped, not scored")
 
 
+def test_fatal_approaches_are_never_hindsight_goals() -> None:
+    """The arrival bonus (10) outweighs the death penalty (5): if a
+    death or its approach could become the goal, a fatal walk would
+    relabel NET-POSITIVE and the policy would be paid to seek the
+    ledge. Penalized terminals bar themselves and their lead-in."""
+
+    length = 16
+    # Death late: every separated back-half candidate sits inside the
+    # death's exclusion span, and the respawn rows sit at spawn — the
+    # window honestly has no goal.
+    relabeler = _relabeler(min_separation_tau=1.8)
+    for t in range(length):
+        if t <= 12:
+            view = _bump(20 + 14.0 * t)            # walking toward doom
+        else:
+            view = _bump(20)                       # respawned at start
+        relabeler.record(0, t, _vstate(view), goal_ref=-1,
+                         base_reward=(-5.0 if t == 12 else -0.002),
+                         terminated=(t == 12))
+    rows, is_first = _window(length)
+    is_first[0, 13] = True                         # respawn: a new leg
+    out = relabeler.relabel(np.array([0]), rows, is_first)
+    assert int(out["goal_row"][0]) == -1, (
+        "the fatal approach became a goal: dying now pays net positive")
+    assert not (out["reward"][0] > 5.0).any(), out["reward"][0]
+
+    # Death early: the window still learns from its SAFE later reach.
+    relabeler = _relabeler(min_separation_tau=1.8)
+    for t in range(length):
+        view = _bump(20 if t <= 3 else 20 + 14.0 * (t - 3))
+        relabeler.record(0, t, _vstate(view), goal_ref=-1,
+                         base_reward=(-5.0 if t == 3 else -0.002),
+                         terminated=(t == 3))
+    rows, is_first = _window(length)
+    is_first[0, 4] = True                          # respawn after death
+    out = relabeler.relabel(np.array([0]), rows, is_first)
+    pick = int(out["goal_row"][0])
+    assert pick >= 8, "the safe later reach must still supply a goal"
+    print("PASS fatal approaches are never hindsight goals")
+
+
 def test_hindsight_deck_never_crosses_a_leg_seam() -> None:
     """A hindsight goal deck cannot include views from another leg."""
 
@@ -620,8 +661,12 @@ def test_hindsight_deck_never_crosses_a_leg_seam() -> None:
             view = anchor                     # the anchor, both legs
         else:
             view = _bump(20 + 14.0 * (t - 2))   # walking away, leg one
+        # The terminal at t=10 carries a NEUTRAL base: a penalized
+        # terminal would (correctly) bar its approach from goal picking,
+        # and this test is about the seam, not about deaths.
         relabeler.record(0, t, _vstate(view), goal_ref=-1,
-                         base_reward=-0.002, terminated=(t == 10))
+                         base_reward=(0.0 if t == 10 else -0.002),
+                         terminated=(t == 10))
     rows, is_first = _window(length)
     is_first[0, 11] = True                    # the restore: a new leg
     out = relabeler.relabel(np.array([0]), rows, is_first)

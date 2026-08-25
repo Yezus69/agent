@@ -328,8 +328,13 @@ class Learner(threading.Thread):
                 if s.bank.get(ref) is not None:
                     goal_images[b] = s.bank.image(ref)[None]
                 else:
-                    # A retired reference has no goal image or goal metadata.
+                    # A retired reference has no goal image or metadata,
+                    # and stored goal-term rewards without their goal are
+                    # noise: train the window on its goal-free stream.
                     vec[b, :, VEC_GOAL] = no_goal
+                    rewards[b] = batch["base"][b]
+                    r = rewards[b]
+                    vec[b, :, VEC_REWARD] = np.sign(r) * np.log1p(np.abs(r))
             # Keep vector reward inputs aligned with relabelled targets.
             live_idx = np.flatnonzero(live)
             if live_idx.size:
@@ -497,8 +502,11 @@ class Trainer:
         if self._mission_ckpt is not None:
             self.mission.load(self._mission_ckpt)
         if self.teacher is not None and (out / "plan.txt").exists():
-            self.mission.load_plan(
+            steps = self.mission.load_plan(
                 (out / "plan.txt").read_text(encoding="utf-8"))
+            log(f"mission: plan parsed into {steps} steps"
+                + ("" if steps else
+                   " — ZERO: aims, milestones, and the ladder are dark"))
         # Let the director use mission relevance and critic value.
         self.s.director.mission = self.mission
         self.s.director.value_fn = self.agent.goal_values
@@ -568,9 +576,12 @@ class Trainer:
         from mind.teacher import Teacher
         prompts = self.cfg.teacher_prompts or str(
             Path(__file__).parent / "prompts" / "sm64-agent.json")
+        plan_path = self.out / "plan.txt"
         return Teacher(self.cfg,
                        min(int(self.cfg.teacher_envs), int(self.cfg.n_envs)),
-                       prompts, self.out, log=self.log)
+                       prompts, self.out, log=self.log,
+                       plan_text=(plan_path.read_text(encoding="utf-8")
+                                  if plan_path.exists() else None))
 
     def _build_judge(self):
         """The arrival judge: a stateless second look on the same VLM.
@@ -651,6 +662,8 @@ class Trainer:
             # Adopted replay keeps its cursors but writes new shards into this
             # run's directory, starting at shard zero.
             self.s.replay._shards = [0] * self.cfg.n_envs
+            self.s.replay._shard_spans = {e: [] for e in
+                                          range(self.cfg.n_envs)}
             self.s.replay._flushed = [
                 max(0, total - min(total, self.s.replay.capacity_per_env))
                 for total in self.s.replay._total]
@@ -694,8 +707,17 @@ class Trainer:
         elif env in self.boot_anchors:
             payload = self.boot_anchors[env]
         if payload is not None:
-            self.fleet.restore(env, payload)
-            self.phase[env] = "SETTLE"
+            try:
+                self.fleet.restore(env, payload)
+                self.phase[env] = "SETTLE"
+            except Exception as error:
+                # A failed or timed-out restore is one lost leg start,
+                # never a lost run: play from wherever the console is
+                # (a broken transport surfaces as `restarted` next step).
+                self.log(f"env {env}: restore failed, playing on: "
+                         f"{error!r}")
+                self.instruments.event("restore_failed", env=env)
+                self.phase[env] = "BEGIN"
         else:
             # No anchor yet (first leg right after reset): play from here.
             self.phase[env] = "BEGIN"
@@ -753,6 +775,11 @@ class Trainer:
         cfg = self.cfg
         out = self.out
         stop_file = out / "STOP"
+        if stop_file.exists():
+            # A sentinel from a previous run must not end this one at
+            # its first loop iteration, after minutes of fleet boot.
+            self.log("stale STOP file removed")
+            stop_file.unlink()
         report = economy_report(cfg)
         assert report["ok"], f"economy validation failed: {report}"
         (out / "config.json").write_text(
@@ -847,8 +874,14 @@ class Trainer:
             script = self.scripts[env]
             if script.done and not script.failed and state is not None \
                     and state.in_world:
-                self.boot_anchors[env] = self.fleet.capture(env)
-                self.instruments.event("boot_anchor", env=env)
+                try:
+                    self.boot_anchors[env] = self.fleet.capture(env)
+                    self.instruments.event("boot_anchor", env=env)
+                except Exception as error:
+                    # Anchorless is playable; probes and spawn restores
+                    # for this env simply wait for the next reset.
+                    self.log(f"env {env}: boot-anchor capture failed: "
+                             f"{error!r}")
                 self._start_leg(env)
                 return
             if script.failed:
@@ -983,14 +1016,20 @@ class Trainer:
                 place_key=record.place_key,
                 deck=self.agent.recent_deck(env, record.scene))
         if mint.get("mint_savestate"):
-            payload = self.fleet.capture(env)
-            self.s.director.filed_savestate(
-                env, payload, record.state, mint["mint_savestate"],
-                self.counters["vec_steps"],
-                deck=self.agent.recent_deck(env, record.scene))
-            self.counters["mints"] += 1
-            self.instruments.event("mint", env=env,
-                                   provenance=mint["mint_savestate"])
+            try:
+                payload = self.fleet.capture(env)
+            except Exception as error:
+                self.log(f"env {env}: savestate capture failed, mint "
+                         f"skipped: {error!r}")
+                payload = None
+            if payload is not None:
+                self.s.director.filed_savestate(
+                    env, payload, record.state, mint["mint_savestate"],
+                    self.counters["vec_steps"],
+                    deck=self.agent.recent_deck(env, record.scene))
+                self.counters["mints"] += 1
+                self.instruments.event("mint", env=env,
+                                       provenance=mint["mint_savestate"])
 
         if self.annotator is not None:
             now = time.monotonic()
@@ -1076,10 +1115,13 @@ class Trainer:
         if grounded is not None and grounded["first_arrival"] \
                 and self.leg_seq[env] == int(claim["leg_seq"]):
             # Award the milestone once in this leg. Its inverse-square-
-            # root decay keeps the full plan below one star reward.
+            # root decay keeps the full plan below one star reward. The
+            # mission records payment only when the bonus actually lands,
+            # so a verdict arriving after its leg ended stays claimable.
             self.agent.engines[env].add_external_bonus(
                 float(self.cfg.mission_step_bonus)
                 / max(1.0, float(len(self.mission.paid))) ** 0.5)
+            self.mission.mark_paid(name)
         self.instruments.event(
             "grounded", env=env, name=name,
             step=(grounded or {}).get("step"),

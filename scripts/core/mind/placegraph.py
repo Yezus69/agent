@@ -371,8 +371,10 @@ class PlaceGraph:
 
     def _refresh_caches_if_due(self) -> None:
         # Cache refresh cost grows with the graph, so refresh large maps less
-        # often while keeping small maps responsive.
-        due = max(FRONTIER_REFRESH_EVERY, len(self._nodes) // 20)
+        # often while keeping small maps responsive: the refresh runs
+        # inline on the act path, and at tens of thousands of nodes each
+        # one costs on the order of 100 ms.
+        due = max(FRONTIER_REFRESH_EVERY, len(self._nodes) // 10)
         if self._cache is not None and self._since_refresh < due:
             return
         scored = heapq.nsmallest(

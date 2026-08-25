@@ -151,10 +151,14 @@ class LlamaVLM:
     """Stateless VLM generation through a llama.cpp llama-server."""
 
     def __init__(self, base_url: str = "http://127.0.0.1:8090",
-                 thinking: bool = False, timeout: float = 300.0):
+                 thinking: bool = False, timeout: float = 300.0,
+                 slot_id: int | None = None):
         self.base_url = base_url.rstrip("/")
         self.thinking = thinking
         self.timeout = timeout
+        # Pinning a slot keeps stateless calls off the drive sessions'
+        # KV caches when they share one llama-server.
+        self.slot_id = slot_id
 
     def generate(self, images, prompt: str,
                  max_new_tokens: int = 512) -> str:
@@ -172,6 +176,8 @@ class LlamaVLM:
             "top_k": 64,
             "chat_template_kwargs": {"enable_thinking": self.thinking},
         }
+        if self.slot_id is not None:
+            payload["id_slot"] = int(self.slot_id)
         data = _complete(self.base_url, payload, self.timeout)
         return _clean_reply(data["choices"][0]["message"].get("content"))
 

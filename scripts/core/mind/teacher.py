@@ -129,7 +129,8 @@ class Teacher:
     """Gemma's hands on the wheel, one conversation per driven env."""
 
     def __init__(self, cfg, n_envs: int, prompts_path: str, out: Path,
-                 log=print, session_factory=None, planner=None) -> None:
+                 log=print, session_factory=None, planner=None,
+                 plan_text: str | None = None) -> None:
         self.cfg = cfg
         self.n_envs = int(n_envs)
         self.log = log
@@ -156,10 +157,29 @@ class Teacher:
                     return ChatSession(base, slot_id=slot, preamble=preamble,
                                        budget_tokens=6500, timeout=25.0)
 
-        # Ask the driver model for a route and store it with the run.
-        plan = (planner() or "").strip()
+        # Reuse a prior run's plan verbatim when one exists: mission
+        # grounding transfers exactly only when the step text is
+        # identical, so a resume must not gamble bound milestones on a
+        # fresh temperature-1 sample. Otherwise ask the driver for a
+        # route — behind a retry, because one failed HTTP call at launch
+        # must never kill a fleet that took minutes to boot. An
+        # unplanned teacher still drives from the screen.
+        if plan_text is not None and plan_text.strip():
+            plan = plan_text.strip()
+            log(f"teacher: reusing the stored plan ({len(plan)} chars)")
+        else:
+            plan = ""
+            for attempt in range(3):
+                try:
+                    plan = (planner() or "").strip()
+                    break
+                except Exception as error:
+                    self.errors += 1
+                    log(f"teacher: plan request failed "
+                        f"({attempt + 1}/3): {error!r}")
+                    time.sleep(5.0 * (attempt + 1))
+            log(f"teacher: self-briefed plan ({len(plan)} chars)")
         (Path(out) / "plan.txt").write_text(plan, encoding="utf-8")
-        log(f"teacher: self-briefed plan ({len(plan)} chars)")
         drive = self._drive_template.replace("{plan}", plan)
         self.sessions = [session_factory(i, drive)
                          for i in range(self.n_envs)]
@@ -351,8 +371,15 @@ class Teacher:
             sess = self.sessions[env]
             if not sess.messages or sess.over_budget():
                 sess.reset("; ".join(self.lessons[-10:]))
-            reply = sess.send(drive_view(frame, strip),
-                              f"STATUS: {status}", 48) or ""
+            try:
+                reply = sess.send(drive_view(frame, strip),
+                                  f"STATUS: {status}", 48) or ""
+            except Exception:
+                # A transport error must not eat the queued note: 'Mario
+                # DIED.' / STUCK must reach the driver on the next send.
+                with slot.lock:
+                    slot.note = (note + " " + slot.note).strip()[:300]
+                raise
             self.calls += 1
             command = parse_drive(reply)
             if command is None:

@@ -536,6 +536,20 @@ class HindsightRelabeler:
             valid = self.valid[env, slots]
             if not valid.any():
                 continue
+            # A penalized terminal (death) and its approach must never
+            # become a hindsight goal: the arrival bonus (10) outweighs
+            # the death penalty (5), so without this exclusion a fatal
+            # walk relabels NET-POSITIVE and the policy is paid to seek
+            # the ledge. Candidates lose the terminal row and the rows
+            # leading into it within the same leg segment.
+            term = self.terminated[env, slots]
+            base_row = self.base[env, slots]
+            safe = valid.copy()
+            seam_ids = np.cumsum(np.asarray(is_first[b], dtype=np.int64))
+            for t in np.flatnonzero(term & (base_row < 0.0)):
+                lo = max(0, int(t) - HINDSIGHT_DECK_SPAN)
+                span = slice(lo, int(t) + 1)
+                safe[span] &= seam_ids[span] != seam_ids[int(t)]
             # HINDSIGHT: a state this window actually reached. Drawn from
             # the back half so most of the window is genuinely "before"
             # the goal and the shaping term has something to shape.
@@ -548,7 +562,7 @@ class HindsightRelabeler:
                 goal_deck = banked.deck
                 goal_scene = banked.scene
             else:
-                pick = self._draw_hindsight(views, scene_ids, valid, length)
+                pick = self._draw_hindsight(views, scene_ids, safe, length)
                 if pick < 0:
                     # If no reached state is separated from the start, train
                     # the window without inventing a hindsight goal.
@@ -571,8 +585,8 @@ class HindsightRelabeler:
                     goal_view = views[pick]
                     goal_scene = self.scene_tuple(int(scene_ids[pick]))
                     goal_deck = self._neighborhood_deck(
-                        views, scene_ids, valid, pick,
-                        seam=np.cumsum(np.asarray(is_first[b], dtype=np.int64)),
+                        views, scene_ids, safe, pick,
+                        seam=seam_ids,
                         start_deck=self._start_deck(views, scene_ids, valid))
             reward[b], terminal[b] = self._reward_series(
                 views, scene_ids, goal_view, goal_deck, goal_scene,

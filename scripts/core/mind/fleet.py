@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -60,6 +62,10 @@ class Sm64Fleet:
         root = Path(out) / "env" / time.strftime("%Y%m%d-%H%M%S")
         root.mkdir(parents=True, exist_ok=True)
         self.size = int(size)
+        self._watchdog = float(transport_watchdog_s)
+        # One worker serializes savestate ops, matching the pool's own
+        # between-steps contract while adding the wall-clock bound.
+        self._savers = ThreadPoolExecutor(max_workers=1)
         self._tap = _Tap()
         factory = EvalSavestateSm64ProcessFactory(
             REPO, connect_timeout_seconds=float(connect_timeout_s),
@@ -104,14 +110,47 @@ class Sm64Fleet:
                 restarted=bool(getattr(result, "restarted", False))))
         return steps
 
-    # -- savestates (between steps only; failures halt the fleet) --------
+    # -- savestates (between steps; bounded, and failures stay per-slot) -
+    def _bounded_savestate(self, env: int, op):
+        """Run one SAVEB/LOADB under the transport watchdog.
+
+        The step path bounds every socket wait and aborts stragglers; a
+        savestate exchange rides the same blocking socket and gets the
+        same discipline here. On a timeout the slot's transport is
+        aborted so the next step() routes it through the normal
+        crash-and-replace machinery, and on any failure the pool's
+        sticky savestate halt is cleared: one bad SAVEB is one lost
+        savestate, never a dead fleet."""
+
+        prior_halt = getattr(self._pool, "_halt_error", None)
+        future = self._savers.submit(op)
+        try:
+            return future.result(timeout=self._watchdog)
+        except FutureTimeout as error:
+            try:
+                self._pool._slots[int(env)].process.abort_transport()
+            except Exception:
+                pass
+            raise TimeoutError(
+                f"savestate op timed out after {self._watchdog:.0f}s "
+                f"on env {env}; transport aborted") from error
+        finally:
+            # Un-stick only the halt THIS op raised; a halt that existed
+            # before it (a genuine fleet stop) must stand.
+            current = getattr(self._pool, "_halt_error", None)
+            if current is not None and current is not prior_halt:
+                self._pool._halt_error = prior_halt
+
     def capture(self, env: int) -> bytes:
-        return self._pool.capture_slot(int(env))
+        return self._bounded_savestate(
+            env, lambda: self._pool.capture_slot(int(env)))
 
     def restore(self, env: int, payload: bytes) -> None:
-        self._pool.restore_slot(int(env), payload)
+        self._bounded_savestate(
+            env, lambda: self._pool.restore_slot(int(env), payload))
 
     def close(self) -> None:
+        self._savers.shutdown(wait=False)
         self._pool.close()
 
 

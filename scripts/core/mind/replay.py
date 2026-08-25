@@ -79,6 +79,10 @@ class SequenceReplay:
         self._total = [0] * E     # rows ever added, per env (abs cursor)
         self._flushed = [0] * E   # rows persisted to shards, per env
         self._shards = [0] * E    # shard files written, per env
+        # env -> [[shard_idx, start, count], ...] for shards still on
+        # disk: load() only ever needs the newest `capacity` rows, so
+        # anything older is pruned instead of growing without bound.
+        self._shard_spans: dict[int, list] = {e: [] for e in range(E)}
         # (event_kind, level) -> {"seen": int, "windows": [window dict]}
         self._strata: dict[tuple[int, int], dict] = {}
 
@@ -339,6 +343,7 @@ class SequenceReplay:
         for e in range(self.n_envs):
             total = self._total[e]
             if total <= self._flushed[e]:
+                self._prune_shards(rdir, e)
                 continue
             # Rows overwritten before flushing are gone; persist what remains.
             start = max(self._flushed[e], total - min(total, C))
@@ -347,12 +352,37 @@ class SequenceReplay:
                       for name in _ROW_FIELDS}
             shard = rdir / f"env{e}-{self._shards[e]:06d}.npz"
             _atomic_savez(shard, start=np.int64(start), **arrays)
+            self._shard_spans[e].append(
+                [self._shards[e], int(start), int(total - start)])
             self._shards[e] += 1
             self._flushed[e] = total
+            self._prune_shards(rdir, e)
         if self._stratum_cap > 0 and self.protected_size > 0:
             self._flush_protected(rdir)
         self._write_manifest(rdir)
         return rdir
+
+    def _prune_shards(self, rdir: Path, env: int) -> None:
+        """Delete shards whose rows all predate the restorable window.
+
+        load() rebuilds at most `capacity` rows per env from the newest
+        shards; a shard entirely older than that can never be read again
+        and, at native scale, unbounded shards fill the disk mid-run.
+        Only span-tracked shards are pruned, so legacy directories keep
+        their files."""
+
+        total = self._total[env]
+        keep_from = total - min(total, self.capacity_per_env)
+        kept = []
+        for n, start, count in self._shard_spans.get(env, ()):
+            if start + count <= keep_from:
+                try:
+                    (rdir / f"env{env}-{n:06d}.npz").unlink()
+                except OSError:
+                    kept.append([n, start, count])
+            else:
+                kept.append([n, start, count])
+        self._shard_spans[env] = kept
 
     def _flush_protected(self, rdir: Path) -> None:
         windows = []
@@ -383,6 +413,9 @@ class SequenceReplay:
                 "flushed": [int(v) for v in self._flushed],
                 "shards": [int(v) for v in self._shards],
             },
+            "shard_spans": {str(e): [[int(a), int(b), int(c)]
+                                     for a, b, c in spans]
+                            for e, spans in self._shard_spans.items()},
             "protected": {
                 "count": int(self.protected_size),
                 "seen": {f"{k[0]}:{k[1]}": int(s["seen"])
@@ -451,6 +484,10 @@ class SequenceReplay:
             self._total[e] = hi
             self._flushed[e] = hi
             self._shards[e] = shards[e]
+        self._shard_spans = {e: [] for e in range(self.n_envs)}
+        for key, spans in (meta.get("shard_spans") or {}).items():
+            self._shard_spans[int(key)] = [
+                [int(a), int(b), int(c)] for a, b, c in spans]
         self._load_protected(rdir, meta.get("protected") or {})
         return True
 

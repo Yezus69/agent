@@ -88,6 +88,10 @@ class Director:
         # static; its nearest node moves only as the place index grows, and
         # an uncached lookup scans every centroid in the goal's scene.
         self._goal_nodes: dict[int, tuple] = {}
+        # id(RingEntry) -> (node key, place count at compute): the ladder
+        # weighting needs one node per rung, not one leader scan per rung
+        # per leg start.
+        self._entry_nodes: dict[int, tuple] = {}
         # Optional hooks attached by the trainer. The mission favors goals and
         # starts relevant to its current step. The value function ranks goal
         # images from the live belief state.
@@ -179,9 +183,7 @@ class Director:
             # only experienced routes.
             route = self._route_map()
             if route:
-                costs = [route.get(self.graph.node_of(c.view, c.scene))
-                         if c.view is not None else None
-                         for c in entries]
+                costs = [route.get(self._entry_node(c)) for c in entries]
                 known = [c for c in costs if c is not None]
                 if known:
                     span = max(known) + 1.0
@@ -193,6 +195,23 @@ class Director:
             entry = entries[int(self.rng.choice(len(entries), p=weights))]
         self.counters["ring_legs"] += 1
         return {"kind": "ring", "entry": entry}
+
+    def _entry_node(self, entry: RingEntry) -> tuple | None:
+        """A ring entry's graph node, cached against index growth: the
+        entry's view never changes, so the scan repeats only after the
+        index has grown enough to plausibly move its nearest leader."""
+
+        if entry.view is None:
+            return None
+        places = self.graph.place_count()
+        cached = self._entry_nodes.get(id(entry))
+        if cached is not None and places - cached[1] < 2000:
+            return cached[0]
+        node = self.graph.node_of(entry.view, entry.scene)
+        if len(self._entry_nodes) > 512:
+            self._entry_nodes.clear()
+        self._entry_nodes[id(entry)] = (node, places)
+        return node
 
     # -- goal choice --------------------------------------------------------
     def choose_goal(self, env: int, state: GameState) -> tuple[int, Goal | None]:
@@ -345,8 +364,11 @@ class Director:
         sig = (step["index"] if step else 0, len(aims), len(stars))
         obs = self.graph.observation_count()
         cached = self._route
+        # The Dijkstra rebuild walks every edge; at a mature graph that
+        # is hundreds of milliseconds, so it earns a long cache window —
+        # route costs drift far slower than the fleet observes.
         if cached["hops"] is not None and cached["sig"] == sig \
-                and obs - cached["obs"] < 1000:
+                and obs - cached["obs"] < 5000:
             return cached["hops"]
         targets = stars + [self.graph.node_of(view, scene)
                            for view, scene in aims]
@@ -356,11 +378,16 @@ class Director:
         return self._route["hops"]
 
     def _goal_node(self, ref: int, goal: Goal) -> tuple | None:
-        """The goal's graph node, cached against place-index growth."""
+        """The goal's graph node, cached against place-index growth.
+
+        An uncached lookup scans every leader in the goal's scene, and a
+        growth burst can expire the whole bank at once — the tolerance
+        is wide because a slightly stale node costs a little route
+        accuracy while a 512-ref rescan costs seconds of act time."""
 
         places = self.graph.place_count()
         cached = self._goal_nodes.get(int(ref))
-        if cached is not None and places - cached[1] < 500:
+        if cached is not None and places - cached[1] < 2000:
             return cached[0]
         node = self.graph.node_of(goal.view, goal.scene)
         if len(self._goal_nodes) > 4096:

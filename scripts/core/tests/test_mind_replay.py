@@ -206,6 +206,33 @@ def test_event_kind_inference() -> None:
     print("PASS event kind inferred: counter, death, scene")
 
 
+def test_shards_are_pruned_to_the_restorable_window() -> None:
+    """Shards older than the ring's capacity can never be loaded again;
+    an hours-long native run must not grow them without bound."""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp)
+        rep = SequenceReplay(1, 8, SIZE, VDIM, out_dir=out, seed=1,
+                             protected_window=4)
+        for round_no in range(6):                    # 6 flushes of 8 rows
+            for a in range(round_no * 8, round_no * 8 + 8):
+                rep.add(0, **_row(a, is_first=(a == 0)))
+            rep.flush()
+        shards = sorted((out / "replay").glob("env0-*.npz"))
+        assert len(shards) <= 2, (
+            f"{len(shards)} shards on disk; the ring holds 8 rows, so "
+            f"anything past the newest ~2 shards is dead weight")
+        fresh = SequenceReplay(1, 8, SIZE, VDIM, out_dir=out, seed=1,
+                               protected_window=4)
+        assert fresh.load()
+        assert fresh.total_added == rep.total_added == 48
+        for name in _FIELDS:
+            assert np.array_equal(getattr(rep, name), getattr(fresh, name)), \
+                f"ring field {name} differs after pruned load"
+    print(f"PASS shards prune to the restorable window "
+          f"({len(shards)} file(s) after 6 flushes)")
+
+
 def test_flush_load_roundtrip_exact() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
@@ -338,6 +365,7 @@ if __name__ == "__main__":
     test_protected_draw_is_stratified()
     test_protected_draw_ramps_with_distinct_windows()
     test_event_kind_inference()
+    test_shards_are_pruned_to_the_restorable_window()
     test_flush_load_roundtrip_exact()
     test_schema_one_replay_remains_readable()
     test_deterministic_sampling_under_seeded_rng()

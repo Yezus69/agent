@@ -1,9 +1,9 @@
 """Learn actions and values from trajectories imagined by the world model.
 
 The factored actor optimizes lambda-returns with normalized advantages,
-per-head exploration safeguards, optional teacher cloning, and an
-imagination-only RND bonus. A slow critic and persistent return statistics
-stabilize continual learning.
+per-head exploration safeguards, optional outcome-gated clone terms, and
+an imagination-only RND bonus. A slow critic and persistent return
+statistics stabilize continual learning.
 """
 
 from __future__ import annotations

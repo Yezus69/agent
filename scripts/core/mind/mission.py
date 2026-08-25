@@ -10,7 +10,11 @@ import json
 import re
 from pathlib import Path
 
-_STEP_LINE = re.compile(r"^\s*(\d+)[\.\)]\s*(.+?)\s*$")
+#: Accept the numbering styles a driver model actually produces:
+#: "1. x", "1) x", "1: x", "Step 1: x", "**1.** x", "- 1. x".
+_STEP_LINE = re.compile(
+    r"^\s*(?:[-*]\s*)?(?:\*\*)?(?:step\s+)?(\d+)[\.\):]\**\s*(.+?)\s*$",
+    re.IGNORECASE)
 _DONE_MARK = re.compile(r"\[DONE\]", re.IGNORECASE)
 _STOPWORDS = frozenset(
     "the a an to of and or in on at into through this that with for is "
@@ -136,16 +140,31 @@ class Mission:
             if gap <= float(radius):
                 confirmations += 1
         confirmed = confirmations >= max(1, int(confirm))
+        if confirmed:
+            # Three judge-verified arrivals at one consistent visual
+            # place are evidence a scene crossing cannot provide INSIDE
+            # a course: without this, the frontier can never advance
+            # between the last portal and the objective, and the ladder
+            # tops out at the entrance.
+            best["certified"] = True
         # Award each named place once across checkpoints and replans. Names
         # must match exactly as token sets: one hallucinated 'king bob-omb'
         # must not consume the genuine 'bob-omb battlefield' milestone.
+        # The caller marks payment via mark_paid AFTER actually paying,
+        # so a bonus refused for a dead leg stays claimable.
         name_key = sorted(arrival_tokens)
         first = confirmed and all(name_key != list(entry)
                                   for entry in self.paid)
-        if first:
-            self.paid.append(name_key)
         return {"step": int(best["index"]), "first_arrival": first,
                 "confirmations": confirmations}
+
+    def mark_paid(self, name: str) -> None:
+        """Record that `name`'s one-time milestone bonus was PAID."""
+
+        name_key = sorted(_tokens(name))
+        if name_key and all(name_key != list(entry)
+                            for entry in self.paid):
+            self.paid.append(name_key)
 
     def observe_step_report(self, step: int) -> None:
         """The driver's own STEP: n claim — advisory, monotone."""
@@ -170,7 +189,13 @@ class Mission:
                 step["certified"] = True
 
     def observe_star(self) -> None:
+        """A collected star is the hardest evidence there is: it counts
+        and certifies the step being worked when it happened."""
+
         self.stars += 1
+        step = self.current_step()
+        if step is not None:
+            step["certified"] = True
 
     # -- current aim ------------------------------------------------------
     def frontier_step(self) -> dict | None:
