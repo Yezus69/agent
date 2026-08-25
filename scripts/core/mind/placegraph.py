@@ -120,7 +120,7 @@ class PlaceGraph:
         if view is None:
             return None
         pid, dist = self.index.lookup(view, scene)
-        if pid < 0 or dist > self.index.tau:
+        if pid < 0 or dist > self.index.match_tau:
             return None
         return tuple(int(v) for v in scene) + (int(pid),)
 

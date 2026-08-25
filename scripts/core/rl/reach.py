@@ -5,6 +5,13 @@ shaping once enough experience has trained it. Pairs may span scene
 crossings inside one leg: the walk through a doorway is a measured
 temporal distance, and shaping must slope through portals, not stop at
 them.
+
+The same pairs train a temporal EMBEDDING of single views: embedding
+distance fits the FASTEST OBSERVED TRANSIT between two appearances, in
+symlog-decision units. Keying the place index off this embedding makes
+perception learn from interaction — water ripples re-co-occur within a
+decision or two and collapse to one place by construction, while
+raw-pixel distance can only ever call them new.
 """
 
 from __future__ import annotations
@@ -16,6 +23,19 @@ import torch
 import torch.nn as nn
 
 from rl.view import VIEW_DIM
+
+#: The learned view embedding: width, output size, and how many embed
+#: updates must separate two re-keyings of the place index (a re-key
+#: re-embeds every leader, so it is periodic, not per-step).
+EMBED_HIDDEN = 128
+EMBED_DIM = 16
+EMBED_REFRESH_UPDATES = 2000
+#: The embedding fits this quantile of symlog(gap): the FASTEST observed
+#: transit, not the mean. Lingering in one place yields same-place pairs
+#: at every gap; a mean fit would price their churn like real travel,
+#: while the low quantile collapses them to their minimum separation.
+EMBED_QUANTILE = 0.2
+_LN_EPS = 1e-5
 
 
 class SceneVocab:
@@ -64,7 +84,7 @@ class ReachMetric:
 
     def __init__(self, device, horizon: int = 64, hidden: int = 256,
                  lr: float = 1e-3, ready_updates: int = 200,
-                 seed: int = 0) -> None:
+                 seed: int = 0, embed_tau: float | None = None) -> None:
         self.device = device
         self.horizon = int(horizon)
         self.edges = _bin_edges(self.horizon)
@@ -78,6 +98,7 @@ class ReachMetric:
         self.n_bins = len(self.centers)
         # fork_rng: construction must not perturb the global stream the
         # world model / actor were seeded from (resume loss-identity).
+        # The pair net comes first so its init is stable across versions.
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(seed))
             self.net = nn.Sequential(
@@ -86,11 +107,29 @@ class ReachMetric:
                 nn.Linear(hidden, hidden), nn.LayerNorm(hidden), nn.SiLU(),
                 nn.Linear(hidden, self.n_bins),
             ).to(device)
+            self.embed_net = nn.Sequential(
+                nn.Linear(VIEW_DIM, EMBED_HIDDEN),
+                nn.LayerNorm(EMBED_HIDDEN), nn.SiLU(),
+                nn.Linear(EMBED_HIDDEN, EMBED_HIDDEN),
+                nn.LayerNorm(EMBED_HIDDEN), nn.SiLU(),
+                nn.Linear(EMBED_HIDDEN, EMBED_DIM),
+            ).to(device)
         self.opt = torch.optim.Adam(self.net.parameters(), lr=float(lr))
+        self.embed_opt = torch.optim.Adam(self.embed_net.parameters(),
+                                          lr=float(lr))
         self.ready_updates = int(ready_updates)
         self.updates = 0
+        self.embed_updates = 0
+        self.embed_tau = None if embed_tau is None else float(embed_tau)
+        # (version, numpy weights): a snapshot the training thread
+        # refreshes and any thread may consume; never the live params.
+        self._embed_export: tuple | None = None
+        # The snapshot the index actually keys on. Persisted, so a resume
+        # restores the exact keying instead of silently advancing it.
+        self._pushed: tuple | None = None
         self.scenes = SceneVocab()
         self.last_loss = float("nan")
+        self.last_embed_loss = float("nan")
 
     @property
     def ready(self) -> bool:
@@ -187,8 +226,93 @@ class ReachMetric:
         self.opt.step()
         self.updates += 1
         self.last_loss = float(loss.detach().cpu())
+
+        # The embedding fits ||e(a)-e(b)|| to a LOW QUANTILE of
+        # symlog(gap) over the SAME pairs (pinball loss): the fastest
+        # observed transit between two appearances. Identical inputs
+        # cannot be pushed apart, near-identical ones are pulled to ~0 by
+        # their smallest gaps, so perceptual churn collapses while real
+        # travel keeps its price.
+        va_t = pairs[:, :VIEW_DIM]
+        vb_t = pairs[:, VIEW_DIM:]
+        gap_t = torch.from_numpy(
+            np.asarray(seqs, dtype=np.float32)).to(self.device)
+        dist = torch.norm(self.embed_net(va_t) - self.embed_net(vb_t),
+                          dim=-1)
+        err = torch.log1p(gap_t) - dist
+        embed_loss = torch.maximum(EMBED_QUANTILE * err,
+                                   (EMBED_QUANTILE - 1.0) * err).mean()
+        self.embed_opt.zero_grad(set_to_none=True)
+        embed_loss.backward()
+        self.embed_opt.step()
+        self.embed_updates += 1
+        self.last_embed_loss = float(embed_loss.detach().cpu())
+        self._refresh_embed_export()
         return {"reach_pairs": len(seqs), "reach_loss": self.last_loss,
-                "reach_updates": self.updates}
+                "reach_updates": self.updates,
+                "reach_embed_loss": self.last_embed_loss}
+
+    # -- the exported embedding (keys the place index) -------------------
+    def _refresh_embed_export(self) -> None:
+        """Snapshot the embed net as numpy weights, on the training
+        thread, so consumers never race the optimizer."""
+
+        arrays = {name: tensor.detach().cpu().numpy().copy()
+                  for name, tensor in self.embed_net.state_dict().items()}
+        self._embed_export = (self.embed_updates, arrays)
+
+    @staticmethod
+    def _embed_forward(arrays: dict):
+        """A pure-numpy forward of the embed net: the act path must not
+        touch torch or the device to key a place."""
+
+        def _ln(x, gain, bias):
+            mean = x.mean(axis=-1, keepdims=True)
+            var = x.var(axis=-1, keepdims=True)
+            return (x - mean) / np.sqrt(var + _LN_EPS) * gain + bias
+
+        def _silu(x):
+            return x / (1.0 + np.exp(-x))
+
+        def forward(views: np.ndarray) -> np.ndarray:
+            x = np.asarray(views, dtype=np.float32)
+            x = _silu(_ln(x @ arrays["0.weight"].T + arrays["0.bias"],
+                          arrays["1.weight"], arrays["1.bias"]))
+            x = _silu(_ln(x @ arrays["3.weight"].T + arrays["3.bias"],
+                          arrays["4.weight"], arrays["4.bias"]))
+            return (x @ arrays["6.weight"].T
+                    + arrays["6.bias"]).astype(np.float32)
+
+        return forward
+
+    def push_embedding(self, index) -> bool:
+        """Re-key `index` (rl.view.PlaceIndex) on the learned embedding.
+
+        A FRESH index (post-load) receives the exact snapshot it was
+        keyed on when the checkpoint was written — resuming must not
+        silently advance the keying mid-cycle. Otherwise: no-op until the
+        embedding has trained `ready_updates` times, when embedding is
+        disabled (no tau), or when the index already keys on a recent
+        enough version — a push re-embeds every leader, so it must stay
+        periodic. Returns True when the index was re-keyed."""
+
+        if self.embed_tau is None:
+            return False
+        if index.embed_fn is None and self._pushed is not None:
+            version, arrays = self._pushed
+        else:
+            if self._embed_export is None:
+                return False
+            version, arrays = self._embed_export
+            if version < self.ready_updates:
+                return False
+            if index.embed_fn is not None \
+                    and version - index.embed_version < EMBED_REFRESH_UPDATES:
+                return False
+        index.set_embedder(self._embed_forward(arrays), self.embed_tau,
+                           version=version)
+        self._pushed = (version, arrays)
+        return True
 
     # -- persistence -----------------------------------------------------
     def state_blob(self) -> bytes:
@@ -198,7 +322,11 @@ class ReachMetric:
                     "updates": self.updates,
                     "horizon": self.horizon,
                     "ready_updates": self.ready_updates,
-                    "scenes": self.scenes.state()}, buffer)
+                    "scenes": self.scenes.state(),
+                    "embed_net": self.embed_net.state_dict(),
+                    "embed_opt": self.embed_opt.state_dict(),
+                    "embed_updates": self.embed_updates,
+                    "pushed": self._pushed}, buffer)
         return buffer.getvalue()
 
     def load_blob(self, blob: bytes) -> None:
@@ -214,12 +342,25 @@ class ReachMetric:
         self.ready_updates = int(state.get("ready_updates",
                                            self.ready_updates))
         self.scenes.load(state.get("scenes", []))
+        # Blobs from before the embedding keep a fresh embed net, which
+        # simply is not ready yet — an honest restore, never a crash.
+        if "embed_net" in state:
+            self.embed_net.load_state_dict(state["embed_net"])
+            self.embed_opt.load_state_dict(state["embed_opt"])
+            self.embed_updates = int(state.get("embed_updates", 0))
+            pushed = state.get("pushed")
+            self._pushed = ((int(pushed[0]), dict(pushed[1]))
+                            if pushed is not None else None)
+            if self.embed_updates > 0:
+                self._refresh_embed_export()
 
     def report(self) -> dict:
         return {"updates": self.updates, "ready": self.ready,
                 "loss": (round(self.last_loss, 4)
                          if np.isfinite(self.last_loss) else None),
+                "embed": self.embed_updates,
                 "scenes": len(self.scenes.state())}
 
 
-__all__ = ["ReachMetric", "SceneVocab"]
+__all__ = ["EMBED_DIM", "EMBED_REFRESH_UPDATES", "ReachMetric",
+           "SceneVocab"]

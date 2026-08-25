@@ -250,6 +250,12 @@ def load_checkpoint(target: Path, *, wm, ac, opt_wm, opt_actor, opt_critic,
     if metric is not None and (target / "reach.pt").exists():
         metric.load_blob((target / "reach.pt").read_bytes())
     graph.load(target / "graph")
+    # A restored embedding re-keys the place index exactly as the saved
+    # run keyed it; trainer and sealed evaluator share this one path.
+    if metric is not None and hasattr(metric, "push_embedding") \
+            and metric.push_embedding(graph.index):
+        log(f"checkpoint: place index keyed by the learned embedding "
+            f"(v{graph.index.embed_version})")
     bank = bank_loader(target / "goals")
     ring = ring_loader(target / "ring")
     director.load(target / "director")

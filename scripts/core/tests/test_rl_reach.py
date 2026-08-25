@@ -14,7 +14,7 @@ import numpy as np                                    # noqa: E402
 import torch                                          # noqa: E402
 
 from rl.reach import ReachMetric                      # noqa: E402
-from rl.view import VIEW_DIM                          # noqa: E402
+from rl.view import PlaceIndex, VIEW_DIM              # noqa: E402
 
 
 def _view_of(p: float, rng: np.random.Generator) -> np.ndarray:
@@ -128,6 +128,126 @@ def test_pair_sampler_respects_seams_and_validity_and_spans_scenes() -> None:
           "spans in-leg scene crossings")
 
 
+def _rippled(p: float, rng: np.random.Generator,
+             amp: float = 0.25) -> np.ndarray:
+    """A view whose PLACE lives in dims < 96 and whose surface churn
+    redraws dims >= 120 every frame with L2 around 3 — far beyond any
+    raw place tolerance, exactly like water under a fixed camera."""
+
+    grid = np.arange(VIEW_DIM, dtype=np.float32)
+    view = np.exp(-0.5 * ((grid - (20.0 + p)) / 6.0) ** 2)
+    view[96:] = 0.0
+    view[120:] = amp * rng.standard_normal(VIEW_DIM - 120)
+    return view.astype(np.float32)
+
+
+def _ripple_windows(rng: np.random.Generator, batch: int, length: int):
+    """Half the windows LINGER in one place under churn, half travel."""
+
+    views = np.zeros((batch, length, VIEW_DIM), dtype=np.float32)
+    scenes = np.zeros((batch, length), dtype=np.int64)
+    for b in range(batch):
+        p = float(rng.uniform(0, 40))
+        step = 0.0 if b % 2 == 0 else (1.0 if rng.random() < 0.5 else -1.0)
+        for t in range(length):
+            views[b, t] = _rippled(p, rng)
+            p = float(np.clip(p + step, 0, 60))
+    return views, scenes
+
+
+def test_embedding_collapses_churn_and_keys_places() -> None:
+    """The learned embedding tells lingering churn from real travel, its
+    numpy export matches the torch net, and a place index keyed on it
+    stops minting water while still mapping a corridor."""
+
+    torch.manual_seed(1)
+    rng = np.random.default_rng(1)
+    metric = ReachMetric(torch.device("cpu"), horizon=32,
+                         ready_updates=50, seed=1, embed_tau=1.4)
+    index = PlaceIndex(tau=1.0)
+    assert not metric.push_embedding(index), \
+        "an untrained embedding must never key the index"
+    length = 32
+    is_first = np.zeros((16, length), dtype=bool)
+    valid = np.ones((16, length), dtype=bool)
+    for _ in range(400):
+        views, scenes = _ripple_windows(rng, 16, length)
+        metric.train_batch(views, scenes, is_first, valid, rng,
+                           pairs_per_row=8)
+
+    # The numpy export IS the torch net (the act path never sees torch).
+    version, arrays = metric._embed_export
+    forward = ReachMetric._embed_forward(arrays)
+    probe = np.stack([_rippled(float(p), rng) for p in (5, 15, 30)])
+    with torch.no_grad():
+        want = metric.embed_net(torch.from_numpy(probe)).numpy()
+    assert np.allclose(forward(probe), want, atol=1e-5), \
+        "the numpy forward must reproduce the torch embedding exactly"
+
+    # Churn embeds near, travel embeds far, in symlog-decision units.
+    def edist(a, b):
+        emb = forward(np.stack([a, b]))
+        return float(np.linalg.norm(emb[0] - emb[1]))
+
+    churn = np.median([edist(_rippled(10.0, rng), _rippled(10.0, rng))
+                       for _ in range(16)])
+    travel = np.median([edist(_rippled(10.0, rng), _rippled(24.0, rng))
+                        for _ in range(16)])
+    print(f"  embed: churn={churn:.2f} travel(14)={travel:.2f} tau=1.4")
+    assert churn < 1.4 < travel, (
+        "the embedding must place churn inside the place tolerance and "
+        "real travel outside it")
+
+    # Keyed on the embedding, the index stops minting water...
+    assert metric.push_embedding(index)
+    assert not metric.push_embedding(index), \
+        "a second push at the same version must be a no-op"
+    for _ in range(50):
+        index.assign(_rippled(10.0, rng), (16, 1))
+    water_places = len(index)
+    assert water_places <= 3, (
+        f"lingering under churn minted {water_places} places; raw "
+        f"pooling would have minted ~50")
+    # ...while a real corridor still maps as distinct places.
+    for p in range(0, 41, 2):
+        index.assign(_rippled(float(p), rng), (16, 1))
+    corridor_places = len(index) - water_places
+    assert corridor_places >= 4, (
+        f"the corridor collapsed to {corridor_places} places: the "
+        f"embedding erased real travel")
+
+    # The whole embedding state survives the blob roundtrip, and a fresh
+    # index after load is keyed on the EXACT snapshot the saved run
+    # pushed — resume must not silently advance the keying, even when
+    # training continued past the push.
+    for _ in range(5):
+        views, scenes = _ripple_windows(rng, 16, length)
+        metric.train_batch(views, scenes, is_first, valid, rng,
+                          pairs_per_row=8)
+    assert metric.embed_updates > index.embed_version
+    clone = ReachMetric(torch.device("cpu"), horizon=32, seed=2,
+                        embed_tau=1.4)
+    clone.load_blob(metric.state_blob())
+    assert clone.embed_updates == metric.embed_updates
+    fresh = PlaceIndex(tau=1.0)
+    assert clone.push_embedding(fresh)
+    assert fresh.embed_version == index.embed_version, (
+        "a post-load push must restore the pushed version, not the "
+        "training head")
+    a, b = _rippled(10.0, rng), _rippled(24.0, rng)
+
+    def _export_dist(m):
+        emb = ReachMetric._embed_forward(m._embed_export[1])(
+            np.stack([a, b]))
+        return float(np.linalg.norm(emb[0] - emb[1]))
+
+    assert abs(_export_dist(clone) - _export_dist(metric)) < 1e-5, \
+        "the loaded embed net must reproduce the source's distances"
+    print(f"PASS the embedding collapses churn ({water_places} water "
+          f"place(s) over 50 frames), maps travel ({corridor_places} "
+          f"corridor places), exports exactly, roundtrips")
+
+
 def test_distance_is_finite_across_scenes() -> None:
     """A trained metric answers for cross-scene pairs: shaping toward a
     goal beyond a doorway needs a finite slope on the outside."""
@@ -143,5 +263,6 @@ def test_distance_is_finite_across_scenes() -> None:
 if __name__ == "__main__":
     test_metric_learns_temporal_order()
     test_pair_sampler_respects_seams_and_validity_and_spans_scenes()
+    test_embedding_collapses_churn_and_keys_places()
     test_distance_is_finite_across_scenes()
     print("ALL PASS rl reach")

@@ -120,6 +120,51 @@ def test_place_index_identity_and_roundtrip() -> None:
     print("PASS place index identity, scene partition, roundtrip")
 
 
+def test_place_index_keys_on_a_learned_embedding() -> None:
+    """set_embedder moves identity to embedding space: churn dims stop
+    minting, the stored raw leaders stay the checkpoint truth."""
+
+    rng = np.random.default_rng(9)
+
+    def embed(views):        # a stand-in embedder: dims 0..1 are place
+        return np.asarray(views, dtype=np.float32)[:, :2] * 3.0
+
+    index = PlaceIndex(tau=1.0)
+    base = rng.random(VIEW_DIM).astype(np.float32)
+    pid0, _, _ = index.assign(base, (16, 1))
+    index.set_embedder(embed, tau=1.4, version=7)
+    assert index.match_tau == 1.4 and index.embed_version == 7
+
+    # Huge churn outside the embedded dims: raw L2 screams "new place",
+    # the embedding keeps it the SAME place.
+    ripple = base.copy()
+    ripple[100:] += rng.random(VIEW_DIM - 100).astype(np.float32) * 2.0
+    assert view_distance(base, ripple) > 1.0
+    pid1, new1, dist1 = index.assign(ripple, (16, 1))
+    assert pid1 == pid0 and not new1 and dist1 <= 1.4, (pid1, dist1)
+
+    # A small move in the embedded dims IS a new place.
+    moved = base.copy()
+    moved[:2] += 0.6                      # embeds 1.8 * sqrt(2) away
+    pid2, new2, _ = index.assign(moved, (16, 1))
+    assert new2 and pid2 != pid0
+    # lookup answers in embedding space and never mints.
+    pid, dist = index.lookup(ripple, (16, 1))
+    assert pid == pid0 and dist <= 1.4 and len(index) == 2
+
+    # Raw views persist; a load under a live embedder re-embeds leaders.
+    with tempfile.TemporaryDirectory() as tmp:
+        np.savez(Path(tmp) / "x.npz", **index.state_arrays())
+        loaded = PlaceIndex(tau=1.0)
+        loaded.set_embedder(embed, tau=1.4, version=7)
+        with np.load(Path(tmp) / "x.npz") as data:
+            loaded.load_arrays(data)
+        assert np.allclose(loaded.vecs[:2], index.vecs[:2])
+        pid3, new3, _ = loaded.assign(ripple, (16, 1))
+        assert pid3 == pid0 and not new3
+    print("PASS the place index keys on the embedding, stores raw views")
+
+
 def test_decks_absorb_poses_not_duplicates() -> None:
     rng = np.random.default_rng(5)
     base = rng.random(VIEW_DIM).astype(np.float32)
@@ -143,5 +188,6 @@ if __name__ == "__main__":
     test_view_vec_contract()
     test_distance_regimes_on_the_mock_pipeline()
     test_place_index_identity_and_roundtrip()
+    test_place_index_keys_on_a_learned_embedding()
     test_decks_absorb_poses_not_duplicates()
     print("ALL PASS rl view")
