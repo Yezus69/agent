@@ -14,7 +14,8 @@ import numpy as np  # noqa: E402
 
 from mind.replay import (  # noqa: E402
     EVENT_COUNTER, EVENT_DEATH, EVENT_SCENE, SequenceReplay)
-from mind.trainer import self_imitation_mask  # noqa: E402
+from mind.trainer import (  # noqa: E402
+    self_imitation_mask, self_imitation_weights)
 
 
 def _batch(kinds, rows, length: int = 8):
@@ -91,6 +92,31 @@ def test_crash_gaps_are_excluded() -> None:
     print("PASS crash-gap rows never enter the clone")
 
 
+def test_the_clone_weighs_what_the_event_actually_paid() -> None:
+    """A first crossing (bonus 15) clones at full strength, the 100th
+    (sqrt-decayed to 1.5) at a tenth, and a star (50) clips to full —
+    the reward economy itself decides what is still worth rehearsing."""
+
+    b = _batch([EVENT_SCENE, EVENT_SCENE, EVENT_COUNTER], [4, 4, 4])
+    base = np.zeros((3, 8), dtype=np.float32)
+    base[0, 4] = 15.0                     # first-ever crossing
+    base[1, 4] = 1.5                      # saturated re-crossing
+    base[2, 4] = 50.0                     # a counter gain
+    mask = _mask(b)
+    row_w = self_imitation_weights(mask, base, b["event_row"],
+                                   scene_bonus=15.0).reshape(3, 8)
+    assert np.allclose(row_w[0, :4], 1.0), row_w[0]
+    assert np.allclose(row_w[1, :4], 0.1), row_w[1]
+    assert np.allclose(row_w[2, :4], 1.0), row_w[2]       # clipped
+    assert not row_w[:, 4:].any(), "weights exist only on cloned rows"
+    # The learner drops sub-0.05 rows entirely: a fully-saturated event
+    # (base ~0.5) stops consuming clone gradient at all.
+    base[1, 4] = 0.5
+    faded = self_imitation_weights(mask, base, b["event_row"], 15.0)
+    assert (faded.reshape(3, 8)[1, :4] < 0.05).all()
+    print("PASS the clone weighs events by what they paid")
+
+
 def test_replay_hands_the_mask_exactly_what_it_needs() -> None:
     """End to end through the real reservoir: a protected scene window
     surfaces its event row through sample(), and the mask lands on the
@@ -132,5 +158,6 @@ if __name__ == "__main__":
     test_the_span_bounds_the_clone_to_the_decisive_approach()
     test_a_leg_seam_cuts_the_clone()
     test_crash_gaps_are_excluded()
+    test_the_clone_weighs_what_the_event_actually_paid()
     test_replay_hands_the_mask_exactly_what_it_needs()
     print("ALL PASS mind self-imitation")

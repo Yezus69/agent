@@ -146,14 +146,14 @@ class MindConfig:
     teacher_envs: int = 4
     teacher_ttl_s: float = 5.0
     teacher_prompts: str = ""
-    bc_weight: float = 0.3
-    bc_half_life: int = 2_000
-    # Self-imitation: permanently clone the lead-ups inside protected
-    # SUCCESS windows (scene entries, counters). Success gates the clone,
-    # so unlike teacher cloning this weight never decays. Calibration: at
-    # 0.2 the clone visibly anchored whole-run behavior in the mock e2e
-    # (4.7x the stars, but the death-rate decline flattened); 0.1 keeps
-    # the consolidation a bias, not a lock.
+    # Self-imitation, the ONLY imitation channel: permanently clone the
+    # lead-ups inside protected SUCCESS windows (scene entries,
+    # counters), weighted by what each event paid. Outcome gates the
+    # clone — teacher-driven and student-alone successes imprint alike,
+    # unfiltered steering imprints nothing — so the weight never decays.
+    # Calibration: at 0.2 the clone visibly anchored whole-run behavior
+    # in the mock e2e (4.7x the stars, but the death-rate decline
+    # flattened); 0.1 keeps the consolidation a bias, not a lock.
     self_bc_weight: float = 0.1
 
     # Evaluation, films, and checkpoints.

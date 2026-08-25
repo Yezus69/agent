@@ -49,23 +49,15 @@ NEUTRAL = FactoredAction(stick_index=0, a=False, b=False, z=False,
                          start=False, c_index=0)
 _HEAD_OFFSETS = np.cumsum([0] + list(POLICY_HEAD_SIZES))[:-1]
 
-#: Heads selected by `Teacher.controls`. Z is forced to zero during steering
-#: and C is mask-pinned, so neither represents a teacher choice to clone.
-TEACHER_HEADS = (0, 1, 2)
-
 #: Teacher engagement on taught envs. The floor stays HIGH while the
 #: mission is unfinished: the run that held ~0.76 follow produced the
-#: best crossing rate and the first painting entries, and halving
-#: engagement halved demonstrations — deep-route demonstrations are the
-#: distillation data, and the two untaught envs already provide the
-#: student-alone stream. The stalled rate is the takeover at the
+#: best crossing rate and the first painting entries — deep-route
+#: demonstrations are the distillation data (via hindsight learning and
+#: success-window self-imitation), and the untaught envs already provide
+#: the student-alone stream. The stalled rate is the takeover at the
 #: competence boundary.
 FOLLOW_FLOOR = 0.8
 FOLLOW_STALLED = 0.95
-
-#: Clone a teacher-controlled head only when its choices vary enough to carry
-#: policy information. Constant heads drop out for that batch automatically.
-BC_MIN_TEACHER_ENTROPY = 0.05
 
 
 def _native_state_compatible(saved: dict | None,
@@ -80,25 +72,17 @@ def _native_state_compatible(saved: dict | None,
         current and str(current.get("platform", "")).startswith("win"))
 
 
-def _teacher_entropy(actions, size: int) -> float:
-    """Entropy (nats) of the teacher's own choices on one head, over
-    the rows in this batch. A head it never varies carries no policy
-    to clone."""
-
-    counts = torch.bincount(actions, minlength=int(size)).float()
-    probs = counts / counts.sum().clamp(min=1.0)
-    return float(-(probs * (probs + 1e-12).log()).sum())
-
-
 #: Rows of lead-up the self-clone covers (~2.4 s at 10 Hz): the decisive
 #: approach. Cloning the wandering before it widens the behavioral
 #: anchor without adding evidence about what earned the success.
 SELF_BC_SPAN = 24
 
-#: Self-imitation clones every EXECUTED head, Z included — unlike the
-#: teacher's heads, Z on the agent's own rows is a live choice (crouch,
-#: ground pound), and a Z-dependent success rehearsed without Z is not
-#: rehearsed. C stays out because the mask pins it.
+#: Self-imitation clones every EXECUTED head, Z included — on the
+#: agent's own rows Z is a live choice (crouch, ground pound), and a
+#: Z-dependent success rehearsed without Z is not rehearsed. C stays
+#: out because the mask pins it. This is the ONLY imitation channel:
+#: cloning is gated by outcome, never by who held the stick — the
+#: teacher's mistakes imprint nothing, its successes imprint forever.
 SELF_BC_HEADS = (0, 1, 2, 3)
 
 
@@ -124,6 +108,23 @@ def self_imitation_mask(protected: np.ndarray, event_kind: np.ndarray,
         out[b] = ((steps < row) & (steps >= row - int(span))
                   & (seg[b] == seg[b, row]) & (source[b] != 0))
     return out
+
+
+def self_imitation_weights(clone: np.ndarray, base: np.ndarray,
+                           event_row: np.ndarray,
+                           scene_bonus: float) -> np.ndarray:
+    """Flat [B*T] clone weights: a window's rows weigh what its event
+    actually PAID, normalized by the first-crossing bonus, clipped to
+    [0, 1]. The reward economy already prices usefulness — the 80th
+    re-crossing of a mastered door pays sqrt-decayed pennies and fades
+    from the clone, while frontier crossings and counters keep cloning
+    at full strength."""
+
+    batch, length = clone.shape
+    ev = np.clip(event_row, 0, length - 1).astype(np.int64)
+    gain = base[np.arange(batch), ev] / max(1e-6, float(scene_bonus))
+    win = np.clip(gain, 0.0, 1.0).astype(np.float32)
+    return (clone.astype(np.float32) * win[:, None]).reshape(-1)
 
 
 def onehot_batch(indices: np.ndarray) -> np.ndarray:
@@ -397,49 +398,38 @@ class Learner(threading.Thread):
                      f"skipped (#{self.nan_skips})")
             return
 
-        # Add a small behavior-cloning prior on informative teacher choices.
+        # Self-imitation: permanently clone the approaches that earned the
+        # agent's own semantic successes, teacher-driven or student-alone
+        # alike. Success is the ONLY filter — there is deliberately no
+        # unconditional clone of teacher steering, because imitation of
+        # unfiltered rollouts imprints their mistakes; the teacher's data
+        # still teaches through the world model and hindsight goals.
         # Detached posterior features keep this update confined to the actor.
         feats = torch.cat(
             [post["deter"],
              post["stoch"].reshape(post["deter"].shape[0], -1)], -1).detach()
         all_actions = torch.from_numpy(
             batch["action"].reshape(-1, 5).astype(np.int64)).to(device)
-        half_life = max(1, int(getattr(cfg, "bc_half_life", 2000)))
-        bc_weight = float(getattr(cfg, "bc_weight", 0.0)) \
-            * 0.5 ** (self.steps_done / half_life)
-        taught = batch["source"] == 2
         bc_terms = []
-        if bc_weight > 1e-4 and taught.any():
-            mask = torch.from_numpy(taught.reshape(-1)).to(device)
-            actions = all_actions[mask]
-            heads = tuple(
-                head for head in TEACHER_HEADS
-                if _teacher_entropy(actions[:, head],
-                                    POLICY_HEAD_SIZES[head])
-                >= BC_MIN_TEACHER_ENTROPY)
-            if heads:
-                bc_terms.append({"feats": feats[mask], "actions": actions,
-                                 "heads": heads, "weight": bc_weight})
-
-        # Self-imitation: permanently clone the approaches that earned the
-        # agent's own semantic successes, teacher-driven or student-alone
-        # alike. Success is the filter, so this weight never decays — the
-        # rehearsed route to a door stays rehearsed at exam time.
         self_w = float(getattr(cfg, "self_bc_weight", 0.0))
         if self_w > 0.0:
             clone = self_imitation_mask(
                 protected, batch["event_kind"], batch["event_row"],
                 batch["is_first"], batch["source"])
-            if clone.any():
-                cmask = torch.from_numpy(clone.reshape(-1)).to(device)
-                bc_terms.append({"name": "self_bc", "feats": feats[cmask],
-                                 "actions": all_actions[cmask],
+            row_w = self_imitation_weights(
+                clone, batch["base"], batch["event_row"],
+                getattr(cfg, "reward_scene_bonus", 15.0))
+            keep = row_w > 0.05
+            if keep.any():
+                kmask = torch.from_numpy(keep).to(device)
+                bc_terms.append({"name": "self_bc", "feats": feats[kmask],
+                                 "actions": all_actions[kmask],
+                                 "row_weight": torch.from_numpy(
+                                     row_w[keep]).to(device),
                                  "heads": SELF_BC_HEADS, "weight": self_w})
 
         ac_metrics = s.ac.train_step(s.wm, post, s.opt_actor, s.opt_critic,
                                      cfg, bc=bc_terms or None)
-        if bc_terms and "bc_loss" in ac_metrics:
-            ac_metrics["bc_heads"] = len(bc_terms[0].get("heads", ()))
 
         # Train the reach metric on the same windows and report it separately.
         reach_metrics = {}
@@ -453,9 +443,8 @@ class Learner(threading.Thread):
                        for k, v in ac_metrics.items()})
         merged.update({k: round(float(v), 5)
                        for k, v in reach_metrics.items()})
-        # Actor updates measure unprompted agreement with teacher actions.
-        for key in ("bc_loss", "bc_rows", "bc_weight_now", "bc_agreement",
-                    "self_bc_loss", "self_bc_rows", "self_bc_weight_now",
+        # Actor updates measure unprompted agreement with cloned successes.
+        for key in ("self_bc_loss", "self_bc_rows", "self_bc_weight_now",
                     "self_bc_agreement"):
             if f"ac_{key}" in merged:
                 merged[key] = merged.pop(f"ac_{key}")
@@ -1188,18 +1177,15 @@ class Trainer:
                     for env in range(self.teacher_envs):
                         self.teacher.note(env, line)
             row["mission"] = self.mission.report()
-            agreement = learner.metrics.get("bc_agreement")
+            # Ease intervention as the student proves it rehearses its
+            # own successes: agreement with the outcome-gated clone is
+            # the competence signal. Until the first success there is
+            # nothing to agree with and the teacher drives at full
+            # engagement; stalls still summon the teacher regardless.
+            agreement = learner.metrics.get("self_bc_agreement")
             if agreement is not None:
-                # Reduce intervention as agreement rises. Untaught
-                # environments remain solo.
                 self.follow_p = float(np.clip(1.3 - float(agreement),
                                               FOLLOW_FLOOR, 1.0))
-            elif learner.metrics.get("train_steps", 0) \
-                    and not learner.metrics.get("bc_rows"):
-                # BC has decayed away: the student has graduated to the
-                # background follow rate instead of freezing at the last
-                # agreement-driven value. Stalls still summon the teacher.
-                self.follow_p = FOLLOW_FLOOR
             row["teacher"] = self.teacher.report()
             row["follow_p"] = round(self.follow_p, 3)
         if self.judge is not None:

@@ -230,46 +230,22 @@ def test_notes_and_report() -> None:
     print("PASS notes_and_report")
 
 
-def test_a_head_the_teacher_never_varies_is_not_cloned() -> None:
-    """Behavior cloning includes only heads the teacher varies."""
+def test_the_teacher_has_no_unconditional_clone() -> None:
+    """Imitation is outcome-gated only: the trainer must expose no
+    teacher-specific cloning machinery. The teacher's data teaches
+    through the world model, hindsight goals, and success windows —
+    its unfiltered steering must imprint nothing directly."""
 
-    import torch
-    from mind.trainer import (BC_MIN_TEACHER_ENTROPY, TEACHER_HEADS,
-                              _teacher_entropy)
-    from mind.obs import POLICY_HEAD_SIZES
-
-    rows = 4096
-    never = torch.zeros(rows, dtype=torch.long)
-    assert _teacher_entropy(never, 2) < 1e-6
-
-    one_in_ten_thousand = never.clone()
-    one_in_ten_thousand[0] = 1
-    assert _teacher_entropy(one_in_ten_thousand, 2) < BC_MIN_TEACHER_ENTROPY
-
-    jumps = never.clone()
-    jumps[:int(rows * 0.0447)] = 1
-    assert _teacher_entropy(jumps, 2) > BC_MIN_TEACHER_ENTROPY
-
-    stick = torch.randint(0, 25, (rows,))
-    assert _teacher_entropy(stick, 25) > BC_MIN_TEACHER_ENTROPY
-
-    # Select informative action heads.
-    actions = torch.zeros(rows, 5, dtype=torch.long)
-    actions[:, 0] = stick
-    actions[:, 1] = jumps
-    actions[:, 2] = one_in_ten_thousand
-    kept = tuple(h for h in TEACHER_HEADS
-                 if _teacher_entropy(actions[:, h], POLICY_HEAD_SIZES[h])
-                 >= BC_MIN_TEACHER_ENTROPY)
-    assert kept == (0, 1), f"cloned a head the teacher never varies: {kept}"
-
-    # A head rejoins cloning when the teacher starts varying it.
-    actions[:int(rows * 0.05), 2] = 1
-    kept = tuple(h for h in TEACHER_HEADS
-                 if _teacher_entropy(actions[:, h], POLICY_HEAD_SIZES[h])
-                 >= BC_MIN_TEACHER_ENTROPY)
-    assert kept == (0, 1, 2), kept
-    print("PASS a head the teacher never varies is not cloned")
+    import mind.trainer as trainer
+    for symbol in ("TEACHER_HEADS", "BC_MIN_TEACHER_ENTROPY",
+                   "_teacher_entropy"):
+        assert not hasattr(trainer, symbol), (
+            f"{symbol} exists: an unconditional teacher clone is back")
+    from mind.config import MindConfig
+    fields = set(MindConfig.__dataclass_fields__)
+    assert "bc_weight" not in fields and "bc_half_life" not in fields
+    assert "self_bc_weight" in fields
+    print("PASS the only imitation channel is outcome-gated")
 
 
 if __name__ == "__main__":
@@ -281,5 +257,5 @@ if __name__ == "__main__":
     test_follow_through()
     test_grounding_and_mirror()
     test_notes_and_report()
-    test_a_head_the_teacher_never_varies_is_not_cloned()
+    test_the_teacher_has_no_unconditional_clone()
     print("ALL PASS mind teacher")
