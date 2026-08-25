@@ -20,6 +20,7 @@ class Telem:
     mario_x, mario_y, mario_z = -1328.5, 260.0, 4664.25
     is_paused = False
     is_death_anim = True
+    mario_holds_boss = True
 
 
 def test_sample_projection() -> None:
@@ -28,6 +29,8 @@ def test_sample_projection() -> None:
     assert (sample.level_id, sample.area_id, sample.star_count) == (16, 1, 3)
     assert (sample.x, sample.y, sample.z) == (-1328.5, 260.0, 4664.25)
     assert sample.is_death_anim and not sample.is_paused
+    assert sample.holds_boss
+    assert not Ring2Sample.missing().holds_boss
 
 
 def test_missing_sample_is_invalid() -> None:
