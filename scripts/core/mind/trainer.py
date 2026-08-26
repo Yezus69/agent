@@ -1011,10 +1011,16 @@ class Trainer:
             # Certification needs a first-ever discovery LAUNCHED from a
             # place bound to the current step: crossings are hard
             # evidence, but of where they happened, not of whatever step
-            # the plan happens to be on.
+            # the plan happens to be on. The launch is the last seconds
+            # of pre-crossing views, not the transition animation's
+            # final frame.
+            launch = (self.agent.recent_deck(env, record.prev_scene)
+                      if record.prev_scene is not None else None)
+            if launch is None:
+                launch = record.prev_view
             self.mission.observe_scene_entry(
                 new_scene=record.components.get("scene_new") == 1.0,
-                launch_view=record.prev_view,
+                launch_view=launch,
                 radius=float(self.cfg.mission_confirm_tau))
             self.instruments.event("scene", env=env,
                                    scene=list(record.scene))

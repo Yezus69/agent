@@ -195,8 +195,11 @@ def test_certification_needs_launch_attribution() -> None:
     # Launched without a view: conservative, no certification.
     mission.observe_scene_entry(new_scene=True)
     assert mission.steps[2]["certified"] is False
-    # Launched from the bound place itself: certified.
-    mission.observe_scene_entry(new_scene=True, launch_view=v(9.05))
+    # A launch DECK spanning the portal's transition animation and the
+    # real launch place attributes by its nearest row: the animation
+    # frame alone had defeated single-view attribution.
+    mission.observe_scene_entry(new_scene=True,
+                                launch_view=[v(50.0), v(9.05)])
     assert mission.steps[2]["certified"] is True
     print("PASS certification needs launch attribution")
 

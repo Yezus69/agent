@@ -10,6 +10,8 @@ import json
 import re
 from pathlib import Path
 
+import numpy as np
+
 #: Accept the numbering styles a driver model actually produces:
 #: "1. x", "1) x", "1: x", "Step 1: x", "**1.** x", "- 1. x".
 _STEP_LINE = re.compile(
@@ -183,6 +185,12 @@ class Mission:
         entry certifying 'enter the painting'). A step with no viewed
         bindings yet cannot be contradicted, so an unbound step still
         certifies on pure discovery.
+
+        `launch_view` is one view or a deck of the last seconds of
+        pre-crossing views: portals play transition animations, and the
+        frame immediately before a crossing shows the animation, not the
+        place the crossing was launched from (observed: the painting
+        warp's zoom defeated single-frame attribution).
         """
 
         self.scene_entries += 1
@@ -196,10 +204,11 @@ class Mission:
         if views:
             if launch_view is None:
                 return
-            here = [float(v) for v in launch_view]
-            gap = min(sum((float(a) - float(b)) ** 2
-                          for a, b in zip(view, here)) ** 0.5
-                      for view in views)
+            launch = np.atleast_2d(np.asarray(launch_view,
+                                              dtype=np.float32))
+            bound = np.asarray(views, dtype=np.float32)
+            gap = float(np.min(np.linalg.norm(
+                bound[:, None, :] - launch[None, :, :], axis=2)))
             if gap > float(radius):
                 return
         step["certified"] = True

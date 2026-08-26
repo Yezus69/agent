@@ -53,6 +53,7 @@ class StepRecord:
     place_key: tuple | None = None  # the graph's visual place identity
     state: GameState = field(repr=False, default=None)
     prev_view: np.ndarray | None = field(repr=False, default=None)
+    prev_scene: tuple | None = None
 
 
 class MindAgent:
@@ -303,7 +304,9 @@ class MindAgent:
             scene=tuple(state.scene),
             place_key=place_key, state=state,
             prev_view=(self._prev_state[env].view
-                       if self._prev_state[env] is not None else None))
+                       if self._prev_state[env] is not None else None),
+            prev_scene=(tuple(self._prev_state[env].scene)
+                        if self._prev_state[env] is not None else None))
         self._prev_action[env] = idx
         self._prev_state[env] = state
         self._is_first[env] = False
