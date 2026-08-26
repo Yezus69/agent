@@ -431,9 +431,13 @@ class Teacher:
                         slot.arrival_names.append(name)
                         count = slot.name_counts.get(name, 0) + 1
                         slot.name_counts[name] = count
-                        # Repeated arrivals without an entry trigger one route
-                        # correction for that place name.
-                        if count >= 3 and name not in slot.mirrored:
+                        # Repeated arrivals without an entry trigger a
+                        # recurring route correction for that name: a
+                        # once-ever nudge was observed to fade from a
+                        # session hours deep in a dead end. Crossings
+                        # clear the tallies, so a working target is
+                        # never nagged.
+                        if count >= 3 and count % 3 == 0:
                             slot.mirrored.add(name)
                             slot.note = (
                                 f"You reported REACHED on '{name}' "
