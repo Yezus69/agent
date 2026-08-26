@@ -488,6 +488,23 @@ def test_ring_eviction_drains_the_crowded_scene_first() -> None:
     print("PASS ring eviction drains the crowded scene first")
 
 
+def test_uncovered_scene_crossings_rearm_a_rung() -> None:
+    """A crossing into a KNOWN scene the ring no longer holds a start
+    for mints immediately: coverage, not novelty, keeps the ladder's
+    top rung alive."""
+
+    minter = RingMinter(every_ticks=400)
+    state = GameState(valid=True, position=(0.0, 0.0, 0.0), counters=(0,),
+                      scene=(9, 1), alive=True, frozen=False, in_world=True)
+    assert minter.consider(0, state, tick=0) == "new_scene"
+    # Known scene, no trigger, rate limit active: silent.
+    assert minter.consider(0, state, tick=1) is None
+    # The ring lost its (9, 1) rung; the next crossing re-arms one,
+    # rate limit notwithstanding.
+    assert minter.consider(0, state, tick=2, uncovered=True) == "coverage"
+    print("PASS uncovered scene crossings re-arm a rung")
+
+
 def test_ring_persistence_roundtrips_views_and_decks() -> None:
     """Missing entries do not shift concatenated deck rows on load."""
 
@@ -705,6 +722,7 @@ if __name__ == "__main__":
     test_star_nodes_are_route_beacons_without_any_mission()
     test_stall_detection_and_recovery_minting()
     test_ring_eviction_drains_the_crowded_scene_first()
+    test_uncovered_scene_crossings_rearm_a_rung()
     test_ring_persistence_roundtrips_views_and_decks()
     test_spawn_fraction()
     test_probe_legs_and_spawn_bias()

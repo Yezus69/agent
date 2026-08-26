@@ -205,7 +205,8 @@ class RingMinter:
         del env_index, state
 
     def consider(self, env_index: int, state: GameState, tick: int,
-                 place_key=None, stalled: bool = False) -> str | None:
+                 place_key=None, stalled: bool = False,
+                 uncovered: bool = False) -> str | None:
         """-> a provenance string when this state should be captured.
 
         `stalled` marks a state where the agent's own competence is
@@ -213,6 +214,13 @@ class RingMinter:
         reach such states — they are the opposite of novel — yet they
         are exactly where practice belongs: recovery is learned by
         starting legs inside the trap.
+
+        `uncovered` marks a crossing into a scene the ring holds no
+        entry for. A known scene whose rungs were all evicted can only
+        re-arm through rare in-scene events, while re-entry itself is
+        rare without rungs — the ring maintains SCENE COVERAGE, so the
+        crossing itself re-mints (observed: the course's rungs died and
+        the ladder lost its top for a whole block).
         """
 
         del env_index
@@ -230,9 +238,9 @@ class RingMinter:
             # Confirmation, not first sighting: churned keys (water,
             # particles) never resolve twice, so they never mint.
             confirmed = count == 2
-        if new_scene:
+        if new_scene or uncovered:
             self.last_mint_tick = tick
-            return "new_scene"
+            return "new_scene" if new_scene else "coverage"
         if not confirmed and not stalled:
             return None
         # A SAVEB stalls the whole fleet, so the limit is global, and a

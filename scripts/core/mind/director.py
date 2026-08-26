@@ -547,9 +547,15 @@ class Director:
         want_stall = (self.stalled(env)
                       and int(env) not in self._stall_minted
                       and stall_held < stall_cap)
+        # A crossing into a scene with no retained start re-arms a rung.
+        components = getattr(reward_step, "components", None) or {}
+        uncovered = ("scene_entries" in components and state.valid
+                     and all(entry.scene != tuple(state.scene)
+                             for entry in self.ring.entries))
         provenance = self.ring_minter.consider(int(env), state, int(tick),
                                                place_key=place_key,
-                                               stalled=want_stall)
+                                               stalled=want_stall,
+                                               uncovered=uncovered)
         if provenance == "stall":
             self._stall_minted.add(int(env))
         self.goal_minter.mint(state, frame_small, int(tick),
@@ -557,7 +563,6 @@ class Director:
                               ring_provenance=provenance, deck=deck)
         current = self._current.get(int(env))
         if current is not None and reward_step is not None:
-            components = getattr(reward_step, "components", None) or {}
             if "counter" in components:
                 self._credit(current, "stars")
             if "scene" in components:
