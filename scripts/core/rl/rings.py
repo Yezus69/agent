@@ -44,7 +44,11 @@ class RingEntry:
 
 
 #: Sources preserved ahead of states minted during ordinary play.
-_SCARCE_RING_SOURCES = frozenset({"replay"})
+#: Frontier rungs are the ascent itself — each was the deepest point
+#: ever reached when banked, and mint churn was observed to evict the
+#: summit rung before practice could use it. The archive never forgets
+#: its deepest cells.
+_SCARCE_RING_SOURCES = frozenset({"replay", "frontier"})
 
 
 class SavestateRing:

@@ -490,13 +490,15 @@ def test_ring_eviction_drains_the_crowded_scene_first() -> None:
     # Within the crowded scene, the oldest goes first.
     lobby = [e.minted_at for e in ring.entries if e.scene == (6, 1)]
     assert lobby == [5, 6, 7], lobby
-    # Scarce sources stay protected ahead of scene balance.
+    # Scarce sources stay protected ahead of scene balance — and
+    # frontier rungs are scarce: the summit anchor must never churn out
+    # under mint pressure.
     scarce = SavestateRing("t", capacity=2)
     scarce.add(RingEntry(payload=b"a", scene=(6, 1), counters=(0,),
-                         source="replay", minted_at=0))
+                         source="frontier", minted_at=0))
     scarce.add(entry((6, 1), 1))
     scarce.add(entry((6, 1), 2))
-    assert [e.source for e in scarce.entries] == ["replay", "arrival"]
+    assert [e.source for e in scarce.entries] == ["frontier", "arrival"]
     print("PASS ring eviction drains the crowded scene first")
 
 
