@@ -197,8 +197,10 @@ def test_certification_needs_launch_attribution() -> None:
     assert mission.steps[2]["certified"] is False
     # A launch DECK spanning the portal's transition animation and the
     # real launch place attributes by its nearest row: the animation
-    # frame alone had defeated single-view attribution.
-    mission.observe_scene_entry(new_scene=True,
+    # frame alone had defeated single-view attribution. Novelty is NOT
+    # required for a bound step — a repeat transit from its own place
+    # is the same evidence (requiring it deadlocked the frontier).
+    mission.observe_scene_entry(new_scene=False,
                                 launch_view=[v(50.0), v(9.05)])
     assert mission.steps[2]["certified"] is True
     print("PASS certification needs launch attribution")

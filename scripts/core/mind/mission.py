@@ -194,14 +194,19 @@ class Mission:
         """
 
         self.scene_entries += 1
-        if not new_scene:
-            return
         step = self.current_step()
         if step is None:
             return
         views = [b["view"] for b in step["bindings"]
                  if b.get("view") is not None]
         if views:
+            # A BOUND step certifies on any crossing launched from its
+            # own grounded place — the transit physically happened
+            # there, novel destination or not. Requiring novelty had
+            # deadlocked the frontier: the painting was crossed seven
+            # times while its step stayed 'unproven' and the driver was
+            # told to keep jumping into a painting it was already
+            # through. Attribution, not novelty, is the safeguard.
             if launch_view is None:
                 return
             launch = np.atleast_2d(np.asarray(launch_view,
@@ -211,6 +216,10 @@ class Mission:
                 bound[:, None, :] - launch[None, :, :], axis=2)))
             if gap > float(radius):
                 return
+        elif not new_scene:
+            # An unbound step cannot be attributed: only pure discovery
+            # certifies it.
+            return
         step["certified"] = True
 
     def observe_star(self) -> None:
