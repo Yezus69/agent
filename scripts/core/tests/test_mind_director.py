@@ -42,6 +42,18 @@ class FakeGraph:
     def star_nodes(self):
         return []
 
+    def node_of(self, view, scene):
+        return None
+
+    def route_map(self, targets):
+        return {}
+
+    def observation_count(self):
+        return 0
+
+    def place_count(self):
+        return 0
+
 
 def pview(place: int, jitter: float = 0.0) -> np.ndarray:
     """A structured float32[192] view for test place `place`.
@@ -673,6 +685,7 @@ def test_depth_from_spawn_ratchets_past_the_aims() -> None:
         [], maps_by_target={(16, 1, 1): {(16, 1, 1): 0, (16, 1, 2): 4,
                                          (16, 1, 3): 8}})
     frame = np.zeros((OBS, OBS, 3), dtype=np.uint8)
+    director.ring_minter.scenes.add((16, 1))   # a long-known scene
     assert director.begin_leg(0)["kind"] == "spawn"
     # First decision records the spawn node; depth 0 banks nothing.
     home = director.on_step(0, gs(view=pview(1)), None, frame, None,
