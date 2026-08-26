@@ -204,6 +204,20 @@ class Director:
                         if cost is not None:
                             weights[i] *= 1.0 + _LADDER_WEIGHT * (
                                 1.0 - cost / span)
+            # And the RETURN half of the ratchet: the deepest rungs from
+            # spawn draw extra practice. Aim-cost tops out at the aim
+            # node, so without this the rungs banked PAST it get
+            # ordinary draws and the frontier starves of attempts.
+            depth = self._depth_map()
+            if depth:
+                fars = [depth.get(self._entry_node(c)) for c in entries]
+                known = [f for f in fars if f is not None]
+                if known:
+                    span = max(known) + 1.0
+                    for i, far in enumerate(fars):
+                        if far is not None:
+                            weights[i] *= 1.0 + _LADDER_WEIGHT * (
+                                far / span)
             weights /= weights.sum()
             entry = entries[int(self.rng.choice(len(entries), p=weights))]
         self.counters["ring_legs"] += 1

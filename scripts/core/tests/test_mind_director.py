@@ -698,6 +698,30 @@ def test_depth_from_spawn_ratchets_past_the_aims() -> None:
     print("PASS depth from spawn ratchets past the aims")
 
 
+def test_ring_draws_return_to_the_deepest_rung() -> None:
+    """With no mission, rungs farther from spawn draw more practice:
+    the return half of the depth ratchet, so banked frontier progress
+    actually gets attempted."""
+
+    cfg = MindConfig().replace(spawn_start_fraction=0.0)
+    entries = [ring_entry((16, 1), 0, view=pview(2)),      # depth 2
+               ring_entry((16, 1), 1, view=pview(3))]      # depth 9
+    director = build(cfg=cfg, ring_entries=entries)
+    director.graph = FakeRouteGraph(
+        [], maps_by_target={(16, 1, 1): {(16, 1, 1): 0, (16, 1, 2): 2,
+                                         (16, 1, 3): 9}})
+    director._spawn_node = (16, 1, 1)
+    draws = 4000
+    deep = sum(1 for _ in range(draws)
+               if np.array_equal(director.begin_leg(0)["entry"].view,
+                                 pview(3)))
+    fraction = deep / draws
+    # Weighted draws favor depth 9 over depth 2 at (1+2*.9):(1+2*.2)
+    # = 2.8:1.4; with the 25% uniform recency slice: ~0.625.
+    assert 0.58 < fraction < 0.67, fraction
+    print("PASS ring draws return to the deepest rung", round(fraction, 3))
+
+
 def test_star_nodes_are_route_beacons_without_any_mission() -> None:
     """One observed star makes its node a permanent aim: goal choice
     descends the cost map toward it even with no mission bound, and the
@@ -786,6 +810,7 @@ if __name__ == "__main__":
     test_ring_draws_climb_the_ladder_toward_the_aim()
     test_route_progress_banks_a_frontier_rung()
     test_depth_from_spawn_ratchets_past_the_aims()
+    test_ring_draws_return_to_the_deepest_rung()
     test_star_nodes_are_route_beacons_without_any_mission()
     test_stall_detection_and_recovery_minting()
     test_ring_eviction_drains_the_crowded_scene_first()
