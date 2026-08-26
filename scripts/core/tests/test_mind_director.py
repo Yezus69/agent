@@ -490,6 +490,15 @@ def test_ring_eviction_drains_the_crowded_scene_first() -> None:
     # Within the crowded scene, the oldest goes first.
     lobby = [e.minted_at for e in ring.entries if e.scene == (6, 1)]
     assert lobby == [5, 6, 7], lobby
+    # Rank outranks age: a deep rung outlives a flood of shallow mints.
+    deep = SavestateRing("t", capacity=3)
+    deep.add(RingEntry(payload=b"d", scene=(9, 1), counters=(0,),
+                       source="stall", minted_at=0, rank=12.0))
+    for k in range(1, 9):
+        deep.add(RingEntry(payload=bytes([k]), scene=(9, 1), counters=(0,),
+                           source="arrival", minted_at=k, rank=1.0))
+    assert any(e.rank == 12.0 for e in deep.entries), \
+        "the deepest rung was evicted by shallow churn"
     # Scarce sources stay protected ahead of scene balance — and
     # frontier rungs are scarce: the summit anchor must never churn out
     # under mint pressure.

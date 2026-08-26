@@ -671,6 +671,14 @@ class Director:
         del env
         if self.eval_mode:
             return None
+        # Retention rank = route depth from spawn at mint time: the deep
+        # rungs of an ascent must outlive the churn at its base.
+        rank = 0.0
+        depth = self._depth_map()
+        if depth is not None and state.view is not None:
+            far = depth.get(self.graph.node_of(state.view, state.scene))
+            if far is not None:
+                rank = float(far)
         entry = RingEntry(
             payload=payload,
             scene=tuple(int(v) for v in state.scene),
@@ -679,7 +687,8 @@ class Director:
             view=(np.asarray(state.view, dtype=np.float32)
                   if state.view is not None else None),
             deck=deck,
-            position=tuple(float(v) for v in state.position))
+            position=tuple(float(v) for v in state.position),
+            rank=rank)
         self.ring.add(entry)
         self.counters["savestates_filed"] += 1
         return entry

@@ -34,12 +34,17 @@ class RingEntry:
     view: object = None            # np.float32[VIEW_DIM] | None
     deck: object = None            # np.float32[K, VIEW_DIM] | None
     position: tuple[float, ...] = ()
+    #: Curriculum-assigned retention rank (route depth at mint time):
+    #: within a crowded scene the LOWEST rank evicts first, so the deep
+    #: rungs of an ascent outlive the churn at its base.
+    rank: float = 0.0
 
     def meta(self) -> dict:
         return {
             "position": list(self.position), "scene": list(self.scene),
             "counters": list(self.counters), "source": self.source,
             "minted_at": self.minted_at, "bytes": len(self.payload),
+            "rank": round(float(self.rank), 3),
         }
 
 
@@ -85,7 +90,8 @@ class SavestateRing:
                 if self.protect_given \
                         and held.source in _SCARCE_RING_SOURCES:
                     continue
-                key = (-shares[held.scene], i)   # crowded scene, oldest
+                # crowded scene first, then SHALLOWEST rank, then oldest
+                key = (-shares[held.scene], held.rank, i)
                 if best is None or key < best:
                     drop, best = i, key
             if drop is None:
@@ -178,6 +184,7 @@ class SavestateRing:
                       else None),
                 deck=deck,
                 position=tuple(float(v) for v in meta.get("position", [])),
+                rank=float(meta.get("rank", 0.0)),
             ))
         ring.minted = int(index.get("minted", len(ring.entries)))
         return ring
