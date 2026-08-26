@@ -573,26 +573,39 @@ class PlaceGraph:
         self._scene_nodes = {}
         with np.load(directory / "placegraph.npz") as data:
             self.index.load_arrays(data)
+            # Bind every array ONCE: NpzFile.__getitem__ decompresses the
+            # whole member per access, and indexing through it inside the
+            # loops turned a two-minute load into hours at a mature graph
+            # (observed: 45+ min stuck in zipfile CRC at 28k nodes).
             node_keys = data["node_keys"]
+            first = data["node_first"]
+            visits = data["node_visits"]
+            last = data["node_last"]
+            deaths = data["node_deaths"]
+            stars = data["node_stars"]
+            scene_events = data["node_scene_events"]
+            novelty = data["node_novelty"]
             for i in range(node_keys.shape[0]):
                 key = tuple(int(v) for v in node_keys[i])
-                node = _Node(int(data["node_first"][i]))
-                node.visits = int(data["node_visits"][i])
-                node.last_tick = int(data["node_last"][i])
-                node.deaths = int(data["node_deaths"][i])
-                node.star_events = int(data["node_stars"][i])
-                node.scene_events = int(data["node_scene_events"][i])
-                node.nov = float(data["node_novelty"][i])
+                node = _Node(int(first[i]))
+                node.visits = int(visits[i])
+                node.last_tick = int(last[i])
+                node.deaths = int(deaths[i])
+                node.star_events = int(stars[i])
+                node.scene_events = int(scene_events[i])
+                node.nov = float(novelty[i])
                 self._nodes[key] = node
                 scene = key[:-1]
                 self._scene_nodes[scene] = self._scene_nodes.get(scene, 0) + 1
             edge_src = data["edge_src"]
             edge_dst = data["edge_dst"]
+            edge_tries = data["edge_tries"]
+            edge_deaths = data["edge_deaths"]
             for i in range(edge_src.shape[0]):
                 pair = (tuple(int(v) for v in edge_src[i]),
                         tuple(int(v) for v in edge_dst[i]))
-                self._edges[pair] = [int(data["edge_tries"][i]),
-                                     int(data["edge_deaths"][i])]
+                self._edges[pair] = [int(edge_tries[i]),
+                                     int(edge_deaths[i])]
                 self._out_degree[pair[0]] = \
                     self._out_degree.get(pair[0], 0) + 1
                 self._adjacency.setdefault(pair[0], set()).add(pair[1])
