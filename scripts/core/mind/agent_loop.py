@@ -138,6 +138,11 @@ class MindAgent:
 
         self._probe[int(env)] = bool(on)
 
+    def set_spawn_leg(self, env: int, on: bool) -> None:
+        """Whether this leg plays from the game's canonical start."""
+
+        self.engines[int(env)].spawn_leg = bool(on)
+
     # -- the one act path --------------------------------------------------
     def act(self, env: int, frame_raw: np.ndarray, sample,
             rng=None, override: dict | None = None) -> FactoredAction:

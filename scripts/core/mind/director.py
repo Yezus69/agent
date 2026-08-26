@@ -84,6 +84,9 @@ class Director:
         self._stall_minted: set[int] = set()
         # Route-map cache: BFS hop distances from the mission's aims.
         self._route: dict = {"sig": None, "obs": -1, "hops": None}
+        # Cheapest route cost over anchored nodes, cached against ring
+        # growth and route rebuilds: the bar a frontier mint must beat.
+        self._ring_cost: dict = {"sig": None, "best": None}
         # Goal ref -> (node key, place count at compute). A goal's view is
         # static; its nearest node moves only as the place index grows, and
         # an uncached lookup scans every centroid in the goal's scene.
@@ -395,6 +398,22 @@ class Director:
         self._goal_nodes[int(ref)] = (node, places)
         return node
 
+    def _ring_best_cost(self, route: dict) -> float | None:
+        """Cheapest route cost over the ring's anchored nodes.
+
+        Cached: it moves only when the ring gains an entry or the route
+        map is rebuilt, and an uncached pass touches every entry."""
+
+        sig = (self._route["sig"], self._route["obs"], self.ring.minted)
+        if self._ring_cost["sig"] == sig:
+            return self._ring_cost["best"]
+        known = [c for c in (route.get(self._entry_node(entry))
+                             for entry in self.ring.entries)
+                 if c is not None]
+        best = min(known) if known else None
+        self._ring_cost = {"sig": sig, "best": best}
+        return best
+
     def _route_bonus(self, ref: int, goal: Goal | None, route: dict | None,
                      here_hops: float | None) -> float:
         """Score a goal by route progress: lower cost to the aim than the
@@ -552,10 +571,21 @@ class Director:
         uncovered = ("scene_entries" in components and state.valid
                      and all(entry.scene != tuple(state.scene)
                              for entry in self.ring.entries))
+        # Route progress past every anchored start banks a frontier
+        # rung: the ratchet that turns one long ascent inside a scene
+        # into a sequence of one-time discoveries.
+        frontier = False
+        route = self._route_map()
+        if route is not None and place_key is not None:
+            cost = route.get(tuple(place_key))
+            if cost is not None:
+                best = self._ring_best_cost(route)
+                frontier = best is None or cost < best - 1.0
         provenance = self.ring_minter.consider(int(env), state, int(tick),
                                                place_key=place_key,
                                                stalled=want_stall,
-                                               uncovered=uncovered)
+                                               uncovered=uncovered,
+                                               frontier=frontier)
         if provenance == "stall":
             self._stall_minted.add(int(env))
         self.goal_minter.mint(state, frame_small, int(tick),

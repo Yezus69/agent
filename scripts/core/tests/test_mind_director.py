@@ -633,6 +633,31 @@ def test_ring_draws_climb_the_ladder_toward_the_aim() -> None:
     print("PASS ring draws climb the ladder", round(fraction, 3))
 
 
+def test_route_progress_banks_a_frontier_rung() -> None:
+    """Reaching a place strictly closer to the aim than every anchored
+    start mints immediately: the ratchet that decomposes a long ascent
+    inside one scene into one-time discoveries."""
+
+    entries = [ring_entry((16, 1), 0, view=pview(2))]      # cost 9
+    director = build(ring_entries=entries)
+    director.graph = FakeRouteGraph(
+        [], hops={(16, 1, 5): 0, (16, 1, 3): 3, (16, 1, 2): 9})
+    director.mission = _mission_with_aim(pview(5))
+    frame = np.zeros((OBS, OBS, 3), dtype=np.uint8)
+    deeper = director.on_step(0, gs(view=pview(3)), None, frame, None,
+                              1000, place_key=(16, 1, 3))
+    assert deeper["mint_savestate"] == "frontier", deeper
+    # The per-env cooldown spaces the fleet stalls of SAVEB.
+    again = director.on_step(0, gs(view=pview(3)), None, frame, None,
+                             1010, place_key=(16, 1, 3))
+    assert again["mint_savestate"] is None, again
+    # No progress past the anchors: nothing to bank.
+    shallow = director.on_step(1, gs(view=pview(2)), None, frame, None,
+                               2000, place_key=(16, 1, 2))
+    assert shallow["mint_savestate"] is None, shallow
+    print("PASS route progress banks a frontier rung")
+
+
 def test_star_nodes_are_route_beacons_without_any_mission() -> None:
     """One observed star makes its node a permanent aim: goal choice
     descends the cost map toward it even with no mission bound, and the
@@ -719,6 +744,7 @@ def test_stall_detection_and_recovery_minting() -> None:
 if __name__ == "__main__":
     test_route_orders_goal_choice_toward_the_aim()
     test_ring_draws_climb_the_ladder_toward_the_aim()
+    test_route_progress_banks_a_frontier_rung()
     test_star_nodes_are_route_beacons_without_any_mission()
     test_stall_detection_and_recovery_minting()
     test_ring_eviction_drains_the_crowded_scene_first()

@@ -160,6 +160,8 @@ def test_a_doorway_pays_discoveries_and_starves_oscillation() -> None:
         spec(terminate_on_scene_change=False),
         scenes=scenes,
     )
+    # Ring-start legs get no spawn exemption: the dwell gate is the law.
+    engine.spawn_leg = False
     engine.begin(state())
     # The start scene is where the campaign has lived so far.
     for _ in range(40):
@@ -194,6 +196,38 @@ def test_a_doorway_pays_discoveries_and_starves_oscillation() -> None:
     # Leg starts registered the start scene without counting entries into
     # it: only the one real crossing back into SCENE is on the books.
     assert scenes.counts[SCENE] == 1
+
+
+def test_spawn_legs_pay_the_exam_route_at_full_strength() -> None:
+    """A spawn-origin leg's first crossing pays undecayed past the
+    dwell gate — the spawn-to-frontier demonstration must keep feeding
+    the clone — while its later and repeat crossings follow the law."""
+
+    scenes = SceneCounts()
+    engine = RewardEngine(spec(terminate_on_scene_change=False),
+                          scenes=scenes)
+    # Make both scenes long-lived, OTHER_SCENE much-entered.
+    engine.spawn_leg = False
+    engine.begin(state())
+    for _ in range(500):
+        engine.step(state())
+    for _ in range(200):
+        engine.step(state(scene=OTHER_SCENE))
+    for k in range(9):
+        engine.begin(state())
+        engine.step(state(scene=OTHER_SCENE))
+    # A spawn leg still pays its first crossing, at FULL strength.
+    engine.spawn_leg = True
+    engine.begin(state())
+    for _ in range(40):
+        engine.step(state())
+    first = engine.step(state(scene=OTHER_SCENE))
+    assert first.components["scene"] == 15.0, first.components
+    # Walking back out and re-crossing pays nothing more this leg.
+    engine.step(state(scene=SCENE))
+    again = engine.step(state(scene=OTHER_SCENE))
+    assert "scene" not in again.components
+    print("PASS spawn legs pay the exam route at full strength")
 
 
 def test_crossings_play_through_and_the_flag_restores_termination() -> None:

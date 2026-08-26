@@ -513,6 +513,7 @@ class Trainer:
         self.leg_seq = [0] * n
         self._was_stalled = [False] * n
         self._was_holding = [False] * n
+        self._spawn_leg = [True] * n
         # Transfer probes: student-alone legs from the fresh-boot anchor.
         # The smoothed outcome window and leg cadence are agent state:
         # they resume, so a restart neither forgets a failing trunk nor
@@ -719,6 +720,8 @@ class Trainer:
         self.agent.reset_env(env)
         self.probing[env] = probe
         self.agent.set_probe(env, probe)
+        self._spawn_leg[env] = decision["kind"] != "ring"
+        self.agent.set_spawn_leg(env, self._spawn_leg[env])
         self.leg_scene_count[env] = 0
         self.pending[env] = NEUTRAL
         self.leg_t[env] = 0
@@ -977,13 +980,17 @@ class Trainer:
             # Death takes priority over a co-occurring success: a crossing
             # that killed Mario is a lesson, and self-imitation clones only
             # non-death windows — it must never rehearse a fatal approach.
-            # A crossing earns protection only while it is still a
-            # DISCOVERY (paid, and among the scene's first few entries):
-            # the last run's reservoir filled with doorway oscillation
-            # and the clone diligently rehearsed it.
+            # A crossing earns protection while it is still a DISCOVERY
+            # (paid, among the scene's first few entries) — or when the
+            # leg played from the exam's own start configuration: the
+            # spawn-to-frontier route is the transfer target, and its
+            # demonstrations must keep feeding the clone long after the
+            # scene itself is old news. Oscillation stays out either
+            # way (unpaid crossings never protect).
             discovery = ("scene" in record.components
-                         and record.components.get("scene_entries",
-                                                   0.0) <= 3.0)
+                         and (record.components.get("scene_entries",
+                                                    0.0) <= 3.0
+                              or self._spawn_leg[env]))
             kind = ("death" if "death" in record.components
                     else "counter" if "counter" in record.components
                     else "scene" if discovery else None)

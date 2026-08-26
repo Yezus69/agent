@@ -276,16 +276,14 @@ class Mission:
     def aim_places(self) -> list:
         """(view, scene) aims for route planning, newest first.
 
-        The current step's bound places when it has any; otherwise the
-        NEWEST EARLIER step with viewed bindings — the launchpad. An
-        unbound frontier step still has a route to it: the route to
-        where its work begins."""
+        The DEEPEST step with viewed bindings, certified or not: a
+        binding is a judge-verified arrival — hard evidence the place
+        was reached — and practice aims at the deepest evidenced place
+        even while the certification frontier lags behind (observed:
+        the frontier waited on painting confirmations while verified
+        in-course places already existed to climb toward)."""
 
-        current = self.current_step()
-        if current is None:
-            return []
-        candidates = [s for s in self.steps if s["index"] <= current["index"]]
-        for step in reversed(candidates):
+        for step in reversed(self.steps):
             places = [(binding["view"], binding["scene"])
                       for binding in reversed(step["bindings"])
                       if binding.get("view") is not None]

@@ -198,6 +198,10 @@ class RingMinter:
         self.seen: dict[tuple, int] = {}
         self.scenes: set[tuple] = set()
         self.last_mint_tick = -10 ** 9
+        # env -> tick of its last frontier mint (its own short cooldown;
+        # a deep push may bank several rungs per minute, and each mint
+        # raises the bar that gates the next).
+        self._frontier_last: dict[int, int] = {}
 
     def begin_episode(self, env_index: int, state: GameState) -> None:
         """Accept the episode hook; minting has no per-episode state."""
@@ -206,7 +210,8 @@ class RingMinter:
 
     def consider(self, env_index: int, state: GameState, tick: int,
                  place_key=None, stalled: bool = False,
-                 uncovered: bool = False) -> str | None:
+                 uncovered: bool = False,
+                 frontier: bool = False) -> str | None:
         """-> a provenance string when this state should be captured.
 
         `stalled` marks a state where the agent's own competence is
@@ -221,11 +226,24 @@ class RingMinter:
         rare without rungs — the ring maintains SCENE COVERAGE, so the
         crossing itself re-mints (observed: the course's rungs died and
         the ladder lost its top for a whole block).
+
+        `frontier` marks route progress: the caller found this place
+        strictly closer to the mission's aims than every start the ring
+        holds. Banking it is the ratchet that decomposes a long climb
+        into one-time discoveries — without it, every leg inside one
+        scene restarts the whole ascent (observed: twelve course
+        entries, zero summit approaches). Frontier mints skip the
+        global budget; each raises the very bar that gates the next,
+        and a short per-env cooldown spaces the fleet stalls of SAVEB.
         """
 
-        del env_index
         if not state.valid or not state.in_world or state.frozen:
             return None
+        if frontier and tick - self._frontier_last.get(
+                int(env_index), -10 ** 9) >= 100:
+            self._frontier_last[int(env_index)] = tick
+            self.scenes.add(state.scene)
+            return "frontier"
         # Register every valid observation before applying trigger filters.
         new_scene = state.scene not in self.scenes
         self.scenes.add(state.scene)

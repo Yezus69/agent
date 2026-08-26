@@ -164,6 +164,11 @@ class RewardEngine:
         self.closest_goal_distance = float("inf")
         self.scene_pairs_paid: set[tuple[tuple, tuple]] = set()
         self.external_bonus = 0.0
+        # The leg started from the game's canonical start (the exam's
+        # configuration): its first crossing is route progress by
+        # definition and stays paid past the dwell gate. True by default
+        # so evaluation, which always plays from fresh boots, matches.
+        self.spawn_leg = True
 
     def _goal_phi_at(self, state: GameState) -> float | None:
         if self.goal is None or self.goal_potential is None or not state.valid:
@@ -268,10 +273,17 @@ class RewardEngine:
             # the castle as diligently as in.
             first_ever = self.scenes is None \
                 or not self.scenes.known(state.scene)
+            # A spawn-origin leg's FIRST crossing is exam-route progress
+            # even into a well-lived scene, and it pays UNDECAYED: the
+            # spawn-to-frontier demonstration is the transfer target and
+            # must keep cloning at full strength long after the scene is
+            # old news. The pair set still blocks within-leg oscillation.
+            spawn_first = self.spawn_leg and not self.scene_pairs_paid
             if self.scenes is not None:
                 dwell_new = self.scenes.dwell.get(tuple(state.scene), 0)
                 dwell_old = self.scenes.dwell.get(tuple(previous.scene), 0)
-                deeper = first_ever or dwell_new < 0.5 * dwell_old
+                deeper = (first_ever or spawn_first
+                          or dwell_new < 0.5 * dwell_old)
             else:
                 deeper = True
             count = self.scenes.enter(state.scene) if self.scenes else 1
@@ -281,7 +293,8 @@ class RewardEngine:
                 components["scene_repeat"] = 1.0
             else:
                 self.scene_pairs_paid.add(pair)
-                bonus = spec.scene_bonus / math.sqrt(count)
+                bonus = (spec.scene_bonus if spawn_first
+                         else spec.scene_bonus / math.sqrt(count))
                 reward += bonus
                 components["scene"] = bonus
             components["scene_entries"] = float(count)
