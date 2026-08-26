@@ -87,6 +87,14 @@ class Director:
         # Cheapest route cost over anchored nodes, cached against ring
         # growth and route rebuilds: the bar a frontier mint must beat.
         self._ring_cost: dict = {"sig": None, "best": None}
+        # Depth ratchet: the campaign's spawn node and a cached cost map
+        # FROM it. Aim-based cost tops out once an anchor sits on the
+        # aim node itself; depth-from-spawn is monotone along any route
+        # and needs no mission at all.
+        self._spawn_node: tuple | None = None
+        self._await_start: dict[int, str] = {}   # env -> pending leg kind
+        self._depth: dict = {"node": None, "obs": -1, "map": None}
+        self._ring_depth: dict = {"sig": None, "best": None}
         # Goal ref -> (node key, place count at compute). A goal's view is
         # static; its nearest node moves only as the place index grows, and
         # an uncached lookup scans every centroid in the goal's scene.
@@ -151,11 +159,13 @@ class Director:
         self.counters["legs"] += 1
         if probe:
             self.counters["probe_legs"] += 1
+            self._await_start[env] = "probe"
             return {"kind": "probe"}
         spawn_p = min(0.95, float(self.cfg.spawn_start_fraction)
                       + max(0.0, float(self.spawn_bias)))
         if not len(self.ring) or float(self.rng.random()) < spawn_p:
             self.counters["spawn_legs"] += 1
+            self._await_start[env] = "spawn"
             return {"kind": "spawn"}
         entries = list(self.ring.entries)
         if float(self.rng.random()) < _RECENCY_FRACTION:
@@ -414,6 +424,34 @@ class Director:
         self._ring_cost = {"sig": sig, "best": best}
         return best
 
+    def _depth_map(self) -> dict | None:
+        """Route costs FROM the spawn node, cached like the aim map."""
+
+        if self._spawn_node is None:
+            return None
+        obs = self.graph.observation_count()
+        cached = self._depth
+        if cached["map"] is not None and cached["node"] == self._spawn_node \
+                and obs - cached["obs"] < 5000:
+            return cached["map"]
+        self._depth = {"node": self._spawn_node, "obs": obs,
+                       "map": self.graph.route_map([self._spawn_node])
+                       or None}
+        return self._depth["map"]
+
+    def _ring_best_depth(self, depth: dict) -> float | None:
+        """The DEEPEST anchored node's distance from spawn, cached."""
+
+        sig = (self._depth["node"], self._depth["obs"], self.ring.minted)
+        if self._ring_depth["sig"] == sig:
+            return self._ring_depth["best"]
+        known = [c for c in (depth.get(self._entry_node(entry))
+                             for entry in self.ring.entries)
+                 if c is not None]
+        best = max(known) if known else None
+        self._ring_depth = {"sig": sig, "best": best}
+        return best
+
     def _route_bonus(self, ref: int, goal: Goal | None, route: dict | None,
                      here_hops: float | None) -> float:
         """Score a goal by route progress: lower cost to the aim than the
@@ -573,7 +611,12 @@ class Director:
                              for entry in self.ring.entries))
         # Route progress past every anchored start banks a frontier
         # rung: the ratchet that turns one long ascent inside a scene
-        # into a sequence of one-time discoveries.
+        # into a sequence of one-time discoveries. Two measures back it:
+        # cost toward the mission's aims, and depth FROM the spawn node
+        # (which keeps ratcheting after practice reaches the aims).
+        if self._await_start.pop(int(env), None) in ("spawn", "probe") \
+                and place_key is not None:
+            self._spawn_node = tuple(place_key)
         frontier = False
         route = self._route_map()
         if route is not None and place_key is not None:
@@ -581,6 +624,13 @@ class Director:
             if cost is not None:
                 best = self._ring_best_cost(route)
                 frontier = best is None or cost < best - 1.0
+        if not frontier and place_key is not None:
+            depth = self._depth_map()
+            if depth is not None:
+                far = depth.get(tuple(place_key))
+                if far is not None:
+                    deepest = self._ring_best_depth(depth)
+                    frontier = deepest is None or far > deepest + 1.0
         provenance = self.ring_minter.consider(int(env), state, int(tick),
                                                place_key=place_key,
                                                stalled=want_stall,

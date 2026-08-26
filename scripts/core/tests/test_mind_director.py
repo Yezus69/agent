@@ -550,10 +550,11 @@ class FakeRouteGraph(FakeGraph):
     node_of maps a pview to its place number via the view's unit block;
     route_map returns the canned hop table regardless of targets."""
 
-    def __init__(self, nodes=(), hops=None, stars=()):
+    def __init__(self, nodes=(), hops=None, stars=(), maps_by_target=None):
         super().__init__(nodes)
         self.hops = dict(hops or {})
         self.stars = list(stars)
+        self.maps_by_target = dict(maps_by_target or {})
         self.routed_targets = None
 
     def node_of(self, view, scene):
@@ -563,6 +564,8 @@ class FakeRouteGraph(FakeGraph):
 
     def route_map(self, targets):
         self.routed_targets = list(targets)
+        if len(targets) == 1 and tuple(targets[0]) in self.maps_by_target:
+            return dict(self.maps_by_target[tuple(targets[0])])
         return dict(self.hops)
 
     def star_nodes(self):
@@ -658,6 +661,30 @@ def test_route_progress_banks_a_frontier_rung() -> None:
     print("PASS route progress banks a frontier rung")
 
 
+def test_depth_from_spawn_ratchets_past_the_aims() -> None:
+    """With no mission at all, going farther from the spawn node than
+    every anchored start banks a rung: the depth ratchet keeps working
+    where aim-based cost has topped out (or never existed)."""
+
+    cfg = MindConfig().replace(spawn_start_fraction=1.0)
+    entries = [ring_entry((16, 1), 0, view=pview(2))]      # depth 4
+    director = build(cfg=cfg, ring_entries=entries)
+    director.graph = FakeRouteGraph(
+        [], maps_by_target={(16, 1, 1): {(16, 1, 1): 0, (16, 1, 2): 4,
+                                         (16, 1, 3): 8}})
+    frame = np.zeros((OBS, OBS, 3), dtype=np.uint8)
+    assert director.begin_leg(0)["kind"] == "spawn"
+    # First decision records the spawn node; depth 0 banks nothing.
+    home = director.on_step(0, gs(view=pview(1)), None, frame, None,
+                            500, place_key=(16, 1, 1))
+    assert home["mint_savestate"] is None, home
+    # Deeper than every anchored start: banked, no mission required.
+    deep = director.on_step(0, gs(view=pview(3)), None, frame, None,
+                            1000, place_key=(16, 1, 3))
+    assert deep["mint_savestate"] == "frontier", deep
+    print("PASS depth from spawn ratchets past the aims")
+
+
 def test_star_nodes_are_route_beacons_without_any_mission() -> None:
     """One observed star makes its node a permanent aim: goal choice
     descends the cost map toward it even with no mission bound, and the
@@ -745,6 +772,7 @@ if __name__ == "__main__":
     test_route_orders_goal_choice_toward_the_aim()
     test_ring_draws_climb_the_ladder_toward_the_aim()
     test_route_progress_banks_a_frontier_rung()
+    test_depth_from_spawn_ratchets_past_the_aims()
     test_star_nodes_are_route_beacons_without_any_mission()
     test_stall_detection_and_recovery_minting()
     test_ring_eviction_drains_the_crowded_scene_first()
