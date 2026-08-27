@@ -129,9 +129,12 @@ class MindConfig:
     ring_capacity: int = 64
     ring_mint_every_ticks: int = 400
     ring_mint_novel_only: bool = True
-    # A rung must be minted from a calm state (view-flow speed EMA at or
-    # below this): a captured slide resumes the slide.
-    ring_mint_max_speed: float = 0.15
+    # A rung must be minted from a NON-TUMBLING state (view-flow speed
+    # EMA at or below this): a captured slide resumes the slide. The
+    # threshold sits above walking flow (~0.2-0.4) and below slide/fall
+    # flow — at 0.15 it demanded standing still, choked ALL rung
+    # minting, and froze the ladder's top for a whole block.
+    ring_mint_max_speed: float = 0.45
     spawn_start_fraction: float = 0.35
     frontier_top: int = 16
     goal_hold_ticks: int = 150
