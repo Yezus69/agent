@@ -85,13 +85,19 @@ class SavestateRing:
             shares: dict[tuple, int] = {}
             for held in self.entries:
                 shares[held.scene] = shares.get(held.scene, 0) + 1
+            redundancy = self._redundancy()
             drop, best = None, None
             for i, held in enumerate(self.entries):
                 if self.protect_given \
                         and held.source in _SCARCE_RING_SOURCES:
                     continue
-                # crowded scene first, then SHALLOWEST rank, then oldest
-                key = (-shares[held.scene], held.rank, i)
+                # crowded scene first, then the MOST REDUNDANT view
+                # (nearest to another same-scene anchor), then oldest.
+                # The ring is a coverage net: clustered anchors thin
+                # out, isolated outposts survive whatever their age or
+                # hop-rank (rank-based eviction favored long flat loops
+                # over short steep ascents and starved the climb).
+                key = (-shares[held.scene], redundancy[i], i)
                 if best is None or key < best:
                     drop, best = i, key
             if drop is None:
@@ -99,6 +105,31 @@ class SavestateRing:
             del self.entries[drop]
         self.entries.append(entry)
         self.minted += 1
+
+    def _redundancy(self) -> list:
+        """Per-entry distance to its nearest same-scene anchor: a SMALL
+        value means a redundant, clustered view (evicted sooner under a
+        minimized key). Viewless entries read as maximally redundant;
+        a scene's lone viewed anchor reads as never-redundant."""
+
+        views: dict[tuple, list] = {}
+        for i, held in enumerate(self.entries):
+            if held.view is not None:
+                views.setdefault(held.scene, []).append(
+                    (i, np.asarray(held.view, dtype=np.float32)))
+        out = [0.0] * len(self.entries)
+        for scene, rows in views.items():
+            if len(rows) < 2:
+                for i, _ in rows:
+                    out[i] = float("inf")      # the lone anchor is kept
+                continue
+            mat = np.stack([v for _, v in rows])
+            gaps = np.linalg.norm(mat[:, None, :] - mat[None, :, :], axis=2)
+            np.fill_diagonal(gaps, np.inf)
+            nearest = gaps.min(axis=1)
+            for (i, _), gap in zip(rows, nearest):
+                out[i] = float(gap)
+        return out
 
     def scenes(self) -> dict:
         """Count retained start states by scene and source category."""
@@ -223,7 +254,8 @@ class RingMinter:
                  place_key=None, stalled: bool = False,
                  uncovered: bool = False,
                  frontier: bool = False,
-                 quiet: bool = True) -> str | None:
+                 quiet: bool = True,
+                 outpost: bool = False) -> str | None:
         """-> a provenance string when this state should be captured.
 
         `stalled` marks a state where the agent's own competence is
@@ -255,6 +287,14 @@ class RingMinter:
         Frontier, stall, and novelty mints require calm; scene entries
         (new_scene, coverage) stay exempt or the rarest events of all
         would go unbanked.
+
+        `outpost` marks a place far, in view space, from EVERY anchored
+        start: the ring is a coverage net over visited terrain, and the
+        caller found a hole in it. This is the trigger that cannot
+        saturate — hop-depth bars were permanently owned by long flat
+        loops, aim-cost topped out at its own aim, and stalls dried up
+        with competence, which together froze the ladder below the
+        summit. Rate-limited by the global budget like ordinary mints.
         """
 
         if not state.valid or not state.in_world or state.frozen:
@@ -262,8 +302,14 @@ class RingMinter:
         if frontier and quiet and tick - self._frontier_last.get(
                 int(env_index), -10 ** 9) >= 100:
             self._frontier_last[int(env_index)] = tick
+            self.last_mint_tick = tick     # a mint charges the budget
             self.scenes.add(state.scene)
             return "frontier"
+        if outpost and quiet \
+                and tick - self.last_mint_tick >= self.every_ticks:
+            self.last_mint_tick = tick
+            self.scenes.add(state.scene)
+            return "outpost"
         # Register every valid observation before applying trigger filters.
         new_scene = state.scene not in self.scenes
         self.scenes.add(state.scene)

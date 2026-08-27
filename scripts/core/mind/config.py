@@ -135,6 +135,9 @@ class MindConfig:
     # flow — at 0.15 it demanded standing still, choked ALL rung
     # minting, and froze the ladder's top for a whole block.
     ring_mint_max_speed: float = 0.45
+    # Coverage minting: a calm place farther than this (view L2) from
+    # every anchored start is a hole in the ring's net and banks a rung.
+    ring_coverage_tau: float = 1.8
     spawn_start_fraction: float = 0.35
     frontier_top: int = 16
     goal_hold_ticks: int = 150

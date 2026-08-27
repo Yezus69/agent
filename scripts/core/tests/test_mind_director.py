@@ -531,6 +531,40 @@ def test_uncovered_scene_crossings_rearm_a_rung() -> None:
     print("PASS uncovered scene crossings re-arm a rung")
 
 
+def test_coverage_holes_mint_outposts_and_redundant_anchors_evict() -> None:
+    """The ring is a coverage net: a calm place far from every anchor
+    banks a rung, and eviction removes the most redundant view, never
+    the isolated outpost."""
+
+    # Outpost trigger end to end through the director.
+    entries = [ring_entry((16, 1), 0, view=pview(1))]
+    director = build(ring_entries=entries)
+    director.ring_minter.scenes.add((16, 1))
+    frame = np.zeros((OBS, OBS, 3), dtype=np.uint8)
+    near = director.on_step(0, gs(view=pview(1, 0.4)), None, frame, None,
+                            1000, place_key=(16, 1, 1))
+    assert near["mint_savestate"] is None, near         # covered: no mint
+    far = director.on_step(0, gs(view=pview(7)), None, frame, None,
+                           2000, place_key=(16, 1, 7))
+    assert far["mint_savestate"] == "outpost", far      # a hole in the net
+    # Redundancy eviction: two clustered anchors and one isolated one;
+    # the flood victim must come from the cluster.
+    ring = SavestateRing("t", capacity=3)
+    ring.add(RingEntry(payload=b"a", scene=(9, 1), counters=(0,),
+                       source="stall", minted_at=0, view=pview(2)))
+    ring.add(RingEntry(payload=b"b", scene=(9, 1), counters=(0,),
+                       source="stall", minted_at=1, view=pview(2, 0.05)))
+    ring.add(RingEntry(payload=b"c", scene=(9, 1), counters=(0,),
+                       source="stall", minted_at=2, view=pview(8)))
+    ring.add(RingEntry(payload=b"d", scene=(9, 1), counters=(0,),
+                       source="stall", minted_at=3, view=pview(9)))
+    kept = sorted(int(np.argmax(e.view[: VIEW_DIM - 1]) // 4)
+                  for e in ring.entries)
+    assert 8 in kept and 9 in kept, (
+        f"an isolated outpost was evicted before the cluster: {kept}")
+    print("PASS coverage holes mint outposts; redundant anchors evict")
+
+
 def test_ring_persistence_roundtrips_views_and_decks() -> None:
     """Missing entries do not shift concatenated deck rows on load."""
 
@@ -693,7 +727,8 @@ def test_depth_from_spawn_ratchets_past_the_aims() -> None:
     where aim-based cost has topped out (or never existed)."""
 
     cfg = MindConfig().replace(spawn_start_fraction=1.0)
-    entries = [ring_entry((16, 1), 0, view=pview(2))]      # depth 4
+    entries = [ring_entry((16, 1), 0, view=pview(2)),      # depth 4
+               ring_entry((16, 1), 1, view=pview(1))]      # covers home
     director = build(cfg=cfg, ring_entries=entries)
     director.graph = FakeRouteGraph(
         [], maps_by_target={(16, 1, 1): {(16, 1, 1): 0, (16, 1, 2): 4,
@@ -877,6 +912,7 @@ if __name__ == "__main__":
     test_route_progress_banks_a_frontier_rung()
     test_depth_from_spawn_ratchets_past_the_aims()
     test_unstable_states_never_become_rungs()
+    test_coverage_holes_mint_outposts_and_redundant_anchors_evict()
     test_frontier_legs_are_marked_for_exploration()
     test_ring_draws_return_to_the_deepest_rung()
     test_star_nodes_are_route_beacons_without_any_mission()

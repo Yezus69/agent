@@ -95,6 +95,8 @@ class Director:
         self._await_start: dict[int, str] = {}   # env -> pending leg kind
         self._depth: dict = {"node": None, "obs": -1, "map": None}
         self._ring_depth: dict = {"sig": None, "best": None}
+        # The ring's anchor views, stacked for the coverage test.
+        self._anchor_cache: dict = {"minted": -1, "views": None}
         # Goal ref -> (node key, place count at compute). A goal's view is
         # static; its nearest node moves only as the place index grows, and
         # an uncached lookup scans every centroid in the goal's scene.
@@ -450,6 +452,19 @@ class Director:
         self._ring_cost = {"sig": sig, "best": best}
         return best
 
+    def _anchor_views(self) -> "np.ndarray | None":
+        """The ring's anchor views as one [N, VIEW_DIM] matrix, cached
+        against ring growth (rebuilt when the mint counter moves)."""
+
+        if self._anchor_cache["minted"] != self.ring.minted:
+            rows = [np.asarray(entry.view, dtype=np.float32)
+                    for entry in self.ring.entries
+                    if entry.view is not None]
+            self._anchor_cache = {
+                "minted": self.ring.minted,
+                "views": np.stack(rows) if rows else None}
+        return self._anchor_cache["views"]
+
     def _depth_map(self) -> dict | None:
         """Route costs FROM the spawn node, cached like the aim map."""
 
@@ -661,13 +676,26 @@ class Director:
         # slide, and unstable rungs throw their climbers back down.
         speed = self.graph.stream_speed(int(env))
         quiet = speed is not None and speed <= float(
-            getattr(self.cfg, "ring_mint_max_speed", 0.15))
+            getattr(self.cfg, "ring_mint_max_speed", 0.45))
+        # Coverage: standing far, in view space, from every anchored
+        # start marks a hole in the ring's net worth banking.
+        outpost = False
+        if state.valid and state.view is not None:
+            anchors = self._anchor_views()
+            if anchors is not None and anchors.shape[0]:
+                gap = float(np.min(np.linalg.norm(
+                    anchors - np.asarray(state.view,
+                                         dtype=np.float32)[None, :],
+                    axis=1)))
+                outpost = gap > float(
+                    getattr(self.cfg, "ring_coverage_tau", 1.8))
         provenance = self.ring_minter.consider(int(env), state, int(tick),
                                                place_key=place_key,
                                                stalled=want_stall,
                                                uncovered=uncovered,
                                                frontier=frontier,
-                                               quiet=quiet)
+                                               quiet=quiet,
+                                               outpost=outpost)
         if provenance == "stall":
             self._stall_minted.add(int(env))
         self.goal_minter.mint(state, frame_small, int(tick),
