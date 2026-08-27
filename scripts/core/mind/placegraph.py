@@ -442,6 +442,16 @@ class PlaceGraph:
             return []
         return list(self._annotations.get(tuple(int(v) for v in key), ()))
 
+    def stream_speed(self, env: int) -> float | None:
+        """The env's view-flow speed EMA (units/tick), or None before
+        any flow. High speed means falling, sliding, or a cut — a state
+        not worth returning to."""
+
+        track = self._tracks.get(int(env))
+        if track is None:
+            return None
+        return float(track.speed)
+
     # -- introspection ----------------------------------------------------
     def node(self, key) -> dict | None:
         """Read-only snapshot of one node (None when unknown)."""

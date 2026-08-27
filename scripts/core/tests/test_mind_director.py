@@ -54,6 +54,9 @@ class FakeGraph:
     def place_count(self):
         return 0
 
+    def stream_speed(self, env):
+        return 0.0                       # calm unless a test says otherwise
+
 
 def pview(place: int, jitter: float = 0.0) -> np.ndarray:
     """A structured float32[192] view for test place `place`.
@@ -709,6 +712,58 @@ def test_depth_from_spawn_ratchets_past_the_aims() -> None:
     print("PASS depth from spawn ratchets past the aims")
 
 
+def test_unstable_states_never_become_rungs() -> None:
+    """A savestate of a slide resumes the slide: frontier, stall, and
+    novelty mints all require a calm state; true scene discoveries stay
+    exempt (they are too rare to lose)."""
+
+    minter = RingMinter(every_ticks=0)
+    state = gs(view=pview(1))
+    minter.scenes.add((16, 1))
+    key = (16, 1, 1)
+    minter.consider(0, state, 0, place_key=key, quiet=False)
+    # Second sighting would normally mint 'novel'; sliding blocks it.
+    assert minter.consider(0, state, 1, place_key=key,
+                           quiet=False) is None
+    assert minter.consider(0, state, 2, place_key=key,
+                           frontier=True, quiet=False) is None
+    assert minter.consider(0, state, 3, place_key=key,
+                           stalled=True, quiet=False) is None
+    # Calm again: the same triggers fire.
+    assert minter.consider(0, state, 4, place_key=key,
+                           frontier=True, quiet=True) == "frontier"
+    # A genuinely new scene banks even mid-flight.
+    flying = gs(view=pview(2), scene=(9, 1))
+    assert minter.consider(0, flying, 5, quiet=False) == "new_scene"
+    print("PASS unstable states never become rungs")
+
+
+def test_frontier_legs_are_marked_for_exploration() -> None:
+    """Legs drawn from the deepest-ranked rungs carry the frontier flag
+    (Go-Explore phase two); shallow draws do not."""
+
+    cfg = MindConfig().replace(spawn_start_fraction=0.0)
+    entries = [ring_entry((16, 1), 0, view=pview(2)),
+               ring_entry((16, 1), 1, view=pview(3))]
+    director = build(cfg=cfg, ring_entries=entries)
+    director.graph = FakeRouteGraph(
+        [], maps_by_target={(16, 1, 1): {(16, 1, 1): 0, (16, 1, 2): 2,
+                                         (16, 1, 3): 9}})
+    director._spawn_node = (16, 1, 1)
+    # Rank the held entries the way filed_savestate would.
+    object.__setattr__(director.ring.entries[0], 'rank', 2.0)
+    object.__setattr__(director.ring.entries[1], 'rank', 9.0)
+    seen = {True: 0, False: 0}
+    for _ in range(300):
+        leg = director.begin_leg(0)
+        deep = bool(np.array_equal(leg["entry"].view, pview(3)))
+        if deep:
+            assert leg["frontier"], "deepest rung must mark a frontier leg"
+        seen[deep] += 1
+    assert seen[True] > 0 and seen[False] > 0
+    print("PASS frontier legs are marked for exploration")
+
+
 def test_ring_draws_return_to_the_deepest_rung() -> None:
     """With no mission, rungs farther from spawn draw more practice:
     the return half of the depth ratchet, so banked frontier progress
@@ -821,6 +876,8 @@ if __name__ == "__main__":
     test_ring_draws_climb_the_ladder_toward_the_aim()
     test_route_progress_banks_a_frontier_rung()
     test_depth_from_spawn_ratchets_past_the_aims()
+    test_unstable_states_never_become_rungs()
+    test_frontier_legs_are_marked_for_exploration()
     test_ring_draws_return_to_the_deepest_rung()
     test_star_nodes_are_route_beacons_without_any_mission()
     test_stall_detection_and_recovery_minting()

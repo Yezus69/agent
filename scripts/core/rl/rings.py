@@ -222,7 +222,8 @@ class RingMinter:
     def consider(self, env_index: int, state: GameState, tick: int,
                  place_key=None, stalled: bool = False,
                  uncovered: bool = False,
-                 frontier: bool = False) -> str | None:
+                 frontier: bool = False,
+                 quiet: bool = True) -> str | None:
         """-> a provenance string when this state should be captured.
 
         `stalled` marks a state where the agent's own competence is
@@ -246,11 +247,19 @@ class RingMinter:
         entries, zero summit approaches). Frontier mints skip the
         global budget; each raises the very bar that gates the next,
         and a short per-env cooldown spaces the fleet stalls of SAVEB.
+
+        `quiet` says the state is dynamically calm (low view flow). A
+        savestate of a slide RESUMES the slide, so an unstable capture
+        is a rung that throws its climbers back down — observed: every
+        upper-slope rung banked mid-tumble, every restored leg lost.
+        Frontier, stall, and novelty mints require calm; scene entries
+        (new_scene, coverage) stay exempt or the rarest events of all
+        would go unbanked.
         """
 
         if not state.valid or not state.in_world or state.frozen:
             return None
-        if frontier and tick - self._frontier_last.get(
+        if frontier and quiet and tick - self._frontier_last.get(
                 int(env_index), -10 ** 9) >= 100:
             self._frontier_last[int(env_index)] = tick
             self.scenes.add(state.scene)
@@ -270,7 +279,7 @@ class RingMinter:
         if new_scene or uncovered:
             self.last_mint_tick = tick
             return "new_scene" if new_scene else "coverage"
-        if not confirmed and not stalled:
+        if not quiet or (not confirmed and not stalled):
             return None
         # A SAVEB stalls the whole fleet, so the limit is global, and a
         # skipped candidate is simply not minted.

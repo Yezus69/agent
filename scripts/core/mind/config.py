@@ -81,6 +81,10 @@ class MindConfig:
     expl_burst_eps: float = 0.03
     expl_burst_min: int = 4
     expl_burst_max: int = 16
+    # Go-Explore phase two: legs starting from the deepest rungs burst
+    # at this multiple of the base rate — return to the frontier, then
+    # genuinely explore.
+    expl_frontier_scale: float = 5.0
 
     # Replay and learner cadence. A tick is one decision across the fleet.
     replay_capacity: int = 96_000
@@ -114,6 +118,9 @@ class MindConfig:
     ring_capacity: int = 64
     ring_mint_every_ticks: int = 400
     ring_mint_novel_only: bool = True
+    # A rung must be minted from a calm state (view-flow speed EMA at or
+    # below this): a captured slide resumes the slide.
+    ring_mint_max_speed: float = 0.15
     spawn_start_fraction: float = 0.35
     frontier_top: int = 16
     goal_hold_ticks: int = 150

@@ -722,6 +722,7 @@ class Trainer:
         self.agent.set_probe(env, probe)
         self._spawn_leg[env] = decision["kind"] != "ring"
         self.agent.set_spawn_leg(env, self._spawn_leg[env])
+        self.agent.set_frontier_leg(env, bool(decision.get("frontier")))
         self.leg_scene_count[env] = 0
         self.pending[env] = NEUTRAL
         self.leg_t[env] = 0

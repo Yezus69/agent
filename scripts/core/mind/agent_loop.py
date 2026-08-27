@@ -87,6 +87,7 @@ class MindAgent:
         self._rngs = [np.random.default_rng(cfg.seed * 577 + i)
                       for i in range(n)]
         self._probe = [False] * n
+        self._frontier = [False] * n
         self._is_first = [True] * n
         self._pending_restart = [False] * n
         self.goal_ref = [-1] * n
@@ -142,6 +143,13 @@ class MindAgent:
         """Whether this leg plays from the game's canonical start."""
 
         self.engines[int(env)].spawn_leg = bool(on)
+
+    def set_frontier_leg(self, env: int, on: bool) -> None:
+        """A frontier leg starts at the deepest known rungs and explores
+        harder: ordinary policy exploration never cracks the terrain
+        past them."""
+
+        self._frontier[int(env)] = bool(on)
 
     # -- the one act path --------------------------------------------------
     def act(self, env: int, frame_raw: np.ndarray, sample,
@@ -256,6 +264,9 @@ class MindAgent:
         # this assistance.
         eps = float(getattr(cfg, "expl_burst_eps", 0.0)) \
             if self.managed and not self._probe[env] else 0.0
+        if eps > 0.0 and self._frontier[env]:
+            eps = min(1.0, eps * float(
+                getattr(cfg, "expl_frontier_scale", 5.0)))
         if eps > 0.0:
             burst_rng = rng if rng is not None else self._rngs[env]
             stick_held, left = self._burst[env]

@@ -69,6 +69,39 @@ def test_probe_legs_disable_practice_bursts() -> None:
     print("PASS probe legs suppress bursts at the act path")
 
 
+def test_frontier_legs_burst_harder() -> None:
+    """A frontier leg multiplies the burst rate; a probe stays at zero
+    even when flagged frontier."""
+
+    cfg = _tiny(expl_burst_eps=0.2, expl_frontier_scale=5.0)
+    with tempfile.TemporaryDirectory() as tmp:
+        stack = build_stack(cfg, torch.device("cpu"), Path(tmp),
+                            eval_mode=False, log=quiet)
+        agent = MindAgent(cfg, stack.wm, stack.ac, stack.graph,
+                          stack.director, MockAdapter(), torch.device("cpu"),
+                          stack.novelty, stack.scenes, stack.potential,
+                          managed=True)
+        fleet = MockFleet(1, seed=5, obs=64)
+        step = fleet.step([NEUTRAL])[0]
+        agent.begin_episode(0, MockAdapter().read(step.sample),
+                            frame=step.frame)
+        agent.set_frontier_leg(0, True)
+        # eps 0.2 * 5 = 1.0: the first decision must arm a burst.
+        agent.act(0, step.frame, step.sample)
+        assert agent._burst[0][1] > 0, "frontier scaling did not apply"
+        agent.reset_env(0)
+        agent.set_frontier_leg(0, True)
+        agent.set_probe(0, True)
+        step = fleet.step([NEUTRAL])[0]
+        agent.begin_episode(0, MockAdapter().read(step.sample),
+                            frame=step.frame)
+        agent.act(0, step.frame, step.sample)
+        assert agent._burst[0] == (0, 0), \
+            "a probe must stay burst-free even on a frontier start"
+        fleet.close()
+    print("PASS frontier legs burst harder")
+
+
 def test_probe_legs_run_student_alone_and_feed_the_spawn_bias() -> None:
     cfg = MindConfig(
         game="mock", n_envs=2, obs_size=64, seed=11, device="cpu",
@@ -132,5 +165,6 @@ def test_probe_legs_run_student_alone_and_feed_the_spawn_bias() -> None:
 
 if __name__ == "__main__":
     test_probe_legs_disable_practice_bursts()
+    test_frontier_legs_burst_harder()
     test_probe_legs_run_student_alone_and_feed_the_spawn_bias()
     print("ALL PASS mind probe")

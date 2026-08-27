@@ -221,7 +221,15 @@ class Director:
             weights /= weights.sum()
             entry = entries[int(self.rng.choice(len(entries), p=weights))]
         self.counters["ring_legs"] += 1
-        return {"kind": "ring", "entry": entry}
+        # Go-Explore's second phase: a leg starting from one of the
+        # deepest rungs is a FRONTIER leg — return to the edge of the
+        # known, then genuinely explore (the trainer raises its burst
+        # rate). Ordinary policy exploration never cracked the terrain
+        # past the deepest rungs.
+        ranks = sorted(e.rank for e in self.ring.entries if e.rank > 0)
+        frontier_leg = bool(ranks) and entry.rank > 0 \
+            and entry.rank >= ranks[max(0, len(ranks) - 8)]
+        return {"kind": "ring", "entry": entry, "frontier": frontier_leg}
 
     def _entry_node(self, entry: RingEntry) -> tuple | None:
         """A ring entry's graph node, cached against index growth: the
@@ -645,11 +653,17 @@ class Director:
                 if far is not None:
                     deepest = self._ring_best_depth(depth)
                     frontier = deepest is None or far > deepest + 1.0
+        # Only calm states become rungs: a captured slide resumes the
+        # slide, and unstable rungs throw their climbers back down.
+        speed = self.graph.stream_speed(int(env))
+        quiet = speed is not None and speed <= float(
+            getattr(self.cfg, "ring_mint_max_speed", 0.15))
         provenance = self.ring_minter.consider(int(env), state, int(tick),
                                                place_key=place_key,
                                                stalled=want_stall,
                                                uncovered=uncovered,
-                                               frontier=frontier)
+                                               frontier=frontier,
+                                               quiet=quiet)
         if provenance == "stall":
             self._stall_minted.add(int(env))
         self.goal_minter.mint(state, frame_small, int(tick),
