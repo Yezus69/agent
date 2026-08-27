@@ -450,7 +450,7 @@ class HindsightRelabeler:
     # -- reading ----------------------------------------------------------
     def _reward_series(self, views, scene_ids, goal_view, goal_deck,
                        goal_scene, is_first, valid=None, base=None,
-                       terminated=None) -> tuple:
+                       terminated=None, payable=None) -> tuple:
         """Per-step reward and terminal for one window against one goal.
 
         Starts with the environment reward minus its goal terms, then adds
@@ -458,11 +458,16 @@ class HindsightRelabeler:
         unchanged.
         Rows the mirror never saw (`valid` False — crash gaps) are
         unmeasurable: they pay no shaping and can never be an arrival.
+        `payable` further masks the ARRIVAL bonus: a penalized terminal
+        and its approach must never be paid as an arrival (+10 outweighs
+        the death penalty), no matter which goal the window trains under.
         """
 
         length = views.shape[0]
         if valid is None:
             valid = np.ones(length, dtype=bool)
+        if payable is None:
+            payable = valid
         scenes = [self.scene_tuple(int(s)) for s in scene_ids]
         raw = (self.potential.raw_distance(views, scenes, goal_view,
                                            goal_scene)
@@ -491,7 +496,7 @@ class HindsightRelabeler:
         gaps = np.min(np.linalg.norm(
             views[:, None, :] - deck[None, :, :], axis=2), axis=1)
         same_scene = np.array([tuple(s) == tuple(goal_scene) for s in scenes])
-        near = np.flatnonzero(same_scene & valid
+        near = np.flatnonzero(same_scene & valid & payable
                               & (gaps <= self.spec["goal_tau"]))
         if near.size:
             first = int(near[0])
@@ -587,11 +592,11 @@ class HindsightRelabeler:
                     goal_deck = self._neighborhood_deck(
                         views, scene_ids, safe, pick,
                         seam=seam_ids,
-                        start_deck=self._start_deck(views, scene_ids, valid))
+                        start_deck=self._start_deck(views, scene_ids, safe))
             reward[b], terminal[b] = self._reward_series(
                 views, scene_ids, goal_view, goal_deck, goal_scene,
                 is_first[b], valid=valid, base=self.base[env, slots],
-                terminated=self.terminated[env, slots])
+                terminated=self.terminated[env, slots], payable=safe)
         return {"goal_row": goal_row, "goal_bank": goal_bank,
                 "reward": reward, "terminal": terminal,
                 "relabelled": relabelled}

@@ -69,6 +69,16 @@ class SceneCounts:
         scene = tuple(scene)
         self.dwell[scene] = self.dwell.get(scene, 0) + 1
 
+    def discovered_after(self, scene: tuple, other: tuple) -> bool:
+        """Whether `scene` was first seen LATER in the campaign than
+        `other` — a stable, monotone depth ordering (residence ratios
+        invert once practice concentrates in deep scenes)."""
+
+        order = self.order
+        if tuple(scene) not in self.counts or tuple(other) not in self.counts:
+            return False
+        return order.index(tuple(scene)) > order.index(tuple(other))
+
     @property
     def scenes(self) -> int:
         return len(self.counts)
@@ -279,11 +289,15 @@ class RewardEngine:
             # must keep cloning at full strength long after the scene is
             # old news. The pair set still blocks within-leg oscillation.
             spawn_first = self.spawn_leg and not self.scene_pairs_paid
+            # "Deeper" is DISCOVERY ORDER, not residence: a scene first
+            # seen later in the campaign lies farther along the route,
+            # and this ordering never inverts (audit-confirmed: dwell
+            # ratios flip once practice concentrates in deep scenes, and
+            # exiting the course started paying like discovery again).
             if self.scenes is not None:
-                dwell_new = self.scenes.dwell.get(tuple(state.scene), 0)
-                dwell_old = self.scenes.dwell.get(tuple(previous.scene), 0)
                 deeper = (first_ever or spawn_first
-                          or dwell_new < 0.5 * dwell_old)
+                          or self.scenes.discovered_after(
+                              state.scene, previous.scene))
             else:
                 deeper = True
             count = self.scenes.enter(state.scene) if self.scenes else 1

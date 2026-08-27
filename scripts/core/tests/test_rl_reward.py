@@ -186,16 +186,19 @@ def test_a_doorway_pays_discoveries_and_starves_oscillation() -> None:
     later = engine.step(state(scene=OTHER_SCENE))
     assert np.isclose(later.components["scene"], 15 / np.sqrt(3))
     assert "scene_new" not in later.components
-    # Once the far side is lived in as much as home, both directions of
-    # the doorway stop paying entirely.
+    # Depth is DISCOVERY ORDER, so heavy residence in the far scene
+    # never flips the doorway's direction: going deeper keeps paying
+    # (decayed by count), coming home never does.
     for _ in range(200):
         engine.step(state(scene=OTHER_SCENE))
     engine.begin(state())
     stale = engine.step(state(scene=OTHER_SCENE))
-    assert "scene" not in stale.components
+    assert np.isclose(stale.components["scene"], 15 / np.sqrt(4))
+    home = engine.step(state(scene=SCENE))
+    assert "scene" not in home.components
     # Leg starts registered the start scene without counting entries into
     # it: only the one real crossing back into SCENE is on the books.
-    assert scenes.counts[SCENE] == 1
+    assert scenes.counts[SCENE] == 2   # the one back-crossing plus the home leg
 
 
 def test_spawn_legs_pay_the_exam_route_at_full_strength() -> None:

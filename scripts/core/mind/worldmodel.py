@@ -76,6 +76,20 @@ class TwoHot:
         values = self.values.to(logits.device)
         return symexp_t((probs * values).sum(-1))
 
+    def decode_expected(self, logits: torch.Tensor) -> torch.Tensor:
+        """Logits [..., bins] -> E[symexp(bin)]: the raw-space mean.
+
+        `decode` returns symexp(E[symlog]) — by Jensen a systematic
+        UNDERestimate whenever the head is uncertain about a sparse
+        spike (10% mass on +15 decodes to 0.32 instead of 1.5). The
+        reward stream that imagination plans by must keep raw-space
+        expectations, or rare payoffs are crushed against dense noise.
+        """
+
+        probs = torch.softmax(logits.float(), -1)
+        values = symexp_t(self.values.to(logits.device))
+        return (probs * values).sum(-1)
+
 
 class _MLP(nn.Module):
     """Linear -> LayerNorm -> SiLU -> Linear prediction block."""
@@ -507,20 +521,26 @@ class WorldModel(nn.Module):
 
     def novelty(self, feats: torch.Tensor,
                 action: torch.Tensor) -> torch.Tensor:
-        """Return RND error divided by its running mean, clipped to [0, 5].
+        """Excess RND error over its running mean, in mean units, [0, 5].
 
-        Ordinary transitions stay near one and unfamiliar transitions rise.
-        Ratio normalization is important because the predictor's falling error
-        can remain below a trailing mean, which would collapse a centered,
-        lower-clipped score to zero.
+        CENTERED deliberately: the previous ratio form paid every
+        familiar transition ~0.3-1.0 forever (the mean of err/mean is 1
+        by construction), a per-step existence subsidy ~25x the step
+        cost that made any safe repetitive behavior — wall pushing
+        included — a stable optimum of imagination. Only above-average
+        surprise pays now; mastered transitions pay zero, and the bonus
+        anneals itself as the predictor's error distribution tightens.
+        The collapse the old comment feared is the intended end state —
+        directed exploration now lives in the frontier-leg bursts, not
+        in a permanent bath.
         """
 
         x = torch.cat([feats, action], -1)
         err = ((self.rnd_pred(x) - self.rnd_target(x)) ** 2).mean(-1)
         if not bool(self._rnd_inited):
             return torch.zeros_like(err)
-        return (err / self._rnd_mean.clamp(min=RND_FLOOR)).clamp(
-            0.0, RND_CLIP)
+        mean = self._rnd_mean.clamp(min=RND_FLOOR)
+        return ((err - mean) / mean).clamp(0.0, RND_CLIP)
 
     def imagine(self, actor_fn, start_states: dict, horizon: int) -> dict:
         """Roll the PRIOR for `horizon` steps from detached start states.
@@ -553,7 +573,9 @@ class WorldModel(nn.Module):
         return {
             "feats": feats,
             "action": act,
-            "reward": self.twohot.decode(self.reward_head(head_in)),
+            # Expectation-correct decode: imagination plans by raw-space
+            # expected reward, so sparse spikes keep their true weight.
+            "reward": self.twohot.decode_expected(self.reward_head(head_in)),
             "cont": torch.sigmoid(self.cont_head(head_in).squeeze(-1)
                                   + self.cont_bias()),
             "novelty": torch.stack(novelties),           # [H,N]

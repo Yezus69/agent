@@ -383,14 +383,20 @@ def test_running_statistics_update_only_while_learning() -> None:
     print("PASS running statistics update on learning, freeze on probes")
 
 
-def test_the_novelty_bonus_is_not_identically_zero() -> None:
-    """Training leaves a positive bonus that distinguishes unseen states."""
+def test_the_novelty_bonus_pays_surprise_not_existence() -> None:
+    """Familiar transitions pay ~nothing; unseen ones pay clearly.
+
+    The old ratio form paid every familiar pair ~0.3-1.0 forever — a
+    per-step existence subsidy that made safe repetitive behavior a
+    stable optimum of imagination. Centering makes mastery worth zero
+    and surprise worth plenty.
+    """
 
     torch.manual_seed(5)
     model = _model()
     opt = torch.optim.Adam(model.parameters(), lr=1e-3)
     batch, rewards, terminals, weight = _batch(9)
-    for _ in range(30):                       # let the predictor LEARN
+    for _ in range(150):                      # converge predictor AND mean
         loss, _, post = model.observe(batch, rewards, terminals, weight)
         opt.zero_grad()
         loss.backward()
@@ -406,18 +412,16 @@ def test_the_novelty_bonus_is_not_identically_zero() -> None:
         strange = model.novelty(torch.randn_like(feats) * 4.0, action)
 
     assert float(model._rnd_inited) == 1.0
-    assert float(seen.mean()) > 0.0, (
-        "the exploration bonus is identically zero after training: the "
-        "channel does not exist")
-    assert float(seen.max()) > 0.0 and float(seen.min()) >= 0.0
-    assert float(strange.mean()) > float(seen.mean()), (
-        "unfamiliar states do not pay more than familiar ones: the "
-        "bonus is not measuring novelty")
-    ratio = float(strange.mean()) / max(1e-9, float(seen.mean()))
-    assert ratio > 1.5, f"novelty barely discriminates: {ratio:.2f}x"
-    print(f"PASS the novelty bonus exists after training "
+    assert float(seen.min()) >= 0.0
+    assert float(seen.mean()) < 0.5, (
+        "familiar transitions still collect a standing subsidy: "
+        f"{float(seen.mean()):.3f}")
+    assert float(strange.mean()) > float(seen.mean()) + 0.2, (
+        "unfamiliar states do not pay clearly more than familiar ones: "
+        "the bonus is not measuring surprise")
+    print(f"PASS novelty pays surprise, not existence "
           f"(seen {float(seen.mean()):.3f}, unseen "
-          f"{float(strange.mean()):.3f}, {ratio:.1f}x)")
+          f"{float(strange.mean()):.3f})")
 
 
 def test_optimizer_step_reduces_loss() -> None:
@@ -474,7 +478,7 @@ if __name__ == "__main__":
     test_imagine_shapes_and_novelty()
     test_novelty_is_epistemic()
     test_running_statistics_update_only_while_learning()
-    test_the_novelty_bonus_is_not_identically_zero()
+    test_the_novelty_bonus_pays_surprise_not_existence()
     test_optimizer_step_reduces_loss()
     test_determinism()
     print("ALL PASS mind worldmodel")

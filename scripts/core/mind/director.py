@@ -239,13 +239,17 @@ class Director:
         if entry.view is None:
             return None
         places = self.graph.place_count()
-        cached = self._entry_nodes.get(id(entry))
+        # id() alone is unsafe: eviction frees entries and CPython
+        # recycles their ids, so a fresh mint could inherit a dead
+        # entry's cached node. minted_at breaks the recycled-id tie.
+        key = (id(entry), entry.minted_at)
+        cached = self._entry_nodes.get(key)
         if cached is not None and places - cached[1] < 2000:
             return cached[0]
         node = self.graph.node_of(entry.view, entry.scene)
         if len(self._entry_nodes) > 512:
             self._entry_nodes.clear()
-        self._entry_nodes[id(entry)] = (node, places)
+        self._entry_nodes[key] = (node, places)
         return node
 
     # -- goal choice --------------------------------------------------------
