@@ -373,13 +373,16 @@ def test_mint_plumbing() -> None:
     assert out["mint_savestate"] is None
     assert len(director.bank) == 2
     assert director.bank.goals[1].source == "novelty"
-    # Past the rate limit a re-identified place mints a savestate too.
-    director.on_step(0, gs(view=pview(3)), state1, frame, None,
-                     tick=550, place_key=(16, 1, 8))
+    # Past the rate limit, a calm place far from every anchored start
+    # banks a COVERAGE rung on first sight — the net has a hole there.
+    out = director.on_step(0, gs(view=pview(3)), state1, frame, None,
+                           tick=550, place_key=(16, 1, 8))
+    assert out["mint_savestate"] == "outpost"
+    assert len(director.bank) == 3
+    # Inside the rate limit the same spot mints nothing more.
     out = director.on_step(0, gs(view=pview(3)), state1, frame, None,
                            tick=600, place_key=(16, 1, 8))
-    assert out["mint_savestate"] == "novel"
-    assert len(director.bank) == 3
+    assert out["mint_savestate"] is None
     assert director.goal_minter.by_source == {"ring": 2, "novelty": 1}
     print("PASS mint_plumbing")
 
@@ -493,15 +496,18 @@ def test_ring_eviction_drains_the_crowded_scene_first() -> None:
     # Within the crowded scene, the oldest goes first.
     lobby = [e.minted_at for e in ring.entries if e.scene == (6, 1)]
     assert lobby == [5, 6, 7], lobby
-    # Rank outranks age: a deep rung outlives a flood of shallow mints.
+    # Distinctness outranks age: a rung with a view unlike any other
+    # outlives a flood of clustered mints (retention is coverage, not
+    # hop-rank — hop-rank favored long flat loops over short ascents).
     deep = SavestateRing("t", capacity=3)
     deep.add(RingEntry(payload=b"d", scene=(9, 1), counters=(0,),
-                       source="stall", minted_at=0, rank=12.0))
+                       source="stall", minted_at=0, view=pview(5)))
     for k in range(1, 9):
         deep.add(RingEntry(payload=bytes([k]), scene=(9, 1), counters=(0,),
-                           source="arrival", minted_at=k, rank=1.0))
-    assert any(e.rank == 12.0 for e in deep.entries), \
-        "the deepest rung was evicted by shallow churn"
+                           source="arrival", minted_at=k,
+                           view=pview(1, 0.01 * k)))
+    assert any(np.array_equal(e.view, pview(5)) for e in deep.entries), \
+        "the distinct rung was evicted by clustered churn"
     # Scarce sources stay protected ahead of scene balance — and
     # frontier rungs are scarce: the summit anchor must never churn out
     # under mint pressure.
