@@ -70,11 +70,17 @@ class MindConfig:
     ac_eps: float = 1e-5
     ac_clip: float = 100.0
     ac_lambda: float = 0.95
-    ac_entropy: float = 3e-4
+    # Entropy and uniform-anchor pressure are CONSTANT while advantages
+    # arrive divided by the return scale; the equilibrium pinned stick
+    # entropy at ~1.6-2.2 nats for hours — visibly weak motor control
+    # (wall bumping, slope falls are residual randomness). Self-imitation
+    # now provides a data-grounded anti-collapse anchor, so both
+    # regularizers ease: sharpen where evidence exists.
+    ac_entropy: float = 1.5e-4
     ac_slow_rate: float = 0.02
     ac_return_pct_low: float = 5.0
     ac_return_pct_high: float = 95.0
-    ac_kl_anchor: float = 3e-4
+    ac_kl_anchor: float = 1e-4
     ac_kl_clip: float = 5.0
     actor_temp: float = 1.0
     expl_beta: float = 0.05

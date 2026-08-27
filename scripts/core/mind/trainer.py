@@ -62,10 +62,12 @@ def _native_state_compatible(saved: dict | None,
         current and str(current.get("platform", "")).startswith("win"))
 
 
-#: Rows of lead-up the self-clone covers (~2.4 s at 10 Hz): the decisive
-#: approach. Cloning the wandering before it widens the behavioral
-#: anchor without adding evidence about what earned the success.
-SELF_BC_SPAN = 24
+#: Rows of lead-up the self-clone covers (~4 s at 10 Hz). At 24 the
+#: clone rehearsed only the final shove through a door while the walk
+#: that got there stayed unimprinted — and the exam is the walk. The
+#: protected window holds ~48 lead rows; 40 clones most of the approach
+#: while still excluding the unrelated wandering at the window's edge.
+SELF_BC_SPAN = 40
 
 #: Self-imitation clones every EXECUTED head, Z included — on the
 #: agent's own rows Z is a live choice (crouch, ground pound), and a
