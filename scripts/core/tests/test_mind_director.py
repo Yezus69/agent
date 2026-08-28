@@ -699,9 +699,10 @@ def test_ring_draws_climb_the_ladder_toward_the_aim() -> None:
         if np.array_equal(leg["entry"].view, pview(3)):
             deep += 1
     fraction = deep / draws
-    # Weighted draws favor the deep rung 2.4:1.2; the 25% recency slice
-    # stays uniform, so expect ~0.25*0.5 + 0.75*(2/3) = 0.625.
-    assert 0.58 < fraction < 0.67, fraction
+    # Weighted draws favor the deep rung 5.2:1.6 at _LADDER_WEIGHT=6
+    # (costs 3 vs 9, span 10); with the 25% uniform recency slice:
+    # ~0.25*0.5 + 0.75*(5.2/6.8) = 0.699.
+    assert 0.66 < fraction < 0.74, fraction
     print("PASS ring draws climb the ladder", round(fraction, 3))
 
 
@@ -826,9 +827,9 @@ def test_ring_draws_return_to_the_deepest_rung() -> None:
                if np.array_equal(director.begin_leg(0)["entry"].view,
                                  pview(3)))
     fraction = deep / draws
-    # Weighted draws favor depth 9 over depth 2 at (1+2*.9):(1+2*.2)
-    # = 2.8:1.4; with the 25% uniform recency slice: ~0.625.
-    assert 0.58 < fraction < 0.67, fraction
+    # Weighted draws favor depth 9 over depth 2 at (1+6*.9):(1+6*.2)
+    # = 6.4:2.2; with the 25% uniform recency slice: ~0.683.
+    assert 0.64 < fraction < 0.72, fraction
     print("PASS ring draws return to the deepest rung", round(fraction, 3))
 
 

@@ -41,7 +41,10 @@ _TOP_CANDIDATES = 3
 #: Ladder pressure on ring draws: the rung at the LOWEST route cost to
 #: the current aims draws up to (1 + this) times its base weight, so
 #: practice starts climb toward the objective as deep rungs appear.
-_LADDER_WEIGHT = 2.0
+#: Raised from 2 once the aims reached the objective itself: at 2 the
+#: summit-band rungs drew ~1-2 legs/hour against 128 anchors — the
+#: fight was starved of attempts, not of skill.
+_LADDER_WEIGHT = 6.0
 
 
 class Director:
@@ -224,13 +227,24 @@ class Director:
             entry = entries[int(self.rng.choice(len(entries), p=weights))]
         self.counters["ring_legs"] += 1
         # Go-Explore's second phase: a leg starting from one of the
-        # deepest rungs is a FRONTIER leg — return to the edge of the
-        # known, then genuinely explore (the trainer raises its burst
-        # rate). Ordinary policy exploration never cracked the terrain
-        # past the deepest rungs.
-        ranks = sorted(e.rank for e in self.ring.entries if e.rank > 0)
-        frontier_leg = bool(ranks) and entry.rank > 0 \
-            and entry.rank >= ranks[max(0, len(ranks) - 8)]
+        # frontier rungs explores harder (the trainer raises its burst
+        # rate). The frontier is the K rungs CLOSEST to the mission's
+        # aims when a route exists — once the aims sit on the objective
+        # itself, that is the objective's doorstep — else the K deepest
+        # from spawn (hop-depth alone favored long flat loops).
+        frontier_leg = False
+        route = self._route_map()
+        if route:
+            costs = sorted(c for c in (route.get(self._entry_node(e))
+                                       for e in self.ring.entries)
+                           if c is not None)
+            mine = route.get(self._entry_node(entry))
+            frontier_leg = (bool(costs) and mine is not None
+                            and mine <= costs[min(len(costs) - 1, 7)])
+        else:
+            ranks = sorted(e.rank for e in self.ring.entries if e.rank > 0)
+            frontier_leg = bool(ranks) and entry.rank > 0 \
+                and entry.rank >= ranks[max(0, len(ranks) - 8)]
         return {"kind": "ring", "entry": entry, "frontier": frontier_leg}
 
     def _entry_node(self, entry: RingEntry) -> tuple | None:
