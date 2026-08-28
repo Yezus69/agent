@@ -373,16 +373,16 @@ def test_mint_plumbing() -> None:
     assert out["mint_savestate"] is None
     assert len(director.bank) == 2
     assert director.bank.goals[1].source == "novelty"
-    # Past the rate limit, a calm place far from every anchored start
-    # banks a COVERAGE rung on first sight — the net has a hole there.
+    # A calm CONFIRMED place far from every anchored start banks a
+    # COVERAGE rung; its unconfirmed first sighting is filtered as
+    # possible churn.
     out = director.on_step(0, gs(view=pview(3)), state1, frame, None,
                            tick=550, place_key=(16, 1, 8))
-    assert out["mint_savestate"] == "outpost"
-    assert len(director.bank) == 3
-    # Inside the rate limit the same spot mints nothing more.
+    assert out["mint_savestate"] is None
     out = director.on_step(0, gs(view=pview(3)), state1, frame, None,
                            tick=600, place_key=(16, 1, 8))
-    assert out["mint_savestate"] is None
+    assert out["mint_savestate"] == "outpost"
+    assert len(director.bank) == 3
     assert director.goal_minter.by_source == {"ring": 2, "novelty": 1}
     print("PASS mint_plumbing")
 
@@ -550,8 +550,11 @@ def test_coverage_holes_mint_outposts_and_redundant_anchors_evict() -> None:
     near = director.on_step(0, gs(view=pview(1, 0.4)), None, frame, None,
                             1000, place_key=(16, 1, 1))
     assert near["mint_savestate"] is None, near         # covered: no mint
+    first_sight = director.on_step(0, gs(view=pview(7)), None, frame, None,
+                                   2000, place_key=(16, 1, 7))
+    assert first_sight["mint_savestate"] is None        # churn filter
     far = director.on_step(0, gs(view=pview(7)), None, frame, None,
-                           2000, place_key=(16, 1, 7))
+                           2100, place_key=(16, 1, 7))
     assert far["mint_savestate"] == "outpost", far      # a hole in the net
     # Redundancy eviction: two clustered anchors and one isolated one;
     # the flood victim must come from the cluster.

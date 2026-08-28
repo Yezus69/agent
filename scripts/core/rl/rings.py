@@ -305,11 +305,6 @@ class RingMinter:
             self.last_mint_tick = tick     # a mint charges the budget
             self.scenes.add(state.scene)
             return "frontier"
-        if outpost and quiet \
-                and tick - self.last_mint_tick >= self.every_ticks:
-            self.last_mint_tick = tick
-            self.scenes.add(state.scene)
-            return "outpost"
         # Register every valid observation before applying trigger filters.
         new_scene = state.scene not in self.scenes
         self.scenes.add(state.scene)
@@ -325,6 +320,14 @@ class RingMinter:
         if new_scene or uncovered:
             self.last_mint_tick = tick
             return "new_scene" if new_scene else "coverage"
+        # Outposts need a CONFIRMED place: water and particle churn
+        # never re-identifies, so the same wave minted the same "hole"
+        # forever (observed: three moat outposts at one spot). Real
+        # terrain confirms within seconds and still banks.
+        if outpost and quiet and confirmed \
+                and tick - self.last_mint_tick >= self.every_ticks:
+            self.last_mint_tick = tick
+            return "outpost"
         if not quiet or (not confirmed and not stalled):
             return None
         # A SAVEB stalls the whole fleet, so the limit is global, and a
