@@ -1,0 +1,2 @@
+include configs/acceptance.yaml
+recursive-include src/autodidact/contracts/schemas *.json

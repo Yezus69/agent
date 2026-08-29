@@ -1,0 +1,69 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Success statistics and goal representation for a learned skill.",
+  "properties": {
+    "context_sig": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Context Sig",
+      "type": "string"
+    },
+    "dur_ms_p50": {
+      "minimum": 0,
+      "title": "Dur Ms P50",
+      "type": "integer"
+    },
+    "goal_embedding": {
+      "items": {
+        "maximum": 3.4028234663852886e+38,
+        "minimum": -3.4028234663852886e+38,
+        "type": "number"
+      },
+      "maxItems": 256,
+      "minItems": 256,
+      "title": "Goal Embedding",
+      "type": "array",
+      "x-numpy-dtype": "float32",
+      "x-numpy-shape": [
+        256
+      ]
+    },
+    "n": {
+      "minimum": 0,
+      "title": "N",
+      "type": "integer"
+    },
+    "n_success": {
+      "minimum": 0,
+      "title": "N Success",
+      "type": "integer"
+    },
+    "name": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Name",
+      "type": "string"
+    },
+    "skill_id": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Skill Id",
+      "type": "string"
+    }
+  },
+  "required": [
+    "skill_id",
+    "name",
+    "goal_embedding",
+    "context_sig",
+    "n",
+    "n_success",
+    "dur_ms_p50"
+  ],
+  "title": "SkillRecord",
+  "type": "object",
+  "x-runtime-invariants": [
+    "n_success <= n"
+  ]
+}

@@ -1,5 +1,10 @@
 # SM64RL
 
+> **Migration note:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) is the
+> authoritative AUTODIDACT v3 build specification. The `scripts/core` design
+> described below is the preserved legacy stack; do not extend its privileged
+> telemetry or hand-shaped reward paths into `autodidact`.
+
 SM64RL is a general learning-agent project for sparse-reward visual worlds,
 with Super Mario 64 as the first proving ground. The agent must learn from its
 own interaction with pixels, improve with experience, and transfer to other

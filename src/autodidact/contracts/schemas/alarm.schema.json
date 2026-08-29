@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Persistent record of an invariant tripwire and its response.",
+  "properties": {
+    "action_taken": {
+      "enum": [
+        "pause_channel",
+        "halt_training",
+        "notify"
+      ],
+      "title": "Action Taken",
+      "type": "string"
+    },
+    "alarm_id": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Alarm Id",
+      "type": "string"
+    },
+    "detail": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Detail",
+      "type": "string"
+    },
+    "severity": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Severity",
+      "type": "string"
+    },
+    "tripwire": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Tripwire",
+      "type": "string"
+    }
+  },
+  "required": [
+    "alarm_id",
+    "tripwire",
+    "severity",
+    "detail",
+    "action_taken"
+  ],
+  "title": "Alarm",
+  "type": "object"
+}

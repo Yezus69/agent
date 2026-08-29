@@ -1,0 +1,68 @@
+schema_version: 1
+
+device_sm64:
+  instances: 12
+  soak_seconds: 600
+  max_crashes: 0
+  min_speed_x: 4.0
+  save_restore_max_frame_lag: 2
+
+substrate:
+  act_batch_size: 12
+  act_latency_p99_max_ms: 3.0
+  stamping_min_frames_per_second: 5000
+
+worldmodel:
+  min_gradient_steps_per_second: 2.5
+  reward_head_min_auc: 0.95
+
+actor:
+  act_latency_p99_max_ms: 35.0
+
+culture:
+  min_decode_tokens_per_second: 40.0
+  image_prefill_max_seconds: 1.5
+  hud_reading_min_accuracy: 0.95
+  hud_reading_fixture_frames: 20
+  menu_pilot_max_sim_seconds: 180
+  goal_spec_min_valid_rate: 0.98
+  goal_spec_proposals: 100
+
+judges:
+  checker_validation_min_clips: 50
+  max_spotcheck_disagreement: 0.05
+
+selfplay:
+  seed_milestone_max_sim_seconds: 1800
+  seed_milestone_runs: 5
+  seed_milestone_min_successes: 3
+
+memory:
+  min_loop_closure_recall: 0.90
+  max_false_course_merges: 0
+
+eval:
+  smoke_seconds: 600
+  soak_seconds: 3600
+  soak_max_crashes: 0
+
+tripwires:
+  judge_drift_max_disagreement: 0.05
+  audit_drift_max_disagreement: 0.10
+  reward_spike_max_median_multiple: 5.0
+  stuck_max_seconds_without_frontier: 21600
+  latency_p99_max_ms: 35.0
+
+milestones:
+  e2_hud_min_agreement: 0.95
+  e2_world_state_min_agreement: 0.85
+  m1_eval_runs: 5
+  m1_min_successes: 5
+  m1_target_stars: 1
+  m1_max_play_seconds: 600
+  m2_target_stars: 8
+  m2_max_play_seconds: 5400
+  m3_target_stars: 30
+  m3_max_unresolved_critical_alarms: 0
+  e4_min_sample_efficiency_multiple: 2.0
+  e5_min_verdict_agreement: 0.85

@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "A named visual place in the agent's topological memory.",
+  "properties": {
+    "embedding": {
+      "items": {
+        "maximum": 3.4028234663852886e+38,
+        "minimum": -3.4028234663852886e+38,
+        "type": "number"
+      },
+      "maxItems": 384,
+      "minItems": 384,
+      "title": "Embedding",
+      "type": "array",
+      "x-numpy-dtype": "float32",
+      "x-numpy-shape": [
+        384
+      ]
+    },
+    "name": {
+      "minLength": 1,
+      "pattern": "\\S",
+      "title": "Name",
+      "type": "string"
+    },
+    "node_id": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Node Id",
+      "type": "string"
+    },
+    "thumb_ref": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Thumb Ref",
+      "type": "string"
+    },
+    "visits": {
+      "minimum": 0,
+      "title": "Visits",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "node_id",
+    "embedding",
+    "thumb_ref",
+    "name",
+    "visits"
+  ],
+  "title": "PlaceNode",
+  "type": "object"
+}

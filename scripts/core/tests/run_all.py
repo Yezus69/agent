@@ -7,19 +7,39 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
 
 
 def main() -> int:
-    suites = sorted(HERE.glob("test_*.py"))
+    suites = [
+        (
+            "test_contracts.py",
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                str(REPO / "tests" / "test_contracts.py"),
+            ],
+        ),
+        *(
+            (path.name, [sys.executable, str(path)])
+            for path in sorted(HERE.glob("test_*.py"))
+        ),
+    ]
     failed = []
-    for path in suites:
+    for name, command in suites:
         proc = subprocess.run(
-            [sys.executable, str(path)], capture_output=True, text=True)
+            command,
+            capture_output=True,
+            cwd=REPO,
+            text=True,
+        )
         if proc.returncode == 0:
-            print(f"PASS {path.name}")
+            print(f"PASS {name}")
         else:
-            failed.append(path.name)
-            print(f"FAIL {path.name}")
+            failed.append(name)
+            print(f"FAIL {name}")
             print(proc.stdout)
             print(proc.stderr)
     if failed:

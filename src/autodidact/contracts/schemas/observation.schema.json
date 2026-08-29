@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "The complete and only learner-visible environment observation.",
+  "properties": {
+    "audio_i16": {
+      "anyOf": [
+        {
+          "items": {
+            "maximum": 32767,
+            "minimum": -32768,
+            "type": "integer"
+          },
+          "type": "array",
+          "x-numpy-dtype": "int16",
+          "x-numpy-shape": [
+            null
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Audio I16"
+    },
+    "frame_hi_u8": {
+      "anyOf": [
+        {
+          "items": {
+            "items": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 3,
+              "minItems": 3,
+              "type": "array"
+            },
+            "maxItems": 640,
+            "minItems": 640,
+            "type": "array"
+          },
+          "maxItems": 360,
+          "minItems": 360,
+          "type": "array",
+          "x-numpy-dtype": "uint8",
+          "x-numpy-shape": [
+            360,
+            640,
+            3
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Frame Hi U8"
+    },
+    "frame_u8": {
+      "items": {
+        "items": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 3,
+          "minItems": 3,
+          "type": "array"
+        },
+        "maxItems": 160,
+        "minItems": 160,
+        "type": "array"
+      },
+      "maxItems": 90,
+      "minItems": 90,
+      "title": "Frame U8",
+      "type": "array",
+      "x-numpy-dtype": "uint8",
+      "x-numpy-shape": [
+        90,
+        160,
+        3
+      ]
+    },
+    "t_game_ms": {
+      "minimum": 0,
+      "title": "T Game Ms",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "frame_u8",
+    "t_game_ms"
+  ],
+  "title": "Observation",
+  "type": "object"
+}

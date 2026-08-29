@@ -1,0 +1,92 @@
+{
+  "$defs": {
+    "VerdictEvidence": {
+      "additionalProperties": false,
+      "description": "One timestamped observation supporting a verdict.",
+      "properties": {
+        "note": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Note",
+          "type": "string"
+        },
+        "t_ms": {
+          "minimum": 0,
+          "title": "T Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "t_ms",
+        "note"
+      ],
+      "title": "VerdictEvidence",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Auditable result for one goal attempt.",
+  "properties": {
+    "confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Confidence",
+      "type": "number"
+    },
+    "episode_id": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Episode Id",
+      "type": "string"
+    },
+    "evidence": {
+      "items": {
+        "$ref": "#/$defs/VerdictEvidence"
+      },
+      "minItems": 1,
+      "title": "Evidence",
+      "type": "array"
+    },
+    "flips": {
+      "minimum": 0,
+      "title": "Flips",
+      "type": "integer"
+    },
+    "goal_id": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Goal Id",
+      "type": "string"
+    },
+    "result": {
+      "enum": [
+        "achieved",
+        "failed",
+        "undecided"
+      ],
+      "title": "Result",
+      "type": "string"
+    },
+    "source": {
+      "enum": [
+        "checker",
+        "vlm",
+        "auditor"
+      ],
+      "title": "Source",
+      "type": "string"
+    }
+  },
+  "required": [
+    "goal_id",
+    "episode_id",
+    "result",
+    "confidence",
+    "source",
+    "evidence",
+    "flips"
+  ],
+  "title": "Verdict",
+  "type": "object"
+}

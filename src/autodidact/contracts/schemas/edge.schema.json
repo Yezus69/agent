@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Empirical traversal statistics between two place nodes.",
+  "properties": {
+    "dst": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Dst",
+      "type": "string"
+    },
+    "dur_ms_p50": {
+      "minimum": 0,
+      "title": "Dur Ms P50",
+      "type": "integer"
+    },
+    "n": {
+      "minimum": 0,
+      "title": "N",
+      "type": "integer"
+    },
+    "n_success": {
+      "minimum": 0,
+      "title": "N Success",
+      "type": "integer"
+    },
+    "src": {
+      "minLength": 1,
+      "pattern": "^\\S(?:.*\\S)?$",
+      "title": "Src",
+      "type": "string"
+    }
+  },
+  "required": [
+    "src",
+    "dst",
+    "n",
+    "n_success",
+    "dur_ms_p50"
+  ],
+  "title": "Edge",
+  "type": "object",
+  "x-runtime-invariants": [
+    "n_success <= n"
+  ]
+}
