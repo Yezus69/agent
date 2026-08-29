@@ -1,0 +1,38 @@
+schema_version: 1
+
+substrate:
+  act:
+    architecture: channels_last_cnn_v1
+    frame_height: 90
+    frame_width: 160
+    frame_stack: 4
+    frame_channels: 3
+    output_dim: 512
+    base_channels: 64
+    precision: float16
+
+  audio:
+    architecture: log_mel_cnn_v1
+    sample_rate: 16000
+    n_fft: 400
+    hop_length: 160
+    mel_bins: 64
+    output_dim: 64
+    precision: float32
+
+  semantic:
+    replay:
+      model_id: facebook/dinov2-with-registers-base
+      revision: a1d738ccfa7ae170945f210395d99dde8adb1805
+      dimension: 768
+      batch_size: 128
+      precision: float16
+      local_files_only: true
+
+    place:
+      model_id: facebook/dinov2-with-registers-small
+      revision: 0d9846e56b43a21fa46d7f3f5070f0506a5795a9
+      dimension: 384
+      batch_size: 64
+      precision: float16
+      local_files_only: true

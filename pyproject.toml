@@ -12,7 +12,10 @@ dependencies = [
     "numpy>=1.24",
     "Pillow>=12.2",
     "pydantic==2.13.4",
+    "PyYAML>=6,<7",
+    "safetensors>=0.4,<1",
     "torch>=2.6",
+    "transformers>=5,<6",
 ]
 
 [project.optional-dependencies]
@@ -29,6 +32,9 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "autodidact.contracts" = ["schemas/*.json"]
+
+[tool.setuptools.data-files]
+"configs" = ["configs/acceptance.yaml", "configs/models.yaml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
