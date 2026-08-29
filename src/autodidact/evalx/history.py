@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -188,6 +189,7 @@ class EvaluationStore:
     """Append-only evaluation history with one transaction per public call."""
 
     _SCHEMA = """
+        BEGIN IMMEDIATE;
         CREATE TABLE IF NOT EXISTS evaluation_results (
             evaluation_id TEXT PRIMARY KEY,
             policy_id TEXT NOT NULL,
@@ -202,20 +204,44 @@ class EvaluationStore:
         CREATE TRIGGER IF NOT EXISTS evaluation_results_no_delete
             BEFORE DELETE ON evaluation_results
             BEGIN SELECT RAISE(ABORT, 'evaluation history is append-only'); END;
+        CREATE TRIGGER IF NOT EXISTS evaluation_results_no_replace
+            BEFORE INSERT ON evaluation_results
+            WHEN EXISTS (
+                SELECT 1 FROM evaluation_results
+                WHERE evaluation_id = NEW.evaluation_id
+            )
+            BEGIN SELECT RAISE(ABORT, 'evaluation history is append-only'); END;
+        COMMIT;
     """
 
     def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
+        self.path = Path(path).resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             connection.executescript(self._SCHEMA)
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path, timeout=30.0)
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA foreign_keys=ON")
-        connection.execute("PRAGMA synchronous=FULL")
-        return connection
+        try:
+            connection.execute("PRAGMA busy_timeout=30000")
+            connection.execute("PRAGMA foreign_keys=ON")
+            connection.execute("PRAGMA recursive_triggers=ON")
+            deadline = time.monotonic() + 30.0
+            while True:
+                try:
+                    mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+                    if mode is None or str(mode[0]).casefold() != "wal":
+                        raise RuntimeError("SQLite did not enable WAL mode")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc).casefold() or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            connection.execute("PRAGMA synchronous=FULL")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
 
     def append(self, result: EvaluationResult) -> None:
         payload = json.dumps(

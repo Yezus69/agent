@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -116,8 +117,29 @@ def test_evaluation_history_is_append_only_even_through_raw_sql(tmp_path: Path) 
     with sqlite3.connect(path) as connection:
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             connection.execute("DELETE FROM evaluation_results")
+    with sqlite3.connect(path) as connection:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            connection.execute(
+                """
+                INSERT OR REPLACE INTO evaluation_results(
+                    evaluation_id, policy_id, started_at_ms, payload_json
+                )
+                SELECT evaluation_id, 'forged', started_at_ms, payload_json
+                FROM evaluation_results WHERE evaluation_id = 'eval_1'
+                """
+            )
 
     assert store.results() == (evaluation(),)
+
+
+def test_evaluation_store_bootstraps_concurrently_and_keeps_absolute_paths(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "concurrent.sqlite"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        stores = list(pool.map(lambda _index: EvaluationStore(path), range(16)))
+
+    assert {store.path for store in stores} == {path.resolve()}
 
 
 def test_dashboard_is_readable_self_contained_and_escapes_ledger_text(
