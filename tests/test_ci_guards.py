@@ -43,7 +43,7 @@ def test_current_autodidact_scaffold_satisfies_every_guard() -> None:
     assert run_checks(REPO_ROOT) == ()
 
 
-def test_pull_request_workflow_enforces_guard_cli() -> None:
+def test_pull_request_workflow_enforces_guards_and_their_red_team_tests() -> None:
     workflow_path = REPO_ROOT / ".github" / "workflows" / "ci-guards.yml"
     workflow = yaml.load(
         workflow_path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader
@@ -51,7 +51,9 @@ def test_pull_request_workflow_enforces_guard_cli() -> None:
 
     assert "pull_request" in workflow["on"]
     steps = workflow["jobs"]["ci-guards"]["steps"]
-    assert any(step.get("run") == "python -m ci_guards.check" for step in steps)
+    commands = {step.get("run") for step in steps}
+    assert "python -m ci_guards.check" in commands
+    assert "python -m pytest tests -q" in commands
 
 
 def test_g1_catches_canonical_type_local_mapping_and_fallthrough_bypasses() -> None:

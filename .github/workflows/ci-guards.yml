@@ -24,3 +24,6 @@ jobs:
 
       - name: Enforce architecture guards
         run: python -m ci_guards.check
+
+      - name: Run unit and red-team tests
+        run: python -m pytest tests -q
