@@ -1,0 +1,13 @@
+from typing import Protocol
+
+from autodidact.contracts.models import Action, Observation
+
+
+class DeviceProtocol(Protocol):
+    def read(self) -> Observation: ...
+
+    def write(self, action: Action) -> None: ...
+
+    def reset(self, tier: str, slot: str | None = None) -> None: ...
+
+    def caps(self) -> object: ...

@@ -1,0 +1,6 @@
+[project]
+name = "red-team"
+version = "0.0.0"
+dependencies = [
+    "datasets>=4",
+]
