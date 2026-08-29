@@ -32,6 +32,9 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
+# Red-team fixtures are adversarial inputs for ci_guards, not part of the suite;
+# collecting them makes the canonical `python -m pytest tests/` fail by design.
+norecursedirs = ["tests/fixtures"]
 
 [tool.ruff.lint.per-file-ignores]
 "scripts/*.py" = ["E402"]
