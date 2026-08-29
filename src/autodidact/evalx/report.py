@@ -65,7 +65,11 @@ def _sparkline(
     left, right, top, bottom = 38.0, width - 12.0, 12.0, height - 28.0
     points: list[str] = []
     for index, value in enumerate(finite):
-        x = left if len(finite) == 1 else left + index * (right - left) / (len(finite) - 1)
+        x = (
+            left
+            if len(finite) == 1
+            else left + index * (right - left) / (len(finite) - 1)
+        )
         fraction = 0.5 if span == 0 else (value - low) / span
         y = bottom - fraction * (bottom - top)
         points.append(f"{x:.1f},{y:.1f}")
@@ -88,10 +92,7 @@ def _goal_summary(results: Iterable[EvaluationResult]) -> list[tuple[str, int, i
         for score in result.goal_families:
             totals[score.family][0] += score.successes
             totals[score.family][1] += score.attempts
-    return [
-        (family, values[0], values[1])
-        for family, values in sorted(totals.items())
-    ]
+    return [(family, values[0], values[1]) for family, values in sorted(totals.items())]
 
 
 def render_dashboard(
@@ -268,7 +269,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--title", default="AUTODIDACT evaluation")
     args = parser.parse_args(argv)
 
-    alarms = tuple(Alarm.model_validate(item) for item in _load_json_array(args.alarms_json))
+    alarms = tuple(
+        Alarm.model_validate(item) for item in _load_json_array(args.alarms_json)
+    )
     digest = tuple(
         LedgerDigestEntry(**item) for item in _load_json_array(args.digest_json)
     )

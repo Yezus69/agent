@@ -93,9 +93,7 @@ class EvaluationResult:
         _require_probability("verdict_agreement", self.verdict_agreement)
         _require_finite("act_latency_p99_ms", self.act_latency_p99_ms)
         _require_finite("actor_entropy", self.actor_entropy)
-        _require_integer(
-            "unresolved_critical_alarms", self.unresolved_critical_alarms
-        )
+        _require_integer("unresolved_critical_alarms", self.unresolved_critical_alarms)
         if not isinstance(self.goal_families, tuple):
             raise ValueError("goal_families must be a tuple")
         if not all(isinstance(score, GoalFamilyScore) for score in self.goal_families):
@@ -234,7 +232,10 @@ class EvaluationStore:
                         raise RuntimeError("SQLite did not enable WAL mode")
                     break
                 except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).casefold() or time.monotonic() >= deadline:
+                    if (
+                        "locked" not in str(exc).casefold()
+                        or time.monotonic() >= deadline
+                    ):
                         raise
                     time.sleep(0.01)
             connection.execute("PRAGMA synchronous=FULL")

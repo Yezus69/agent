@@ -85,7 +85,9 @@ def test_evaluation_result_rejects_incoherent_or_ambiguous_metrics() -> None:
         )
 
 
-def test_evaluation_store_round_trips_filters_and_orders_results(tmp_path: Path) -> None:
+def test_evaluation_store_round_trips_filters_and_orders_results(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "history" / "eval.sqlite"
     store = EvaluationStore(path)
     later = evaluation("eval_later", started_at_ms=2000, policy_id="policy_b")
@@ -111,9 +113,7 @@ def test_evaluation_history_is_append_only_even_through_raw_sql(tmp_path: Path) 
         store.append(evaluation())
     with sqlite3.connect(path) as connection:
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-            connection.execute(
-                "UPDATE evaluation_results SET policy_id = 'changed'"
-            )
+            connection.execute("UPDATE evaluation_results SET policy_id = 'changed'")
     with sqlite3.connect(path) as connection:
         with pytest.raises(sqlite3.IntegrityError, match="append-only"):
             connection.execute("DELETE FROM evaluation_results")
@@ -223,9 +223,7 @@ def test_smoke_requires_bounded_monotonic_end_to_end_progress() -> None:
     assert probe.started and probe.stopped
     assert report.elapsed_seconds == 3.0
     assert report.samples == 4
-    assert report.delta_by_counter == {
-        name: 3 for name in REQUIRED_FLOW_COUNTERS
-    }
+    assert report.delta_by_counter == {name: 3 for name in REQUIRED_FLOW_COUNTERS}
 
 
 @pytest.mark.parametrize("failure", ["missing", "stalled", "regressed"])

@@ -76,7 +76,9 @@ def run_smoke(
         or not math.isfinite(sample_interval_seconds)
         or sample_interval_seconds <= 0
     ):
-        raise ValueError("smoke duration and sample interval must be finite and positive")
+        raise ValueError(
+            "smoke duration and sample interval must be finite and positive"
+        )
     if not required_counters or len(required_counters) != len(set(required_counters)):
         raise ValueError("required counters must be nonempty and unique")
 
@@ -145,10 +147,7 @@ def main(argv: list[str] | None = None) -> int:
         duration_seconds=args.duration_seconds,
         sample_interval_seconds=args.sample_interval_seconds,
     )
-    print(
-        f"smoke passed in {report.elapsed_seconds:.1f}s "
-        f"({dict(report.deltas)})"
-    )
+    print(f"smoke passed in {report.elapsed_seconds:.1f}s ({dict(report.deltas)})")
     return 0
 
 
