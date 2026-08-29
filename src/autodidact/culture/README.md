@@ -103,3 +103,24 @@ artifact directory in `AUTODIDACT_CULTURE_ARTIFACT_DIR`. It stores the final
 frame, model pin, verifier prompt, and blinded responses there. That test
 starts a real native fleet and must only be enabled with the owner's explicit
 approval.
+
+## Launching the pinned server (verified 2026-08-29)
+
+The orchestrator will own this; until then, launch manually. `--jinja` is
+required — without it the model's chat template breaks structured output
+(`CultureOutputError` after 3 attempts). Verified command on this box:
+
+    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
+    C:/Users/Asav/tools/llamacpp/llama-server.exe \
+      -m  <hf-cache>/gemma-4-26B-A4B-it-Q4_0.gguf \
+      --mmproj <hf-cache>/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf \
+      --port 8090 --host 127.0.0.1 -ngl 99 -c 8192 --jinja
+
+where <hf-cache> is the snapshot under
+`~/.cache/huggingface/hub/models--ggml-org--gemma-4-26b-a4b-it-GGUF`.
+Health: GET http://127.0.0.1:8090/health -> {"status":"ok"} (~30 s load).
+Note: CUDA_VISIBLE_DEVICES uses PCI order here; device 0 is the 2080 Ti,
+devices 1-2 are the 4090s. Live acceptance additionally requires
+AUTODIDACT_CULTURE_ARTIFACT_DIR (durable dir) and
+AUTODIDACT_CULTURE_HUD_FIXTURE (self-generated manifest; generator not yet
+implemented — see WP-04 follow-up).
