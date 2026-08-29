@@ -122,6 +122,118 @@ def test_g4_does_not_trust_fake_receiver_after_registry_types_exist() -> None:
     assert "G4-UNREGISTERED-REWARD" in codes
 
 
+def _write_g4_learner_fixture(
+    root: Path,
+    expression: str,
+    *,
+    registry_annotation: str = "RewardRegistry",
+    module_prelude: str = "",
+) -> None:
+    registry = root / "src" / "autodidact" / "culture" / "reward_registry.py"
+    learner = root / "src" / "autodidact" / "worldmodel" / "learner.py"
+    registry.parent.mkdir(parents=True)
+    learner.parent.mkdir(parents=True)
+    registry.write_text(
+        """\
+class RegisteredReward:
+    pass
+
+class RewardIssuer:
+    def issue(self, value):
+        return RegisteredReward()
+
+class RewardRegistry:
+    def register(self, channel, source, cap, decay):
+        return None
+
+    def resolve(self, channel, value, step):
+        return RegisteredReward()
+
+    def issuer(self, channel):
+        return RewardIssuer()
+
+    def aggregate(self, rewards):
+        return RegisteredReward()
+
+    def tensor(self, reward):
+        return object()
+""",
+        encoding="utf-8",
+    )
+    learner.write_text(
+        "from autodidact.culture.reward_registry import (\n"
+        "    RegisteredReward,\n"
+        "    RewardIssuer,\n"
+        "    RewardRegistry,\n"
+        ")\n\n"
+        f"{module_prelude}"
+        "def learn(\n"
+        f"    registry: {registry_annotation},\n"
+        "    issuer: RewardIssuer,\n"
+        "    registered: RegisteredReward,\n"
+        "    value: object,\n"
+        ") -> object:\n"
+        f"    {expression}\n"
+        "    return None\n",
+        encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "credit = registry.resolve('verified', value, step=0)",
+        "return issuer.issue(value)",
+        "credit_source = registry.issuer('verified')",
+        "credit = registry.issuer('verified').issue(value)",
+    ],
+)
+def test_g4_forbids_learner_side_reward_issuance(
+    tmp_path: Path,
+    expression: str,
+) -> None:
+    _write_g4_learner_fixture(tmp_path, expression)
+
+    findings = check_reward_flow(Repository.load(tmp_path))
+
+    assert [finding.code for finding in findings].count("G4-LEARNER-ISSUANCE") == 1
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "reward = registry.tensor(registered)",
+        "reward = registry.aggregate([registered])",
+        "reward = registry.tensor(registry.aggregate([registered]))",
+    ],
+)
+def test_g4_accepts_registry_consumption_of_registered_rewards(
+    tmp_path: Path,
+    expression: str,
+) -> None:
+    _write_g4_learner_fixture(tmp_path, expression)
+
+    assert check_reward_flow(Repository.load(tmp_path)) == []
+
+
+def test_g4_does_not_leak_canonical_receiver_names_between_functions(
+    tmp_path: Path,
+) -> None:
+    _write_g4_learner_fixture(
+        tmp_path,
+        "reward = registry.tensor(registered)",
+        registry_annotation="object",
+        module_prelude=(
+            "def establish_canonical_name(registry: RewardRegistry) -> None:\n"
+            "    return None\n\n"
+        ),
+    )
+
+    codes = {finding.code for finding in check_reward_flow(Repository.load(tmp_path))}
+
+    assert "G4-UNREGISTERED-REWARD" in codes
+
+
 def test_g5_catches_local_limit_in_prefixed_split_test_without_boundary_noise() -> None:
     findings = _findings("g5_acceptance", check_acceptance_integrity)
     source_findings = [

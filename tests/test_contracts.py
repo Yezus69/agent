@@ -22,6 +22,7 @@ from autodidact.contracts import (
     GoalSpec,
     Observation,
     PlaceNode,
+    PredicateReturn,
     SkillRecord,
     Verdict,
 )
@@ -64,6 +65,15 @@ def verdict_payload() -> dict[str, object]:
         "source": "checker",
         "evidence": [{"t_ms": 4200, "note": "HUD star count increased"}],
         "flips": 0,
+    }
+
+
+def predicate_return_payload() -> dict[str, object]:
+    return {
+        "step_returns": [0.0, 1.0],
+        "result": "achieved",
+        "confidence": 0.99,
+        "evidence": [{"frame_index": 1, "note": "visible HUD delta"}],
     }
 
 
@@ -170,6 +180,36 @@ def test_action_is_closed_and_rejects_nonfinite_or_invalid_scalars() -> None:
     for payload in invalid:
         with pytest.raises(ValidationError):
             Action.model_validate(payload)
+
+
+def test_predicate_return_binds_finite_step_values_to_frame_evidence() -> None:
+    result = PredicateReturn.model_validate(predicate_return_payload())
+    assert result.step_returns == (0.0, 1.0)
+    assert result.evidence[0].frame_index == 1
+    assert PredicateReturn.model_validate_json(result.model_dump_json()) == result
+
+    invalid_payloads = [
+        {**predicate_return_payload(), "step_returns": []},
+        {**predicate_return_payload(), "step_returns": [0.0, math.nan]},
+        {
+            **predicate_return_payload(),
+            "evidence": [{"frame_index": 2, "note": "outside the clip"}],
+        },
+        {**predicate_return_payload(), "evidence": []},
+        {
+            **predicate_return_payload(),
+            "evidence": [{"frame_index": 0, "note": "x" * 513}],
+        },
+        {
+            **predicate_return_payload(),
+            "evidence": [
+                {"frame_index": 0, "note": f"evidence {index}"} for index in range(257)
+            ],
+        },
+    ]
+    for payload in invalid_payloads:
+        with pytest.raises(ValidationError):
+            PredicateReturn.model_validate(payload)
 
 
 def test_contract_snapshots_cannot_be_reassigned_after_validation() -> None:
@@ -410,6 +450,7 @@ def test_serialized_models_validate_against_their_json_schemas() -> None:
         ),
         Action(stick=(0, 1), buttons=0, chunk_len=4),
         GoalSpec.model_validate(goal_payload()),
+        PredicateReturn.model_validate(predicate_return_payload()),
         Verdict.model_validate(verdict_payload()),
         SkillRecord(
             skill_id="skill_1",

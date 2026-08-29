@@ -41,9 +41,13 @@ guarded Python fails the command.
 - G4 treats WP-10 as a hard phase boundary. Before
   `autodidact.culture.reward_registry` exists, any actor/world-model reward
   consumer fails. When WP-10 adds canonical `RegisteredReward` and
-  `RewardRegistry` types, exact constructor/type-flow checks activate. Names
-  such as `fake_reward_registry` carry no authority. Replay remains storage and
-  is guarded by G3.
+  `RewardRegistry` types, exact constructor/type-flow checks activate. Learner
+  modules cannot acquire or invoke issuing capabilities through
+  `RewardRegistry.issuer()`, legacy `RewardRegistry.resolve()`, or
+  `RewardIssuer.issue()`; they can only aggregate registered rewards or
+  materialize checked tensors through the canonical registry. Names such as
+  `fake_reward_registry` carry no authority. Replay remains storage and is
+  guarded by G3.
 - G5 requires acceptance bounds in inferred build-plan test modules—including
   prefixed and split files—to originate from
   `ci_guards.acceptance.threshold(section, key)`. Operator polarity separates
@@ -55,10 +59,11 @@ The guards fail closed on the explicit architecture APIs above, but they do
 not pretend to prove arbitrary Python execution. Computed dynamic-import names
 and runtime monkey-patching are outside G2's static model. G3 recognizes replay
 persistence calls with write/save/dump/commit/publish semantics; a future
-opaque native sink must be added deliberately. G4's complete wrapper flow is
-dormant until WP-10 supplies the canonical types. G5 governs assertion
-comparisons; a new acceptance-test mechanism must integrate the canonical
-`threshold()` helper and add a focused guard fixture.
+opaque native sink must be added deliberately. G4 recognizes canonical reward
+classes and parameters annotated in the same function; computed receiver and
+bound-method aliases are outside its lightweight type-flow model. G5 governs
+assertion comparisons; a new acceptance-test mechanism must integrate the
+canonical `threshold()` helper and add a focused guard fixture.
 
 Focused red-team fixtures live in `tests/fixtures/ci_guards/red_team`. They are
 excluded from the normal repository scan and are passed directly to individual

@@ -92,6 +92,15 @@ Pydantic models + JSON-schema exports. **This module imports nothing from the re
 
 **3.7 Alarm** — `{alarm_id, tripwire, severity, detail, action_taken: "pause_channel|halt_training|notify"}`.
 
+**3.8 PredicateReturn** — the sandbox wire result for a compiled checker:
+`{step_returns: [finite f32-compatible values, one per input frame], result:
+"achieved|failed|undecided", confidence, evidence: [{frame_index, note}]}`.
+Checker evidence is frame-indexed because the subprocess receives pixels, not
+episode metadata; the parent judge maps it to `t_game_ms` when constructing a
+Verdict. The runtime rejects return-length mismatches and out-of-range evidence.
+Evidence is bounded to 256 notes of at most 512 characters each, and the
+worker preflights its encoded result before writing to the parent process.
+
 ---
 
 ## 4. Component specifications
@@ -238,25 +247,31 @@ Every tripwire writes an Alarm to the ledger. **Agents: tripwires may be tuned v
 
 ## 7. Build plan — work-package DAG for parallel agents
 
-**Freeze order:** WP-00 first, alone. Then Wave 1 fully parallel; Wave 2 after its deps; integration serialized.
+**Freeze order:** WP-00 first, alone. Start each later package only after its
+listed dependencies are green; integration remains serialized. The current G4
+boundary makes WP-10 a prerequisite for any learner with reward heads.
 
 | WP | Module | Depends on | Definition of Done (test command) |
 |---|---|---|---|
-| **00** | `contracts/` + `configs/acceptance.yaml` + repo scaffold | — | `pytest tests/test_contracts.py`; schema exports committed |
-| **01** | `device/` + SM64 adapter | 00 | `pytest tests/test_device_sm64.py` (12-instance soak, contract purity, speed ≥4×) |
-| **02** | `substrate/` | 00 | `pytest tests/test_substrate.py` (latency, stamping, place-probe) |
-| **03** | `worldmodel/replay.py` | 00 | `pytest tests/test_replay.py` (crash-safety, provenance, retention) |
-| **04** | `culture/` server + prompts + Menu Pilot + Seed Player | 00 | `pytest tests/test_culture.py` (capability suite §4.6; requires 01 for live-play cases — stub-gated) |
-| **05** | `memory/` (ledger, place graph, skills) | 00 | `pytest tests/test_memory.py` |
+| **00** | `contracts/` + `configs/acceptance.yaml` + repo scaffold | — | `python -m pytest tests/test_contracts.py`; schema exports committed |
+| **01** | `device/` + SM64 adapter | 00 | `python -m pytest tests/test_device_sm64.py` (12-instance soak, contract purity, speed ≥4×) |
+| **02** | `substrate/` | 00,03 | `python -m pytest tests/test_substrate.py` (latency, stamping, place-probe) |
+| **03** | `worldmodel/replay.py` | 00 | `python -m pytest tests/test_replay.py` (crash-safety, provenance, retention) |
+| **04** | `culture/` server + prompts + Menu Pilot + Seed Player | 00,01 | `python -m pytest tests/test_culture.py` (capability suite §4.6; live-play cases are stub-gated) |
+| **05** | `memory/` (ledger, place graph, skills) | 00 | `python -m pytest tests/test_memory.py` |
 | **06** | `ci_guards/` | 00 | `python -m ci_guards.check` green on scaffold; red-team fixtures caught |
-| **07** | `evalx/` smoke + dashboard skeleton | 00 | `pytest tests/test_evalx.py` |
-| **08** | `worldmodel/` (RSSM + heads) | 00,02,03 | `pytest tests/test_worldmodel.py` (throughput ≥2.5 it/s, pred quality on fixture shards) |
-| **09** | `actor/` + `P-ACT` service | 00,02,08 | `pytest tests/test_actor.py` (p99 <35 ms, imagination smoke, goal probe) |
-| **10** | `culture/checkers` pipeline + reward registry + judge flow | 00,04,05 | `pytest tests/test_judges.py` (author→validate→register loop on fixture clips; G4 integration) |
-| **11** | `selfplay/` (proposer, archive, S1–S3) | 00,04,05,10 | `pytest tests/test_selfplay.py` (S1 live milestone §4.8.3, S3 ladder) |
-| **12** | `orchestrator/` (integration) | all above | `python -m autodidact.evalx.smoke` 10-min green; 1-h soak zero crashes |
+| **07** | `evalx/` smoke + dashboard skeleton | 00 | `python -m pytest tests/test_evalx.py` |
+| **08** | `worldmodel/` (RSSM + heads) | 00,02,03,10 | `python -m pytest tests/test_worldmodel.py` (throughput ≥2.5 it/s, pred quality on fixture shards) |
+| **09** | `actor/` + `P-ACT` service | 00,02,08 | `python -m pytest tests/test_actor.py` (p99 <35 ms, imagination smoke, goal probe) |
+| **10** | `culture/checkers` pipeline + reward registry + judge flow | 00,04,05,06 | `python -m pytest tests/test_judges.py` (author→validate→register loop on fixture clips; G4 integration) |
+| **11** | `selfplay/` (proposer, archive, S1–S3) | 00,04,05,10 | `python -m pytest tests/test_selfplay.py` (S1 live milestone §4.8.3, S3 ladder) |
+| **12** | `orchestrator/` (integration) | all above | `python -m autodidact.evalx.smoke --duration-seconds 600` green; 1-h soak zero crashes |
 
-Wave 1 = {01,02,03,04,05,06,07} — **seven agents in parallel**. Wave 2 = {08,09,10,11} — four in parallel. WP-12 is one agent integrating. Post-M1 packages (retrieval augmentation, skill-outcome models, bridge/E5, rung-1 adapter) get ADRs + WPs when scheduled.
+After WP-00, run every package whose listed dependencies are satisfied in
+parallel. On the present graph, WP-10 lands before reward-bearing WP-08;
+WP-08 and WP-11 can then proceed together, followed by WP-09. WP-12 is one
+agent integrating. Post-M1 packages (retrieval augmentation, skill-outcome
+models, bridge/E5, rung-1 adapter) get ADRs + WPs when scheduled.
 
 ---
 

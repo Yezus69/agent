@@ -1,0 +1,75 @@
+{
+  "$defs": {
+    "PredicateEvidence": {
+      "additionalProperties": false,
+      "description": "One checker-local frame supporting a compiled predicate result.",
+      "properties": {
+        "frame_index": {
+          "minimum": 0,
+          "title": "Frame Index",
+          "type": "integer"
+        },
+        "note": {
+          "maxLength": 512,
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Note",
+          "type": "string"
+        }
+      },
+      "required": [
+        "frame_index",
+        "note"
+      ],
+      "title": "PredicateEvidence",
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Serialized result emitted by a compiled pixel predicate.\n\n``step_returns`` has one value per checker input frame. The checker runtime\nowns the input sequence and additionally verifies that the lengths match.\nFrame-local evidence keeps sandboxed checkers independent of episode time;\nthe judge maps indices back to observation timestamps when it builds a\npersisted :class:`Verdict`.",
+  "properties": {
+    "confidence": {
+      "maximum": 1.0,
+      "minimum": 0.0,
+      "title": "Confidence",
+      "type": "number"
+    },
+    "evidence": {
+      "items": {
+        "$ref": "#/$defs/PredicateEvidence"
+      },
+      "maxItems": 256,
+      "minItems": 1,
+      "title": "Evidence",
+      "type": "array"
+    },
+    "result": {
+      "enum": [
+        "achieved",
+        "failed",
+        "undecided"
+      ],
+      "title": "Result",
+      "type": "string"
+    },
+    "step_returns": {
+      "items": {
+        "maximum": 3.4028234663852886e+38,
+        "minimum": -3.4028234663852886e+38,
+        "type": "number"
+      },
+      "minItems": 1,
+      "title": "Step Returns",
+      "type": "array"
+    }
+  },
+  "required": [
+    "step_returns",
+    "result",
+    "confidence",
+    "evidence"
+  ],
+  "title": "PredicateReturn",
+  "type": "object"
+}

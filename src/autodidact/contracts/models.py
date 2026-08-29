@@ -33,6 +33,19 @@ PositiveInt = Annotated[int, Field(strict=True, ge=1)]
 Probability = Annotated[float, Field(ge=0.0, le=1.0, allow_inf_nan=False)]
 NonNegativeFloat = Annotated[float, Field(ge=0.0, allow_inf_nan=False)]
 PositiveFloat = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+FiniteFloat = Annotated[
+    float,
+    Field(
+        strict=True,
+        ge=-FLOAT32_MAX,
+        le=FLOAT32_MAX,
+        allow_inf_nan=False,
+    ),
+]
+PredicateNote = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=512, pattern=r"\S"),
+]
 StickAxis = Annotated[
     float,
     Field(ge=-FLOAT32_MAX, le=FLOAT32_MAX, allow_inf_nan=False),
@@ -123,6 +136,44 @@ class GoalSpec(ContractModel):
     proposer: GoalProposer
     context: GoalContext
     verify: GoalVerification
+
+
+class PredicateEvidence(ContractModel):
+    """One checker-local frame supporting a compiled predicate result."""
+
+    frame_index: NonNegativeInt
+    note: PredicateNote
+
+
+class PredicateReturn(ContractModel):
+    """Serialized result emitted by a compiled pixel predicate.
+
+    ``step_returns`` has one value per checker input frame. The checker runtime
+    owns the input sequence and additionally verifies that the lengths match.
+    Frame-local evidence keeps sandboxed checkers independent of episode time;
+    the judge maps indices back to observation timestamps when it builds a
+    persisted :class:`Verdict`.
+    """
+
+    step_returns: Annotated[
+        tuple[FiniteFloat, ...],
+        Field(min_length=1),
+        BeforeValidator(_tuple_from_list),
+    ]
+    result: VerdictResult
+    confidence: Probability
+    evidence: Annotated[
+        tuple[PredicateEvidence, ...],
+        Field(min_length=1, max_length=256),
+        BeforeValidator(_tuple_from_list),
+    ]
+
+    @model_validator(mode="after")
+    def evidence_references_returned_frames(self) -> "PredicateReturn":
+        frame_count = len(self.step_returns)
+        if any(item.frame_index >= frame_count for item in self.evidence):
+            raise ValueError("predicate evidence frame_index is out of range")
+        return self
 
 
 class VerdictEvidence(ContractModel):
@@ -225,6 +276,7 @@ PUBLIC_MODELS: tuple[type[ContractModel], ...] = (
     Observation,
     Action,
     GoalSpec,
+    PredicateReturn,
     Verdict,
     SkillRecord,
     PlaceNode,
@@ -249,6 +301,8 @@ __all__ = [
     "Observation",
     "PUBLIC_MODELS",
     "PlaceNode",
+    "PredicateEvidence",
+    "PredicateReturn",
     "SkillRecord",
     "Verdict",
     "VerdictEvidence",

@@ -500,9 +500,9 @@ def check_reward_flow(repo: Repository) -> list[Finding]:
             # Replay stores channel-labelled values but does not consume reward.
             continue
         consumers = _reward_consumers(source)
-        if not consumers:
-            continue
         if registry is None:
+            if not consumers:
+                continue
             first = consumers[0]
             findings.append(
                 Finding(
@@ -1709,6 +1709,30 @@ def _expression_roots(node: ast.AST) -> frozenset[str]:
 _REWARD_METADATA_WORDS = frozenset(
     {"cap", "channel", "decay", "id", "name", "registry", "source", "spec"}
 )
+_REGISTERED_REWARD_TYPE = (
+    "autodidact",
+    "culture",
+    "reward_registry",
+    "RegisteredReward",
+)
+_REWARD_REGISTRY_TYPE = (
+    "autodidact",
+    "culture",
+    "reward_registry",
+    "RewardRegistry",
+)
+_REWARD_ISSUER_TYPE = (
+    "autodidact",
+    "culture",
+    "reward_registry",
+    "RewardIssuer",
+)
+_REGISTRY_ISSUANCE_METHODS = frozenset({"issuer", "resolve"})
+_REGISTRY_CONSUMPTION_METHODS = frozenset({"aggregate", "tensor"})
+_CANONICAL_REGISTRY_ISSUANCE = frozenset(
+    (*_REWARD_REGISTRY_TYPE, method) for method in _REGISTRY_ISSUANCE_METHODS
+)
+_CANONICAL_ISSUER_ISSUANCE = (*_REWARD_ISSUER_TYPE, "issue")
 
 
 def _is_reward_identifier(value: str) -> bool:
@@ -1781,34 +1805,32 @@ def _canonical_reward_findings(source: SourceFile) -> list[Finding]:
     """Activate exact registry/type flow once WP-10 defines its canonical API."""
 
     bindings = _unshadowed_import_bindings(source)
-    canonical_reward = {
-        ("autodidact", "culture", "reward_registry", "RegisteredReward"),
-    }
-    canonical_registry = {
-        ("autodidact", "culture", "reward_registry", "RewardRegistry"),
-    }
-    safe_values: set[str] = set()
-    registry_values: set[str] = set()
     findings: list[Finding] = []
+    scoped_nodes: set[ast.AST] = set()
 
     for function in (
         node
         for node in ast.walk(source.tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ):
+        safe_values: set[str] = set()
+        registry_values: set[str] = set()
+        issuer_values: set[str] = set()
         for argument in (
             *function.args.posonlyargs,
             *function.args.args,
             *function.args.kwonlyargs,
         ):
             annotation = resolved_parts(argument.annotation, bindings)
-            if annotation in canonical_reward:
+            if annotation == _REGISTERED_REWARD_TYPE:
                 safe_values.add(argument.arg)
-            if annotation in canonical_registry:
+            if annotation == _REWARD_REGISTRY_TYPE:
                 registry_values.add(argument.arg)
+            if annotation == _REWARD_ISSUER_TYPE:
+                issuer_values.add(argument.arg)
             if (
                 _is_reward_identifier(argument.arg)
-                and annotation not in canonical_reward
+                and annotation != _REGISTERED_REWARD_TYPE
             ):
                 findings.append(
                     Finding(
@@ -1820,7 +1842,72 @@ def _canonical_reward_findings(source: SourceFile) -> list[Finding]:
                     )
                 )
 
-    for node in ast.walk(source.tree):
+        function_nodes = tuple(_function_scope_nodes(function))
+        scoped_nodes.update(function_nodes)
+        scoped_nodes.add(function)
+        findings.extend(
+            _canonical_reward_scope_findings(
+                source,
+                nodes=function_nodes,
+                bindings=bindings,
+                safe_values=safe_values,
+                registry_values=registry_values,
+                issuer_values=issuer_values,
+            )
+        )
+
+    unscoped_nodes = tuple(
+        node for node in ast.walk(source.tree) if node not in scoped_nodes
+    )
+    findings.extend(
+        _canonical_reward_scope_findings(
+            source,
+            nodes=unscoped_nodes,
+            bindings=bindings,
+            safe_values=set(),
+            registry_values=set(),
+            issuer_values=set(),
+        )
+    )
+    return findings
+
+
+def _canonical_reward_scope_findings(
+    source: SourceFile,
+    *,
+    nodes: Sequence[ast.AST],
+    bindings: dict[str, tuple[str, ...]],
+    safe_values: set[str],
+    registry_values: set[str],
+    issuer_values: set[str],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    forbidden_issuance_calls: set[ast.Call] = set()
+    for call in (node for node in nodes if isinstance(node, ast.Call)):
+        parts = resolved_parts(call.func, bindings) or ()
+        receiver = parts[-2] if len(parts) >= 2 else ""
+        method = parts[-1] if parts else ""
+        registry_issuance = (
+            receiver in registry_values and method in _REGISTRY_ISSUANCE_METHODS
+        ) or parts in _CANONICAL_REGISTRY_ISSUANCE
+        issuer_issuance = (
+            receiver in issuer_values and method == "issue"
+        ) or parts == _CANONICAL_ISSUER_ISSUANCE
+        if not (registry_issuance or issuer_issuance):
+            continue
+        forbidden_issuance_calls.add(call)
+        findings.append(
+            Finding(
+                "G4",
+                "G4-LEARNER-ISSUANCE",
+                source.path,
+                call.lineno,
+                "learner modules cannot acquire issuers or issue rewards; consume "
+                "RegisteredReward through RewardRegistry.tensor() or aggregate()",
+            )
+        )
+
+    for node in nodes:
         if not isinstance(node, (ast.Assign, ast.AnnAssign)):
             continue
         value = node.value
@@ -1833,7 +1920,7 @@ def _canonical_reward_findings(source: SourceFile) -> list[Finding]:
             continue
         if isinstance(value, ast.Call):
             parts = resolved_parts(value.func, bindings) or ()
-            if parts in canonical_reward:
+            if parts == _REGISTERED_REWARD_TYPE:
                 findings.append(
                     Finding(
                         "G4",
@@ -1844,12 +1931,13 @@ def _canonical_reward_findings(source: SourceFile) -> list[Finding]:
                     )
                 )
                 continue
+            if value in forbidden_issuance_calls:
+                continue
             receiver = parts[-2] if len(parts) >= 2 else ""
-            if receiver in registry_values and parts[-1] in {
-                "aggregate",
-                "resolve",
-                "tensor",
-            }:
+            if (
+                receiver in registry_values
+                and parts[-1] in _REGISTRY_CONSUMPTION_METHODS
+            ):
                 continue
         findings.append(
             Finding(
@@ -1861,6 +1949,41 @@ def _canonical_reward_findings(source: SourceFile) -> list[Finding]:
             )
         )
     return findings
+
+
+def _function_scope_nodes(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[ast.AST, ...]:
+    """Return nodes owned by ``function`` without crossing nested scopes."""
+
+    class FunctionScopeVisitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self.items: list[ast.AST] = []
+
+        def generic_visit(self, node: ast.AST) -> None:
+            if node is not function:
+                self.items.append(node)
+            super().generic_visit(node)
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:  # noqa: N802
+            if node is function:
+                self.generic_visit(node)
+
+        def visit_AsyncFunctionDef(  # noqa: N802
+            self, node: ast.AsyncFunctionDef
+        ) -> None:
+            if node is function:
+                self.generic_visit(node)
+
+        def visit_ClassDef(self, node: ast.ClassDef) -> None:  # noqa: N802
+            return
+
+        def visit_Lambda(self, node: ast.Lambda) -> None:  # noqa: N802
+            return
+
+    visitor = FunctionScopeVisitor()
+    visitor.visit(function)
+    return tuple(visitor.items)
 
 
 def _assigned_names(node: ast.AST) -> Iterable[str]:

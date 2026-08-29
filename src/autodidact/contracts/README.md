@@ -26,9 +26,13 @@ distinguish the JSON spellings `1` and `1.0`; those limitations are called out
 by `x-runtime-invariants` where applicable. A schema-valid payload must still
 be parsed through its Pydantic model before it enters a process or store.
 
-`PredicateReturn` is not included: section 4.7 names it but does not specify a
-shape. It remains a WP-10-local implementation type unless it crosses a
-package, process, or storage boundary; crossing one requires a serialized
-contract change first. Device capability manifests, reset tiers, and episode
-termination status are likewise not specified as shared section 3 contracts.
-Do not create competing local wire formats for them.
+`PredicateReturn` was added with WP-10 because compiled checkers execute in a
+sandboxed subprocess. It carries one finite return per input frame plus a
+decisive or undecided result and frame-indexed evidence. The parent judge maps
+those indices to game timestamps before persisting a `Verdict`; checkers never
+receive episode metadata or another privileged clock. Evidence count and note
+length are contract-bounded so generated checker output cannot grow without
+limit. Device capability
+manifests, reset tiers, and episode termination status remain outside the
+shared section 3 contracts. Do not create competing local wire formats for
+them.

@@ -16,10 +16,47 @@ ends with a release tick, and every run has simulation-time and decision-count
 limits. `declared_done` means only that the acting model asked to stop. It is
 not a `Verdict` and must never grant reward or self-imitation credit.
 
+## Compiled checkers and reward
+
+The Checker Author returns a schema-constrained source draft. Publication
+validates a closed Python surface and creates an immutable
+`game/checker_name@vN` artifact; behavior changes require a new version. The
+worker receives only copied RGB frames and JSON predicate parameters, runs in
+an isolated subprocess with restricted builtins/imports, and must return the
+shared `PredicateReturn` contract. This is fault containment for locally
+generated code, not a native-code security boundary.
+
+An Auditor-labelled validation set must contain at least the configured number
+of distinct, self-generated clip IDs, each carrying `EpisodeMeta` provenance and
+both achieved and failed outcomes. The validation digest binds source, pixels,
+parameters, labels, provenance, and checker results. Only a catalog-validated
+artifact with that exact digest can bind to its checker reward channel.
+
+The implementation lives in `autodidact.culture.checkers`,
+`autodidact.culture.judges`, and `autodidact.culture.reward_registry`.
+`RewardRegistry` is the sole issuer of learner-consumable `RegisteredReward`
+tensors. Channels have closed checker, VLM-verdict, or intrinsic sources;
+finite caps; explicit decay; and irreversible suspension. `RewardIssuer`
+capabilities stay on the judging side; learners can only materialize checked
+clones from opaque registered wrappers. Checker and VLM
+judges persist contract-validated verdicts under ledger event IDs that bind the
+pixel-clip digest and judging authority. The drift tracker
+accepts only judgments for the same pixel-clip digest and checker binding, then
+records a deterministic alarm before suspending a checker whose VLM spot-check
+disagreement is strictly above the configured limit.
+
 Run the hardware-free suite with:
 
 ```powershell
 python -m pytest tests/test_culture.py tests/test_culture_macros.py tests/test_culture_pilot.py tests/test_culture_prompts.py
+```
+
+Run the WP-10 acceptance and focused regressions with:
+
+```powershell
+python -m pytest tests/test_judges.py
+python -m pytest tests/test_reward_registry.py tests/test_checker_pipeline.py tests/test_judge_flow.py
+python -m ci_guards.check
 ```
 
 ## Live capability suite

@@ -9,4 +9,4 @@ ${checker_contract}
 Labeled visual examples and known ambiguities:
 ${labeled_examples}
 
-Return only the requested source artifact. Do not wrap it in Markdown and do not add explanatory prose.
+Return the requested structured draft with the complete source in its source field. Do not wrap the source in Markdown and do not add explanatory prose.
