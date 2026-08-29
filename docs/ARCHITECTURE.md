@@ -273,6 +273,37 @@ WP-08 and WP-11 can then proceed together, followed by WP-09. WP-12 is one
 agent integrating. Post-M1 packages (retrieval augmentation, skill-outcome
 models, bridge/E5, rung-1 adapter) get ADRs + WPs when scheduled.
 
+### 7.1 Status (2026-08-29, verified live on this box)
+
+WP-00, 01, 02, 03, 05, 06, 07, 10 are **done and accepted** — including the
+12-instance native soak (6/6 in 10:03, zero crashes, ≥4× speed, save/restore
+within 2 frames) and GPU substrate acceptance (18/18). WP-04 is functionally
+complete but **not certified**: four live acceptance tests are blocked on the
+missing *self-generated HUD fixture manifest* (`AUTODIDACT_CULTURE_HUD_FIXTURE`)
+— the tests validate its format, but no generator exists. The verified
+llama-server launch procedure (`--jinja` is mandatory) is documented in
+`src/autodidact/culture/README.md`. Environment: torch stack upgraded to
+2.13+cu126; **GPUs by PCI order: 0 = RTX 2080 Ti (11 GB), 1–2 = RTX 4090** —
+never trust bare `cuda:0`; select devices by name. WP-08, 09, 11, 12 not
+started.
+
+### 7.2 Session plan (owner's sequencing — one scoped objective per session; no live runs beyond each session's own acceptance tests; core learning pieces get dedicated sessions and are never rushed alongside other work)
+
+- **Session A — WP-04 closeout, nothing else.** Build the HUD fixture
+  generator (`python -m autodidact.culture.hud_fixture`): drive the real game
+  through the existing Menu Pilot/adapter — a fresh save file has known HUD
+  values — capture and label distinct frames, emit the manifest
+  `tests/test_culture.py` validates (I2: self-generated, no external images,
+  no RAM). Then make all four blocked live tests pass, including Menu Pilot
+  boot→Bob-omb Battlefield. Touch nothing outside `culture/` and its tests.
+- **Session B — WP-08 ∥ WP-09, two parallel agents in one session.** World
+  model and actor/P-ACT, proven entirely offline against fixture replay
+  shards and GPU throughput/latency benchmarks. No emulator time.
+- **Session C — WP-11 + WP-12 + M0.** Selfplay loops and the orchestrator.
+  The first end-to-end live run is the M0 smoke here — and not before.
+- **Session D — M1.** The ≤72 h first-star training run, watched via the
+  evalx dashboard and tripwires.
+
 ---
 
 ## 8. Milestones (2×4090 wall-clock targets)
