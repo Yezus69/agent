@@ -172,6 +172,16 @@ def test_action_is_closed_and_rejects_nonfinite_or_invalid_scalars() -> None:
             Action.model_validate(payload)
 
 
+def test_contract_snapshots_cannot_be_reassigned_after_validation() -> None:
+    assert all(model.model_config.get("frozen") is True for model in PUBLIC_MODELS)
+
+    action = Action(stick=(0.0, 0.0), buttons=0, chunk_len=1)
+    with pytest.raises(ValidationError, match="Instance is frozen"):
+        action.buttons = -1
+
+    assert action.buttons == 0
+
+
 def test_goal_is_json_safe_nested_and_closed() -> None:
     goal = GoalSpec.model_validate(goal_payload())
     assert GoalSpec.model_validate_json(goal.model_dump_json()) == goal
@@ -447,13 +457,14 @@ def test_contract_package_does_not_import_application_modules() -> None:
         "numpy",
         "pydantic",
     }
-    for path in package.glob("*.py"):
+    for path in package.rglob("*.py"):
+        relative_parts = path.relative_to(package).parts
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 imported = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
-                if node.level > 1:
+                if node.level > len(relative_parts):
                     pytest.fail(f"contract import escapes package in {path}: {node}")
                 imported = [node.module or ""] if node.level == 0 else []
             else:
@@ -543,18 +554,72 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
             and value >= 0
             for value in config[section].values()
         )
-    probability_markers = (
-        "accuracy",
-        "agreement",
-        "auc",
-        "disagreement",
-        "rate",
-        "recall",
+    integer_fields = {
+        ("device_sm64", "instances"),
+        ("device_sm64", "soak_seconds"),
+        ("device_sm64", "max_crashes"),
+        ("device_sm64", "save_restore_max_frame_lag"),
+        ("substrate", "act_batch_size"),
+        ("substrate", "stamping_min_frames_per_second"),
+        ("culture", "hud_reading_fixture_frames"),
+        ("culture", "menu_pilot_max_sim_seconds"),
+        ("culture", "goal_spec_proposals"),
+        ("judges", "checker_validation_min_clips"),
+        ("selfplay", "seed_milestone_max_sim_seconds"),
+        ("selfplay", "seed_milestone_runs"),
+        ("selfplay", "seed_milestone_min_successes"),
+        ("memory", "max_false_course_merges"),
+        ("eval", "smoke_seconds"),
+        ("eval", "soak_seconds"),
+        ("eval", "soak_max_crashes"),
+        ("tripwires", "stuck_max_seconds_without_frontier"),
+        ("milestones", "m1_eval_runs"),
+        ("milestones", "m1_min_successes"),
+        ("milestones", "m1_target_stars"),
+        ("milestones", "m1_max_play_seconds"),
+        ("milestones", "m2_target_stars"),
+        ("milestones", "m2_max_play_seconds"),
+        ("milestones", "m3_target_stars"),
+        ("milestones", "m3_max_unresolved_critical_alarms"),
+    }
+    probability_fields = {
+        ("worldmodel", "reward_head_min_auc"),
+        ("culture", "hud_reading_min_accuracy"),
+        ("culture", "goal_spec_min_valid_rate"),
+        ("judges", "max_spotcheck_disagreement"),
+        ("memory", "min_loop_closure_recall"),
+        ("tripwires", "judge_drift_max_disagreement"),
+        ("tripwires", "audit_drift_max_disagreement"),
+        ("milestones", "e2_hud_min_agreement"),
+        ("milestones", "e2_world_state_min_agreement"),
+        ("milestones", "e5_min_verdict_agreement"),
+    }
+    zero_allowed_fields = {
+        ("device_sm64", "max_crashes"),
+        ("device_sm64", "save_restore_max_frame_lag"),
+        ("memory", "max_false_course_merges"),
+        ("eval", "soak_max_crashes"),
+        ("milestones", "m3_max_unresolved_critical_alarms"),
+    }
+    for section, keys in expected_keys.items():
+        for key in keys:
+            value = config[section][key]
+            if (section, key) in integer_fields:
+                assert isinstance(value, int) and not isinstance(value, bool)
+            if (section, key) in probability_fields:
+                assert 0.0 <= value <= 1.0
+            if (section, key) not in zero_allowed_fields:
+                assert value > 0
+
+    assert config["tripwires"]["reward_spike_max_median_multiple"] > 1.0
+    assert (
+        config["judges"]["max_spotcheck_disagreement"]
+        == config["tripwires"]["judge_drift_max_disagreement"]
     )
-    for section in expected_keys:
-        for key, value in config[section].items():
-            if any(marker in key for marker in probability_markers):
-                assert value <= 1.0
+    assert (
+        config["actor"]["act_latency_p99_max_ms"]
+        == config["tripwires"]["latency_p99_max_ms"]
+    )
     assert (
         config["selfplay"]["seed_milestone_min_successes"]
         <= config["selfplay"]["seed_milestone_runs"]

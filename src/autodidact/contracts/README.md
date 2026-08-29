@@ -14,10 +14,17 @@ while `action_taken` remains the closed enum in section 3.7. All verdicts cite
 at least one evidence item so that the same rule is visible in Python and JSON
 Schema.
 
-The models validate boundary snapshots; they do not claim deep object
-immutability. In particular, NumPy buffers and JSON parameter containers stay
-caller-owned. Producers must not mutate a value after handing it to another
-process or store, and consumers must validate again at each ingress boundary.
+The models are frozen after construction so top-level fields cannot be
+reassigned into an invalid state. They do not claim deep object immutability:
+NumPy buffers and JSON parameter containers stay caller-owned. Producers must
+not mutate a nested value after handing it to another process or store, and
+consumers must validate again at each ingress boundary.
+
+The Python models are the authoritative ingress validators. Standard JSON
+Schema cannot express cross-field inequalities such as `n_success <= n`, or
+distinguish the JSON spellings `1` and `1.0`; those limitations are called out
+by `x-runtime-invariants` where applicable. A schema-valid payload must still
+be parsed through its Pydantic model before it enters a process or store.
 
 `PredicateReturn` is not included: section 4.7 names it but does not specify a
 shape. It remains a WP-10-local implementation type unless it crosses a

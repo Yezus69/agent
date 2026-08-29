@@ -62,6 +62,7 @@ class ContractModel(BaseModel):
     model_config = ConfigDict(
         allow_inf_nan=False,
         extra="forbid",
+        frozen=True,
         strict=True,
         validate_default=True,
     )
