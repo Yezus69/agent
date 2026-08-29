@@ -20,6 +20,7 @@ $RtFifoPatch = Join-Path $PSScriptRoot "patches\rl_rt_action_fifo.patch"
 $RtTaskSignalPatch = Join-Path $PSScriptRoot "patches\rl_rt_task_signal.patch"
 $NoAttractDemoPatch = Join-Path $PSScriptRoot "patches\rl_no_attract_demo.patch"
 $TelemV1Patch = Join-Path $PSScriptRoot "patches\rl_telem_v1.patch"
+$Frame640Patch = Join-Path $PSScriptRoot "patches\rl_frame_640x360.patch"
 $BuildModeMarker = Join-Path $OutputRoot ".last-native-build-mode"
 
 function Get-CleanGitRevision([string]$Path, [string]$Label) {
@@ -114,6 +115,9 @@ if (!(Test-Path -LiteralPath $NoAttractDemoPatch -PathType Leaf)) {
 if (!(Test-Path -LiteralPath $TelemV1Patch -PathType Leaf)) {
     throw "Tracked TELEMv1 patch is missing: $TelemV1Patch"
 }
+if (!(Test-Path -LiteralPath $Frame640Patch -PathType Leaf)) {
+    throw "Tracked 640x360 framebuffer patch is missing: $Frame640Patch"
+}
 if (!(Test-Path -LiteralPath $BehaviorScriptSource -PathType Leaf) -or
     !(Test-Path -LiteralPath $BehaviorScriptHeader -PathType Leaf)) {
     throw "Native behavior RNG source/header required by TELEMv1 is missing."
@@ -133,6 +137,7 @@ $RtFifoAppliedByBuild = $false
 $RtTaskSignalAppliedByBuild = $false
 $NoAttractDemoAppliedByBuild = $false
 $TelemV1AppliedByBuild = $false
+$Frame640AppliedByBuild = $false
 try {
 
 & git -C $PortRoot apply --reverse --check $NativeSafetyPatch 2>$null
@@ -212,6 +217,21 @@ if (!$TelemV1PatchApplied) {
     $TelemV1AppliedByBuild = $true
 }
 
+# The learner's high-resolution observation is a genuine 640x360 native
+# framebuffer. Grow every bounded command/RT backing store together; accepting
+# only the launcher-side window override would otherwise yield rejected frames.
+$Frame640PatchApplied = Test-GitPatch $PortRoot $Frame640Patch -Reverse
+if (!$Frame640PatchApplied) {
+    if (!(Test-GitPatch $PortRoot $Frame640Patch)) {
+        throw "640x360 framebuffer patch is neither fully applied nor cleanly applicable."
+    }
+    & git -C $PortRoot apply $Frame640Patch
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply 640x360 framebuffer patch."
+    }
+    $Frame640AppliedByBuild = $true
+}
+
 # Keep this explicit postcondition even after git accepts the patch.  It makes
 # the independent boot-, transition-, camera-, and perception-safety
 # requirements reviewable and prevents an accidentally weakened replacement
@@ -266,6 +286,8 @@ $BridgeSafetySentinels = [ordered]@{
     "TELEMv1 error reply tail" = 'rl_send_command_line(client, line'
     "opaque TELEMv1 transmit" = 'rl_send_telem_v1(client)'
     "TELEMv1 reserved byte" = 'wire[9] = 0;'
+    "640-wide native framebuffer" = '#define RL_FRAME_MAX_W 640'
+    "360-high native framebuffer" = '#define RL_FRAME_MAX_H 360'
 }
 $BridgeText = Get-Content -LiteralPath $BridgeSource -Raw
 $MissingBridgeSafety = @(
@@ -500,6 +522,7 @@ if ($Mode -ne "all") {
 Write-Host "Build complete: $OutputRoot"
 } finally {
     $CleanupPatches = @(
+        @($Frame640AppliedByBuild, $Frame640Patch),
         @($TelemV1AppliedByBuild, $TelemV1Patch),
         @($NoAttractDemoAppliedByBuild, $NoAttractDemoPatch),
         @($RtTaskSignalAppliedByBuild, $RtTaskSignalPatch),

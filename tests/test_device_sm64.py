@@ -1,0 +1,320 @@
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import struct
+import time
+
+import numpy as np
+import pytest
+
+from autodidact.contracts import Action, Observation
+from autodidact.device import EpisodeAbortedError, ResetTier
+from autodidact.device.sm64 import Sm64Device, Sm64Fleet
+from ci_guards.acceptance import threshold
+
+
+class _FakeProcess:
+    def __init__(
+        self,
+        *,
+        frame_shape: tuple[int, int, int] = (360, 640, 3),
+        fail_on_act: int | None = None,
+    ) -> None:
+        self.frame_shape = frame_shape
+        self.fail_on_act = fail_on_act
+        self.alive = False
+        self.process_alive = False
+        self.tick = 0
+        self.sequence = 0
+        self.calls: list[tuple[int, int, int, int]] = []
+
+    def start(self) -> dict[str, object]:
+        self.alive = True
+        self.process_alive = True
+        return {"type": "hello"}
+
+    def close(self) -> None:
+        self.alive = False
+        self.process_alive = False
+
+    def act_frame(
+        self,
+        stick_x: int,
+        stick_y: int,
+        buttons: int,
+        repeat: int = 1,
+    ) -> tuple[np.ndarray, int, int]:
+        next_call = len(self.calls) + 1
+        if self.fail_on_act == next_call:
+            raise ConnectionError("synthetic native crash")
+        self.calls.append((stick_x, stick_y, buttons, repeat))
+        self.tick += repeat
+        self.sequence += 1
+        height, width, _channels = self.frame_shape
+        y = np.arange(height, dtype=np.uint16)[:, None]
+        x = np.arange(width, dtype=np.uint16)[None, :]
+        frame = np.empty(self.frame_shape, dtype=np.uint8)
+        frame[..., 0] = (x + self.tick) % 256
+        frame[..., 1] = (y + buttons) % 256
+        frame[..., 2] = (stick_x - stick_y + self.tick) % 256
+        return frame, self.tick, self.sequence
+
+    def save_blob(self) -> bytes:
+        return struct.pack("<I", self.tick)
+
+    def load_blob(self, data: bytes) -> dict[str, object]:
+        (self.tick,) = struct.unpack("<I", data)
+        return {"type": "obs"}
+
+
+class _FakeFactory:
+    def __init__(
+        self,
+        *,
+        fail_first_generation: bool = False,
+    ) -> None:
+        self.fail_first_generation = fail_first_generation
+        self.created: list[_FakeProcess] = []
+
+    def __call__(
+        self, instance_id: int, generation: int, directory: Path
+    ) -> _FakeProcess:
+        del instance_id, directory
+        process = _FakeProcess(
+            fail_on_act=(2 if self.fail_first_generation and generation == 0 else None)
+        )
+        self.created.append(process)
+        return process
+
+
+class _FakeLease:
+    def __init__(self) -> None:
+        self.active = False
+
+    def acquire(self) -> "_FakeLease":
+        self.active = True
+        return self
+
+    def close(self) -> None:
+        self.active = False
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def _neutral(chunk_len: int = 1) -> Action:
+    return Action(stick=(0.0, 0.0), buttons=0, chunk_len=chunk_len)
+
+
+def test_device_emits_only_the_closed_observation_contract(tmp_path: Path) -> None:
+    factory = _FakeFactory()
+    device = Sm64Device(
+        0,
+        tmp_path,
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    try:
+        observation = device.read()
+        assert isinstance(observation, Observation)
+        assert set(observation.model_dump()) == {
+            "frame_u8",
+            "frame_hi_u8",
+            "audio_i16",
+            "t_game_ms",
+        }
+        assert observation.frame_u8.shape == (90, 160, 3)
+        assert observation.frame_u8.dtype == np.uint8
+        assert observation.frame_hi_u8 is not None
+        assert observation.frame_hi_u8.shape == (360, 640, 3)
+        assert observation.audio_i16 is None
+        assert not observation.frame_u8.flags.writeable
+        assert not observation.frame_hi_u8.flags.writeable
+
+        device.write(Action(stick=(1.0, -1.0), buttons=0x8000, chunk_len=3))
+        assert factory.created[0].calls[-1] == (127, -127, 0x8000, 3)
+        assert isinstance(device.read(), Observation)
+        with pytest.raises(TypeError):
+            device.write(object())  # type: ignore[arg-type]
+    finally:
+        device.close()
+
+
+def test_save_restore_replays_pixel_identical_branch(tmp_path: Path) -> None:
+    device = Sm64Device(
+        0,
+        tmp_path,
+        process_factory=_FakeFactory(),
+        sleep=lambda _seconds: None,
+    ).start()
+    try:
+        device.write(Action(stick=(0.5, 0.25), buttons=1, chunk_len=3))
+        slot = device.save_state()
+        device.write(_neutral())
+        expected = device.read().frame_u8.copy()
+
+        device.write(Action(stick=(-0.5, 0.0), buttons=2, chunk_len=7))
+        device.reset(ResetTier.A, slot)
+        restored = device.read()
+        assert np.array_equal(restored.frame_u8, expected)
+        assert restored.frame_hi_u8 is not None
+        with pytest.raises(TypeError):
+            # MappingProxyType makes capability mutation fail closed.
+            device.caps()["adapter"] = "other"  # type: ignore[index]
+    finally:
+        device.close()
+
+
+def test_native_failure_restarts_instance_and_aborts_episode(tmp_path: Path) -> None:
+    factory = _FakeFactory(fail_first_generation=True)
+    device = Sm64Device(
+        0,
+        tmp_path,
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    try:
+        with pytest.raises(EpisodeAbortedError) as raised:
+            device.write(_neutral())
+        assert raised.value.instance_id == 0
+        assert device.crash_count == 1
+        assert device.generation == 1
+        assert device.active
+        assert isinstance(device.read(), Observation)
+    finally:
+        device.close()
+
+
+def test_speed_control_paces_game_time_without_changing_action_chunk(
+    tmp_path: Path,
+) -> None:
+    clock = _FakeClock()
+    factory = _FakeFactory()
+    device = Sm64Device(
+        0,
+        tmp_path,
+        process_factory=factory,
+        speed_x=4.0,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    ).start()
+    try:
+        device.write(_neutral(chunk_len=30))
+        assert clock.now == pytest.approx(0.25)
+        assert factory.created[0].calls[-1][-1] == 30
+        device.set_speed(2.0)
+        device.write(_neutral(chunk_len=30))
+        assert clock.now == pytest.approx(0.75)
+    finally:
+        device.close()
+
+
+def test_twelve_instance_fleet_batches_independent_devices(tmp_path: Path) -> None:
+    instances = int(threshold("device_sm64", "instances"))
+    factory = _FakeFactory()
+    fleet = Sm64Fleet(
+        tmp_path,
+        repo_root=tmp_path,
+        instances=instances,
+        process_factory=factory,
+        lease_factory=_FakeLease,
+    ).start()
+    try:
+        observations = fleet.step(tuple(_neutral(3) for _ in range(instances)))
+        assert len(observations) == instances
+        assert len(fleet.devices) == instances
+        assert all(isinstance(item, Observation) for item in observations)
+        slots = fleet.save_states()
+        assert len(slots) == instances
+        restored = fleet.restore_states(slots)
+        assert len(restored) == instances
+    finally:
+        fleet.close()
+
+
+_RUN_NATIVE = os.environ.get("AUTODIDACT_NATIVE_ACCEPTANCE") == "1"
+
+
+@pytest.mark.skipif(
+    not _RUN_NATIVE,
+    reason="set AUTODIDACT_NATIVE_ACCEPTANCE=1 for the 12-instance native soak",
+)
+def test_native_device_sm64_acceptance(tmp_path: Path) -> None:
+    """Run §4.1 literally against the attested local pixel executable."""
+
+    instances = int(threshold("device_sm64", "instances"))
+    soak_seconds = float(threshold("device_sm64", "soak_seconds"))
+    max_crashes = int(threshold("device_sm64", "max_crashes"))
+    min_speed_x = float(threshold("device_sm64", "min_speed_x"))
+    max_frame_lag = int(
+        threshold("device_sm64", "save_restore_max_frame_lag")
+    )
+    action = _neutral(chunk_len=30)
+
+    fleet = Sm64Fleet(
+        tmp_path / "native",
+        instances=instances,
+        speed_x=min_speed_x * 1.25,
+    ).start()
+    try:
+        observations = fleet.observations()
+        assert len(observations) == instances
+        assert all(
+            set(item.model_dump())
+            == {"frame_u8", "frame_hi_u8", "audio_i16", "t_game_ms"}
+            for item in observations
+        )
+        assert all(item.frame_u8.shape == (90, 160, 3) for item in observations)
+        assert all(
+            item.frame_hi_u8 is not None
+            and item.frame_hi_u8.shape == (360, 640, 3)
+            for item in observations
+        )
+        assert any(
+            item.frame_hi_u8 is not None and np.ptp(item.frame_hi_u8) > 1
+            for item in observations
+        )
+
+        slots = fleet.save_states()
+        expected: list[tuple[np.ndarray, ...]] = []
+        for _ in range(max_frame_lag + 1):
+            branch = fleet.step(tuple(_neutral() for _ in range(instances)))
+            expected.append(tuple(item.frame_u8.copy() for item in branch))
+        restored = fleet.restore_states(slots)
+        observed_lag = next(
+            (
+                lag
+                for lag, candidate in enumerate(expected)
+                if all(
+                    np.array_equal(item.frame_u8, reference)
+                    for item, reference in zip(restored, candidate)
+                )
+            ),
+            max_frame_lag + 1,
+        )
+        assert observed_lag <= max_frame_lag
+
+        speed_start = fleet.observations()
+        wall_start = time.perf_counter()
+        while time.perf_counter() - wall_start < soak_seconds:
+            fleet.step(tuple(action for _ in range(instances)))
+        wall_elapsed = time.perf_counter() - wall_start
+        speed_end = fleet.observations()
+        measured_speed_x = tuple(
+            (end.t_game_ms - start.t_game_ms) / (wall_elapsed * 1_000.0)
+            for start, end in zip(speed_start, speed_end)
+        )
+
+        assert fleet.crash_count <= max_crashes
+        assert min(measured_speed_x) >= min_speed_x
+    finally:
+        fleet.close()

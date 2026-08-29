@@ -52,14 +52,65 @@ def test_visible_strict_process_environment() -> None:
         process = Sm64Process(
             Path(tmp), executable=Path(tmp) / "native", headless=True,
             visible=True, fast=True, strict_pixels=True, pixels=True,
-            exclusive=False)
+            exclusive=False, framebuffer_size=(640, 360))
         env = process._launch_environment(12345)
     assert env["SM64_RL_HEADLESS"] == "1"
     assert env["SM64_RL_HIDDEN"] == "0"
     assert env["SM64_RL_STRICT_PIXELS"] == "1"
     assert env["SM64_RL_PIXELS"] == "1"
     assert env["SM64_RL_FAST"] == "1"
+    assert env["SM64_RL_WINDOW"] == "640x360"
     print("PASS visible-slot env keeps strict pixels + fast mode")
+
+
+def test_native_framebuffer_size_defaults_and_fails_closed() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        default = Sm64Process(
+            root, executable=root / "native", pixels=True, exclusive=False,
+            extra_env={"SM64_RL_WINDOW": "64x48"})
+        assert default.framebuffer_size == (320, 240)
+        assert default._launch_environment(12345)["SM64_RL_WINDOW"] == "320x240"
+
+        minimum = Sm64Process(
+            root, executable=root / "native", pixels=True, exclusive=False,
+            framebuffer_size=(64, 48))
+        assert minimum._launch_environment(12345)["SM64_RL_WINDOW"] == "64x48"
+
+        maximum = Sm64Process(
+            root, executable=root / "native", pixels=True, exclusive=False,
+            framebuffer_size=(640, 360))
+        assert maximum.framebuffer_size == (640, 360)
+        assert maximum._launch_environment(12345)["SM64_RL_WINDOW"] == "640x360"
+
+        invalid = (
+            None,
+            [320, 240],
+            (320,),
+            (True, 240),
+            (320.0, 240),
+            (0, 240),
+            (320, -1),
+            (63, 48),
+            (64, 47),
+            (641, 360),
+            (640, 361),
+        )
+        for framebuffer_size in invalid:
+            try:
+                Sm64Process(
+                    root,
+                    executable=root / "native",
+                    exclusive=False,
+                    framebuffer_size=framebuffer_size,
+                )
+            except (TypeError, ValueError):
+                pass
+            else:
+                raise AssertionError(
+                    f"invalid framebuffer_size was accepted: {framebuffer_size!r}"
+                )
+    print("PASS native framebuffer size is exact, bounded, and ambient-proof")
 
 
 def test_native_launcher_prepends_without_changing_executable() -> None:
@@ -178,6 +229,7 @@ if __name__ == "__main__":
     test_visible_instance_validation_precedes_native_loading()
     test_native_savestate_identity_is_platform_strict()
     test_visible_strict_process_environment()
+    test_native_framebuffer_size_defaults_and_fails_closed()
     test_native_launcher_prepends_without_changing_executable()
     test_native_launcher_is_manifest_attested()
     test_only_selected_instance_is_visible_across_restarts()

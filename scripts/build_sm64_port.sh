@@ -45,6 +45,7 @@ port_root="$repo_root/extern/sm64-port"
 output_root="$repo_root/binaries"
 telem_patch="$script_dir/patches/rl_telem_v1.patch"
 macos_patch="$script_dir/patches/rl_macos_native.patch"
+frame_patch="$script_dir/patches/rl_frame_640x360.patch"
 required_native_revision=0eea99a990c3dbb29ea9911dd0f17e8f0a126661
 
 mode=pix
@@ -116,7 +117,7 @@ esac
 [[ $(uname -m) == arm64 ]] || die "this wrapper requires Apple Silicon (arm64)"
 
 for command_name in git make python3 shasum sysctl sdl2-config xcrun clang \
-    objdump xxd install; do
+    objdump xxd install grep; do
     require_command "$command_name"
 done
 
@@ -133,13 +134,18 @@ esac
 [[ -f "$telem_patch" ]] || die "tracked TELEMv1 patch is missing: $telem_patch"
 [[ -f "$macos_patch" ]] \
     || die "tracked macOS native patch is missing: $macos_patch"
+[[ -f "$frame_patch" ]] \
+    || die "tracked 640x360 framebuffer patch is missing: $frame_patch"
 
 telem_relative=${telem_patch#"$repo_root/"}
 macos_relative=${macos_patch#"$repo_root/"}
+frame_relative=${frame_patch#"$repo_root/"}
 git -C "$repo_root" ls-files --error-unmatch "$telem_relative" >/dev/null 2>&1 \
     || die "TELEMv1 patch is not tracked by the builder repository"
 git -C "$repo_root" ls-files --error-unmatch "$macos_relative" >/dev/null 2>&1 \
     || die "macOS native patch is not tracked by the builder repository"
+git -C "$repo_root" ls-files --error-unmatch "$frame_relative" >/dev/null 2>&1 \
+    || die "640x360 framebuffer patch is not tracked by the builder repository"
 
 native_revision=$(git -C "$port_root" rev-parse --verify 'HEAD^{commit}') \
     || die "native source revision is unavailable"
@@ -230,6 +236,12 @@ apply_build_patch() {
 # against that exact intermediate tree and must remain second in this stack.
 apply_build_patch "$telem_patch" "TELEMv1 patch"
 apply_build_patch "$macos_patch" "macOS native patch"
+apply_build_patch "$frame_patch" "640x360 framebuffer patch"
+
+grep -Fqx '#define RL_FRAME_MAX_W 640' "$port_root/src/pc/rl_bridge.c" \
+    || die "640x360 framebuffer patch did not establish its width bound"
+grep -Fqx '#define RL_FRAME_MAX_H 360' "$port_root/src/pc/rl_bridge.c" \
+    || die "640x360 framebuffer patch did not establish its height bound"
 
 expected_rom="$port_root/baserom.$version.z64"
 

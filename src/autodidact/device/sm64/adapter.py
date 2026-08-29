@@ -1,0 +1,550 @@
+"""Contract-pure SM64 device and twelve-instance offscreen fleet."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+import math
+from pathlib import Path
+from threading import RLock
+import time
+from typing import Any, Mapping
+from uuid import uuid4
+
+import numpy as np
+
+from autodidact.contracts import Action, Observation
+from autodidact.device.protocol import (
+    DeviceNotStartedError,
+    EpisodeAbortedError,
+    InvalidSaveSlotError,
+    ObservationDesyncError,
+    ResetTier,
+    UnsupportedResetError,
+    immutable_manifest,
+)
+
+from . import _native
+
+SM64_NATIVE_HZ = 30
+SM64_MAX_INSTANCES = 12
+SM64_FRAMEBUFFER_SHAPE = (360, 640, 3)
+SM64_ACT_SHAPE = (90, 160, 3)
+_NEUTRAL = Action(stick=(0.0, 0.0), buttons=0, chunk_len=1)
+
+_ProcessFactory = Callable[[int, int, Path], _native.NativeProcess]
+
+
+def _validate_speed(speed_x: object) -> float:
+    if (
+        isinstance(speed_x, bool)
+        or not isinstance(speed_x, (int, float))
+        or not math.isfinite(float(speed_x))
+        or float(speed_x) <= 0.0
+    ):
+        raise ValueError("speed_x must be a finite positive number")
+    return float(speed_x)
+
+
+def _native_axis(value: float) -> int:
+    return int(round(max(-1.0, min(1.0, value)) * 127.0))
+
+
+def _owned_read_only(value: np.ndarray) -> np.ndarray:
+    owned = np.ascontiguousarray(value, dtype=np.uint8).copy()
+    owned.setflags(write=False)
+    return owned
+
+
+def _act_frame(frame_hi: np.ndarray) -> np.ndarray:
+    # The dimensions are exact integer multiples. Area averaging avoids a
+    # second image-library dependency and is deterministic across platforms.
+    cells = frame_hi.reshape(90, 4, 160, 4, 3)
+    downsampled = cells.astype(np.uint16).sum(axis=(1, 3)) // 16
+    return _owned_read_only(downsampled.astype(np.uint8, copy=False))
+
+
+class Sm64Device:
+    """One hidden SM64 process exposing only the canonical Observation."""
+
+    def __init__(
+        self,
+        instance_id: int,
+        runtime_root: str | Path,
+        *,
+        process_factory: _ProcessFactory,
+        speed_x: float = 4.0,
+        keyframe_interval_ms: int = 1_000,
+        sleep: Callable[[float], None] = time.sleep,
+        monotonic: Callable[[], float] = time.perf_counter,
+    ) -> None:
+        if isinstance(instance_id, bool) or not isinstance(instance_id, int):
+            raise TypeError("instance_id must be an integer")
+        if not 0 <= instance_id < SM64_MAX_INSTANCES:
+            raise ValueError("instance_id is outside the SM64 fleet range")
+        if (
+            isinstance(keyframe_interval_ms, bool)
+            or not isinstance(keyframe_interval_ms, int)
+            or keyframe_interval_ms <= 0
+        ):
+            raise ValueError("keyframe_interval_ms must be a positive integer")
+        self.instance_id = instance_id
+        self.runtime_root = Path(runtime_root)
+        self._process_factory = process_factory
+        self._speed_x = _validate_speed(speed_x)
+        self._keyframe_interval_ms = keyframe_interval_ms
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._lock = RLock()
+        self._process: _native.NativeProcess | None = None
+        self._generation = 0
+        self._observation: Observation | None = None
+        self._last_tick: int | None = None
+        self._last_action_sequence: int | None = None
+        self._last_keyframe_ms: int | None = None
+        self._baseline: bytes | None = None
+        self._save_states: dict[str, bytes] = {}
+        self._crashes = 0
+
+    @property
+    def active(self) -> bool:
+        process = self._process
+        return process is not None and bool(process.alive) and bool(process.process_alive)
+
+    @property
+    def generation(self) -> int:
+        return self._generation
+
+    @property
+    def crash_count(self) -> int:
+        return self._crashes
+
+    @property
+    def speed_x(self) -> float:
+        return self._speed_x
+
+    def start(self) -> "Sm64Device":
+        with self._lock:
+            if self._process is not None:
+                raise RuntimeError("SM64 device is already started")
+            self.runtime_root.mkdir(parents=True, exist_ok=True)
+            self._start_generation()
+            return self
+
+    def _start_generation(self) -> None:
+        directory = (
+            self.runtime_root
+            / f"instance-{self.instance_id:02d}"
+            / f"generation-{self._generation:04d}"
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+        process = self._process_factory(
+            self.instance_id,
+            self._generation,
+            directory,
+        )
+        try:
+            process.start()
+            if not process.alive or not process.process_alive:
+                raise RuntimeError("native process did not become healthy")
+            self._process = process
+            self._last_tick = None
+            self._last_action_sequence = None
+            self._last_keyframe_ms = None
+            self._advance(_NEUTRAL, force_keyframe=True, pace=False)
+            baseline = process.save_blob()
+            if not isinstance(baseline, bytes) or not baseline:
+                raise RuntimeError("native SAVEB returned an empty payload")
+            self._baseline = baseline
+        except Exception:
+            try:
+                process.close()
+            finally:
+                self._process = None
+            raise
+
+    def close(self) -> None:
+        with self._lock:
+            process, self._process = self._process, None
+            if process is not None:
+                process.close()
+            self._observation = None
+            self._baseline = None
+            self._last_tick = None
+            self._last_action_sequence = None
+            self._last_keyframe_ms = None
+
+    def __enter__(self) -> "Sm64Device":
+        return self.start()
+
+    def __exit__(
+        self, _type: object, _value: object, _traceback: object
+    ) -> None:
+        self.close()
+
+    def _require_process(self) -> _native.NativeProcess:
+        process = self._process
+        if process is None:
+            raise DeviceNotStartedError("SM64 device is not started")
+        return process
+
+    def read(self) -> Observation:
+        with self._lock:
+            if self._observation is None:
+                raise DeviceNotStartedError("SM64 device has no captured frame")
+            cached = self._observation
+            observation = Observation(
+                frame_u8=cached.frame_u8,
+                frame_hi_u8=cached.frame_hi_u8,
+                audio_i16=cached.audio_i16,
+                t_game_ms=cached.t_game_ms,
+            )
+            return observation
+
+    def write(self, action: Action) -> None:
+        if not isinstance(action, Action):
+            raise TypeError("action must be the canonical Action contract")
+        with self._lock:
+            self._require_process()
+            try:
+                self._advance(action, force_keyframe=False, pace=True)
+            except Exception as error:
+                self._recover_and_abort(error)
+
+    def _advance(
+        self,
+        action: Action,
+        *,
+        force_keyframe: bool,
+        pace: bool,
+    ) -> None:
+        process = self._require_process()
+        started = self._monotonic()
+        reply = process.act_frame(
+            _native_axis(action.stick[0]),
+            _native_axis(action.stick[1]),
+            action.buttons,
+            action.chunk_len,
+        )
+        frame, game_tick, action_sequence = _native.unpack_frame(reply)
+        if frame.dtype != np.uint8 or frame.shape != SM64_FRAMEBUFFER_SHAPE:
+            raise ObservationDesyncError(
+                "native framebuffer must be exact uint8[360,640,3], got "
+                f"{frame.dtype}[{','.join(str(part) for part in frame.shape)}]"
+            )
+        if game_tick < 0 or action_sequence < 0:
+            raise ObservationDesyncError("native frame counters cannot be negative")
+        previous_tick = self._last_tick
+        if previous_tick is not None and game_tick <= previous_tick:
+            raise ObservationDesyncError("frame game tick did not advance")
+        if (
+            self._last_action_sequence is not None
+            and action_sequence != self._last_action_sequence + 1
+        ):
+            raise ObservationDesyncError(
+                "frame action sequence did not advance by exactly one"
+            )
+
+        t_game_ms = (game_tick * 1_000) // SM64_NATIVE_HZ
+        frame_hi = _owned_read_only(frame)
+        frame_u8 = _act_frame(frame_hi)
+        emit_keyframe = (
+            force_keyframe
+            or self._last_keyframe_ms is None
+            or t_game_ms < self._last_keyframe_ms
+            or t_game_ms - self._last_keyframe_ms >= self._keyframe_interval_ms
+        )
+        observation = Observation(
+            frame_u8=frame_u8,
+            frame_hi_u8=frame_hi if emit_keyframe else None,
+            audio_i16=None,
+            t_game_ms=t_game_ms,
+        )
+        self._observation = observation
+        self._last_tick = game_tick
+        self._last_action_sequence = action_sequence
+        if emit_keyframe:
+            self._last_keyframe_ms = t_game_ms
+
+        if pace:
+            advanced_ticks = (
+                action.chunk_len
+                if previous_tick is None
+                else game_tick - previous_tick
+            )
+            target_seconds = advanced_ticks / (SM64_NATIVE_HZ * self._speed_x)
+            remaining = target_seconds - (self._monotonic() - started)
+            if remaining > 0.0:
+                self._sleep(remaining)
+
+    def _recover_and_abort(self, error: Exception) -> None:
+        failed_generation = self._generation
+        self._crashes += 1
+        process, self._process = self._process, None
+        if process is not None:
+            try:
+                process.close()
+            except Exception:
+                pass
+        self._generation += 1
+        self._observation = None
+        self._baseline = None
+        try:
+            self._start_generation()
+        except Exception as restart_error:
+            raise EpisodeAbortedError(
+                self.instance_id,
+                failed_generation,
+                f"{type(error).__name__}: {error}; restart failed: "
+                f"{type(restart_error).__name__}: {restart_error}",
+            ) from error
+        raise EpisodeAbortedError(
+            self.instance_id,
+            failed_generation,
+            f"{type(error).__name__}: {error}",
+        ) from error
+
+    def reset(self, tier: ResetTier | str, slot: str | None = None) -> None:
+        requested = tier.value if isinstance(tier, ResetTier) else tier
+        if requested != ResetTier.A.value:
+            raise UnsupportedResetError("SM64 supports Tier A resets only")
+        if slot is not None and not isinstance(slot, str):
+            raise TypeError("save-state slot must be a string or None")
+        with self._lock:
+            process = self._require_process()
+            if slot is None:
+                payload = self._baseline
+            else:
+                payload = self._save_states.get(slot)
+                if payload is None:
+                    raise InvalidSaveSlotError(f"unknown SM64 save-state slot {slot!r}")
+            if payload is None:
+                raise DeviceNotStartedError("SM64 reset baseline is unavailable")
+            try:
+                receipt = process.load_blob(payload)
+                if not isinstance(receipt, dict) or receipt.get("type") != "obs":
+                    raise RuntimeError("native LOADB returned an invalid receipt")
+                self._last_tick = None
+                self._last_keyframe_ms = None
+                self._advance(_NEUTRAL, force_keyframe=True, pace=False)
+            except Exception as error:
+                self._recover_and_abort(error)
+
+    def set_speed(self, speed_x: float) -> None:
+        with self._lock:
+            self._speed_x = _validate_speed(speed_x)
+
+    def save_state(self) -> str:
+        with self._lock:
+            process = self._require_process()
+            try:
+                payload = process.save_blob()
+            except Exception as error:
+                self._recover_and_abort(error)
+            if not isinstance(payload, bytes) or not payload:
+                raise RuntimeError("native SAVEB returned an empty payload")
+            slot = f"sm64-{self.instance_id:02d}-{uuid4().hex}"
+            self._save_states[slot] = payload
+            return slot
+
+    def caps(self) -> Mapping[str, object]:
+        return immutable_manifest(
+            adapter="sm64",
+            reset_tier=ResetTier.A.value,
+            offscreen=True,
+            max_instances=SM64_MAX_INSTANCES,
+            frame_u8_shape=SM64_ACT_SHAPE,
+            frame_hi_u8_shape=SM64_FRAMEBUFFER_SHAPE,
+            audio=False,
+            save_states=True,
+            speed_control=True,
+            observation_fields=(
+                "frame_u8",
+                "frame_hi_u8",
+                "audio_i16",
+                "t_game_ms",
+            ),
+        )
+
+
+class Sm64Fleet:
+    """Own and batch a single-host fleet of independent SM64 devices."""
+
+    def __init__(
+        self,
+        runtime_root: str | Path,
+        *,
+        repo_root: str | Path | None = None,
+        instances: int = SM64_MAX_INSTANCES,
+        speed_x: float = 4.0,
+        connect_timeout_seconds: float = 30.0,
+        process_factory: _ProcessFactory | None = None,
+        lease_factory: Callable[[], Any] = _native.new_batch_lease,
+    ) -> None:
+        if isinstance(instances, bool) or not isinstance(instances, int):
+            raise TypeError("instances must be an integer")
+        if not 1 <= instances <= SM64_MAX_INSTANCES:
+            raise ValueError(
+                f"instances must be in [1, {SM64_MAX_INSTANCES}]"
+            )
+        self.runtime_root = Path(runtime_root)
+        self.repo_root = (
+            Path(repo_root)
+            if repo_root is not None
+            else Path(__file__).resolve().parents[4]
+        )
+        self.instances = instances
+        self._speed_x = _validate_speed(speed_x)
+        self._lease_factory = lease_factory
+        self._lease: Any | None = None
+        self._executor: ThreadPoolExecutor | None = None
+        self._devices: tuple[Sm64Device, ...] = ()
+        if process_factory is None:
+            process_factory = _native.NativeSm64ProcessFactory(
+                self.repo_root,
+                connect_timeout_seconds=connect_timeout_seconds,
+                framebuffer_size=(640, 360),
+            )
+        self._process_factory = process_factory
+
+    @property
+    def active(self) -> bool:
+        return self._lease is not None
+
+    @property
+    def devices(self) -> tuple[Sm64Device, ...]:
+        return self._devices
+
+    @property
+    def crash_count(self) -> int:
+        return sum(device.crash_count for device in self._devices)
+
+    def start(self) -> "Sm64Fleet":
+        if self.active:
+            raise RuntimeError("SM64 fleet is already started")
+        self.runtime_root.mkdir(parents=True, exist_ok=True)
+        lease = self._lease_factory()
+        executor = ThreadPoolExecutor(
+            max_workers=self.instances,
+            thread_name_prefix="sm64-device",
+        )
+        try:
+            lease.acquire()
+            self._lease = lease
+            self._executor = executor
+            self._devices = tuple(
+                Sm64Device(
+                    instance_id,
+                    self.runtime_root,
+                    process_factory=self._process_factory,
+                    speed_x=self._speed_x,
+                )
+                for instance_id in range(self.instances)
+            )
+            futures = tuple(executor.submit(device.start) for device in self._devices)
+            for future in futures:
+                future.result()
+        except Exception:
+            self.close()
+            raise
+        return self
+
+    def close(self) -> None:
+        errors: list[Exception] = []
+        executor, self._executor = self._executor, None
+        if executor is not None:
+            futures = tuple(
+                executor.submit(device.close) for device in self._devices
+            )
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as error:
+                    errors.append(error)
+            executor.shutdown(wait=True, cancel_futures=True)
+        else:
+            for device in self._devices:
+                try:
+                    device.close()
+                except Exception as error:
+                    errors.append(error)
+        self._devices = ()
+        lease, self._lease = self._lease, None
+        if lease is not None:
+            try:
+                lease.close()
+            except Exception as error:
+                errors.append(error)
+        if errors:
+            raise RuntimeError("SM64 fleet cleanup failed") from errors[0]
+
+    def __enter__(self) -> "Sm64Fleet":
+        return self.start()
+
+    def __exit__(
+        self, _type: object, _value: object, _traceback: object
+    ) -> None:
+        self.close()
+
+    def _require_executor(self) -> ThreadPoolExecutor:
+        executor = self._executor
+        if executor is None or not self._devices:
+            raise DeviceNotStartedError("SM64 fleet is not started")
+        return executor
+
+    def observations(self) -> tuple[Observation, ...]:
+        self._require_executor()
+        return tuple(device.read() for device in self._devices)
+
+    def step(self, actions: Sequence[Action]) -> tuple[Observation, ...]:
+        executor = self._require_executor()
+        selected = tuple(actions)
+        if len(selected) != len(self._devices):
+            raise ValueError(
+                f"expected {len(self._devices)} actions, got {len(selected)}"
+            )
+        if any(not isinstance(action, Action) for action in selected):
+            raise TypeError("every fleet action must be the canonical Action")
+        futures = tuple(
+            executor.submit(device.write, action)
+            for device, action in zip(self._devices, selected)
+        )
+        for future in futures:
+            future.result()
+        return self.observations()
+
+    def set_speed(self, speed_x: float) -> None:
+        selected = _validate_speed(speed_x)
+        for device in self._devices:
+            device.set_speed(selected)
+        self._speed_x = selected
+
+    def save_states(self) -> tuple[str, ...]:
+        executor = self._require_executor()
+        futures = tuple(executor.submit(device.save_state) for device in self._devices)
+        return tuple(future.result() for future in futures)
+
+    def restore_states(self, slots: Sequence[str]) -> tuple[Observation, ...]:
+        executor = self._require_executor()
+        selected = tuple(slots)
+        if len(selected) != len(self._devices):
+            raise ValueError(
+                f"expected {len(self._devices)} save slots, got {len(selected)}"
+            )
+        futures = tuple(
+            executor.submit(device.reset, ResetTier.A, slot)
+            for device, slot in zip(self._devices, selected)
+        )
+        for future in futures:
+            future.result()
+        return self.observations()
+
+
+__all__ = [
+    "SM64_ACT_SHAPE",
+    "SM64_FRAMEBUFFER_SHAPE",
+    "SM64_MAX_INSTANCES",
+    "SM64_NATIVE_HZ",
+    "Sm64Device",
+    "Sm64Fleet",
+]

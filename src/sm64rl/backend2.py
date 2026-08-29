@@ -23,6 +23,9 @@ from typing import Any
 from sm64rl.artifacts import TELEMETRY_WIRE_TELEMV1, TELEMV1_BYTES
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_FRAMEBUFFER_SIZE = (320, 240)
+MIN_FRAMEBUFFER_SIZE = (64, 48)
+MAX_FRAMEBUFFER_SIZE = (640, 360)
 
 
 class Sm64BridgeError(RuntimeError):
@@ -224,6 +227,7 @@ class Sm64Process:
         environment_seed: int | None = None,
         telemetry: bool = False,
         launcher: Path | None = None,
+        framebuffer_size: tuple[int, int] = DEFAULT_FRAMEBUFFER_SIZE,
     ) -> None:
         self.instance_dir = Path(instance_dir)
         self.executable = Path(executable) if executable else default_executable(headless=headless)
@@ -240,6 +244,22 @@ class Sm64Process:
         self.allowed_commands = allowed_commands
         self.strict_pixels = strict_pixels
         self.pixels = bool(pixels or strict_pixels)
+        if not isinstance(framebuffer_size, tuple) or len(framebuffer_size) != 2:
+            raise TypeError("framebuffer_size must be an exact (width, height) tuple")
+        width, height = framebuffer_size
+        if type(width) is not int or type(height) is not int:
+            raise TypeError("framebuffer_size width and height must be exact integers")
+        min_width, min_height = MIN_FRAMEBUFFER_SIZE
+        if width < min_width or height < min_height:
+            raise ValueError(
+                "framebuffer_size is below the native 64x48 capture minimum"
+            )
+        max_width, max_height = MAX_FRAMEBUFFER_SIZE
+        if width > max_width or height > max_height:
+            raise ValueError(
+                "framebuffer_size exceeds the native 640x360 capture limit"
+            )
+        self.framebuffer_size = (width, height)
         if self.pixels and self.headless and not self.visible and not self.fast:
             raise ValueError(
                 "hidden pixel sessions cannot use compositor vsync; "
@@ -307,8 +327,9 @@ class Sm64Process:
         if self.pixels:
             # Do not inherit a developer's ambient window override.  Native
             # pixel capture, bridge limits, timing, and checkpoint evidence all
-            # assume the same explicit 320x240 render surface.
-            env["SM64_RL_WINDOW"] = "320x240"
+            # use this explicit validated render surface.
+            width, height = self.framebuffer_size
+            env["SM64_RL_WINDOW"] = f"{width}x{height}"
         return env
 
     def _configure_bridge_hello(self, hello: dict[str, Any]) -> None:
