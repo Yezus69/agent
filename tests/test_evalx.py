@@ -142,6 +142,7 @@ def test_dashboard_is_readable_self_contained_and_escapes_ledger_text(
 
     assert dashboard.startswith("<!doctype html>")
     assert "Stars reached" in dashboard
+    assert "Actor entropy" in dashboard
     assert "Goal families" in dashboard
     assert "Alarm feed" in dashboard
     assert "Ledger digest" in dashboard

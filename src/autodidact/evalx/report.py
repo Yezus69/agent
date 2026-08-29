@@ -124,6 +124,8 @@ def render_dashboard(
                 f"<strong>{latest.act_latency_p99_ms:.1f} ms</strong></div>",
                 '<div class="card"><span>Place coverage</span>'
                 f"<strong>{latest.place_graph_coverage:.1%}</strong></div>",
+                '<div class="card"><span>Actor entropy</span>'
+                f"<strong>{latest.actor_entropy:.3f}</strong></div>",
                 '<div class="card"><span>Critical alarms</span>'
                 f"<strong>{latest.unresolved_critical_alarms}</strong></div>",
             )
@@ -157,7 +159,7 @@ def render_dashboard(
         goal_rows = '<tr><td colspan="4" class="empty">No goal attempts</td></tr>'
 
     alarm_rows = "".join(
-        '<li class="alarm critical">'
+        f'<li class="alarm{" critical" if alarm.severity.casefold() == "critical" else ""}">'
         f"<strong>{html.escape(alarm.tripwire)}</strong> "
         f"<span>{html.escape(alarm.severity)}</span>"
         f"<p>{html.escape(alarm.detail)}</p>"
