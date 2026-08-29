@@ -1,0 +1,9 @@
+Read the requested heads-up-display fields from the supplied pixel evidence. Report only values that are visibly supported. Preserve uncertainty when a glyph is occluded, blurred, between animation frames, or otherwise ambiguous.
+
+Requested fields:
+${requested_fields}
+
+Frame evidence and timing:
+${frame_context}
+
+Return exactly one JSON object with keys "readings", "evidence", and "uncertain". Each reading must cite the frame or time that supports it. Emit no prose outside the JSON object.

@@ -36,3 +36,15 @@ substrate:
       batch_size: 64
       precision: float16
       local_files_only: true
+
+culture:
+  vlm:
+    backend: llama_cpp_openai_v1
+    model_id: ggml-org/gemma-4-26b-a4b-it-GGUF
+    revision: bb4531cda34d1ea09d9814959ed4d5833cf2a4c8
+    model_file: gemma-4-26B-A4B-it-Q4_0.gguf
+    projector_file: mmproj-gemma-4-26B-A4B-it-Q8_0.gguf
+    local_files_only: true
+    base_url: http://127.0.0.1:8090
+    request_timeout_seconds: 120
+    max_attempts: 3

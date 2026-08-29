@@ -150,6 +150,12 @@ python scripts/core/tests/run_all.py
 
 ## Current status and next bar
 
+The AUTODIDACT v3 migration now has implementations for every Wave 1 package
+(WP-00 through WP-07): contracts, device, perception, replay, culture, memory,
+guards, and evaluation scaffolding. The CPU/stub suites are the default CI
+gate; native, CUDA, and live-VLM capability tests remain explicit opt-ins.
+WP-08 (world model) and WP-10 (judge stack) are the next unblocked packages.
+
 The Python stack learns in the synthetic proof world, the portability suites
 verify that training signals do not change when coordinate telemetry lies, and
 the patched native transport has been exercised on Windows and Apple Silicon.

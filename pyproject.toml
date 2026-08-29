@@ -32,6 +32,11 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "autodidact.contracts" = ["schemas/*.json"]
+"autodidact.culture" = [
+    "prompts/capability/*.txt",
+    "prompts/generic/*.txt",
+    "prompts/sm64/*.txt",
+]
 
 [tool.setuptools.data-files]
 "configs" = ["configs/acceptance.yaml", "configs/models.yaml"]
