@@ -279,6 +279,18 @@ def test_native_device_sm64_acceptance(tmp_path: Path) -> None:
             and item.frame_hi_u8.shape == (360, 640, 3)
             for item in observations
         )
+        # A fresh port boot begins with legitimate black frames. Advance the
+        # title sequence until the captured framebuffer contains rendered
+        # content, proving this is not a shape-correct synthetic placeholder.
+        for _ in range(10):
+            if any(
+                item.frame_hi_u8 is not None and np.ptp(item.frame_hi_u8) > 1
+                for item in observations
+            ):
+                break
+            observations = fleet.step(
+                tuple(_neutral(chunk_len=3) for _ in range(instances))
+            )
         assert any(
             item.frame_hi_u8 is not None and np.ptp(item.frame_hi_u8) > 1
             for item in observations
