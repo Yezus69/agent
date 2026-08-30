@@ -308,11 +308,17 @@ The failed certification chain (fixture → anchor → hand-reached course entry
 had inverted the project: it required someone — agent, human, or VLM — to
 *deliver* game states before any learning had produced them. Invariant **I7**
 now bans that. Concretely: (1) Session C proceeds **now, with no
-preconditions**. (2) Training starts **intrinsic-first** (registry channel:
-bounded, decaying world-model disagreement) from power-on, entering the game
-via the declarative boot record proven on this box (power-on → in-game in 42 s
-simulated, deterministic — this also closes the Menu Pilot file-selection red:
-the VLM exhausted 180 s at the same screen the record clears in 8). (3) The
+preconditions**. (2) Training starts from power-on with **intrinsic and
+seeding concurrent from minute one** — I7 bans *gating on* delivered states,
+never guidance: S1 seed instances (VLM play, provenance-tagged), S2
+hint-biased exploration, and the bounded decaying intrinsic channel run in
+parallel, with verified seed successes feeding self-imitation immediately.
+Priors exist to make exploration fast; slow discovery is a defect, not a
+virtue — **castle entry not achieved within the first 4 h of wall clock is a
+tripwire alarm** (diagnose seeding; do not wait it out). Boot is via the
+declarative record proven on this box (power-on → in-game in 42 s simulated,
+deterministic — this also closes the Menu Pilot file-selection red: the VLM
+exhausted 180 s at the same screen the record clears in 8). (3) The
 first time the scene gate passes for a course, the runtime auto-mints that
 anchor and logs it — anchors are a *product* of exploration. (4) The fixture's
 course-entry and babble-pair frames are then captured from those agent-reached
@@ -375,8 +381,9 @@ never trust bare `cuda:0`; select devices by name.
   intrinsic-first reward, boot via the declarative record, frontier archive
   fed only by agent-reached states with auto-anchor minting on firsts. Ends
   with **M0.5** — the agent training from power-on with zero hand-delivered
-  states; culture services attach progressively as exploration surfaces new
-  screens.
+  states; seed instances and hint bias live from minute one (priors are for
+  speed — see the castle-entry tripwire in §7.1); further culture services
+  attach as exploration surfaces new screens.
 - **Session D — M1.** The ≤72 h first-star training run, watched via the
   evalx dashboard and tripwires.
 
