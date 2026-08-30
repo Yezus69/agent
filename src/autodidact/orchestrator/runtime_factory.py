@@ -1,0 +1,3615 @@
+"""Concrete Session-C runtime wiring for the accepted AUTODIDACT components.
+
+This module is deliberately boring about authority: construction is cheap and
+side-effect free, while :meth:`IntegratedRuntime.start` owns every native or
+model process it starts and records each cleanup boundary immediately.  The
+runtime never synthesizes rewards, verdicts, anchors, evaluation successes, or
+flow counters.  All five smoke counters advance only at their real durable or
+optimizer boundaries.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import copy
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from threading import Condition, Event, RLock, Thread, current_thread
+import time
+from typing import Any
+from uuid import uuid4
+
+import numpy as np
+import torch
+
+from autodidact.actor import (
+    ACTION_CHUNK_LEN,
+    EGOCENTRIC_PARAMS_DIM,
+    PActPipeline,
+    PActRequest,
+    PActService,
+    PActTrace,
+    SKILL_EMBEDDING_DIM,
+    STYLE_DIM,
+    TEXT_EMBEDDING_DIM,
+    WorldModelActStepper,
+    build_actor,
+    build_critic,
+    build_imagination_trainer,
+    load_actor_config,
+)
+from autodidact.actor.imitation import VerifiedSelfImitationBatch
+from autodidact.contracts import (
+    Action,
+    EpisodeMeta,
+    GoalContext,
+    GoalPredicate,
+    GoalSpec,
+    GoalVerification,
+    Observation,
+    PlaceNode,
+    Verdict,
+    VerdictEvidence,
+)
+from autodidact.culture import (
+    ContinuousDirector,
+    CultureClient,
+    CultureInputError,
+    CultureTransportError,
+    FrozenHashTextEncoder,
+    LearnableDisagreementIntrinsic,
+    LlamaCppLaunchOptions,
+    LocalLlamaCppServer,
+    NoveltyBudgetScope,
+    OwnedPixelFrame,
+    Sm64BootTerminalVerifier,
+    build_sm64_seed_player,
+    load_culture_model_spec,
+    resolve_local_llama_cpp_artifacts,
+)
+from autodidact.culture.reward_registry import CheckerSource, RewardRegistry
+from autodidact.culture.scene_gate import SceneGateResult, verify_in_course_scene
+from autodidact.culture.judges import PixelClip, VLMClipJudge
+from autodidact.device import EpisodeAbortedError
+from autodidact.device.sm64 import SM64_NATIVE_HZ, Sm64Device, Sm64Fleet
+from autodidact.evalx import EvaluationStore
+from autodidact.memory import AuditRecord, ConfigHashRecord, EvidenceRef, Ledger
+from autodidact.orchestrator.boot import BootRecordReplayer
+from autodidact.selfplay import (
+    EarnedState,
+    FrontierArchive,
+    HintBiasMixer,
+    ReachabilityLineage,
+    S1SeedRunner,
+    SeedSessionResult,
+    TierAAnchorReference,
+)
+from autodidact.substrate import (
+    AsyncSemanticStamper,
+    FrameStack,
+    ReplayFeatureStamper,
+    SemanticEncoder,
+    build_act_encoder,
+    build_audio_encoder,
+)
+from autodidact.worldmodel import (
+    ReplaySequenceLoader,
+    WorldModel,
+    WorldModelTrainer,
+    load_world_model_config,
+    select_cuda_device_by_name,
+)
+from autodidact.worldmodel.replay import ReplayStore
+
+from .anchors import RuntimeAnchorCoordinator
+from .actor_success import (
+    ActorSuccessAdmissionService,
+    SelfImitationDelivery,
+    actor_success_batch_idempotency_key,
+)
+from .config import RuntimeConfig
+from .day_cycle import DayCycleError
+from .day_cycle_jobs import (
+    ProductionDayCycleJobs,
+    RuntimeDayCycleCapabilityError,
+    RuntimeDayCycleIntegrityError,
+)
+from .discovery_diagnostic import (
+    DiscoveryStallDiagnosticAction,
+    snapshot_discovery_runtime_health,
+)
+from .director_cadence import DirectorCadenceMonitor
+from .durable_day_cycle import (
+    DurableDayCycleError,
+    DurableDayCycleIntegrityError,
+    DurableDayCycleScheduler,
+)
+from .hint_bias import S2HintBiasService
+from .hud_measurement import RuntimeHudMeasurementService
+from .lifecycle import CancellationToken, RuntimeCounters
+from .live_day_cycle import (
+    DurableEvidenceAuditor,
+    DurableOutcomeScanner,
+    DurableRMLabelRefresher,
+    DurableRMLabelStore,
+    FrozenGoalEmbeddingProvider,
+    IntrinsicReplayReference,
+    ReplayVerdictDurationProvider,
+    Sm64KnownCourseResolver,
+    VLMReplayOutcomeRejudge,
+)
+from .live_s3 import LiveS3CurriculumCoordinator
+from .native_sm64_evaluation import (
+    LedgerCriticalAlarmCounter,
+    LivePActSnapshotProvider,
+    NativeSm64EvaluationBounds,
+    NativeSm64EvaluationGoal,
+    NativeSm64FrozenPolicyEvaluator,
+    NativeSm64ObservationTrackerFactory,
+    SM64_HUD_STAR_DELTA_EVALUATION_CHECKER_ID,
+    Sm64HudOcrVlmEvaluationJudge,
+)
+from .p_learn import (
+    InferenceWeightSnapshot,
+    PLearnBatchContext,
+    PLearnIntrinsicEvidence,
+    PLearnSelfImitationDeferredError,
+    PLearnSelfImitationTimeoutError,
+    PLearnService,
+    PLearnState,
+)
+from .replay_collector import EpisodeEndReason, ReplayCollector
+from .replay_retention import ReplayRetentionService
+from .runtime_evidence import RuntimeEvidenceStore
+from .seeding import RuntimeSeedLineageScope, RuntimeSeedStartController
+from .speed_transitions import (
+    ActiveSpeedBoundaryError,
+    ActorEpisodeSpeedCoordinator,
+    ActorEpisodeSpeedLease,
+    SeedSessionSpeedCoordinator,
+    SeedSessionSpeedLease,
+    SpeedTransitionError,
+    SpeedTransitionSnapshot,
+)
+from .supervision import RestartPolicy, RestartSupervisor
+from .tripwire_lifetime import DurableTripwireLifetime
+from .tripwire_store import SQLiteTripwireStateStore
+from .tripwire_telemetry import RollingTripwireTelemetry
+from .tripwires import (
+    TripwireAction,
+    TripwireController,
+    TripwireDecision,
+    TripwireState,
+)
+
+
+_MODEL_CONFIG = Path(__file__).resolve().parents[3] / "configs" / "models.yaml"
+_DIRECTOR_OWNER = "sm64-runtime-primary-frame"
+_FIRST_COURSE_MILESTONE = "first_course"
+_FIRST_COURSE_NODE_PREFIX = "sm64.first_course."
+_FIRST_COURSE_NAME = "First agent-reached playable course"
+_AGENT_AREA_NODE_PREFIX = "sm64.agent_area."
+_AGENT_AREA_NAME = "Agent-reached playable area"
+_AGENT_ANCHOR_SOURCES = frozenset({"actor", "director_seed", "hint_biased"})
+_AGENT_AREA_LOOP_CLOSURE_COSINE = 0.94
+_EVIDENCE_INTERVAL_SECONDS = 10.0
+_DAY_TICK_MAX_SECONDS = 30.0
+_SCENE_GATE_INTERVAL_SECONDS = 12.0
+_SEED_SCENE_GATE_INTERVAL_SECONDS = 12.0
+_SEED_INSTANCE_COUNT = 2
+
+
+class RuntimeIntegrationError(RuntimeError):
+    """A required live component failed outside a recoverable policy boundary."""
+
+
+class RuntimeShutdownError(RuntimeIntegrationError):
+    def __init__(self, errors: tuple[tuple[str, BaseException], ...]) -> None:
+        self.errors = errors
+        super().__init__(
+            "runtime cleanup failed for: " + ", ".join(name for name, _ in errors)
+        )
+
+
+class _SeedCancelled(RuntimeError):
+    pass
+
+
+def _terminal_day_cycle_error(error: BaseException) -> bool:
+    if isinstance(
+        error,
+        (
+            DurableDayCycleIntegrityError,
+            RuntimeDayCycleCapabilityError,
+            RuntimeDayCycleIntegrityError,
+        ),
+    ):
+        return True
+    if isinstance(error, DayCycleError):
+        return any(
+            _terminal_day_cycle_error(failure)
+            for _name, failure in error.failures
+        )
+    return type(error).__name__.endswith("IntegrityError")
+
+
+def _retryable_scene_error(error: BaseException) -> bool:
+    if isinstance(error, CultureInputError):
+        return False
+    if isinstance(error, (CultureTransportError, TimeoutError)):
+        return True
+    return isinstance(error, RuntimeIntegrationError) and str(error) in {
+        "actor scene candidate is stale",
+        "actor scene lease is no longer active",
+        "actor device did not emit a scene keyframe",
+    }
+
+
+def _canonical_bytes(value: object) -> bytes:
+    return json.dumps(
+        value,
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+
+
+def _is_first_course_anchor(entry: EarnedState) -> bool:
+    """Recognize only the exact Tier-A product minted by the live scene gate."""
+
+    reference = entry.return_reference
+    node_id = entry.place_node.node_id
+    if not isinstance(reference, TierAAnchorReference):
+        return False
+    if not node_id.startswith(_FIRST_COURSE_NODE_PREFIX):
+        return False
+    suffix = node_id.removeprefix(_FIRST_COURSE_NODE_PREFIX)
+    return (
+        len(suffix) == 24
+        and all(character in "0123456789abcdef" for character in suffix)
+        and entry.place_node.name == _FIRST_COURSE_NAME
+        and reference.runtime_lineage.episode_meta.source in _AGENT_ANCHOR_SOURCES
+    )
+
+
+def _is_agent_scene_anchor(entry: EarnedState) -> bool:
+    """Recognize every Tier-A area emitted by the live pixel scene gate."""
+
+    if _is_first_course_anchor(entry):
+        return True
+    reference = entry.return_reference
+    node_id = entry.place_node.node_id
+    if not isinstance(reference, TierAAnchorReference):
+        return False
+    if not node_id.startswith(_AGENT_AREA_NODE_PREFIX):
+        return False
+    suffix = node_id.removeprefix(_AGENT_AREA_NODE_PREFIX)
+    return (
+        len(suffix) == 24
+        and all(character in "0123456789abcdef" for character in suffix)
+        and entry.place_node.name == _AGENT_AREA_NAME
+        and reference.runtime_lineage.episode_meta.source in _AGENT_ANCHOR_SOURCES
+    )
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _configuration_sha256(config: RuntimeConfig) -> str:
+    files = {
+        "runtime": config.source_path,
+        "acceptance": config.acceptance_path,
+        "boot": config.boot_record_path,
+        "models": _MODEL_CONFIG,
+    }
+    if config.boot_record.evidence_path is not None:
+        files["boot_evidence"] = config.boot_record.evidence_path
+    payload = {
+        "schema": "autodidact-runtime-configuration-v1",
+        "files": {
+            name: {
+                "path": str(path.resolve()),
+                "sha256": _file_sha256(path.resolve()),
+            }
+            for name, path in sorted(files.items())
+        },
+        "boot_executable_sha256": config.boot_record.executable_sha256,
+    }
+    return hashlib.sha256(_canonical_bytes(payload)).hexdigest()
+
+
+def _standing_goal() -> GoalSpec:
+    return GoalSpec(
+        goal_id="sm64.frontier.first_course.v1",
+        text=(
+            "Explore from the visible castle grounds, enter the castle, and "
+            "discover a first playable course."
+        ),
+        predicate=GoalPredicate(
+            checker_id="sm64/in_course_scene_gate@v1",
+            params={"required_votes": 2, "samples": 3},
+        ),
+        difficulty_est=0.5,
+        proposer="director",
+        context=GoalContext(place_node="sm64.castle_grounds", save_slot=None),
+        verify=GoalVerification(
+            clip_pre_s=3.0,
+            clip_post_s=5.0,
+            vlm_spotcheck_p=1.0,
+        ),
+    )
+
+
+def _native_star_evaluation_goal() -> GoalSpec:
+    return GoalSpec(
+        goal_id="sm64.eval.collect_one_star.v1",
+        text="Collect one visible SM64 star from the certified boot state.",
+        predicate=GoalPredicate(
+            checker_id=SM64_HUD_STAR_DELTA_EVALUATION_CHECKER_ID,
+            params={"minimum_delta": 1},
+        ),
+        difficulty_est=1.0,
+        proposer="auditor",
+        context=GoalContext(place_node="sm64.castle_grounds", save_slot=None),
+        verify=GoalVerification(
+            clip_pre_s=3.0,
+            clip_post_s=5.0,
+            vlm_spotcheck_p=1.0,
+        ),
+    )
+
+
+def _director_compatible_goal_token(text: str) -> np.ndarray:
+    """Encode a frozen-eval goal with the exact live Director token authority."""
+
+    skill = FrozenHashTextEncoder(
+        SKILL_EMBEDDING_DIM,
+        namespace="autodidact-director-skill-v1",
+    ).encode(text)
+    text_embedding = FrozenHashTextEncoder(
+        TEXT_EMBEDDING_DIM,
+        namespace="autodidact-director-text-v1",
+    ).encode(text)
+    return (
+        torch.cat(
+            (
+                skill,
+                torch.zeros(EGOCENTRIC_PARAMS_DIM, dtype=torch.float32),
+                torch.zeros(STYLE_DIM, dtype=torch.float32),
+                text_embedding,
+            )
+        )
+        .numpy()
+        .astype(np.float32, copy=False)
+    )
+
+
+class _StandingGoalTokenProvider:
+    """Bind Director state/style modulation to one durable GoalSpec text."""
+
+    def __init__(self, text: str) -> None:
+        self._skill = FrozenHashTextEncoder(
+            SKILL_EMBEDDING_DIM,
+            namespace="autodidact-director-skill-v1",
+        ).encode(text)
+        self._text = FrozenHashTextEncoder(
+            TEXT_EMBEDDING_DIM,
+            namespace="autodidact-director-text-v1",
+        ).encode(text)
+
+    def tensor(self, director: ContinuousDirector) -> torch.Tensor:
+        if not isinstance(director, ContinuousDirector):
+            raise TypeError("director must be ContinuousDirector")
+        modulation = director.latest().goal_token
+        value = torch.cat(
+            (
+                self._skill,
+                modulation.egocentric_params,
+                modulation.style,
+                self._text,
+            )
+        )
+        if value.shape != (344,) or value.dtype != torch.float32:
+            raise RuntimeIntegrationError("standing goal token has invalid shape")
+        return value
+
+
+def _write_new_content_addressed(
+    root: Path,
+    *,
+    payload: bytes,
+    suffix: str,
+) -> tuple[Path, str]:
+    digest = hashlib.sha256(payload).hexdigest()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{digest}{suffix}"
+    if path.exists():
+        if _file_sha256(path) != digest:
+            raise RuntimeIntegrationError(
+                f"content-addressed evidence changed at {path}"
+            )
+        return path, digest
+    temporary = root / f".{digest}.{uuid4().hex}.partial"
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if _file_sha256(path) != digest:
+                raise RuntimeIntegrationError(
+                    f"content-addressed evidence collision at {path}"
+                )
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+    return path, digest
+
+
+def _deliver_verified_self_imitation(
+    learner: PLearnService,
+    batch: VerifiedSelfImitationBatch,
+    *,
+    timeout_seconds: float,
+) -> SelfImitationDelivery:
+    """Apply one sealed batch or leave its durable outbox row pending."""
+
+    try:
+        learner.submit_self_imitation(
+            batch,
+            idempotency_key=actor_success_batch_idempotency_key(batch),
+            timeout=timeout_seconds,
+        )
+    except (
+        PLearnSelfImitationDeferredError,
+        PLearnSelfImitationTimeoutError,
+    ):
+        # The FULL/WAL row remains pending.  A collapse halt is an expected
+        # safety disposition, and a keyed timeout has no ambiguous duplicate
+        # side effect when the outbox retries.
+        return SelfImitationDelivery.DEFERRED
+    return SelfImitationDelivery.APPLIED
+
+
+class _FailureBus:
+    def __init__(self, cancellation: CancellationToken) -> None:
+        self._cancellation = cancellation
+        self._lock = RLock()
+        self._failure: BaseException | None = None
+
+    def fail(self, error: BaseException) -> None:
+        with self._lock:
+            if self._failure is None:
+                self._failure = error
+        self._cancellation.cancel()
+
+    @property
+    def failure(self) -> BaseException | None:
+        with self._lock:
+            return self._failure
+
+    def raise_if_failed(self) -> None:
+        failure = self.failure
+        if failure is not None:
+            raise RuntimeIntegrationError(failure) from failure
+
+
+class _LedgerCounter:
+    def __init__(self, ledger: Ledger, counters: RuntimeCounters) -> None:
+        self._ledger = ledger
+        self._counters = counters
+        self._lock = RLock()
+        self._seen = ledger.verify_integrity().record_count
+
+    def synchronize(self) -> int:
+        with self._lock:
+            count = self._ledger.verify_integrity().record_count
+            if count < self._seen:
+                raise RuntimeIntegrationError("append-only ledger count regressed")
+            delta = count - self._seen
+            if delta:
+                self._counters.increment("ledger_events", delta)
+                self._seen = count
+            return delta
+
+
+class _LatestFrameHub:
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._sequence = 0
+        self._frame: np.ndarray | None = None
+
+    def update(self, observation: Observation) -> None:
+        if type(observation) is not Observation:
+            raise TypeError("frame hub accepts canonical Observation values")
+        frame = np.array(observation.frame_u8, dtype=np.uint8, order="C", copy=True)
+        frame.setflags(write=False)
+        with self._lock:
+            self._sequence += 1
+            self._frame = frame
+
+    def latest(self) -> OwnedPixelFrame | None:
+        with self._lock:
+            if self._frame is None:
+                return None
+            return OwnedPixelFrame(
+                owner_id=_DIRECTOR_OWNER,
+                sequence=self._sequence,
+                frame_u8=self._frame,
+            )
+
+
+class _DirectorControl:
+    def __init__(
+        self,
+        director: ContinuousDirector,
+        cadence: DirectorCadenceMonitor,
+    ) -> None:
+        self._director = director
+        self._cadence = cadence
+        self._lock = RLock()
+        self._scheduler_paused = False
+        self._safety_paused_families: set[str] = set()
+
+    def pause(self) -> None:
+        with self._lock:
+            if self._scheduler_paused:
+                return
+            if not self._safety_paused_families:
+                self._cadence.set_expected_running(False)
+                self._director.stop(timeout_seconds=3.0)
+            self._scheduler_paused = True
+
+    def resume(self) -> None:
+        with self._lock:
+            if not self._scheduler_paused:
+                return
+            if not self._safety_paused_families:
+                self._director.start()
+                self._cadence.set_expected_running(True)
+            self._scheduler_paused = False
+
+    def pause_goal_family(self, family: str) -> None:
+        if not isinstance(family, str) or not family or family != family.strip():
+            raise ValueError("goal family must be a nonblank trimmed string")
+        with self._lock:
+            if family in self._safety_paused_families:
+                return
+            was_running = (
+                not self._scheduler_paused and not self._safety_paused_families
+            )
+            if was_running:
+                self._cadence.set_expected_running(False)
+                self._director.stop(timeout_seconds=3.0)
+            self._safety_paused_families.add(family)
+
+
+class _CultureServerSupervisorService:
+    """Restart the one owned Culture process without stopping the actor path."""
+
+    def __init__(
+        self,
+        server: LocalLlamaCppServer,
+        *,
+        supervisor: RestartSupervisor,
+        cancellation: CancellationToken,
+        failure_bus: _FailureBus,
+        ledger_counter: _LedgerCounter,
+    ) -> None:
+        self._server = server
+        self._supervisor = supervisor
+        self._cancellation = cancellation
+        self._failure_bus = failure_bus
+        self._ledger_counter = ledger_counter
+        self._stop = Event()
+        self._thread: Thread | None = None
+
+    @property
+    def active(self) -> bool:
+        thread = self._thread
+        return thread is not None and thread.is_alive() and not self._stop.is_set()
+
+    def start(self) -> None:
+        self._thread = Thread(
+            target=self._run,
+            name="autodidact-culture-supervisor",
+            daemon=False,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        current_error: Exception | None = None
+        try:
+            while not self._stop.is_set() and not self._cancellation.cancelled:
+                if self._server.running:
+                    current_error = None
+                    self._stop.wait(1.0)
+                    continue
+                current_error = current_error or RuntimeIntegrationError(
+                    "owned Culture process exited unexpectedly"
+                )
+                outcome = self._supervisor.handle_failure(
+                    current_error,
+                    self._restart,
+                )
+                self._ledger_counter.synchronize()
+                if outcome.cancelled:
+                    return
+                if outcome.restart_error is None:
+                    self._supervisor.record_success()
+                    current_error = None
+                else:
+                    current_error = outcome.restart_error
+        except BaseException as error:
+            if not self._cancellation.cancelled:
+                self._failure_bus.fail(error)
+
+    def _restart(self) -> None:
+        self._server.stop()
+        self._server.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not current_thread():
+            thread.join(30.0)
+            if thread.is_alive():
+                raise TimeoutError("Culture supervisor did not stop")
+
+
+@dataclass(frozen=True, slots=True)
+class _ActorSceneCandidate:
+    env_id: str
+    device: Sm64Device
+    observation: Observation
+    episode_meta: EpisodeMeta
+
+
+@dataclass(frozen=True, slots=True)
+class _ActorSceneLease:
+    env_id: str
+    device: Sm64Device
+    observation: Observation
+    episode_meta: EpisodeMeta
+    _owner: object
+
+
+class _ActorCollection:
+    def __init__(
+        self,
+        *,
+        devices: tuple[Sm64Device, ...],
+        pipeline: PActPipeline,
+        pact: PActService,
+        collector: ReplayCollector,
+        archive: FrontierArchive,
+        lineage_scope: RuntimeSeedLineageScope,
+        starts: RuntimeSeedStartController,
+        hints: S2HintBiasService,
+        hint_mixer: HintBiasMixer,
+        director: ContinuousDirector,
+        frame_hub: _LatestFrameHub,
+        counters: RuntimeCounters,
+        failure_bus: _FailureBus,
+        cancellation: CancellationToken,
+        ledger: Ledger,
+        restart_policy: RestartPolicy,
+        session_id: str,
+        run_id: str,
+        config_hash: str,
+        speed_x: float,
+        goal_id: str,
+        goal: GoalSpec,
+        goal_tokens: _StandingGoalTokenProvider,
+    ) -> None:
+        self.devices = devices
+        self.pipeline = pipeline
+        self.pact = pact
+        self.collector = collector
+        self.archive = archive
+        self.lineage_scope = lineage_scope
+        self.starts = starts
+        self.hints = hints
+        self.hint_mixer = hint_mixer
+        self.director = director
+        self.frame_hub = frame_hub
+        self.counters = counters
+        self.failure_bus = failure_bus
+        self.cancellation = cancellation
+        self.ledger = ledger
+        self.restart_policy = restart_policy
+        self.session_id = session_id
+        self.run_id = run_id
+        self.config_hash = config_hash
+        if any(device.speed_x != float(speed_x) for device in devices):
+            raise RuntimeIntegrationError(
+                "actor device speed does not match configured initial speed"
+            )
+        self._speed_transitions = ActorEpisodeSpeedCoordinator(tuple(devices))
+        self.goal_id = goal_id
+        self.goal = goal
+        self.goal_tokens = goal_tokens
+        self._thread: Thread | None = None
+        self._stop = Event()
+        self._lock = RLock()
+        self._condition = Condition(self._lock)
+        self._scene_owner = object()
+        self._next_evaluation_index = 0
+        self._observations: dict[str, Observation] = {}
+        self._stacks: dict[str, FrameStack] = {}
+        self._episode_meta: dict[str, EpisodeMeta] = {}
+        self._speed_leases: dict[str, ActorEpisodeSpeedLease] = {}
+        self._lineage_contexts: dict[str, Any] = {}
+        self._devices_by_env: dict[str, Sm64Device] = {}
+        self._is_first: dict[str, bool] = {}
+        self._paused_envs: set[str] = set()
+        self._inflight_envs: set[str] = set()
+        self._evaluation_envs: set[str] = set()
+        self._rotation_futures: dict[str, Any] = {}
+        self._active_envs: list[str] = []
+        self._latencies: deque[float] = deque(maxlen=4096)
+        self._restart_supervisors = {
+            f"actor-env-{device.instance_id:02d}": RestartSupervisor(
+                f"sm64-actor-{device.instance_id:02d}",
+                incident_namespace=(
+                    f"{self.session_id}:sm64-actor-{device.instance_id:02d}"
+                ),
+                ledger=self.ledger,
+                policy=self.restart_policy,
+                cancellation=self.cancellation,
+            )
+            for device in devices
+        }
+
+    def start(self) -> None:
+        if not self.devices:
+            raise RuntimeIntegrationError("at least one actor device is required")
+        try:
+            for device in self.devices:
+                env_id = f"actor-env-{device.instance_id:02d}"
+                self._active_envs.append(env_id)
+                self._devices_by_env[env_id] = device
+                self._begin_power_on_episode(env_id, device)
+            self.frame_hub.update(self._observations[self._active_envs[0]])
+            self._thread = Thread(
+                target=self._run,
+                name="autodidact-actor-collection",
+                daemon=False,
+            )
+            self._thread.start()
+        except BaseException:
+            self.stop()
+            raise
+
+    def _new_episode_meta(self, device: Sm64Device) -> EpisodeMeta:
+        return self.hint_mixer.prepare_episode_meta(
+            episode_id=f"actor-{uuid4().hex}",
+            config_hash=f"sha256:{self.config_hash}",
+            adapter="sm64",
+            speed_x=self._speed_transitions.applied_speed_x(device),
+            save_slot_origin=None,
+        )
+
+    def _begin_power_on_episode(self, env_id: str, device: Sm64Device) -> None:
+        meta = self._new_episode_meta(device)
+        speed_lease = self._speed_transitions.begin_episode(device, meta)
+        context: Any | None = None
+        try:
+            lineage = self.archive.begin_power_on_episode(meta, run_id=self.run_id)
+            context = self.lineage_scope.activate(lineage, device)
+            context.__enter__()
+            self.collector.begin_episode(env_id, meta, self.goal_id)
+            self.pipeline.reset(env_id)
+            observation = device.read()
+            stack = FrameStack()
+            stack.push(observation)
+            self.hints.begin_episode(env_id, meta.episode_id)
+        except BaseException as primary_error:
+            cleanup_errors: list[BaseException] = []
+            try:
+                self.collector.end_episode(env_id, reason=EpisodeEndReason.ABORTED)
+            except (KeyError, RuntimeError):
+                pass
+            except BaseException as error:
+                cleanup_errors.append(error)
+            if context is not None:
+                try:
+                    context.__exit__(None, None, None)
+                except BaseException as error:
+                    cleanup_errors.append(error)
+            try:
+                self._speed_transitions.end_episode(speed_lease)
+            except BaseException as error:
+                cleanup_errors.append(error)
+            if cleanup_errors:
+                raise RuntimeShutdownError(
+                    tuple(
+                        (f"{env_id}:begin-cleanup", error) for error in cleanup_errors
+                    )
+                ) from primary_error
+            raise
+        assert context is not None
+        with self._condition:
+            self._episode_meta[env_id] = meta
+            self._speed_leases[env_id] = speed_lease
+            self._lineage_contexts[env_id] = context
+            self._observations[env_id] = observation
+            self._stacks[env_id] = stack
+            self._is_first[env_id] = True
+            self._condition.notify_all()
+
+    def _run(self) -> None:
+        executor = ThreadPoolExecutor(
+            max_workers=len(self.devices),
+            thread_name_prefix="sm64-actor-step",
+        )
+        rotation_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="sm64-actor-speed-boundary",
+        )
+        try:
+            while not self._stop.is_set() and not self.cancellation.cancelled:
+                self.hints.raise_if_failed()
+                self._rotate_pending_speed_episodes(rotation_executor)
+                goal = self.goal_tokens.tensor(self.director)
+                requests: list[PActRequest] = []
+                current_observations: dict[str, Observation] = {}
+                with self._condition:
+                    selected_envs = tuple(
+                        env_id
+                        for env_id in self._active_envs
+                        if env_id not in self._paused_envs
+                        and env_id in self._observations
+                    )
+                    if not selected_envs:
+                        self._condition.wait(0.05)
+                        continue
+                    self._inflight_envs.update(selected_envs)
+                    for env_id in selected_envs:
+                        observation = self._observations[env_id]
+                        stack = self._stacks[env_id]
+                        current_observations[env_id] = observation
+                        requests.append(
+                            PActRequest(
+                                env_id=env_id,
+                                frames_u8=torch.from_numpy(stack.frames.copy()),
+                                goal=goal,
+                                audio_i16=(
+                                    None
+                                    if observation.audio_i16 is None
+                                    else torch.from_numpy(
+                                        np.array(observation.audio_i16, copy=True)
+                                    )
+                                ),
+                                is_first=self._is_first[env_id],
+                                deterministic=False,
+                            )
+                        )
+                try:
+                    for env_id in selected_envs:
+                        meta = self._episode_meta[env_id]
+                        self.hints.request(
+                            env_id,
+                            meta.episode_id,
+                            current_observations[env_id],
+                            current_place_node=self.goal.context.place_node,
+                            current_save_slot=self.goal.context.save_slot,
+                        )
+                    self.counters.increment("observations", len(requests))
+                    responses = self.pact.act_many(requests, timeout=30.0)
+                    execution_actions: dict[str, tuple[Action, ...]] = {}
+                    first_traces: dict[str, PActTrace] = {}
+                    for response in responses:
+                        env_id = response.env_id
+                        meta = self._episode_meta[env_id]
+                        decision = self.hints.mix(
+                            env_id,
+                            meta.episode_id,
+                            response.action,
+                            self.hint_mixer,
+                            current_place_node=self.goal.context.place_node,
+                            current_save_slot=self.goal.context.save_slot,
+                            current_t_game_ms=current_observations[env_id].t_game_ms,
+                        )
+                        if decision is not None and decision.used_hint:
+                            actions = self._quantize_hint_actions(decision.actions)
+                            first_traces[env_id] = (
+                                self.pipeline.take_trace_for_external_action(
+                                    env_id,
+                                    actions[0],
+                                )
+                            )
+                        else:
+                            actions = (response.action,)
+                            first_traces[env_id] = self.pipeline.take_trace(env_id)
+                        execution_actions[env_id] = actions
+                    with self._condition:
+                        self._latencies.extend(
+                            response.latency_ms for response in responses
+                        )
+
+                    def advance(env_id: str) -> tuple[str, Observation, FrameStack]:
+                        device = self._devices_by_env[env_id]
+                        current = current_observations[env_id]
+                        stack = self._stacks[env_id]
+                        for index, action in enumerate(execution_actions[env_id]):
+                            if index == 0:
+                                trace = first_traces[env_id]
+                            else:
+                                request = PActRequest(
+                                    env_id=env_id,
+                                    frames_u8=torch.from_numpy(stack.frames.copy()),
+                                    goal=goal,
+                                    audio_i16=(
+                                        None
+                                        if current.audio_i16 is None
+                                        else torch.from_numpy(
+                                            np.array(current.audio_i16, copy=True)
+                                        )
+                                    ),
+                                    is_first=False,
+                                    deterministic=True,
+                                )
+                                self.counters.increment("observations")
+                                trace = self.pipeline.trace_external_action(
+                                    request,
+                                    action,
+                                )
+                            device.write(action)
+                            next_observation = device.read()
+                            self.counters.increment("actions")
+                            self.collector.record_transition(
+                                env_id,
+                                current,
+                                action,
+                                trace,
+                                continue_target=True,
+                            )
+                            current = next_observation
+                            stack.push(current)
+                        return env_id, current, stack
+
+                    futures = {
+                        executor.submit(advance, env_id): env_id
+                        for env_id in selected_envs
+                    }
+                    next_observations: dict[str, Observation] = {}
+                    aborted: dict[str, EpisodeAbortedError] = {}
+                    first_unexpected: BaseException | None = None
+                    for future, submitted_env_id in futures.items():
+                        try:
+                            env_id, next_observation, stack = future.result()
+                        except EpisodeAbortedError as error:
+                            aborted[submitted_env_id] = error
+                        except BaseException as error:
+                            first_unexpected = first_unexpected or error
+                        else:
+                            next_observations[env_id] = next_observation
+                            self._stacks[env_id] = stack
+                    with self._condition:
+                        for env_id, observation in next_observations.items():
+                            self._observations[env_id] = observation
+                            self._is_first[env_id] = False
+                    if first_unexpected is not None:
+                        raise first_unexpected
+                    for env_id, error in aborted.items():
+                        self._recover_aborted_episode(env_id, error)
+                    first_available = next(iter(next_observations.values()), None)
+                    if first_available is not None:
+                        self.frame_hub.update(first_available)
+                finally:
+                    with self._condition:
+                        self._inflight_envs.difference_update(selected_envs)
+                        self._condition.notify_all()
+        except BaseException as error:
+            if not self.cancellation.cancelled:
+                self.failure_bus.fail(error)
+        finally:
+            rotation_executor.shutdown(wait=True, cancel_futures=True)
+            executor.shutdown(wait=True, cancel_futures=True)
+
+    def request_speed(self, speed_x: float) -> None:
+        """Queue a provenance-safe speed change for every actor device."""
+
+        self._speed_transitions.request_speed(speed_x)
+        with self._condition:
+            self._condition.notify_all()
+
+    def speed_transition_snapshot(self) -> SpeedTransitionSnapshot:
+        return self._speed_transitions.snapshot()
+
+    def _rotate_pending_speed_episodes(
+        self,
+        executor: ThreadPoolExecutor,
+    ) -> None:
+        completed: list[tuple[str, Any]] = []
+        with self._condition:
+            for env_id, future in tuple(self._rotation_futures.items()):
+                if future.done():
+                    completed.append((env_id, future))
+                    self._rotation_futures.pop(env_id, None)
+        for _env_id, future in completed:
+            # A failed boundary is terminal and must reach the actor loop's
+            # failure bus. It must never be mistaken for a slow/no-op change.
+            future.result()
+
+        pending = {id(device) for device in self._speed_transitions.pending_devices()}
+        if not pending:
+            return
+        with self._condition:
+            # Rotate one device at a time on a boundary worker. The actor loop
+            # continues batching every unaffected environment during certified
+            # boot replay, avoiding a fleet-wide collection outage.
+            if self._rotation_futures:
+                return
+            env_id = next(
+                (
+                    candidate
+                    for candidate in self._active_envs
+                    if id(self._devices_by_env[candidate]) in pending
+                    and candidate not in self._paused_envs
+                    and candidate not in self._inflight_envs
+                    and candidate in self._episode_meta
+                ),
+                None,
+            )
+            if env_id is None:
+                return
+            self._paused_envs.add(env_id)
+            try:
+                self._rotation_futures[env_id] = executor.submit(
+                    self._rotate_one_speed_episode,
+                    env_id,
+                )
+            except BaseException:
+                self._paused_envs.discard(env_id)
+                self._condition.notify_all()
+                raise
+
+    def _rotate_one_speed_episode(self, env_id: str) -> None:
+        device = self._devices_by_env[env_id]
+        try:
+            self._end_actor_episode(env_id, EpisodeEndReason.STOPPED)
+            self._certified_reboot_and_begin(env_id, device)
+        finally:
+            with self._condition:
+                self._paused_envs.discard(env_id)
+                self._condition.notify_all()
+
+    def _certified_reboot_and_begin(
+        self,
+        env_id: str,
+        device: Sm64Device,
+    ) -> None:
+        # A newer tripwire request can arrive between reboot completion and
+        # episode lease acquisition. Repeat the certified boundary in that
+        # narrow race instead of starting with stale speed provenance.
+        while not self._stop.is_set() and not self.cancellation.cancelled:
+            self._speed_transitions.certified_reboot_boundary(device, self.starts)
+            try:
+                self._begin_power_on_episode(env_id, device)
+            except ActiveSpeedBoundaryError:
+                continue
+            return
+        raise RuntimeIntegrationError("actor reboot was cancelled before restart")
+
+    def _end_actor_episode(
+        self,
+        env_id: str,
+        reason: EpisodeEndReason,
+    ) -> EpisodeMeta | None:
+        errors: list[BaseException] = []
+        meta = self._episode_meta.get(env_id)
+        try:
+            self.collector.end_episode(env_id, reason=reason)
+        except (KeyError, RuntimeError):
+            pass
+        except BaseException as error:
+            errors.append(error)
+        if meta is not None:
+            try:
+                self.hints.end_episode(env_id, meta.episode_id)
+            except (RuntimeError, ValueError):
+                pass
+            except BaseException as error:
+                errors.append(error)
+        context = self._lineage_contexts.get(env_id)
+        if context is not None:
+            try:
+                context.__exit__(None, None, None)
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._lineage_contexts.pop(env_id, None)
+        speed_lease = self._speed_leases.get(env_id)
+        if speed_lease is not None:
+            try:
+                self._speed_transitions.end_episode(speed_lease)
+            except BaseException as error:
+                errors.append(error)
+            else:
+                self._speed_leases.pop(env_id, None)
+        with self._condition:
+            self._episode_meta.pop(env_id, None)
+            self._observations.pop(env_id, None)
+            self._stacks.pop(env_id, None)
+            self._is_first.pop(env_id, None)
+        self.pipeline.reset(env_id)
+        if errors:
+            raise RuntimeShutdownError(
+                tuple((f"{env_id}:episode-boundary", error) for error in errors)
+            )
+        return meta
+
+    def _recover_aborted_episode(
+        self,
+        env_id: str,
+        error: EpisodeAbortedError,
+    ) -> None:
+        """Discard a crashed lineage and re-enter only through certified boot."""
+
+        self._end_actor_episode(env_id, EpisodeEndReason.ABORTED)
+
+        device = self._devices_by_env[env_id]
+        supervisor = self._restart_supervisors[env_id]
+        current_error: Exception = error
+        while not self._stop.is_set() and not self.cancellation.cancelled:
+            outcome = supervisor.handle_failure(
+                current_error,
+                lambda: self._restart_actor_episode(env_id, device),
+            )
+            if outcome.cancelled:
+                return
+            if outcome.restart_error is None:
+                supervisor.record_success()
+                return
+            current_error = outcome.restart_error
+
+    def _restart_actor_episode(self, env_id: str, device: Sm64Device) -> None:
+        self._certified_reboot_and_begin(env_id, device)
+
+    @staticmethod
+    def _quantize_hint_actions(actions: tuple[Action, ...]) -> tuple[Action, ...]:
+        executed: list[Action] = []
+        for action in actions:
+            if type(action) is not Action:
+                raise TypeError("S2 hint produced a noncanonical action")
+            executed.extend(
+                Action(
+                    stick=action.stick,
+                    buttons=action.buttons,
+                    chunk_len=ACTION_CHUNK_LEN,
+                )
+                for _ in range(max(1, math.ceil(action.chunk_len / ACTION_CHUNK_LEN)))
+            )
+        if not executed:
+            raise RuntimeIntegrationError("S2 selected an empty hint macro")
+        return tuple(executed)
+
+    def latency_p99_ms(self) -> float | None:
+        with self._lock:
+            if not self._latencies:
+                return None
+            ordered = sorted(self._latencies)
+        index = max(0, math.ceil(0.99 * len(ordered)) - 1)
+        return float(ordered[index])
+
+    def workers(self) -> tuple[Thread, ...]:
+        thread = self._thread
+        return () if thread is None else (thread,)
+
+    def scene_candidates(self) -> tuple[_ActorSceneCandidate, ...]:
+        with self._condition:
+            return tuple(
+                _ActorSceneCandidate(
+                    env_id=env_id,
+                    device=self._devices_by_env[env_id],
+                    observation=self._observations[env_id],
+                    episode_meta=self._episode_meta[env_id],
+                )
+                for env_id in self._active_envs
+                if env_id in self._observations and env_id not in self._paused_envs
+            )
+
+    @contextmanager
+    def lease_evaluation_device(
+        self,
+        *,
+        timeout_seconds: float = 60.0,
+    ) -> Iterator[Sm64Device]:
+        """Rotate one actor out at a safe boundary for frozen native eval."""
+
+        deadline = time.monotonic() + timeout_seconds
+        with self._condition:
+            available = tuple(
+                env_id
+                for env_id in self._active_envs
+                if env_id in self._episode_meta and env_id not in self._paused_envs
+            )
+            if not available:
+                raise RuntimeIntegrationError("no actor device is available for eval")
+            env_id = available[self._next_evaluation_index % len(available)]
+            self._next_evaluation_index += 1
+            self._paused_envs.add(env_id)
+            try:
+                while env_id in self._inflight_envs:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError(
+                            "actor did not reach an evaluation-safe boundary"
+                        )
+                    if self._stop.is_set() or self.cancellation.cancelled:
+                        raise RuntimeIntegrationError(
+                            "actor evaluation lease was cancelled"
+                        )
+                    self._condition.wait(remaining)
+            except BaseException:
+                self._paused_envs.discard(env_id)
+                self._condition.notify_all()
+                raise
+            self._evaluation_envs.add(env_id)
+        device = self._devices_by_env[env_id]
+        ended = False
+        evaluation_speed_lease: ActorEpisodeSpeedLease | None = None
+        try:
+            ended = True
+            self._end_actor_episode(env_id, EpisodeEndReason.STOPPED)
+            # Evaluation is an explicit immutable-speed boundary and always
+            # starts from declarative certified boot, even without a request.
+            self._speed_transitions.certified_reboot_boundary(device, self.starts)
+            evaluation_meta = EpisodeMeta(
+                episode_id=f"eval-{uuid4().hex}",
+                source="eval",
+                config_hash=f"sha256:{self.config_hash}",
+                adapter="sm64",
+                speed_x=self._speed_transitions.applied_speed_x(device),
+                save_slot_origin=None,
+            )
+            evaluation_speed_lease = self._speed_transitions.begin_episode(
+                device,
+                evaluation_meta,
+            )
+            yield device
+        finally:
+            errors: list[BaseException] = []
+            if evaluation_speed_lease is not None:
+                try:
+                    self._speed_transitions.end_episode(evaluation_speed_lease)
+                except BaseException as error:
+                    errors.append(error)
+            try:
+                if (
+                    ended
+                    and not errors
+                    and not self._stop.is_set()
+                    and not self.cancellation.cancelled
+                ):
+                    self._certified_reboot_and_begin(env_id, device)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                with self._condition:
+                    self._evaluation_envs.discard(env_id)
+                    self._paused_envs.discard(env_id)
+                    self._condition.notify_all()
+            if errors:
+                failure = RuntimeShutdownError(
+                    tuple((f"{env_id}:evaluation-boundary", error) for error in errors)
+                )
+                self.failure_bus.fail(failure)
+                raise failure
+
+    @contextmanager
+    def lease_scene(
+        self,
+        candidate: _ActorSceneCandidate,
+        *,
+        timeout_seconds: float = 30.0,
+    ) -> Iterator[_ActorSceneLease]:
+        if type(candidate) is not _ActorSceneCandidate:
+            raise TypeError("candidate must be issued by actor collection")
+        deadline = time.monotonic() + timeout_seconds
+        env_id = candidate.env_id
+        with self._condition:
+            if (
+                self._devices_by_env.get(env_id) is not candidate.device
+                or self._episode_meta.get(env_id) != candidate.episode_meta
+                or env_id in self._paused_envs
+            ):
+                raise RuntimeIntegrationError("actor scene candidate is stale")
+            self._paused_envs.add(env_id)
+            try:
+                while env_id in self._inflight_envs:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        raise TimeoutError("actor did not reach a scene-safe boundary")
+                    if self._stop.is_set() or self.cancellation.cancelled:
+                        raise RuntimeIntegrationError("actor scene lease was cancelled")
+                    self._condition.wait(remaining)
+                lease = _ActorSceneLease(
+                    env_id=env_id,
+                    device=candidate.device,
+                    observation=self._observations[env_id],
+                    episode_meta=self._episode_meta[env_id],
+                    _owner=self._scene_owner,
+                )
+            except BaseException:
+                self._paused_envs.discard(env_id)
+                self._condition.notify_all()
+                raise
+        try:
+            yield lease
+        finally:
+            with self._condition:
+                self._paused_envs.discard(env_id)
+                self._condition.notify_all()
+
+    def _require_scene_lease(self, lease: _ActorSceneLease) -> str:
+        if type(lease) is not _ActorSceneLease or lease._owner is not self._scene_owner:
+            raise TypeError("scene lease was not issued by this actor collection")
+        with self._condition:
+            if (
+                lease.env_id not in self._paused_envs
+                or lease.env_id in self._inflight_envs
+                or self._devices_by_env.get(lease.env_id) is not lease.device
+                or self._episode_meta.get(lease.env_id) != lease.episode_meta
+            ):
+                raise RuntimeIntegrationError("actor scene lease is no longer active")
+        return lease.env_id
+
+    def _record_external_transition(
+        self,
+        env_id: str,
+        action: Action,
+        *,
+        continue_target: bool,
+    ) -> Observation:
+        with self._condition:
+            current = self._observations[env_id]
+            stack = self._stacks[env_id]
+            request = PActRequest(
+                env_id=env_id,
+                frames_u8=torch.from_numpy(stack.frames.copy()),
+                goal=self.goal_tokens.tensor(self.director),
+                audio_i16=(
+                    None
+                    if current.audio_i16 is None
+                    else torch.from_numpy(np.array(current.audio_i16, copy=True))
+                ),
+                is_first=self._is_first[env_id],
+                deterministic=True,
+            )
+        self.counters.increment("observations")
+        trace = self.pipeline.trace_external_action(request, action)
+        device = self._devices_by_env[env_id]
+        device.write(action)
+        next_observation = device.read()
+        self.counters.increment("actions")
+        self.collector.record_transition(
+            env_id,
+            current,
+            action,
+            trace,
+            continue_target=continue_target,
+        )
+        with self._condition:
+            self._observations[env_id] = next_observation
+            self._stacks[env_id].push(next_observation)
+            self._is_first[env_id] = False
+        self.frame_hub.update(next_observation)
+        return next_observation
+
+    def refresh_scene_keyframe(self, lease: _ActorSceneLease) -> _ActorSceneLease:
+        env_id = self._require_scene_lease(lease)
+        maximum = math.ceil(SM64_NATIVE_HZ / ACTION_CHUNK_LEN) + 2
+        observation = self._observations[env_id]
+        for _ in range(maximum):
+            if observation.frame_hi_u8 is not None:
+                return _ActorSceneLease(
+                    env_id=env_id,
+                    device=lease.device,
+                    observation=observation,
+                    episode_meta=lease.episode_meta,
+                    _owner=self._scene_owner,
+                )
+            observation = self._record_external_transition(
+                env_id,
+                Action(stick=(0.0, 0.0), buttons=0, chunk_len=ACTION_CHUNK_LEN),
+                continue_target=True,
+            )
+        raise RuntimeIntegrationError("actor device did not emit a scene keyframe")
+
+    def recover_aborted_scene(
+        self,
+        lease: _ActorSceneLease,
+        error: EpisodeAbortedError,
+    ) -> None:
+        """Recover a leased scene device only through the certified boot path."""
+
+        env_id = self._require_scene_lease(lease)
+        if not isinstance(error, EpisodeAbortedError):
+            raise TypeError("error must be EpisodeAbortedError")
+        self._recover_aborted_episode(env_id, error)
+
+    def complete_success(self, lease: _ActorSceneLease) -> EpisodeMeta:
+        env_id = self._require_scene_lease(lease)
+        old_meta = self._episode_meta[env_id]
+        try:
+            self._record_external_transition(
+                env_id,
+                Action(stick=(0.0, 0.0), buttons=0, chunk_len=ACTION_CHUNK_LEN),
+                continue_target=False,
+            )
+        except EpisodeAbortedError as error:
+            # The positive scene came from this exact actor episode. Preserve
+            # that provenance while repairing the native process legally.
+            self._recover_aborted_episode(env_id, error)
+            return old_meta
+        self._end_actor_episode(env_id, EpisodeEndReason.COMPLETED)
+        # A fresh attempt is allowed only through the declarative boot authority.
+        self._certified_reboot_and_begin(env_id, lease.device)
+        return old_meta
+
+    def stop(self) -> None:
+        self._stop.set()
+        with self._condition:
+            self._condition.notify_all()
+        thread = self._thread
+        if thread is not None and thread is not current_thread():
+            thread.join(60.0)
+            if thread.is_alive():
+                raise RuntimeShutdownError(
+                    (("actor_collection_thread", TimeoutError("did not stop")),)
+                )
+        deadline = time.monotonic() + 180.0
+        with self._condition:
+            while self._evaluation_envs:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    raise RuntimeShutdownError(
+                        (
+                            (
+                                "actor_evaluation_contexts",
+                                TimeoutError("did not return owned devices"),
+                            ),
+                        )
+                    )
+                self._condition.wait(remaining)
+        errors: list[tuple[str, BaseException]] = []
+        for env_id in reversed(self._active_envs):
+            try:
+                self._end_actor_episode(env_id, EpisodeEndReason.STOPPED)
+            except BaseException as error:
+                errors.append((env_id, error))
+        self._active_envs.clear()
+        for env_id, context in reversed(tuple(self._lineage_contexts.items())):
+            try:
+                context.__exit__(None, None, None)
+            except BaseException as error:
+                errors.append((f"{env_id}:actor-lineage", error))
+        self._lineage_contexts.clear()
+        for env_id, speed_lease in reversed(tuple(self._speed_leases.items())):
+            try:
+                self._speed_transitions.end_episode(speed_lease)
+            except BaseException as error:
+                errors.append((f"{env_id}:speed-boundary", error))
+        self._speed_leases.clear()
+        if errors:
+            raise RuntimeShutdownError(tuple(errors))
+
+
+class _SeedEvidenceCollector:
+    def __init__(self, root: Path) -> None:
+        self._root = root
+
+    def capture(self, request: object, device: object) -> tuple[EvidenceRef, ...]:
+        observation = device.read()
+        if type(observation) is not Observation:
+            raise TypeError("seed evidence device returned a noncanonical observation")
+        frame = (
+            observation.frame_hi_u8
+            if observation.frame_hi_u8 is not None
+            else observation.frame_u8
+        )
+        owned = np.array(frame, dtype=np.uint8, order="C", copy=True)
+        header = _canonical_bytes(
+            {
+                "dtype": "uint8",
+                "shape": list(owned.shape),
+                "t_game_ms": observation.t_game_ms,
+            }
+        )
+        payload = len(header).to_bytes(4, "big") + header + owned.tobytes(order="C")
+        path, digest = _write_new_content_addressed(
+            self._root,
+            payload=payload,
+            suffix=".frame",
+        )
+        return (
+            EvidenceRef(
+                uri=path.as_uri(),
+                sha256=f"sha256:{digest}",
+                note="actual final seed framebuffer with canonical shape header",
+            ),
+        )
+
+
+class _SeedReplayDevice:
+    """Quantize direct macro play into exact actor-time replay transitions."""
+
+    def __init__(
+        self,
+        device: Sm64Device,
+        *,
+        env_id: str,
+        pipeline: PActPipeline,
+        collector: ReplayCollector,
+        director: ContinuousDirector,
+        goal_tokens: _StandingGoalTokenProvider,
+        counters: RuntimeCounters,
+        cancellation: CancellationToken,
+        frame_hub: _LatestFrameHub,
+    ) -> None:
+        self._device = device
+        self._env_id = env_id
+        self._pipeline = pipeline
+        self._collector = collector
+        self._director = director
+        self._goal_tokens = goal_tokens
+        self._counters = counters
+        self._cancellation = cancellation
+        self._frame_hub = frame_hub
+        self._stack = FrameStack()
+        self._current: Observation | None = None
+        self._is_first = True
+        self._collecting = False
+        self._audit_frames: deque[tuple[np.ndarray, int]] = deque(maxlen=16)
+        self._last_clip: PixelClip | None = None
+        self._episode_meta: EpisodeMeta | None = None
+        self._scene_observer: (
+            Callable[["_SeedReplayDevice", Observation, EpisodeMeta], object] | None
+        ) = None
+
+    @property
+    def instance_id(self) -> int:
+        return self._device.instance_id
+
+    def begin_episode(self, meta: EpisodeMeta, goal_id: str) -> None:
+        if self._collecting:
+            raise RuntimeError("seed replay episode is already active")
+        self._pipeline.reset(self._env_id)
+        self._stack.reset()
+        self._current = self._device.read()
+        self._is_first = True
+        self._stack.push(self._current)
+        self._audit_frames.clear()
+        self._remember(self._current)
+        self._last_clip = None
+        self._collector.begin_episode(self._env_id, meta, goal_id)
+        self._episode_meta = meta
+        self._collecting = True
+
+    def end_episode(self, reason: EpisodeEndReason) -> None:
+        if not self._collecting:
+            return
+        self._collecting = False
+        if self._audit_frames:
+            selected_frames = tuple(self._audit_frames)
+            if reason is EpisodeEndReason.COMPLETED and len(selected_frames) > 1:
+                # The final neutral action exists only to seal continuation.
+                # Its post-action frame is not a replay row; omit it so every
+                # possible VLM evidence timestamp reopens from durable replay.
+                selected_frames = selected_frames[:-1]
+            self._last_clip = PixelClip(
+                np.stack(tuple(frame for frame, _ in selected_frames), axis=0),
+                tuple(timestamp for _, timestamp in selected_frames),
+            )
+        try:
+            self._collector.end_episode(self._env_id, reason=reason)
+        finally:
+            self._episode_meta = None
+            self._current = None
+            self._stack.reset()
+            self._pipeline.reset(self._env_id)
+
+    def set_scene_observer(
+        self,
+        observer: Callable[["_SeedReplayDevice", Observation, EpisodeMeta], object],
+    ) -> None:
+        if not callable(observer):
+            raise TypeError("seed scene observer must be callable")
+        if self._scene_observer is not None and self._scene_observer is not observer:
+            raise RuntimeIntegrationError("seed scene observer is already installed")
+        self._scene_observer = observer
+
+    def completed_clip(self) -> PixelClip:
+        clip = self._last_clip
+        if clip is None:
+            raise RuntimeIntegrationError("seed episode has no completed pixel clip")
+        return clip
+
+    def _remember(self, observation: Observation) -> None:
+        frame = np.array(
+            observation.frame_u8,
+            dtype=np.uint8,
+            order="C",
+            copy=True,
+        )
+        frame.setflags(write=False)
+        self._audit_frames.append((frame, observation.t_game_ms))
+
+    def read(self) -> Observation:
+        if self._cancellation.cancelled:
+            raise _SeedCancelled("seed device read cancelled")
+        return self._device.read()
+
+    def write(self, action: Action) -> None:
+        if type(action) is not Action:
+            raise TypeError("seed device requires canonical Action values")
+        if self._cancellation.cancelled:
+            raise _SeedCancelled("seed device write cancelled")
+        if not self._collecting:
+            self._device.write(action)
+            return
+        self._write_collected(action, continue_target=True)
+
+    def finish_episode(self) -> None:
+        if not self._collecting:
+            raise RuntimeError("seed replay episode is not active")
+        self._write_collected(
+            Action(stick=(0.0, 0.0), buttons=0, chunk_len=ACTION_CHUNK_LEN),
+            continue_target=False,
+        )
+
+    def _write_collected(self, action: Action, *, continue_target: bool) -> None:
+        # Macro durations are approximate control hints.  The actual device
+        # actions are rounded upward to the fixed four-tick student transition,
+        # and replay records exactly those executed actions (never the request).
+        transitions = max(1, math.ceil(action.chunk_len / ACTION_CHUNK_LEN))
+        for index in range(transitions):
+            if self._cancellation.cancelled:
+                raise _SeedCancelled("seed transition cancelled")
+            current = self._current
+            if current is None:
+                raise RuntimeError("seed replay episode has no current observation")
+            executed = Action(
+                stick=action.stick,
+                buttons=action.buttons,
+                chunk_len=ACTION_CHUNK_LEN,
+            )
+            request = PActRequest(
+                env_id=self._env_id,
+                frames_u8=torch.from_numpy(self._stack.frames.copy()),
+                goal=self._goal_tokens.tensor(self._director),
+                audio_i16=(
+                    None
+                    if current.audio_i16 is None
+                    else torch.from_numpy(np.array(current.audio_i16, copy=True))
+                ),
+                is_first=self._is_first,
+                deterministic=True,
+            )
+            self._counters.increment("observations")
+            trace = self._pipeline.trace_external_action(request, executed)
+            self._device.write(executed)
+            next_observation = self._device.read()
+            self._counters.increment("actions")
+            self._collector.record_transition(
+                self._env_id,
+                current,
+                executed,
+                trace,
+                continue_target=(continue_target or index + 1 < transitions),
+            )
+            self._current = next_observation
+            self._is_first = False
+            self._stack.push(next_observation)
+            self._remember(next_observation)
+            self._frame_hub.update(next_observation)
+            observer = self._scene_observer
+            episode_meta = self._episode_meta
+            if observer is not None and episode_meta is not None:
+                observer(self, next_observation, episode_meta)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._device, name)
+
+
+class _CollectingSeedScope:
+    def __init__(
+        self,
+        base: RuntimeSeedLineageScope,
+        replay_device: _SeedReplayDevice,
+        goal_id: str,
+    ) -> None:
+        self._base = base
+        self._device = replay_device
+        self._goal_id = goal_id
+
+    @contextmanager
+    def activate(
+        self,
+        lineage: ReachabilityLineage,
+        device: object,
+    ) -> Iterator[None]:
+        if device is not self._device:
+            raise ValueError("seed scope received a foreign replay device")
+        reason = EpisodeEndReason.COMPLETED
+        with self._base.activate(lineage, device):
+            self._device.begin_episode(lineage.episode_meta, self._goal_id)
+            try:
+                yield
+            except BaseException:
+                reason = EpisodeEndReason.ABORTED
+                raise
+            else:
+                try:
+                    self._device.finish_episode()
+                except BaseException:
+                    reason = EpisodeEndReason.ABORTED
+                    raise
+            finally:
+                self._device.end_episode(reason)
+
+
+class _SeedCoordinator:
+    def __init__(
+        self,
+        *,
+        devices: tuple[Sm64Device, ...],
+        pipeline: PActPipeline,
+        collector: ReplayCollector,
+        starts: RuntimeSeedStartController,
+        lineage_scope: RuntimeSeedLineageScope,
+        archive: FrontierArchive,
+        evidence: _SeedEvidenceCollector,
+        ledger: Ledger,
+        client: CultureClient,
+        director: ContinuousDirector,
+        goal_tokens: _StandingGoalTokenProvider,
+        frame_hub: _LatestFrameHub,
+        counters: RuntimeCounters,
+        cancellation: CancellationToken,
+        goal: GoalSpec,
+        run_id: str,
+        config_hash: str,
+        speed_x: float,
+        max_simulated_ms: int,
+        restart_policy: RestartPolicy,
+        session_id: str,
+        failure_bus: _FailureBus,
+        s3: LiveS3CurriculumCoordinator,
+    ) -> None:
+        self._devices = tuple(
+            _SeedReplayDevice(
+                device,
+                env_id=f"seed-env-{device.instance_id:02d}",
+                pipeline=pipeline,
+                collector=collector,
+                director=director,
+                goal_tokens=goal_tokens,
+                counters=counters,
+                cancellation=cancellation,
+                frame_hub=frame_hub,
+            )
+            for device in devices
+        )
+        self._starts = starts
+        self._collector = collector
+        self._lineage_scope = lineage_scope
+        self._archive = archive
+        self._evidence = evidence
+        self._ledger = ledger
+        self._client = client
+        self._cancellation = cancellation
+        self._goal = goal
+        self._run_id = run_id
+        self._config_hash = config_hash
+        if any(device.speed_x != float(speed_x) for device in self._devices):
+            raise RuntimeIntegrationError(
+                "seed device speed does not match configured initial speed"
+            )
+        self._speed_transitions = SeedSessionSpeedCoordinator(self._devices)
+        self._max_simulated_ms = max_simulated_ms
+        self._judge = VLMClipJudge(client, ledger=ledger)
+        self._restart_supervisors = {
+            replay_device.instance_id: RestartSupervisor(
+                f"sm64-seed-{replay_device.instance_id:02d}",
+                incident_namespace=(
+                    f"{session_id}:sm64-seed-{replay_device.instance_id:02d}"
+                ),
+                ledger=ledger,
+                policy=restart_policy,
+                cancellation=cancellation,
+            )
+            for replay_device in self._devices
+        }
+        self._threads: list[Thread] = []
+        self._errors: deque[str] = deque(maxlen=32)
+        self._error_lock = RLock()
+        self._stall_region: str | None = None
+        self._stall_lock = RLock()
+        self._speed_leases: dict[int, SeedSessionSpeedLease] = {}
+        self._speed_lease_lock = RLock()
+        self._failure_bus = failure_bus
+        self._s3 = s3
+
+    def start(self) -> None:
+        for replay_device in self._devices:
+            thread = Thread(
+                target=self._run_one,
+                args=(replay_device,),
+                name=f"autodidact-s1-{replay_device.instance_id:02d}",
+                daemon=False,
+            )
+            self._threads.append(thread)
+            thread.start()
+
+    def _run_one(self, replay_device: _SeedReplayDevice) -> None:
+        supervisor = self._restart_supervisors[replay_device.instance_id]
+        current_error: Exception | None = None
+        while not self._cancellation.cancelled:
+            if current_error is not None:
+                outcome = supervisor.handle_failure(
+                    current_error,
+                    lambda: self._run_session(replay_device),
+                )
+                if outcome.cancelled:
+                    return
+                if outcome.restart_error is None:
+                    supervisor.record_success()
+                    current_error = None
+                else:
+                    current_error = outcome.restart_error
+                    self._record_error(current_error)
+                    if isinstance(current_error, SpeedTransitionError):
+                        self._failure_bus.fail(current_error)
+                        return
+                continue
+            try:
+                self._run_session(replay_device)
+            except _SeedCancelled:
+                return
+            except SpeedTransitionError as error:
+                # A failed immutable-speed boundary retains its exact lease.
+                # Retrying would spin on an active boundary and hide the
+                # provenance failure from runtime health.
+                self._record_error(error)
+                self._failure_bus.fail(error)
+                return
+            except Exception as error:
+                if self._cancellation.cancelled:
+                    return
+                current_error = error
+                self._record_error(error)
+            else:
+                supervisor.record_success()
+
+    def _run_session(self, replay_device: _SeedReplayDevice) -> None:
+        with self._speed_lease_lock:
+            if replay_device.instance_id in self._speed_leases:
+                raise ActiveSpeedBoundaryError(
+                    "seed device retained an unreleased speed lease"
+                )
+        speed_lease = self._speed_transitions.begin_session(replay_device)
+        with self._speed_lease_lock:
+            self._speed_leases[replay_device.instance_id] = speed_lease
+        result: SeedSessionResult | None = None
+        clip: PixelClip | None = None
+        try:
+            goal, start = self._next_goal_and_start(replay_device)
+            scope = _CollectingSeedScope(
+                self._lineage_scope,
+                replay_device,
+                goal.goal_id,
+            )
+            runner = S1SeedRunner(
+                self._archive,
+                self._starts,
+                scope,
+                self._evidence,
+                self._ledger,
+                run_id=self._run_id,
+                config_hash=f"sha256:{self._config_hash}",
+                adapter="sm64",
+                speed_x=speed_lease.speed_x,
+                max_simulated_ms=self._max_simulated_ms,
+                max_decisions=512,
+                id_factory=lambda prefix: (
+                    f"{prefix}-{replay_device.instance_id:02d}-{uuid4().hex}"
+                ),
+                active_session_observer=self._s3,
+            )
+            pilot = build_sm64_seed_player(self._client, goal.text)
+            result = runner.run(pilot, replay_device, goal, start=start)
+            clip = replay_device.completed_clip()
+        finally:
+            try:
+                self._speed_transitions.end_session(
+                    speed_lease,
+                    None if result is None else result.episode_meta,
+                )
+            except SpeedTransitionError:
+                # Keep the handle so stop can retry this exact release; never
+                # start a second session over an unresolved boundary.
+                raise
+            except BaseException as error:
+                raise SpeedTransitionError(
+                    "seed speed boundary release failed"
+                ) from error
+            else:
+                with self._speed_lease_lock:
+                    retained = self._speed_leases.get(replay_device.instance_id)
+                    if retained is not speed_lease:
+                        raise ActiveSpeedBoundaryError(
+                            "seed speed lease ownership changed during release"
+                        )
+                    self._speed_leases.pop(replay_device.instance_id, None)
+        assert result is not None and clip is not None
+        # Judgment, replay durability, and SI are downstream consumers, not
+        # part of the native session. A queued speed can apply while admitting.
+        self._admit_if_verified(result, clip)
+
+    def _record_error(self, error: BaseException) -> None:
+        with self._error_lock:
+            self._errors.append(f"{type(error).__name__}: {error}")
+
+    def _next_goal_and_start(
+        self,
+        replay_device: _SeedReplayDevice,
+    ) -> tuple[GoalSpec, object | None]:
+        with self._stall_lock:
+            stall_region = self._stall_region
+        anchors = tuple(
+            entry for entry in self._archive.entries() if entry.anchor_ref is not None
+        )
+        scheduled_root = self._s3.preferred_root(replay_device)
+        if scheduled_root is None and not anchors and stall_region is None:
+            return self._goal, None
+        start = (
+            scheduled_root
+            if scheduled_root is not None
+            else (None if not anchors else anchors[-1])
+        )
+        anchor_id = None if start is None else start.anchor_ref
+        goal_id = (
+            f"{self._goal.goal_id}.seed."
+            f"{hashlib.sha256(f'{anchor_id}:{stall_region}'.encode('utf-8')).hexdigest()[:16]}"
+        )
+        payload = self._goal.model_dump(mode="python")
+        payload.update(
+            {
+                "goal_id": goal_id,
+                "text": (
+                    "Explore outward using only visible SM64 scenes and find "
+                    "useful frontier progress"
+                    + (
+                        "."
+                        if stall_region is None
+                        else f" in the stalled region {stall_region}."
+                    )
+                ),
+                "context": GoalContext(
+                    place_node=(
+                        self._goal.context.place_node
+                        if start is None
+                        else start.place_node.node_id
+                    ),
+                    save_slot=anchor_id,
+                ),
+            }
+        )
+        goal = GoalSpec.model_validate(payload)
+        self._ledger.append_goal(goal, event_id=f"goal:{goal_id}")
+        return goal, start
+
+    def trigger(self, stall_region: str) -> None:
+        if (
+            not isinstance(stall_region, str)
+            or not stall_region
+            or stall_region != stall_region.strip()
+        ):
+            raise ValueError("stall_region must be a nonblank trimmed string")
+        with self._stall_lock:
+            self._stall_region = stall_region
+
+    def request_speed(self, speed_x: float) -> None:
+        """Queue a seed speed change for each next session boundary."""
+
+        self._speed_transitions.request_speed(speed_x)
+
+    def speed_transition_snapshot(self) -> SpeedTransitionSnapshot:
+        return self._speed_transitions.snapshot()
+
+    def set_scene_observer(
+        self,
+        observer: Callable[[_SeedReplayDevice, Observation, EpisodeMeta], object],
+    ) -> None:
+        """Expose S1 observations to the same earned-anchor gate as actors."""
+
+        for replay_device in self._devices:
+            replay_device.set_scene_observer(observer)
+
+    def _admit_if_verified(self, seed: SeedSessionResult, clip: PixelClip) -> None:
+        active_outcome = self._s3.outcome_for(seed.episode_meta.episode_id)
+        if active_outcome is None:
+            judgment = self._judge.evaluate(
+                seed.goal,
+                seed.episode_meta.episode_id,
+                clip,
+            )
+            verdict = judgment.verdict
+            verdict_receipt = None
+        else:
+            verdict = active_outcome.verdict
+            verdict_receipt = active_outcome.verdict_receipt
+            durable_clip_times = frozenset(clip.t_game_ms)
+            if any(
+                item.t_ms not in durable_clip_times for item in verdict.evidence
+            ):
+                raise RuntimeIntegrationError(
+                    "active S3 verdict cites a frame outside durable seed replay"
+                )
+        if verdict.result != "achieved" or verdict.flips != 0:
+            return
+        deadline = time.monotonic() + 120.0
+        while True:
+            if self._cancellation.cancelled:
+                raise _SeedCancelled
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    "seed replay did not become durable before SI admission"
+                )
+            if self._collector.wait(timeout_seconds=min(1.0, remaining)):
+                break
+        if verdict_receipt is None:
+            receipts = tuple(
+                record
+                for record in self._ledger.records(kind="verdict")
+                if record.payload == verdict
+            )
+            if not receipts:
+                raise RuntimeIntegrationError("VLM seed verdict has no durable receipt")
+            verdict_receipt = max(receipts, key=lambda record: record.sequence)
+        # The generic FULL/WAL self-imitation admission service discovers this
+        # exact ordered goal/session/verdict chain and derives immutable return
+        # arrays.  Keeping delivery out of the seed worker means a collapse
+        # halt leaves a replayable pending row instead of failing S1/S3.
+        return
+
+    def errors(self) -> tuple[str, ...]:
+        with self._error_lock:
+            return tuple(self._errors)
+
+    def workers(self) -> tuple[Thread, ...]:
+        return tuple(self._threads)
+
+    @property
+    def devices(self) -> tuple[_SeedReplayDevice, ...]:
+        return tuple(self._devices)
+
+    def stop(self) -> None:
+        errors: list[tuple[str, BaseException]] = []
+        for thread in self._threads:
+            thread.join(180.0)
+            if thread.is_alive():
+                errors.append(
+                    (
+                        thread.name,
+                        TimeoutError("S1 request did not stop after server shutdown"),
+                    )
+                )
+        if any(thread.is_alive() for thread in self._threads):
+            raise RuntimeShutdownError(tuple(errors))
+        with self._speed_lease_lock:
+            retained_leases = tuple(self._speed_leases.items())
+        for instance_id, speed_lease in retained_leases:
+            try:
+                self._speed_transitions.end_session(speed_lease, None)
+            except BaseException as error:
+                errors.append((f"seed-{instance_id:02d}:speed-boundary", error))
+            else:
+                with self._speed_lease_lock:
+                    if self._speed_leases.get(instance_id) is speed_lease:
+                        self._speed_leases.pop(instance_id, None)
+        if errors:
+            raise RuntimeShutdownError(tuple(errors))
+
+
+class _DayCycleService:
+    def __init__(
+        self,
+        scheduler: DurableDayCycleScheduler,
+        *,
+        cancellation: CancellationToken,
+        failure_bus: _FailureBus,
+    ) -> None:
+        self.scheduler = scheduler
+        self._cancellation = cancellation
+        self._failure_bus = failure_bus
+        self._stop = Event()
+        self._thread: Thread | None = None
+        self.last_recoverable_error: str | None = None
+
+    def start(self) -> None:
+        self._thread = Thread(
+            target=self._run,
+            name="autodidact-durable-day-cycle",
+            daemon=False,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set() and not self._cancellation.cancelled:
+            try:
+                self.scheduler.tick()
+                self.last_recoverable_error = None
+            except (DayCycleError, DurableDayCycleError) as error:
+                if _terminal_day_cycle_error(error):
+                    self._failure_bus.fail(error)
+                    return
+                self.last_recoverable_error = f"{type(error).__name__}: {error}"
+            except BaseException as error:
+                self._failure_bus.fail(error)
+                return
+            delay = min(
+                _DAY_TICK_MAX_SECONDS,
+                max(0.05, self.scheduler.seconds_until_next_tick()),
+            )
+            self._stop.wait(delay)
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(180.0)
+            if thread.is_alive():
+                raise TimeoutError("durable day-cycle thread did not stop")
+        self.scheduler.close()
+
+
+class _TripwireService:
+    def __init__(
+        self,
+        *,
+        controller: TripwireController,
+        state_store: SQLiteTripwireStateStore,
+        lifetime: DurableTripwireLifetime,
+        telemetry: RollingTripwireTelemetry,
+        cancellation: CancellationToken,
+        failure_bus: _FailureBus,
+        ledger_counter: _LedgerCounter,
+    ) -> None:
+        self._controller = controller
+        self._store = state_store
+        self._lifetime = lifetime
+        self._telemetry = telemetry
+        self._cancellation = cancellation
+        self._failure_bus = failure_bus
+        self._ledger_counter = ledger_counter
+        self._stop = Event()
+        self._thread: Thread | None = None
+        self._closed = False
+        self._terminal_stop_error: BaseException | None = None
+
+    def start(self) -> None:
+        self._thread = Thread(
+            target=self._run,
+            name="autodidact-tripwires",
+            daemon=False,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while not self._stop.is_set() and not self._cancellation.cancelled:
+            try:
+                snapshot = self._telemetry.snapshot()
+                self._controller.observe(snapshot.inputs)
+                self._ledger_counter.synchronize()
+            except BaseException as error:
+                self._failure_bus.fail(error)
+                return
+            self._stop.wait(_EVIDENCE_INTERVAL_SECONDS)
+
+    def stop(self) -> None:
+        if self._terminal_stop_error is not None:
+            raise self._terminal_stop_error
+        if self._closed:
+            return
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(10.0)
+            if thread.is_alive():
+                raise TimeoutError("tripwire thread did not stop")
+        try:
+            checkpoint = self._store.verify_integrity()
+            clean = checkpoint.pending is None
+            self._store.close()
+            if clean:
+                self._lifetime.mark_clean()
+        except BaseException as error:
+            try:
+                self._store.close()
+            finally:
+                self._lifetime.close()
+                self._closed = True
+                self._terminal_stop_error = error
+            raise
+        self._lifetime.close()
+        self._closed = True
+
+
+class _SceneGateService:
+    def __init__(
+        self,
+        *,
+        client: CultureClient,
+        actors: _ActorCollection,
+        semantic: SemanticEncoder,
+        anchors: RuntimeAnchorCoordinator,
+        archive: FrontierArchive,
+        ledger: Ledger,
+        goal: GoalSpec,
+        scheduler: DurableDayCycleScheduler,
+        evidence_root: Path,
+        ledger_counter: _LedgerCounter,
+        cancellation: CancellationToken,
+        failure_bus: _FailureBus,
+    ) -> None:
+        self._client = client
+        self._actors = actors
+        self._semantic = semantic
+        self._anchors = anchors
+        self._archive = archive
+        self._ledger = ledger
+        self._goal = goal
+        self._scheduler = scheduler
+        self._evidence_root = evidence_root
+        self._ledger_counter = ledger_counter
+        self._cancellation = cancellation
+        self._failure_bus = failure_bus
+        self._stop = Event()
+        self._thread: Thread | None = None
+        self._errors: deque[str] = deque(maxlen=16)
+        self._next_candidate_index = 0
+        self._capture_lock = RLock()
+        self._seed_probe_lock = RLock()
+        self._last_seed_probe: dict[int, float] = {}
+        existing_areas = tuple(
+            entry
+            for entry in self._archive.entries()
+            if _is_agent_scene_anchor(entry)
+        )
+        self._area_embeddings = [
+            np.asarray(entry.place_node.embedding, dtype=np.float32).copy()
+            for entry in existing_areas
+        ]
+        self._has_first_course = any(
+            _is_first_course_anchor(entry) for entry in existing_areas
+        )
+
+    def start(self) -> None:
+        if self._has_first_course:
+            self._scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
+        self._thread = Thread(
+            target=self._run,
+            name="autodidact-agent-area-scene-gate",
+            daemon=False,
+        )
+        self._thread.start()
+
+    def _run(self) -> None:
+        while (
+            not self._stop.is_set()
+            and not self._cancellation.cancelled
+        ):
+            candidates = self._actors.scene_candidates()
+            candidate = None
+            if candidates:
+                # Every active actor gets a bounded turn. A high-resolution
+                # frame is obtained under the scene-safe lease below.
+                candidate = candidates[self._next_candidate_index % len(candidates)]
+                self._next_candidate_index += 1
+            if candidate is not None and self._capture_lock.acquire(blocking=False):
+                accepted = False
+                initial_lease: _ActorSceneLease | None = None
+                try:
+                    with self._actors.lease_scene(candidate) as initial_lease:
+                        lease = self._actors.refresh_scene_keyframe(initial_lease)
+                        embedding = self._place_embedding(lease.observation)
+                        if self._is_novel_area(embedding):
+                            result = verify_in_course_scene(
+                                self._client,
+                                lease.observation,
+                            )
+                            accepted = result.accepted
+                            if accepted:
+                                self._capture_actor(lease, result, embedding)
+                except EpisodeAbortedError as error:
+                    if self._cancellation.cancelled:
+                        return
+                    if initial_lease is None:
+                        self._failure_bus.fail(error)
+                        return
+                    try:
+                        self._actors.recover_aborted_scene(initial_lease, error)
+                    except BaseException as recovery_error:
+                        self._failure_bus.fail(recovery_error)
+                        return
+                    if accepted:
+                        # Repair the process, then fail closed because positive
+                        # authorization may have partially published evidence.
+                        self._failure_bus.fail(error)
+                        return
+                    self._errors.append(f"{type(error).__name__}: {error}")
+                except BaseException as error:
+                    if self._cancellation.cancelled:
+                        return
+                    # Invalid/transient VLM judgments remain a retryable quorum
+                    # miss.  Once a positive quorum authorizes capture, any
+                    # anchor/episode/verdict failure is fail-closed.
+                    if accepted:
+                        self._failure_bus.fail(error)
+                        return
+                    if _retryable_scene_error(error):
+                        self._errors.append(f"{type(error).__name__}: {error}")
+                    else:
+                        self._failure_bus.fail(error)
+                        return
+                finally:
+                    self._capture_lock.release()
+            self._stop.wait(_SCENE_GATE_INTERVAL_SECONDS)
+
+    def consider_seed(
+        self,
+        replay_device: _SeedReplayDevice,
+        observation: Observation,
+        episode_meta: EpisodeMeta,
+    ) -> None:
+        """Admit an S1-reached course using the same durable anchor authority."""
+
+        if (
+            self._stop.is_set()
+            or self._cancellation.cancelled
+            or observation.frame_hi_u8 is None
+        ):
+            return
+        now = time.monotonic()
+        with self._seed_probe_lock:
+            previous = self._last_seed_probe.get(replay_device.instance_id)
+            if (
+                previous is not None
+                and now - previous < _SEED_SCENE_GATE_INTERVAL_SECONDS
+            ):
+                return
+            self._last_seed_probe[replay_device.instance_id] = now
+        if not self._capture_lock.acquire(blocking=False):
+            return
+        accepted = False
+        try:
+            embedding = self._place_embedding(observation)
+            if not self._is_novel_area(embedding):
+                return
+            result = verify_in_course_scene(self._client, observation)
+            accepted = result.accepted
+            if not accepted:
+                return
+            self._capture_seed(
+                replay_device,
+                observation,
+                episode_meta,
+                result,
+                embedding,
+            )
+        except EpisodeAbortedError:
+            # Let the S1 restart supervisor repair the exact native owner. A
+            # positive quorum followed by an aborted capture remains terminal.
+            if accepted:
+                error = RuntimeIntegrationError(
+                    "seed device aborted after positive scene authorization"
+                )
+                self._failure_bus.fail(error)
+                return
+            raise
+        except BaseException as error:
+            if self._cancellation.cancelled or self._stop.is_set():
+                return
+            if not accepted and _retryable_scene_error(error):
+                self._errors.append(f"{type(error).__name__}: {error}")
+                return
+            self._failure_bus.fail(error)
+        finally:
+            self._capture_lock.release()
+
+    def _capture_actor(
+        self,
+        lease: _ActorSceneLease,
+        result: SceneGateResult,
+        embedding: np.ndarray,
+    ) -> None:
+        observation = lease.observation
+        frame_digest, gate_digest, gate_path, first_course = self._publish_anchor(
+            lease.device,
+            observation,
+            result,
+            embedding,
+        )
+        old_meta = self._actors.complete_success(lease)
+        self._append_scene_verdict(
+            old_meta,
+            observation,
+            result,
+            frame_digest=frame_digest,
+            gate_digest=gate_digest,
+            gate_path=gate_path,
+            first_course=first_course,
+        )
+
+    def _capture_seed(
+        self,
+        replay_device: _SeedReplayDevice,
+        observation: Observation,
+        episode_meta: EpisodeMeta,
+        result: SceneGateResult,
+        embedding: np.ndarray,
+    ) -> None:
+        frame_digest, gate_digest, gate_path, first_course = self._publish_anchor(
+            replay_device,
+            observation,
+            result,
+            embedding,
+        )
+        self._append_scene_verdict(
+            episode_meta,
+            observation,
+            result,
+            frame_digest=frame_digest,
+            gate_digest=gate_digest,
+            gate_path=gate_path,
+            first_course=first_course,
+        )
+
+    def _publish_anchor(
+        self,
+        device: object,
+        observation: Observation,
+        result: SceneGateResult,
+        embedding: np.ndarray,
+    ) -> tuple[str, str, Path, bool]:
+        frame = observation.frame_hi_u8
+        if frame is None:
+            raise RuntimeIntegrationError("course anchor requires a keyframe")
+        frame_payload = np.ascontiguousarray(frame, dtype=np.uint8).tobytes(order="C")
+        frame_path, frame_digest = _write_new_content_addressed(
+            self._evidence_root,
+            payload=frame_payload,
+            suffix=".rgb",
+        )
+        gate_path, gate_digest = _write_new_content_addressed(
+            self._evidence_root,
+            payload=_canonical_bytes(result.as_json()),
+            suffix=".scene-gate.json",
+        )
+        # Recheck under the exclusive publication lock so every actor and S1
+        # callback linearizes against the same in-memory view of reconciled
+        # archive anchors plus captures completed in this lifetime.
+        if not self._is_novel_area(embedding):
+            raise RuntimeIntegrationError("scene candidate is no longer novel")
+        first_course = not self._has_first_course
+        node_prefix = (
+            _FIRST_COURSE_NODE_PREFIX if first_course else _AGENT_AREA_NODE_PREFIX
+        )
+        place = PlaceNode(
+            node_id=f"{node_prefix}{frame_digest[:24]}",
+            embedding=np.asarray(embedding, dtype=np.float32),
+            thumb_ref=frame_path.as_uri(),
+            name=_FIRST_COURSE_NAME if first_course else _AGENT_AREA_NAME,
+            visits=1,
+        )
+        self._anchors.capture_first(
+            place,
+            device,
+            observed_t_game_ms=observation.t_game_ms,
+        )
+        # The separate gate artifact remains visible beside the anchor evidence.
+        if not gate_path.is_file():
+            raise RuntimeIntegrationError("scene-gate evidence publication vanished")
+        if first_course:
+            self._has_first_course = True
+        self._area_embeddings.append(np.asarray(embedding, dtype=np.float32).copy())
+        return frame_digest, gate_digest, gate_path, first_course
+
+    def _place_embedding(self, observation: Observation) -> np.ndarray:
+        frame = observation.frame_hi_u8
+        if frame is None:
+            raise RuntimeIntegrationError("course anchor requires a keyframe")
+        encoded = self._semantic.encode_places(np.expand_dims(frame, axis=0))
+        embedding = np.asarray(encoded[0], dtype=np.float32)
+        if embedding.shape != (384,) or not np.isfinite(embedding).all():
+            raise RuntimeIntegrationError("scene place embedding is invalid")
+        return embedding
+
+    def _is_novel_area(self, embedding: np.ndarray) -> bool:
+        left = embedding.astype(np.float64, copy=False)
+        left_norm = float(np.linalg.norm(left))
+        if left_norm == 0.0:
+            # The production semantic encoder never emits a zero vector. Treat
+            # one as novel here so the canonical PlaceNode validation remains
+            # the fail-closed authority and lightweight contract tests stay
+            # independent of model weights.
+            return True
+        for known in self._area_embeddings:
+            right = known.astype(np.float64, copy=False)
+            denominator = left_norm * float(np.linalg.norm(right))
+            if denominator == 0.0:
+                continue
+            similarity = float(np.dot(left, right) / denominator)
+            if similarity >= _AGENT_AREA_LOOP_CLOSURE_COSINE:
+                return False
+        return True
+
+    def _append_scene_verdict(
+        self,
+        episode_meta: EpisodeMeta,
+        observation: Observation,
+        result: SceneGateResult,
+        *,
+        frame_digest: str,
+        gate_digest: str,
+        gate_path: Path,
+        first_course: bool,
+    ) -> None:
+        positives = sum(vote.in_course for vote in result.votes)
+        verdict = Verdict(
+            goal_id=self._goal.goal_id,
+            episode_id=episode_meta.episode_id,
+            result="achieved",
+            confidence=positives / result.samples,
+            source="vlm",
+            evidence=(
+                VerdictEvidence(
+                    t_ms=observation.t_game_ms,
+                    note=(
+                        f"scene-gate quorum {positives}/{result.samples}; "
+                        f"frame=sha256:{frame_digest}; "
+                        f"gate=sha256:{gate_digest}; uri={gate_path.as_uri()}"
+                    ),
+                ),
+            ),
+            flips=0,
+        )
+        self._ledger.append_verdict(verdict)
+        if first_course:
+            self._scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
+        self._ledger_counter.synchronize()
+
+    def stop(self) -> None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None:
+            thread.join(30.0)
+            if thread.is_alive():
+                raise TimeoutError(
+                    "scene-gate request did not stop after server shutdown"
+                )
+
+
+@dataclass(slots=True)
+class _Cleanup:
+    name: str
+    callback: Callable[[], object]
+
+
+class IntegratedRuntime:
+    """Own the real native fleet, collection, learner, culture, and evidence graph."""
+
+    def __init__(
+        self,
+        config: RuntimeConfig,
+        cancellation: CancellationToken,
+        counters: RuntimeCounters,
+    ) -> None:
+        if not isinstance(config, RuntimeConfig):
+            raise TypeError("config must be RuntimeConfig")
+        if not isinstance(cancellation, CancellationToken):
+            raise TypeError("cancellation must be CancellationToken")
+        if not isinstance(counters, RuntimeCounters):
+            raise TypeError("counters must be RuntimeCounters")
+        self.config = config
+        self.cancellation = cancellation
+        self.counters = counters
+        self._state_lock = RLock()
+        self._state = "new"
+        self._cleanup: list[_Cleanup] = []
+        self._failure_bus = _FailureBus(cancellation)
+        self._server: LocalLlamaCppServer | None = None
+        self._culture_supervisor: _CultureServerSupervisorService | None = None
+        self._fleet: Sm64Fleet | None = None
+        self._learner: PLearnService | None = None
+        self._collector: ReplayCollector | None = None
+        self._replay_retention: ReplayRetentionService | None = None
+        self._director_cadence: DirectorCadenceMonitor | None = None
+        self._hud_measurement: RuntimeHudMeasurementService | None = None
+        self._actor_success: ActorSuccessAdmissionService | None = None
+        self._hints: S2HintBiasService | None = None
+        self._observability: object | None = None
+        self._actors: _ActorCollection | None = None
+        self._seed_coordinator: _SeedCoordinator | None = None
+        # A native M1 suite may legitimately hold one actor through every fixed
+        # seed, while an S1 session may finish its full simulated-time bound.
+        # Anything pending beyond both accepted bounds plus ten minutes is a
+        # stuck transition, not a normal episode boundary.
+        self._speed_pending_timeout_seconds = max(
+            3_600.0,
+            (
+                config.acceptance.selfplay.seed_session_max_sim_seconds
+                + config.acceptance.m1.eval_runs * config.acceptance.m1.max_play_seconds
+            )
+            / config.device.minimum_speed_x
+            + 600.0,
+        )
+
+    def _own(self, name: str, callback: Callable[[], object]) -> None:
+        self._cleanup.append(_Cleanup(name, callback))
+
+    def start(self) -> "IntegratedRuntime":
+        with self._state_lock:
+            if self._state != "new":
+                raise RuntimeError(f"cannot start runtime from {self._state!r}")
+            self._state = "starting"
+        try:
+            self._start_graph()
+        except BaseException:
+            self.cancellation.cancel()
+            try:
+                if self._stop_owned():
+                    # A process teardown later in the ownership stack may have
+                    # released a timed-out worker. Retry every retained owner.
+                    self._stop_owned()
+            finally:
+                with self._state_lock:
+                    self._state = "failed"
+            raise
+        with self._state_lock:
+            self._state = "running"
+        return self
+
+    def _start_graph(self) -> None:
+        if not self.config.boot_record.is_certified:
+            raise RuntimeIntegrationError("runtime requires loader-certified boot")
+        power_on_monotonic = time.monotonic()
+        power_on_utc = datetime.now(timezone.utc)
+        session_id = f"{self.config.run_id}-{uuid4().hex}"
+        session_root = self.config.paths.runtime_root / "sessions" / session_id
+        session_root.mkdir(parents=True, exist_ok=False)
+        config_sha256 = _configuration_sha256(self.config)
+        goal = _standing_goal()
+        goal_tokens = _StandingGoalTokenProvider(goal.text)
+
+        ledger = Ledger(self.config.paths.ledger)
+        self._own("ledger", ledger.close)
+        ledger_counter = _LedgerCounter(ledger, self.counters)
+        replay = ReplayStore(self.config.paths.replay)
+        replay_retention = ReplayRetentionService(
+            replay=replay,
+            capacity_bytes=self.config.replay.capacity_bytes,
+            cadence_seconds=self.config.replay.retention_interval_seconds,
+            on_failure=self._failure_bus.fail,
+            cancellation=self.cancellation,
+        )
+        self._replay_retention = replay_retention
+        # Register retention before every replay producer. Reverse-order
+        # cleanup therefore drains producers before the final retention owner
+        # is stopped, while the synchronous first pass bounds an old catalog
+        # before any native process starts collecting again.
+        self._own(
+            "replay_retention",
+            lambda: replay_retention.stop(timeout=120.0),
+        )
+        replay_retention.start()
+        evaluation = EvaluationStore(self.config.paths.evaluation_history)
+        evidence_store = RuntimeEvidenceStore(
+            self.config.paths.runtime_root / "runtime_evidence.sqlite"
+        )
+        evidence_store.start_session(
+            session_id=session_id,
+            run_id=self.config.run_id,
+            started_at=power_on_utc,
+            config_sha256=config_sha256,
+            boot_executable_sha256=self.config.boot_record.executable_sha256,
+        )
+        self._own("runtime_evidence_store", evidence_store.close)
+        archive = FrontierArchive(self.config.paths.runtime_root / "frontier.sqlite")
+        self._own("frontier_archive", archive.close)
+        ledger.append_config_hash(
+            ConfigHashRecord(
+                config_id=self.config.run_id,
+                config_ref=str(self.config.source_path),
+                config_hash=f"sha256:{config_sha256}",
+            )
+        )
+        ledger.append_goal(goal)
+        ledger_counter.synchronize()
+
+        culture_spec = load_culture_model_spec(_MODEL_CONFIG)
+        server = LocalLlamaCppServer(
+            culture_spec,
+            artifacts=resolve_local_llama_cpp_artifacts(culture_spec),
+            gpu_name=self.config.placement.culture.name_contains,
+            gpu_occurrence=self.config.placement.culture.occurrence,
+            log_directory=session_root / "culture-server",
+            options=LlamaCppLaunchOptions(
+                context_size=self.config.culture.context_size,
+                parallel_slots=self.config.culture.parallel_slots,
+            ),
+        )
+        self._server = server
+        self._own("culture_server", server.stop)
+        server.start()
+        culture_supervisor = _CultureServerSupervisorService(
+            server,
+            supervisor=RestartSupervisor(
+                "culture-server",
+                incident_namespace=f"{session_id}:culture-server",
+                ledger=ledger,
+                policy=self.config.restart_policy,
+                cancellation=self.cancellation,
+            ),
+            cancellation=self.cancellation,
+            failure_bus=self._failure_bus,
+            ledger_counter=ledger_counter,
+        )
+        self._culture_supervisor = culture_supervisor
+        self._own("culture_server_supervisor", culture_supervisor.stop)
+        culture_supervisor.start()
+        culture_client = CultureClient(culture_spec)
+        terminal_verifier = Sm64BootTerminalVerifier(culture_client)
+        boot = BootRecordReplayer(self.config.boot_record, terminal_verifier)
+
+        fleet = Sm64Fleet(
+            session_root / "devices",
+            repo_root=Path(__file__).resolve().parents[3],
+            instances=self.config.device.instances,
+            speed_x=self.config.device.initial_speed_x,
+        )
+        self._fleet = fleet
+        self._own("sm64_fleet", fleet.close)
+        fleet.start()
+        with ThreadPoolExecutor(
+            max_workers=len(fleet.devices),
+            thread_name_prefix="certified-sm64-boot",
+        ) as executor:
+            results = tuple(
+                executor.map(
+                    lambda device: boot.replay(
+                        device,
+                        cancellation=self.cancellation,
+                    ),
+                    fleet.devices,
+                )
+            )
+        if len(results) != self.config.device.instances:
+            raise RuntimeIntegrationError("certified boot did not cover every device")
+
+        lineage_scope = RuntimeSeedLineageScope(archive)
+        anchors = RuntimeAnchorCoordinator(
+            archive,
+            ledger,
+            culture_client,
+            self.config.paths.runtime_root / "anchors",
+            lineage_scope=lineage_scope,
+        )
+        anchors.reconcile()
+        ledger_counter.synchronize()
+        starts = RuntimeSeedStartController(
+            boot,
+            anchors,
+            cancellation=self.cancellation,
+        )
+
+        learning_device = select_cuda_device_by_name(
+            self.config.placement.learning.name_contains,
+            occurrence=self.config.placement.learning.occurrence,
+        )
+        world_config = load_world_model_config(_MODEL_CONFIG)
+        actor_config = load_actor_config(_MODEL_CONFIG)
+        day_cycle_root = self.config.paths.runtime_root / "day-cycle"
+        rm_label_store = DurableRMLabelStore(day_cycle_root / "rm_labels.sqlite")
+        self._own("durable_rm_label_store", rm_label_store.close)
+        registry = RewardRegistry()
+        intrinsic = LearnableDisagreementIntrinsic(
+            registry,
+            device=learning_device,
+            act_embedding_dim=world_config.act_embedding_dim,
+            semantic_target_dim=world_config.dino_target_dim,
+        )
+        world_model = WorldModel(world_config, registry)
+        world_trainer = WorldModelTrainer(
+            world_model,
+            registry,
+            device=learning_device,
+        )
+        training_actor = build_actor(actor_config).to(
+            device=learning_device,
+            dtype=torch.float32,
+        )
+        training_critic = build_critic(actor_config).to(
+            device=learning_device,
+            dtype=torch.float32,
+        )
+        imagination = build_imagination_trainer(
+            actor_config,
+            training_actor,
+            training_critic,
+        )
+
+        inference_world = copy.deepcopy(world_trainer.model).to(
+            device=learning_device,
+            dtype=torch.bfloat16,
+        )
+        inference_actor = copy.deepcopy(training_actor).to(
+            device=learning_device,
+            dtype=torch.bfloat16,
+        )
+        pipeline = PActPipeline(
+            build_act_encoder(device=learning_device, config_path=_MODEL_CONFIG),
+            inference_actor,
+            WorldModelActStepper(inference_world),
+            device=learning_device,
+            audio_encoder=build_audio_encoder(
+                device=learning_device,
+                config_path=_MODEL_CONFIG,
+            ),
+        )
+        pact = PActService(
+            pipeline,
+            batch_window_ms=actor_config.pact_batch_window_ms,
+            max_batch_size=actor_config.pact_max_batch_size,
+        )
+        self._own("p_act", lambda: pact.close(wait=True))
+        pact.start()
+
+        semantic = SemanticEncoder(
+            device=learning_device,
+            config_path=_MODEL_CONFIG,
+        )
+        async_semantic = AsyncSemanticStamper(
+            semantic,
+            device=learning_device,
+        )
+        feature_stamper = ReplayFeatureStamper(
+            replay,
+            async_semantic,
+            close_encoder=True,
+        )
+        self._own("semantic_stamper", feature_stamper.close)
+
+        def stamped(info: object) -> None:
+            steps = getattr(info, "step_count", None)
+            if isinstance(steps, bool) or not isinstance(steps, int) or steps <= 0:
+                raise RuntimeIntegrationError("stamped replay callback lacks steps")
+            self.counters.increment("replay_steps", steps)
+
+        collector = ReplayCollector(
+            replay,
+            feature_stamper,
+            on_stamped=stamped,
+        )
+        self._collector = collector
+        self._own("replay_collector", lambda: collector.stop(timeout_seconds=120.0))
+
+        frame_hub = _LatestFrameHub()
+        for result in results:
+            frame_hub.update(result.terminal_observation)
+        director = ContinuousDirector(
+            culture_client,
+            frame_hub.latest,
+            frame_owner_id=_DIRECTOR_OWNER,
+            initial_goal_text=goal.text,
+            revision_interval_seconds=1.0,
+        )
+        self._own("continuous_director", lambda: director.stop(timeout_seconds=5.0))
+        director.start()
+        director_cadence = DirectorCadenceMonitor(director)
+        self._director_cadence = director_cadence
+        director_control = _DirectorControl(director, director_cadence)
+
+        loader = ReplaySequenceLoader(replay, world_config)
+
+        def context_provider(loaded: object) -> PLearnBatchContext:
+            batch = loaded.batch
+            windows = loaded.windows
+            batch_size, length = batch.shape
+            modulation = director.latest()
+            salience = modulation.intrinsic_salience
+            return PLearnBatchContext(
+                goals=goal_tokens.tensor(director).repeat(batch_size, 1),
+                salience=torch.full(
+                    (batch_size, length),
+                    float(salience),
+                    dtype=torch.float32,
+                ),
+                novelty_scopes=tuple(
+                    NoveltyBudgetScope(
+                        window.shard.episode_meta.episode_id,
+                        "sm64.castle_grounds",
+                    )
+                    for window in windows
+                ),
+            )
+
+        def publish(snapshot: InferenceWeightSnapshot) -> None:
+            pipeline.synchronize_weights(
+                world_model=snapshot.world_model,
+                actor=snapshot.actor,
+            )
+
+        def record_intrinsic_evidence(
+            evidence: PLearnIntrinsicEvidence,
+        ) -> None:
+            references = tuple(
+                IntrinsicReplayReference(
+                    shard_id=window.shard.shard_id,
+                    generation_id=window.shard.generation_id,
+                    manifest_sha256=window.shard.manifest_sha256,
+                    start=window.start,
+                    stop=window.stop,
+                )
+                for window in evidence.windows
+            )
+            identity = {
+                "channels": evidence.reward.channels,
+                "references": [
+                    {
+                        "generation_id": reference.generation_id,
+                        "manifest_sha256": reference.manifest_sha256,
+                        "shard_id": reference.shard_id,
+                        "start": reference.start,
+                        "stop": reference.stop,
+                    }
+                    for reference in references
+                ],
+                "reward_step": evidence.reward_step,
+                "session_id": session_id,
+                "update_count": evidence.update_count,
+                "version": 1,
+            }
+            digest = hashlib.sha256(_canonical_bytes(identity)).hexdigest()
+            rm_label_store.record_intrinsic(
+                f"intrinsic:{session_id}:{digest}",
+                evidence.reward,
+                registry=registry,
+                replay=replay,
+                references=references,
+            )
+
+        learner = PLearnService(
+            loader,
+            world_trainer,
+            imagination,
+            intrinsic,
+            registry,
+            context_provider,
+            device=learning_device,
+            publication_callback=publish,
+            intrinsic_evidence_callback=record_intrinsic_evidence,
+            publication_interval_updates=100,
+            update_callback=lambda _metrics: self.counters.increment("learner_updates"),
+        )
+        self._learner = learner
+        self._own("p_learn", lambda: learner.stop(timeout=180.0))
+        learner.start()
+
+        def submit_verified_success(
+            batch: VerifiedSelfImitationBatch,
+        ) -> SelfImitationDelivery:
+            return _deliver_verified_self_imitation(
+                learner,
+                batch,
+                timeout_seconds=120.0,
+            )
+
+        actor_success = ActorSuccessAdmissionService(
+            ledger,
+            archive,
+            replay,
+            # Acknowledgements apply only to this learner generation.  Fresh
+            # random weights receive a fresh outbox and rediscover every
+            # durable success from the shared ledger/replay authority.
+            state_path=session_root / "self_imitation_admissions.sqlite",
+            publish=submit_verified_success,
+            consumer_ready=lambda: learner.state is PLearnState.RUNNING,
+            device=learning_device,
+        )
+        self._actor_success = actor_success
+
+        def stop_actor_success() -> None:
+            # Do not close the durable outbox underneath a timed-out worker;
+            # retaining this cleanup lets a later stop retry the same owner.
+            actor_success.stop(timeout_seconds=180.0)
+            actor_success.close()
+
+        self._own("actor_success", stop_actor_success)
+        actor_success.start()
+
+        s3 = LiveS3CurriculumCoordinator(
+            archive,
+            lineage_scope,
+            ledger,
+            VLMClipJudge(culture_client, ledger=ledger),
+        )
+
+        seed_count = min(_SEED_INSTANCE_COUNT, max(1, len(fleet.devices) - 1))
+        actor_devices = fleet.devices[:-seed_count]
+        seed_devices = fleet.devices[-seed_count:]
+        environment_goals = {
+            f"actor-env-{device.instance_id:02d}": goal for device in actor_devices
+        }
+        hints = S2HintBiasService(
+            culture_client,
+            environment_goals,
+            max_concurrent_decisions=(
+                self.config.culture.s2_max_concurrent_decisions
+            ),
+        )
+        self._hints = hints
+        self._own("s2_hint_bias", lambda: hints.stop(timeout_seconds=60.0))
+        hints.start()
+        hint_mixer = HintBiasMixer(self.config.selfplay.hint_bias_epsilon)
+        actors = _ActorCollection(
+            devices=actor_devices,
+            pipeline=pipeline,
+            pact=pact,
+            collector=collector,
+            archive=archive,
+            lineage_scope=lineage_scope,
+            starts=starts,
+            hints=hints,
+            hint_mixer=hint_mixer,
+            director=director,
+            frame_hub=frame_hub,
+            counters=self.counters,
+            failure_bus=self._failure_bus,
+            cancellation=self.cancellation,
+            ledger=ledger,
+            restart_policy=self.config.restart_policy,
+            session_id=session_id,
+            run_id=self.config.run_id,
+            config_hash=config_sha256,
+            speed_x=self.config.device.initial_speed_x,
+            goal_id=goal.goal_id,
+            goal=goal,
+            goal_tokens=goal_tokens,
+        )
+        self._actors = actors
+        self._own("actor_collection", actors.stop)
+        actors.start()
+
+        seed_coordinator = _SeedCoordinator(
+            devices=seed_devices,
+            pipeline=pipeline,
+            collector=collector,
+            starts=starts,
+            lineage_scope=lineage_scope,
+            archive=archive,
+            evidence=_SeedEvidenceCollector(session_root / "seed-evidence"),
+            ledger=ledger,
+            client=culture_client,
+            director=director,
+            goal_tokens=goal_tokens,
+            frame_hub=frame_hub,
+            counters=self.counters,
+            cancellation=self.cancellation,
+            goal=goal,
+            run_id=self.config.run_id,
+            config_hash=config_sha256,
+            speed_x=self.config.device.initial_speed_x,
+            max_simulated_ms=(
+                self.config.acceptance.selfplay.seed_session_max_sim_seconds * 1000
+            ),
+            restart_policy=self.config.restart_policy,
+            session_id=session_id,
+            failure_bus=self._failure_bus,
+            s3=s3,
+        )
+        self._seed_coordinator = seed_coordinator
+        self._own("s1_seed_coordinator", seed_coordinator.stop)
+
+        # The observability implementation is imported here so factory import
+        # remains side-effect free and hardware-free tests do not load reports.
+        from .runtime_observability import RuntimeObservabilityService
+
+        observability = RuntimeObservabilityService(
+            session_id=session_id,
+            counters=self.counters,
+            fleet=fleet,
+            evidence_store=evidence_store,
+            ledger=ledger,
+            evaluation_store=evaluation,
+            thresholds=self.config.acceptance.m0_5,
+            evidence_root=session_root / "runtime-evidence",
+            dashboard_path=self.config.paths.dashboard,
+            receipt_path=session_root / "m0_5_receipt.json",
+            elapsed_seconds=lambda: time.monotonic() - power_on_monotonic,
+            pact_latency_p99_ms=actors.latency_p99_ms,
+            actor_entropy=lambda: learner.entropy,
+            actor_speed_transitions=actors.speed_transition_snapshot,
+            seed_speed_transitions=seed_coordinator.speed_transition_snapshot,
+            ledger_event_sync=ledger_counter.synchronize,
+            cadence_seconds=_EVIDENCE_INTERVAL_SECONDS,
+        )
+        self._observability = observability
+
+        outcome_scanner = DurableOutcomeScanner(ledger, archive, replay)
+        evaluation_goal = _native_star_evaluation_goal()
+        evaluation_bounds = NativeSm64EvaluationBounds.from_m1_thresholds(
+            self.config.acceptance.m1,
+            max_wall_seconds=(
+                self.config.acceptance.m1.max_play_seconds
+                / self.config.device.minimum_speed_x
+                + 300.0
+            ),
+            action_timeout_seconds=30.0,
+            clip_max_frames=64,
+        )
+        cycle_jobs_holder: dict[str, ProductionDayCycleJobs] = {}
+        native_evaluator = NativeSm64FrozenPolicyEvaluator(
+            boot=boot,
+            device_lease=actors.lease_evaluation_device,
+            snapshot_provider=LivePActSnapshotProvider(
+                pipeline,
+                lambda: learner.update_count,
+                gpu_name=self.config.placement.learning.name_contains,
+                gpu_occurrence=self.config.placement.learning.occurrence,
+                max_batch_size=1,
+            ),
+            observation_tracker=NativeSm64ObservationTrackerFactory(
+                semantic,
+                lambda: cycle_jobs_holder["jobs"].place_graph,
+            ),
+            goals=(
+                NativeSm64EvaluationGoal(
+                    family="star",
+                    goal=evaluation_goal,
+                    goal_token=_director_compatible_goal_token(evaluation_goal.text),
+                    judge=Sm64HudOcrVlmEvaluationJudge(
+                        culture_client,
+                        max_vlm_wall_seconds=5.0,
+                    ),
+                ),
+            ),
+            bounds=evaluation_bounds,
+            store=evaluation,
+            config_hash=config_sha256,
+            unresolved_critical_alarms=LedgerCriticalAlarmCounter(ledger),
+            cancellation=self.cancellation,
+        )
+        cycle_jobs = ProductionDayCycleJobs(
+            root=day_cycle_root,
+            ledger=ledger,
+            archive=archive,
+            goal_embeddings=FrozenGoalEmbeddingProvider(),
+            verdict_durations=ReplayVerdictDurationProvider(replay),
+            place_courses=Sm64KnownCourseResolver(),
+            auditor=DurableEvidenceAuditor(
+                outcome_scanner,
+                VLMReplayOutcomeRejudge(culture_client, ledger, replay),
+            ),
+            rm_labels=DurableRMLabelRefresher(
+                outcome_scanner,
+                rm_label_store,
+            ),
+            curriculum=s3.updater(),
+            evaluator=native_evaluator,
+            dashboard_callback=observability.render_dashboard_now,
+            ledger_event_sync=ledger_counter.synchronize,
+        )
+        cycle_jobs_holder["jobs"] = cycle_jobs
+        self._own("production_day_cycle_jobs", cycle_jobs.close)
+        scheduler = DurableDayCycleScheduler(
+            self.config.day_cycle,
+            cycle_jobs.bindings(),
+            director_control,
+            state_path=self.config.paths.runtime_root / "day_cycle.sqlite",
+            timezone_name="America/Chicago",
+            nightly_local_time="00:00",
+            cancellation=self.cancellation,
+        )
+        discovery = scheduler.discovery_stall
+        if not discovery.armed:
+            scheduler.arm_discovery_stall(
+                _FIRST_COURSE_MILESTONE,
+                origin=power_on_utc,
+            )
+        elif discovery.milestone != _FIRST_COURSE_MILESTONE:
+            raise RuntimeIntegrationError(
+                "durable discovery tripwire is armed for a foreign milestone"
+            )
+        if (
+            any(_is_first_course_anchor(entry) for entry in archive.entries())
+            and scheduler.discovery_stall.reached_at_utc is None
+        ):
+            scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
+        day_cycle = _DayCycleService(
+            scheduler,
+            cancellation=self.cancellation,
+            failure_bus=self._failure_bus,
+        )
+        self._own("durable_day_cycle", day_cycle.stop)
+        day_cycle.start()
+
+        telemetry = RollingTripwireTelemetry(
+            ledger=ledger,
+            archive=archive,
+            learner_metrics=lambda: learner.metrics,
+            discovery=lambda: scheduler.discovery_stall,
+            act_latency_p99_ms=actors.latency_p99_ms,
+            intrinsic_reward_channel=intrinsic.channel,
+            initial_stall_region=goal.context.place_node,
+            run_started_at=power_on_utc,
+        )
+        discovery_diagnostic = DiscoveryStallDiagnosticAction(
+            ledger=ledger,
+            evidence_root=(self.config.paths.runtime_root / "discovery-stall-evidence"),
+            runtime_health=lambda: snapshot_discovery_runtime_health(
+                s1_workers=seed_coordinator.workers(),
+                actor_workers=actors.workers(),
+                s1_devices=seed_devices,
+                actor_devices=actor_devices,
+                s1_recent_errors=seed_coordinator.errors(),
+            ),
+            s2_health=hints.snapshot,
+            telemetry=telemetry.snapshot,
+            discovery_clock=lambda: scheduler.discovery_stall,
+        )
+
+        def snapshot_tripwire(decision: TripwireDecision) -> None:
+            alarm = decision.alarm
+            if alarm is None:
+                raise RuntimeIntegrationError(
+                    "evidence snapshot requires an audited tripwire decision"
+                )
+            event_id = f"audit:tripwire-snapshot:{alarm.alarm_id}"
+            if ledger.get(event_id) is not None:
+                return
+            payload = _canonical_bytes(
+                {
+                    "action": decision.action.value,
+                    "alarm": alarm.model_dump(mode="json"),
+                    "schema_version": 1,
+                    "subject": decision.subject,
+                    "tripwire": decision.tripwire.value,
+                }
+            )
+            path, digest = _write_new_content_addressed(
+                self.config.paths.runtime_root / "tripwire-evidence",
+                payload=payload,
+                suffix=".json",
+            )
+            ledger.append_audit(
+                AuditRecord(
+                    audit_id=f"tripwire_snapshot_{digest}",
+                    subject_id=alarm.alarm_id,
+                    auditor="autodidact.tripwire_controller.v1",
+                    finding=(
+                        f"Captured immutable evidence before executing "
+                        f"{decision.action.value} for {decision.subject}."
+                    ),
+                    evidence=(
+                        EvidenceRef(
+                            uri=path.as_uri(),
+                            sha256=f"sha256:{digest}",
+                            note="Exact staged tripwire alarm and action",
+                        ),
+                    ),
+                ),
+                event_id=event_id,
+            )
+
+        def tripwire_action(decision: TripwireDecision) -> None:
+            if decision.action is TripwireAction.REDUCE_EMULATOR_SPEED:
+                if decision.new_speed_x is None:
+                    raise RuntimeIntegrationError("latency action lacks speed")
+                actors.request_speed(decision.new_speed_x)
+                seed_coordinator.request_speed(decision.new_speed_x)
+            elif decision.action is TripwireAction.SUSPEND_CHECKER_CHANNEL:
+                matches = tuple(
+                    channel
+                    for channel in registry.registrations()
+                    if isinstance(channel.source, CheckerSource)
+                    and channel.source.checker_id == decision.subject
+                )
+                if len(matches) != 1:
+                    raise RuntimeIntegrationError(
+                        "judge-drift subject does not resolve one reward channel"
+                    )
+                registry.suspend(matches[0])
+            elif decision.action is TripwireAction.PAUSE_GOAL_FAMILY:
+                director_control.pause_goal_family(decision.subject)
+            elif decision.action is TripwireAction.PAUSE_REWARD_AND_SNAPSHOT:
+                snapshot_tripwire(decision)
+                registry.suspend(decision.subject)
+            elif decision.action is TripwireAction.TRIGGER_SEED_SESSIONS:
+                seed_coordinator.trigger(decision.subject)
+            elif decision.action is TripwireAction.HALT_TRAINING:
+                learner.halt_training(timeout=180.0)
+            elif decision.action is TripwireAction.NOTIFY_DISCOVERY_STALL:
+                discovery_diagnostic(decision)
+
+        tripwire_lifetime = DurableTripwireLifetime(
+            self.config.paths.runtime_root / "tripwire-lifetimes.sqlite",
+            proposed_incident_namespace=f"{session_id}:tripwires:v1",
+        )
+        tripwire_store: SQLiteTripwireStateStore | None = None
+        try:
+            tripwire_store = SQLiteTripwireStateStore(
+                tripwire_lifetime.state_store_path
+            )
+            controller = TripwireController(
+                state=TripwireState(
+                    active_keys=frozenset(),
+                    occurrences=(),
+                    latency_breaches=0,
+                    speed_x=self.config.device.initial_speed_x,
+                ),
+                thresholds=self.config.acceptance.tripwires,
+                speed_policy=self.config.speed_policy,
+                incident_namespace=tripwire_lifetime.incident_namespace,
+                state_store=tripwire_store,
+                ledger=ledger,
+                action_sink=tripwire_action,
+            )
+        except BaseException:
+            if tripwire_store is not None:
+                tripwire_store.close()
+            tripwire_lifetime.close()
+            raise
+        tripwires = _TripwireService(
+            controller=controller,
+            state_store=tripwire_store,
+            lifetime=tripwire_lifetime,
+            telemetry=telemetry,
+            cancellation=self.cancellation,
+            failure_bus=self._failure_bus,
+            ledger_counter=ledger_counter,
+        )
+        self._own("tripwires", tripwires.stop)
+        tripwires.start()
+
+        scene_gate = _SceneGateService(
+            client=culture_client,
+            actors=actors,
+            semantic=semantic,
+            anchors=anchors,
+            archive=archive,
+            ledger=ledger,
+            goal=goal,
+            scheduler=scheduler,
+            evidence_root=self.config.paths.runtime_root / "scene-gate-evidence",
+            ledger_counter=ledger_counter,
+            cancellation=self.cancellation,
+            failure_bus=self._failure_bus,
+        )
+        self._own("agent_anchor_coordinator", scene_gate.stop)
+        seed_coordinator.set_scene_observer(scene_gate.consider_seed)
+        scene_gate.start()
+
+        hud_measurement = RuntimeHudMeasurementService(
+            archive,
+            ledger,
+            output_root=self.config.paths.runtime_root / "wp04-hud-fixtures",
+            eligible=_is_first_course_anchor,
+            client=culture_client,
+            boot_replayer=boot,
+            speed_x=self.config.device.initial_speed_x,
+            runtime_cancelled=lambda: self.cancellation.cancelled,
+            ledger_event_sync=ledger_counter.synchronize,
+        )
+        self._hud_measurement = hud_measurement
+        self._own(
+            "wp04_live_measurement",
+            lambda: hud_measurement.stop(timeout_seconds=180.0),
+        )
+        hud_measurement.start()
+        seed_coordinator.start()
+
+        self._own("runtime_observability", observability.stop)
+        observability.start()
+
+    def wait(self) -> None:
+        with self._state_lock:
+            if self._state != "running":
+                raise RuntimeError(f"cannot wait for runtime from {self._state!r}")
+        while not self.cancellation.wait(0.25):
+            self.raise_if_failed()
+        self.raise_if_failed(allow_cancelled=True)
+
+    def accept_keyboard_interrupt(self) -> None:
+        """Accept manual soak termination only after durable M0.5 evidence."""
+
+        self.raise_if_failed()
+        observability = self._observability
+        if observability is None:
+            raise RuntimeIntegrationError("M0.5 observability is unavailable")
+        evidence = getattr(observability, "last_m0_5", None)
+        receipt_digest = getattr(observability, "receipt_digest", None)
+        receipt_path = getattr(observability, "receipt_path", None)
+        if evidence is None or not evidence.accepted:
+            reasons = () if evidence is None else evidence.reasons
+            raise RuntimeIntegrationError(
+                "refusing an early soak interrupt before M0.5 acceptance: "
+                + "; ".join(reasons or ("no durable evaluation is available",))
+            )
+        if (
+            not isinstance(receipt_digest, str)
+            or not receipt_digest
+            or not isinstance(receipt_path, Path)
+            or not receipt_path.is_file()
+        ):
+            raise RuntimeIntegrationError(
+                "M0.5 was evaluated but its durable receipt is unavailable"
+            )
+        actual_digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        if actual_digest != receipt_digest:
+            raise RuntimeIntegrationError("M0.5 receipt digest mismatch")
+
+    def raise_if_failed(self, *, allow_cancelled: bool = False) -> None:
+        """Fail closed when any owned background component has terminated."""
+
+        with self._state_lock:
+            state = self._state
+        if state == "failed":
+            raise RuntimeIntegrationError("runtime is in the failed state")
+        if state not in {"running", "stopping", "stopped"}:
+            raise RuntimeError(f"runtime health is unavailable from {state!r}")
+        self._failure_bus.raise_if_failed()
+        if self._hud_measurement is not None:
+            self._hud_measurement.raise_if_failed()
+        for role, source, expected_devices in (
+            (
+                "actor",
+                self._actors,
+                0 if self._actors is None else len(self._actors.devices),
+            ),
+            (
+                "seed",
+                self._seed_coordinator,
+                0
+                if self._seed_coordinator is None
+                else len(self._seed_coordinator.devices),
+            ),
+        ):
+            if source is None:
+                continue
+            snapshot = source.speed_transition_snapshot()
+            if type(snapshot) is not SpeedTransitionSnapshot:
+                raise RuntimeIntegrationError(
+                    f"{role} speed transition provider returned a foreign snapshot"
+                )
+            if snapshot.device_count != expected_devices:
+                raise RuntimeIntegrationError(
+                    f"{role} speed transition device partition changed"
+                )
+            if snapshot.failures:
+                raise RuntimeIntegrationError(
+                    f"{role} speed transition failures={snapshot.failures}"
+                )
+            if (
+                snapshot.pending_age_seconds is not None
+                and snapshot.pending_age_seconds > self._speed_pending_timeout_seconds
+            ):
+                raise RuntimeIntegrationError(
+                    f"{role} speed transition remained pending for "
+                    f"{snapshot.pending_age_seconds:.3f}s"
+                )
+        observability = self._observability
+        if observability is not None:
+            failure = getattr(observability, "terminal_failure", None)
+            if failure is not None:
+                raise RuntimeIntegrationError(failure) from failure
+        learner = self._learner
+        if learner is not None:
+            learner.raise_if_failed()
+        collector = self._collector
+        if collector is not None and collector.last_fatal_error is not None:
+            raise RuntimeIntegrationError(collector.last_fatal_error)
+        replay_retention = self._replay_retention
+        if replay_retention is not None:
+            replay_retention.raise_if_failed()
+        actor_success = self._actor_success
+        if actor_success is not None and actor_success.last_fatal_error is not None:
+            raise RuntimeIntegrationError(actor_success.last_fatal_error)
+        hints = self._hints
+        if hints is not None:
+            hints.raise_if_failed()
+        director_cadence = self._director_cadence
+        if director_cadence is not None:
+            director_cadence.raise_if_failed()
+        fleet = self._fleet
+        if fleet is not None and state == "running" and not fleet.active:
+            raise RuntimeIntegrationError("owned SM64 fleet is not active")
+        culture_supervisor = self._culture_supervisor
+        if (
+            culture_supervisor is not None
+            and state == "running"
+            and not culture_supervisor.active
+        ):
+            raise RuntimeIntegrationError("Culture process supervisor is not active")
+        if self.cancellation.cancelled and not allow_cancelled and state == "running":
+            raise RuntimeIntegrationError(
+                "runtime cancellation was raised unexpectedly"
+            )
+
+    def stop(self) -> None:
+        self.cancellation.cancel()
+        with self._state_lock:
+            if self._state == "stopped":
+                return
+            if self._state == "new":
+                self._state = "stopped"
+                return
+            self._state = "stopping"
+        # Culture remains available until every client and native evaluator has
+        # returned its device at a verifier-approved boot terminal. All culture
+        # requests are wall-clock bounded; reverse ownership then stops the
+        # server after those consumers have joined.
+        errors = self._stop_owned()
+        if errors:
+            errors = self._stop_owned()
+        with self._state_lock:
+            self._state = "stopped" if not errors else "failed"
+        if errors:
+            raise RuntimeShutdownError(errors)
+
+    def _stop_owned(self) -> tuple[tuple[str, BaseException], ...]:
+        errors: list[tuple[str, BaseException]] = []
+        failed: list[_Cleanup] = []
+        while self._cleanup:
+            cleanup = self._cleanup.pop()
+            try:
+                cleanup.callback()
+            except BaseException as error:
+                errors.append((cleanup.name, error))
+                failed.append(cleanup)
+        # Preserve failures in declaration order. A caller may retry them after
+        # process-level teardown has unblocked an otherwise stuck owner.
+        self._cleanup.extend(reversed(failed))
+        return tuple(errors)
+
+
+def create_runtime(
+    config: RuntimeConfig,
+    cancellation: CancellationToken,
+    counters: RuntimeCounters,
+) -> IntegratedRuntime:
+    """Return the concrete side-effect-free runtime handle used by run and smoke."""
+
+    return IntegratedRuntime(config, cancellation, counters)
+
+
+__all__ = [
+    "IntegratedRuntime",
+    "RuntimeIntegrationError",
+    "RuntimeShutdownError",
+    "create_runtime",
+]

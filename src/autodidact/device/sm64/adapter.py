@@ -56,6 +56,19 @@ def _native_axis(value: float) -> int:
     return int(round(max(-1.0, min(1.0, value)) * 127.0))
 
 
+def _native_artifact_sha256(process_factory: _ProcessFactory) -> str | None:
+    value = getattr(process_factory, "artifact_sha256", None)
+    if value is None:
+        return None
+    if (
+        type(value) is not str
+        or len(value) != 64
+        or any(character not in "0123456789abcdef" for character in value)
+    ):
+        raise ValueError("process_factory artifact_sha256 must be lowercase SHA-256")
+    return value
+
+
 def _owned_read_only(value: np.ndarray) -> np.ndarray:
     owned = np.ascontiguousarray(value, dtype=np.uint8).copy()
     owned.setflags(write=False)
@@ -177,6 +190,7 @@ class Sm64Device:
         self.instance_id = instance_id
         self.runtime_root = Path(runtime_root)
         self._process_factory = process_factory
+        self._native_artifact_sha256 = _native_artifact_sha256(process_factory)
         self._speed_x = _validate_speed(speed_x)
         self._keyframe_interval_ms = keyframe_interval_ms
         self._sleep = sleep
@@ -231,11 +245,13 @@ class Sm64Device:
             self._generation,
             directory,
         )
+        # Take ownership before process.start(): a failed handshake can still
+        # leave a live child that must remain reachable for an exact retry.
+        self._process = process
         try:
             process.start()
             if not process.alive or not process.process_alive:
                 raise RuntimeError("native process did not become healthy")
-            self._process = process
             self._last_tick = None
             self._last_action_sequence = None
             self._last_keyframe_ms = None
@@ -244,18 +260,37 @@ class Sm64Device:
             if not isinstance(baseline, bytes) or not baseline:
                 raise RuntimeError("native SAVEB returned an empty payload")
             self._baseline = baseline
-        except Exception:
+        except BaseException as startup_error:
             try:
-                process.close()
-            finally:
-                self._process = None
+                self.close()
+            except BaseException as cleanup_error:
+                raise RuntimeError(
+                    "native generation startup failed and its process cleanup "
+                    "also failed; exact ownership was retained for retry; "
+                    f"startup={type(startup_error).__name__}: {startup_error}; "
+                    f"cleanup={type(cleanup_error).__name__}: {cleanup_error}"
+                ) from cleanup_error
             raise
 
     def close(self) -> None:
         with self._lock:
-            process, self._process = self._process, None
+            process = self._process
             if process is not None:
-                process.close()
+                try:
+                    process.close()
+                    process_alive = bool(process.process_alive)
+                except BaseException:
+                    # The exact handle remains owned so a later close can
+                    # target the same process rather than losing authority.
+                    self._process = process
+                    raise
+                if process_alive:
+                    self._process = process
+                    raise RuntimeError(
+                        "native SM64 process remained alive after close; "
+                        "exact process ownership was retained for retry"
+                    )
+                self._process = None
             self._observation = None
             self._baseline = None
             self._last_tick = None
@@ -372,24 +407,23 @@ class Sm64Device:
     def _recover_and_abort(self, error: Exception) -> None:
         failed_generation = self._generation
         self._crashes += 1
-        process, self._process = self._process, None
-        if process is not None:
-            try:
-                process.close()
-            except Exception:
-                pass
+        try:
+            self.close()
+        except BaseException as cleanup_error:
+            raise RuntimeError(
+                "native process could not be proven stopped after an episode "
+                "failure; ownership was retained and replacement was refused; "
+                f"operation={type(error).__name__}: {error}; "
+                f"cleanup={type(cleanup_error).__name__}: {cleanup_error}"
+            ) from cleanup_error
         self._generation += 1
-        self._observation = None
-        self._baseline = None
         try:
             self._start_generation()
         except Exception as restart_error:
-            raise EpisodeAbortedError(
-                self.instance_id,
-                failed_generation,
-                f"{type(error).__name__}: {error}; restart failed: "
-                f"{type(restart_error).__name__}: {restart_error}",
-            ) from error
+            raise RuntimeError(
+                "native generation stopped after an episode failure, but its "
+                "replacement could not start"
+            ) from restart_error
         raise EpisodeAbortedError(
             self.instance_id,
             failed_generation,
@@ -486,7 +520,7 @@ class Sm64Device:
         return slot
 
     def caps(self) -> Mapping[str, object]:
-        return immutable_manifest(
+        values: dict[str, object] = dict(
             adapter="sm64",
             reset_tier=ResetTier.A.value,
             offscreen=True,
@@ -504,6 +538,9 @@ class Sm64Device:
                 "t_game_ms",
             ),
         )
+        if self._native_artifact_sha256 is not None:
+            values["native_artifact_sha256"] = self._native_artifact_sha256
+        return immutable_manifest(**values)
 
 
 class Sm64Fleet:
@@ -597,14 +634,18 @@ class Sm64Fleet:
 
     def close(self) -> None:
         errors: list[Exception] = []
+        failed_devices: list[Sm64Device] = []
         executor, self._executor = self._executor, None
         if executor is not None:
-            futures = tuple(executor.submit(device.close) for device in self._devices)
-            for future in futures:
+            futures = tuple(
+                (device, executor.submit(device.close)) for device in self._devices
+            )
+            for device, future in futures:
                 try:
                     future.result()
                 except Exception as error:
                     errors.append(error)
+                    failed_devices.append(device)
             executor.shutdown(wait=True, cancel_futures=True)
         else:
             for device in self._devices:
@@ -612,15 +653,29 @@ class Sm64Fleet:
                     device.close()
                 except Exception as error:
                     errors.append(error)
-        self._devices = ()
-        lease, self._lease = self._lease, None
+                    failed_devices.append(device)
+        self._devices = tuple(failed_devices)
+        if failed_devices:
+            failure = RuntimeError(
+                "SM64 fleet cleanup failed; exact device handles and batch "
+                "lease were retained for retry; failures="
+                + "; ".join(f"{type(error).__name__}: {error}" for error in errors)
+            )
+            raise failure from errors[0]
+
+        lease = self._lease
         if lease is not None:
             try:
                 lease.close()
             except Exception as error:
                 errors.append(error)
+            else:
+                self._lease = None
         if errors:
-            raise RuntimeError("SM64 fleet cleanup failed") from errors[0]
+            raise RuntimeError(
+                "SM64 fleet lease cleanup failed; exact lease ownership was "
+                "retained for retry"
+            ) from errors[0]
 
     def __enter__(self) -> "Sm64Fleet":
         return self.start()

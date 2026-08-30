@@ -392,8 +392,15 @@ class RSSM(nn.Module):
     def _categorical(self, logits: Tensor, *, sample: bool) -> Tensor:
         probabilities = self._mixed_probabilities(logits)
         if sample:
-            flat = probabilities.float().reshape(-1, self.stoch_classes)
-            indices = torch.multinomial(flat, 1).reshape(logits.shape[:-1])
+            # Gumbel-max is an exact categorical draw while remaining a fully
+            # asynchronous CUDA path.  torch.multinomial synchronizes the
+            # stream for every call; an RSSM learner invokes this twice per
+            # sequence step, which materially stalls co-resident P-ACT work.
+            sampling_probabilities = probabilities.float()
+            tiny = torch.finfo(sampling_probabilities.dtype).tiny
+            log_probabilities = sampling_probabilities.clamp_min(tiny).log()
+            gumbel = -torch.empty_like(log_probabilities).exponential_().log()
+            indices = (log_probabilities + gumbel).argmax(dim=-1)
         else:
             indices = probabilities.argmax(dim=-1)
         hard = F.one_hot(indices, self.stoch_classes).to(probabilities.dtype)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import subprocess
 import struct
 from threading import Event, RLock, Thread, current_thread
 import time
@@ -14,6 +15,7 @@ from autodidact.contracts import Action, Observation
 from autodidact.device import EpisodeAbortedError, ResetTier
 from autodidact.device.sm64 import Sm64Device, Sm64Fleet
 from ci_guards.acceptance import threshold
+from sm64rl.backend2 import Sm64BridgeError, Sm64Process
 
 _THREAD_TIMEOUT_S = 5.0
 
@@ -47,9 +49,12 @@ class _FakeProcess:
         *,
         frame_shape: tuple[int, int, int] = (360, 640, 3),
         fail_on_act: int | None = None,
+        close_failures: int = 0,
     ) -> None:
         self.frame_shape = frame_shape
         self.fail_on_act = fail_on_act
+        self.close_failures = close_failures
+        self.close_calls = 0
         self.alive = False
         self.process_alive = False
         self.tick = 0
@@ -63,6 +68,9 @@ class _FakeProcess:
         return {"type": "hello"}
 
     def close(self) -> None:
+        self.close_calls += 1
+        if self.close_calls <= self.close_failures:
+            return
         self.alive = False
         self.process_alive = False
 
@@ -103,31 +111,62 @@ class _FakeFactory:
         self,
         *,
         fail_first_generation: bool = False,
+        close_failures_by_instance: dict[int, int] | None = None,
     ) -> None:
         self.fail_first_generation = fail_first_generation
+        self.close_failures_by_instance = dict(close_failures_by_instance or {})
         self.created: list[_FakeProcess] = []
+        self.created_by_instance: dict[int, _FakeProcess] = {}
 
     def __call__(
         self, instance_id: int, generation: int, directory: Path
     ) -> _FakeProcess:
-        del instance_id, directory
+        del directory
         process = _FakeProcess(
-            fail_on_act=(2 if self.fail_first_generation and generation == 0 else None)
+            fail_on_act=(2 if self.fail_first_generation and generation == 0 else None),
+            close_failures=self.close_failures_by_instance.get(instance_id, 0),
         )
         self.created.append(process)
+        self.created_by_instance[instance_id] = process
         return process
 
 
 class _FakeLease:
     def __init__(self) -> None:
         self.active = False
+        self.close_calls = 0
 
     def acquire(self) -> "_FakeLease":
         self.active = True
         return self
 
     def close(self) -> None:
+        self.close_calls += 1
         self.active = False
+
+
+class _StubbornPopen:
+    """Process double that survives one terminate/kill close sequence."""
+
+    def __init__(self) -> None:
+        self.alive = True
+        self.kill_calls = 0
+
+    def poll(self) -> int | None:
+        return None if self.alive else 0
+
+    def terminate(self) -> None:
+        return None
+
+    def kill(self) -> None:
+        self.kill_calls += 1
+        if self.kill_calls >= 2:
+            self.alive = False
+
+    def wait(self, timeout: float) -> int:
+        if self.alive:
+            raise subprocess.TimeoutExpired("stubborn-sm64", timeout)
+        return 0
 
 
 class _FakeClock:
@@ -367,6 +406,82 @@ def test_native_failure_restarts_instance_and_aborts_episode(tmp_path: Path) -> 
         device.close()
 
 
+def test_backend_close_retains_a_surviving_process_for_exact_retry(
+    tmp_path: Path,
+) -> None:
+    native = Sm64Process(tmp_path, executable=tmp_path / "unused-sm64.exe")
+    process = _StubbornPopen()
+    lease = _FakeLease().acquire()
+    native.proc = process  # type: ignore[assignment]
+    native._lease = lease  # type: ignore[assignment]
+
+    with pytest.raises(Sm64BridgeError, match="ownership was retained"):
+        native.close()
+
+    assert native.proc is process
+    assert native._lease is lease
+    assert lease.active
+    assert lease.close_calls == 0
+
+    native.close()
+    assert native.proc is None
+    assert native._lease is None
+    assert not lease.active
+    assert lease.close_calls == 1
+
+
+def test_device_close_retains_a_surviving_process_and_retries_same_handle(
+    tmp_path: Path,
+) -> None:
+    factory = _FakeFactory(close_failures_by_instance={0: 1})
+    device = Sm64Device(
+        0,
+        tmp_path,
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    process = factory.created[0]
+
+    with pytest.raises(RuntimeError, match="ownership was retained"):
+        device.close()
+
+    assert device._process is process
+    assert device.active
+    assert process.close_calls == 1
+
+    device.close()
+    assert device._process is None
+    assert not device.active
+    assert process.close_calls == 2
+
+
+def test_crash_refuses_replacement_until_failed_process_is_proven_dead(
+    tmp_path: Path,
+) -> None:
+    factory = _FakeFactory(
+        fail_first_generation=True,
+        close_failures_by_instance={0: 1},
+    )
+    device = Sm64Device(
+        0,
+        tmp_path,
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    process = factory.created[0]
+
+    with pytest.raises(RuntimeError, match="replacement was refused"):
+        device.write(_neutral())
+
+    assert factory.created == [process]
+    assert device.generation == 0
+    assert device._process is process
+    assert process.process_alive
+
+    device.close()
+    assert not process.process_alive
+
+
 def test_speed_control_paces_game_time_without_changing_action_chunk(
     tmp_path: Path,
 ) -> None:
@@ -414,6 +529,40 @@ def test_twelve_instance_fleet_batches_independent_devices(tmp_path: Path) -> No
         assert len(restored) == instances
     finally:
         fleet.close()
+
+
+def test_fleet_retains_failed_device_handles_and_batch_lease_for_retry(
+    tmp_path: Path,
+) -> None:
+    factory = _FakeFactory(close_failures_by_instance={0: 1})
+    fleet = Sm64Fleet(
+        tmp_path,
+        repo_root=tmp_path,
+        instances=2,
+        process_factory=factory,
+        lease_factory=_FakeLease,
+    ).start()
+    lease = fleet._lease
+    assert isinstance(lease, _FakeLease)
+
+    with pytest.raises(RuntimeError, match="retained for retry"):
+        fleet.close()
+
+    assert fleet.active
+    assert tuple(device.instance_id for device in fleet.devices) == (0,)
+    failed_process = factory.created_by_instance[0]
+    successful_process = factory.created_by_instance[1]
+    assert fleet.devices[0]._process is failed_process
+    assert failed_process.process_alive
+    assert not successful_process.process_alive
+    assert lease.active
+    assert lease.close_calls == 0
+
+    fleet.close()
+    assert not fleet.active
+    assert fleet.devices == ()
+    assert not failed_process.process_alive
+    assert lease.close_calls == 1
 
 
 _RUN_NATIVE = os.environ.get("AUTODIDACT_NATIVE_ACCEPTANCE") == "1"

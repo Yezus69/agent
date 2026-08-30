@@ -37,6 +37,69 @@ class LedgerDigestEntry:
                 raise ValueError(f"digest {name} must be a nonblank string")
 
 
+@dataclass(frozen=True, slots=True)
+class SpeedTransitionStatus:
+    """Small, presentation-only view of one runtime speed coordinator."""
+
+    role: str
+    device_count: int
+    active_boundaries: int
+    pending_devices: int
+    transitioning_devices: int
+    requests: int
+    applications: int
+    certified_reboots: int
+    failures: int
+    latest_target_speed_x: float | None
+    pending_age_seconds: float | None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.role, str) or not self.role.strip():
+            raise ValueError("speed transition role must be nonblank")
+        for name in (
+            "device_count",
+            "active_boundaries",
+            "pending_devices",
+            "transitioning_devices",
+            "requests",
+            "applications",
+            "certified_reboots",
+            "failures",
+        ):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise ValueError(
+                    f"speed transition {name} must be a nonnegative integer"
+                )
+        if self.device_count == 0:
+            raise ValueError("speed transition device_count must be positive")
+        for name in ("active_boundaries", "pending_devices", "transitioning_devices"):
+            if getattr(self, name) > self.device_count:
+                raise ValueError(f"speed transition {name} exceeds device_count")
+        target = self.latest_target_speed_x
+        if target is not None and (
+            isinstance(target, bool)
+            or not isinstance(target, (int, float))
+            or not math.isfinite(float(target))
+            or float(target) <= 0.0
+        ):
+            raise ValueError(
+                "latest_target_speed_x must be finite and positive or None"
+            )
+        pending_age = self.pending_age_seconds
+        if pending_age is not None and (
+            isinstance(pending_age, bool)
+            or not isinstance(pending_age, (int, float))
+            or not math.isfinite(float(pending_age))
+            or float(pending_age) < 0.0
+        ):
+            raise ValueError(
+                "pending_age_seconds must be finite and nonnegative or None"
+            )
+        if pending_age is not None and self.pending_devices == 0:
+            raise ValueError("pending_age_seconds requires at least one pending device")
+
+
 def _timestamp(at_ms: int) -> str:
     return datetime.fromtimestamp(at_ms / 1000, tz=timezone.utc).strftime(
         "%Y-%m-%d %H:%M UTC"
@@ -100,6 +163,7 @@ def render_dashboard(
     *,
     alarms: Sequence[Alarm] = (),
     ledger_digest: Sequence[LedgerDigestEntry] = (),
+    speed_transitions: Sequence[SpeedTransitionStatus] = (),
     title: str = "AUTODIDACT evaluation",
 ) -> str:
     """Return a self-contained, escaped HTML dashboard."""
@@ -107,6 +171,9 @@ def render_dashboard(
     if not isinstance(title, str) or not title.strip():
         raise ValueError("dashboard title must be nonblank")
     ordered = sorted(results, key=lambda item: (item.started_at_ms, item.evaluation_id))
+    speed_statuses = tuple(speed_transitions)
+    if any(not isinstance(item, SpeedTransitionStatus) for item in speed_statuses):
+        raise TypeError("speed_transitions must contain SpeedTransitionStatus values")
     latest = ordered[-1] if ordered else None
     escaped_title = html.escape(title)
 
@@ -182,6 +249,42 @@ def render_dashboard(
     if not digest_rows:
         digest_rows = '<li class="empty">No ledger digest supplied.</li>'
 
+    speed_rows = "".join(
+        "<tr"
+        + (' class="speed-unhealthy"' if status.failures else "")
+        + ">"
+        + f"<td>{html.escape(status.role)}</td>"
+        + (
+            "<td>initial</td>"
+            if status.latest_target_speed_x is None
+            else f"<td>{float(status.latest_target_speed_x):g}x</td>"
+        )
+        + f"<td>{status.active_boundaries}/{status.device_count}</td>"
+        + f"<td>{status.pending_devices}</td>"
+        + (
+            "<td>none</td>"
+            if status.pending_age_seconds is None
+            else f"<td>{float(status.pending_age_seconds):.1f} s</td>"
+        )
+        + f"<td>{status.transitioning_devices}</td>"
+        + f"<td>{status.requests}</td>"
+        + f"<td>{status.applications}</td>"
+        + f"<td>{status.certified_reboots}</td>"
+        + (
+            f"<td><strong>UNHEALTHY &mdash; {status.failures} transition "
+            f"failure{'s' if status.failures != 1 else ''}</strong></td>"
+            if status.failures
+            else '<td><strong class="speed-healthy">healthy</strong></td>'
+        )
+        + "</tr>"
+        for status in speed_statuses
+    )
+    if not speed_rows:
+        speed_rows = (
+            '<tr><td colspan="10" class="empty">'
+            "No runtime speed transition status supplied.</td></tr>"
+        )
+
     stars_chart = _sparkline(
         [float(result.stars_reached) for result in ordered], label="Stars over time"
     )
@@ -215,6 +318,8 @@ table {{ border-collapse:collapse; width:100%; }} th,td {{ padding:9px 10px; bor
 th {{ color:var(--muted); font-size:12px; }} ul {{ list-style:none; margin:0; padding:0; }}
 li {{ padding:9px 0; border-bottom:1px solid var(--line); }} .alarm p {{ margin:4px 0; }}
 .alarm.critical strong {{ color:var(--danger); }}
+.speed-healthy {{ color:var(--accent); }}
+.speed-unhealthy strong {{ color:var(--danger); }}
 </style>
 </head>
 <body><main>
@@ -223,6 +328,7 @@ li {{ padding:9px 0; border-bottom:1px solid var(--line); }} .alarm p {{ margin:
 <section><h2>Progress</h2><div class="charts"><div>{stars_chart}</div><div>{latency_chart}</div></div></section>
 <section><h2>Frozen-policy runs</h2><table><thead><tr><th>Evaluation</th><th>Policy</th><th>Seed</th><th>Started</th><th>Stars</th><th>First star</th><th>Agreement</th><th>Latency p99</th></tr></thead><tbody>{result_rows}</tbody></table></section>
 <section><h2>Goal families</h2><table><thead><tr><th>Family</th><th>Successes</th><th>Attempts</th><th>Rate</th></tr></thead><tbody>{goal_rows}</tbody></table></section>
+<section><h2>Emulator speed transitions</h2><table><thead><tr><th>Role</th><th>Latest target</th><th>Active boundaries</th><th>Pending</th><th>Pending age</th><th>Transitioning</th><th>Requests</th><th>Applications</th><th>Certified reboots</th><th>Health</th></tr></thead><tbody>{speed_rows}</tbody></table></section>
 <section><h2>Alarm feed</h2><ul>{alarm_rows}</ul></section>
 <section><h2>Ledger digest</h2><ul>{digest_rows}</ul></section>
 </main></body></html>
@@ -290,4 +396,9 @@ if __name__ == "__main__":
     raise SystemExit(main())
 
 
-__all__ = ["LedgerDigestEntry", "render_dashboard", "write_dashboard"]
+__all__ = [
+    "LedgerDigestEntry",
+    "SpeedTransitionStatus",
+    "render_dashboard",
+    "write_dashboard",
+]

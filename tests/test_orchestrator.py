@@ -18,6 +18,7 @@ from PIL import Image
 import pytest
 import yaml
 
+import autodidact.orchestrator.run as orchestrator_run_module
 from autodidact.contracts import Action, Observation
 from autodidact.device import ResetTier
 from autodidact.orchestrator.boot import (
@@ -53,10 +54,10 @@ from autodidact.orchestrator.lifecycle import (
     ServiceLifecycle,
 )
 from autodidact.orchestrator.run import (
-    RuntimeFactoryUnavailableError,
     main as orchestrator_main,
     run_with_factory,
 )
+from autodidact.orchestrator.runtime_factory import IntegratedRuntime
 from autodidact.orchestrator.supervision import RestartSupervisor
 from autodidact.orchestrator.tripwires import (
     DisagreementRate,
@@ -198,6 +199,25 @@ def _runtime_with_certified_boot(tmp_path: Path):
     )
 
 
+def _runtime_with_uncertified_boot(tmp_path: Path):
+    config = _runtime()
+    payload = config.boot_record.record.model_dump(mode="json")
+    payload["certification"] = BootCertification(status="uncertified").model_dump(
+        mode="json"
+    )
+    path = tmp_path / "uncertified-boot.yaml"
+    path.write_text(
+        yaml.safe_dump(BootRecord.model_validate(payload).model_dump(mode="json")),
+        encoding="utf-8",
+    )
+    boot_record = load_boot_record(path)
+    return replace(
+        config,
+        boot_record_path=boot_record.source_path,
+        boot_record=boot_record,
+    )
+
+
 class FakeBootDevice:
     def __init__(self, tick_hz: int = 30) -> None:
         self.tick_hz = tick_hz
@@ -228,20 +248,61 @@ def test_checked_in_runtime_config_is_strict_resolved_and_threshold_sourced() ->
     assert config.source_path == RUNTIME_CONFIG.resolve()
     assert config.paths.runtime_root == (REPO_ROOT / "runs" / "sm64_m1").resolve()
     assert config.paths.ledger.is_relative_to(config.paths.runtime_root)
-    assert config.runtime_factory is None
-    assert config.boot_record.certification.status == "uncertified"
-    assert config.boot_record.steps == ()
+    assert (
+        config.runtime_factory
+        == "autodidact.orchestrator.runtime_factory:create_runtime"
+    )
+    assert config.boot_record.certification.status == "certified"
+    assert config.boot_record.is_certified
+    assert sum(step.repeat for step in config.boot_record.steps) == 15
     assert config.acceptance.tripwires.discovery_stall_max_seconds == threshold(
         "tripwires", "discovery_stall_max_seconds", root=REPO_ROOT
     )
     assert config.acceptance.tripwires.collapse_actor_entropy_floor == threshold(
         "tripwires", "collapse_actor_entropy_floor", root=REPO_ROOT
     )
+    assert config.acceptance.m0_5.max_device_crashes == threshold(
+        "milestones", "m0_5_max_device_crashes", root=REPO_ROOT
+    )
+    assert config.acceptance.m1.eval_runs == threshold(
+        "milestones", "m1_eval_runs", root=REPO_ROOT
+    )
+    assert config.acceptance.m1.min_successes == threshold(
+        "milestones", "m1_min_successes", root=REPO_ROOT
+    )
+    assert config.acceptance.m1.target_stars == threshold(
+        "milestones", "m1_target_stars", root=REPO_ROOT
+    )
+    assert config.acceptance.m1.max_play_seconds == threshold(
+        "milestones", "m1_max_play_seconds", root=REPO_ROOT
+    )
     assert (
         config.acceptance.selfplay.seed_session_max_sim_seconds
         == acceptance["selfplay"]["seed_session_max_sim_seconds"]
     )
     assert set(acceptance["selfplay"]) == {"seed_session_max_sim_seconds"}
+    assert config.culture.parallel_slots == 4
+    assert config.culture.context_size == 32_768
+    assert config.culture.context_size // config.culture.parallel_slots == 8_192
+    assert config.culture.s2_max_concurrent_decisions == 1
+
+
+def test_runtime_config_reserves_director_and_s1_culture_capacity(
+    tmp_path: Path,
+) -> None:
+    oversubscribed = _write_runtime_document(
+        tmp_path / "oversubscribed",
+        lambda payload: payload["culture"].__setitem__("parallel_slots", 3),
+    )
+    with pytest.raises(RuntimeConfigurationError, match="reserve one Director slot"):
+        load_runtime_config(oversubscribed)
+
+    undersized = _write_runtime_document(
+        tmp_path / "undersized",
+        lambda payload: payload["culture"].__setitem__("context_size", 16_384),
+    )
+    with pytest.raises(RuntimeConfigurationError, match="8192 tokens per slot"):
+        load_runtime_config(undersized)
 
 
 def _write_runtime_document(
@@ -283,6 +344,7 @@ def test_runtime_thresholds_follow_the_referenced_acceptance_file(
     original = acceptance["tripwires"]["discovery_stall_max_seconds"]
     selected = original / 2
     acceptance["tripwires"]["discovery_stall_max_seconds"] = selected
+    acceptance["milestones"]["m0_5_max_device_crashes"] = 1
     acceptance_path = tmp_path / "acceptance.yaml"
     acceptance_path.write_text(
         yaml.safe_dump(acceptance, sort_keys=False),
@@ -296,12 +358,9 @@ def test_runtime_thresholds_follow_the_referenced_acceptance_file(
         ),
     )
 
-    assert (
-        load_runtime_config(
-            runtime_path
-        ).acceptance.tripwires.discovery_stall_max_seconds
-        == selected
-    )
+    loaded = load_runtime_config(runtime_path)
+    assert loaded.acceptance.tripwires.discovery_stall_max_seconds == selected
+    assert loaded.acceptance.m0_5.max_device_crashes == 1
 
 
 def test_boot_schema_has_only_bounded_menu_intro_actions() -> None:
@@ -329,10 +388,10 @@ def test_boot_schema_has_only_bounded_menu_intro_actions() -> None:
         )
 
 
-def test_uncertified_boot_template_cannot_mutate_a_device() -> None:
+def test_uncertified_boot_template_cannot_mutate_a_device(tmp_path: Path) -> None:
     device = FakeBootDevice()
     replayer = BootRecordReplayer(
-        _runtime().boot_record,
+        _runtime_with_uncertified_boot(tmp_path).boot_record,
         BootVerifier(lambda _observation: True),
     )
     with pytest.raises(UncertifiedBootRecordError, match="not mutated"):
@@ -806,14 +865,32 @@ def test_day_cycle_resumes_director_after_nightly_failure_without_retry_loop() -
     assert events == before
 
 
-def test_run_entrypoint_validates_but_refuses_to_invent_a_runtime(capsys) -> None:
+def test_run_entrypoint_validates_and_loads_factory_without_starting_runtime(
+    capsys,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert orchestrator_main(["--config", str(RUNTIME_CONFIG), "--validate-only"]) == 0
     assert "runtime config valid" in capsys.readouterr().out
-    with pytest.raises(RuntimeFactoryUnavailableError, match="no real RuntimeFactory"):
-        orchestrator_main(["--config", str(RUNTIME_CONFIG)])
+    loaded: list[tuple[object, object]] = []
+
+    def capture_factory(config, factory) -> None:
+        loaded.append((config, factory))
+
+    monkeypatch.setattr(
+        orchestrator_run_module,
+        "run_with_factory",
+        capture_factory,
+    )
+    assert orchestrator_main(["--config", str(RUNTIME_CONFIG)]) == 0
+    assert len(loaded) == 1
+    config, factory = loaded[0]
+    assert config == _runtime()
+    assert callable(factory)
 
 
-def test_uncertified_boot_refuses_runtime_before_factory_invocation() -> None:
+def test_uncertified_boot_refuses_runtime_before_factory_invocation(
+    tmp_path: Path,
+) -> None:
     invoked = False
 
     def factory(*_args):
@@ -822,7 +899,7 @@ def test_uncertified_boot_refuses_runtime_before_factory_invocation() -> None:
         raise AssertionError("uncertified boot reached the runtime factory")
 
     with pytest.raises(UncertifiedBootRecordError, match="factory was not invoked"):
-        run_with_factory(_runtime(), factory)
+        run_with_factory(_runtime_with_uncertified_boot(tmp_path), factory)
     assert not invoked
 
 
@@ -850,3 +927,54 @@ def test_injected_runtime_is_stopped_when_wait_fails(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="data plane failed"):
         run_with_factory(selected_config, factory)
     assert events == ["start", "wait", "stop"]
+
+
+def test_production_interrupt_gate_fails_closed_and_still_stops(tmp_path: Path) -> None:
+    events: list[str] = []
+    selected_config = _runtime_with_certified_boot(tmp_path)
+
+    class Runtime:
+        def start(self) -> None:
+            events.append("start")
+
+        def wait(self) -> None:
+            events.append("wait")
+            raise KeyboardInterrupt
+
+        def accept_keyboard_interrupt(self) -> None:
+            events.append("accept")
+            raise RuntimeError("M0.5 receipt is missing")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+    with pytest.raises(RuntimeError, match="receipt is missing"):
+        run_with_factory(selected_config, lambda *_args: Runtime())
+    assert events == ["start", "wait", "accept", "stop"]
+
+
+def test_integrated_cleanup_continues_below_failure_and_retries_owner() -> None:
+    runtime = object.__new__(IntegratedRuntime)
+    runtime._cleanup = []
+    events: list[str] = []
+    attempts = 0
+
+    def flaky_owner() -> None:
+        nonlocal attempts
+        attempts += 1
+        events.append(f"flaky-{attempts}")
+        if attempts == 1:
+            raise RuntimeError("known terminal owner failure")
+
+    runtime._own("oldest-process", lambda: events.append("oldest-process"))
+    runtime._own("flaky-owner", flaky_owner)
+    runtime._own("newest-worker", lambda: events.append("newest-worker"))
+
+    errors = runtime._stop_owned()
+    assert tuple(name for name, _error in errors) == ("flaky-owner",)
+    assert events == ["newest-worker", "flaky-1", "oldest-process"]
+    assert tuple(cleanup.name for cleanup in runtime._cleanup) == ("flaky-owner",)
+
+    assert runtime._stop_owned() == ()
+    assert events[-1] == "flaky-2"
+    assert runtime._cleanup == []

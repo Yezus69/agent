@@ -511,6 +511,14 @@ class ReplayStore:
             directory.mkdir(parents=True, exist_ok=True)
         self._lock_path = self.root / ".replay.lock"
         self._thread_lock = threading.RLock()
+        # Ephemeral generation pins bridge a learner sample to downstream
+        # evidence publication.  They are intentionally process-local: every
+        # live replay producer, learner, and retention worker owned by the
+        # concrete runtime shares this ReplayStore instance.  The replay file
+        # lock still serializes durable mutations, while this count prevents a
+        # retention pass in the same owner from tombstoning a generation whose
+        # copied tensors are still being attributed.
+        self._generation_pins: dict[tuple[str, str], int] = {}
         with self._lock_path.open("a+b") as lock_file:
             lock_file.seek(0, os.SEEK_END)
             if lock_file.tell() == 0:
@@ -673,6 +681,56 @@ class ReplayStore:
         return self.open_shard(
             sample.shard_id, expected_generation_id=sample.generation_id
         )
+
+    @contextmanager
+    def pin_samples(
+        self,
+        samples: Sequence[ShardInfo],
+    ) -> Iterator[tuple[ShardInfo, ...]]:
+        """Keep exact sampled generations visible through one evidence boundary.
+
+        Pin admission and retention both run under the replay mutation lock, so
+        either every requested generation is pinned or admission fails before
+        the caller consumes it.  Pins do not protect data permanently and do
+        not alter retention metadata; the next retention pass may evict a
+        generation immediately after the context exits.
+        """
+
+        requested = tuple(samples)
+        if not requested:
+            raise ValueError("samples must contain at least one ShardInfo")
+        current: list[ShardInfo] = []
+        keys: set[tuple[str, str]] = set()
+        with self._exclusive_lock():
+            for sample in requested:
+                path, manifest, state = self._resolve_reference_unlocked(sample)
+                info = _info_from_components(path, manifest, state)
+                if info.manifest_sha256 != sample.manifest_sha256:
+                    raise StaleShardError(
+                        f"shard {sample.shard_id!r} manifest changed while pinning"
+                    )
+                current.append(info)
+                keys.add((info.shard_id, info.generation_id))
+            for key in keys:
+                self._generation_pins[key] = self._generation_pins.get(key, 0) + 1
+        try:
+            yield tuple(current)
+        finally:
+            # Retention holds this same re-entrant thread lock for its complete
+            # tombstone transaction.  Releasing before it acquires the lock is
+            # safe; releasing afterward waits until that pass has observed the
+            # pin and skipped the generation.
+            with self._thread_lock:
+                for key in keys:
+                    count = self._generation_pins.get(key)
+                    if count is None or count <= 0:
+                        raise ReplayError(
+                            "replay generation pin ownership was lost before release"
+                        )
+                    if count == 1:
+                        del self._generation_pins[key]
+                    else:
+                        self._generation_pins[key] = count - 1
 
     def _open_shard_unlocked(
         self, shard_id: str, *, expected_generation_id: str | None = None
@@ -885,6 +943,11 @@ class ReplayStore:
         with self._exclusive_lock():
             plan = policy.plan(self._list_shards_unlocked())
             for shard in plan.delete:
+                if self._generation_pins.get(
+                    (shard.shard_id, shard.generation_id), 0
+                ):
+                    skipped.append(shard.shard_id)
+                    continue
                 manifest, state = self._read_components(
                     shard.path, expected_id=shard.shard_id
                 )

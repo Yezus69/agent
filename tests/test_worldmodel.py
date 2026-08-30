@@ -120,6 +120,32 @@ def _registry(channel: str = "checker.star.delta") -> RewardRegistry:
     return registry
 
 
+def test_rssm_gumbel_categorical_draw_matches_mixed_probabilities() -> None:
+    torch.manual_seed(101)
+    rssm = RSSM(
+        embedding_dim=4,
+        action_dim=2,
+        deter_dim=8,
+        stoch_groups=1,
+        stoch_classes=3,
+        hidden_dim=8,
+        unimix_ratio=0.1,
+    )
+    logits = torch.tensor([2.0, 0.5, -1.0]).repeat(40_000, 1, 1)
+
+    draws = rssm._categorical(logits, sample=True)
+
+    expected = rssm._mixed_probabilities(logits[:1])[0, 0]
+    observed = draws[:, 0].float().mean(dim=0)
+    hard = torch.nn.functional.one_hot(
+        draws.argmax(dim=-1),
+        rssm.stoch_classes,
+    ).to(draws.dtype)
+    assert torch.allclose(draws.sum(dim=-1), torch.ones_like(draws[..., 0]))
+    assert torch.allclose(draws, hard, rtol=0.0, atol=1e-6)
+    assert torch.allclose(observed, expected, rtol=0.0, atol=0.01)
+
+
 def _batch(
     config: WorldModelConfig,
     *,

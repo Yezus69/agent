@@ -122,6 +122,37 @@ class BootFrameArtifactRef(_ClosedModel):
         return value
 
 
+class BootTerminalVerifierSample(_ClosedModel):
+    """One bounded, pixel-only semantic judgment in a certification quorum."""
+
+    objective_satisfied: bool = Field(strict=True)
+    visible_evidence: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1, max_length=512),
+    ]
+
+
+class BootTerminalVerificationReceipt(_ClosedModel):
+    """Durable semantic evidence for the final trajectory frame."""
+
+    frame_pixel_sha256: Sha256Hex
+    accepted: bool = Field(strict=True)
+    samples: Annotated[
+        tuple[BootTerminalVerifierSample, ...],
+        Field(min_length=1, max_length=8),
+        BeforeValidator(_tuple_from_list),
+    ]
+
+    @model_validator(mode="after")
+    def accepted_matches_unanimous_samples(self) -> "BootTerminalVerificationReceipt":
+        unanimous = all(sample.objective_satisfied for sample in self.samples)
+        if self.accepted != unanimous:
+            raise ValueError("terminal acceptance must equal its unanimous sample vote")
+        if not self.accepted:
+            raise ValueError("certification cannot retain a rejected terminal receipt")
+        return self
+
+
 class BootTerminalEvidenceReport(_ClosedModel):
     """Strict audit report binding one boot program to one pixel trajectory."""
 
@@ -136,6 +167,7 @@ class BootTerminalEvidenceReport(_ClosedModel):
         Field(min_length=1, max_length=MAX_BOOT_ACTIONS + 1),
         BeforeValidator(_tuple_from_list),
     ]
+    terminal_verification: BootTerminalVerificationReceipt | None = None
 
 
 class BootCertification(_ClosedModel):
@@ -504,7 +536,9 @@ class BootReplayResult:
     terminal_observation: Observation
 
 
-def _terminal_verifier_identity(verifier: object) -> tuple[str, str]:
+def terminal_verifier_identity(verifier: object) -> tuple[str, str]:
+    """Validate and return an application-managed terminal verifier identity."""
+
     if not callable(verifier):
         raise BootVerifierVerificationError("terminal_verifier must be callable")
     try:
@@ -548,7 +582,7 @@ class BootRecordReplayer:
             raise TypeError("clock must be callable")
         self._loaded_record = record
         self._terminal_verifier = terminal_verifier
-        self._verifier_identity = _terminal_verifier_identity(terminal_verifier)
+        self._verifier_identity = terminal_verifier_identity(terminal_verifier)
         self._clock = clock
 
     @property
@@ -593,7 +627,7 @@ class BootRecordReplayer:
         self,
         evidence: LoadedBootTerminalEvidence,
     ) -> None:
-        current_identity = _terminal_verifier_identity(self._terminal_verifier)
+        current_identity = terminal_verifier_identity(self._terminal_verifier)
         if current_identity != self._verifier_identity:
             raise BootVerifierVerificationError(
                 "terminal_verifier identity changed after replayer construction"
@@ -851,6 +885,11 @@ def _load_terminal_evidence(
         _load_frame_evidence(report_path, index, reference)
         for index, reference in enumerate(report.frames)
     )
+    receipt = report.terminal_verification
+    if receipt is not None and receipt.frame_pixel_sha256 != frames[-1].pixel_sha256:
+        raise BootCertificationError(
+            "terminal verification receipt does not match the final boot frame"
+        )
     artifact_paths = tuple(frame.artifact_path for frame in frames)
     if len(set(artifact_paths)) != len(artifact_paths):
         raise BootCertificationError("boot evidence frame paths must be unique")
@@ -933,6 +972,8 @@ __all__ = [
     "BootReplayResult",
     "BootStep",
     "BootTerminalEvidenceReport",
+    "BootTerminalVerificationReceipt",
+    "BootTerminalVerifierSample",
     "BootTerminalVerificationError",
     "BootVerifierVerificationError",
     "LoadedBootFrameEvidence",
@@ -949,4 +990,5 @@ __all__ = [
     "device_manifest_sha256",
     "frame_pixel_sha256",
     "load_boot_record",
+    "terminal_verifier_identity",
 ]

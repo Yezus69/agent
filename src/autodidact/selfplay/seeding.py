@@ -66,6 +66,40 @@ class SeedLineageScope(Protocol):
     ) -> AbstractContextManager[None]: ...
 
 
+class ActiveSeedSessionObserver(Protocol):
+    """Observe one S1 session while its exact device lineage is active.
+
+    S3 needs this narrow lifetime: its checkpoint capability and achieved
+    verdict must both be bound before the one-use lineage is deactivated.
+    Observers are optional, and receive no authority to manufacture a root;
+    ``start`` is the archive-owned value already admitted by ``S1SeedRunner``.
+    """
+
+    def session_started(
+        self,
+        *,
+        episode_meta: EpisodeMeta,
+        lineage: ReachabilityLineage,
+        goal: GoalSpec,
+        start: EarnedState | None,
+        device: object,
+    ) -> None: ...
+
+    def session_completed(
+        self,
+        result: "SeedSessionResult",
+        device: object,
+    ) -> None: ...
+
+    def session_aborted(
+        self,
+        *,
+        episode_meta: EpisodeMeta,
+        lineage: ReachabilityLineage,
+        device: object,
+    ) -> None: ...
+
+
 class SeedEvidenceCollector(Protocol):
     def capture(
         self,
@@ -164,6 +198,7 @@ class S1SeedRunner:
         max_simulated_ms: int,
         max_decisions: int,
         id_factory: Callable[[str], str] = _default_id,
+        active_session_observer: ActiveSeedSessionObserver | None = None,
     ) -> None:
         if not isinstance(archive, FrontierArchive):
             raise TypeError("archive must be a FrontierArchive")
@@ -178,6 +213,17 @@ class S1SeedRunner:
                 raise TypeError(f"{name} must provide {method}()")
         if not callable(id_factory):
             raise TypeError("id_factory must be callable")
+        if active_session_observer is not None:
+            for method in (
+                "session_started",
+                "session_completed",
+                "session_aborted",
+            ):
+                if not callable(getattr(active_session_observer, method, None)):
+                    raise TypeError(
+                        "active_session_observer must provide "
+                        f"{method}()"
+                    )
         self._archive = archive
         self._starts = starts
         self._lineage_scope = lineage_scope
@@ -193,6 +239,7 @@ class S1SeedRunner:
         )
         self._max_decisions = _require_positive_int(max_decisions, "max_decisions")
         self._id_factory = id_factory
+        self._active_session_observer = active_session_observer
 
     def run(
         self,
@@ -289,37 +336,97 @@ class S1SeedRunner:
                 owned_start,
                 run_id=self._run_id,
             )
+        observer = self._active_session_observer
         with self._lineage_scope.activate(lineage, device):
-            pilot_result = pilot.run(
-                device,
-                max_simulated_ms=self._max_simulated_ms,
-                max_decisions=self._max_decisions,
-            )
-            if type(pilot_result) is not PilotRunResult:
-                raise TypeError("seed pilot must return PilotRunResult")
-            if not isinstance(pilot_result.status, PilotRunStatus):
-                raise TypeError("seed pilot result must use PilotRunStatus")
-            for observed, limit, name in (
-                (pilot_result.simulated_ms, self._max_simulated_ms, "simulated_ms"),
-                (pilot_result.decisions, self._max_decisions, "decisions"),
-            ):
-                if isinstance(observed, bool) or not isinstance(observed, int):
-                    raise TypeError(f"seed pilot {name} must be an integer")
-                if observed < 0 or observed > limit:
-                    raise ValueError(f"seed pilot exceeded its {name} budget")
-            evidence_request = SeedEvidenceRequest(
-                session_id=session_id,
-                episode_meta=meta,
-                lineage=lineage,
-                goal=goal,
-                pilot_result=pilot_result,
-                start_anchor_id=origin,
-            )
-            evidence = tuple(self._evidence.capture(evidence_request, device))
-            if any(type(item) is not EvidenceRef for item in evidence):
-                raise TypeError(
-                    "seed evidence collector must return EvidenceRef values"
+            observer_started = False
+            observer_completed = False
+            try:
+                if observer is not None:
+                    observer.session_started(
+                        episode_meta=meta,
+                        lineage=lineage,
+                        goal=goal,
+                        start=owned_start,
+                        device=device,
+                    )
+                    observer_started = True
+                pilot_result = pilot.run(
+                    device,
+                    max_simulated_ms=self._max_simulated_ms,
+                    max_decisions=self._max_decisions,
                 )
+                if type(pilot_result) is not PilotRunResult:
+                    raise TypeError("seed pilot must return PilotRunResult")
+                if not isinstance(pilot_result.status, PilotRunStatus):
+                    raise TypeError("seed pilot result must use PilotRunStatus")
+                for observed, limit, name in (
+                    (
+                        pilot_result.simulated_ms,
+                        self._max_simulated_ms,
+                        "simulated_ms",
+                    ),
+                    (pilot_result.decisions, self._max_decisions, "decisions"),
+                ):
+                    if isinstance(observed, bool) or not isinstance(observed, int):
+                        raise TypeError(f"seed pilot {name} must be an integer")
+                    if observed < 0 or observed > limit:
+                        raise ValueError(f"seed pilot exceeded its {name} budget")
+                evidence_request = SeedEvidenceRequest(
+                    session_id=session_id,
+                    episode_meta=meta,
+                    lineage=lineage,
+                    goal=goal,
+                    pilot_result=pilot_result,
+                    start_anchor_id=origin,
+                )
+                evidence = tuple(self._evidence.capture(evidence_request, device))
+                if any(type(item) is not EvidenceRef for item in evidence):
+                    raise TypeError(
+                        "seed evidence collector must return EvidenceRef values"
+                    )
+                result = self._complete_result(
+                    episode_id=episode_id,
+                    session_id=session_id,
+                    meta=meta,
+                    lineage=lineage,
+                    goal=goal,
+                    pilot_result=pilot_result,
+                    evidence=evidence,
+                    start_receipt=start_receipt,
+                    origin=origin,
+                )
+                if observer is not None:
+                    observer.session_completed(result, device)
+                    observer_completed = True
+            except BaseException as error:
+                if observer is not None and observer_started and not observer_completed:
+                    try:
+                        observer.session_aborted(
+                            episode_meta=meta,
+                            lineage=lineage,
+                            device=device,
+                        )
+                    except BaseException as cleanup_error:
+                        # Python 3.10 has no BaseException.add_note().  Keep
+                        # the session failure primary while retaining the
+                        # observer cleanup failure as its explicit cause.
+                        raise error from cleanup_error
+                raise
+        return result
+
+    def _complete_result(
+        self,
+        *,
+        episode_id: str,
+        session_id: str,
+        meta: EpisodeMeta,
+        lineage: ReachabilityLineage,
+        goal: GoalSpec,
+        pilot_result: PilotRunResult,
+        evidence: tuple[EvidenceRef, ...],
+        start_receipt: LedgerRecord,
+        origin: str | None,
+    ) -> SeedSessionResult:
         summary = (
             f"S1 {pilot_result.status.value}; decisions={pilot_result.decisions}; "
             f"simulated_ms={pilot_result.simulated_ms}; "
@@ -565,6 +672,200 @@ class VerifiedSuccessHandoff(_WeakReferenceableHandoff):
                 goal_receipt=goal_receipt,
                 seed_start_receipt=seed_start_receipt,
                 seed_session_receipt=session_receipt,
+                verdict_receipt=durable_verdict_receipt,
+                ledger=_LedgerLocation(source.database_path.resolve(strict=True)),
+                archive_path=archive.database_path.resolve(strict=True),
+                replay=replay,
+                replay_snapshot=replay_snapshot,
+            ),
+        )
+        return value
+
+    @classmethod
+    def admit_from_durable_receipts(
+        cls,
+        goal_receipt: LedgerRecord,
+        seed_start_receipt: LedgerRecord,
+        seed_session_receipt: LedgerRecord,
+        verdict_receipt: LedgerRecord,
+        *,
+        ledger: LedgerReceiptSource,
+        archive: FrontierArchive,
+        replay: "ReplayStore",
+    ) -> "VerifiedSuccessHandoff":
+        """Recover an S1/S3 handoff from its complete durable authority chain.
+
+        This constructor exists for the runtime self-imitation outbox.  It does
+        not broaden seed authority: the exact goal, start, completion, verdict,
+        archive lineage, and replay generations are revalidated before a new
+        process-local sealed handoff is issued.
+        """
+
+        from autodidact.worldmodel.replay import ReplayStore
+
+        for receipt, name in (
+            (goal_receipt, "goal_receipt"),
+            (seed_start_receipt, "seed_start_receipt"),
+            (seed_session_receipt, "seed_session_receipt"),
+            (verdict_receipt, "verdict_receipt"),
+        ):
+            if type(receipt) is not LedgerRecord:
+                raise TypeError(f"{name} must be a canonical LedgerRecord")
+        if type(archive) is not FrontierArchive:
+            raise TypeError("archive must be the seed's FrontierArchive")
+        if type(replay) is not ReplayStore:
+            raise TypeError("replay must be the configured ReplayStore")
+
+        archive.verify_integrity()
+        source = require_receipt_source(ledger)
+        with open_verified_ledger(source) as reader:
+            durable_goal_receipt, goal = require_durable_receipt(
+                reader,
+                goal_receipt,
+                kind="goal",
+                payload_type=GoalSpec,
+            )
+            durable_start_receipt, started_session = require_durable_receipt(
+                reader,
+                seed_start_receipt,
+                kind="seed_session",
+                payload_type=SeedSessionRecord,
+            )
+            durable_session_receipt, completed_session = require_durable_receipt(
+                reader,
+                seed_session_receipt,
+                kind="seed_session",
+                payload_type=SeedSessionRecord,
+            )
+            durable_verdict_receipt, verdict = require_durable_receipt(
+                reader,
+                verdict_receipt,
+                kind="verdict",
+                payload_type=Verdict,
+            )
+            canonical_goal_receipt, _ = require_durable_event(
+                reader,
+                f"goal:{goal.goal_id}",
+                kind="goal",
+                payload_type=GoalSpec,
+                expected_payload=goal,
+            )
+        if canonical_goal_receipt != durable_goal_receipt:
+            raise ValueError("seed goal receipt is not the canonical goal event")
+        if not (
+            durable_goal_receipt.sequence
+            < durable_start_receipt.sequence
+            < durable_session_receipt.sequence
+            < durable_verdict_receipt.sequence
+        ):
+            raise ValueError(
+                "goal, seed start, seed completion, and verdict are out of order"
+            )
+        if started_session.session_id != completed_session.session_id:
+            raise ValueError("seed start and completion name different sessions")
+        if durable_start_receipt.event_id != (
+            f"seed_session_start:{started_session.session_id}"
+        ):
+            raise ValueError("seed start receipt is not the canonical start event")
+        if durable_session_receipt.event_id != (
+            f"seed_session:{completed_session.session_id}"
+        ):
+            raise ValueError(
+                "seed completion receipt is not the canonical completion event"
+            )
+        if started_session.episode_ids != completed_session.episode_ids or (
+            started_session.goal_ids != completed_session.goal_ids
+        ):
+            raise ValueError("seed start and completion provenance differ")
+        if len(completed_session.episode_ids) != 1 or len(
+            completed_session.goal_ids
+        ) != 1:
+            raise ValueError("seed receipts must name exactly one episode and goal")
+        episode_id = completed_session.episode_ids[0]
+        goal_id = completed_session.goal_ids[0]
+        if goal_id != goal.goal_id:
+            raise ValueError("seed receipt goal does not match the durable goal")
+        if verdict.episode_id != episode_id or verdict.goal_id != goal_id:
+            raise ValueError("seed verdict does not match the durable session")
+        if verdict.result != "achieved" or verdict.flips != 0:
+            raise ValueError(
+                "only zero-flip achieved seed episodes enter self-imitation"
+            )
+
+        durable_lineages = tuple(
+            lineage
+            for lineage in archive.lineages()
+            if lineage.episode_meta.episode_id == episode_id
+        )
+        if len(durable_lineages) != 1:
+            raise ValueError("seed episode does not resolve one durable lineage")
+        lineage = durable_lineages[0]
+        episode_meta = lineage.episode_meta
+        if episode_meta.source != "director_seed":
+            raise ValueError("S1 verified handoff requires director_seed provenance")
+        if lineage.root_entry_id is None:
+            if episode_meta.save_slot_origin is not None:
+                raise ValueError("power-on seed lineage claims an earned start")
+            if goal.context.save_slot is not None:
+                raise ValueError("power-on seed goal claims an earned start")
+        else:
+            root = archive.get(lineage.root_entry_id)
+            if root is None or not isinstance(
+                root.return_reference,
+                TierAAnchorReference,
+            ):
+                raise ValueError("seed lineage root is not a durable Tier-A anchor")
+            if episode_meta.save_slot_origin != root.return_reference.anchor_id:
+                raise ValueError("seed EpisodeMeta does not match its lineage root")
+            if goal.context.save_slot != root.return_reference.anchor_id:
+                raise ValueError("seed goal does not match its lineage root")
+
+        replay_shards = tuple(
+            sorted(
+                (
+                    info
+                    for info in replay.list_shards()
+                    if info.episode_meta == episode_meta
+                ),
+                key=lambda info: info.shard_id,
+            )
+        )
+        if not replay_shards:
+            raise ValueError("verified seed episode has no durable replay shards")
+        if any(info.goal_id != goal_id for info in replay_shards):
+            raise ValueError(
+                "every seed replay shard must bind the durable verdict goal_id"
+            )
+        for info in replay_shards:
+            with replay.open_sample(info):
+                pass
+        replay_snapshot = tuple(
+            (info.shard_id, info.generation_id, info.manifest_sha256)
+            for info in replay_shards
+        )
+
+        value = cls.__new__(cls, _seal=_HANDOFF_AUTHORITY_SEAL)
+        object.__setattr__(value, "episode_meta", episode_meta)
+        object.__setattr__(value, "verdict", verdict)
+        object.__setattr__(value, "goal_receipt", durable_goal_receipt)
+        object.__setattr__(value, "seed_start_receipt", durable_start_receipt)
+        object.__setattr__(value, "seed_session_receipt", durable_session_receipt)
+        object.__setattr__(value, "verdict_receipt", durable_verdict_receipt)
+        object.__setattr__(value, "_replay", replay)
+        object.__setattr__(value, "_replay_snapshot", replay_snapshot)
+        object.__setattr__(value, "_authority_token", _HANDOFF_AUTHORITY_SEAL)
+        _register_handoff_issuance(
+            value,
+            _HandoffIssuance(
+                episode_meta=episode_meta,
+                verdict=verdict,
+                goal=goal,
+                started_session=started_session,
+                completed_session=completed_session,
+                lineage=lineage,
+                goal_receipt=durable_goal_receipt,
+                seed_start_receipt=durable_start_receipt,
+                seed_session_receipt=durable_session_receipt,
                 verdict_receipt=durable_verdict_receipt,
                 ledger=_LedgerLocation(source.database_path.resolve(strict=True)),
                 archive_path=archive.database_path.resolve(strict=True),
@@ -868,6 +1169,7 @@ class HintBiasMixer:
 
 
 __all__ = [
+    "ActiveSeedSessionObserver",
     "ContextualControlHint",
     "HintBiasMixer",
     "HintMixDecision",

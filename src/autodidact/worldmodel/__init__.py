@@ -21,7 +21,13 @@ from .model import (
     WorldModelLoss,
 )
 from .rssm import LayerNormGRUCell, RSSM, RSSMSequence, RSSMState
-from .sequences import LoadedReplayBatch, ReplaySequenceLoader, ReplayWindow
+from .sequences import (
+    GAME_TIME_MS_ARRAY,
+    LoadedReplayBatch,
+    ReplaySequenceLoader,
+    ReplayWindow,
+    StampedReplayUnavailableError,
+)
 from .trainer import (
     TrainingStep,
     WorldModelTrainer,
@@ -32,6 +38,7 @@ __all__ = [
     "AuditPixelDecoder",
     "ChannelHeadSet",
     "ImaginedTrajectory",
+    "GAME_TIME_MS_ARRAY",
     "LayerNormGRUCell",
     "LoadedReplayBatch",
     "NamedCudaDeviceUnavailableError",
@@ -42,6 +49,7 @@ __all__ = [
     "ReplaySequenceLoader",
     "ReplayWindow",
     "StepPrediction",
+    "StampedReplayUnavailableError",
     "TrainingStep",
     "WORLD_MODEL_ARCHITECTURE",
     "WorldModel",

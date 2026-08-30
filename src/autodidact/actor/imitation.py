@@ -1,4 +1,4 @@
-"""Self-imitation from durably verified S1 Director-seed successes."""
+"""Self-imitation from durably verified internally generated successes."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from .policy import GOAL_TOKEN_DIM, PAD_ACTION_DIM, STICK_DIM, GoalConditionedAc
 
 if TYPE_CHECKING:
     from autodidact.selfplay.seeding import VerifiedSuccessHandoff
+    from autodidact.selfplay.success import VerifiedActorSuccessHandoff
 
 
 SELF_IMITATION_LATENT_ARRAY = "self_imitation_latent"
@@ -90,7 +91,7 @@ class SelfImitationReplaySlice:
 
 @dataclass(frozen=True, slots=True)
 class _BatchIssuance:
-    handoff: "VerifiedSuccessHandoff"
+    handoff: "VerifiedSuccessHandoff | VerifiedActorSuccessHandoff"
     replay_slice: SelfImitationReplaySlice
     tensors: tuple[Tensor, Tensor, Tensor, Tensor]
     tensor_hashes: tuple[str, str, str, str]
@@ -98,13 +99,13 @@ class _BatchIssuance:
 
 @dataclass(frozen=True, slots=True, init=False)
 class VerifiedSelfImitationBatch(_WeakReferenceableBatch):
-    """Transitions issued only from a durable S1 verified-success handoff."""
+    """Transitions issued only from a durable verified-success handoff."""
 
     latents: Tensor
     goals: Tensor
     actions: Tensor
     si_returns: Tensor
-    handoff: "VerifiedSuccessHandoff"
+    handoff: "VerifiedSuccessHandoff | VerifiedActorSuccessHandoff"
     replay_slice: SelfImitationReplaySlice
     _issued_replay_slice: SelfImitationReplaySlice = field(
         repr=False,
@@ -131,7 +132,7 @@ class VerifiedSelfImitationBatch(_WeakReferenceableBatch):
     @classmethod
     def from_verified_replay(
         cls,
-        handoff: "VerifiedSuccessHandoff",
+        handoff: "VerifiedSuccessHandoff | VerifiedActorSuccessHandoff",
         *,
         shard_id: str,
         start: int = 0,
@@ -140,10 +141,9 @@ class VerifiedSelfImitationBatch(_WeakReferenceableBatch):
     ) -> "VerifiedSelfImitationBatch":
         """Load an episode-matched immutable replay slice into actor tensors."""
 
-        from autodidact.selfplay.seeding import VerifiedSuccessHandoff
         from autodidact.worldmodel.replay import ProtectionReason
 
-        verified_handoff = VerifiedSuccessHandoff.require_issued(handoff)
+        verified_handoff = _require_verified_handoff(handoff)
         replay, info = verified_handoff.require_replay_shard(shard_id)
         selected_start, selected_stop = _validate_slice_bounds(
             start,
@@ -365,8 +365,6 @@ def _register_batch_issuance(
 
 
 def _require_batch_issuance(value: object) -> _BatchIssuance:
-    from autodidact.selfplay.seeding import VerifiedSuccessHandoff
-
     if type(value) is not VerifiedSelfImitationBatch:
         raise TypeError("batch was not issued from verified replay")
     with _BATCH_ISSUANCE_LOCK:
@@ -390,7 +388,7 @@ def _require_batch_issuance(value: object) -> _BatchIssuance:
         )
     ):
         raise ValueError("batch provenance changed after replay issuance")
-    VerifiedSuccessHandoff.require_issued(issuance.handoff)
+    _require_verified_handoff(issuance.handoff)
     if (
         issuance.replay_slice.episode_id != issuance.handoff.episode_meta.episode_id
         or issuance.replay_slice.goal_id != issuance.handoff.verdict.goal_id
@@ -401,6 +399,21 @@ def _require_batch_issuance(value: object) -> _BatchIssuance:
     if current_hashes != issuance.tensor_hashes:
         raise ValueError("batch tensor content changed after replay issuance")
     return issuance
+
+
+def _require_verified_handoff(
+    value: object,
+) -> "VerifiedSuccessHandoff | VerifiedActorSuccessHandoff":
+    """Dispatch only to the two sealed durable handoff authorities."""
+
+    from autodidact.selfplay.seeding import VerifiedSuccessHandoff
+    from autodidact.selfplay.success import VerifiedActorSuccessHandoff
+
+    if type(value) is VerifiedSuccessHandoff:
+        return VerifiedSuccessHandoff.require_issued(value)
+    if type(value) is VerifiedActorSuccessHandoff:
+        return VerifiedActorSuccessHandoff.require_issued(value)
+    raise TypeError("handoff was not issued from durable receipts")
 
 
 def _copy_issued_training_tensors(

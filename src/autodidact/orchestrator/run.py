@@ -75,6 +75,11 @@ def run_with_factory(config: RuntimeConfig, factory: RuntimeFactory) -> None:
         runtime.start()
         runtime.wait()
     except KeyboardInterrupt:
+        # The production runtime exposes an evidence-backed interrupt gate, so
+        # Ctrl-C is a clean completion only after its durable receipt exists.
+        accept_interrupt = getattr(runtime, "accept_keyboard_interrupt", None)
+        if callable(accept_interrupt):
+            accept_interrupt()
         cancellation.cancel()
     finally:
         cancellation.cancel()
@@ -154,6 +159,16 @@ class RuntimeSmokeProbe:
         with self._lock:
             if self._state != "running" or self._stop_requested:
                 raise RuntimeError("smoke probe counters require a running runtime")
+            runtime = self._runtime
+        if runtime is None:
+            raise RuntimeError("smoke probe has no owned runtime")
+        health_check = getattr(runtime, "raise_if_failed", None)
+        if callable(health_check):
+            health_check()
+        if self._cancellation.cancelled:
+            raise LifecycleCancelled(
+                "runtime cancelled before smoke sampling completed"
+            )
         return self._counters.snapshot()
 
     def stop(self) -> None:

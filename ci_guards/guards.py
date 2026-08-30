@@ -2023,7 +2023,7 @@ def _acceptance_sections_for_test(source: SourceFile, root: Path) -> tuple[str, 
     if "eval" in sections:
         sections.add("milestones")
     if "orchestrator" in tokens:
-        sections.update({"eval", "tripwires"})
+        sections.update({"eval", "milestones", "tripwires"})
     return tuple(sorted(sections))
 
 

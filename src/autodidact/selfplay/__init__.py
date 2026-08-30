@@ -37,6 +37,7 @@ from .goals import (
     SkillStatistic,
 )
 from .seeding import (
+    ActiveSeedSessionObserver,
     ContextualControlHint,
     HintBiasMixer,
     HintMixDecision,
@@ -50,8 +51,10 @@ from .seeding import (
     SeedStartController,
     VerifiedSuccessHandoff,
 )
+from .success import VerifiedActorSuccessHandoff
 
 __all__ = [
+    "ActiveSeedSessionObserver",
     "ActiveLineageAuthority",
     "ArchiveTier",
     "CapturedCheckpoint",
@@ -95,4 +98,5 @@ __all__ = [
     "TierACaptureIntent",
     "TrajectoryRecorder",
     "VerifiedSuccessHandoff",
+    "VerifiedActorSuccessHandoff",
 ]

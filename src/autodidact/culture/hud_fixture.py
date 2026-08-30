@@ -1,10 +1,12 @@
 """Build and validate the zero-skill SM64 HUD capability fixture.
 
-The required path has no gameplay pilot and no route.  A fresh native process is
-used only to reach file select through menus.  Gameplay frames are restored from
-one runtime-earned in-course anchor. Pixel OCR and the Auditor establish the HUD
-readings; the anchor itself makes no counter-value claim. Differential examples
-come from bounded, random pad babble and carry both endpoints of the same segment.
+The required path has no gameplay pilot and no route.  A fresh native process
+replays the certified declarative boot record; file-select frames are restored
+only from checkpoints captured along that verified trajectory. Gameplay frames
+are restored from one runtime-earned in-course anchor. Pixel OCR and the Auditor
+establish the HUD readings; the anchor itself makes no counter-value claim.
+Differential examples come from bounded, random pad babble and carry both
+endpoints of the same segment.
 """
 
 from __future__ import annotations
@@ -41,8 +43,8 @@ from .hud_ocr import (
     HudReadout as DeterministicHudReadout,
     Sm64HudOcr,
 )
-from .macros import MacroCompiler, SM64_CONTROLLER
-from .pilot import MenuPilot, StructuredCultureClient
+from .macros import SM64_CONTROLLER
+from .pilot import StructuredCultureClient
 from .prompts import PromptName, render_prompt
 from .scene_anchor import (
     DurableAnchorDevice,
@@ -51,7 +53,7 @@ from .scene_anchor import (
     load_scene_anchor,
 )
 from .scene_gate import InCourseScene, verify_in_course_scene
-from .sm64 import sm64_hud_evidence, sm64_macro_contract
+from .sm64 import sm64_hud_evidence
 from .transport import (
     CultureClient,
     CultureOutputError,
@@ -78,6 +80,9 @@ DEFAULT_FRAME_ATTEMPTS = 3
 DEFAULT_PAIR_ATTEMPTS = 3
 DEFAULT_SPEED_X = 1.0
 DEFAULT_BABBLE_SEED = 0x04C
+DEFAULT_BOOT_RECORD = (
+    Path(__file__).resolve().parents[3] / "configs" / "boot" / "sm64_menu_v1.yaml"
+)
 AUDIT_SAMPLES = 3
 AUDIT_REQUIRED = 2
 VISUAL_GATE_SAMPLES = 3
@@ -503,6 +508,8 @@ class HudOcr(Protocol):
 class FixtureDevice(DurableAnchorDevice, Protocol):
     def caps(self) -> Mapping[str, object]: ...
 
+    def reset(self, tier: object, slot: str | None = None) -> None: ...
+
 
 class FleetLike(Protocol):
     @property
@@ -510,6 +517,67 @@ class FleetLike(Protocol):
 
 
 FleetContextFactory = Callable[[Path], AbstractContextManager[FleetLike]]
+
+
+class FixtureBootReplayer(Protocol):
+    """Certified boot authority injected by the owning runtime."""
+
+    @property
+    def record(self) -> object: ...
+
+    def replay(self, device: object) -> object: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _BootCheckpoint:
+    observation_index: int
+    state_path: Path
+    observation: Observation
+
+
+class _BootCheckpointDevice:
+    """Transparent boot target that snapshots only declarative menu states."""
+
+    def __init__(
+        self,
+        device: FixtureDevice,
+        root: Path,
+        observation_indices: frozenset[int],
+    ) -> None:
+        self._device = device
+        self._root = root
+        self._indices = observation_indices
+        self._read_index = 0
+        self.checkpoints: list[_BootCheckpoint] = []
+
+    def caps(self) -> Mapping[str, object]:
+        return self._device.caps()
+
+    def reset(self, tier: object, slot: str | None = None) -> None:
+        self._device.reset(tier, slot)
+
+    def write(self, action: Action) -> None:
+        self._device.write(action)
+
+    def read(self) -> Observation:
+        observation = self._device.read()
+        index = self._read_index
+        self._read_index += 1
+        if index in self._indices:
+            state_path = self._root / f"menu-observation-{index:03d}.state"
+            self._device.save_anchor(state_path)
+            if not state_path.is_file():
+                raise HudFixtureError(
+                    "boot checkpoint device did not publish its opaque state"
+                )
+            self.checkpoints.append(
+                _BootCheckpoint(
+                    observation_index=index,
+                    state_path=state_path,
+                    observation=_owned_observation(observation),
+                )
+            )
+        return observation
 
 
 @dataclass(frozen=True, slots=True)
@@ -533,6 +601,7 @@ class _Deadline:
     started: float
     seconds: int
     clock: Callable[[], float]
+    cancelled: Callable[[], bool] = lambda: False
 
     def _elapsed(self) -> float:
         elapsed = self.clock() - self.started
@@ -541,6 +610,8 @@ class _Deadline:
         return elapsed
 
     def check(self, activity: str) -> None:
+        if self.cancelled():
+            raise HudFixtureError(f"fixture cancelled during {activity}")
         elapsed = self._elapsed()
         if elapsed > self.seconds:
             raise HudFixtureError(
@@ -548,6 +619,8 @@ class _Deadline:
             )
 
     def remaining(self, activity: str) -> float:
+        if self.cancelled():
+            raise HudFixtureError(f"fixture cancelled during {activity}")
         elapsed = self._elapsed()
         remaining = self.seconds - elapsed
         if remaining <= 0.0:
@@ -686,6 +759,82 @@ def _owned_high_frame(observation: Observation) -> np.ndarray:
     return pixels
 
 
+def _owned_observation(observation: Observation) -> Observation:
+    if type(observation) is not Observation:
+        raise HudFixtureError("device returned a non-canonical observation")
+
+    def owned(value: np.ndarray | None) -> np.ndarray | None:
+        if value is None:
+            return None
+        snapshot = np.array(value, copy=True, order="C")
+        snapshot.setflags(write=False)
+        return snapshot
+
+    return Observation(
+        frame_u8=owned(observation.frame_u8),
+        frame_hi_u8=owned(observation.frame_hi_u8),
+        audio_i16=owned(observation.audio_i16),
+        t_game_ms=observation.t_game_ms,
+    )
+
+
+def _boot_menu_observation_indices(
+    replayer: FixtureBootReplayer,
+) -> frozenset[int]:
+    replay = getattr(replayer, "replay", None)
+    record = getattr(replayer, "record", None)
+    steps = getattr(record, "steps", None)
+    if not callable(replay) or not isinstance(steps, Sequence):
+        raise TypeError("boot_replayer must expose replay(device) and record.steps")
+    action_index = 0
+    menu_indices = {0}
+    saw_intro = False
+    for step in steps:
+        phase = getattr(step, "phase", None)
+        repeat = getattr(step, "repeat", None)
+        if phase not in {"menu", "intro"}:
+            raise HudFixtureError("boot replayer contains an invalid phase")
+        if isinstance(repeat, bool) or not isinstance(repeat, int) or repeat <= 0:
+            raise HudFixtureError("boot replayer contains an invalid repeat count")
+        if phase == "intro":
+            saw_intro = True
+        elif saw_intro:
+            raise HudFixtureError("boot replayer returns from intro to menu")
+        for _ in range(repeat):
+            action_index += 1
+            if phase == "menu":
+                menu_indices.add(action_index)
+    if len(menu_indices) == 1:
+        raise HudFixtureError("certified boot has no declarative menu actions")
+    return frozenset(menu_indices)
+
+
+def _boot_capture_identity(replayer: FixtureBootReplayer) -> dict[str, object]:
+    record = getattr(replayer, "record", None)
+    certification = getattr(record, "certification", None)
+    executable_sha256 = getattr(certification, "executable_sha256", None)
+    device_manifest_sha256 = getattr(certification, "device_manifest_sha256", None)
+    status = getattr(certification, "status", None)
+    for name, value in (
+        ("executable_sha256", executable_sha256),
+        ("device_manifest_sha256", device_manifest_sha256),
+    ):
+        if (
+            not isinstance(value, str)
+            or len(value) != _SHA256_LENGTH
+            or any(character not in "0123456789abcdef" for character in value)
+        ):
+            raise HudFixtureError(f"certified boot has an invalid {name}")
+    if status != "certified":
+        raise HudFixtureError("HUD measurement requires a certified boot record")
+    return {
+        "status": status,
+        "executable_sha256": executable_sha256,
+        "device_manifest_sha256": device_manifest_sha256,
+        "menu_observation_indices": sorted(_boot_menu_observation_indices(replayer)),
+    }
+
+
 def _neutral(ticks: int) -> Action:
     return Action(stick=(0.0, 0.0), buttons=0, chunk_len=ticks)
 
@@ -744,40 +893,41 @@ def _file_select_gate(
     )
 
 
-def _file_select_pilot(
+def _restore_file_select_from_certified_boot(
     client: FixtureCultureClient,
+    device: FixtureDevice,
+    replayer: FixtureBootReplayer,
+    checkpoint_root: Path,
     deadline: _Deadline,
-) -> MenuPilot:
-    bounded_client = (
-        client
-        if isinstance(client, _DeadlineCultureClient)
-        else _DeadlineCultureClient(client, deadline)
-    )
-    prompt = render_prompt(
-        PromptName.MENU_PILOT,
-        objective=(
-            "From fresh boot, operate menus only until the interactive SELECT FILE "
-            "screen visibly shows a fresh file marked NEW. Stop there without "
-            "selecting a file. Never enter gameplay."
-        ),
-        available_actions=sm64_macro_contract(),
-        visual_context=(
-            "Newest framebuffer is the current scene. Earlier images, if present, "
-            "are only menu history. Use only visible pixels."
-        ),
-    )
+) -> Path:
+    """Replay I6 boot, then restore a pixel-proven menu checkpoint it reached."""
 
-    def verify(observation: Observation) -> bool:
-        return _file_select_gate(bounded_client, observation, deadline).accepted
+    indices = _boot_menu_observation_indices(replayer)
+    checkpoint_root.mkdir()
+    checkpoint_device = _BootCheckpointDevice(device, checkpoint_root, indices)
+    deadline.check("certified declarative boot replay")
+    replayer.replay(checkpoint_device)
+    deadline.check("certified declarative boot replay")
+    if not checkpoint_device.checkpoints:
+        raise HudFixtureError("certified boot emitted no menu checkpoints")
 
-    return MenuPilot(
-        bounded_client,
-        MacroCompiler(SM64_CONTROLLER, tick_hz=SM64_NATIVE_HZ),
-        prompt,
-        history_frames=1,
-        max_tokens=192,
-        require_high_resolution=True,
-        terminal_verifier=verify,
+    # File select is expected near the menu/intro boundary, but the choice is
+    # still authorized solely by pixels. No action index carries a scene label.
+    for checkpoint in reversed(checkpoint_device.checkpoints):
+        deadline.check("certified boot file-select checkpoint search")
+        gate = _file_select_gate(client, checkpoint.observation, deadline)
+        if not gate.accepted:
+            continue
+        device.restore_anchor(checkpoint.state_path)
+        restored = device.read()
+        if restored.frame_hi_u8 is None:
+            restored = _fresh_high_observation(device, ticks=1)
+        restored_gate = _file_select_gate(client, restored, deadline)
+        if restored_gate.accepted:
+            return checkpoint.state_path
+    raise HudFixtureError(
+        "certified declarative boot trajectory contained no pixel-proven "
+        "file-select checkpoint"
     )
 
 
@@ -966,21 +1116,13 @@ def _gameplay_evidence(
 def _capture_file_select(
     client: FixtureCultureClient,
     device: FixtureDevice,
+    checkpoint: Path,
     limits: GenerationLimits,
     deadline: _Deadline,
     used_pixel_digests: set[str],
 ) -> list[_CapturedFrame]:
-    result = _file_select_pilot(client, deadline).run(
-        device,
-        max_simulated_ms=limits.menu_max_simulated_ms,
-        max_decisions=limits.menu_max_decisions,
-    )
-    deadline.check("menu-only file-select pilot")
-    if not result.declared_done:
-        raise HudFixtureError(
-            "menu-only pilot exhausted before verified file select "
-            f"(status={result.status.value}, target={result.last_target!r})"
-        )
+    device.restore_anchor(checkpoint)
+    deadline.check("certified boot file-select restore")
 
     captures: list[_CapturedFrame] = []
     expected = HudReadings(star_count=0, coin_count=None)
@@ -1255,6 +1397,7 @@ def _capture_babble_pairs(
 def _capture_config(
     client: FixtureCultureClient,
     anchor: LoadedSceneAnchor,
+    boot_replayer: FixtureBootReplayer,
     *,
     run_id: str,
     speed_x: float,
@@ -1269,11 +1412,13 @@ def _capture_config(
         "run_id": run_id,
         "source": FIXTURE_SOURCE,
         "workflow": {
-            "menu_pilot_scope": "fresh_boot_to_file_select_only",
+            "boot_scope": "certified_declarative_record_to_playable",
+            "file_select_access": "restored_verified_boot_trajectory_checkpoint",
             "course_access": "durable_anchor_restore",
             "gameplay_actions": "bounded_seeded_babble",
             "routes": False,
         },
+        "boot": _boot_capture_identity(boot_replayer),
         "anchor": {
             "anchor_id": anchor.manifest.anchor_id,
             "manifest_sha256": anchor.manifest_sha256,
@@ -1463,6 +1608,19 @@ def _default_anchor() -> Path:
     return Path(configured).expanduser()
 
 
+def _default_boot_replayer(client: FixtureCultureClient) -> FixtureBootReplayer:
+    # Local imports keep the culture boundary free of an import-time dependency
+    # on orchestration while preserving a safe standalone CLI.
+    from autodidact.orchestrator.boot import BootRecordReplayer, load_boot_record
+
+    from .boot_terminal import Sm64BootTerminalVerifier
+
+    return BootRecordReplayer(
+        load_boot_record(DEFAULT_BOOT_RECORD),
+        Sm64BootTerminalVerifier(client),
+    )
+
+
 def generate_hud_fixture(
     output_dir: str | Path | None = None,
     *,
@@ -1473,7 +1631,9 @@ def generate_hud_fixture(
     client: FixtureCultureClient | None = None,
     ocr: HudOcr | None = None,
     fleet_factory: FleetContextFactory | None = None,
+    boot_replayer: FixtureBootReplayer | None = None,
     clock: Callable[[], float] = time.monotonic,
+    cancelled: Callable[[], bool] | None = None,
 ) -> Path:
     """Generate and atomically publish the bounded 20-frame zero-skill fixture."""
 
@@ -1484,7 +1644,15 @@ def generate_hud_fixture(
         raise TypeError("babble_seed must be an integer")
     if not callable(clock):
         raise TypeError("clock must be callable")
-    deadline = _Deadline(clock(), limits.max_wall_seconds, clock)
+    selected_cancelled = (lambda: False) if cancelled is None else cancelled
+    if not callable(selected_cancelled):
+        raise TypeError("cancelled must be callable")
+    deadline = _Deadline(
+        clock(),
+        limits.max_wall_seconds,
+        clock,
+        selected_cancelled,
+    )
     deadline.check("generator startup")
     anchor = load_scene_anchor(
         _default_anchor() if anchor_manifest is None else anchor_manifest
@@ -1506,6 +1674,12 @@ def generate_hud_fixture(
         raise ValueError(f"ocr identity must be {OCR_IDENTITY!r}")
     deadline.check("client and OCR initialization")
     bounded_client = _DeadlineCultureClient(selected_client, deadline)
+    selected_boot = (
+        _default_boot_replayer(bounded_client)
+        if boot_replayer is None
+        else boot_replayer
+    )
+    _boot_capture_identity(selected_boot)
     if fleet_factory is None:
 
         def fleet_factory(runtime_root: Path) -> Sm64Fleet:
@@ -1536,10 +1710,18 @@ def generate_hud_fixture(
                     raise HudFixtureError(
                         "fixture requires the public SM64 save-state adapter"
                     )
+                file_select_checkpoint = _restore_file_select_from_certified_boot(
+                    bounded_client,
+                    device,
+                    selected_boot,
+                    Path(runtime_name) / "boot-menu-checkpoints",
+                    deadline,
+                )
                 config_bytes = _canonical_json(
                     _capture_config(
                         bounded_client,
                         anchor,
+                        selected_boot,
                         run_id=run_id,
                         speed_x=selected_speed,
                         limits=limits,
@@ -1551,6 +1733,7 @@ def generate_hud_fixture(
                 captures = _capture_file_select(
                     bounded_client,
                     device,
+                    file_select_checkpoint,
                     limits,
                     deadline,
                     used_pixel_digests,

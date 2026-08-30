@@ -16,6 +16,7 @@ from autodidact.evalx.history import (
 )
 from autodidact.evalx.report import (
     LedgerDigestEntry,
+    SpeedTransitionStatus,
     render_dashboard,
     write_dashboard,
 )
@@ -158,19 +159,57 @@ def test_dashboard_is_readable_self_contained_and_escapes_ledger_text(
         kind="verdict",
         summary="goal <star> achieved & audited",
     )
+    speed_transitions = (
+        SpeedTransitionStatus(
+            role="Actor <fleet>&",
+            device_count=10,
+            active_boundaries=9,
+            pending_devices=1,
+            transitioning_devices=0,
+            requests=1,
+            applications=9,
+            certified_reboots=9,
+            failures=0,
+            latest_target_speed_x=2.0,
+            pending_age_seconds=12.5,
+        ),
+        SpeedTransitionStatus(
+            role="Seed fleet",
+            device_count=2,
+            active_boundaries=2,
+            pending_devices=0,
+            transitioning_devices=0,
+            requests=0,
+            applications=0,
+            certified_reboots=0,
+            failures=2,
+            latest_target_speed_x=None,
+            pending_age_seconds=None,
+        ),
+    )
     dashboard = render_dashboard(
-        [result], alarms=[alarm], ledger_digest=[digest], title="Run <M1>"
+        [result],
+        alarms=[alarm],
+        ledger_digest=[digest],
+        speed_transitions=speed_transitions,
+        title="Run <M1>",
     )
 
     assert dashboard.startswith("<!doctype html>")
     assert "Stars reached" in dashboard
     assert "Actor entropy" in dashboard
     assert "Goal families" in dashboard
+    assert "Emulator speed transitions" in dashboard
     assert "Alarm feed" in dashboard
     assert "Ledger digest" in dashboard
     assert "checker &lt; judge &amp; needs review" in dashboard
     assert "goal &lt;star&gt; achieved &amp; audited" in dashboard
     assert "Run &lt;M1&gt;" in dashboard
+    assert "Actor &lt;fleet&gt;&amp;" in dashboard
+    assert "2x" in dashboard and "9/10" in dashboard
+    assert "12.5 s" in dashboard
+    assert "UNHEALTHY &mdash; 2 transition failures" in dashboard
+    assert 'class="speed-unhealthy"' in dashboard
     assert "<script" not in dashboard
     assert "http://" not in dashboard and "https://" not in dashboard
 
@@ -224,6 +263,26 @@ def test_smoke_requires_bounded_monotonic_end_to_end_progress() -> None:
     assert report.elapsed_seconds == 3.0
     assert report.samples == 4
     assert report.delta_by_counter == {name: 3 for name in REQUIRED_FLOW_COUNTERS}
+
+
+def test_smoke_duration_starts_after_probe_startup() -> None:
+    clock = FakeClock()
+
+    class SlowStartingProbe(AdvancingProbe):
+        def start(self) -> None:
+            clock.wait(7.0)
+            super().start()
+
+    report = run_smoke(
+        SlowStartingProbe(),
+        duration_seconds=3.0,
+        sample_interval_seconds=1.0,
+        clock=clock,
+        wait=clock.wait,
+    )
+
+    assert report.elapsed_seconds == 3.0
+    assert report.samples == 4
 
 
 @pytest.mark.parametrize("failure", ["missing", "stalled", "regressed"])

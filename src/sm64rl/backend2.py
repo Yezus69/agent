@@ -108,7 +108,11 @@ class _NativeProcessLease:
             import ctypes
 
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p)
+            kernel32.CreateMutexW.argtypes = (
+                ctypes.c_void_p,
+                ctypes.c_bool,
+                ctypes.c_wchar_p,
+            )
             kernel32.CreateMutexW.restype = ctypes.c_void_p
             kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
             kernel32.CloseHandle.restype = ctypes.c_bool
@@ -186,7 +190,9 @@ class NativeProcessBatchLease:
         self.close()
 
 
-def default_executable(repo_root: Path = DEFAULT_REPO_ROOT, version: str = "us", headless: bool = True) -> Path:
+def default_executable(
+    repo_root: Path = DEFAULT_REPO_ROOT, version: str = "us", headless: bool = True
+) -> Path:
     suffix = ".exe" if sys.platform.startswith("win") else ""
     kind = "rl" if headless else "human"
     # staged binaries survive `make clean` of the port build tree
@@ -194,7 +200,11 @@ def default_executable(repo_root: Path = DEFAULT_REPO_ROOT, version: str = "us",
     if staged.exists():
         return staged
     build_dir = repo_root / "extern" / "sm64-port" / "build" / f"{version}_pc"
-    for stem in (f"sm64.{version}.{kind}", f"sm64.{version}.f3dex2e.{kind}", f"sm64.{version}"):
+    for stem in (
+        f"sm64.{version}.{kind}",
+        f"sm64.{version}.f3dex2e.{kind}",
+        f"sm64.{version}",
+    ):
         candidate = build_dir / f"{stem}{suffix}"
         if candidate.exists():
             return candidate
@@ -230,7 +240,9 @@ class Sm64Process:
         framebuffer_size: tuple[int, int] = DEFAULT_FRAMEBUFFER_SIZE,
     ) -> None:
         self.instance_dir = Path(instance_dir)
-        self.executable = Path(executable) if executable else default_executable(headless=headless)
+        self.executable = (
+            Path(executable) if executable else default_executable(headless=headless)
+        )
         self.launcher = Path(launcher) if launcher is not None else None
         self.headless = headless
         self.visible = bool(visible)
@@ -272,16 +284,13 @@ class Sm64Process:
         if not isinstance(telemetry, bool):
             raise TypeError("telemetry must be a bool")
         if environment_seed is not None and (
-            isinstance(environment_seed, bool)
-            or not isinstance(environment_seed, int)
+            isinstance(environment_seed, bool) or not isinstance(environment_seed, int)
         ):
             raise TypeError("environment_seed must be an int or None")
         if environment_seed is not None and not 0 <= environment_seed <= 0xFFFFFFFF:
             raise ValueError("environment_seed must be in [0, 4294967295]")
         if telemetry and environment_seed is None:
-            raise ValueError(
-                "telemetry mode requires an explicit environment_seed"
-            )
+            raise ValueError("telemetry mode requires an explicit environment_seed")
         self.environment_seed = environment_seed
         self.telemetry = telemetry
         self._command_counts: dict[str, int] = {}
@@ -369,18 +378,14 @@ class Sm64Process:
         self._seed_handshake_complete = True
         reply = self._read_json()
         if set(reply) != {"type", "seed"} or reply.get("type") != "seeded":
-            raise Sm64BridgeError(
-                f"unexpected native seed acknowledgment: {reply}"
-            )
+            raise Sm64BridgeError(f"unexpected native seed acknowledgment: {reply}")
         acknowledged = reply.get("seed")
         if (
             isinstance(acknowledged, bool)
             or not isinstance(acknowledged, int)
             or acknowledged != seed
         ):
-            raise Sm64BridgeError(
-                f"native seed acknowledgment mismatch: {reply}"
-            )
+            raise Sm64BridgeError(f"native seed acknowledgment mismatch: {reply}")
 
     def start(self) -> dict[str, Any]:
         if (
@@ -475,9 +480,7 @@ class Sm64Process:
         )
         self.sock = None
         self._reader = None
-        self.proc = None
         self._log_handle = None
-        self._lease = None
         self._pending = 0
         self._pending_commands.clear()
         process_survived = False
@@ -527,14 +530,25 @@ class Sm64Process:
             self.proc = process
             if lease is not None:
                 self._lease = lease
-        elif lease is not None:
-            lease.close()
-        if (
-            not process_survived
-            and not self.keep_dir
-            and self.instance_dir.exists()
-        ):
+        else:
+            self.proc = None
+            if lease is not None:
+                try:
+                    lease.close()
+                except BaseException:
+                    # The exact lease object remains reachable for a later
+                    # retry even when its release operation itself fails.
+                    self._lease = lease
+                    raise
+                else:
+                    self._lease = None
+        if not process_survived and not self.keep_dir and self.instance_dir.exists():
             shutil.rmtree(self.instance_dir, ignore_errors=True)
+        if process_survived:
+            raise Sm64BridgeError(
+                "native SM64 process survived terminate and kill; "
+                "exact process ownership was retained for retry"
+            )
 
     @property
     def alive(self) -> bool:
@@ -616,7 +630,9 @@ class Sm64Process:
         return reply
 
     # -- convenience synchronous ops -----------------------------------------
-    def step(self, stick_x: int, stick_y: int, buttons: int, repeat: int = 1) -> dict[str, Any]:
+    def step(
+        self, stick_x: int, stick_y: int, buttons: int, repeat: int = 1
+    ) -> dict[str, Any]:
         self.send_step(stick_x, stick_y, buttons, repeat)
         return self.recv()
 
@@ -706,9 +722,7 @@ class Sm64Process:
         with the GL backend); returns None when no frame is available yet."""
         self._send("FRAME")
         try:
-            frame, _tick, _action_seq = self._recv_frame(
-                expected_opcode="FRAME"
-            )
+            frame, _tick, _action_seq = self._recv_frame(expected_opcode="FRAME")
         except Sm64BridgeError as exc:
             if "no frame" in str(exc):
                 return None
@@ -754,9 +768,7 @@ class Sm64Process:
                     telemetry=telemetry,
                 )
         elif expected_opcode == "ACTFRAME" and self.telemetry:
-            raise Sm64BridgeError(
-                "TELEMv1 ACTFRAME tail was not negotiated"
-            )
+            raise Sm64BridgeError("TELEMv1 ACTFRAME tail was not negotiated")
         return frame, tick, action_sequence
 
     # -- internals -------------------------------------------------------------

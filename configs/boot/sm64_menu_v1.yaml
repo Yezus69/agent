@@ -1,14 +1,94 @@
 schema_version: 1
 game: sm64
 tick_hz: 30
-
-# Empty schema-valid placeholder; it authorizes no device action. Replace the
-# action sequence and certification together: every action changes the
-# executable digest and requires matching baseline-plus-per-action evidence.
 certification:
-  status: uncertified
-
-max_actions: 1
-max_simulated_ms: 1000
-max_wall_seconds: 5.0
-steps: []
+  status: certified
+  executable_sha256: 8624b755e98c326cc7eaa1b2baaf0920084a54d15b96d11251f2aec3ec9247db
+  evidence:
+    path: sm64_menu_v1.evidence-8624b755e98c326c/report.json
+    sha256: 9dc1ddf8101bbf7c5bb113656284abcdd22b591bcfe1dad0e1905e01ba39d235
+  device_manifest_sha256: 04e6612a9d2a5c5b80dfb4f6d039a2de43a8c7fea0557debf8302ef89a130e07
+max_actions: 15
+max_simulated_ms: 80000
+max_wall_seconds: 60.0
+steps:
+- phase: menu
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 0
+    chunk_len: 300
+  repeat: 2
+- phase: menu
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 4096
+    chunk_len: 3
+  repeat: 1
+- phase: menu
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 0
+    chunk_len: 60
+  repeat: 1
+- phase: menu
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 32768
+    chunk_len: 3
+  repeat: 1
+- phase: intro
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 0
+    chunk_len: 60
+  repeat: 1
+- phase: intro
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 0
+    chunk_len: 300
+  repeat: 5
+- phase: intro
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 32768
+    chunk_len: 3
+  repeat: 1
+- phase: intro
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 0
+    chunk_len: 60
+  repeat: 1
+- phase: intro
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 32768
+    chunk_len: 3
+  repeat: 1
+- phase: intro
+  action:
+    stick:
+    - 0.0
+    - 0.0
+    buttons: 0
+    chunk_len: 60
+  repeat: 1

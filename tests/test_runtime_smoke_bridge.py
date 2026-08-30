@@ -30,7 +30,6 @@ from autodidact.orchestrator.lifecycle import (
     RuntimeCounters,
 )
 from autodidact.orchestrator.run import (
-    RuntimeFactoryUnavailableError,
     RuntimeSmokeProbe,
     create_smoke_probe,
 )
@@ -109,6 +108,25 @@ def _certified_runtime_config(tmp_path: Path):
     )
 
 
+def _uncertified_runtime_config(tmp_path: Path):
+    config = load_runtime_config(RUNTIME_CONFIG)
+    payload = config.boot_record.record.model_dump(mode="json")
+    payload["certification"] = BootCertification(status="uncertified").model_dump(
+        mode="json"
+    )
+    source = tmp_path / "uncertified-boot.yaml"
+    source.write_text(
+        yaml.safe_dump(BootRecord.model_validate(payload).model_dump(mode="json")),
+        encoding="utf-8",
+    )
+    loaded = load_boot_record(source)
+    return replace(
+        config,
+        boot_record_path=loaded.source_path,
+        boot_record=loaded,
+    )
+
+
 def test_runtime_smoke_probe_exposes_only_injected_real_runtime_counters(
     tmp_path: Path,
 ) -> None:
@@ -147,15 +165,20 @@ def test_runtime_smoke_probe_exposes_only_injected_real_runtime_counters(
     assert captured_cancellation[0].cancelled
 
 
-def test_default_smoke_factory_fails_explicitly_until_data_plane_is_wired(
+def test_default_smoke_factory_loads_wired_runtime_without_starting_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("AUTODIDACT_RUNTIME_CONFIG", raising=False)
-    with pytest.raises(RuntimeFactoryUnavailableError, match="no real RuntimeFactory"):
-        create_smoke_probe()
+    probe = create_smoke_probe()
+    assert isinstance(probe, RuntimeSmokeProbe)
+    with pytest.raises(RuntimeError, match="running runtime"):
+        probe.snapshot()
+    probe.stop()
 
 
-def test_runtime_smoke_probe_refuses_uncertified_boot_before_factory() -> None:
+def test_runtime_smoke_probe_refuses_uncertified_boot_before_factory(
+    tmp_path: Path,
+) -> None:
     invoked = False
 
     def factory(*_args):
@@ -163,7 +186,7 @@ def test_runtime_smoke_probe_refuses_uncertified_boot_before_factory() -> None:
         invoked = True
         raise AssertionError("uncertified boot reached the runtime factory")
 
-    probe = RuntimeSmokeProbe(load_runtime_config(RUNTIME_CONFIG), factory)
+    probe = RuntimeSmokeProbe(_uncertified_runtime_config(tmp_path), factory)
     with pytest.raises(UncertifiedBootRecordError, match="factory was not invoked"):
         probe.start()
     assert not invoked
@@ -394,6 +417,33 @@ def test_failed_smoke_shutdown_retains_runtime_for_explicit_retry(
     probe.stop()
     probe.stop()
     assert stop_calls == 2
+
+
+def test_smoke_snapshot_checks_optional_runtime_health(tmp_path: Path) -> None:
+    config = _certified_runtime_config(tmp_path)
+    health_calls = 0
+
+    class Runtime:
+        def start(self) -> None:
+            return
+
+        def wait(self) -> None:
+            raise AssertionError("smoke probes do not call wait")
+
+        def raise_if_failed(self) -> None:
+            nonlocal health_calls
+            health_calls += 1
+            raise RuntimeError("background graph failed")
+
+        def stop(self) -> None:
+            return
+
+    probe = RuntimeSmokeProbe(config, lambda *_args: Runtime())
+    probe.start()
+    with pytest.raises(RuntimeError, match="background graph failed"):
+        probe.snapshot()
+    assert health_calls == 1
+    probe.stop()
 
 
 def test_failed_partial_start_cleanup_can_be_retried(tmp_path: Path) -> None:

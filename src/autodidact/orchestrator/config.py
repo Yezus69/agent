@@ -28,12 +28,14 @@ from .tripwires import (
 
 RUNTIME_CONFIG_SCHEMA_VERSION = 1
 _FACTORY_REFERENCE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*\Z")
-_PCI_BUS_ID = re.compile(r"[0-9A-Fa-f]{8}:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]\Z")
 
 NonBlank = Annotated[str, StringConstraints(min_length=1, pattern=r"\S")]
 PositiveInt = Annotated[int, Field(strict=True, gt=0)]
 NonNegativeInt = Annotated[int, Field(strict=True, ge=0)]
 PositiveFloat = Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+
+CULTURE_NON_S2_RESERVED_SLOTS = 3
+CULTURE_MIN_CONTEXT_TOKENS_PER_SLOT = 8_192
 
 
 class RuntimeConfigurationError(RuntimeError):
@@ -78,21 +80,9 @@ class GpuSelection(_ClosedModel):
     occurrence: NonNegativeInt
 
 
-class CultureGpuSelection(_ClosedModel):
-    name_exact: NonBlank
-    pci_bus_id: NonBlank
-
-    @field_validator("pci_bus_id")
-    @classmethod
-    def valid_pci_bus_id(cls, value: str) -> str:
-        if _PCI_BUS_ID.fullmatch(value) is None:
-            raise ValueError("pci_bus_id must use DDDDDDDD:BB:DD.F format")
-        return value.upper()
-
-
 class PlacementSpec(_ClosedModel):
     learning: GpuSelection
-    culture: CultureGpuSelection
+    culture: GpuSelection
 
 
 class SupervisionSpec(_ClosedModel):
@@ -121,6 +111,53 @@ class DayCycleSpec(_ClosedModel):
         return self
 
 
+class ReplayRuntimeSpec(_ClosedModel):
+    capacity_bytes: PositiveInt
+    retention_interval_seconds: PositiveFloat
+
+
+class SelfplayRuntimeSpec(_ClosedModel):
+    hint_bias_epsilon: Annotated[
+        float,
+        Field(gt=0.0, le=1.0, allow_inf_nan=False),
+    ] = 0.10
+
+
+class CultureRuntimeSpec(_ClosedModel):
+    """Bounded capacity for the one shared local Culture server.
+
+    Three slots are reserved for the continuously running Director and the two
+    S1 Seed Players.  All S2 environments share the remaining explicitly
+    bounded decision capacity.  llama.cpp divides ``context_size`` across its
+    parallel slots, so the per-slot floor is validated here as part of the
+    same capacity contract.
+    """
+
+    context_size: PositiveInt
+    parallel_slots: PositiveInt
+    s2_max_concurrent_decisions: PositiveInt
+
+    @model_validator(mode="after")
+    def director_and_seed_capacity_is_reserved(self) -> "CultureRuntimeSpec":
+        required_slots = (
+            CULTURE_NON_S2_RESERVED_SLOTS + self.s2_max_concurrent_decisions
+        )
+        if self.parallel_slots < required_slots:
+            raise ValueError(
+                "parallel_slots must reserve one Director slot, two S1 slots, "
+                "and s2_max_concurrent_decisions"
+            )
+        if self.context_size % self.parallel_slots != 0:
+            raise ValueError("context_size must divide evenly across parallel_slots")
+        tokens_per_slot = self.context_size // self.parallel_slots
+        if tokens_per_slot < CULTURE_MIN_CONTEXT_TOKENS_PER_SLOT:
+            raise ValueError(
+                "Culture context must provide at least "
+                f"{CULTURE_MIN_CONTEXT_TOKENS_PER_SLOT} tokens per slot"
+            )
+        return self
+
+
 class _RuntimeDocument(_ClosedModel):
     schema_version: Literal[RUNTIME_CONFIG_SCHEMA_VERSION]
     run_id: NonBlank
@@ -133,6 +170,9 @@ class _RuntimeDocument(_ClosedModel):
     placement: PlacementSpec
     supervision: SupervisionSpec
     day_cycle: DayCycleSpec
+    replay: ReplayRuntimeSpec
+    selfplay: SelfplayRuntimeSpec = SelfplayRuntimeSpec()
+    culture: CultureRuntimeSpec
 
     @field_validator("runtime_factory")
     @classmethod
@@ -157,6 +197,15 @@ class M05Thresholds:
     min_collection_steps: int
     min_gradient_steps: int
     max_non_agent_anchors: int
+    max_device_crashes: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class M1EvaluationThresholds:
+    eval_runs: int
+    min_successes: int
+    target_stars: int
+    max_play_seconds: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +220,7 @@ class AcceptanceThresholds:
     selfplay: SelfplayThresholds
     tripwires: TripwireThresholds
     m0_5: M05Thresholds
+    m1: M1EvaluationThresholds
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +239,13 @@ class RuntimeConfig:
     restart_policy: RestartPolicy
     day_cycle: DayCycleSchedule
     acceptance: AcceptanceThresholds
+    replay: ReplayRuntimeSpec
+    selfplay: SelfplayRuntimeSpec = SelfplayRuntimeSpec()
+    culture: CultureRuntimeSpec = CultureRuntimeSpec(
+        context_size=32_768,
+        parallel_slots=4,
+        s2_max_concurrent_decisions=1,
+    )
 
     @property
     def speed_policy(self) -> LatencySpeedPolicy:
@@ -355,7 +412,58 @@ def _acceptance(path: Path) -> AcceptanceThresholds:
                     minimum=0,
                 )
             ),
+            max_device_crashes=int(
+                _number(
+                    milestones,
+                    "m0_5_max_device_crashes",
+                    "milestones",
+                    integer=True,
+                    minimum=0,
+                )
+            ),
         )
+        m1 = M1EvaluationThresholds(
+            eval_runs=int(
+                _number(
+                    milestones,
+                    "m1_eval_runs",
+                    "milestones",
+                    integer=True,
+                    minimum=1,
+                )
+            ),
+            min_successes=int(
+                _number(
+                    milestones,
+                    "m1_min_successes",
+                    "milestones",
+                    integer=True,
+                    minimum=1,
+                )
+            ),
+            target_stars=int(
+                _number(
+                    milestones,
+                    "m1_target_stars",
+                    "milestones",
+                    integer=True,
+                    minimum=1,
+                )
+            ),
+            max_play_seconds=int(
+                _number(
+                    milestones,
+                    "m1_max_play_seconds",
+                    "milestones",
+                    integer=True,
+                    minimum=1,
+                )
+            ),
+        )
+        if m1.min_successes > m1.eval_runs:
+            raise RuntimeConfigurationError(
+                "milestones.m1_min_successes cannot exceed milestones.m1_eval_runs"
+            )
         return AcceptanceThresholds(
             device_instances=int(
                 _number(
@@ -382,6 +490,7 @@ def _acceptance(path: Path) -> AcceptanceThresholds:
             ),
             tripwires=thresholds,
             m0_5=m0_5,
+            m1=m1,
         )
     except (TypeError, ValueError) as error:
         if isinstance(error, RuntimeConfigurationError):
@@ -472,20 +581,28 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
             document.day_cycle.retry_interval_seconds,
         ),
         acceptance=acceptance,
+        replay=document.replay,
+        selfplay=document.selfplay,
+        culture=document.culture,
     )
 
 
 __all__ = [
     "AcceptanceThresholds",
-    "CultureGpuSelection",
+    "CULTURE_MIN_CONTEXT_TOKENS_PER_SLOT",
+    "CULTURE_NON_S2_RESERVED_SLOTS",
+    "CultureRuntimeSpec",
     "DeviceRuntimeSpec",
     "GpuSelection",
     "M05Thresholds",
+    "M1EvaluationThresholds",
     "PlacementSpec",
+    "ReplayRuntimeSpec",
     "RUNTIME_CONFIG_SCHEMA_VERSION",
     "RuntimeConfig",
     "RuntimeConfigurationError",
     "RuntimePaths",
+    "SelfplayRuntimeSpec",
     "SelfplayThresholds",
     "load_runtime_config",
 ]

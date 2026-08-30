@@ -80,11 +80,15 @@ python -m pytest tests/test_culture.py
 ```
 
 WP-04 live certification is a during-training measurement, not a prerequisite
-for training. The intended concrete runtime will wait until a normal run from
-power-on reaches a course and its scene gate recognizes that first. The tested
-anchor coordinator will then call `mint_scene_anchor` against that device's
-current state; no external state is loaded before capture. No concrete runtime
-factory is configured yet, so this live handoff has not run.
+for training. The concrete runtime waits until a normal run from power-on
+reaches a course and its scene gate recognizes that first. The anchor
+coordinator then calls `mint_scene_anchor` against that device's current state;
+no external state is loaded before capture. The measurement worker starts one
+transient device, replays the same loader-certified declarative boot record,
+and checkpoints only states reached along its menu phase. A pixel-only quorum
+selects and revalidates the file-select checkpoint before it is restored for
+capture. It never uses a model-driven fresh-boot path. Gameplay access remains
+the runtime-earned anchor alone.
 
 Anchor schema v2 binds a content-derived `anchor_id`, run and place identity,
 the episode's validated internal provenance, the observed game time, and either
@@ -98,8 +102,8 @@ Gameplay fixture episodes use that stable `anchor_id` as
 `EpisodeMeta.save_slot_origin`; the capture config separately retains the
 anchor manifest and state digests for byte-level verification.
 
-After a future integrated run has automatically published the first eligible
-anchor, read its `manifest_ref` from the ledger-backed Tier-A `AnchorRecord`
+After an integrated run has automatically published the first eligible anchor,
+read its `manifest_ref` from the ledger-backed Tier-A `AnchorRecord`
 and copy that absolute path verbatim. Capture directories are identity-derived
 from the complete capture intent; do not guess or reconstruct their names:
 
@@ -118,6 +122,13 @@ $fixtureManifest = python -m autodidact.culture.hud_fixture `
 $env:AUTODIDACT_CULTURE_HUD_FIXTURE = $fixtureManifest.Trim()
 ```
 
+The standalone command loads `configs/boot/sm64_menu_v1.yaml` through the
+production boot loader and replayer. It refuses an uncertified record or any
+executable, evidence, device-manifest, frame, or terminal-verifier mismatch.
+The fixture capture config binds the boot executable and device-manifest
+SHA-256 identities, and the fixture manifest in turn binds that complete
+capture config by digest.
+
 The schema-v3 fixture manifest contains exactly 20 unique canonical RGB frames:
 
 - 4 fresh file-select frames, structurally labeled with star count zero.
@@ -126,21 +137,48 @@ The schema-v3 fixture manifest contains exactly 20 unique canonical RGB frames:
 - 12 frames forming 6 before/after pairs from bounded, seeded spawn-area pad
   babble. Star and coin counts must hold or increase within each pair.
 
-The only controller-driving role is the Menu Pilot, and it stops at the
-file-select screen. Course access is always an anchor restore. Gameplay
-evidence must pass the in-course scene gate, deterministic pixel OCR, and the
-Auditor quorum; the babble labels must also satisfy the same-segment
+All pre-game controller actions come from the certified declarative boot
+record. File-select frames come from a saved menu checkpoint reached during
+that exact verified replay; the checkpoint is selected by pixels, not by an
+action-index scene label. Course access is always an earned-anchor restore.
+Gameplay evidence must pass the in-course scene gate, deterministic pixel OCR,
+and the Auditor quorum; the babble labels must also satisfy the same-segment
 nondecrease relation. HUD audits include the complete framebuffer plus
 unresized top-quarter coin and star close-ups derived from those pixels. Only
 complete 640x360 canonical frames are published.
 
 Generation has a wall-clock budget of 600 seconds by default, and
-`--max-wall-seconds` refuses any larger value. Menu simulation and decision
-counts, per-frame attempts, pair attempts, structured-output retries, and HTTP
-requests are independently bounded. A timeout or failed evidence quorum exits
-nonzero and removes staging; publication occurs by one final rename only after
-the 20 images, provenance, digests, capture config, differential pairs, and
-serialized manifest all revalidate.
+`--max-wall-seconds` refuses any larger value. The certified boot record has
+its own simulation, action, and wall-clock bounds; per-frame attempts, pair
+attempts, structured-output retries, and HTTP requests are independently
+bounded. A timeout or failed evidence quorum exits nonzero and removes staging;
+publication occurs by one final rename only after the 20 images, provenance,
+digests, capture config, differential pairs, and serialized manifest all
+revalidate.
+
+## Declarative boot certification
+
+Boot certification records a reviewed I6 menu/intro sequence; it never asks a
+model to choose controller actions. With the pinned local server already
+healthy, certify an uncertified candidate with:
+
+```powershell
+python -m autodidact.orchestrator.certify_boot `
+  --template configs/boot/sm64_menu_v1.yaml `
+  --output configs/boot/sm64_menu_v1.yaml `
+  --runtime-root runs/boot-certification
+```
+
+The command uses two independently started native device lifetimes by default,
+captures the baseline and every expanded action, and requires exact RGB pixel
+and simulated-duration agreement. The terminal quorum judges only a
+deterministic enlargement of the evidence-bound 160x90 framebuffer. Its pinned
+model/config identity and all three schema-validated pixel-only votes are
+retained in the report. The native executable digest is part of the device
+capability manifest. Evidence publishes first beneath a new content-addressed
+sibling directory; the YAML is atomically replaced only after the production
+loader reopens the complete artifact. A failed determinism or semantic check
+leaves the candidate YAML untouched.
 
 The live workflow uses these environment variables:
 
@@ -162,27 +200,24 @@ owner's explicit approval.
 ## Launching the pinned server (model pin verified 2026-08-29)
 
 The orchestrator will own this; until then, launch manually. `--jinja` is
-required — without it the model's chat template breaks structured output
-(`CultureOutputError` after 3 attempts). Never select a bare logical `cuda:0`.
-This PowerShell command requires the expected RTX 4090 at its verified PCI bus,
-then passes its stable UUID to CUDA:
+required - without it the model's chat template breaks structured output
+(`CultureOutputError` after 3 attempts). Never select a bare logical `cuda:0`
+or a PCI position. This PowerShell example selects occurrence 1 from only the
+queried RTX 4090 name matches, then passes that device's UUID to CUDA:
 
 ```powershell
-$targetPciBusId = "00000000:43:00.0"
 $inventory = (
   & nvidia-smi `
-    "--query-gpu=uuid,name,pci.bus_id" `
+    "--query-gpu=uuid,name" `
     "--format=csv,noheader,nounits"
-) | ConvertFrom-Csv -Header "Uuid", "Name", "PciBusId"
+) | ConvertFrom-Csv -Header "Uuid", "Name"
 $gpu = @(
   $inventory | Where-Object {
-    $nameMatches = $_.Name.Trim() -eq "NVIDIA GeForce RTX 4090"
-    $busMatches = $_.PciBusId.Trim() -eq $targetPciBusId
-    $nameMatches -and $busMatches
+    $_.Name.Trim() -eq "NVIDIA GeForce RTX 4090"
   }
 )
-if ($gpu.Count -ne 1) {
-  throw "Expected exactly one RTX 4090 at PCI bus $targetPciBusId"
+if ($gpu.Count -lt 2) {
+  throw "Expected at least two GPUs named NVIDIA GeForce RTX 4090"
 }
 
 $cacheRoot = Join-Path $env:USERPROFILE ".cache\huggingface\hub\models--ggml-org--gemma-4-26b-a4b-it-GGUF"
@@ -196,8 +231,7 @@ foreach ($path in @($server, $model, $projector)) {
   }
 }
 
-$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
-$env:CUDA_VISIBLE_DEVICES = $gpu[0].Uuid.Trim()
+$env:CUDA_VISIBLE_DEVICES = $gpu[1].Uuid.Trim()
 & $server `
   -m $model `
   --mmproj $projector `
@@ -221,8 +255,8 @@ per-image token cap above. If llama.cpp returns HTTP 400 with an
 exceeded-context message, raise `-c`; client-side byte limits cannot calculate
 projector token usage. Do not rely on `--context-shift` for these stateless
 requests.
-The current PCI inventory is 0A:00.0 = RTX 2080 Ti, 42:00.0 = RTX 4090, and
-43:00.0 = RTX 4090. The command validates the selected GPU's name and PCI bus
-instead of trusting those logical ordinals. Live acceptance additionally
+The physical PCI-0 device is an RTX 2080 Ti and therefore cannot enter this
+name-filtered candidate set. Runtime configuration uses the same name plus
+occurrence contract and never encodes a PCI or CUDA ordinal. Live acceptance additionally
 requires AUTODIDACT_CULTURE_ARTIFACT_DIR (durable dir) and
 AUTODIDACT_CULTURE_HUD_FIXTURE (the manifest printed by the generator above).

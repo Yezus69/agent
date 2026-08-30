@@ -9,14 +9,20 @@ model. An opaque registry capability cannot be reconstructed from disk.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
 
 from .config import WorldModelConfig
 from .model import WorldModelBatch
-from .replay import ReplayStore, SamplingWeights, ShardInfo
+from .replay import (
+    ReplayStore,
+    SamplingWeights,
+    ShardInfo,
+    make_training_distribution,
+)
 
 ACT_EMBEDDING_ARRAY = "act_embedding"
 AUDIO_EMBEDDING_ARRAY = "audio_embedding"
@@ -25,6 +31,20 @@ DINO_TARGET_ARRAY = "dino_features"
 CONTINUE_ARRAY = "continue"
 IS_FIRST_ARRAY = "is_first"
 AUDIT_FRAME_ARRAY = "frame_u8"
+GAME_TIME_MS_ARRAY = "t_game_ms"
+_MATERIALIZED_SEQUENCE_ARRAYS = frozenset(
+    {
+        ACT_EMBEDDING_ARRAY,
+        PREVIOUS_ACTION_ARRAY,
+        DINO_TARGET_ARRAY,
+        CONTINUE_ARRAY,
+        IS_FIRST_ARRAY,
+    }
+)
+
+
+class StampedReplayUnavailableError(ValueError):
+    """No replay shard has every array required by the learner."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +59,39 @@ class ReplayWindow:
 class LoadedReplayBatch:
     batch: WorldModelBatch
     windows: tuple[ReplayWindow, ...]
+    _retention_pin: ExitStack | None = field(
+        default=None,
+        repr=False,
+        compare=False,
+    )
+    _closed: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __enter__(self) -> "LoadedReplayBatch":
+        if self._closed:
+            raise RuntimeError("loaded replay batch is already closed")
+        return self
+
+    def close(self) -> None:
+        """Release any ephemeral generation pins owned by this batch."""
+
+        if self._closed:
+            return
+        pin = self._retention_pin
+        if pin is not None:
+            pin.close()
+        object.__setattr__(self, "_retention_pin", None)
+        object.__setattr__(self, "_closed", True)
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        # Explicit context ownership is required on the learner path.  This is
+        # only a defensive fallback for interactive/read-only callers.
+        try:
+            self.close()
+        except BaseException:
+            pass
 
 
 class ReplaySequenceLoader:
@@ -78,9 +131,7 @@ class ReplaySequenceLoader:
     ) -> LoadedReplayBatch:
         size = self.config.batch_size if batch_size is None else batch_size
         length = (
-            self.config.sequence_length
-            if sequence_length is None
-            else sequence_length
+            self.config.sequence_length if sequence_length is None else sequence_length
         )
         for name, value in (("batch_size", size), ("sequence_length", length)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -88,15 +139,89 @@ class ReplaySequenceLoader:
         generator = rng if rng is not None else np.random.default_rng()
 
         distribution = self.store.training_distribution(self.sampling_weights)
-        if not distribution.shards:
+        return self._sample_distribution(
+            distribution.shards,
+            distribution.probabilities,
+            size=size,
+            length=length,
+            generator=generator,
+            pin_generations=False,
+        )
+
+    def sample_stamped(
+        self,
+        *,
+        batch_size: int | None = None,
+        sequence_length: int | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> LoadedReplayBatch:
+        """Sample only shards whose asynchronous semantic stamp is visible.
+
+        Ingest and feature stamping are intentionally concurrent.  Filtering
+        here prevents a newly committed, not-yet-stamped shard from making an
+        otherwise ready learner fail or stall probabilistically.
+        """
+
+        size = self.config.batch_size if batch_size is None else batch_size
+        length = (
+            self.config.sequence_length if sequence_length is None else sequence_length
+        )
+        for name, value in (("batch_size", size), ("sequence_length", length)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        eligible = tuple(
+            shard
+            for shard in self.store.list_shards()
+            if _MATERIALIZED_SEQUENCE_ARRAYS <= set(shard.array_names)
+        )
+        if not eligible:
+            raise StampedReplayUnavailableError(
+                "no replay shard has a completed semantic feature stamp"
+            )
+        distribution = make_training_distribution(
+            eligible,
+            self.sampling_weights,
+        )
+        generator = rng if rng is not None else np.random.default_rng()
+        return self._sample_distribution(
+            distribution.shards,
+            distribution.probabilities,
+            size=size,
+            length=length,
+            generator=generator,
+            pin_generations=True,
+        )
+
+    def _sample_distribution(
+        self,
+        shards: tuple[ShardInfo, ...],
+        masses: tuple[float, ...],
+        *,
+        size: int,
+        length: int,
+        generator: np.random.Generator,
+        pin_generations: bool,
+    ) -> LoadedReplayBatch:
+        if not shards:
             raise ValueError("cannot sample an empty replay")
-        shards = distribution.shards
-        masses = distribution.probabilities
         probabilities = np.asarray(masses, dtype=np.float64)
         probabilities /= probabilities.sum()
         selected = generator.choice(
             len(shards), size=size, replace=True, p=probabilities
         )
+        selected_shards = tuple(
+            shards[int(index)] for index in np.atleast_1d(selected)
+        )
+        retention_pin: ExitStack | None = None
+        if pin_generations:
+            retention_pin = ExitStack()
+            try:
+                selected_shards = retention_pin.enter_context(
+                    self.store.pin_samples(selected_shards)
+                )
+            except BaseException:
+                retention_pin.close()
+                raise
 
         rows: dict[str, list[np.ndarray]] = {
             ACT_EMBEDDING_ARRAY: [],
@@ -109,97 +234,105 @@ class ReplaySequenceLoader:
         audit_rows: list[np.ndarray] = []
         masks: list[np.ndarray] = []
         windows: list[ReplayWindow] = []
-        for selected_index in np.atleast_1d(selected):
-            shard = shards[int(selected_index)]
-            if shard.step_count >= length:
-                start = int(generator.integers(0, shard.step_count - length + 1))
-                valid_steps = length
-            else:
-                start = 0
-                valid_steps = shard.step_count
-            stop = start + valid_steps
-            with self.store.open_sample(shard) as opened:
-                arrays = opened.arrays
-                self._validate_arrays(arrays, shard)
-                rows[ACT_EMBEDDING_ARRAY].append(
-                    _padded(
-                        arrays[ACT_EMBEDDING_ARRAY][start:stop], length, fill=0
-                    )
-                )
-                if AUDIO_EMBEDDING_ARRAY in arrays:
-                    audio = _padded(
-                        arrays[AUDIO_EMBEDDING_ARRAY][start:stop], length, fill=0
-                    )
+        try:
+            for shard in selected_shards:
+                if shard.step_count >= length:
+                    start = int(generator.integers(0, shard.step_count - length + 1))
+                    valid_steps = length
                 else:
-                    audio = np.zeros(
-                        (length, self.config.audio_embedding_dim), dtype=np.float32
-                    )
-                rows[AUDIO_EMBEDDING_ARRAY].append(audio)
-                actions = _padded(
-                    arrays[PREVIOUS_ACTION_ARRAY][start:stop], length, fill=0
-                )
-                actions[0] = 0.0
-                rows[PREVIOUS_ACTION_ARRAY].append(actions)
-                rows[DINO_TARGET_ARRAY].append(
-                    _padded(arrays[DINO_TARGET_ARRAY][start:stop], length, fill=0)
-                )
-                rows[CONTINUE_ARRAY].append(
-                    _padded(arrays[CONTINUE_ARRAY][start:stop], length, fill=0)
-                )
-                reset = _padded(
-                    arrays[IS_FIRST_ARRAY][start:stop],
-                    length,
-                    fill=True,
-                    dtype=np.dtype(np.bool_),
-                )
-                reset[0] = True
-                rows[IS_FIRST_ARRAY].append(reset)
-                if self.include_audit_frames:
-                    audit_rows.append(
+                    start = 0
+                    valid_steps = shard.step_count
+                stop = start + valid_steps
+                with self.store.open_sample(shard) as opened:
+                    arrays = opened.arrays
+                    self._validate_arrays(arrays, shard)
+                    rows[ACT_EMBEDDING_ARRAY].append(
                         _padded(
-                            arrays[AUDIT_FRAME_ARRAY][start:stop], length, fill=0
+                            arrays[ACT_EMBEDDING_ARRAY][start:stop], length, fill=0
                         )
                     )
-            valid_mask = np.zeros(length, dtype=np.bool_)
-            valid_mask[:valid_steps] = True
-            masks.append(valid_mask)
-            windows.append(
-                ReplayWindow(
-                    shard=shard,
-                    start=start,
-                    stop=stop,
-                    valid_steps=valid_steps,
+                    if AUDIO_EMBEDDING_ARRAY in arrays:
+                        audio = _padded(
+                            arrays[AUDIO_EMBEDDING_ARRAY][start:stop], length, fill=0
+                        )
+                    else:
+                        audio = np.zeros(
+                            (length, self.config.audio_embedding_dim), dtype=np.float32
+                        )
+                    rows[AUDIO_EMBEDDING_ARRAY].append(audio)
+                    actions = _padded(
+                        arrays[PREVIOUS_ACTION_ARRAY][start:stop], length, fill=0
+                    )
+                    actions[0] = 0.0
+                    rows[PREVIOUS_ACTION_ARRAY].append(actions)
+                    rows[DINO_TARGET_ARRAY].append(
+                        _padded(
+                            arrays[DINO_TARGET_ARRAY][start:stop], length, fill=0
+                        )
+                    )
+                    rows[CONTINUE_ARRAY].append(
+                        _padded(arrays[CONTINUE_ARRAY][start:stop], length, fill=0)
+                    )
+                    reset = _padded(
+                        arrays[IS_FIRST_ARRAY][start:stop],
+                        length,
+                        fill=True,
+                        dtype=np.dtype(np.bool_),
+                    )
+                    reset[0] = True
+                    rows[IS_FIRST_ARRAY].append(reset)
+                    if self.include_audit_frames:
+                        audit_rows.append(
+                            _padded(
+                                arrays[AUDIT_FRAME_ARRAY][start:stop], length, fill=0
+                            )
+                        )
+                valid_mask = np.zeros(length, dtype=np.bool_)
+                valid_mask[:valid_steps] = True
+                masks.append(valid_mask)
+                windows.append(
+                    ReplayWindow(
+                        shard=shard,
+                        start=start,
+                        stop=stop,
+                        valid_steps=valid_steps,
+                    )
                 )
-            )
 
-        stacked = {
-            name: np.stack(items, axis=0) for name, items in rows.items()
-        }
-        batch = WorldModelBatch(
-            act_embeddings=torch.from_numpy(
-                stacked[ACT_EMBEDDING_ARRAY].astype(np.float32, copy=False)
-            ),
-            audio_embeddings=torch.from_numpy(
-                stacked[AUDIO_EMBEDDING_ARRAY].astype(np.float32, copy=False)
-            ),
-            previous_actions=torch.from_numpy(
-                stacked[PREVIOUS_ACTION_ARRAY].astype(np.float32, copy=False)
-            ),
-            dino_targets=torch.from_numpy(
-                stacked[DINO_TARGET_ARRAY].astype(np.float32, copy=False)
-            ),
-            continue_targets=torch.from_numpy(
-                stacked[CONTINUE_ARRAY].astype(np.float32, copy=False)
-            ),
-            is_first=torch.from_numpy(stacked[IS_FIRST_ARRAY]),
-            loss_mask=torch.from_numpy(np.stack(masks, axis=0)),
-            audit_frames=(
-                torch.from_numpy(np.stack(audit_rows, axis=0))
-                if self.include_audit_frames
-                else None
-            ),
-        )
-        return LoadedReplayBatch(batch=batch, windows=tuple(windows))
+            stacked = {name: np.stack(items, axis=0) for name, items in rows.items()}
+            batch = WorldModelBatch(
+                act_embeddings=torch.from_numpy(
+                    stacked[ACT_EMBEDDING_ARRAY].astype(np.float32, copy=False)
+                ),
+                audio_embeddings=torch.from_numpy(
+                    stacked[AUDIO_EMBEDDING_ARRAY].astype(np.float32, copy=False)
+                ),
+                previous_actions=torch.from_numpy(
+                    stacked[PREVIOUS_ACTION_ARRAY].astype(np.float32, copy=False)
+                ),
+                dino_targets=torch.from_numpy(
+                    stacked[DINO_TARGET_ARRAY].astype(np.float32, copy=False)
+                ),
+                continue_targets=torch.from_numpy(
+                    stacked[CONTINUE_ARRAY].astype(np.float32, copy=False)
+                ),
+                is_first=torch.from_numpy(stacked[IS_FIRST_ARRAY]),
+                loss_mask=torch.from_numpy(np.stack(masks, axis=0)),
+                audit_frames=(
+                    torch.from_numpy(np.stack(audit_rows, axis=0))
+                    if self.include_audit_frames
+                    else None
+                ),
+            )
+            return LoadedReplayBatch(
+                batch=batch,
+                windows=tuple(windows),
+                _retention_pin=retention_pin,
+            )
+        except BaseException:
+            if retention_pin is not None:
+                retention_pin.close()
+            raise
 
     def _validate_arrays(
         self,
@@ -241,7 +374,9 @@ class ReplaySequenceLoader:
             raise ValueError("is_first values must be boolean-like")
         if self.include_audit_frames:
             if AUDIT_FRAME_ARRAY not in arrays:  # type: ignore[operator]
-                raise ValueError("audit frame decoding requested but frame_u8 is absent")
+                raise ValueError(
+                    "audit frame decoding requested but frame_u8 is absent"
+                )
             frames = arrays[AUDIT_FRAME_ARRAY]  # type: ignore[index]
             wanted = (shard.step_count, 90, 160, 3)
             if tuple(frames.shape) != wanted or frames.dtype != np.dtype(np.uint8):
@@ -267,9 +402,11 @@ __all__ = [
     "AUDIT_FRAME_ARRAY",
     "CONTINUE_ARRAY",
     "DINO_TARGET_ARRAY",
+    "GAME_TIME_MS_ARRAY",
     "IS_FIRST_ARRAY",
     "LoadedReplayBatch",
     "PREVIOUS_ACTION_ARRAY",
     "ReplaySequenceLoader",
     "ReplayWindow",
+    "StampedReplayUnavailableError",
 ]

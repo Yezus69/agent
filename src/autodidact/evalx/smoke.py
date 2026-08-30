@@ -82,12 +82,14 @@ def run_smoke(
     if not required_counters or len(required_counters) != len(set(required_counters)):
         raise ValueError("required counters must be nonempty and unique")
 
-    started = clock()
-    deadline = started + duration_seconds
     snapshots: list[dict[str, int]] = []
     max_samples = math.ceil(duration_seconds / sample_interval_seconds) + 2
     probe.start()
     try:
+        # Startup may include native process creation, certified boot replay, and
+        # model loading. The requested duration measures the live graph.
+        started = clock()
+        deadline = started + duration_seconds
         snapshots.append(_validated_snapshot(probe.snapshot(), required_counters))
         previous_time = started
         while clock() < deadline:

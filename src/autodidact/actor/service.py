@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from concurrent.futures import Future
 from dataclasses import dataclass
+import hashlib
 import math
 from queue import Empty, Full, Queue
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Final, Protocol, Sequence, runtime_checkable
 
 import torch
@@ -26,10 +27,12 @@ from autodidact.worldmodel.model import WorldModel
 from autodidact.worldmodel.rssm import RSSMState
 
 from .policy import (
+    ACTION_CHUNK_LEN,
     GOAL_TOKEN_DIM,
     PAD_ACTION_DIM,
     GoalConditionedActor,
     action_vectors_to_contracts,
+    contracts_to_action_vectors,
 )
 
 MIN_BATCH_WINDOW_MS: Final = 12.0
@@ -148,6 +151,35 @@ class PActResponse:
     env_id: str
     action: Action
     latency_ms: float
+
+
+@dataclass(frozen=True, slots=True)
+class PActTrace:
+    """Owned learner inputs produced for the exact executed action transition.
+
+    The service response intentionally remains the small public action ABI.  A
+    collector that owns an environment may consume this one-shot trace after
+    its response completes, binding replay to the encoder/RSSM state that
+    actually selected the written action.  Direct internal teachers use
+    :meth:`PActPipeline.trace_external_action` to bind the same perception and
+    recurrent state to their exact executed action without mislabeling it as an
+    actor decision.
+    """
+
+    env_id: str
+    newest_frame_sha256: str
+    act_embedding: Tensor
+    audio_embedding: Tensor
+    latent: Tensor
+    previous_action: Tensor
+    action_vector: Tensor
+    goal: Tensor
+    is_first: bool
+
+
+def _newest_frame_sha256(frames_u8: Tensor) -> str:
+    newest = frames_u8[-1].detach().to(device="cpu").contiguous().numpy()
+    return hashlib.sha256(newest.tobytes(order="C")).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -284,6 +316,7 @@ class PActPipeline:
             self.state_stepper.world_model.to(self.device).eval()
         self._states: dict[str, object] = {}
         self._previous_actions: dict[str, Tensor] = {}
+        self._traces: dict[str, PActTrace] = {}
         self._lock = threading.RLock()
 
     @staticmethod
@@ -333,6 +366,116 @@ class PActPipeline:
         with self._lock:
             self._states.pop(env_id, None)
             self._previous_actions.pop(env_id, None)
+            self._traces.pop(env_id, None)
+
+    def take_trace(self, env_id: str) -> PActTrace:
+        """Consume the trace for the most recently completed decision."""
+
+        if not isinstance(env_id, str) or not env_id:
+            raise ValueError("env_id must be non-blank")
+        with self._lock:
+            try:
+                return self._traces.pop(env_id)
+            except KeyError:
+                raise KeyError(f"no completed P-ACT trace for {env_id!r}") from None
+
+    def take_trace_for_external_action(
+        self,
+        env_id: str,
+        action: Action,
+    ) -> PActTrace:
+        """Consume one completed decision but bind it to the action executed.
+
+        S2 chooses only after the actor candidate is available.  The posterior
+        for that current observation is therefore already correct; rerunning it
+        would advance recurrent state twice.  This boundary replaces only the
+        candidate action and records that action as the next true prior.
+        """
+
+        if not isinstance(env_id, str) or not env_id:
+            raise ValueError("env_id must be non-blank")
+        if type(action) is not Action:
+            raise TypeError("action must be the canonical Action contract")
+        if action.chunk_len != ACTION_CHUNK_LEN:
+            raise ValueError(
+                f"external replay actions must have chunk_len={ACTION_CHUNK_LEN}"
+            )
+        with self._lock:
+            try:
+                candidate = self._traces.pop(env_id)
+            except KeyError:
+                raise KeyError(f"no completed P-ACT trace for {env_id!r}") from None
+            return self._replace_trace_action(candidate, action)
+
+    def trace_external_action(
+        self,
+        request: PActRequest,
+        action: Action,
+    ) -> PActTrace:
+        """Filter one observation and bind it to an exact internal-teacher action.
+
+        S1 and other I2-legal teachers act through the same device boundary but
+        do not claim that their actions were sampled by the actor.  This method
+        advances the online RSSM with the true previous executed action, then
+        replaces only the candidate actor output with the supplied canonical
+        four-tick action.  The returned trace is one-shot and is not left in the
+        normal actor trace table.
+        """
+
+        if type(request) is not PActRequest:
+            raise TypeError("request must be a PActRequest")
+        if type(action) is not Action:
+            raise TypeError("action must be the canonical Action contract")
+        if action.chunk_len != ACTION_CHUNK_LEN:
+            raise ValueError(
+                f"external replay actions must have chunk_len={ACTION_CHUNK_LEN}"
+            )
+        with self._lock:
+            # Actor evaluation is harmless here and keeps one rigorously shared
+            # observation/RSSM implementation.  Its candidate action is never
+            # exposed or credited as the teacher action.
+            self.act_batch((request,))
+            candidate = self._traces.pop(request.env_id)
+            return self._replace_trace_action(candidate, action)
+
+    def _replace_trace_action(self, candidate: PActTrace, action: Action) -> PActTrace:
+        dtype = self._parameter_dtype(self.actor)
+        executed = contracts_to_action_vectors(
+            (action,),
+            device=self.device,
+            dtype=dtype,
+        )[0]
+        self._previous_actions[candidate.env_id] = executed.detach()
+        return PActTrace(
+            env_id=candidate.env_id,
+            newest_frame_sha256=candidate.newest_frame_sha256,
+            act_embedding=candidate.act_embedding,
+            audio_embedding=candidate.audio_embedding,
+            latent=candidate.latent,
+            previous_action=candidate.previous_action,
+            action_vector=executed.detach().to(
+                device="cpu",
+                dtype=torch.float32,
+            ),
+            goal=candidate.goal,
+            is_first=candidate.is_first,
+        )
+
+    def synchronize_weights(
+        self,
+        *,
+        world_model: Mapping[str, Tensor],
+        actor: Mapping[str, Tensor],
+    ) -> None:
+        """Atomically publish one learner snapshot to the inference occupants."""
+
+        if not isinstance(self.state_stepper, WorldModelActStepper):
+            raise RuntimeError("weight publication requires WorldModelActStepper")
+        with self._lock, torch.no_grad():
+            self.state_stepper.world_model.load_state_dict(world_model, strict=True)
+            self.actor.load_state_dict(actor, strict=True)
+            self.state_stepper.world_model.eval()
+            self.actor.eval()
 
     @torch.inference_mode()
     def act_batch(self, requests: Sequence[PActRequest]) -> tuple[Action, ...]:
@@ -412,9 +555,35 @@ class PActPipeline:
                     deterministic[:, None], distribution.mode, sampled
                 )
             actions = action_vectors_to_contracts(vectors)
+            executed_vectors = contracts_to_action_vectors(
+                actions,
+                device=self.device,
+                dtype=vectors.dtype,
+            )
             for index, item in enumerate(items):
                 self._states[item.env_id] = latent_batch.states[index]
-                self._previous_actions[item.env_id] = vectors[index].detach()
+                self._previous_actions[item.env_id] = executed_vectors[index].detach()
+                self._traces[item.env_id] = PActTrace(
+                    env_id=item.env_id,
+                    newest_frame_sha256=_newest_frame_sha256(item.frames_u8),
+                    act_embedding=visual[index]
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32),
+                    audio_embedding=audio[index]
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32),
+                    latent=latent_batch.latents[index]
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32),
+                    previous_action=prior_actions[index]
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32),
+                    action_vector=executed_vectors[index]
+                    .detach()
+                    .to(device="cpu", dtype=torch.float32),
+                    goal=item.goal.detach().to(device="cpu", dtype=torch.float32),
+                    is_first=bool(resets[index].item()),
+                )
             return actions
 
 
@@ -642,6 +811,7 @@ __all__ = [
     "PActRequest",
     "PActResponse",
     "PActService",
+    "PActTrace",
     "WorldModelActStepper",
     "latency_percentile_ms",
     "select_cuda_device_by_name",

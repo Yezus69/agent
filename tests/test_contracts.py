@@ -572,6 +572,7 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
             "m0_5_soak_seconds",
             "m0_5_min_collection_steps",
             "m0_5_min_gradient_steps",
+            "m0_5_max_device_crashes",
             "m0_5_max_non_agent_anchors",
             "e2_hud_min_agreement",
             "e2_world_state_min_agreement",
@@ -622,6 +623,7 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
         ("milestones", "m0_5_soak_seconds"),
         ("milestones", "m0_5_min_collection_steps"),
         ("milestones", "m0_5_min_gradient_steps"),
+        ("milestones", "m0_5_max_device_crashes"),
         ("milestones", "m0_5_max_non_agent_anchors"),
         ("milestones", "m1_eval_runs"),
         ("milestones", "m1_min_successes"),
@@ -649,6 +651,7 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
         ("device_sm64", "save_restore_max_frame_lag"),
         ("memory", "max_false_course_merges"),
         ("eval", "soak_max_crashes"),
+        ("milestones", "m0_5_max_device_crashes"),
         ("milestones", "m0_5_max_non_agent_anchors"),
         ("milestones", "m3_max_unresolved_critical_alarms"),
     }

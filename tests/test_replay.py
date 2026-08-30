@@ -337,6 +337,43 @@ def test_public_reads_are_coherent_with_concurrent_retention(
     assert store.list_shards() == ()
 
 
+def test_generation_pin_defers_only_the_sampled_shard_during_retention(
+    tmp_path: Path,
+) -> None:
+    store = ReplayStore(tmp_path / "replay")
+    pinned = store.write_shard(
+        "learner-sample",
+        payload(1),
+        episode_meta("learner-episode"),
+        created_ns=1,
+    )
+    store.write_shard(
+        "ordinary",
+        payload(1),
+        episode_meta("ordinary-episode"),
+        created_ns=2,
+    )
+
+    with store.pin_samples((pinned,)) as admitted:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            result = executor.submit(
+                store.enforce_retention,
+                RetentionPolicy(capacity_bytes=0),
+            ).result(timeout=5)
+
+        assert admitted == (pinned,)
+        assert result.evicted == ("ordinary",)
+        assert result.skipped == ("learner-sample",)
+        assert store.get_info("learner-sample").generation_id == pinned.generation_id
+        with pytest.raises(ShardNotFoundError):
+            store.get_info("ordinary")
+
+    released = store.enforce_retention(RetentionPolicy(capacity_bytes=0))
+    assert released.evicted == ("learner-sample",)
+    assert released.skipped == ()
+    assert store.list_shards() == ()
+
+
 def test_long_stamp_stages_outside_shard_and_revalidates_after_retention(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

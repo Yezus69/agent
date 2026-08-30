@@ -59,6 +59,7 @@ _EXPORTS = {
     "PActRequest": "service",
     "PActResponse": "service",
     "PActService": "service",
+    "PActTrace": "service",
     "WorldModelActStepper": "service",
     "latency_percentile_ms": "service",
     "select_cuda_device_by_name": "service",

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import hashlib
 import os
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from autodidact.actor import (
     WorldModelActStepper,
     WorldModelImaginationDynamics,
     action_vectors_to_contracts,
+    contracts_to_action_vectors,
     lambda_returns,
     latency_percentile_ms,
     load_actor_config,
@@ -437,11 +439,27 @@ def test_pact_pipeline_preserves_per_env_state_and_zero_missing_audio() -> None:
         deterministic=True,
     )
     first = pipeline.act_batch((request,))[0]
+    first_trace = pipeline.take_trace("env-1")
     second = pipeline.act_batch((request,))[0]
     reset = pipeline.act_batch((replace(request, is_first=True),))[0]
     assert type(first) is Action and type(second) is Action
     assert type(reset) is Action
     assert first.chunk_len == second.chunk_len == reset.chunk_len == ACTION_CHUNK_LEN
+    assert first_trace.act_embedding.shape == (512,)
+    assert first_trace.audio_embedding.shape == (64,)
+    assert first_trace.latent.shape == (8,)
+    assert first_trace.previous_action.shape == (PAD_ACTION_DIM,)
+    assert first_trace.action_vector.shape == (PAD_ACTION_DIM,)
+    assert first_trace.goal.shape == (GOAL_TOKEN_DIM,)
+    assert first_trace.is_first
+    assert (
+        first_trace.newest_frame_sha256
+        == hashlib.sha256(
+            np.zeros((90, 160, 3), dtype=np.uint8).tobytes(order="C")
+        ).hexdigest()
+    )
+    with pytest.raises(KeyError, match="no completed P-ACT trace"):
+        pipeline.take_trace("missing")
     assert stepper.calls[0][0].tolist() == [True]
     assert torch.count_nonzero(stepper.calls[0][1]).item() == 0
     assert stepper.calls[0][2] == (None,)
@@ -449,6 +467,56 @@ def test_pact_pipeline_preserves_per_env_state_and_zero_missing_audio() -> None:
     assert stepper.calls[1][2][0] is not None
     assert stepper.calls[2][0].tolist() == [True]
     assert torch.count_nonzero(stepper.calls[2][1]).item() == 0
+
+
+def test_pact_sample_trace_and_next_state_use_exact_executed_action() -> None:
+    torch.manual_seed(713)
+    actor = GoalConditionedActor(8, hidden_dim=32, hidden_layers=1)
+    stepper = _FixtureStepper(8)
+    pipeline = PActPipeline(
+        _FixtureEncoder(),
+        actor,
+        stepper,
+        device="cpu",
+    )
+    request = PActRequest(
+        env_id="sampled-env",
+        frames_u8=torch.full((4, 90, 160, 3), 23, dtype=torch.uint8),
+        goal=torch.zeros(GOAL_TOKEN_DIM),
+        deterministic=False,
+    )
+
+    executed = pipeline.act_batch((request,))[0]
+    trace = pipeline.take_trace("sampled-env")
+    expected = contracts_to_action_vectors((executed,))[0]
+    assert torch.equal(trace.action_vector, expected)
+    assert torch.all((trace.action_vector[2:] == 0) | (trace.action_vector[2:] == 1))
+
+    pipeline.act_batch((request,))
+    assert torch.equal(stepper.calls[1][1][0], expected)
+
+
+def test_pact_s2_override_reuses_current_posterior_and_tracks_executed_action() -> None:
+    actor = GoalConditionedActor(8, hidden_dim=32, hidden_layers=1)
+    stepper = _FixtureStepper(8)
+    pipeline = PActPipeline(_FixtureEncoder(), actor, stepper, device="cpu")
+    request = PActRequest(
+        env_id="hint-env",
+        frames_u8=torch.full((4, 90, 160, 3), 29, dtype=torch.uint8),
+        goal=torch.zeros(GOAL_TOKEN_DIM),
+        deterministic=True,
+    )
+    hinted = Action(stick=(0.75, -0.25), buttons=1, chunk_len=ACTION_CHUNK_LEN)
+
+    pipeline.act_batch((request,))
+    trace = pipeline.take_trace_for_external_action("hint-env", hinted)
+    expected = contracts_to_action_vectors((hinted,))[0]
+
+    assert len(stepper.calls) == 1
+    assert torch.equal(trace.action_vector, expected)
+    pipeline.act_batch((request,))
+    assert len(stepper.calls) == 2
+    assert torch.equal(stepper.calls[1][1][0], expected)
 
 
 def test_pact_service_batches_twelve_and_closes_its_worker() -> None:
