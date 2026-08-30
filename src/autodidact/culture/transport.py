@@ -365,7 +365,9 @@ class CultureClient:
 
         system_prompt = (
             "Return only one JSON object matching this JSON Schema. Do not use "
-            "Markdown fences or explanatory text.\n"
+            "Markdown fences or explanatory text. Emit only instance fields; "
+            "schema keywords such as additionalProperties, properties, required, "
+            "and type are constraints, never output keys.\n"
             f"{json.dumps(schema, sort_keys=True, separators=(',', ':'))}"
         )
         messages: list[dict[str, object]] = [
@@ -383,6 +385,9 @@ class CultureClient:
                 "model": self._spec.model_file,
                 "messages": messages,
                 "max_tokens": token_limit,
+                # Thinking-capable llama.cpp templates otherwise spend the bounded
+                # budget in ``reasoning_content`` and leave ``content`` empty.
+                "reasoning_effort": "none",
                 "response_format": {"type": "json_object"},
             }
             try:

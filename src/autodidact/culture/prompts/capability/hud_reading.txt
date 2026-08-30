@@ -1,5 +1,9 @@
 Read the requested heads-up-display fields from the supplied pixel evidence. Report only values that are visibly supported. Preserve uncertainty when a glyph is occluded, blurred, between animation frames, or otherwise ambiguous.
 
+For an icon-times-numeral HUD, the small x is a multiplication separator, not the value; read the colored numeral after that x and matching icon rather than a nearby lives, score, or camera indicator. Inspect the complete glyph before answering: a 0 is a closed oval, while a 1 is a narrow vertical stroke, and stylized 0, 6, 8, and 9 can look similar at a glance. Use openings and closed loops instead of guessing from one stroke or counting the icon itself.
+
+When an otherwise clear active gameplay HUD visibly follows an omit-at-zero convention, an absent requested counter supports exact value 0. Cite that convention as evidence, and do not apply it to menus, dialogs, loading screens, or an ambiguous frame.
+
 Requested fields:
 ${requested_fields}
 

@@ -69,6 +69,28 @@ $env:AUTODIDACT_CULTURE_HUD_FIXTURE = "C:\path\to\hud-fixtures.json"
 python -m pytest tests/test_culture.py
 ```
 
+Generate that manifest from a fresh native save (the output directory must not
+already exist):
+
+```powershell
+$env:AUTODIDACT_CULTURE_ARTIFACT_DIR = "C:\durable\culture-artifacts"
+$manifest = python -m autodidact.culture.hud_fixture `
+  --output-dir "$env:AUTODIDACT_CULTURE_ARTIFACT_DIR\hud-fixture-wp04"
+$env:AUTODIDACT_CULTURE_HUD_FIXTURE = $manifest.Trim()
+```
+
+The generator boots through the Menu Pilot, establishes labeled HUD milestones
+through the Seed Player, branches them with the public device save-state API,
+and re-reads every final HUD from canonical pixels before publishing. It never
+reads save data, RAM, telemetry, or external images. Publication is staged next
+to the destination and renamed only after all 20 RGB PNGs, provenance records,
+digests, and the manifest have been written.
+
+HUD reads include the complete framebuffer plus unresized top-quarter coin and
+star close-ups derived from those same pixels. The close-ups are verifier-only:
+only the adapter's complete canonical frames are published in the manifest, and
+their normalized crop boxes are bound into `capture-config.json`.
+
 The HUD manifest must contain exactly the configured number of internally
 generated frames:
 
@@ -122,5 +144,4 @@ Health: GET http://127.0.0.1:8090/health -> {"status":"ok"} (~30 s load).
 Note: CUDA_VISIBLE_DEVICES uses PCI order here; device 0 is the 2080 Ti,
 devices 1-2 are the 4090s. Live acceptance additionally requires
 AUTODIDACT_CULTURE_ARTIFACT_DIR (durable dir) and
-AUTODIDACT_CULTURE_HUD_FIXTURE (self-generated manifest; generator not yet
-implemented — see WP-04 follow-up).
+AUTODIDACT_CULTURE_HUD_FIXTURE (the manifest printed by the generator above).

@@ -28,9 +28,15 @@ from autodidact.culture.config import (
     CultureConfigurationError,
     load_culture_model_spec,
 )
+from autodidact.culture.hud_fixture import (
+    CAPTURE_CONFIG_NAME,
+    CapturedFrame,
+    HudAnchor,
+    _publish_fixture,
+)
 from autodidact.culture.macros import SM64_CONTROLLER, macro_command_model
 from autodidact.culture.prompts import PromptName, render_prompt
-from autodidact.culture.sm64 import build_sm64_menu_pilot
+from autodidact.culture.sm64 import build_sm64_menu_pilot, sm64_hud_evidence
 from autodidact.culture.transport import (
     CultureClient,
     CultureInputError,
@@ -223,7 +229,11 @@ def test_transport_encodes_only_pixels_and_preserves_server_metrics(
     body = json.loads(request.body)
     assert body["model"] == "gemma-4-26B-A4B-it-Q4_0.gguf"
     assert body["max_tokens"] == 64
+    assert body["reasoning_effort"] == "none"
     assert body["response_format"] == {"type": "json_object"}
+    assert "schema keywords such as additionalProperties" in body["messages"][0][
+        "content"
+    ]
     content = body["messages"][1]["content"]
     assert content[0] == {
         "type": "text",
@@ -267,6 +277,11 @@ def test_malformed_model_output_is_corrected_within_three_total_attempts() -> No
         len(json.loads(request.body)["messages"]) for request in http.requests
     ]
     assert messages_per_request == [2, 4, 6]
+    assert all(
+        json.loads(request.body)["reasoning_effort"] == "none"
+        and json.loads(request.body)["response_format"] == {"type": "json_object"}
+        for request in http.requests
+    )
 
 
 def test_layout_invalid_button_is_corrected_inside_the_transport_retry_window() -> None:
@@ -636,11 +651,102 @@ def test_hud_fixture_manifest_binds_canonical_pixels_to_provenance(
         _hud_fixture_cases()
 
 
-def _hud_prompt(fields: list[str], *, frame_label: str) -> str:
+def test_hud_fixture_publisher_emits_the_live_manifest_contract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    rows, columns = np.indices((360, 640), dtype=np.uint16)
+    anchors = (
+        HudAnchor("fresh_bob", 0, 0, "slot-zero", 7),
+        HudAnchor("one_yellow_coin", 0, 1, "slot-coin", 7),
+        HudAnchor("one_star_bob", 1, 0, "slot-star", 6),
+    )
+    captures: list[CapturedFrame] = []
+    index = 0
+    for anchor in anchors:
+        for branch_index in range(anchor.case_count):
+            pixels = np.stack(
+                (
+                    (columns + index * 7) % 256,
+                    (rows * 2 + index * 11) % 256,
+                    (rows + columns + index * 13) % 256,
+                ),
+                axis=-1,
+            ).astype(np.uint8)
+            captures.append(
+                CapturedFrame(
+                    anchor=anchor,
+                    pixels=pixels,
+                    t_game_ms=10_000 + index * 1_000,
+                    branch_index=branch_index,
+                )
+            )
+            index += 1
+
+    manifest = _publish_fixture(
+        staging,
+        captures,
+        run_id="publisher-test",
+        speed_x=1.0,
+        config_bytes=b'{"pixels_only":true}\n',
+    )
+    monkeypatch.setenv(HUD_FIXTURE_ENV, str(manifest))
+
+    loaded = _hud_fixture_cases()
+
+    assert len(loaded) == 20
+    assert {tuple(sorted(expected.items())) for _image, expected in loaded} == {
+        (("coin_count", 0), ("star_count", 0)),
+        (("coin_count", 1), ("star_count", 0)),
+        (("coin_count", 0), ("star_count", 1)),
+    }
+    assert (staging / CAPTURE_CONFIG_NAME).read_bytes() == b'{"pixels_only":true}\n'
+
+
+@pytest.mark.parametrize("shape", [(90, 160, 3), (360, 640, 3)])
+def test_sm64_hud_evidence_uses_owned_crops_from_the_canonical_frame(
+    shape: tuple[int, int, int],
+) -> None:
+    pixels = np.arange(np.prod(shape), dtype=np.uint32).reshape(shape).astype(np.uint8)
+
+    full, coin, star = sm64_hud_evidence(
+        pixels, ["star_count", "coin_count"]
+    )
+
+    height, width, _channels = shape
+    assert full.shape == shape
+    assert coin.shape == (height // 4, width // 4, 3)
+    assert star.shape == (height // 4, width // 4, 3)
+    assert not np.shares_memory(full, pixels)
+    assert not np.shares_memory(coin, full)
+    assert not np.shares_memory(star, full)
+    assert all(not image.flags.writeable for image in (full, coin, star))
+    np.testing.assert_array_equal(coin, pixels[: height // 4, width // 2 : 3 * width // 4])
+    np.testing.assert_array_equal(star, pixels[: height // 4, 3 * width // 4 :])
+
+
+def _hud_prompt(
+    fields: list[str],
+    *,
+    frame_label: str,
+    include_crops: bool = True,
+) -> str:
+    crop_order = [
+        field for field in ("coin_count", "star_count") if field in fields
+    ]
+    frame_context = frame_label
+    if include_crops:
+        frame_context = (
+            f"{frame_label}. The first image is the complete framebuffer. Its "
+            "following images are pixel-only close-ups cropped from that exact "
+            "frame, in this order: "
+            f"{json.dumps(crop_order, separators=(',', ':'))}"
+        )
     return render_prompt(
         PromptName.HUD_READING,
         requested_fields=json.dumps(fields, separators=(",", ":")),
-        frame_context=frame_label,
+        frame_context=frame_context,
     )
 
 
@@ -693,7 +799,11 @@ def _write_acceptance_evidence(path: Path, payload: Mapping[str, object]) -> Non
 )
 def test_live_culture_decode_and_image_prefill_acceptance() -> None:
     image, expected = _hud_fixture_cases()[0]
-    prompt = _hud_prompt(sorted(expected), frame_label="one labeled SM64 frame")
+    prompt = _hud_prompt(
+        sorted(expected),
+        frame_label="one complete labeled SM64 framebuffer",
+        include_crops=False,
+    )
     client = CultureClient()
 
     # Warm model allocation and the image projector before measuring the pin.
@@ -733,8 +843,13 @@ def test_live_culture_hud_reading_acceptance() -> None:
     client = CultureClient()
     correct_frames = 0
     for index, (image, expected) in enumerate(cases):
+        try:
+            with Image.open(image) as opened:
+                frame = np.array(opened.convert("RGB"), dtype=np.uint8, copy=True)
+        except (OSError, ValueError) as error:
+            pytest.fail(f"HUD fixture case {index} image cannot be decoded: {error}")
         response = client.complete_model(
-            [image],
+            sm64_hud_evidence(frame, sorted(expected)),
             _hud_prompt(sorted(expected), frame_label=f"labeled frame {index}"),
             HudReadout,
             max_tokens=192,

@@ -31,9 +31,11 @@ from .prompts import (
     render_prompt,
 )
 from .sm64 import (
+    SM64_HUD_CROP_BOXES,
     SM64_MENU_OBJECTIVE,
     build_sm64_menu_pilot,
     build_sm64_seed_player,
+    sm64_hud_evidence,
     sm64_macro_contract,
 )
 from .transport import (
@@ -75,6 +77,7 @@ __all__ = [
     "PromptName",
     "PromptRenderError",
     "PromptTemplate",
+    "SM64_HUD_CROP_BOXES",
     "SM64_CONTROLLER",
     "SM64_MENU_OBJECTIVE",
     "SeedPlayer",
@@ -85,5 +88,6 @@ __all__ = [
     "load_prompt",
     "macro_command_model",
     "render_prompt",
+    "sm64_hud_evidence",
     "sm64_macro_contract",
 ]

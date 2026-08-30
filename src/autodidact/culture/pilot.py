@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
@@ -22,6 +23,7 @@ from .macros import (
 
 ResponseModel = TypeVar("ResponseModel", bound=BaseModel)
 ImageInput = np.ndarray | Path
+TerminalVerifier = Callable[[Observation], bool]
 
 
 class StructuredCultureClient(Protocol):
@@ -84,6 +86,8 @@ class VisualMacroPilot:
         *,
         history_frames: int = 4,
         max_tokens: int = 192,
+        require_high_resolution: bool = False,
+        terminal_verifier: TerminalVerifier | None = None,
     ) -> None:
         if not isinstance(compiler, MacroCompiler):
             raise TypeError("compiler must be a MacroCompiler")
@@ -95,11 +99,18 @@ class VisualMacroPilot:
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError(f"{name} must be a positive integer")
+        if not isinstance(require_high_resolution, bool):
+            raise TypeError("require_high_resolution must be a bool")
+        if terminal_verifier is not None and not callable(terminal_verifier):
+            raise TypeError("terminal_verifier must be callable or None")
 
         self._client = client
         self._compiler = compiler
         self._prompt = _with_controller_vocabulary(prompt.strip(), compiler)
         self._max_tokens = max_tokens
+        self._require_high_resolution = require_high_resolution
+        self._terminal_verifier = terminal_verifier
+        self._terminal_rejected = False
         self._history: deque[np.ndarray] = deque(maxlen=history_frames)
         self._response_model = compiler.response_model
 
@@ -111,6 +122,7 @@ class VisualMacroPilot:
         """Forget visual history at an episode or reset boundary."""
 
         self._history.clear()
+        self._terminal_rejected = False
 
     def decide(self, observation: Observation) -> PilotDecision:
         """Request and compile one decision without mutating a device."""
@@ -119,9 +131,18 @@ class VisualMacroPilot:
             raise TypeError("observation must be the canonical Observation contract")
         frame = _owned_visual_frame(observation)
         self._history.append(frame)
+        decision_prompt = self._prompt
+        if self._terminal_rejected:
+            decision_prompt = (
+                f"{decision_prompt}\nA separate pixel-only terminal check rejected "
+                "your previous declared_done request on the newest scene. The "
+                "objective is not yet visibly verified. Continue acting and do not "
+                "declare done again until newer pixels satisfy every terminal "
+                "condition."
+            )
         command = self._client.complete_model(
             tuple(self._history),
-            self._prompt,
+            decision_prompt,
             self._response_model,
             max_tokens=self._max_tokens,
         )
@@ -136,7 +157,7 @@ class VisualMacroPilot:
     def step(self, device: GameDevice) -> PilotDecision:
         """Read pixels once, decide once, and execute the resulting macro."""
 
-        observation = device.read()
+        observation = self._refresh_keyframe(device, _canonical_observation(device.read()))
         decision = self.decide(observation)
         for action in decision.actions:
             device.write(action)
@@ -179,15 +200,58 @@ class VisualMacroPilot:
                     last_target=last_target,
                 )
 
+            if self._needs_keyframe(observation):
+                keyframe_ms = 1_000
+                if elapsed + keyframe_ms > max_simulated_ms:
+                    return PilotRunResult(
+                        status=PilotRunStatus.SIM_TIME_BUDGET,
+                        decisions=decision_number,
+                        simulated_ms=elapsed,
+                        last_target=last_target,
+                    )
+                observation = self._refresh_keyframe(device, observation)
+                _require_monotone_time(observation.t_game_ms, last_ms)
+                last_ms = observation.t_game_ms
+                elapsed = last_ms - first_ms
+                if elapsed >= max_simulated_ms:
+                    return PilotRunResult(
+                        status=PilotRunStatus.SIM_TIME_BUDGET,
+                        decisions=decision_number,
+                        simulated_ms=elapsed,
+                        last_target=last_target,
+                    )
+
             decision = self.decide(observation)
             last_target = decision.command.target
             if decision.command.declared_done:
-                return PilotRunResult(
-                    status=PilotRunStatus.MODEL_DECLARED_DONE,
-                    decisions=decision_number + 1,
-                    simulated_ms=elapsed,
-                    last_target=last_target,
+                if self._terminal_is_accepted(observation):
+                    return PilotRunResult(
+                        status=PilotRunStatus.MODEL_DECLARED_DONE,
+                        decisions=decision_number + 1,
+                        simulated_ms=elapsed,
+                        last_target=last_target,
+                    )
+                self._terminal_rejected = True
+                correction_ms = 1_000
+                if elapsed + correction_ms > max_simulated_ms:
+                    return PilotRunResult(
+                        status=PilotRunStatus.SIM_TIME_BUDGET,
+                        decisions=decision_number + 1,
+                        simulated_ms=elapsed,
+                        last_target=last_target,
+                    )
+                device.write(
+                    Action(
+                        stick=(0.0, 0.0),
+                        buttons=0,
+                        chunk_len=self._compiler.tick_hz,
+                    )
                 )
+                observation = _canonical_observation(device.read())
+                _require_monotone_time(observation.t_game_ms, last_ms)
+                last_ms = observation.t_game_ms
+                continue
+            self._terminal_rejected = False
             action_frames = sum(action.chunk_len for action in decision.actions)
             remaining_ms = max_simulated_ms - elapsed
             if action_frames * 1_000 > remaining_ms * self._compiler.tick_hz:
@@ -218,6 +282,38 @@ class VisualMacroPilot:
             simulated_ms=last_ms - first_ms,
             last_target=last_target,
         )
+
+    def _needs_keyframe(self, observation: Observation) -> bool:
+        return self._require_high_resolution and observation.frame_hi_u8 is None
+
+    def _terminal_is_accepted(self, observation: Observation) -> bool:
+        if self._terminal_verifier is None:
+            return True
+        accepted = self._terminal_verifier(observation)
+        if not isinstance(accepted, bool):
+            raise TypeError("terminal_verifier must return a bool")
+        return accepted
+
+    def _refresh_keyframe(
+        self,
+        device: GameDevice,
+        observation: Observation,
+    ) -> Observation:
+        if not self._needs_keyframe(observation):
+            return observation
+        device.write(
+            Action(
+                stick=(0.0, 0.0),
+                buttons=0,
+                chunk_len=self._compiler.tick_hz,
+            )
+        )
+        refreshed = _canonical_observation(device.read())
+        if refreshed.frame_hi_u8 is None:
+            raise RuntimeError(
+                "device did not emit a high-resolution frame after one second"
+            )
+        return refreshed
 
 
 class MenuPilot(VisualMacroPilot):
@@ -270,5 +366,6 @@ __all__ = [
     "PilotRunStatus",
     "SeedPlayer",
     "StructuredCultureClient",
+    "TerminalVerifier",
     "VisualMacroPilot",
 ]
