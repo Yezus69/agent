@@ -262,6 +262,22 @@ def test_committed_corruption_is_detected_instead_of_sampled(
         store.open_shard(written.shard_id)
 
 
+def test_same_size_array_mutation_fails_content_verification(tmp_path: Path) -> None:
+    store = ReplayStore(tmp_path / "replay")
+    written = store.write_shard("same-size-corruption", payload(), episode_meta())
+    array_path = next(written.path.glob("array-*.npy"))
+    original_size = array_path.stat().st_size
+    with array_path.open("r+b") as file:
+        file.seek(-1, 2)
+        original = file.read(1)
+        file.seek(-1, 2)
+        file.write(bytes((original[0] ^ 1,)))
+    assert array_path.stat().st_size == original_size
+
+    with pytest.raises(CorruptShardError, match="digest mismatch"):
+        store.open_sample(written)
+
+
 @pytest.mark.parametrize("operation", ["list", "get", "open"])
 def test_public_reads_are_coherent_with_concurrent_retention(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str

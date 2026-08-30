@@ -47,7 +47,7 @@ Hardware: one Windows 10 box, **2× RTX 4090 (24 GB each)**, many CPU cores. Tar
 | `P-ORCH` | CPU | always | supervisor: schedules everything, owns the ledger, evaluates tripwires (§4.11) |
 | `P-EVAL` | either, scheduled | nightly + on demand | frozen-policy eval suite, dashboards (§4.12) |
 
-Entry point for the whole system: `python -m autodidact.orchestrator.run --config runs/sm64_m1.yaml`.
+Entry point for the whole system: `python -m autodidact.orchestrator.run --config configs/runs/sm64_m1.yaml`.
 
 ### 2.2 Dataflow (one line each)
 
@@ -58,7 +58,7 @@ Frames+audio → `P-ACT` (cheap CNN, ~2 ms) → latent → actor → pad actions
 | Store | Tech | Contents |
 |---|---|---|
 | Replay | mmap shards on NVMe | uint8 frames (160×90 act-res + 640×360 keyframes), audio, actions, per-step predicate returns, episode meta; async-stamped DINO features |
-| Ledger | SQLite (WAL) | goals, verdicts+evidence, alarms, audits, seed sessions, config hashes — append-only |
+| Ledger | SQLite (WAL) | goals, verdicts+evidence, alarms, audits, seed sessions, config hashes, runtime-earned anchors — append-only |
 | Place graph | SQLite + npy embeddings | nodes, edges, traversal stats, thumbnails |
 | Skill library | SQLite | skill records + success statistics |
 | Checkers | git-versioned Python files | compiled pixel predicates per game (§4.7.2) |
@@ -147,7 +147,7 @@ RSSM (DreamerV3-style; port the torch reference from a vendored copy under `exte
 
 Goal-conditioned actor (~10M) + twohot critic on the latent, trained in imagination (horizon 15, λ-returns, entropy reg), emitting action chunks of 4 (20 Hz control, 5 Hz inference per env).
 - **Goal token:** `[skill_embedding 64 | egocentric params 16 | style 8 | text-encoder 256]`, produced by the goal engine; text slot from a frozen small sentence encoder.
-- **Extra objective — self-imitation (I2-legal, teacher-un-banned):** supervised regression toward the agent's **own and the Director's** *successful* episodes (verdict=achieved only), weight annealed as RL return matches them. This is how seed play (§4.8.3) becomes fast policy without any external data.
+- **Extra objective — self-imitation (I2-legal, teacher-un-banned):** the current admission path performs supervised regression toward the Director's durable S1 seed successes (verdict=achieved only), with weight annealed as RL return matches their replay-registered returns. This is how seed play (§4.8.3) becomes fast policy without external data. Generic actor-success admission is not implemented and must gain an equivalent durable receipt/replay boundary before use.
 - **`P-ACT` service:** batches all envs on a 12–25 ms window; **p99 act latency <35 ms** (test-enforced); orchestrator autoscales emulator speed to hold this.
 - **Tests:** latency; imagination-training smoke (loss decreases on fixed replay); goal-conditioning probe (two goals from same state produce measurably different action distributions).
 
@@ -191,10 +191,27 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 - The student exceeds the teacher because RL against verified outcomes continues past seed-play skill, and self-imitation only ever imitates *verified successes* — whoever produced them.
 - **Tests:** S1 seed sessions run from the boot record and, once minted, from agent-earned anchor slots; provenance-tagged; verified successes enter self-imitation — no reliability requirement on VLM play itself (opportunistic accelerator, never a dependency); S3 generates a monotone start-distance ladder from an agent-earned anchor.
 
+Tier-A entries are admitted only through a journaled capture intent on an
+active, device-bound reachability lineage. Reconciliation trusts only the
+intent's exact managed destination and requires completed-intent,
+frontier-entry, artifact, and ledger agreement before restore.
+
+S2 provenance is declared before an episode: any positive hint-mixing epsilon
+tags the whole episode `hint_biased`, even if no hint draw wins. Skill and S1
+self-imitation credit require independently reopened, hash-chain-verified
+ledger receipts. S1 binds durable goal → seed-session → verdict ordering,
+exact episode/goal identity, `director_seed` provenance, `achieved`, and
+`flips == 0`. S3 requires a completed Tier-A root, an active one-use lineage
+bound to the exact capture device, and curriculum-issued reset capabilities.
+At consumption, S3 revalidates the durable goal/verdict chain and applies a
+start only through its issuing device generation while an active reset episode
+still descends from the exact earned root. Reset references remain owner-private;
+only the issuing curriculum resolves one after those checks pass.
+
 ### 4.9 Memory (`memory/`)
 
 - **4.9.1 Place graph:** nodes from DINO keyframe embeddings (similarity + temporal continuity clustering, loop closure at cosine ≥ τ); edges with traversal stats; navigation = Dijkstra on empirical costs → waypoint goal tokens. Tests: on a scripted castle-grounds tour, graph recovers ≥90% of revisits as loop closures, zero false merges across courses.
-- **4.9.2 Ledger:** SQLite append-only; every goal, verdict, alarm, audit, seed session, config hash. The dashboard renders it; humans read *it*, not the code.
+- **4.9.2 Ledger:** SQLite append-only; every goal, verdict, alarm, audit, seed session, config hash, and runtime-earned anchor. The dashboard renders it; humans read *it*, not the code.
 - **4.9.3 Skill library:** records per §3.5, updated by the goal engine; feeds proposer difficulty estimates and §4.4's level-2 skill-outcome models (post-M1).
 
 ### 4.10 Dream-legible bridge (`culture/bridge/`) — staged, post-M1
@@ -215,7 +232,29 @@ Owns the run lifecycle: process supervision (restart with backoff, escalate to a
 | Latency | `P-ACT` p99 >35 ms | reduce emulator speed, alarm if persistent |
 | Collapse | actor entropy < floor or self-imitation loss ↑ while RL return flat | halt training, keep collecting, alarm |
 
-Every tripwire writes an Alarm to the ledger. **Agents: tripwires may be tuned via config with an ADR note — never removed.**
+Every escalated tripwire writes an Alarm to the ledger before its alarmed
+action. Latency protection reduces emulator speed on the first breach and
+escalates to an Alarm only after configured persistence. **Agents: tripwires
+may be tuned via config with an ADR note — never removed.** Initial threshold
+and delivery semantics are recorded in
+[`ADR-002`](adr/ADR-002-orchestrator-safety-thresholds.md).
+
+The controller stages each content-digested exact evaluation in its own
+FULL-synchronous SQLite transition store before calling the ledger or
+safeguards. Only a successful atomic state commit clears it, so controller
+construction replays rather than loses an ambiguous halt, pause, suspension,
+or speed reduction. An OS-held lease admits one live controller per store, and
+fresh telemetry is evaluated after an in-process recovery rather than dropped.
+The sink contract is therefore explicitly idempotent.
+
+Day-cycle retries are bounded by `day_cycle.retry_interval_seconds`. Hourly
+recovery retries only failed jobs; nightly recovery resumes at the first
+incomplete job. A failed Director resume safety-latches the scheduler so no
+other scheduled callback runs until resume succeeds. Scheduler recovery state
+is currently process-local, and "nightly" is a monotonic interval rather than a
+selected wall-clock window. Supervision and tripwire alarms include a
+caller-issued `incident_namespace` unique to one process lifetime; the future
+concrete runtime must durably allocate that identity.
 
 ### 4.12 Eval & dashboards (`evalx/`)
 
@@ -238,14 +277,17 @@ Every tripwire writes an Alarm to the ledger. **Agents: tripwires may be tuned v
 
 1. **World model** (continuous): DINO-feature prediction + registered-reward heads + continue; DreamerV3 defaults unless ADR'd.
 2. **Actor-critic** (continuous, imagination): λ-returns over registered rewards; entropy floor; chunk-4 actions.
-3. **Self-imitation** (continuous): regression toward verified-success episodes (any internal source), weight `w = w0 · clip(1 − RL_return/SI_return, 0, 1)` — anneals itself out as RL matches the successes.
+3. **Self-imitation** (continuous): regression toward durably verified S1 Director-seed episodes, weight `w = w0 · clip(1 − RL_return/SI_return, 0, 1)` using immutable replay-registered `SI_return` values. Generic actor-success admission remains intentionally unavailable until it has equivalent durable evidence.
 4. **RM ensemble** (nightly): 3 heads on verdict-labeled clips, LCB used for imagination ranking only.
 5. **Exploration:** intrinsic channel (§4.7.5) + S2 hint bias + S3 reverse curriculum + frontier archive returns.
 6. **Cadence:** hourly consolidation; nightly audit/eval; weekly rung review (human-readable summary auto-written to ledger + dashboard).
 
 ## 6. A day in the life (integration narrative)
 
-**Boot:** orchestrator starts stores → device instances → `P-ACT`/`P-LEARN` → culture server → every instance replays the declarative boot record to a controllable scene (~11 s wall at 4×); instances with assigned agent-earned anchors reset to them → standing goals loaded from ledger. **Minute 1–60 (fresh run):** S1 seed sessions on 2–4 instances (Director plays toward the castle and first star, slowly); remaining instances on actor collection with intrinsic reward and S2-biased exploration; the Director streams goal/hint revisions continuously (§4.6 cadence); replay filling; world model training from the first shard. **Hour 1–4:** the castle-entry tripwire is armed — some instance (seed or actor) enters the castle and then a course; each first scene-gate pass **auto-mints an anchor + ledger event**; the zero-skill fixture completes from those states and the WP-04 live measurement runs; first compiled checkers validated (star OCR, health pie); S3 ladders spawn from the new anchors; self-imitation pulls the actor onto verified seed successes at 20 Hz smoothness the Seed Player never had. **Night 1:** Auditor re-judges the day's verdicts, validates/rejects checkers, refreshes curriculum; eval suite writes the first dashboard. **Day 2–3:** frontier goals climb the mountain; reverse-curriculum closes the King Bob-omb grab-throw; first uninstructed boot→star-1 eval passes → M1.
+**Target integration narrative; this is not current executable behavior while
+the concrete factory and certified boot artifact are absent.**
+
+**Boot:** orchestrator starts stores → device instances → `P-ACT`/`P-LEARN` → culture server → every instance replays the certified declarative boot record to a controllable scene; instances with assigned agent-earned anchors reset to them → standing goals loaded from ledger. **Minute 1–60 (fresh run):** S1 seed sessions on 2–4 instances (Director plays toward the castle and first star, slowly); remaining instances on actor collection with intrinsic reward and S2-biased exploration; the Director streams goal/hint revisions continuously (§4.6 cadence); replay filling; world model training from the first shard. **Hour 1–4:** the castle-entry tripwire is armed — some instance (seed or actor) enters the castle and then a course; each first scene-gate pass **auto-mints an anchor + ledger event**; the zero-skill fixture completes from those states and the WP-04 live measurement runs; first compiled checkers validated (star OCR, health pie); S3 ladders spawn from the new anchors; self-imitation pulls the actor onto verified seed successes at 20 Hz smoothness the Seed Player never had. **Night 1:** Auditor re-judges the day's verdicts, validates/rejects checkers, refreshes curriculum; eval suite writes the first dashboard. **Day 2–3:** frontier goals climb the mountain; reverse-curriculum closes the King Bob-omb grab-throw; first uninstructed boot→star-1 eval passes → M1.
 
 ---
 
@@ -285,25 +327,38 @@ save/restore within 2 frames), GPU substrate acceptance (18/18), world-model
 gradient throughput (≥2.5 steps/s at batch 16×seq 64 on a name-selected RTX
 4090), and P-ACT batch-12 p99 latency (<35 ms). WP-04's code is complete and
 its hardware-free suite is green: durable anchor save/restore across device
-lifetimes, 2-of-3 pixel scene gate, deterministic HUD OCR, the schema-v2
+lifetimes, 2-of-3 pixel scene gate, deterministic HUD OCR, the schema-v3
 zero-skill fixture generator, and request-size-bounded transport.
 
 **WP-04 live certification is a during-training measurement, never a gate
-(I7).** It runs when early training has produced the needed states:
-file-select frames come from the declarative boot record (proven on this box:
-power-on → in-game in 42 s simulated, deterministic, replayable); course-entry
-and babble-pair frames are captured at the agent's own first course entry,
-whose state the runtime auto-mints as the first anchor. Nothing schedules a
-human, coding agent, or VLM to produce these states — the training loop does.
+(I7).** It runs when early training has produced the needed states. The
+checked-in boot document is an empty, schema-valid, intentionally uncertified
+placeholder, and the runtime refuses to replay it. A future certified record
+must bind its executable behavior, device manifest, terminal verifier, and
+baseline-plus-every-action pixel evidence. Only then may file-select frames
+come from that declarative boot record. Course-entry and babble-pair frames are
+captured at the agent's own first course entry, whose state the runtime
+auto-mints as the first anchor. Nothing schedules a human, coding agent, or VLM
+to produce these states — the training loop does. This is application-managed
+semantic evidence, not PKI or hardware attestation.
 
-**Remaining to build:** WP-11 + WP-12 (Session C, §7.2).
+**WP-11 is done and accepted:** its hardware-free DoD is green, including
+archive-owned reachability provenance, bounded S1/S2 seeding, verified-success
+handoff, and agent-earned S3 ladders.
+
+**WP-12 is in progress:** its hardware-free control-plane primitives cover
+closed-schema runtime validation, certified-boot enforcement,
+lifecycle/supervision, monotonic day-cycle callbacks, all seven tripwires, and
+crash-durable tripwire transitions plus capture-intent-based anchor publication.
+Wall-clock scheduling, crash-durable scheduler state, concrete process wiring,
+and a live evidence producer remain part of the real `RuntimeFactory`. No concrete
+factory is wired and the checked-in boot record remains intentionally
+uncertified. M0 and M0.5 have not been run or achieved.
 
 **Environment facts:** torch 2.13+cu126. **GPUs by PCI order: 0 = RTX 2080 Ti
 (11 GB), 1–2 = RTX 4090** — never trust bare `cuda:0`; select devices by name.
-llama-server launch (`--jinja` is mandatory) is documented in
-`src/autodidact/culture/README.md`; that README's manual-play/once-ever-anchor
-workflow predates I7 — where it conflicts with this section, this section
-wins; align the README during Session C.
+llama-server launch (`--jinja` is mandatory) and the I7-compliant live artifact
+handoff are documented in `src/autodidact/culture/README.md`.
 
 ### 7.2 Session plan
 
@@ -311,8 +366,10 @@ Sessions A, B, and B2 are complete (WP-04 chain, WP-08/09); their
 post-mortems — including the cancelled WP-04b bootstrap inversion that
 produced I7 — live in git history, not here.
 
-- **Session C (next) — close the loop: WP-11 + WP-12 + M0 + M0.5.** No
-  preconditions. Orchestrator (§4.11) + goal engine (§4.8). Training starts
+- **Session C (in progress) — close the loop: WP-12 + M0 + M0.5.** WP-11 is
+  accepted. The remaining work is the real device/collection/learner/culture
+  `RuntimeFactory`, durable boot certification from live pixel evidence, then
+  the M0 smoke/soak and M0.5 live acceptance. Training starts
   from power-on via the declarative boot record with **intrinsic and seeding
   concurrent from minute one**: S1 seed instances, S2 hint bias, and the
   bounded decaying intrinsic channel in parallel; verified seed successes

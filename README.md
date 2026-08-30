@@ -150,15 +150,14 @@ python scripts/core/tests/run_all.py
 
 ## Current status and next bar
 
-The AUTODIDACT v3 migration has implementations for WP-00 through WP-07 plus
-WP-10: contracts, device, perception, replay, culture, memory, guards,
-evaluation scaffolding, and the compiled-checker/judge reward boundary. The
-CPU/stub suites are the default CI gate; native, CUDA, live-VLM, and E2 judge
-reliability capability tests remain explicit opt-ins. WP-08 (world model) and
-WP-11 (self-play) are the next dependency-unblocked packages. Before WP-08 is
-called complete, its missing vendored reference/ADR, model-seat config, and
-replay sequence semantics must be defined rather than inferred from the legacy
-stack.
+Hardware-free implementations now cover WP-00 through WP-11. WP-00–03 and
+WP-05–11 are accepted; WP-04's code and hardware-free suite are green, but its
+agent-earned live certification remains pending. The CPU/stub suites are the
+default CI gate; native, CUDA, live-VLM, and E2 judge-reliability capability
+tests remain explicit opt-ins. WP-12 has tested hardware-free control-plane
+primitives. A `RuntimeFactory` protocol and runner exist, but no concrete
+factory is configured (`runtime_factory: null`), the checked-in boot record is
+an empty uncertified placeholder, and M0/M0.5 have not been run.
 
 The Python stack learns in the synthetic proof world, the portability suites
 verify that training signals do not change when coordinate telemetry lies, and

@@ -41,6 +41,8 @@ where = ["src"]
 
 [tool.setuptools.data-files]
 "configs" = ["configs/acceptance.yaml", "configs/models.yaml"]
+"configs/boot" = ["configs/boot/sm64_menu_v1.yaml"]
+"configs/runs" = ["configs/runs/sm64_m1.yaml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

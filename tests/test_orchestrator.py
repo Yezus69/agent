@@ -1,0 +1,852 @@
+"""Hardware-free acceptance for the first honest WP-12 control-plane slice."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+import copy
+from dataclasses import replace
+import hashlib
+from io import BytesIO
+import json
+from math import ceil, log2
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from PIL import Image
+import pytest
+import yaml
+
+from autodidact.contracts import Action, Observation
+from autodidact.device import ResetTier
+from autodidact.orchestrator.boot import (
+    BootCertification,
+    BootEvidenceRef,
+    BootRecord,
+    BootRecordReplayer,
+    BootReplayCancelled,
+    BootStep,
+    BootTerminalVerificationError,
+    UncertifiedBootRecordError,
+    boot_executable_sha256,
+    device_manifest_sha256,
+    load_boot_record,
+)
+from autodidact.orchestrator.config import (
+    RuntimeConfigurationError,
+    load_runtime_config,
+)
+from autodidact.orchestrator.day_cycle import (
+    DayCycleError,
+    DayCycleJobs,
+    DayCycleScheduler,
+)
+from autodidact.orchestrator.lifecycle import (
+    FLOW_COUNTER_NAMES,
+    CancellationToken,
+    LifecycleCancelled,
+    LifecycleStartError,
+    LifecycleState,
+    RuntimeCounters,
+    ServiceBinding,
+    ServiceLifecycle,
+)
+from autodidact.orchestrator.run import (
+    RuntimeFactoryUnavailableError,
+    main as orchestrator_main,
+    run_with_factory,
+)
+from autodidact.orchestrator.supervision import RestartSupervisor
+from autodidact.orchestrator.tripwires import (
+    DisagreementRate,
+    RewardRate,
+    Tripwire,
+    TripwireController,
+    TripwireInputs,
+    TripwireState,
+    evaluate_tripwires,
+)
+from autodidact.orchestrator.tripwire_store import SQLiteTripwireStateStore
+from ci_guards.acceptance import load_acceptance, threshold
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+RUNTIME_CONFIG = REPO_ROOT / "configs" / "runs" / "sm64_m1.yaml"
+BOOT_DEVICE_CAPS: dict[str, object] = {
+    "adapter": "fixture",
+    "reset_tier": "A",
+    "offscreen": True,
+    "observation_fields": ("frame_u8", "t_game_ms"),
+}
+BOOT_VERIFIER_ID = "fixture.menu-terminal/v1"
+BOOT_VERIFIER_CONFIG_SHA256 = hashlib.sha256(b"fixture-verifier-v1").hexdigest()
+
+
+class BootVerifier:
+    verifier_id = BOOT_VERIFIER_ID
+    config_sha256 = BOOT_VERIFIER_CONFIG_SHA256
+
+    def __init__(self, predicate: Callable[[Observation], bool]) -> None:
+        self._predicate = predicate
+
+    def __call__(self, observation: Observation) -> bool:
+        return self._predicate(observation)
+
+
+def _runtime():
+    return load_runtime_config(RUNTIME_CONFIG)
+
+
+def _observation(t_game_ms: int) -> Observation:
+    frame = np.zeros((90, 160, 3), dtype=np.uint8)
+    frame[0, 0] = (1, 2, 3)
+    return Observation(
+        frame_u8=frame,
+        frame_hi_u8=None,
+        audio_i16=None,
+        t_game_ms=t_game_ms,
+    )
+
+
+def _certified_boot(*steps: BootStep) -> BootRecord:
+    tick_hz = 30
+    ticks = sum(step.action.chunk_len * step.repeat for step in steps)
+    return BootRecord(
+        schema_version=1,
+        game="fixture",
+        tick_hz=tick_hz,
+        certification=BootCertification(
+            status="certified",
+            executable_sha256="a" * 64,
+            evidence=BootEvidenceRef(path="terminal-pixels.json", sha256="b" * 64),
+            device_manifest_sha256="c" * 64,
+        ),
+        max_actions=max(1, sum(step.repeat for step in steps)),
+        max_simulated_ms=max(1, ticks * 1_000 // tick_hz + 1),
+        max_wall_seconds=1.0,
+        steps=steps,
+    )
+
+
+def _loaded_certified_boot(tmp_path: Path, *steps: BootStep):
+    template = _certified_boot(*steps)
+    evidence_dir = tmp_path / "evidence"
+    frames_dir = evidence_dir / "frames"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    frame = _observation(0).frame_u8
+    references: list[dict[str, str]] = []
+    for index in range(1 + sum(step.repeat for step in steps)):
+        destination = BytesIO()
+        Image.fromarray(frame).save(destination, format="PNG")
+        frame_payload = destination.getvalue()
+        frame_path = frames_dir / f"{index:03d}.png"
+        frame_path.write_bytes(frame_payload)
+        references.append(
+            {
+                "path": f"frames/{index:03d}.png",
+                "sha256": hashlib.sha256(frame_payload).hexdigest(),
+            }
+        )
+    report = {
+        "schema_version": 1,
+        "game": template.game,
+        "boot_executable_sha256": boot_executable_sha256(template),
+        "device_manifest_sha256": device_manifest_sha256(BOOT_DEVICE_CAPS),
+        "terminal_verifier_id": BOOT_VERIFIER_ID,
+        "terminal_verifier_config_sha256": BOOT_VERIFIER_CONFIG_SHA256,
+        "frames": references,
+    }
+    evidence_payload = json.dumps(
+        report,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    evidence_path = evidence_dir / "report.json"
+    evidence_path.write_bytes(evidence_payload)
+    certification = BootCertification(
+        status="certified",
+        executable_sha256=boot_executable_sha256(template),
+        evidence=BootEvidenceRef(
+            path="evidence/report.json",
+            sha256=hashlib.sha256(evidence_payload).hexdigest(),
+        ),
+        device_manifest_sha256=device_manifest_sha256(BOOT_DEVICE_CAPS),
+    )
+    payload = template.model_dump(mode="json")
+    payload["certification"] = certification.model_dump(mode="json")
+    record = BootRecord.model_validate(payload)
+    path = tmp_path / "boot.yaml"
+    path.write_text(
+        yaml.safe_dump(record.model_dump(mode="json"), sort_keys=False),
+        encoding="utf-8",
+    )
+    return load_boot_record(path)
+
+
+def _runtime_with_certified_boot(tmp_path: Path):
+    boot_record = _loaded_certified_boot(
+        tmp_path,
+        BootStep(
+            phase="menu",
+            action=Action(stick=(0.0, 0.0), buttons=0, chunk_len=1),
+        ),
+    )
+    return replace(
+        _runtime(),
+        boot_record_path=boot_record.source_path,
+        boot_record=boot_record,
+    )
+
+
+class FakeBootDevice:
+    def __init__(self, tick_hz: int = 30) -> None:
+        self.tick_hz = tick_hz
+        self.t_game_ms = 0
+        self.actions: list[Action] = []
+        self.reset_calls: list[tuple[ResetTier | str, str | None]] = []
+
+    def caps(self):
+        return BOOT_DEVICE_CAPS
+
+    def read(self) -> Observation:
+        return _observation(self.t_game_ms)
+
+    def write(self, action: Action) -> None:
+        self.actions.append(action)
+        self.t_game_ms += action.chunk_len * 1_000 // self.tick_hz
+
+    def reset(self, tier: ResetTier | str, slot: str | None = None) -> None:
+        self.reset_calls.append((tier, slot))
+        self.actions.clear()
+        self.t_game_ms = 0
+
+
+def test_checked_in_runtime_config_is_strict_resolved_and_threshold_sourced() -> None:
+    config = _runtime()
+    acceptance = load_acceptance(REPO_ROOT)
+
+    assert config.source_path == RUNTIME_CONFIG.resolve()
+    assert config.paths.runtime_root == (REPO_ROOT / "runs" / "sm64_m1").resolve()
+    assert config.paths.ledger.is_relative_to(config.paths.runtime_root)
+    assert config.runtime_factory is None
+    assert config.boot_record.certification.status == "uncertified"
+    assert config.boot_record.steps == ()
+    assert config.acceptance.tripwires.discovery_stall_max_seconds == threshold(
+        "tripwires", "discovery_stall_max_seconds", root=REPO_ROOT
+    )
+    assert config.acceptance.tripwires.collapse_actor_entropy_floor == threshold(
+        "tripwires", "collapse_actor_entropy_floor", root=REPO_ROOT
+    )
+    assert (
+        config.acceptance.selfplay.seed_session_max_sim_seconds
+        == acceptance["selfplay"]["seed_session_max_sim_seconds"]
+    )
+    assert set(acceptance["selfplay"]) == {"seed_session_max_sim_seconds"}
+
+
+def _write_runtime_document(
+    tmp_path: Path,
+    mutate: Callable[[dict[str, Any]], None],
+) -> Path:
+    payload = yaml.safe_load(RUNTIME_CONFIG.read_text(encoding="utf-8"))
+    payload["acceptance_config"] = str(REPO_ROOT / "configs" / "acceptance.yaml")
+    payload["boot_record"] = str(REPO_ROOT / "configs" / "boot" / "sm64_menu_v1.yaml")
+    mutate(payload)
+    tmp_path.mkdir(parents=True)
+    path = tmp_path / "runtime.yaml"
+    path.write_text(yaml.safe_dump(payload, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_runtime_config_rejects_unknown_keys_and_output_traversal(
+    tmp_path: Path,
+) -> None:
+    unknown = _write_runtime_document(
+        tmp_path / "unknown",
+        lambda payload: payload.__setitem__("convenient_shortcut", True),
+    )
+    with pytest.raises(RuntimeConfigurationError, match="extra_forbidden"):
+        load_runtime_config(unknown)
+
+    escaping = _write_runtime_document(
+        tmp_path / "escaping",
+        lambda payload: payload["paths"].__setitem__("ledger", "../ledger.sqlite"),
+    )
+    with pytest.raises(RuntimeConfigurationError, match="without traversal"):
+        load_runtime_config(escaping)
+
+
+def test_runtime_thresholds_follow_the_referenced_acceptance_file(
+    tmp_path: Path,
+) -> None:
+    acceptance = copy.deepcopy(load_acceptance(REPO_ROOT))
+    original = acceptance["tripwires"]["discovery_stall_max_seconds"]
+    selected = original / 2
+    acceptance["tripwires"]["discovery_stall_max_seconds"] = selected
+    acceptance_path = tmp_path / "acceptance.yaml"
+    acceptance_path.write_text(
+        yaml.safe_dump(acceptance, sort_keys=False),
+        encoding="utf-8",
+    )
+    runtime_path = _write_runtime_document(
+        tmp_path / "runtime",
+        lambda payload: payload.__setitem__(
+            "acceptance_config",
+            str(acceptance_path),
+        ),
+    )
+
+    assert (
+        load_runtime_config(
+            runtime_path
+        ).acceptance.tripwires.discovery_stall_max_seconds
+        == selected
+    )
+
+
+def test_boot_schema_has_only_bounded_menu_intro_actions() -> None:
+    action = Action(stick=(0.0, 0.0), buttons=0, chunk_len=1)
+    with pytest.raises(ValueError, match="extra_forbidden"):
+        BootStep.model_validate(
+            {
+                "phase": "menu",
+                "action": action.model_dump(),
+                "repeat": 1,
+                "target": "a named world-space destination",
+            }
+        )
+    with pytest.raises(ValueError, match="extra_forbidden"):
+        BootRecord.model_validate(
+            {
+                **_certified_boot(BootStep(phase="menu", action=action)).model_dump(),
+                "routes": [],
+            }
+        )
+    with pytest.raises(ValueError, match="never reverse"):
+        _certified_boot(
+            BootStep(phase="intro", action=action),
+            BootStep(phase="menu", action=action),
+        )
+
+
+def test_uncertified_boot_template_cannot_mutate_a_device() -> None:
+    device = FakeBootDevice()
+    replayer = BootRecordReplayer(
+        _runtime().boot_record,
+        BootVerifier(lambda _observation: True),
+    )
+    with pytest.raises(UncertifiedBootRecordError, match="not mutated"):
+        replayer.replay(device)
+    assert device.actions == []
+    assert device.reset_calls == []
+
+
+def test_boot_replay_uses_canonical_actions_hard_bounds_and_pixel_terminal(
+    tmp_path: Path,
+) -> None:
+    first = Action(stick=(0.0, 0.0), buttons=0, chunk_len=3)
+    second = Action(stick=(0.0, 0.0), buttons=1, chunk_len=2)
+    record = _loaded_certified_boot(
+        tmp_path,
+        BootStep(phase="menu", action=first, repeat=2),
+        BootStep(phase="intro", action=second),
+    )
+    device = FakeBootDevice()
+    seen: list[Observation] = []
+    result = BootRecordReplayer(
+        record,
+        BootVerifier(lambda observation: not seen.append(observation)),
+        clock=lambda: 0.0,
+    ).replay(device)
+
+    assert device.actions == [first, first, second]
+    assert device.reset_calls == [(ResetTier.A, None)]
+    assert result.actions_executed == record.record.max_actions
+    assert result.simulated_ms == device.t_game_ms
+    assert seen == [result.terminal_observation]
+
+    rejected = FakeBootDevice()
+    with pytest.raises(BootTerminalVerificationError, match="canonical pixels"):
+        BootRecordReplayer(
+            record,
+            BootVerifier(lambda _observation: False),
+            clock=lambda: 0.0,
+        ).replay(rejected)
+    assert rejected.actions == [first, first, second]
+
+
+def test_boot_replay_honors_cancellation_at_action_boundaries(tmp_path: Path) -> None:
+    action = Action(stick=(0.0, 0.0), buttons=0, chunk_len=1)
+    token = CancellationToken()
+    token.cancel()
+    device = FakeBootDevice()
+    with pytest.raises(BootReplayCancelled):
+        BootRecordReplayer(
+            _loaded_certified_boot(
+                tmp_path,
+                BootStep(phase="menu", action=action),
+            ),
+            BootVerifier(lambda _observation: True),
+        ).replay(device, cancellation=token)
+    assert device.actions == []
+    assert device.reset_calls == []
+
+
+class FakeService:
+    def __init__(
+        self,
+        name: str,
+        events: list[str],
+        *,
+        fail_start: bool = False,
+        fail_stop: bool = False,
+    ) -> None:
+        self.name = name
+        self.events = events
+        self.fail_start = fail_start
+        self.fail_stop = fail_stop
+
+    def start(self) -> None:
+        self.events.append(f"start:{self.name}")
+        if self.fail_start:
+            raise RuntimeError(f"cannot start {self.name}")
+
+    def stop(self) -> None:
+        self.events.append(f"stop:{self.name}")
+        if self.fail_stop:
+            raise RuntimeError(f"cannot stop {self.name}")
+
+
+def test_service_lifecycle_orders_rolls_back_and_stops_deterministically() -> None:
+    events: list[str] = []
+    names = ("stores", "device", "p_act", "p_learn", "culture")
+    lifecycle = ServiceLifecycle(
+        tuple(ServiceBinding(name, FakeService(name, events)) for name in names)
+    )
+    lifecycle.start()
+    lifecycle.start()
+    assert lifecycle.state is LifecycleState.RUNNING
+    lifecycle.stop()
+    lifecycle.stop()
+    assert events == [
+        *(f"start:{name}" for name in names),
+        *(f"stop:{name}" for name in reversed(names)),
+    ]
+    assert lifecycle.state is LifecycleState.STOPPED
+
+    rollback_events: list[str] = []
+    rollback = ServiceLifecycle(
+        (
+            ServiceBinding("stores", FakeService("stores", rollback_events)),
+            ServiceBinding(
+                "device",
+                FakeService("device", rollback_events, fail_start=True),
+            ),
+            ServiceBinding("p_act", FakeService("p_act", rollback_events)),
+        )
+    )
+    with pytest.raises(LifecycleStartError) as failure:
+        rollback.start()
+    assert failure.value.service_name == "device"
+    assert rollback_events == [
+        "start:stores",
+        "start:device",
+        "stop:device",
+        "stop:stores",
+    ]
+    assert rollback.state is LifecycleState.FAILED
+
+    cancelled_events: list[str] = []
+    cancellation = CancellationToken()
+    cancellation.cancel()
+    cancelled = ServiceLifecycle(
+        (ServiceBinding("stores", FakeService("stores", cancelled_events)),),
+        cancellation=cancellation,
+    )
+    with pytest.raises(LifecycleCancelled):
+        cancelled.start()
+    assert cancelled_events == []
+    assert cancelled.state is LifecycleState.STOPPED
+
+
+def test_runtime_counters_are_thread_safe_and_monotonic() -> None:
+    counters = RuntimeCounters()
+    workers = len(FLOW_COUNTER_NAMES)
+    increments = 100
+
+    def advance(name: str) -> None:
+        for _ in range(increments):
+            counters.increment(name)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        tuple(pool.map(advance, FLOW_COUNTER_NAMES))
+    assert counters.snapshot() == {name: increments for name in FLOW_COUNTER_NAMES}
+    with pytest.raises(ValueError, match="positive"):
+        counters.increment(FLOW_COUNTER_NAMES[0], 0)
+
+
+class FakeLedger:
+    def __init__(
+        self, events: list[object] | None = None, *, fail: bool = False
+    ) -> None:
+        self.events = events if events is not None else []
+        self.fail = fail
+        self.alarms = []
+
+    def append_alarm(self, alarm, *, event_id=None):
+        del event_id
+        self.events.append(("ledger", alarm.tripwire, alarm.alarm_id))
+        if self.fail:
+            raise RuntimeError("ledger unavailable")
+        self.alarms.append(alarm)
+        return alarm
+
+
+def test_restart_supervisor_caps_backoff_and_alarms_once_before_restart() -> None:
+    config = _runtime()
+    events: list[object] = []
+    waits: list[float] = []
+    ledger = FakeLedger(events)
+
+    def wait(seconds: float) -> bool:
+        waits.append(seconds)
+        return False
+
+    supervisor = RestartSupervisor(
+        "culture",
+        incident_namespace=f"{config.run_id}:culture_process_1",
+        ledger=ledger,
+        policy=config.restart_policy,
+        wait=wait,
+    )
+    failures_until_cap = (
+        ceil(
+            log2(
+                config.restart_policy.max_backoff_seconds
+                / config.restart_policy.initial_backoff_seconds
+            )
+        )
+        + 1
+    )
+    for failure_number in range(1, failures_until_cap + 1):
+        outcome = supervisor.handle_failure(
+            RuntimeError(f"failure {failure_number}"),
+            lambda: events.append(("restart", failure_number)),
+        )
+        assert outcome.restart_attempted
+
+    assert len(ledger.alarms) == 1
+    ledger_index = next(
+        index for index, event in enumerate(events) if event[0] == "ledger"
+    )
+    third_restart_index = events.index(
+        ("restart", config.restart_policy.alarm_after_failures)
+    )
+    assert ledger_index < third_restart_index
+    assert waits[-1] == config.restart_policy.max_backoff_seconds
+    first_alarm_id = ledger.alarms[0].alarm_id
+
+    supervisor.record_success()
+    for failure_number in range(config.restart_policy.alarm_after_failures):
+        supervisor.handle_failure(RuntimeError("again"), lambda: None)
+    assert len(ledger.alarms) == 2
+    assert ledger.alarms[1].alarm_id != first_alarm_id
+
+
+def test_restart_supervisor_does_not_restart_when_alarm_persistence_fails() -> None:
+    restarted: list[bool] = []
+    supervisor = RestartSupervisor(
+        "learner",
+        incident_namespace=f"{_runtime().run_id}:learner_process_1",
+        ledger=FakeLedger(fail=True),
+        policy=_runtime().restart_policy,
+        wait=lambda _seconds: False,
+    )
+    # The first failures do not need an alarm; the threshold failure must stop.
+    for _ in range(supervisor.policy.alarm_after_failures - 1):
+        supervisor.handle_failure(RuntimeError("fail"), lambda: None)
+    previous = supervisor.state
+    with pytest.raises(RuntimeError, match="ledger unavailable"):
+        supervisor.handle_failure(
+            RuntimeError("threshold"),
+            lambda: restarted.append(True),
+        )
+    assert supervisor.state == previous
+    assert restarted == []
+
+
+def _safe_inputs(**changes: object) -> TripwireInputs:
+    values: dict[str, object] = {
+        "judge_channels": {},
+        "audit_goal_families": {},
+        "reward_channels": {},
+    }
+    values.update(changes)
+    return TripwireInputs(**values)  # type: ignore[arg-type]
+
+
+def test_pure_tripwire_evaluation_covers_all_seven_rows_and_latches() -> None:
+    config = _runtime()
+    thresholds = config.acceptance.tripwires
+    state = TripwireState.initial(config.device.initial_speed_x)
+    namespace = "test_run:pure_tripwire_evaluation"
+    alarming = _safe_inputs(
+        judge_channels={"checker": DisagreementRate(1, 1)},
+        audit_goal_families={"navigation": DisagreementRate(1, 1)},
+        reward_channels={"intrinsic": RewardRate(6.0, 1.0)},
+        seconds_without_frontier=thresholds.stuck_max_seconds_without_frontier,
+        stall_region="current-frontier",
+        discovery_target="next-milestone",
+        discovery_elapsed_seconds=thresholds.discovery_stall_max_seconds,
+        discovery_reached=False,
+        act_latency_p99_ms=thresholds.latency_p99_max_ms + 1.0,
+        actor_entropy=thresholds.collapse_actor_entropy_floor / 2,
+    )
+
+    first = evaluate_tripwires(
+        state,
+        alarming,
+        thresholds,
+        config.speed_policy,
+        incident_namespace=namespace,
+    )
+    first_kinds = {decision.tripwire for decision in first.decisions}
+    assert first_kinds == set(Tripwire)
+    immediate_latency = next(
+        decision
+        for decision in first.decisions
+        if decision.tripwire is Tripwire.LATENCY
+    )
+    assert immediate_latency.alarm is None
+    assert immediate_latency.new_speed_x == pytest.approx(
+        config.device.initial_speed_x * config.device.latency_reduction_factor
+    )
+    second = evaluate_tripwires(
+        first.state,
+        alarming,
+        thresholds,
+        config.speed_policy,
+        incident_namespace=namespace,
+    )
+    third = evaluate_tripwires(
+        second.state,
+        alarming,
+        thresholds,
+        config.speed_policy,
+        incident_namespace=namespace,
+    )
+    assert second.decisions == ()
+    assert [decision.tripwire for decision in third.decisions] == [Tripwire.LATENCY]
+    latency = third.decisions[0]
+    assert latency.alarm is not None
+    assert latency.new_speed_x == pytest.approx(
+        config.device.initial_speed_x * config.device.latency_reduction_factor**2
+    )
+    fourth = evaluate_tripwires(
+        third.state,
+        alarming,
+        thresholds,
+        config.speed_policy,
+        incident_namespace=namespace,
+    )
+    assert fourth.decisions == ()
+
+    cleared = evaluate_tripwires(
+        fourth.state,
+        _safe_inputs(),
+        thresholds,
+        config.speed_policy,
+        incident_namespace=namespace,
+    )
+    rearmed = evaluate_tripwires(
+        cleared.state,
+        _safe_inputs(judge_channels={"checker": DisagreementRate(1, 1)}),
+        thresholds,
+        config.speed_policy,
+        incident_namespace=namespace,
+    )
+    assert len(rearmed.decisions) == 1
+    assert rearmed.decisions[0].alarm.alarm_id != next(
+        decision.alarm.alarm_id
+        for decision in first.decisions
+        if decision.tripwire is Tripwire.JUDGE_DRIFT
+    )
+
+
+def test_tripwire_controller_persists_alarm_before_action_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    config = _runtime()
+    events: list[object] = []
+    ledger = FakeLedger(events)
+
+    def sink(decision) -> None:
+        events.append(("action", decision.tripwire.value, decision.alarm.alarm_id))
+
+    initial = TripwireState.initial(config.device.initial_speed_x)
+    with (
+        SQLiteTripwireStateStore(tmp_path / "first.sqlite") as first_store,
+        SQLiteTripwireStateStore(tmp_path / "second.sqlite") as second_store,
+    ):
+        controller = TripwireController(
+            state=initial,
+            thresholds=config.acceptance.tripwires,
+            speed_policy=config.speed_policy,
+            incident_namespace="test_run:tripwire_process_1",
+            state_store=first_store,
+            ledger=ledger,
+            action_sink=sink,
+        )
+        controller.observe(
+            _safe_inputs(judge_channels={"checker": DisagreementRate(1, 1)})
+        )
+        assert [event[0] for event in events] == ["ledger", "action"]
+
+        closed = TripwireController(
+            state=initial,
+            thresholds=config.acceptance.tripwires,
+            speed_policy=config.speed_policy,
+            incident_namespace="test_run:tripwire_process_2",
+            state_store=second_store,
+            ledger=FakeLedger(fail=True),
+            action_sink=lambda _decision: pytest.fail(
+                "action ran before durable alarm"
+            ),
+        )
+        with pytest.raises(RuntimeError, match="ledger unavailable"):
+            closed.observe(
+                _safe_inputs(judge_channels={"checker": DisagreementRate(1, 1)})
+            )
+        assert closed.state == initial
+
+
+class FakeDirector:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.running = True
+
+    def pause(self) -> None:
+        self.running = False
+        self.events.append("pause_director")
+
+    def resume(self) -> None:
+        self.running = True
+        self.events.append("resume_director")
+
+
+def _day_jobs(events: list[str], *, fail_auditor: bool = False) -> DayCycleJobs:
+    def named(name: str) -> Callable[[], None]:
+        def run() -> None:
+            events.append(name)
+            if name == "run_auditor" and fail_auditor:
+                raise RuntimeError("auditor failed")
+
+        return run
+
+    return DayCycleJobs(
+        consolidate_skill_stats=named("consolidate_skill_stats"),
+        consolidate_place_graph=named("consolidate_place_graph"),
+        run_auditor=named("run_auditor"),
+        refresh_rm_labels=named("refresh_rm_labels"),
+        update_curriculum=named("update_curriculum"),
+        run_evaluation=named("run_evaluation"),
+        render_dashboard=named("render_dashboard"),
+    )
+
+
+def test_day_cycle_orders_jobs_and_never_owns_collection_or_training() -> None:
+    config = _runtime()
+    events: list[str] = []
+    director = FakeDirector(events)
+    collection_running = True
+    training_running = True
+    scheduler = DayCycleScheduler(
+        config.day_cycle,
+        _day_jobs(events),
+        director,
+        clock=lambda: 0.0,
+    )
+
+    result = scheduler.tick(config.day_cycle.nightly_interval_seconds)
+    assert result.hourly_attempted and result.nightly_attempted
+    assert events == [
+        "consolidate_skill_stats",
+        "consolidate_place_graph",
+        "pause_director",
+        "run_auditor",
+        "refresh_rm_labels",
+        "update_curriculum",
+        "run_evaluation",
+        "render_dashboard",
+        "resume_director",
+    ]
+    assert director.running
+    assert collection_running and training_running
+
+
+def test_day_cycle_resumes_director_after_nightly_failure_without_retry_loop() -> None:
+    config = _runtime()
+    events: list[str] = []
+    director = FakeDirector(events)
+    scheduler = DayCycleScheduler(
+        config.day_cycle,
+        _day_jobs(events, fail_auditor=True),
+        director,
+        clock=lambda: 0.0,
+    )
+    due = config.day_cycle.nightly_interval_seconds
+    with pytest.raises(DayCycleError, match="run_auditor"):
+        scheduler.tick(due)
+    assert events[-1] == "resume_director"
+    assert director.running
+
+    before = list(events)
+    result = scheduler.tick(due)
+    assert not result.hourly_attempted and not result.nightly_attempted
+    assert events == before
+
+
+def test_run_entrypoint_validates_but_refuses_to_invent_a_runtime(capsys) -> None:
+    assert orchestrator_main(["--config", str(RUNTIME_CONFIG), "--validate-only"]) == 0
+    assert "runtime config valid" in capsys.readouterr().out
+    with pytest.raises(RuntimeFactoryUnavailableError, match="no real RuntimeFactory"):
+        orchestrator_main(["--config", str(RUNTIME_CONFIG)])
+
+
+def test_uncertified_boot_refuses_runtime_before_factory_invocation() -> None:
+    invoked = False
+
+    def factory(*_args):
+        nonlocal invoked
+        invoked = True
+        raise AssertionError("uncertified boot reached the runtime factory")
+
+    with pytest.raises(UncertifiedBootRecordError, match="factory was not invoked"):
+        run_with_factory(_runtime(), factory)
+    assert not invoked
+
+
+def test_injected_runtime_is_stopped_when_wait_fails(tmp_path: Path) -> None:
+    events: list[str] = []
+    selected_config = _runtime_with_certified_boot(tmp_path)
+
+    class Runtime:
+        def start(self) -> None:
+            events.append("start")
+
+        def wait(self) -> None:
+            events.append("wait")
+            raise RuntimeError("data plane failed")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+    def factory(config, cancellation, counters):
+        assert config == selected_config
+        assert not cancellation.cancelled
+        assert counters.snapshot() == {name: 0 for name in FLOW_COUNTER_NAMES}
+        return Runtime()
+
+    with pytest.raises(RuntimeError, match="data plane failed"):
+        run_with_factory(selected_config, factory)
+    assert events == ["start", "wait", "stop"]

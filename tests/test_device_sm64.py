@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import struct
+from threading import Event, RLock, Thread, current_thread
 import time
 
 import numpy as np
@@ -13,6 +14,31 @@ from autodidact.contracts import Action, Observation
 from autodidact.device import EpisodeAbortedError, ResetTier
 from autodidact.device.sm64 import Sm64Device, Sm64Fleet
 from ci_guards.acceptance import threshold
+
+_THREAD_TIMEOUT_S = 5.0
+
+
+class _ObservedRLock:
+    """Delegate lock that exposes an exact thread's acquisition attempt."""
+
+    def __init__(self, delegate: RLock) -> None:
+        self._delegate = delegate
+        self._observed: dict[str, Event] = {}
+
+    def observe(self, thread_name: str) -> Event:
+        event = Event()
+        self._observed[thread_name] = event
+        return event
+
+    def __enter__(self) -> _ObservedRLock:
+        event = self._observed.get(current_thread().name)
+        if event is not None:
+            event.set()
+        self._delegate.acquire()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self._delegate.release()
 
 
 class _FakeProcess:
@@ -149,6 +175,47 @@ def test_device_emits_only_the_closed_observation_contract(tmp_path: Path) -> No
         assert isinstance(device.read(), Observation)
         with pytest.raises(TypeError):
             device.write(object())  # type: ignore[arg-type]
+    finally:
+        device.close()
+
+
+def test_exclusive_anchor_capture_blocks_device_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    device = Sm64Device(
+        0,
+        tmp_path,
+        process_factory=_FakeFactory(),
+        sleep=lambda _seconds: None,
+    ).start()
+    observed_lock = _ObservedRLock(device._lock)
+    monkeypatch.setattr(device, "_lock", observed_lock)
+    write_attempted = observed_lock.observe("writer")
+    write_finished = Event()
+    write_errors: list[BaseException] = []
+
+    def write() -> None:
+        try:
+            device.write(_neutral())
+        except BaseException as error:
+            write_errors.append(error)
+        finally:
+            write_finished.set()
+
+    writer = Thread(target=write, name="writer")
+    try:
+        with device.exclusive_anchor_capture():
+            # Capture calls remain reentrant on the owning thread.
+            assert isinstance(device.read(), Observation)
+            writer.start()
+            assert write_attempted.wait(_THREAD_TIMEOUT_S)
+            assert not write_finished.is_set()
+
+        writer.join(_THREAD_TIMEOUT_S)
+        assert not writer.is_alive()
+        assert write_finished.is_set()
+        assert write_errors == []
     finally:
         device.close()
 
@@ -363,9 +430,7 @@ def test_native_device_sm64_acceptance(tmp_path: Path) -> None:
     soak_seconds = float(threshold("device_sm64", "soak_seconds"))
     max_crashes = int(threshold("device_sm64", "max_crashes"))
     min_speed_x = float(threshold("device_sm64", "min_speed_x"))
-    max_frame_lag = int(
-        threshold("device_sm64", "save_restore_max_frame_lag")
-    )
+    max_frame_lag = int(threshold("device_sm64", "save_restore_max_frame_lag"))
     action = _neutral(chunk_len=30)
 
     fleet = Sm64Fleet(
@@ -383,8 +448,7 @@ def test_native_device_sm64_acceptance(tmp_path: Path) -> None:
         )
         assert all(item.frame_u8.shape == (90, 160, 3) for item in observations)
         assert all(
-            item.frame_hi_u8 is not None
-            and item.frame_hi_u8.shape == (360, 640, 3)
+            item.frame_hi_u8 is not None and item.frame_hi_u8.shape == (360, 640, 3)
             for item in observations
         )
         # A fresh port boot begins with legitimate black frames. Advance the

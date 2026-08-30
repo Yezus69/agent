@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,7 @@ import yaml
 
 from autodidact.contracts import (
     Alarm,
+    EpisodeMeta,
     GoalContext,
     GoalPredicate,
     GoalSpec,
@@ -25,10 +27,12 @@ from autodidact.contracts import (
     VerdictEvidence,
 )
 from autodidact.memory import (
+    AnchorRecord,
     AuditRecord,
     ConfigHashRecord,
     EvidenceRef,
     Ledger,
+    LedgerAnchorLineageError,
     LedgerConflictError,
     LedgerIntegrityError,
     NoRouteError,
@@ -97,6 +101,83 @@ def _place(node_id: str, embedding: np.ndarray, visits: int = 1) -> PlaceNode:
     )
 
 
+def _create_v1_ledger_schema(connection: sqlite3.Connection) -> None:
+    connection.executescript(
+        f"""
+        CREATE TABLE ledger_metadata (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        ) WITHOUT ROWID;
+        INSERT INTO ledger_metadata(key, value)
+        VALUES ('schema_version', '1');
+        CREATE TABLE ledger_records (
+            sequence INTEGER PRIMARY KEY,
+            event_id TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL CHECK (
+                kind IN (
+                    'goal', 'verdict', 'alarm', 'audit',
+                    'seed_session', 'config_hash'
+                )
+            ),
+            recorded_at TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            previous_hash TEXT NOT NULL CHECK (length(previous_hash) = 64),
+            record_hash TEXT NOT NULL UNIQUE CHECK (length(record_hash) = 64),
+            CHECK (sequence > 0),
+            CHECK (typeof(sequence) = 'integer')
+        );
+        CREATE INDEX ledger_records_kind_sequence
+        ON ledger_records(kind, sequence);
+        CREATE TRIGGER ledger_records_no_update
+        BEFORE UPDATE ON ledger_records
+        BEGIN
+            SELECT RAISE(ABORT, 'ledger_records is append-only');
+        END;
+        CREATE TRIGGER ledger_records_no_delete
+        BEFORE DELETE ON ledger_records
+        BEGIN
+            SELECT RAISE(ABORT, 'ledger_records is append-only');
+        END;
+        CREATE TRIGGER ledger_records_identity_guard
+        BEFORE INSERT ON ledger_records
+        WHEN EXISTS (
+            SELECT 1 FROM ledger_records
+            WHERE sequence = NEW.sequence
+               OR event_id = NEW.event_id
+               OR record_hash = NEW.record_hash
+        )
+        BEGIN
+            SELECT RAISE(ABORT, 'ledger record identity already exists');
+        END;
+        CREATE TRIGGER ledger_records_chain_guard
+        BEFORE INSERT ON ledger_records
+        WHEN NEW.sequence != coalesce(
+                (SELECT sequence + 1 FROM ledger_records
+                 ORDER BY sequence DESC LIMIT 1),
+                1
+             )
+          OR NEW.previous_hash != coalesce(
+                (SELECT record_hash FROM ledger_records
+                 ORDER BY sequence DESC LIMIT 1),
+                '{"0" * 64}'
+             )
+        BEGIN
+            SELECT RAISE(ABORT, 'ledger insert does not extend the current head');
+        END;
+        CREATE TRIGGER ledger_metadata_no_update
+        BEFORE UPDATE ON ledger_metadata
+        BEGIN
+            SELECT RAISE(ABORT, 'ledger metadata is immutable');
+        END;
+        CREATE TRIGGER ledger_metadata_no_delete
+        BEFORE DELETE ON ledger_metadata
+        BEGIN
+            SELECT RAISE(ABORT, 'ledger metadata is immutable');
+        END;
+        """
+    )
+
+
 def test_ledger_persists_every_required_record_as_a_verified_hash_chain(
     tmp_path: Path,
 ) -> None:
@@ -142,20 +223,43 @@ def test_ledger_persists_every_required_record_as_a_verified_hash_chain(
                 config_hash="sha256:" + hashlib.sha256(b"config").hexdigest(),
             )
         )
+        anchor = ledger.append_anchor(
+            AnchorRecord(
+                anchor_id=f"anchor_{'a' * 64}",
+                lineage_id="lineage_1",
+                run_id="run_1",
+                place_node="n_castle_grounds",
+                episode=EpisodeMeta(
+                    episode_id="ep_reached_from_boot",
+                    source="actor",
+                    config_hash="sha256:config",
+                    adapter="sm64",
+                    speed_x=4.0,
+                    save_slot_origin=None,
+                ),
+                origin="power_on",
+                parent_anchor_id=None,
+                observed_t_game_ms=42_000,
+                manifest_ref="anchors/castle-grounds/anchor.json",
+                manifest_sha256=hashlib.sha256(b"anchor-manifest").hexdigest(),
+                state_sha256=hashlib.sha256(b"anchor-state").hexdigest(),
+            )
+        )
 
         assert ledger.journal_mode == "wal"
         assert ledger.synchronous == 2  # SQLite FULL
         assert ledger.database_path.is_absolute()
         assert [goal.sequence, verdict.sequence, alarm.sequence] == [1, 2, 3]
-        assert [audit.kind, seed.kind, config.kind] == [
+        assert [audit.kind, seed.kind, config.kind, anchor.kind] == [
             "audit",
             "seed_session",
             "config_hash",
+            "anchor",
         ]
         assert ledger.append_goal(_goal()).sequence == goal.sequence
         verification = ledger.verify_integrity()
-        assert verification.record_count == 6
-        assert verification.head_hash == config.record_hash
+        assert verification.record_count == 7
+        assert verification.head_hash == anchor.record_hash
 
     with Ledger(database, clock=clock) as reopened:
         assert [record.kind for record in reopened.records()] == [
@@ -165,12 +269,362 @@ def test_ledger_persists_every_required_record_as_a_verified_hash_chain(
             "audit",
             "seed_session",
             "config_hash",
+            "anchor",
         ]
         assert reopened.records(kind="verdict")[0].payload == _verdict()
-        assert reopened.verify_integrity().record_count == 6
+        assert reopened.records(kind="anchor")[0].payload == anchor.payload
+        assert reopened.verify_integrity().record_count == 7
 
 
-def test_ledger_rejects_mutation_conflicts_and_detects_offline_tampering(
+def test_anchor_record_rejects_unearned_or_incoherent_lineage() -> None:
+    base = {
+        "anchor_id": f"anchor_{'a' * 64}",
+        "lineage_id": "lineage_1",
+        "run_id": "run_1",
+        "place_node": "n_1",
+        "episode": EpisodeMeta(
+            episode_id="ep_1",
+            source="actor",
+            config_hash="sha256:config",
+            adapter="sm64",
+            speed_x=4.0,
+            save_slot_origin=None,
+        ),
+        "origin": "power_on",
+        "parent_anchor_id": None,
+        "observed_t_game_ms": 100,
+        "manifest_ref": "anchors/anchor_1/anchor.json",
+        "manifest_sha256": hashlib.sha256(b"manifest").hexdigest(),
+        "state_sha256": hashlib.sha256(b"state").hexdigest(),
+    }
+
+    AnchorRecord(**base)
+    with pytest.raises(ValueError, match="runtime training episodes"):
+        AnchorRecord(
+            **{
+                **base,
+                "episode": EpisodeMeta(
+                    episode_id="ep_eval",
+                    source="eval",
+                    config_hash="sha256:config",
+                    adapter="sm64",
+                    speed_x=1.0,
+                    save_slot_origin=None,
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="SM64 adapter"):
+        AnchorRecord(
+            **{
+                **base,
+                "episode": EpisodeMeta(
+                    episode_id="ep_wrong_adapter",
+                    source="actor",
+                    config_hash="sha256:config",
+                    adapter="other",
+                    speed_x=1.0,
+                    save_slot_origin=None,
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="complete parent"):
+        AnchorRecord(**{**base, "origin": "earned_anchor"})
+
+    parent_id = f"anchor_{'b' * 64}"
+    earned = {
+        **base,
+        "origin": "earned_anchor",
+        "parent_anchor_id": parent_id,
+        "parent_manifest_sha256": "c" * 64,
+        "parent_state_sha256": "d" * 64,
+        "episode": EpisodeMeta(
+            episode_id="ep_earned",
+            source="hint_biased",
+            config_hash="sha256:config",
+            adapter="sm64",
+            speed_x=4.0,
+            save_slot_origin=parent_id,
+        ),
+    }
+    AnchorRecord(**earned)
+    with pytest.raises(ValueError, match="must match EpisodeMeta"):
+        AnchorRecord(
+            **{
+                **earned,
+                "episode": EpisodeMeta(
+                    episode_id="ep_wrong_parent",
+                    source="actor",
+                    config_hash="sha256:config",
+                    adapter="sm64",
+                    speed_x=4.0,
+                    save_slot_origin=f"anchor_{'e' * 64}",
+                ),
+            }
+        )
+
+
+def test_ledger_requires_recorded_matching_parent_anchor_evidence(
+    tmp_path: Path,
+) -> None:
+    parent_id = f"anchor_{'a' * 64}"
+    parent_manifest = "b" * 64
+    parent_state = "c" * 64
+    root = AnchorRecord(
+        anchor_id=parent_id,
+        lineage_id="lineage_root",
+        run_id="run_1",
+        place_node="place_root",
+        episode=EpisodeMeta(
+            episode_id="ep_root",
+            source="actor",
+            config_hash="sha256:config",
+            adapter="sm64",
+            speed_x=4.0,
+            save_slot_origin=None,
+        ),
+        origin="power_on",
+        observed_t_game_ms=100,
+        manifest_ref="anchors/root/anchor.json",
+        manifest_sha256=parent_manifest,
+        state_sha256=parent_state,
+    )
+    child = AnchorRecord(
+        anchor_id=f"anchor_{'d' * 64}",
+        lineage_id="lineage_child",
+        run_id="run_1",
+        place_node="place_child",
+        episode=EpisodeMeta(
+            episode_id="ep_child",
+            source="hint_biased",
+            config_hash="sha256:config",
+            adapter="sm64",
+            speed_x=4.0,
+            save_slot_origin=parent_id,
+        ),
+        origin="earned_anchor",
+        parent_anchor_id=parent_id,
+        parent_manifest_sha256=parent_manifest,
+        parent_state_sha256=parent_state,
+        observed_t_game_ms=200,
+        manifest_ref="anchors/child/anchor.json",
+        manifest_sha256="e" * 64,
+        state_sha256="f" * 64,
+    )
+
+    with Ledger(tmp_path / "ledger.sqlite", clock=lambda: FIXED_TIME) as ledger:
+        with pytest.raises(LedgerAnchorLineageError, match="not recorded"):
+            ledger.append_anchor(child)
+        ledger.append_anchor(root)
+        with pytest.raises(LedgerAnchorLineageError, match="does not match"):
+            ledger.append_anchor(
+                AnchorRecord.model_validate(
+                    {
+                        **child.model_dump(mode="json"),
+                        "parent_manifest_sha256": "0" * 64,
+                    }
+                )
+            )
+        assert ledger.append_anchor(child).sequence == 2
+        with pytest.raises(LedgerConflictError, match="anchor identity"):
+            ledger.append_anchor(root, event_id="alias:root-anchor")
+        assert ledger.verify_integrity().record_count == 2
+
+
+def test_ledger_migrates_nonempty_v1_chain_before_accepting_anchors(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "legacy-ledger.sqlite"
+    legacy_payload = ConfigHashRecord(
+        config_id="legacy",
+        config_ref="configs/legacy.yaml",
+        config_hash="sha256:" + hashlib.sha256(b"legacy-config").hexdigest(),
+    )
+    legacy_payload_json = json.dumps(
+        legacy_payload.model_dump(mode="json"),
+        allow_nan=False,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    recorded_at = FIXED_TIME.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    legacy_envelope = json.dumps(
+        {
+            "event_id": "config_hash:legacy",
+            "kind": "config_hash",
+            "payload_json": legacy_payload_json,
+            "previous_hash": "0" * 64,
+            "recorded_at": recorded_at,
+            "sequence": 1,
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+        sort_keys=True,
+    )
+    legacy_hash = hashlib.sha256(legacy_envelope.encode("utf-8")).hexdigest()
+    with sqlite3.connect(database) as raw:
+        _create_v1_ledger_schema(raw)
+        raw.execute(
+            """
+            INSERT INTO ledger_records(
+                sequence, event_id, kind, recorded_at, payload_json,
+                previous_hash, record_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                1,
+                "config_hash:legacy",
+                "config_hash",
+                recorded_at,
+                legacy_payload_json,
+                "0" * 64,
+                legacy_hash,
+            ),
+        )
+
+    with Ledger(database, clock=lambda: FIXED_TIME) as ledger:
+        original = ledger.append_config_hash(
+            legacy_payload,
+            event_id="config_hash:legacy",
+        )
+        assert (original.sequence, original.record_hash) == (1, legacy_hash)
+        record = ledger.append_anchor(
+            AnchorRecord(
+                anchor_id=f"anchor_{'f' * 64}",
+                lineage_id="lineage_migrated",
+                run_id="run_1",
+                place_node="n_1",
+                episode=EpisodeMeta(
+                    episode_id="ep_1",
+                    source="director_seed",
+                    config_hash="sha256:config",
+                    adapter="sm64",
+                    speed_x=4.0,
+                    save_slot_origin=None,
+                ),
+                origin="power_on",
+                parent_anchor_id=None,
+                observed_t_game_ms=1_000,
+                manifest_ref="anchors/anchor_migrated/anchor.json",
+                manifest_sha256=hashlib.sha256(b"migrated").hexdigest(),
+                state_sha256=hashlib.sha256(b"migrated-state").hexdigest(),
+            )
+        )
+        assert record.kind == "anchor"
+        assert record.sequence == 2
+        assert record.previous_hash == legacy_hash
+        assert ledger.records(kind="config_hash")[0].payload == legacy_payload
+        assert ledger.verify_integrity().record_count == 2
+
+    with sqlite3.connect(database) as raw:
+        assert raw.execute(
+            "SELECT value FROM ledger_metadata WHERE key = 'schema_version'"
+        ).fetchone() == ("2",)
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            raw.execute(
+                "UPDATE ledger_records SET event_id = 'forged' WHERE sequence = 1"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            raw.execute("DELETE FROM ledger_records WHERE sequence = 1")
+
+
+def test_ledger_refuses_corrupt_v1_chain_without_relabelling_it(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "corrupt-legacy-ledger.sqlite"
+    with sqlite3.connect(database) as raw:
+        _create_v1_ledger_schema(raw)
+        raw.execute(
+            "INSERT INTO ledger_records VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                1,
+                "config_hash:corrupt",
+                "config_hash",
+                "2026-08-29T12:00:00.000000Z",
+                "{}",
+                "0" * 64,
+                "f" * 64,
+            ),
+        )
+
+    with pytest.raises(LedgerIntegrityError):
+        Ledger(database)
+
+    with sqlite3.connect(database) as raw:
+        version = raw.execute(
+            "SELECT value FROM ledger_metadata WHERE key = 'schema_version'"
+        ).fetchone()
+        table_sql = raw.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'ledger_records'"
+        ).fetchone()[0]
+        record_count = raw.execute("SELECT count(*) FROM ledger_records").fetchone()
+    assert version == ("1",)
+    assert "'anchor'" not in table_sql
+    assert record_count == (1,)
+
+
+def test_ledger_reopen_refuses_missing_records_table_without_recreating_it(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "missing-records.sqlite"
+    with Ledger(database, clock=lambda: FIXED_TIME) as ledger:
+        ledger.append_goal(_goal())
+
+    with sqlite3.connect(database) as raw:
+        raw.execute("DROP TABLE ledger_records")
+
+    with pytest.raises(
+        LedgerIntegrityError,
+        match="missing required table 'ledger_records'",
+    ):
+        Ledger(database, clock=lambda: FIXED_TIME)
+
+    with sqlite3.connect(database) as raw:
+        assert raw.execute(
+            "SELECT value FROM ledger_metadata WHERE key = 'schema_version'"
+        ).fetchone() == ("2",)
+        assert (
+            raw.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'ledger_records'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_ledger_v1_migration_refuses_missing_source_guard_atomically(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "missing-v1-guard.sqlite"
+    with sqlite3.connect(database) as raw:
+        _create_v1_ledger_schema(raw)
+        raw.execute("DROP TRIGGER ledger_records_no_delete")
+
+    with pytest.raises(
+        LedgerIntegrityError,
+        match="missing required trigger 'ledger_records_no_delete'",
+    ):
+        Ledger(database, clock=lambda: FIXED_TIME)
+
+    with sqlite3.connect(database) as raw:
+        assert raw.execute(
+            "SELECT value FROM ledger_metadata WHERE key = 'schema_version'"
+        ).fetchone() == ("1",)
+        table_sql = raw.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'ledger_records'"
+        ).fetchone()[0]
+        assert "'anchor'" not in table_sql
+        assert (
+            raw.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                "AND name = 'ledger_records_no_delete'"
+            ).fetchone()
+            is None
+        )
+
+
+def test_ledger_rejects_mutation_conflicts_and_missing_immutability_guard(
     tmp_path: Path,
 ) -> None:
     database = tmp_path / "ledger.sqlite"
@@ -195,9 +649,20 @@ def test_ledger_rejects_mutation_conflicts_and_detects_offline_tampering(
         raw.execute("UPDATE ledger_records SET payload_json = '{}' WHERE sequence = 1")
         raw.commit()
 
-    with Ledger(database, clock=lambda: FIXED_TIME) as reopened:
-        with pytest.raises(LedgerIntegrityError):
-            reopened.verify_integrity()
+    with pytest.raises(
+        LedgerIntegrityError,
+        match="missing required trigger 'ledger_records_no_update'",
+    ):
+        Ledger(database, clock=lambda: FIXED_TIME)
+
+    with sqlite3.connect(database) as raw:
+        assert (
+            raw.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'trigger' "
+                "AND name = 'ledger_records_no_update'"
+            ).fetchone()
+            is None
+        )
 
 
 def test_insert_guards_defeat_replace_and_reject_non_head_ledger_rows(

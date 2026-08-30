@@ -54,8 +54,8 @@ from autodidact.contracts import EpisodeMeta
 
 SHARD_STEPS = 1_024
 DEFAULT_CAPACITY_BYTES = 200 * 1024**3
-_MANIFEST_VERSION = 1
-_STATE_VERSION = 1
+_MANIFEST_VERSION = 2
+_STATE_VERSION = 2
 _ARRAY_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$")
 _SHARD_DIRECTORY = re.compile(r"^[0-9a-f]{64}\.shard$")
 _TRASH_DIRECTORY = re.compile(r"^([0-9a-f]{64})\.shard-[0-9a-f]{32}$")
@@ -178,9 +178,12 @@ class ShardInfo:
     created_ns: int
     step_count: int
     episode_meta: EpisodeMeta
+    goal_id: str | None
+    manifest_sha256: str
     retention: RetentionFlags
     training: TrainingSignals
     array_names: tuple[str, ...]
+    immutable_array_names: tuple[str, ...]
     size_bytes: int
     state_revision: int
     tombstoned: bool = False
@@ -437,6 +440,7 @@ class _ArrayDescriptor:
     shape: tuple[int, ...]
     nbytes: int
     file_size: int
+    sha256: str
 
     def to_json(self) -> dict[str, object]:
         return {
@@ -445,6 +449,7 @@ class _ArrayDescriptor:
             "shape": list(self.shape),
             "nbytes": self.nbytes,
             "file_size": self.file_size,
+            "sha256": self.sha256,
         }
 
 
@@ -455,6 +460,8 @@ class _Manifest:
     created_ns: int
     step_count: int
     episode_meta: EpisodeMeta
+    goal_id: str | None
+    manifest_sha256: str
     arrays: Mapping[str, _ArrayDescriptor]
 
 
@@ -517,6 +524,7 @@ class ReplayStore:
         arrays: Mapping[str, np.ndarray],
         episode_meta: EpisodeMeta | Mapping[str, object],
         *,
+        goal_id: str | None = None,
         retention: RetentionFlags | None = None,
         training: TrainingSignals | None = None,
         created_ns: int | None = None,
@@ -530,6 +538,7 @@ class ReplayStore:
 
         logical_id = _validate_shard_id(shard_id)
         meta = _validate_provenance(episode_meta)
+        bound_goal_id = _validate_optional_goal_id(goal_id)
         validated_arrays, step_count = _validate_arrays(arrays, self.shard_steps)
         retention = retention if retention is not None else RetentionFlags()
         training = training if training is not None else TrainingSignals()
@@ -568,6 +577,7 @@ class ReplayStore:
                 "created_ns": timestamp,
                 "step_count": step_count,
                 "episode_meta": meta.model_dump(mode="json"),
+                "goal_id": bound_goal_id,
                 "arrays": {
                     name: descriptor.to_json()
                     for name, descriptor in sorted(descriptors.items())
@@ -689,6 +699,7 @@ class ReplayStore:
             for name, descriptor in descriptors.items():
                 array_path = path / descriptor.file
                 _check_file_size(array_path, descriptor, shard_id, name)
+                _check_file_digest(array_path, descriptor, shard_id, name)
                 array = np.load(array_path, mmap_mode="r", allow_pickle=False)
                 if (
                     array.dtype.str != descriptor.dtype
@@ -1186,6 +1197,16 @@ def _validate_shard_id(value: str) -> str:
     return value
 
 
+def _validate_optional_goal_id(value: object) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("goal_id must be a string or None")
+    if not value or value.strip() != value or "\x00" in value:
+        raise InvalidShardError("goal_id must be nonblank and unpadded")
+    return value
+
+
 def _validate_created_ns(value: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError("created_ns must be a nonnegative integer")
@@ -1279,7 +1300,16 @@ def _write_array(path: Path, final_name: str, array: np.ndarray) -> _ArrayDescri
         shape=tuple(int(size) for size in contiguous.shape),
         nbytes=int(contiguous.nbytes),
         file_size=path.stat().st_size,
+        sha256=_sha256_file(path),
     )
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _fsync_directory(path: Path) -> None:
@@ -1340,6 +1370,7 @@ def _read_manifest(path: Path) -> _Manifest:
             "created_ns",
             "step_count",
             "episode_meta",
+            "goal_id",
             "arrays",
         },
         "manifest",
@@ -1364,6 +1395,10 @@ def _read_manifest(path: Path) -> _Manifest:
         episode_meta = EpisodeMeta.model_validate(payload["episode_meta"])
     except (ValidationError, TypeError, ValueError) as exc:
         raise CorruptShardError(f"invalid EpisodeMeta provenance in {path}") from exc
+    try:
+        goal_id = _validate_optional_goal_id(payload["goal_id"])
+    except (TypeError, ValueError) as exc:
+        raise CorruptShardError(f"invalid goal_id provenance in {path}") from exc
     raw_arrays = payload["arrays"]
     if not isinstance(raw_arrays, dict) or not raw_arrays:
         raise CorruptShardError(f"manifest arrays must be a nonempty object in {path}")
@@ -1377,6 +1412,8 @@ def _read_manifest(path: Path) -> _Manifest:
         created_ns=created_ns,
         step_count=step_count,
         episode_meta=episode_meta,
+        goal_id=goal_id,
+        manifest_sha256=actual_digest,
         arrays=MappingProxyType(arrays),
     )
 
@@ -1461,7 +1498,7 @@ def _parse_descriptor(value: object, step_count: int, path: Path) -> _ArrayDescr
         raise CorruptShardError(f"array descriptor must be an object in {path}")
     _require_exact_keys(
         value,
-        {"file", "dtype", "shape", "nbytes", "file_size"},
+        {"file", "dtype", "shape", "nbytes", "file_size", "sha256"},
         "array descriptor",
         path,
     )
@@ -1470,6 +1507,7 @@ def _parse_descriptor(value: object, step_count: int, path: Path) -> _ArrayDescr
     raw_shape = value["shape"]
     nbytes = value["nbytes"]
     file_size = value["file_size"]
+    sha256 = value["sha256"]
     if (
         not isinstance(filename, str)
         or Path(filename).name != filename
@@ -1503,6 +1541,8 @@ def _parse_descriptor(value: object, step_count: int, path: Path) -> _ArrayDescr
         or isinstance(file_size, bool)
         or not isinstance(file_size, int)
         or file_size < nbytes
+        or not isinstance(sha256, str)
+        or re.fullmatch(r"[0-9a-f]{64}", sha256) is None
     ):
         raise CorruptShardError(f"invalid array sizes in {path}")
     return _ArrayDescriptor(
@@ -1511,6 +1551,7 @@ def _parse_descriptor(value: object, step_count: int, path: Path) -> _ArrayDescr
         shape=shape,
         nbytes=nbytes,
         file_size=file_size,
+        sha256=sha256,
     )
 
 
@@ -1546,6 +1587,21 @@ def _check_file_size(
         )
 
 
+def _check_file_digest(
+    path: Path, descriptor: _ArrayDescriptor, shard_id: str, name: str
+) -> None:
+    try:
+        actual = _sha256_file(path)
+    except OSError as exc:
+        raise CorruptShardError(
+            f"cannot hash array {name!r} in shard {shard_id!r}"
+        ) from exc
+    if not hmac.compare_digest(actual, descriptor.sha256):
+        raise CorruptShardError(
+            f"array digest mismatch for {name!r} in shard {shard_id!r}"
+        )
+
+
 def _info_from_components(path: Path, manifest: _Manifest, state: _State) -> ShardInfo:
     descriptors = {**manifest.arrays, **state.stamps}
     return ShardInfo(
@@ -1555,9 +1611,12 @@ def _info_from_components(path: Path, manifest: _Manifest, state: _State) -> Sha
         created_ns=manifest.created_ns,
         step_count=manifest.step_count,
         episode_meta=manifest.episode_meta,
+        goal_id=manifest.goal_id,
+        manifest_sha256=manifest.manifest_sha256,
         retention=state.retention,
         training=state.training,
         array_names=tuple(sorted(descriptors)),
+        immutable_array_names=tuple(sorted(manifest.arrays)),
         size_bytes=sum(descriptor.file_size for descriptor in descriptors.values()),
         state_revision=state.revision,
         tombstoned=state.tombstoned,

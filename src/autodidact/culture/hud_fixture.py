@@ -2,8 +2,9 @@
 
 The required path has no gameplay pilot and no route.  A fresh native process is
 used only to reach file select through menus.  Gameplay frames are restored from
-one previously verified fresh-course-entry anchor.  Differential examples come
-from bounded, random pad babble and carry both endpoints of the same segment.
+one runtime-earned in-course anchor. Pixel OCR and the Auditor establish the HUD
+readings; the anchor itself makes no counter-value claim. Differential examples
+come from bounded, random pad babble and carry both endpoints of the same segment.
 """
 
 from __future__ import annotations
@@ -65,7 +66,7 @@ MANIFEST_NAME = "manifest.json"
 CAPTURE_CONFIG_NAME = "capture-config.json"
 FRAME_DIRECTORY = "frames"
 FIXTURE_SOURCE = "self_generated_zero_skill_runtime"
-FIXTURE_SCHEMA_VERSION = 2
+FIXTURE_SCHEMA_VERSION = 3
 FIXTURE_CASES = 20
 FILE_SELECT_CASES = 4
 COURSE_ENTRY_CASES = 4
@@ -84,6 +85,7 @@ VISUAL_GATE_REQUIRED = 2
 OCR_IDENTITY = SM64_HUD_OCR_IDENTITY
 _CANONICAL_HIGH_SHAPE = (360, 640, 3)
 _SHA256_LENGTH = 64
+_ANCHOR_ID_PREFIX = "anchor_"
 
 HudContext = Literal["file_select", "course_entry", "babble"]
 HudField = Literal["star_count", "coin_count"]
@@ -244,10 +246,7 @@ class InCourseGateEvidence(BaseModel):
 
     @model_validator(mode="after")
     def recorded_quorum(self) -> "InCourseGateEvidence":
-        if (
-            self.samples != VISUAL_GATE_SAMPLES
-            or self.required != VISUAL_GATE_REQUIRED
-        ):
+        if self.samples != VISUAL_GATE_SAMPLES or self.required != VISUAL_GATE_REQUIRED:
             raise ValueError("in-course gate evidence must be a 2-of-3 quorum")
         if len(self.votes) + self.invalid_samples != self.samples:
             raise ValueError("in-course gate must account for every sample")
@@ -313,17 +312,23 @@ class HudFixtureFrame(BaseModel):
         else:
             origin = self.episode_meta.save_slot_origin
             if origin is None:
-                raise ValueError("gameplay frames require an anchor state origin")
-            _require_sha256(origin, "save_slot_origin")
+                raise ValueError("gameplay frames require an earned anchor origin")
+            _require_anchor_id(origin, "save_slot_origin")
             if self.ocr != self.expected:
-                raise ValueError("gameplay labels require exact deterministic OCR agreement")
+                raise ValueError(
+                    "gameplay labels require exact deterministic OCR agreement"
+                )
             if self.expected.star_count is None or self.expected.coin_count is None:
                 raise ValueError("gameplay frames require both HUD counters")
             if self.context == "course_entry":
                 if self.expected != HudReadings(star_count=0, coin_count=0):
-                    raise ValueError("fresh course-entry frames must bind zero HUD values")
+                    raise ValueError(
+                        "fresh course-entry frames must bind zero HUD values"
+                    )
                 if self.segment_id is not None or self.segment_order is not None:
-                    raise ValueError("course-entry frames cannot belong to babble segments")
+                    raise ValueError(
+                        "course-entry frames cannot belong to babble segments"
+                    )
             elif self.segment_id is None or self.segment_order is None:
                 raise ValueError("babble frames require segment identity and order")
         return self
@@ -365,7 +370,9 @@ class HudFixtureManifest(BaseModel):
         if self.schema_version != FIXTURE_SCHEMA_VERSION:
             raise ValueError("unsupported HUD fixture schema_version")
         if self.source != FIXTURE_SOURCE:
-            raise ValueError("HUD fixture source is not self-generated zero-skill runtime")
+            raise ValueError(
+                "HUD fixture source is not self-generated zero-skill runtime"
+            )
         _require_sha256(self.capture_config_sha256, "capture_config_sha256")
         if len(self.frames) != FIXTURE_CASES:
             raise ValueError(f"fixture requires exactly {FIXTURE_CASES} frames")
@@ -383,8 +390,7 @@ class HudFixtureManifest(BaseModel):
         if len(set(images)) != len(images):
             raise ValueError("image paths must be unique")
         references = [
-            (frame.episode_meta.episode_id, frame.frame_index)
-            for frame in self.frames
+            (frame.episode_meta.episode_id, frame.frame_index) for frame in self.frames
         ]
         if len(set(references)) != len(references):
             raise ValueError("episode frame references must be unique")
@@ -407,7 +413,9 @@ class HudFixtureManifest(BaseModel):
                 before = by_id[pair.before_frame_id]
                 after = by_id[pair.after_frame_id]
             except KeyError as error:
-                raise ValueError("differential pair references an unknown frame") from error
+                raise ValueError(
+                    "differential pair references an unknown frame"
+                ) from error
             if before.context != "babble" or after.context != "babble":
                 raise ValueError("differential pairs may reference only babble frames")
             if (
@@ -417,14 +425,22 @@ class HudFixtureManifest(BaseModel):
                 or after.segment_order != "after"
                 or before.episode_meta.episode_id != after.episode_meta.episode_id
             ):
-                raise ValueError("differential endpoints must share one ordered segment")
+                raise ValueError(
+                    "differential endpoints must share one ordered segment"
+                )
             for field in pair.nondecreasing_fields:
                 before_value = getattr(before.expected, field)
                 after_value = getattr(after.expected, field)
-                if before_value is None or after_value is None or after_value < before_value:
+                if (
+                    before_value is None
+                    or after_value is None
+                    or after_value < before_value
+                ):
                     raise ValueError(f"{field} decreased within {pair.segment_id}")
             covered.extend((before.frame_id, after.frame_id))
-        babble_ids = [frame.frame_id for frame in self.frames if frame.context == "babble"]
+        babble_ids = [
+            frame.frame_id for frame in self.frames if frame.context == "babble"
+        ]
         if sorted(covered) != sorted(babble_ids) or len(set(covered)) != len(covered):
             raise ValueError("every babble frame must belong to exactly one pair")
         return self
@@ -605,6 +621,17 @@ def _require_sha256(value: str, name: str) -> None:
         raise ValueError(f"{name} must be a lowercase SHA-256")
 
 
+def _require_anchor_id(value: str, name: str) -> None:
+    digest = value.removeprefix(_ANCHOR_ID_PREFIX) if isinstance(value, str) else ""
+    if (
+        not isinstance(value, str)
+        or not value.startswith(_ANCHOR_ID_PREFIX)
+        or len(digest) != _SHA256_LENGTH
+        or any(character not in "0123456789abcdef" for character in digest)
+    ):
+        raise ValueError(f"{name} must be a content-addressed anchor_id")
+
+
 def _canonical_json(value: object) -> bytes:
     try:
         encoded = json.dumps(
@@ -615,7 +642,9 @@ def _canonical_json(value: object) -> bytes:
             separators=(",", ":"),
         )
     except (TypeError, ValueError) as error:
-        raise HudFixtureError(f"fixture metadata is not canonical JSON: {error}") from error
+        raise HudFixtureError(
+            f"fixture metadata is not canonical JSON: {error}"
+        ) from error
     return (encoded + "\n").encode("utf-8")
 
 
@@ -627,7 +656,9 @@ def _digest_file(path: Path) -> str:
     try:
         return hashlib.sha256(path.read_bytes()).hexdigest()
     except OSError as error:
-        raise HudFixtureError(f"cannot hash fixture artifact {path}: {error}") from error
+        raise HudFixtureError(
+            f"cannot hash fixture artifact {path}: {error}"
+        ) from error
 
 
 def _positive_speed(value: object) -> float:
@@ -694,7 +725,10 @@ def _file_select_gate(
             positives += int(vote.file_select)
         deadline.check("file-select visual gate")
         remaining = VISUAL_GATE_SAMPLES - sample - 1
-        if positives >= VISUAL_GATE_REQUIRED or positives + remaining < VISUAL_GATE_REQUIRED:
+        if (
+            positives >= VISUAL_GATE_REQUIRED
+            or positives + remaining < VISUAL_GATE_REQUIRED
+        ):
             break
     accepted = positives >= VISUAL_GATE_REQUIRED
     # Account for samples skipped after a conclusive result without pretending
@@ -946,7 +980,7 @@ def _capture_file_select(
         raise HudFixtureError(
             "menu-only pilot exhausted before verified file select "
             f"(status={result.status.value}, target={result.last_target!r})"
-    )
+        )
 
     captures: list[_CapturedFrame] = []
     expected = HudReadings(star_count=0, coin_count=None)
@@ -1241,7 +1275,8 @@ def _capture_config(
             "routes": False,
         },
         "anchor": {
-            "manifest_sha256": _digest_file(anchor.manifest_path),
+            "anchor_id": anchor.manifest.anchor_id,
+            "manifest_sha256": anchor.manifest_sha256,
             "state_sha256": anchor.manifest.state_sha256,
             "context": anchor.manifest.context,
         },
@@ -1291,7 +1326,7 @@ def _publish_fixture(
     *,
     run_id: str,
     speed_x: float,
-    anchor_state_sha256: str,
+    anchor_id: str,
 ) -> None:
     if len(captures) != FIXTURE_CASES:
         raise HudFixtureError(
@@ -1308,7 +1343,7 @@ def _publish_fixture(
         path = staging / Path(relative)
         with Image.fromarray(capture.pixels) as image:
             image.save(path, format="PNG", optimize=False)
-        save_origin = None if capture.context == "file_select" else anchor_state_sha256
+        save_origin = None if capture.context == "file_select" else anchor_id
         episode = EpisodeMeta(
             episode_id=f"hud-{run_id}-{capture.episode_key}",
             source="director_seed",
@@ -1374,7 +1409,9 @@ def load_hud_fixture(manifest_path: str | Path) -> LoadedHudFixture:
             path.read_text(encoding="utf-8")
         )
     except Exception as error:
-        raise HudFixtureError(f"cannot load HUD fixture manifest {path}: {error}") from error
+        raise HudFixtureError(
+            f"cannot load HUD fixture manifest {path}: {error}"
+        ) from error
     root = path.parent
     config_path = _resolve_member(root, manifest.capture_config, label="capture config")
     if _digest_file(config_path) != manifest.capture_config_sha256:
@@ -1385,7 +1422,9 @@ def load_hud_fixture(manifest_path: str | Path) -> LoadedHudFixture:
     for frame in manifest.frames:
         image_path = _resolve_member(root, frame.image, label=f"image {frame.frame_id}")
         if _digest_file(image_path) != frame.image_sha256:
-            raise HudFixtureError(f"fixture image digest does not match: {frame.frame_id}")
+            raise HudFixtureError(
+                f"fixture image digest does not match: {frame.frame_id}"
+            )
         try:
             with Image.open(image_path) as image:
                 if image.mode != "RGB" or image.size != (640, 360):
@@ -1409,7 +1448,11 @@ def load_hud_fixture(manifest_path: str | Path) -> LoadedHudFixture:
 
 def _default_destination() -> Path:
     configured = os.environ.get(ARTIFACT_DIR_ENV)
-    root = Path(configured).expanduser() if configured else Path.home() / "autodidact-culture-artifacts"
+    root = (
+        Path(configured).expanduser()
+        if configured
+        else Path.home() / "autodidact-culture-artifacts"
+    )
     return root / f"hud-fixture-{uuid4().hex}"
 
 
@@ -1447,14 +1490,6 @@ def generate_hud_fixture(
         _default_anchor() if anchor_manifest is None else anchor_manifest
     )
     deadline.check("anchor loading")
-    expected_anchor_readings = anchor.manifest.known_readings
-    if (
-        anchor.manifest.context != "fresh_course_entry"
-        or expected_anchor_readings is None
-        or expected_anchor_readings.star_count != 0
-        or expected_anchor_readings.coin_count != 0
-    ):
-        raise HudFixtureError("fixture requires a verified fresh-course-entry 0/0 anchor")
 
     destination = (
         _default_destination() if output_dir is None else Path(output_dir).expanduser()
@@ -1492,11 +1527,15 @@ def generate_hud_fixture(
         ) as runtime_name:
             with fleet_factory(Path(runtime_name)) as fleet:
                 if len(fleet.devices) != 1:
-                    raise HudFixtureError("fixture generation requires exactly one device")
+                    raise HudFixtureError(
+                        "fixture generation requires exactly one device"
+                    )
                 device = fleet.devices[0]
                 caps = device.caps()
                 if caps.get("adapter") != "sm64" or caps.get("save_states") is not True:
-                    raise HudFixtureError("fixture requires the public SM64 save-state adapter")
+                    raise HudFixtureError(
+                        "fixture requires the public SM64 save-state adapter"
+                    )
                 config_bytes = _canonical_json(
                     _capture_config(
                         bounded_client,
@@ -1547,7 +1586,7 @@ def generate_hud_fixture(
             config_bytes,
             run_id=run_id,
             speed_x=selected_speed,
-            anchor_state_sha256=anchor.manifest.state_sha256,
+            anchor_id=anchor.manifest.anchor_id,
         )
         # Publication validates the serialized form, not just in-memory models.
         load_hud_fixture(staging / MANIFEST_NAME)
@@ -1565,7 +1604,7 @@ def _parser() -> argparse.ArgumentParser:
         prog="python -m autodidact.culture.hud_fixture",
         description=(
             "Build the zero-skill SM64 HUD fixture from file select, a durable "
-            "fresh-entry anchor, and bounded same-segment pad babble."
+            "runtime-earned anchor, and bounded same-segment pad babble."
         ),
     )
     parser.add_argument("--output-dir", type=Path)

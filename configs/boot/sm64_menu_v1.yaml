@@ -1,0 +1,14 @@
+schema_version: 1
+game: sm64
+tick_hz: 30
+
+# Empty schema-valid placeholder; it authorizes no device action. Replace the
+# action sequence and certification together: every action changes the
+# executable digest and requires matching baseline-plus-per-action evidence.
+certification:
+  status: uncertified
+
+max_actions: 1
+max_simulated_ms: 1000
+max_wall_seconds: 5.0
+steps: []

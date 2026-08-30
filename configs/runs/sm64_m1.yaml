@@ -1,0 +1,40 @@
+schema_version: 1
+run_id: sm64_m1
+game: sm64
+
+# No concrete integrated device/collection/learner/culture factory is
+# configured; only the factory protocol and runner exist.
+runtime_factory: null
+acceptance_config: ../acceptance.yaml
+boot_record: ../boot/sm64_menu_v1.yaml
+
+paths:
+  runtime_root: ../../runs/sm64_m1
+  ledger: ledger.sqlite
+  replay: replay
+  evaluation_history: evaluation.sqlite
+  dashboard: dashboard.html
+
+device:
+  instances: 12
+  initial_speed_x: 4.0
+  minimum_speed_x: 1.0
+  latency_reduction_factor: 0.8
+
+placement:
+  learning:
+    name_contains: RTX 4090
+    occurrence: 0
+  culture:
+    name_exact: NVIDIA GeForce RTX 4090
+    pci_bus_id: "00000000:43:00.0"
+
+supervision:
+  alarm_after_failures: 3
+  initial_backoff_seconds: 1.0
+  max_backoff_seconds: 30.0
+
+day_cycle:
+  hourly_interval_seconds: 3600.0
+  nightly_interval_seconds: 86400.0
+  retry_interval_seconds: 60.0

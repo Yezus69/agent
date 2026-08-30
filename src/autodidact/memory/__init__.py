@@ -2,10 +2,13 @@
 
 from ._sqlite import ClosedStoreError
 from .ledger import (
+    AnchorOrigin,
+    AnchorRecord,
     AuditRecord,
     ConfigHashRecord,
     EvidenceRef,
     Ledger,
+    LedgerAnchorLineageError,
     LedgerConflictError,
     LedgerIntegrityError,
     LedgerRecord,
@@ -32,11 +35,14 @@ from .skills import (
 )
 
 __all__ = [
+    "AnchorOrigin",
+    "AnchorRecord",
     "AuditRecord",
     "ClosedStoreError",
     "ConfigHashRecord",
     "EvidenceRef",
     "Ledger",
+    "LedgerAnchorLineageError",
     "LedgerConflictError",
     "LedgerIntegrityError",
     "LedgerRecord",

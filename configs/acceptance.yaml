@@ -34,9 +34,7 @@ judges:
   max_spotcheck_disagreement: 0.05
 
 selfplay:
-  seed_milestone_max_sim_seconds: 1800
-  seed_milestone_runs: 5
-  seed_milestone_min_successes: 3
+  seed_session_max_sim_seconds: 1800
 
 memory:
   min_loop_closure_recall: 0.90
@@ -52,9 +50,16 @@ tripwires:
   audit_drift_max_disagreement: 0.10
   reward_spike_max_median_multiple: 5.0
   stuck_max_seconds_without_frontier: 21600
+  discovery_stall_max_seconds: 14400
   latency_p99_max_ms: 35.0
+  latency_persistence_samples: 3
+  collapse_actor_entropy_floor: 3.0
 
 milestones:
+  m0_5_soak_seconds: 21600
+  m0_5_min_collection_steps: 1
+  m0_5_min_gradient_steps: 1
+  m0_5_max_non_agent_anchors: 0
   e2_hud_min_agreement: 0.95
   e2_world_state_min_agreement: 0.85
   m1_eval_runs: 5

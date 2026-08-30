@@ -552,11 +552,7 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
             "checker_validation_min_clips",
             "max_spotcheck_disagreement",
         },
-        "selfplay": {
-            "seed_milestone_max_sim_seconds",
-            "seed_milestone_runs",
-            "seed_milestone_min_successes",
-        },
+        "selfplay": {"seed_session_max_sim_seconds"},
         "memory": {
             "min_loop_closure_recall",
             "max_false_course_merges",
@@ -567,9 +563,16 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
             "audit_drift_max_disagreement",
             "reward_spike_max_median_multiple",
             "stuck_max_seconds_without_frontier",
+            "discovery_stall_max_seconds",
             "latency_p99_max_ms",
+            "latency_persistence_samples",
+            "collapse_actor_entropy_floor",
         },
         "milestones": {
+            "m0_5_soak_seconds",
+            "m0_5_min_collection_steps",
+            "m0_5_min_gradient_steps",
+            "m0_5_max_non_agent_anchors",
             "e2_hud_min_agreement",
             "e2_world_state_min_agreement",
             "m1_eval_runs",
@@ -608,14 +611,18 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
         ("culture", "menu_pilot_max_sim_seconds"),
         ("culture", "goal_spec_proposals"),
         ("judges", "checker_validation_min_clips"),
-        ("selfplay", "seed_milestone_max_sim_seconds"),
-        ("selfplay", "seed_milestone_runs"),
-        ("selfplay", "seed_milestone_min_successes"),
+        ("selfplay", "seed_session_max_sim_seconds"),
         ("memory", "max_false_course_merges"),
         ("eval", "smoke_seconds"),
         ("eval", "soak_seconds"),
         ("eval", "soak_max_crashes"),
         ("tripwires", "stuck_max_seconds_without_frontier"),
+        ("tripwires", "discovery_stall_max_seconds"),
+        ("tripwires", "latency_persistence_samples"),
+        ("milestones", "m0_5_soak_seconds"),
+        ("milestones", "m0_5_min_collection_steps"),
+        ("milestones", "m0_5_min_gradient_steps"),
+        ("milestones", "m0_5_max_non_agent_anchors"),
         ("milestones", "m1_eval_runs"),
         ("milestones", "m1_min_successes"),
         ("milestones", "m1_target_stars"),
@@ -642,6 +649,7 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
         ("device_sm64", "save_restore_max_frame_lag"),
         ("memory", "max_false_course_merges"),
         ("eval", "soak_max_crashes"),
+        ("milestones", "m0_5_max_non_agent_anchors"),
         ("milestones", "m3_max_unresolved_critical_alarms"),
     }
     for section, keys in expected_keys.items():
@@ -662,10 +670,6 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
     assert (
         config["actor"]["act_latency_p99_max_ms"]
         == config["tripwires"]["latency_p99_max_ms"]
-    )
-    assert (
-        config["selfplay"]["seed_milestone_min_successes"]
-        <= config["selfplay"]["seed_milestone_runs"]
     )
     assert (
         config["milestones"]["m1_min_successes"] <= config["milestones"]["m1_eval_runs"]

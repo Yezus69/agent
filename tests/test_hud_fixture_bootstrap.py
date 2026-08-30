@@ -13,8 +13,8 @@ from pydantic import ValidationError
 import pytest
 import yaml
 
-from autodidact.contracts import Action, Observation
-from autodidact.culture import hud_fixture
+from autodidact.contracts import Action, EpisodeMeta, Observation
+from autodidact.culture import hud_fixture, scene_anchor
 from autodidact.culture.config import CultureModelSpec
 from autodidact.culture.hud_fixture import (
     BABBLE_PAIRS,
@@ -44,7 +44,11 @@ from autodidact.culture.hud_fixture import (
     load_hud_fixture,
 )
 from autodidact.culture.scene_anchor import (
+    ANCHOR_SCHEMA_VERSION,
     AnchorGateEvidence,
+    AnchorRuntimeLineage,
+    EarnedAnchorOrigin,
+    PowerOnAnchorOrigin,
     SceneAnchorError,
     load_scene_anchor,
     mint_scene_anchor,
@@ -83,9 +87,7 @@ def _readings(stars: int, coins: int | None) -> HudReadings:
 
 def _audit(expected: HudReadings) -> HudAuditEvidence:
     fields = (
-        ("star_count",)
-        if expected.coin_count is None
-        else ("star_count", "coin_count")
+        ("star_count",) if expected.coin_count is None else ("star_count", "coin_count")
     )
     samples = tuple(
         HudAuditSample(
@@ -234,7 +236,7 @@ def _published_fixture(root: Path) -> Path:
         b"{}\n",
         run_id="test-run",
         speed_x=1.0,
-        anchor_state_sha256="a" * 64,
+        anchor_id=f"anchor_{'a' * 64}",
     )
     return root / "manifest.json"
 
@@ -276,6 +278,16 @@ def test_manifest_is_exactly_twenty_frames_with_required_distribution_and_pairs(
         "course_entry": 4,
         "babble": 12,
     }
+    assert all(
+        frame.episode_meta.save_slot_origin is None
+        for frame in manifest.frames
+        if frame.context == "file_select"
+    )
+    assert all(
+        frame.episode_meta.save_slot_origin == f"anchor_{'a' * 64}"
+        for frame in manifest.frames
+        if frame.context != "file_select"
+    )
     assert len(manifest.differential_pairs) == BABBLE_PAIRS == 6
     by_id = {frame.frame_id: frame for frame in manifest.frames}
     for pair in manifest.differential_pairs:
@@ -296,21 +308,17 @@ def test_manifest_rejects_wrong_frame_count_and_context_distribution(
     payload = valid.model_dump(mode="python")
 
     with pytest.raises(ValidationError, match="exactly 20 frames"):
-        HudFixtureManifest.model_validate(
-            {**payload, "frames": payload["frames"][:-1]}
-        )
+        HudFixtureManifest.model_validate({**payload, "frames": payload["frames"][:-1]})
 
     replacement = dict(payload["frames"][0])
     replacement["context"] = "course_entry"
     replacement["expected"] = {"star_count": 0, "coin_count": 0}
     replacement["ocr"] = {"star_count": 0, "coin_count": 0}
     replacement["auditor"] = _audit(_readings(0, 0)).model_dump(mode="python")
-    replacement["visual_gate"] = _visual_gate("course_entry").model_dump(
-        mode="python"
-    )
+    replacement["visual_gate"] = _visual_gate("course_entry").model_dump(mode="python")
     replacement["episode_meta"] = {
         **replacement["episode_meta"],
-        "save_slot_origin": "a" * 64,
+        "save_slot_origin": f"anchor_{'a' * 64}",
     }
     frames = (replacement, *payload["frames"][1:])
     with pytest.raises(ValidationError, match="distribution is not 4/4/12"):
@@ -349,6 +357,20 @@ def test_manifest_rejects_unaccounted_visual_gate_votes(tmp_path: Path) -> None:
     first_gate["votes"] = ()
 
     with pytest.raises(ValidationError, match="account for every run sample"):
+        HudFixtureManifest.model_validate(payload)
+
+
+def test_manifest_rejects_state_digest_as_gameplay_save_origin(
+    tmp_path: Path,
+) -> None:
+    valid = load_hud_fixture(_published_fixture(tmp_path / "fixture")).manifest
+    payload = valid.model_dump(mode="python")
+    gameplay = next(
+        frame for frame in payload["frames"] if frame["context"] != "file_select"
+    )
+    gameplay["episode_meta"]["save_slot_origin"] = "a" * 64
+
+    with pytest.raises(ValidationError, match="anchor_id"):
         HudFixtureManifest.model_validate(payload)
 
 
@@ -531,6 +553,9 @@ def test_anchor_capture_offsets_and_pixel_identities_are_globally_disjoint(
     assert restored_ticks[:COURSE_ENTRY_CASES] == [1, 4, 7, 10]
     assert restored_ticks[COURSE_ENTRY_CASES:] == [13, 16, 19, 22, 25, 28]
     assert len(course_frames) == COURSE_ENTRY_CASES
+    assert all(frame.expected == _readings(0, 0) for frame in course_frames)
+    assert all(frame.ocr == _readings(0, 0) for frame in course_frames)
+    assert all(frame.auditor.consensus == _readings(0, 0) for frame in course_frames)
     assert len(babble_frames) == BABBLE_PAIRS * 2
     assert len(used_pixel_digests) == COURSE_ENTRY_CASES + BABBLE_PAIRS * 2
 
@@ -717,6 +742,47 @@ class _AnchorDevice:
         return "anchor:restore"
 
 
+def _anchor_episode(
+    *,
+    source: str = "actor",
+    save_slot_origin: str | None = None,
+    adapter: str = "sm64",
+) -> EpisodeMeta:
+    return EpisodeMeta.model_validate(
+        {
+            "episode_id": "ep-runtime-1",
+            "source": source,
+            "config_hash": "sha256:runtime-config",
+            "adapter": adapter,
+            "speed_x": 4.0,
+            "save_slot_origin": save_slot_origin,
+        }
+    )
+
+
+def _power_on_lineage(
+    *,
+    observed_t_game_ms: int = 68,
+    source: str = "actor",
+) -> AnchorRuntimeLineage:
+    return AnchorRuntimeLineage(
+        run_id="run-session-c",
+        lineage_id="lineage-session-c",
+        place_node="place-bob-omb-entry",
+        episode_meta=_anchor_episode(source=source),
+        origin=PowerOnAnchorOrigin(),
+        observed_t_game_ms=observed_t_game_ms,
+    )
+
+
+def _parent_origin() -> EarnedAnchorOrigin:
+    return EarnedAnchorOrigin(
+        anchor_id=f"anchor_{'a' * 64}",
+        manifest_sha256="b" * 64,
+        state_sha256="c" * 64,
+    )
+
+
 def test_anchor_mint_load_restore_and_tamper_detection(tmp_path: Path) -> None:
     client = _AnchorClient()
     device = _AnchorDevice()
@@ -726,19 +792,27 @@ def test_anchor_mint_load_restore_and_tamper_detection(tmp_path: Path) -> None:
         client,  # type: ignore[arg-type]
         device,
         destination,
-        fresh_course_entry=True,
+        lineage=_power_on_lineage(),
     )
     loaded = load_scene_anchor(manifest_path)
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
 
-    assert loaded.manifest.context == "fresh_course_entry"
-    assert loaded.manifest.known_readings is not None
-    assert loaded.manifest.known_readings.star_count == 0
-    assert loaded.manifest.known_readings.coin_count == 0
+    assert loaded.manifest.schema_version == ANCHOR_SCHEMA_VERSION == 2
+    assert loaded.manifest.anchor_id.startswith("anchor_")
+    assert len(loaded.manifest.anchor_id) == len("anchor_") + 64
+    assert loaded.manifest.lineage == _power_on_lineage()
+    assert loaded.manifest.context == "in_course"
+    assert "known_readings" not in payload
     assert len(loaded.manifest.gates) == 3
     assert all(gate.accepted for gate in loaded.manifest.gates)
     assert loaded.state_path.read_bytes() == b"opaque native state"
     assert loaded.scene_image_path.is_file()
+    assert (
+        loaded.manifest_sha256 == hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    )
     assert len(device.saved) == 1
+    assert len(device.restored) == 1
+    assert device.restored[0].name == "state.bin"
 
     slot, restored = restore_scene_anchor(device, manifest_path)
     assert slot == "anchor:restore"
@@ -747,6 +821,10 @@ def test_anchor_mint_load_restore_and_tamper_detection(tmp_path: Path) -> None:
 
     loaded.state_path.write_bytes(b"tampered state")
     with pytest.raises(SceneAnchorError, match="state digest"):
+        load_scene_anchor(manifest_path)
+    loaded.state_path.write_bytes(b"opaque native state")
+    loaded.scene_image_path.write_bytes(b"tampered scene")
+    with pytest.raises(SceneAnchorError, match="scene image digest"):
         load_scene_anchor(manifest_path)
 
 
@@ -762,7 +840,173 @@ def test_anchor_mint_rejects_failed_scene_gate_without_publishing(
             client,  # type: ignore[arg-type]
             _AnchorDevice(),
             destination,
+            lineage=_power_on_lineage(),
         )
 
     assert not destination.exists()
     assert not list(tmp_path.glob(".anchor.staging-*"))
+
+
+def test_anchor_mint_has_no_manual_state_or_cli_surface(tmp_path: Path) -> None:
+    signature = inspect.signature(mint_scene_anchor)
+    assert "source_state" not in signature.parameters
+    assert "fresh_course_entry" not in signature.parameters
+    assert signature.parameters["lineage"].default is inspect.Parameter.empty
+    assert not hasattr(scene_anchor, "main")
+
+    destination = tmp_path / "anchor"
+    with pytest.raises(TypeError, match="AnchorRuntimeLineage"):
+        mint_scene_anchor(
+            _AnchorClient(),  # type: ignore[arg-type]
+            _AnchorDevice(),
+            destination,
+            lineage={},  # type: ignore[arg-type]
+        )
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("source", ["actor", "director_seed", "hint_biased"])
+def test_anchor_runtime_lineage_accepts_only_training_runtime_sources(
+    source: str,
+) -> None:
+    assert _power_on_lineage(source=source).episode_meta.source == source
+
+
+def test_anchor_runtime_lineage_rejects_eval_episodes() -> None:
+    with pytest.raises(ValidationError, match="anchor episodes must come from"):
+        AnchorRuntimeLineage(
+            run_id="run-session-c",
+            lineage_id="lineage-session-c",
+            place_node="place-bob-omb-entry",
+            episode_meta=_anchor_episode(source="eval"),
+            origin=PowerOnAnchorOrigin(),
+            observed_t_game_ms=68,
+        )
+
+
+def test_anchor_runtime_lineage_rejects_non_sm64_episode_adapter() -> None:
+    with pytest.raises(ValidationError, match="adapter='sm64'"):
+        AnchorRuntimeLineage(
+            run_id="run-session-c",
+            lineage_id="lineage-session-c",
+            place_node="place-bob-omb-entry",
+            episode_meta=_anchor_episode(adapter="generic-pad"),
+            origin=PowerOnAnchorOrigin(),
+            observed_t_game_ms=68,
+        )
+
+
+def test_anchor_runtime_lineage_fails_closed_on_save_origin_mismatch() -> None:
+    with pytest.raises(ValidationError, match="cannot claim a save-slot origin"):
+        AnchorRuntimeLineage(
+            run_id="run-session-c",
+            lineage_id="lineage-session-c",
+            place_node="place-bob-omb-entry",
+            episode_meta=_anchor_episode(
+                save_slot_origin=f"anchor_{'d' * 64}",
+            ),
+            origin=PowerOnAnchorOrigin(),
+            observed_t_game_ms=68,
+        )
+
+    parent = _parent_origin()
+    with pytest.raises(ValidationError, match="must match EpisodeMeta"):
+        AnchorRuntimeLineage(
+            run_id="run-session-c",
+            lineage_id="lineage-session-c",
+            place_node="place-mountain-base",
+            episode_meta=_anchor_episode(
+                source="director_seed",
+                save_slot_origin=f"anchor_{'d' * 64}",
+            ),
+            origin=parent,
+            observed_t_game_ms=68,
+        )
+
+    lineage = AnchorRuntimeLineage(
+        run_id="run-session-c",
+        lineage_id="lineage-session-c",
+        place_node="place-mountain-base",
+        episode_meta=_anchor_episode(
+            source="director_seed",
+            save_slot_origin=parent.anchor_id,
+        ),
+        origin=parent,
+        observed_t_game_ms=68,
+    )
+    assert lineage.origin == parent
+
+
+def test_parent_earned_anchor_lineage_round_trips(tmp_path: Path) -> None:
+    parent = _parent_origin()
+    lineage = AnchorRuntimeLineage(
+        run_id="run-session-c",
+        lineage_id="lineage-session-c",
+        place_node="place-mountain-base",
+        episode_meta=_anchor_episode(
+            source="hint_biased",
+            save_slot_origin=parent.anchor_id,
+        ),
+        origin=parent,
+        observed_t_game_ms=68,
+    )
+    manifest_path = mint_scene_anchor(
+        _AnchorClient(),  # type: ignore[arg-type]
+        _AnchorDevice(),
+        tmp_path / "anchor",
+        lineage=lineage,
+    )
+
+    loaded = load_scene_anchor(manifest_path)
+    assert loaded.manifest.lineage == lineage
+    assert loaded.manifest.lineage.origin == parent
+
+
+def test_anchor_mint_rejects_stale_runtime_observation_without_publishing(
+    tmp_path: Path,
+) -> None:
+    destination = tmp_path / "anchor"
+    device = _AnchorDevice()
+
+    with pytest.raises(SceneAnchorError, match="observed time"):
+        mint_scene_anchor(
+            _AnchorClient(),  # type: ignore[arg-type]
+            device,
+            destination,
+            lineage=_power_on_lineage(observed_t_game_ms=67),
+        )
+
+    assert not destination.exists()
+    assert not device.saved
+    assert not device.restored
+    assert not list(tmp_path.glob(".anchor.staging-*"))
+
+
+def test_anchor_manifest_identity_binds_runtime_lineage(tmp_path: Path) -> None:
+    manifest_path = mint_scene_anchor(
+        _AnchorClient(),  # type: ignore[arg-type]
+        _AnchorDevice(),
+        tmp_path / "anchor",
+        lineage=_power_on_lineage(),
+    )
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["lineage"]["run_id"] = "forged-run"
+    _rewrite_manifest(manifest_path, payload)
+
+    with pytest.raises(SceneAnchorError, match="anchor_id"):
+        load_scene_anchor(manifest_path)
+
+
+def test_anchor_manifest_rejects_legacy_unbound_schema(tmp_path: Path) -> None:
+    manifest_path = mint_scene_anchor(
+        _AnchorClient(),  # type: ignore[arg-type]
+        _AnchorDevice(),
+        tmp_path / "anchor",
+        lineage=_power_on_lineage(),
+    )
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    payload["schema_version"] = 1
+    _rewrite_manifest(manifest_path, payload)
+
+    with pytest.raises(SceneAnchorError, match="schema_version"):
+        load_scene_anchor(manifest_path)

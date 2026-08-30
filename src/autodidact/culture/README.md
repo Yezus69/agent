@@ -79,29 +79,34 @@ $env:AUTODIDACT_CULTURE_HUD_FIXTURE = "C:\path\to\hud-fixture-wp04c\manifest.jso
 python -m pytest tests/test_culture.py
 ```
 
-WP-04c uses one once-ever, scene-gate-verified course anchor. The required
-workflow never navigates gameplay and never asks the Seed Player to establish
-fixture labels. Obtain an opaque native state once by an in-scope means such as
-manual play, random babble, or opportunistic seed play, then mint the durable
-anchor (both output directories below must not already exist):
+WP-04 live certification is a during-training measurement, not a prerequisite
+for training. The intended concrete runtime will wait until a normal run from
+power-on reaches a course and its scene gate recognizes that first. The tested
+anchor coordinator will then call `mint_scene_anchor` against that device's
+current state; no external state is loaded before capture. No concrete runtime
+factory is configured yet, so this live handoff has not run.
+
+Anchor schema v2 binds a content-derived `anchor_id`, run and place identity,
+the episode's validated internal provenance, the observed game time, and either
+direct power-on origin or a content-addressed parent earned anchor. It makes no
+claim about HUD counter values; those are established later from pixels by the
+fixture's deterministic OCR and Auditor quorum. State, scene image, and manifest
+digests remain independently checkable. The public scene-anchor minting CLI is
+disabled: an operator, coding agent, or VLM cannot supply a state file, assert
+reachability, or attach trusted labels outside the running system.
+Gameplay fixture episodes use that stable `anchor_id` as
+`EpisodeMeta.save_slot_origin`; the capture config separately retains the
+anchor manifest and state digests for byte-level verification.
+
+After a future integrated run has automatically published the first eligible
+anchor, read its `manifest_ref` from the ledger-backed Tier-A `AnchorRecord`
+and copy that absolute path verbatim. Capture directories are identity-derived
+from the complete capture intent; do not guess or reconstruct their names:
 
 ```powershell
 $env:AUTODIDACT_CULTURE_ARTIFACT_DIR = "C:\durable\culture-artifacts"
-$sourceState = "C:\path\to\opaque-fresh-course-entry.state"
-$anchorManifest = python -m autodidact.culture.scene_anchor `
-  --source-state $sourceState `
-  --fresh-course-entry `
-  --output-dir "$env:AUTODIDACT_CULTURE_ARTIFACT_DIR\sm64-fresh-entry-anchor"
-$env:AUTODIDACT_SM64_SCENE_ANCHOR = $anchorManifest.Trim()
+$env:AUTODIDACT_SM64_SCENE_ANCHOR = "<AnchorRecord.manifest_ref>"
 ```
-
-`--source-state` is opaque outside the SM64 device layer. Anchor minting loads
-it through the specialized adapter, requires an in-course scene before and
-after a neutral temporal probe, saves and restores the durable state, and
-requires the restored pixels to pass the scene gate again. It performs no
-navigation. Use `--fresh-course-entry` only when acquisition itself establishes
-that the state is from the first seconds of a fresh file with zero stars and
-zero coins; the flag binds that known fact into `anchor.json`.
 
 Generate the zero-skill HUD fixture from that anchor:
 
@@ -113,11 +118,11 @@ $fixtureManifest = python -m autodidact.culture.hud_fixture `
 $env:AUTODIDACT_CULTURE_HUD_FIXTURE = $fixtureManifest.Trim()
 ```
 
-The schema-v2 manifest contains exactly 20 unique canonical RGB frames:
+The schema-v3 fixture manifest contains exactly 20 unique canonical RGB frames:
 
 - 4 fresh file-select frames, structurally labeled with star count zero.
-- 4 fresh course-entry frames restored from the anchor and labeled 0 stars,
-  0 coins.
+- 4 course-entry frames restored from the anchor whose 0-star/0-coin readings
+  are independently established by deterministic OCR and the Auditor quorum.
 - 12 frames forming 6 before/after pairs from bounded, seeded spawn-area pad
   babble. Star and coin counts must hold or increase within each pair.
 
@@ -141,8 +146,8 @@ The live workflow uses these environment variables:
 
 | Variable | Purpose |
 |---|---|
-| `AUTODIDACT_CULTURE_ARTIFACT_DIR` | Durable output root; also required for native Menu Pilot evidence. |
-| `AUTODIDACT_SM64_SCENE_ANCHOR` | Path to `anchor.json`; fallback when `--anchor` is omitted. |
+| `AUTODIDACT_CULTURE_ARTIFACT_DIR` | Durable runtime output root for earned anchors and native Menu Pilot evidence. |
+| `AUTODIDACT_SM64_SCENE_ANCHOR` | Path to an orchestrator-published earned `anchor.json`; fallback when `--anchor` is omitted. |
 | `AUTODIDACT_CULTURE_HUD_FIXTURE` | Path to the published HUD `manifest.json` consumed by the live suite. |
 | `AUTODIDACT_CULTURE_ACCEPTANCE=1` | Enables live VLM capability tests. |
 | `AUTODIDACT_NATIVE_ACCEPTANCE=1` | Additionally enables the real native Menu Pilot test. |

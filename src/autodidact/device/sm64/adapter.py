@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import math
 import os
 from pathlib import Path
 import stat
 from threading import RLock
 import time
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from uuid import uuid4
 
 import numpy as np
@@ -135,9 +136,7 @@ def _read_anchor(path: Path) -> bytes:
     if metadata.st_size == 0:
         raise ValueError(f"anchor state is empty: {path}")
     if metadata.st_size > _MAX_ANCHOR_BYTES:
-        raise ValueError(
-            f"anchor state exceeds {_MAX_ANCHOR_BYTES} bytes: {path}"
-        )
+        raise ValueError(f"anchor state exceeds {_MAX_ANCHOR_BYTES} bytes: {path}")
 
     with path.open("rb") as stream:
         current = os.fstat(stream.fileno())
@@ -147,9 +146,7 @@ def _read_anchor(path: Path) -> bytes:
     if not payload:
         raise ValueError(f"anchor state is empty: {path}")
     if len(payload) > _MAX_ANCHOR_BYTES:
-        raise ValueError(
-            f"anchor state exceeds {_MAX_ANCHOR_BYTES} bytes: {path}"
-        )
+        raise ValueError(f"anchor state exceeds {_MAX_ANCHOR_BYTES} bytes: {path}")
     return payload
 
 
@@ -198,7 +195,9 @@ class Sm64Device:
     @property
     def active(self) -> bool:
         process = self._process
-        return process is not None and bool(process.alive) and bool(process.process_alive)
+        return (
+            process is not None and bool(process.alive) and bool(process.process_alive)
+        )
 
     @property
     def generation(self) -> int:
@@ -266,9 +265,7 @@ class Sm64Device:
     def __enter__(self) -> "Sm64Device":
         return self.start()
 
-    def __exit__(
-        self, _type: object, _value: object, _traceback: object
-    ) -> None:
+    def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
         self.close()
 
     def _require_process(self) -> _native.NativeProcess:
@@ -276,6 +273,14 @@ class Sm64Device:
         if process is None:
             raise DeviceNotStartedError("SM64 device is not started")
         return process
+
+    @contextmanager
+    def exclusive_anchor_capture(self) -> Iterator[None]:
+        """Exclude every other device operation during one anchor capture."""
+
+        with self._lock:
+            self._require_process()
+            yield
 
     def read(self) -> Observation:
         with self._lock:
@@ -357,9 +362,7 @@ class Sm64Device:
 
         if pace:
             advanced_ticks = (
-                action.chunk_len
-                if previous_tick is None
-                else game_tick - previous_tick
+                action.chunk_len if previous_tick is None else game_tick - previous_tick
             )
             target_seconds = advanced_ticks / (SM64_NATIVE_HZ * self._speed_x)
             remaining = target_seconds - (self._monotonic() - started)
@@ -521,9 +524,7 @@ class Sm64Fleet:
         if isinstance(instances, bool) or not isinstance(instances, int):
             raise TypeError("instances must be an integer")
         if not 1 <= instances <= SM64_MAX_INSTANCES:
-            raise ValueError(
-                f"instances must be in [1, {SM64_MAX_INSTANCES}]"
-            )
+            raise ValueError(f"instances must be in [1, {SM64_MAX_INSTANCES}]")
         if (
             isinstance(keyframe_interval_ms, bool)
             or not isinstance(keyframe_interval_ms, int)
@@ -598,9 +599,7 @@ class Sm64Fleet:
         errors: list[Exception] = []
         executor, self._executor = self._executor, None
         if executor is not None:
-            futures = tuple(
-                executor.submit(device.close) for device in self._devices
-            )
+            futures = tuple(executor.submit(device.close) for device in self._devices)
             for future in futures:
                 try:
                     future.result()
@@ -626,9 +625,7 @@ class Sm64Fleet:
     def __enter__(self) -> "Sm64Fleet":
         return self.start()
 
-    def __exit__(
-        self, _type: object, _value: object, _traceback: object
-    ) -> None:
+    def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
         self.close()
 
     def _require_executor(self) -> ThreadPoolExecutor:

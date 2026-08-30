@@ -16,7 +16,7 @@ build/
 
 # Experiment outputs, corpora, checkpoints, and run data are LOCAL.
 # They are NEVER committed. No exceptions, no evidence carve-outs.
-runs/
+/runs/
 
 # Native source/build dependencies, legal ROMs, generated binaries, and the
 # runtime capability manifest are local. The sm64-port gitlink remains tracked.
