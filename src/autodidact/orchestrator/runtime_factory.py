@@ -219,6 +219,38 @@ class RuntimeShutdownError(RuntimeIntegrationError):
         )
 
 
+def _copy_inference_world_model(
+    training_world_model: WorldModel,
+    registry: RewardRegistry,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> WorldModel:
+    """Clone model parameters while retaining the canonical reward authority."""
+
+    if not isinstance(training_world_model, WorldModel):
+        raise TypeError("training_world_model must be WorldModel")
+    if not isinstance(registry, RewardRegistry):
+        raise TypeError("registry must be RewardRegistry")
+    if getattr(training_world_model, "_registry", None) is not registry:
+        raise RuntimeIntegrationError(
+            "training world model is not bound to the runtime reward registry"
+        )
+
+    # RewardRegistry owns an RLock and is the immutable authority behind every
+    # registered channel.  Reuse only that authority: deepcopy still creates
+    # independent storage for every tensor-bearing model component.
+    inference_world_model = copy.deepcopy(
+        training_world_model,
+        {id(registry): registry},
+    )
+    if getattr(inference_world_model, "_registry", None) is not registry:
+        raise RuntimeIntegrationError(
+            "inference world model lost the runtime reward registry authority"
+        )
+    return inference_world_model.to(device=device, dtype=dtype)
+
+
 class _SeedCancelled(RuntimeError):
     pass
 
@@ -2863,7 +2895,9 @@ class IntegratedRuntime:
             training_critic,
         )
 
-        inference_world = copy.deepcopy(world_trainer.model).to(
+        inference_world = _copy_inference_world_model(
+            world_trainer.model,
+            registry,
             device=learning_device,
             dtype=torch.bfloat16,
         )

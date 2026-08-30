@@ -59,6 +59,7 @@ from autodidact.orchestrator.p_learn import (
 )
 from autodidact.orchestrator.runtime_factory import (
     IntegratedRuntime,
+    _copy_inference_world_model,
     _deliver_verified_self_imitation,
 )
 from autodidact.selfplay import FrontierArchive, VerifiedActorSuccessHandoff
@@ -106,6 +107,49 @@ def tiny_config() -> WorldModelConfig:
         continue_scale=1.0,
         audit_decoder_scale=0.0,
     )
+
+
+def test_runtime_factory_copies_inference_world_with_registry_authority() -> None:
+    device = torch.device("cpu")
+    config = tiny_config()
+    registry = RewardRegistry()
+    intrinsic = LearnableDisagreementIntrinsic(
+        registry,
+        device=device,
+        act_embedding_dim=config.act_embedding_dim,
+        semantic_target_dim=config.dino_target_dim,
+        head_count=2,
+        hidden_dim=8,
+    )
+    training_world = WorldModel(config, registry).to(
+        device=device,
+        dtype=torch.float32,
+    )
+
+    inference_world = _copy_inference_world_model(
+        training_world,
+        registry,
+        device=device,
+        dtype=torch.float32,
+    )
+
+    assert inference_world is not training_world
+    assert getattr(inference_world, "_registry") is registry
+    assert inference_world.channel_names == (intrinsic.channel,)
+    training_parameters = dict(training_world.named_parameters())
+    inference_parameters = dict(inference_world.named_parameters())
+    assert inference_parameters.keys() == training_parameters.keys()
+    for name, training_parameter in training_parameters.items():
+        inference_parameter = inference_parameters[name]
+        assert torch.equal(inference_parameter, training_parameter)
+        assert inference_parameter.data_ptr() != training_parameter.data_ptr()
+
+    first_name = next(iter(training_parameters))
+    before = training_parameters[first_name].detach().clone()
+    with torch.no_grad():
+        inference_parameters[first_name].add_(1.0)
+    assert torch.equal(training_parameters[first_name], before)
+    assert not torch.equal(inference_parameters[first_name], before)
 
 
 def episode(episode_id: str) -> EpisodeMeta:
