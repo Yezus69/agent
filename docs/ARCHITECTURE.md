@@ -155,7 +155,7 @@ Goal-conditioned actor (~10M) + twohot critic on the latent, trained in imaginat
 
 One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4, 8B-class VLM pinned in `configs/models.yaml`; WSL2+vLLM alternative if throughput fails the benchmark: ≥40 tok/s decode, image prefill ≤1.5 s). Roles (same model, different prompt suites in `culture/prompts/`):
 
-1. **Menu Pilot:** drives menus/dialogs directly via the pad interface at ~1 Hz using macro actions. Handles boot→file-select→a confirmed in-game scene, zero-shot. Course access thereafter is via once-ever save-slot anchors (§7.1 WP-04c), never piloted navigation.
+1. **Menu Pilot:** drives *novel* menus/dialogs via the pad interface using macro actions — the generic capability for screens no boot record covers yet. On SM64, boot→in-game is handled by the declarative boot record (I6); course access is via agent-earned anchors (I7). The pilot is never a dependency of training, certification, or any DoD.
 2. **Seed Player (§4.8.3):** plays the actual game slowly but sensibly.
 3. **Goal Proposer:** emits GoalSpecs (frontier-banded difficulty).
 4. **Clip Judge:** verdicts on outcome clips where no compiled checker applies, and spot-checks compiled checkers (`verify.vlm_spotcheck_p`).
@@ -163,7 +163,7 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 6. **Namer:** names skills and places from replay clips.
 - **Cadence (dual-process contract):** the Director runs **continuously, concurrently, and asynchronously** — like cortex over spinal control, both systems always on, neither waiting for the other. It streams revisions to a standing modulation vector (goal token, style, hints) that the actor consumes at every action chunk, and receives interrupts from below (stuck, death, new screen). Target on this box: ~0.5–2 revisions/s for short judgments, plus event-driven deep looks. The one invariant is dependency, not presence: **the act path never blocks on the LLM.** As hardware improves, the cadence dial turns up with zero architectural change.
 - **Failure modes:** server down → orchestrator pauses goal-dependent flows, collection continues on standing goals (never blocks `P-ACT`); malformed JSON → schema-validated retry ×3 → alarm.
-- **Tests:** capability suite per model pin — HUD reading ≥95% on the zero-skill fixture (known-zero frames + structural differential cases, see WP-04c in §7.1), menu piloting from boot through file select to a confirmed in-game scene zero-shot, GoalSpec schema validity ≥98% over 100 proposals. Course traversal is never a capability requirement (I6 rule: no "VLM plays the game" in any inner loop).
+- **Tests:** capability suite per model pin — HUD reading ≥95% on the zero-skill fixture (known-zero frames + structural differential cases, §7.1), GoalSpec schema validity ≥98% over 100 proposals. Menu or course traversal is never a capability requirement (I6/I7: no "VLM plays the game" in any inner loop; boot flows are declarative data).
 
 ### 4.7 The judge stack — predicate compilation (this is the reward system)
 
@@ -189,7 +189,7 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 - **S2 Hint-biased exploration:** proposer attaches control hints compiled to a macro library; the actor's exploration ε-mixes toward hinted macros near the relevant context.
 - **S3 Reverse curriculum from save states:** for a hard goal, orchestrator generates starts progressively farther from success (last-3-seconds first). This is the single biggest wall-clock lever on Tier A games.
 - The student exceeds the teacher because RL against verified outcomes continues past seed-play skill, and self-imitation only ever imitates *verified successes* — whoever produced them.
-- **Tests:** S1 seed sessions run from save-slot anchors, are provenance-tagged, and their verified successes enter self-imitation — no reliability requirement on VLM play itself (it is an opportunistic accelerator, never a dependency); S3 generates a monotone start-distance ladder for a scripted goal from anchor slots.
+- **Tests:** S1 seed sessions run from the boot record and, once minted, from agent-earned anchor slots; provenance-tagged; verified successes enter self-imitation — no reliability requirement on VLM play itself (opportunistic accelerator, never a dependency); S3 generates a monotone start-distance ladder from an agent-earned anchor.
 
 ### 4.9 Memory (`memory/`)
 
@@ -211,6 +211,7 @@ Owns the run lifecycle: process supervision (restart with backoff, escalate to a
 | Audit drift | Auditor-vs-Director disagreement >10% | pause affected goal family |
 | Reward spike | any channel's return rate >5× its 24h median | pause channel, snapshot evidence |
 | Stuck | no new frontier nodes for 6h | trigger S1 seed sessions on the stall region |
+| Discovery stall | next milestone area (castle, then first course) not entered within 4 h wall clock of a fresh run | alarm; diagnose seeding (S1 health, S2 hint quality) — never wait it out |
 | Latency | `P-ACT` p99 >35 ms | reduce emulator speed, alarm if persistent |
 | Collapse | actor entropy < floor or self-imitation loss ↑ while RL return flat | halt training, keep collecting, alarm |
 
@@ -244,7 +245,7 @@ Every tripwire writes an Alarm to the ledger. **Agents: tripwires may be tuned v
 
 ## 6. A day in the life (integration narrative)
 
-**Boot:** orchestrator starts stores → device instances → `P-ACT`/`P-LEARN` → culture server → instances reset to their assigned anchor slots (minted once during WP-04c; fresh instances get Menu Pilot file-select) → standing goals loaded from ledger. **Minute 1–60 (fresh run):** S1 seed sessions on 3 instances (Director plays toward the first star, slowly); 9 instances on actor collection with S2-biased exploration on proposer micro-goals; replay filling; world model training from the first shard. **Hour 2+:** first compiled checkers validated (star OCR, health pie); S3 ladders spawn around the seed sessions' furthest progress; self-imitation pulls the actor onto verified seed successes at 20 Hz smoothness the Seed Player never had. **Night 1:** Auditor re-judges the day's verdicts, validates/rejects checkers, refreshes curriculum; eval suite writes the first dashboard. **Day 2–3:** frontier goals climb the mountain; reverse-curriculum closes the King Bob-omb grab-throw; first uninstructed boot→star-1 eval passes → M1.
+**Boot:** orchestrator starts stores → device instances → `P-ACT`/`P-LEARN` → culture server → every instance replays the declarative boot record to a controllable scene (~11 s wall at 4×); instances with assigned agent-earned anchors reset to them → standing goals loaded from ledger. **Minute 1–60 (fresh run):** S1 seed sessions on 2–4 instances (Director plays toward the castle and first star, slowly); remaining instances on actor collection with intrinsic reward and S2-biased exploration; the Director streams goal/hint revisions continuously (§4.6 cadence); replay filling; world model training from the first shard. **Hour 1–4:** the castle-entry tripwire is armed — some instance (seed or actor) enters the castle and then a course; each first scene-gate pass **auto-mints an anchor + ledger event**; the zero-skill fixture completes from those states and the WP-04 live measurement runs; first compiled checkers validated (star OCR, health pie); S3 ladders spawn from the new anchors; self-imitation pulls the actor onto verified seed successes at 20 Hz smoothness the Seed Player never had. **Night 1:** Auditor re-judges the day's verdicts, validates/rejects checkers, refreshes curriculum; eval suite writes the first dashboard. **Day 2–3:** frontier goals climb the mountain; reverse-curriculum closes the King Bob-omb grab-throw; first uninstructed boot→star-1 eval passes → M1.
 
 ---
 
@@ -276,117 +277,51 @@ WP-08 and WP-11 can then proceed together, followed by WP-09. WP-12 is one
 agent integrating. Post-M1 packages (retrieval augmentation, skill-outcome
 models, bridge/E5, rung-1 adapter) get ADRs + WPs when scheduled.
 
-### 7.1 Status (2026-08-30, verified live on this box)
+### 7.1 Status (2026-08-30, verified live on this box — single source of truth; history lives in this file's git log)
 
-WP-00, 01, 02, 03, 05, 06, 07, 08, 09, 10 are **done and accepted** — including
+**Done and accepted:** WP-00, 01, 02, 03, 05, 06, 07, 08, 09, 10 — including
 the 12-instance native soak (6/6 in 10:03, zero crashes, ≥4× speed,
 save/restore within 2 frames), GPU substrate acceptance (18/18), world-model
-gradient-throughput acceptance (≥2.5 steps/s, batch 16×seq 64, name-selected
-RTX 4090), and P-ACT batch-12 p99 latency acceptance (<35 ms). The stopped
-WP-04b session was initially salvaged in commit 7c44303; its quarantined route
-code and `sm64_boot_v1.json` were then deleted outright during Session B2, as
-WP-04c requires. Transport request-size bounding from that salvage remains.
-Remaining to certify/build: **WP-04c live acceptance** (below) and **WP-11 +
-WP-12**.
+gradient throughput (≥2.5 steps/s at batch 16×seq 64 on a name-selected RTX
+4090), and P-ACT batch-12 p99 latency (<35 ms). WP-04's code is complete and
+its hardware-free suite is green: durable anchor save/restore across device
+lifetimes, 2-of-3 pixel scene gate, deterministic HUD OCR, the schema-v2
+zero-skill fixture generator, and request-size-bounded transport.
 
-Session B2 now has the route-free implementation: opaque durable anchor
-save/restore across device lifetimes, a 2-of-3 pixel scene gate, deterministic
-SM64 HUD OCR, and the schema-v2 4/4/12 zero-skill fixture with same-segment
-monotonic pairs. The hardware-free WP-04c suite and G1–G5 are green. WP-04
-remains **not certified** for two reproduced live reasons: the available older
-in-course checkpoint blob is incompatible with the current native build and
-aborts immediately after restore, so no fresh-entry anchor/fixture was
-published; independently, two bounded Menu Pilot runs reached SELECT FILE but
-exhausted the 180-second simulated-time budget there. The anchor failure
-cleaned staging without publication; the Menu failures preserved their pixel
-evidence. All failed closed. Do not reintroduce gameplay traversal or weaken
-the verifier to turn either red result green; certification needs a new
-current-build fresh-entry state and a separately justified file-selection fix.
+**WP-04 live certification is a during-training measurement, never a gate
+(I7).** It runs when early training has produced the needed states:
+file-select frames come from the declarative boot record (proven on this box:
+power-on → in-game in 42 s simulated, deterministic, replayable); course-entry
+and babble-pair frames are captured at the agent's own first course entry,
+whose state the runtime auto-mints as the first anchor. Nothing schedules a
+human, coding agent, or VLM to produce these states — the training loop does.
 
-**Course correction (2026-08-30, owner directive — supersedes certification-first sequencing):**
-WP-04c is **demoted from a Session-C gate to a during-training measurement**.
-The failed certification chain (fixture → anchor → hand-reached course entry)
-had inverted the project: it required someone — agent, human, or VLM — to
-*deliver* game states before any learning had produced them. Invariant **I7**
-now bans that. Concretely: (1) Session C proceeds **now, with no
-preconditions**. (2) Training starts from power-on with **intrinsic and
-seeding concurrent from minute one** — I7 bans *gating on* delivered states,
-never guidance: S1 seed instances (VLM play, provenance-tagged), S2
-hint-biased exploration, and the bounded decaying intrinsic channel run in
-parallel, with verified seed successes feeding self-imitation immediately.
-Priors exist to make exploration fast; slow discovery is a defect, not a
-virtue — **castle entry not achieved within the first 4 h of wall clock is a
-tripwire alarm** (diagnose seeding; do not wait it out). Boot is via the
-declarative record proven on this box (power-on → in-game in 42 s simulated,
-deterministic — this also closes the Menu Pilot file-selection red: the VLM
-exhausted 180 s at the same screen the record clears in 8). (3) The
-first time the scene gate passes for a course, the runtime auto-mints that
-anchor and logs it — anchors are a *product* of exploration. (4) The fixture's
-course-entry and babble-pair frames are then captured from those agent-reached
-states, so E2/judge certification completes during early training, as the
-milestone table always intended; file-select frames come from the boot record.
-Reverse curriculum (S3) and all archive returns operate exclusively on
-agent-earned anchors.
+**Remaining to build:** WP-11 + WP-12 (Session C, §7.2).
 
-**WP-04b is CANCELLED** (2026-08-30, after two 4+-hour agent sessions
-confirmed its cost). Post-mortem: the played-fixture requirement demanded
-*gameplay competence as a prerequisite for the training system that exists to
-produce gameplay competence* — a bootstrap inversion — and it forced
-I6-violating choreography into existence to satisfy an acceptance test. The
-requirement was wrong, not the execution. It is replaced by **WP-04c**, which
-requires zero navigation:
+**Environment facts:** torch 2.13+cu126. **GPUs by PCI order: 0 = RTX 2080 Ti
+(11 GB), 1–2 = RTX 4090** — never trust bare `cuda:0`; select devices by name.
+llama-server launch (`--jinja` is mandatory) is documented in
+`src/autodidact/culture/README.md`; that README's manual-play/once-ever-anchor
+workflow predates I7 — where it conflicts with this section, this section
+wins; align the README during Session C.
 
-1. **Zero-skill HUD fixture.** Labeled frames come only from states reachable
-   without skill: the file-select screen (per-file star count visible; fresh
-   file = 0), the first seconds after course entry (known fresh values), and
-   *differential* cases from spawn-area babble segments — pairs of frames from
-   one segment where ground truth is structural (a coin counter may only hold
-   or increase within a segment), scored by monotonic consistency, the OCR
-   checker, and Auditor-ensemble cross-checks. No routes; no VLM piloting
-   beyond menus.
-2. **Once-ever anchors, not reproducible navigation.** Training-time course
-   access uses Tier-A save slots. An anchor state is established ONCE by any
-   means (babble, opportunistic VLM ground-nav, luck), verified by the scene
-   gate, then saved; the orchestrator resets to slots thereafter. Nothing
-   before M1 needs boot→course reproducibility — the *trained agent* learns
-   boot→course traversal as an ordinary goal, and M1's fresh-boot eval
-   measures exactly that.
-3. **Delete** `_LOBBY_ROUTE`, `_PAINTING_ROUTE`, `_PRE/_POST_CAMERA_ROUTE`
-   and every enqueue path — outright, not relocated. Under (1) and (2) nothing
-   consumes them.
-4. **Binding rule (extends I6): no workflow may contain "VLM plays the game"
-   in its inner loop.** VLM play is opportunistic seeding (S1) only — never a
-   dependency of any Definition of Done, fixture, or acceptance test. Any
-   task whose iteration cycle includes live VLM navigation is misdesigned by
-   definition; redesign the task.
+### 7.2 Session plan
 
-WP-04c DoD: the zero-skill fixture generator completes from cold in ≤10
-minutes; the live culture suite passes against its manifest; the anchor
-utility saves ≥1 scene-gate-verified in-course slot. The verified
-llama-server launch procedure (`--jinja` is mandatory) is documented in
-`src/autodidact/culture/README.md`. Environment: torch stack upgraded to
-2.13+cu126; **GPUs by PCI order: 0 = RTX 2080 Ti (11 GB), 1–2 = RTX 4090** —
-never trust bare `cuda:0`; select devices by name.
+Sessions A, B, and B2 are complete (WP-04 chain, WP-08/09); their
+post-mortems — including the cancelled WP-04b bootstrap inversion that
+produced I7 — live in git history, not here.
 
-### 7.2 Session plan (owner's sequencing — one scoped objective per session; no live runs beyond each session's own acceptance tests; core learning pieces get dedicated sessions and are never rushed alongside other work)
-
-- **Session A — WP-04 closeout** *(ran 2026-08-29/30; failed twice on the
-  played-fixture requirement, which was cancelled as a bootstrap inversion —
-  see WP-04b post-mortem above; salvage committed as 7c44303).*
-- **Session B — WP-08 ∥ WP-09** *(done and accepted; benchmarks in §7.1).*
-- **Session B2 — WP-04c, nothing else.** Zero-skill fixture generator,
-  once-ever anchor minting, live culture certification. No navigation
-  anywhere; the I6 inner-loop rule applies to the session's own workflow.
-- **Session C — close the loop: WP-11 + WP-12 + M0 + training start.** No
-  preconditions (I7 / course correction in §7.1). Orchestrator + goal engine:
-  intrinsic-first reward, boot via the declarative record, frontier archive
-  fed only by agent-reached states with auto-anchor minting on firsts. Ends
-  with **M0.5** — the agent training from power-on with zero hand-delivered
-  states; seed instances and hint bias live from minute one (priors are for
-  speed — see the castle-entry tripwire in §7.1); further culture services
-  attach as exploration surfaces new screens.
-- **Session D — M1.** The ≤72 h first-star training run, watched via the
-  evalx dashboard and tripwires.
+- **Session C (next) — close the loop: WP-11 + WP-12 + M0 + M0.5.** No
+  preconditions. Orchestrator (§4.11) + goal engine (§4.8). Training starts
+  from power-on via the declarative boot record with **intrinsic and seeding
+  concurrent from minute one**: S1 seed instances, S2 hint bias, and the
+  bounded decaying intrinsic channel in parallel; verified seed successes
+  feed self-imitation immediately. The Director runs continuously per the
+  §4.6 cadence contract. First scene-gate pass on a new area auto-mints an
+  anchor + ledger event; the WP-04 live measurement runs on those
+  agent-earned states. Exit = **M0.5** (§8).
+- **Session D — M1.** The ≤72 h first-star run, watched via the evalx
+  dashboard and tripwires.
 
 ---
 
@@ -396,14 +331,14 @@ never trust bare `cuda:0`; select devices by name.
 |---|---|---|---|
 | **M0** | Integration smoke | Session C | smoke 10-min green; 1-h soak; dashboard renders |
 | **M0.5** | Training live from power-on — zero hand-delivered states (I7) | Session C exit | ≥6 h orchestrator soak with concurrent collection + gradient steps; ledger shows only agent-reached anchors; guards green |
-| **E2** | Judge reliability (runs during M0, on seed-play clips) | +2 days | checker+VLM verdicts vs blinded VLM-ensemble relabel: ≥95% HUD-anchored, ≥85% world-state; flip-detection catches the rest |
+| **E2** | Judge reliability (continuous from M0.5, on agent and seed clips) | during M0.5 | checker+VLM verdicts vs blinded VLM-ensemble relabel: ≥95% HUD-anchored, ≥85% world-state; flip-detection catches the rest |
 | **M1** | Cold start → first star, uninstructed | **≤72 h training** (stretch: 24 h) | 5/5 fresh-boot evals: file-select→star-1 ≤10 min play; guards green throughout |
 | **M2** | 8 stars incl. all Bob-omb Battlefield | +2 weeks | nightly eval reaches 8 stars from boot ≤90 min |
 | **M3** | 30 stars, robust | +6 weeks | eval suite; place-graph covers castle+6 courses; zero unresolved critical alarms |
 | **E4/M4** | Rung 1: second world (Isaac env or second emulated game) via shared trunk | +1 week from start of rung | ≥2× sample-efficiency vs from-scratch at matched compute (the Ladder go/no-go) |
 | **E5** | Dream-legible bridge | post-M2, ~4 days | ≥85% latent-vs-decoded verdict agreement, else permanent fallback |
 
-**Why ≤72 h for M1 is credible (and 2 weeks was wrong):** the previous estimate assumed unseeded exploration. With (a) Menu Pilot + Seed Player using the VLM's pretrained knowledge of SM64 to produce sensible trajectories from minute one, (b) self-imitation converting those verified successes into fast policy, (c) S3 reverse-curriculum collapsing the hard tail (the grab-throw is learned from 3-second-to-success starts in minutes of game time), and (d) ~10⁶–10⁷ frames/day of Tier-A collection with imagination amplification on a dedicated training GPU — the binding constraint is world-model convergence on castle dynamics, which is a 1–2 day process at this scale. 72 h includes margin for one bad night.
+**Why ≤72 h for M1 is credible (and 2 weeks was wrong):** the previous estimate assumed unseeded exploration. With (a) the boot record + Seed Player using the VLM's pretrained knowledge of SM64 to produce sensible trajectories from minute one, (b) self-imitation converting those verified successes into fast policy, (c) S3 reverse-curriculum collapsing the hard tail (the grab-throw is learned from 3-second-to-success starts in minutes of game time), and (d) ~10⁶–10⁷ frames/day of Tier-A collection with imagination amplification on a dedicated training GPU — the binding constraint is world-model convergence on castle dynamics, which is a 1–2 day process at this scale. 72 h includes margin for one bad night.
 
 ---
 
@@ -411,7 +346,7 @@ never trust bare `cuda:0`; select devices by name.
 
 | Risk | Signal | Mitigation |
 |---|---|---|
-| VLM verdicts unreliable on world-state predicates | E2 fails | predicate design shifts toward HUD/OCR-anchored + audio; more Auditor sampling; E2 gates everything — runs first |
+| VLM verdicts unreliable on world-state predicates | E2 fails | predicate design shifts toward HUD/OCR-anchored + audio; more Auditor sampling; E2 measures continuously from M0.5 |
 | Checker gaming (policy exploits a compiled predicate) | reward-spike tripwire; audit disagreement | suspend channel; Auditor rewrites checker; evidence preserved in ledger |
 | Seed Player too weak in twitch segments | S1 stalls on a segment | S3 from the far side of the segment; intrinsic exploration on the gap — seeding is an accelerator, not a dependency |
 | Learner/act contention on cuda:0 | latency tripwire | speed autoscale; move stamping to idle slices; worst case: dedicate collection windows |
@@ -428,7 +363,7 @@ never trust bare `cuda:0`; select devices by name.
 3. **Why a world model:** AlphaZero's decisive asset was a free simulator. Commercial games run at 1× and can't be queried counterfactually — so the agent learns its own simulator and trains in imagination at orders of magnitude beyond wall clock (MuZero→DreamerV3 lineage; DreamerV3's single-GPU Minecraft-diamond result is the consumer-hardware existence proof, minus its programmatic reward, which our judge stack replaces).
 4. **Why the VLM is legitimate under "no cheating":** AlphaZero kept the rules and removed the human games. For open worlds, "the rules" = what the screen means — which every first-time human player also imports from a lifetime of pretraining. The VLM reads only pixels, and everything it contributes (goals, verdicts, seed play, hints) generates *internal* experience under I2.
 5. **Why this matters beyond games:** the recipe that transformed reasoning — pretrained prior + self-generated experience + cheap verification — has not run for embodiment because acting lacks cheap verifiers and cheap rollouts. This system manufactures both (judge stack; dream engine) in any pixel-observable world. Games are the cheapest diverse embodied worlds to close the loop in; the same stack then applies to simulated and physical devices, where the constraint driver becomes a safety envelope and the manifest a device contract.
-6. **Beyond rung 0 — what changes for GTA-6/Fortnite-class worlds, and what doesn't.** *Unchanged:* the pad+pixels ABI (§3.1–3.2), the Human Envelope, the learned world model, the culture channel (a VLM reads GTA's mission text and Fortnite's HUD exactly as it reads SM64's — that is what its pretraining is for), compiled checkers (kill feed, health bar, objective markers are all OCR/crop predicates), the place graph (a 100 km² map is a database, not weights — this is the organ that makes open-world scale tractable on fixed compute), and the I6 rule (no scripted routes, ever — at open-world scale that debt is unpayable, which is why it is banned at rung 0 where it is merely expensive). *What generalizes by tier:* once-ever anchors are the Tier-A form of a general concept — Tier B (GTA: mission checkpoints, interior spawns) anchors via the game's own restart affordances; Tier C (live-service Fortnite: none) anchors via place-graph navigation-return (§4.8.2), which the trained policy performs. Reverse curriculum (S3) becomes checkpoint-relative instead of save-state-relative. *What's new per rung:* multiplayer curriculum is league self-play against own checkpoints on private servers/bot lobbies only (anti-cheat and unconsenting humans make public matchmaking off-limits); opponent non-stationarity is handled by league freshness first, explicit opponent modeling later (§9). *Per-game marginal cost, by construction:* an adapter (capture + pad injection), a manifest, declarative boot data, and a zero-skill fixture — hours of skill-free work, then the Ladder's transferred trunk does the rest. Every mechanism above is exercised at rung 0; no rung introduces a mechanism that rung 0 has not already proven in miniature.
+6. **Beyond rung 0 — what changes for GTA-6/Fortnite-class worlds, and what doesn't.** *Unchanged:* the pad+pixels ABI (§3.1–3.2), the Human Envelope, the learned world model, the culture channel (a VLM reads GTA's mission text and Fortnite's HUD exactly as it reads SM64's — that is what its pretraining is for), compiled checkers (kill feed, health bar, objective markers are all OCR/crop predicates), the place graph (a 100 km² map is a database, not weights — this is the organ that makes open-world scale tractable on fixed compute), and the I6 rule (no scripted routes, ever — at open-world scale that debt is unpayable, which is why it is banned at rung 0 where it is merely expensive). *What generalizes by tier:* agent-earned anchors (I7) are the Tier-A form of a general concept — Tier B (GTA: mission checkpoints, interior spawns) anchors via the game's own restart affordances at places the agent reached; Tier C (live-service Fortnite: none) anchors via place-graph navigation-return (§4.8.2), which the trained policy performs. Reverse curriculum (S3) becomes checkpoint-relative instead of save-state-relative. *What's new per rung:* multiplayer curriculum is league self-play against own checkpoints on private servers/bot lobbies only (anti-cheat and unconsenting humans make public matchmaking off-limits); opponent non-stationarity is handled by league freshness first, explicit opponent modeling later (§9). *Per-game marginal cost, by construction:* an adapter (capture + pad injection), a manifest, declarative boot data, and a zero-skill fixture — hours of skill-free work, then the Ladder's transferred trunk does the rest. Every mechanism above is exercised at rung 0; no rung introduces a mechanism that rung 0 has not already proven in miniature.
 
 ## Appendix B — notes to implementing agents
 
