@@ -31,3 +31,4 @@ binaries/
 
 # Claude Code local state
 .claude/
+artifacts/

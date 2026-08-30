@@ -358,6 +358,7 @@ class Sm64Device:
             audio=False,
             save_states=True,
             speed_control=True,
+            keyframe_interval_ms=self._keyframe_interval_ms,
             observation_fields=(
                 "frame_u8",
                 "frame_hi_u8",
@@ -377,6 +378,7 @@ class Sm64Fleet:
         repo_root: str | Path | None = None,
         instances: int = SM64_MAX_INSTANCES,
         speed_x: float = 4.0,
+        keyframe_interval_ms: int = 1_000,
         connect_timeout_seconds: float = 30.0,
         process_factory: _ProcessFactory | None = None,
         lease_factory: Callable[[], Any] = _native.new_batch_lease,
@@ -387,6 +389,12 @@ class Sm64Fleet:
             raise ValueError(
                 f"instances must be in [1, {SM64_MAX_INSTANCES}]"
             )
+        if (
+            isinstance(keyframe_interval_ms, bool)
+            or not isinstance(keyframe_interval_ms, int)
+            or keyframe_interval_ms <= 0
+        ):
+            raise ValueError("keyframe_interval_ms must be a positive integer")
         self.runtime_root = Path(runtime_root)
         self.repo_root = (
             Path(repo_root)
@@ -395,6 +403,7 @@ class Sm64Fleet:
         )
         self.instances = instances
         self._speed_x = _validate_speed(speed_x)
+        self._keyframe_interval_ms = keyframe_interval_ms
         self._lease_factory = lease_factory
         self._lease: Any | None = None
         self._executor: ThreadPoolExecutor | None = None
@@ -438,6 +447,7 @@ class Sm64Fleet:
                     self.runtime_root,
                     process_factory=self._process_factory,
                     speed_x=self._speed_x,
+                    keyframe_interval_ms=self._keyframe_interval_ms,
                 )
                 for instance_id in range(self.instances)
             )

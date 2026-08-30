@@ -229,6 +229,7 @@ def test_transport_encodes_only_pixels_and_preserves_server_metrics(
     body = json.loads(request.body)
     assert body["model"] == "gemma-4-26B-A4B-it-Q4_0.gguf"
     assert body["max_tokens"] == 64
+    assert body["temperature"] == 0
     assert body["reasoning_effort"] == "none"
     assert body["response_format"] == {"type": "json_object"}
     assert "schema keywords such as additionalProperties" in body["messages"][0][
@@ -276,12 +277,50 @@ def test_malformed_model_output_is_corrected_within_three_total_attempts() -> No
     messages_per_request = [
         len(json.loads(request.body)["messages"]) for request in http.requests
     ]
-    assert messages_per_request == [2, 4, 6]
+    assert messages_per_request == [2, 4, 4]
+    final_messages = json.loads(http.requests[-1].body)["messages"]
+    assert [message["role"] for message in final_messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert final_messages[2]["content"] == '{"answer":3}'
     assert all(
         json.loads(request.body)["reasoning_effort"] == "none"
         and json.loads(request.body)["response_format"] == {"type": "json_object"}
         for request in http.requests
     )
+
+
+def test_transport_bounds_retry_echo_without_discarding_both_ends() -> None:
+    malformed = "prefix-" + "x" * 8_000 + "-suffix"
+    http = FakeHttp(
+        [_chat_response(malformed), _chat_response('{"answer":"corrected"}')]
+    )
+    client = CultureClient(load_culture_model_spec(MODEL_CONFIG), http=http)
+
+    assert client.complete_model([], "Choose.", Answer).answer == "corrected"
+
+    retry_messages = json.loads(http.requests[1].body)["messages"]
+    echoed = retry_messages[2]["content"]
+    assert len(echoed) == 4_096
+    assert echoed.startswith("prefix-")
+    assert echoed.endswith("-suffix")
+    assert "truncated by culture transport" in echoed
+
+
+def test_transport_rejects_oversized_encoded_request_before_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    http = FakeHttp([])
+    client = CultureClient(load_culture_model_spec(MODEL_CONFIG), http=http)
+    monkeypatch.setattr("autodidact.culture.transport._MAX_REQUEST_BYTES", 1)
+
+    with pytest.raises(CultureInputError, match="encoded limit"):
+        client.complete_model([], "Choose.", Answer)
+
+    assert http.requests == []
 
 
 def test_layout_invalid_button_is_corrected_inside_the_transport_retry_window() -> None:
@@ -354,6 +393,57 @@ def test_network_and_server_failures_become_typed_unavailable_errors(
 
     assert caught.value.status_code == status_code
     assert len(http.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [
+        (
+            {
+                "error": {
+                    "code": 400,
+                    "message": "request (9000 tokens) exceeds context size (8192)",
+                    "type": "exceed_context_size_error",
+                }
+            },
+            "request (9000 tokens) exceeds context size (8192)",
+        ),
+        ({"detail": "Bad Request"}, "Bad Request"),
+    ],
+)
+def test_server_error_envelope_is_preserved_as_bounded_diagnostic(
+    body: dict[str, object],
+    detail: str,
+) -> None:
+    http = FakeHttp(
+        [HttpResponse(status_code=400, body=json.dumps(body).encode("utf-8"))]
+    )
+    client = CultureClient(load_culture_model_spec(MODEL_CONFIG), http=http)
+
+    with pytest.raises(CultureUnavailableError, match="HTTP 400") as caught:
+        client.complete_model([], "Choose.", Answer)
+
+    assert detail in str(caught.value)
+    assert caught.value.status_code == 400
+
+
+def test_server_error_diagnostic_cannot_grow_with_response_detail() -> None:
+    http = FakeHttp(
+        [
+            HttpResponse(
+                status_code=400,
+                body=json.dumps({"detail": "x" * 2_000}).encode("utf-8"),
+            )
+        ]
+    )
+    client = CultureClient(load_culture_model_spec(MODEL_CONFIG), http=http)
+
+    with pytest.raises(CultureUnavailableError) as caught:
+        client.complete_model([], "Choose.", Answer)
+
+    message = str(caught.value)
+    assert len(message) < 1_100
+    assert "truncated by culture transport" in message
 
 
 def test_protocol_failures_are_not_mislabeled_as_model_output() -> None:

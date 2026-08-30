@@ -1,8 +1,8 @@
 """Generate the self-owned SM64 HUD capability fixture from live pixels.
 
 The generator deliberately stays on the public culture/device boundary.  It
-boots a new native save through :class:`MenuPilot`, earns its non-zero HUD
-values through :class:`SeedPlayer`, branches only with public save states, and
+boots a new native save through the fixture-only closed-loop bootstrap, earns
+its non-zero HUD values through :class:`SeedPlayer`, branches only with public save states, and
 persists exact canonical ``Observation`` pixels.  It never reads emulator
 state, save data, telemetry, or an external image.
 """
@@ -19,25 +19,31 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 from typing import Annotated, Protocol, TypeVar
 from uuid import uuid4
 
 import numpy as np
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from autodidact.contracts import Action, EpisodeMeta, Observation
 from autodidact.device import DeviceError, GameDevice, ResetTier
 from autodidact.device.sm64 import SM64_NATIVE_HZ, Sm64Fleet
 
 from .config import CultureConfigurationError, CultureModelSpec
+from .fixture_tools.sm64_bootstrap import (
+    Sm64BootstrapError,
+    Sm64FixtureBootstrap,
+    load_sm64_boot_manifest,
+    vlm_ground_nav_to_waypoint,
+)
 from .macros import SM64_CONTROLLER
 from .pilot import PilotRunResult, StructuredCultureClient
 from .prompts import PromptName, render_prompt
 from .sm64 import (
     SM64_HUD_CROP_BOXES,
-    build_sm64_menu_pilot,
     build_sm64_seed_player,
     sm64_hud_evidence,
 )
@@ -62,11 +68,16 @@ _SCENE_CONFIRMATION_SAMPLES = 3
 _SCENE_CONFIRMATION_REQUIRED = 2
 _CAPTURE_COUNTS = (7, 7, 6)
 _CANONICAL_FRAME_SHAPES = frozenset({(90, 160, 3), (360, 640, 3)})
-_CAMERA_RIGHT = SM64_CONTROLLER.mask(("C_RIGHT",))
-_NEUTRAL = Action(stick=(0.0, 0.0), buttons=0, chunk_len=1)
-_PATH_JOIN_ACTION = Action(stick=(1.0, 1.0), buttons=0, chunk_len=45)
+_TEMPORAL_ANCHOR_SAMPLES = 2
+_CAPTURE_BRANCH_ATTEMPTS = 3
+_WAYPOINT_MAX_SIMULATED_MS = 45_000
+_WAYPOINT_MAX_DECISIONS = 45
 
 ResponseModelT = TypeVar("ResponseModelT", bound=BaseModel)
+
+
+def _progress(message: str) -> None:
+    print(f"[hud-fixture] {message}", file=sys.stderr, flush=True)
 
 
 class HudFixtureError(RuntimeError):
@@ -84,15 +95,38 @@ class HudReadout(BaseModel):
 
 
 class PlayableBobOmbScene(BaseModel):
-    """Independent terminal check for the Menu Pilot's untrusted stop request."""
+    """Independent terminal check for an untrusted bootstrap stop request."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
+    mario_visible: bool = Field(strict=True)
+    gameplay_hud_visible: bool = Field(strict=True)
+    recognizable_battlefield_view: bool = Field(strict=True)
+    bob_omb_landmark_visible: bool = Field(strict=True)
+    text_overlay_visible: bool = Field(strict=True)
+    castle_or_intro_pipe_visible: bool = Field(strict=True)
     in_bob_omb_battlefield: bool = Field(strict=True)
     visible_evidence: Annotated[
         str,
         StringConstraints(strip_whitespace=True, min_length=1),
     ]
+
+    @model_validator(mode="after")
+    def grounded_positive_terminal(self) -> "PlayableBobOmbScene":
+        grounded = (
+            self.mario_visible
+            and self.gameplay_hud_visible
+            and self.recognizable_battlefield_view
+            and self.bob_omb_landmark_visible
+            and not self.text_overlay_visible
+            and not self.castle_or_intro_pipe_visible
+        )
+        if self.in_bob_omb_battlefield and not grounded:
+            raise ValueError(
+                "a playable Bob-omb terminal requires Mario, HUD, recognizable "
+                "battlefield terrain, an actual landmark, no text, and no castle"
+            )
+        return self
 
 
 class StarResultScene(BaseModel):
@@ -101,6 +135,18 @@ class StarResultScene(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     star_acquisition_or_result_visible: bool = Field(strict=True)
+    visible_evidence: Annotated[
+        str,
+        StringConstraints(strip_whitespace=True, min_length=1),
+    ]
+
+
+class BlockingGameplayText(BaseModel):
+    """Pixel-only proof that a gameplay dialog must be dismissed."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    blocking_text_visible: bool = Field(strict=True)
     visible_evidence: Annotated[
         str,
         StringConstraints(strip_whitespace=True, min_length=1),
@@ -275,12 +321,15 @@ def _hud_matches(
 
 
 _PLAYABLE_SCENE_PROMPT = (
-    "Use only this current SM64 framebuffer. Report true only when Mario is "
-    "visibly alive and controllable inside the playable Bob-omb Battlefield "
-    "level with its gameplay HUD visible and no text overlay. Title screens, "
-    "letters, file select, castle grounds, lobby, painting room, mission "
-    "selection, course title cards, dialog, pause screens, and loading "
-    "transitions are false."
+    "Use only this current SM64 framebuffer. Judge each required feature "
+    "separately. recognizable_battlefield_view requires playable outdoor Course "
+    "1 terrain, not a title card or close-up. bob_omb_landmark_visible requires "
+    "an actual pink/black Bob-omb, Chain Chomp/post, wooden bridge or fence, "
+    "Goomba, cannon, or unmistakable gray summit; camera HUD icons are false. "
+    "Set in_bob_omb_battlefield true only when Mario, the gameplay HUD, that "
+    "terrain, and an actual landmark are all visible, with no text overlay and "
+    "no castle or intro pipe. Title, file select, castle grounds/lobby/room, "
+    "painting or mission screen, dialog, pause, and loading are false."
 )
 
 
@@ -295,14 +344,28 @@ def _scene_is_playable_bob(
                 [_owned_frame(observation)],
                 _PLAYABLE_SCENE_PROMPT,
                 PlayableBobOmbScene,
-                max_tokens=128,
+                max_tokens=256,
             )
         except CultureOutputError:
             result = PlayableBobOmbScene(
+                mario_visible=False,
+                gameplay_hud_visible=False,
+                recognizable_battlefield_view=False,
+                bob_omb_landmark_visible=False,
+                text_overlay_visible=False,
+                castle_or_intro_pipe_visible=False,
                 in_bob_omb_battlefield=False,
                 visible_evidence="structured verifier output was invalid",
             )
-        if result.in_bob_omb_battlefield:
+        if (
+            result.in_bob_omb_battlefield
+            and result.mario_visible
+            and result.gameplay_hud_visible
+            and result.recognizable_battlefield_view
+            and result.bob_omb_landmark_visible
+            and not result.text_overlay_visible
+            and not result.castle_or_intro_pipe_visible
+        ):
             matches += 1
         if matches >= _SCENE_CONFIRMATION_REQUIRED:
             return True
@@ -312,6 +375,78 @@ def _scene_is_playable_bob(
         ):
             return False
     return False
+
+
+_BLOCKING_GAMEPLAY_TEXT_PROMPT = (
+    "Use only this current SM64 framebuffer. Report blocking_text_visible true "
+    "only when a large readable dialog, tutorial, sign, or message box visibly "
+    "covers the gameplay view and prevents ordinary control. Ordinary HUD digits, "
+    "camera icons, a course title card, a mission-selection screen, and unobscured "
+    "gameplay are false. Describe the exact visible box or text in evidence."
+)
+
+
+def _blocking_gameplay_text_visible(
+    client: StructuredCultureClient,
+    observation: Observation,
+) -> bool:
+    positives = 0
+    negatives = 0
+    for _sample in range(_SCENE_CONFIRMATION_SAMPLES):
+        try:
+            result = client.complete_model(
+                [_owned_frame(observation)],
+                _BLOCKING_GAMEPLAY_TEXT_PROMPT,
+                BlockingGameplayText,
+                max_tokens=192,
+            )
+        except CultureOutputError:
+            continue
+        else:
+            if result.blocking_text_visible:
+                positives += 1
+            else:
+                negatives += 1
+        if positives >= _SCENE_CONFIRMATION_REQUIRED:
+            return True
+        if negatives >= _SCENE_CONFIRMATION_REQUIRED:
+            return False
+    raise HudFixtureError(
+        "blocking-text verifier did not return a valid pixel quorum"
+    )
+
+
+def _clear_blocking_gameplay_text(
+    client: StructuredCultureClient,
+    device: GameDevice,
+    observation: Observation,
+) -> tuple[Observation, bool]:
+    cleared = False
+    for page in range(1, 4):
+        if not _blocking_gameplay_text_visible(client, observation):
+            return observation, cleared
+        cleared = True
+        device.write(
+            Action(
+                stick=(0.0, 0.0),
+                buttons=SM64_CONTROLLER.buttons["A"],
+                chunk_len=1,
+            )
+        )
+        device.write(
+            Action(
+                stick=(0.0, 0.0),
+                buttons=0,
+                chunk_len=SM64_NATIVE_HZ // 2,
+            )
+        )
+        observation = device.read()
+        _progress(f"dismissed pixel-verified gameplay text page {page}")
+    if _blocking_gameplay_text_visible(client, observation):
+        raise HudFixtureError(
+            "pixel-verified gameplay text remained after three bounded dismissals"
+        )
+    return observation, cleared
 
 
 _STAR_RESULT_PROMPT = (
@@ -336,7 +471,7 @@ def _scene_is_star_result(
                 [_owned_frame(observation)],
                 _STAR_RESULT_PROMPT,
                 StarResultScene,
-                max_tokens=128,
+                max_tokens=192,
             )
         except CultureOutputError:
             matched = False
@@ -387,32 +522,100 @@ def _reach_playable_bob(
     expected_stars: int,
     limits: GenerationLimits,
 ) -> tuple[PilotRunResult, str]:
-    pilot = build_sm64_menu_pilot(client)
-    result = pilot.run(
+    bootstrap = Sm64FixtureBootstrap(client)
+    result = bootstrap.run(
         device,
         max_simulated_ms=limits.menu_max_simulated_ms,
         max_decisions=limits.menu_max_decisions,
     )
-    slot = device.save_state()
-    observation = _fresh_keyframe(device, slot)
     expected = {"star_count": expected_stars, "coin_count": 0}
-    if not _scene_is_playable_bob(client, observation):
+    if not result.declared_done:
         raise HudFixtureError(
-            "Menu Pilot stopped without a verified playable Bob-omb Battlefield "
-            f"frame (status={result.status.value}, target={result.last_target!r})"
+            "fixture bootstrap exhausted before a verified playable Bob-omb "
+            "Battlefield frame "
+            f"(status={result.status.value}, target={result.last_target!r})"
         )
-    if not _hud_matches(
-        client,
-        observation,
-        expected,
-        samples=_HUD_CONFIRMATION_SAMPLES,
-        required=_HUD_CONFIRMATION_REQUIRED,
-    ):
-        raise HudFixtureError(
-            "playable Bob-omb Battlefield frame did not show the controlled "
-            f"HUD values {expected}"
-        )
-    return result, slot
+
+    errors: list[str] = []
+    observation = device.read()
+    for attempt in range(1, limits.milestone_attempts + 1):
+        if observation.frame_hi_u8 is None:
+            observation = _advance_to_keyframe(device)
+        stable = True
+        for temporal_sample in range(_TEMPORAL_ANCHOR_SAMPLES):
+            observation, _cleared = _clear_blocking_gameplay_text(
+                client,
+                device,
+                observation,
+            )
+            scene_ok = _scene_is_playable_bob(client, observation)
+            hud_ok = _hud_matches(
+                client,
+                observation,
+                expected,
+                samples=_HUD_CONFIRMATION_SAMPLES,
+                required=_HUD_CONFIRMATION_REQUIRED,
+            )
+            if not (scene_ok and hud_ok):
+                stable = False
+                errors.append(
+                    f"attempt {attempt}, temporal sample {temporal_sample + 1}: "
+                    f"scene_ok={scene_ok}, hud_ok={hud_ok}"
+                )
+                break
+            if temporal_sample + 1 < _TEMPORAL_ANCHOR_SAMPLES:
+                observation = _advance_to_keyframe(device)
+
+        if stable:
+            candidate_slot = device.save_state()
+            restored = _fresh_keyframe(device, candidate_slot)
+            restored, _cleared = _clear_blocking_gameplay_text(
+                client,
+                device,
+                restored,
+            )
+            restored_scene_ok = _scene_is_playable_bob(client, restored)
+            restored_hud_ok = _hud_matches(
+                client,
+                restored,
+                expected,
+                samples=_HUD_CONFIRMATION_SAMPLES,
+                required=_HUD_CONFIRMATION_REQUIRED,
+            )
+            if restored_scene_ok and restored_hud_ok:
+                # Save the exact re-verified state. Capture branches begin from
+                # this checkpoint instead of the earlier marginal terminal.
+                return result, device.save_state()
+            errors.append(
+                f"attempt {attempt}, restored checkpoint: "
+                f"scene_ok={restored_scene_ok}, hud_ok={restored_hud_ok}"
+            )
+
+        try:
+            observation = vlm_ground_nav_to_waypoint(
+                client,
+                device,
+                waypoint=(
+                    "Mario is visibly controllable in Bob-omb Battlefield with "
+                    "the gameplay HUD unobscured, no text overlay, and an actual "
+                    "Bob-omb, Goomba, Chain Chomp/post, wooden bridge or fence, "
+                    "cannon, or unmistakable gray summit visible. Avoid every "
+                    "coin, enemy, Star, loading boundary, and exit so HUD counters "
+                    "remain unchanged."
+                ),
+                allowed_buttons=("C_LEFT", "C_RIGHT"),
+                max_simulated_ms=_WAYPOINT_MAX_SIMULATED_MS,
+                max_decisions=_WAYPOINT_MAX_DECISIONS,
+            )
+        except Sm64BootstrapError as error:
+            errors.append(f"attempt {attempt}, pixel repair: {error}")
+            observation = device.read()
+
+    detail = "; ".join(errors)
+    raise HudFixtureError(
+        "playable Bob-omb Battlefield did not remain scene/HUD-stable across "
+        f"time and save-state restore for {expected}: {detail}"
+    )
 
 
 def _action_duration_ms(actions: Sequence[Action]) -> int:
@@ -556,9 +759,9 @@ def _drive_seed_until_hud(
 
 _YELLOW_COIN_GOAL = (
     "In the current playable Bob-omb Battlefield, collect exactly one yellow "
-    "coin and no Power Star. A one-time setup action already moved Mario away "
-    "from the spawn mound and put the brown dirt path visibly ahead-left. Never "
-    "repeat the spawn-alignment diagonal. Follow the visible path only until "
+    "coin and no Power Star. A separate pixel-conditioned navigator has already "
+    "established a visible view of the brown dirt path and first small wooden "
+    "bridge; do not assume any hidden position. Follow the visible path only until "
     "just before the first small wooden "
     "bridge. Find one brown Goomba on or beside the path, jump on exactly that "
     "one Goomba with A, then walk into the one yellow coin it drops. Do not "
@@ -570,10 +773,10 @@ _YELLOW_COIN_GOAL = (
 
 _CHAIN_CHOMP_STAR_GOAL = (
     "In the current playable Bob-omb Battlefield, collect exactly the Power "
-    "Star Behind Chain Chomp's Gate. A one-time setup action already moved "
-    "Mario away from the spawn mound; the brown dirt path and first small "
-    "wooden bridge are visibly ahead-left. Never repeat the spawn-alignment "
-    "diagonal. Follow the visible path with short forward macros across the "
+    "Star Behind Chain Chomp's Gate. A separate pixel-conditioned navigator "
+    "has already established a visible view of the brown dirt path and first "
+    "small wooden bridge; do not assume any hidden position. Follow the visible "
+    "path with short forward macros across the "
     "first small wooden bridge, then "
     "immediately turn left into the grassy Chain "
     "Chomp clearing. Do not continue toward the wooden seesaw or moving "
@@ -586,7 +789,15 @@ _CHAIN_CHOMP_STAR_GOAL = (
     "A and Z in the same macro, and verify the post sinks after each impact. "
     "When the gate opens, collect the released Power Star. Declare done when "
     "pixels show the star-acquisition or result display with total star x1. Do "
-    "not choose the save option; Menu Pilot owns SAVE & CONTINUE and re-entry."
+    "not choose the save option; fixture bootstrap owns SAVE & CONTINUE and re-entry."
+)
+
+_PATH_ENTRY_WAYPOINT = (
+    "Mario is visibly controllable on safe open ground in Bob-omb Battlefield, "
+    "with the brown dirt path and the first small wooden bridge identifiable "
+    "ahead or ahead-left. Mario is not pressed against the spawn mound, a wall, "
+    "or a cliff. No coin, Star, enemy contact, cannon, text overlay, or loading "
+    "transition is visible."
 )
 
 
@@ -599,17 +810,22 @@ def _earn_anchor(
     expected: Mapping[str, int],
     require_playable_bob: bool,
     require_star_result: bool = False,
-    lead_in_actions: Sequence[Action] = (),
+    lead_in_waypoint: str | None = None,
     limits: GenerationLimits,
 ) -> str:
     errors: list[str] = []
     for attempt in range(1, limits.milestone_attempts + 1):
         _fresh_keyframe(device, origin_slot)
-        for action in lead_in_actions:
-            if not isinstance(action, Action):
-                raise TypeError("lead_in_actions must contain canonical Actions")
-            device.write(action)
         try:
+            if lead_in_waypoint is not None:
+                vlm_ground_nav_to_waypoint(
+                    client,
+                    device,
+                    waypoint=lead_in_waypoint,
+                    allowed_buttons=("A", "C_LEFT", "C_RIGHT"),
+                    max_simulated_ms=_WAYPOINT_MAX_SIMULATED_MS,
+                    max_decisions=_WAYPOINT_MAX_DECISIONS,
+                )
             _drive_seed_until_hud(
                 client,
                 device,
@@ -619,7 +835,7 @@ def _earn_anchor(
                 require_star_result=require_star_result,
                 limits=limits,
             )
-        except (HudFixtureError, CultureOutputError) as error:
+        except (HudFixtureError, Sm64BootstrapError, CultureOutputError) as error:
             errors.append(f"attempt {attempt}: {error}")
             continue
         return device.save_state()
@@ -639,69 +855,92 @@ def _capture_anchor(
 ) -> tuple[CapturedFrame, ...]:
     captures: list[CapturedFrame] = []
     for branch_index in range(anchor.case_count):
-        observation = _fresh_keyframe(device, anchor.slot)
-        for _ in range(branch_index):
-            device.write(
-                Action(
-                    stick=(0.0, 0.0),
-                    buttons=_CAMERA_RIGHT,
-                    chunk_len=2,
-                )
-            )
-            device.write(_NEUTRAL)
-
-        # One second after a restore guarantees the adapter's next periodic
-        # high-resolution keyframe without changing either HUD counter.
-        device.write(
-            Action(
-                stick=(0.0, 0.0),
-                buttons=0,
-                chunk_len=SM64_NATIVE_HZ + branch_index,
-            )
-        )
-        observation = device.read()
         expected = {
             "star_count": anchor.star_count,
             "coin_count": anchor.coin_count,
         }
-        pixels = _owned_frame(observation, require_high=True)
-        digest = hashlib.sha256(
-            f"{pixels.shape}".encode("ascii") + pixels.tobytes()
-        ).hexdigest()
-        duplicate_retries = 0
-        while digest in seen_pixel_digests and duplicate_retries < 5:
-            duplicate_retries += 1
+        accepted: tuple[Observation, np.ndarray, str] | None = None
+        branch_errors: list[str] = []
+        for attempt in range(1, _CAPTURE_BRANCH_ATTEMPTS + 1):
+            observation = _fresh_keyframe(device, anchor.slot)
+
+            # Produce a distinct native frame with only a short neutral idle.
+            # Saving and restoring the candidate forces a high-resolution frame
+            # one native tick later; there is no blind one-second drift and no
+            # camera mutation that can rotate the landmark out of view.
             device.write(
                 Action(
                     stick=(0.0, 0.0),
                     buttons=0,
-                    chunk_len=SM64_NATIVE_HZ + duplicate_retries,
+                    chunk_len=branch_index + attempt,
                 )
             )
-            observation = device.read()
+            candidate_slot = device.save_state()
+            observation = _fresh_keyframe(device, candidate_slot)
+
+            scene_ok = _scene_is_playable_bob(client, observation)
+            hud_ok = _hud_matches(
+                client,
+                observation,
+                expected,
+                samples=_HUD_CONFIRMATION_SAMPLES,
+                required=_HUD_CONFIRMATION_REQUIRED,
+            )
+            if not (scene_ok and hud_ok):
+                branch_errors.append(
+                    f"attempt {attempt}: scene_ok={scene_ok}, hud_ok={hud_ok}"
+                )
+                if attempt == _CAPTURE_BRANCH_ATTEMPTS - 1:
+                    try:
+                        observation = vlm_ground_nav_to_waypoint(
+                            client,
+                            device,
+                            waypoint=(
+                                "Mario is visibly controllable in Bob-omb "
+                                "Battlefield with an unobscured gameplay HUD, no "
+                                "text overlay, and an actual course landmark. "
+                                "Use camera controls or a cautious safe-ground "
+                                "step only; avoid coins, enemies, Stars, exits, "
+                                "and loading transitions."
+                            ),
+                            allowed_buttons=("C_LEFT", "C_RIGHT"),
+                            max_simulated_ms=_WAYPOINT_MAX_SIMULATED_MS,
+                            max_decisions=_WAYPOINT_MAX_DECISIONS,
+                        )
+                        repaired_slot = device.save_state()
+                        observation = _fresh_keyframe(device, repaired_slot)
+                        scene_ok = _scene_is_playable_bob(client, observation)
+                        hud_ok = _hud_matches(
+                            client,
+                            observation,
+                            expected,
+                            samples=_HUD_CONFIRMATION_SAMPLES,
+                            required=_HUD_CONFIRMATION_REQUIRED,
+                        )
+                    except Sm64BootstrapError as error:
+                        branch_errors.append(f"pixel repair: {error}")
+                    if not (scene_ok and hud_ok):
+                        continue
+                else:
+                    continue
+
             pixels = _owned_frame(observation, require_high=True)
             digest = hashlib.sha256(
                 f"{pixels.shape}".encode("ascii") + pixels.tobytes()
             ).hexdigest()
-        if digest in seen_pixel_digests:
+            if digest in seen_pixel_digests:
+                branch_errors.append(f"attempt {attempt}: duplicate pixel digest")
+                continue
+            accepted = (observation, pixels, digest)
+            break
+
+        if accepted is None:
+            detail = "; ".join(branch_errors)
             raise HudFixtureError(
-                f"could not obtain a distinct pixel frame for anchor {anchor.name!r}"
+                f"capture branch {branch_index} for {anchor.name!r} did not "
+                f"retain a distinct, visibly playable HUD {expected}: {detail}"
             )
-        if not _hud_matches(
-            client,
-            observation,
-            expected,
-            samples=_HUD_CONFIRMATION_SAMPLES,
-            required=_HUD_CONFIRMATION_REQUIRED,
-        ):
-            raise HudFixtureError(
-                f"captured branch for {anchor.name!r} did not retain HUD {expected}"
-            )
-        if branch_index == 0 and not _scene_is_playable_bob(client, observation):
-            raise HudFixtureError(
-                f"capture anchor {anchor.name!r} is not visibly playable "
-                "Bob-omb Battlefield"
-            )
+        observation, pixels, digest = accepted
         seen_pixel_digests.add(digest)
         captures.append(
             CapturedFrame(
@@ -722,6 +961,7 @@ def _capture_config_payload(
     limits: GenerationLimits,
     device_caps: Mapping[str, object],
 ) -> dict[str, object]:
+    loaded_bootstrap = load_sm64_boot_manifest()
     return {
         "schema_version": 1,
         "generator": "autodidact.culture.hud_fixture",
@@ -729,11 +969,24 @@ def _capture_config_payload(
         "source": FIXTURE_SOURCE,
         "pixels_only": True,
         "external_images": False,
+        "fixture_bootstrap": {
+            "schema_version": loaded_bootstrap.manifest.schema_version,
+            "game_id": loaded_bootstrap.manifest.game_id,
+            "game_revision": loaded_bootstrap.manifest.game_revision,
+            "manifest_sha256": loaded_bootstrap.sha256,
+            "closed_loop": True,
+            "segment_attempts": loaded_bootstrap.manifest.segment_attempts,
+            "fallback_max_decisions": (
+                loaded_bootstrap.manifest.fallback_max_decisions
+            ),
+            "fallback_max_hold_ms": loaded_bootstrap.manifest.fallback_max_hold_ms,
+        },
         "model": {
             "model_id": client.spec.model_id,
             "revision": client.spec.revision,
             "model_file": client.spec.model_file,
             "projector_file": client.spec.projector_file,
+            "temperature": 0,
         },
         "adapter": {
             "name": str(device_caps.get("adapter", "sm64")),
@@ -742,6 +995,9 @@ def _capture_config_payload(
             "save_states": bool(device_caps.get("save_states", False)),
             "frame_u8_shape": list(device_caps.get("frame_u8_shape", ())),
             "frame_hi_u8_shape": list(device_caps.get("frame_hi_u8_shape", ())),
+            "keyframe_interval_ms": int(
+                device_caps.get("keyframe_interval_ms", 1_000)
+            ),
         },
         "hud_evidence": {
             "full_frame_first": True,
@@ -861,6 +1117,10 @@ def generate_hud_fixture(
                 runtime_root,
                 instances=1,
                 speed_x=selected_speed,
+                # Waypoint checks must inspect each segment's own full-resolution
+                # pixels without forcing a save-state restore.  A restore advances
+                # one neutral native tick and would perturb the calibrated route.
+                keyframe_interval_ms=1,
             )
 
         fleet_factory = build_fleet
@@ -890,6 +1150,7 @@ def generate_hud_fixture(
                     expected_stars=0,
                     limits=limits,
                 )
+                _progress("verified temporally stable fresh Bob-omb anchor")
                 zero_anchor = HudAnchor("fresh_bob", 0, 0, zero_slot, _CAPTURE_COUNTS[0])
                 seen: set[str] = set()
                 captures = list(
@@ -900,7 +1161,9 @@ def generate_hud_fixture(
                         seen_pixel_digests=seen,
                     )
                 )
+                _progress("captured seven fresh Bob-omb HUD branches")
 
+                _progress("starting one-yellow-coin milestone")
                 yellow_coin_slot = _earn_anchor(
                     selected_client,
                     device,
@@ -908,7 +1171,7 @@ def generate_hud_fixture(
                     goal=_YELLOW_COIN_GOAL,
                     expected={"star_count": 0, "coin_count": 1},
                     require_playable_bob=True,
-                    lead_in_actions=(_PATH_JOIN_ACTION,),
+                    lead_in_waypoint=_PATH_ENTRY_WAYPOINT,
                     limits=limits,
                 )
                 yellow_coin_anchor = HudAnchor(
@@ -922,7 +1185,9 @@ def generate_hud_fixture(
                         seen_pixel_digests=seen,
                     )
                 )
+                _progress("captured seven one-yellow-coin HUD branches")
 
+                _progress("starting one-star milestone")
                 star_result_slot = _earn_anchor(
                     selected_client,
                     device,
@@ -931,10 +1196,10 @@ def generate_hud_fixture(
                     expected={"star_count": 1},
                     require_playable_bob=False,
                     require_star_result=True,
-                    lead_in_actions=(_PATH_JOIN_ACTION,),
+                    lead_in_waypoint=_PATH_ENTRY_WAYPOINT,
                     limits=limits,
                 )
-                # Restore the verified result branch before Menu Pilot handles
+                # Restore the verified result branch before fixture bootstrap handles
                 # the save dialog/castle/course-entry sequence.
                 _fresh_keyframe(device, star_result_slot)
                 _menu_result, one_star_slot = _reach_playable_bob(
@@ -943,6 +1208,7 @@ def generate_hud_fixture(
                     expected_stars=1,
                     limits=limits,
                 )
+                _progress("verified temporally stable one-star Bob-omb anchor")
                 one_star_anchor = HudAnchor(
                     "one_star_bob", 1, 0, one_star_slot, _CAPTURE_COUNTS[2]
                 )
@@ -954,6 +1220,7 @@ def generate_hud_fixture(
                         seen_pixel_digests=seen,
                     )
                 )
+                _progress("captured six one-star HUD branches")
 
                 config_bytes = _canonical_json_bytes(
                     _capture_config_payload(
@@ -988,8 +1255,8 @@ def _argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m autodidact.culture.hud_fixture",
         description=(
-            "Drive a fresh native SM64 save through the pixel-only Menu Pilot "
-            "and Seed Player, then emit the 20-frame live HUD manifest."
+            "Drive a fresh native SM64 save through the fixture-only, pixel-gated "
+            "bootstrap and Seed Player, then emit the 20-frame live HUD manifest."
         ),
     )
     parser.add_argument(
@@ -1040,6 +1307,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         CultureTransportError,
         DeviceError,
         HudFixtureError,
+        Sm64BootstrapError,
         OSError,
         TypeError,
         ValueError,
@@ -1054,6 +1322,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "BlockingGameplayText",
     "CapturedFrame",
     "FixtureCultureClient",
     "GenerationLimits",

@@ -34,6 +34,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "autodidact.contracts" = ["schemas/*.json"]
 "autodidact.culture" = [
+    "fixture_tools/*.json",
     "prompts/capability/*.txt",
     "prompts/generic/*.txt",
     "prompts/sm64/*.txt",

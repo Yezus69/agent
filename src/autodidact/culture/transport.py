@@ -29,7 +29,10 @@ from pydantic.errors import PydanticUserError
 from .config import CultureModelSpec, load_culture_model_spec
 
 DEFAULT_MAX_OUTPUT_TOKENS = 1_024
+_MAX_REQUEST_BYTES = 16 * 1024 * 1024
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_MAX_SERVER_ERROR_CHARS = 1_000
+_MAX_RETRY_RESPONSE_CHARS = 4_096
 _JSON_MEDIA_TYPE = "application/json"
 _PNG_MEDIA_TYPE = "image/png"
 
@@ -205,6 +208,57 @@ def _response_metrics(
     )
 
 
+def _bounded_text(value: str, *, max_chars: int) -> str:
+    if len(value) <= max_chars:
+        return value
+    marker = "\n...[truncated by culture transport]...\n"
+    remaining = max_chars - len(marker)
+    prefix_length = remaining // 2
+    suffix_length = remaining - prefix_length
+    return f"{value[:prefix_length]}{marker}{value[-suffix_length:]}"
+
+
+def _server_error_detail(body: bytes) -> str | None:
+    """Return a bounded diagnostic from a local server's error envelope."""
+
+    try:
+        payload = json.loads(body)
+    except (UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, Mapping):
+        return None
+    detail: object = payload.get("detail")
+    error = payload.get("error")
+    if isinstance(error, Mapping):
+        message = error.get("message")
+        if isinstance(message, str):
+            detail = message
+    elif isinstance(error, str):
+        detail = error
+    if not isinstance(detail, str) or not detail.strip():
+        return None
+    return _bounded_text(detail.strip(), max_chars=_MAX_SERVER_ERROR_CHARS)
+
+
+def _request_body(payload: Mapping[str, object]) -> bytes:
+    try:
+        body = json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise CultureInputError(
+            f"request cannot be encoded as JSON: {error}"
+        ) from error
+    if len(body) > _MAX_REQUEST_BYTES:
+        raise CultureInputError(
+            f"culture request exceeded the {_MAX_REQUEST_BYTES:,}-byte encoded limit"
+        )
+    return body
+
+
 def _png_bytes(image: ImageInput) -> bytes:
     if isinstance(image, np.ndarray):
         if image.dtype != np.uint8 or image.ndim != 3 or image.shape[2] != 3:
@@ -370,13 +424,14 @@ class CultureClient:
             "and type are constraints, never output keys.\n"
             f"{json.dumps(schema, sort_keys=True, separators=(',', ':'))}"
         )
-        messages: list[dict[str, object]] = [
+        base_messages: list[dict[str, object]] = [
             {"role": "system", "content": system_prompt},
             {
                 "role": "user",
                 "content": [{"type": "text", "text": prompt}, *image_parts],
             },
         ]
+        messages = base_messages
         metrics: list[CompletionMetrics] = []
         validation_errors: list[str] = []
 
@@ -385,22 +440,15 @@ class CultureClient:
                 "model": self._spec.model_file,
                 "messages": messages,
                 "max_tokens": token_limit,
+                # Fixture verification and controller proposals must be
+                # reproducible across identical cold-run pixels.
+                "temperature": 0,
                 # Thinking-capable llama.cpp templates otherwise spend the bounded
                 # budget in ``reasoning_content`` and leave ``content`` empty.
                 "reasoning_effort": "none",
                 "response_format": {"type": "json_object"},
             }
-            try:
-                body = json.dumps(
-                    request_payload,
-                    ensure_ascii=False,
-                    allow_nan=False,
-                    separators=(",", ":"),
-                ).encode("utf-8")
-            except (TypeError, ValueError) as error:
-                raise CultureInputError(
-                    f"request cannot be encoded as JSON: {error}"
-                ) from error
+            body = _request_body(request_payload)
             request = HttpRequest(
                 url=self._spec.chat_completions_url,
                 headers=MappingProxyType(
@@ -432,8 +480,10 @@ class CultureClient:
             if len(response.body) > _MAX_RESPONSE_BYTES:
                 raise CultureProtocolError("HTTP response exceeded the 16 MiB limit")
             if not 200 <= response.status_code < 300:
+                detail = _server_error_detail(response.body)
+                suffix = "" if detail is None else f": {detail}"
                 raise CultureUnavailableError(
-                    f"culture server returned HTTP {response.status_code}",
+                    f"culture server returned HTTP {response.status_code}{suffix}",
                     status_code=response.status_code,
                 )
             try:
@@ -455,19 +505,27 @@ class CultureClient:
                         validation_errors=tuple(validation_errors),
                         metrics=tuple(metrics),
                     ) from error
-                messages.extend(
-                    (
-                        {"role": "assistant", "content": content},
-                        {
-                            "role": "user",
-                            "content": (
-                                "The previous response did not match the required "
-                                "schema. Return only a corrected JSON object. "
-                                f"Validation error: {detail[:1_000]}"
-                            ),
-                        },
-                    )
-                )
+                # Keep one bounded correction turn. Retaining every malformed
+                # response makes multimodal retries grow until llama.cpp rejects
+                # them for exceeding its context window.
+                messages = [
+                    *base_messages,
+                    {
+                        "role": "assistant",
+                        "content": _bounded_text(
+                            content,
+                            max_chars=_MAX_RETRY_RESPONSE_CHARS,
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            "The previous response did not match the required "
+                            "schema. Return only a corrected JSON object. "
+                            f"Validation error: {detail[:1_000]}"
+                        ),
+                    },
+                ]
                 continue
             return ModelCompletion(value=value, metrics=tuple(metrics))
 

@@ -40,7 +40,6 @@ def test_prompt_enum_is_closed_and_every_asset_loads_as_nonempty_utf8() -> None:
         "checker_author",
         "namer",
         "hud_reading",
-        "sm64_menu_pilot",
         "sm64_seed_player",
     }
     for name in PromptName:
@@ -85,7 +84,7 @@ def test_rendering_requires_exact_explicit_string_variables(name: PromptName) ->
         prompt.render(**invalid)  # type: ignore[arg-type]
 
 
-def test_sm64_knowledge_is_confined_to_sm64_menu_and_seed_supplements() -> None:
+def test_sm64_knowledge_is_confined_to_the_seed_supplement() -> None:
     generic_names = {
         PromptName.MENU_PILOT,
         PromptName.SEED_PLAYER,
@@ -108,18 +107,13 @@ def test_sm64_knowledge_is_confined_to_sm64_menu_and_seed_supplements() -> None:
         text = load_prompt(name).text.casefold()
         assert not any(term in text for term in game_terms)
 
-    menu = load_prompt(PromptName.SM64_MENU_PILOT).text.casefold()
     seed = load_prompt(PromptName.SM64_SEED_PLAYER).text.casefold()
-    assert "super mario 64" in menu and "file select" in menu
     assert "super mario 64" in seed and "king bob-omb" in seed
-    assert (
-        load_prompt(PromptName.MENU_PILOT).text
-        in load_prompt(PromptName.SM64_MENU_PILOT).text
-    )
     assert (
         load_prompt(PromptName.SEED_PLAYER).text
         in load_prompt(PromptName.SM64_SEED_PLAYER).text
     )
+    assert not (REPO_ROOT / "src/autodidact/culture/prompts/sm64/menu_pilot.txt").exists()
 
 
 def test_menu_and_seed_prompts_require_the_exact_macro_command_fields() -> None:
@@ -135,7 +129,6 @@ def test_menu_and_seed_prompts_require_the_exact_macro_command_fields() -> None:
     for name in (
         PromptName.MENU_PILOT,
         PromptName.SEED_PLAYER,
-        PromptName.SM64_MENU_PILOT,
         PromptName.SM64_SEED_PLAYER,
     ):
         text = load_prompt(name).text
@@ -177,6 +170,7 @@ def test_pyproject_packages_every_prompt_asset_directory() -> None:
         project = tomllib.load(handle)
     package_data = project["tool"]["setuptools"]["package-data"]
     assert package_data["autodidact.culture"] == [
+        "fixture_tools/*.json",
         "prompts/capability/*.txt",
         "prompts/generic/*.txt",
         "prompts/sm64/*.txt",

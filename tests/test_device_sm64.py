@@ -225,6 +225,7 @@ def test_twelve_instance_fleet_batches_independent_devices(tmp_path: Path) -> No
         tmp_path,
         repo_root=tmp_path,
         instances=instances,
+        keyframe_interval_ms=1,
         process_factory=factory,
         lease_factory=_FakeLease,
     ).start()
@@ -233,6 +234,7 @@ def test_twelve_instance_fleet_batches_independent_devices(tmp_path: Path) -> No
         assert len(observations) == instances
         assert len(fleet.devices) == instances
         assert all(isinstance(item, Observation) for item in observations)
+        assert all(item.frame_hi_u8 is not None for item in observations)
         slots = fleet.save_states()
         assert len(slots) == instances
         restored = fleet.restore_states(slots)

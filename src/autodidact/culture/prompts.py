@@ -34,7 +34,6 @@ class PromptName(str, Enum):
     CHECKER_AUTHOR = "checker_author"
     NAMER = "namer"
     HUD_READING = "hud_reading"
-    SM64_MENU_PILOT = "sm64_menu_pilot"
     SM64_SEED_PLAYER = "sm64_seed_player"
 
 
@@ -88,13 +87,6 @@ _PROMPT_SPECS: Final = MappingProxyType(
         PromptName.HUD_READING: _PromptSpec(
             assets=(("prompts", "capability", "hud_reading.txt"),),
             variable_names=("requested_fields", "frame_context"),
-        ),
-        PromptName.SM64_MENU_PILOT: _PromptSpec(
-            assets=(
-                ("prompts", "generic", "menu_pilot.txt"),
-                ("prompts", "sm64", "menu_pilot.txt"),
-            ),
-            variable_names=_MENU_VARIABLES,
         ),
         PromptName.SM64_SEED_PLAYER: _PromptSpec(
             assets=(
