@@ -170,7 +170,6 @@ def test_pyproject_packages_every_prompt_asset_directory() -> None:
         project = tomllib.load(handle)
     package_data = project["tool"]["setuptools"]["package-data"]
     assert package_data["autodidact.culture"] == [
-        "fixture_tools/*.json",
         "prompts/capability/*.txt",
         "prompts/generic/*.txt",
         "prompts/sm64/*.txt",

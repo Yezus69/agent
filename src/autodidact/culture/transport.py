@@ -322,6 +322,17 @@ def _positive_token_limit(value: object) -> int:
     return value
 
 
+def _positive_time_budget(value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0.0
+    ):
+        raise CultureInputError("time_budget_seconds must be finite and positive")
+    return float(value)
+
+
 def _content_from_response(payload: object) -> tuple[str, Mapping[str, object]]:
     if not isinstance(payload, Mapping):
         raise CultureProtocolError("chat-completions response must be a JSON object")
@@ -384,6 +395,25 @@ class CultureClient:
             max_tokens=max_tokens,
         ).value
 
+    def complete_model_with_budget(
+        self,
+        images: Sequence[ImageInput],
+        prompt: str,
+        response_model: type[ResponseModelT],
+        *,
+        time_budget_seconds: float,
+        max_tokens: int | None = None,
+    ) -> ResponseModelT:
+        """Return one model while bounding all HTTP retries by one time budget."""
+
+        return self.complete_model_with_metrics(
+            images,
+            prompt,
+            response_model,
+            max_tokens=max_tokens,
+            time_budget_seconds=time_budget_seconds,
+        ).value
+
     def complete_model_with_metrics(
         self,
         images: Sequence[ImageInput],
@@ -391,6 +421,7 @@ class CultureClient:
         response_model: type[ResponseModelT],
         *,
         max_tokens: int | None = None,
+        time_budget_seconds: float | None = None,
     ) -> ModelCompletion[ResponseModelT]:
         """Return validated output and immutable per-attempt response metrics."""
 
@@ -405,6 +436,12 @@ class CultureClient:
             if max_tokens is None
             else _positive_token_limit(max_tokens)
         )
+        time_budget = (
+            None
+            if time_budget_seconds is None
+            else _positive_time_budget(time_budget_seconds)
+        )
+        budget_started = _clock_read(self._clock) if time_budget is not None else None
         image_values = _image_tuple(images)
         image_parts = [
             {"type": "image_url", "image_url": {"url": _image_data_url(image)}}
@@ -449,13 +486,24 @@ class CultureClient:
                 "response_format": {"type": "json_object"},
             }
             body = _request_body(request_payload)
+            request_timeout = self._spec.request_timeout_seconds
+            if time_budget is not None and budget_started is not None:
+                before_request = _clock_read(self._clock)
+                if before_request < budget_started:
+                    raise CultureProtocolError("culture transport clock moved backwards")
+                remaining = time_budget - (before_request - budget_started)
+                if remaining <= 0.0:
+                    raise CultureUnavailableError(
+                        "culture model call exhausted its time budget"
+                    )
+                request_timeout = min(request_timeout, remaining)
             request = HttpRequest(
                 url=self._spec.chat_completions_url,
                 headers=MappingProxyType(
                     {"Content-Type": _JSON_MEDIA_TYPE, "Accept": _JSON_MEDIA_TYPE}
                 ),
                 body=body,
-                timeout_seconds=self._spec.request_timeout_seconds,
+                timeout_seconds=request_timeout,
             )
             started = _clock_read(self._clock)
             try:
@@ -469,6 +517,14 @@ class CultureClient:
             finished = _clock_read(self._clock)
             if finished < started:
                 raise CultureProtocolError("culture transport clock moved backwards")
+            if (
+                time_budget is not None
+                and budget_started is not None
+                and finished - budget_started > time_budget
+            ):
+                raise CultureUnavailableError(
+                    "culture model call exceeded its time budget"
+                )
             if not isinstance(response, HttpResponse):
                 raise CultureProtocolError("HTTP sender must return HttpResponse")
             if isinstance(response.status_code, bool) or not isinstance(
@@ -527,6 +583,16 @@ class CultureClient:
                     },
                 ]
                 continue
+            if time_budget is not None and budget_started is not None:
+                completed = _clock_read(self._clock)
+                if completed < budget_started:
+                    raise CultureProtocolError(
+                        "culture transport clock moved backwards"
+                    )
+                if completed - budget_started > time_budget:
+                    raise CultureUnavailableError(
+                        "culture model call exceeded its time budget"
+                    )
             return ModelCompletion(value=value, metrics=tuple(metrics))
 
         raise AssertionError("validated max_attempts made the retry loop unreachable")

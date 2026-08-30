@@ -26,8 +26,9 @@ from .prompts import PromptName, render_prompt
 
 
 SM64_MENU_OBJECTIVE = (
-    "From a fresh boot, select a visible save file, enter the castle, and reach "
-    "a visually confirmed playable Bob-omb Battlefield scene."
+    "From a fresh boot, operate menus only: reach file select, choose a visible "
+    "save file, and stop at the first visibly controllable post-menu game scene. "
+    "Do not navigate once gameplay begins."
 )
 _VISUAL_CONTEXT = (
     "Attached images are recent canonical framebuffer observations in oldest-to-"
@@ -44,12 +45,13 @@ _HUD_HORIZONTAL_BOUNDS = {
 }
 _MENU_TERMINAL_PROMPT = (
     "Using only this current SM64 framebuffer, decide whether the boot objective "
-    "is visibly complete. Set objective_satisfied true only when Mario is visibly "
-    "alive and controllable in Bob-omb Battlefield, the gameplay HUD is visible, "
-    "a recognizable level landmark is visible, and no menu, dialog, title card, "
-    "loading transition, castle exterior, castle room, or intro pipe is visible. "
-    "Report only evidence present in this frame. You are not given the acting "
-    "model's stop decision."
+    "is visibly complete. Set objective_satisfied true only when file selection "
+    "has finished and Mario is visibly alive and controllable in the first "
+    "post-menu game scene, with the gameplay HUD and recognizable world geometry "
+    "visible. Castle grounds are a positive terminal. Title, file select, dialog, "
+    "letter, cinematic, pause, loading, and any other overlay are false. Never "
+    "require entering the castle or a course. Report only evidence present in this "
+    "frame; you are not given the acting model's stop decision."
 )
 
 

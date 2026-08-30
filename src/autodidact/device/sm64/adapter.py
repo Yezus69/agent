@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 import math
+import os
 from pathlib import Path
+import stat
 from threading import RLock
 import time
 from typing import Any, Mapping
@@ -30,6 +32,9 @@ SM64_NATIVE_HZ = 30
 SM64_MAX_INSTANCES = 12
 SM64_FRAMEBUFFER_SHAPE = (360, 640, 3)
 SM64_ACT_SHAPE = (90, 160, 3)
+# A normal native state is under 8 MiB. Keep ample headroom while bounding
+# untrusted durable artifacts before they can become a large allocation.
+_MAX_ANCHOR_BYTES = 256 * 1024 * 1024
 _NEUTRAL = Action(stick=(0.0, 0.0), buttons=0, chunk_len=1)
 
 _ProcessFactory = Callable[[int, int, Path], _native.NativeProcess]
@@ -62,6 +67,90 @@ def _act_frame(frame_hi: np.ndarray) -> np.ndarray:
     cells = frame_hi.reshape(90, 4, 160, 4, 3)
     downsampled = cells.astype(np.uint16).sum(axis=(1, 3)) // 16
     return _owned_read_only(downsampled.astype(np.uint8, copy=False))
+
+
+def _anchor_path(value: str | os.PathLike[str]) -> Path:
+    try:
+        raw_path = os.fspath(value)
+    except TypeError as error:
+        raise TypeError("anchor path must be a string or path-like object") from error
+    if not isinstance(raw_path, str):
+        raise TypeError("anchor path must resolve to text, not bytes")
+    if not raw_path:
+        raise ValueError("anchor path cannot be empty")
+    if "\x00" in raw_path:
+        raise ValueError("anchor path cannot contain a null byte")
+    path = Path(raw_path)
+    if not path.name or path.name in {".", ".."}:
+        raise ValueError("anchor path must name a file")
+    return path
+
+
+def _fsync_directory(path: Path) -> None:
+    if os.name == "nt":
+        return
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _validate_anchor_destination(path: Path) -> None:
+    parent = path.parent
+    if not parent.exists():
+        raise FileNotFoundError(f"anchor parent directory does not exist: {parent}")
+    if not parent.is_dir():
+        raise NotADirectoryError(f"anchor parent is not a directory: {parent}")
+    if os.path.lexists(path):
+        raise FileExistsError(f"refusing to overwrite anchor state: {path}")
+
+
+def _write_anchor(path: Path, payload: bytes) -> None:
+    _validate_anchor_destination(path)
+    parent = path.parent
+    temporary = parent / f".{path.name}.{uuid4().hex}.partial"
+    try:
+        with temporary.open("xb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        # A hard-link publication is atomic and fails if another writer wins
+        # the destination name. The temporary lives in the same directory, so
+        # it cannot cross a filesystem boundary.
+        os.link(temporary, path)
+        _fsync_directory(parent)
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+    _fsync_directory(parent)
+
+
+def _read_anchor(path: Path) -> bytes:
+    metadata = path.stat()
+    if not stat.S_ISREG(metadata.st_mode):
+        raise ValueError(f"anchor path is not a regular file: {path}")
+    if metadata.st_size == 0:
+        raise ValueError(f"anchor state is empty: {path}")
+    if metadata.st_size > _MAX_ANCHOR_BYTES:
+        raise ValueError(
+            f"anchor state exceeds {_MAX_ANCHOR_BYTES} bytes: {path}"
+        )
+
+    with path.open("rb") as stream:
+        current = os.fstat(stream.fileno())
+        if not stat.S_ISREG(current.st_mode):
+            raise ValueError(f"anchor path is not a regular file: {path}")
+        payload = stream.read(_MAX_ANCHOR_BYTES + 1)
+    if not payload:
+        raise ValueError(f"anchor state is empty: {path}")
+    if len(payload) > _MAX_ANCHOR_BYTES:
+        raise ValueError(
+            f"anchor state exceeds {_MAX_ANCHOR_BYTES} bytes: {path}"
+        )
+    return payload
 
 
 class Sm64Device:
@@ -321,12 +410,7 @@ class Sm64Device:
             if payload is None:
                 raise DeviceNotStartedError("SM64 reset baseline is unavailable")
             try:
-                receipt = process.load_blob(payload)
-                if not isinstance(receipt, dict) or receipt.get("type") != "obs":
-                    raise RuntimeError("native LOADB returned an invalid receipt")
-                self._last_tick = None
-                self._last_keyframe_ms = None
-                self._advance(_NEUTRAL, force_keyframe=True, pace=False)
+                self._load_state(process, payload)
             except Exception as error:
                 self._recover_and_abort(error)
 
@@ -337,15 +421,66 @@ class Sm64Device:
     def save_state(self) -> str:
         with self._lock:
             process = self._require_process()
+            payload = self._capture_state(process)
+            return self._cache_state(payload)
+
+    def save_anchor(self, destination: str | os.PathLike[str]) -> str:
+        """Persist the current native state without exposing its byte payload.
+
+        Publication is an atomic, create-only operation. The returned opaque
+        identifier is also immediately usable with ``reset(ResetTier.A, slot)``.
+        """
+
+        path = _anchor_path(destination)
+        _validate_anchor_destination(path)
+        with self._lock:
+            process = self._require_process()
+            payload = self._capture_state(process)
+            if len(payload) > _MAX_ANCHOR_BYTES:
+                raise ValueError(
+                    f"native anchor state exceeds {_MAX_ANCHOR_BYTES} bytes"
+                )
+            _write_anchor(path, payload)
+            return self._cache_state(payload)
+
+    def restore_anchor(self, source: str | os.PathLike[str]) -> str:
+        """Restore an opaque durable state and return its cached Tier-A slot."""
+
+        path = _anchor_path(source)
+        with self._lock:
+            process = self._require_process()
+            payload = _read_anchor(path)
             try:
-                payload = process.save_blob()
+                self._load_state(process, payload)
             except Exception as error:
                 self._recover_and_abort(error)
-            if not isinstance(payload, bytes) or not payload:
-                raise RuntimeError("native SAVEB returned an empty payload")
-            slot = f"sm64-{self.instance_id:02d}-{uuid4().hex}"
-            self._save_states[slot] = payload
-            return slot
+            return self._cache_state(payload)
+
+    def _capture_state(self, process: _native.NativeProcess) -> bytes:
+        try:
+            payload = process.save_blob()
+        except Exception as error:
+            self._recover_and_abort(error)
+        if not isinstance(payload, bytes) or not payload:
+            raise RuntimeError("native SAVEB returned an empty payload")
+        return payload
+
+    def _load_state(
+        self,
+        process: _native.NativeProcess,
+        payload: bytes,
+    ) -> None:
+        receipt = process.load_blob(payload)
+        if not isinstance(receipt, dict) or receipt.get("type") != "obs":
+            raise RuntimeError("native LOADB returned an invalid receipt")
+        self._last_tick = None
+        self._last_keyframe_ms = None
+        self._advance(_NEUTRAL, force_keyframe=True, pace=False)
+
+    def _cache_state(self, payload: bytes) -> str:
+        slot = f"sm64-{self.instance_id:02d}-{uuid4().hex}"
+        self._save_states[slot] = payload
+        return slot
 
     def caps(self) -> Mapping[str, object]:
         return immutable_manifest(

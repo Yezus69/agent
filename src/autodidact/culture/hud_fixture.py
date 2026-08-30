@@ -1,15 +1,15 @@
-"""Generate the self-owned SM64 HUD capability fixture from live pixels.
+"""Build and validate the zero-skill SM64 HUD capability fixture.
 
-The generator deliberately stays on the public culture/device boundary.  It
-boots a new native save through the fixture-only closed-loop bootstrap, earns
-its non-zero HUD values through :class:`SeedPlayer`, branches only with public save states, and
-persists exact canonical ``Observation`` pixels.  It never reads emulator
-state, save data, telemetry, or an external image.
+The required path has no gameplay pilot and no route.  A fresh native process is
+used only to reach file select through menus.  Gameplay frames are restored from
+one previously verified fresh-course-entry anchor.  Differential examples come
+from bounded, random pad babble and carry both endpoints of the same segment.
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -18,10 +18,11 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import shutil
-import sys
 import tempfile
-from typing import Annotated, Protocol, TypeVar
+import time
+from typing import Annotated, Literal, Protocol, TypeVar
 from uuid import uuid4
 
 import numpy as np
@@ -29,202 +30,582 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from autodidact.contracts import Action, EpisodeMeta, Observation
-from autodidact.device import DeviceError, GameDevice, ResetTier
+from autodidact.device import DeviceError
 from autodidact.device.sm64 import SM64_NATIVE_HZ, Sm64Fleet
 
 from .config import CultureConfigurationError, CultureModelSpec
-from .fixture_tools.sm64_bootstrap import (
-    Sm64BootstrapError,
-    Sm64FixtureBootstrap,
-    load_sm64_boot_manifest,
-    vlm_ground_nav_to_waypoint,
+from .hud_ocr import (
+    SM64_HUD_OCR_IDENTITY,
+    HudOcrAssetError,
+    HudReadout as DeterministicHudReadout,
+    Sm64HudOcr,
 )
-from .macros import SM64_CONTROLLER
-from .pilot import PilotRunResult, StructuredCultureClient
+from .macros import MacroCompiler, SM64_CONTROLLER
+from .pilot import MenuPilot, StructuredCultureClient
 from .prompts import PromptName, render_prompt
-from .sm64 import (
-    SM64_HUD_CROP_BOXES,
-    build_sm64_seed_player,
-    sm64_hud_evidence,
+from .scene_anchor import (
+    DurableAnchorDevice,
+    LoadedSceneAnchor,
+    SceneAnchorError,
+    load_scene_anchor,
 )
-from .transport import CultureClient, CultureOutputError, CultureTransportError
+from .scene_gate import InCourseScene, verify_in_course_scene
+from .sm64 import sm64_hud_evidence, sm64_macro_contract
+from .transport import (
+    CultureClient,
+    CultureOutputError,
+    CultureTransportError,
+    ImageInput,
+)
 
 
 ARTIFACT_DIR_ENV = "AUTODIDACT_CULTURE_ARTIFACT_DIR"
+ANCHOR_ENV = "AUTODIDACT_SM64_SCENE_ANCHOR"
 MANIFEST_NAME = "manifest.json"
 CAPTURE_CONFIG_NAME = "capture-config.json"
 FRAME_DIRECTORY = "frames"
-FIXTURE_SOURCE = "self_generated_runtime"
+FIXTURE_SOURCE = "self_generated_zero_skill_runtime"
+FIXTURE_SCHEMA_VERSION = 2
 FIXTURE_CASES = 20
+FILE_SELECT_CASES = 4
+COURSE_ENTRY_CASES = 4
+BABBLE_PAIRS = 6
+DEFAULT_MAX_WALL_SECONDS = 600
 DEFAULT_MENU_MAX_SIMULATED_MS = 180_000
 DEFAULT_MENU_MAX_DECISIONS = 360
-DEFAULT_SEED_MAX_SIMULATED_MS = 900_000
-DEFAULT_SEED_MAX_DECISIONS = 900
-DEFAULT_MILESTONE_ATTEMPTS = 3
+DEFAULT_FRAME_ATTEMPTS = 3
+DEFAULT_PAIR_ATTEMPTS = 3
 DEFAULT_SPEED_X = 1.0
-_HUD_CONFIRMATION_SAMPLES = 3
-_HUD_CONFIRMATION_REQUIRED = 2
-_SCENE_CONFIRMATION_SAMPLES = 3
-_SCENE_CONFIRMATION_REQUIRED = 2
-_CAPTURE_COUNTS = (7, 7, 6)
-_CANONICAL_FRAME_SHAPES = frozenset({(90, 160, 3), (360, 640, 3)})
-_TEMPORAL_ANCHOR_SAMPLES = 2
-_CAPTURE_BRANCH_ATTEMPTS = 3
-_WAYPOINT_MAX_SIMULATED_MS = 45_000
-_WAYPOINT_MAX_DECISIONS = 45
+DEFAULT_BABBLE_SEED = 0x04C
+AUDIT_SAMPLES = 3
+AUDIT_REQUIRED = 2
+VISUAL_GATE_SAMPLES = 3
+VISUAL_GATE_REQUIRED = 2
+OCR_IDENTITY = SM64_HUD_OCR_IDENTITY
+_CANONICAL_HIGH_SHAPE = (360, 640, 3)
+_SHA256_LENGTH = 64
 
+HudContext = Literal["file_select", "course_entry", "babble"]
+HudField = Literal["star_count", "coin_count"]
+SegmentOrder = Literal["before", "after"]
+NonBlank = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=512),
+]
 ResponseModelT = TypeVar("ResponseModelT", bound=BaseModel)
 
 
-def _progress(message: str) -> None:
-    print(f"[hud-fixture] {message}", file=sys.stderr, flush=True)
-
-
 class HudFixtureError(RuntimeError):
-    """The live run could not establish or publish a truthful fixture."""
+    """A fixture could not be generated or validated truthfully."""
 
 
-class HudReadout(BaseModel):
-    """Pixel-only HUD reading used to verify a controlled milestone."""
+class HudReadings(BaseModel):
+    """The two supported counters; ``None`` means the field was not requested."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    star_count: int | None = Field(default=None, ge=0, le=120)
+    coin_count: int | None = Field(default=None, ge=0, le=999)
+
+    @model_validator(mode="after")
+    def at_least_one_field(self) -> "HudReadings":
+        if self.star_count is None and self.coin_count is None:
+            raise ValueError("at least one HUD reading is required")
+        return self
+
+
+class HudAuditReply(BaseModel):
+    """One untrusted structured reading returned by the culture model."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
     readings: dict[str, int | None]
-    evidence: list[str]
-    uncertain: list[str]
+    evidence: list[NonBlank] = Field(min_length=1, max_length=8)
+    uncertain: list[NonBlank] = Field(max_length=2)
 
 
-class PlayableBobOmbScene(BaseModel):
-    """Independent terminal check for an untrusted bootstrap stop request."""
+class HudAuditSample(BaseModel):
+    """One accounted-for sample, including malformed or unusable responses."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    mario_visible: bool = Field(strict=True)
-    gameplay_hud_visible: bool = Field(strict=True)
-    recognizable_battlefield_view: bool = Field(strict=True)
-    bob_omb_landmark_visible: bool = Field(strict=True)
-    text_overlay_visible: bool = Field(strict=True)
-    castle_or_intro_pipe_visible: bool = Field(strict=True)
-    in_bob_omb_battlefield: bool = Field(strict=True)
-    visible_evidence: Annotated[
-        str,
-        StringConstraints(strip_whitespace=True, min_length=1),
-    ]
+    valid: bool = Field(strict=True)
+    readings: HudReadings | None
+    evidence: tuple[NonBlank, ...]
+    uncertain: tuple[NonBlank, ...]
 
     @model_validator(mode="after")
-    def grounded_positive_terminal(self) -> "PlayableBobOmbScene":
-        grounded = (
-            self.mario_visible
-            and self.gameplay_hud_visible
-            and self.recognizable_battlefield_view
-            and self.bob_omb_landmark_visible
-            and not self.text_overlay_visible
-            and not self.castle_or_intro_pipe_visible
-        )
-        if self.in_bob_omb_battlefield and not grounded:
-            raise ValueError(
-                "a playable Bob-omb terminal requires Mario, HUD, recognizable "
-                "battlefield terrain, an actual landmark, no text, and no castle"
-            )
+    def valid_samples_have_readings(self) -> "HudAuditSample":
+        if self.valid != (self.readings is not None):
+            raise ValueError("valid must agree with the presence of readings")
         return self
 
 
-class StarResultScene(BaseModel):
-    """Pixel-only proof that a Power Star was actually collected."""
+class HudAuditEvidence(BaseModel):
+    """A fail-closed sample quorum from the pinned culture model."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    star_acquisition_or_result_visible: bool = Field(strict=True)
-    visible_evidence: Annotated[
-        str,
-        StringConstraints(strip_whitespace=True, min_length=1),
-    ]
+    authority: NonBlank
+    requested_fields: tuple[HudField, ...]
+    required: int = Field(strict=True)
+    samples: tuple[HudAuditSample, ...]
+    consensus: HudReadings
+
+    @model_validator(mode="after")
+    def consensus_has_recorded_quorum(self) -> "HudAuditEvidence":
+        if len(self.samples) != AUDIT_SAMPLES or self.required != AUDIT_REQUIRED:
+            raise ValueError("HUD audit evidence must be a 2-of-3 sample quorum")
+        if not self.requested_fields or len(set(self.requested_fields)) != len(
+            self.requested_fields
+        ):
+            raise ValueError("requested_fields must be unique and non-empty")
+        for field in ("star_count", "coin_count"):
+            value = getattr(self.consensus, field)
+            if field in self.requested_fields:
+                if value is None:
+                    raise ValueError(f"consensus is missing requested field {field}")
+                votes = sum(
+                    sample.valid
+                    and sample.readings is not None
+                    and getattr(sample.readings, field) == value
+                    for sample in self.samples
+                )
+                if votes < self.required:
+                    raise ValueError(f"consensus for {field} lacks a quorum")
+            elif value is not None:
+                raise ValueError(f"unrequested field {field} must be null")
+        return self
 
 
-class BlockingGameplayText(BaseModel):
-    """Pixel-only proof that a gameplay dialog must be dismissed."""
+class FileSelectScene(BaseModel):
+    """Pixel-only proof that an interactive fresh file is visible."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    blocking_text_visible: bool = Field(strict=True)
-    visible_evidence: Annotated[
-        str,
-        StringConstraints(strip_whitespace=True, min_length=1),
-    ]
+    select_file_text_visible: bool = Field(strict=True)
+    file_panels_visible: bool = Field(strict=True)
+    fresh_file_visible: bool = Field(strict=True)
+    interactive_cursor_visible: bool = Field(strict=True)
+    gameplay_hud_visible: bool = Field(strict=True)
+    file_select: bool = Field(strict=True)
+    visible_evidence: NonBlank
+
+    @model_validator(mode="after")
+    def grounded_positive(self) -> "FileSelectScene":
+        grounded = (
+            self.select_file_text_visible
+            and self.file_panels_visible
+            and self.fresh_file_visible
+            and self.interactive_cursor_visible
+            and not self.gameplay_hud_visible
+        )
+        if self.file_select and not grounded:
+            raise ValueError("file_select requires the complete fresh-file UI")
+        return self
+
+
+class FileSelectGateEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    kind: Literal["fresh_file_select"]
+    accepted: bool = Field(strict=True)
+    samples_planned: int = Field(gt=0, strict=True)
+    samples_run: int = Field(gt=0, strict=True)
+    required: int = Field(gt=0, strict=True)
+    invalid_samples: int = Field(ge=0, strict=True)
+    votes: tuple[FileSelectScene, ...]
+
+    @model_validator(mode="after")
+    def recorded_quorum(self) -> "FileSelectGateEvidence":
+        if (
+            self.samples_planned != VISUAL_GATE_SAMPLES
+            or self.required != VISUAL_GATE_REQUIRED
+            or self.samples_run > self.samples_planned
+        ):
+            raise ValueError("file-select gate has invalid sample bounds")
+        if len(self.votes) + self.invalid_samples != self.samples_run:
+            raise ValueError("file-select gate must account for every run sample")
+        positives = sum(vote.file_select for vote in self.votes)
+        if self.accepted != (positives >= self.required):
+            raise ValueError("file-select gate accepted flag does not match its votes")
+        return self
+
+
+class InCourseGateEvidence(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    kind: Literal["in_course"]
+    accepted: bool = Field(strict=True)
+    samples: int = Field(gt=0, strict=True)
+    required: int = Field(gt=0, strict=True)
+    invalid_samples: int = Field(ge=0, strict=True)
+    votes: tuple[InCourseScene, ...]
+
+    @model_validator(mode="after")
+    def recorded_quorum(self) -> "InCourseGateEvidence":
+        if (
+            self.samples != VISUAL_GATE_SAMPLES
+            or self.required != VISUAL_GATE_REQUIRED
+        ):
+            raise ValueError("in-course gate evidence must be a 2-of-3 quorum")
+        if len(self.votes) + self.invalid_samples != self.samples:
+            raise ValueError("in-course gate must account for every sample")
+        positives = sum(vote.in_course for vote in self.votes)
+        if self.accepted != (positives >= self.required):
+            raise ValueError("in-course gate accepted flag does not match its votes")
+        return self
+
+
+HudVisualGate = Annotated[
+    FileSelectGateEvidence | InCourseGateEvidence,
+    Field(discriminator="kind"),
+]
+
+
+class HudFixtureFrame(BaseModel):
+    """One immutable fixture frame and all evidence supporting its label."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    frame_id: NonBlank
+    image: NonBlank
+    image_sha256: str
+    context: HudContext
+    expected: HudReadings
+    ocr: HudReadings | None
+    auditor: HudAuditEvidence
+    visual_gate: HudVisualGate
+    episode_meta: EpisodeMeta
+    frame_index: int = Field(ge=0, strict=True)
+    t_game_ms: int = Field(ge=0, strict=True)
+    segment_id: str | None
+    segment_order: SegmentOrder | None
+
+    @model_validator(mode="after")
+    def evidence_matches_context(self) -> "HudFixtureFrame":
+        _require_sha256(self.image_sha256, "image_sha256")
+        if self.episode_meta.source != "director_seed" or "sm64" not in (
+            self.episode_meta.adapter.lower()
+        ):
+            raise ValueError("fixture frames require self-generated SM64 provenance")
+        if not self.visual_gate.accepted:
+            raise ValueError("visual_gate must be accepted")
+        if self.context == "file_select" and not isinstance(
+            self.visual_gate, FileSelectGateEvidence
+        ):
+            raise ValueError("file-select frames require a fresh-file visual gate")
+        if self.context != "file_select" and not isinstance(
+            self.visual_gate, InCourseGateEvidence
+        ):
+            raise ValueError("gameplay frames require an in-course visual gate")
+        if self.auditor.consensus != self.expected:
+            raise ValueError("auditor consensus does not match expected readings")
+        if self.context == "file_select":
+            if self.expected != HudReadings(star_count=0, coin_count=None):
+                raise ValueError("fresh file-select frames must bind star_count=0")
+            if self.ocr is not None:
+                raise ValueError("gameplay HUD OCR does not apply at file select")
+            if self.episode_meta.save_slot_origin is not None:
+                raise ValueError("file-select frames cannot claim an anchor origin")
+            if self.segment_id is not None or self.segment_order is not None:
+                raise ValueError("file-select frames cannot belong to babble segments")
+        else:
+            origin = self.episode_meta.save_slot_origin
+            if origin is None:
+                raise ValueError("gameplay frames require an anchor state origin")
+            _require_sha256(origin, "save_slot_origin")
+            if self.ocr != self.expected:
+                raise ValueError("gameplay labels require exact deterministic OCR agreement")
+            if self.expected.star_count is None or self.expected.coin_count is None:
+                raise ValueError("gameplay frames require both HUD counters")
+            if self.context == "course_entry":
+                if self.expected != HudReadings(star_count=0, coin_count=0):
+                    raise ValueError("fresh course-entry frames must bind zero HUD values")
+                if self.segment_id is not None or self.segment_order is not None:
+                    raise ValueError("course-entry frames cannot belong to babble segments")
+            elif self.segment_id is None or self.segment_order is None:
+                raise ValueError("babble frames require segment identity and order")
+        return self
+
+
+class HudDifferentialPair(BaseModel):
+    """A same-segment structural relation used by the capability score."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    segment_id: NonBlank
+    before_frame_id: NonBlank
+    after_frame_id: NonBlank
+    nondecreasing_fields: tuple[HudField, ...]
+
+    @model_validator(mode="after")
+    def fixed_relation(self) -> "HudDifferentialPair":
+        if self.before_frame_id == self.after_frame_id:
+            raise ValueError("differential endpoints must be distinct")
+        if self.nondecreasing_fields != ("star_count", "coin_count"):
+            raise ValueError("both HUD counters must be checked for nondecrease")
+        return self
+
+
+class HudFixtureManifest(BaseModel):
+    """Closed schema for the complete 20-frame fixture."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+
+    schema_version: int = Field(strict=True)
+    source: str
+    capture_config: str
+    capture_config_sha256: str
+    frames: tuple[HudFixtureFrame, ...]
+    differential_pairs: tuple[HudDifferentialPair, ...]
+
+    @model_validator(mode="after")
+    def closed_fixture(self) -> "HudFixtureManifest":
+        if self.schema_version != FIXTURE_SCHEMA_VERSION:
+            raise ValueError("unsupported HUD fixture schema_version")
+        if self.source != FIXTURE_SOURCE:
+            raise ValueError("HUD fixture source is not self-generated zero-skill runtime")
+        _require_sha256(self.capture_config_sha256, "capture_config_sha256")
+        if len(self.frames) != FIXTURE_CASES:
+            raise ValueError(f"fixture requires exactly {FIXTURE_CASES} frames")
+        counts = Counter(frame.context for frame in self.frames)
+        if counts != {
+            "file_select": FILE_SELECT_CASES,
+            "course_entry": COURSE_ENTRY_CASES,
+            "babble": BABBLE_PAIRS * 2,
+        }:
+            raise ValueError("fixture context distribution is not 4/4/12")
+        frame_ids = [frame.frame_id for frame in self.frames]
+        images = [frame.image for frame in self.frames]
+        if len(set(frame_ids)) != len(frame_ids):
+            raise ValueError("frame_id values must be unique")
+        if len(set(images)) != len(images):
+            raise ValueError("image paths must be unique")
+        references = [
+            (frame.episode_meta.episode_id, frame.frame_index)
+            for frame in self.frames
+        ]
+        if len(set(references)) != len(references):
+            raise ValueError("episode frame references must be unique")
+        if any(
+            frame.episode_meta.config_hash != self.capture_config_sha256
+            for frame in self.frames
+        ):
+            raise ValueError("every EpisodeMeta must bind the capture config digest")
+        if len(self.differential_pairs) != BABBLE_PAIRS:
+            raise ValueError(f"fixture requires exactly {BABBLE_PAIRS} pairs")
+
+        by_id = {frame.frame_id: frame for frame in self.frames}
+        covered: list[str] = []
+        segment_ids: set[str] = set()
+        for pair in self.differential_pairs:
+            if pair.segment_id in segment_ids:
+                raise ValueError("segment_id values must be unique")
+            segment_ids.add(pair.segment_id)
+            try:
+                before = by_id[pair.before_frame_id]
+                after = by_id[pair.after_frame_id]
+            except KeyError as error:
+                raise ValueError("differential pair references an unknown frame") from error
+            if before.context != "babble" or after.context != "babble":
+                raise ValueError("differential pairs may reference only babble frames")
+            if (
+                before.segment_id != pair.segment_id
+                or after.segment_id != pair.segment_id
+                or before.segment_order != "before"
+                or after.segment_order != "after"
+                or before.episode_meta.episode_id != after.episode_meta.episode_id
+            ):
+                raise ValueError("differential endpoints must share one ordered segment")
+            for field in pair.nondecreasing_fields:
+                before_value = getattr(before.expected, field)
+                after_value = getattr(after.expected, field)
+                if before_value is None or after_value is None or after_value < before_value:
+                    raise ValueError(f"{field} decreased within {pair.segment_id}")
+            covered.extend((before.frame_id, after.frame_id))
+        babble_ids = [frame.frame_id for frame in self.frames if frame.context == "babble"]
+        if sorted(covered) != sorted(babble_ids) or len(set(covered)) != len(covered):
+            raise ValueError("every babble frame must belong to exactly one pair")
+        return self
+
+
+@dataclass(frozen=True, slots=True)
+class LoadedHudFixture:
+    manifest_path: Path
+    manifest: HudFixtureManifest
+    config_path: Path
+    image_paths: Mapping[str, Path]
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationLimits:
+    """Independent hard bounds prevent a stalled model or scene from looping."""
+
+    max_wall_seconds: int = DEFAULT_MAX_WALL_SECONDS
+    menu_max_simulated_ms: int = DEFAULT_MENU_MAX_SIMULATED_MS
+    menu_max_decisions: int = DEFAULT_MENU_MAX_DECISIONS
+    frame_attempts: int = DEFAULT_FRAME_ATTEMPTS
+    pair_attempts: int = DEFAULT_PAIR_ATTEMPTS
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("max_wall_seconds", self.max_wall_seconds),
+            ("menu_max_simulated_ms", self.menu_max_simulated_ms),
+            ("menu_max_decisions", self.menu_max_decisions),
+            ("frame_attempts", self.frame_attempts),
+            ("pair_attempts", self.pair_attempts),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.max_wall_seconds > DEFAULT_MAX_WALL_SECONDS:
+            raise ValueError("max_wall_seconds cannot exceed the 10-minute DoD")
+        if self.menu_max_simulated_ms > DEFAULT_MENU_MAX_SIMULATED_MS:
+            raise ValueError("menu simulated-time limit cannot exceed acceptance")
+        if self.menu_max_decisions > DEFAULT_MENU_MAX_DECISIONS:
+            raise ValueError("menu decision limit cannot exceed acceptance")
+        if self.frame_attempts > DEFAULT_FRAME_ATTEMPTS:
+            raise ValueError("frame_attempts cannot exceed the bounded default")
+        if self.pair_attempts > DEFAULT_PAIR_ATTEMPTS:
+            raise ValueError("pair_attempts cannot exceed the bounded default")
+
+
+class FixtureCultureClient(StructuredCultureClient, Protocol):
+    @property
+    def spec(self) -> CultureModelSpec: ...
+
+
+class HudOcr(Protocol):
+    """Injectable deterministic pixel reader used by the generator."""
+
+    @property
+    def identity(self) -> str: ...
+
+    def read(self, frame: np.ndarray) -> DeterministicHudReadout: ...
+
+
+class FixtureDevice(DurableAnchorDevice, Protocol):
+    def caps(self) -> Mapping[str, object]: ...
 
 
 class FleetLike(Protocol):
-    """Small injectable surface used by the live generator."""
-
     @property
-    def devices(self) -> tuple[GameDevice, ...]: ...
+    def devices(self) -> tuple[FixtureDevice, ...]: ...
 
 
 FleetContextFactory = Callable[[Path], AbstractContextManager[FleetLike]]
 
 
-class FixtureCultureClient(StructuredCultureClient, Protocol):
-    """Structured client plus the immutable model pin recorded in provenance."""
+@dataclass(frozen=True, slots=True)
+class _CapturedFrame:
+    frame_id: str
+    pixels: np.ndarray
+    context: HudContext
+    expected: HudReadings
+    ocr: HudReadings | None
+    auditor: HudAuditEvidence
+    visual_gate: HudVisualGate
+    episode_key: str
+    frame_index: int
+    t_game_ms: int
+    segment_id: str | None = None
+    segment_order: SegmentOrder | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Deadline:
+    started: float
+    seconds: int
+    clock: Callable[[], float]
+
+    def _elapsed(self) -> float:
+        elapsed = self.clock() - self.started
+        if not math.isfinite(elapsed) or elapsed < 0:
+            raise HudFixtureError("fixture clock returned an invalid elapsed time")
+        return elapsed
+
+    def check(self, activity: str) -> None:
+        elapsed = self._elapsed()
+        if elapsed > self.seconds:
+            raise HudFixtureError(
+                f"fixture exceeded {self.seconds}s wall limit during {activity}"
+            )
+
+    def remaining(self, activity: str) -> float:
+        elapsed = self._elapsed()
+        remaining = self.seconds - elapsed
+        if remaining <= 0.0:
+            raise HudFixtureError(
+                f"fixture exhausted its {self.seconds}s wall limit during {activity}"
+            )
+        return remaining
+
+
+@dataclass(frozen=True, slots=True)
+class _DeadlineCultureClient:
+    """Apply the generator deadline to every Menu Pilot model decision."""
+
+    client: FixtureCultureClient
+    deadline: _Deadline
 
     @property
-    def spec(self) -> CultureModelSpec: ...
+    def spec(self) -> CultureModelSpec:
+        return self.client.spec
+
+    def complete_model(
+        self,
+        images: Sequence[ImageInput],
+        prompt: str,
+        response_model: type[ResponseModelT],
+        *,
+        max_tokens: int | None = None,
+    ) -> ResponseModelT:
+        activity = "culture model decision"
+        remaining = self.deadline.remaining(activity)
+        budgeted_completion = getattr(
+            self.client,
+            "complete_model_with_budget",
+            None,
+        )
+        if callable(budgeted_completion):
+            result = budgeted_completion(
+                images,
+                prompt,
+                response_model,
+                time_budget_seconds=remaining,
+                max_tokens=max_tokens,
+            )
+        else:
+            result = self.client.complete_model(
+                images,
+                prompt,
+                response_model,
+                max_tokens=max_tokens,
+            )
+        self.deadline.check(activity)
+        return result
 
 
-@dataclass(frozen=True, slots=True)
-class GenerationLimits:
-    """Hard simulation and retry bounds for one fixture run."""
-
-    menu_max_simulated_ms: int = DEFAULT_MENU_MAX_SIMULATED_MS
-    menu_max_decisions: int = DEFAULT_MENU_MAX_DECISIONS
-    seed_max_simulated_ms: int = DEFAULT_SEED_MAX_SIMULATED_MS
-    seed_max_decisions: int = DEFAULT_SEED_MAX_DECISIONS
-    milestone_attempts: int = DEFAULT_MILESTONE_ATTEMPTS
-
-    def __post_init__(self) -> None:
-        for name, value in (
-            ("menu_max_simulated_ms", self.menu_max_simulated_ms),
-            ("menu_max_decisions", self.menu_max_decisions),
-            ("seed_max_simulated_ms", self.seed_max_simulated_ms),
-            ("seed_max_decisions", self.seed_max_decisions),
-            ("milestone_attempts", self.milestone_attempts),
-        ):
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"{name} must be a positive integer")
+_FILE_SELECT_PROMPT = (
+    "Use only this current Super Mario 64 framebuffer. Set file_select true only "
+    "for the interactive SELECT FILE screen: the SELECT FILE heading, four file "
+    "panels, a visible hand/cursor, and at least one fresh panel marked NEW are "
+    "all visible. A title screen, intro, transition, gameplay, or a screen without "
+    "an interactive cursor is false. NEW is visible proof that this file has zero "
+    "stars. Describe the visible UI in visible_evidence."
+)
 
 
-@dataclass(frozen=True, slots=True)
-class HudAnchor:
-    """One save-state-backed HUD truth established by controlled play."""
-
-    name: str
-    star_count: int
-    coin_count: int
-    slot: str
-    case_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class CapturedFrame:
-    """One exact canonical observation selected for publication."""
-
-    anchor: HudAnchor
-    pixels: np.ndarray
-    t_game_ms: int
-    branch_index: int
-
-
-def _positive_speed(value: object) -> float:
+def _require_sha256(value: str, name: str) -> None:
     if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(float(value))
-        or float(value) <= 0.0
+        not isinstance(value, str)
+        or len(value) != _SHA256_LENGTH
+        or any(character not in "0123456789abcdef" for character in value)
     ):
-        raise ValueError("speed_x must be a finite positive number")
-    return float(value)
+        raise ValueError(f"{name} must be a lowercase SHA-256")
 
 
-def _canonical_json_bytes(value: object) -> bytes:
+def _canonical_json(value: object) -> bytes:
     try:
         encoded = json.dumps(
             value,
@@ -234,1080 +615,989 @@ def _canonical_json_bytes(value: object) -> bytes:
             separators=(",", ":"),
         )
     except (TypeError, ValueError) as error:
-        raise HudFixtureError(f"capture metadata is not canonical JSON: {error}") from error
+        raise HudFixtureError(f"fixture metadata is not canonical JSON: {error}") from error
     return (encoded + "\n").encode("utf-8")
 
 
-def _owned_frame(observation: Observation, *, require_high: bool = False) -> np.ndarray:
+def _digest_bytes(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _digest_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as error:
+        raise HudFixtureError(f"cannot hash fixture artifact {path}: {error}") from error
+
+
+def _positive_speed(value: object) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or float(value) <= 0
+    ):
+        raise ValueError("speed_x must be a finite positive number")
+    return float(value)
+
+
+def _owned_high_frame(observation: Observation) -> np.ndarray:
     if not isinstance(observation, Observation):
-        raise HudFixtureError("SM64 adapter returned a non-canonical observation")
-    source = observation.frame_hi_u8
-    if source is None:
-        if require_high:
-            raise HudFixtureError("SM64 adapter did not emit a high-resolution keyframe")
-        source = observation.frame_u8
-    pixels = np.array(source, dtype=np.uint8, copy=True, order="C")
-    if pixels.shape not in _CANONICAL_FRAME_SHAPES:
-        raise HudFixtureError(f"unexpected canonical frame shape {pixels.shape!r}")
+        raise HudFixtureError("device returned a non-canonical observation")
+    if observation.frame_hi_u8 is None:
+        raise HudFixtureError("fixture capture requires a high-resolution keyframe")
+    pixels = np.array(observation.frame_hi_u8, dtype=np.uint8, copy=True, order="C")
+    if pixels.shape != _CANONICAL_HIGH_SHAPE:
+        raise HudFixtureError(f"unexpected high-resolution shape {pixels.shape!r}")
     if int(np.ptp(pixels)) <= 1:
         raise HudFixtureError("captured frame is visually degenerate")
     pixels.setflags(write=False)
     return pixels
 
 
-def _hud_prompt(fields: Sequence[str], *, t_game_ms: int) -> str:
-    crop_order = tuple(
-        field for field in ("coin_count", "star_count") if field in fields
+def _neutral(ticks: int) -> Action:
+    return Action(stick=(0.0, 0.0), buttons=0, chunk_len=ticks)
+
+
+def _fresh_high_observation(device: FixtureDevice, *, ticks: int) -> Observation:
+    device.write(_neutral(ticks))
+    observation = device.read()
+    if observation.frame_hi_u8 is None:
+        device.write(_neutral(SM64_NATIVE_HZ))
+        observation = device.read()
+    _owned_high_frame(observation)
+    return observation
+
+
+def _file_select_gate(
+    client: StructuredCultureClient,
+    observation: Observation,
+    deadline: _Deadline,
+) -> FileSelectGateEvidence:
+    frame = _owned_high_frame(observation)
+    votes: list[FileSelectScene] = []
+    invalid = 0
+    positives = 0
+    for sample in range(VISUAL_GATE_SAMPLES):
+        deadline.check("file-select visual gate")
+        try:
+            vote = client.complete_model(
+                (frame,),
+                _FILE_SELECT_PROMPT,
+                FileSelectScene,
+                max_tokens=192,
+            )
+        except CultureOutputError:
+            invalid += 1
+        else:
+            votes.append(vote)
+            positives += int(vote.file_select)
+        deadline.check("file-select visual gate")
+        remaining = VISUAL_GATE_SAMPLES - sample - 1
+        if positives >= VISUAL_GATE_REQUIRED or positives + remaining < VISUAL_GATE_REQUIRED:
+            break
+    accepted = positives >= VISUAL_GATE_REQUIRED
+    # Account for samples skipped after a conclusive result without pretending
+    # they were model judgments.
+    return FileSelectGateEvidence(
+        kind="fresh_file_select",
+        accepted=accepted,
+        samples_planned=VISUAL_GATE_SAMPLES,
+        samples_run=len(votes) + invalid,
+        required=VISUAL_GATE_REQUIRED,
+        invalid_samples=invalid,
+        votes=tuple(votes),
     )
-    context = (
-        f"one current SM64 framebuffer at t_game_ms={t_game_ms}. The first "
-        "image is the complete framebuffer. Its following images are pixel-only "
-        "close-ups cropped from that exact frame, in this order: "
-        f"{json.dumps(crop_order, separators=(',', ':'))}. In the active "
-        "gameplay HUD, coin_count is the orange numeral immediately after the "
-        "gold coin icon near the upper middle; star_count is the orange numeral "
-        "immediately after the gold star icon near the upper right. Do not use "
-        "the Mario-head lives counter at upper left or the camera icon at lower "
-        "right. The small gray x after each icon is only a multiplication sign, "
-        "not the count. Read the orange glyph after x: 0 is a closed angular "
-        "oval and 1 is a thin vertical stroke. Do not count the gold icon or x "
-        "as 1, and carefully distinguish 0 from 6."
+
+
+def _file_select_pilot(
+    client: FixtureCultureClient,
+    deadline: _Deadline,
+) -> MenuPilot:
+    bounded_client = (
+        client
+        if isinstance(client, _DeadlineCultureClient)
+        else _DeadlineCultureClient(client, deadline)
     )
+    prompt = render_prompt(
+        PromptName.MENU_PILOT,
+        objective=(
+            "From fresh boot, operate menus only until the interactive SELECT FILE "
+            "screen visibly shows a fresh file marked NEW. Stop there without "
+            "selecting a file. Never enter gameplay."
+        ),
+        available_actions=sm64_macro_contract(),
+        visual_context=(
+            "Newest framebuffer is the current scene. Earlier images, if present, "
+            "are only menu history. Use only visible pixels."
+        ),
+    )
+
+    def verify(observation: Observation) -> bool:
+        return _file_select_gate(bounded_client, observation, deadline).accepted
+
+    return MenuPilot(
+        bounded_client,
+        MacroCompiler(SM64_CONTROLLER, tick_hz=SM64_NATIVE_HZ),
+        prompt,
+        history_frames=1,
+        max_tokens=192,
+        require_high_resolution=True,
+        terminal_verifier=verify,
+    )
+
+
+def _audit_prompt(fields: tuple[HudField, ...], *, file_select: bool) -> str:
+    if file_select:
+        frame_context = (
+            "The single image is the interactive SM64 SELECT FILE screen. Read the "
+            "star total for a visibly fresh panel. A panel marked NEW has exactly "
+            "zero stars. Do not infer coin_count and return no unrequested keys."
+        )
+    else:
+        crop_order = tuple(
+            field for field in ("coin_count", "star_count") if field in fields
+        )
+        frame_context = (
+            "The first image is one current SM64 gameplay framebuffer. Remaining "
+            "images are pixel-only close-ups from that exact frame in order "
+            f"{json.dumps(crop_order, separators=(',', ':'))}. coin_count is the "
+            "orange numeral after the coin icon and gray multiplication sign near "
+            "the top middle. star_count is the orange numeral after the star icon "
+            "near the top right. Do not read lives or the camera icon."
+        )
     return render_prompt(
         PromptName.HUD_READING,
-        requested_fields=json.dumps(tuple(fields), separators=(",", ":")),
-        frame_context=context,
+        requested_fields=json.dumps(fields, separators=(",", ":")),
+        frame_context=frame_context,
     )
 
 
-def _read_hud(
-    client: StructuredCultureClient,
-    observation: Observation,
-    fields: Sequence[str],
-) -> Mapping[str, int | None]:
-    requested = tuple(fields)
-    frame = _owned_frame(observation)
-    response = client.complete_model(
-        sm64_hud_evidence(frame, list(requested)),
-        _hud_prompt(requested, t_game_ms=observation.t_game_ms),
-        HudReadout,
-        max_tokens=192,
+def _sample_readings(
+    reply: HudAuditReply,
+    requested: tuple[HudField, ...],
+) -> HudReadings | None:
+    supported = {"star_count", "coin_count"}
+    if not set(reply.readings).issubset(supported) or not set(requested).issubset(
+        reply.readings
+    ):
+        return None
+    if any(reply.readings[field] is None for field in requested):
+        return None
+    if any(
+        value is not None
+        for field, value in reply.readings.items()
+        if field not in requested
+    ):
+        return None
+    if any(field in reply.uncertain for field in requested):
+        return None
+    return HudReadings(
+        star_count=reply.readings.get("star_count"),
+        coin_count=reply.readings.get("coin_count"),
     )
-    return response.readings
 
 
-def _hud_matches(
-    client: StructuredCultureClient,
-    observation: Observation,
-    expected: Mapping[str, int],
+def _audit_frame(
+    client: FixtureCultureClient,
+    pixels: np.ndarray,
+    requested: tuple[HudField, ...],
     *,
-    samples: int,
-    required: int,
-) -> bool:
-    matches = 0
-    fields = tuple(sorted(expected))
-    for sample in range(samples):
+    file_select: bool,
+    deadline: _Deadline,
+) -> HudAuditEvidence:
+    images = (pixels,) if file_select else sm64_hud_evidence(pixels, list(requested))
+    prompt = _audit_prompt(requested, file_select=file_select)
+    samples: list[HudAuditSample] = []
+    for _sample in range(AUDIT_SAMPLES):
+        deadline.check("HUD Auditor sample")
         try:
-            readings = _read_hud(client, observation, fields)
+            reply = client.complete_model(images, prompt, HudAuditReply, max_tokens=192)
         except CultureOutputError:
-            readings = {}
-        if all(readings.get(field) == value for field, value in expected.items()):
-            matches += 1
-        if matches >= required:
-            return True
-        if matches + samples - sample - 1 < required:
-            return False
-    return False
-
-
-_PLAYABLE_SCENE_PROMPT = (
-    "Use only this current SM64 framebuffer. Judge each required feature "
-    "separately. recognizable_battlefield_view requires playable outdoor Course "
-    "1 terrain, not a title card or close-up. bob_omb_landmark_visible requires "
-    "an actual pink/black Bob-omb, Chain Chomp/post, wooden bridge or fence, "
-    "Goomba, cannon, or unmistakable gray summit; camera HUD icons are false. "
-    "Set in_bob_omb_battlefield true only when Mario, the gameplay HUD, that "
-    "terrain, and an actual landmark are all visible, with no text overlay and "
-    "no castle or intro pipe. Title, file select, castle grounds/lobby/room, "
-    "painting or mission screen, dialog, pause, and loading are false."
-)
-
-
-def _scene_is_playable_bob(
-    client: StructuredCultureClient,
-    observation: Observation,
-) -> bool:
-    matches = 0
-    for sample in range(_SCENE_CONFIRMATION_SAMPLES):
-        try:
-            result = client.complete_model(
-                [_owned_frame(observation)],
-                _PLAYABLE_SCENE_PROMPT,
-                PlayableBobOmbScene,
-                max_tokens=256,
+            samples.append(
+                HudAuditSample(
+                    valid=False,
+                    readings=None,
+                    evidence=(),
+                    uncertain=("malformed_output",),
+                )
             )
-        except CultureOutputError:
-            result = PlayableBobOmbScene(
-                mario_visible=False,
-                gameplay_hud_visible=False,
-                recognizable_battlefield_view=False,
-                bob_omb_landmark_visible=False,
-                text_overlay_visible=False,
-                castle_or_intro_pipe_visible=False,
-                in_bob_omb_battlefield=False,
-                visible_evidence="structured verifier output was invalid",
-            )
-        if (
-            result.in_bob_omb_battlefield
-            and result.mario_visible
-            and result.gameplay_hud_visible
-            and result.recognizable_battlefield_view
-            and result.bob_omb_landmark_visible
-            and not result.text_overlay_visible
-            and not result.castle_or_intro_pipe_visible
-        ):
-            matches += 1
-        if matches >= _SCENE_CONFIRMATION_REQUIRED:
-            return True
-        if (
-            matches + _SCENE_CONFIRMATION_SAMPLES - sample - 1
-            < _SCENE_CONFIRMATION_REQUIRED
-        ):
-            return False
-    return False
-
-
-_BLOCKING_GAMEPLAY_TEXT_PROMPT = (
-    "Use only this current SM64 framebuffer. Report blocking_text_visible true "
-    "only when a large readable dialog, tutorial, sign, or message box visibly "
-    "covers the gameplay view and prevents ordinary control. Ordinary HUD digits, "
-    "camera icons, a course title card, a mission-selection screen, and unobscured "
-    "gameplay are false. Describe the exact visible box or text in evidence."
-)
-
-
-def _blocking_gameplay_text_visible(
-    client: StructuredCultureClient,
-    observation: Observation,
-) -> bool:
-    positives = 0
-    negatives = 0
-    for _sample in range(_SCENE_CONFIRMATION_SAMPLES):
-        try:
-            result = client.complete_model(
-                [_owned_frame(observation)],
-                _BLOCKING_GAMEPLAY_TEXT_PROMPT,
-                BlockingGameplayText,
-                max_tokens=192,
-            )
-        except CultureOutputError:
-            continue
         else:
-            if result.blocking_text_visible:
-                positives += 1
-            else:
-                negatives += 1
-        if positives >= _SCENE_CONFIRMATION_REQUIRED:
-            return True
-        if negatives >= _SCENE_CONFIRMATION_REQUIRED:
-            return False
-    raise HudFixtureError(
-        "blocking-text verifier did not return a valid pixel quorum"
+            readings = _sample_readings(reply, requested)
+            samples.append(
+                HudAuditSample(
+                    valid=readings is not None,
+                    readings=readings,
+                    evidence=tuple(reply.evidence),
+                    uncertain=tuple(reply.uncertain),
+                )
+            )
+        deadline.check("HUD Auditor sample")
+
+    consensus_values: dict[str, int | None] = {
+        "star_count": None,
+        "coin_count": None,
+    }
+    for field in requested:
+        votes = Counter(
+            getattr(sample.readings, field)
+            for sample in samples
+            if sample.valid and sample.readings is not None
+        )
+        if not votes:
+            raise HudFixtureError(f"HUD Auditor produced no valid {field} reading")
+        value, count = votes.most_common(1)[0]
+        if value is None or count < AUDIT_REQUIRED:
+            raise HudFixtureError(f"HUD Auditor lacked a quorum for {field}")
+        consensus_values[field] = value
+
+    spec = client.spec
+    return HudAuditEvidence(
+        authority=(
+            f"{spec.model_id}@{spec.revision}:"
+            f"sample-quorum-{AUDIT_REQUIRED}-of-{AUDIT_SAMPLES}"
+        ),
+        requested_fields=requested,
+        required=AUDIT_REQUIRED,
+        samples=tuple(samples),
+        consensus=HudReadings(**consensus_values),
     )
 
 
-def _clear_blocking_gameplay_text(
-    client: StructuredCultureClient,
-    device: GameDevice,
-    observation: Observation,
-) -> tuple[Observation, bool]:
-    cleared = False
-    for page in range(1, 4):
-        if not _blocking_gameplay_text_visible(client, observation):
-            return observation, cleared
-        cleared = True
-        device.write(
-            Action(
-                stick=(0.0, 0.0),
-                buttons=SM64_CONTROLLER.buttons["A"],
-                chunk_len=1,
+def _ocr_read(ocr: HudOcr, pixels: np.ndarray) -> HudReadings:
+    result = ocr.read(pixels)
+    if result.star_count is None or result.coin_count is None:
+        missing = [
+            name
+            for name, value in (
+                ("star_count", result.star_count),
+                ("coin_count", result.coin_count),
             )
-        )
-        device.write(
-            Action(
-                stick=(0.0, 0.0),
-                buttons=0,
-                chunk_len=SM64_NATIVE_HZ // 2,
-            )
-        )
-        observation = device.read()
-        _progress(f"dismissed pixel-verified gameplay text page {page}")
-    if _blocking_gameplay_text_visible(client, observation):
-        raise HudFixtureError(
-            "pixel-verified gameplay text remained after three bounded dismissals"
-        )
-    return observation, cleared
-
-
-_STAR_RESULT_PROMPT = (
-    "Use only this current SM64 framebuffer. Report true only when pixels show "
-    "that Mario has actually collected a Power Star: either Mario is visibly "
-    "holding the large glowing Star during the acquisition celebration, or a "
-    "course-result/save overlay visibly reports the collected Star. The small "
-    "gold star_count HUD icon at upper right is never sufficient. Ordinary "
-    "gameplay, a distant uncollected Star, mission selection, castle rooms, "
-    "dialog, pause, and loading are false."
-)
-
-
-def _scene_is_star_result(
-    client: StructuredCultureClient,
-    observation: Observation,
-) -> bool:
-    matches = 0
-    for sample in range(_SCENE_CONFIRMATION_SAMPLES):
-        try:
-            result = client.complete_model(
-                [_owned_frame(observation)],
-                _STAR_RESULT_PROMPT,
-                StarResultScene,
-                max_tokens=192,
-            )
-        except CultureOutputError:
-            matched = False
-        else:
-            matched = result.star_acquisition_or_result_visible
-        if matched:
-            matches += 1
-        if matches >= _SCENE_CONFIRMATION_REQUIRED:
-            return True
-        if (
-            matches + _SCENE_CONFIRMATION_SAMPLES - sample - 1
-            < _SCENE_CONFIRMATION_REQUIRED
-        ):
-            return False
-    return False
-
-
-def _fresh_keyframe(device: GameDevice, slot: str) -> Observation:
-    device.reset(ResetTier.A, slot)
-    observation = device.read()
-    if observation.frame_hi_u8 is None:
-        raise HudFixtureError("save-state restore did not force a high-resolution frame")
-    return observation
-
-
-def _advance_to_keyframe(device: GameDevice) -> Observation:
-    """Advance one neutral second so the public adapter emits a fresh keyframe."""
-
-    device.write(
-        Action(
-            stick=(0.0, 0.0),
-            buttons=0,
-            chunk_len=SM64_NATIVE_HZ,
-        )
+            if value is None
+        ]
+        raise HudFixtureError(f"deterministic OCR could not read {', '.join(missing)}")
+    return HudReadings(
+        star_count=result.star_count.count,
+        coin_count=result.coin_count.count,
     )
-    observation = device.read()
-    if observation.frame_hi_u8 is None:
-        raise HudFixtureError(
-            "SM64 adapter did not emit a high-resolution frame after one second"
-        )
-    return observation
 
 
-def _reach_playable_bob(
-    client: StructuredCultureClient,
-    device: GameDevice,
+def _gameplay_evidence(
+    client: FixtureCultureClient,
+    ocr: HudOcr,
+    observation: Observation,
     *,
-    expected_stars: int,
+    expected: HudReadings | None,
+    deadline: _Deadline,
+) -> tuple[np.ndarray, HudReadings, HudAuditEvidence, InCourseGateEvidence]:
+    deadline.check("in-course scene gate")
+    gate = verify_in_course_scene(
+        client,
+        observation,
+        samples=VISUAL_GATE_SAMPLES,
+        required=VISUAL_GATE_REQUIRED,
+    )
+    deadline.check("in-course scene gate")
+    if not gate.accepted:
+        raise HudFixtureError("gameplay frame failed the in-course scene gate")
+    pixels = _owned_high_frame(observation)
+    ocr_readings = _ocr_read(ocr, pixels)
+    audit = _audit_frame(
+        client,
+        pixels,
+        ("star_count", "coin_count"),
+        file_select=False,
+        deadline=deadline,
+    )
+    selected = audit.consensus if expected is None else expected
+    if ocr_readings != selected or audit.consensus != selected:
+        raise HudFixtureError(
+            "deterministic OCR, Auditor quorum, and structural label disagree"
+        )
+    return (
+        pixels,
+        selected,
+        audit,
+        InCourseGateEvidence(
+            kind="in_course",
+            accepted=gate.accepted,
+            samples=gate.samples,
+            required=gate.required,
+            invalid_samples=gate.invalid_samples,
+            votes=gate.votes,
+        ),
+    )
+
+
+def _capture_file_select(
+    client: FixtureCultureClient,
+    device: FixtureDevice,
     limits: GenerationLimits,
-) -> tuple[PilotRunResult, str]:
-    bootstrap = Sm64FixtureBootstrap(client)
-    result = bootstrap.run(
+    deadline: _Deadline,
+    used_pixel_digests: set[str],
+) -> list[_CapturedFrame]:
+    result = _file_select_pilot(client, deadline).run(
         device,
         max_simulated_ms=limits.menu_max_simulated_ms,
         max_decisions=limits.menu_max_decisions,
     )
-    expected = {"star_count": expected_stars, "coin_count": 0}
+    deadline.check("menu-only file-select pilot")
     if not result.declared_done:
         raise HudFixtureError(
-            "fixture bootstrap exhausted before a verified playable Bob-omb "
-            "Battlefield frame "
+            "menu-only pilot exhausted before verified file select "
             f"(status={result.status.value}, target={result.last_target!r})"
-        )
-
-    errors: list[str] = []
-    observation = device.read()
-    for attempt in range(1, limits.milestone_attempts + 1):
-        if observation.frame_hi_u8 is None:
-            observation = _advance_to_keyframe(device)
-        stable = True
-        for temporal_sample in range(_TEMPORAL_ANCHOR_SAMPLES):
-            observation, _cleared = _clear_blocking_gameplay_text(
-                client,
-                device,
-                observation,
-            )
-            scene_ok = _scene_is_playable_bob(client, observation)
-            hud_ok = _hud_matches(
-                client,
-                observation,
-                expected,
-                samples=_HUD_CONFIRMATION_SAMPLES,
-                required=_HUD_CONFIRMATION_REQUIRED,
-            )
-            if not (scene_ok and hud_ok):
-                stable = False
-                errors.append(
-                    f"attempt {attempt}, temporal sample {temporal_sample + 1}: "
-                    f"scene_ok={scene_ok}, hud_ok={hud_ok}"
-                )
-                break
-            if temporal_sample + 1 < _TEMPORAL_ANCHOR_SAMPLES:
-                observation = _advance_to_keyframe(device)
-
-        if stable:
-            candidate_slot = device.save_state()
-            restored = _fresh_keyframe(device, candidate_slot)
-            restored, _cleared = _clear_blocking_gameplay_text(
-                client,
-                device,
-                restored,
-            )
-            restored_scene_ok = _scene_is_playable_bob(client, restored)
-            restored_hud_ok = _hud_matches(
-                client,
-                restored,
-                expected,
-                samples=_HUD_CONFIRMATION_SAMPLES,
-                required=_HUD_CONFIRMATION_REQUIRED,
-            )
-            if restored_scene_ok and restored_hud_ok:
-                # Save the exact re-verified state. Capture branches begin from
-                # this checkpoint instead of the earlier marginal terminal.
-                return result, device.save_state()
-            errors.append(
-                f"attempt {attempt}, restored checkpoint: "
-                f"scene_ok={restored_scene_ok}, hud_ok={restored_hud_ok}"
-            )
-
-        try:
-            observation = vlm_ground_nav_to_waypoint(
-                client,
-                device,
-                waypoint=(
-                    "Mario is visibly controllable in Bob-omb Battlefield with "
-                    "the gameplay HUD unobscured, no text overlay, and an actual "
-                    "Bob-omb, Goomba, Chain Chomp/post, wooden bridge or fence, "
-                    "cannon, or unmistakable gray summit visible. Avoid every "
-                    "coin, enemy, Star, loading boundary, and exit so HUD counters "
-                    "remain unchanged."
-                ),
-                allowed_buttons=("C_LEFT", "C_RIGHT"),
-                max_simulated_ms=_WAYPOINT_MAX_SIMULATED_MS,
-                max_decisions=_WAYPOINT_MAX_DECISIONS,
-            )
-        except Sm64BootstrapError as error:
-            errors.append(f"attempt {attempt}, pixel repair: {error}")
-            observation = device.read()
-
-    detail = "; ".join(errors)
-    raise HudFixtureError(
-        "playable Bob-omb Battlefield did not remain scene/HUD-stable across "
-        f"time and save-state restore for {expected}: {detail}"
     )
 
-
-def _action_duration_ms(actions: Sequence[Action]) -> int:
-    frames = sum(action.chunk_len for action in actions)
-    return (frames * 1_000 + SM64_NATIVE_HZ - 1) // SM64_NATIVE_HZ
-
-
-def _drive_seed_until_hud(
-    client: StructuredCultureClient,
-    device: GameDevice,
-    *,
-    goal: str,
-    expected: Mapping[str, int],
-    require_playable_bob: bool,
-    require_star_result: bool = False,
-    limits: GenerationLimits,
-) -> Observation:
-    pilot = build_sm64_seed_player(client, goal)
-    pilot.reset()
-    observation = device.read()
-    first_ms = observation.t_game_ms
-    false_terminal_requests = 0
-
-    for decision_number in range(limits.seed_max_decisions):
-        elapsed = observation.t_game_ms - first_ms
-        if elapsed < 0:
-            raise HudFixtureError("seed-play observation time regressed")
-        if elapsed >= limits.seed_max_simulated_ms:
-            break
-
-        # A naturally emitted high-resolution frame can prove that play already
-        # established the requested counter even when the actor has not yet
-        # trusted its own stop decision.  The cheap single vote is only a gate;
-        # publication still requires a new settled frame and quorum below.
-        if (
-            decision_number > 0
-            and decision_number % 10 == 0
-            and observation.frame_hi_u8 is not None
-            and _hud_matches(client, observation, expected, samples=1, required=1)
-        ):
-            if elapsed + 1_000 > limits.seed_max_simulated_ms:
-                break
-            settled = _advance_to_keyframe(device)
-            observation = settled
-            hud_stable = _hud_matches(
-                client,
-                settled,
-                expected,
-                samples=_HUD_CONFIRMATION_SAMPLES,
-                required=_HUD_CONFIRMATION_REQUIRED,
-            )
-            scene_stable = (
-                (not require_playable_bob or _scene_is_playable_bob(client, settled))
-                and (
-                    not require_star_result
-                    or _scene_is_star_result(client, settled)
-                )
-            )
-            if hud_stable and scene_stable:
-                return settled
-            elapsed = observation.t_game_ms - first_ms
-            if elapsed >= limits.seed_max_simulated_ms:
-                break
-
-        decision = pilot.decide(observation)
-        if decision.command.declared_done:
-            candidate = observation
-            if candidate.frame_hi_u8 is None:
-                if elapsed + 1_000 > limits.seed_max_simulated_ms:
-                    break
-                candidate = _advance_to_keyframe(device)
-            observation = candidate
-            hud_ready = _hud_matches(
-                client,
-                candidate,
-                expected,
-                samples=_HUD_CONFIRMATION_SAMPLES,
-                required=_HUD_CONFIRMATION_REQUIRED,
-            )
-            if hud_ready:
-                candidate_elapsed = candidate.t_game_ms - first_ms
-                if candidate_elapsed + 1_000 > limits.seed_max_simulated_ms:
-                    break
-                settled = _advance_to_keyframe(device)
-                observation = settled
-                hud_stable = _hud_matches(
-                    client,
-                    settled,
-                    expected,
-                    samples=_HUD_CONFIRMATION_SAMPLES,
-                    required=_HUD_CONFIRMATION_REQUIRED,
-                )
-                scene_stable = (
-                    (
-                        not require_playable_bob
-                        or _scene_is_playable_bob(client, settled)
-                    )
-                    and (
-                        not require_star_result
-                        or _scene_is_star_result(client, settled)
-                    )
-                )
-                if hud_stable and scene_stable:
-                    return settled
-
-            false_terminal_requests += 1
-            if false_terminal_requests >= 3:
-                raise HudFixtureError(
-                    "Seed Player repeatedly declared completion before a stable "
-                    f"pixel terminal showed {dict(expected)}"
-                )
-            correction = (
-                " A separate pixel-only check rejected your previous completion "
-                f"request: a stable terminal must still show HUD {dict(expected)}"
-                + (
-                    " in a playable Bob-omb Battlefield view."
-                    if require_playable_bob
-                    else " in the requested terminal state."
-                )
-                + " Continue from the newest pixels and do not declare done early."
-            )
-            pilot = build_sm64_seed_player(client, goal + correction)
-            correction_elapsed = observation.t_game_ms - first_ms
-            if correction_elapsed + 1_000 > limits.seed_max_simulated_ms:
-                break
-            observation = _advance_to_keyframe(device)
-            continue
-
-        if elapsed + _action_duration_ms(decision.actions) > limits.seed_max_simulated_ms:
-            break
-        for action in decision.actions:
-            device.write(action)
-        observation = device.read()
-
-    raise HudFixtureError(
-        "Seed Player exhausted its bounded run before a stable pixel terminal "
-        "showed "
-        f"{dict(expected)}"
-    )
-
-
-_YELLOW_COIN_GOAL = (
-    "In the current playable Bob-omb Battlefield, collect exactly one yellow "
-    "coin and no Power Star. A separate pixel-conditioned navigator has already "
-    "established a visible view of the brown dirt path and first small wooden "
-    "bridge; do not assume any hidden position. Follow the visible path only until "
-    "just before the first small wooden "
-    "bridge. Find one brown Goomba on or beside the path, jump on exactly that "
-    "one Goomba with A, then walk into the one yellow coin it drops. Do not "
-    "cross the bridge, enter a cannon, pick up a black Bob-omb, or collect a "
-    "second coin. If the same close wall fills two observations, back away and "
-    "turn instead of repeating forward. Declare done immediately when the "
-    "visible gameplay HUD shows star x0 and coin x1."
-)
-
-_CHAIN_CHOMP_STAR_GOAL = (
-    "In the current playable Bob-omb Battlefield, collect exactly the Power "
-    "Star Behind Chain Chomp's Gate. A separate pixel-conditioned navigator "
-    "has already established a visible view of the brown dirt path and first "
-    "small wooden bridge; do not assume any hidden position. Follow the visible "
-    "path with short forward macros across the "
-    "first small wooden bridge, then "
-    "immediately turn left into the grassy Chain "
-    "Chomp clearing. Do not continue toward the wooden seesaw or moving "
-    "platforms; seeing either, a cannon, or a close cliff wall means backtrack "
-    "to the bridge and turn toward grass. Visually identify the huge black "
-    "toothy Chain Chomp tethered to a wooden post. After it lunges away, reach "
-    "the post and ground-pound the post three times. Every ground pound uses "
-    "two separate decisions: first press A alone; only when the very next "
-    "immediate pixels visibly show Mario airborne, press Z alone. Never press "
-    "A and Z in the same macro, and verify the post sinks after each impact. "
-    "When the gate opens, collect the released Power Star. Declare done when "
-    "pixels show the star-acquisition or result display with total star x1. Do "
-    "not choose the save option; fixture bootstrap owns SAVE & CONTINUE and re-entry."
-)
-
-_PATH_ENTRY_WAYPOINT = (
-    "Mario is visibly controllable on safe open ground in Bob-omb Battlefield, "
-    "with the brown dirt path and the first small wooden bridge identifiable "
-    "ahead or ahead-left. Mario is not pressed against the spawn mound, a wall, "
-    "or a cliff. No coin, Star, enemy contact, cannon, text overlay, or loading "
-    "transition is visible."
-)
-
-
-def _earn_anchor(
-    client: StructuredCultureClient,
-    device: GameDevice,
-    *,
-    origin_slot: str,
-    goal: str,
-    expected: Mapping[str, int],
-    require_playable_bob: bool,
-    require_star_result: bool = False,
-    lead_in_waypoint: str | None = None,
-    limits: GenerationLimits,
-) -> str:
-    errors: list[str] = []
-    for attempt in range(1, limits.milestone_attempts + 1):
-        _fresh_keyframe(device, origin_slot)
-        try:
-            if lead_in_waypoint is not None:
-                vlm_ground_nav_to_waypoint(
-                    client,
-                    device,
-                    waypoint=lead_in_waypoint,
-                    allowed_buttons=("A", "C_LEFT", "C_RIGHT"),
-                    max_simulated_ms=_WAYPOINT_MAX_SIMULATED_MS,
-                    max_decisions=_WAYPOINT_MAX_DECISIONS,
-                )
-            _drive_seed_until_hud(
-                client,
+    captures: list[_CapturedFrame] = []
+    expected = HudReadings(star_count=0, coin_count=None)
+    for index in range(FILE_SELECT_CASES):
+        errors: list[str] = []
+        for attempt in range(1, limits.frame_attempts + 1):
+            deadline.check("file-select capture")
+            observation = _fresh_high_observation(
                 device,
-                goal=goal,
-                expected=expected,
-                require_playable_bob=require_playable_bob,
-                require_star_result=require_star_result,
-                limits=limits,
+                ticks=index * limits.frame_attempts + attempt,
             )
-        except (HudFixtureError, Sm64BootstrapError, CultureOutputError) as error:
-            errors.append(f"attempt {attempt}: {error}")
-            continue
-        return device.save_state()
-    detail = "; ".join(errors)
-    raise HudFixtureError(
-        f"could not establish HUD milestone {dict(expected)} after "
-        f"{limits.milestone_attempts} attempt(s): {detail}"
-    )
-
-
-def _capture_anchor(
-    client: StructuredCultureClient,
-    device: GameDevice,
-    anchor: HudAnchor,
-    *,
-    seen_pixel_digests: set[str],
-) -> tuple[CapturedFrame, ...]:
-    captures: list[CapturedFrame] = []
-    for branch_index in range(anchor.case_count):
-        expected = {
-            "star_count": anchor.star_count,
-            "coin_count": anchor.coin_count,
-        }
-        accepted: tuple[Observation, np.ndarray, str] | None = None
-        branch_errors: list[str] = []
-        for attempt in range(1, _CAPTURE_BRANCH_ATTEMPTS + 1):
-            observation = _fresh_keyframe(device, anchor.slot)
-
-            # Produce a distinct native frame with only a short neutral idle.
-            # Saving and restoring the candidate forces a high-resolution frame
-            # one native tick later; there is no blind one-second drift and no
-            # camera mutation that can rotate the landmark out of view.
-            device.write(
-                Action(
-                    stick=(0.0, 0.0),
-                    buttons=0,
-                    chunk_len=branch_index + attempt,
-                )
-            )
-            candidate_slot = device.save_state()
-            observation = _fresh_keyframe(device, candidate_slot)
-
-            scene_ok = _scene_is_playable_bob(client, observation)
-            hud_ok = _hud_matches(
-                client,
-                observation,
-                expected,
-                samples=_HUD_CONFIRMATION_SAMPLES,
-                required=_HUD_CONFIRMATION_REQUIRED,
-            )
-            if not (scene_ok and hud_ok):
-                branch_errors.append(
-                    f"attempt {attempt}: scene_ok={scene_ok}, hud_ok={hud_ok}"
-                )
-                if attempt == _CAPTURE_BRANCH_ATTEMPTS - 1:
-                    try:
-                        observation = vlm_ground_nav_to_waypoint(
-                            client,
-                            device,
-                            waypoint=(
-                                "Mario is visibly controllable in Bob-omb "
-                                "Battlefield with an unobscured gameplay HUD, no "
-                                "text overlay, and an actual course landmark. "
-                                "Use camera controls or a cautious safe-ground "
-                                "step only; avoid coins, enemies, Stars, exits, "
-                                "and loading transitions."
-                            ),
-                            allowed_buttons=("C_LEFT", "C_RIGHT"),
-                            max_simulated_ms=_WAYPOINT_MAX_SIMULATED_MS,
-                            max_decisions=_WAYPOINT_MAX_DECISIONS,
-                        )
-                        repaired_slot = device.save_state()
-                        observation = _fresh_keyframe(device, repaired_slot)
-                        scene_ok = _scene_is_playable_bob(client, observation)
-                        hud_ok = _hud_matches(
-                            client,
-                            observation,
-                            expected,
-                            samples=_HUD_CONFIRMATION_SAMPLES,
-                            required=_HUD_CONFIRMATION_REQUIRED,
-                        )
-                    except Sm64BootstrapError as error:
-                        branch_errors.append(f"pixel repair: {error}")
-                    if not (scene_ok and hud_ok):
-                        continue
-                else:
-                    continue
-
-            pixels = _owned_frame(observation, require_high=True)
-            digest = hashlib.sha256(
-                f"{pixels.shape}".encode("ascii") + pixels.tobytes()
-            ).hexdigest()
-            if digest in seen_pixel_digests:
-                branch_errors.append(f"attempt {attempt}: duplicate pixel digest")
+            pixels = _owned_high_frame(observation)
+            digest = _digest_bytes(pixels.tobytes())
+            if digest in used_pixel_digests:
+                errors.append(f"attempt {attempt}: duplicate pixels")
                 continue
-            accepted = (observation, pixels, digest)
+            gate = _file_select_gate(client, observation, deadline)
+            if not gate.accepted:
+                errors.append(f"attempt {attempt}: file-select gate rejected")
+                continue
+            try:
+                audit = _audit_frame(
+                    client,
+                    pixels,
+                    ("star_count",),
+                    file_select=True,
+                    deadline=deadline,
+                )
+            except HudFixtureError as error:
+                errors.append(f"attempt {attempt}: {error}")
+                continue
+            if audit.consensus != expected:
+                errors.append(f"attempt {attempt}: fresh-file audit was not zero")
+                continue
+            used_pixel_digests.add(digest)
+            captures.append(
+                _CapturedFrame(
+                    frame_id=f"file-select-{index:02d}",
+                    pixels=pixels,
+                    context="file_select",
+                    expected=expected,
+                    ocr=None,
+                    auditor=audit,
+                    visual_gate=gate,
+                    episode_key="file-select",
+                    frame_index=index,
+                    t_game_ms=observation.t_game_ms,
+                )
+            )
             break
-
-        if accepted is None:
-            detail = "; ".join(branch_errors)
+        else:
             raise HudFixtureError(
-                f"capture branch {branch_index} for {anchor.name!r} did not "
-                f"retain a distinct, visibly playable HUD {expected}: {detail}"
+                f"file-select frame {index} failed after bounded attempts: "
+                + "; ".join(errors)
             )
-        observation, pixels, digest = accepted
-        seen_pixel_digests.add(digest)
-        captures.append(
-            CapturedFrame(
-                anchor=anchor,
-                pixels=pixels,
-                t_game_ms=observation.t_game_ms,
-                branch_index=branch_index,
-            )
-        )
-    return tuple(captures)
+    return captures
 
 
-def _capture_config_payload(
+def _restore_anchor_observation(
+    device: FixtureDevice,
+    anchor: LoadedSceneAnchor,
+    *,
+    ticks: int,
+) -> Observation:
+    device.restore_anchor(anchor.state_path)
+    return _fresh_high_observation(device, ticks=ticks)
+
+
+def _capture_course_entry(
     client: FixtureCultureClient,
+    ocr: HudOcr,
+    device: FixtureDevice,
+    anchor: LoadedSceneAnchor,
+    limits: GenerationLimits,
+    deadline: _Deadline,
+    used_pixel_digests: set[str],
+) -> list[_CapturedFrame]:
+    expected = HudReadings(star_count=0, coin_count=0)
+    captures: list[_CapturedFrame] = []
+    for index in range(COURSE_ENTRY_CASES):
+        errors: list[str] = []
+        for attempt in range(1, limits.frame_attempts + 1):
+            deadline.check("fresh course-entry capture")
+            observation = _restore_anchor_observation(
+                device,
+                anchor,
+                ticks=index * limits.frame_attempts + attempt,
+            )
+            try:
+                pixels, readings, audit, gate = _gameplay_evidence(
+                    client,
+                    ocr,
+                    observation,
+                    expected=expected,
+                    deadline=deadline,
+                )
+            except HudFixtureError as error:
+                errors.append(f"attempt {attempt}: {error}")
+                continue
+            digest = _digest_bytes(pixels.tobytes())
+            if digest in used_pixel_digests:
+                errors.append(f"attempt {attempt}: duplicate pixels")
+                continue
+            used_pixel_digests.add(digest)
+            captures.append(
+                _CapturedFrame(
+                    frame_id=f"course-entry-{index:02d}",
+                    pixels=pixels,
+                    context="course_entry",
+                    expected=readings,
+                    ocr=readings,
+                    auditor=audit,
+                    visual_gate=gate,
+                    episode_key="course-entry",
+                    frame_index=index,
+                    t_game_ms=observation.t_game_ms,
+                )
+            )
+            break
+        else:
+            raise HudFixtureError(
+                f"course-entry frame {index} failed after bounded attempts: "
+                + "; ".join(errors)
+            )
+    return captures
+
+
+_BABBLE_STICKS = (
+    (0.0, 0.0),
+    (0.0, 0.65),
+    (0.0, -0.65),
+    (0.65, 0.0),
+    (-0.65, 0.0),
+    (0.45, 0.45),
+    (-0.45, 0.45),
+)
+_BABBLE_BUTTONS = (0, SM64_CONTROLLER.buttons["A"], SM64_CONTROLLER.buttons["B"])
+
+
+def _babble_actions(seed: int, segment: int, attempt: int) -> tuple[Action, ...]:
+    rng = random.Random(f"wp04c:{seed}:{segment}:{attempt}")
+    actions = [
+        Action(
+            stick=rng.choice(_BABBLE_STICKS),
+            buttons=rng.choice(_BABBLE_BUTTONS),
+            chunk_len=rng.randint(6, 15),
+        )
+        for _ in range(4)
+    ]
+    actions.append(_neutral(rng.randint(2, 6)))
+    return tuple(actions)
+
+
+def _capture_babble_pairs(
+    client: FixtureCultureClient,
+    ocr: HudOcr,
+    device: FixtureDevice,
+    anchor: LoadedSceneAnchor,
+    limits: GenerationLimits,
+    deadline: _Deadline,
+    used_pixel_digests: set[str],
+    *,
+    seed: int,
+) -> list[_CapturedFrame]:
+    captures: list[_CapturedFrame] = []
+    for segment in range(BABBLE_PAIRS):
+        segment_id = f"babble-{segment:02d}"
+        errors: list[str] = []
+        for attempt in range(1, limits.pair_attempts + 1):
+            deadline.check(f"{segment_id} capture")
+            before_observation = _restore_anchor_observation(
+                device,
+                anchor,
+                ticks=(
+                    COURSE_ENTRY_CASES * limits.frame_attempts
+                    + segment * limits.pair_attempts
+                    + attempt
+                ),
+            )
+            try:
+                before = _gameplay_evidence(
+                    client,
+                    ocr,
+                    before_observation,
+                    expected=None,
+                    deadline=deadline,
+                )
+            except HudFixtureError as error:
+                errors.append(f"attempt {attempt} before: {error}")
+                continue
+            before_digest = _digest_bytes(before[0].tobytes())
+            if before_digest in used_pixel_digests:
+                errors.append(f"attempt {attempt}: duplicate before pixels")
+                continue
+            for action in _babble_actions(seed, segment, attempt):
+                device.write(action)
+            after_observation = device.read()
+            if after_observation.frame_hi_u8 is None:
+                after_observation = _fresh_high_observation(device, ticks=1)
+            try:
+                after = _gameplay_evidence(
+                    client,
+                    ocr,
+                    after_observation,
+                    expected=None,
+                    deadline=deadline,
+                )
+            except HudFixtureError as error:
+                errors.append(f"attempt {attempt} after: {error}")
+                continue
+
+            before_pixels, before_readings, before_audit, before_gate = before
+            after_pixels, after_readings, after_audit, after_gate = after
+            before_star = before_readings.star_count
+            before_coin = before_readings.coin_count
+            after_star = after_readings.star_count
+            after_coin = after_readings.coin_count
+            if None in (before_star, before_coin, after_star, after_coin):
+                raise HudFixtureError("gameplay evidence omitted a required counter")
+            if after_star < before_star or after_coin < before_coin:
+                errors.append(f"attempt {attempt}: HUD counter decreased")
+                continue
+            after_digest = _digest_bytes(after_pixels.tobytes())
+            if (
+                before_digest == after_digest
+                or before_digest in used_pixel_digests
+                or after_digest in used_pixel_digests
+            ):
+                errors.append(f"attempt {attempt}: duplicate endpoint pixels")
+                continue
+            used_pixel_digests.update((before_digest, after_digest))
+            captures.extend(
+                (
+                    _CapturedFrame(
+                        frame_id=f"{segment_id}-before",
+                        pixels=before_pixels,
+                        context="babble",
+                        expected=before_readings,
+                        ocr=before_readings,
+                        auditor=before_audit,
+                        visual_gate=before_gate,
+                        episode_key=segment_id,
+                        frame_index=0,
+                        t_game_ms=before_observation.t_game_ms,
+                        segment_id=segment_id,
+                        segment_order="before",
+                    ),
+                    _CapturedFrame(
+                        frame_id=f"{segment_id}-after",
+                        pixels=after_pixels,
+                        context="babble",
+                        expected=after_readings,
+                        ocr=after_readings,
+                        auditor=after_audit,
+                        visual_gate=after_gate,
+                        episode_key=segment_id,
+                        frame_index=1,
+                        t_game_ms=after_observation.t_game_ms,
+                        segment_id=segment_id,
+                        segment_order="after",
+                    ),
+                )
+            )
+            break
+        else:
+            raise HudFixtureError(
+                f"{segment_id} failed after bounded attempts: " + "; ".join(errors)
+            )
+    return captures
+
+
+def _capture_config(
+    client: FixtureCultureClient,
+    anchor: LoadedSceneAnchor,
     *,
     run_id: str,
     speed_x: float,
     limits: GenerationLimits,
-    device_caps: Mapping[str, object],
+    babble_seed: int,
+    caps: Mapping[str, object],
 ) -> dict[str, object]:
-    loaded_bootstrap = load_sm64_boot_manifest()
+    spec = client.spec
     return {
         "schema_version": 1,
         "generator": "autodidact.culture.hud_fixture",
         "run_id": run_id,
         "source": FIXTURE_SOURCE,
-        "pixels_only": True,
-        "external_images": False,
-        "fixture_bootstrap": {
-            "schema_version": loaded_bootstrap.manifest.schema_version,
-            "game_id": loaded_bootstrap.manifest.game_id,
-            "game_revision": loaded_bootstrap.manifest.game_revision,
-            "manifest_sha256": loaded_bootstrap.sha256,
-            "closed_loop": True,
-            "segment_attempts": loaded_bootstrap.manifest.segment_attempts,
-            "fallback_max_decisions": (
-                loaded_bootstrap.manifest.fallback_max_decisions
-            ),
-            "fallback_max_hold_ms": loaded_bootstrap.manifest.fallback_max_hold_ms,
+        "workflow": {
+            "menu_pilot_scope": "fresh_boot_to_file_select_only",
+            "course_access": "durable_anchor_restore",
+            "gameplay_actions": "bounded_seeded_babble",
+            "routes": False,
+        },
+        "anchor": {
+            "manifest_sha256": _digest_file(anchor.manifest_path),
+            "state_sha256": anchor.manifest.state_sha256,
+            "context": anchor.manifest.context,
         },
         "model": {
-            "model_id": client.spec.model_id,
-            "revision": client.spec.revision,
-            "model_file": client.spec.model_file,
-            "projector_file": client.spec.projector_file,
+            "model_id": spec.model_id,
+            "revision": spec.revision,
+            "model_file": spec.model_file,
+            "projector_file": spec.projector_file,
             "temperature": 0,
         },
-        "adapter": {
-            "name": str(device_caps.get("adapter", "sm64")),
-            "speed_x": speed_x,
-            "reset_tier": str(device_caps.get("reset_tier", "A")),
-            "save_states": bool(device_caps.get("save_states", False)),
-            "frame_u8_shape": list(device_caps.get("frame_u8_shape", ())),
-            "frame_hi_u8_shape": list(device_caps.get("frame_hi_u8_shape", ())),
-            "keyframe_interval_ms": int(
-                device_caps.get("keyframe_interval_ms", 1_000)
+        "verification": {
+            "ocr": OCR_IDENTITY,
+            "auditor": f"sample-quorum-{AUDIT_REQUIRED}-of-{AUDIT_SAMPLES}",
+            "visual_gate": (
+                f"sample-quorum-{VISUAL_GATE_REQUIRED}-of-{VISUAL_GATE_SAMPLES}"
             ),
+            "differential": "same-segment-star-and-coin-nondecrease",
         },
-        "hud_evidence": {
-            "full_frame_first": True,
-            "derived_closeups": {
-                field: list(box) for field, box in SM64_HUD_CROP_BOXES
-            },
-            "resized": False,
-            "published": False,
+        "adapter": {
+            "name": str(caps.get("adapter", "sm64")),
+            "speed_x": speed_x,
+            "save_states": bool(caps.get("save_states", False)),
+            "frame_hi_u8_shape": list(caps.get("frame_hi_u8_shape", ())),
+            "keyframe_interval_ms": int(caps.get("keyframe_interval_ms", 1)),
         },
         "limits": {
+            "max_wall_seconds": limits.max_wall_seconds,
             "menu_max_simulated_ms": limits.menu_max_simulated_ms,
             "menu_max_decisions": limits.menu_max_decisions,
-            "seed_max_simulated_ms": limits.seed_max_simulated_ms,
-            "seed_max_decisions": limits.seed_max_decisions,
-            "milestone_attempts": limits.milestone_attempts,
+            "frame_attempts": limits.frame_attempts,
+            "pair_attempts": limits.pair_attempts,
         },
-        "anchors": [
-            {"name": "fresh_bob", "star_count": 0, "coin_count": 0, "cases": 7},
-            {"name": "one_yellow_coin", "star_count": 0, "coin_count": 1, "cases": 7},
-            {"name": "one_star_bob", "star_count": 1, "coin_count": 0, "cases": 6},
-        ],
+        "fixture": {
+            "frames": FIXTURE_CASES,
+            "file_select_frames": FILE_SELECT_CASES,
+            "course_entry_frames": COURSE_ENTRY_CASES,
+            "babble_pairs": BABBLE_PAIRS,
+            "babble_seed": babble_seed,
+        },
     }
 
 
 def _publish_fixture(
     staging: Path,
-    captures: Sequence[CapturedFrame],
+    captures: Sequence[_CapturedFrame],
+    config_bytes: bytes,
     *,
     run_id: str,
     speed_x: float,
-    config_bytes: bytes,
-) -> Path:
+    anchor_state_sha256: str,
+) -> None:
     if len(captures) != FIXTURE_CASES:
         raise HudFixtureError(
             f"generator produced {len(captures)} frames, expected {FIXTURE_CASES}"
         )
     frames_root = staging / FRAME_DIRECTORY
     frames_root.mkdir()
-    config_hash = hashlib.sha256(config_bytes).hexdigest()
-    (staging / CAPTURE_CONFIG_NAME).write_bytes(config_bytes)
-    cases: list[dict[str, object]] = []
-
-    for index, capture in enumerate(captures):
-        image_name = f"{index:03d}.png"
-        image_path = frames_root / image_name
-        with Image.fromarray(capture.pixels, mode="RGB") as image:
-            image.save(image_path, format="PNG", optimize=False)
-        image_hash = hashlib.sha256(image_path.read_bytes()).hexdigest()
-        episode_meta = EpisodeMeta(
-            episode_id=(
-                f"hud-{run_id}-{capture.anchor.name}-branch-"
-                f"{capture.branch_index:02d}"
-            ),
+    config_path = staging / CAPTURE_CONFIG_NAME
+    config_path.write_bytes(config_bytes)
+    config_sha256 = _digest_bytes(config_bytes)
+    frames: list[HudFixtureFrame] = []
+    for capture in captures:
+        relative = f"{FRAME_DIRECTORY}/{capture.frame_id}.png"
+        path = staging / Path(relative)
+        with Image.fromarray(capture.pixels) as image:
+            image.save(path, format="PNG", optimize=False)
+        save_origin = None if capture.context == "file_select" else anchor_state_sha256
+        episode = EpisodeMeta(
+            episode_id=f"hud-{run_id}-{capture.episode_key}",
             source="director_seed",
-            config_hash=config_hash,
+            config_hash=config_sha256,
             adapter="sm64-native",
             speed_x=speed_x,
-            save_slot_origin=capture.anchor.slot,
+            save_slot_origin=save_origin,
         )
-        cases.append(
-            {
-                "image": f"{FRAME_DIRECTORY}/{image_name}",
-                "image_sha256": image_hash,
-                "expected": {
-                    "star_count": capture.anchor.star_count,
-                    "coin_count": capture.anchor.coin_count,
-                },
-                "episode_meta": episode_meta.model_dump(mode="json"),
-                "frame_index": 0,
-                "t_game_ms": capture.t_game_ms,
-            }
+        frames.append(
+            HudFixtureFrame(
+                frame_id=capture.frame_id,
+                image=relative,
+                image_sha256=_digest_file(path),
+                context=capture.context,
+                expected=capture.expected,
+                ocr=capture.ocr,
+                auditor=capture.auditor,
+                visual_gate=capture.visual_gate,
+                episode_meta=episode,
+                frame_index=capture.frame_index,
+                t_game_ms=capture.t_game_ms,
+                segment_id=capture.segment_id,
+                segment_order=capture.segment_order,
+            )
         )
-
-    manifest = staging / MANIFEST_NAME
-    manifest.write_bytes(
-        _canonical_json_bytes({"source": FIXTURE_SOURCE, "cases": cases})
+    pairs = tuple(
+        HudDifferentialPair(
+            segment_id=f"babble-{index:02d}",
+            before_frame_id=f"babble-{index:02d}-before",
+            after_frame_id=f"babble-{index:02d}-after",
+            nondecreasing_fields=("star_count", "coin_count"),
+        )
+        for index in range(BABBLE_PAIRS)
     )
-    return manifest
+    manifest = HudFixtureManifest(
+        schema_version=FIXTURE_SCHEMA_VERSION,
+        source=FIXTURE_SOURCE,
+        capture_config=CAPTURE_CONFIG_NAME,
+        capture_config_sha256=config_sha256,
+        frames=tuple(frames),
+        differential_pairs=pairs,
+    )
+    (staging / MANIFEST_NAME).write_bytes(
+        _canonical_json(manifest.model_dump(mode="json"))
+    )
+
+
+def _resolve_member(root: Path, relative: str, *, label: str) -> Path:
+    if not isinstance(relative, str) or not relative.strip():
+        raise HudFixtureError(f"fixture {label} path is blank")
+    candidate = (root / relative).resolve()
+    if not candidate.is_relative_to(root) or not candidate.is_file():
+        raise HudFixtureError(f"fixture {label} escapes or is missing")
+    return candidate
+
+
+def load_hud_fixture(manifest_path: str | Path) -> LoadedHudFixture:
+    """Load a published fixture and revalidate every byte and pixel relation."""
+
+    path = Path(manifest_path).expanduser().resolve()
+    try:
+        manifest = HudFixtureManifest.model_validate_json(
+            path.read_text(encoding="utf-8")
+        )
+    except Exception as error:
+        raise HudFixtureError(f"cannot load HUD fixture manifest {path}: {error}") from error
+    root = path.parent
+    config_path = _resolve_member(root, manifest.capture_config, label="capture config")
+    if _digest_file(config_path) != manifest.capture_config_sha256:
+        raise HudFixtureError("fixture capture-config digest does not match")
+
+    images: dict[str, Path] = {}
+    pixel_digests: set[str] = set()
+    for frame in manifest.frames:
+        image_path = _resolve_member(root, frame.image, label=f"image {frame.frame_id}")
+        if _digest_file(image_path) != frame.image_sha256:
+            raise HudFixtureError(f"fixture image digest does not match: {frame.frame_id}")
+        try:
+            with Image.open(image_path) as image:
+                if image.mode != "RGB" or image.size != (640, 360):
+                    raise HudFixtureError(
+                        f"fixture image {frame.frame_id} is not canonical RGB 640x360"
+                    )
+                pixels = np.array(image, dtype=np.uint8, copy=True)
+        except (OSError, ValueError) as error:
+            raise HudFixtureError(
+                f"cannot decode fixture image {frame.frame_id}: {error}"
+            ) from error
+        if int(np.ptp(pixels)) <= 1:
+            raise HudFixtureError(f"fixture image {frame.frame_id} is degenerate")
+        pixel_digest = _digest_bytes(pixels.tobytes())
+        if pixel_digest in pixel_digests:
+            raise HudFixtureError("fixture contains duplicate canonical pixels")
+        pixel_digests.add(pixel_digest)
+        images[frame.frame_id] = image_path
+    return LoadedHudFixture(path, manifest, config_path, images)
 
 
 def _default_destination() -> Path:
     configured = os.environ.get(ARTIFACT_DIR_ENV)
-    root = (
-        Path(configured).expanduser()
-        if configured
-        else Path.home() / "autodidact-culture-artifacts"
-    )
+    root = Path(configured).expanduser() if configured else Path.home() / "autodidact-culture-artifacts"
     return root / f"hud-fixture-{uuid4().hex}"
+
+
+def _default_anchor() -> Path:
+    configured = os.environ.get(ANCHOR_ENV)
+    if not configured:
+        raise HudFixtureError(f"--anchor is required unless {ANCHOR_ENV} is set")
+    return Path(configured).expanduser()
 
 
 def generate_hud_fixture(
     output_dir: str | Path | None = None,
     *,
+    anchor_manifest: str | Path | None = None,
     speed_x: float = DEFAULT_SPEED_X,
     limits: GenerationLimits = GenerationLimits(),
+    babble_seed: int = DEFAULT_BABBLE_SEED,
     client: FixtureCultureClient | None = None,
+    ocr: HudOcr | None = None,
     fleet_factory: FleetContextFactory | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> Path:
-    """Drive a fresh native save and atomically publish its HUD manifest."""
+    """Generate and atomically publish the bounded 20-frame zero-skill fixture."""
 
     selected_speed = _positive_speed(speed_x)
     if not isinstance(limits, GenerationLimits):
-        raise TypeError("limits must be a GenerationLimits")
+        raise TypeError("limits must be GenerationLimits")
+    if isinstance(babble_seed, bool) or not isinstance(babble_seed, int):
+        raise TypeError("babble_seed must be an integer")
+    if not callable(clock):
+        raise TypeError("clock must be callable")
+    deadline = _Deadline(clock(), limits.max_wall_seconds, clock)
+    deadline.check("generator startup")
+    anchor = load_scene_anchor(
+        _default_anchor() if anchor_manifest is None else anchor_manifest
+    )
+    deadline.check("anchor loading")
+    expected_anchor_readings = anchor.manifest.known_readings
+    if (
+        anchor.manifest.context != "fresh_course_entry"
+        or expected_anchor_readings is None
+        or expected_anchor_readings.star_count != 0
+        or expected_anchor_readings.coin_count != 0
+    ):
+        raise HudFixtureError("fixture requires a verified fresh-course-entry 0/0 anchor")
+
     destination = (
-        _default_destination()
-        if output_dir is None
-        else Path(output_dir).expanduser()
+        _default_destination() if output_dir is None else Path(output_dir).expanduser()
     ).resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
         raise HudFixtureError(f"output directory already exists: {destination}")
 
     selected_client = CultureClient() if client is None else client
+    selected_ocr = Sm64HudOcr() if ocr is None else ocr
+    if not callable(getattr(selected_ocr, "read", None)):
+        raise TypeError("ocr must expose a callable read(frame) method")
+    if getattr(selected_ocr, "identity", None) != OCR_IDENTITY:
+        raise ValueError(f"ocr identity must be {OCR_IDENTITY!r}")
+    deadline.check("client and OCR initialization")
+    bounded_client = _DeadlineCultureClient(selected_client, deadline)
     if fleet_factory is None:
-        def build_fleet(runtime_root: Path) -> Sm64Fleet:
+
+        def fleet_factory(runtime_root: Path) -> Sm64Fleet:
             return Sm64Fleet(
                 runtime_root,
                 instances=1,
                 speed_x=selected_speed,
-                # Waypoint checks must inspect each segment's own full-resolution
-                # pixels without forcing a save-state restore.  A restore advances
-                # one neutral native tick and would perturb the calibrated route.
                 keyframe_interval_ms=1,
             )
 
-        fleet_factory = build_fleet
-
     run_id = uuid4().hex
-    staging = destination.parent / f".{destination.name}.{run_id}.staging"
+    staging = destination.parent / f".{destination.name}.staging-{run_id}"
     staging.mkdir()
     published = False
     try:
         with tempfile.TemporaryDirectory(
-            prefix=f".{destination.name}.{run_id}.runtime-",
+            prefix=f".{destination.name}.runtime-",
             dir=destination.parent,
         ) as runtime_name:
             with fleet_factory(Path(runtime_name)) as fleet:
                 if len(fleet.devices) != 1:
-                    raise HudFixtureError("HUD fixture generation requires one device")
+                    raise HudFixtureError("fixture generation requires exactly one device")
                 device = fleet.devices[0]
                 caps = device.caps()
                 if caps.get("adapter") != "sm64" or caps.get("save_states") is not True:
-                    raise HudFixtureError(
-                        "HUD fixture generation requires the public SM64 save-state adapter"
-                    )
-
-                _menu_result, zero_slot = _reach_playable_bob(
-                    selected_client,
-                    device,
-                    expected_stars=0,
-                    limits=limits,
-                )
-                _progress("verified temporally stable fresh Bob-omb anchor")
-                zero_anchor = HudAnchor("fresh_bob", 0, 0, zero_slot, _CAPTURE_COUNTS[0])
-                seen: set[str] = set()
-                captures = list(
-                    _capture_anchor(
-                        selected_client,
-                        device,
-                        zero_anchor,
-                        seen_pixel_digests=seen,
-                    )
-                )
-                _progress("captured seven fresh Bob-omb HUD branches")
-
-                _progress("starting one-yellow-coin milestone")
-                yellow_coin_slot = _earn_anchor(
-                    selected_client,
-                    device,
-                    origin_slot=zero_slot,
-                    goal=_YELLOW_COIN_GOAL,
-                    expected={"star_count": 0, "coin_count": 1},
-                    require_playable_bob=True,
-                    lead_in_waypoint=_PATH_ENTRY_WAYPOINT,
-                    limits=limits,
-                )
-                yellow_coin_anchor = HudAnchor(
-                    "one_yellow_coin", 0, 1, yellow_coin_slot, _CAPTURE_COUNTS[1]
-                )
-                captures.extend(
-                    _capture_anchor(
-                        selected_client,
-                        device,
-                        yellow_coin_anchor,
-                        seen_pixel_digests=seen,
-                    )
-                )
-                _progress("captured seven one-yellow-coin HUD branches")
-
-                _progress("starting one-star milestone")
-                star_result_slot = _earn_anchor(
-                    selected_client,
-                    device,
-                    origin_slot=zero_slot,
-                    goal=_CHAIN_CHOMP_STAR_GOAL,
-                    expected={"star_count": 1},
-                    require_playable_bob=False,
-                    require_star_result=True,
-                    lead_in_waypoint=_PATH_ENTRY_WAYPOINT,
-                    limits=limits,
-                )
-                # Restore the verified result branch before fixture bootstrap handles
-                # the save dialog/castle/course-entry sequence.
-                _fresh_keyframe(device, star_result_slot)
-                _menu_result, one_star_slot = _reach_playable_bob(
-                    selected_client,
-                    device,
-                    expected_stars=1,
-                    limits=limits,
-                )
-                _progress("verified temporally stable one-star Bob-omb anchor")
-                one_star_anchor = HudAnchor(
-                    "one_star_bob", 1, 0, one_star_slot, _CAPTURE_COUNTS[2]
-                )
-                captures.extend(
-                    _capture_anchor(
-                        selected_client,
-                        device,
-                        one_star_anchor,
-                        seen_pixel_digests=seen,
-                    )
-                )
-                _progress("captured six one-star HUD branches")
-
-                config_bytes = _canonical_json_bytes(
-                    _capture_config_payload(
-                        selected_client,
+                    raise HudFixtureError("fixture requires the public SM64 save-state adapter")
+                config_bytes = _canonical_json(
+                    _capture_config(
+                        bounded_client,
+                        anchor,
                         run_id=run_id,
                         speed_x=selected_speed,
                         limits=limits,
-                        device_caps=caps,
+                        babble_seed=babble_seed,
+                        caps=caps,
                     )
                 )
+                used_pixel_digests: set[str] = set()
+                captures = _capture_file_select(
+                    bounded_client,
+                    device,
+                    limits,
+                    deadline,
+                    used_pixel_digests,
+                )
+                captures.extend(
+                    _capture_course_entry(
+                        bounded_client,
+                        selected_ocr,
+                        device,
+                        anchor,
+                        limits,
+                        deadline,
+                        used_pixel_digests,
+                    )
+                )
+                captures.extend(
+                    _capture_babble_pairs(
+                        bounded_client,
+                        selected_ocr,
+                        device,
+                        anchor,
+                        limits,
+                        deadline,
+                        used_pixel_digests,
+                        seed=babble_seed,
+                    )
+                )
+                deadline.check("capture completion")
 
         _publish_fixture(
             staging,
             captures,
+            config_bytes,
             run_id=run_id,
             speed_x=selected_speed,
-            config_bytes=config_bytes,
+            anchor_state_sha256=anchor.manifest.state_sha256,
         )
-        if destination.exists():
-            raise HudFixtureError(
-                f"output directory appeared before publication: {destination}"
-            )
+        # Publication validates the serialized form, not just in-memory models.
+        load_hud_fixture(staging / MANIFEST_NAME)
+        deadline.check("fixture publication")
         staging.rename(destination)
         published = True
         return destination / MANIFEST_NAME
     finally:
-        if not published and staging.is_dir():
-            shutil.rmtree(staging)
+        if not published:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
-def _argument_parser() -> argparse.ArgumentParser:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m autodidact.culture.hud_fixture",
         description=(
-            "Drive a fresh native SM64 save through the fixture-only, pixel-gated "
-            "bootstrap and Seed Player, then emit the 20-frame live HUD manifest."
+            "Build the zero-skill SM64 HUD fixture from file select, a durable "
+            "fresh-entry anchor, and bounded same-segment pad babble."
         ),
     )
-    parser.add_argument(
-        "--output-dir",
-        type=Path,
-        help=(
-            "new directory to publish; defaults to a unique child of "
-            f"{ARTIFACT_DIR_ENV} or ~/autodidact-culture-artifacts"
-        ),
-    )
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--anchor", type=Path)
     parser.add_argument("--speed-x", type=float, default=DEFAULT_SPEED_X)
     parser.add_argument(
-        "--seed-max-sim-seconds",
+        "--max-wall-seconds",
         type=int,
-        default=DEFAULT_SEED_MAX_SIMULATED_MS // 1_000,
+        default=DEFAULT_MAX_WALL_SECONDS,
     )
-    parser.add_argument(
-        "--seed-max-decisions",
-        type=int,
-        default=DEFAULT_SEED_MAX_DECISIONS,
-    )
-    parser.add_argument(
-        "--milestone-attempts",
-        type=int,
-        default=DEFAULT_MILESTONE_ATTEMPTS,
-    )
+    parser.add_argument("--babble-seed", type=int, default=DEFAULT_BABBLE_SEED)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point; import and ``--help`` never touch native or network I/O."""
-
-    parser = _argument_parser()
+    parser = _parser()
     args = parser.parse_args(argv)
     try:
-        limits = GenerationLimits(
-            seed_max_simulated_ms=args.seed_max_sim_seconds * 1_000,
-            seed_max_decisions=args.seed_max_decisions,
-            milestone_attempts=args.milestone_attempts,
-        )
         manifest = generate_hud_fixture(
             args.output_dir,
+            anchor_manifest=args.anchor,
             speed_x=args.speed_x,
-            limits=limits,
+            limits=GenerationLimits(max_wall_seconds=args.max_wall_seconds),
+            babble_seed=args.babble_seed,
         )
     except (
         CultureConfigurationError,
         CultureTransportError,
         DeviceError,
         HudFixtureError,
-        Sm64BootstrapError,
+        HudOcrAssetError,
+        SceneAnchorError,
         OSError,
         TypeError,
         ValueError,
@@ -1322,15 +1612,28 @@ if __name__ == "__main__":
 
 
 __all__ = [
-    "BlockingGameplayText",
-    "CapturedFrame",
-    "FixtureCultureClient",
+    "ANCHOR_ENV",
+    "ARTIFACT_DIR_ENV",
+    "BABBLE_PAIRS",
+    "COURSE_ENTRY_CASES",
+    "DEFAULT_MAX_WALL_SECONDS",
+    "FILE_SELECT_CASES",
+    "FIXTURE_CASES",
+    "FIXTURE_SCHEMA_VERSION",
+    "FIXTURE_SOURCE",
     "GenerationLimits",
-    "HudAnchor",
+    "HudAuditEvidence",
+    "HudAuditReply",
+    "HudDifferentialPair",
     "HudFixtureError",
-    "HudReadout",
-    "PlayableBobOmbScene",
-    "StarResultScene",
+    "HudFixtureFrame",
+    "HudFixtureManifest",
+    "HudOcr",
+    "HudReadings",
+    "FileSelectGateEvidence",
+    "InCourseGateEvidence",
+    "LoadedHudFixture",
     "generate_hud_fixture",
+    "load_hud_fixture",
     "main",
 ]

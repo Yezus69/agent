@@ -22,18 +22,13 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 import pytest
 import yaml
 
-from autodidact.contracts import EpisodeMeta, GoalSpec
+from autodidact.contracts import GoalSpec
 from autodidact.culture.config import (
     CULTURE_BACKEND,
     CultureConfigurationError,
     load_culture_model_spec,
 )
-from autodidact.culture.hud_fixture import (
-    CAPTURE_CONFIG_NAME,
-    CapturedFrame,
-    HudAnchor,
-    _publish_fixture,
-)
+from autodidact.culture.hud_fixture import HudFixtureError, load_hud_fixture
 from autodidact.culture.macros import SM64_CONTROLLER, macro_command_model
 from autodidact.culture.prompts import PromptName, render_prompt
 from autodidact.culture.sm64 import build_sm64_menu_pilot, sm64_hud_evidence
@@ -56,7 +51,6 @@ RUN_CULTURE_ACCEPTANCE = os.environ.get("AUTODIDACT_CULTURE_ACCEPTANCE") == "1"
 RUN_NATIVE_ACCEPTANCE = os.environ.get("AUTODIDACT_NATIVE_ACCEPTANCE") == "1"
 HUD_FIXTURE_ENV = "AUTODIDACT_CULTURE_HUD_FIXTURE"
 ARTIFACT_DIR_ENV = "AUTODIDACT_CULTURE_ARTIFACT_DIR"
-CANONICAL_SM64_FRAME_SHAPES = frozenset({(90, 160, 3), (360, 640, 3)})
 
 
 class Answer(BaseModel):
@@ -76,7 +70,7 @@ class HudReadout(BaseModel):
 class VisibleScene(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
 
-    in_bob_omb_battlefield: bool
+    post_menu_game_scene: bool
     visible_evidence: Annotated[
         str,
         StringConstraints(strip_whitespace=True, min_length=1),
@@ -293,6 +287,46 @@ def test_malformed_model_output_is_corrected_within_three_total_attempts() -> No
     )
 
 
+def test_budgeted_transport_shrinks_each_retry_timeout() -> None:
+    http = FakeHttp(
+        [_chat_response("not JSON"), _chat_response('{"answer":"bounded"}')]
+    )
+    client = CultureClient(
+        load_culture_model_spec(MODEL_CONFIG),
+        http=http,
+        clock=FakeClock([0.0, 1.0, 1.0, 3.0, 4.0, 4.0, 8.0, 8.0]),
+    )
+
+    answer = client.complete_model_with_budget(
+        [],
+        "Choose.",
+        Answer,
+        time_budget_seconds=10.0,
+    )
+
+    assert answer.answer == "bounded"
+    assert [request.timeout_seconds for request in http.requests] == [9.0, 6.0]
+
+
+def test_budgeted_transport_fails_when_sender_overruns_deadline() -> None:
+    http = FakeHttp([_chat_response('{"answer":"late"}')])
+    client = CultureClient(
+        load_culture_model_spec(MODEL_CONFIG),
+        http=http,
+        clock=FakeClock([0.0, 1.0, 1.0, 6.0]),
+    )
+
+    with pytest.raises(CultureUnavailableError, match="exceeded its time budget"):
+        client.complete_model_with_budget(
+            [],
+            "Choose.",
+            Answer,
+            time_budget_seconds=5.0,
+        )
+
+    assert http.requests[0].timeout_seconds == 4.0
+
+
 def test_transport_bounds_retry_echo_without_discarding_both_ends() -> None:
     malformed = "prefix-" + "x" * 8_000 + "-suffix"
     http = FakeHttp(
@@ -492,306 +526,36 @@ def test_transport_rejects_invalid_caller_inputs_before_http() -> None:
     assert http.requests == []
 
 
-def _hud_fixture_cases() -> list[tuple[Path, dict[str, int]]]:
+def _hud_fixture_cases() -> list[tuple[str, Path, dict[str, int], str]]:
     configured = os.environ.get(HUD_FIXTURE_ENV)
     if not configured:
         pytest.fail(
             f"{HUD_FIXTURE_ENV} must point to the self-generated HUD fixture manifest"
         )
-    manifest = Path(configured).expanduser().resolve()
     try:
-        payload = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as error:
-        pytest.fail(f"cannot read HUD fixture manifest {manifest}: {error}")
-    if not isinstance(payload, dict) or set(payload) != {"source", "cases"}:
-        pytest.fail("HUD fixture manifest must contain only source and cases")
-    if payload.get("source") != "self_generated_runtime":
-        pytest.fail("HUD fixtures must declare source='self_generated_runtime'")
-    raw_cases = payload.get("cases")
+        loaded = load_hud_fixture(Path(configured).expanduser().resolve())
+    except HudFixtureError as error:
+        pytest.fail(f"cannot load HUD fixture: {error}")
+
     expected_count = int(threshold("culture", "hud_reading_fixture_frames"))
-    if not isinstance(raw_cases, list) or len(raw_cases) != expected_count:
-        pytest.fail(f"HUD fixture manifest must contain exactly {expected_count} cases")
-
-    root = manifest.parent
-    cases: list[tuple[Path, dict[str, int]]] = []
-    seen_paths: set[Path] = set()
-    seen_pixels: set[str] = set()
-    seen_frame_references: set[tuple[str, int]] = set()
-    star_counts: set[int] = set()
-    coin_counts: set[int] = set()
-    for index, raw_case in enumerate(raw_cases):
-        if not isinstance(raw_case, dict) or set(raw_case) != {
-            "image",
-            "image_sha256",
-            "expected",
-            "episode_meta",
-            "frame_index",
-            "t_game_ms",
-        }:
-            pytest.fail(f"HUD fixture case {index} has an invalid shape")
-        relative = raw_case["image"]
-        claimed_image_hash = raw_case["image_sha256"]
-        expected = raw_case["expected"]
-        if not isinstance(relative, str) or not relative.strip():
-            pytest.fail(f"HUD fixture case {index} needs a relative image path")
-        image = (root / relative).resolve()
-        if not image.is_relative_to(root) or not image.is_file():
-            pytest.fail(f"HUD fixture case {index} escapes or lacks its image file")
-        if not isinstance(expected, dict) or set(expected) != {
-            "star_count",
-            "coin_count",
-        }:
-            pytest.fail(
-                f"HUD fixture case {index} must label star_count and coin_count"
-            )
-        if image in seen_paths:
-            pytest.fail(f"HUD fixture case {index} reuses image path {relative!r}")
-        seen_paths.add(image)
-        if (
-            not isinstance(claimed_image_hash, str)
-            or len(claimed_image_hash) != 64
-            or any(
-                character not in "0123456789abcdef" for character in claimed_image_hash
-            )
-        ):
-            pytest.fail(f"HUD fixture case {index} needs a lowercase image_sha256")
-        try:
-            actual_image_hash = hashlib.sha256(image.read_bytes()).hexdigest()
-        except OSError as error:
-            pytest.fail(f"HUD fixture case {index} image cannot be hashed: {error}")
-        if actual_image_hash != claimed_image_hash:
-            pytest.fail(f"HUD fixture case {index} image_sha256 does not match")
-
-        try:
-            episode_meta = EpisodeMeta.model_validate(raw_case["episode_meta"])
-        except ValidationError as error:
-            pytest.fail(f"HUD fixture case {index} has invalid EpisodeMeta: {error}")
-        if "sm64" not in episode_meta.adapter.lower():
-            pytest.fail(f"HUD fixture case {index} must reference an SM64 adapter")
-        if len(episode_meta.config_hash) != 64 or any(
-            character not in "0123456789abcdef"
-            for character in episode_meta.config_hash
-        ):
-            pytest.fail(f"HUD fixture case {index} needs a SHA-256 config_hash")
-        frame_index = raw_case["frame_index"]
-        t_game_ms = raw_case["t_game_ms"]
-        if (
-            isinstance(frame_index, bool)
-            or not isinstance(frame_index, int)
-            or frame_index < 0
-        ):
-            pytest.fail(f"HUD fixture case {index} has an invalid frame_index")
-        if (
-            isinstance(t_game_ms, bool)
-            or not isinstance(t_game_ms, int)
-            or t_game_ms < 0
-        ):
-            pytest.fail(f"HUD fixture case {index} has an invalid t_game_ms")
-        frame_reference = (episode_meta.episode_id, frame_index)
-        if frame_reference in seen_frame_references:
-            pytest.fail(f"HUD fixture case {index} reuses an episode frame reference")
-        seen_frame_references.add(frame_reference)
-
-        try:
-            with Image.open(image) as opened:
-                with opened.convert("RGB") as converted:
-                    rgb = np.array(converted, dtype=np.uint8, copy=True)
-        except (OSError, ValueError) as error:
-            pytest.fail(f"HUD fixture case {index} image cannot be decoded: {error}")
-        if rgb.shape not in CANONICAL_SM64_FRAME_SHAPES:
-            pytest.fail(
-                f"HUD fixture case {index} must use a canonical SM64 frame shape"
-            )
-        if int(np.ptp(rgb)) <= 1:
-            pytest.fail(f"HUD fixture case {index} is visually degenerate")
-        pixel_digest = hashlib.sha256(
-            f"{rgb.shape}".encode("ascii") + rgb.tobytes()
-        ).hexdigest()
-        if pixel_digest in seen_pixels:
-            pytest.fail(f"HUD fixture case {index} duplicates another frame's pixels")
-        seen_pixels.add(pixel_digest)
-        readings: dict[str, int] = {}
-        for field, value in expected.items():
-            if (
-                not isinstance(field, str)
-                or not field.strip()
-                or isinstance(value, bool)
-                or not isinstance(value, int)
-                or value < 0
-            ):
-                pytest.fail(f"HUD fixture case {index} has an invalid reading")
-            readings[field] = value
-        if readings["star_count"] > 120 or readings["coin_count"] > 999:
-            pytest.fail(f"HUD fixture case {index} has an out-of-range HUD reading")
-        star_counts.add(readings["star_count"])
-        coin_counts.add(readings["coin_count"])
-        cases.append((image, readings))
-    if len(star_counts) < 2 or len(coin_counts) < 2:
-        pytest.fail("HUD fixtures must vary both star_count and coin_count labels")
-    return cases
-
-
-def _write_valid_hud_fixture(tmp_path: Path) -> tuple[Path, dict[str, object]]:
-    case_count = int(threshold("culture", "hud_reading_fixture_frames"))
-    config_hash = hashlib.sha256(b"culture-fixture-test-config").hexdigest()
-    rows, columns = np.indices((90, 160), dtype=np.uint16)
-    cases: list[dict[str, object]] = []
-    for index in range(case_count):
-        image = tmp_path / f"hud-{index:02d}.png"
-        pixels = np.stack(
-            (
-                (columns + index) % 256,
-                (rows * 2 + index) % 256,
-                (rows + columns + index) % 256,
-            ),
-            axis=-1,
-        ).astype(np.uint8)
-        Image.fromarray(pixels).save(image)
-        cases.append(
-            {
-                "image": image.name,
-                "image_sha256": hashlib.sha256(image.read_bytes()).hexdigest(),
-                "expected": {
-                    "star_count": index % 2,
-                    "coin_count": index,
-                },
-                "episode_meta": {
-                    "episode_id": "culture-fixture-test",
-                    "source": "director_seed",
-                    "config_hash": config_hash,
-                    "adapter": "sm64-native",
-                    "speed_x": 1.0,
-                    "save_slot_origin": None,
-                },
-                "frame_index": index,
-                "t_game_ms": index * 34,
-            }
+    if len(loaded.manifest.frames) != expected_count:
+        pytest.fail(
+            f"HUD fixture contains {len(loaded.manifest.frames)} frames; "
+            f"acceptance requires {expected_count}"
         )
-    payload: dict[str, object] = {
-        "source": "self_generated_runtime",
-        "cases": cases,
-    }
-    manifest = tmp_path / "manifest.json"
-    manifest.write_text(json.dumps(payload), encoding="utf-8")
-    return manifest, payload
-
-
-def test_hud_fixture_manifest_requires_distinct_labeled_runtime_frames(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest, payload = _write_valid_hud_fixture(tmp_path)
-    monkeypatch.setenv(HUD_FIXTURE_ENV, str(manifest))
-
-    loaded = _hud_fixture_cases()
-    cases = payload["cases"]
-    assert isinstance(cases, list)
-    assert len(loaded) == len(cases)
-    assert loaded[0][1] == {"star_count": 0, "coin_count": 0}
-
-    second_case = cases[1]
-    assert isinstance(second_case, dict)
-    second_case["image"] = "duplicate.png"
-    with Image.open(tmp_path / "hud-00.png") as duplicate_source:
-        duplicate_source.save(tmp_path / "duplicate.png")
-    second_case["image_sha256"] = hashlib.sha256(
-        (tmp_path / "duplicate.png").read_bytes()
-    ).hexdigest()
-    manifest.write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(pytest.fail.Exception, match="duplicates another frame"):
-        _hud_fixture_cases()
-
-
-def test_hud_fixture_manifest_requires_exact_star_and_coin_labels(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest, payload = _write_valid_hud_fixture(tmp_path)
-    monkeypatch.setenv(HUD_FIXTURE_ENV, str(manifest))
-    cases = payload["cases"]
-    assert isinstance(cases, list)
-    first_case = cases[0]
-    assert isinstance(first_case, dict)
-    first_case["expected"] = {"stars": 0, "coins": 0}
-    manifest.write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(pytest.fail.Exception, match="star_count and coin_count"):
-        _hud_fixture_cases()
-
-
-def test_hud_fixture_manifest_binds_canonical_pixels_to_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    manifest, payload = _write_valid_hud_fixture(tmp_path)
-    monkeypatch.setenv(HUD_FIXTURE_ENV, str(manifest))
-    cases = payload["cases"]
-    assert isinstance(cases, list)
-    first_case = cases[0]
-    assert isinstance(first_case, dict)
-    image = tmp_path / str(first_case["image"])
-    Image.fromarray(np.zeros((2, 3, 3), dtype=np.uint8)).save(image)
-    first_case["image_sha256"] = hashlib.sha256(image.read_bytes()).hexdigest()
-    manifest.write_text(json.dumps(payload), encoding="utf-8")
-
-    with pytest.raises(pytest.fail.Exception, match="canonical SM64 frame shape"):
-        _hud_fixture_cases()
-
-    Image.fromarray(np.zeros((90, 160, 3), dtype=np.uint8)).save(image)
-    manifest.write_text(json.dumps(payload), encoding="utf-8")
-    with pytest.raises(pytest.fail.Exception, match="image_sha256 does not match"):
-        _hud_fixture_cases()
-
-
-def test_hud_fixture_publisher_emits_the_live_manifest_contract(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    rows, columns = np.indices((360, 640), dtype=np.uint16)
-    anchors = (
-        HudAnchor("fresh_bob", 0, 0, "slot-zero", 7),
-        HudAnchor("one_yellow_coin", 0, 1, "slot-coin", 7),
-        HudAnchor("one_star_bob", 1, 0, "slot-star", 6),
-    )
-    captures: list[CapturedFrame] = []
-    index = 0
-    for anchor in anchors:
-        for branch_index in range(anchor.case_count):
-            pixels = np.stack(
-                (
-                    (columns + index * 7) % 256,
-                    (rows * 2 + index * 11) % 256,
-                    (rows + columns + index * 13) % 256,
-                ),
-                axis=-1,
-            ).astype(np.uint8)
-            captures.append(
-                CapturedFrame(
-                    anchor=anchor,
-                    pixels=pixels,
-                    t_game_ms=10_000 + index * 1_000,
-                    branch_index=branch_index,
-                )
-            )
-            index += 1
-
-    manifest = _publish_fixture(
-        staging,
-        captures,
-        run_id="publisher-test",
-        speed_x=1.0,
-        config_bytes=b'{"pixels_only":true}\n',
-    )
-    monkeypatch.setenv(HUD_FIXTURE_ENV, str(manifest))
-
-    loaded = _hud_fixture_cases()
-
-    assert len(loaded) == 20
-    assert {tuple(sorted(expected.items())) for _image, expected in loaded} == {
-        (("coin_count", 0), ("star_count", 0)),
-        (("coin_count", 1), ("star_count", 0)),
-        (("coin_count", 0), ("star_count", 1)),
-    }
-    assert (staging / CAPTURE_CONFIG_NAME).read_bytes() == b'{"pixels_only":true}\n'
+    return [
+        (
+            frame.frame_id,
+            loaded.image_paths[frame.frame_id],
+            {
+                field: value
+                for field, value in frame.expected.model_dump().items()
+                if value is not None
+            },
+            frame.context,
+        )
+        for frame in loaded.manifest.frames
+    ]
 
 
 @pytest.mark.parametrize("shape", [(90, 160, 3), (360, 640, 3)])
@@ -840,6 +604,117 @@ def _hud_prompt(
     )
 
 
+_SUPPORTED_HUD_FIELDS = frozenset({"star_count", "coin_count"})
+
+
+def _usable_hud_readings(
+    response: HudReadout,
+    expected: Mapping[str, int],
+) -> dict[str, int] | None:
+    """Apply the same fail-closed response rules used by fixture auditing."""
+
+    requested = set(expected)
+    if not set(response.readings).issubset(_SUPPORTED_HUD_FIELDS):
+        return None
+    if not requested.issubset(response.readings):
+        return None
+    if any(response.readings[field] is None for field in requested):
+        return None
+    if any(field in response.uncertain for field in requested):
+        return None
+    if any(
+        value is not None
+        for field, value in response.readings.items()
+        if field not in requested
+    ):
+        return None
+
+    readings: dict[str, int] = {}
+    for field in expected:
+        value = response.readings[field]
+        if value is None:  # Guarded above; retain a narrow type for callers.
+            return None
+        readings[field] = value
+    return readings
+
+
+def _hud_frame_context(context: str, index: int) -> str:
+    if context == "file_select":
+        return (
+            "The single image is the interactive SM64 SELECT FILE screen. Read "
+            "the star total for a visibly fresh panel. A panel marked NEW has "
+            "exactly zero stars. Do not infer coin_count and return no "
+            "unrequested keys."
+        )
+    return f"zero-skill {context} frame {index}"
+
+
+def _predictions_are_monotonic(
+    predictions: Mapping[str, Mapping[str, int]],
+    before_frame_id: str,
+    after_frame_id: str,
+    fields: tuple[str, ...],
+) -> bool:
+    before = predictions.get(before_frame_id)
+    after = predictions.get(after_frame_id)
+    if before is None or after is None:
+        return False
+    return all(
+        field in before and field in after and after[field] >= before[field]
+        for field in fields
+    )
+
+
+def test_live_hud_response_rules_match_fixture_auditing() -> None:
+    expected = {"star_count": 0}
+
+    assert _usable_hud_readings(
+        HudReadout(
+            readings={"star_count": 0, "coin_count": None},
+            evidence=["NEW panel"],
+            uncertain=[],
+        ),
+        expected,
+    ) == expected
+    assert _usable_hud_readings(
+        HudReadout(
+            readings={"star_count": 0},
+            evidence=["ambiguous panel"],
+            uncertain=["star_count"],
+        ),
+        expected,
+    ) is None
+    assert _usable_hud_readings(
+        HudReadout(
+            readings={"star_count": 0, "coin_count": 7},
+            evidence=["two counters"],
+            uncertain=[],
+        ),
+        expected,
+    ) is None
+
+
+def test_live_hud_structural_score_uses_predictions_and_fails_closed() -> None:
+    predictions = {
+        "before": {"star_count": 0, "coin_count": 2},
+        "after": {"star_count": 0, "coin_count": 1},
+    }
+
+    assert not _predictions_are_monotonic(
+        predictions,
+        "before",
+        "after",
+        ("star_count", "coin_count"),
+    )
+    assert not _predictions_are_monotonic(
+        predictions,
+        "before",
+        "missing",
+        ("star_count", "coin_count"),
+    )
+    assert "NEW has exactly zero stars" in _hud_frame_context("file_select", 0)
+
+
 def _positive_timing(timings: Mapping[str, object], name: str) -> float:
     value = timings.get(name)
     if (
@@ -860,7 +735,7 @@ def test_positive_timing_rejects_vacuous_server_metrics(value: object) -> None:
 
 def test_visible_scene_requires_nonblank_evidence() -> None:
     with pytest.raises(ValidationError):
-        VisibleScene(in_bob_omb_battlefield=True, visible_evidence="   ")
+        VisibleScene(post_menu_game_scene=True, visible_evidence="   ")
 
 
 def _acceptance_artifact_root() -> Path:
@@ -888,7 +763,7 @@ def _write_acceptance_evidence(path: Path, payload: Mapping[str, object]) -> Non
     reason="set AUTODIDACT_CULTURE_ACCEPTANCE=1 for live VLM capability tests",
 )
 def test_live_culture_decode_and_image_prefill_acceptance() -> None:
-    image, expected = _hud_fixture_cases()[0]
+    _frame_id, image, expected, _context = _hud_fixture_cases()[0]
     prompt = _hud_prompt(
         sorted(expected),
         frame_label="one complete labeled SM64 framebuffer",
@@ -930,29 +805,55 @@ def test_live_culture_decode_and_image_prefill_acceptance() -> None:
 )
 def test_live_culture_hud_reading_acceptance() -> None:
     cases = _hud_fixture_cases()
+    fixture = load_hud_fixture(Path(os.environ[HUD_FIXTURE_ENV]))
     client = CultureClient()
     correct_frames = 0
-    for index, (image, expected) in enumerate(cases):
+    predictions: dict[str, dict[str, int]] = {}
+    for index, (frame_id, image, expected, context) in enumerate(cases):
         try:
             with Image.open(image) as opened:
                 frame = np.array(opened.convert("RGB"), dtype=np.uint8, copy=True)
         except (OSError, ValueError) as error:
             pytest.fail(f"HUD fixture case {index} image cannot be decoded: {error}")
+        images = (
+            (frame,)
+            if context == "file_select"
+            else sm64_hud_evidence(frame, sorted(expected))
+        )
         response = client.complete_model(
-            sm64_hud_evidence(frame, sorted(expected)),
-            _hud_prompt(sorted(expected), frame_label=f"labeled frame {index}"),
+            images,
+            _hud_prompt(
+                sorted(expected),
+                frame_label=_hud_frame_context(context, index),
+                include_crops=context != "file_select",
+            ),
             HudReadout,
             max_tokens=192,
         )
-        if all(
-            response.readings.get(field) == value for field, value in expected.items()
-        ):
+        readings = _usable_hud_readings(response, expected)
+        if readings is not None:
+            predictions[frame_id] = readings
+        if readings == expected:
             correct_frames += 1
 
     accuracy = correct_frames / len(cases)
+    monotonic_pairs = sum(
+        _predictions_are_monotonic(
+            predictions,
+            pair.before_frame_id,
+            pair.after_frame_id,
+            pair.nondecreasing_fields,
+        )
+        for pair in fixture.manifest.differential_pairs
+    )
     minimum_accuracy = threshold("culture", "hud_reading_min_accuracy")
-    print(f"HUD reading accuracy: {correct_frames}/{len(cases)} = {accuracy:.3f}")
+    print(
+        f"HUD reading accuracy: {correct_frames}/{len(cases)} = {accuracy:.3f}; "
+        f"same-segment monotonic pairs: {monotonic_pairs}/"
+        f"{len(fixture.manifest.differential_pairs)}"
+    )
     assert accuracy >= minimum_accuracy
+    assert monotonic_pairs == len(fixture.manifest.differential_pairs)
 
 
 @pytest.mark.skipif(
@@ -960,7 +861,7 @@ def test_live_culture_hud_reading_acceptance() -> None:
     reason="set AUTODIDACT_CULTURE_ACCEPTANCE=1 for live VLM capability tests",
 )
 def test_live_culture_goal_spec_validity_acceptance() -> None:
-    image, _expected = _hud_fixture_cases()[0]
+    _frame_id, image, _expected, _context = _hud_fixture_cases()[0]
     prompt = render_prompt(
         PromptName.GOAL_PROPOSER,
         frontier_context="One current pixel observation from the active frontier.",
@@ -1021,9 +922,10 @@ def test_live_sm64_menu_pilot_acceptance(tmp_path: Path) -> None:
 
         verifier_prompt = (
             "Act as a blinded capability verifier using only this current SM64 "
-            "framebuffer. Report whether Mario is visibly in a playable Bob-omb "
-            "Battlefield scene. The title screen, file select, castle grounds, "
-            "lobby, painting room, title card, and loading transitions are false. "
+            "framebuffer. Report post_menu_game_scene true only when menus have "
+            "ended and the frame visibly shows Mario in the first controllable "
+            "game scene; castle grounds is valid. Title, file select, dialog, "
+            "cinematic, loading, and other non-controllable screens are false. "
             "You are not given the acting model's stop decision."
         )
         verification_records: list[dict[str, object]] = []
@@ -1090,6 +992,6 @@ def test_live_sm64_menu_pilot_acceptance(tmp_path: Path) -> None:
     assert result.simulated_ms <= max_seconds * 1_000
     assert final_frame_path.is_file()
     assert evidence_path.is_file()
-    assert all(item.in_bob_omb_battlefield for item in verifications), [
+    assert all(item.post_menu_game_scene for item in verifications), [
         item.visible_evidence for item in verifications
     ]

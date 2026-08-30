@@ -52,7 +52,13 @@ disagreement is strictly above the configured limit.
 Run the hardware-free suite with:
 
 ```powershell
-python -m pytest tests/test_culture.py tests/test_culture_macros.py tests/test_culture_pilot.py tests/test_culture_prompts.py
+python -m pytest `
+  tests/test_culture.py `
+  tests/test_culture_macros.py `
+  tests/test_culture_pilot.py `
+  tests/test_culture_prompts.py `
+  tests/test_hud_fixture_bootstrap.py `
+  tests/test_hud_ocr.py
 ```
 
 Run the WP-10 acceptance and focused regressions with:
@@ -69,92 +75,136 @@ Live VLM checks are opt-in:
 
 ```powershell
 $env:AUTODIDACT_CULTURE_ACCEPTANCE = "1"
-$env:AUTODIDACT_CULTURE_HUD_FIXTURE = "C:\path\to\hud-fixtures.json"
+$env:AUTODIDACT_CULTURE_HUD_FIXTURE = "C:\path\to\hud-fixture-wp04c\manifest.json"
 python -m pytest tests/test_culture.py
 ```
 
-Generate that manifest from a fresh native save (the output directory must not
-already exist):
+WP-04c uses one once-ever, scene-gate-verified course anchor. The required
+workflow never navigates gameplay and never asks the Seed Player to establish
+fixture labels. Obtain an opaque native state once by an in-scope means such as
+manual play, random babble, or opportunistic seed play, then mint the durable
+anchor (both output directories below must not already exist):
 
 ```powershell
 $env:AUTODIDACT_CULTURE_ARTIFACT_DIR = "C:\durable\culture-artifacts"
-$manifest = python -m autodidact.culture.hud_fixture `
-  --output-dir "$env:AUTODIDACT_CULTURE_ARTIFACT_DIR\hud-fixture-wp04"
-$env:AUTODIDACT_CULTURE_HUD_FIXTURE = $manifest.Trim()
+$sourceState = "C:\path\to\opaque-fresh-course-entry.state"
+$anchorManifest = python -m autodidact.culture.scene_anchor `
+  --source-state $sourceState `
+  --fresh-course-entry `
+  --output-dir "$env:AUTODIDACT_CULTURE_ARTIFACT_DIR\sm64-fresh-entry-anchor"
+$env:AUTODIDACT_SM64_SCENE_ANCHOR = $anchorManifest.Trim()
 ```
 
-The generator boots through a fixture-only, versioned SM64 choreography
-manifest whose SHA-256 is bound into `capture-config.json`. Every scripted
-segment preserves the continuous first attempt, checks its destination from
-that segment's own full-resolution pixels, retries from a public save-state
-checkpoint on mismatch, and then uses bounded single-frame VLM ground
-navigation toward the same waypoint. Adaptive steps retain only pixel-verified
-safe route progress and roll back any off-route candidate. The runtime Menu
-Pilot remains game-agnostic and does not import this fixture tooling.
+`--source-state` is opaque outside the SM64 device layer. Anchor minting loads
+it through the specialized adapter, requires an in-course scene before and
+after a neutral temporal probe, saves and restores the durable state, and
+requires the restored pixels to pass the scene gate again. It performs no
+navigation. Use `--fresh-course-entry` only when acquisition itself establishes
+that the state is from the first seconds of a fresh file with zero stars and
+zero coins; the flag binds that known fact into `anchor.json`.
 
-The Seed Player establishes labeled HUD milestones, which are branched with
-the public device save-state API. Every final branch is restored and rechecked
-for both the expected HUD and a visibly playable Bob-omb Battlefield scene
-before publication. The generator never reads save data, RAM, telemetry, or
-external images. Publication is staged next to the destination and renamed
-only after all 20 RGB PNGs, provenance records, digests, and the manifest have
-been written.
+Generate the zero-skill HUD fixture from that anchor:
 
-HUD reads include the complete framebuffer plus unresized top-quarter coin and
-star close-ups derived from those same pixels. The close-ups are verifier-only:
-only the adapter's complete canonical frames are published in the manifest, and
-their normalized crop boxes are bound into `capture-config.json`.
-
-The HUD manifest must contain exactly the configured number of internally
-generated frames:
-
-```json
-{
-  "source": "self_generated_runtime",
-  "cases": [
-    {
-      "image": "frames/000.png",
-      "image_sha256": "<lowercase SHA-256 of the PNG>",
-      "expected": {"star_count": 0, "coin_count": 0},
-      "episode_meta": {
-        "episode_id": "hud-capture-001",
-        "source": "director_seed",
-        "config_hash": "<lowercase SHA-256 of the capture config>",
-        "adapter": "sm64-native",
-        "speed_x": 1.0,
-        "save_slot_origin": null
-      },
-      "frame_index": 0,
-      "t_game_ms": 0
-    }
-  ]
-}
+```powershell
+$fixtureManifest = python -m autodidact.culture.hud_fixture `
+  --anchor $env:AUTODIDACT_SM64_SCENE_ANCHOR `
+  --output-dir "$env:AUTODIDACT_CULTURE_ARTIFACT_DIR\hud-fixture-wp04c" `
+  --max-wall-seconds 600
+$env:AUTODIDACT_CULTURE_HUD_FIXTURE = $fixtureManifest.Trim()
 ```
 
-Image paths are relative to the manifest and may not escape its directory.
-Every image must match its digest, use a canonical `Observation` frame shape,
-and carry valid episode/config/frame provenance. The live Menu Pilot test
-additionally requires `AUTODIDACT_NATIVE_ACCEPTANCE=1` and an existing durable
-artifact directory in `AUTODIDACT_CULTURE_ARTIFACT_DIR`. It stores the final
-frame, model pin, verifier prompt, and blinded responses there. That test
-starts a real native fleet and must only be enabled with the owner's explicit
-approval.
+The schema-v2 manifest contains exactly 20 unique canonical RGB frames:
+
+- 4 fresh file-select frames, structurally labeled with star count zero.
+- 4 fresh course-entry frames restored from the anchor and labeled 0 stars,
+  0 coins.
+- 12 frames forming 6 before/after pairs from bounded, seeded spawn-area pad
+  babble. Star and coin counts must hold or increase within each pair.
+
+The only controller-driving role is the Menu Pilot, and it stops at the
+file-select screen. Course access is always an anchor restore. Gameplay
+evidence must pass the in-course scene gate, deterministic pixel OCR, and the
+Auditor quorum; the babble labels must also satisfy the same-segment
+nondecrease relation. HUD audits include the complete framebuffer plus
+unresized top-quarter coin and star close-ups derived from those pixels. Only
+complete 640x360 canonical frames are published.
+
+Generation has a wall-clock budget of 600 seconds by default, and
+`--max-wall-seconds` refuses any larger value. Menu simulation and decision
+counts, per-frame attempts, pair attempts, structured-output retries, and HTTP
+requests are independently bounded. A timeout or failed evidence quorum exits
+nonzero and removes staging; publication occurs by one final rename only after
+the 20 images, provenance, digests, capture config, differential pairs, and
+serialized manifest all revalidate.
+
+The live workflow uses these environment variables:
+
+| Variable | Purpose |
+|---|---|
+| `AUTODIDACT_CULTURE_ARTIFACT_DIR` | Durable output root; also required for native Menu Pilot evidence. |
+| `AUTODIDACT_SM64_SCENE_ANCHOR` | Path to `anchor.json`; fallback when `--anchor` is omitted. |
+| `AUTODIDACT_CULTURE_HUD_FIXTURE` | Path to the published HUD `manifest.json` consumed by the live suite. |
+| `AUTODIDACT_CULTURE_ACCEPTANCE=1` | Enables live VLM capability tests. |
+| `AUTODIDACT_NATIVE_ACCEPTANCE=1` | Additionally enables the real native Menu Pilot test. |
+
+Image paths are relative to the fixture manifest and may not escape its
+directory. Every image must match its digest and carry valid
+episode/config/frame provenance. The live Menu Pilot test stores its final
+frame, model pin, verifier prompt, and blinded responses in the durable artifact
+directory. It starts a real native fleet and must only be enabled with the
+owner's explicit approval.
 
 ## Launching the pinned server (model pin verified 2026-08-29)
 
 The orchestrator will own this; until then, launch manually. `--jinja` is
 required — without it the model's chat template breaks structured output
-(`CultureOutputError` after 3 attempts). Verified command on this box:
+(`CultureOutputError` after 3 attempts). Never select a bare logical `cuda:0`.
+This PowerShell command requires the expected RTX 4090 at its verified PCI bus,
+then passes its stable UUID to CUDA:
 
-    CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 \
-    C:/Users/Asav/tools/llamacpp/llama-server.exe \
-      -m  <hf-cache>/gemma-4-26B-A4B-it-Q4_0.gguf \
-      --mmproj <hf-cache>/mmproj-gemma-4-26B-A4B-it-Q8_0.gguf \
-      --port 8090 --host 127.0.0.1 -ngl 99 -np 1 -c 16384 \
-      --image-max-tokens 1120 --jinja
+```powershell
+$targetPciBusId = "00000000:43:00.0"
+$inventory = (
+  & nvidia-smi `
+    "--query-gpu=uuid,name,pci.bus_id" `
+    "--format=csv,noheader,nounits"
+) | ConvertFrom-Csv -Header "Uuid", "Name", "PciBusId"
+$gpu = @(
+  $inventory | Where-Object {
+    $nameMatches = $_.Name.Trim() -eq "NVIDIA GeForce RTX 4090"
+    $busMatches = $_.PciBusId.Trim() -eq $targetPciBusId
+    $nameMatches -and $busMatches
+  }
+)
+if ($gpu.Count -ne 1) {
+  throw "Expected exactly one RTX 4090 at PCI bus $targetPciBusId"
+}
 
-where <hf-cache> is the snapshot under
-`~/.cache/huggingface/hub/models--ggml-org--gemma-4-26b-a4b-it-GGUF`.
+$cacheRoot = Join-Path $env:USERPROFILE ".cache\huggingface\hub\models--ggml-org--gemma-4-26b-a4b-it-GGUF"
+$snapshot = Join-Path $cacheRoot "snapshots\bb4531cda34d1ea09d9814959ed4d5833cf2a4c8"
+$server = "C:\Users\Asav\tools\llamacpp\llama-server.exe"
+$model = Join-Path $snapshot "gemma-4-26B-A4B-it-Q4_0.gguf"
+$projector = Join-Path $snapshot "mmproj-gemma-4-26B-A4B-it-Q8_0.gguf"
+foreach ($path in @($server, $model, $projector)) {
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+    throw "Required llama-server artifact is missing: $path"
+  }
+}
+
+$env:CUDA_DEVICE_ORDER = "PCI_BUS_ID"
+$env:CUDA_VISIBLE_DEVICES = $gpu[0].Uuid.Trim()
+& $server `
+  -m $model `
+  --mmproj $projector `
+  --port 8090 `
+  --host 127.0.0.1 `
+  -ngl 99 `
+  -np 1 `
+  -c 16384 `
+  --image-max-tokens 1120 `
+  --jinja
+```
+
 Health: GET http://127.0.0.1:8090/health -> {"status":"ok"} (~30 s load).
 The 16 MiB transport limit bounds outbound HTTP bodies, not VLM context
 tokens. The fixture and pilot make multi-image requests (HUD evidence uses
@@ -166,7 +216,8 @@ per-image token cap above. If llama.cpp returns HTTP 400 with an
 exceeded-context message, raise `-c`; client-side byte limits cannot calculate
 projector token usage. Do not rely on `--context-shift` for these stateless
 requests.
-Note: CUDA_VISIBLE_DEVICES uses PCI order here; device 0 is the 2080 Ti,
-devices 1-2 are the 4090s. Live acceptance additionally requires
-AUTODIDACT_CULTURE_ARTIFACT_DIR (durable dir) and
+The current PCI inventory is 0A:00.0 = RTX 2080 Ti, 42:00.0 = RTX 4090, and
+43:00.0 = RTX 4090. The command validates the selected GPU's name and PCI bus
+instead of trusting those logical ordinals. Live acceptance additionally
+requires AUTODIDACT_CULTURE_ARTIFACT_DIR (durable dir) and
 AUTODIDACT_CULTURE_HUD_FIXTURE (the manifest printed by the generator above).

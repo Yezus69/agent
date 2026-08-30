@@ -281,18 +281,25 @@ the 12-instance native soak (6/6 in 10:03, zero crashes, ≥4× speed,
 save/restore within 2 frames), GPU substrate acceptance (18/18), world-model
 gradient-throughput acceptance (≥2.5 steps/s, batch 16×seq 64, name-selected
 RTX 4090), and P-ACT batch-12 p99 latency acceptance (<35 ms). The stopped
-WP-04b session was salvaged (commit 7c44303): routes removed from product
-code, navigation machinery quarantined under `culture/fixture_tools/`,
-declarative boot data (`sm64_boot_v1.json`), and transport request-size
-bounding (root cause of the Session A Bad Request). Remaining to build:
-**WP-04c** (below) and **WP-11 + WP-12**. WP-04 remains **not
-certified**: the HUD fixture generator exists (Session A) but is not
-reproducible — two independent cold runs failed at two different stages
-("captured branch for 'fresh_bob' did not retain HUD {stars:0, coins:0}",
-then "capture anchor 'fresh_bob' is not visibly playable Bob-omb
-Battlefield"). Its strict pixel verification correctly refused to publish bad
-labels both times; the flaw is dead-reckoning state reproduction (scripted
-routes, see I6), not the verification.
+WP-04b session was initially salvaged in commit 7c44303; its quarantined route
+code and `sm64_boot_v1.json` were then deleted outright during Session B2, as
+WP-04c requires. Transport request-size bounding from that salvage remains.
+Remaining to certify/build: **WP-04c live acceptance** (below) and **WP-11 +
+WP-12**.
+
+Session B2 now has the route-free implementation: opaque durable anchor
+save/restore across device lifetimes, a 2-of-3 pixel scene gate, deterministic
+SM64 HUD OCR, and the schema-v2 4/4/12 zero-skill fixture with same-segment
+monotonic pairs. The hardware-free WP-04c suite and G1–G5 are green. WP-04
+remains **not certified** for two reproduced live reasons: the available older
+in-course checkpoint blob is incompatible with the current native build and
+aborts immediately after restore, so no fresh-entry anchor/fixture was
+published; independently, two bounded Menu Pilot runs reached SELECT FILE but
+exhausted the 180-second simulated-time budget there. The anchor failure
+cleaned staging without publication; the Menu failures preserved their pixel
+evidence. All failed closed. Do not reintroduce gameplay traversal or weaken
+the verifier to turn either red result green; certification needs a new
+current-build fresh-entry state and a separately justified file-selection fix.
 
 **WP-04b is CANCELLED** (2026-08-30, after two 4+-hour agent sessions
 confirmed its cost). Post-mortem: the played-fixture requirement demanded

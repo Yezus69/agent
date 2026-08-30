@@ -8,6 +8,7 @@ import time
 import numpy as np
 import pytest
 
+import autodidact.device.sm64.adapter as sm64_adapter
 from autodidact.contracts import Action, Observation
 from autodidact.device import EpisodeAbortedError, ResetTier
 from autodidact.device.sm64 import Sm64Device, Sm64Fleet
@@ -28,6 +29,7 @@ class _FakeProcess:
         self.tick = 0
         self.sequence = 0
         self.calls: list[tuple[int, int, int, int]] = []
+        self.save_payload: bytes | None = None
 
     def start(self) -> dict[str, object]:
         self.alive = True
@@ -61,6 +63,8 @@ class _FakeProcess:
         return frame, self.tick, self.sequence
 
     def save_blob(self) -> bytes:
+        if self.save_payload is not None:
+            return self.save_payload
         return struct.pack("<I", self.tick)
 
     def load_blob(self, data: bytes) -> dict[str, object]:
@@ -170,6 +174,108 @@ def test_save_restore_replays_pixel_identical_branch(tmp_path: Path) -> None:
         with pytest.raises(TypeError):
             # MappingProxyType makes capability mutation fail closed.
             device.caps()["adapter"] = "other"  # type: ignore[index]
+    finally:
+        device.close()
+
+
+def test_durable_anchor_survives_a_new_device_and_caches_tier_a_slot(
+    tmp_path: Path,
+) -> None:
+    factory = _FakeFactory()
+    anchor_path = tmp_path / "anchors" / "bob-omb.state"
+    anchor_path.parent.mkdir()
+
+    first = Sm64Device(
+        0,
+        tmp_path / "runtime-first",
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    try:
+        first.write(Action(stick=(0.5, -0.25), buttons=3, chunk_len=5))
+        saved_slot = first.save_anchor(anchor_path)
+        assert isinstance(saved_slot, str)
+        assert anchor_path.is_file()
+
+        first.write(_neutral())
+        expected = first.read()
+        expected_pixels = expected.frame_u8.copy()
+        first.write(Action(stick=(-1.0, 1.0), buttons=7, chunk_len=4))
+        first.reset(ResetTier.A, saved_slot)
+        expected_restore = first.read()
+        expected_hi_pixels = expected_restore.frame_hi_u8
+        assert expected_hi_pixels is not None
+        expected_hi_pixels = expected_hi_pixels.copy()
+        assert np.array_equal(expected_restore.frame_u8, expected_pixels)
+    finally:
+        first.close()
+
+    second = Sm64Device(
+        0,
+        tmp_path / "runtime-second",
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    try:
+        restored_slot = second.restore_anchor(anchor_path)
+        restored = second.read()
+        assert isinstance(restored_slot, str)
+        assert np.array_equal(restored.frame_u8, expected_pixels)
+        assert restored.frame_hi_u8 is not None
+        assert np.array_equal(restored.frame_hi_u8, expected_hi_pixels)
+        assert restored.t_game_ms == expected.t_game_ms
+
+        second.write(Action(stick=(-0.5, 0.75), buttons=9, chunk_len=6))
+        second.reset(ResetTier.A, restored_slot)
+        assert np.array_equal(second.read().frame_u8, expected_pixels)
+    finally:
+        second.close()
+
+
+def test_anchor_files_fail_closed_on_bad_paths_and_payload_sizes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory = _FakeFactory()
+    device = Sm64Device(
+        0,
+        tmp_path / "runtime",
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    try:
+        existing = tmp_path / "existing.state"
+        existing.write_bytes(b"owned by caller")
+        with pytest.raises(FileExistsError):
+            device.save_anchor(existing)
+        assert existing.read_bytes() == b"owned by caller"
+
+        with pytest.raises(ValueError, match="cannot be empty"):
+            device.save_anchor("")
+        with pytest.raises(FileNotFoundError):
+            device.save_anchor(tmp_path / "missing" / "anchor.state")
+        with pytest.raises(FileNotFoundError):
+            device.restore_anchor(tmp_path / "missing.state")
+        with pytest.raises(ValueError, match="regular file"):
+            device.restore_anchor(tmp_path)
+
+        empty = tmp_path / "empty.state"
+        empty.touch()
+        with pytest.raises(ValueError, match="empty"):
+            device.restore_anchor(empty)
+
+        monkeypatch.setattr(sm64_adapter, "_MAX_ANCHOR_BYTES", 3)
+        oversized = tmp_path / "oversized.state"
+        oversized.write_bytes(b"four")
+        with pytest.raises(ValueError, match="exceeds"):
+            device.restore_anchor(oversized)
+
+        factory.created[0].save_payload = b"four"
+        rejected = tmp_path / "rejected.state"
+        with pytest.raises(ValueError, match="exceeds"):
+            device.save_anchor(rejected)
+        assert not rejected.exists()
+        assert not tuple(tmp_path.glob("*.partial"))
     finally:
         device.close()
 

@@ -1,1061 +1,768 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
+import hashlib
+import inspect
+import json
+from pathlib import Path
 from typing import Any
 
 import numpy as np
+from PIL import Image
+from pydantic import ValidationError
 import pytest
+import yaml
 
 from autodidact.contracts import Action, Observation
-from autodidact.culture.fixture_tools.sm64_bootstrap import (
-    BootMacroSpec,
-    LoadedSm64BootManifest,
-    RouteSegmentSpec,
-    Sm64BootstrapError,
-    Sm64FixtureBootstrap,
-    VisibleBobOmbTerminal,
-    VisibleSm64FixtureScene,
-    WaypointVerdict,
-    _RunBudget,
-    load_sm64_boot_manifest,
-)
+from autodidact.culture import hud_fixture
+from autodidact.culture.config import CultureModelSpec
 from autodidact.culture.hud_fixture import (
+    BABBLE_PAIRS,
+    COURSE_ENTRY_CASES,
+    DEFAULT_MAX_WALL_SECONDS,
+    DEFAULT_MENU_MAX_DECISIONS,
+    DEFAULT_MENU_MAX_SIMULATED_MS,
+    FILE_SELECT_CASES,
+    FIXTURE_CASES,
+    FIXTURE_SCHEMA_VERSION,
+    FIXTURE_SOURCE,
+    OCR_IDENTITY,
+    FileSelectGateEvidence,
     GenerationLimits,
-    HudAnchor,
+    HudAuditEvidence,
+    HudAuditSample,
     HudFixtureError,
-    PlayableBobOmbScene,
-    _capture_anchor,
-    _clear_blocking_gameplay_text,
-    _reach_playable_bob,
-    _scene_is_playable_bob,
+    HudFixtureManifest,
+    HudReadings,
+    InCourseGateEvidence,
+    _CapturedFrame,
+    _Deadline,
+    _DeadlineCultureClient,
+    _capture_babble_pairs,
+    _capture_course_entry,
+    _publish_fixture,
+    load_hud_fixture,
 )
-from autodidact.culture.pilot import PilotRunResult, PilotRunStatus
+from autodidact.culture.scene_anchor import (
+    AnchorGateEvidence,
+    SceneAnchorError,
+    load_scene_anchor,
+    mint_scene_anchor,
+    restore_scene_anchor,
+)
+from autodidact.culture.hud_ocr import Sm64HudOcr
+from autodidact.culture.scene_gate import InCourseScene, verify_in_course_scene
 from autodidact.culture.transport import CultureOutputError
 
 
-def _observation(value: int) -> Observation:
-    low_rows, low_columns = np.indices((90, 160), dtype=np.uint16)
-    high_rows, high_columns = np.indices((360, 640), dtype=np.uint16)
+def _pixels(value: int) -> np.ndarray:
+    rows, columns = np.indices((360, 640), dtype=np.uint16)
+    return np.stack(
+        (
+            (columns + value * 7) % 256,
+            (rows * 3 + value * 11) % 256,
+            (rows + columns * 2 + value * 13) % 256,
+        ),
+        axis=-1,
+    ).astype(np.uint8)
 
-    def pixels(rows: np.ndarray, columns: np.ndarray) -> np.ndarray:
-        return np.stack(
-            (
-                (columns + value) % 256,
-                (rows * 2 + value) % 256,
-                (rows + columns + value) % 256,
-            ),
-            axis=-1,
-        ).astype(np.uint8)
 
+def _observation(value: int = 1) -> Observation:
+    high = _pixels(value)
     return Observation(
-        frame_u8=pixels(low_rows, low_columns),
-        frame_hi_u8=pixels(high_rows, high_columns),
+        frame_u8=np.ascontiguousarray(high[::4, ::4]),
+        frame_hi_u8=high,
         audio_i16=None,
         t_game_ms=value * 34,
     )
 
 
-class CheckpointDevice:
-    def __init__(self, events: list[tuple[Any, ...]]) -> None:
-        self.events = events
-        self.value = 10
-        self.slots: dict[str, int] = {}
-        self.writes: list[Action] = []
+def _readings(stars: int, coins: int | None) -> HudReadings:
+    return HudReadings(star_count=stars, coin_count=coins)
 
-    def read(self) -> Observation:
-        self.events.append(("read", self.value))
-        return _observation(self.value)
 
-    def write(self, action: Action) -> None:
-        self.events.append(
-            ("write", action.stick, action.buttons, action.chunk_len)
+def _audit(expected: HudReadings) -> HudAuditEvidence:
+    fields = (
+        ("star_count",)
+        if expected.coin_count is None
+        else ("star_count", "coin_count")
+    )
+    samples = tuple(
+        HudAuditSample(
+            valid=True,
+            readings=expected,
+            evidence=("counter glyphs are visible",),
+            uncertain=(),
         )
-        self.writes.append(action)
-        self.value += action.chunk_len
-
-    def save_state(self) -> str:
-        slot = f"slot-{len(self.slots)}"
-        self.slots[slot] = self.value
-        self.events.append(("save", slot, self.value))
-        return slot
-
-    def reset(self, _tier: object, slot: str | None = None) -> Observation:
-        assert slot is not None
-        self.value = self.slots[slot] + 1
-        self.events.append(("reset", slot, self.value))
-        return _observation(self.value)
+        for _ in range(3)
+    )
+    return HudAuditEvidence(
+        authority="test-model@pinned:sample-quorum-2-of-3",
+        requested_fields=fields,
+        required=2,
+        samples=samples,
+        consensus=expected,
+    )
 
 
-class RouteClient:
-    def __init__(
-        self,
-        events: list[tuple[Any, ...]],
-        verdicts: list[bool | tuple[bool, bool]],
-        *,
-        nav_hold_ms: int = 5_000,
-        nav_press: tuple[str, ...] = ("A",),
-        blocking_text: list[bool] | None = None,
-        scenes: list[str] | None = None,
-    ) -> None:
-        self.events = events
-        self.verdicts = deque(verdicts)
-        self.nav_hold_ms = nav_hold_ms
-        self.nav_press = nav_press
-        self.nav_calls = 0
-        self.blocking_text = deque(() if blocking_text is None else blocking_text)
-        self.scenes = deque(() if scenes is None else scenes)
+def _file_select_vote() -> hud_fixture.FileSelectScene:
+    return hud_fixture.FileSelectScene(
+        select_file_text_visible=True,
+        file_panels_visible=True,
+        fresh_file_visible=True,
+        interactive_cursor_visible=True,
+        gameplay_hud_visible=False,
+        file_select=True,
+        visible_evidence="fresh SELECT FILE panel and cursor",
+    )
+
+
+def _visual_gate(context: str) -> FileSelectGateEvidence | InCourseGateEvidence:
+    if context == "file_select":
+        return FileSelectGateEvidence(
+            kind="fresh_file_select",
+            accepted=True,
+            samples_planned=3,
+            samples_run=2,
+            required=2,
+            invalid_samples=0,
+            votes=(_file_select_vote(), _file_select_vote()),
+        )
+    votes = (_scene_vote(True), _scene_vote(True), _scene_vote(False))
+    return InCourseGateEvidence(
+        kind="in_course",
+        accepted=True,
+        samples=3,
+        required=2,
+        invalid_samples=0,
+        votes=votes,
+    )
+
+
+def _capture(
+    frame_id: str,
+    value: int,
+    context: str,
+    expected: HudReadings,
+    *,
+    episode_key: str,
+    frame_index: int,
+    segment_id: str | None = None,
+    segment_order: str | None = None,
+) -> _CapturedFrame:
+    return _CapturedFrame(
+        frame_id=frame_id,
+        pixels=_pixels(value),
+        context=context,  # type: ignore[arg-type]
+        expected=expected,
+        ocr=None if context == "file_select" else expected,
+        auditor=_audit(expected),
+        visual_gate=_visual_gate(context),
+        episode_key=episode_key,
+        frame_index=frame_index,
+        t_game_ms=value * 34,
+        segment_id=segment_id,
+        segment_order=segment_order,  # type: ignore[arg-type]
+    )
+
+
+def _captures() -> list[_CapturedFrame]:
+    captures: list[_CapturedFrame] = []
+    value = 1
+    for index in range(FILE_SELECT_CASES):
+        captures.append(
+            _capture(
+                f"file-select-{index:02d}",
+                value,
+                "file_select",
+                _readings(0, None),
+                episode_key="file-select",
+                frame_index=index,
+            )
+        )
+        value += 1
+    for index in range(COURSE_ENTRY_CASES):
+        captures.append(
+            _capture(
+                f"course-entry-{index:02d}",
+                value,
+                "course_entry",
+                _readings(0, 0),
+                episode_key="course-entry",
+                frame_index=index,
+            )
+        )
+        value += 1
+    for index in range(BABBLE_PAIRS):
+        segment_id = f"babble-{index:02d}"
+        before = _readings(10 + index, index * 2)
+        after = _readings(11 + index, index * 2 + 1)
+        captures.append(
+            _capture(
+                f"{segment_id}-before",
+                value,
+                "babble",
+                before,
+                episode_key=segment_id,
+                frame_index=0,
+                segment_id=segment_id,
+                segment_order="before",
+            )
+        )
+        value += 1
+        captures.append(
+            _capture(
+                f"{segment_id}-after",
+                value,
+                "babble",
+                after,
+                episode_key=segment_id,
+                frame_index=1,
+                segment_id=segment_id,
+                segment_order="after",
+            )
+        )
+        value += 1
+    return captures
+
+
+def _published_fixture(root: Path) -> Path:
+    root.mkdir()
+    _publish_fixture(
+        root,
+        _captures(),
+        b"{}\n",
+        run_id="test-run",
+        speed_x=1.0,
+        anchor_state_sha256="a" * 64,
+    )
+    return root / "manifest.json"
+
+
+def _rewrite_manifest(path: Path, payload: dict[str, Any]) -> None:
+    path.write_text(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _replace_frame_readings(
+    payload: dict[str, Any],
+    frame_id: str,
+    *,
+    stars: int,
+    coins: int,
+) -> None:
+    frame = next(item for item in payload["frames"] if item["frame_id"] == frame_id)
+    readings = {"star_count": stars, "coin_count": coins}
+    frame["expected"] = readings
+    frame["ocr"] = readings
+    frame["auditor"]["consensus"] = readings
+    for sample in frame["auditor"]["samples"]:
+        sample["readings"] = readings
+
+
+def test_manifest_is_exactly_twenty_frames_with_required_distribution_and_pairs(
+    tmp_path: Path,
+) -> None:
+    loaded = load_hud_fixture(_published_fixture(tmp_path / "fixture"))
+    manifest = loaded.manifest
+
+    assert manifest.schema_version == FIXTURE_SCHEMA_VERSION
+    assert manifest.source == FIXTURE_SOURCE
+    assert len(manifest.frames) == FIXTURE_CASES == 20
+    assert Counter(frame.context for frame in manifest.frames) == {
+        "file_select": 4,
+        "course_entry": 4,
+        "babble": 12,
+    }
+    assert len(manifest.differential_pairs) == BABBLE_PAIRS == 6
+    by_id = {frame.frame_id: frame for frame in manifest.frames}
+    for pair in manifest.differential_pairs:
+        before = by_id[pair.before_frame_id]
+        after = by_id[pair.after_frame_id]
+        assert before.segment_id == after.segment_id == pair.segment_id
+        assert before.episode_meta.episode_id == after.episode_meta.episode_id
+        assert before.segment_order == "before"
+        assert after.segment_order == "after"
+        assert after.expected.star_count >= before.expected.star_count  # type: ignore[operator]
+        assert after.expected.coin_count >= before.expected.coin_count  # type: ignore[operator]
+
+
+def test_manifest_rejects_wrong_frame_count_and_context_distribution(
+    tmp_path: Path,
+) -> None:
+    valid = load_hud_fixture(_published_fixture(tmp_path / "fixture")).manifest
+    payload = valid.model_dump(mode="python")
+
+    with pytest.raises(ValidationError, match="exactly 20 frames"):
+        HudFixtureManifest.model_validate(
+            {**payload, "frames": payload["frames"][:-1]}
+        )
+
+    replacement = dict(payload["frames"][0])
+    replacement["context"] = "course_entry"
+    replacement["expected"] = {"star_count": 0, "coin_count": 0}
+    replacement["ocr"] = {"star_count": 0, "coin_count": 0}
+    replacement["auditor"] = _audit(_readings(0, 0)).model_dump(mode="python")
+    replacement["visual_gate"] = _visual_gate("course_entry").model_dump(
+        mode="python"
+    )
+    replacement["episode_meta"] = {
+        **replacement["episode_meta"],
+        "save_slot_origin": "a" * 64,
+    }
+    frames = (replacement, *payload["frames"][1:])
+    with pytest.raises(ValidationError, match="distribution is not 4/4/12"):
+        HudFixtureManifest.model_validate({**payload, "frames": frames})
+
+
+def test_manifest_rejects_cross_segment_and_decreasing_pairs(tmp_path: Path) -> None:
+    valid = load_hud_fixture(_published_fixture(tmp_path / "fixture")).manifest
+    payload = valid.model_dump(mode="python")
+
+    cross_segment = list(payload["differential_pairs"])
+    cross_segment[0] = {
+        **cross_segment[0],
+        "after_frame_id": "babble-01-after",
+    }
+    with pytest.raises(ValidationError, match="share one ordered segment"):
+        HudFixtureManifest.model_validate(
+            {**payload, "differential_pairs": tuple(cross_segment)}
+        )
+
+    decreasing = valid.model_dump(mode="python")
+    _replace_frame_readings(
+        decreasing,
+        "babble-00-after",
+        stars=9,
+        coins=1,
+    )
+    with pytest.raises(ValidationError, match="star_count decreased"):
+        HudFixtureManifest.model_validate(decreasing)
+
+
+def test_manifest_rejects_unaccounted_visual_gate_votes(tmp_path: Path) -> None:
+    valid = load_hud_fixture(_published_fixture(tmp_path / "fixture")).manifest
+    payload = valid.model_dump(mode="python")
+    first_gate = payload["frames"][0]["visual_gate"]
+    first_gate["votes"] = ()
+
+    with pytest.raises(ValidationError, match="account for every run sample"):
+        HudFixtureManifest.model_validate(payload)
+
+
+def test_recorded_in_course_gates_cannot_weaken_the_two_of_three_quorum() -> None:
+    vote = _scene_vote(True)
+
+    with pytest.raises(ValidationError, match="2-of-3 quorum"):
+        InCourseGateEvidence(
+            kind="in_course",
+            accepted=True,
+            samples=1,
+            required=1,
+            invalid_samples=0,
+            votes=(vote,),
+        )
+    with pytest.raises(ValidationError, match="2-of-3 quorum"):
+        AnchorGateEvidence(
+            accepted=True,
+            samples=1,
+            required=1,
+            invalid_samples=0,
+            votes=(vote,),
+        )
+
+
+def test_loader_rejects_capture_config_byte_tamper(tmp_path: Path) -> None:
+    manifest_path = _published_fixture(tmp_path / "fixture")
+    (manifest_path.parent / "capture-config.json").write_bytes(b'{"changed":true}\n')
+
+    with pytest.raises(HudFixtureError, match="capture-config digest"):
+        load_hud_fixture(manifest_path)
+
+
+def test_loader_rejects_image_byte_tamper(tmp_path: Path) -> None:
+    manifest_path = _published_fixture(tmp_path / "fixture")
+    loaded = load_hud_fixture(manifest_path)
+    loaded.image_paths["file-select-00"].write_bytes(b"not a png")
+
+    with pytest.raises(HudFixtureError, match="image digest"):
+        load_hud_fixture(manifest_path)
+
+
+def test_loader_rechecks_pixels_after_matching_digest(tmp_path: Path) -> None:
+    manifest_path = _published_fixture(tmp_path / "fixture")
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    frame = payload["frames"][0]
+    image_path = manifest_path.parent / frame["image"]
+    Image.fromarray(np.zeros((360, 640, 3), dtype=np.uint8)).save(image_path)
+    frame["image_sha256"] = hashlib.sha256(image_path.read_bytes()).hexdigest()
+    _rewrite_manifest(manifest_path, payload)
+
+    with pytest.raises(HudFixtureError, match="degenerate"):
+        load_hud_fixture(manifest_path)
+
+
+def test_generation_limits_cap_wall_time_and_retry_counts() -> None:
+    limits = GenerationLimits()
+    acceptance_path = Path(__file__).parents[1] / "configs" / "acceptance.yaml"
+    acceptance = yaml.safe_load(acceptance_path.read_text(encoding="utf-8"))
+
+    assert limits.max_wall_seconds == DEFAULT_MAX_WALL_SECONDS == 600
+    assert (
+        DEFAULT_MAX_WALL_SECONDS
+        == acceptance["culture"]["hud_fixture_max_wall_seconds"]
+    )
+    assert limits.menu_max_simulated_ms == DEFAULT_MENU_MAX_SIMULATED_MS == 180_000
+    assert (
+        limits.menu_max_simulated_ms
+        == acceptance["culture"]["menu_pilot_max_sim_seconds"] * 1_000
+    )
+    assert limits.menu_max_decisions == DEFAULT_MENU_MAX_DECISIONS == 360
+    assert limits.frame_attempts == 3
+    assert limits.pair_attempts == 3
+    with pytest.raises(ValueError, match="10-minute DoD"):
+        GenerationLimits(max_wall_seconds=601)
+    with pytest.raises(ValueError, match="positive integer"):
+        GenerationLimits(pair_attempts=0)
+    with pytest.raises(ValueError, match="bounded default"):
+        GenerationLimits(frame_attempts=4)
+    with pytest.raises(ValueError, match="bounded default"):
+        GenerationLimits(pair_attempts=4)
+
+
+def test_babble_pair_failure_stops_after_configured_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = 0
+
+    def restore(*_args: object, **_kwargs: object) -> Observation:
+        nonlocal attempts
+        attempts += 1
+        return _observation(attempts)
+
+    def reject(*_args: object, **_kwargs: object) -> object:
+        raise HudFixtureError("no trustworthy HUD reading")
+
+    monkeypatch.setattr(hud_fixture, "_restore_anchor_observation", restore)
+    monkeypatch.setattr(hud_fixture, "_gameplay_evidence", reject)
+    limits = GenerationLimits(pair_attempts=2)
+    deadline = _Deadline(started=0.0, seconds=600, clock=lambda: 0.0)
+
+    with pytest.raises(HudFixtureError, match="failed after bounded attempts"):
+        _capture_babble_pairs(
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            limits,
+            deadline,
+            set(),
+            seed=76,
+        )
+
+    assert attempts == limits.pair_attempts
+
+
+def test_anchor_capture_offsets_and_pixel_identities_are_globally_disjoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restored_ticks: list[int] = []
+
+    def restore(*_args: object, ticks: int, **_kwargs: object) -> Observation:
+        restored_ticks.append(ticks)
+        return _observation(ticks)
+
+    def evidence(
+        _client: object,
+        _ocr: object,
+        observation: Observation,
+        **_kwargs: object,
+    ) -> tuple[np.ndarray, HudReadings, HudAuditEvidence, InCourseGateEvidence]:
+        assert observation.frame_hi_u8 is not None
+        readings = _readings(0, 0)
+        return (
+            observation.frame_hi_u8,
+            readings,
+            _audit(readings),
+            _visual_gate("course_entry"),  # type: ignore[return-value]
+        )
+
+    class Device:
+        def __init__(self) -> None:
+            self.next_frame = 100
+
+        def write(self, _action: Action) -> None:
+            return None
+
+        def read(self) -> Observation:
+            observation = _observation(self.next_frame)
+            self.next_frame += 1
+            return observation
+
+    monkeypatch.setattr(hud_fixture, "_restore_anchor_observation", restore)
+    monkeypatch.setattr(hud_fixture, "_gameplay_evidence", evidence)
+    limits = GenerationLimits()
+    deadline = _Deadline(started=0.0, seconds=600, clock=lambda: 0.0)
+    used_pixel_digests: set[str] = set()
+    device = Device()
+
+    course_frames = _capture_course_entry(
+        object(),  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        device,  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        limits,
+        deadline,
+        used_pixel_digests,
+    )
+    babble_frames = _capture_babble_pairs(
+        object(),  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        device,  # type: ignore[arg-type]
+        object(),  # type: ignore[arg-type]
+        limits,
+        deadline,
+        used_pixel_digests,
+        seed=76,
+    )
+
+    assert restored_ticks[:COURSE_ENTRY_CASES] == [1, 4, 7, 10]
+    assert restored_ticks[COURSE_ENTRY_CASES:] == [13, 16, 19, 22, 25, 28]
+    assert len(course_frames) == COURSE_ENTRY_CASES
+    assert len(babble_frames) == BABBLE_PAIRS * 2
+    assert len(used_pixel_digests) == COURSE_ENTRY_CASES + BABBLE_PAIRS * 2
+
+
+def test_fixture_ocr_identity_is_bound_to_the_canonical_reader() -> None:
+    assert Sm64HudOcr.identity == OCR_IDENTITY
+
+
+def test_generator_contains_no_gameplay_navigation_or_route_machinery() -> None:
+    module_source = inspect.getsource(hud_fixture)
+    babble_source = inspect.getsource(hud_fixture._capture_babble_pairs)
+
+    for forbidden in (
+        "Sm64FixtureBootstrap",
+        "_LOBBY_ROUTE",
+        "_PAINTING_ROUTE",
+        "_CAMERA_ROUTE",
+        "RouteSegmentSpec",
+        "WaypointVerdict",
+        "SeedPlayer",
+        "fixture_tools",
+    ):
+        assert forbidden not in module_source
+    assert "MenuPilot" not in babble_source
+    assert "complete_action" not in babble_source
+    assert "_babble_actions" in babble_source
+
+
+def _scene_vote(in_course: bool) -> InCourseScene:
+    return InCourseScene(
+        mario_visible=in_course,
+        gameplay_hud_visible=in_course,
+        playable_course_world_visible=in_course,
+        course_landmark_visible=in_course,
+        blocking_overlay_visible=False,
+        castle_or_menu_visible=not in_course,
+        in_course=in_course,
+        visible_evidence="Mario and a level landmark" if in_course else "menu visible",
+    )
+
+
+class _SceneClient:
+    def __init__(self, votes: list[InCourseScene | Exception]) -> None:
+        self._votes = deque(votes)
+        self.max_tokens: list[int] = []
 
     def complete_model(
         self,
-        images: object,
+        images: tuple[np.ndarray, ...],
         prompt: str,
         response_model: type[Any],
         *,
         max_tokens: int,
     ) -> Any:
-        assert max_tokens > 0
-        assert len(images) == 1  # type: ignore[arg-type]
-        if response_model is WaypointVerdict:
-            is_blocking_check = (
-                "visible waypoint is: A large dialog, tutorial, sign" in prompt
-            )
-            blocking = (
-                self.blocking_text.popleft() if self.blocking_text else False
-            )
-            verdict = blocking if is_blocking_check else self.verdicts.popleft()
-            matched, safe = verdict if isinstance(verdict, tuple) else (verdict, verdict)
-            self.events.append(("verdict", matched, safe, prompt))
-            return WaypointVerdict(
-                at_waypoint=matched,
-                safe_to_continue=safe,
-                blocking_text_visible=blocking,
-                visible_evidence="visible waypoint" if matched else "wrong view",
-            )
-        if response_model is VisibleSm64FixtureScene:
-            scene = self.scenes.popleft() if self.scenes else "unknown"
-            self.events.append(("scene", scene))
-            return VisibleSm64FixtureScene(
-                scene=scene,
-                mario_visible=True,
-                gameplay_hud_visible=True,
-                text_overlay_visible=False,
-                pause_word_visible=False,
-                lakitu_camera_visible=False,
-                actual_bob_omb_landmark_visible=False,
-                castle_or_intro_pipe_visible=False,
-                course_one_text_visible=scene == "bob_omb_mission_select",
-                bob_omb_painting_visible=False,
-                painting_room_interior_visible=False,
-                visible_evidence=f"visible {scene} scene",
-            )
-        self.nav_calls += 1
-        self.events.append(("nav", prompt))
-        return response_model.model_validate(
-            {
-                "stick": (0.5, 1.0),
-                "hold_ms": self.nav_hold_ms,
-                "press": self.nav_press,
-                "hold": (),
-                "target": "visible opening",
-                "declared_done": False,
-            }
+        assert len(images) == 1
+        assert "current Super Mario 64 framebuffer" in prompt
+        assert response_model is InCourseScene
+        self.max_tokens.append(max_tokens)
+        result = self._votes.popleft()
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+def _invalid_output() -> CultureOutputError:
+    return CultureOutputError(
+        attempts=3,
+        validation_errors=("malformed JSON",),
+        metrics=(),
+    )
+
+
+def test_scene_gate_accepts_only_a_grounded_two_of_three_quorum() -> None:
+    client = _SceneClient([_scene_vote(True), _invalid_output(), _scene_vote(True)])
+
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+
+    assert result.accepted
+    assert result.invalid_samples == 1
+    assert len(result.votes) == 2
+    assert client.max_tokens == [256, 256, 256]
+
+
+def test_scene_gate_counts_invalid_output_as_no_and_fails_closed() -> None:
+    client = _SceneClient([_scene_vote(True), _invalid_output(), _scene_vote(False)])
+
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+
+    assert not result.accepted
+    assert result.invalid_samples == 1
+    assert sum(vote.in_course for vote in result.votes) == 1
+
+
+def test_positive_scene_verdict_requires_all_visible_evidence() -> None:
+    with pytest.raises(ValidationError, match="requires Mario"):
+        InCourseScene(
+            mario_visible=False,
+            gameplay_hud_visible=True,
+            playable_course_world_visible=True,
+            course_landmark_visible=True,
+            blocking_overlay_visible=False,
+            castle_or_menu_visible=False,
+            in_course=True,
+            visible_evidence="Mario is not actually visible",
         )
 
 
-def _segment(
-    name: str,
-    *,
-    stick: tuple[float, float] = (0.0, 1.0),
-    hold_ms: int = 1_000,
-) -> RouteSegmentSpec:
-    return RouteSegmentSpec(
-        id=name,
-        stick=stick,
-        hold_ms=hold_ms,
-        press=(),
-        target=f"execute {name}",
-        expected_after=f"visible destination for {name}",
-        fallback_buttons=(),
+def _model_spec() -> CultureModelSpec:
+    return CultureModelSpec(
+        backend="llama_cpp_server",
+        model_id="test/model",
+        revision="deadbeef",
+        model_file="model.gguf",
+        projector_file="mmproj.gguf",
+        local_files_only=True,
+        base_url="http://127.0.0.1:8080",
+        request_timeout_seconds=10.0,
+        max_attempts=1,
     )
 
 
-def _bootstrap(
-    client: RouteClient,
-    route: tuple[RouteSegmentSpec, ...],
-    *,
-    segment_attempts: int = 2,
-    fallback_max_decisions: int = 2,
-) -> Sm64FixtureBootstrap:
-    loaded = load_sm64_boot_manifest()
-    routes = dict(loaded.manifest.routes)
-    routes["grounds_pre_camera"] = route
-    manifest = loaded.manifest.model_copy(
-        update={
-            "routes": routes,
-            "segment_attempts": segment_attempts,
-            "fallback_max_decisions": fallback_max_decisions,
-        }
-    )
-    return Sm64FixtureBootstrap(
-        client,
-        LoadedSm64BootManifest(manifest=manifest, sha256=loaded.sha256),
-    )
-
-
-def test_packaged_boot_manifest_is_versioned_closed_and_digest_bound() -> None:
-    first = load_sm64_boot_manifest()
-    second = load_sm64_boot_manifest()
-
-    assert first == second
-    assert len(first.sha256) == 64
-    assert first.manifest.schema_version == 1
-    assert first.manifest.game_revision == "sm64-port-native-wp04"
-    assert set(first.manifest.routes) == {
-        "grounds_pre_camera",
-        "grounds_post_camera",
-        "lobby_to_painting",
-        "painting_to_mission",
-    }
-    assert len(
-        {
-            segment.id
-            for route in first.manifest.routes.values()
-            for segment in route
-        }
-    ) == sum(len(route) for route in first.manifest.routes.values())
-
-
-def test_route_segment_rejects_a_contradictory_overlay_policy() -> None:
-    with pytest.raises(ValueError, match="allow_blocking_text requires"):
-        RouteSegmentSpec(
-            id="contradictory_overlay",
-            stick=(0.0, 0.0),
-            hold_ms=1_000,
-            press=(),
-            target="wait for overlay",
-            expected_after="an exact tutorial overlay is visible",
-            allow_blocking_text=True,
-        )
-
-
-def test_manifest_preserves_exact_early_transitions_and_scopes_dialog_clears() -> None:
-    manifest = load_sm64_boot_manifest().manifest
-    segments = {
-        segment.id: segment
-        for route in manifest.routes.values()
-        for segment in route
-    }
-
-    assert segments["bridge_camera_trigger"].allow_blocking_text
-    assert not segments["bridge_camera_trigger"].require_safe_to_continue
-    assert "large world-space Lakitu" in segments[
-        "bridge_camera_trigger"
-    ].expected_after
-    assert segments["wait_bridge_camera"].allow_preexisting
-    assert {
-        segment_id
-        for segment_id, segment in segments.items()
-        if segment.clear_blocking_text
-    } == {
-        "settle_castle_lobby",
-        "settle_lobby_camera",
-        "leave_exterior_doors",
-        "cross_lobby_left",
-    }
-    assert all(
-        segment.fallback_guard is not None
-        for segment in segments.values()
-        if segment.clear_blocking_text
-    )
-    assert not segments["clear_brick_lip"].allow_preexisting
-    assert "feet are visibly settled" in (
-        segments["settle_painting_platform"].expected_after
-    )
-    assert "must not be airborne" in (
-        segments["settle_painting_platform"].expected_after
-    )
-    assert "close to the painting wall" in segments["reach_painting"].expected_after
-    assert not segments["reach_painting"].allow_preexisting
-    assert segments["reach_painting"].require_safe_to_continue
-    assert segments["reach_painting"].stick == (0.0, 1.0)
-    assert segments["reach_painting"].press == ("A",)
-    assert segments["reach_painting"].fallback_guard is not None
-    assert "directly beneath" in segments["align_painting_wall"].expected_after
-    assert segments["align_painting_wall"].stick == (1.0, 1.0)
-    assert not segments["enter_painting"].allow_preexisting
-    assert segments["enter_painting"].stick == (0.0, 0.0)
-    assert segments["enter_painting"].press == ("A",)
-    assert "warp ripple" in segments["enter_painting"].expected_after
-    assert segments["enter_painting"].fallback_guard is not None
-    assert segments["enter_painting"].required_scene == "bob_omb_mission_select"
-    assert segments["settle_mission_screen"].required_scene == (
-        "bob_omb_mission_select"
-    )
-    assert len(segments["enter_painting"].retry_actions) == 7
-    assert len(
-        {
-            (candidate.stick, candidate.hold_ms, candidate.press)
-            for candidate in (
-                segments["enter_painting"],
-                *segments["enter_painting"].retry_actions,
-            )
-        }
-    ) == 8
-    painting_route_ids = [
-        segment.id for segment in manifest.routes["painting_to_mission"]
-    ]
-    assert painting_route_ids.index("settle_mission_screen") == (
-        painting_route_ids.index("enter_painting") + 1
-    )
-
-
-def test_mission_scene_requires_literal_course_one_evidence() -> None:
-    payload = {
-        "scene": "bob_omb_mission_select",
-        "mario_visible": False,
-        "gameplay_hud_visible": False,
-        "text_overlay_visible": False,
-        "pause_word_visible": False,
-        "lakitu_camera_visible": False,
-        "actual_bob_omb_landmark_visible": False,
-        "castle_or_intro_pipe_visible": False,
-        "course_one_text_visible": False,
-        "bob_omb_painting_visible": False,
-        "painting_room_interior_visible": False,
-        "visible_evidence": "castle arrival tutorial",
-    }
-
-    with pytest.raises(ValueError, match="literal COURSE 1"):
-        VisibleSm64FixtureScene.model_validate(payload)
-    payload["course_one_text_visible"] = True
-    payload["visible_evidence"] = "literal COURSE 1 and mission title"
-    assert VisibleSm64FixtureScene.model_validate(payload).scene == (
-        "bob_omb_mission_select"
-    )
-
-    payload.update(
-        {
-            "scene": "bob_omb_painting_room",
-            "course_one_text_visible": False,
-            "visible_evidence": "exterior castle alcove",
-        }
-    )
-    with pytest.raises(ValueError, match="black Bob-omb painting"):
-        VisibleSm64FixtureScene.model_validate(payload)
-    payload["bob_omb_painting_visible"] = True
-    payload["painting_room_interior_visible"] = True
-    payload["visible_evidence"] = "black Bob-omb painting and checkered platform"
-    assert VisibleSm64FixtureScene.model_validate(payload).scene == (
-        "bob_omb_painting_room"
-    )
-
-
-def test_required_scene_quorum_rejects_a_generic_waypoint_false_positive() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(events, [True, True])
-    bootstrap = _bootstrap(client, (_segment("strict_scene"),))
-
-    assert not bootstrap._waypoint_matches(
-        _observation(10),
-        "the literal white Course 1 mission screen is visible",
-        require_safe=False,
-        required_scene="bob_omb_mission_select",
-    )
-    assert "required scene 'bob_omb_mission_select'" in (
-        bootstrap._last_waypoint_evidence
-    )
-
-
-def test_terminal_verifiers_fail_closed_with_nontruncated_output_budget() -> None:
-    class InvalidClient:
+def test_fixture_wrapper_passes_its_remaining_wall_budget_to_transport() -> None:
+    class BudgetAwareClient:
         def __init__(self) -> None:
-            self.token_limits: list[int] = []
+            self.spec = _model_spec()
+            self.budgets: list[float] = []
 
-        def complete_model(
+        def complete_model_with_budget(
             self,
             _images: object,
             _prompt: str,
-            _response_model: type[Any],
+            _response_model: object,
             *,
-            max_tokens: int,
-        ) -> Any:
-            self.token_limits.append(max_tokens)
-            raise CultureOutputError(
-                attempts=3,
-                validation_errors=("truncated JSON",),
-                metrics=(),
-            )
+            time_budget_seconds: float,
+            max_tokens: int | None,
+        ) -> InCourseScene:
+            assert max_tokens == 64
+            self.budgets.append(time_budget_seconds)
+            return _scene_vote(True)
 
-    client = InvalidClient()
-    bootstrap = Sm64FixtureBootstrap(client)  # type: ignore[arg-type]
-    observation = _observation(10)
+    client = BudgetAwareClient()
+    wrapped = _DeadlineCultureClient(
+        client,  # type: ignore[arg-type]
+        _Deadline(started=0.0, seconds=600, clock=lambda: 100.0),
+    )
 
-    assert not bootstrap._terminal_is_playable(observation)
-    assert not _scene_is_playable_bob(client, observation)  # type: ignore[arg-type]
-    assert client.token_limits
-    assert set(client.token_limits) == {256}
+    result = wrapped.complete_model((), "judge", InCourseScene, max_tokens=64)
+
+    assert result.in_course
+    assert client.budgets == [500.0]
 
 
-def test_pixel_verified_gameplay_text_is_dismissed_with_bounded_a_presses(
-    monkeypatch: pytest.MonkeyPatch,
+class _AnchorClient(_SceneClient):
+    def __init__(self) -> None:
+        super().__init__([_scene_vote(True) for _ in range(9)])
+        self.spec = _model_spec()
+
+
+class _AnchorDevice:
+    def __init__(self) -> None:
+        self.value = 1
+        self.actions: list[Action] = []
+        self.restored: list[Path] = []
+        self.saved: list[Path] = []
+
+    def read(self) -> Observation:
+        self.value += 1
+        return _observation(self.value)
+
+    def write(self, action: Action) -> None:
+        self.actions.append(action)
+        self.value += action.chunk_len
+
+    def save_anchor(self, destination: str | Path) -> str:
+        path = Path(destination)
+        path.write_bytes(b"opaque native state")
+        self.saved.append(path)
+        return "anchor:save"
+
+    def restore_anchor(self, source: str | Path) -> str:
+        path = Path(source)
+        assert path.is_file()
+        self.restored.append(path)
+        return "anchor:restore"
+
+
+def test_anchor_mint_load_restore_and_tamper_detection(tmp_path: Path) -> None:
+    client = _AnchorClient()
+    device = _AnchorDevice()
+    destination = tmp_path / "anchor"
+
+    manifest_path = mint_scene_anchor(
+        client,  # type: ignore[arg-type]
+        device,
+        destination,
+        fresh_course_entry=True,
+    )
+    loaded = load_scene_anchor(manifest_path)
+
+    assert loaded.manifest.context == "fresh_course_entry"
+    assert loaded.manifest.known_readings is not None
+    assert loaded.manifest.known_readings.star_count == 0
+    assert loaded.manifest.known_readings.coin_count == 0
+    assert len(loaded.manifest.gates) == 3
+    assert all(gate.accepted for gate in loaded.manifest.gates)
+    assert loaded.state_path.read_bytes() == b"opaque native state"
+    assert loaded.scene_image_path.is_file()
+    assert len(device.saved) == 1
+
+    slot, restored = restore_scene_anchor(device, manifest_path)
+    assert slot == "anchor:restore"
+    assert restored.manifest == loaded.manifest
+    assert device.restored[-1] == loaded.state_path
+
+    loaded.state_path.write_bytes(b"tampered state")
+    with pytest.raises(SceneAnchorError, match="state digest"):
+        load_scene_anchor(manifest_path)
+
+
+def test_anchor_mint_rejects_failed_scene_gate_without_publishing(
+    tmp_path: Path,
 ) -> None:
-    events: list[tuple[Any, ...]] = []
-    device = CheckpointDevice(events)
-    visible = iter((True, False))
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture._blocking_gameplay_text_visible",
-        lambda _client, _observation: next(visible),
-    )
+    client = _SceneClient([_scene_vote(False) for _ in range(3)])
+    client.spec = _model_spec()  # type: ignore[attr-defined]
+    destination = tmp_path / "anchor"
 
-    observation, cleared = _clear_blocking_gameplay_text(
-        object(),  # type: ignore[arg-type]
-        device,  # type: ignore[arg-type]
-        device.read(),
-    )
-
-    assert cleared
-    assert observation.t_game_ms > 0
-    assert [action.buttons for action in device.writes] == [0x8000, 0]
-    assert len(device.writes) == 2
-
-
-def test_invalid_gameplay_text_verdict_aborts_without_pressing_a() -> None:
-    class InvalidClient:
-        def complete_model(
-            self,
-            _images: object,
-            _prompt: str,
-            _response_model: type[Any],
-            *,
-            max_tokens: int,
-        ) -> Any:
-            assert max_tokens == 192
-            raise CultureOutputError(
-                attempts=3,
-                validation_errors=("invalid blocking-text JSON",),
-                metrics=(),
-            )
-
-    events: list[tuple[Any, ...]] = []
-    device = CheckpointDevice(events)
-    with pytest.raises(HudFixtureError, match="valid pixel quorum"):
-        _clear_blocking_gameplay_text(
-            InvalidClient(),  # type: ignore[arg-type]
-            device,  # type: ignore[arg-type]
-            device.read(),
+    with pytest.raises(SceneAnchorError, match="candidate did not pass"):
+        mint_scene_anchor(
+            client,  # type: ignore[arg-type]
+            _AnchorDevice(),
+            destination,
         )
 
-    assert device.writes == []
-
-
-@pytest.mark.parametrize(
-    "model",
-    [PlayableBobOmbScene, VisibleBobOmbTerminal],
-)
-def test_playable_bob_terminal_requires_grounded_visible_evidence(
-    model: type[PlayableBobOmbScene] | type[VisibleBobOmbTerminal],
-) -> None:
-    payload = {
-        "mario_visible": False,
-        "gameplay_hud_visible": True,
-        "recognizable_battlefield_view": True,
-        "bob_omb_landmark_visible": True,
-        "text_overlay_visible": False,
-        "castle_or_intro_pipe_visible": False,
-        "in_bob_omb_battlefield": True,
-        "visible_evidence": "ambiguous course-like view without Mario",
-    }
-
-    with pytest.raises(ValueError, match="requires Mario, HUD"):
-        model.model_validate(payload)
-    payload["mario_visible"] = True
-    assert model.model_validate(payload).in_bob_omb_battlefield
-
-
-def test_route_verifies_one_waypoint_before_executing_the_next_segment() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(events, [True, True, True, True])
-    device = CheckpointDevice(events)
-    bootstrap = _bootstrap(
-        client,
-        (
-            _segment("first", hold_ms=1_000),
-            _segment("second", stick=(1.0, 0.0), hold_ms=500),
-        ),
-    )
-    budget = _RunBudget(30_000, 10)
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        budget,
-    )
-
-    write_positions = [
-        index for index, event in enumerate(events) if event[0] == "write"
-    ]
-    assert len(write_positions) == 2
-    between = events[write_positions[0] + 1 : write_positions[1]]
-    assert [event[1] for event in between if event[0] == "verdict"] == [True, True]
-    assert not [event for event in events if event[0] == "reset"]
-    assert client.nav_calls == 0
-
-
-def test_route_restores_and_retries_a_failed_script_segment() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(events, [False, False, True, True])
-    device = CheckpointDevice(events)
-    bootstrap = _bootstrap(client, (_segment("retry_me"),))
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    route_writes = [event for event in events if event[0] == "write"]
-    source_resets = [
-        event for event in events if event[:2] == ("reset", "slot-0")
-    ]
-    assert len(route_writes) == 2
-    assert len(source_resets) == 1
-    assert client.nav_calls == 0
-
-
-def test_route_tries_declared_retry_actions_from_the_verified_source() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(events, [False, False, True, True])
-    device = CheckpointDevice(events)
-    segment = _segment("alternate_vector").model_copy(
-        update={
-            "retry_actions": (
-                BootMacroSpec(
-                    stick=(-1.0, 0.0),
-                    hold_ms=500,
-                    press=(),
-                    target="try the alternate visible direction",
-                ),
-            ),
-        }
-    )
-    bootstrap = _bootstrap(client, (segment,), segment_attempts=3)
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    route_writes = [event for event in events if event[0] == "write"]
-    assert [event[1] for event in route_writes] == [
-        (0.0, 1.0),
-        (-1.0, 0.0),
-    ]
-    assert [event[1] for event in events if event[0] == "reset"] == ["slot-0"]
-    assert client.nav_calls == 0
-
-
-def test_route_retry_requires_positive_required_scene_quorum() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        [True, True, True, True],
-        scenes=[
-            "castle_lobby",
-            "castle_lobby",
-            "bob_omb_mission_select",
-            "bob_omb_mission_select",
-        ],
-    )
-    device = CheckpointDevice(events)
-    segment = _segment("strict_scene_retry").model_copy(
-        update={
-            "required_scene": "bob_omb_mission_select",
-            "retry_actions": (
-                BootMacroSpec(
-                    stick=(-1.0, 0.0),
-                    hold_ms=500,
-                    press=(),
-                    target="retry toward the visible mission screen",
-                ),
-            ),
-        }
-    )
-    bootstrap = _bootstrap(client, (segment,), segment_attempts=3)
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    route_writes = [event for event in events if event[0] == "write"]
-    assert [event[1] for event in route_writes] == [
-        (0.0, 1.0),
-        (-1.0, 0.0),
-    ]
-    assert [event[1:3] for event in events if event[0] == "verdict"] == [
-        (True, True),
-        (True, True),
-        (True, True),
-        (True, True),
-    ]
-    assert [event[1] for event in events if event[0] == "scene"] == [
-        "castle_lobby",
-        "castle_lobby",
-        "bob_omb_mission_select",
-        "bob_omb_mission_select",
-    ]
-    assert [event[1] for event in events if event[0] == "reset"] == ["slot-0"]
-    assert client.nav_calls == 0
-
-
-def test_route_segment_rejects_duplicate_physical_retry_actions() -> None:
-    duplicate = BootMacroSpec(
-        stick=(0.0, 1.0),
-        hold_ms=1_000,
-        press=(),
-        target="same physical action with different prose",
-    )
-    payload = _segment("duplicate_retry").model_dump()
-    payload["retry_actions"] = (duplicate.model_dump(),)
-    with pytest.raises(ValueError, match="physically unique"):
-        RouteSegmentSpec.model_validate(payload)
-
-
-def test_route_segment_rejects_button_permutation_retry_duplicates() -> None:
-    primary = RouteSegmentSpec(
-        id="button_permutation",
-        stick=(0.0, 0.0),
-        hold_ms=1_000,
-        press=("A", "B"),
-        target="press two buttons",
-        expected_after="an exact visible destination",
-        retry_actions=(),
-    )
-    payload = primary.model_dump()
-    payload["retry_actions"] = (
-        BootMacroSpec(
-            stick=(0.0, 0.0),
-            hold_ms=1_000,
-            press=("B", "A"),
-            target="same simultaneous buttons in reverse order",
-        ).model_dump(),
-    )
-
-    with pytest.raises(ValueError, match="physically unique"):
-        RouteSegmentSpec.model_validate(payload)
-
-
-def test_route_clears_blocking_text_then_replays_the_same_segment() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        [False, False, True, True, True, True],
-        blocking_text=[True, True],
-    )
-    device = CheckpointDevice(events)
-    bootstrap = _bootstrap(
-        client,
-        (
-            _segment("dialog_candidate").model_copy(
-                update={"clear_blocking_text": True}
-            ),
-        ),
-        segment_attempts=1,
-    )
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    assert client.nav_calls == 0
-    assert any(action.buttons != 0 for action in device.writes)
-    assert not [event for event in events if event[0] == "reset"]
-    route_actions = [
-        action for action in device.writes if action.stick == (0.0, 1.0)
-    ]
-    assert len(route_actions) == 2
-
-
-def test_intentional_overlay_waypoint_is_accepted_without_dismissal() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        [(True, False), (True, False)],
-        blocking_text=[True, True],
-    )
-    device = CheckpointDevice(events)
-    segment = _segment("expected_dialog", stick=(0.0, 0.0)).model_copy(
-        update={
-            "require_safe_to_continue": False,
-            "allow_blocking_text": True,
-        }
-    )
-    bootstrap = _bootstrap(client, (segment,), segment_attempts=1)
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    assert len(device.writes) == 1
-    assert device.writes[0].buttons == 0
-    assert client.nav_calls == 0
-    assert not [event for event in events if event[0] == "reset"]
-
-
-def test_intentional_overlay_waypoint_can_succeed_at_fallback_entry() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        [
-            False,
-            False,
-            (True, False),
-            (True, False),
-            (True, False),
-            (True, False),
-        ],
-        blocking_text=[False, False, True, True, True, True],
-    )
-    device = CheckpointDevice(events)
-    segment = _segment("late_expected_dialog", stick=(0.0, 0.0)).model_copy(
-        update={
-            "require_safe_to_continue": False,
-            "allow_blocking_text": True,
-            "fallback_guard": "the exact bridge corridor remains visible",
-        }
-    )
-    bootstrap = _bootstrap(client, (segment,), segment_attempts=1)
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    assert client.nav_calls == 0
-    assert len(device.writes) == 1
-    assert [event[1] for event in events if event[0] == "reset"] == ["slot-0"]
-
-
-def test_unsafe_cleared_dialog_retains_the_verified_source_checkpoint() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        [False] * 8,
-        blocking_text=[True, True],
-        nav_hold_ms=500,
-        nav_press=(),
-    )
-    device = CheckpointDevice(events)
-    segment = _segment("wrong_door_dialog").model_copy(
-        update={"clear_blocking_text": True}
-    )
-    bootstrap = _bootstrap(
-        client,
-        (segment,),
-        segment_attempts=1,
-        fallback_max_decisions=1,
-    )
-
-    with pytest.raises(Sm64BootstrapError, match="wrong_door_dialog"):
-        bootstrap._run_route(
-            device,
-            device.read(),
-            "grounds_pre_camera",
-            _RunBudget(30_000, 10),
-        )
-
-    resets = [event for event in events if event[0] == "reset"]
-    assert resets[-1][1] == "slot-0"
-    first_source_restore = next(
-        index
-        for index, event in enumerate(events)
-        if event[:2] == ("reset", "slot-0")
-    )
-    assert [
-        event for event in events[:first_source_restore] if event[0] == "save"
-    ] == [("save", "slot-0", 10)]
-
-
-def test_repeated_dialog_is_bounded_and_restores_verified_source() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        ([False, False, True, True] * 3) + ([False, False] * 3),
-        blocking_text=([True, True, False, False, False, False] * 3)
-        + [True, True],
-        nav_hold_ms=500,
-        nav_press=(),
-    )
-    device = CheckpointDevice(events)
-    segment = _segment("repeating_dialog").model_copy(
-        update={"clear_blocking_text": True}
-    )
-    bootstrap = _bootstrap(
-        client,
-        (segment,),
-        segment_attempts=1,
-        fallback_max_decisions=1,
-    )
-
-    with pytest.raises(Sm64BootstrapError, match="repeating_dialog"):
-        bootstrap._run_route(
-            device,
-            device.read(),
-            "grounds_pre_camera",
-            _RunBudget(30_000, 20),
-        )
-
-    resets = [event for event in events if event[0] == "reset"]
-    assert resets[-1][1] == "slot-0"
-    scripted = [
-        action for action in device.writes if action.stick == (0.0, 1.0)
-    ]
-    assert len(scripted) == 4
-    assert client.nav_calls == 1
-
-
-def test_route_falls_back_to_bounded_single_frame_vlm_navigation() -> None:
-    events: list[tuple[Any, ...]] = []
-    # Two failed scripted attempts, a failed check at fallback start, then a
-    # successful independently verified VLM step.
-    client = RouteClient(
-        events,
-        [False, False, False, False, False, False, True, True],
-        nav_hold_ms=5_000,
-        nav_press=("A",),
-    )
-    device = CheckpointDevice(events)
-    bootstrap = _bootstrap(client, (_segment("needs_nav"),))
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    assert client.nav_calls == 1
-    fallback_action = device.writes[-1]
-    assert fallback_action.chunk_len == 15  # proposed 5 s was capped to 500 ms
-    assert fallback_action.buttons == 0  # A was not allowed for this waypoint
-
-
-def test_unsafe_vlm_step_is_rolled_back_before_the_next_proposal() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        [
-            False,
-            False,
-            False,
-            False,
-            False,
-            False,
-            (False, True),
-            (False, True),
-            (False, False),
-            (False, False),
-            True,
-            True,
-        ],
-        nav_hold_ms=500,
-        nav_press=(),
-    )
-    device = CheckpointDevice(events)
-    bootstrap = _bootstrap(
-        client,
-        (_segment("guarded_nav"),),
-        fallback_max_decisions=3,
-    )
-
-    bootstrap._run_route(
-        device,
-        device.read(),
-        "grounds_pre_camera",
-        _RunBudget(30_000, 10),
-    )
-
-    assert client.nav_calls == 3
-    write_positions = [
-        index for index, event in enumerate(events) if event[0] == "write"
-    ]
-    second_nav, third_nav = write_positions[-2:]
-    assert any(
-        event[:2] == ("reset", "slot-2")
-        for event in events[second_nav + 1 : third_nav]
-    )
-
-
-def test_failed_vlm_fallback_restores_the_last_verified_checkpoint() -> None:
-    events: list[tuple[Any, ...]] = []
-    client = RouteClient(
-        events,
-        [False] * 8,
-        nav_hold_ms=500,
-        nav_press=(),
-    )
-    device = CheckpointDevice(events)
-    bootstrap = _bootstrap(
-        client,
-        (_segment("never_visible"),),
-        fallback_max_decisions=1,
-    )
-
-    with pytest.raises(Sm64BootstrapError, match="never_visible"):
-        bootstrap._run_route(
-            device,
-            device.read(),
-            "grounds_pre_camera",
-            _RunBudget(30_000, 10),
-        )
-
-    assert events[-2][0] == "reset"
-    assert events[-2][1] == "slot-0"
-
-
-def test_capture_checks_every_branch_and_uses_no_blind_one_second_wait(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[tuple[Any, ...]] = []
-    device = CheckpointDevice(events)
-    device.slots["anchor"] = device.value
-    scene_checks: list[int] = []
-    hud_checks: list[int] = []
-
-    def scene_ok(_client: object, observation: Observation) -> bool:
-        scene_checks.append(observation.t_game_ms)
-        return True
-
-    def hud_ok(
-        _client: object,
-        observation: Observation,
-        _expected: object,
-        *,
-        samples: int,
-        required: int,
-    ) -> bool:
-        assert samples >= required
-        hud_checks.append(observation.t_game_ms)
-        return True
-
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture._scene_is_playable_bob", scene_ok
-    )
-    monkeypatch.setattr("autodidact.culture.hud_fixture._hud_matches", hud_ok)
-    captures = _capture_anchor(
-        object(),  # type: ignore[arg-type]
-        device,  # type: ignore[arg-type]
-        HudAnchor("fresh_bob", 0, 0, "anchor", 2),
-        seen_pixel_digests=set(),
-    )
-
-    assert len(captures) == 2
-    assert len(scene_checks) == len(hud_checks) == 2
-    assert len({capture.pixels.tobytes() for capture in captures}) == 2
-    assert all(action.chunk_len < 30 for action in device.writes)
-
-
-def test_capture_restores_anchor_and_retries_a_bad_candidate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[tuple[Any, ...]] = []
-    device = CheckpointDevice(events)
-    device.slots["anchor"] = device.value
-    scene_results = iter((False, True))
-
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture._scene_is_playable_bob",
-        lambda _client, _observation: next(scene_results),
-    )
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture._hud_matches",
-        lambda *_args, **_kwargs: True,
-    )
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture.vlm_ground_nav_to_waypoint",
-        lambda *_args, **_kwargs: pytest.fail("retry should succeed before fallback"),
-    )
-
-    captures = _capture_anchor(
-        object(),  # type: ignore[arg-type]
-        device,  # type: ignore[arg-type]
-        HudAnchor("fresh_bob", 0, 0, "anchor", 1),
-        seen_pixel_digests=set(),
-    )
-
-    assert len(captures) == 1
-    assert [action.chunk_len for action in device.writes] == [1, 2]
-    anchor_resets = [event for event in events if event[:2] == ("reset", "anchor")]
-    assert len(anchor_resets) == 2
-
-
-def test_reach_playable_saves_only_after_temporal_and_restore_verification(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    events: list[tuple[Any, ...]] = []
-    device = CheckpointDevice(events)
-    verification_events: list[str] = []
-
-    class SuccessfulBootstrap:
-        def __init__(self, _client: object) -> None:
-            pass
-
-        def run(self, _device: object, **_limits: int) -> PilotRunResult:
-            return PilotRunResult(
-                status=PilotRunStatus.MODEL_DECLARED_DONE,
-                decisions=3,
-                simulated_ms=3_000,
-                last_target="playable",
-            )
-
-    def scene_ok(_client: object, _observation: Observation) -> bool:
-        verification_events.append("scene")
-        return True
-
-    def hud_ok(*_args: object, **_kwargs: object) -> bool:
-        verification_events.append("hud")
-        return True
-
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture.Sm64FixtureBootstrap",
-        SuccessfulBootstrap,
-    )
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture._scene_is_playable_bob", scene_ok
-    )
-    monkeypatch.setattr("autodidact.culture.hud_fixture._hud_matches", hud_ok)
-    monkeypatch.setattr(
-        "autodidact.culture.hud_fixture._clear_blocking_gameplay_text",
-        lambda _client, _device, observation: (observation, False),
-    )
-
-    _result, slot = _reach_playable_bob(
-        object(),  # type: ignore[arg-type]
-        device,  # type: ignore[arg-type]
-        expected_stars=0,
-        limits=GenerationLimits(),
-    )
-
-    assert slot in device.slots
-    assert verification_events == ["scene", "hud"] * 3
-    writes_before_first_save = []
-    for event in events:
-        if event[0] == "save":
-            break
-        if event[0] == "write":
-            writes_before_first_save.append(event)
-    assert writes_before_first_save[-1][-1] == 30
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".anchor.staging-*"))

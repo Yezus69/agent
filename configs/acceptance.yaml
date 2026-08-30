@@ -24,6 +24,7 @@ culture:
   image_prefill_max_seconds: 1.5
   hud_reading_min_accuracy: 0.95
   hud_reading_fixture_frames: 20
+  hud_fixture_max_wall_seconds: 600
   menu_pilot_max_sim_seconds: 180
   goal_spec_min_valid_rate: 0.98
   goal_spec_proposals: 100

@@ -279,7 +279,7 @@ def test_sm64_menu_pilot_refreshes_a_high_resolution_decision_frame() -> None:
             *(
                 TerminalReply(
                     objective_satisfied=True,
-                    visible_evidence="Mario, HUD, and battlefield are visible",
+                    visible_evidence="Mario, HUD, and castle grounds are visible",
                 )
                 for _ in range(3)
             ),
@@ -329,7 +329,7 @@ def test_sm64_menu_pilot_rejects_an_unverified_terminal_request() -> None:
             *(
                 TerminalReply(
                     objective_satisfied=True,
-                    visible_evidence="Mario, HUD, and battlefield are visible",
+                    visible_evidence="Mario, HUD, and castle grounds are visible",
                 )
                 for _ in range(3)
             ),
@@ -400,7 +400,8 @@ def test_sm64_factories_render_the_closed_macro_contract_and_goal() -> None:
     menu = build_sm64_menu_pilot(menu_client)
     menu.decide(_observation(50, 0))
     menu_prompt = menu.prompt
-    assert "Bob-omb Battlefield" in menu_prompt
+    assert "operate menus only" in menu_prompt
+    assert "Do not navigate once gameplay begins" in menu_prompt
     assert "pixel-observable interactive environment" in menu_prompt
     assert "do not claim a transition until a later frame confirms it" in menu_prompt
     assert "positive y moves forward" in menu_prompt
