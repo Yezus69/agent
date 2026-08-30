@@ -8,7 +8,7 @@ import hashlib
 import math
 import threading
 import time
-from typing import Annotated, Protocol
+from typing import Annotated, Literal, Protocol, TypeVar
 import unicodedata
 
 import numpy as np
@@ -30,6 +30,7 @@ from .transport import CultureClient
 
 DIRECTOR_MIN_REVISION_INTERVAL_SECONDS = 0.5
 DIRECTOR_MAX_REVISION_INTERVAL_SECONDS = 2.0
+DIRECTOR_WIRE_MAX_TOKENS = 48
 DEFAULT_STANDING_GOAL = "Explore the visible scene and seek novel progress."
 
 
@@ -60,7 +61,7 @@ Probability = Annotated[
 
 
 class DirectorRevision(BaseModel):
-    """Strict structured VLM response used for one standing-goal revision."""
+    """Strict canonical output used for one standing-goal revision."""
 
     model_config = ConfigDict(
         extra="forbid",
@@ -93,6 +94,40 @@ class DirectorRevision(BaseModel):
     ]
     salience: Probability
     intrinsic_gate: bool
+
+
+class _DirectorWireRevision(BaseModel):
+    """Token-minimal, pixel-grounded judgment expanded by the goal engine.
+
+    Raw dense vectors do not belong on the VLM wire.  They made one short
+    judgment require roughly 120 generated tokens on the production model,
+    which cannot complete inside the Director's 1.75 second transport budget
+    under concurrent Culture load.  The VLM still authors the semantic goal,
+    salience, and intrinsic gate.  Frozen, namespace-separated goal encoders
+    deterministically expand that live goal into the canonical 16+8 vectors.
+
+    The intentionally short field names are part of the latency contract.
+    This private model is never a ledger, reward, or public actor contract.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        allow_inf_nan=False,
+    )
+
+    g: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=False,
+            min_length=1,
+            max_length=96,
+            pattern=r"^\S(?:.*\S)?$",
+        ),
+    ]
+    a: Literal[0, 1, 2, 3, 4]
+    i: bool = Field(strict=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,16 +170,19 @@ class OwnedPixelFrame:
 LatestOwnedFrameProvider = Callable[[], OwnedPixelFrame | None]
 
 
+DirectorResponseT = TypeVar("DirectorResponseT", bound=BaseModel)
+
+
 class StructuredDirectorClient(Protocol):
     def complete_model_with_budget(
         self,
         images: list[np.ndarray],
         prompt: str,
-        response_model: type[DirectorRevision],
+        response_model: type[DirectorResponseT],
         *,
         time_budget_seconds: float,
         max_tokens: int | None = None,
-    ) -> DirectorRevision: ...
+    ) -> DirectorResponseT: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -270,7 +308,7 @@ class ContinuousDirector:
         initial_goal_text: str = DEFAULT_STANDING_GOAL,
         revision_interval_seconds: float = 1.0,
         request_budget_seconds: float = 1.75,
-        max_tokens: int = 256,
+        max_tokens: int = DIRECTOR_WIRE_MAX_TOKENS,
         clock: Callable[[], float] = time.monotonic,
         waiter: Callable[[threading.Event, float], bool] | None = None,
     ) -> None:
@@ -311,9 +349,12 @@ class ContinuousDirector:
         if (
             isinstance(max_tokens, bool)
             or not isinstance(max_tokens, int)
-            or max_tokens <= 0
+            or not 1 <= max_tokens <= DIRECTOR_WIRE_MAX_TOKENS
         ):
-            raise ValueError("max_tokens must be a positive integer")
+            raise ValueError(
+                "max_tokens must be an integer in "
+                f"[1, {DIRECTOR_WIRE_MAX_TOKENS}]"
+            )
         if not callable(clock):
             raise TypeError("clock must be callable")
         if waiter is not None and not callable(waiter):
@@ -335,6 +376,14 @@ class ContinuousDirector:
         self._text_encoder = FrozenHashTextEncoder(
             TEXT_EMBEDDING_DIM,
             namespace="autodidact-director-text-v1",
+        )
+        self._egocentric_encoder = FrozenHashTextEncoder(
+            EGOCENTRIC_PARAMS_DIM,
+            namespace="autodidact-director-egocentric-v1",
+        )
+        self._style_encoder = FrozenHashTextEncoder(
+            STYLE_DIM,
+            namespace="autodidact-director-style-v1",
         )
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -413,15 +462,16 @@ class ContinuousDirector:
                 raise ValueError("frame provider returned a foreign-owned pixel frame")
             standing = self.latest()
             prompt = _director_prompt(standing.goal_text)
-            revision = self._client.complete_model_with_budget(
+            wire_revision = self._client.complete_model_with_budget(
                 [owned_frame.frame_u8],
                 prompt,
-                DirectorRevision,
+                _DirectorWireRevision,
                 time_budget_seconds=self._request_budget,
                 max_tokens=self._max_tokens,
             )
-            if type(revision) is not DirectorRevision:
-                raise TypeError("culture client did not return DirectorRevision")
+            if type(wire_revision) is not _DirectorWireRevision:
+                raise TypeError("culture client did not return the Director wire model")
+            revision = self._expand_wire_revision(wire_revision)
             published = _clock_read(self._clock)
             next_modulation = DirectorModulation(
                 revision=standing.revision + 1,
@@ -482,6 +532,20 @@ class ContinuousDirector:
             text_embedding=self._text_encoder.encode(goal_text),
         )
 
+    def _expand_wire_revision(
+        self,
+        value: _DirectorWireRevision,
+    ) -> DirectorRevision:
+        egocentric = self._egocentric_encoder.encode(value.g)
+        style = self._style_encoder.encode(value.g)
+        return DirectorRevision(
+            goal_text=value.g,
+            egocentric_params=tuple(float(item) for item in egocentric.tolist()),
+            style=tuple(float(item) for item in style.tolist()),
+            salience=value.a / 4.0,
+            intrinsic_gate=value.i,
+        )
+
     def __enter__(self) -> "ContinuousDirector":
         self.start()
         return self
@@ -494,9 +558,11 @@ def _director_prompt(standing_goal: str) -> str:
     return (
         "You are the continuous game Director. Inspect only the supplied current "
         "pixel frame. Revise the standing objective for useful frontier progress. "
-        "Return a concise human-readable goal, sixteen egocentric control/context "
-        "parameters and eight style values in [-1,1], a salience probability, "
-        "and whether bounded intrinsic exploration is currently relevant. Never "
+        "Return the shortest useful JSON judgment: g is one concise human-readable "
+        "goal, a is its salience level from 0 (none) through 4 (highest), and i "
+        "says whether bounded intrinsic "
+        "exploration is currently relevant. The frozen goal engine derives dense "
+        "control and style vectors from g. Never "
         "describe emulator memory, coordinates, routes, or hidden state. The "
         f"current standing goal is: {standing_goal}"
     )
@@ -546,6 +612,7 @@ __all__ = [
     "DEFAULT_STANDING_GOAL",
     "DIRECTOR_MAX_REVISION_INTERVAL_SECONDS",
     "DIRECTOR_MIN_REVISION_INTERVAL_SECONDS",
+    "DIRECTOR_WIRE_MAX_TOKENS",
     "ContinuousDirector",
     "DirectorAlreadyRunningError",
     "DirectorError",

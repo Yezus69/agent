@@ -83,6 +83,8 @@ class DirectorCadenceError(RuntimeError):
 
     def __init__(self, snapshot: DirectorCadenceSnapshot) -> None:
         reason = snapshot.failure_reason or "unknown Director cadence failure"
+        if snapshot.last_error is not None:
+            reason = f"{reason}; latest Director error: {snapshot.last_error}"
         super().__init__(f"Director cadence failed: {reason}")
         self.snapshot = snapshot
 

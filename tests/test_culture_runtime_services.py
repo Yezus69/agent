@@ -379,8 +379,21 @@ def _revision(
     )
 
 
+def _wire_revision(
+    goal_text: str = "Move toward the newly visible doorway.",
+    *,
+    salience_level: int = 3,
+    intrinsic_gate: bool = True,
+) -> dict[str, object]:
+    return {
+        "g": goal_text,
+        "a": salience_level,
+        "i": intrinsic_gate,
+    }
+
+
 class _DirectorClient:
-    def __init__(self, responses: list[DirectorRevision | Exception]) -> None:
+    def __init__(self, responses: list[dict[str, object] | Exception]) -> None:
         self.responses = deque(responses)
         self.calls: list[dict[str, Any]] = []
         self.called = threading.Event()
@@ -389,11 +402,11 @@ class _DirectorClient:
         self,
         images: list[np.ndarray],
         prompt: str,
-        response_model: type[DirectorRevision],
+        response_model: type[Any],
         *,
         time_budget_seconds: float,
         max_tokens: int | None = None,
-    ) -> DirectorRevision:
+    ) -> Any:
         self.calls.append(
             {
                 "images": images,
@@ -407,14 +420,14 @@ class _DirectorClient:
         response = self.responses.popleft()
         if isinstance(response, Exception):
             raise response
-        return response
+        return response_model.model_validate(response)
 
 
 def test_director_publishes_atomic_344_goal_token_and_intrinsic_gate() -> None:
     source = np.full((12, 16, 3), 17, dtype=np.uint8)
     owned = OwnedPixelFrame("collector:0", 7, source)
     source[:] = 99
-    client = _DirectorClient([_revision(intrinsic_gate=False)])
+    client = _DirectorClient([_wire_revision(intrinsic_gate=False)])
     clock = _Clock()
     director = ContinuousDirector(
         client,
@@ -430,11 +443,32 @@ def test_director_publishes_atomic_344_goal_token_and_intrinsic_gate() -> None:
     assert latest.frame_sequence == 7
     assert latest.goal_token.tensor().shape == (GOAL_TOKEN_DIM,)
     assert latest.goal_token.tensor().dtype == torch.float32
+    assert latest.salience == pytest.approx(0.75)
     assert latest.intrinsic_salience == 0.0
+    assert torch.count_nonzero(latest.goal_token.egocentric_params) > 0
+    assert torch.count_nonzero(latest.goal_token.style) > 0
+    assert bool((latest.goal_token.egocentric_params.abs() <= 1.0).all().item())
+    assert bool((latest.goal_token.style.abs() <= 1.0).all().item())
     assert np.all(client.calls[0]["images"][0] == 17)
-    assert client.calls[0]["response_model"] is DirectorRevision
+    wire_schema = client.calls[0]["response_model"].model_json_schema()
+    assert set(wire_schema["properties"]) == {"g", "a", "i"}
     assert client.calls[0]["budget"] == pytest.approx(1.75)
+    assert client.calls[0]["max_tokens"] == 48
     assert "current standing goal" in client.calls[0]["prompt"]
+
+    repeated = ContinuousDirector(
+        _DirectorClient([_wire_revision(intrinsic_gate=False)]),
+        lambda: owned,
+        frame_owner_id="collector:0",
+        clock=_Clock(),
+    )
+    assert repeated.revise_once()
+    repeated_token = repeated.latest().goal_token
+    assert torch.equal(
+        latest.goal_token.egocentric_params,
+        repeated_token.egocentric_params,
+    )
+    assert torch.equal(latest.goal_token.style, repeated_token.style)
 
     latest.goal_token.text_embedding[0] = 999.0
     assert director.latest().goal_token.text_embedding[0].item() != 999.0
@@ -468,7 +502,7 @@ def test_director_keeps_standing_modulation_through_outage_and_foreign_frame() -
     assert status.failed_revisions == 1
     assert "server down" in (status.last_error or "")
 
-    foreign_client = _DirectorClient([_revision()])
+    foreign_client = _DirectorClient([_wire_revision()])
     foreign = ContinuousDirector(
         foreign_client,
         lambda: OwnedPixelFrame("other", 2, frame.frame_u8),
@@ -478,6 +512,23 @@ def test_director_keeps_standing_modulation_through_outage_and_foreign_frame() -
     assert foreign_client.calls == []
     assert "foreign-owned" in (foreign.status().last_error or "")
 
+    timeout = ContinuousDirector(
+        _DirectorClient(
+            [CultureUnavailableError("culture model call exhausted its time budget")]
+        ),
+        lambda: frame,
+        frame_owner_id="collector:0",
+    )
+    timeout_before = timeout.latest()
+    assert not timeout.revise_once()
+    timeout_after = timeout.latest()
+    assert timeout_after.revision == timeout_before.revision == 0
+    assert torch.equal(
+        timeout_after.goal_token.tensor(),
+        timeout_before.goal_token.tensor(),
+    )
+    assert "time budget" in (timeout.status().last_error or "")
+
 
 def test_director_background_cadence_and_clean_stop_are_nonblocking() -> None:
     frame = OwnedPixelFrame(
@@ -485,7 +536,7 @@ def test_director_background_cadence_and_clean_stop_are_nonblocking() -> None:
         3,
         np.zeros((4, 5, 3), dtype=np.uint8),
     )
-    client = _DirectorClient([_revision()])
+    client = _DirectorClient([_wire_revision()])
     waits: list[float] = []
 
     def waiter(stop_event: threading.Event, delay: float) -> bool:
@@ -533,7 +584,7 @@ def test_director_schema_and_cadence_boundaries_fail_closed() -> None:
         0,
         np.zeros((2, 2, 3), dtype=np.uint8),
     )
-    client = _DirectorClient([_revision()])
+    client = _DirectorClient([_wire_revision()])
     for invalid in (0.49, 2.01):
         with pytest.raises(ValueError, match="0.5-2.0 cadence"):
             ContinuousDirector(
@@ -542,3 +593,27 @@ def test_director_schema_and_cadence_boundaries_fail_closed() -> None:
                 frame_owner_id="collector:0",
                 revision_interval_seconds=invalid,
             )
+
+    with pytest.raises(ValueError, match=r"\[1, 48\]"):
+        ContinuousDirector(
+            client,
+            lambda: frame,
+            frame_owner_id="collector:0",
+            max_tokens=49,
+        )
+
+    invalid_wire = ContinuousDirector(
+        _DirectorClient(
+            [
+                {
+                    **_wire_revision(),
+                    "unexpected": "forbidden",
+                }
+            ]
+        ),
+        lambda: frame,
+        frame_owner_id="collector:0",
+    )
+    assert not invalid_wire.revise_once()
+    assert invalid_wire.latest().revision == 0
+    assert invalid_wire.status().failed_revisions == 1

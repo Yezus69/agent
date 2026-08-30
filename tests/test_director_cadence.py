@@ -100,6 +100,26 @@ def test_startup_grace_does_not_synthesise_progress() -> None:
         monitor.raise_if_failed()
 
 
+def test_startup_failure_reports_latest_director_transport_error() -> None:
+    clock = _Clock()
+    director = _DirectorView(clock)
+    director.failed_revisions = 6
+    director.last_error = (
+        "CultureUnavailableError: culture model call exhausted its time budget"
+    )
+    monitor = _monitor(clock, director)
+
+    clock.now = 10.0
+    with pytest.raises(DirectorCadenceError) as caught:
+        monitor.raise_if_failed()
+
+    message = str(caught.value)
+    assert "no successful Director revision" in message
+    assert "latest Director error" in message
+    assert "exhausted its time budget" in message
+    assert caught.value.snapshot.last_error == director.last_error
+
+
 def test_dead_worker_fails_even_during_revision_grace_and_latches() -> None:
     clock = _Clock()
     director = _DirectorView(clock)
