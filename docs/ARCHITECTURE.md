@@ -278,10 +278,19 @@ models, bridge/E5, rung-1 adapter) get ADRs + WPs when scheduled.
 
 WP-00, 01, 02, 03, 05, 06, 07, 10 are **done and accepted** — including the
 12-instance native soak (6/6 in 10:03, zero crashes, ≥4× speed, save/restore
-within 2 frames) and GPU substrate acceptance (18/18). WP-04 is functionally
-complete but **not certified**: four live acceptance tests are blocked on the
-missing *self-generated HUD fixture manifest* (`AUTODIDACT_CULTURE_HUD_FIXTURE`)
-— the tests validate its format, but no generator exists. The verified
+within 2 frames) and GPU substrate acceptance (18/18). WP-04 remains **not
+certified**: the HUD fixture generator exists (Session A) but is not
+reproducible — two independent cold runs failed at two different stages
+("captured branch for 'fresh_bob' did not retain HUD {stars:0, coins:0}",
+then "capture anchor 'fresh_bob' is not visibly playable Bob-omb
+Battlefield"). Its strict pixel verification correctly refused to publish bad
+labels both times; the flaw is dead-reckoning state reproduction (scripted
+routes, see I6), not the verification. **WP-04b** (required before Session C):
+(1) relocate `Sm64MenuPilot`'s scripted routes and scene choreography out of
+`culture/sm64.py` into fixture tooling per I6; (2) replace dead-reckoning with
+closed-loop segments — verify each waypoint scene from pixels, retry the
+segment or fall back to VLM ground-nav on mismatch; (3) DoD: the generator
+succeeds on **3 consecutive cold runs**, then the full live suite passes. The verified
 llama-server launch procedure (`--jinja` is mandatory) is documented in
 `src/autodidact/culture/README.md`. Environment: torch stack upgraded to
 2.13+cu126; **GPUs by PCI order: 0 = RTX 2080 Ti (11 GB), 1–2 = RTX 4090** —
