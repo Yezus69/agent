@@ -161,7 +161,7 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 5. **Checker Author:** writes compiled predicates (§4.7.2).
 6. **Namer:** names skills and places from replay clips.
 - **Failure modes:** server down → orchestrator pauses goal-dependent flows, collection continues on standing goals (never blocks `P-ACT`); malformed JSON → schema-validated retry ×3 → alarm.
-- **Tests:** capability suite per model pin — HUD reading (star/coin count from 20 labeled frames ≥95%), menu piloting reaches Bob-omb Battlefield from boot in ≤3 min sim time, GoalSpec schema validity ≥98% over 100 proposals.
+- **Tests:** capability suite per model pin — HUD reading ≥95% on the zero-skill fixture (known-zero frames + structural differential cases, see WP-04c in §7.1), menu piloting from boot through file select to a confirmed in-game scene zero-shot, GoalSpec schema validity ≥98% over 100 proposals. Course traversal is never a capability requirement (I6 rule: no "VLM plays the game" in any inner loop).
 
 ### 4.7 The judge stack — predicate compilation (this is the reward system)
 
@@ -187,7 +187,7 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 - **S2 Hint-biased exploration:** proposer attaches control hints compiled to a macro library; the actor's exploration ε-mixes toward hinted macros near the relevant context.
 - **S3 Reverse curriculum from save states:** for a hard goal, orchestrator generates starts progressively farther from success (last-3-seconds first). This is the single biggest wall-clock lever on Tier A games.
 - The student exceeds the teacher because RL against verified outcomes continues past seed-play skill, and self-imitation only ever imitates *verified successes* — whoever produced them.
-- **Tests:** S1 session from boot reaches the Bob-omb Battlefield mountain base within 30 min sim time ≥3/5 runs (pure VLM play, no trained policy — this also validates Menu Pilot + macros); S3 generates a monotone start-distance ladder for a scripted goal.
+- **Tests:** S1 seed sessions run from save-slot anchors, are provenance-tagged, and their verified successes enter self-imitation — no reliability requirement on VLM play itself (it is an opportunistic accelerator, never a dependency); S3 generates a monotone start-distance ladder for a scripted goal from anchor slots.
 
 ### 4.9 Memory (`memory/`)
 
@@ -285,12 +285,43 @@ reproducible — two independent cold runs failed at two different stages
 then "capture anchor 'fresh_bob' is not visibly playable Bob-omb
 Battlefield"). Its strict pixel verification correctly refused to publish bad
 labels both times; the flaw is dead-reckoning state reproduction (scripted
-routes, see I6), not the verification. **WP-04b** (required before Session C):
-(1) relocate `Sm64MenuPilot`'s scripted routes and scene choreography out of
-`culture/sm64.py` into fixture tooling per I6; (2) replace dead-reckoning with
-closed-loop segments — verify each waypoint scene from pixels, retry the
-segment or fall back to VLM ground-nav on mismatch; (3) DoD: the generator
-succeeds on **3 consecutive cold runs**, then the full live suite passes. The verified
+routes, see I6), not the verification.
+
+**WP-04b is CANCELLED** (2026-08-30, after two 4+-hour agent sessions
+confirmed its cost). Post-mortem: the played-fixture requirement demanded
+*gameplay competence as a prerequisite for the training system that exists to
+produce gameplay competence* — a bootstrap inversion — and it forced
+I6-violating choreography into existence to satisfy an acceptance test. The
+requirement was wrong, not the execution. It is replaced by **WP-04c**, which
+requires zero navigation:
+
+1. **Zero-skill HUD fixture.** Labeled frames come only from states reachable
+   without skill: the file-select screen (per-file star count visible; fresh
+   file = 0), the first seconds after course entry (known fresh values), and
+   *differential* cases from spawn-area babble segments — pairs of frames from
+   one segment where ground truth is structural (a coin counter may only hold
+   or increase within a segment), scored by monotonic consistency, the OCR
+   checker, and Auditor-ensemble cross-checks. No routes; no VLM piloting
+   beyond menus.
+2. **Once-ever anchors, not reproducible navigation.** Training-time course
+   access uses Tier-A save slots. An anchor state is established ONCE by any
+   means (babble, opportunistic VLM ground-nav, luck), verified by the scene
+   gate, then saved; the orchestrator resets to slots thereafter. Nothing
+   before M1 needs boot→course reproducibility — the *trained agent* learns
+   boot→course traversal as an ordinary goal, and M1's fresh-boot eval
+   measures exactly that.
+3. **Delete** `_LOBBY_ROUTE`, `_PAINTING_ROUTE`, `_PRE/_POST_CAMERA_ROUTE`
+   and every enqueue path — outright, not relocated. Under (1) and (2) nothing
+   consumes them.
+4. **Binding rule (extends I6): no workflow may contain "VLM plays the game"
+   in its inner loop.** VLM play is opportunistic seeding (S1) only — never a
+   dependency of any Definition of Done, fixture, or acceptance test. Any
+   task whose iteration cycle includes live VLM navigation is misdesigned by
+   definition; redesign the task.
+
+WP-04c DoD: the zero-skill fixture generator completes from cold in ≤10
+minutes; the live culture suite passes against its manifest; the anchor
+utility saves ≥1 scene-gate-verified in-course slot. The verified
 llama-server launch procedure (`--jinja` is mandatory) is documented in
 `src/autodidact/culture/README.md`. Environment: torch stack upgraded to
 2.13+cu126; **GPUs by PCI order: 0 = RTX 2080 Ti (11 GB), 1–2 = RTX 4090** —
