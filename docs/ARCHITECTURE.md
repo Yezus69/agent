@@ -29,6 +29,7 @@ Hardware: one Windows 10 box, **2× RTX 4090 (24 GB each)**, many CPU cores. Tar
 - **I4 — Legibility.** Every objective exists as human-readable text + a checkable predicate; every unit of credit cites evidence; the ledger (§4.9.2) is the append-only court record. When behavior goes wrong, the cause must be readable in minutes.
 - **I5 — Contracts over occupants.** Every model seat (VLM, encoders, world model) is bound by config (`configs/models.yaml`) and capability tests, never hard-coded. Better open models drop in with zero architecture change.
 - **I6 — No hand-authored routes in product code.** Deterministic, game-specific action choreography (fixed stick/duration/button sequences through world space) may exist only inside fixture/bootstrap tooling, never in runtime pilots, adapters, or seeding paths. Runtime seed play must be pixel-conditioned VLM decisions through the generic macro contract. One narrow exception: *boot-to-playable* sequences (menus, file select, course entry) may be recorded as **declarative manifest data** — per-game, versioned, replayable — because a human also memorizes boot flow; nothing route-like may ever be used inside playable course space, where competence must be learned. Rationale: every hand-scripted route is a walkthrough fragment; at open-world scale that pattern is unpayable debt and it silently substitutes scripting for the learning the project exists to produce.
+- **I7 — States are earned, never delivered.** Nothing in the training pipeline may depend on a game state that the system did not reach itself from power-on during normal operation. Bootstrap tooling must not manufacture reachability: no human, coding agent, or VLM may hand-deliver the agent to a place as a precondition of training, measurement, or certification. The frontier archive and all anchors are minted from **agent-reached states only** — the runtime notices and remembers firsts (auto-saving a slot and writing a ledger event when a scene gate first passes for a new area); it never fabricates them. Verification that needs in-game states waits for the agent to reach them, because reaching them *is the product*. (Declarative boot data through menus, per I6, remains the one exception — a human memorizes boot flow; nobody memorizes their way to competence.)
 
 ---
 
@@ -301,6 +302,25 @@ evidence. All failed closed. Do not reintroduce gameplay traversal or weaken
 the verifier to turn either red result green; certification needs a new
 current-build fresh-entry state and a separately justified file-selection fix.
 
+**Course correction (2026-08-30, owner directive — supersedes certification-first sequencing):**
+WP-04c is **demoted from a Session-C gate to a during-training measurement**.
+The failed certification chain (fixture → anchor → hand-reached course entry)
+had inverted the project: it required someone — agent, human, or VLM — to
+*deliver* game states before any learning had produced them. Invariant **I7**
+now bans that. Concretely: (1) Session C proceeds **now, with no
+preconditions**. (2) Training starts **intrinsic-first** (registry channel:
+bounded, decaying world-model disagreement) from power-on, entering the game
+via the declarative boot record proven on this box (power-on → in-game in 42 s
+simulated, deterministic — this also closes the Menu Pilot file-selection red:
+the VLM exhausted 180 s at the same screen the record clears in 8). (3) The
+first time the scene gate passes for a course, the runtime auto-mints that
+anchor and logs it — anchors are a *product* of exploration. (4) The fixture's
+course-entry and babble-pair frames are then captured from those agent-reached
+states, so E2/judge certification completes during early training, as the
+milestone table always intended; file-select frames come from the boot record.
+Reverse curriculum (S3) and all archive returns operate exclusively on
+agent-earned anchors.
+
 **WP-04b is CANCELLED** (2026-08-30, after two 4+-hour agent sessions
 confirmed its cost). Post-mortem: the played-fixture requirement demanded
 *gameplay competence as a prerequisite for the training system that exists to
@@ -350,8 +370,13 @@ never trust bare `cuda:0`; select devices by name.
 - **Session B2 — WP-04c, nothing else.** Zero-skill fixture generator,
   once-ever anchor minting, live culture certification. No navigation
   anywhere; the I6 inner-loop rule applies to the session's own workflow.
-- **Session C — WP-11 + WP-12 + M0.** Selfplay loops and the orchestrator.
-  The first end-to-end live run is the M0 smoke here — and not before.
+- **Session C — close the loop: WP-11 + WP-12 + M0 + training start.** No
+  preconditions (I7 / course correction in §7.1). Orchestrator + goal engine:
+  intrinsic-first reward, boot via the declarative record, frontier archive
+  fed only by agent-reached states with auto-anchor minting on firsts. Ends
+  with **M0.5** — the agent training from power-on with zero hand-delivered
+  states; culture services attach progressively as exploration surfaces new
+  screens.
 - **Session D — M1.** The ≤72 h first-star training run, watched via the
   evalx dashboard and tripwires.
 
@@ -362,6 +387,7 @@ never trust bare `cuda:0`; select devices by name.
 | # | Milestone | Target | Acceptance (command-verifiable) |
 |---|---|---|---|
 | **M0** | Integration smoke | Session C | smoke 10-min green; 1-h soak; dashboard renders |
+| **M0.5** | Training live from power-on — zero hand-delivered states (I7) | Session C exit | ≥6 h orchestrator soak with concurrent collection + gradient steps; ledger shows only agent-reached anchors; guards green |
 | **E2** | Judge reliability (runs during M0, on seed-play clips) | +2 days | checker+VLM verdicts vs blinded VLM-ensemble relabel: ≥95% HUD-anchored, ≥85% world-state; flip-detection catches the rest |
 | **M1** | Cold start → first star, uninstructed | **≤72 h training** (stretch: 24 h) | 5/5 fresh-boot evals: file-select→star-1 ≤10 min play; guards green throughout |
 | **M2** | 8 stars incl. all Bob-omb Battlefield | +2 weeks | nightly eval reaches 8 stars from boot ≤90 min |
