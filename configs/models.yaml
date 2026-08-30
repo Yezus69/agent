@@ -37,6 +37,69 @@ substrate:
       precision: float16
       local_files_only: true
 
+worldmodel:
+  architecture: rssm_dreamerv3_dino_v1
+  act_embedding_dim: 512
+  audio_embedding_dim: 64
+  action_dim: 18
+  dino_target_dim: 768
+  deter_dim: 4096
+  stoch_groups: 32
+  stoch_classes: 32
+  hidden_dim: 1536
+  head_hidden_dim: 1024
+  head_layers: 2
+  decoder_seed_channels: 144
+  batch_size: 16
+  sequence_length: 64
+  precision: bfloat16
+  learning_rate: 0.0001
+  weight_decay: 0.01
+  adam_epsilon: 0.00000001
+  gradient_clip_norm: 100.0
+  unimix_ratio: 0.01
+  kl_free_nats: 1.0
+  kl_dynamic_scale: 0.5
+  kl_representation_scale: 0.1
+  dino_cosine_scale: 1.0
+  dino_mse_scale: 1.0
+  channel_scale: 1.0
+  continue_scale: 1.0
+  audit_decoder_scale: 0.1
+
+actor:
+  architecture: goal_conditioned_pad_actor_v1
+  latent_dim: 5120
+  goal_dim: 344
+  skill_embedding_dim: 64
+  egocentric_params_dim: 16
+  style_dim: 8
+  text_embedding_dim: 256
+  action_dim: 18
+  button_bits: 16
+  chunk_len: 4
+  hidden_dim: 1024
+  hidden_layers: 5
+  minimum_std: 0.1
+  maximum_std: 1.0
+  critic_hidden_dim: 1024
+  critic_hidden_layers: 3
+  critic_bins: 255
+  critic_value_low: -20.0
+  critic_value_high: 20.0
+  imagination_horizon: 15
+  discount: 0.997
+  lambda_return: 0.95
+  entropy_scale: 0.0003
+  entropy_floor: 3.0
+  self_imitation_initial_weight: 1.0
+  learning_rate: 0.0001
+  gradient_clip_norm: 100.0
+  target_tau: 0.01
+  pact_batch_window_ms: 12.0
+  pact_max_batch_size: 12
+  precision: bfloat16
+
 culture:
   vlm:
     backend: llama_cpp_openai_v1
