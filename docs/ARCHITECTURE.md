@@ -154,7 +154,7 @@ Goal-conditioned actor (~10M) + twohot critic on the latent, trained in imaginat
 
 One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4, 8B-class VLM pinned in `configs/models.yaml`; WSL2+vLLM alternative if throughput fails the benchmark: ≥40 tok/s decode, image prefill ≤1.5 s). Roles (same model, different prompt suites in `culture/prompts/`):
 
-1. **Menu Pilot:** drives menus/dialogs directly via the pad interface at ~1 Hz using macro actions. Handles boot→file-select→course entry with zero training.
+1. **Menu Pilot:** drives menus/dialogs directly via the pad interface at ~1 Hz using macro actions. Handles boot→file-select→a confirmed in-game scene, zero-shot. Course access thereafter is via once-ever save-slot anchors (§7.1 WP-04c), never piloted navigation.
 2. **Seed Player (§4.8.3):** plays the actual game slowly but sensibly.
 3. **Goal Proposer:** emits GoalSpecs (frontier-banded difficulty).
 4. **Clip Judge:** verdicts on outcome clips where no compiled checker applies, and spot-checks compiled checkers (`verify.vlm_spotcheck_p`).
@@ -242,7 +242,7 @@ Every tripwire writes an Alarm to the ledger. **Agents: tripwires may be tuned v
 
 ## 6. A day in the life (integration narrative)
 
-**Boot:** orchestrator starts stores → device instances → `P-ACT`/`P-LEARN` → culture server → Menu Pilot navigates file select on each instance → standing goals loaded from ledger. **Minute 1–60 (fresh run):** S1 seed sessions on 3 instances (Director plays toward the first star, slowly); 9 instances on actor collection with S2-biased exploration on proposer micro-goals; replay filling; world model training from the first shard. **Hour 2+:** first compiled checkers validated (star OCR, health pie); S3 ladders spawn around the seed sessions' furthest progress; self-imitation pulls the actor onto verified seed successes at 20 Hz smoothness the Seed Player never had. **Night 1:** Auditor re-judges the day's verdicts, validates/rejects checkers, refreshes curriculum; eval suite writes the first dashboard. **Day 2–3:** frontier goals climb the mountain; reverse-curriculum closes the King Bob-omb grab-throw; first uninstructed boot→star-1 eval passes → M1.
+**Boot:** orchestrator starts stores → device instances → `P-ACT`/`P-LEARN` → culture server → instances reset to their assigned anchor slots (minted once during WP-04c; fresh instances get Menu Pilot file-select) → standing goals loaded from ledger. **Minute 1–60 (fresh run):** S1 seed sessions on 3 instances (Director plays toward the first star, slowly); 9 instances on actor collection with S2-biased exploration on proposer micro-goals; replay filling; world model training from the first shard. **Hour 2+:** first compiled checkers validated (star OCR, health pie); S3 ladders spawn around the seed sessions' furthest progress; self-imitation pulls the actor onto verified seed successes at 20 Hz smoothness the Seed Player never had. **Night 1:** Auditor re-judges the day's verdicts, validates/rejects checkers, refreshes curriculum; eval suite writes the first dashboard. **Day 2–3:** frontier goals climb the mountain; reverse-curriculum closes the King Bob-omb grab-throw; first uninstructed boot→star-1 eval passes → M1.
 
 ---
 
@@ -265,7 +265,7 @@ boundary makes WP-10 a prerequisite for any learner with reward heads.
 | **08** | `worldmodel/` (RSSM + heads) | 00,02,03,10 | `python -m pytest tests/test_worldmodel.py` (throughput ≥2.5 it/s, pred quality on fixture shards) |
 | **09** | `actor/` + `P-ACT` service | 00,02,08 | `python -m pytest tests/test_actor.py` (p99 <35 ms, imagination smoke, goal probe) |
 | **10** | `culture/checkers` pipeline + reward registry + judge flow | 00,04,05,06 | `python -m pytest tests/test_judges.py` (author→validate→register loop on fixture clips; G4 integration) |
-| **11** | `selfplay/` (proposer, archive, S1–S3) | 00,04,05,10 | `python -m pytest tests/test_selfplay.py` (S1 live milestone §4.8.3, S3 ladder) |
+| **11** | `selfplay/` (proposer, archive, anchors, S1–S3) | 00,04,05,10 | `python -m pytest tests/test_selfplay.py` (anchor-based S1 provenance §4.8.3, S3 ladder) |
 | **12** | `orchestrator/` (integration) | all above | `python -m autodidact.evalx.smoke --duration-seconds 600` green; 1-h soak zero crashes |
 
 After WP-00, run every package whose listed dependencies are satisfied in
@@ -274,11 +274,18 @@ WP-08 and WP-11 can then proceed together, followed by WP-09. WP-12 is one
 agent integrating. Post-M1 packages (retrieval augmentation, skill-outcome
 models, bridge/E5, rung-1 adapter) get ADRs + WPs when scheduled.
 
-### 7.1 Status (2026-08-29, verified live on this box)
+### 7.1 Status (2026-08-30, verified live on this box)
 
-WP-00, 01, 02, 03, 05, 06, 07, 10 are **done and accepted** — including the
-12-instance native soak (6/6 in 10:03, zero crashes, ≥4× speed, save/restore
-within 2 frames) and GPU substrate acceptance (18/18). WP-04 remains **not
+WP-00, 01, 02, 03, 05, 06, 07, 08, 09, 10 are **done and accepted** — including
+the 12-instance native soak (6/6 in 10:03, zero crashes, ≥4× speed,
+save/restore within 2 frames), GPU substrate acceptance (18/18), world-model
+gradient-throughput acceptance (≥2.5 steps/s, batch 16×seq 64, name-selected
+RTX 4090), and P-ACT batch-12 p99 latency acceptance (<35 ms). The stopped
+WP-04b session was salvaged (commit 7c44303): routes removed from product
+code, navigation machinery quarantined under `culture/fixture_tools/`,
+declarative boot data (`sm64_boot_v1.json`), and transport request-size
+bounding (root cause of the Session A Bad Request). Remaining to build:
+**WP-04c** (below) and **WP-11 + WP-12**. WP-04 remains **not
 certified**: the HUD fixture generator exists (Session A) but is not
 reproducible — two independent cold runs failed at two different stages
 ("captured branch for 'fresh_bob' did not retain HUD {stars:0, coins:0}",
@@ -325,21 +332,17 @@ utility saves ≥1 scene-gate-verified in-course slot. The verified
 llama-server launch procedure (`--jinja` is mandatory) is documented in
 `src/autodidact/culture/README.md`. Environment: torch stack upgraded to
 2.13+cu126; **GPUs by PCI order: 0 = RTX 2080 Ti (11 GB), 1–2 = RTX 4090** —
-never trust bare `cuda:0`; select devices by name. WP-08, 09, 11, 12 not
-started.
+never trust bare `cuda:0`; select devices by name.
 
 ### 7.2 Session plan (owner's sequencing — one scoped objective per session; no live runs beyond each session's own acceptance tests; core learning pieces get dedicated sessions and are never rushed alongside other work)
 
-- **Session A — WP-04 closeout, nothing else.** Build the HUD fixture
-  generator (`python -m autodidact.culture.hud_fixture`): drive the real game
-  through the existing Menu Pilot/adapter — a fresh save file has known HUD
-  values — capture and label distinct frames, emit the manifest
-  `tests/test_culture.py` validates (I2: self-generated, no external images,
-  no RAM). Then make all four blocked live tests pass, including Menu Pilot
-  boot→Bob-omb Battlefield. Touch nothing outside `culture/` and its tests.
-- **Session B — WP-08 ∥ WP-09, two parallel agents in one session.** World
-  model and actor/P-ACT, proven entirely offline against fixture replay
-  shards and GPU throughput/latency benchmarks. No emulator time.
+- **Session A — WP-04 closeout** *(ran 2026-08-29/30; failed twice on the
+  played-fixture requirement, which was cancelled as a bootstrap inversion —
+  see WP-04b post-mortem above; salvage committed as 7c44303).*
+- **Session B — WP-08 ∥ WP-09** *(done and accepted; benchmarks in §7.1).*
+- **Session B2 — WP-04c, nothing else.** Zero-skill fixture generator,
+  once-ever anchor minting, live culture certification. No navigation
+  anywhere; the I6 inner-loop rule applies to the session's own workflow.
 - **Session C — WP-11 + WP-12 + M0.** Selfplay loops and the orchestrator.
   The first end-to-end live run is the M0 smoke here — and not before.
 - **Session D — M1.** The ≤72 h first-star training run, watched via the
@@ -351,7 +354,7 @@ started.
 
 | # | Milestone | Target | Acceptance (command-verifiable) |
 |---|---|---|---|
-| **M0** | Integration smoke | day ~7 of build | smoke 10-min green; 1-h soak; dashboard renders |
+| **M0** | Integration smoke | Session C | smoke 10-min green; 1-h soak; dashboard renders |
 | **E2** | Judge reliability (runs during M0, on seed-play clips) | +2 days | checker+VLM verdicts vs blinded VLM-ensemble relabel: ≥95% HUD-anchored, ≥85% world-state; flip-detection catches the rest |
 | **M1** | Cold start → first star, uninstructed | **≤72 h training** (stretch: 24 h) | 5/5 fresh-boot evals: file-select→star-1 ≤10 min play; guards green throughout |
 | **M2** | 8 stars incl. all Bob-omb Battlefield | +2 weeks | nightly eval reaches 8 stars from boot ≤90 min |
@@ -384,6 +387,7 @@ started.
 3. **Why a world model:** AlphaZero's decisive asset was a free simulator. Commercial games run at 1× and can't be queried counterfactually — so the agent learns its own simulator and trains in imagination at orders of magnitude beyond wall clock (MuZero→DreamerV3 lineage; DreamerV3's single-GPU Minecraft-diamond result is the consumer-hardware existence proof, minus its programmatic reward, which our judge stack replaces).
 4. **Why the VLM is legitimate under "no cheating":** AlphaZero kept the rules and removed the human games. For open worlds, "the rules" = what the screen means — which every first-time human player also imports from a lifetime of pretraining. The VLM reads only pixels, and everything it contributes (goals, verdicts, seed play, hints) generates *internal* experience under I2.
 5. **Why this matters beyond games:** the recipe that transformed reasoning — pretrained prior + self-generated experience + cheap verification — has not run for embodiment because acting lacks cheap verifiers and cheap rollouts. This system manufactures both (judge stack; dream engine) in any pixel-observable world. Games are the cheapest diverse embodied worlds to close the loop in; the same stack then applies to simulated and physical devices, where the constraint driver becomes a safety envelope and the manifest a device contract.
+6. **Beyond rung 0 — what changes for GTA-6/Fortnite-class worlds, and what doesn't.** *Unchanged:* the pad+pixels ABI (§3.1–3.2), the Human Envelope, the learned world model, the culture channel (a VLM reads GTA's mission text and Fortnite's HUD exactly as it reads SM64's — that is what its pretraining is for), compiled checkers (kill feed, health bar, objective markers are all OCR/crop predicates), the place graph (a 100 km² map is a database, not weights — this is the organ that makes open-world scale tractable on fixed compute), and the I6 rule (no scripted routes, ever — at open-world scale that debt is unpayable, which is why it is banned at rung 0 where it is merely expensive). *What generalizes by tier:* once-ever anchors are the Tier-A form of a general concept — Tier B (GTA: mission checkpoints, interior spawns) anchors via the game's own restart affordances; Tier C (live-service Fortnite: none) anchors via place-graph navigation-return (§4.8.2), which the trained policy performs. Reverse curriculum (S3) becomes checkpoint-relative instead of save-state-relative. *What's new per rung:* multiplayer curriculum is league self-play against own checkpoints on private servers/bot lobbies only (anti-cheat and unconsenting humans make public matchmaking off-limits); opponent non-stationarity is handled by league freshness first, explicit opponent modeling later (§9). *Per-game marginal cost, by construction:* an adapter (capture + pad injection), a manifest, declarative boot data, and a zero-skill fixture — hours of skill-free work, then the Ladder's transferred trunk does the rest. Every mechanism above is exercised at rung 0; no rung introduces a mechanism that rung 0 has not already proven in miniature.
 
 ## Appendix B — notes to implementing agents
 
