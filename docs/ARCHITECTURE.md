@@ -377,10 +377,39 @@ admission thread exceeded its 180 s stop bound). That repair landed as commit
 96fb3a9, and on 2026-08-31 the exact M0 gate was rerun clean: **M0 is GREEN**
 — `smoke passed in 627.0s` with 24,785 observations / 24,784 actions / 17,269
 replay steps / 17 learner updates / 65 ledger events, ordered shutdown within
-bounds, zero orphan processes after teardown. Remaining before Session D:
-**the M0.5 soak** — `python -m autodidact.orchestrator.run --config
-configs/runs/sm64_m1.yaml` for ≥6 h, ledger showing only agent-reached
-anchors, guards green, dashboard rendering.
+bounds, zero orphan processes after teardown.
+
+**First M0.5 soak attempt (2026-08-31): not passed — and the legibility
+machinery earned its keep.** ~5 h up per session generation; collection and
+exploration healthy (684k observations at ~38 obs/s, **155 agent-earned
+anchors**, 198 achieved verdicts, I7 intact) — but **the learner made only 93
+gradient updates in 5 h** (design target ~2.5/s) and actor entropy never moved
+(12.6 ≈ random policy). Three interacting defects, all evidenced in the run's
+own ledger/flow samples, define **Session C3**:
+
+1. **Learner starvation under co-residency (primary).** P-ACT p99 pinned at
+   ~350 ms (14 latency alarms, 10× the 35 ms budget) while P-LEARN was starved
+   to ~1 update/2 h — both sides of the cuda:0 contention losing. Fix the
+   GPU/process scheduling (stream priorities, batching cadence, stamping
+   placement, emulator speed autoscale actually engaging); acceptance = a
+   sustained learner rate near the ≥2.5 steps/s benchmark *under full live
+   co-residency*, with P-ACT p99 back under budget.
+2. **Collapse tripwire miscalibrated for cold start.** Fired 4× on
+   `self_imitation_loss_increasing AND rl_return_flat` with entropy healthy at
+   4× the floor — a conjunction that is *inevitably* true before learning
+   exists, so it halted the tiny amount of learning that was happening. Add a
+   cold-start grace (no collapse verdict before N learner updates) and require
+   the entropy signal, via config + ADR note per §4.11 (tuned, never removed).
+3. **Castle goal family paused by audit drift → discovery stalled.** 14
+   audit-drift alarms paused the `sm64.castle` goal family, after which the
+   proposer degenerated to one generic explore-template goal ×61 and the
+   castle was never entered (2 discovery-stall alarms). Investigate the
+   Director-vs-Auditor disagreement on castle goals (an E2 signal), add an
+   unpause/retry path for paused families, and enforce proposer goal
+   diversity.
+
+M0.5 reruns after C3. The run's evidence (ledger, flow samples, dashboard,
+scene-gate captures) is preserved under `runs/sm64_m1/`.
 
 **Environment facts:** torch 2.13+cu126. **GPUs by PCI order: 0 = RTX 2080 Ti
 (11 GB), 1–2 = RTX 4090** — never trust bare `cuda:0`; select devices by name.
