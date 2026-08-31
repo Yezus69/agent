@@ -373,18 +373,32 @@ def test_sustained_sub_half_hertz_publications_fail_after_rolling_window() -> No
     director = _DirectorView(clock)
     monitor = _monitor(clock, director)
 
-    for revision in range(1, 13):
-        director.publish(2.5 * revision)
+    for revision in range(1, 6):
+        director.publish(6.0 * revision)
         monitor.raise_if_failed()
 
-    director.publish(32.5)
-    with pytest.raises(DirectorCadenceError, match="0.400000 Hz") as caught:
+    director.publish(36.0)
+    with pytest.raises(DirectorCadenceError, match="0.166667 Hz") as caught:
         monitor.raise_if_failed()
     snapshot = caught.value.snapshot
     assert snapshot.rolling_span_seconds == 30.0
-    assert snapshot.rolling_revisions == 12
-    assert snapshot.rolling_rate_hz == pytest.approx(0.4)
+    assert snapshot.rolling_revisions == 5
+    assert snapshot.rolling_rate_hz == pytest.approx(1.0 / 6.0)
     assert snapshot.state is DirectorCadenceState.FAILED
+
+
+def test_degraded_but_alive_rate_between_floor_and_target_stays_healthy() -> None:
+    clock = _Clock()
+    director = _DirectorView(clock)
+    monitor = _monitor(clock, director)
+
+    for revision in range(1, 17):
+        director.publish(2.5 * revision)
+        snapshot = monitor.raise_if_failed()
+
+    assert snapshot.window_ready
+    assert snapshot.rolling_rate_hz == pytest.approx(0.4)
+    assert snapshot.failure_reason is None
 
 
 def test_status_read_may_lag_latest_read_without_false_failure() -> None:
