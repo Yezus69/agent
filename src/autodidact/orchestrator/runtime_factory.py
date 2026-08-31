@@ -5130,9 +5130,15 @@ class IntegratedRuntime:
             device=acting_device,
             config_path=_MODEL_CONFIG,
         )
+        # Small microbatches keep individual stamping kernels short enough that
+        # P-ACT requests on the shared acting GPU never queue behind them for
+        # more than a few milliseconds; stream priority cannot preempt a kernel
+        # already running. Collection runs ~50 obs/s, so 32-frame batches keep
+        # >20x throughput headroom.
         async_semantic = AsyncSemanticStamper(
             semantic,
             device=acting_device,
+            max_batch_frames=32,
         )
         feature_stamper = ReplayFeatureStamper(
             replay,
