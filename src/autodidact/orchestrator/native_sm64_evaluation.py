@@ -2079,6 +2079,7 @@ class NativeEvaluationRunBinding:
 
     manifest_sha256: str
     original_manifest_sha256: str
+    config_hash: str
     policy_id: str
     snapshot_sha256: str | None
     suite_sha256: str
@@ -2241,7 +2242,36 @@ class NativeEvaluationRunStore:
         config_hash: str,
         suite_sha256: str | None = None,
     ) -> NativeEvaluationRunBinding | None:
-        """Return a fully verified existing invocation binding, if any."""
+        """Return a verified binding only when its pinned config is expected."""
+
+        return self._verified_binding(
+            invocation,
+            expected_config_hash=_nonblank(config_hash, "config_hash"),
+            suite_sha256=suite_sha256,
+        )
+
+    def recovery_binding(
+        self,
+        invocation: DayCycleInvocation,
+        *,
+        suite_sha256: str | None = None,
+    ) -> NativeEvaluationRunBinding | None:
+        """Recover the config identity from a fully verified immutable manifest."""
+
+        return self._verified_binding(
+            invocation,
+            expected_config_hash=None,
+            suite_sha256=suite_sha256,
+        )
+
+    def _verified_binding(
+        self,
+        invocation: DayCycleInvocation,
+        *,
+        expected_config_hash: str | None,
+        suite_sha256: str | None,
+    ) -> NativeEvaluationRunBinding | None:
+        """Verify an immutable manifest and its optional repair chain."""
 
         if not isinstance(invocation, DayCycleInvocation):
             raise TypeError("invocation must be DayCycleInvocation")
@@ -2250,7 +2280,6 @@ class NativeEvaluationRunStore:
             if suite_sha256 is None
             else _lower_sha256(suite_sha256, "suite_sha256")
         )
-        selected_config = _nonblank(config_hash, "config_hash")
         with self._connect() as connection:
             row = connection.execute(
                 """
@@ -2294,7 +2323,6 @@ class NativeEvaluationRunStore:
             or _canonical_bytes(payload).decode("utf-8") != encoded
             or payload.get("callback") != invocation.callback
             or payload.get("cadence") != invocation.cadence
-            or payload.get("config_hash") != selected_config
             or payload.get("invocation_key") != invocation.idempotency_key
             or payload.get("version") not in (1, 2, 3)
         ):
@@ -2302,14 +2330,22 @@ class NativeEvaluationRunStore:
                 "native evaluation run manifest names foreign content"
             )
         try:
+            manifest_config = _nonblank(
+                payload.get("config_hash"),
+                "config_hash",
+            )
             manifest_suite = _lower_sha256(
                 payload.get("suite_sha256"),
                 "suite_sha256",
             )
         except (TypeError, ValueError) as error:
             raise RuntimeDayCycleIntegrityError(
-                "native evaluation run suite identity is invalid"
+                "native evaluation run config or suite identity is invalid"
             ) from error
+        if expected_config_hash is not None and manifest_config != expected_config_hash:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation run manifest names foreign content"
+            )
         base_keys = {
             "callback",
             "cadence",
@@ -2372,6 +2408,7 @@ class NativeEvaluationRunStore:
         base_binding = NativeEvaluationRunBinding(
             manifest_sha256=digest,
             original_manifest_sha256=digest,
+            config_hash=manifest_config,
             policy_id=policy_id,
             snapshot_sha256=snapshot_sha256,
             suite_sha256=manifest_suite,
@@ -2431,7 +2468,7 @@ class NativeEvaluationRunStore:
             or repair.get("base_manifest_sha256") != digest
             or repair.get("callback") != invocation.callback
             or repair.get("cadence") != invocation.cadence
-            or repair.get("config_hash") != selected_config
+            or repair.get("config_hash") != manifest_config
             or repair.get("invocation_key") != invocation.idempotency_key
             or repair.get("policy_id") != policy_id
             or repair.get("policy_snapshot_sha256") != snapshot_sha256
@@ -2490,6 +2527,7 @@ class NativeEvaluationRunStore:
         return NativeEvaluationRunBinding(
             manifest_sha256=repair_digest,
             original_manifest_sha256=digest,
+            config_hash=manifest_config,
             policy_id=policy_id,
             snapshot_sha256=snapshot_sha256,
             suite_sha256=replacement_suite,
@@ -2914,12 +2952,13 @@ class NativeSm64FrozenPolicyEvaluator:
         *,
         evaluation_id: str,
         policy_id: str,
+        config_hash: str,
         seed: int,
     ) -> EvaluationResult:
         if (
             existing.evaluation_id != evaluation_id
             or existing.policy_id != policy_id
-            or existing.config_hash != self.config_hash
+            or existing.config_hash != config_hash
             or existing.seed != seed
         ):
             raise RuntimeDayCycleIntegrityError(
@@ -3154,6 +3193,7 @@ class NativeSm64FrozenPolicyEvaluator:
         device: object,
         observation_tracker: Callable[[], EvaluationObservationTracker],
         observation_authority_id: str,
+        config_hash: str,
     ) -> tuple[EvaluationResult, int, int]:
         self._raise_if_cancelled("before fixed-seed evaluation")
         tracker = observation_tracker()
@@ -3223,7 +3263,7 @@ class NativeSm64FrozenPolicyEvaluator:
         result = EvaluationResult(
             evaluation_id=evaluation_id,
             policy_id=policy.policy_id,
-            config_hash=self.config_hash,
+            config_hash=config_hash,
             seed=seed,
             started_at_ms=started_at_ms,
             duration_ms=sum(trial.duration_ms for trial in trials),
@@ -3256,6 +3296,7 @@ class NativeSm64FrozenPolicyEvaluator:
         missing: Sequence[tuple[int, str]],
         observation_tracker: Callable[[], EvaluationObservationTracker],
         observation_authority_id: str,
+        config_hash: str,
     ) -> tuple[dict[int, EvaluationResult], int, int, int]:
         produced: dict[int, EvaluationResult] = {}
         actions = 0
@@ -3276,6 +3317,7 @@ class NativeSm64FrozenPolicyEvaluator:
                         device=device,
                         observation_tracker=observation_tracker,
                         observation_authority_id=observation_authority_id,
+                        config_hash=config_hash,
                     )
                     appended += int(self._append_idempotent(result))
                     produced[seed] = result
@@ -3314,9 +3356,9 @@ class NativeSm64FrozenPolicyEvaluator:
                 "native evaluation requires the nightly run_evaluation job"
             )
         self._raise_if_cancelled("before snapshot capture")
-        binding = self.run_store.binding(
-            invocation,
-            config_hash=self.config_hash,
+        binding = self.run_store.recovery_binding(invocation)
+        evaluation_config_hash = (
+            self.config_hash if binding is None else binding.config_hash
         )
         if binding is not None and binding.evaluation_absence_claim_id is not None:
             assert binding.evaluation_absence_claim_sha256 is not None
@@ -3420,7 +3462,7 @@ class NativeSm64FrozenPolicyEvaluator:
                 binding=binding,
                 replacement_suite_sha256=suite_digest,
                 observation_snapshot_sha256=observation_snapshot_sha256,
-                config_hash=self.config_hash,
+                config_hash=evaluation_config_hash,
                 evaluation_absence_claim_id=absence_claim_id,
                 evaluation_absence_claim_sha256=absence_claim_sha256,
                 legacy_evaluation_ids=legacy_evaluation_ids,
@@ -3456,7 +3498,7 @@ class NativeSm64FrozenPolicyEvaluator:
                 invocation,
                 policy_id=policy_id,
                 suite_sha256=suite_digest,
-                config_hash=self.config_hash,
+                config_hash=evaluation_config_hash,
                 snapshot_sha256=snapshot_sha256,
                 observation_snapshot_sha256=observation_snapshot_sha256,
             )
@@ -3478,6 +3520,7 @@ class NativeSm64FrozenPolicyEvaluator:
                         existing,
                         evaluation_id=evaluation_id,
                         policy_id=policy_id,
+                        config_hash=evaluation_config_hash,
                         seed=seed,
                     )
             actions = 0
@@ -3489,6 +3532,7 @@ class NativeSm64FrozenPolicyEvaluator:
                     missing=missing,
                     observation_tracker=tracker_provider,
                     observation_authority_id=observation_authority_id,
+                    config_hash=evaluation_config_hash,
                 )
                 selected.update(produced)
             policy.assert_frozen()

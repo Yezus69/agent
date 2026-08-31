@@ -745,6 +745,83 @@ def test_partial_retry_resumes_only_missing_seed_for_same_pinned_policy(
     ]
 
 
+def test_partial_retry_uses_manifest_config_after_current_config_changes(
+    tmp_path: Path,
+) -> None:
+    judge = _Judge("test-judge:v1", fail_calls={2})
+    evaluator, store, _boot, lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=judge,
+        two_goals=False,
+    )
+    invocation = _invocation()
+    pinned_config_hash = evaluator.config_hash
+
+    with pytest.raises(RuntimeError, match="injected judge failure"):
+        evaluator.run_frozen_policy_evaluation(invocation)
+    binding = evaluator.run_store.binding(
+        invocation,
+        config_hash=pinned_config_hash,
+    )
+    assert binding is not None
+    assert binding.config_hash == pinned_config_hash
+    assert tuple(result.seed for result in store.results()) == (7,)
+
+    evaluator.config_hash = "sha256:current-non-evaluation-config"
+    with pytest.raises(RuntimeDayCycleIntegrityError, match="foreign content"):
+        evaluator.run_store.binding(
+            invocation,
+            config_hash=evaluator.config_hash,
+        )
+    recovered = evaluator.run_store.recovery_binding(invocation)
+    assert recovered == binding
+
+    outcome = evaluator.run_frozen_policy_evaluation(invocation)
+
+    assert tuple(result.seed for result in store.results()) == (7, 11)
+    assert {result.config_hash for result in store.results()} == {pinned_config_hash}
+    assert outcome.counts["evaluations_appended"] == 1
+    assert outcome.counts["evaluations_reused"] == 1
+    assert outcome.details["run_manifest_sha256"] == binding.manifest_sha256
+    assert lease.entries == 2
+
+
+def test_partial_retry_rejects_evaluation_suite_drift_across_config_change(
+    tmp_path: Path,
+) -> None:
+    judge = _Judge("test-judge:v1", fail_calls={2})
+    evaluator, store, _boot, lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=judge,
+        two_goals=False,
+    )
+    invocation = _invocation()
+
+    with pytest.raises(RuntimeError, match="injected judge failure"):
+        evaluator.run_frozen_policy_evaluation(invocation)
+    evaluator.config_hash = "sha256:current-evaluation-config"
+    evaluator.bounds = NativeSm64EvaluationBounds(
+        seeds=evaluator.bounds.seeds,
+        max_actions=evaluator.bounds.max_actions + 1,
+        max_play_simulated_ms=evaluator.bounds.max_play_simulated_ms,
+        max_wall_seconds=evaluator.bounds.max_wall_seconds,
+        action_timeout_seconds=evaluator.bounds.action_timeout_seconds,
+        clip_max_frames=evaluator.bounds.clip_max_frames,
+        expected_initial_stars=evaluator.bounds.expected_initial_stars,
+        target_stars=evaluator.bounds.target_stars,
+        minimum_successful_seeds=evaluator.bounds.minimum_successful_seeds,
+    )
+
+    with pytest.raises(
+        RuntimeDayCycleIntegrityError,
+        match="pinned native evaluation suite",
+    ):
+        evaluator.run_frozen_policy_evaluation(invocation)
+
+    assert tuple(result.seed for result in store.results()) == (7,)
+    assert lease.entries == 1
+
+
 def test_bounded_clip_retains_certified_boot_baseline(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="baseline and outcome"):
         NativeSm64EvaluationBounds(
@@ -1068,6 +1145,131 @@ def test_legacy_v2_zero_result_retry_appends_repair_after_graph_change(
     assert repair_payload["superseded_suite_sha256"] == legacy_suite
     assert repair_payload["replacement_suite_sha256"] == replacement_suite
     graph.close()
+
+
+def test_repaired_legacy_v2_zero_result_retry_uses_pinned_config_after_drift(
+    tmp_path: Path,
+) -> None:
+    graph, tracker_factory, second_embedding = _durable_tracker(
+        tmp_path / "repaired-retry-places.sqlite"
+    )
+    judge = _Judge("test-judge:v1", fail_calls={1})
+    policies = _RetainingPolicyProvider()
+    evaluator, store, _boot, lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=judge,
+        policy_provider=policies,
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    invocation = _invocation()
+    pinned_config_hash = evaluator.config_hash
+    legacy_suite = evaluator._compute_suite_digest(tracker_factory.authority_id)
+    legacy_manifest = evaluator.run_store.bind(
+        invocation,
+        policy_id="pact-sha256:" + "a" * 64,
+        suite_sha256=legacy_suite,
+        config_hash=pinned_config_hash,
+        snapshot_sha256="e" * 64,
+    )
+    graph.add_node(
+        PlaceNode(
+            node_id="first-course",
+            embedding=second_embedding,
+            thumb_ref="artifact:first-course",
+            name="First course",
+            visits=1,
+        ),
+        course_id="sm64.bob_omb_battlefield",
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="injected judge failure"):
+            evaluator.run_frozen_policy_evaluation(invocation)
+
+        assert store.results() == ()
+        repaired = evaluator.run_store.binding(
+            invocation,
+            config_hash=pinned_config_hash,
+        )
+        assert repaired is not None
+        assert repaired.config_hash == pinned_config_hash
+        assert repaired.original_manifest_sha256 == legacy_manifest
+        assert repaired.manifest_sha256 != legacy_manifest
+        assert repaired.evaluation_absence_claim_id is not None
+        assert repaired.evaluation_absence_claim_sha256 is not None
+        with sqlite3.connect(evaluator.run_store.path) as connection:
+            base_before = connection.execute(
+                """
+                SELECT CAST(manifest_json AS BLOB),
+                       CAST(manifest_sha256 AS BLOB)
+                FROM native_evaluation_runs WHERE invocation_key = ?
+                """,
+                (invocation.idempotency_key,),
+            ).fetchone()
+            repair_before = connection.execute(
+                """
+                SELECT CAST(repair_json AS BLOB),
+                       CAST(repair_sha256 AS BLOB)
+                FROM native_evaluation_run_repairs WHERE invocation_key = ?
+                """,
+                (invocation.idempotency_key,),
+            ).fetchone()
+        with sqlite3.connect(store.path) as connection:
+            absence_before = connection.execute(
+                """
+                SELECT claim_json, claim_sha256
+                FROM evaluation_result_absence_claims WHERE claim_id = ?
+                """,
+                (repaired.evaluation_absence_claim_id,),
+            ).fetchone()
+        assert base_before is not None
+        assert repair_before is not None
+        assert absence_before is not None
+
+        evaluator.config_hash = "sha256:current-after-repair"
+        recovered = evaluator.run_store.recovery_binding(invocation)
+        assert recovered == repaired
+
+        outcome = evaluator.run_frozen_policy_evaluation(invocation)
+
+        results = store.results()
+        assert tuple(result.seed for result in results) == evaluator.bounds.seeds
+        assert {result.config_hash for result in results} == {pinned_config_hash}
+        assert outcome.counts["evaluations_appended"] == len(evaluator.bounds.seeds)
+        assert outcome.counts["evaluations_reused"] == 0
+        assert outcome.details["run_manifest_sha256"] == repaired.manifest_sha256
+        assert lease.entries == 2
+        with sqlite3.connect(evaluator.run_store.path) as connection:
+            base_after = connection.execute(
+                """
+                SELECT CAST(manifest_json AS BLOB),
+                       CAST(manifest_sha256 AS BLOB)
+                FROM native_evaluation_runs WHERE invocation_key = ?
+                """,
+                (invocation.idempotency_key,),
+            ).fetchone()
+            repair_after = connection.execute(
+                """
+                SELECT CAST(repair_json AS BLOB),
+                       CAST(repair_sha256 AS BLOB)
+                FROM native_evaluation_run_repairs WHERE invocation_key = ?
+                """,
+                (invocation.idempotency_key,),
+            ).fetchone()
+        with sqlite3.connect(store.path) as connection:
+            absence_after = connection.execute(
+                """
+                SELECT claim_json, claim_sha256
+                FROM evaluation_result_absence_claims WHERE claim_id = ?
+                """,
+                (repaired.evaluation_absence_claim_id,),
+            ).fetchone()
+        assert base_after == base_before
+        assert repair_after == repair_before
+        assert absence_after == absence_before
+    finally:
+        graph.close()
 
 
 def test_legacy_v2_repair_rejects_partial_results(tmp_path: Path) -> None:
