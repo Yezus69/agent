@@ -373,9 +373,14 @@ updates; healthy actor entropy. The run's hash-chained ledger recorded
 agent-earned ones — I7 intact end to end), 131 seed sessions, 36 goals,
 100 verdicts, 1,107 audits, 29 alarms. M0 was held **honestly red on one
 defect**: ordered shutdown raised `RuntimeShutdownError` (actor-success
-admission thread exceeded its 180 s stop bound). That repair is landed and
-green (commit 96fb3a9, focused suite 16/16, full suite 821 passed). Remaining
-before training: **rerun the exact M0 gate clean, then the M0.5 soak.**
+admission thread exceeded its 180 s stop bound). That repair landed as commit
+96fb3a9, and on 2026-08-31 the exact M0 gate was rerun clean: **M0 is GREEN**
+— `smoke passed in 627.0s` with 24,785 observations / 24,784 actions / 17,269
+replay steps / 17 learner updates / 65 ledger events, ordered shutdown within
+bounds, zero orphan processes after teardown. Remaining before Session D:
+**the M0.5 soak** — `python -m autodidact.orchestrator.run --config
+configs/runs/sm64_m1.yaml` for ≥6 h, ledger showing only agent-reached
+anchors, guards green, dashboard rendering.
 
 **Environment facts:** torch 2.13+cu126. **GPUs by PCI order: 0 = RTX 2080 Ti
 (11 GB), 1–2 = RTX 4090** — never trust bare `cuda:0`; select devices by name.
