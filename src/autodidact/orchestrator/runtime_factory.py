@@ -18,6 +18,7 @@ import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+from io import BytesIO
 import json
 import math
 import os
@@ -28,6 +29,7 @@ from typing import Any
 from uuid import uuid4
 
 import numpy as np
+from PIL import Image, UnidentifiedImageError
 import torch
 
 from autodidact.actor import (
@@ -46,7 +48,10 @@ from autodidact.actor import (
     build_imagination_trainer,
     load_actor_config,
 )
-from autodidact.actor.imitation import VerifiedSelfImitationBatch
+from autodidact.actor.imitation import (
+    SELF_IMITATION_RETURN_ARRAY,
+    VerifiedSelfImitationBatch,
+)
 from autodidact.contracts import (
     Action,
     EpisodeMeta,
@@ -76,13 +81,24 @@ from autodidact.culture import (
     resolve_local_llama_cpp_artifacts,
 )
 from autodidact.culture.reward_registry import CheckerSource, RewardRegistry
+from autodidact.culture.scene_anchor import (
+    MAX_ANCHOR_SCENE_PNG_BYTES,
+    LoadedSceneAnchor,
+)
 from autodidact.culture.scene_gate import SceneGateResult, verify_in_course_scene
 from autodidact.culture.judges import PixelClip, VLMClipJudge
 from autodidact.device import EpisodeAbortedError
 from autodidact.device.sm64 import SM64_NATIVE_HZ, Sm64Device, Sm64Fleet
+from autodidact.device.sm64.adapter import _act_frame as _sm64_act_frame
 from autodidact.evalx import EvaluationStore
-from autodidact.memory import AuditRecord, ConfigHashRecord, EvidenceRef, Ledger
-from autodidact.orchestrator.boot import BootRecordReplayer
+from autodidact.memory import (
+    AuditRecord,
+    ConfigHashRecord,
+    EvidenceRef,
+    Ledger,
+    LedgerRecord,
+)
+from autodidact.orchestrator.boot import BootRecordReplayer, BootReplayCancelled
 from autodidact.selfplay import (
     EarnedState,
     FrontierArchive,
@@ -108,11 +124,17 @@ from autodidact.worldmodel import (
     select_cuda_device_by_name,
 )
 from autodidact.worldmodel.replay import ReplayStore
+from autodidact.worldmodel.sequences import (
+    AUDIT_FRAME_ARRAY,
+    GAME_TIME_MS_ARRAY,
+)
 
 from .anchors import RuntimeAnchorCoordinator
 from .actor_success import (
     ActorSuccessAdmissionService,
     SelfImitationDelivery,
+    _is_complete_stable_episode_snapshot,
+    _is_derived_shard,
     actor_success_batch_idempotency_key,
 )
 from .config import RuntimeConfig
@@ -126,7 +148,7 @@ from .discovery_diagnostic import (
     DiscoveryStallDiagnosticAction,
     snapshot_discovery_runtime_health,
 )
-from .director_cadence import DirectorCadenceMonitor
+from .director_cadence import DirectorCadenceMonitor, DirectorCadenceSnapshot
 from .durable_day_cycle import (
     DurableDayCycleError,
     DurableDayCycleIntegrityError,
@@ -166,7 +188,11 @@ from .p_learn import (
     PLearnService,
     PLearnState,
 )
-from .replay_collector import EpisodeEndReason, ReplayCollector
+from .replay_collector import (
+    EpisodeEndReason,
+    ReplayCollector,
+    ReplayEpisodeReceipt,
+)
 from .replay_retention import ReplayRetentionService
 from .runtime_evidence import RuntimeEvidenceStore
 from .seeding import RuntimeSeedLineageScope, RuntimeSeedStartController
@@ -206,6 +232,7 @@ _DAY_TICK_MAX_SECONDS = 30.0
 _SCENE_GATE_INTERVAL_SECONDS = 12.0
 _SEED_SCENE_GATE_INTERVAL_SECONDS = 12.0
 _SEED_INSTANCE_COUNT = 2
+_ACTOR_SUCCESS_REPLAY_TIMEOUT_SECONDS = 120.0
 
 
 class RuntimeIntegrationError(RuntimeError):
@@ -222,6 +249,54 @@ class RuntimeShutdownError(RuntimeIntegrationError):
                 for name, error in errors
             )
         )
+
+
+def _await_first_director_publication(
+    monitor: DirectorCadenceMonitor,
+    cancellation: CancellationToken,
+    *,
+    waiter: Callable[[float], bool] | None = None,
+) -> DirectorCadenceSnapshot:
+    """Hold heavy Culture consumers until one post-start revision is real.
+
+    Collection and P-LEARN may already be running while this gate observes the
+    Director.  The gate consumes the monitor's existing bounded startup grace;
+    it neither resets the cadence epoch nor manufactures a warmup revision.
+    """
+
+    if not isinstance(monitor, DirectorCadenceMonitor):
+        raise TypeError("monitor must be a DirectorCadenceMonitor")
+    if not isinstance(cancellation, CancellationToken):
+        raise TypeError("cancellation must be a CancellationToken")
+    wait = cancellation.wait if waiter is None else waiter
+    if not callable(wait):
+        raise TypeError("waiter must be callable")
+
+    while True:
+        snapshot = monitor.raise_if_failed()
+        if snapshot.last_success_monotonic is not None:
+            return snapshot
+        if cancellation.cancelled:
+            raise RuntimeIntegrationError(
+                "runtime startup cancelled before the first Director publication"
+            )
+        remaining = snapshot.startup_grace_remaining_seconds
+        if remaining <= 0.0:
+            # raise_if_failed() above normally owns this boundary.  Retain an
+            # explicit fail-closed branch for an incoherent custom clock.
+            detail = (
+                ""
+                if snapshot.last_error is None
+                else f"; latest Director error: {snapshot.last_error}"
+            )
+            raise RuntimeIntegrationError(
+                "Director startup grace expired without a real publication"
+                + detail
+            )
+        if wait(min(0.05, remaining)):
+            raise RuntimeIntegrationError(
+                "runtime startup cancelled before the first Director publication"
+            )
 
 
 def _copy_inference_world_model(
@@ -354,11 +429,25 @@ def _discovery_reach_event_prefix(run_generation_id: str) -> str:
     return f"discovery_reach:{digest}:"
 
 
-def _has_discovery_reach_record(
+def _discovery_reach_records(
     ledger: Ledger,
     run_generation_id: str,
-) -> bool:
+    *,
+    episode_id: str | None = None,
+) -> tuple[LedgerRecord, ...]:
+    """Return generation-bound receipt identities without hiding ID conflicts."""
+
     prefix = _discovery_reach_event_prefix(run_generation_id)
+    if episode_id is not None:
+        expected_event_id = prefix + hashlib.sha256(
+            episode_id.encode("utf-8")
+        ).hexdigest()
+        return tuple(
+            record
+            for record in ledger.records(kind="verdict")
+            if record.event_id == expected_event_id
+        )
+    selected: list[LedgerRecord] = []
     for record in ledger.records(kind="verdict"):
         verdict = record.payload
         if not isinstance(verdict, Verdict):
@@ -366,56 +455,740 @@ def _has_discovery_reach_record(
         expected_event_id = prefix + hashlib.sha256(
             verdict.episode_id.encode("utf-8")
         ).hexdigest()
-        if record.event_id != expected_event_id:
-            continue
-        if (
-            verdict.goal_id != _FIRST_COURSE_GOAL_ID
-            or verdict.result != "achieved"
-            or verdict.source != "vlm"
-            or verdict.flips != 0
-            or len(verdict.evidence) != 1
-        ):
-            continue
-        parts = verdict.evidence[0].note.split("; ")
-        if (
-            len(parts) != 4
-            or not parts[0].startswith("scene-gate quorum ")
-            or not parts[1].startswith("frame=sha256:")
-            or not parts[2].startswith("gate=sha256:")
-            or not parts[3].startswith("uri=")
-        ):
-            continue
-        quorum = parts[0].removeprefix("scene-gate quorum ").split("/")
-        if (
-            len(quorum) != 2
-            or not all(value.isdigit() for value in quorum)
-        ):
-            continue
-        positives, samples = (int(value) for value in quorum)
-        if samples != 3 or positives not in {2, 3}:
-            continue
-        if not math.isclose(
-            verdict.confidence,
-            positives / samples,
-            rel_tol=0.0,
-            abs_tol=1e-12,
-        ):
-            continue
-        frame_digest = parts[1].removeprefix("frame=sha256:")
-        gate_digest = parts[2].removeprefix("gate=sha256:")
-        if not all(
-            len(digest) == 64
-            and all(character in "0123456789abcdef" for character in digest)
-            for digest in (frame_digest, gate_digest)
-        ):
-            continue
-        gate_uri = parts[3].removeprefix("uri=")
-        if (
-            not gate_uri.startswith("file:")
-            or not gate_uri.endswith(f"/{gate_digest}.scene-gate.json")
-        ):
-            continue
+        if record.event_id == expected_event_id:
+            selected.append(record)
+    return tuple(selected)
+
+
+def _is_stable_achieved_verdict_history(
+    records: tuple[LedgerRecord, ...],
+    verdict: Verdict,
+) -> bool:
+    history = tuple(
+        record.payload
+        for record in records
+        if isinstance(record.payload, Verdict)
+        and record.payload.episode_id == verdict.episode_id
+        and record.payload.goal_id == verdict.goal_id
+    )
+    if not history:
+        return False
+    return all(item.result == "achieved" and item.flips == 0 for item in history)
+
+
+def _is_authorized_discovery_reach_record(
+    record: LedgerRecord,
+    records: tuple[LedgerRecord, ...],
+    *,
+    evidence_root: Path | None,
+) -> bool:
+    verdict = record.payload
+    return (
+        isinstance(verdict, Verdict)
+        and _is_exact_scene_success_verdict(
+            verdict,
+            evidence_root=evidence_root,
+        )
+        and _is_stable_achieved_verdict_history(records, verdict)
+    )
+
+
+def _retract_discovery_reach_record(
+    ledger: Ledger,
+    record: LedgerRecord,
+    *,
+    run_generation_id: str,
+    evidence_root: Path,
+    reasons: tuple[str, ...],
+) -> bool:
+    """Append one immutable auditor retraction for an impossible reach receipt."""
+
+    verdict = record.payload
+    if not isinstance(verdict, Verdict):
+        raise RuntimeIntegrationError(
+            "discovery reach retraction requires a canonical verdict record"
+        )
+    selected_reasons = tuple(sorted(set(reasons)))
+    if not selected_reasons or any(
+        not reason or reason.strip() != reason for reason in selected_reasons
+    ):
+        raise RuntimeIntegrationError(
+            "discovery reach retraction requires stable reason codes"
+        )
+    artifact_payload = _canonical_bytes(
+        {
+            "kind": "discovery_reach_authority_retraction",
+            "original": {
+                "event_id": record.event_id,
+                "record_hash": record.record_hash,
+                "sequence": record.sequence,
+                "verdict": verdict.model_dump(mode="json"),
+            },
+            "reasons": selected_reasons,
+            "run_generation_id": run_generation_id,
+            "schema_version": 1,
+        }
+    )
+    artifact_path, artifact_digest = _write_new_content_addressed(
+        evidence_root,
+        payload=artifact_payload,
+        suffix=".discovery-retraction.json",
+    )
+    event_digest = hashlib.sha256(
+        _canonical_bytes(
+            {
+                "artifact_sha256": artifact_digest,
+                "original_record_hash": record.record_hash,
+                "run_generation_id": run_generation_id,
+            }
+        )
+    ).hexdigest()
+    event_id = f"discovery_reach_retraction:{event_digest}"
+    retraction = Verdict(
+        goal_id=verdict.goal_id,
+        episode_id=verdict.episode_id,
+        result="undecided",
+        confidence=1.0,
+        source="auditor",
+        evidence=(
+            VerdictEvidence(
+                t_ms=max(item.t_ms for item in verdict.evidence),
+                note=(
+                    "startup discovery authority retraction; "
+                    f"original={record.event_id}; "
+                    f"reasons={','.join(selected_reasons)}; "
+                    f"artifact=sha256:{artifact_digest}; "
+                    f"uri={artifact_path.as_uri()}"
+                ),
+            ),
+        ),
+        flips=1,
+    )
+    existing = tuple(
+        candidate
+        for candidate in ledger.records(kind="verdict")
+        if candidate.event_id == event_id
+    )
+    if existing:
+        if len(existing) != 1 or existing[0].payload != retraction:
+            raise RuntimeIntegrationError(
+                "discovery reach retraction identity is already bound differently"
+            )
+        return False
+    committed = ledger.append_verdict(retraction, event_id=event_id)
+    if committed.event_id != event_id or committed.payload != retraction:
+        raise RuntimeIntegrationError(
+            "discovery reach retraction did not commit exact ledger content"
+        )
+    return True
+
+
+def _is_exact_scene_success_verdict(
+    verdict: object,
+    *,
+    evidence_root: Path | None = None,
+) -> bool:
+    if not isinstance(verdict, Verdict):
+        return False
+    if (
+        verdict.goal_id != _FIRST_COURSE_GOAL_ID
+        or verdict.result != "achieved"
+        or verdict.source != "vlm"
+        or verdict.flips != 0
+        or len(verdict.evidence) != 1
+    ):
+        return False
+    parts = verdict.evidence[0].note.split("; ")
+    if (
+        len(parts) != 4
+        or not parts[0].startswith("scene-gate quorum ")
+        or not parts[1].startswith("frame=sha256:")
+        or not parts[2].startswith("gate=sha256:")
+        or not parts[3].startswith("uri=")
+    ):
+        return False
+    quorum = parts[0].removeprefix("scene-gate quorum ").split("/")
+    if len(quorum) != 2 or not all(value.isdigit() for value in quorum):
+        return False
+    positives, samples = (int(value) for value in quorum)
+    if samples != 3 or positives not in {2, 3}:
+        return False
+    if not math.isclose(
+        verdict.confidence,
+        positives / samples,
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    ):
+        return False
+    frame_digest = parts[1].removeprefix("frame=sha256:")
+    gate_digest = parts[2].removeprefix("gate=sha256:")
+    if not all(
+        len(digest) == 64
+        and all(character in "0123456789abcdef" for character in digest)
+        for digest in (frame_digest, gate_digest)
+    ):
+        return False
+    gate_uri = parts[3].removeprefix("uri=")
+    if not gate_uri.startswith("file:") or not gate_uri.endswith(
+        f"/{gate_digest}.scene-gate.json"
+    ):
+        return False
+    if evidence_root is None:
         return True
+    root = evidence_root.expanduser().resolve(strict=False)
+    frame_path = root / f"{frame_digest}.rgb"
+    gate_path = root / f"{gate_digest}.scene-gate.json"
+    if gate_uri != gate_path.as_uri():
+        return False
+    try:
+        return (
+            frame_path.is_file()
+            and gate_path.is_file()
+            and _file_sha256(frame_path) == frame_digest
+            and _file_sha256(gate_path) == gate_digest
+        )
+    except OSError:
+        return False
+
+
+def _has_discovery_reach_record(
+    ledger: Ledger,
+    run_generation_id: str,
+    *,
+    evidence_root: Path | None = None,
+) -> bool:
+    records = ledger.records(kind="verdict")
+    for record in _discovery_reach_records(ledger, run_generation_id):
+        if _is_authorized_discovery_reach_record(
+            record,
+            records,
+            evidence_root=evidence_root,
+        ):
+            return True
+    return False
+
+
+def _has_generic_scene_success_record(
+    ledger: Ledger,
+    episode_id: str,
+    *,
+    evidence_root: Path | None = None,
+) -> bool:
+    records = ledger.records(kind="verdict")
+    for record in records:
+        verdict = record.payload
+        if (
+            not isinstance(verdict, Verdict)
+            or verdict.episode_id != episode_id
+            or not _is_exact_scene_success_verdict(
+                verdict,
+                evidence_root=evidence_root,
+            )
+        ):
+            continue
+        stable_id = "verdict:" + hashlib.sha256(
+            _canonical_bytes(verdict.model_dump(mode="json"))
+        ).hexdigest()
+        if record.event_id == stable_id and _is_stable_achieved_verdict_history(
+            records,
+            verdict,
+        ):
+            return True
+    return False
+
+
+def _load_checked_anchor_scene_frame(loaded: LoadedSceneAnchor) -> np.ndarray:
+    """Recheck and decode the exact canonical RGB frame bound by an anchor."""
+
+    if not isinstance(loaded, LoadedSceneAnchor):
+        raise RuntimeIntegrationError(
+            "scene verdict recovery requires a checked LoadedSceneAnchor"
+        )
+    manifest = loaded.manifest
+    try:
+        declared_scene = (
+            loaded.manifest_path.parent / manifest.scene_image
+        ).resolve(strict=True)
+        loaded_scene = loaded.scene_image_path.resolve(strict=True)
+        encoded = loaded_scene.read_bytes()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise RuntimeIntegrationError(
+            "checked scene anchor image cannot be resolved"
+        ) from error
+    if declared_scene != loaded_scene:
+        raise RuntimeIntegrationError(
+            "checked scene anchor image does not match its manifest member"
+        )
+    if not encoded or len(encoded) > MAX_ANCHOR_SCENE_PNG_BYTES:
+        raise RuntimeIntegrationError(
+            "checked scene anchor image has an invalid encoded size"
+        )
+    if hashlib.sha256(encoded).hexdigest() != manifest.scene_image_sha256:
+        raise RuntimeIntegrationError(
+            "checked scene anchor image changed after manifest validation"
+        )
+    try:
+        with Image.open(BytesIO(encoded)) as image:
+            if (
+                image.format != "PNG"
+                or getattr(image, "n_frames", 1) != 1
+                or image.mode != "RGB"
+                or image.size != (640, 360)
+            ):
+                raise RuntimeIntegrationError(
+                    "checked scene anchor cannot reproduce canonical raw-RGB "
+                    "evidence"
+                )
+            image.load()
+            frame = np.ascontiguousarray(
+                np.asarray(image, dtype=np.uint8),
+            ).copy()
+    except RuntimeIntegrationError:
+        raise
+    except (
+        Image.DecompressionBombError,
+        OSError,
+        UnidentifiedImageError,
+        ValueError,
+    ) as error:
+        raise RuntimeIntegrationError(
+            "checked scene anchor image cannot be decoded"
+        ) from error
+    frame.setflags(write=False)
+    return frame
+
+
+def _publish_loaded_anchor_scene_frame(
+    loaded: LoadedSceneAnchor,
+    evidence_root: Path,
+) -> tuple[Path, str]:
+    """Republish one checked anchor PNG as the normal raw-RGB artifact."""
+
+    frame = _load_checked_anchor_scene_frame(loaded)
+    return _write_new_content_addressed(
+        evidence_root,
+        payload=frame.tobytes(order="C"),
+        suffix=".rgb",
+    )
+
+
+def _has_complete_anchor_episode_replay(
+    replay: ReplayStore,
+    entry: EarnedState,
+    loaded: LoadedSceneAnchor,
+    *,
+    evidence_root: Path,
+) -> bool:
+    """Bind terminal replay to the exact scene that triggered the anchor."""
+
+    # RuntimeAnchorCoordinator already loaded the complete artifact. Recheck
+    # its image bytes here as a separate anchor-authority boundary before any
+    # replay row is considered.
+    _load_checked_anchor_scene_frame(loaded)
+    reference = entry.return_reference
+    if not isinstance(reference, TierAAnchorReference):
+        raise RuntimeIntegrationError("scene replay binding requires a Tier-A anchor")
+    manifest = loaded.manifest
+    if (
+        manifest.anchor_id != reference.anchor_id
+        or manifest.lineage != reference.runtime_lineage
+        or manifest.lineage.place_node != entry.place_node.node_id
+    ):
+        raise RuntimeIntegrationError(
+            "checked scene anchor does not match replay recovery lineage"
+        )
+    root = evidence_root.expanduser().resolve(strict=False)
+    root_uri = root.as_uri().rstrip("/") + "/"
+    thumb_ref = entry.place_node.thumb_ref
+    if not thumb_ref.startswith(root_uri):
+        raise RuntimeIntegrationError(
+            "anchor trigger frame URI escapes scene-gate evidence root"
+        )
+    leaf = thumb_ref.removeprefix(root_uri)
+    if (
+        len(leaf) != 68
+        or not leaf.endswith(".rgb")
+        or any(character not in "0123456789abcdef" for character in leaf[:-4])
+    ):
+        raise RuntimeIntegrationError(
+            "anchor trigger frame URI is not content addressed"
+        )
+    frame_digest = leaf[:-4]
+    frame_path = root / leaf
+    if frame_path.as_uri() != thumb_ref:
+        raise RuntimeIntegrationError("anchor trigger frame URI is not canonical")
+    node_prefix = (
+        _FIRST_COURSE_NODE_PREFIX
+        if _is_first_course_anchor(entry)
+        else _AGENT_AREA_NODE_PREFIX
+    )
+    if entry.place_node.node_id.removeprefix(node_prefix) != frame_digest[:24]:
+        raise RuntimeIntegrationError(
+            "anchor place-node identity does not bind its trigger frame"
+        )
+    try:
+        frame_payload = frame_path.read_bytes()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        raise RuntimeIntegrationError(
+            "anchor trigger frame cannot be read"
+        ) from error
+    if (
+        len(frame_payload) != 360 * 640 * 3
+        or hashlib.sha256(frame_payload).hexdigest() != frame_digest
+    ):
+        raise RuntimeIntegrationError(
+            "anchor trigger frame content does not match its identity"
+        )
+    trigger_frame = np.frombuffer(frame_payload, dtype=np.uint8).reshape(360, 640, 3)
+    expected_audit_frame = _sm64_act_frame(trigger_frame)
+    episode = reference.runtime_lineage.episode_meta
+    catalog = replay.list_shards()
+    sources = tuple(
+        sorted(
+            (
+                info
+                for info in catalog
+                if info.episode_meta.episode_id == episode.episode_id
+                and info.goal_id == _FIRST_COURSE_GOAL_ID
+                and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
+                and not _is_derived_shard(info)
+                and SELF_IMITATION_RETURN_ARRAY not in info.array_names
+            ),
+            key=lambda item: (item.created_ns, item.shard_id),
+        )
+    )
+    if any(info.episode_meta != episode for info in sources):
+        raise RuntimeIntegrationError(
+            "anchor episode resolves conflicting durable replay provenance"
+        )
+    if not _is_complete_stable_episode_snapshot(replay, sources):
+        return False
+    final_source = sources[-1]
+    required = {AUDIT_FRAME_ARRAY, GAME_TIME_MS_ARRAY}
+    if not required <= set(final_source.immutable_array_names):
+        return False
+    with replay.open_sample(final_source) as opened:
+        game_times = np.array(opened[GAME_TIME_MS_ARRAY], copy=True)
+        audit_frames = np.array(opened[AUDIT_FRAME_ARRAY], copy=True)
+    if (
+        game_times.dtype != np.dtype(np.int64)
+        or game_times.shape != (final_source.step_count,)
+        or audit_frames.dtype != np.dtype(np.uint8)
+        or audit_frames.shape
+        != (final_source.step_count, *expected_audit_frame.shape)
+    ):
+        raise RuntimeIntegrationError(
+            "anchor replay audit/time arrays have invalid dtype or shape"
+        )
+    if (
+        int(game_times[-1]) != reference.runtime_lineage.observed_t_game_ms
+        or not np.array_equal(audit_frames[-1], expected_audit_frame)
+    ):
+        return False
+
+    current = tuple(
+        sorted(
+            (
+                info
+                for info in replay.list_shards()
+                if info.episode_meta == episode
+                and info.goal_id == _FIRST_COURSE_GOAL_ID
+                and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
+                and not _is_derived_shard(info)
+                and SELF_IMITATION_RETURN_ARRAY not in info.array_names
+            ),
+            key=lambda item: (item.created_ns, item.shard_id),
+        )
+    )
+    source_identity = tuple(
+        (info.shard_id, info.generation_id, info.manifest_sha256)
+        for info in sources
+    )
+    current_identity = tuple(
+        (info.shard_id, info.generation_id, info.manifest_sha256)
+        for info in current
+    )
+    return current_identity == source_identity
+
+
+def _append_anchor_backed_scene_verdict(
+    entry: EarnedState,
+    loaded: LoadedSceneAnchor,
+    ledger: Ledger,
+    *,
+    run_generation_id: str,
+    evidence_root: Path,
+) -> None:
+    """Close a scene-verdict write interrupted after a Tier-A anchor commit.
+
+    The checked anchor manifest carries three independent accepted 2-of-3 VLM
+    gates, the restored scene, and the exact runtime episode lineage. Recovery
+    decodes that PNG and republishes the same raw-RGB artifact format used by
+    the live path, alongside the restored gate. It then uses the normal
+    idempotency key (generation-scoped for the first-course discovery receipt,
+    content-scoped for later area successes).
+    """
+
+    if not _is_agent_scene_anchor(entry) or not _is_anchor_from_run_generation(
+        entry,
+        run_generation_id,
+    ):
+        raise RuntimeIntegrationError(
+            "scene verdict recovery requires a current-generation agent anchor"
+        )
+    reference = entry.return_reference
+    assert isinstance(reference, TierAAnchorReference)
+    manifest = loaded.manifest
+    if (
+        manifest.anchor_id != reference.anchor_id
+        or manifest.lineage != reference.runtime_lineage
+        or manifest.lineage.place_node != entry.place_node.node_id
+    ):
+        raise RuntimeIntegrationError(
+            "checked scene anchor does not match its archive lineage"
+        )
+    gate_record = manifest.gates[-1]
+    gate = SceneGateResult(
+        accepted=gate_record.accepted,
+        samples=gate_record.samples,
+        required=gate_record.required,
+        votes=gate_record.votes,
+        invalid_samples=gate_record.invalid_samples,
+    )
+    if not gate.accepted:
+        raise RuntimeIntegrationError(
+            "checked scene anchor lacks an accepted restored-scene gate"
+        )
+    _frame_path, frame_digest = _publish_loaded_anchor_scene_frame(
+        loaded,
+        evidence_root,
+    )
+    gate_path, gate_digest = _write_new_content_addressed(
+        evidence_root,
+        payload=_canonical_bytes(gate.as_json()),
+        suffix=".scene-gate.json",
+    )
+    positives = sum(vote.in_course for vote in gate.votes)
+    episode = manifest.lineage.episode_meta
+    verdict = Verdict(
+        goal_id=_FIRST_COURSE_GOAL_ID,
+        episode_id=episode.episode_id,
+        result="achieved",
+        confidence=positives / gate.samples,
+        source="vlm",
+        evidence=(
+            VerdictEvidence(
+                t_ms=manifest.t_game_ms,
+                note=(
+                    f"scene-gate quorum {positives}/{gate.samples}; "
+                    f"frame=sha256:{frame_digest}; "
+                    f"gate=sha256:{gate_digest}; uri={gate_path.as_uri()}"
+                ),
+            ),
+        ),
+        flips=0,
+    )
+    first_course = _is_first_course_anchor(entry)
+    event_id = None
+    if first_course:
+        episode_digest = hashlib.sha256(episode.episode_id.encode("utf-8")).hexdigest()
+        event_id = _discovery_reach_event_prefix(run_generation_id) + episode_digest
+    ledger.append_verdict(verdict, event_id=event_id)
+    recovered = (
+        _has_discovery_reach_record(
+            ledger,
+            run_generation_id,
+            evidence_root=evidence_root,
+        )
+        if first_course
+        else _has_generic_scene_success_record(
+            ledger,
+            episode.episode_id,
+            evidence_root=evidence_root,
+        )
+    )
+    if not recovered:
+        raise RuntimeIntegrationError(
+            "anchor-backed scene verdict failed exact receipt validation"
+        )
+
+
+def _reconcile_current_generation_anchor_verdicts(
+    anchors: RuntimeAnchorCoordinator,
+    archive: FrontierArchive,
+    ledger: Ledger,
+    replay: ReplayStore,
+    *,
+    run_generation_id: str,
+    evidence_root: Path,
+) -> int:
+    """Recover exact current-generation agent anchors missing success receipts."""
+
+    candidates = tuple(
+        entry
+        for entry in archive.entries()
+        if _is_agent_scene_anchor(entry)
+        and _is_anchor_from_run_generation(entry, run_generation_id)
+    )
+    first_courses = tuple(entry for entry in candidates if _is_first_course_anchor(entry))
+    if len(first_courses) > 1:
+        raise RuntimeIntegrationError(
+            "current run generation has ambiguous first-course anchors"
+        )
+    recovered = 0
+    for entry in candidates:
+        reference = entry.return_reference
+        assert isinstance(reference, TierAAnchorReference)
+        episode_id = reference.runtime_lineage.episode_meta.episode_id
+        first_course = _is_first_course_anchor(entry)
+        reach_records = (
+            _discovery_reach_records(
+                ledger,
+                run_generation_id,
+                episode_id=episode_id,
+            )
+            if first_course
+            else ()
+        )
+        if len(reach_records) > 1:
+            raise RuntimeIntegrationError(
+                "one anchor episode has multiple discovery reach receipts"
+            )
+        if not first_course and _has_generic_scene_success_record(
+            ledger,
+            episode_id,
+            evidence_root=evidence_root,
+        ):
+            continue
+        # Resolve and recheck the coordinator-owned anchor before consulting
+        # replay. A terminal row has no success authority unless its exact
+        # time and canonical audit pixels bind back to this artifact.
+        loaded = anchors.load_earned(entry)
+        replay_authorized = _has_complete_anchor_episode_replay(
+            replay,
+            entry,
+            loaded,
+            evidence_root=evidence_root,
+        )
+        if reach_records:
+            receipt = reach_records[0]
+            verdict = receipt.payload
+            if not isinstance(verdict, Verdict):
+                raise RuntimeIntegrationError(
+                    "discovery reach receipt identity contains a non-verdict payload"
+                )
+            expected_event_id = _discovery_reach_event_prefix(
+                run_generation_id
+            ) + hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+            receipt_identity_valid = (
+                receipt.event_id == expected_event_id
+                and verdict.episode_id == episode_id
+                and verdict.goal_id == _FIRST_COURSE_GOAL_ID
+            )
+            all_verdicts = ledger.records(kind="verdict")
+            stable_achieved = _is_stable_achieved_verdict_history(
+                all_verdicts,
+                verdict,
+            )
+            exact_evidence = _is_exact_scene_success_verdict(
+                verdict,
+                evidence_root=evidence_root,
+            )
+            reasons: list[str] = []
+            if not receipt_identity_valid:
+                reasons.append("discovery_receipt_identity_mismatch")
+            if not exact_evidence:
+                reasons.append("exact_scene_evidence_invalid")
+            if not replay_authorized:
+                reasons.append("anchor_replay_not_sealed_or_bound")
+            if not stable_achieved:
+                history = tuple(
+                    candidate.payload
+                    for candidate in all_verdicts
+                    if isinstance(candidate.payload, Verdict)
+                    and candidate.payload.episode_id == verdict.episode_id
+                    and candidate.payload.goal_id == verdict.goal_id
+                )
+                already_quarantined = (
+                    bool(history)
+                    and any(
+                        item.result != "achieved" or item.flips != 0
+                        for item in history
+                    )
+                )
+                if already_quarantined:
+                    # If this startup independently proves the original reach
+                    # impossible, require the exact deterministic retraction
+                    # too.  This verifies an existing same-ID payload instead
+                    # of letting an arbitrary flipped verdict bypass the
+                    # content-addressed reconciliation contract.
+                    if reasons:
+                        _retract_discovery_reach_record(
+                            ledger,
+                            receipt,
+                            run_generation_id=run_generation_id,
+                            evidence_root=evidence_root,
+                            reasons=tuple(reasons),
+                        )
+                    continue
+                raise RuntimeIntegrationError(
+                    "discovery reach receipt is not an achieved authority"
+                )
+            if receipt_identity_valid and exact_evidence and replay_authorized:
+                continue
+            _retract_discovery_reach_record(
+                ledger,
+                receipt,
+                run_generation_id=run_generation_id,
+                evidence_root=evidence_root,
+                reasons=tuple(reasons),
+            )
+            continue
+        if not replay_authorized:
+            # An anchor can commit before the collector's terminal tail. The
+            # next startup retries; no success authority is invented from the
+            # image/state artifact alone.
+            continue
+        _append_anchor_backed_scene_verdict(
+            entry,
+            loaded,
+            ledger,
+            run_generation_id=run_generation_id,
+            evidence_root=evidence_root,
+        )
+        recovered += 1
+    return recovered
+
+
+def _reconcile_discovery_clock_authority(
+    ledger: Ledger,
+    scheduler: DurableDayCycleScheduler,
+    *,
+    evidence_root: Path,
+) -> bool:
+    """Make the discovery clock reflect exact current-generation authority.
+
+    The SQLite reached bit is not independent success authority.  A valid
+    generation-scoped verdict with intact content-addressed evidence can
+    complete an armed clock (or preserve its original completion receipt).
+    Without that proof, a reached clock is durably re-armed at the generation's
+    original opening instant so a process restart cannot reset the four-hour
+    deadline.
+    """
+
+    authorized = _has_discovery_reach_record(
+        ledger,
+        scheduler.run_generation_id,
+        evidence_root=evidence_root,
+    )
+    clock = scheduler.discovery_stall
+    if authorized:
+        scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
+        return True
+    if clock.reached_at_utc is not None:
+        scheduler.rearm_discovery_stall(_FIRST_COURSE_MILESTONE)
     return False
 
 
@@ -873,6 +1646,16 @@ class _ActorSceneLease:
     _owner: object
 
 
+@dataclass(frozen=True, slots=True)
+class _RetiredActorSuccess:
+    """One durably terminal actor episode authorized for exactly one restart."""
+
+    env_id: str
+    device: Sm64Device
+    episode_meta: EpisodeMeta
+    _owner: object
+
+
 class _ActorCollection:
     def __init__(
         self,
@@ -934,6 +1717,7 @@ class _ActorCollection:
         self._lock = RLock()
         self._condition = Condition(self._lock)
         self._scene_owner = object()
+        self._retired_success_owner = object()
         self._next_evaluation_index = 0
         self._observations: dict[str, Observation] = {}
         self._stacks: dict[str, FrameStack] = {}
@@ -946,6 +1730,7 @@ class _ActorCollection:
         self._inflight_envs: set[str] = set()
         self._evaluation_envs: set[str] = set()
         self._rotation_futures: dict[str, Any] = {}
+        self._retired_successes: dict[str, _RetiredActorSuccess] = {}
         self._active_envs: list[str] = []
         self._latencies: deque[float] = deque(maxlen=4096)
         self._restart_supervisors = {
@@ -1297,30 +2082,49 @@ class _ActorCollection:
         self,
         env_id: str,
         device: Sm64Device,
-    ) -> None:
+        *,
+        allow_cancelled: bool = False,
+    ) -> bool:
         # A newer tripwire request can arrive between reboot completion and
         # episode lease acquisition. Repeat the certified boundary in that
         # narrow race instead of starting with stale speed provenance.
         while not self._stop.is_set() and not self.cancellation.cancelled:
-            self._speed_transitions.certified_reboot_boundary(device, self.starts)
+            try:
+                self._speed_transitions.certified_reboot_boundary(device, self.starts)
+            except BootReplayCancelled:
+                if allow_cancelled and (
+                    self._stop.is_set() or self.cancellation.cancelled
+                ):
+                    return False
+                raise
+            if self._stop.is_set() or self.cancellation.cancelled:
+                if allow_cancelled:
+                    return False
+                break
             try:
                 self._begin_power_on_episode(env_id, device)
             except ActiveSpeedBoundaryError:
                 continue
-            return
+            return True
+        if allow_cancelled:
+            return False
         raise RuntimeIntegrationError("actor reboot was cancelled before restart")
 
     def _end_actor_episode(
         self,
         env_id: str,
         reason: EpisodeEndReason,
-    ) -> EpisodeMeta | None:
+        *,
+        require_collector_boundary: bool = False,
+    ) -> ReplayEpisodeReceipt | None:
         errors: list[BaseException] = []
         meta = self._episode_meta.get(env_id)
+        replay_receipt: ReplayEpisodeReceipt | None = None
         try:
-            self.collector.end_episode(env_id, reason=reason)
-        except (KeyError, RuntimeError):
-            pass
+            replay_receipt = self.collector.end_episode(env_id, reason=reason)
+        except (KeyError, RuntimeError) as error:
+            if require_collector_boundary:
+                errors.append(error)
         except BaseException as error:
             errors.append(error)
         if meta is not None:
@@ -1356,7 +2160,7 @@ class _ActorCollection:
             raise RuntimeShutdownError(
                 tuple((f"{env_id}:episode-boundary", error) for error in errors)
             )
-        return meta
+        return replay_receipt
 
     def _recover_aborted_episode(
         self,
@@ -1648,24 +2452,87 @@ class _ActorCollection:
             raise TypeError("error must be EpisodeAbortedError")
         self._recover_aborted_episode(env_id, error)
 
-    def complete_success(self, lease: _ActorSceneLease) -> EpisodeMeta:
+    def retire_success(
+        self,
+        lease: _ActorSceneLease,
+    ) -> _RetiredActorSuccess | None:
+        """Seal and durably drain a successful episode without rebooting it."""
+
         env_id = self._require_scene_lease(lease)
-        old_meta = self._episode_meta[env_id]
-        try:
-            self._record_external_transition(
-                env_id,
-                Action(stick=(0.0, 0.0), buttons=0, chunk_len=ACTION_CHUNK_LEN),
-                continue_target=False,
+        self._record_external_transition(
+            env_id,
+            Action(stick=(0.0, 0.0), buttons=0, chunk_len=ACTION_CHUNK_LEN),
+            continue_target=False,
+        )
+        replay_receipt = self._end_actor_episode(
+            env_id,
+            EpisodeEndReason.COMPLETED,
+            require_collector_boundary=True,
+        )
+        if replay_receipt is None:
+            raise RuntimeIntegrationError(
+                "successful actor episode produced no replay completion receipt"
             )
-        except EpisodeAbortedError as error:
-            # The positive scene came from this exact actor episode. Preserve
-            # that provenance while repairing the native process legally.
-            self._recover_aborted_episode(env_id, error)
-            return old_meta
-        self._end_actor_episode(env_id, EpisodeEndReason.COMPLETED)
-        # A fresh attempt is allowed only through the declarative boot authority.
-        self._certified_reboot_and_begin(env_id, lease.device)
-        return old_meta
+        deadline = time.monotonic() + _ACTOR_SUCCESS_REPLAY_TIMEOUT_SECONDS
+        while True:
+            if self._stop.is_set() or self.cancellation.cancelled:
+                # The terminal job is already admitted. ReplayCollector.stop()
+                # owns draining it; a later startup may recover the missing
+                # verdict only after independently proving that stable snapshot.
+                return None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    "successful actor replay did not become durable before its "
+                    "verdict"
+                )
+            if self.collector.wait_episode(
+                replay_receipt,
+                timeout_seconds=min(0.25, remaining),
+            ):
+                break
+        retired = _RetiredActorSuccess(
+            env_id=env_id,
+            device=lease.device,
+            episode_meta=lease.episode_meta,
+            _owner=self._retired_success_owner,
+        )
+        with self._condition:
+            if env_id in self._retired_successes:
+                raise RuntimeIntegrationError(
+                    "actor already has an unconsumed success retirement"
+                )
+            self._retired_successes[env_id] = retired
+        return retired
+
+    def restart_after_success(self, retired: _RetiredActorSuccess) -> bool:
+        """Consume a retired success and start its next certified episode.
+
+        Cancellation is expected only at this post-verdict boundary. Earlier
+        anchor, replay, and receipt errors remain terminal scene-gate failures.
+        """
+
+        if (
+            type(retired) is not _RetiredActorSuccess
+            or retired._owner is not self._retired_success_owner
+        ):
+            raise TypeError("success retirement was not issued by this collection")
+        with self._condition:
+            if (
+                self._retired_successes.get(retired.env_id) is not retired
+                or retired.env_id not in self._paused_envs
+                or self._devices_by_env.get(retired.env_id) is not retired.device
+                or retired.env_id in self._episode_meta
+            ):
+                raise RuntimeIntegrationError(
+                    "actor success retirement is no longer restartable"
+                )
+            self._retired_successes.pop(retired.env_id)
+        return self._certified_reboot_and_begin(
+            retired.env_id,
+            retired.device,
+            allow_cancelled=True,
+        )
 
     def stop(self) -> None:
         self._stop.set()
@@ -2524,14 +3391,19 @@ class _SceneGateService:
             for entry in existing_areas
             if _is_first_course_anchor(entry)
         ]
-        self._has_first_course = any(
+        self._has_first_course_anchor = any(
             _is_first_course_anchor(entry)
             and _is_anchor_from_run_generation(
                 entry,
                 self._scheduler.run_generation_id,
             )
             for entry in existing_areas
-        ) or self._scheduler.discovery_stall.reached_at_utc is not None
+        )
+        # An anchor is novelty/reset evidence, not success authority. Only a
+        # reconciled durable reach receipt may disarm the wall-clock tripwire.
+        self._has_first_course = (
+            self._scheduler.discovery_stall.reached_at_utc is not None
+        )
 
     def start(self) -> None:
         if self._has_first_course:
@@ -2579,8 +3451,6 @@ class _SceneGateService:
                                 else:
                                     self._record_known_first_course_actor(lease, result)
                 except EpisodeAbortedError as error:
-                    if self._cancellation.cancelled:
-                        return
                     if initial_lease is None:
                         self._failure_bus.fail(error)
                         return
@@ -2594,15 +3464,17 @@ class _SceneGateService:
                         # authorization may have partially published evidence.
                         self._failure_bus.fail(error)
                         return
-                    self._errors.append(f"{type(error).__name__}: {error}")
-                except BaseException as error:
                     if self._cancellation.cancelled:
                         return
+                    self._errors.append(f"{type(error).__name__}: {error}")
+                except BaseException as error:
                     # Invalid/transient VLM judgments remain a retryable quorum
                     # miss.  Once a positive quorum authorizes capture, any
                     # anchor/episode/verdict failure is fail-closed.
                     if accepted:
                         self._failure_bus.fail(error)
+                        return
+                    if self._cancellation.cancelled:
                         return
                     if _retryable_scene_error(error):
                         self._errors.append(f"{type(error).__name__}: {error}")
@@ -2677,9 +3549,12 @@ class _SceneGateService:
                 return
             raise
         except BaseException as error:
+            if accepted:
+                self._failure_bus.fail(error)
+                return
             if self._cancellation.cancelled or self._stop.is_set():
                 return
-            if not accepted and _retryable_scene_error(error):
+            if _retryable_scene_error(error):
                 self._errors.append(f"{type(error).__name__}: {error}")
                 return
             self._failure_bus.fail(error)
@@ -2699,9 +3574,13 @@ class _SceneGateService:
             result,
             embedding,
         )
-        old_meta = self._actors.complete_success(lease)
+        # A verdict is training authority. It may follow only a terminal replay
+        # row that has drained durably, never merely an observed success frame.
+        retired = self._actors.retire_success(lease)
+        if retired is None:
+            return
         self._append_scene_verdict(
-            old_meta,
+            retired.episode_meta,
             observation,
             result,
             frame_digest=frame_digest,
@@ -2709,6 +3588,7 @@ class _SceneGateService:
             gate_path=gate_path,
             first_course=first_course,
         )
+        self._actors.restart_after_success(retired)
 
     def _capture_seed(
         self,
@@ -2746,12 +3626,14 @@ class _SceneGateService:
                 result,
             )
         )
-        # This historical-area path does not mint a new Tier-A anchor. Commit
-        # the generation-scoped reach receipt before retiring the only actor
-        # episode that carries its provenance. A crash or reboot failure after
-        # this point is reconciled from the ledger on the next runtime start.
+        # This historical-area path does not mint a new Tier-A anchor, but it
+        # still needs the same terminal replay boundary before its receipt can
+        # authorize generic actor self-imitation.
+        retired = self._actors.retire_success(lease)
+        if retired is None:
+            return
         self._append_scene_verdict(
-            lease.episode_meta,
+            retired.episode_meta,
             observation,
             result,
             frame_digest=frame_digest,
@@ -2759,7 +3641,7 @@ class _SceneGateService:
             gate_path=gate_path,
             first_course=True,
         )
-        self._actors.complete_success(lease)
+        self._actors.restart_after_success(retired)
         self._has_first_course = True
 
     def _record_known_first_course_seed(
@@ -2822,15 +3704,18 @@ class _SceneGateService:
         # archive anchors plus captures completed in this lifetime.
         if not self._is_novel_area(embedding):
             raise RuntimeIntegrationError("scene candidate is no longer novel")
+        mint_first_anchor = not self._has_first_course_anchor
         first_course = not self._has_first_course
         node_prefix = (
-            _FIRST_COURSE_NODE_PREFIX if first_course else _AGENT_AREA_NODE_PREFIX
+            _FIRST_COURSE_NODE_PREFIX
+            if mint_first_anchor
+            else _AGENT_AREA_NODE_PREFIX
         )
         place = PlaceNode(
             node_id=f"{node_prefix}{frame_digest[:24]}",
             embedding=np.asarray(embedding, dtype=np.float32),
             thumb_ref=frame_path.as_uri(),
-            name=_FIRST_COURSE_NAME if first_course else _AGENT_AREA_NAME,
+            name=_FIRST_COURSE_NAME if mint_first_anchor else _AGENT_AREA_NAME,
             visits=1,
         )
         self._anchors.capture_first(
@@ -2841,8 +3726,8 @@ class _SceneGateService:
         # The separate gate artifact remains visible beside the anchor evidence.
         if not gate_path.is_file():
             raise RuntimeIntegrationError("scene-gate evidence publication vanished")
-        if first_course:
-            self._has_first_course = True
+        if mint_first_anchor:
+            self._has_first_course_anchor = True
             self._first_course_embeddings.append(
                 np.asarray(embedding, dtype=np.float32).copy()
             )
@@ -2935,6 +3820,7 @@ class _SceneGateService:
         self._ledger.append_verdict(verdict, event_id=event_id)
         if first_course:
             self._scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
+            self._has_first_course = True
         self._ledger_counter.synchronize()
 
     def stop(self) -> None:
@@ -3152,7 +4038,17 @@ class IntegratedRuntime:
         self._culture_supervisor = culture_supervisor
         self._own("culture_server_supervisor", culture_supervisor.stop)
         culture_supervisor.start()
-        culture_client = CultureClient(culture_spec)
+        # Every live Culture consumer except the Director shares this bounded
+        # client.  Keeping their total below llama.cpp's slot count makes the
+        # declarative Director reservation real instead of merely validating
+        # that enough slots were requested from the server.
+        culture_client = CultureClient(
+            culture_spec,
+            max_in_flight_requests=(
+                self.config.culture.max_non_director_in_flight_requests
+            ),
+        )
+        director_client = CultureClient(culture_spec)
         terminal_verifier = Sm64BootTerminalVerifier(culture_client)
         boot = BootRecordReplayer(self.config.boot_record, terminal_verifier)
 
@@ -3192,6 +4088,19 @@ class IntegratedRuntime:
             lineage_scope=lineage_scope,
         )
         anchors.reconcile()
+        _reconcile_current_generation_anchor_verdicts(
+            anchors,
+            archive,
+            ledger,
+            replay,
+            run_generation_id=scheduler.run_generation_id,
+            evidence_root=self.config.paths.runtime_root / "scene-gate-evidence",
+        )
+        _reconcile_discovery_clock_authority(
+            ledger,
+            scheduler,
+            evidence_root=self.config.paths.runtime_root / "scene-gate-evidence",
+        )
         ledger_counter.synchronize()
         starts = RuntimeSeedStartController(
             boot,
@@ -3296,16 +4205,16 @@ class IntegratedRuntime:
         for result in results:
             frame_hub.update(result.terminal_observation)
         director = ContinuousDirector(
-            culture_client,
+            director_client,
             frame_hub.latest,
             frame_owner_id=_DIRECTOR_OWNER,
             initial_goal_text=goal.text,
             revision_interval_seconds=1.0,
         )
         self._own("continuous_director", lambda: director.stop(timeout_seconds=5.0))
-        director.start()
         director_cadence = DirectorCadenceMonitor(director)
         self._director_cadence = director_cadence
+        director.start()
         director_control = _DirectorControl(director, director_cadence)
 
         loader = ReplaySequenceLoader(replay, world_config)
@@ -3599,24 +4508,6 @@ class IntegratedRuntime:
         deferred_day_cycle.bind(cycle_jobs.bindings(), director_control)
         actors.bind_run_generation(scheduler.run_generation_id)
         seed_coordinator.bind_run_generation(scheduler.run_generation_id)
-        if (
-            (
-                any(
-                    _is_first_course_anchor(entry)
-                    and _is_anchor_from_run_generation(
-                        entry,
-                        scheduler.run_generation_id,
-                    )
-                    for entry in archive.entries()
-                )
-                or _has_discovery_reach_record(
-                    ledger,
-                    scheduler.run_generation_id,
-                )
-            )
-            and scheduler.discovery_stall.reached_at_utc is None
-        ):
-            scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
         day_cycle = _DayCycleService(
             scheduler,
             cancellation=self.cancellation,
@@ -3624,6 +4515,10 @@ class IntegratedRuntime:
         )
         self._own("durable_day_cycle", day_cycle.stop)
         actors.start()
+        _await_first_director_publication(
+            director_cadence,
+            self.cancellation,
+        )
         day_cycle.start()
 
         telemetry = RollingTripwireTelemetry(

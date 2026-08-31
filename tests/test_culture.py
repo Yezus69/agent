@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import FrozenInstanceError
 import hashlib
@@ -13,6 +14,8 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Annotated, Any
 from uuid import uuid4
 
@@ -325,6 +328,122 @@ def test_budgeted_transport_fails_when_sender_overruns_deadline() -> None:
         )
 
     assert http.requests[0].timeout_seconds == 4.0
+
+
+class _BlockingHttp:
+    def __init__(self, *, expected_active: int) -> None:
+        self._lock = threading.Lock()
+        self.release = threading.Event()
+        self.expected_active = threading.Event()
+        self.expected_active_count = expected_active
+        self.calls = 0
+        self.active = 0
+        self.peak_active = 0
+
+    def __call__(self, _request: HttpRequest) -> HttpResponse:
+        with self._lock:
+            self.calls += 1
+            self.active += 1
+            self.peak_active = max(self.peak_active, self.active)
+            if self.active >= self.expected_active_count:
+                self.expected_active.set()
+        if not self.release.wait(2.0):
+            raise TimeoutError("test sender was not released")
+        with self._lock:
+            self.active -= 1
+        return _chat_response('{"answer":"bounded"}')
+
+
+def test_transport_enforces_shared_in_flight_request_capacity() -> None:
+    http = _BlockingHttp(expected_active=2)
+    client = CultureClient(
+        load_culture_model_spec(MODEL_CONFIG),
+        http=http,
+        max_in_flight_requests=2,
+    )
+    start = threading.Barrier(4)
+
+    def complete() -> str:
+        start.wait()
+        return client.complete_model([], "Choose.", Answer).answer
+
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        futures = tuple(executor.submit(complete) for _ in range(3))
+        start.wait()
+        assert http.expected_active.wait(1.0)
+        # All workers crossed the barrier. The third must remain at the
+        # client boundary until one of the two real HTTP calls releases.
+        time.sleep(0.05)
+        assert http.calls == 2
+        http.release.set()
+        assert [future.result(timeout=1.0) for future in futures] == [
+            "bounded",
+            "bounded",
+            "bounded",
+        ]
+
+    assert client.max_in_flight_requests == 2
+    assert http.calls == 3
+    assert http.peak_active == 2
+
+
+def test_budget_includes_wait_for_shared_request_capacity() -> None:
+    http = _BlockingHttp(expected_active=1)
+    client = CultureClient(
+        load_culture_model_spec(MODEL_CONFIG),
+        http=http,
+        max_in_flight_requests=1,
+    )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        occupied = executor.submit(client.complete_model, [], "First.", Answer)
+        assert http.expected_active.wait(1.0)
+        with pytest.raises(CultureUnavailableError, match="waiting for request capacity"):
+            client.complete_model_with_budget(
+                [],
+                "Second.",
+                Answer,
+                time_budget_seconds=0.05,
+            )
+        assert http.calls == 1
+        http.release.set()
+        assert occupied.result(timeout=1.0).answer == "bounded"
+
+
+def test_transport_releases_request_capacity_after_sender_failure() -> None:
+    http = FakeHttp(
+        [
+            OSError("first request failed"),
+            _chat_response('{"answer":"recovered"}'),
+        ]
+    )
+    client = CultureClient(
+        load_culture_model_spec(MODEL_CONFIG),
+        http=http,
+        max_in_flight_requests=1,
+    )
+
+    with pytest.raises(CultureUnavailableError, match="first request failed"):
+        client.complete_model([], "First.", Answer)
+    recovered = client.complete_model_with_budget(
+        [],
+        "Second.",
+        Answer,
+        time_budget_seconds=0.1,
+    )
+
+    assert recovered.answer == "recovered"
+    assert len(http.requests) == 2
+
+
+@pytest.mark.parametrize("capacity", (0, -1, True, 1.5))
+def test_transport_rejects_invalid_request_capacity(capacity: object) -> None:
+    with pytest.raises(CultureInputError, match="max_in_flight_requests"):
+        CultureClient(
+            load_culture_model_spec(MODEL_CONFIG),
+            http=FakeHttp([]),
+            max_in_flight_requests=capacity,  # type: ignore[arg-type]
+        )
 
 
 def test_transport_bounds_retry_echo_without_discarding_both_ends() -> None:

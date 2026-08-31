@@ -293,6 +293,7 @@ def test_checked_in_runtime_config_is_strict_resolved_and_threshold_sourced() ->
     assert config.culture.context_size == 32_768
     assert config.culture.context_size // config.culture.parallel_slots == 8_192
     assert config.culture.s2_max_concurrent_decisions == 1
+    assert config.culture.max_non_director_in_flight_requests == 1
 
 
 def test_runtime_config_reserves_director_and_s1_culture_capacity(
@@ -312,6 +313,15 @@ def test_runtime_config_reserves_director_and_s1_culture_capacity(
     with pytest.raises(RuntimeConfigurationError, match="8192 tokens per slot"):
         load_runtime_config(undersized)
 
+    director_starved = _write_runtime_document(
+        tmp_path / "director-starved",
+        lambda payload: payload["culture"].__setitem__(
+            "max_non_director_in_flight_requests",
+            4,
+        ),
+    )
+    with pytest.raises(RuntimeConfigurationError, match="leave at least one"):
+        load_runtime_config(director_starved)
 
 def _write_runtime_document(
     tmp_path: Path,

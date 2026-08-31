@@ -126,16 +126,19 @@ class SelfplayRuntimeSpec(_ClosedModel):
 class CultureRuntimeSpec(_ClosedModel):
     """Bounded capacity for the one shared local Culture server.
 
-    Three slots are reserved for the continuously running Director and the two
-    S1 Seed Players.  All S2 environments share the remaining explicitly
-    bounded decision capacity.  llama.cpp divides ``context_size`` across its
-    parallel slots, so the per-slot floor is validated here as part of the
-    same capacity contract.
+    Server slots cover the continuously running Director, the two S1 Seed
+    Players, and bounded S2 work.  Decode admission is a separate measured
+    hardware limit: all non-Director roles share one cap so the Director keeps
+    enough compute to satisfy its wall-clock cadence even when an idle context
+    slot remains.  llama.cpp divides ``context_size`` across its parallel
+    slots, so the per-slot floor is validated here as part of the same
+    capacity contract.
     """
 
     context_size: PositiveInt
     parallel_slots: PositiveInt
     s2_max_concurrent_decisions: PositiveInt
+    max_non_director_in_flight_requests: PositiveInt
 
     @model_validator(mode="after")
     def director_and_seed_capacity_is_reserved(self) -> "CultureRuntimeSpec":
@@ -146,6 +149,19 @@ class CultureRuntimeSpec(_ClosedModel):
             raise ValueError(
                 "parallel_slots must reserve one Director slot, two S1 slots, "
                 "and s2_max_concurrent_decisions"
+            )
+        if self.max_non_director_in_flight_requests >= self.parallel_slots:
+            raise ValueError(
+                "max_non_director_in_flight_requests must leave at least one "
+                "server slot for the Director"
+            )
+        if (
+            self.s2_max_concurrent_decisions
+            > self.max_non_director_in_flight_requests
+        ):
+            raise ValueError(
+                "s2_max_concurrent_decisions cannot exceed the shared "
+                "non-Director request capacity"
             )
         if self.context_size % self.parallel_slots != 0:
             raise ValueError("context_size must divide evenly across parallel_slots")
@@ -245,6 +261,7 @@ class RuntimeConfig:
         context_size=32_768,
         parallel_slots=4,
         s2_max_concurrent_decisions=1,
+        max_non_director_in_flight_requests=1,
     )
 
     @property

@@ -23,6 +23,7 @@ from autodidact.orchestrator.day_cycle_jobs import (
     LiveDayCycleResult,
     ProductionDayCycleJobs,
     RuntimeDayCycleCapabilityError,
+    RuntimeDayCycleIntegrityError,
 )
 from autodidact.orchestrator.durable_day_cycle import DayCycleInvocation
 from autodidact.selfplay import FrontierArchive
@@ -133,6 +134,16 @@ class _Durations:
         assert goal.goal_id == verdict.goal_id
         self.calls.append(verdict.episode_id)
         return 2_500 if verdict.result == "achieved" else 3_000
+
+
+class _RejectingDurations:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def duration_ms_for(self, goal: GoalSpec, verdict: Verdict) -> int:
+        assert goal.goal_id == verdict.goal_id
+        self.calls.append(verdict.episode_id)
+        raise RuntimeDayCycleIntegrityError("fixture replay is not sealed")
 
 
 def _invocation(callback: str, cycle_key: str) -> DayCycleInvocation:
@@ -351,6 +362,108 @@ def test_skill_consolidation_excludes_unstable_and_undecided_histories(
             "verdict_histories_seen": 3,
             "verdicts_seen": 4,
         }
+    finally:
+        jobs.close()
+        ledger.close()
+        archive.close()
+
+
+def test_skill_consolidation_validates_replay_before_any_derived_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive = FrontierArchive(tmp_path / "frontier.sqlite")
+    _entry(archive)
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    goal = _goal("sm64.course.one")
+    ledger.append_goal(goal)
+    ledger.append_verdict(_verdict(goal, "episode_actor_one"))
+    embeddings = _GoalEmbeddings()
+    durations = _RejectingDurations()
+    jobs = ProductionDayCycleJobs(
+        root=tmp_path / "production-day-cycle",
+        ledger=ledger,
+        archive=archive,
+        goal_embeddings=embeddings,
+        verdict_durations=durations,
+        place_courses=_Courses(),
+    )
+    try:
+        invocation = _invocation(
+            "consolidate_skill_stats",
+            "2026-08-30T12:00:00Z",
+        )
+        _select_invocation(monkeypatch, invocation)
+        with pytest.raises(RuntimeDayCycleIntegrityError, match="not sealed"):
+            jobs.bindings().consolidate_skill_stats()
+
+        assert durations.calls == ["episode_actor_one"]
+        assert embeddings.calls == []
+        assert jobs.skill_library.skills() == ()
+        assert jobs.skill_library.attempts() == ()
+        assert jobs._state.ledger_high_water() == 0
+        assert (
+            jobs._state._execute(
+                "SELECT COUNT(*) FROM day_cycle_skill_contexts"
+            ).fetchone()[0]
+            == 0
+        )
+        assert ledger.get(f"audit:{invocation.idempotency_key}") is None
+    finally:
+        jobs.close()
+        ledger.close()
+        archive.close()
+
+
+def test_skill_consolidation_quarantines_auditor_retracted_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive = FrontierArchive(tmp_path / "frontier.sqlite")
+    _entry(archive)
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    goal = _goal("sm64.course.one")
+    ledger.append_goal(goal)
+    ledger.append_verdict(_verdict(goal, "episode_actor_one"))
+    ledger.append_verdict(
+        _verdict(
+            goal,
+            "episode_actor_one",
+            result="undecided",
+            source="auditor",
+            flips=1,
+        )
+    )
+    embeddings = _GoalEmbeddings()
+    durations = _Durations()
+    jobs = ProductionDayCycleJobs(
+        root=tmp_path / "production-day-cycle",
+        ledger=ledger,
+        archive=archive,
+        goal_embeddings=embeddings,
+        verdict_durations=durations,
+        place_courses=_Courses(),
+    )
+    try:
+        invocation = _invocation(
+            "consolidate_skill_stats",
+            "2026-08-30T12:00:00Z",
+        )
+        _select_invocation(monkeypatch, invocation)
+        jobs.bindings().consolidate_skill_stats()
+
+        assert embeddings.calls == []
+        assert durations.calls == []
+        assert jobs.skill_library.skills() == ()
+        assert jobs.skill_library.attempts() == ()
+        assert jobs._state.ledger_high_water() == 3
+        receipt = ledger.get(f"audit:{invocation.idempotency_key}")
+        assert receipt is not None
+        assert isinstance(receipt.payload, AuditRecord)
+        counts = _evidence_payload(receipt.payload)["counts"]
+        assert counts["histories_with_flips"] == 1
+        assert counts["ignored_unstable_verdicts"] == 1
+        assert counts["eligible_verdicts"] == 0
     finally:
         jobs.close()
         ledger.close()

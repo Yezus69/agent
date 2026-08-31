@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
+from PIL import Image
 import pytest
 
 from autodidact.contracts import (
@@ -14,21 +18,37 @@ from autodidact.contracts import (
 )
 from autodidact.culture.scene_anchor import (
     AnchorRuntimeLineage,
+    LoadedSceneAnchor,
     PowerOnAnchorOrigin,
 )
 from autodidact.culture.scene_gate import InCourseScene, verify_in_course_scene
+from autodidact.device.sm64.adapter import _act_frame as _sm64_act_frame
+from autodidact.memory import Ledger
 from autodidact.orchestrator.lifecycle import CancellationToken
 from autodidact.orchestrator.runtime_factory import (
     _FailureBus,
+    _FIRST_COURSE_GOAL_ID,
     _FIRST_COURSE_NAME,
     _FIRST_COURSE_NODE_PREFIX,
     _ActorSceneLease,
     _SceneGateService,
+    RuntimeIntegrationError,
+    _append_anchor_backed_scene_verdict,
     _discovery_reach_event_prefix,
     _has_discovery_reach_record,
+    _has_generic_scene_success_record,
+    _reconcile_current_generation_anchor_verdicts,
+    _reconcile_discovery_clock_authority,
     _standing_goal,
 )
 from autodidact.selfplay import TierAAnchorReference
+from autodidact.worldmodel.replay import ReplayStore
+from autodidact.worldmodel.sequences import (
+    AUDIT_FRAME_ARRAY,
+    CONTINUE_ARRAY,
+    GAME_TIME_MS_ARRAY,
+    IS_FIRST_ARRAY,
+)
 
 
 class _CultureClient:
@@ -70,6 +90,16 @@ class _Anchors:
         self.captures.append((place, device, observed_t_game_ms))
 
 
+class _RecoveryAnchors:
+    def __init__(self, loaded: object) -> None:
+        self.loaded = loaded
+        self.calls: list[object] = []
+
+    def load_earned(self, entry: object) -> object:
+        self.calls.append(entry)
+        return self.loaded
+
+
 class _Ledger:
     def __init__(self, events: list[str] | None = None) -> None:
         self.verdicts: list[object] = []
@@ -101,6 +131,7 @@ class _Scheduler:
     ) -> None:
         self.run_generation_id = run_generation_id
         self.milestones: list[str] = []
+        self.rearmed_milestones: list[str] = []
         self.discovery_stall = SimpleNamespace(
             reached_at_utc="reached" if reached else None
         )
@@ -116,23 +147,36 @@ class _Scheduler:
         self.milestones.append(milestone)
         self.discovery_stall.reached_at_utc = "reached"
 
+    def rearm_discovery_stall(self, milestone: str) -> None:
+        self.rearmed_milestones.append(milestone)
+        self.discovery_stall.reached_at_utc = None
+
 
 class _Actors:
     def __init__(
         self,
         *,
         events: list[str] | None = None,
-        fail_complete: bool = False,
+        fail_retire: bool = False,
+        fail_restart: bool = False,
     ) -> None:
         self._events = events
-        self._fail_complete = fail_complete
+        self._fail_retire = fail_retire
+        self._fail_restart = fail_restart
 
-    def complete_success(self, lease: _ActorSceneLease) -> EpisodeMeta:
+    def retire_success(self, lease: _ActorSceneLease) -> object:
         if self._events is not None:
-            self._events.append("complete_success")
-        if self._fail_complete:
+            self._events.append("retire_success")
+        if self._fail_retire:
+            raise RuntimeError("actor retirement interrupted")
+        return SimpleNamespace(episode_meta=lease.episode_meta)
+
+    def restart_after_success(self, _retired: object) -> bool:
+        if self._events is not None:
+            self._events.append("restart_after_success")
+        if self._fail_restart:
             raise RuntimeError("actor reboot interrupted")
-        return lease.episode_meta
+        return True
 
 
 class _LedgerCounter:
@@ -247,6 +291,126 @@ def _first_course_entry(run_generation_id: str, suffix: str) -> object:
     return SimpleNamespace(place_node=place, return_reference=reference)
 
 
+def _recovery_entry(root: Path) -> object:
+    entry = _first_course_entry("generation-current", "b")
+    reference = entry.return_reference
+    assert isinstance(reference, TierAAnchorReference)
+    observation = _observation()
+    assert observation.frame_hi_u8 is not None
+    payload = observation.frame_hi_u8.tobytes(order="C")
+    digest = hashlib.sha256(payload).hexdigest()
+    root.mkdir(parents=True, exist_ok=True)
+    frame_path = root / f"{digest}.rgb"
+    frame_path.write_bytes(payload)
+    place = entry.place_node.model_copy(
+        update={
+            "node_id": f"{_FIRST_COURSE_NODE_PREFIX}{digest[:24]}",
+            "thumb_ref": frame_path.as_uri(),
+        }
+    )
+    lineage = reference.runtime_lineage.model_copy(
+        update={
+            "place_node": place.node_id,
+            "observed_t_game_ms": observation.t_game_ms,
+        }
+    )
+    return SimpleNamespace(
+        place_node=place,
+        return_reference=replace(
+            reference,
+            runtime_lineage=lineage,
+        ),
+    )
+
+
+def _loaded_recovery_anchor(
+    root: Path,
+    entry: object,
+    gate: object,
+) -> tuple[LoadedSceneAnchor, bytes, str]:
+    reference = entry.return_reference
+    assert isinstance(reference, TierAAnchorReference)
+    anchor_root = root / "checked-anchor"
+    anchor_root.mkdir(parents=True)
+    frame = np.zeros((360, 640, 3), dtype=np.uint8)
+    frame[30:330, 60:580] = (17, 113, 211)
+    frame[100:220, 240:400] = (223, 47, 19)
+    scene_path = anchor_root / "scene.png"
+    Image.fromarray(frame, mode="RGB").save(scene_path, format="PNG")
+    encoded_digest = hashlib.sha256(scene_path.read_bytes()).hexdigest()
+    manifest_path = anchor_root / "anchor.json"
+    manifest_path.write_bytes(b"checked by fixture\n")
+    state_path = anchor_root / "state.bin"
+    state_path.write_bytes(b"opaque checked state")
+    loaded = LoadedSceneAnchor(
+        manifest_path=manifest_path,
+        manifest_sha256="e" * 64,
+        manifest=SimpleNamespace(
+            anchor_id=reference.anchor_id,
+            lineage=reference.runtime_lineage,
+            gates=(gate, gate, gate),
+            scene_image="scene.png",
+            scene_image_sha256=encoded_digest,
+            t_game_ms=12_500,
+        ),  # type: ignore[arg-type]
+        state_path=state_path,
+        scene_image_path=scene_path,
+    )
+    return loaded, frame.tobytes(order="C"), encoded_digest
+
+
+def _anchor_episode_replay(
+    root: Path,
+    entry: object,
+    *,
+    terminal: bool,
+    final_t_game_ms: int | None = None,
+    final_audit_frame: np.ndarray | None = None,
+    game_time_dtype: object = np.int64,
+) -> ReplayStore:
+    reference = entry.return_reference
+    assert isinstance(reference, TierAAnchorReference)
+    frame_digest = entry.place_node.node_id.removeprefix(_FIRST_COURSE_NODE_PREFIX)
+    matches = tuple(root.glob(f"{frame_digest}*.rgb"))
+    assert len(matches) == 1
+    trigger_frame = np.frombuffer(
+        matches[0].read_bytes(),
+        dtype=np.uint8,
+    ).reshape(360, 640, 3)
+    expected_audit = _sm64_act_frame(trigger_frame)
+    selected_audit = (
+        expected_audit
+        if final_audit_frame is None
+        else np.asarray(final_audit_frame, dtype=np.uint8)
+    )
+    selected_time = (
+        reference.runtime_lineage.observed_t_game_ms
+        if final_t_game_ms is None
+        else final_t_game_ms
+    )
+    replay = ReplayStore(root / "replay", shard_steps=4)
+    replay.write_shard(
+        "anchored-episode-part-00000000",
+        {
+            AUDIT_FRAME_ARRAY: np.stack(
+                (np.zeros_like(expected_audit), selected_audit),
+            ),
+            IS_FIRST_ARRAY: np.array([True, False], dtype=np.bool_),
+            CONTINUE_ARRAY: np.array(
+                [1.0, 0.0 if terminal else 1.0],
+                dtype=np.float32,
+            ),
+            GAME_TIME_MS_ARRAY: np.array(
+                [1_000, selected_time],
+                dtype=game_time_dtype,
+            ),
+        },
+        reference.runtime_lineage.episode_meta,
+        goal_id=_FIRST_COURSE_GOAL_ID,
+    )
+    return replay
+
+
 def test_historical_anchor_is_novelty_memory_not_fresh_run_completion(
     tmp_path: Path,
 ) -> None:
@@ -293,7 +457,86 @@ def test_historical_anchor_is_novelty_memory_not_fresh_run_completion(
         archive_entries=(historical, current),
     )[0]
     assert len(with_current._area_embeddings) == 2
-    assert with_current._has_first_course
+    assert with_current._has_first_course_anchor
+    assert not with_current._has_first_course
+
+
+def test_current_anchor_without_receipt_does_not_disarm_discovery_clock(
+    tmp_path: Path,
+) -> None:
+    current = _first_course_entry("generation-current", "b")
+    service, _client, _anchors, _ledger, scheduler, _counter, _cancellation = (
+        _service(
+            tmp_path,
+            accepted=True,
+            archive_entries=(current,),
+        )
+    )
+    service._run = lambda: None  # type: ignore[method-assign]
+
+    service.start()
+    service.stop()
+
+    assert service._has_first_course_anchor
+    assert not service._has_first_course
+    assert scheduler.milestones == []
+    assert scheduler.discovery_stall.reached_at_utc is None
+
+
+def test_discovery_clock_rearms_when_reached_state_has_no_exact_authority(
+    tmp_path: Path,
+) -> None:
+    scheduler = _Scheduler(reached=True)
+
+    assert not _reconcile_discovery_clock_authority(
+        _Ledger(),  # type: ignore[arg-type]
+        scheduler,  # type: ignore[arg-type]
+        evidence_root=tmp_path,
+    )
+    assert scheduler.rearmed_milestones == ["first_course"]
+    assert scheduler.discovery_stall.reached_at_utc is None
+
+    # Startup reconciliation can repeat after another crash without granting
+    # a fresh deadline or inventing a completion.
+    assert not _reconcile_discovery_clock_authority(
+        _Ledger(),  # type: ignore[arg-type]
+        scheduler,  # type: ignore[arg-type]
+        evidence_root=tmp_path,
+    )
+    assert scheduler.rearmed_milestones == ["first_course"]
+
+
+def test_discovery_clock_preserves_only_reach_with_intact_exact_evidence(
+    tmp_path: Path,
+) -> None:
+    service, _client, _anchors, ledger, scheduler, _counter, _cancellation = (
+        _service(tmp_path, accepted=True)
+    )
+    service.consider_seed(  # type: ignore[arg-type]
+        _SeedDevice(),
+        _observation(),
+        _meta(),
+    )
+    assert scheduler.discovery_stall.reached_at_utc == "reached"
+
+    assert _reconcile_discovery_clock_authority(
+        ledger,  # type: ignore[arg-type]
+        scheduler,  # type: ignore[arg-type]
+        evidence_root=tmp_path,
+    )
+    assert scheduler.rearmed_milestones == []
+    assert scheduler.discovery_stall.reached_at_utc == "reached"
+
+    # A syntactically valid ledger row is insufficient after its exact
+    # content-addressed frame disappears.
+    next(tmp_path.glob("*.rgb")).unlink()
+    assert not _reconcile_discovery_clock_authority(
+        ledger,  # type: ignore[arg-type]
+        scheduler,  # type: ignore[arg-type]
+        evidence_root=tmp_path,
+    )
+    assert scheduler.rearmed_milestones == ["first_course"]
+    assert scheduler.discovery_stall.reached_at_utc is None
 
 
 def test_seed_reach_receipt_reconciles_scheduler_commit_crash(
@@ -342,11 +585,11 @@ def test_seed_reach_receipt_reconciles_scheduler_commit_crash(
     assert reconciled._has_first_course
 
 
-def test_actor_reach_receipt_precedes_episode_retirement_and_survives_failure(
+def test_actor_reach_retirement_precedes_receipt_and_reboot_failure_is_durable(
     tmp_path: Path,
 ) -> None:
     events: list[str] = []
-    actors = _Actors(events=events, fail_complete=True)
+    actors = _Actors(events=events, fail_restart=True)
     ledger = _Ledger(events)
     scheduler = _Scheduler(events=events)
     historical = _first_course_entry("generation-old", "a")
@@ -371,12 +614,735 @@ def test_actor_reach_receipt_precedes_episode_retirement_and_survives_failure(
     with pytest.raises(RuntimeError, match="actor reboot interrupted"):
         service._record_known_first_course_actor(lease, result)
 
-    assert events == ["ledger", "mark", "complete_success"]
+    assert events == [
+        "retire_success",
+        "ledger",
+        "mark",
+        "restart_after_success",
+    ]
     assert scheduler.milestones == ["first_course"]
     assert _has_discovery_reach_record(  # type: ignore[arg-type]
         ledger,
         "generation-current",
     )
+
+
+def test_novel_actor_anchor_and_retirement_precede_durable_receipt(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    actors = _Actors(events=events, fail_restart=True)
+    ledger = _Ledger(events)
+    scheduler = _Scheduler(events=events)
+    service, client, *_rest = _service(
+        tmp_path,
+        accepted=True,
+        actors=actors,
+        ledger=ledger,
+        scheduler=scheduler,
+    )
+
+    class _EventAnchors:
+        def capture_first(self, *_args, **_kwargs) -> None:
+            events.append("anchor")
+
+    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    observation = _observation()
+    result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
+    lease = _ActorSceneLease(
+        env_id="actor-01",
+        device=object(),  # type: ignore[arg-type]
+        observation=observation,
+        episode_meta=_meta(),
+        _owner=actors,
+    )
+    embedding = np.full((384,), 1.0 / np.sqrt(384), dtype=np.float32)
+
+    with pytest.raises(RuntimeError, match="actor reboot interrupted"):
+        service._capture_actor(lease, result, embedding)
+
+    assert events == [
+        "anchor",
+        "retire_success",
+        "ledger",
+        "mark",
+        "restart_after_success",
+    ]
+    assert _has_discovery_reach_record(  # type: ignore[arg-type]
+        ledger,
+        "generation-current",
+    )
+
+
+def test_novel_actor_retirement_failure_never_publishes_a_verdict(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    actors = _Actors(events=events, fail_retire=True)
+    ledger = _Ledger(events)
+    scheduler = _Scheduler(events=events)
+    service, client, *_rest = _service(
+        tmp_path,
+        accepted=True,
+        actors=actors,
+        ledger=ledger,
+        scheduler=scheduler,
+    )
+
+    class _EventAnchors:
+        def capture_first(self, *_args, **_kwargs) -> None:
+            events.append("anchor")
+
+    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    observation = _observation()
+    result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
+    lease = _ActorSceneLease(
+        env_id="actor-01",
+        device=object(),  # type: ignore[arg-type]
+        observation=observation,
+        episode_meta=_meta(),
+        _owner=actors,
+    )
+    embedding = np.full((384,), 1.0 / np.sqrt(384), dtype=np.float32)
+
+    with pytest.raises(RuntimeError, match="actor retirement interrupted"):
+        service._capture_actor(lease, result, embedding)
+
+    assert events == ["anchor", "retire_success"]
+    assert ledger.verdicts == []
+    assert scheduler.milestones == []
+
+
+def test_actor_verdict_failure_never_reboots_the_retired_episode(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    actors = _Actors(events=events)
+
+    class _FailingLedger(_Ledger):
+        def append_verdict(self, verdict, *, event_id: str | None = None) -> None:
+            events.append("ledger")
+            raise RuntimeError("ledger commit interrupted")
+
+    ledger = _FailingLedger()
+    service, client, *_rest = _service(
+        tmp_path,
+        accepted=True,
+        actors=actors,
+        ledger=ledger,
+    )
+    observation = _observation()
+    result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
+    lease = _ActorSceneLease(
+        env_id="actor-01",
+        device=object(),  # type: ignore[arg-type]
+        observation=observation,
+        episode_meta=_meta(),
+        _owner=actors,
+    )
+
+    with pytest.raises(RuntimeError, match="ledger commit interrupted"):
+        service._record_known_first_course_actor(lease, result)
+
+    assert events == ["retire_success", "ledger"]
+    assert ledger.verdicts == []
+
+
+def test_post_verdict_reboot_cancellation_is_not_failure_latched(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    ledger = _Ledger(events)
+    scheduler = _Scheduler(events=events)
+    cancellation = CancellationToken()
+
+    class _CancellingActors(_Actors):
+        def restart_after_success(self, retired: object) -> bool:
+            events.append("restart_after_success")
+            cancellation.cancel()
+            return False
+
+    actors = _CancellingActors(events=events)
+    service, client, *_rest = _service(
+        tmp_path,
+        accepted=True,
+        actors=actors,
+        ledger=ledger,
+        scheduler=scheduler,
+    )
+    # Exercise the exact cancellation token owned by this service/failure bus.
+    cancellation = service._cancellation
+
+    class _EventAnchors:
+        def capture_first(self, *_args, **_kwargs) -> None:
+            events.append("anchor")
+
+    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    observation = _observation()
+    result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
+    lease = _ActorSceneLease(
+        env_id="actor-01",
+        device=object(),  # type: ignore[arg-type]
+        observation=observation,
+        episode_meta=_meta(),
+        _owner=actors,
+    )
+    embedding = np.full((384,), 1.0 / np.sqrt(384), dtype=np.float32)
+
+    service._capture_actor(lease, result, embedding)
+
+    assert events == [
+        "anchor",
+        "retire_success",
+        "ledger",
+        "mark",
+        "restart_after_success",
+    ]
+    assert cancellation.cancelled
+    assert service._failure_bus.failure is None
+    assert len(ledger.verdicts) == 1
+
+
+def test_cancellation_during_replay_retirement_publishes_no_verdict(
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+    ledger = _Ledger(events)
+
+    class _CancelledRetirementActors(_Actors):
+        def retire_success(self, _lease: _ActorSceneLease) -> None:
+            events.append("retire_success")
+            return None
+
+        def restart_after_success(self, _retired: object) -> bool:
+            raise AssertionError("cancelled retirement must not reboot")
+
+    actors = _CancelledRetirementActors(events=events)
+    service, client, *_rest = _service(
+        tmp_path,
+        accepted=True,
+        actors=actors,
+        ledger=ledger,
+    )
+
+    class _EventAnchors:
+        def capture_first(self, *_args, **_kwargs) -> None:
+            events.append("anchor")
+
+    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    observation = _observation()
+    result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
+    lease = _ActorSceneLease(
+        env_id="actor-01",
+        device=object(),  # type: ignore[arg-type]
+        observation=observation,
+        episode_meta=_meta(),
+        _owner=actors,
+    )
+    embedding = np.full((384,), 1.0 / np.sqrt(384), dtype=np.float32)
+
+    service._capture_actor(lease, result, embedding)
+
+    assert events == ["anchor", "retire_success"]
+    assert ledger.verdicts == []
+    assert service._failure_bus.failure is None
+
+
+def test_checked_current_anchor_recovers_missing_discovery_verdict(
+    tmp_path: Path,
+) -> None:
+    entry = _recovery_entry(tmp_path)
+    reference = entry.return_reference
+    assert isinstance(reference, TierAAnchorReference)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, raw_frame, png_digest = _loaded_recovery_anchor(
+        tmp_path,
+        entry,
+        gate,
+    )
+    anchors = _RecoveryAnchors(loaded)
+    archive = _Archive((entry,))
+    ledger = _Ledger()
+    replay = _anchor_episode_replay(tmp_path, entry, terminal=True)
+
+    recovered = _reconcile_current_generation_anchor_verdicts(
+        anchors,  # type: ignore[arg-type]
+        archive,  # type: ignore[arg-type]
+        ledger,  # type: ignore[arg-type]
+        replay,
+        run_generation_id="generation-current",
+        evidence_root=tmp_path,
+    )
+
+    assert recovered == 1
+    assert anchors.calls == [entry]
+    assert len(ledger.verdicts) == 1
+    assert ledger.verdicts[0].episode_id == reference.runtime_lineage.episode_meta.episode_id
+    raw_digest = hashlib.sha256(raw_frame).hexdigest()
+    assert raw_digest != png_digest
+    assert (tmp_path / f"{raw_digest}.rgb").read_bytes() == raw_frame
+    assert f"frame=sha256:{raw_digest}" in ledger.verdicts[0].evidence[0].note
+    assert f"frame=sha256:{png_digest}" not in ledger.verdicts[0].evidence[0].note
+    assert _has_discovery_reach_record(  # type: ignore[arg-type]
+        ledger,
+        "generation-current",
+        evidence_root=tmp_path,
+    )
+    assert len(tuple(tmp_path.glob("*.scene-gate.json"))) == 1
+    assert len(tuple(tmp_path.glob("*.rgb"))) == 2
+    assert not _reconcile_current_generation_anchor_verdicts(
+        anchors,  # type: ignore[arg-type]
+        archive,  # type: ignore[arg-type]
+        ledger,  # type: ignore[arg-type]
+        replay,
+        run_generation_id="generation-current",
+        evidence_root=tmp_path,
+    )
+    (tmp_path / f"{raw_digest}.rgb").unlink()
+    assert not _has_discovery_reach_record(  # type: ignore[arg-type]
+        ledger,
+        "generation-current",
+        evidence_root=tmp_path,
+    )
+
+
+def test_current_anchor_recovery_defers_until_terminal_replay(
+    tmp_path: Path,
+) -> None:
+    entry = _recovery_entry(tmp_path)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, _raw_frame, _png_digest = _loaded_recovery_anchor(
+        tmp_path,
+        entry,
+        gate,
+    )
+    anchors = _RecoveryAnchors(loaded)
+    ledger = _Ledger()
+    replay = _anchor_episode_replay(tmp_path, entry, terminal=False)
+
+    assert not _reconcile_current_generation_anchor_verdicts(
+        anchors,  # type: ignore[arg-type]
+        _Archive((entry,)),  # type: ignore[arg-type]
+        ledger,  # type: ignore[arg-type]
+        replay,
+        run_generation_id="generation-current",
+        evidence_root=tmp_path,
+    )
+    assert anchors.calls == [entry]
+    assert ledger.verdicts == []
+    assert len(tuple(tmp_path.glob("*.rgb"))) == 1
+    assert not tuple(tmp_path.glob("*.scene-gate.json"))
+
+
+def test_current_anchor_recovery_rejects_malformed_present_replay_arrays(
+    tmp_path: Path,
+) -> None:
+    entry = _recovery_entry(tmp_path)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, _raw_frame, _png_digest = _loaded_recovery_anchor(
+        tmp_path,
+        entry,
+        gate,
+    )
+    replay = _anchor_episode_replay(
+        tmp_path,
+        entry,
+        terminal=True,
+        game_time_dtype=np.float32,
+    )
+
+    with pytest.raises(
+        RuntimeIntegrationError,
+        match="audit/time arrays have invalid dtype or shape",
+    ):
+        _reconcile_current_generation_anchor_verdicts(
+            _RecoveryAnchors(loaded),  # type: ignore[arg-type]
+            _Archive((entry,)),  # type: ignore[arg-type]
+            _Ledger(),  # type: ignore[arg-type]
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=tmp_path,
+        )
+
+
+def test_invalid_existing_discovery_receipt_is_retracted_idempotently(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "authority-retraction"
+    entry = _recovery_entry(root)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, raw_frame, _png_digest = _loaded_recovery_anchor(root, entry, gate)
+    anchors = _RecoveryAnchors(loaded)
+    ledger = Ledger(root / "ledger.sqlite")
+    replay = _anchor_episode_replay(root, entry, terminal=False)
+    try:
+        _append_anchor_backed_scene_verdict(
+            entry,  # type: ignore[arg-type]
+            loaded,
+            ledger,
+            run_generation_id="generation-current",
+            evidence_root=root,
+        )
+        assert _has_discovery_reach_record(
+            ledger,
+            "generation-current",
+            evidence_root=root,
+        )
+        original = ledger.records(kind="verdict")[0]
+        frame_part = original.payload.evidence[0].note.split("; ")[1]
+        frame_digest = frame_part.removeprefix("frame=sha256:")
+        (root / f"{frame_digest}.rgb").unlink()
+
+        assert not _reconcile_current_generation_anchor_verdicts(
+            anchors,  # type: ignore[arg-type]
+            _Archive((entry,)),  # type: ignore[arg-type]
+            ledger,
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=root,
+        )
+        verdicts = ledger.records(kind="verdict")
+        assert len(verdicts) == 2
+        retraction = verdicts[-1].payload
+        assert retraction.result == "undecided"
+        assert retraction.source == "auditor"
+        assert retraction.flips == 1
+        assert not _has_discovery_reach_record(
+            ledger,
+            "generation-current",
+            evidence_root=root,
+        )
+        artifacts = tuple(root.glob("*.discovery-retraction.json"))
+        assert len(artifacts) == 1
+        artifact = json.loads(artifacts[0].read_text(encoding="utf-8"))
+        assert artifact["kind"] == "discovery_reach_authority_retraction"
+        assert artifact["run_generation_id"] == "generation-current"
+        assert artifact["original"]["event_id"] == verdicts[0].event_id
+        assert artifact["original"]["record_hash"] == verdicts[0].record_hash
+        assert artifact["reasons"] == [
+            "anchor_replay_not_sealed_or_bound",
+            "exact_scene_evidence_invalid",
+        ]
+
+        class _ConflictingRetractionLedger:
+            def records(self, *, kind: str):
+                assert kind == "verdict"
+                return (
+                    verdicts[0],
+                    SimpleNamespace(
+                        event_id=verdicts[1].event_id,
+                        payload=verdicts[0].payload,
+                    ),
+                )
+
+            def append_verdict(self, *_args, **_kwargs):
+                raise AssertionError("conflicting identity must fail before append")
+
+        with pytest.raises(
+            RuntimeIntegrationError,
+            match="retraction identity is already bound differently",
+        ):
+            _reconcile_current_generation_anchor_verdicts(
+                anchors,  # type: ignore[arg-type]
+                _Archive((entry,)),  # type: ignore[arg-type]
+                _ConflictingRetractionLedger(),  # type: ignore[arg-type]
+                replay,
+                run_generation_id="generation-current",
+                evidence_root=root,
+            )
+
+        # A restart sees the same poisoned identity and neither rewrites the
+        # ledger nor grants authority from evidence files that still exist.
+        assert not _reconcile_current_generation_anchor_verdicts(
+            anchors,  # type: ignore[arg-type]
+            _Archive((entry,)),  # type: ignore[arg-type]
+            ledger,
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=root,
+        )
+        assert len(ledger.records(kind="verdict")) == 2
+        assert tuple(root.glob("*.discovery-retraction.json")) == artifacts
+
+        # Retraction quarantines only the poisoned episode identity. A later
+        # agent episode with its own generation-bound exact receipt can still
+        # satisfy discovery without rewriting the failed history.
+        fresh_episode = "episode-new-agent-reach"
+        fresh = verdicts[0].payload.model_copy(
+            update={"episode_id": fresh_episode}
+        )
+        (root / f"{frame_digest}.rgb").write_bytes(raw_frame)
+        fresh_event_id = _discovery_reach_event_prefix(
+            "generation-current"
+        ) + hashlib.sha256(fresh_episode.encode("utf-8")).hexdigest()
+        ledger.append_verdict(fresh, event_id=fresh_event_id)
+        assert _has_discovery_reach_record(
+            ledger,
+            "generation-current",
+            evidence_root=root,
+        )
+    finally:
+        ledger.close()
+
+
+def test_discovery_history_never_reauthorizes_after_undecided(
+    tmp_path: Path,
+) -> None:
+    service, _client, _anchors, ledger, _scheduler, _counter, _cancellation = (
+        _service(tmp_path, accepted=True)
+    )
+    service.consider_seed(  # type: ignore[arg-type]
+        _SeedDevice(),
+        _observation(),
+        _meta(),
+    )
+    achieved = ledger.verdicts[0]
+    ledger.append_verdict(
+        achieved.model_copy(
+            update={"result": "undecided", "source": "auditor", "flips": 0}
+        )
+    )
+    ledger.append_verdict(achieved)
+
+    assert not _has_discovery_reach_record(
+        ledger,  # type: ignore[arg-type]
+        "generation-current",
+        evidence_root=tmp_path,
+    )
+
+
+def test_generic_scene_success_requires_all_achieved_history(
+    tmp_path: Path,
+) -> None:
+    service, _client, _anchors, fixture, _scheduler, _counter, _cancellation = (
+        _service(tmp_path, accepted=True)
+    )
+    service.consider_seed(  # type: ignore[arg-type]
+        _SeedDevice(),
+        _observation(),
+        _meta(),
+    )
+    achieved = fixture.verdicts[0]
+    ledger = Ledger(tmp_path / "generic-ledger.sqlite")
+    try:
+        ledger.append_verdict(achieved)
+        assert _has_generic_scene_success_record(
+            ledger,
+            achieved.episode_id,
+            evidence_root=tmp_path,
+        )
+        ledger.append_verdict(
+            achieved.model_copy(
+                update={"result": "undecided", "source": "auditor", "flips": 0}
+            )
+        )
+        ledger.append_verdict(achieved)
+        assert not _has_generic_scene_success_record(
+            ledger,
+            achieved.episode_id,
+            evidence_root=tmp_path,
+        )
+    finally:
+        ledger.close()
+
+
+def test_discovery_receipt_id_cannot_hide_mismatched_episode(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "receipt-identity"
+    entry = _recovery_entry(root)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, _raw_frame, _png_digest = _loaded_recovery_anchor(root, entry, gate)
+    replay = _anchor_episode_replay(root, entry, terminal=True)
+    source = Ledger(root / "source-ledger.sqlite")
+    target = Ledger(root / "target-ledger.sqlite")
+    try:
+        _append_anchor_backed_scene_verdict(
+            entry,  # type: ignore[arg-type]
+            loaded,
+            source,
+            run_generation_id="generation-current",
+            evidence_root=root,
+        )
+        achieved = source.records(kind="verdict")[0].payload
+        episode_id = entry.return_reference.runtime_lineage.episode_meta.episode_id
+        expected_event_id = _discovery_reach_event_prefix(
+            "generation-current"
+        ) + hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+        target.append_verdict(
+            achieved.model_copy(update={"episode_id": "episode-mismatched"}),
+            event_id=expected_event_id,
+        )
+
+        assert not _reconcile_current_generation_anchor_verdicts(
+            _RecoveryAnchors(loaded),  # type: ignore[arg-type]
+            _Archive((entry,)),  # type: ignore[arg-type]
+            target,
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=root,
+        )
+        records = target.records(kind="verdict")
+        assert len(records) == 2
+        assert records[-1].payload.result == "undecided"
+        artifacts = tuple(root.glob("*.discovery-retraction.json"))
+        assert len(artifacts) == 1
+        artifact = json.loads(artifacts[0].read_text(encoding="utf-8"))
+        assert artifact["reasons"] == ["discovery_receipt_identity_mismatch"]
+        assert not _has_discovery_reach_record(
+            target,
+            "generation-current",
+            evidence_root=root,
+        )
+    finally:
+        target.close()
+        source.close()
+
+
+def test_aborted_cleanup_terminal_row_cannot_recover_anchor_verdict(
+    tmp_path: Path,
+) -> None:
+    entry = _recovery_entry(tmp_path)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, _raw_frame, _png_digest = _loaded_recovery_anchor(
+        tmp_path,
+        entry,
+        gate,
+    )
+    reference = entry.return_reference
+    assert isinstance(reference, TierAAnchorReference)
+    prior_audit_frame = np.zeros((90, 160, 3), dtype=np.uint8)
+    replay = _anchor_episode_replay(
+        tmp_path,
+        entry,
+        terminal=True,
+        final_t_game_ms=reference.runtime_lineage.observed_t_game_ms - 1,
+        final_audit_frame=prior_audit_frame,
+    )
+    anchors = _RecoveryAnchors(loaded)
+    ledger = _Ledger()
+
+    # ABORTED cleanup can flip this earlier row's continuation label to zero,
+    # but it cannot make the row the trigger scene recorded by the anchor.
+    assert not _reconcile_current_generation_anchor_verdicts(
+        anchors,  # type: ignore[arg-type]
+        _Archive((entry,)),  # type: ignore[arg-type]
+        ledger,  # type: ignore[arg-type]
+        replay,
+        run_generation_id="generation-current",
+        evidence_root=tmp_path,
+    )
+    assert anchors.calls == [entry]
+    assert ledger.verdicts == []
+    assert len(tuple(tmp_path.glob("*.rgb"))) == 1
+    assert not tuple(tmp_path.glob("*.scene-gate.json"))
+
+
+def test_current_anchor_recovery_rechecks_scene_image_digest(
+    tmp_path: Path,
+) -> None:
+    entry = _recovery_entry(tmp_path)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, _raw_frame, _png_digest = _loaded_recovery_anchor(
+        tmp_path,
+        entry,
+        gate,
+    )
+    loaded.scene_image_path.write_bytes(b"changed after coordinator load")
+    anchors = _RecoveryAnchors(loaded)
+    ledger = _Ledger()
+    replay = _anchor_episode_replay(tmp_path, entry, terminal=True)
+
+    with pytest.raises(
+        RuntimeIntegrationError,
+        match="changed after manifest validation",
+    ):
+        _reconcile_current_generation_anchor_verdicts(
+            anchors,  # type: ignore[arg-type]
+            _Archive((entry,)),  # type: ignore[arg-type]
+            ledger,  # type: ignore[arg-type]
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=tmp_path,
+        )
+    assert ledger.verdicts == []
+    assert len(tuple(tmp_path.glob("*.rgb"))) == 1
+    assert not tuple(tmp_path.glob("*.scene-gate.json"))
+
+
+def test_historical_anchor_cannot_recover_current_discovery_verdict(
+    tmp_path: Path,
+) -> None:
+    historical = _first_course_entry("generation-old", "a")
+    anchors = _RecoveryAnchors(SimpleNamespace())
+    ledger = _Ledger()
+
+    assert not _reconcile_current_generation_anchor_verdicts(
+        anchors,  # type: ignore[arg-type]
+        _Archive((historical,)),  # type: ignore[arg-type]
+        ledger,  # type: ignore[arg-type]
+        ReplayStore(tmp_path / "replay"),
+        run_generation_id="generation-current",
+        evidence_root=tmp_path,
+    )
+    assert anchors.calls == []
+    assert ledger.verdicts == []
 
 
 def test_discovery_reconciliation_rejects_forged_or_malformed_verdicts(

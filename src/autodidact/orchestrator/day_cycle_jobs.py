@@ -921,6 +921,14 @@ class ProductionDayCycleJobs:
                     f"verdict history at sequence {record.sequence} has no prior goal"
                 )
             goal = goal_row[1]
+            # Resolve every replay-backed value before mutating the derived
+            # skill stores.  A missing terminal row or malformed timeline is
+            # an integrity failure, not permission to leave a zero-attempt
+            # skill definition behind before the durable invocation retries.
+            duration_ms = _count(
+                durations.duration_ms_for(goal, verdict),
+                "verdict duration",
+            )
             context_sig = self._state.skill_context(
                 goal,
                 _goal_context_signature(goal, entries),
@@ -942,10 +950,7 @@ class ProductionDayCycleJobs:
             self.skill_library.record_attempt(
                 skill_id,
                 success=verdict.result == "achieved",
-                duration_ms=_count(
-                    durations.duration_ms_for(goal, verdict),
-                    "verdict duration",
-                ),
+                duration_ms=duration_ms,
                 attempt_id=attempt_id,
             )
             eligible += 1

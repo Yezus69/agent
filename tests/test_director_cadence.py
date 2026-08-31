@@ -14,6 +14,11 @@ from autodidact.orchestrator.director_cadence import (
     DirectorCadenceMonitor,
     DirectorCadenceState,
 )
+from autodidact.orchestrator.lifecycle import CancellationToken
+from autodidact.orchestrator.runtime_factory import (
+    RuntimeIntegrationError,
+    _await_first_director_publication,
+)
 
 
 @dataclass
@@ -118,6 +123,89 @@ def test_startup_failure_reports_latest_director_transport_error() -> None:
     assert "latest Director error" in message
     assert "exhausted its time budget" in message
     assert caught.value.snapshot.last_error == director.last_error
+
+
+def test_startup_gate_accepts_only_a_real_post_monitor_publication() -> None:
+    clock = _Clock()
+    director = _DirectorView(clock)
+    monitor = _monitor(clock, director)
+    cancellation = CancellationToken()
+
+    def publish_during_wait(timeout: float) -> bool:
+        clock.now += timeout
+        if director.revision == 0 and clock.now >= 0.1:
+            director.publish(clock.now)
+        return False
+
+    snapshot = _await_first_director_publication(
+        monitor,
+        cancellation,
+        waiter=publish_during_wait,
+    )
+
+    assert snapshot.successful_revisions == 1
+    assert snapshot.last_success_monotonic == pytest.approx(0.1)
+    assert snapshot.failure_reason is None
+
+
+def test_startup_gate_does_not_credit_a_pre_monitor_publication() -> None:
+    clock = _Clock()
+    director = _DirectorView(clock)
+    director.publish(0.5)
+    clock.now = 1.0
+    monitor = _monitor(clock, director)
+    waits = 0
+
+    def publish_fresh_revision(timeout: float) -> bool:
+        nonlocal waits
+        waits += 1
+        clock.now += timeout
+        if waits == 2:
+            director.publish(clock.now)
+        return False
+
+    snapshot = _await_first_director_publication(
+        monitor,
+        CancellationToken(),
+        waiter=publish_fresh_revision,
+    )
+
+    assert waits == 2
+    assert snapshot.successful_revisions == 2
+    assert snapshot.last_success_monotonic == pytest.approx(1.1)
+
+
+def test_startup_gate_expires_on_existing_cadence_grace_with_real_error() -> None:
+    clock = _Clock()
+    director = _DirectorView(clock)
+    director.failed_revisions = 1
+    director.last_error = "CultureUnavailableError: saturated"
+    monitor = _monitor(clock, director)
+
+    def advance_without_publication(timeout: float) -> bool:
+        clock.now += timeout
+        return False
+
+    with pytest.raises(DirectorCadenceError) as caught:
+        _await_first_director_publication(
+            monitor,
+            CancellationToken(),
+            waiter=advance_without_publication,
+        )
+
+    assert caught.value.snapshot.observed_seconds == pytest.approx(10.0)
+    assert "saturated" in str(caught.value)
+
+
+def test_startup_gate_honors_runtime_cancellation() -> None:
+    clock = _Clock()
+    director = _DirectorView(clock)
+    monitor = _monitor(clock, director)
+    cancellation = CancellationToken()
+    cancellation.cancel()
+
+    with pytest.raises(RuntimeIntegrationError, match="cancelled"):
+        _await_first_director_publication(monitor, cancellation)
 
 
 def test_dead_worker_fails_even_during_revision_grace_and_latches() -> None:

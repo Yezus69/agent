@@ -374,6 +374,9 @@ def test_runtime_anchor_coordinator_recovers_archive_first_commit_and_parent_cha
     assert reconciled[0].lineage_id == root_lineage.lineage_id
     assert reconciled[0].origin == "power_on"
     assert ledger.records(kind="anchor")[0].payload == reconciled[0]
+    loaded = coordinator.load_earned(root)
+    assert loaded.manifest.anchor_id == reference.anchor_id
+    assert loaded.manifest.lineage == reference.runtime_lineage
 
     # A durable manifest resolves into a new device-local slot; no stale slot
     # identity is persisted in the frontier archive.

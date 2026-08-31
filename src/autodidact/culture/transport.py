@@ -14,6 +14,7 @@ from io import BytesIO
 import json
 import math
 from pathlib import Path
+import threading
 import time
 from types import MappingProxyType
 from typing import Generic, Protocol, TypeVar
@@ -362,6 +363,7 @@ class CultureClient:
         *,
         http: HttpSender = _stdlib_http_sender,
         clock: Callable[[], float] = time.monotonic,
+        max_in_flight_requests: int | None = None,
     ) -> None:
         selected = load_culture_model_spec() if spec is None else spec
         if not isinstance(selected, CultureModelSpec):
@@ -370,13 +372,33 @@ class CultureClient:
             raise CultureInputError("http must be callable")
         if not callable(clock):
             raise CultureInputError("clock must be callable")
+        if max_in_flight_requests is not None and (
+            isinstance(max_in_flight_requests, bool)
+            or not isinstance(max_in_flight_requests, int)
+            or max_in_flight_requests <= 0
+        ):
+            raise CultureInputError(
+                "max_in_flight_requests must be None or a positive integer"
+            )
         self._spec = selected
         self._http = http
         self._clock = clock
+        self._max_in_flight_requests = max_in_flight_requests
+        self._request_slots = (
+            None
+            if max_in_flight_requests is None
+            else threading.BoundedSemaphore(max_in_flight_requests)
+        )
 
     @property
     def spec(self) -> CultureModelSpec:
         return self._spec
+
+    @property
+    def max_in_flight_requests(self) -> int | None:
+        """Return the local HTTP capacity bound, if one is enforced."""
+
+        return self._max_in_flight_requests
 
     def complete_model(
         self,
@@ -486,35 +508,74 @@ class CultureClient:
                 "response_format": {"type": "json_object"},
             }
             body = _request_body(request_payload)
-            request_timeout = self._spec.request_timeout_seconds
-            if time_budget is not None and budget_started is not None:
-                before_request = _clock_read(self._clock)
-                if before_request < budget_started:
-                    raise CultureProtocolError("culture transport clock moved backwards")
-                remaining = time_budget - (before_request - budget_started)
-                if remaining <= 0.0:
-                    raise CultureUnavailableError(
-                        "culture model call exhausted its time budget"
-                    )
-                request_timeout = min(request_timeout, remaining)
-            request = HttpRequest(
-                url=self._spec.chat_completions_url,
-                headers=MappingProxyType(
-                    {"Content-Type": _JSON_MEDIA_TYPE, "Accept": _JSON_MEDIA_TYPE}
-                ),
-                body=body,
-                timeout_seconds=request_timeout,
-            )
-            started = _clock_read(self._clock)
+            request_slot_acquired = False
             try:
-                response = self._http(request)
-            except CultureTransportError:
-                raise
-            except Exception as error:
-                raise CultureUnavailableError(
-                    f"culture server request failed: {error}"
-                ) from error
-            finished = _clock_read(self._clock)
+                if self._request_slots is not None:
+                    if time_budget is None or budget_started is None:
+                        if not self._request_slots.acquire(
+                            timeout=self._spec.request_timeout_seconds
+                        ):
+                            raise CultureUnavailableError(
+                                "culture model call timed out waiting for "
+                                "request capacity"
+                            )
+                        request_slot_acquired = True
+                    else:
+                        before_capacity = _clock_read(self._clock)
+                        if before_capacity < budget_started:
+                            raise CultureProtocolError(
+                                "culture transport clock moved backwards"
+                            )
+                        capacity_budget = time_budget - (
+                            before_capacity - budget_started
+                        )
+                        if capacity_budget <= 0.0 or not self._request_slots.acquire(
+                            timeout=capacity_budget
+                        ):
+                            raise CultureUnavailableError(
+                                "culture model call exhausted its time budget "
+                                "waiting for request capacity"
+                            )
+                        request_slot_acquired = True
+
+                request_timeout = self._spec.request_timeout_seconds
+                if time_budget is not None and budget_started is not None:
+                    before_request = _clock_read(self._clock)
+                    if before_request < budget_started:
+                        raise CultureProtocolError(
+                            "culture transport clock moved backwards"
+                        )
+                    remaining = time_budget - (before_request - budget_started)
+                    if remaining <= 0.0:
+                        raise CultureUnavailableError(
+                            "culture model call exhausted its time budget"
+                        )
+                    request_timeout = min(request_timeout, remaining)
+                request = HttpRequest(
+                    url=self._spec.chat_completions_url,
+                    headers=MappingProxyType(
+                        {
+                            "Content-Type": _JSON_MEDIA_TYPE,
+                            "Accept": _JSON_MEDIA_TYPE,
+                        }
+                    ),
+                    body=body,
+                    timeout_seconds=request_timeout,
+                )
+                started = _clock_read(self._clock)
+                try:
+                    response = self._http(request)
+                except CultureTransportError:
+                    raise
+                except Exception as error:
+                    raise CultureUnavailableError(
+                        f"culture server request failed: {error}"
+                    ) from error
+                finished = _clock_read(self._clock)
+            finally:
+                if request_slot_acquired:
+                    assert self._request_slots is not None
+                    self._request_slots.release()
             if finished < started:
                 raise CultureProtocolError("culture transport clock moved backwards")
             if (

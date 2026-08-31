@@ -311,6 +311,15 @@ class RuntimeAnchorCoordinator:
                 )
             return slot
 
+    def load_earned(self, entry: EarnedState) -> LoadedSceneAnchor:
+        """Return the fully checked artifact behind one archive-owned anchor."""
+
+        with self._lock:
+            self._require_ready()
+            self._assert_store_agreement()
+            owned = self._archive.require_owned(entry)
+            return self._checked_entry(owned)
+
     def _require_ready(self) -> None:
         if not self._ready:
             raise AnchorPublicationError(

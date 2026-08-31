@@ -465,6 +465,63 @@ def test_reached_discovery_milestone_is_restart_idempotent_and_foreign_safe(
         assert scheduler.discovery_stall == original
 
 
+def test_reached_discovery_can_rearm_at_original_generation_open_across_restart(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "day-cycle.sqlite"
+    initially_armed = START + timedelta(minutes=10)
+    reached = START + timedelta(hours=1)
+    with DurableDayCycleScheduler(
+        SCHEDULE,
+        jobs([]),
+        Director([]),
+        state_path=state,
+        process_session_id="process-a",
+        clock=lambda: START,
+    ) as scheduler:
+        scheduler.arm_discovery_stall(
+            "first_course",
+            origin=initially_armed,
+        )
+        scheduler.mark_discovery_reached(
+            "first_course",
+            reached_at=reached,
+        )
+
+    restart = START + timedelta(hours=6)
+    with DurableDayCycleScheduler(
+        SCHEDULE,
+        jobs([]),
+        Director([]),
+        state_path=state,
+        process_session_id="process-b",
+        clock=lambda: restart,
+    ) as scheduler:
+        assert scheduler.run_generation_id == "process-a"
+        assert scheduler.run_generation_opened_at == START
+        assert scheduler.discovery_stall.reached_at_utc == reached
+
+        rearmed = scheduler.rearm_discovery_stall("first_course")
+
+        assert rearmed.armed
+        assert rearmed.origin_utc == START
+        assert rearmed.reached_at_utc is None
+        assert rearmed.run_generation_id == "process-a"
+        assert scheduler.rearm_discovery_stall("first_course") == rearmed
+
+    with DurableDayCycleScheduler(
+        SCHEDULE,
+        jobs([]),
+        Director([]),
+        state_path=state,
+        process_session_id="process-c",
+        clock=lambda: restart + timedelta(hours=1),
+    ) as scheduler:
+        assert scheduler.run_generation_id == "process-a"
+        assert scheduler.run_generation_opened_at == START
+        assert scheduler.discovery_stall == rearmed
+
+
 def test_clean_run_generation_allows_fresh_run_to_rearm_discovery(
     tmp_path: Path,
 ) -> None:

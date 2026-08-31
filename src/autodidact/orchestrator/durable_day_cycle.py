@@ -1422,6 +1422,81 @@ class SQLiteDayCycleStateStore(SQLiteStore):
                 generation,
             )
 
+    def rearm_discovery(
+        self,
+        milestone: str,
+        run_generation_id: str,
+    ) -> DiscoveryStallClock:
+        """Re-arm one reached milestone at its active generation's origin.
+
+        Receipt validation belongs to the runtime authority layer.  This
+        operation supplies its fail-closed durable transition: it can only
+        retract the same milestone for the same active run generation, and it
+        always restores the generation's original opening instant rather than
+        granting a fresh stall window after process restart.
+        """
+
+        if (
+            not isinstance(milestone, str)
+            or not milestone
+            or milestone.strip() != milestone
+        ):
+            raise ValueError("milestone must be a non-empty trimmed string")
+        generation = _run_generation_id(run_generation_id)
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM discovery_stall_clock WHERE singleton = 1"
+            ).fetchone()
+            assert row is not None
+            active_generation, generation_state, opened, _closed = (
+                self._decode_run_generation(row)
+            )
+            if generation_state != "active" or active_generation != generation:
+                raise DurableDayCycleError(
+                    "discovery clock does not belong to the active run generation"
+                )
+            assert opened is not None
+            state = self._decode_discovery(row)
+            if state.run_generation_id != generation:
+                raise DurableDayCycleError(
+                    "the discovery milestone belongs to a different run generation"
+                )
+            if state.milestone != milestone:
+                raise DurableDayCycleError(
+                    "a different discovery-stall milestone is stored"
+                )
+            if state.armed:
+                if state.origin_utc != opened:
+                    raise DurableDayCycleIntegrityError(
+                        "armed discovery clock does not start at its run generation"
+                    )
+                return state
+            if state.reached_at_utc is None:
+                raise DurableDayCycleError(
+                    "the requested discovery milestone is neither reached nor armed"
+                )
+            cursor = connection.execute(
+                """
+                UPDATE discovery_stall_clock
+                SET origin_utc = ?, armed = 1, reached_at_utc = NULL
+                WHERE singleton = 1 AND run_generation_id = ?
+                  AND generation_state = 'active' AND milestone = ?
+                  AND armed = 0 AND reached_at_utc IS NOT NULL
+                """,
+                (_utc_text(opened), generation, milestone),
+            )
+            if cursor.rowcount != 1:
+                raise DurableDayCycleIntegrityError(
+                    "discovery re-arm displaced its active reached milestone"
+                )
+            return DiscoveryStallClock(
+                milestone,
+                opened,
+                True,
+                None,
+                generation,
+            )
+
     def discovery(self) -> DiscoveryStallClock:
         with self._read_transaction() as connection:
             row = connection.execute(
@@ -1932,6 +2007,14 @@ class DurableDayCycleScheduler:
         return self._store.mark_discovery_reached(
             milestone,
             selected,
+            self._run_generation_id,
+        )
+
+    def rearm_discovery_stall(self, milestone: str) -> DiscoveryStallClock:
+        """Retract an unauthoritative reach without resetting elapsed time."""
+
+        return self._store.rearm_discovery(
+            milestone,
             self._run_generation_id,
         )
 

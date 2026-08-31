@@ -48,3 +48,7 @@ culture:
   context_size: 32768  # 8192 tokens in each of four llama.cpp slots
   parallel_slots: 4    # Director + two S1 workers + bounded S2 capacity
   s2_max_concurrent_decisions: 1
+  # Live D+2 decoding still misses the Director's >=0.5 Hz wall contract on
+  # this 4090/model pin. Serialize non-Director inference so the independently
+  # admitted Director runs at D+1 while collection and learning stay live.
+  max_non_director_in_flight_requests: 1
