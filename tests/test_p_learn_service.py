@@ -1135,6 +1135,122 @@ def test_verified_success_after_collapse_is_pending_and_runtime_stays_healthy(
                 archive.close()
 
 
+def test_retained_actor_success_cleanup_defers_tail_after_learner_stops(
+    tmp_path: Path,
+) -> None:
+    service, store, config, *_ = build_service(tmp_path / "learner")
+    archive, ledger, *_ = _durable_actor_success(
+        tmp_path / "actor-success",
+        store,
+        latent_dim=config.latent_dim,
+        include_return=False,
+    )
+    state_path = tmp_path / "self-imitation-outbox.sqlite"
+    admission = ActorSuccessAdmissionService(
+        ledger,
+        archive,
+        store,
+        state_path=state_path,
+        publish=lambda batch: _deliver_verified_self_imitation(
+            service,
+            batch,
+            timeout_seconds=30.0,
+        ),
+        poll_interval_seconds=0.01,
+        device="cpu",
+    )
+    runtime = object.__new__(IntegratedRuntime)
+    runtime._cleanup = []
+    close_attempts = 0
+
+    def close_actor_success() -> None:
+        nonlocal close_attempts
+        close_attempts += 1
+        admission.close(timeout_seconds=0.0 if close_attempts == 1 else 5.0)
+
+    # This is the production ownership order.  Reverse cleanup first tries
+    # actor-success, retains it after the deterministic timeout, then stops
+    # P-LEARN so the blocked keyed submission can receive a final disposition.
+    runtime._own("p_learn", lambda: service.stop(timeout=5.0))
+    runtime._own("actor_success", close_actor_success)
+    recovered: ActorSuccessAdmissionService | None = None
+    restarted: ActorSuccessAdmissionService | None = None
+    service.start()
+    admission.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while service.pending_self_imitation != 1 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert service.pending_self_imitation == 1
+
+        first_errors = runtime._stop_owned()
+        assert tuple(name for name, _error in first_errors) == ("actor_success",)
+        assert service.state is PLearnState.STOPPED
+        assert tuple(item.name for item in runtime._cleanup) == ("actor_success",)
+
+        # The learner's unavailable disposition is not fatal to actor-success.
+        # Its FULL/WAL row remains pending and the retained cleanup can join.
+        assert runtime._stop_owned() == ()
+        assert admission.last_fatal_error is None
+        assert runtime._cleanup == []
+
+        retried: list[VerifiedSelfImitationBatch] = []
+        recovered = ActorSuccessAdmissionService(
+            ledger,
+            archive,
+            store,
+            state_path=state_path,
+            publish=retried.append,
+            device="cpu",
+        )
+        before = recovered.snapshot()
+        assert before.pending_admissions == 1
+        assert before.acknowledged_admissions == 0
+
+        result = recovered.scan_once()
+        assert result.derived_shards_created == 0
+        assert result.callback_publications == 1
+        assert result.pending_admissions == 0
+        assert result.acknowledged_admissions == 1
+        assert len(retried) == 1
+        recovered.close()
+        recovered = None
+
+        # Production gives every fresh random-weight learner generation a new
+        # outbox.  Shared immutable ledger/replay authority must therefore
+        # rediscover the same success without recreating its derived shard.
+        restarted_batches: list[VerifiedSelfImitationBatch] = []
+        restarted = ActorSuccessAdmissionService(
+            ledger,
+            archive,
+            store,
+            state_path=tmp_path / "next-session-self-imitation-outbox.sqlite",
+            publish=restarted_batches.append,
+            device="cpu",
+        )
+        restarted_result = restarted.scan_once()
+        assert restarted_result.derived_shards_created == 0
+        assert restarted_result.callback_publications == 1
+        assert restarted_result.pending_admissions == 0
+        assert restarted_result.acknowledged_admissions == 1
+        assert len(restarted_batches) == 1
+        restarted.close()
+        restarted = None
+    finally:
+        if restarted is not None:
+            restarted.close()
+        if recovered is not None:
+            recovered.close()
+        try:
+            admission.close(timeout_seconds=5.0)
+        finally:
+            try:
+                service.stop(timeout=5.0)
+            finally:
+                ledger.close()
+                archive.close()
+
+
 def test_terminal_failure_releases_pending_self_imitation_submitter(
     tmp_path: Path,
 ) -> None:

@@ -188,6 +188,7 @@ from .p_learn import (
     PLearnIntrinsicEvidence,
     PLearnSelfImitationDeferredError,
     PLearnSelfImitationTimeoutError,
+    PLearnSelfImitationUnavailableError,
     PLearnService,
     PLearnState,
 )
@@ -1642,10 +1643,12 @@ def _deliver_verified_self_imitation(
     except (
         PLearnSelfImitationDeferredError,
         PLearnSelfImitationTimeoutError,
+        PLearnSelfImitationUnavailableError,
     ):
         # The FULL/WAL row remains pending.  A collapse halt is an expected
-        # safety disposition, and a keyed timeout has no ambiguous duplicate
-        # side effect when the outbox retries.
+        # safety disposition; shutdown unavailability likewise leaves the
+        # durable tail for the next process generation.  A keyed timeout has
+        # no ambiguous duplicate side effect when the outbox retries.
         return SelfImitationDelivery.DEFERRED
     return SelfImitationDelivery.APPLIED
 
