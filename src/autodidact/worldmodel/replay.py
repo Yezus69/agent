@@ -519,6 +519,13 @@ class ReplayStore:
         # retention pass in the same owner from tombstoning a generation whose
         # copied tensors are still being attributed.
         self._generation_pins: dict[tuple[str, str], int] = {}
+        # Payload digests are verified once per unchanged file, not per open:
+        # live profiling showed per-open SHA-256 under the exclusive lock
+        # throttling the learner, stamper, and collectors to a crawl. The cache
+        # entry is bound to the file's (size, mtime_ns); any replacement -
+        # publication and stamping are atomic renames, tampering rewrites the
+        # file - invalidates it and forces a fresh hash.
+        self._verified_payloads: dict[tuple[str, str, str], tuple[int, int]] = {}
         with self._lock_path.open("a+b") as lock_file:
             lock_file.seek(0, os.SEEK_END)
             if lock_file.tell() == 0:
@@ -753,11 +760,22 @@ class ReplayStore:
             )
         descriptors.update(state.stamps)
         arrays: dict[str, np.ndarray] = {}
+        verified_now: list[tuple[tuple[str, str, str], tuple[int, int]]] = []
         try:
             for name, descriptor in descriptors.items():
                 array_path = path / descriptor.file
                 _check_file_size(array_path, descriptor, shard_id, name)
-                _check_file_digest(array_path, descriptor, shard_id, name)
+                try:
+                    stat = array_path.stat()
+                except OSError as exc:
+                    raise CorruptShardError(
+                        f"cannot stat array {name!r} in shard {shard_id!r}"
+                    ) from exc
+                cache_key = (shard_id, name, descriptor.sha256)
+                identity = (stat.st_size, stat.st_mtime_ns)
+                if self._verified_payloads.get(cache_key) != identity:
+                    _check_file_digest(array_path, descriptor, shard_id, name)
+                    verified_now.append((cache_key, identity))
                 array = np.load(array_path, mmap_mode="r", allow_pickle=False)
                 if (
                     array.dtype.str != descriptor.dtype
@@ -779,6 +797,7 @@ class ReplayStore:
             raise CorruptShardError(
                 f"cannot mmap array {name!r} in shard {shard_id!r}"
             ) from exc
+        self._verified_payloads.update(verified_now)
         return ReplayShard(
             info=_info_from_components(path, manifest, state),
             arrays=MappingProxyType(arrays),

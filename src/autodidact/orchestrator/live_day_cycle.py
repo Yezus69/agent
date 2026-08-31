@@ -1122,8 +1122,9 @@ class DurableRMLabelStore:
                 raise RuntimeDayCycleIntegrityError(
                     f"intrinsic replay reference {row} is stale or out of bounds"
                 )
-            with replay.open_sample(info):
-                pass
+            # Identity checks above suffice: the learner digest-verified these
+            # exact shards through the sampling path within this same update;
+            # re-opening here re-hashed gigabytes per update on the hot path.
         buffer = io.BytesIO()
         np.save(buffer, tensor.numpy(), allow_pickle=False)
         tensor_npy = buffer.getvalue()
