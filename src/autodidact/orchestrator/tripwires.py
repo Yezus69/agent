@@ -213,6 +213,7 @@ class TripwireInputs:
     actor_entropy: float | None = None
     self_imitation_loss_increasing: bool = False
     rl_return_flat: bool = False
+    collapse_evidence_json: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -258,6 +259,37 @@ class TripwireInputs:
         ):
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f"{name} must be a bool")
+        if self.collapse_evidence_json is not None:
+            if (
+                not isinstance(self.collapse_evidence_json, str)
+                or not self.collapse_evidence_json
+                or self.collapse_evidence_json.strip() != self.collapse_evidence_json
+            ):
+                raise ValueError(
+                    "collapse_evidence_json must be canonical nonblank JSON"
+                )
+            try:
+                evidence = json.loads(self.collapse_evidence_json)
+            except (TypeError, ValueError) as error:
+                raise ValueError("collapse_evidence_json is invalid") from error
+            canonical = json.dumps(
+                evidence,
+                allow_nan=False,
+                ensure_ascii=False,
+                separators=(",", ":"),
+                sort_keys=True,
+            )
+            if (
+                not isinstance(evidence, Mapping)
+                or canonical != self.collapse_evidence_json
+            ):
+                raise ValueError("collapse_evidence_json is not canonical")
+        if (
+            self.self_imitation_loss_increasing
+            and self.rl_return_flat
+            and self.collapse_evidence_json is None
+        ):
+            raise ValueError("trend-based collapse requires fixed-reference evidence")
         if (self.discovery_target is None) != (self.discovery_elapsed_seconds is None):
             raise ValueError(
                 "discovery_target and discovery_elapsed_seconds must be supplied together"
@@ -628,7 +660,9 @@ def evaluate_tripwires(
                 f"floor={thresholds.collapse_actor_entropy_floor:.6f}, "
                 "self_imitation_loss_increasing="
                 f"{inputs.self_imitation_loss_increasing}, "
-                f"rl_return_flat={inputs.rl_return_flat}"
+                f"rl_return_flat={inputs.rl_return_flat}, "
+                "fixed_reference_evidence="
+                f"{inputs.collapse_evidence_json or 'unavailable'}"
             ),
             "halt_training",
         )

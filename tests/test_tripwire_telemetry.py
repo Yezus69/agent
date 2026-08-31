@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from autodidact.actor.imitation import (
+    SelfImitationReferenceEvidence,
+    SelfImitationReplaySlice,
+)
 from autodidact.contracts import (
     EpisodeMeta,
     GoalContext,
@@ -21,6 +26,7 @@ from autodidact.memory import Ledger
 from autodidact.orchestrator.durable_day_cycle import DiscoveryStallClock
 from autodidact.orchestrator.p_learn import PLearnMetrics
 from autodidact.orchestrator.tripwire_telemetry import (
+    BufferedLearnerTelemetrySink,
     RollingTripwireTelemetry,
     TripwireTelemetryError,
     TripwireTelemetryPolicy,
@@ -53,6 +59,33 @@ class _Sources:
 
     def latency(self) -> float | None:
         return self.latency_ms
+
+
+def _reference(identity: str = "a" * 64) -> SelfImitationReferenceEvidence:
+    replay_slice = SelfImitationReplaySlice(
+        replay_root="C:/verified-replay",
+        shard_id="shard-1",
+        generation_id="generation-1",
+        manifest_sha256="1" * 64,
+        start=0,
+        stop=4,
+        episode_id="episode-1",
+        goal_id="goal-1",
+        latent_sha256="2" * 64,
+        goal_sha256="3" * 64,
+        action_sha256="4" * 64,
+        return_sha256="5" * 64,
+        goal_identity_sha256="6" * 64,
+    )
+    return SelfImitationReferenceEvidence(
+        reference_id=identity,
+        schema_version=1,
+        replay_slice=replay_slice,
+        selected_indices=(0, 1, 2, 3),
+        latent_sha256="7" * 64,
+        goal_sha256="8" * 64,
+        action_sha256="9" * 64,
+    )
 
 
 def _goal(goal_id: str = "goal-1", *, place: str = "sm64.castle") -> GoalSpec:
@@ -183,6 +216,7 @@ def test_learner_window_derives_reward_spike_and_collapse_without_defaults(
     losses = (1.0, 1.1, 2.0, 2.2)
     returns = (10.0, 10.02, 10.01, 10.02)
     rewards = (1.0, 1.0, 1.0, 6.0)
+    reference = _reference()
     for update, (loss, actor_return, reward) in enumerate(
         zip(losses, returns, rewards),
         start=1,
@@ -193,6 +227,10 @@ def test_learner_window_derives_reward_spike_and_collapse_without_defaults(
             actor_entropy=0.4,
             actor_mean_return=actor_return,
             actor_imitation=loss,
+            actor_self_imitation_reference_loss=loss,
+            actor_reference_return=actor_return,
+            self_imitation_reference=reference,
+            self_imitation_updates=1,
             intrinsic_issued_mean=reward,
         )
         assert telemetry.observe_learner(sources.learner) is True
@@ -206,8 +244,14 @@ def test_learner_window_derives_reward_spike_and_collapse_without_defaults(
     assert snapshot.inputs.act_latency_p99_ms == 37.5
     assert snapshot.inputs.self_imitation_loss_increasing is True
     assert snapshot.inputs.rl_return_flat is True
+    evidence = json.loads(snapshot.inputs.collapse_evidence_json or "")
+    assert evidence["reference"]["reference_id"] == reference.reference_id
+    assert [sample["update_count"] for sample in evidence["samples"]] == [1, 2, 3, 4]
+    assert evidence["statistics"]["imitation_increasing"] is True
+    assert evidence["statistics"]["return_flat"] is True
     assert snapshot.metrics.collapse_trend_ready is True
     assert snapshot.metrics.collapse_pair_samples == 4
+    assert snapshot.metrics.collapse_reference_id == reference.reference_id
 
     for update in (5, 6, 7):
         clock.advance(1.0)
@@ -225,6 +269,158 @@ def test_learner_window_derives_reward_spike_and_collapse_without_defaults(
 
     with pytest.raises(TripwireTelemetryError, match="update_count regressed"):
         telemetry.observe_learner(PLearnMetrics(update_count=6))
+
+    ledger.close()
+    archive.close()
+
+
+def test_training_batch_imitation_values_never_drive_collapse(
+    tmp_path: Path,
+) -> None:
+    started = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    clock = _Clock(started)
+    sources = _Sources(PLearnMetrics(), DiscoveryStallClock(None, None, False, None))
+    policy = TripwireTelemetryPolicy(
+        collapse_window_samples=4,
+        collapse_min_samples=4,
+    )
+    telemetry, ledger, archive = _telemetry(
+        tmp_path,
+        clock,
+        sources,
+        policy=policy,
+    )
+
+    for update, imitation in enumerate((0.0, 0.0, 2.0, 2.2), start=1):
+        clock.advance(1.0)
+        sources.learner = PLearnMetrics(
+            update_count=update,
+            actor_entropy=4.0,
+            actor_mean_return=10.0,
+            actor_imitation=imitation,
+        )
+        telemetry.observe_learner(sources.learner)
+
+    snapshot = telemetry.snapshot()
+    assert snapshot.inputs.self_imitation_loss_increasing is False
+    assert snapshot.inputs.rl_return_flat is False
+    assert snapshot.inputs.collapse_evidence_json is None
+    assert snapshot.metrics.collapse_pair_samples == 0
+    assert snapshot.metrics.collapse_trend_ready is False
+
+    ledger.close()
+    archive.close()
+
+
+def test_collapse_uses_one_reference_and_improving_return_suppresses_halt(
+    tmp_path: Path,
+) -> None:
+    started = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    clock = _Clock(started)
+    sources = _Sources(PLearnMetrics(), DiscoveryStallClock(None, None, False, None))
+    policy = TripwireTelemetryPolicy(
+        collapse_window_samples=4,
+        collapse_min_samples=4,
+    )
+    telemetry, ledger, archive = _telemetry(
+        tmp_path,
+        clock,
+        sources,
+        policy=policy,
+    )
+    first = _reference("a" * 64)
+
+    for update, (loss, actor_return) in enumerate(
+        zip((1.0, 1.1, 2.0, 2.2), (10.0, 10.0, 12.0, 13.0)),
+        start=1,
+    ):
+        clock.advance(1.0)
+        sources.learner = PLearnMetrics(
+            update_count=update,
+            actor_entropy=4.0,
+            actor_self_imitation_reference_loss=loss,
+            actor_reference_return=actor_return,
+            self_imitation_reference=first,
+            self_imitation_updates=1,
+        )
+        telemetry.observe_learner(sources.learner)
+
+    improving = telemetry.snapshot()
+    assert improving.inputs.self_imitation_loss_increasing is True
+    assert improving.inputs.rl_return_flat is False
+
+    second = _reference("b" * 64)
+    for update in (5, 6, 7):
+        clock.advance(1.0)
+        sources.learner = PLearnMetrics(
+            update_count=update,
+            actor_entropy=4.0,
+            actor_self_imitation_reference_loss=3.0,
+            actor_reference_return=13.0,
+            self_imitation_reference=second,
+            self_imitation_updates=2,
+        )
+        telemetry.observe_learner(sources.learner)
+
+    reset = telemetry.snapshot()
+    assert reset.metrics.collapse_reference_id == second.reference_id
+    assert reset.metrics.collapse_pair_samples == policy.collapse_min_samples - 1
+    assert reset.metrics.collapse_trend_ready is False
+    assert reset.inputs.collapse_evidence_json is None
+
+    ledger.close()
+    archive.close()
+
+
+def test_buffered_learner_sink_delivers_every_update_and_fails_on_a_gap(
+    tmp_path: Path,
+) -> None:
+    started = datetime(2030, 1, 1, tzinfo=timezone.utc)
+    clock = _Clock(started)
+    sources = _Sources(PLearnMetrics(), DiscoveryStallClock(None, None, False, None))
+    telemetry, ledger, archive = _telemetry(tmp_path, clock, sources)
+    sink = BufferedLearnerTelemetrySink(capacity=4)
+    reference = _reference()
+
+    with pytest.raises(TripwireTelemetryError, match="evidence gap"):
+        telemetry.observe_learner(
+            PLearnMetrics(update_count=2),
+            observed_at=started,
+        )
+
+    for update in range(1, 5):
+        metrics = PLearnMetrics(
+            update_count=update,
+            actor_entropy=4.0,
+            actor_self_imitation_reference_loss=float(update),
+            actor_reference_return=10.0,
+            self_imitation_reference=reference,
+            self_imitation_updates=1,
+        )
+        sources.learner = metrics
+        sink.publish(metrics, observed_at=started + timedelta(seconds=update))
+    assert sink.pending == 4
+
+    sink.bind(telemetry)
+    assert sink.pending == 0
+    snapshot = telemetry.snapshot(now=started + timedelta(seconds=5))
+    assert snapshot.metrics.learner_history_samples == 4
+    assert snapshot.metrics.collapse_pair_samples == 4
+
+    with pytest.raises(TripwireTelemetryError, match="evidence gap"):
+        sink.publish(
+            PLearnMetrics(update_count=6),
+            observed_at=started + timedelta(seconds=6),
+        )
+
+    unbound = BufferedLearnerTelemetrySink(capacity=1)
+    unbound.publish(PLearnMetrics(update_count=1), observed_at=started)
+    with pytest.raises(TripwireTelemetryError, match="capacity was exhausted"):
+        unbound.publish(
+            PLearnMetrics(update_count=2),
+            observed_at=started + timedelta(seconds=1),
+        )
+    assert unbound.pending == 1
 
     ledger.close()
     archive.close()

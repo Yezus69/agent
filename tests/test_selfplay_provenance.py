@@ -19,8 +19,10 @@ from autodidact.actor import (
     SELF_IMITATION_RETURN_ARRAY,
     GoalConditionedActor,
     VerifiedSelfImitationBatch,
+    copy_verified_self_imitation_reference,
     self_imitation_goal_identity,
     self_imitation_loss,
+    self_imitation_reference_loss,
 )
 from autodidact.contracts import (
     Action,
@@ -365,6 +367,27 @@ def test_verified_handoff_is_sealed_and_matches_its_durable_record_chain(
         retained = replay.get_info(shard.shard_id)
         assert retained.retention.has_verdict
         assert retained.training.verified
+        first_reference = copy_verified_self_imitation_reference(batch, max_steps=2)
+        second_reference = copy_verified_self_imitation_reference(batch, max_steps=2)
+        assert first_reference.evidence == second_reference.evidence
+        assert first_reference.evidence.selected_indices == (0, 2)
+        assert first_reference.evidence.replay_slice == batch.replay_slice
+        assert len(first_reference.evidence.reference_id) == 64
+        assert len(first_reference.evidence.latent_sha256) == 64
+        assert len(first_reference.evidence.goal_sha256) == 64
+        assert len(first_reference.evidence.action_sha256) == 64
+        assert torch.equal(first_reference.latents, second_reference.latents)
+        assert torch.equal(first_reference.goals, second_reference.goals)
+        assert torch.equal(first_reference.actions, second_reference.actions)
+        assert first_reference.latents.data_ptr() != batch.latents.data_ptr()
+        reference_loss = self_imitation_reference_loss(
+            actor,
+            first_reference.latents,
+            first_reference.goals,
+            first_reference.actions,
+        )
+        assert torch.isfinite(reference_loss)
+        assert reference_loss.item() >= 0.0
         weighted, weight = self_imitation_loss(
             actor,
             batch,

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import hashlib
+import json
 import math
 from threading import RLock
 from typing import TYPE_CHECKING
@@ -87,6 +88,40 @@ class SelfImitationReplaySlice:
     action_sha256: str
     return_sha256: str
     goal_identity_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class SelfImitationReferenceEvidence:
+    """Exact immutable identity of the fixed actor-collapse probe."""
+
+    reference_id: str
+    schema_version: int
+    replay_slice: SelfImitationReplaySlice
+    selected_indices: tuple[int, ...]
+    latent_sha256: str
+    goal_sha256: str
+    action_sha256: str
+
+    def as_json(self) -> Mapping[str, object]:
+        return {
+            "action_sha256": self.action_sha256,
+            "goal_sha256": self.goal_sha256,
+            "latent_sha256": self.latent_sha256,
+            "reference_id": self.reference_id,
+            "replay_slice": asdict(self.replay_slice),
+            "schema_version": self.schema_version,
+            "selected_indices": list(self.selected_indices),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class SelfImitationReferenceCohort:
+    """Private fixed tensors plus their durable replay provenance."""
+
+    latents: Tensor = field(repr=False, compare=False)
+    goals: Tensor = field(repr=False, compare=False)
+    actions: Tensor = field(repr=False, compare=False)
+    evidence: SelfImitationReferenceEvidence
 
 
 @dataclass(frozen=True, slots=True)
@@ -292,6 +327,28 @@ def _validate_tensors(
     actions: Tensor,
     si_returns: Tensor,
 ) -> None:
+    _validate_action_tensors(latents, goals, actions)
+    if not isinstance(si_returns, Tensor) or si_returns.ndim != 1:
+        raise ValueError("si_returns must have shape [N]")
+    if si_returns.shape[0] != latents.shape[0]:
+        raise ValueError("self-imitation tensors need one equal, non-empty batch")
+    if not torch.is_floating_point(si_returns):
+        raise TypeError("self-imitation tensors must be floating point")
+    if si_returns.dtype != torch.float32:
+        raise TypeError("self-imitation tensors must be float32")
+    if si_returns.device != latents.device:
+        raise ValueError("self-imitation tensors must share one device")
+    if not bool(torch.isfinite(si_returns).all().item()):
+        raise ValueError("self-imitation tensors must contain only finite values")
+    if bool(torch.any(si_returns <= 0.0).item()):
+        raise ValueError("si_returns must be strictly positive")
+
+
+def _validate_action_tensors(
+    latents: Tensor,
+    goals: Tensor,
+    actions: Tensor,
+) -> None:
     if not isinstance(latents, Tensor) or latents.ndim != 2:
         raise ValueError("latents must have shape [N, latent_dim]")
     if (
@@ -306,29 +363,16 @@ def _validate_tensors(
         or actions.shape[-1] != PAD_ACTION_DIM
     ):
         raise ValueError(f"actions must have shape [N, {PAD_ACTION_DIM}]")
-    if not isinstance(si_returns, Tensor) or si_returns.ndim != 1:
-        raise ValueError("si_returns must have shape [N]")
-    if not (
-        latents.shape[0]
-        == goals.shape[0]
-        == actions.shape[0]
-        == si_returns.shape[0]
-        > 0
-    ):
+    if not (latents.shape[0] == goals.shape[0] == actions.shape[0] > 0):
         raise ValueError("self-imitation tensors need one equal, non-empty batch")
-    if not all(
-        torch.is_floating_point(item) for item in (latents, goals, actions, si_returns)
-    ):
+    if not all(torch.is_floating_point(item) for item in (latents, goals, actions)):
         raise TypeError("self-imitation tensors must be floating point")
-    if any(
-        item.dtype != torch.float32 for item in (latents, goals, actions, si_returns)
-    ):
+    if any(item.dtype != torch.float32 for item in (latents, goals, actions)):
         raise TypeError("self-imitation tensors must be float32")
-    if any(item.device != latents.device for item in (goals, actions, si_returns)):
+    if any(item.device != latents.device for item in (goals, actions)):
         raise ValueError("self-imitation tensors must share one device")
     if not all(
-        bool(torch.isfinite(item).all().item())
-        for item in (latents, goals, actions, si_returns)
+        bool(torch.isfinite(item).all().item()) for item in (latents, goals, actions)
     ):
         raise ValueError("self-imitation tensors must contain only finite values")
     if bool(torch.any(actions[..., :STICK_DIM].abs() > 1.0).item()):
@@ -336,8 +380,6 @@ def _validate_tensors(
     buttons = actions[..., STICK_DIM:]
     if not bool(((buttons == 0.0) | (buttons == 1.0)).all().item()):
         raise ValueError("self-imitation button targets must be binary")
-    if bool(torch.any(si_returns <= 0.0).item()):
-        raise ValueError("si_returns must be strictly positive")
 
 
 _BATCH_ISSUANCE_LOCK = RLock()
@@ -426,6 +468,91 @@ def _copy_issued_training_tensors(
     return copies
 
 
+def copy_verified_self_imitation_reference(
+    batch: VerifiedSelfImitationBatch,
+    *,
+    max_steps: int = 256,
+) -> SelfImitationReferenceCohort:
+    """Privately copy a bounded, deterministic monitor cohort from verified replay.
+
+    The returned tensors carry no training authority.  They exist so a caller
+    can compare one actor against the *same* success states over time instead
+    of treating losses from unrelated episodes as a longitudinal trend.
+    """
+
+    if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps <= 0:
+        raise ValueError("max_steps must be a positive integer")
+    latents, goals, actions, _returns = _copy_issued_training_tensors(batch)
+    step_count = latents.shape[0]
+    selected_indices = tuple(range(step_count))
+    if step_count > max_steps:
+        if max_steps == 1:
+            indexes = torch.zeros(1, dtype=torch.long, device=latents.device)
+        else:
+            indexes = (
+                torch.arange(max_steps, dtype=torch.long, device=latents.device)
+                * (step_count - 1)
+                // (max_steps - 1)
+            )
+        selected_indices = tuple(int(index) for index in indexes.cpu().tolist())
+        latents = latents.index_select(0, indexes)
+        goals = goals.index_select(0, indexes)
+        actions = actions.index_select(0, indexes)
+    evidence_payload = {
+        "action_sha256": _tensor_sha256(actions),
+        "goal_sha256": _tensor_sha256(goals),
+        "latent_sha256": _tensor_sha256(latents),
+        "replay_slice": asdict(batch.replay_slice),
+        "schema_version": 1,
+        "selected_indices": list(selected_indices),
+    }
+    reference_id = hashlib.sha256(
+        json.dumps(
+            evidence_payload,
+            allow_nan=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+    ).hexdigest()
+    evidence = SelfImitationReferenceEvidence(
+        reference_id=reference_id,
+        schema_version=1,
+        replay_slice=batch.replay_slice,
+        selected_indices=selected_indices,
+        latent_sha256=str(evidence_payload["latent_sha256"]),
+        goal_sha256=str(evidence_payload["goal_sha256"]),
+        action_sha256=str(evidence_payload["action_sha256"]),
+    )
+    return SelfImitationReferenceCohort(latents, goals, actions, evidence)
+
+
+def self_imitation_reference_loss(
+    actor: GoalConditionedActor,
+    latents: Tensor,
+    goals: Tensor,
+    actions: Tensor,
+) -> Tensor:
+    """Return unweighted action regression for a fixed diagnostic cohort."""
+
+    if not isinstance(actor, GoalConditionedActor):
+        raise TypeError("actor must be a GoalConditionedActor")
+    _validate_action_tensors(latents, goals, actions)
+    if latents.shape[-1] != actor.latent_dim:
+        raise ValueError("self-imitation latent width does not match the actor")
+    if goals.shape[-1] != actor.goal_dim:
+        raise ValueError("self-imitation goal width does not match the actor")
+    distribution = actor(latents, goals)
+    stick_target = actions[..., :STICK_DIM].clamp(-1.0, 1.0)
+    button_target = actions[..., STICK_DIM:]
+    return F.mse_loss(
+        torch.tanh(distribution.stick_mean),
+        stick_target,
+    ) + F.binary_cross_entropy_with_logits(
+        distribution.button_logits,
+        button_target,
+    )
+
+
 def self_imitation_loss(
     actor: GoalConditionedActor,
     batch: VerifiedSelfImitationBatch,
@@ -443,18 +570,7 @@ def self_imitation_loss(
     if goals.shape[-1] != actor.goal_dim:
         raise ValueError("self-imitation goal width does not match the actor")
 
-    distribution = actor(latents, goals)
-    stick_target = actions[..., :STICK_DIM].clamp(-1.0, 1.0)
-    button_target = actions[..., STICK_DIM:]
-    if not bool(((button_target == 0.0) | (button_target == 1.0)).all().item()):
-        raise ValueError("self-imitation button targets must be binary")
-    regression = F.mse_loss(
-        torch.tanh(distribution.stick_mean),
-        stick_target,
-    ) + F.binary_cross_entropy_with_logits(
-        distribution.button_logits,
-        button_target,
-    )
+    regression = self_imitation_reference_loss(actor, latents, goals, actions)
     weight = self_imitation_weight(
         initial_weight,
         rl_return,
@@ -609,9 +725,13 @@ __all__ = [
     "SELF_IMITATION_GOAL_ARRAY",
     "SELF_IMITATION_LATENT_ARRAY",
     "SELF_IMITATION_RETURN_ARRAY",
+    "SelfImitationReferenceCohort",
+    "SelfImitationReferenceEvidence",
     "SelfImitationReplaySlice",
     "VerifiedSelfImitationBatch",
+    "copy_verified_self_imitation_reference",
     "self_imitation_goal_identity",
     "self_imitation_loss",
+    "self_imitation_reference_loss",
     "self_imitation_weight",
 ]

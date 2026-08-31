@@ -1700,7 +1700,26 @@ class DurableDayCycleScheduler:
             self._last_observed_utc = current
         return current
 
+    def _callback_finished_at(
+        self,
+        current: datetime,
+        *,
+        refresh_clock: bool,
+    ) -> datetime:
+        if refresh_clock:
+            return self._now(None)
+        return current
+
     def tick(self, now: datetime | None = None) -> DayCycleResult:
+        """Run one due cycle.
+
+        Live callers omit ``now`` so every external callback boundary is
+        committed against a fresh wall-clock sample.  An explicit ``now`` is
+        authoritative for the whole tick, retaining deterministic replay and
+        test control without consulting a second time source.
+        """
+
+        refresh_clock = now is None
         current = self._now(now)
         with self._lock:
             if self._tick_in_progress:
@@ -1717,7 +1736,11 @@ class DurableDayCycleScheduler:
                         False,
                         cancelled=self.cancellation.cancelled,
                     )
-                return self._retry_resume(pending_resume, current)
+                return self._retry_resume(
+                    pending_resume,
+                    current,
+                    refresh_clock=refresh_clock,
+                )
 
             if self.cancellation.cancelled:
                 return DayCycleResult(False, False, cancelled=True)
@@ -1739,10 +1762,19 @@ class DurableDayCycleScheduler:
                     hourly,
                     current,
                     failures,
+                    refresh_clock=refresh_clock,
                 )
             if nightly is not None and not self.cancellation.cancelled:
                 nightly_attempted = True
-                cancelled = self._run_nightly(nightly, current, failures) or cancelled
+                cancelled = (
+                    self._run_nightly(
+                        nightly,
+                        current,
+                        failures,
+                        refresh_clock=refresh_clock,
+                    )
+                    or cancelled
+                )
             elif nightly is not None and self.cancellation.cancelled:
                 cancelled = True
             result = DayCycleResult(
@@ -1780,6 +1812,8 @@ class DurableDayCycleScheduler:
         cycle: _Cycle,
         current: datetime,
         failures: list[tuple[str, BaseException]],
+        *,
+        refresh_clock: bool,
     ) -> tuple[bool, bool]:
         callbacks = dict(
             zip(
@@ -1803,6 +1837,10 @@ class DurableDayCycleScheduler:
             try:
                 self._callback(claimed, callbacks[claimed.name])
             except Exception as error:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 self._store.fail_job(
                     claimed,
                     current,
@@ -1811,6 +1849,10 @@ class DurableDayCycleScheduler:
                 )
                 failures.append((claimed.name, error))
             except BaseException as error:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 self._store.fail_job(
                     claimed,
                     current,
@@ -1820,6 +1862,10 @@ class DurableDayCycleScheduler:
                 self._store.finish_hourly_cycle(cycle, current)
                 raise
             else:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 self._store.complete_job(claimed, current)
         self._store.finish_hourly_cycle(cycle, current)
         return attempted, cancelled
@@ -1835,6 +1881,8 @@ class DurableDayCycleScheduler:
         cycle: _Cycle,
         current: datetime,
         failures: list[tuple[str, BaseException]],
+        *,
+        refresh_clock: bool,
     ) -> bool:
         callbacks = dict(
             zip(
@@ -1856,14 +1904,26 @@ class DurableDayCycleScheduler:
             try:
                 self.director.pause()
             except Exception as error:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 pause_failed = True
                 failures.append(("pause_director", error))
                 self._store.mark_paused(cycle, error)
             except BaseException as error:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 pause_failed = True
                 interrupt = error
                 self._store.mark_paused(cycle, error)
             else:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 self._store.mark_paused(cycle)
 
             while not pause_failed and interrupt is None:
@@ -1882,6 +1942,10 @@ class DurableDayCycleScheduler:
                 try:
                     self._callback(claimed, callbacks[claimed.name])
                 except Exception as error:
+                    current = self._callback_finished_at(
+                        current,
+                        refresh_clock=refresh_clock,
+                    )
                     self._store.fail_job(
                         claimed,
                         current,
@@ -1891,6 +1955,10 @@ class DurableDayCycleScheduler:
                     failures.append((claimed.name, error))
                     break
                 except BaseException as error:
+                    current = self._callback_finished_at(
+                        current,
+                        refresh_clock=refresh_clock,
+                    )
                     self._store.fail_job(
                         claimed,
                         current,
@@ -1900,12 +1968,20 @@ class DurableDayCycleScheduler:
                     interrupt = error
                     break
                 else:
+                    current = self._callback_finished_at(
+                        current,
+                        refresh_clock=refresh_clock,
+                    )
                     self._store.complete_job(claimed, current)
         finally:
             try:
                 self._store.claim_resume(cycle, current)
                 self.director.resume()
             except Exception as error:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 self._store.fail_resume(
                     cycle,
                     current,
@@ -1914,6 +1990,10 @@ class DurableDayCycleScheduler:
                 )
                 failures.append(("resume_director", error))
             except BaseException as error:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 self._store.fail_resume(
                     cycle,
                     current,
@@ -1923,17 +2003,31 @@ class DurableDayCycleScheduler:
                 if interrupt is None:
                     interrupt = error
             else:
+                current = self._callback_finished_at(
+                    current,
+                    refresh_clock=refresh_clock,
+                )
                 self._store.finish_resume(cycle, current, self._retry_seconds)
         if interrupt is not None:
             raise interrupt
         return cancelled
 
-    def _retry_resume(self, cycle: _Cycle, current: datetime) -> DayCycleResult:
+    def _retry_resume(
+        self,
+        cycle: _Cycle,
+        current: datetime,
+        *,
+        refresh_clock: bool,
+    ) -> DayCycleResult:
         failures: list[tuple[str, BaseException]] = []
         try:
             self._store.claim_resume(cycle, current)
             self.director.resume()
         except Exception as error:
+            current = self._callback_finished_at(
+                current,
+                refresh_clock=refresh_clock,
+            )
             self._store.fail_resume(
                 cycle,
                 current,
@@ -1942,6 +2036,10 @@ class DurableDayCycleScheduler:
             )
             failures.append(("resume_director", error))
         except BaseException as error:
+            current = self._callback_finished_at(
+                current,
+                refresh_clock=refresh_clock,
+            )
             self._store.fail_resume(
                 cycle,
                 current,
@@ -1950,6 +2048,10 @@ class DurableDayCycleScheduler:
             )
             raise
         else:
+            current = self._callback_finished_at(
+                current,
+                refresh_clock=refresh_clock,
+            )
             self._store.finish_resume(cycle, current, self._retry_seconds)
         result = DayCycleResult(
             False,

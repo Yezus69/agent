@@ -45,6 +45,7 @@ def jobs(
     events: list[str],
     *,
     hourly_skill: Callable[[], None] | None = None,
+    evaluation: Callable[[], None] | None = None,
 ) -> DayCycleJobs:
     def named(name: str, callback: Callable[[], None] | None = None):
         def run() -> None:
@@ -60,7 +61,7 @@ def jobs(
         run_auditor=named("auditor"),
         refresh_rm_labels=named("refresh"),
         update_curriculum=named("curriculum"),
-        run_evaluation=named("evaluation"),
+        run_evaluation=named("evaluation", evaluation),
         render_dashboard=named("dashboard"),
     )
 
@@ -261,6 +262,117 @@ def test_failed_resume_is_a_restart_safe_global_safety_latch(tmp_path: Path) -> 
         assert recovered.nightly_attempted
         # The committed nightly jobs do not replay; only the safety resume does.
         assert events == before + ["resume"]
+
+
+def test_slow_nightly_failure_schedules_retry_from_callback_finish(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "day-cycle.sqlite"
+    events: list[str] = []
+    wall = [START]
+
+    def fail_slow_evaluation() -> None:
+        wall[0] += timedelta(seconds=120)
+        raise RuntimeError("evaluation transport timed out")
+
+    def resume_slowly() -> None:
+        wall[0] += timedelta(seconds=15)
+
+    with DurableDayCycleScheduler(
+        SCHEDULE,
+        jobs(events, evaluation=fail_slow_evaluation),
+        Director(events, resume=resume_slowly),
+        state_path=state,
+        nightly_local_time="01:00",
+        clock=lambda: wall[0],
+    ) as scheduler:
+        wall[0] = DUE
+        with pytest.raises(DayCycleError, match="run_evaluation"):
+            scheduler.tick()
+
+        with sqlite3.connect(state) as connection:
+            job_retry = connection.execute(
+                "SELECT retry_at_utc FROM day_cycle_jobs "
+                "WHERE cadence = 'nightly' AND job_name = 'run_evaluation'"
+            ).fetchone()
+            cycle = connection.execute(
+                "SELECT phase, retry_at_utc FROM day_cycle_cycles "
+                "WHERE cadence = 'nightly'"
+            ).fetchone()
+        assert job_retry == (
+            (DUE + timedelta(seconds=180)).isoformat(timespec="microseconds"),
+        )
+        assert cycle == (
+            "waiting",
+            (DUE + timedelta(seconds=195)).isoformat(timespec="microseconds"),
+        )
+
+
+def test_slow_nightly_resume_finishes_cycle_at_fresh_wall_time(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "day-cycle.sqlite"
+    events: list[str] = []
+    wall = [START]
+
+    def evaluate_slowly() -> None:
+        wall[0] += timedelta(seconds=120)
+
+    def resume_slowly() -> None:
+        wall[0] += timedelta(seconds=15)
+
+    with DurableDayCycleScheduler(
+        SCHEDULE,
+        jobs(events, evaluation=evaluate_slowly),
+        Director(events, resume=resume_slowly),
+        state_path=state,
+        nightly_local_time="01:00",
+        clock=lambda: wall[0],
+    ) as scheduler:
+        wall[0] = DUE
+        result = scheduler.tick()
+        assert result.nightly_attempted
+
+        with sqlite3.connect(state) as connection:
+            completed = connection.execute(
+                "SELECT completed_at_utc FROM day_cycle_cycles "
+                "WHERE cadence = 'nightly'"
+            ).fetchone()
+        assert completed == (
+            (DUE + timedelta(seconds=135)).isoformat(timespec="microseconds"),
+        )
+
+
+def test_explicit_tick_time_is_authoritative_across_slow_callbacks(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "day-cycle.sqlite"
+    events: list[str] = []
+    wall = [START]
+
+    def evaluate_slowly() -> None:
+        wall[0] += timedelta(seconds=120)
+
+    def resume_slowly() -> None:
+        wall[0] += timedelta(seconds=15)
+
+    with DurableDayCycleScheduler(
+        SCHEDULE,
+        jobs(events, evaluation=evaluate_slowly),
+        Director(events, resume=resume_slowly),
+        state_path=state,
+        nightly_local_time="01:00",
+        clock=lambda: wall[0],
+    ) as scheduler:
+        result = scheduler.tick(DUE)
+        assert result.nightly_attempted
+
+        with sqlite3.connect(state) as connection:
+            completed = connection.execute(
+                "SELECT completed_at_utc FROM day_cycle_cycles "
+                "WHERE cadence = 'nightly'"
+            ).fetchone()
+        assert completed == (DUE.isoformat(timespec="microseconds"),)
 
 
 def test_restart_from_ambiguous_pause_resumes_before_any_scheduled_job(

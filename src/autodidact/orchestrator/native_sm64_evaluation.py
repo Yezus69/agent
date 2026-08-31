@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 import copy
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -270,6 +270,35 @@ class NativeSm64EvaluationBounds:
             expected_initial_stars=expected_initial_stars,
             target_stars=target_stars,
             minimum_successful_seeds=minimum_successes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NativeSm64EvaluationSuiteCompatibility:
+    """One explicitly reconstructed compatible predecessor suite.
+
+    Suite migration is intentionally narrower than arbitrary digest drift.  A
+    caller may name only the predecessor goal authorities and per-seed wall
+    bound; every other suite field, including the exact ordered seed set, is
+    inherited from the replacement suite and must reproduce the pinned digest.
+    """
+
+    authority_id: str
+    superseded_goal_authority_ids: tuple[str, ...]
+    superseded_max_wall_seconds: float
+
+    def __post_init__(self) -> None:
+        _nonblank(self.authority_id, "authority_id")
+        if (
+            not isinstance(self.superseded_goal_authority_ids, tuple)
+            or not self.superseded_goal_authority_ids
+        ):
+            raise ValueError("superseded_goal_authority_ids must be a nonempty tuple")
+        for value in self.superseded_goal_authority_ids:
+            _nonblank(value, "superseded_goal_authority_id")
+        _positive_finite(
+            self.superseded_max_wall_seconds,
+            "superseded_max_wall_seconds",
         )
 
 
@@ -2073,6 +2102,78 @@ class LedgerCriticalAlarmCounter:
         )
 
 
+def _native_evaluation_id_for(
+    *,
+    invocation_key: str,
+    policy_id: str,
+    seed: int,
+    suite_sha256: str,
+) -> str:
+    payload = {
+        "invocation": _nonblank(invocation_key, "invocation_key"),
+        "policy_id": _nonblank(policy_id, "policy_id"),
+        "seed": seed,
+        "suite_sha256": _lower_sha256(suite_sha256, "suite_sha256"),
+        "version": 2,
+    }
+    return f"sm64-native-eval-{_sha256(_canonical_bytes(payload))}"
+
+
+def _verified_native_suite_seeds(
+    payload: object,
+    *,
+    suite_sha256: str,
+) -> tuple[int, ...]:
+    """Recover the exact seed set from content matching a pinned suite digest."""
+
+    try:
+        encoded = _canonical_bytes(payload)
+    except (TypeError, ValueError) as error:
+        raise RuntimeDayCycleIntegrityError(
+            "native evaluation predecessor suite payload is not canonical"
+        ) from error
+    if not isinstance(payload, dict) or _sha256(encoded) != _lower_sha256(
+        suite_sha256,
+        "suite_sha256",
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "native evaluation predecessor suite payload does not match its digest"
+        )
+    bounds = payload.get("bounds")
+    raw_seeds = None if not isinstance(bounds, dict) else bounds.get("seeds")
+    if not isinstance(raw_seeds, (list, tuple)) or not raw_seeds:
+        raise RuntimeDayCycleIntegrityError(
+            "native evaluation predecessor suite has no exact seed set"
+        )
+    seeds = tuple(raw_seeds)
+    if any(
+        isinstance(seed, bool)
+        or not isinstance(seed, int)
+        or not 0 <= seed <= (2**63 - 1)
+        for seed in seeds
+    ) or len(seeds) != len(set(seeds)):
+        raise RuntimeDayCycleIntegrityError(
+            "native evaluation predecessor suite seed set is invalid"
+        )
+    return seeds
+
+
+@dataclass(frozen=True, slots=True)
+class NativeEvaluationSuiteMigration:
+    """One verified append-only zero-result suite-identity transition."""
+
+    sequence: int
+    manifest_sha256: str
+    predecessor_manifest_sha256: str
+    superseded_suite_sha256: str
+    replacement_suite_sha256: str
+    evaluation_absence_claim_id: str
+    evaluation_absence_claim_sha256: str
+    compatibility_authority_id: str
+    superseded_seeds: tuple[int, ...]
+    superseded_evaluation_ids: tuple[str, ...]
+
+
 @dataclass(frozen=True, slots=True)
 class NativeEvaluationRunBinding:
     """Verified immutable identity for one nightly evaluation invocation."""
@@ -2087,6 +2188,7 @@ class NativeEvaluationRunBinding:
     evaluation_absence_claim_id: str | None
     evaluation_absence_claim_sha256: str | None
     legacy_evaluation_ids: tuple[str, ...]
+    suite_migrations: tuple[NativeEvaluationSuiteMigration, ...]
 
 
 class NativeEvaluationRunStore:
@@ -2106,6 +2208,16 @@ class NativeEvaluationRunStore:
             FOREIGN KEY(invocation_key)
                 REFERENCES native_evaluation_runs(invocation_key)
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS native_evaluation_suite_migrations (
+            invocation_key TEXT NOT NULL,
+            sequence INTEGER NOT NULL CHECK(sequence > 0),
+            migration_json TEXT NOT NULL,
+            migration_sha256 TEXT NOT NULL,
+            PRIMARY KEY(invocation_key, sequence),
+            UNIQUE(migration_sha256),
+            FOREIGN KEY(invocation_key)
+                REFERENCES native_evaluation_runs(invocation_key)
+        ) STRICT;
         CREATE TRIGGER IF NOT EXISTS native_evaluation_runs_no_update
             BEFORE UPDATE ON native_evaluation_runs
             BEGIN SELECT RAISE(ABORT, 'native evaluation runs are immutable'); END;
@@ -2118,6 +2230,12 @@ class NativeEvaluationRunStore:
         CREATE TRIGGER IF NOT EXISTS native_evaluation_run_repairs_no_delete
             BEFORE DELETE ON native_evaluation_run_repairs
             BEGIN SELECT RAISE(ABORT, 'native evaluation repairs are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS native_evaluation_suite_migrations_no_update
+            BEFORE UPDATE ON native_evaluation_suite_migrations
+            BEGIN SELECT RAISE(ABORT, 'native evaluation suite migrations are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS native_evaluation_suite_migrations_no_delete
+            BEFORE DELETE ON native_evaluation_suite_migrations
+            BEGIN SELECT RAISE(ABORT, 'native evaluation suite migrations are immutable'); END;
         COMMIT;
     """
 
@@ -2297,10 +2415,19 @@ class NativeEvaluationRunStore:
                 """,
                 (invocation.idempotency_key,),
             ).fetchone()
+            migration_rows = connection.execute(
+                """
+                SELECT sequence, migration_json, migration_sha256
+                FROM native_evaluation_suite_migrations
+                WHERE invocation_key = ?
+                ORDER BY sequence
+                """,
+                (invocation.idempotency_key,),
+            ).fetchall()
         if row is None:
-            if repair_row is not None:
+            if repair_row is not None or migration_rows:
                 raise RuntimeDayCycleIntegrityError(
-                    "native evaluation repair has no immutable parent manifest"
+                    "native evaluation recovery link has no immutable parent manifest"
                 )
             return None
         encoded, digest = row
@@ -2416,13 +2543,15 @@ class NativeEvaluationRunStore:
             evaluation_absence_claim_id=None,
             evaluation_absence_claim_sha256=None,
             legacy_evaluation_ids=(),
+            suite_migrations=(),
         )
         if repair_row is None:
-            if selected_suite is not None and manifest_suite != selected_suite:
-                raise RuntimeDayCycleIntegrityError(
-                    "native evaluation run manifest names foreign content"
-                )
-            return base_binding
+            return self._apply_suite_migrations(
+                invocation,
+                binding=base_binding,
+                rows=migration_rows,
+                selected_suite=selected_suite,
+            )
         if snapshot_sha256 is None or observation_snapshot_sha256 is not None:
             raise RuntimeDayCycleIntegrityError(
                 "native evaluation repair does not name a legacy v2 manifest"
@@ -2520,11 +2649,7 @@ class NativeEvaluationRunStore:
             raise RuntimeDayCycleIntegrityError(
                 "native evaluation repair legacy identities are noncanonical"
             )
-        if selected_suite is not None and replacement_suite != selected_suite:
-            raise RuntimeDayCycleIntegrityError(
-                "native evaluation repaired manifest names foreign content"
-            )
-        return NativeEvaluationRunBinding(
+        repaired_binding = NativeEvaluationRunBinding(
             manifest_sha256=repair_digest,
             original_manifest_sha256=digest,
             config_hash=manifest_config,
@@ -2535,7 +2660,330 @@ class NativeEvaluationRunStore:
             evaluation_absence_claim_id=absence_claim_id,
             evaluation_absence_claim_sha256=absence_claim_sha256,
             legacy_evaluation_ids=legacy_evaluation_ids,
+            suite_migrations=(),
         )
+        return self._apply_suite_migrations(
+            invocation,
+            binding=repaired_binding,
+            rows=migration_rows,
+            selected_suite=selected_suite,
+        )
+
+    def _apply_suite_migrations(
+        self,
+        invocation: DayCycleInvocation,
+        *,
+        binding: NativeEvaluationRunBinding,
+        rows: Sequence[tuple[object, object, object]],
+        selected_suite: str | None,
+    ) -> NativeEvaluationRunBinding:
+        current = binding
+        if rows and (
+            current.snapshot_sha256 is None
+            or current.observation_snapshot_sha256 is None
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation suite migration lacks durable suite artifacts"
+            )
+        migrations: list[NativeEvaluationSuiteMigration] = []
+        migration_keys = {
+            "base_manifest_sha256",
+            "callback",
+            "cadence",
+            "compatibility_authority_id",
+            "config_hash",
+            "evaluation_absence_claim_id",
+            "evaluation_absence_claim_sha256",
+            "invocation_key",
+            "policy_id",
+            "policy_snapshot_sha256",
+            "observation_snapshot_sha256",
+            "predecessor_manifest_sha256",
+            "reason",
+            "replacement_suite_sha256",
+            "sequence",
+            "superseded_evaluation_ids",
+            "superseded_suite_payload",
+            "superseded_suite_sha256",
+            "version",
+        }
+        for expected_sequence, row in enumerate(rows, start=1):
+            sequence, encoded, digest = row
+            if sequence != expected_sequence:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration sequence is noncanonical"
+                )
+            if (
+                not isinstance(encoded, str)
+                or not isinstance(digest, str)
+                or _sha256(encoded.encode("utf-8")) != digest
+            ):
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration failed its durable digest"
+                )
+            try:
+                migration = json.loads(encoded)
+            except json.JSONDecodeError as error:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration is not valid JSON"
+                ) from error
+            if (
+                not isinstance(migration, dict)
+                or set(migration) != migration_keys
+                or _canonical_bytes(migration).decode("utf-8") != encoded
+                or migration.get("version") != 2
+                or migration.get("sequence") != expected_sequence
+                or migration.get("base_manifest_sha256")
+                != current.original_manifest_sha256
+                or migration.get("predecessor_manifest_sha256")
+                != current.manifest_sha256
+                or migration.get("callback") != invocation.callback
+                or migration.get("cadence") != invocation.cadence
+                or migration.get("config_hash") != current.config_hash
+                or migration.get("invocation_key") != invocation.idempotency_key
+                or migration.get("policy_id") != current.policy_id
+                or migration.get("policy_snapshot_sha256") != current.snapshot_sha256
+                or migration.get("observation_snapshot_sha256")
+                != current.observation_snapshot_sha256
+                or migration.get("reason") != "zero-result-native-suite-migration"
+                or migration.get("superseded_suite_sha256") != current.suite_sha256
+            ):
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration names foreign content"
+                )
+            try:
+                replacement_suite = _lower_sha256(
+                    migration.get("replacement_suite_sha256"),
+                    "replacement_suite_sha256",
+                )
+                absence_claim_id = _nonblank(
+                    migration.get("evaluation_absence_claim_id"),
+                    "evaluation_absence_claim_id",
+                )
+                absence_claim_sha256 = _lower_sha256(
+                    migration.get("evaluation_absence_claim_sha256"),
+                    "evaluation_absence_claim_sha256",
+                )
+                compatibility_authority_id = _nonblank(
+                    migration.get("compatibility_authority_id"),
+                    "compatibility_authority_id",
+                )
+            except (TypeError, ValueError) as error:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration identities are invalid"
+                ) from error
+            raw_evaluation_ids = migration.get("superseded_evaluation_ids")
+            if not isinstance(raw_evaluation_ids, list) or not raw_evaluation_ids:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration has no fenced result identities"
+                )
+            try:
+                evaluation_ids = tuple(
+                    _nonblank(value, "superseded_evaluation_id")
+                    for value in raw_evaluation_ids
+                )
+            except (TypeError, ValueError) as error:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration result identities are invalid"
+                ) from error
+            superseded_seeds = _verified_native_suite_seeds(
+                migration.get("superseded_suite_payload"),
+                suite_sha256=current.suite_sha256,
+            )
+            expected_evaluation_ids = tuple(
+                sorted(
+                    _native_evaluation_id_for(
+                        invocation_key=invocation.idempotency_key,
+                        policy_id=current.policy_id,
+                        seed=seed,
+                        suite_sha256=current.suite_sha256,
+                    )
+                    for seed in superseded_seeds
+                )
+            )
+            if (
+                tuple(sorted(evaluation_ids)) != evaluation_ids
+                or len(set(evaluation_ids)) != len(evaluation_ids)
+                or evaluation_ids != expected_evaluation_ids
+                or replacement_suite == current.suite_sha256
+            ):
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite migration is noncanonical"
+                )
+            verified = NativeEvaluationSuiteMigration(
+                sequence=expected_sequence,
+                manifest_sha256=digest,
+                predecessor_manifest_sha256=current.manifest_sha256,
+                superseded_suite_sha256=current.suite_sha256,
+                replacement_suite_sha256=replacement_suite,
+                evaluation_absence_claim_id=absence_claim_id,
+                evaluation_absence_claim_sha256=absence_claim_sha256,
+                compatibility_authority_id=compatibility_authority_id,
+                superseded_seeds=superseded_seeds,
+                superseded_evaluation_ids=evaluation_ids,
+            )
+            migrations.append(verified)
+            current = replace(
+                current,
+                manifest_sha256=digest,
+                suite_sha256=replacement_suite,
+                suite_migrations=tuple(migrations),
+            )
+        if selected_suite is not None and current.suite_sha256 != selected_suite:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation recovered manifest names foreign content"
+            )
+        return current
+
+    def migrate_zero_result_suite_binding(
+        self,
+        invocation: DayCycleInvocation,
+        *,
+        binding: NativeEvaluationRunBinding,
+        replacement_suite_sha256: str,
+        config_hash: str,
+        evaluation_absence_claim_id: str,
+        evaluation_absence_claim_sha256: str,
+        compatibility_authority_id: str,
+        superseded_suite_payload: Mapping[str, object],
+    ) -> NativeEvaluationRunBinding:
+        """Append one exactly reconstructed transition without mutating ancestry."""
+
+        if not isinstance(invocation, DayCycleInvocation):
+            raise TypeError("invocation must be DayCycleInvocation")
+        if not isinstance(binding, NativeEvaluationRunBinding):
+            raise TypeError("binding must be NativeEvaluationRunBinding")
+        selected_config = _nonblank(config_hash, "config_hash")
+        replacement_suite = _lower_sha256(
+            replacement_suite_sha256,
+            "replacement_suite_sha256",
+        )
+        absence_claim_id = _nonblank(
+            evaluation_absence_claim_id,
+            "evaluation_absence_claim_id",
+        )
+        absence_claim_sha256 = _lower_sha256(
+            evaluation_absence_claim_sha256,
+            "evaluation_absence_claim_sha256",
+        )
+        selected_compatibility_authority = _nonblank(
+            compatibility_authority_id,
+            "compatibility_authority_id",
+        )
+        predecessor_payload = copy.deepcopy(dict(superseded_suite_payload))
+        superseded_seeds = _verified_native_suite_seeds(
+            predecessor_payload,
+            suite_sha256=binding.suite_sha256,
+        )
+        selected_evaluation_ids = tuple(
+            sorted(
+                _native_evaluation_id_for(
+                    invocation_key=invocation.idempotency_key,
+                    policy_id=binding.policy_id,
+                    seed=seed,
+                    suite_sha256=binding.suite_sha256,
+                )
+                for seed in superseded_seeds
+            )
+        )
+        current = self.binding(invocation, config_hash=selected_config)
+        if current != binding:
+            latest = (
+                None
+                if current is None or not current.suite_migrations
+                else (current.suite_migrations[-1])
+            )
+            if (
+                current is not None
+                and latest is not None
+                and current.original_manifest_sha256 == binding.original_manifest_sha256
+                and current.policy_id == binding.policy_id
+                and current.snapshot_sha256 == binding.snapshot_sha256
+                and current.observation_snapshot_sha256
+                == binding.observation_snapshot_sha256
+                and latest.predecessor_manifest_sha256 == binding.manifest_sha256
+                and latest.superseded_suite_sha256 == binding.suite_sha256
+                and latest.replacement_suite_sha256 == replacement_suite
+                and latest.evaluation_absence_claim_id == absence_claim_id
+                and latest.evaluation_absence_claim_sha256 == absence_claim_sha256
+                and latest.compatibility_authority_id
+                == selected_compatibility_authority
+                and latest.superseded_seeds == superseded_seeds
+                and latest.superseded_evaluation_ids == selected_evaluation_ids
+            ):
+                return current
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation suite binding changed before migration"
+            )
+        if (
+            binding.config_hash != selected_config
+            or binding.snapshot_sha256 is None
+            or binding.observation_snapshot_sha256 is None
+            or replacement_suite == binding.suite_sha256
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation suite migration requires a changed durable suite"
+            )
+        sequence = len(binding.suite_migrations) + 1
+        payload = {
+            "base_manifest_sha256": binding.original_manifest_sha256,
+            "callback": invocation.callback,
+            "cadence": invocation.cadence,
+            "compatibility_authority_id": selected_compatibility_authority,
+            "config_hash": selected_config,
+            "evaluation_absence_claim_id": absence_claim_id,
+            "evaluation_absence_claim_sha256": absence_claim_sha256,
+            "invocation_key": invocation.idempotency_key,
+            "observation_snapshot_sha256": binding.observation_snapshot_sha256,
+            "policy_id": binding.policy_id,
+            "policy_snapshot_sha256": binding.snapshot_sha256,
+            "predecessor_manifest_sha256": binding.manifest_sha256,
+            "reason": "zero-result-native-suite-migration",
+            "replacement_suite_sha256": replacement_suite,
+            "sequence": sequence,
+            "superseded_evaluation_ids": list(selected_evaluation_ids),
+            "superseded_suite_payload": predecessor_payload,
+            "superseded_suite_sha256": binding.suite_sha256,
+            "version": 2,
+        }
+        encoded = _canonical_bytes(payload).decode("utf-8")
+        digest = _sha256(encoded.encode("utf-8"))
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT migration_json, migration_sha256
+                FROM native_evaluation_suite_migrations
+                WHERE invocation_key = ? AND sequence = ?
+                """,
+                (invocation.idempotency_key, sequence),
+            ).fetchone()
+            if row is None:
+                connection.execute(
+                    """
+                    INSERT INTO native_evaluation_suite_migrations(
+                        invocation_key, sequence, migration_json, migration_sha256
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (invocation.idempotency_key, sequence, encoded, digest),
+                )
+                connection.commit()
+            else:
+                connection.rollback()
+                if row != (encoded, digest):
+                    raise RuntimeDayCycleIntegrityError(
+                        "native evaluation suite migration already names other content"
+                    )
+        migrated = self.binding(
+            invocation,
+            config_hash=selected_config,
+            suite_sha256=replacement_suite,
+        )
+        if migrated is None or migrated.manifest_sha256 != digest:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation suite migration was not durably recoverable"
+            )
+        return migrated
 
     def repair_legacy_observation_binding(
         self,
@@ -2789,6 +3237,9 @@ class NativeSm64FrozenPolicyEvaluator:
         config_hash: str,
         unresolved_critical_alarms: Callable[[], int],
         run_store: NativeEvaluationRunStore | None = None,
+        suite_migration_compatibility: (
+            NativeSm64EvaluationSuiteCompatibility | None
+        ) = None,
         cancellation: CancellationToken | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         utc_ms: Callable[[], int] = lambda: int(time.time() * 1_000),
@@ -2846,6 +3297,14 @@ class NativeSm64FrozenPolicyEvaluator:
             NativeEvaluationRunStore,
         ):
             raise TypeError("run_store must be NativeEvaluationRunStore or None")
+        if suite_migration_compatibility is not None and not isinstance(
+            suite_migration_compatibility,
+            NativeSm64EvaluationSuiteCompatibility,
+        ):
+            raise TypeError(
+                "suite_migration_compatibility must be "
+                "NativeSm64EvaluationSuiteCompatibility or None"
+            )
         if not callable(unresolved_critical_alarms):
             raise TypeError("unresolved_critical_alarms must be callable")
         if cancellation is not None and not isinstance(cancellation, CancellationToken):
@@ -2878,24 +3337,47 @@ class NativeSm64FrozenPolicyEvaluator:
             else run_store
         )
         self.config_hash = _nonblank(config_hash, "config_hash")
+        self.suite_migration_compatibility = suite_migration_compatibility
         self.unresolved_critical_alarms = unresolved_critical_alarms
         self.cancellation = cancellation
         self.monotonic = monotonic
         self.utc_ms = utc_ms
 
-    def _compute_suite_digest(self, observation_authority_id: str) -> str:
+    def _suite_payload(
+        self,
+        observation_authority_id: str,
+        *,
+        goal_authority_ids: Sequence[str] | None = None,
+        max_wall_seconds: float | None = None,
+    ) -> dict[str, object]:
+        selected_authorities = (
+            tuple(item.judge.authority_id for item in self.goals)
+            if goal_authority_ids is None
+            else tuple(goal_authority_ids)
+        )
+        if len(selected_authorities) != len(self.goals):
+            raise RuntimeDayCycleIntegrityError(
+                "compatible predecessor must name every evaluation goal authority"
+            )
         goals = []
-        for item in self.goals:
+        for item, authority_id in zip(
+            self.goals,
+            selected_authorities,
+            strict=True,
+        ):
             token = np.asarray(item.goal_token, dtype=np.float32)
             goals.append(
                 {
-                    "authority_id": item.judge.authority_id,
+                    "authority_id": _nonblank(
+                        authority_id,
+                        "goal_authority_id",
+                    ),
                     "family": item.family,
                     "goal": item.goal.model_dump(mode="json"),
                     "goal_token_sha256": _sha256(token.tobytes(order="C")),
                 }
             )
-        payload = {
+        return {
             "boot_authority_id": self.boot_authority_id,
             "boot_executable_sha256": self.boot_executable_sha256,
             "bounds": {
@@ -2904,7 +3386,11 @@ class NativeSm64FrozenPolicyEvaluator:
                 "expected_initial_stars": self.bounds.expected_initial_stars,
                 "max_actions": self.bounds.max_actions,
                 "max_play_simulated_ms": self.bounds.max_play_simulated_ms,
-                "max_wall_seconds": self.bounds.max_wall_seconds,
+                "max_wall_seconds": (
+                    self.bounds.max_wall_seconds
+                    if max_wall_seconds is None
+                    else _positive_finite(max_wall_seconds, "max_wall_seconds")
+                ),
                 "minimum_successful_seeds": self.bounds.minimum_successful_seeds,
                 "seeds": self.bounds.seeds,
                 "target_stars": self.bounds.target_stars,
@@ -2917,7 +3403,31 @@ class NativeSm64FrozenPolicyEvaluator:
             "policy_sampling": "env-local-torch-generator-v1",
             "version": 2,
         }
+
+    def _compute_suite_digest(self, observation_authority_id: str) -> str:
+        payload = self._suite_payload(observation_authority_id)
         return _sha256(_canonical_bytes(payload))
+
+    def _compatible_predecessor_suite_payload(
+        self,
+        observation_authority_id: str,
+    ) -> dict[str, object]:
+        compatibility = self.suite_migration_compatibility
+        if compatibility is None:
+            raise RuntimeDayCycleIntegrityError(
+                "pinned native evaluation suite has no recognized compatible "
+                "predecessor"
+            )
+        predecessor = self._suite_payload(
+            observation_authority_id,
+            goal_authority_ids=compatibility.superseded_goal_authority_ids,
+            max_wall_seconds=compatibility.superseded_max_wall_seconds,
+        )
+        if predecessor == self._suite_payload(observation_authority_id):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation suite compatibility does not describe a change"
+            )
+        return predecessor
 
     def _evaluation_id(
         self,
@@ -2926,14 +3436,12 @@ class NativeSm64FrozenPolicyEvaluator:
         seed: int,
         suite_digest: str,
     ) -> str:
-        payload = {
-            "invocation": invocation.idempotency_key,
-            "policy_id": policy_id,
-            "seed": seed,
-            "suite_sha256": _lower_sha256(suite_digest, "suite_digest"),
-            "version": 2,
-        }
-        return f"sm64-native-eval-{_sha256(_canonical_bytes(payload))}"
+        return _native_evaluation_id_for(
+            invocation_key=invocation.idempotency_key,
+            policy_id=policy_id,
+            seed=seed,
+            suite_sha256=suite_digest,
+        )
 
     def _stored_results(self) -> dict[str, EvaluationResult]:
         values = self.store.results()
@@ -3373,6 +3881,20 @@ class NativeSm64FrozenPolicyEvaluator:
                 raise RuntimeDayCycleIntegrityError(
                     "native evaluation repair lost its durable zero-result fence"
                 ) from error
+        if binding is not None:
+            for migration in binding.suite_migrations:
+                try:
+                    self.store.require_results_absence_claim(
+                        claim_id=migration.evaluation_absence_claim_id,
+                        evaluation_ids=migration.superseded_evaluation_ids,
+                        reason="zero-result-native-suite-migration",
+                        claim_sha256=migration.evaluation_absence_claim_sha256,
+                    )
+                except ValueError as error:
+                    raise RuntimeDayCycleIntegrityError(
+                        "native evaluation suite migration lost its durable "
+                        "zero-result fence"
+                    ) from error
         tracker_provider = self.observation_tracker
         observation_snapshot_sha256: str | None = None
         durable_observation = getattr(
@@ -3466,6 +3988,59 @@ class NativeSm64FrozenPolicyEvaluator:
                 evaluation_absence_claim_id=absence_claim_id,
                 evaluation_absence_claim_sha256=absence_claim_sha256,
                 legacy_evaluation_ids=legacy_evaluation_ids,
+            )
+        if binding is not None and binding.suite_sha256 != suite_digest:
+            if (
+                binding.snapshot_sha256 is None
+                or binding.observation_snapshot_sha256 is None
+            ):
+                raise RuntimeDayCycleIntegrityError(
+                    "pinned native evaluation suite artifact names foreign content"
+                )
+            superseded_suite_payload = self._compatible_predecessor_suite_payload(
+                observation_authority_id,
+            )
+            compatibility = self.suite_migration_compatibility
+            if compatibility is None:  # Guarded by predecessor reconstruction.
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation suite compatibility disappeared"
+                )
+            superseded_seeds = _verified_native_suite_seeds(
+                superseded_suite_payload,
+                suite_sha256=binding.suite_sha256,
+            )
+            superseded_evaluation_ids = tuple(
+                sorted(
+                    self._evaluation_id(
+                        invocation,
+                        binding.policy_id,
+                        seed,
+                        binding.suite_sha256,
+                    )
+                    for seed in superseded_seeds
+                )
+            )
+            absence_claim_id = f"native-sm64-suite-migration:{binding.manifest_sha256}"
+            try:
+                absence_claim_sha256 = self.store.claim_results_absent(
+                    claim_id=absence_claim_id,
+                    evaluation_ids=superseded_evaluation_ids,
+                    reason="zero-result-native-suite-migration",
+                )
+            except ValueError as error:
+                raise RuntimeDayCycleIntegrityError(
+                    "pinned native evaluation suite cannot migrate after results "
+                    "exist or its absence fence changed"
+                ) from error
+            binding = self.run_store.migrate_zero_result_suite_binding(
+                invocation,
+                binding=binding,
+                replacement_suite_sha256=suite_digest,
+                config_hash=evaluation_config_hash,
+                evaluation_absence_claim_id=absence_claim_id,
+                evaluation_absence_claim_sha256=absence_claim_sha256,
+                compatibility_authority_id=compatibility.authority_id,
+                superseded_suite_payload=superseded_suite_payload,
             )
         if binding is not None and binding.suite_sha256 != suite_digest:
             raise RuntimeDayCycleIntegrityError(
@@ -3600,11 +4175,13 @@ __all__ = [
     "LivePActSnapshotProvider",
     "NativeEvaluationRunBinding",
     "NativeEvaluationRunStore",
+    "NativeEvaluationSuiteMigration",
     "NativeSm64EvaluationBounds",
     "NativeSm64EvaluationCancelled",
     "NativeSm64EvaluationCleanupError",
     "NativeSm64EvaluationError",
     "NativeSm64EvaluationGoal",
+    "NativeSm64EvaluationSuiteCompatibility",
     "NativeSm64FrozenPolicyEvaluator",
     "NativeSm64ObservationTracker",
     "NativeSm64ObservationTrackerFactory",

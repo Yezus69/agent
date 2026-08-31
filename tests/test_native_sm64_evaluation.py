@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -65,6 +66,7 @@ from autodidact.orchestrator.native_sm64_evaluation import (
     NativeSm64EvaluationCleanupError,
     NativeSm64EvaluationError,
     NativeSm64EvaluationGoal,
+    NativeSm64EvaluationSuiteCompatibility,
     NativeSm64FrozenPolicyEvaluator,
     NativeSm64ObservationTracker,
     NativeSm64ObservationTrackerFactory,
@@ -1268,6 +1270,269 @@ def test_repaired_legacy_v2_zero_result_retry_uses_pinned_config_after_drift(
         assert base_after == base_before
         assert repair_after == repair_before
         assert absence_after == absence_before
+    finally:
+        graph.close()
+
+
+def test_repaired_zero_result_suite_migrates_append_only_before_device_lease(
+    tmp_path: Path,
+) -> None:
+    graph, tracker_factory, second_embedding = _durable_tracker(
+        tmp_path / "suite-migration-places.sqlite"
+    )
+    policies = _RetainingPolicyProvider()
+    evaluator, store, _boot, lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=_Judge("test-judge:five-second-authority"),
+        policy_provider=policies,
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    invocation = _invocation()
+    policy_id = "pact-sha256:" + "a" * 64
+    base_suite = evaluator._compute_suite_digest(tracker_factory.authority_id)
+    base_manifest = evaluator.run_store.bind(
+        invocation,
+        policy_id=policy_id,
+        suite_sha256=base_suite,
+        config_hash=evaluator.config_hash,
+        snapshot_sha256="e" * 64,
+    )
+    graph.add_node(
+        PlaceNode(
+            node_id="first-course",
+            embedding=second_embedding,
+            thumb_ref="artifact:first-course",
+            name="First course",
+            visits=1,
+        ),
+        course_id="sm64.bob_omb_battlefield",
+    )
+    pinned_trackers, observation_sha256 = tracker_factory.snapshot_for_evaluation(
+        evaluator.run_store, None
+    )
+    repaired_suite = evaluator._compute_suite_digest(pinned_trackers.authority_id)
+    legacy_evaluation_ids = tuple(
+        sorted(
+            evaluator._evaluation_id(
+                invocation,
+                policy_id,
+                seed,
+                base_suite,
+            )
+            for seed in evaluator.bounds.seeds
+        )
+    )
+    legacy_claim_id = f"test-legacy-v2-repair:{base_manifest}"
+    legacy_claim_sha256 = store.claim_results_absent(
+        claim_id=legacy_claim_id,
+        evaluation_ids=legacy_evaluation_ids,
+        reason="legacy-v2-zero-result-suite-rebind",
+    )
+    base_binding = evaluator.run_store.recovery_binding(invocation)
+    assert base_binding is not None
+    repaired = evaluator.run_store.repair_legacy_observation_binding(
+        invocation,
+        binding=base_binding,
+        replacement_suite_sha256=repaired_suite,
+        observation_snapshot_sha256=observation_sha256,
+        config_hash=evaluator.config_hash,
+        evaluation_absence_claim_id=legacy_claim_id,
+        evaluation_absence_claim_sha256=legacy_claim_sha256,
+        legacy_evaluation_ids=legacy_evaluation_ids,
+    )
+    assert repaired.original_manifest_sha256 == base_manifest
+    assert repaired.suite_sha256 == repaired_suite
+    assert repaired.suite_migrations == ()
+    assert store.results() == ()
+
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        immutable_before = (
+            connection.execute(
+                "SELECT CAST(manifest_json AS BLOB), "
+                "CAST(manifest_sha256 AS BLOB) FROM native_evaluation_runs"
+            ).fetchall(),
+            connection.execute(
+                "SELECT CAST(repair_json AS BLOB), "
+                "CAST(repair_sha256 AS BLOB) "
+                "FROM native_evaluation_run_repairs"
+            ).fetchall(),
+        )
+    with sqlite3.connect(store.path) as connection:
+        legacy_claim_before = connection.execute(
+            "SELECT CAST(claim_json AS BLOB), CAST(claim_sha256 AS BLOB) "
+            "FROM evaluation_result_absence_claims WHERE claim_id = ?",
+            (legacy_claim_id,),
+        ).fetchone()
+
+    evaluator.suite_migration_compatibility = NativeSm64EvaluationSuiteCompatibility(
+        authority_id="test:five-second-to-configured-budget-v1",
+        superseded_goal_authority_ids=tuple(
+            goal.judge.authority_id for goal in evaluator.goals
+        ),
+        superseded_max_wall_seconds=evaluator.bounds.max_wall_seconds,
+    )
+    evaluator.goals = _cases(_Judge("test-judge:configured-authority"), two=False)
+    evaluator.bounds = replace(
+        evaluator.bounds,
+        max_wall_seconds=evaluator.bounds.max_wall_seconds + 90.0,
+    )
+    replacement_suite = evaluator._compute_suite_digest(pinned_trackers.authority_id)
+    assert replacement_suite not in {base_suite, repaired_suite}
+    with pytest.raises(
+        RuntimeDayCycleIntegrityError,
+        match="manifest names foreign content",
+    ):
+        evaluator.run_store.binding(
+            invocation,
+            config_hash=evaluator.config_hash,
+            suite_sha256=replacement_suite,
+        )
+
+    outcome = evaluator.run_frozen_policy_evaluation(invocation)
+    migrated = evaluator.run_store.binding(
+        invocation,
+        config_hash=evaluator.config_hash,
+        suite_sha256=replacement_suite,
+    )
+    assert migrated is not None
+    assert migrated.original_manifest_sha256 == base_manifest
+    assert migrated.suite_sha256 == replacement_suite
+    assert len(migrated.suite_migrations) == 1
+    migration = migrated.suite_migrations[0]
+    assert migration.predecessor_manifest_sha256 == repaired.manifest_sha256
+    assert migration.superseded_suite_sha256 == repaired_suite
+    assert migration.replacement_suite_sha256 == replacement_suite
+    assert migration.compatibility_authority_id == (
+        "test:five-second-to-configured-budget-v1"
+    )
+    assert migration.superseded_seeds == (7, 11)
+    assert policies.bindings[-1] == migrated
+    assert outcome.details["run_manifest_sha256"] == migrated.manifest_sha256
+    assert outcome.details["suite_sha256"] == replacement_suite
+    assert lease.entries == 1
+
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        immutable_after = (
+            connection.execute(
+                "SELECT CAST(manifest_json AS BLOB), "
+                "CAST(manifest_sha256 AS BLOB) FROM native_evaluation_runs"
+            ).fetchall(),
+            connection.execute(
+                "SELECT CAST(repair_json AS BLOB), "
+                "CAST(repair_sha256 AS BLOB) "
+                "FROM native_evaluation_run_repairs"
+            ).fetchall(),
+        )
+        assert connection.execute(
+            "SELECT count(*) FROM native_evaluation_suite_migrations"
+        ).fetchone() == (1,)
+    with sqlite3.connect(store.path) as connection:
+        legacy_claim_after = connection.execute(
+            "SELECT CAST(claim_json AS BLOB), CAST(claim_sha256 AS BLOB) "
+            "FROM evaluation_result_absence_claims WHERE claim_id = ?",
+            (legacy_claim_id,),
+        ).fetchone()
+    assert immutable_after == immutable_before
+    assert legacy_claim_after == legacy_claim_before
+
+    with pytest.raises(sqlite3.IntegrityError, match="durable absence claim"):
+        store.append(
+            _legacy_result(
+                evaluator,
+                invocation,
+                policy_id=policy_id,
+                seed=evaluator.bounds.seeds[0],
+                suite_sha256=repaired_suite,
+            )
+        )
+    reused = evaluator.run_frozen_policy_evaluation(invocation)
+    assert reused.counts["evaluations_reused"] == len(evaluator.bounds.seeds)
+    assert reused.counts["evaluations_appended"] == 0
+    assert lease.entries == 1
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM native_evaluation_suite_migrations"
+        ).fetchone() == (1,)
+    graph.close()
+
+
+def test_suite_migration_rejects_seed_shrink_before_fence_or_device_lease(
+    tmp_path: Path,
+) -> None:
+    graph, tracker_factory, _second_embedding = _durable_tracker(
+        tmp_path / "suite-migration-seed-shrink-places.sqlite"
+    )
+    policies = _RetainingPolicyProvider()
+    evaluator, store, _boot, lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=_Judge("test-judge:five-second-authority"),
+        policy_provider=policies,
+        seeds=(7, 11),
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    invocation = _invocation()
+    policy_id = "pact-sha256:" + "a" * 64
+
+    try:
+        pinned_trackers, observation_sha256 = tracker_factory.snapshot_for_evaluation(
+            evaluator.run_store, None
+        )
+        superseded_suite = evaluator._compute_suite_digest(pinned_trackers.authority_id)
+        evaluator.run_store.bind(
+            invocation,
+            policy_id=policy_id,
+            suite_sha256=superseded_suite,
+            config_hash=evaluator.config_hash,
+            snapshot_sha256="e" * 64,
+            observation_snapshot_sha256=observation_sha256,
+        )
+        store.append(
+            _legacy_result(
+                evaluator,
+                invocation,
+                policy_id=policy_id,
+                seed=11,
+                suite_sha256=superseded_suite,
+            )
+        )
+        evaluator.suite_migration_compatibility = (
+            NativeSm64EvaluationSuiteCompatibility(
+                authority_id="test:five-second-to-configured-budget-v1",
+                superseded_goal_authority_ids=tuple(
+                    goal.judge.authority_id for goal in evaluator.goals
+                ),
+                superseded_max_wall_seconds=evaluator.bounds.max_wall_seconds,
+            )
+        )
+        evaluator.goals = _cases(
+            _Judge("test-judge:configured-authority"),
+            two=False,
+        )
+        evaluator.bounds = replace(
+            evaluator.bounds,
+            seeds=(7,),
+            minimum_successful_seeds=1,
+            max_wall_seconds=evaluator.bounds.max_wall_seconds + 90.0,
+        )
+
+        with pytest.raises(
+            RuntimeDayCycleIntegrityError,
+            match="predecessor suite payload does not match its digest",
+        ):
+            evaluator.run_frozen_policy_evaluation(invocation)
+
+        assert lease.entries == 0
+        assert tuple(result.seed for result in store.results()) == (11,)
+        with sqlite3.connect(evaluator.run_store.path) as connection:
+            assert connection.execute(
+                "SELECT count(*) FROM native_evaluation_suite_migrations"
+            ).fetchone() == (0,)
+        with sqlite3.connect(store.path) as connection:
+            assert connection.execute(
+                "SELECT count(*) FROM evaluation_result_absence_claims"
+            ).fetchone() == (0,)
     finally:
         graph.close()
 

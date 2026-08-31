@@ -68,6 +68,7 @@ from autodidact.culture import (
     ContinuousDirector,
     CultureClient,
     CultureInputError,
+    CultureModelSpec,
     CultureTransportError,
     FrozenHashTextEncoder,
     LearnableDisagreementIntrinsic,
@@ -177,6 +178,7 @@ from .native_sm64_evaluation import (
     LivePActSnapshotProvider,
     NativeSm64EvaluationBounds,
     NativeSm64EvaluationGoal,
+    NativeSm64EvaluationSuiteCompatibility,
     NativeSm64FrozenPolicyEvaluator,
     NativeSm64ObservationTrackerFactory,
     SM64_HUD_STAR_DELTA_EVALUATION_CHECKER_ID,
@@ -186,6 +188,7 @@ from .p_learn import (
     InferenceWeightSnapshot,
     PLearnBatchContext,
     PLearnIntrinsicEvidence,
+    PLearnMetrics,
     PLearnSelfImitationDeferredError,
     PLearnSelfImitationTimeoutError,
     PLearnSelfImitationUnavailableError,
@@ -212,7 +215,10 @@ from .speed_transitions import (
 from .supervision import RestartPolicy, RestartSupervisor
 from .tripwire_lifetime import DurableTripwireLifetime
 from .tripwire_store import SQLiteTripwireStateStore
-from .tripwire_telemetry import RollingTripwireTelemetry
+from .tripwire_telemetry import (
+    BufferedLearnerTelemetrySink,
+    RollingTripwireTelemetry,
+)
 from .tripwires import (
     TripwireAction,
     TripwireController,
@@ -239,6 +245,69 @@ _SEED_INSTANCE_COUNT = 2
 _ACTOR_SUCCESS_REPLAY_TIMEOUT_SECONDS = 120.0
 _SEED_SCENE_REPLAY_AUDITOR = "autodidact.seed_scene_replay.v1"
 _SEED_SCENE_REPLAY_TIMEOUT_SECONDS = 120.0
+_NATIVE_EVALUATION_ACTION_TIMEOUT_SECONDS = 30.0
+_NATIVE_EVALUATION_MINIMUM_OVERHEAD_SECONDS = 300.0
+_LEGACY_NATIVE_EVALUATION_VLM_WALL_SECONDS = 5.0
+_SPEED_PENDING_MINIMUM_SECONDS = 3_600.0
+_SPEED_PENDING_RECOVERY_SECONDS = 600.0
+_NATIVE_EVALUATION_SUITE_COMPATIBILITY_AUTHORITY = (
+    "native-sm64-evaluation:culture-wall-budget-5s-to-model-seat-v1"
+)
+
+
+def _culture_completion_wall_seconds(culture_spec: CultureModelSpec) -> float:
+    """Return the full configured bound for all schema-correction attempts."""
+
+    if not isinstance(culture_spec, CultureModelSpec):
+        raise TypeError("culture_spec must be the bound CultureModelSpec")
+    return culture_spec.request_timeout_seconds * culture_spec.max_attempts
+
+
+def _native_evaluation_seed_wall_seconds(
+    config: RuntimeConfig,
+    culture_spec: CultureModelSpec,
+) -> float:
+    """Enclose paced play, one action boundary, and the bound VLM request."""
+
+    if not isinstance(config, RuntimeConfig):
+        raise TypeError("config must be the resolved RuntimeConfig")
+    if not isinstance(culture_spec, CultureModelSpec):
+        raise TypeError("culture_spec must be the bound CultureModelSpec")
+    play_wall_seconds = (
+        config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x
+    )
+    judgment_reserve_seconds = (
+        _culture_completion_wall_seconds(culture_spec)
+        + _NATIVE_EVALUATION_ACTION_TIMEOUT_SECONDS
+    )
+    return play_wall_seconds + max(
+        _NATIVE_EVALUATION_MINIMUM_OVERHEAD_SECONDS,
+        judgment_reserve_seconds,
+    )
+
+
+def _native_evaluation_suite_compatibility(
+    config: RuntimeConfig,
+    client: CultureClient,
+) -> NativeSm64EvaluationSuiteCompatibility:
+    """Reconstruct only the accepted pre-model-seat-budget suite identity."""
+
+    if not isinstance(config, RuntimeConfig):
+        raise TypeError("config must be the resolved RuntimeConfig")
+    if not isinstance(client, CultureClient):
+        raise TypeError("client must be the configured CultureClient")
+    legacy_judge = Sm64HudOcrVlmEvaluationJudge(
+        client,
+        max_vlm_wall_seconds=_LEGACY_NATIVE_EVALUATION_VLM_WALL_SECONDS,
+    )
+    return NativeSm64EvaluationSuiteCompatibility(
+        authority_id=_NATIVE_EVALUATION_SUITE_COMPATIBILITY_AUTHORITY,
+        superseded_goal_authority_ids=(legacy_judge.authority_id,),
+        superseded_max_wall_seconds=(
+            config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x
+            + _NATIVE_EVALUATION_MINIMUM_OVERHEAD_SECONDS
+        ),
+    )
 
 
 class RuntimeIntegrationError(RuntimeError):
@@ -267,16 +336,14 @@ class _CultureClientLanes:
                 "Director/control Culture lane must be independently admitted"
             )
 
-    def evaluation_judge(
-        self,
-        *,
-        max_vlm_wall_seconds: float,
-    ) -> Sm64HudOcrVlmEvaluationJudge:
-        """Build nightly judgment on the control lane freed by Director pause."""
+    def evaluation_judge(self) -> Sm64HudOcrVlmEvaluationJudge:
+        """Build nightly judgment with the bound model-seat request budget."""
 
         return Sm64HudOcrVlmEvaluationJudge(
             self.control,
-            max_vlm_wall_seconds=max_vlm_wall_seconds,
+            max_vlm_wall_seconds=_culture_completion_wall_seconds(
+                self.control.spec,
+            ),
         )
 
 
@@ -4717,14 +4784,15 @@ class IntegratedRuntime:
             config.acceptance.selfplay.seed_session_max_sim_seconds
             / config.device.minimum_speed_x
         )
-        evaluation_seed_wall_bound = (
-            config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x
-            + 300.0
+        evaluation_seed_wall_bound = _native_evaluation_seed_wall_seconds(
+            config,
+            load_culture_model_spec(_MODEL_CONFIG),
         )
         self._speed_pending_timeout_seconds = max(
-            3_600.0,
-            seed_session_wall_bound + 600.0,
-            config.acceptance.m1.eval_runs * evaluation_seed_wall_bound + 600.0,
+            _SPEED_PENDING_MINIMUM_SECONDS,
+            seed_session_wall_bound + _SPEED_PENDING_RECOVERY_SECONDS,
+            config.acceptance.m1.eval_runs * evaluation_seed_wall_bound
+            + _SPEED_PENDING_RECOVERY_SECONDS,
         )
 
     def _own(self, name: str, callback: Callable[[], object]) -> None:
@@ -5131,6 +5199,12 @@ class IntegratedRuntime:
                 references=references,
             )
 
+        learner_telemetry = BufferedLearnerTelemetrySink()
+
+        def record_learner_update(metrics: PLearnMetrics) -> None:
+            self.counters.increment("learner_updates")
+            learner_telemetry.publish(metrics)
+
         learner = PLearnService(
             loader,
             world_trainer,
@@ -5142,7 +5216,7 @@ class IntegratedRuntime:
             publication_callback=publish,
             intrinsic_evidence_callback=record_intrinsic_evidence,
             publication_interval_updates=100,
-            update_callback=lambda _metrics: self.counters.increment("learner_updates"),
+            update_callback=record_learner_update,
         )
         self._learner = learner
         self._own("p_learn", lambda: learner.stop(timeout=180.0))
@@ -5289,14 +5363,14 @@ class IntegratedRuntime:
         evaluation_goal = _native_star_evaluation_goal()
         evaluation_bounds = NativeSm64EvaluationBounds.from_m1_thresholds(
             self.config.acceptance.m1,
-            max_wall_seconds=(
-                self.config.acceptance.m1.max_play_seconds
-                / self.config.device.minimum_speed_x
-                + 300.0
+            max_wall_seconds=_native_evaluation_seed_wall_seconds(
+                self.config,
+                culture_spec,
             ),
-            action_timeout_seconds=30.0,
+            action_timeout_seconds=_NATIVE_EVALUATION_ACTION_TIMEOUT_SECONDS,
             clip_max_frames=64,
         )
+        evaluation_judge = culture_lanes.evaluation_judge()
         cycle_jobs_holder: dict[str, ProductionDayCycleJobs] = {}
         native_evaluator = NativeSm64FrozenPolicyEvaluator(
             boot=boot,
@@ -5317,15 +5391,17 @@ class IntegratedRuntime:
                     family="star",
                     goal=evaluation_goal,
                     goal_token=_director_compatible_goal_token(evaluation_goal.text),
-                    judge=culture_lanes.evaluation_judge(
-                        max_vlm_wall_seconds=5.0,
-                    ),
+                    judge=evaluation_judge,
                 ),
             ),
             bounds=evaluation_bounds,
             store=evaluation,
             config_hash=config_sha256,
             unresolved_critical_alarms=LedgerCriticalAlarmCounter(ledger),
+            suite_migration_compatibility=_native_evaluation_suite_compatibility(
+                self.config,
+                culture_lanes.control,
+            ),
             cancellation=self.cancellation,
         )
         cycle_jobs = ProductionDayCycleJobs(
@@ -5376,6 +5452,7 @@ class IntegratedRuntime:
             initial_stall_region=goal.context.place_node,
             run_started_at=power_on_utc,
         )
+        learner_telemetry.bind(telemetry)
         discovery_diagnostic = DiscoveryStallDiagnosticAction(
             ledger=ledger,
             evidence_root=(self.config.paths.runtime_root / "discovery-stall-evidence"),
@@ -5460,6 +5537,7 @@ class IntegratedRuntime:
             elif decision.action is TripwireAction.TRIGGER_SEED_SESSIONS:
                 seed_coordinator.trigger(decision.subject)
             elif decision.action is TripwireAction.HALT_TRAINING:
+                snapshot_tripwire(decision)
                 learner.halt_training(timeout=180.0)
             elif decision.action is TripwireAction.NOTIFY_DISCOVERY_STALL:
                 discovery_diagnostic(decision)

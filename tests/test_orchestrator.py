@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 from io import BytesIO
 import json
-from math import ceil, log2
+from math import ceil, isclose, log2
 from pathlib import Path
 from threading import Event, Thread
 from typing import Any
@@ -70,11 +70,20 @@ from autodidact.orchestrator.run import (
 from autodidact.orchestrator.runtime_factory import (
     _CultureClientLanes,
     _DeferredDayCycleBindings,
+    _NATIVE_EVALUATION_ACTION_TIMEOUT_SECONDS,
+    _NATIVE_EVALUATION_MINIMUM_OVERHEAD_SECONDS,
+    _SPEED_PENDING_MINIMUM_SECONDS,
+    _SPEED_PENDING_RECOVERY_SECONDS,
+    _native_evaluation_seed_wall_seconds,
+    _native_evaluation_suite_compatibility,
     IntegratedRuntime,
     RuntimeIntegrationError,
     RuntimeShutdownError,
 )
 from autodidact.orchestrator.durable_day_cycle import DurableDayCycleScheduler
+from autodidact.orchestrator.native_sm64_evaluation import (
+    Sm64HudOcrVlmEvaluationJudge,
+)
 from autodidact.orchestrator.supervision import RestartSupervisor
 from autodidact.orchestrator.speed_transitions import SpeedTransitionSnapshot
 from autodidact.orchestrator.tripwires import (
@@ -160,7 +169,7 @@ def test_nightly_evaluation_uses_independent_director_control_culture_lane() -> 
     control = CultureClient(spec, http=http)
     lanes = _CultureClientLanes(shared=shared, control=control)
 
-    judge = lanes.evaluation_judge(max_vlm_wall_seconds=5.0)
+    judge = lanes.evaluation_judge()
     boot_verifier = Sm64BootTerminalVerifier(shared)
     terminal = _observation(17)
     assert boot_verifier(terminal) is True
@@ -170,6 +179,33 @@ def test_nightly_evaluation_uses_independent_director_control_culture_lane() -> 
     assert control.max_in_flight_requests is None
     assert judge._client is control
     assert judge._client is not shared
+    assert judge._max_vlm_wall_seconds == (
+        spec.request_timeout_seconds * spec.max_attempts
+    )
+    compatibility = _native_evaluation_suite_compatibility(_runtime(), control)
+    legacy_judge = Sm64HudOcrVlmEvaluationJudge(
+        control,
+        max_vlm_wall_seconds=5.0,
+    )
+    assert compatibility.superseded_goal_authority_ids == (legacy_judge.authority_id,)
+    assert compatibility.superseded_max_wall_seconds == (
+        _runtime().acceptance.m1.max_play_seconds / _runtime().device.minimum_speed_x
+        + 300.0
+    )
+
+    shorter_spec = replace(
+        spec,
+        request_timeout_seconds=spec.request_timeout_seconds / 2.0,
+    )
+    shorter_judge = _CultureClientLanes(
+        shared=CultureClient(
+            shorter_spec,
+            http=http,
+            max_in_flight_requests=1,
+        ),
+        control=CultureClient(shorter_spec, http=http),
+    ).evaluation_judge()
+    assert shorter_judge.authority_id != judge.authority_id
     with pytest.raises(ValueError, match="must be independent"):
         _CultureClientLanes(shared=shared, control=shared)
 
@@ -242,13 +278,33 @@ def test_cancelled_shutdown_accepts_pending_speed_restore_but_live_health_does_n
 def test_speed_health_budget_covers_the_entire_fixed_evaluation_lease() -> None:
     config = _runtime()
     runtime = IntegratedRuntime(config, CancellationToken(), RuntimeCounters())
-    per_seed_wall_bound = (
-        config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x + 300.0
+    culture_spec = load_culture_model_spec(REPO_ROOT / "configs" / "models.yaml")
+    per_seed_wall_bound = _native_evaluation_seed_wall_seconds(
+        config,
+        culture_spec,
     )
 
-    assert runtime._speed_pending_timeout_seconds >= (
-        config.acceptance.m1.eval_runs * per_seed_wall_bound + 600.0
+    expected_per_seed = (
+        config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x
+        + max(
+            _NATIVE_EVALUATION_MINIMUM_OVERHEAD_SECONDS,
+            culture_spec.request_timeout_seconds * culture_spec.max_attempts
+            + _NATIVE_EVALUATION_ACTION_TIMEOUT_SECONDS,
+        )
     )
+    assert isclose(per_seed_wall_bound, expected_per_seed)
+
+    seed_session_wall_bound = (
+        config.acceptance.selfplay.seed_session_max_sim_seconds
+        / config.device.minimum_speed_x
+    )
+    expected_speed_pending = max(
+        _SPEED_PENDING_MINIMUM_SECONDS,
+        seed_session_wall_bound + _SPEED_PENDING_RECOVERY_SECONDS,
+        config.acceptance.m1.eval_runs * per_seed_wall_bound
+        + _SPEED_PENDING_RECOVERY_SECONDS,
+    )
+    assert isclose(runtime._speed_pending_timeout_seconds, expected_speed_pending)
 
 
 def _observation(t_game_ms: int) -> Observation:

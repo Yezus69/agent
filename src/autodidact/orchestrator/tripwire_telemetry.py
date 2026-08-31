@@ -13,6 +13,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import json
 import math
 import sqlite3
 from statistics import median
@@ -20,6 +21,7 @@ from threading import RLock
 from types import MappingProxyType
 
 from autodidact.contracts import GoalSpec, Verdict
+from autodidact.actor.imitation import SelfImitationReferenceEvidence
 from autodidact.memory import Ledger
 from autodidact.selfplay import FrontierArchive
 
@@ -155,6 +157,15 @@ class TripwireTelemetryMetrics:
     checker_channels: frozenset[str]
     goal_families: frozenset[str]
     reward_channels: frozenset[str]
+    collapse_reference_id: str | None = None
+    collapse_update_start: int | None = None
+    collapse_update_stop: int | None = None
+    collapse_early_loss_median: float | None = None
+    collapse_late_loss_median: float | None = None
+    collapse_loss_tolerance: float | None = None
+    collapse_early_return_median: float | None = None
+    collapse_late_return_median: float | None = None
+    collapse_return_tolerance: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,6 +196,20 @@ class _LearnerSample:
     actor_entropy: float | None
     actor_return: float | None
     self_imitation_loss: float | None
+    self_imitation_updates: int
+    reference: SelfImitationReferenceEvidence | None
+
+
+@dataclass(frozen=True, slots=True)
+class _CollapseSignals:
+    imitation_increasing: bool
+    return_flat: bool
+    early_loss_median: float
+    late_loss_median: float
+    loss_tolerance: float
+    early_return_median: float
+    late_return_median: float
+    return_tolerance: float
 
 
 @dataclass(slots=True)
@@ -198,6 +223,63 @@ GoalFamilyResolver = Callable[[GoalSpec], str]
 LearnerMetricsProvider = Callable[[], PLearnMetrics]
 DiscoveryProvider = Callable[[], DiscoveryStallClock]
 LatencyProvider = Callable[[], float | None]
+
+
+class BufferedLearnerTelemetrySink:
+    """Losslessly bridge early P-LEARN callbacks into live telemetry.
+
+    Runtime construction starts P-LEARN before all tripwire dependencies exist.
+    This bounded handoff keeps every optimizer boundary in order until telemetry
+    binds; capacity exhaustion is terminal instead of silently dropping safety
+    evidence.
+    """
+
+    def __init__(self, *, capacity: int = 4096) -> None:
+        self.capacity = _positive_int(capacity, "capacity")
+        self._lock = RLock()
+        self._pending: deque[tuple[PLearnMetrics, datetime]] = deque()
+        self._telemetry: RollingTripwireTelemetry | None = None
+
+    @property
+    def pending(self) -> int:
+        with self._lock:
+            return len(self._pending)
+
+    def publish(
+        self,
+        metrics: PLearnMetrics,
+        *,
+        observed_at: datetime | None = None,
+    ) -> None:
+        if not isinstance(metrics, PLearnMetrics):
+            raise TypeError("metrics must be PLearnMetrics")
+        with self._lock:
+            telemetry = self._telemetry
+            if telemetry is not None:
+                telemetry.observe_learner(metrics, observed_at=observed_at)
+                return
+            at = _utc(
+                datetime.now(timezone.utc) if observed_at is None else observed_at,
+                "learner callback time",
+            )
+            if len(self._pending) >= self.capacity:
+                raise TripwireTelemetryError(
+                    "learner telemetry bootstrap capacity was exhausted"
+                )
+            self._pending.append((metrics, at))
+
+    def bind(self, telemetry: RollingTripwireTelemetry) -> None:
+        if not isinstance(telemetry, RollingTripwireTelemetry):
+            raise TypeError("telemetry must be RollingTripwireTelemetry")
+        with self._lock:
+            if self._telemetry is not None:
+                if self._telemetry is telemetry:
+                    return
+                raise TripwireTelemetryError("learner telemetry sink is already bound")
+            for metrics, observed_at in self._pending:
+                telemetry.observe_learner(metrics, observed_at=observed_at)
+            self._pending.clear()
+            self._telemetry = telemetry
 
 
 class RollingTripwireTelemetry:
@@ -312,9 +394,15 @@ class RollingTripwireTelemetry:
             trend_ready = len(trend_samples) >= self.policy.collapse_min_samples
             imitation_increasing = False
             return_flat = False
+            collapse_signals: _CollapseSignals | None = None
+            collapse_evidence_json: str | None = None
             if trend_ready:
-                imitation_increasing, return_flat = self._collapse_signals(
-                    trend_samples
+                collapse_signals = self._collapse_signals(trend_samples)
+                imitation_increasing = collapse_signals.imitation_increasing
+                return_flat = collapse_signals.return_flat
+                collapse_evidence_json = self._collapse_evidence_json(
+                    trend_samples,
+                    collapse_signals,
                 )
 
             entropy = self._latest_entropy()
@@ -343,6 +431,7 @@ class RollingTripwireTelemetry:
                 actor_entropy=entropy,
                 self_imitation_loss_increasing=imitation_increasing,
                 rl_return_flat=return_flat,
+                collapse_evidence_json=collapse_evidence_json,
             )
             available: set[str] = {"frontier"}
             if judge:
@@ -375,6 +464,47 @@ class RollingTripwireTelemetry:
                 checker_channels=frozenset(judge),
                 goal_families=frozenset(audit),
                 reward_channels=frozenset(rewards),
+                collapse_reference_id=(
+                    None
+                    if not trend_samples or trend_samples[-1].reference is None
+                    else trend_samples[-1].reference.reference_id
+                ),
+                collapse_update_start=(
+                    None if not trend_samples else trend_samples[0].update_count
+                ),
+                collapse_update_stop=(
+                    None if not trend_samples else trend_samples[-1].update_count
+                ),
+                collapse_early_loss_median=(
+                    None
+                    if collapse_signals is None
+                    else collapse_signals.early_loss_median
+                ),
+                collapse_late_loss_median=(
+                    None
+                    if collapse_signals is None
+                    else collapse_signals.late_loss_median
+                ),
+                collapse_loss_tolerance=(
+                    None
+                    if collapse_signals is None
+                    else collapse_signals.loss_tolerance
+                ),
+                collapse_early_return_median=(
+                    None
+                    if collapse_signals is None
+                    else collapse_signals.early_return_median
+                ),
+                collapse_late_return_median=(
+                    None
+                    if collapse_signals is None
+                    else collapse_signals.late_return_median
+                ),
+                collapse_return_tolerance=(
+                    None
+                    if collapse_signals is None
+                    else collapse_signals.return_tolerance
+                ),
             )
             return TripwireTelemetrySnapshot(inputs, diagnostics)
 
@@ -396,6 +526,10 @@ class RollingTripwireTelemetry:
             "actor_entropy": metrics.actor_entropy,
             "actor_mean_return": metrics.actor_mean_return,
             "actor_imitation": metrics.actor_imitation,
+            "actor_self_imitation_reference_loss": (
+                metrics.actor_self_imitation_reference_loss
+            ),
+            "actor_reference_return": metrics.actor_reference_return,
             "intrinsic_issued_mean": metrics.intrinsic_issued_mean,
         }
         normalized: dict[str, float | None] = {}
@@ -412,11 +546,50 @@ class RollingTripwireTelemetry:
                 if not math.isfinite(selected):
                     raise TripwireTelemetryError(f"P-LEARN {name} is not finite")
                 normalized[name] = selected
+        reference = metrics.self_imitation_reference
+        if reference is not None and not isinstance(
+            reference,
+            SelfImitationReferenceEvidence,
+        ):
+            raise TripwireTelemetryError(
+                "P-LEARN self_imitation_reference has the wrong type"
+            )
+        reference_values = (
+            normalized["actor_self_imitation_reference_loss"],
+            normalized["actor_reference_return"],
+            reference,
+        )
+        if any(value is None for value in reference_values) and not all(
+            value is None for value in reference_values
+        ):
+            raise TripwireTelemetryError(
+                "P-LEARN fixed-reference metrics must be supplied together"
+            )
+        if (
+            normalized["actor_self_imitation_reference_loss"] is not None
+            and normalized["actor_self_imitation_reference_loss"] < 0.0
+        ):
+            raise TripwireTelemetryError(
+                "P-LEARN actor_self_imitation_reference_loss must be nonnegative"
+            )
+        self_imitation_updates = metrics.self_imitation_updates
+        if (
+            isinstance(self_imitation_updates, bool)
+            or not isinstance(self_imitation_updates, int)
+            or self_imitation_updates < 0
+        ):
+            raise TripwireTelemetryError(
+                "P-LEARN self_imitation_updates must be a nonnegative integer"
+            )
         signature: tuple[object, ...] = (
             update,
             normalized["actor_entropy"],
             normalized["actor_mean_return"],
             normalized["actor_imitation"],
+            normalized["actor_self_imitation_reference_loss"],
+            normalized["actor_reference_return"],
+            reference,
+            self_imitation_updates,
             normalized["intrinsic_issued_mean"],
         )
         if update < self._last_learner_update:
@@ -431,6 +604,8 @@ class RollingTripwireTelemetry:
                 )
             self._last_learner_signature = signature
             return False
+        if update != self._last_learner_update + 1:
+            raise TripwireTelemetryError("P-LEARN update_count has an evidence gap")
         self._last_learner_update = update
         self._last_learner_signature = signature
         self._learner.append(
@@ -438,8 +613,10 @@ class RollingTripwireTelemetry:
                 observed_at=at,
                 update_count=update,
                 actor_entropy=normalized["actor_entropy"],
-                actor_return=normalized["actor_mean_return"],
-                self_imitation_loss=normalized["actor_imitation"],
+                actor_return=normalized["actor_reference_return"],
+                self_imitation_loss=normalized["actor_self_imitation_reference_loss"],
+                self_imitation_updates=self_imitation_updates,
+                reference=reference,
             )
         )
         issued = normalized["intrinsic_issued_mean"]
@@ -616,21 +793,37 @@ class RollingTripwireTelemetry:
         )
 
     def _collapse_samples(self) -> tuple[_LearnerSample, ...]:
+        latest_reference_id = next(
+            (
+                sample.reference.reference_id
+                for sample in reversed(self._learner)
+                if sample.reference is not None
+                and sample.self_imitation_loss is not None
+                and sample.actor_return is not None
+            ),
+            None,
+        )
+        if latest_reference_id is None:
+            return ()
         paired = tuple(
             sample
             for sample in self._learner
             if sample.self_imitation_loss is not None
             and sample.actor_return is not None
+            and sample.reference is not None
+            and sample.reference.reference_id == latest_reference_id
         )
         return paired[-self.policy.collapse_window_samples :]
 
     def _collapse_signals(
         self,
         samples: tuple[_LearnerSample, ...],
-    ) -> tuple[bool, bool]:
+    ) -> _CollapseSignals:
         midpoint = len(samples) // 2
         if midpoint == 0:
-            return False, False
+            raise TripwireTelemetryError(
+                "collapse signals require at least two paired samples"
+            )
         early = samples[:midpoint]
         late = samples[midpoint:]
         early_loss = float(
@@ -657,7 +850,64 @@ class RollingTripwireTelemetry:
             * max(abs(early_return), abs(late_return)),
         )
         flat = abs(late_return - early_return) <= return_tolerance
-        return increasing, flat
+        return _CollapseSignals(
+            imitation_increasing=increasing,
+            return_flat=flat,
+            early_loss_median=early_loss,
+            late_loss_median=late_loss,
+            loss_tolerance=loss_tolerance,
+            early_return_median=early_return,
+            late_return_median=late_return,
+            return_tolerance=return_tolerance,
+        )
+
+    @staticmethod
+    def _collapse_evidence_json(
+        samples: tuple[_LearnerSample, ...],
+        signals: _CollapseSignals,
+    ) -> str:
+        reference = samples[-1].reference
+        if reference is None or any(
+            sample.reference != reference for sample in samples
+        ):
+            raise TripwireTelemetryError(
+                "collapse evidence mixed fixed-reference generations"
+            )
+        payload = {
+            "reference": reference.as_json(),
+            "samples": [
+                {
+                    "actor_entropy": sample.actor_entropy,
+                    "actor_reference_return": sample.actor_return,
+                    "actor_self_imitation_reference_loss": (sample.self_imitation_loss),
+                    "observed_at_utc": sample.observed_at.isoformat().replace(
+                        "+00:00",
+                        "Z",
+                    ),
+                    "self_imitation_updates": sample.self_imitation_updates,
+                    "update_count": sample.update_count,
+                }
+                for sample in samples
+            ],
+            "schema_version": 1,
+            "statistics": {
+                "early_loss_median": signals.early_loss_median,
+                "early_return_median": signals.early_return_median,
+                "imitation_increasing": signals.imitation_increasing,
+                "late_loss_median": signals.late_loss_median,
+                "late_return_median": signals.late_return_median,
+                "loss_tolerance": signals.loss_tolerance,
+                "return_flat": signals.return_flat,
+                "return_tolerance": signals.return_tolerance,
+            },
+        }
+        return json.dumps(
+            payload,
+            allow_nan=False,
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
 
     def _latest_entropy(self) -> float | None:
         return next(
@@ -689,6 +939,7 @@ class RollingTripwireTelemetry:
 
 
 __all__ = [
+    "BufferedLearnerTelemetrySink",
     "RollingTripwireTelemetry",
     "TripwireTelemetryError",
     "TripwireTelemetryMetrics",

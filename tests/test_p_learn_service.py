@@ -40,6 +40,7 @@ from autodidact.culture.intrinsic import (
 from autodidact.culture.reward_registry import RegisteredReward, RewardRegistry
 from autodidact.memory import Ledger
 from autodidact.orchestrator.actor_success import (
+    ACTOR_SI_DERIVED_PREFIX,
     ActorSuccessAdmissionService,
     actor_success_batch_idempotency_key,
 )
@@ -751,18 +752,24 @@ def test_intrinsic_rejects_implicit_cuda_device_before_allocation() -> None:
 def test_actor_success_is_acknowledged_only_after_actor_optimizer_consumes_it(
     tmp_path: Path,
 ) -> None:
-    service, store, config, *_ = build_service(tmp_path)
+    updates = []
+    service, store, config, *_ = build_service(
+        tmp_path,
+        update_callback=updates.append,
+    )
     learner_shard, semantic = write_unstamped(
         store,
         config,
         shard_id="learner-ready-after-admission",
     )
     success_root = tmp_path / "actor-success"
-    archive, ledger, *_ = _durable_actor_success(
-        success_root,
-        store,
-        latent_dim=config.latent_dim,
-        include_return=False,
+    archive, ledger, _meta, _goal_receipt, _verdict_receipt, success_shard = (
+        _durable_actor_success(
+            success_root,
+            store,
+            latent_dim=config.latent_dim,
+            include_return=False,
+        )
     )
     admission = ActorSuccessAdmissionService(
         ledger,
@@ -796,10 +803,46 @@ def test_actor_success_is_acknowledged_only_after_actor_optimizer_consumes_it(
         assert result.pending_admissions == 0
         assert result.acknowledged_admissions == 1
         assert service.metrics.self_imitation_updates == 1
-        assert service.metrics.actor_imitation is not None
-        assert service.metrics.actor_imitation_weight is not None
         assert service.pending_self_imitation == 0
         assert len(service.applied_self_imitation_keys) == 1
+
+        deadline = time.monotonic() + 5.0
+        while not any(item.actor_imitation is not None for item in updates):
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        imitation_update = next(
+            item for item in updates if item.actor_imitation is not None
+        )
+        assert imitation_update.actor_imitation_weight is not None
+        assert imitation_update.actor_self_imitation_reference_loss is not None
+        assert imitation_update.actor_reference_return is not None
+        assert math.isfinite(imitation_update.actor_self_imitation_reference_loss)
+        assert math.isfinite(imitation_update.actor_reference_return)
+        assert imitation_update.self_imitation_reference is not None
+        reference_slice = imitation_update.self_imitation_reference.replay_slice
+        assert reference_slice.shard_id.startswith(ACTOR_SI_DERIVED_PREFIX)
+        assert reference_slice.episode_id == success_shard.episode_meta.episode_id
+        assert reference_slice.goal_id == success_shard.goal_id
+        reference_id = imitation_update.self_imitation_reference.reference_id
+
+        service.await_updates(imitation_update.update_count + 1, timeout=10.0)
+        deadline = time.monotonic() + 5.0
+        while not any(
+            item.update_count > imitation_update.update_count for item in updates
+        ):
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+        ordinary_update = next(
+            item
+            for item in updates
+            if item.update_count > imitation_update.update_count
+        )
+        assert ordinary_update.actor_imitation is None
+        assert ordinary_update.actor_imitation_weight is None
+        assert ordinary_update.actor_self_imitation_reference_loss is not None
+        assert ordinary_update.actor_reference_return is not None
+        assert ordinary_update.self_imitation_reference is not None
+        assert ordinary_update.self_imitation_reference.reference_id == reference_id
     finally:
         try:
             service.stop(timeout=10.0)
@@ -1085,9 +1128,7 @@ def test_verified_success_after_collapse_is_pending_and_runtime_stays_healthy(
     counters = RuntimeCounters()
     cancellation = CancellationToken()
     runtime = IntegratedRuntime(
-        load_runtime_config(
-            REPO_ROOT / "configs" / "runs" / "sm64_m1.yaml"
-        ),
+        load_runtime_config(REPO_ROOT / "configs" / "runs" / "sm64_m1.yaml"),
         cancellation,
         counters,
     )

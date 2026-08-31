@@ -67,6 +67,92 @@ def test_tripwire_rejects_state_below_configured_speed_floor() -> None:
         )
 
 
+def test_collapse_alarm_persists_canonical_fixed_reference_evidence() -> None:
+    evidence = '{"reference_id":"' + ("a" * 64) + '","schema_version":1}'
+    evaluation = evaluate_tripwires(
+        TripwireState.initial(8.0),
+        TripwireInputs(
+            judge_channels={},
+            audit_goal_families={},
+            reward_channels={},
+            actor_entropy=4.0,
+            self_imitation_loss_increasing=True,
+            rl_return_flat=True,
+            collapse_evidence_json=evidence,
+        ),
+        _thresholds(),
+        LatencySpeedPolicy(1.0, 0.5),
+        incident_namespace="test_run:collapse_evidence",
+    )
+
+    assert len(evaluation.decisions) == 1
+    decision = evaluation.decisions[0]
+    assert decision.tripwire is Tripwire.COLLAPSE
+    assert decision.alarm is not None
+    assert f"fixed_reference_evidence={evidence}" in decision.alarm.detail
+
+
+def test_pending_collapse_replay_preserves_exact_reference_evidence(
+    tmp_path: Path,
+) -> None:
+    evidence = '{"reference_id":"' + ("b" * 64) + '","schema_version":1}'
+    inputs = TripwireInputs(
+        judge_channels={},
+        audit_goal_families={},
+        reward_channels={},
+        actor_entropy=4.0,
+        self_imitation_loss_increasing=True,
+        rl_return_flat=True,
+        collapse_evidence_json=evidence,
+    )
+    ledger_path = tmp_path / "ledger.sqlite"
+    store_path = tmp_path / "tripwire.sqlite"
+
+    def unavailable(_decision) -> None:
+        raise RuntimeError("halt unavailable")
+
+    with (
+        Ledger(ledger_path) as ledger,
+        SQLiteTripwireStateStore(store_path) as state_store,
+    ):
+        controller = TripwireController(
+            state=TripwireState.initial(8.0),
+            thresholds=_thresholds(),
+            speed_policy=LatencySpeedPolicy(1.0, 0.5),
+            incident_namespace="test_run:collapse_replay",
+            state_store=state_store,
+            ledger=ledger,
+            action_sink=unavailable,
+        )
+        with pytest.raises(RuntimeError, match="halt unavailable"):
+            controller.observe(inputs)
+        pending = state_store.verify_integrity().pending
+        assert pending is not None
+        pending_detail = pending.decisions[0].alarm
+        assert pending_detail is not None
+        assert f"fixed_reference_evidence={evidence}" in pending_detail.detail
+
+    replayed = []
+    with (
+        Ledger(ledger_path) as ledger,
+        SQLiteTripwireStateStore(store_path) as state_store,
+    ):
+        TripwireController(
+            state=TripwireState.initial(8.0),
+            thresholds=_thresholds(),
+            speed_policy=LatencySpeedPolicy(1.0, 0.5),
+            incident_namespace="test_run:collapse_replay",
+            state_store=state_store,
+            ledger=ledger,
+            action_sink=replayed.append,
+        )
+        assert state_store.verify_integrity().pending is None
+
+    assert len(replayed) == 1
+    assert replayed[0].alarm is not None
+    assert replayed[0].alarm.detail == pending_detail.detail
+
+
 def test_tripwire_store_requires_exact_staged_generation(tmp_path: Path) -> None:
     initial = TripwireState.initial(8.0)
     evaluation = TripwireEvaluation(initial, ())

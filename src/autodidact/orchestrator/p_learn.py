@@ -21,8 +21,12 @@ from autodidact.actor.imagination import (
     WorldModelImaginationDynamics,
 )
 from autodidact.actor.imitation import (
+    SelfImitationReferenceCohort,
+    SelfImitationReferenceEvidence,
     SelfImitationReplaySlice,
     VerifiedSelfImitationBatch,
+    copy_verified_self_imitation_reference,
+    self_imitation_reference_loss,
 )
 from autodidact.culture.intrinsic import (
     LearnableDisagreementIntrinsic,
@@ -133,6 +137,9 @@ class PLearnMetrics:
     actor_mean_return: float | None = None
     actor_imitation: float | None = None
     actor_imitation_weight: float | None = None
+    actor_self_imitation_reference_loss: float | None = None
+    actor_reference_return: float | None = None
+    self_imitation_reference: SelfImitationReferenceEvidence | None = None
     self_imitation_updates: int = 0
     intrinsic_ensemble_loss: float | None = None
     intrinsic_disagreement_mean: float | None = None
@@ -343,6 +350,7 @@ class PLearnService:
             str,
             SelfImitationReplaySlice,
         ] = {}
+        self._self_imitation_reference: SelfImitationReferenceCohort | None = None
 
     @property
     def state(self) -> PLearnState:
@@ -426,9 +434,7 @@ class PLearnService:
                 PLearnState.STOPPED,
                 PLearnState.FAILED,
             }:
-                raise PLearnError(
-                    f"cannot halt P-LEARN from {self._state.value}"
-                )
+                raise PLearnError(f"cannot halt P-LEARN from {self._state.value}")
             self._state = PLearnState.HALTING
             self._fail_queued_self_imitation_locked(
                 PLearnSelfImitationDeferredError(
@@ -785,10 +791,7 @@ class PLearnService:
                 self._state = PLearnState.HALTED
                 self._condition.notify_all()
                 return False
-            if (
-                self._state is not PLearnState.RUNNING
-                or self._stop_event.is_set()
-            ):
+            if self._state is not PLearnState.RUNNING or self._stop_event.is_set():
                 return False
             if self._optimizer_boundary_active:
                 raise RuntimeError("P-LEARN has multiple optimizer boundaries")
@@ -892,6 +895,9 @@ class PLearnService:
         world_step = self.world_model_trainer.step(batch, registered_targets)
         submission = self._claim_self_imitation()
         try:
+            reference = self._self_imitation_reference
+            if reference is None and submission is not None:
+                reference = copy_verified_self_imitation_reference(submission.batch)
             actor_step = self._actor_step(
                 batch,
                 goals,
@@ -899,6 +905,7 @@ class PLearnService:
                 step,
                 imitation=None if submission is None else submission.batch,
             )
+            reference_loss, reference_return = self._reference_metrics(reference)
             elapsed = time.perf_counter() - started
             update = step + 1
             metrics = PLearnMetrics(
@@ -910,8 +917,17 @@ class PLearnService:
                 actor_gradient_norm=actor_step.gradient_norm,
                 actor_entropy=actor_step.entropy,
                 actor_mean_return=actor_step.mean_return,
-                actor_imitation=actor_step.imitation,
-                actor_imitation_weight=actor_step.imitation_weight,
+                actor_imitation=(
+                    actor_step.imitation if submission is not None else None
+                ),
+                actor_imitation_weight=(
+                    actor_step.imitation_weight if submission is not None else None
+                ),
+                actor_self_imitation_reference_loss=reference_loss,
+                actor_reference_return=reference_return,
+                self_imitation_reference=(
+                    None if reference is None else reference.evidence
+                ),
                 self_imitation_updates=(
                     previous_metrics.self_imitation_updates
                     + int(submission is not None)
@@ -938,6 +954,8 @@ class PLearnService:
                     self._complete_self_imitation_locked(submission, error)
             raise
         with self._condition:
+            if self._self_imitation_reference is None and reference is not None:
+                self._self_imitation_reference = reference
             self._metrics = metrics
             if submission is not None:
                 self._complete_self_imitation_locked(submission, None)
@@ -1032,6 +1050,37 @@ class PLearnService:
             imitation=imitation,
         )
         return self.imagination_trainer.train_losses(losses)
+
+    def _reference_metrics(
+        self,
+        reference: SelfImitationReferenceCohort | None,
+    ) -> tuple[float | None, float | None]:
+        """Measure one immutable success cohort after the optimizer boundary."""
+
+        if reference is None:
+            return None, None
+        actor = self.imagination_trainer.actor
+        critic = self.imagination_trainer.critic
+        actor_training = actor.training
+        critic_training = critic.training
+        actor.eval()
+        critic.eval()
+        try:
+            with torch.inference_mode():
+                imitation = self_imitation_reference_loss(
+                    actor,
+                    reference.latents,
+                    reference.goals,
+                    reference.actions,
+                )
+                actor_return = critic.value(
+                    reference.latents,
+                    reference.goals,
+                ).mean()
+            return float(imitation.item()), float(actor_return.item())
+        finally:
+            actor.train(actor_training)
+            critic.train(critic_training)
 
     def _inference_snapshot(self, update: int) -> InferenceWeightSnapshot:
         return InferenceWeightSnapshot(
