@@ -69,7 +69,11 @@ from autodidact.worldmodel.sequences import (
     IS_FIRST_ARRAY,
 )
 
-from .day_cycle_jobs import LiveDayCycleResult, RuntimeDayCycleIntegrityError
+from .day_cycle_jobs import (
+    AnchorBackedReplayAuthority,
+    LiveDayCycleResult,
+    RuntimeDayCycleIntegrityError,
+)
 from .durable_day_cycle import DayCycleInvocation
 
 
@@ -730,6 +734,92 @@ class ReplayVerdictDurationProvider:
         self.replay = replay
 
     def duration_ms_for(self, goal: GoalSpec, verdict: Verdict) -> int:
+        self._validate_request(goal, verdict)
+        shards = self._source_shards(verdict.episode_id, verdict.goal_id)
+        if not shards:
+            raise RuntimeDayCycleIntegrityError(
+                "verdict has no exact durable source replay"
+            )
+        source_identity = self._source_identity(shards)
+        duration_ms = self._duration_ms_for_shards(verdict, shards)
+        self._require_source_catalog(
+            verdict.episode_id,
+            verdict.goal_id,
+            source_identity,
+        )
+        return duration_ms
+
+    def has_exact_source(self, goal: GoalSpec, verdict: Verdict) -> bool:
+        """Report only whether the immutable catalog has the direct goal key."""
+
+        self._validate_request(goal, verdict)
+        return bool(self._source_shards(verdict.episode_id, verdict.goal_id))
+
+    def duration_ms_for_anchor(
+        self,
+        goal: GoalSpec,
+        verdict: Verdict,
+        authority: AnchorBackedReplayAuthority,
+    ) -> int:
+        """Resolve a standing verdict through its exact seed replay receipt."""
+
+        self._validate_request(goal, verdict)
+        if not isinstance(authority, AnchorBackedReplayAuthority):
+            raise TypeError("authority must be an AnchorBackedReplayAuthority")
+        if (
+            authority.episode_meta.episode_id != verdict.episode_id
+            or authority.source_goal_id == verdict.goal_id
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "anchor-backed replay authority does not name the verdict episode"
+            )
+        shards = self._source_shards(
+            verdict.episode_id,
+            authority.source_goal_id,
+        )
+        if not shards:
+            raise RuntimeDayCycleIntegrityError(
+                "anchor-backed verdict has no exact durable seed replay"
+            )
+        source_identity = self._source_identity(shards)
+        if source_identity != authority.source_identity:
+            raise RuntimeDayCycleIntegrityError(
+                "anchor-backed replay catalog changed from its durable audit"
+            )
+        if any(shard.episode_meta != authority.episode_meta for shard in shards):
+            raise RuntimeDayCycleIntegrityError(
+                "anchor-backed replay disagrees with its durable episode lineage"
+            )
+        final = shards[-1]
+        if AUDIT_FRAME_ARRAY not in final.immutable_array_names:
+            raise RuntimeDayCycleIntegrityError(
+                "anchor-backed replay lacks an immutable terminal audit frame"
+            )
+        with self.replay.open_sample(final) as opened:
+            terminal_audit = np.array(opened[AUDIT_FRAME_ARRAY], copy=True)
+        if (
+            terminal_audit.dtype != np.dtype(np.uint8)
+            or terminal_audit.shape != (final.step_count, 90, 160, 3)
+            or _sha256(terminal_audit[-1].tobytes(order="C"))
+            != authority.terminal_audit_sha256
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "anchor-backed replay terminal audit frame changed"
+            )
+        duration_ms = self._duration_ms_for_shards(
+            verdict,
+            shards,
+            expected_terminal_t_game_ms=authority.terminal_t_game_ms,
+        )
+        self._require_source_catalog(
+            verdict.episode_id,
+            authority.source_goal_id,
+            authority.source_identity,
+        )
+        return duration_ms
+
+    @staticmethod
+    def _validate_request(goal: GoalSpec, verdict: Verdict) -> None:
         if not isinstance(goal, GoalSpec):
             raise TypeError("goal must be the canonical GoalSpec")
         if not isinstance(verdict, Verdict):
@@ -740,23 +830,58 @@ class ReplayVerdictDurationProvider:
             raise RuntimeDayCycleIntegrityError(
                 "verdict is not a stable decisive duration input"
             )
-        shards = tuple(
+
+    def _source_shards(
+        self,
+        episode_id: str,
+        goal_id: str,
+    ) -> tuple[ShardInfo, ...]:
+        return tuple(
             sorted(
                 (
                     shard
                     for shard in self.replay.list_shards()
-                    if shard.episode_meta.episode_id == verdict.episode_id
-                    and shard.goal_id == verdict.goal_id
+                    if shard.episode_meta.episode_id == episode_id
+                    and shard.goal_id == goal_id
                     and shard.episode_meta.source in _TRAINING_SOURCES
                     and SELF_IMITATION_RETURN_ARRAY not in shard.array_names
                 ),
                 key=lambda item: (item.created_ns, item.shard_id),
             )
         )
-        if not shards:
+
+    @staticmethod
+    def _source_identity(
+        shards: tuple[ShardInfo, ...],
+    ) -> tuple[tuple[str, str, str], ...]:
+        return tuple(
+            (shard.shard_id, shard.generation_id, shard.manifest_sha256)
+            for shard in shards
+        )
+
+    def _require_source_catalog(
+        self,
+        episode_id: str,
+        goal_id: str,
+        expected: tuple[tuple[str, str, str], ...],
+    ) -> None:
+        """Reject a raw source append or replacement concurrent with array reads."""
+
+        current = self._source_identity(self._source_shards(episode_id, goal_id))
+        if current != expected:
             raise RuntimeDayCycleIntegrityError(
-                "verdict has no exact durable source replay"
+                "verdict replay source catalog changed while arrays were read"
             )
+
+    def _duration_ms_for_shards(
+        self,
+        verdict: Verdict,
+        shards: tuple[ShardInfo, ...],
+        *,
+        expected_terminal_t_game_ms: int | None = None,
+    ) -> int:
+        if not shards:
+            raise AssertionError("duration shard validation requires replay input")
         episode_meta = shards[0].episode_meta
         if any(shard.episode_meta != episode_meta for shard in shards[1:]):
             raise RuntimeDayCycleIntegrityError(
@@ -805,6 +930,13 @@ class ReplayVerdictDurationProvider:
         ):
             raise RuntimeDayCycleIntegrityError(
                 "verdict replay is ambiguous or not a sealed episode"
+            )
+        if (
+            expected_terminal_t_game_ms is not None
+            and int(timeline[-1]) != expected_terminal_t_game_ms
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "anchor-backed replay terminal time changed from its durable audit"
             )
         evidence_times = tuple(item.t_ms for item in verdict.evidence)
         available = frozenset(int(value) for value in timeline.tolist())

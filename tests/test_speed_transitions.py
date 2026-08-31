@@ -6,6 +6,7 @@ from threading import Condition, Event
 
 import pytest
 
+import autodidact.orchestrator.speed_transitions as speed_transitions_module
 from autodidact.contracts import EpisodeMeta
 from autodidact.device import EpisodeAbortedError
 from autodidact.orchestrator.boot import BootReplayCancelled
@@ -37,6 +38,17 @@ def _meta(episode_id: str, speed_x: float) -> EpisodeMeta:
     return EpisodeMeta(
         episode_id=episode_id,
         source="actor",
+        config_hash="sha256:speed-transition-test",
+        adapter="sm64",
+        speed_x=speed_x,
+        save_slot_origin=None,
+    )
+
+
+def _eval_meta(episode_id: str, speed_x: float) -> EpisodeMeta:
+    return EpisodeMeta(
+        episode_id=episode_id,
+        source="eval",
         config_hash="sha256:speed-transition-test",
         adapter="sm64",
         speed_x=speed_x,
@@ -143,6 +155,181 @@ def test_actor_rejects_wrong_meta_and_detects_global_mid_episode_mutation() -> N
     device.set_speed(2.0)
     with pytest.raises(SpeedProvenanceError, match="inside actor episode"):
         speeds.end_episode(lease)
+
+
+def test_evaluation_speed_is_temporary_and_restores_only_after_certified_boot() -> None:
+    events: list[str] = []
+    device = _SpeedDevice("actor-0", speed_x=1.0, events=events)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+
+    lease = speeds.begin_evaluation_episode(device, _eval_meta("eval-a", 4.0))
+    assert lease.speed_x == device.speed_x == 4.0
+    during = speeds.snapshot()
+    assert during.active_boundaries == 1
+    assert during.pending_devices == 1
+    assert during.pending_age_seconds is not None
+    assert during.requests == during.applications == 0
+
+    with pytest.raises(ActiveSpeedBoundaryError, match="end_evaluation_episode"):
+        speeds.end_episode(lease)
+    speeds.end_evaluation_episode(lease)
+    assert device.speed_x == 4.0
+    assert speeds.snapshot().pending_devices == 1
+
+    application = speeds.certified_reboot_boundary(
+        device,
+        _certified_starts(events),
+    )
+    assert application.speed_x == device.speed_x == 1.0
+    assert application.changed is True
+    assert application.certified_reboot is True
+    assert events == [
+        "actor-0:set:4.0",
+        "actor-0:certified-boot",
+        "actor-0:set:1.0",
+    ]
+    restored = speeds.snapshot()
+    assert restored.active_boundaries == restored.pending_devices == 0
+    assert restored.pending_age_seconds is None
+    assert restored.requests == restored.applications == restored.failures == 0
+    assert restored.certified_reboots == 1
+
+
+def test_evaluation_speed_boundary_rejects_wrong_source_and_counts_set_failure() -> (
+    None
+):
+    class FailingDevice(_SpeedDevice):
+        def set_speed(self, speed_x: float) -> None:
+            if float(speed_x) == 4.0:
+                raise OSError("evaluation speed injection failed")
+            super().set_speed(speed_x)
+
+    device = FailingDevice("actor-0", speed_x=1.0)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+    with pytest.raises(SpeedProvenanceError, match="source='eval'"):
+        speeds.begin_evaluation_episode(device, _meta("not-eval", 4.0))
+    with pytest.raises(OSError, match="evaluation speed injection failed"):
+        speeds.begin_evaluation_episode(device, _eval_meta("eval", 4.0))
+
+    snapshot = speeds.snapshot()
+    assert snapshot.failures == 1
+    assert snapshot.active_boundaries == 0
+    assert snapshot.pending_devices == 0
+    assert snapshot.transitioning_devices == 0
+    assert device.speed_x == 1.0
+
+
+def test_post_evaluation_restore_failure_and_boot_cancellation_remain_retryable() -> (
+    None
+):
+    class FailingRestoreDevice(_SpeedDevice):
+        fail_restore = False
+
+        def set_speed(self, speed_x: float) -> None:
+            if self.fail_restore and float(speed_x) == 1.0:
+                raise OSError("restore failed")
+            super().set_speed(speed_x)
+
+    events: list[str] = []
+    device = FailingRestoreDevice("actor-0", speed_x=1.0, events=events)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+    lease = speeds.begin_evaluation_episode(device, _eval_meta("eval", 4.0))
+    speeds.end_evaluation_episode(lease)
+    starts = _certified_starts(events)
+
+    def cancel_boot(_device: object) -> None:
+        raise BootReplayCancelled("runtime stopping")
+
+    starts.start_from_boot = cancel_boot  # type: ignore[method-assign]
+    with pytest.raises(BootReplayCancelled, match="runtime stopping"):
+        speeds.certified_reboot_boundary(device, starts)
+    cancelled = speeds.snapshot()
+    assert cancelled.failures == 0
+    assert cancelled.certified_reboots == 0
+    assert cancelled.pending_devices == 1
+    assert cancelled.transitioning_devices == 0
+
+    starts = _certified_starts(events)
+    device.fail_restore = True
+    with pytest.raises(OSError, match="restore failed"):
+        speeds.certified_reboot_boundary(device, starts)
+    failed = speeds.snapshot()
+    assert failed.failures == 1
+    assert failed.certified_reboots == 1
+    assert failed.pending_devices == 1
+    assert failed.transitioning_devices == 0
+
+
+def test_fleet_request_racing_evaluation_start_waits_for_actor_restart() -> None:
+    events: list[str] = []
+    device = _SpeedDevice("actor-0", speed_x=1.0, events=events)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+
+    speeds.request_speed(2.0)
+    lease = speeds.begin_evaluation_episode(device, _eval_meta("eval", 4.0))
+    assert lease.speed_x == device.speed_x == 4.0
+    speeds.end_evaluation_episode(lease)
+
+    application = speeds.certified_reboot_boundary(
+        device,
+        _certified_starts(events),
+    )
+    assert application.speed_x == device.speed_x == 2.0
+    assert application.request_sequence == 1
+    assert application.changed is True
+    snapshot = speeds.snapshot()
+    assert snapshot.requests == snapshot.applications == 1
+    assert snapshot.pending_devices == snapshot.failures == 0
+
+
+def test_same_speed_fleet_request_during_evaluation_counts_at_restart() -> None:
+    events: list[str] = []
+    device = _SpeedDevice("actor-0", speed_x=1.0, events=events)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+    lease = speeds.begin_evaluation_episode(device, _eval_meta("eval", 4.0))
+
+    speeds.request_speed(4.0)
+    speeds.end_evaluation_episode(lease)
+    application = speeds.certified_reboot_boundary(
+        device,
+        _certified_starts(events),
+    )
+
+    assert application.speed_x == device.speed_x == 4.0
+    assert application.changed is False
+    snapshot = speeds.snapshot()
+    assert snapshot.requests == snapshot.applications == 1
+    assert snapshot.pending_devices == snapshot.failures == 0
+
+
+def test_evaluation_restore_pending_age_keeps_oldest_origin_across_requests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr(
+        speed_transitions_module.time,
+        "monotonic",
+        lambda: now[0],
+    )
+    device = _SpeedDevice("actor-0", speed_x=1.0)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+    lease = speeds.begin_evaluation_episode(device, _eval_meta("eval", 4.0))
+
+    now[0] = 200.0
+    speeds.request_speed(2.0)
+    assert speeds.snapshot().pending_age_seconds == 100.0
+
+    now[0] = 300.0
+    speeds.request_speed(3.0)
+    assert speeds.snapshot().pending_age_seconds == 200.0
+
+    speeds.end_evaluation_episode(lease)
+    application = speeds.certified_reboot_boundary(
+        device,
+        _certified_starts(device.events),
+    )
+    assert application.speed_x == 3.0
+    assert speeds.snapshot().pending_age_seconds is None
 
 
 @pytest.mark.parametrize(
@@ -422,3 +609,108 @@ def test_actor_speed_rotation_selects_pending_devices_round_robin() -> None:
         collection._rotate_pending_speed_episodes(executor)
 
     assert executor.env_ids == list(env_ids)
+
+
+def _evaluation_collection(
+    *,
+    cancellation: CancellationToken | None = None,
+) -> tuple[
+    _ActorCollection,
+    _SpeedDevice,
+    ActorEpisodeSpeedCoordinator,
+    list[EpisodeMeta],
+]:
+    collection = object.__new__(_ActorCollection)
+    device = _SpeedDevice("actor-0", speed_x=1.0)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+    actor_lease = speeds.begin_episode(device, _meta("actor-before-eval", 1.0))
+    env_id = "actor-env-00"
+    token = CancellationToken() if cancellation is None else cancellation
+    collection._devices_by_env = {env_id: device}
+    collection._active_envs = [env_id]
+    collection._episode_meta = {env_id: _meta("actor-before-eval", 1.0)}
+    collection._paused_envs = set()
+    collection._inflight_envs = set()
+    collection._evaluation_envs = set()
+    collection._next_evaluation_index = 0
+    collection._condition = Condition()
+    collection._stop = Event()
+    collection.cancellation = token
+    collection.failure_bus = _FailureBus(token)
+    collection.config_hash = "speed-transition-test"
+    collection._evaluation_speed_x = 4.0
+    collection._speed_transitions = speeds
+    starts = _certified_starts(device.events)
+    collection.starts = starts
+    restarted: list[EpisodeMeta] = []
+
+    def end_actor(selected_env: str, _reason: object) -> None:
+        assert selected_env == env_id
+        speeds.end_episode(actor_lease)
+        collection._episode_meta.pop(env_id)
+
+    def restart_actor(
+        selected_env: str,
+        selected_device: object,
+        *,
+        allow_cancelled: bool = False,
+    ) -> bool:
+        assert selected_env == env_id
+        assert selected_device is device
+        assert allow_cancelled is True
+        application = speeds.certified_reboot_boundary(device, starts)
+        meta = _meta("actor-after-eval", application.speed_x)
+        speeds.begin_episode(device, meta)
+        collection._episode_meta[env_id] = meta
+        restarted.append(meta)
+        return True
+
+    collection._end_actor_episode = end_actor
+    collection._certified_reboot_and_begin = restart_actor
+    return collection, device, speeds, restarted
+
+
+def test_evaluation_lease_applies_new_fleet_request_at_certified_restart_on_error() -> (
+    None
+):
+    collection, device, speeds, restarted = _evaluation_collection()
+
+    with pytest.raises(RuntimeError, match="evaluation body failed"):
+        with collection.lease_evaluation_device() as leased:
+            assert leased is device
+            assert device.speed_x == 4.0
+            assert speeds.snapshot().active_boundaries == 1
+            speeds.request_speed(2.0)
+            assert device.speed_x == 4.0
+            raise RuntimeError("evaluation body failed")
+
+    assert device.speed_x == 2.0
+    assert [meta.speed_x for meta in restarted] == [2.0]
+    assert collection._paused_envs == set()
+    assert collection._evaluation_envs == set()
+    snapshot = speeds.snapshot()
+    assert snapshot.active_boundaries == 1
+    assert snapshot.pending_devices == 0
+    assert snapshot.requests == snapshot.applications == 1
+    assert snapshot.certified_reboots == 2
+    assert snapshot.failures == 0
+
+
+def test_evaluation_lease_cancellation_ends_provenance_without_actor_restart() -> None:
+    token = CancellationToken()
+    collection, device, speeds, restarted = _evaluation_collection(
+        cancellation=token,
+    )
+
+    with collection.lease_evaluation_device():
+        assert device.speed_x == 4.0
+        token.cancel()
+
+    assert restarted == []
+    assert collection._paused_envs == set()
+    assert collection._evaluation_envs == set()
+    snapshot = speeds.snapshot()
+    assert snapshot.active_boundaries == 0
+    assert snapshot.pending_devices == 1
+    assert snapshot.transitioning_devices == 0
+    assert snapshot.failures == 0

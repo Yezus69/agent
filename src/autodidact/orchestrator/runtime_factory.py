@@ -244,6 +244,41 @@ class RuntimeIntegrationError(RuntimeError):
     """A required live component failed outside a recoverable policy boundary."""
 
 
+@dataclass(frozen=True, slots=True)
+class _CultureClientLanes:
+    """Keep continuous shared work off the paused Director/control lane."""
+
+    shared: CultureClient
+    control: CultureClient
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.shared, CultureClient) or not isinstance(
+            self.control,
+            CultureClient,
+        ):
+            raise TypeError("Culture client lanes require configured clients")
+        if self.shared is self.control:
+            raise ValueError("shared and control Culture lanes must be independent")
+        if self.shared.max_in_flight_requests is None:
+            raise ValueError("shared Culture lane must have bounded capacity")
+        if self.control.max_in_flight_requests is not None:
+            raise ValueError(
+                "Director/control Culture lane must be independently admitted"
+            )
+
+    def evaluation_judge(
+        self,
+        *,
+        max_vlm_wall_seconds: float,
+    ) -> Sm64HudOcrVlmEvaluationJudge:
+        """Build nightly judgment on the control lane freed by Director pause."""
+
+        return Sm64HudOcrVlmEvaluationJudge(
+            self.control,
+            max_vlm_wall_seconds=max_vlm_wall_seconds,
+        )
+
+
 class _SeedSceneFinalizationError(RuntimeIntegrationError):
     """A published seed scene could not cross its durable replay boundary."""
 
@@ -1939,6 +1974,7 @@ class _ActorCollection:
             raise RuntimeIntegrationError(
                 "actor device speed does not match configured initial speed"
             )
+        self._evaluation_speed_x = float(speed_x)
         self._speed_transitions = ActorEpisodeSpeedCoordinator(tuple(devices))
         self.goal_id = goal_id
         self.goal = goal
@@ -2568,10 +2604,10 @@ class _ActorCollection:
                 source="eval",
                 config_hash=f"sha256:{self.config_hash}",
                 adapter="sm64",
-                speed_x=self._speed_transitions.applied_speed_x(device),
+                speed_x=self._evaluation_speed_x,
                 save_slot_origin=None,
             )
-            evaluation_speed_lease = self._speed_transitions.begin_episode(
+            evaluation_speed_lease = self._speed_transitions.begin_evaluation_episode(
                 device,
                 evaluation_meta,
             )
@@ -2580,7 +2616,9 @@ class _ActorCollection:
             errors: list[BaseException] = []
             if evaluation_speed_lease is not None:
                 try:
-                    self._speed_transitions.end_episode(evaluation_speed_lease)
+                    self._speed_transitions.end_evaluation_episode(
+                        evaluation_speed_lease
+                    )
                 except BaseException as error:
                     errors.append(error)
             try:
@@ -2590,7 +2628,11 @@ class _ActorCollection:
                     and not self._stop.is_set()
                     and not self.cancellation.cancelled
                 ):
-                    self._certified_reboot_and_begin(env_id, device)
+                    self._certified_reboot_and_begin(
+                        env_id,
+                        device,
+                        allow_cancelled=True,
+                    )
             except BaseException as error:
                 errors.append(error)
             finally:
@@ -4668,14 +4710,18 @@ class IntegratedRuntime:
         # seed, while an S1 session may finish its full simulated-time bound.
         # Anything pending beyond both accepted bounds plus ten minutes is a
         # stuck transition, not a normal episode boundary.
+        seed_session_wall_bound = (
+            config.acceptance.selfplay.seed_session_max_sim_seconds
+            / config.device.minimum_speed_x
+        )
+        evaluation_seed_wall_bound = (
+            config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x
+            + 300.0
+        )
         self._speed_pending_timeout_seconds = max(
             3_600.0,
-            (
-                config.acceptance.selfplay.seed_session_max_sim_seconds
-                + config.acceptance.m1.eval_runs * config.acceptance.m1.max_play_seconds
-            )
-            / config.device.minimum_speed_x
-            + 600.0,
+            seed_session_wall_bound + 600.0,
+            config.acceptance.m1.eval_runs * evaluation_seed_wall_bound + 600.0,
         )
 
     def _own(self, name: str, callback: Callable[[], object]) -> None:
@@ -4830,13 +4876,17 @@ class IntegratedRuntime:
         # client.  Keeping their total below llama.cpp's slot count makes the
         # declarative Director reservation real instead of merely validating
         # that enough slots were requested from the server.
-        culture_client = CultureClient(
-            culture_spec,
-            max_in_flight_requests=(
-                self.config.culture.max_non_director_in_flight_requests
+        culture_lanes = _CultureClientLanes(
+            shared=CultureClient(
+                culture_spec,
+                max_in_flight_requests=(
+                    self.config.culture.max_non_director_in_flight_requests
+                ),
             ),
+            control=CultureClient(culture_spec),
         )
-        director_client = CultureClient(culture_spec)
+        culture_client = culture_lanes.shared
+        director_client = culture_lanes.control
         terminal_verifier = Sm64BootTerminalVerifier(culture_client)
         boot = BootRecordReplayer(
             self.config.boot_record,
@@ -5264,8 +5314,7 @@ class IntegratedRuntime:
                     family="star",
                     goal=evaluation_goal,
                     goal_token=_director_compatible_goal_token(evaluation_goal.text),
-                    judge=Sm64HudOcrVlmEvaluationJudge(
-                        culture_client,
+                    judge=culture_lanes.evaluation_judge(
                         max_vlm_wall_seconds=5.0,
                     ),
                 ),
@@ -5563,6 +5612,10 @@ class IntegratedRuntime:
         if state not in {"running", "stopping", "stopped"}:
             raise RuntimeError(f"runtime health is unavailable from {state!r}")
         self._failure_bus.raise_if_failed()
+        # Fleet teardown is the terminal boundary after accepted cancellation:
+        # there will be no replacement actor episode, so an otherwise healthy
+        # pending target/restore is intentionally abandoned with the device.
+        shutdown_cancelled = allow_cancelled and self.cancellation.cancelled
         if self._hud_measurement is not None:
             self._hud_measurement.raise_if_failed()
         for role, source, expected_devices in (
@@ -5595,7 +5648,8 @@ class IntegratedRuntime:
                     f"{role} speed transition failures={snapshot.failures}"
                 )
             if (
-                snapshot.pending_age_seconds is not None
+                not shutdown_cancelled
+                and snapshot.pending_age_seconds is not None
                 and snapshot.pending_age_seconds > self._speed_pending_timeout_seconds
             ):
                 raise RuntimeIntegrationError(

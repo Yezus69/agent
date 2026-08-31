@@ -21,13 +21,24 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Literal, Protocol, cast
+from urllib.parse import unquote, urlsplit
+from urllib.request import url2pathname
 
 import numpy as np
 
-from autodidact.contracts import GoalSpec, SkillRecord, Verdict
+from autodidact.contracts import EpisodeMeta, GoalSpec, SkillRecord, Verdict
+from autodidact.culture.scene_anchor import (
+    EarnedAnchorOrigin,
+    PowerOnAnchorOrigin,
+    SceneAnchorError,
+    load_scene_anchor,
+)
+from autodidact.culture.scene_gate import InCourseScene, SceneGateResult
 from autodidact.memory import (
+    AnchorRecord,
     AuditRecord,
     EvidenceRef,
     Ledger,
@@ -46,11 +57,21 @@ from autodidact.selfplay import (
 
 from .day_cycle import DayCycleJobs
 from .durable_day_cycle import DayCycleInvocation, current_day_cycle_invocation
+from .actor_success import _goal_receipt_before, _seed_receipts_before
 from .runtime_evidence import atomic_write_bytes
 
 
 _SCHEMA_VERSION = "2"
 _AUDITOR_ID = "autodidact.production_day_cycle.v1"
+_SEED_SCENE_REPLAY_AUDITOR = "autodidact.seed_scene_replay.v1"
+_SEED_SCENE_REPLAY_FINDING = (
+    "Completed and stamped exact terminal seed replay before scene success."
+)
+_SEED_SCENE_REPLAY_NOTE = "Exact terminal seed replay catalog identity and audit frame"
+_SEED_SCENE_REPLAY_SUFFIX = ".seed-scene-replay.json"
+_SCENE_GATE_SUFFIX = ".scene-gate.json"
+_SCENE_FRAME_SUFFIX = ".rgb"
+_SHA256_HEX = frozenset("0123456789abcdef")
 _JOB_NAMES = frozenset(
     {
         "consolidate_skill_stats",
@@ -109,6 +130,77 @@ def _canonical_text(value: object) -> str:
 
 def _sha256(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _sha256_hex(value: object, name: str) -> str:
+    selected = _opaque(value, name)
+    if len(selected) != 64 or any(
+        character not in _SHA256_HEX for character in selected
+    ):
+        raise ValueError(f"{name} must be lowercase SHA-256 hex")
+    return selected
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorBackedReplayAuthority:
+    """Exact source replay identity authorizing a cross-goal anchor verdict.
+
+    Director seeding runs under a dynamically generated seed goal.  When that
+    same sealed episode reaches a scene anchor, the standing scene goal earns
+    its own verdict without relabelling the immutable replay.  This object is
+    created only from the anchor ledger receipt and the content-addressed
+    terminal replay audit; the replay provider reopens and matches every shard
+    identity before it uses the standing verdict's timestamp.
+    """
+
+    episode_meta: EpisodeMeta
+    source_goal_id: str
+    terminal_t_game_ms: int
+    terminal_audit_sha256: str
+    source_identity: tuple[tuple[str, str, str], ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.episode_meta, EpisodeMeta):
+            raise TypeError("episode_meta must be the canonical EpisodeMeta")
+        if self.episode_meta.source != "director_seed":
+            raise ValueError("anchor-backed replay aliases require director_seed")
+        source_goal_id = _opaque(self.source_goal_id, "source_goal_id")
+        terminal_t_game_ms = _count(
+            self.terminal_t_game_ms,
+            "terminal_t_game_ms",
+        )
+        terminal_audit_sha256 = _sha256_hex(
+            self.terminal_audit_sha256,
+            "terminal_audit_sha256",
+        )
+        if not isinstance(self.source_identity, tuple) or not self.source_identity:
+            raise ValueError("source_identity must name at least one replay shard")
+        selected: list[tuple[str, str, str]] = []
+        for index, identity in enumerate(self.source_identity):
+            if not isinstance(identity, tuple) or len(identity) != 3:
+                raise TypeError(
+                    f"source_identity[{index}] must be a three-string tuple"
+                )
+            shard_id = _opaque(identity[0], f"source_identity[{index}].shard_id")
+            generation_id = _opaque(
+                identity[1],
+                f"source_identity[{index}].generation_id",
+            )
+            manifest_sha256 = _sha256_hex(
+                identity[2],
+                f"source_identity[{index}].manifest_sha256",
+            )
+            selected.append((shard_id, generation_id, manifest_sha256))
+        if len(set(selected)) != len(selected):
+            raise ValueError("source_identity contains a duplicate replay shard")
+        object.__setattr__(self, "source_goal_id", source_goal_id)
+        object.__setattr__(self, "terminal_t_game_ms", terminal_t_game_ms)
+        object.__setattr__(
+            self,
+            "terminal_audit_sha256",
+            terminal_audit_sha256,
+        )
+        object.__setattr__(self, "source_identity", tuple(selected))
 
 
 def _validated_counts(value: Mapping[str, int]) -> dict[str, int]:
@@ -171,6 +263,13 @@ class VerdictDurationProvider(Protocol):
     """Resolve an exact episode-relative duration for one durable verdict."""
 
     def duration_ms_for(self, goal: GoalSpec, verdict: Verdict) -> int: ...
+
+    def duration_ms_for_anchor(
+        self,
+        goal: GoalSpec,
+        verdict: Verdict,
+        authority: AnchorBackedReplayAuthority,
+    ) -> int: ...
 
 
 class PlaceCourseResolver(Protocol):
@@ -668,6 +767,434 @@ def _verified_archive_snapshot(
     )
 
 
+def _seed_scene_replay_event_id(episode_id: str) -> str:
+    digest = _sha256(_opaque(episode_id, "episode_id").encode("utf-8"))
+    return f"audit:seed-scene-replay:{digest}"
+
+
+def _content_addressed_path(
+    uri: str,
+    digest: str,
+    suffix: str,
+    *,
+    name: str,
+) -> Path:
+    """Resolve one canonical local artifact URI without trusting path text."""
+
+    selected_digest = _sha256_hex(digest, f"{name} digest")
+    selected_uri = _opaque(uri, f"{name} URI")
+    parsed = urlsplit(selected_uri)
+    if (
+        parsed.scheme != "file"
+        or parsed.netloc
+        or parsed.query
+        or parsed.fragment
+        or not parsed.path
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            f"{name} must use a canonical local file URI"
+        )
+    raw_path = url2pathname(unquote(parsed.path))
+    if (
+        len(raw_path) >= 3
+        and raw_path[0] in {"/", "\\"}
+        and raw_path[1].isalpha()
+        and raw_path[2] == ":"
+    ):
+        raw_path = raw_path[1:]
+    path = Path(raw_path).expanduser().resolve(strict=False)
+    if path.name != f"{selected_digest}{suffix}" or path.as_uri() != selected_uri:
+        raise RuntimeDayCycleIntegrityError(
+            f"{name} URI does not match its content identity"
+        )
+    return path
+
+
+def _read_content_addressed(
+    uri: str,
+    digest: str,
+    suffix: str,
+    *,
+    name: str,
+) -> tuple[Path, bytes]:
+    path = _content_addressed_path(uri, digest, suffix, name=name)
+    try:
+        payload = path.read_bytes()
+    except OSError as error:
+        raise RuntimeDayCycleIntegrityError(f"{name} cannot be read") from error
+    if not payload or _sha256(payload) != digest:
+        raise RuntimeDayCycleIntegrityError(
+            f"{name} bytes do not match their content identity"
+        )
+    return path, payload
+
+
+def _canonical_json_artifact(payload: bytes, *, name: str) -> dict[str, object]:
+    try:
+        decoded = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeDayCycleIntegrityError(f"{name} is not canonical JSON") from error
+    if not isinstance(decoded, dict) or _canonical_bytes(decoded) != payload:
+        raise RuntimeDayCycleIntegrityError(f"{name} is not canonical JSON")
+    return cast(dict[str, object], decoded)
+
+
+def _scene_gate_terminal_time(goal: GoalSpec, verdict: Verdict) -> int:
+    """Validate the exact scene-gate evidence shape used by live admission."""
+
+    if (
+        goal.predicate.checker_id != "sm64/in_course_scene_gate@v1"
+        or dict(goal.predicate.params) != {"required_votes": 2, "samples": 3}
+        or verdict.result != "achieved"
+        or verdict.source != "vlm"
+        or verdict.flips != 0
+        or len(verdict.evidence) != 1
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "anchor-backed replay alias lacks a canonical scene-gate verdict"
+        )
+    evidence = verdict.evidence[0]
+    parts = evidence.note.split("; ")
+    if (
+        len(parts) != 4
+        or not parts[0].startswith("scene-gate quorum ")
+        or not parts[1].startswith("frame=sha256:")
+        or not parts[2].startswith("gate=sha256:")
+        or not parts[3].startswith("uri=")
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "anchor-backed verdict has malformed scene-gate evidence"
+        )
+    quorum = parts[0].removeprefix("scene-gate quorum ").split("/")
+    if len(quorum) != 2 or not all(value.isdigit() for value in quorum):
+        raise RuntimeDayCycleIntegrityError(
+            "anchor-backed verdict has malformed scene-gate quorum"
+        )
+    positives, samples = (int(value) for value in quorum)
+    if (
+        samples != 3
+        or positives not in {2, 3}
+        or not math.isclose(
+            verdict.confidence,
+            positives / samples,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        )
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "anchor-backed verdict scene-gate quorum is inconsistent"
+        )
+    try:
+        frame_digest = _sha256_hex(
+            parts[1].removeprefix("frame=sha256:"),
+            "scene frame digest",
+        )
+        gate_digest = _sha256_hex(
+            parts[2].removeprefix("gate=sha256:"),
+            "scene gate digest",
+        )
+    except ValueError as error:
+        raise RuntimeDayCycleIntegrityError(
+            "anchor-backed verdict has invalid scene evidence identities"
+        ) from error
+    gate_path, gate_bytes = _read_content_addressed(
+        parts[3].removeprefix("uri="),
+        gate_digest,
+        _SCENE_GATE_SUFFIX,
+        name="scene-gate evidence",
+    )
+    frame_path = gate_path.parent / f"{frame_digest}{_SCENE_FRAME_SUFFIX}"
+    try:
+        frame_bytes = frame_path.read_bytes()
+    except OSError as error:
+        raise RuntimeDayCycleIntegrityError(
+            "scene-gate frame evidence cannot be read"
+        ) from error
+    if len(frame_bytes) != 640 * 360 * 3 or _sha256(frame_bytes) != frame_digest:
+        raise RuntimeDayCycleIntegrityError(
+            "scene-gate frame evidence does not match its content identity"
+        )
+    gate_payload = _canonical_json_artifact(
+        gate_bytes,
+        name="scene-gate evidence",
+    )
+    try:
+        if set(gate_payload) != {
+            "accepted",
+            "invalid_samples",
+            "required",
+            "samples",
+            "votes",
+        }:
+            raise ValueError("unexpected scene-gate fields")
+        raw_votes = gate_payload["votes"]
+        if not isinstance(raw_votes, list):
+            raise TypeError("scene-gate votes must be a list")
+        gate = SceneGateResult(
+            accepted=gate_payload["accepted"],
+            samples=gate_payload["samples"],
+            required=gate_payload["required"],
+            votes=tuple(InCourseScene.model_validate(item) for item in raw_votes),
+            invalid_samples=gate_payload["invalid_samples"],
+        )
+    except (TypeError, ValueError) as error:
+        raise RuntimeDayCycleIntegrityError(
+            "scene-gate evidence payload is invalid"
+        ) from error
+    if (
+        not gate.accepted
+        or gate.samples != 3
+        or gate.required != 2
+        or sum(vote.in_course for vote in gate.votes) != positives
+        or _canonical_bytes(gate.as_json()) != gate_bytes
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "scene-gate evidence payload disagrees with the verdict"
+        )
+    return evidence.t_ms
+
+
+def _checked_anchor_terminal_time(anchor: AnchorRecord) -> int:
+    """Reopen the exact anchor artifact bound by one ledger receipt."""
+
+    try:
+        loaded = load_scene_anchor(anchor.manifest_ref)
+    except SceneAnchorError as error:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed anchor artifact cannot be content-checked"
+        ) from error
+    manifest = loaded.manifest
+    lineage = manifest.lineage
+    origin_matches = (
+        anchor.origin == "power_on"
+        and isinstance(lineage.origin, PowerOnAnchorOrigin)
+        and anchor.parent_anchor_id is None
+        and anchor.parent_manifest_sha256 is None
+        and anchor.parent_state_sha256 is None
+    ) or (
+        anchor.origin == "earned_anchor"
+        and isinstance(lineage.origin, EarnedAnchorOrigin)
+        and lineage.origin.anchor_id == anchor.parent_anchor_id
+        and lineage.origin.manifest_sha256 == anchor.parent_manifest_sha256
+        and lineage.origin.state_sha256 == anchor.parent_state_sha256
+    )
+    if (
+        str(loaded.manifest_path)
+        != str(Path(anchor.manifest_ref).expanduser().resolve(strict=False))
+        or loaded.manifest_sha256 != anchor.manifest_sha256
+        or manifest.anchor_id != anchor.anchor_id
+        or manifest.state_sha256 != anchor.state_sha256
+        or lineage.lineage_id != anchor.lineage_id
+        or lineage.run_id != anchor.run_id
+        or lineage.place_node != anchor.place_node
+        or lineage.episode_meta != anchor.episode
+        or lineage.observed_t_game_ms != anchor.observed_t_game_ms
+        or not origin_matches
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed anchor artifact disagrees with its ledger lineage"
+        )
+    return manifest.t_game_ms
+
+
+def _anchor_backed_replay_authority(
+    records: tuple[LedgerRecord, ...],
+    record: LedgerRecord,
+    goal_receipt: LedgerRecord,
+    goal: GoalSpec,
+    verdict: Verdict,
+) -> AnchorBackedReplayAuthority | None:
+    """Resolve only the durable director-seed alias minted by scene admission."""
+
+    if goal.predicate.checker_id != "sm64/in_course_scene_gate@v1":
+        return None
+    standing_goal_records = tuple(
+        candidate
+        for candidate in records
+        if candidate.kind == "goal"
+        and isinstance(candidate.payload, GoalSpec)
+        and candidate.payload.goal_id == goal.goal_id
+    )
+    if (
+        len(standing_goal_records) != 1
+        or standing_goal_records[0] != goal_receipt
+        or goal_receipt.payload != goal
+        or goal_receipt.event_id != f"goal:{goal.goal_id}"
+        or goal_receipt.sequence >= record.sequence
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "anchor-backed verdict lacks one canonical prior standing scene goal"
+        )
+    episode_anchors = tuple(
+        candidate
+        for candidate in records
+        if candidate.kind == "anchor"
+        and isinstance(candidate.payload, AnchorRecord)
+        and candidate.payload.episode.episode_id == verdict.episode_id
+        and candidate.payload.episode.source == "director_seed"
+        and candidate.sequence < record.sequence
+    )
+    if not episode_anchors:
+        return None
+    event_id = _seed_scene_replay_event_id(verdict.episode_id)
+    audit_records = tuple(
+        candidate for candidate in records if candidate.event_id == event_id
+    )
+    if len(audit_records) != 1:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed anchor verdict lacks one durable replay audit"
+        )
+    audit_record = audit_records[0]
+    audit = audit_record.payload
+    if (
+        audit_record.kind != "audit"
+        or not isinstance(audit, AuditRecord)
+        or audit_record.sequence >= record.sequence
+        or audit.subject_id != verdict.episode_id
+        or audit.auditor != _SEED_SCENE_REPLAY_AUDITOR
+        or audit.finding != _SEED_SCENE_REPLAY_FINDING
+        or len(audit.evidence) != 1
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit is not the canonical runtime receipt"
+        )
+    reference = audit.evidence[0]
+    digest = reference.sha256.removeprefix("sha256:")
+    if (
+        audit.audit_id != f"seed_scene_replay_{digest}"
+        or reference.note != _SEED_SCENE_REPLAY_NOTE
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit evidence identity is incompatible"
+        )
+    _path, audit_bytes = _read_content_addressed(
+        reference.uri,
+        digest,
+        _SEED_SCENE_REPLAY_SUFFIX,
+        name="director-seed replay audit",
+    )
+    payload = _canonical_json_artifact(
+        audit_bytes,
+        name="director-seed replay audit",
+    )
+    if set(payload) != {
+        "episode_id",
+        "goal_id",
+        "schema_version",
+        "source_identity",
+        "terminal_audit_sha256",
+        "terminal_t_game_ms",
+    }:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit has unexpected fields"
+        )
+    try:
+        if type(payload["schema_version"]) is not int or payload["schema_version"] != 1:
+            raise ValueError("unsupported replay audit schema")
+        if payload["episode_id"] != verdict.episode_id:
+            raise ValueError("replay audit episode mismatch")
+        source_goal_id = _opaque(payload["goal_id"], "replay audit goal_id")
+        terminal_t_game_ms = _count(
+            payload["terminal_t_game_ms"],
+            "replay audit terminal_t_game_ms",
+        )
+        terminal_audit_sha256 = _sha256_hex(
+            payload["terminal_audit_sha256"],
+            "replay audit terminal_audit_sha256",
+        )
+        raw_identity = payload["source_identity"]
+        if not isinstance(raw_identity, list):
+            raise TypeError("replay audit source_identity must be a list")
+        source_identity = tuple(
+            tuple(item) if isinstance(item, list) else item for item in raw_identity
+        )
+    except (TypeError, ValueError) as error:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit payload is invalid"
+        ) from error
+    if source_goal_id == verdict.goal_id:
+        return None
+    matching_anchors: list[LedgerRecord] = []
+    for candidate in episode_anchors:
+        anchor = candidate.payload
+        assert isinstance(anchor, AnchorRecord)
+        if (
+            candidate.sequence < audit_record.sequence
+            and _checked_anchor_terminal_time(anchor) == terminal_t_game_ms
+        ):
+            matching_anchors.append(candidate)
+    if len(matching_anchors) != 1:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit does not bind one prior anchor lineage"
+        )
+    anchor_record = matching_anchors[0]
+    anchor = anchor_record.payload
+    assert isinstance(anchor, AnchorRecord)
+    if anchor_record.event_id != f"anchor:{anchor.anchor_id}":
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed anchor uses a noncanonical ledger identity"
+        )
+    try:
+        authority = AnchorBackedReplayAuthority(
+            episode_meta=anchor.episode,
+            source_goal_id=source_goal_id,
+            terminal_t_game_ms=terminal_t_game_ms,
+            terminal_audit_sha256=terminal_audit_sha256,
+            source_identity=source_identity,
+        )
+    except (TypeError, ValueError) as error:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit payload is invalid"
+        ) from error
+    terminal_t_game_ms = _scene_gate_terminal_time(goal, verdict)
+    if (
+        terminal_t_game_ms != authority.terminal_t_game_ms
+        or reference.t_ms != authority.terminal_t_game_ms
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "anchor, replay audit, and standing verdict terminal times disagree"
+        )
+    goal_records = tuple(
+        candidate
+        for candidate in records
+        if candidate.kind == "goal"
+        and isinstance(candidate.payload, GoalSpec)
+        and candidate.payload.goal_id == authority.source_goal_id
+        and candidate.event_id == f"goal:{authority.source_goal_id}"
+        and candidate.sequence < audit_record.sequence
+    )
+    source_goal_receipt = _goal_receipt_before(
+        records,
+        goal_id=authority.source_goal_id,
+        before_sequence=audit_record.sequence,
+    )
+    if len(goal_records) != 1 or source_goal_receipt != goal_records[0]:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit has no exact prior source goal"
+        )
+    seed_receipts = _seed_receipts_before(
+        records,
+        episode_id=verdict.episode_id,
+        goal_id=authority.source_goal_id,
+        after_sequence=source_goal_receipt.sequence,
+        before_sequence=audit_record.sequence,
+    )
+    if seed_receipts is None or seed_receipts[1].sequence >= anchor_record.sequence:
+        raise RuntimeDayCycleIntegrityError(
+            "director-seed replay audit lacks its prior completed seed session"
+        )
+    if not (
+        goal_receipt.sequence < seed_receipts[0].sequence
+        and goal_receipt.sequence < anchor_record.sequence
+        and goal_receipt.sequence < audit_record.sequence
+    ):
+        raise RuntimeDayCycleIntegrityError(
+            "standing scene goal did not predate its source seed episode, "
+            "anchor, and replay audit"
+        )
+    return authority
+
+
 class ProductionDayCycleJobs:
     """Bind real hourly projections and injected live nightly components."""
 
@@ -849,7 +1376,7 @@ class ProductionDayCycleJobs:
                 "skill ingest high-water is ahead of the verified ledger"
             )
         records = tuple(record for record in all_records if record.sequence > previous)
-        goals: dict[str, tuple[int, GoalSpec]] = {}
+        goals: dict[str, tuple[LedgerRecord, GoalSpec]] = {}
         histories: dict[tuple[str, str], list[LedgerRecord]] = {}
         changed_histories: set[tuple[str, str]] = set()
         for record in all_records:
@@ -864,7 +1391,7 @@ class ProductionDayCycleJobs:
                         f"durable goal identity {record.payload.goal_id!r} is ambiguous"
                     )
                 if prior is None:
-                    goals[record.payload.goal_id] = (record.sequence, record.payload)
+                    goals[record.payload.goal_id] = (record, record.payload)
             if record.kind != "verdict":
                 continue
             if not isinstance(record.payload, Verdict):
@@ -920,17 +1447,52 @@ class ProductionDayCycleJobs:
                     "decisive verdict history unexpectedly became empty"
                 )
             goal_row = goals.get(verdict.goal_id)
-            if goal_row is None or goal_row[0] >= history[0].sequence:
+            if goal_row is None or goal_row[0].sequence >= history[0].sequence:
                 raise RuntimeDayCycleIntegrityError(
                     f"verdict history at sequence {record.sequence} has no prior goal"
                 )
+            goal_receipt = goal_row[0]
             goal = goal_row[1]
             # Resolve every replay-backed value before mutating the derived
             # skill stores.  A missing terminal row or malformed timeline is
             # an integrity failure, not permission to leave a zero-attempt
             # skill definition behind before the durable invocation retries.
+            exact_source = getattr(durations, "has_exact_source", None)
+            needs_anchor_authority = callable(exact_source) and not exact_source(
+                goal,
+                verdict,
+            )
+            replay_authority = (
+                _anchor_backed_replay_authority(
+                    all_records,
+                    record,
+                    goal_receipt,
+                    goal,
+                    verdict,
+                )
+                if needs_anchor_authority
+                else None
+            )
+            if replay_authority is None:
+                raw_duration = durations.duration_ms_for(goal, verdict)
+            else:
+                anchored_duration = getattr(
+                    durations,
+                    "duration_ms_for_anchor",
+                    None,
+                )
+                if not callable(anchored_duration):
+                    raise RuntimeDayCycleCapabilityError(
+                        "consolidate_skill_stats requires anchor-backed replay "
+                        "duration support"
+                    )
+                raw_duration = anchored_duration(
+                    goal,
+                    verdict,
+                    replay_authority,
+                )
             duration_ms = _count(
-                durations.duration_ms_for(goal, verdict),
+                raw_duration,
                 "verdict duration",
             )
             context_sig = self._state.skill_context(
@@ -1239,6 +1801,7 @@ class ProductionDayCycleJobs:
 
 
 __all__ = [
+    "AnchorBackedReplayAuthority",
     "AuditorCycleComponent",
     "CurriculumCycleComponent",
     "FrozenPolicyEvaluationComponent",

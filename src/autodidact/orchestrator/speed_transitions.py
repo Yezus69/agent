@@ -137,6 +137,9 @@ class _DeviceState:
     applied_request_sequence: int = 0
     active_lease: object | None = None
     transitioning: bool = False
+    pending_started_monotonic: float | None = None
+    evaluation_restore_speed_x: float | None = None
+    evaluation_restore_request_sequence: int | None = None
 
 
 class _BoundarySpeedCoordinator:
@@ -157,7 +160,6 @@ class _BoundarySpeedCoordinator:
         self._lock = RLock()
         self._owner = object()
         self._latest_request: SpeedChangeRequest | None = None
-        self._latest_request_monotonic: float | None = None
         self._request_sequence = 0
         self._applications = 0
         self._certified_reboots = 0
@@ -168,14 +170,30 @@ class _BoundarySpeedCoordinator:
 
         selected = _speed(speed_x)
         with self._lock:
+            requested_at = time.monotonic()
+            previous_request = self._latest_request
+            prepared: list[tuple[_DeviceState, float, bool]] = []
+            for state in self._states.values():
+                was_pending = state.evaluation_restore_speed_x is not None or (
+                    previous_request is not None
+                    and state.applied_request_sequence < previous_request.sequence
+                )
+                prepared.append(
+                    (state, self._validated_actual_locked(state), was_pending)
+                )
             self._request_sequence += 1
             request = SpeedChangeRequest(self._request_sequence, selected)
             self._latest_request = request
-            self._latest_request_monotonic = time.monotonic()
-            for state in self._states.values():
-                actual = self._validated_actual_locked(state)
-                if actual == selected and not state.transitioning:
+            for state, actual, was_pending in prepared:
+                if (
+                    actual == selected
+                    and not state.transitioning
+                    and state.evaluation_restore_speed_x is None
+                ):
                     state.applied_request_sequence = request.sequence
+                    state.pending_started_monotonic = None
+                elif not was_pending or state.pending_started_monotonic is None:
+                    state.pending_started_monotonic = requested_at
             return request
 
     def applied_speed_x(self, device: object) -> float:
@@ -201,13 +219,23 @@ class _BoundarySpeedCoordinator:
 
     def snapshot(self) -> SpeedTransitionSnapshot:
         with self._lock:
-            pending_devices = sum(
-                int(self._pending_locked(state)) for state in self._states.values()
+            pending_states = tuple(
+                state for state in self._states.values() if self._pending_locked(state)
             )
+            pending_devices = len(pending_states)
+            now = time.monotonic()
+            pending_origins: list[float] = []
+            for state in pending_states:
+                origin = state.pending_started_monotonic
+                if origin is None:
+                    raise SpeedProvenanceError(
+                        "pending speed transition lacks its monotonic origin"
+                    )
+                pending_origins.append(origin)
             pending_age_seconds = (
                 None
-                if pending_devices == 0 or self._latest_request_monotonic is None
-                else max(0.0, time.monotonic() - self._latest_request_monotonic)
+                if not pending_origins
+                else max(max(0.0, now - origin) for origin in pending_origins)
             )
             return SpeedTransitionSnapshot(
                 device_count=len(self._states),
@@ -246,7 +274,9 @@ class _BoundarySpeedCoordinator:
 
     def _pending_locked(self, state: _DeviceState) -> bool:
         request = self._latest_request
-        return request is not None and state.applied_request_sequence < request.sequence
+        return state.evaluation_restore_speed_x is not None or (
+            request is not None and state.applied_request_sequence < request.sequence
+        )
 
     def _apply_pending_locked(
         self,
@@ -257,6 +287,8 @@ class _BoundarySpeedCoordinator:
         self._validated_actual_locked(state)
         request = self._latest_request
         if request is None or state.applied_request_sequence >= request.sequence:
+            if state.evaluation_restore_speed_x is None:
+                state.pending_started_monotonic = None
             return SpeedBoundaryApplication(
                 request_sequence=state.applied_request_sequence,
                 speed_x=state.applied_speed_x,
@@ -276,6 +308,8 @@ class _BoundarySpeedCoordinator:
             raise
         state.applied_speed_x = actual
         state.applied_request_sequence = request.sequence
+        if state.evaluation_restore_speed_x is None:
+            state.pending_started_monotonic = None
         self._applications += 1
         return SpeedBoundaryApplication(
             request_sequence=request.sequence,
@@ -318,6 +352,67 @@ class ActorEpisodeSpeedCoordinator(_BoundarySpeedCoordinator):
             state.active_lease = lease
             return lease
 
+    def begin_evaluation_episode(
+        self,
+        device: object,
+        episode_meta: EpisodeMeta,
+    ) -> ActorEpisodeSpeedLease:
+        """Apply one temporary evaluation speed at an idle episode boundary.
+
+        The pre-evaluation fleet speed and request sequence remain durable
+        process state until a later certified reboot.  A fleet request that
+        arrives while evaluation is active supersedes that saved target, but
+        is still applied only at the certified actor-restart boundary.
+        """
+
+        if type(episode_meta) is not EpisodeMeta:
+            raise TypeError("episode_meta must be the canonical EpisodeMeta")
+        if episode_meta.source != "eval":
+            raise SpeedProvenanceError(
+                "evaluation speed boundary requires source='eval' provenance"
+            )
+        selected = _speed(episode_meta.speed_x)
+        with self._lock:
+            state = self._state_locked(device)
+            if state.active_lease is not None or state.transitioning:
+                raise ActiveSpeedBoundaryError("actor device already has a boundary")
+            if state.evaluation_restore_speed_x is not None:
+                raise ActiveSpeedBoundaryError(
+                    "pending evaluation restore requires a certified reboot boundary"
+                )
+            was_pending = self._pending_locked(state)
+            evaluation_started = time.monotonic()
+            previous = self._validated_actual_locked(state)
+            previous_sequence = state.applied_request_sequence
+            state.transitioning = True
+            try:
+                if previous != selected:
+                    state.device.set_speed(selected)  # type: ignore[attr-defined]
+                actual = _device_speed(state.device)
+                if actual != selected:
+                    raise SpeedProvenanceError(
+                        "device did not report the evaluation boundary speed"
+                    )
+            except BaseException:
+                self._failures += 1
+                raise
+            finally:
+                state.transitioning = False
+            lease = ActorEpisodeSpeedLease(
+                episode_id=episode_meta.episode_id,
+                speed_x=actual,
+                request_sequence=previous_sequence,
+                _device_key=id(device),
+                _owner=self._owner,
+            )
+            state.applied_speed_x = actual
+            state.evaluation_restore_speed_x = previous
+            state.evaluation_restore_request_sequence = previous_sequence
+            if not was_pending or state.pending_started_monotonic is None:
+                state.pending_started_monotonic = evaluation_started
+            state.active_lease = lease
+            return lease
+
     def end_episode(self, lease: ActorEpisodeSpeedLease) -> None:
         if type(lease) is not ActorEpisodeSpeedLease or lease._owner is not self._owner:
             raise TypeError("actor speed lease was not issued by this coordinator")
@@ -325,9 +420,68 @@ class ActorEpisodeSpeedCoordinator(_BoundarySpeedCoordinator):
             state = self._states.get(lease._device_key)
             if state is None or state.active_lease is not lease:
                 raise ActiveSpeedBoundaryError("actor speed lease is not active")
+            if state.evaluation_restore_speed_x is not None:
+                raise ActiveSpeedBoundaryError(
+                    "evaluation speed lease requires end_evaluation_episode"
+                )
             if _device_speed(state.device) != lease.speed_x:
                 raise SpeedProvenanceError("device speed changed inside actor episode")
             state.active_lease = None
+
+    def end_evaluation_episode(self, lease: ActorEpisodeSpeedLease) -> None:
+        """End evaluation while retaining its restore for certified reboot."""
+
+        if type(lease) is not ActorEpisodeSpeedLease or lease._owner is not self._owner:
+            raise TypeError("actor speed lease was not issued by this coordinator")
+        with self._lock:
+            state = self._states.get(lease._device_key)
+            if state is None or state.active_lease is not lease:
+                raise ActiveSpeedBoundaryError("actor speed lease is not active")
+            if state.evaluation_restore_speed_x is None:
+                raise ActiveSpeedBoundaryError("actor speed lease is not an evaluation")
+            if _device_speed(state.device) != lease.speed_x:
+                raise SpeedProvenanceError(
+                    "device speed changed inside evaluation episode"
+                )
+            state.active_lease = None
+
+    def _complete_evaluation_restore_locked(
+        self,
+        state: _DeviceState,
+    ) -> SpeedBoundaryApplication:
+        previous = self._validated_actual_locked(state)
+        restore_speed = state.evaluation_restore_speed_x
+        restore_sequence = state.evaluation_restore_request_sequence
+        if restore_speed is None or restore_sequence is None:
+            raise SpeedProvenanceError("evaluation speed restore state is incomplete")
+        latest = self._latest_request
+        applies_request = latest is not None and latest.sequence > restore_sequence
+        target = latest.speed_x if applies_request else restore_speed
+        target_sequence = latest.sequence if applies_request else restore_sequence
+        try:
+            if previous != target:
+                state.device.set_speed(target)  # type: ignore[attr-defined]
+            actual = _device_speed(state.device)
+            if actual != target:
+                raise SpeedProvenanceError(
+                    "device did not report the post-evaluation boundary speed"
+                )
+        except BaseException:
+            self._failures += 1
+            raise
+        state.applied_speed_x = actual
+        state.applied_request_sequence = target_sequence
+        state.evaluation_restore_speed_x = None
+        state.evaluation_restore_request_sequence = None
+        state.pending_started_monotonic = None
+        if applies_request:
+            self._applications += 1
+        return SpeedBoundaryApplication(
+            request_sequence=target_sequence,
+            speed_x=actual,
+            changed=actual != previous,
+            certified_reboot=True,
+        )
 
     def certified_reboot_boundary(
         self,
@@ -364,6 +518,8 @@ class ActorEpisodeSpeedCoordinator(_BoundarySpeedCoordinator):
         with self._lock:
             try:
                 self._certified_reboots += 1
+                if state.evaluation_restore_speed_x is not None:
+                    return self._complete_evaluation_restore_locked(state)
                 return self._apply_pending_locked(
                     state,
                     certified_reboot=True,

@@ -6,6 +6,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sqlite3
+import threading
 from types import SimpleNamespace
 from typing import Iterator
 
@@ -15,6 +17,7 @@ import torch
 from torch import nn
 
 from autodidact.actor import (
+    ACTION_CHUNK_LEN,
     GOAL_TOKEN_DIM,
     GoalConditionedActor,
     PActPipeline,
@@ -34,7 +37,8 @@ from autodidact.contracts import (
 from autodidact.culture import CultureClient, load_culture_model_spec
 from autodidact.culture.reward_registry import RewardRegistry
 from autodidact.culture.transport import HttpResponse
-from autodidact.evalx import EvaluationStore
+from autodidact.device.sm64 import SM64_NATIVE_HZ
+from autodidact.evalx import EvaluationResult, EvaluationStore
 from autodidact.memory import PlaceGraph
 from autodidact.orchestrator.boot import (
     BootCertification,
@@ -48,6 +52,7 @@ from autodidact.orchestrator.boot import (
 from autodidact.orchestrator.day_cycle_jobs import RuntimeDayCycleIntegrityError
 from autodidact.orchestrator.durable_day_cycle import DayCycleInvocation
 from autodidact.orchestrator.lifecycle import CancellationToken
+from autodidact.orchestrator.config import load_runtime_config
 from autodidact.orchestrator.native_sm64_evaluation import (
     CheckerVlmEvaluationOutcome,
     FrozenPActDecision,
@@ -62,12 +67,14 @@ from autodidact.orchestrator.native_sm64_evaluation import (
     NativeSm64EvaluationGoal,
     NativeSm64FrozenPolicyEvaluator,
     NativeSm64ObservationTracker,
+    NativeSm64ObservationTrackerFactory,
     SM64_HUD_STAR_DELTA_EVALUATION_CHECKER_ID,
     Sm64HudOcrVlmEvaluationJudge,
     _module_state_digest,
     _SeededEvaluationActor,
 )
 from autodidact.worldmodel import WorldModel, WorldModelConfig
+import autodidact.orchestrator.native_sm64_evaluation as native_evaluation_module
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -273,6 +280,28 @@ class _PolicyProvider:
         return policy
 
 
+class _RetainingPolicyProvider(_PolicyProvider):
+    """Test provider that restores the policy named by a durable binding."""
+
+    def __init__(self) -> None:
+        super().__init__(("pact-sha256:" + "a" * 64, "pact-sha256:" + "b" * 64))
+        self.bindings: list[NativeEvaluationRunBinding] = []
+
+    def snapshot_for_evaluation(
+        self,
+        run_store: NativeEvaluationRunStore,
+        binding: NativeEvaluationRunBinding | None,
+    ) -> tuple[_Policy, str]:
+        assert isinstance(run_store, NativeEvaluationRunStore)
+        if binding is None:
+            return self(), "e" * 64
+        self.bindings.append(binding)
+        policy = _Policy(binding.policy_id)
+        self.instances.append(policy)
+        assert binding.snapshot_sha256 is not None
+        return policy, binding.snapshot_sha256
+
+
 class _Tracker:
     authority_id = "test-tracker:v1"
 
@@ -296,6 +325,57 @@ class _TrackerFactory:
         tracker = _Tracker()
         self.instances.append(tracker)
         return tracker
+
+
+class _SemanticTrackerEncoder:
+    def __init__(self, embedding: np.ndarray) -> None:
+        self.embedding = embedding
+
+    def encode_places(self, frames: np.ndarray) -> np.ndarray:
+        assert frames.shape == (1, 360, 640, 3)
+        return self.embedding[None, :]
+
+
+class _ZeroStarReader:
+    authority_id = "test-stars:v1"
+
+    def read_star_count(self, observation: Observation) -> int:
+        assert isinstance(observation, Observation)
+        return 0
+
+
+def _durable_tracker(
+    path: Path,
+) -> tuple[
+    PlaceGraph,
+    NativeSm64ObservationTrackerFactory,
+    np.ndarray,
+]:
+    graph = PlaceGraph(path)
+    first_embedding = np.zeros((384,), dtype=np.float32)
+    first_embedding[0] = 1.0
+    second_embedding = np.zeros((384,), dtype=np.float32)
+    second_embedding[1] = 1.0
+    graph.add_node(
+        PlaceNode(
+            node_id="castle",
+            embedding=first_embedding,
+            thumb_ref="artifact:castle",
+            name="Castle grounds",
+            visits=1,
+        ),
+        course_id="sm64.castle_grounds",
+    )
+    return (
+        graph,
+        NativeSm64ObservationTrackerFactory(
+            _SemanticTrackerEncoder(first_embedding),
+            lambda: graph,
+            star_reader=_ZeroStarReader(),
+            semantic_authority_id="test-semantic:v1",
+        ),
+        second_embedding,
+    )
 
 
 class _Judge:
@@ -366,6 +446,36 @@ def _invocation() -> DayCycleInvocation:
         due_at_utc=datetime(2026, 8, 30, tzinfo=timezone.utc),
         callback="run_evaluation",
         attempt=1,
+    )
+
+
+def _legacy_result(
+    evaluator: NativeSm64FrozenPolicyEvaluator,
+    invocation: DayCycleInvocation,
+    *,
+    policy_id: str,
+    seed: int,
+    suite_sha256: str,
+) -> EvaluationResult:
+    return EvaluationResult(
+        evaluation_id=evaluator._evaluation_id(
+            invocation,
+            policy_id,
+            seed,
+            suite_sha256,
+        ),
+        policy_id=policy_id,
+        config_hash=evaluator.config_hash,
+        seed=seed,
+        started_at_ms=seed,
+        duration_ms=1,
+        boot_to_star_ms=None,
+        stars_reached=0,
+        goal_families=(),
+        place_graph_coverage=0.0,
+        verdict_agreement=0.0,
+        act_latency_p99_ms=0.0,
+        actor_entropy=0.0,
     )
 
 
@@ -515,6 +625,98 @@ def test_native_suite_records_exact_metrics_seeds_audio_and_reuses_results(
     assert policies.instances[1].closed
 
 
+def test_configured_m1_play_budget_completes_under_wall_deadline_at_four_x(
+    tmp_path: Path,
+) -> None:
+    config = load_runtime_config(REPO_ROOT / "configs" / "runs" / "sm64_m1.yaml")
+    max_wall_seconds = (
+        config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x + 300.0
+    )
+    bounds = NativeSm64EvaluationBounds.from_m1_thresholds(
+        config.acceptance.m1,
+        max_wall_seconds=max_wall_seconds,
+        action_timeout_seconds=30.0,
+        clip_max_frames=64,
+    )
+    assert bounds.max_play_simulated_ms == 600_000
+    assert bounds.max_actions == 4_500
+    assert bounds.max_wall_seconds == 900.0
+
+    clock = _Clock()
+
+    class _FourXPacedDevice(_Device):
+        simulated_ticks_per_chunk = 6
+        speed_x = 4.0
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.trial_started: list[float] = []
+
+        def boot_terminal(self) -> Observation:
+            self.trial_started.append(clock.value)
+            return super().boot_terminal()
+
+        def write(self, action: Action) -> None:
+            assert action.chunk_len == ACTION_CHUNK_LEN
+            clock.value += self.simulated_ticks_per_chunk / (
+                SM64_NATIVE_HZ * self.speed_x
+            )
+            super().write(action)
+
+    device = _FourXPacedDevice()
+
+    class _TimedJudge(_Judge):
+        def __init__(self) -> None:
+            super().__init__("test-judge:v1")
+            self.seed_wall_seconds: list[float] = []
+
+        def evaluate(
+            self, *args: object, **kwargs: object
+        ) -> CheckerVlmEvaluationOutcome:
+            outcome = super().evaluate(*args, **kwargs)
+            clock.value += 5.0
+            self.seed_wall_seconds.append(clock.value - device.trial_started[-1])
+            return outcome
+
+    def inference_wall_time() -> None:
+        clock.value += 0.1
+
+    judge = _TimedJudge()
+    events: list[str] = []
+    boot = _Boot(device, events)
+    lease = _LeaseFactory(device, events)
+    policies = _PolicyProvider(
+        ("pact-sha256:" + "c" * 64,),
+        on_act=inference_wall_time,
+    )
+    store = EvaluationStore(tmp_path / "paced-evaluations.sqlite")
+    utc_values = iter(range(1_000, 100_000, 1_000))
+    evaluator = NativeSm64FrozenPolicyEvaluator(
+        boot=boot,
+        device_lease=lease,
+        snapshot_provider=policies,
+        observation_tracker=_TrackerFactory(),
+        goals=_cases(judge, two=False),
+        bounds=bounds,
+        store=store,
+        config_hash="sha256:test-config",
+        unresolved_critical_alarms=lambda: 0,
+        cancellation=CancellationToken(),
+        monotonic=clock,
+        utc_ms=lambda: next(utc_values),
+    )
+
+    outcome = evaluator.run_frozen_policy_evaluation(_invocation())
+
+    actions_per_seed = bounds.max_play_simulated_ms // 200
+    assert actions_per_seed == 3_000
+    assert outcome.counts["actions_executed"] == actions_per_seed * len(bounds.seeds)
+    assert len(store.results()) == len(bounds.seeds) == 5
+    assert all(result.duration_ms == 600_300 for result in store.results())
+    assert judge.seed_wall_seconds == pytest.approx([455.0] * len(bounds.seeds))
+    assert all(value < bounds.max_wall_seconds for value in judge.seed_wall_seconds)
+
+
 def test_partial_retry_resumes_only_missing_seed_for_same_pinned_policy(
     tmp_path: Path,
 ) -> None:
@@ -596,9 +798,7 @@ def test_partial_retry_asks_durable_provider_for_the_pinned_policy(
 ) -> None:
     class _DurablePolicyProvider(_PolicyProvider):
         def __init__(self) -> None:
-            super().__init__(
-                ("pact-sha256:" + "a" * 64, "pact-sha256:" + "b" * 64)
-            )
+            super().__init__(("pact-sha256:" + "a" * 64, "pact-sha256:" + "b" * 64))
             self.bindings: list[NativeEvaluationRunBinding] = []
 
         def snapshot_for_evaluation(
@@ -634,7 +834,391 @@ def test_partial_retry_asks_durable_provider_for_the_pinned_policy(
     assert policies.bindings[0].policy_id == "pact-sha256:" + "a" * 64
     assert policies.bindings[0].snapshot_sha256 == "e" * 64
     assert len(policies.instances) == 2
-    assert all(policy.policy_id == "pact-sha256:" + "a" * 64 for policy in policies.instances)
+    assert all(
+        policy.policy_id == "pact-sha256:" + "a" * 64 for policy in policies.instances
+    )
+
+
+def test_partial_retry_restores_policy_and_observation_suite_after_live_changes(
+    tmp_path: Path,
+) -> None:
+    graph = PlaceGraph(tmp_path / "places.sqlite")
+    first_embedding = np.zeros((384,), dtype=np.float32)
+    first_embedding[0] = 1.0
+    second_embedding = np.zeros((384,), dtype=np.float32)
+    second_embedding[1] = 1.0
+    graph.add_node(
+        PlaceNode(
+            node_id="castle",
+            embedding=first_embedding,
+            thumb_ref="artifact:castle",
+            name="Castle grounds",
+            visits=1,
+        ),
+        course_id="sm64.castle_grounds",
+    )
+    tracker_factory = NativeSm64ObservationTrackerFactory(
+        _SemanticTrackerEncoder(first_embedding),
+        lambda: graph,
+        star_reader=_ZeroStarReader(),
+        semantic_authority_id="test-semantic:v1",
+    )
+    judge = _Judge("test-judge:v1", fail_calls={2})
+    policies = _RetainingPolicyProvider()
+    evaluator, store, _boot, _lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=judge,
+        policy_provider=policies,
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    invocation = _invocation()
+
+    try:
+        with pytest.raises(RuntimeError, match="injected judge failure"):
+            evaluator.run_frozen_policy_evaluation(invocation)
+        initial = evaluator.run_store.binding(
+            invocation,
+            config_hash=evaluator.config_hash,
+        )
+        assert initial is not None
+        assert initial.observation_snapshot_sha256 is not None
+        assert initial.manifest_sha256 == initial.original_manifest_sha256
+        assert len(store.results()) == 1
+
+        graph.add_node(
+            PlaceNode(
+                node_id="first-course",
+                embedding=second_embedding,
+                thumb_ref="artifact:first-course",
+                name="First course",
+                visits=1,
+            ),
+            course_id="sm64.bob_omb_battlefield",
+        )
+        assert (
+            tracker_factory.authority_id
+            != evaluator.run_store.restore_observation_snapshot(
+                initial.observation_snapshot_sha256
+            ).authority_id
+        )
+
+        outcome = evaluator.run_frozen_policy_evaluation(invocation)
+        recovered = evaluator.run_store.binding(
+            invocation,
+            config_hash=evaluator.config_hash,
+        )
+
+        assert recovered == initial
+        assert tuple(result.seed for result in store.results()) == (7, 11)
+        assert outcome.counts["evaluations_appended"] == 1
+        assert outcome.counts["evaluations_reused"] == 1
+        assert outcome.details["suite_sha256"] == initial.suite_sha256
+        assert outcome.details["observation_snapshot_sha256"] == (
+            initial.observation_snapshot_sha256
+        )
+        assert policies.bindings[-1] == initial
+        assert policies.instances[-1].policy_id == "pact-sha256:" + "a" * 64
+    finally:
+        graph.close()
+
+
+def test_legacy_v2_zero_result_retry_appends_repair_after_graph_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph = PlaceGraph(tmp_path / "legacy-places.sqlite")
+    first_embedding = np.zeros((384,), dtype=np.float32)
+    first_embedding[0] = 1.0
+    second_embedding = np.zeros((384,), dtype=np.float32)
+    second_embedding[1] = 1.0
+    graph.add_node(
+        PlaceNode(
+            node_id="castle",
+            embedding=first_embedding,
+            thumb_ref="artifact:castle",
+            name="Castle grounds",
+            visits=1,
+        ),
+        course_id="sm64.castle_grounds",
+    )
+    tracker_factory = NativeSm64ObservationTrackerFactory(
+        _SemanticTrackerEncoder(first_embedding),
+        lambda: graph,
+        star_reader=_ZeroStarReader(),
+        semantic_authority_id="test-semantic:v1",
+    )
+    policies = _RetainingPolicyProvider()
+    evaluator, store, _boot, _lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=_Judge("test-judge:v1"),
+        policy_provider=policies,
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    invocation = _invocation()
+    legacy_suite = evaluator._compute_suite_digest(tracker_factory.authority_id)
+    legacy_manifest = evaluator.run_store.bind(
+        invocation,
+        policy_id="pact-sha256:" + "a" * 64,
+        suite_sha256=legacy_suite,
+        config_hash=evaluator.config_hash,
+        snapshot_sha256="e" * 64,
+    )
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        immutable_before = connection.execute(
+            """
+            SELECT manifest_json, manifest_sha256
+            FROM native_evaluation_runs WHERE invocation_key = ?
+            """,
+            (invocation.idempotency_key,),
+        ).fetchone()
+    assert immutable_before is not None
+    assert json.loads(immutable_before[0])["version"] == 2
+    assert immutable_before[1] == legacy_manifest
+
+    graph.add_node(
+        PlaceNode(
+            node_id="first-course",
+            embedding=second_embedding,
+            thumb_ref="artifact:first-course",
+            name="First course",
+            visits=1,
+        ),
+        course_id="sm64.bob_omb_battlefield",
+    )
+    evaluator.run_store = NativeEvaluationRunStore(evaluator.run_store.path)
+    legacy_binding = evaluator.run_store.binding(
+        invocation,
+        config_hash=evaluator.config_hash,
+    )
+    assert legacy_binding is not None
+    pinned_trackers, observation_sha256 = tracker_factory.snapshot_for_evaluation(
+        evaluator.run_store,
+        None,
+    )
+    replacement_suite = evaluator._compute_suite_digest(pinned_trackers.authority_id)
+    concurrent_errors: list[BaseException] = []
+    original_repair = evaluator.run_store.repair_legacy_observation_binding
+
+    def repair_after_concurrent_old_result(*args: object, **kwargs: object) -> object:
+        def append_old_result() -> None:
+            try:
+                store.append(
+                    _legacy_result(
+                        evaluator,
+                        invocation,
+                        policy_id="pact-sha256:" + "a" * 64,
+                        seed=evaluator.bounds.seeds[0],
+                        suite_sha256=legacy_suite,
+                    )
+                )
+            except BaseException as error:
+                concurrent_errors.append(error)
+
+        contender = threading.Thread(target=append_old_result)
+        contender.start()
+        contender.join(timeout=5.0)
+        assert not contender.is_alive()
+        return original_repair(*args, **kwargs)
+
+    monkeypatch.setattr(
+        evaluator.run_store,
+        "repair_legacy_observation_binding",
+        repair_after_concurrent_old_result,
+    )
+    outcome = evaluator.run_frozen_policy_evaluation(invocation)
+    repaired = evaluator.run_store.binding(
+        invocation,
+        config_hash=evaluator.config_hash,
+    )
+    assert repaired is not None
+    assert repaired.original_manifest_sha256 == legacy_manifest
+    assert repaired.manifest_sha256 != legacy_manifest
+    assert repaired.suite_sha256 == replacement_suite
+    assert repaired.observation_snapshot_sha256 == observation_sha256
+    assert outcome.details["suite_sha256"] == replacement_suite
+    assert outcome.details["run_manifest_sha256"] == repaired.manifest_sha256
+    assert tuple(result.seed for result in store.results()) == (7, 11)
+    assert all(
+        result.policy_id == "pact-sha256:" + "a" * 64 for result in store.results()
+    )
+    assert len(concurrent_errors) == 1
+    assert isinstance(concurrent_errors[0], sqlite3.IntegrityError)
+    assert "durable absence claim" in str(concurrent_errors[0])
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        immutable_after = connection.execute(
+            """
+            SELECT manifest_json, manifest_sha256
+            FROM native_evaluation_runs WHERE invocation_key = ?
+            """,
+            (invocation.idempotency_key,),
+        ).fetchone()
+        repair_rows = connection.execute(
+            """
+            SELECT repair_json, repair_sha256
+            FROM native_evaluation_run_repairs WHERE invocation_key = ?
+            """,
+            (invocation.idempotency_key,),
+        ).fetchall()
+    assert immutable_after == immutable_before
+    assert len(repair_rows) == 1
+    repair_payload = json.loads(repair_rows[0][0])
+    assert repair_payload["base_manifest_sha256"] == legacy_manifest
+    assert repair_payload["superseded_suite_sha256"] == legacy_suite
+    assert repair_payload["replacement_suite_sha256"] == replacement_suite
+    graph.close()
+
+
+def test_legacy_v2_repair_rejects_partial_results(tmp_path: Path) -> None:
+    graph, tracker_factory, _second_embedding = _durable_tracker(
+        tmp_path / "partial-places.sqlite"
+    )
+    policies = _RetainingPolicyProvider()
+    evaluator, store, _boot, _lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=_Judge("test-judge:v1"),
+        policy_provider=policies,
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    invocation = _invocation()
+    policy_id = "pact-sha256:" + "a" * 64
+    legacy_suite = evaluator._compute_suite_digest(tracker_factory.authority_id)
+    evaluator.run_store.bind(
+        invocation,
+        policy_id=policy_id,
+        suite_sha256=legacy_suite,
+        config_hash=evaluator.config_hash,
+        snapshot_sha256="e" * 64,
+    )
+    store.append(
+        _legacy_result(
+            evaluator,
+            invocation,
+            policy_id=policy_id,
+            seed=evaluator.bounds.seeds[0],
+            suite_sha256=legacy_suite,
+        )
+    )
+    with pytest.raises(RuntimeDayCycleIntegrityError, match="partial results exist"):
+        evaluator.run_frozen_policy_evaluation(invocation)
+
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM native_evaluation_run_repairs"
+        ).fetchone() == (0,)
+    with sqlite3.connect(store.path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM evaluation_result_absence_claims"
+        ).fetchone() == (0,)
+    graph.close()
+
+
+def test_complete_legacy_v2_retry_reuses_results_without_suite_repair(
+    tmp_path: Path,
+) -> None:
+    graph, tracker_factory, second_embedding = _durable_tracker(
+        tmp_path / "complete-places.sqlite"
+    )
+    policies = _RetainingPolicyProvider()
+    evaluator, store, _boot, lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=_Judge("test-judge:v1"),
+        policy_provider=policies,
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    invocation = _invocation()
+    policy_id = "pact-sha256:" + "a" * 64
+    legacy_suite = evaluator._compute_suite_digest(tracker_factory.authority_id)
+    legacy_manifest = evaluator.run_store.bind(
+        invocation,
+        policy_id=policy_id,
+        suite_sha256=legacy_suite,
+        config_hash=evaluator.config_hash,
+        snapshot_sha256="e" * 64,
+    )
+    for seed in evaluator.bounds.seeds:
+        store.append(
+            _legacy_result(
+                evaluator,
+                invocation,
+                policy_id=policy_id,
+                seed=seed,
+                suite_sha256=legacy_suite,
+            )
+        )
+    graph.add_node(
+        PlaceNode(
+            node_id="first-course",
+            embedding=second_embedding,
+            thumb_ref="artifact:first-course",
+            name="First course",
+            visits=1,
+        ),
+        course_id="sm64.bob_omb_battlefield",
+    )
+
+    outcome = evaluator.run_frozen_policy_evaluation(invocation)
+
+    assert outcome.counts["evaluations_reused"] == len(evaluator.bounds.seeds)
+    assert outcome.counts["evaluations_appended"] == 0
+    assert outcome.details["suite_sha256"] == legacy_suite
+    assert outcome.details["observation_snapshot_sha256"] is None
+    assert outcome.details["run_manifest_sha256"] == legacy_manifest
+    assert lease.entries == 0
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM native_evaluation_run_repairs"
+        ).fetchone() == (0,)
+    with sqlite3.connect(store.path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM evaluation_result_absence_claims"
+        ).fetchone() == (0,)
+    graph.close()
+
+
+def test_observation_parent_flush_failure_precedes_manifest_reference(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    graph, tracker_factory, _second_embedding = _durable_tracker(
+        tmp_path / "flush-places.sqlite"
+    )
+    evaluator, store, _boot, _lease, _policies, _device = _evaluator(
+        tmp_path,
+        judge=_Judge("test-judge:v1"),
+        policy_provider=_RetainingPolicyProvider(),
+        two_goals=False,
+    )
+    evaluator.observation_tracker = tracker_factory
+    flush_calls: list[Path] = []
+
+    def fail_parent_flush(path: Path) -> None:
+        flush_calls.append(path)
+        assert tuple(path.glob("[0-9a-f]*.json"))
+        assert not tuple(path.glob(".native-observation-*.json"))
+        raise OSError("injected parent directory flush failure")
+
+    monkeypatch.setattr(
+        native_evaluation_module,
+        "_fsync_directory",
+        fail_parent_flush,
+    )
+    with pytest.raises(OSError, match="parent directory flush failure"):
+        evaluator.run_frozen_policy_evaluation(_invocation())
+
+    assert flush_calls == [evaluator.run_store.snapshot_directory]
+    assert store.results() == ()
+    with sqlite3.connect(evaluator.run_store.path) as connection:
+        assert connection.execute(
+            "SELECT count(*) FROM native_evaluation_runs"
+        ).fetchone() == (0,)
+        assert connection.execute(
+            "SELECT count(*) FROM native_evaluation_run_repairs"
+        ).fetchone() == (0,)
+    graph.close()
 
 
 def test_live_snapshot_retry_restores_durable_weights_after_learner_updates(

@@ -20,6 +20,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 import copy
+import ctypes
 from dataclasses import dataclass
 import hashlib
 import json
@@ -52,8 +53,10 @@ from autodidact.actor import (
 from autodidact.contracts import (
     Action,
     Alarm,
+    Edge,
     GoalSpec,
     Observation,
+    PlaceNode,
     Verdict,
     VerdictEvidence,
 )
@@ -819,6 +822,55 @@ def _file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _fsync_directory(path: Path) -> None:
+    """Flush one directory entry update before publishing its digest elsewhere."""
+
+    if os.name == "nt":
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.CreateFileW.argtypes = (
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+        )
+        kernel32.CreateFileW.restype = ctypes.c_void_p
+        kernel32.FlushFileBuffers.argtypes = (ctypes.c_void_p,)
+        kernel32.FlushFileBuffers.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = (ctypes.c_void_p,)
+        kernel32.CloseHandle.restype = ctypes.c_int
+        # FILE_ADD_FILE is sufficient write access for FlushFileBuffers on a
+        # directory opened with FILE_FLAG_BACKUP_SEMANTICS.
+        handle = kernel32.CreateFileW(
+            str(path),
+            0x0002,
+            0x0001 | 0x0002 | 0x0004,
+            None,
+            3,
+            0x02000000 | 0x80000000,
+            None,
+        )
+        invalid_handle = ctypes.c_void_p(-1).value
+        if handle in (None, invalid_handle):
+            error = ctypes.get_last_error()
+            raise OSError(error, "failed to open observation artifact directory")
+        try:
+            if not kernel32.FlushFileBuffers(handle):
+                error = ctypes.get_last_error()
+                raise OSError(error, "failed to flush observation artifact directory")
+        finally:
+            kernel32.CloseHandle(handle)
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 class FrozenPActPolicy(Protocol):
     @property
     def policy_id(self) -> str: ...
@@ -933,9 +985,7 @@ class FrozenPActSnapshot:
     ) -> "FrozenPActSnapshot":
         required = {"act_encoder", "actor", "world_model"}
         if not required.issubset(modules):
-            raise RuntimeDayCycleIntegrityError(
-                "frozen P-ACT module set is incomplete"
-            )
+            raise RuntimeDayCycleIntegrityError("frozen P-ACT module set is incomplete")
         encoder = modules["act_encoder"]
         actor = modules["actor"]
         world_model = modules["world_model"]
@@ -1046,6 +1096,7 @@ class FrozenPActSnapshot:
                 )
             with final.open("r+b") as handle:
                 os.fsync(handle.fileno())
+            _fsync_directory(target_dir)
             return digest
         finally:
             temporary.unlink(missing_ok=True)
@@ -1449,8 +1500,268 @@ class EvaluationObservationTracker(Protocol):
     def reset_trial(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeSm64ObservationSuite:
+    """Immutable, serializable observation authority for one evaluation run."""
+
+    nodes: tuple[PlaceNode, ...]
+    node_courses: tuple[tuple[str, str], ...]
+    edges: tuple[Edge, ...]
+    traversal_count: int
+    loop_closure_threshold: float
+    continuity_threshold: float
+    semantic_authority_id: str
+    star_reader_authority_id: str
+
+    @staticmethod
+    def _frozen_node(node: PlaceNode) -> PlaceNode:
+        embedding = np.array(node.embedding, dtype=np.float32, order="C", copy=True)
+        embedding.setflags(write=False)
+        return PlaceNode(
+            node_id=node.node_id,
+            embedding=embedding,
+            thumb_ref=node.thumb_ref,
+            name=node.name,
+            visits=node.visits,
+        )
+
+    @classmethod
+    def capture(
+        cls,
+        place_graph: PlaceGraph,
+        *,
+        semantic_authority_id: str,
+        star_reader_authority_id: str,
+    ) -> "_NativeSm64ObservationSuite":
+        if not isinstance(place_graph, PlaceGraph):
+            raise TypeError("place_graph must be PlaceGraph")
+        source_lock = getattr(place_graph, "_lock", None)
+        if source_lock is None:
+            raise TypeError("place graph does not expose its snapshot lock")
+        # The production projector and evaluator share this accepted PlaceGraph
+        # object.  Holding its re-entrant lock makes nodes, courses, edges and
+        # thresholds one coherent suite snapshot.
+        with source_lock:
+            verification = place_graph.verify_integrity()
+            nodes = tuple(cls._frozen_node(node) for node in place_graph.nodes())
+            courses = tuple(
+                (node.node_id, place_graph.course_of(node.node_id)) for node in nodes
+            )
+            edges = place_graph.edges()
+            loop_threshold = _positive_finite(
+                getattr(place_graph, "_loop_closure_threshold", None),
+                "place graph loop_closure_threshold",
+            )
+            continuity_threshold = _positive_finite(
+                getattr(place_graph, "_continuity_threshold", None),
+                "place graph continuity_threshold",
+            )
+        if not continuity_threshold <= loop_threshold <= 1.0:
+            raise RuntimeDayCycleIntegrityError(
+                "place graph matching thresholds are inconsistent"
+            )
+        if verification.node_count != len(nodes) or verification.edge_count != len(
+            edges
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "place graph changed while its evaluation suite was captured"
+            )
+        return cls(
+            nodes=nodes,
+            node_courses=courses,
+            edges=edges,
+            traversal_count=_nonnegative(
+                verification.traversal_count,
+                "place graph traversal_count",
+            ),
+            loop_closure_threshold=loop_threshold,
+            continuity_threshold=continuity_threshold,
+            semantic_authority_id=_nonblank(
+                semantic_authority_id,
+                "semantic_authority_id",
+            ),
+            star_reader_authority_id=_nonblank(
+                star_reader_authority_id,
+                "star_reader_authority_id",
+            ),
+        )
+
+    def _graph_payload(self) -> dict[str, object]:
+        courses = dict(self.node_courses)
+        return {
+            "continuity_threshold": self.continuity_threshold,
+            "edges": [edge.model_dump(mode="json") for edge in self.edges],
+            "loop_closure_threshold": self.loop_closure_threshold,
+            "nodes": [
+                {
+                    "course_id": courses[node.node_id],
+                    "embedding_sha256": _sha256(
+                        np.asarray(node.embedding, dtype=np.dtype("<f4")).tobytes(
+                            order="C"
+                        )
+                    ),
+                    "name": node.name,
+                    "node_id": node.node_id,
+                    "thumb_ref": node.thumb_ref,
+                    "visits": node.visits,
+                }
+                for node in self.nodes
+            ],
+            "verification": {
+                "edge_count": len(self.edges),
+                "node_count": len(self.nodes),
+                "traversal_count": self.traversal_count,
+            },
+            "version": 2,
+        }
+
+    @property
+    def authority_id(self) -> str:
+        graph_authority = (
+            f"place-graph-sha256:{_sha256(_canonical_bytes(self._graph_payload()))}"
+        )
+        payload = {
+            "place_graph": graph_authority,
+            "semantic": self.semantic_authority_id,
+            "star_reader": self.star_reader_authority_id,
+            "version": 2,
+        }
+        return f"sm64-observation-sha256:{_sha256(_canonical_bytes(payload))}"
+
+    def to_payload(self) -> dict[str, object]:
+        courses = dict(self.node_courses)
+        return {
+            "authority_id": self.authority_id,
+            "continuity_threshold": self.continuity_threshold,
+            "edges": [edge.model_dump(mode="json") for edge in self.edges],
+            "loop_closure_threshold": self.loop_closure_threshold,
+            "nodes": [
+                {
+                    "course_id": courses[node.node_id],
+                    "embedding_f32le_hex": np.asarray(
+                        node.embedding,
+                        dtype=np.dtype("<f4"),
+                    )
+                    .tobytes(order="C")
+                    .hex(),
+                    "name": node.name,
+                    "node_id": node.node_id,
+                    "thumb_ref": node.thumb_ref,
+                    "visits": node.visits,
+                }
+                for node in self.nodes
+            ],
+            "semantic_authority_id": self.semantic_authority_id,
+            "star_reader_authority_id": self.star_reader_authority_id,
+            "traversal_count": self.traversal_count,
+            "version": 1,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: object) -> "_NativeSm64ObservationSuite":
+        expected_keys = {
+            "authority_id",
+            "continuity_threshold",
+            "edges",
+            "loop_closure_threshold",
+            "nodes",
+            "semantic_authority_id",
+            "star_reader_authority_id",
+            "traversal_count",
+            "version",
+        }
+        if (
+            not isinstance(payload, dict)
+            or set(payload) != expected_keys
+            or payload.get("version") != 1
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation observation snapshot schema changed"
+            )
+        raw_nodes = payload.get("nodes")
+        raw_edges = payload.get("edges")
+        if not isinstance(raw_nodes, list) or not isinstance(raw_edges, list):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation observation snapshot has invalid collections"
+            )
+        nodes: list[PlaceNode] = []
+        courses: list[tuple[str, str]] = []
+        try:
+            for raw in raw_nodes:
+                if not isinstance(raw, dict) or set(raw) != {
+                    "course_id",
+                    "embedding_f32le_hex",
+                    "name",
+                    "node_id",
+                    "thumb_ref",
+                    "visits",
+                }:
+                    raise ValueError("invalid node schema")
+                encoded = raw["embedding_f32le_hex"]
+                if not isinstance(encoded, str):
+                    raise ValueError("invalid embedding encoding")
+                embedding = np.frombuffer(bytes.fromhex(encoded), dtype="<f4")
+                if embedding.shape != (384,):
+                    raise ValueError("invalid embedding shape")
+                node = PlaceNode(
+                    node_id=raw["node_id"],
+                    embedding=np.array(embedding, dtype=np.float32, copy=True),
+                    thumb_ref=raw["thumb_ref"],
+                    name=raw["name"],
+                    visits=raw["visits"],
+                )
+                nodes.append(cls._frozen_node(node))
+                courses.append((node.node_id, _nonblank(raw["course_id"], "course_id")))
+            edges = tuple(Edge.model_validate(raw, strict=True) for raw in raw_edges)
+            suite = cls(
+                nodes=tuple(nodes),
+                node_courses=tuple(courses),
+                edges=edges,
+                traversal_count=_nonnegative(
+                    payload.get("traversal_count"),
+                    "traversal_count",
+                ),
+                loop_closure_threshold=_positive_finite(
+                    payload.get("loop_closure_threshold"),
+                    "loop_closure_threshold",
+                ),
+                continuity_threshold=_positive_finite(
+                    payload.get("continuity_threshold"),
+                    "continuity_threshold",
+                ),
+                semantic_authority_id=_nonblank(
+                    payload.get("semantic_authority_id"),
+                    "semantic_authority_id",
+                ),
+                star_reader_authority_id=_nonblank(
+                    payload.get("star_reader_authority_id"),
+                    "star_reader_authority_id",
+                ),
+            )
+        except (TypeError, ValueError) as error:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation observation snapshot has invalid content"
+            ) from error
+        node_ids = tuple(node.node_id for node in suite.nodes)
+        if (
+            len(node_ids) != len(set(node_ids))
+            or tuple(node_id for node_id, _course in suite.node_courses) != node_ids
+            or len(suite.edges) != len({(edge.src, edge.dst) for edge in suite.edges})
+            or any(
+                edge.src not in node_ids or edge.dst not in node_ids
+                for edge in suite.edges
+            )
+            or not suite.continuity_threshold <= suite.loop_closure_threshold <= 1.0
+            or payload.get("authority_id") != suite.authority_id
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation observation snapshot failed provenance validation"
+            )
+        return suite
+
+
 class NativeSm64ObservationTracker:
-    """Track visible stars and conservative known-place coverage from pixels."""
+    """Track visible stars against one immutable known-place suite."""
 
     def __init__(
         self,
@@ -1460,74 +1771,104 @@ class NativeSm64ObservationTracker:
         star_reader: object | None = None,
         semantic_authority_id: str,
     ) -> None:
+        reader = Sm64HudStarReader() if star_reader is None else star_reader
+        suite = _NativeSm64ObservationSuite.capture(
+            place_graph,
+            semantic_authority_id=semantic_authority_id,
+            star_reader_authority_id=getattr(reader, "authority_id", None),
+        )
+        self._initialize(semantic_encoder, reader, suite)
+
+    @classmethod
+    def _from_suite(
+        cls,
+        semantic_encoder: object,
+        star_reader: object,
+        suite: _NativeSm64ObservationSuite,
+    ) -> "NativeSm64ObservationTracker":
+        tracker = cls.__new__(cls)
+        tracker._initialize(semantic_encoder, star_reader, suite)
+        return tracker
+
+    def _initialize(
+        self,
+        semantic_encoder: object,
+        star_reader: object,
+        suite: _NativeSm64ObservationSuite,
+    ) -> None:
         if not callable(getattr(semantic_encoder, "encode_places", None)):
             raise TypeError("semantic_encoder must provide encode_places()")
-        if not isinstance(place_graph, PlaceGraph):
-            raise TypeError("place_graph must be PlaceGraph")
-        reader = Sm64HudStarReader() if star_reader is None else star_reader
-        if not callable(getattr(reader, "read_star_count", None)):
+        if not callable(getattr(star_reader, "read_star_count", None)):
             raise TypeError("star_reader must provide read_star_count()")
-        star_authority = _nonblank(
-            getattr(reader, "authority_id", None),
-            "star_reader.authority_id",
-        )
-        semantic_authority = _nonblank(
-            semantic_authority_id,
-            "semantic_authority_id",
-        )
-        place_graph.verify_integrity()
+        if not isinstance(suite, _NativeSm64ObservationSuite):
+            raise TypeError("suite must be a native SM64 observation suite")
+        if (
+            _nonblank(
+                getattr(star_reader, "authority_id", None),
+                "star_reader.authority_id",
+            )
+            != suite.star_reader_authority_id
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation star reader changed from its pinned suite"
+            )
         self._semantic = semantic_encoder
-        self._graph = place_graph
-        self._star_reader = reader
-        self._nodes = {node.node_id: node for node in place_graph.nodes()}
-        self._courses = tuple(
-            sorted({place_graph.course_of(node_id) for node_id in self._nodes})
-        )
+        self._star_reader = star_reader
+        self._suite = suite
+        self._nodes = {node.node_id: node for node in suite.nodes}
+        self._course_by_node = dict(suite.node_courses)
+        self._courses = tuple(sorted(set(self._course_by_node.values())))
+        self._successful_adjacencies = {
+            frozenset((edge.src, edge.dst))
+            for edge in suite.edges
+            if edge.n_success > 0
+        }
         self._previous_by_course: dict[str, str] = {}
         self._visited: set[str] = set()
-        self._graph_authority = self._place_graph_authority(place_graph)
-        payload = {
-            "place_graph": self._graph_authority,
-            "semantic": semantic_authority,
-            "star_reader": star_authority,
-            "version": 1,
-        }
-        self._authority_id = (
-            f"sm64-observation-sha256:{_sha256(_canonical_bytes(payload))}"
-        )
 
     @staticmethod
-    def _place_graph_authority(place_graph: PlaceGraph) -> str:
-        verification = place_graph.verify_integrity()
-        nodes = place_graph.nodes()
-        edges = place_graph.edges()
-        payload = {
-            "edges": [edge.model_dump(mode="json") for edge in edges],
-            "nodes": [
-                {
-                    "course_id": place_graph.course_of(node.node_id),
-                    "embedding_sha256": _sha256(
-                        np.asarray(node.embedding, dtype=np.float32).tobytes(order="C")
-                    ),
-                    "name": node.name,
-                    "node_id": node.node_id,
-                    "thumb_ref": node.thumb_ref,
-                    "visits": node.visits,
-                }
-                for node in nodes
-            ],
-            "verification": {
-                "edge_count": verification.edge_count,
-                "node_count": verification.node_count,
-                "traversal_count": verification.traversal_count,
-            },
-            "version": 1,
-        }
-        return f"place-graph-sha256:{_sha256(_canonical_bytes(payload))}"
+    def _cosine(left: np.ndarray, right: np.ndarray) -> float | None:
+        left64 = left.astype(np.float64, copy=False)
+        right64 = right.astype(np.float64, copy=False)
+        denominator = float(np.linalg.norm(left64) * np.linalg.norm(right64))
+        if denominator == 0.0:
+            return None
+        value = float(np.dot(left64, right64) / denominator)
+        return max(-1.0, min(1.0, value))
+
+    def _find_match(
+        self,
+        embedding: np.ndarray,
+        *,
+        course_id: str,
+        previous_node_id: str | None,
+    ) -> PlaceNode | None:
+        best: tuple[PlaceNode, float] | None = None
+        for node in self._suite.nodes:
+            if self._course_by_node[node.node_id] != course_id:
+                continue
+            similarity = self._cosine(embedding, node.embedding)
+            if similarity is None:
+                continue
+            temporal = previous_node_id is not None and (
+                previous_node_id == node.node_id
+                or frozenset((previous_node_id, node.node_id))
+                in self._successful_adjacencies
+            )
+            threshold = (
+                self._suite.continuity_threshold
+                if temporal
+                else self._suite.loop_closure_threshold
+            )
+            if similarity < threshold:
+                continue
+            if best is None or similarity > best[1]:
+                best = (node, similarity)
+        return None if best is None else best[0]
 
     @property
     def authority_id(self) -> str:
-        return self._authority_id
+        return self._suite.authority_id
 
     def reset_trial(self) -> None:
         """Clear temporal continuity while retaining suite-level coverage."""
@@ -1549,34 +1890,24 @@ class NativeSm64ObservationTracker:
             raise RuntimeDayCycleIntegrityError(
                 "place encoder returned an invalid evaluation embedding"
             )
-        matches = []
+        matches: list[tuple[str, PlaceNode]] = []
         for course in self._courses:
-            previous = self._previous_by_course.get(course)
-            match = self._graph.find_match(
+            match = self._find_match(
                 embedding[0],
                 course_id=course,
-                previous_node_id=previous,
+                previous_node_id=self._previous_by_course.get(course),
             )
-            if match is not None and match.node.node_id in self._nodes:
+            if match is not None:
                 matches.append((course, match))
         # Without hidden course state, a frame that matches multiple isolated
         # course partitions is ambiguous and contributes no coverage.
         if len(matches) == 1:
             course, match = matches[0]
-            self._visited.add(match.node.node_id)
-            self._previous_by_course[course] = match.node.node_id
+            self._visited.add(match.node_id)
+            self._previous_by_course[course] = match.node_id
         return star_count
 
     def place_graph_coverage(self) -> float:
-        self._graph.verify_integrity()
-        if self._place_graph_authority(self._graph) != self._graph_authority:
-            raise RuntimeDayCycleIntegrityError(
-                "place graph changed during native evaluation"
-            )
-        if any(self._graph.get_node(node_id) is None for node_id in self._nodes):
-            raise RuntimeDayCycleIntegrityError(
-                "place graph lost a node during native evaluation"
-            )
         if not self._nodes:
             return 0.0
         return len(self._visited) / len(self._nodes)
@@ -1641,9 +1972,88 @@ class NativeSm64ObservationTrackerFactory:
             semantic_authority_id=self._semantic_authority,
         )
 
+    def snapshot_for_evaluation(
+        self,
+        run_store: "NativeEvaluationRunStore",
+        binding: "NativeEvaluationRunBinding | None",
+    ) -> tuple["_PinnedNativeSm64ObservationTrackerFactory", str]:
+        """Capture once or restore the exact observation suite for a retry."""
+
+        if not isinstance(run_store, NativeEvaluationRunStore):
+            raise TypeError("run_store must be NativeEvaluationRunStore")
+        if binding is None:
+            graph = (
+                self._graph_source()
+                if callable(self._graph_source)
+                else self._graph_source
+            )
+            suite = _NativeSm64ObservationSuite.capture(
+                graph,
+                semantic_authority_id=self._semantic_authority,
+                star_reader_authority_id=getattr(
+                    self._star_reader,
+                    "authority_id",
+                    None,
+                ),
+            )
+            artifact_sha256 = run_store.persist_observation_snapshot(suite)
+        else:
+            if not isinstance(binding, NativeEvaluationRunBinding):
+                raise TypeError("binding must be NativeEvaluationRunBinding or None")
+            if binding.observation_snapshot_sha256 is None:
+                raise RuntimeDayCycleIntegrityError(
+                    "pinned native evaluation predates observation-suite retention"
+                )
+            artifact_sha256 = binding.observation_snapshot_sha256
+            suite = run_store.restore_observation_snapshot(artifact_sha256)
+        return (
+            _PinnedNativeSm64ObservationTrackerFactory(
+                self._semantic,
+                self._star_reader,
+                suite,
+                semantic_authority_id=self._semantic_authority,
+            ),
+            artifact_sha256,
+        )
+
     @property
     def authority_id(self) -> str:
         return self().authority_id
+
+
+class _PinnedNativeSm64ObservationTrackerFactory:
+    """Create fresh trackers from one immutable, content-addressed suite."""
+
+    def __init__(
+        self,
+        semantic_encoder: object,
+        star_reader: object,
+        suite: _NativeSm64ObservationSuite,
+        *,
+        semantic_authority_id: str,
+    ) -> None:
+        if not isinstance(suite, _NativeSm64ObservationSuite):
+            raise TypeError("suite must be a native SM64 observation suite")
+        if _nonblank(semantic_authority_id, "semantic_authority_id") != (
+            suite.semantic_authority_id
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation semantic encoder changed from its pinned suite"
+            )
+        self._semantic = semantic_encoder
+        self._star_reader = star_reader
+        self._suite = suite
+
+    def __call__(self) -> NativeSm64ObservationTracker:
+        return NativeSm64ObservationTracker._from_suite(
+            self._semantic,
+            self._star_reader,
+            self._suite,
+        )
+
+    @property
+    def authority_id(self) -> str:
+        return self._suite.authority_id
 
 
 class LedgerCriticalAlarmCounter:
@@ -1668,9 +2078,14 @@ class NativeEvaluationRunBinding:
     """Verified immutable identity for one nightly evaluation invocation."""
 
     manifest_sha256: str
+    original_manifest_sha256: str
     policy_id: str
     snapshot_sha256: str | None
     suite_sha256: str
+    observation_snapshot_sha256: str | None
+    evaluation_absence_claim_id: str | None
+    evaluation_absence_claim_sha256: str | None
+    legacy_evaluation_ids: tuple[str, ...]
 
 
 class NativeEvaluationRunStore:
@@ -1683,21 +2098,32 @@ class NativeEvaluationRunStore:
             manifest_json TEXT NOT NULL,
             manifest_sha256 TEXT NOT NULL
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS native_evaluation_run_repairs (
+            invocation_key TEXT PRIMARY KEY,
+            repair_json TEXT NOT NULL,
+            repair_sha256 TEXT NOT NULL,
+            FOREIGN KEY(invocation_key)
+                REFERENCES native_evaluation_runs(invocation_key)
+        ) STRICT;
         CREATE TRIGGER IF NOT EXISTS native_evaluation_runs_no_update
             BEFORE UPDATE ON native_evaluation_runs
             BEGIN SELECT RAISE(ABORT, 'native evaluation runs are immutable'); END;
         CREATE TRIGGER IF NOT EXISTS native_evaluation_runs_no_delete
             BEFORE DELETE ON native_evaluation_runs
             BEGIN SELECT RAISE(ABORT, 'native evaluation runs are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS native_evaluation_run_repairs_no_update
+            BEFORE UPDATE ON native_evaluation_run_repairs
+            BEGIN SELECT RAISE(ABORT, 'native evaluation repairs are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS native_evaluation_run_repairs_no_delete
+            BEFORE DELETE ON native_evaluation_run_repairs
+            BEGIN SELECT RAISE(ABORT, 'native evaluation repairs are immutable'); END;
         COMMIT;
     """
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path).expanduser().resolve()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.snapshot_directory = self.path.with_name(
-            f"{self.path.name}.snapshots"
-        )
+        self.snapshot_directory = self.path.with_name(f"{self.path.name}.snapshots")
         self.snapshot_directory.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             connection.executescript(self._SCHEMA)
@@ -1706,6 +2132,7 @@ class NativeEvaluationRunStore:
         connection = sqlite3.connect(self.path, timeout=30.0)
         try:
             connection.execute("PRAGMA busy_timeout=30000")
+            connection.execute("PRAGMA foreign_keys=ON")
             mode = connection.execute("PRAGMA journal_mode=WAL").fetchone()
             if mode is None or str(mode[0]).casefold() != "wal":
                 raise RuntimeError("SQLite did not enable WAL mode")
@@ -1723,12 +2150,25 @@ class NativeEvaluationRunStore:
         suite_sha256: str,
         config_hash: str,
         snapshot_sha256: str | None = None,
+        observation_snapshot_sha256: str | None = None,
     ) -> str:
         selected_snapshot = (
             None
             if snapshot_sha256 is None
             else _lower_sha256(snapshot_sha256, "snapshot_sha256")
         )
+        selected_observation_snapshot = (
+            None
+            if observation_snapshot_sha256 is None
+            else _lower_sha256(
+                observation_snapshot_sha256,
+                "observation_snapshot_sha256",
+            )
+        )
+        if selected_observation_snapshot is not None and selected_snapshot is None:
+            raise ValueError(
+                "a durable observation suite requires a durable policy snapshot"
+            )
         payload = {
             "callback": invocation.callback,
             "cadence": invocation.cadence,
@@ -1736,11 +2176,20 @@ class NativeEvaluationRunStore:
             "invocation_key": invocation.idempotency_key,
             "policy_id": _nonblank(policy_id, "policy_id"),
             "suite_sha256": _lower_sha256(suite_sha256, "suite_sha256"),
-            "version": 1 if selected_snapshot is None else 2,
+            "version": (
+                1
+                if selected_snapshot is None
+                else 2
+                if selected_observation_snapshot is None
+                else 3
+            ),
         }
         if selected_snapshot is not None:
             payload["snapshot_format"] = "safetensors-content-addressed-v1"
             payload["snapshot_sha256"] = selected_snapshot
+        if selected_observation_snapshot is not None:
+            payload["observation_snapshot_format"] = "sm64-observation-suite-json-v1"
+            payload["observation_snapshot_sha256"] = selected_observation_snapshot
         encoded = _canonical_bytes(payload).decode("utf-8")
         digest = _sha256(encoded.encode("utf-8"))
         with self._connect() as connection:
@@ -1766,6 +2215,20 @@ class NativeEvaluationRunStore:
                 return digest
             connection.rollback()
         if row != (encoded, digest):
+            effective = self.binding(
+                invocation,
+                config_hash=str(payload["config_hash"]),
+                suite_sha256=str(payload["suite_sha256"]),
+            )
+            if (
+                effective is not None
+                and effective.manifest_sha256 != effective.original_manifest_sha256
+                and effective.policy_id == payload["policy_id"]
+                and effective.snapshot_sha256 == selected_snapshot
+                and effective.observation_snapshot_sha256
+                == selected_observation_snapshot
+            ):
+                return effective.manifest_sha256
             raise RuntimeDayCycleIntegrityError(
                 "nightly retry attempted to replace its pinned frozen policy or suite"
             )
@@ -1775,14 +2238,18 @@ class NativeEvaluationRunStore:
         self,
         invocation: DayCycleInvocation,
         *,
-        suite_sha256: str,
         config_hash: str,
+        suite_sha256: str | None = None,
     ) -> NativeEvaluationRunBinding | None:
         """Return a fully verified existing invocation binding, if any."""
 
         if not isinstance(invocation, DayCycleInvocation):
             raise TypeError("invocation must be DayCycleInvocation")
-        selected_suite = _lower_sha256(suite_sha256, "suite_sha256")
+        selected_suite = (
+            None
+            if suite_sha256 is None
+            else _lower_sha256(suite_sha256, "suite_sha256")
+        )
         selected_config = _nonblank(config_hash, "config_hash")
         with self._connect() as connection:
             row = connection.execute(
@@ -1793,7 +2260,19 @@ class NativeEvaluationRunStore:
                 """,
                 (invocation.idempotency_key,),
             ).fetchone()
+            repair_row = connection.execute(
+                """
+                SELECT repair_json, repair_sha256
+                FROM native_evaluation_run_repairs
+                WHERE invocation_key = ?
+                """,
+                (invocation.idempotency_key,),
+            ).fetchone()
         if row is None:
+            if repair_row is not None:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation repair has no immutable parent manifest"
+                )
             return None
         encoded, digest = row
         if (
@@ -1817,12 +2296,20 @@ class NativeEvaluationRunStore:
             or payload.get("cadence") != invocation.cadence
             or payload.get("config_hash") != selected_config
             or payload.get("invocation_key") != invocation.idempotency_key
-            or payload.get("suite_sha256") != selected_suite
-            or payload.get("version") not in (1, 2)
+            or payload.get("version") not in (1, 2, 3)
         ):
             raise RuntimeDayCycleIntegrityError(
                 "native evaluation run manifest names foreign content"
             )
+        try:
+            manifest_suite = _lower_sha256(
+                payload.get("suite_sha256"),
+                "suite_sha256",
+            )
+        except (TypeError, ValueError) as error:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation run suite identity is invalid"
+            ) from error
         base_keys = {
             "callback",
             "cadence",
@@ -1832,11 +2319,14 @@ class NativeEvaluationRunStore:
             "suite_sha256",
             "version",
         }
-        expected_keys = (
-            base_keys
-            if payload["version"] == 1
-            else base_keys | {"snapshot_format", "snapshot_sha256"}
-        )
+        expected_keys = base_keys
+        if payload["version"] >= 2:
+            expected_keys = expected_keys | {"snapshot_format", "snapshot_sha256"}
+        if payload["version"] >= 3:
+            expected_keys = expected_keys | {
+                "observation_snapshot_format",
+                "observation_snapshot_sha256",
+            }
         if set(payload) != expected_keys:
             raise RuntimeDayCycleIntegrityError(
                 "native evaluation run manifest schema changed"
@@ -1848,10 +2338,8 @@ class NativeEvaluationRunStore:
                 "native evaluation run policy identity is invalid"
             ) from error
         snapshot_sha256: str | None = None
-        if payload["version"] == 2:
-            if payload.get("snapshot_format") != (
-                "safetensors-content-addressed-v1"
-            ):
+        if payload["version"] >= 2:
+            if payload.get("snapshot_format") != ("safetensors-content-addressed-v1"):
                 raise RuntimeDayCycleIntegrityError(
                     "native evaluation snapshot format is not accepted"
                 )
@@ -1864,12 +2352,281 @@ class NativeEvaluationRunStore:
                 raise RuntimeDayCycleIntegrityError(
                     "native evaluation snapshot identity is invalid"
                 ) from error
-        return NativeEvaluationRunBinding(
+        observation_snapshot_sha256: str | None = None
+        if payload["version"] >= 3:
+            if payload.get("observation_snapshot_format") != (
+                "sm64-observation-suite-json-v1"
+            ):
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation observation snapshot format is not accepted"
+                )
+            try:
+                observation_snapshot_sha256 = _lower_sha256(
+                    payload.get("observation_snapshot_sha256"),
+                    "observation_snapshot_sha256",
+                )
+            except (TypeError, ValueError) as error:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation observation snapshot identity is invalid"
+                ) from error
+        base_binding = NativeEvaluationRunBinding(
             manifest_sha256=digest,
+            original_manifest_sha256=digest,
             policy_id=policy_id,
             snapshot_sha256=snapshot_sha256,
-            suite_sha256=selected_suite,
+            suite_sha256=manifest_suite,
+            observation_snapshot_sha256=observation_snapshot_sha256,
+            evaluation_absence_claim_id=None,
+            evaluation_absence_claim_sha256=None,
+            legacy_evaluation_ids=(),
         )
+        if repair_row is None:
+            if selected_suite is not None and manifest_suite != selected_suite:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation run manifest names foreign content"
+                )
+            return base_binding
+        if snapshot_sha256 is None or observation_snapshot_sha256 is not None:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair does not name a legacy v2 manifest"
+            )
+        repair_encoded, repair_digest = repair_row
+        if (
+            not isinstance(repair_encoded, str)
+            or not isinstance(repair_digest, str)
+            or _sha256(repair_encoded.encode("utf-8")) != repair_digest
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair failed its durable digest"
+            )
+        try:
+            repair = json.loads(repair_encoded)
+        except json.JSONDecodeError as error:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair is not valid JSON"
+            ) from error
+        repair_keys = {
+            "base_manifest_sha256",
+            "callback",
+            "cadence",
+            "config_hash",
+            "evaluation_absence_claim_id",
+            "evaluation_absence_claim_sha256",
+            "invocation_key",
+            "legacy_evaluation_ids",
+            "policy_id",
+            "policy_snapshot_sha256",
+            "reason",
+            "replacement_observation_snapshot_format",
+            "replacement_observation_snapshot_sha256",
+            "replacement_suite_sha256",
+            "superseded_suite_sha256",
+            "version",
+        }
+        if (
+            not isinstance(repair, dict)
+            or set(repair) != repair_keys
+            or _canonical_bytes(repair).decode("utf-8") != repair_encoded
+            or repair.get("version") != 2
+            or repair.get("base_manifest_sha256") != digest
+            or repair.get("callback") != invocation.callback
+            or repair.get("cadence") != invocation.cadence
+            or repair.get("config_hash") != selected_config
+            or repair.get("invocation_key") != invocation.idempotency_key
+            or repair.get("policy_id") != policy_id
+            or repair.get("policy_snapshot_sha256") != snapshot_sha256
+            or repair.get("reason") != "legacy-v2-zero-result-suite-rebind"
+            or repair.get("replacement_observation_snapshot_format")
+            != "sm64-observation-suite-json-v1"
+            or repair.get("superseded_suite_sha256") != manifest_suite
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair names foreign content"
+            )
+        try:
+            absence_claim_id = _nonblank(
+                repair.get("evaluation_absence_claim_id"),
+                "evaluation_absence_claim_id",
+            )
+            absence_claim_sha256 = _lower_sha256(
+                repair.get("evaluation_absence_claim_sha256"),
+                "evaluation_absence_claim_sha256",
+            )
+            replacement_suite = _lower_sha256(
+                repair.get("replacement_suite_sha256"),
+                "replacement_suite_sha256",
+            )
+            replacement_observation = _lower_sha256(
+                repair.get("replacement_observation_snapshot_sha256"),
+                "replacement_observation_snapshot_sha256",
+            )
+        except (TypeError, ValueError) as error:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair identities are invalid"
+            ) from error
+        raw_legacy_ids = repair.get("legacy_evaluation_ids")
+        if not isinstance(raw_legacy_ids, list) or not raw_legacy_ids:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair has no exact legacy result identities"
+            )
+        try:
+            legacy_evaluation_ids = tuple(
+                _nonblank(value, "legacy_evaluation_id") for value in raw_legacy_ids
+            )
+        except (TypeError, ValueError) as error:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair legacy identities are invalid"
+            ) from error
+        if tuple(sorted(legacy_evaluation_ids)) != legacy_evaluation_ids or len(
+            set(legacy_evaluation_ids)
+        ) != len(legacy_evaluation_ids):
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repair legacy identities are noncanonical"
+            )
+        if selected_suite is not None and replacement_suite != selected_suite:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation repaired manifest names foreign content"
+            )
+        return NativeEvaluationRunBinding(
+            manifest_sha256=repair_digest,
+            original_manifest_sha256=digest,
+            policy_id=policy_id,
+            snapshot_sha256=snapshot_sha256,
+            suite_sha256=replacement_suite,
+            observation_snapshot_sha256=replacement_observation,
+            evaluation_absence_claim_id=absence_claim_id,
+            evaluation_absence_claim_sha256=absence_claim_sha256,
+            legacy_evaluation_ids=legacy_evaluation_ids,
+        )
+
+    def repair_legacy_observation_binding(
+        self,
+        invocation: DayCycleInvocation,
+        *,
+        binding: NativeEvaluationRunBinding,
+        replacement_suite_sha256: str,
+        observation_snapshot_sha256: str,
+        config_hash: str,
+        evaluation_absence_claim_id: str,
+        evaluation_absence_claim_sha256: str,
+        legacy_evaluation_ids: Sequence[str],
+    ) -> NativeEvaluationRunBinding:
+        """Append one zero-result recovery link for a legacy v2 manifest."""
+
+        if not isinstance(invocation, DayCycleInvocation):
+            raise TypeError("invocation must be DayCycleInvocation")
+        if not isinstance(binding, NativeEvaluationRunBinding):
+            raise TypeError("binding must be NativeEvaluationRunBinding")
+        selected_config = _nonblank(config_hash, "config_hash")
+        replacement_suite = _lower_sha256(
+            replacement_suite_sha256,
+            "replacement_suite_sha256",
+        )
+        observation_snapshot = _lower_sha256(
+            observation_snapshot_sha256,
+            "observation_snapshot_sha256",
+        )
+        absence_claim_id = _nonblank(
+            evaluation_absence_claim_id,
+            "evaluation_absence_claim_id",
+        )
+        absence_claim_sha256 = _lower_sha256(
+            evaluation_absence_claim_sha256,
+            "evaluation_absence_claim_sha256",
+        )
+        selected_legacy_ids = tuple(
+            sorted(
+                _nonblank(value, "legacy_evaluation_id")
+                for value in legacy_evaluation_ids
+            )
+        )
+        if not selected_legacy_ids or len(selected_legacy_ids) != len(
+            set(selected_legacy_ids)
+        ):
+            raise ValueError("legacy_evaluation_ids must be nonempty and unique")
+        current = self.binding(invocation, config_hash=selected_config)
+        if current != binding:
+            if (
+                current is not None
+                and current.original_manifest_sha256 == binding.original_manifest_sha256
+                and current.policy_id == binding.policy_id
+                and current.snapshot_sha256 == binding.snapshot_sha256
+                and current.suite_sha256 == replacement_suite
+                and current.observation_snapshot_sha256 == observation_snapshot
+                and current.evaluation_absence_claim_id == absence_claim_id
+                and current.evaluation_absence_claim_sha256 == absence_claim_sha256
+                and current.legacy_evaluation_ids == selected_legacy_ids
+            ):
+                return current
+            raise RuntimeDayCycleIntegrityError(
+                "legacy native evaluation binding changed before repair"
+            )
+        if (
+            binding.manifest_sha256 != binding.original_manifest_sha256
+            or binding.snapshot_sha256 is None
+            or binding.observation_snapshot_sha256 is not None
+        ):
+            raise RuntimeDayCycleIntegrityError(
+                "only an unrepaired legacy v2 native evaluation may be rebound"
+            )
+        payload = {
+            "base_manifest_sha256": binding.original_manifest_sha256,
+            "callback": invocation.callback,
+            "cadence": invocation.cadence,
+            "config_hash": selected_config,
+            "evaluation_absence_claim_id": absence_claim_id,
+            "evaluation_absence_claim_sha256": absence_claim_sha256,
+            "invocation_key": invocation.idempotency_key,
+            "legacy_evaluation_ids": list(selected_legacy_ids),
+            "policy_id": binding.policy_id,
+            "policy_snapshot_sha256": binding.snapshot_sha256,
+            "reason": "legacy-v2-zero-result-suite-rebind",
+            "replacement_observation_snapshot_format": (
+                "sm64-observation-suite-json-v1"
+            ),
+            "replacement_observation_snapshot_sha256": observation_snapshot,
+            "replacement_suite_sha256": replacement_suite,
+            "superseded_suite_sha256": binding.suite_sha256,
+            "version": 2,
+        }
+        encoded = _canonical_bytes(payload).decode("utf-8")
+        digest = _sha256(encoded.encode("utf-8"))
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT repair_json, repair_sha256
+                FROM native_evaluation_run_repairs
+                WHERE invocation_key = ?
+                """,
+                (invocation.idempotency_key,),
+            ).fetchone()
+            if row is None:
+                connection.execute(
+                    """
+                    INSERT INTO native_evaluation_run_repairs(
+                        invocation_key, repair_json, repair_sha256
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (invocation.idempotency_key, encoded, digest),
+                )
+                connection.commit()
+            else:
+                connection.rollback()
+                if row != (encoded, digest):
+                    raise RuntimeDayCycleIntegrityError(
+                        "legacy native evaluation repair already names other content"
+                    )
+        repaired = self.binding(
+            invocation,
+            config_hash=selected_config,
+            suite_sha256=replacement_suite,
+        )
+        if repaired is None or repaired.manifest_sha256 != digest:
+            raise RuntimeDayCycleIntegrityError(
+                "legacy native evaluation repair was not durably recoverable"
+            )
+        return repaired
 
     def persist_snapshot(self, snapshot: FrozenPActSnapshot) -> str:
         if not isinstance(snapshot, FrozenPActSnapshot):
@@ -1882,6 +2639,83 @@ class NativeEvaluationRunStore:
         if path.parent != self.snapshot_directory:
             raise RuntimeDayCycleIntegrityError(
                 "native evaluation snapshot escaped its artifact directory"
+            )
+        return path
+
+    def persist_observation_snapshot(
+        self,
+        suite: _NativeSm64ObservationSuite,
+    ) -> str:
+        if not isinstance(suite, _NativeSm64ObservationSuite):
+            raise TypeError("suite must be a native SM64 observation suite")
+        encoded = _canonical_bytes(suite.to_payload())
+        digest = _sha256(encoded)
+        final = self.observation_snapshot_path(digest)
+        temporary = self.snapshot_directory / (
+            f".native-observation-{uuid.uuid4().hex}.json"
+        )
+        try:
+            with temporary.open("xb") as handle:
+                handle.write(encoded)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if final.exists():
+                if _file_sha256(final) != digest:
+                    raise RuntimeDayCycleIntegrityError(
+                        "content-addressed observation suite artifact is corrupt"
+                    )
+            else:
+                os.replace(temporary, final)
+            if _file_sha256(final) != digest:
+                raise RuntimeDayCycleIntegrityError(
+                    "observation suite artifact changed during durable publication"
+                )
+            with final.open("r+b") as handle:
+                os.fsync(handle.fileno())
+            _fsync_directory(self.snapshot_directory)
+            return digest
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def restore_observation_snapshot(
+        self,
+        snapshot_sha256: str,
+    ) -> _NativeSm64ObservationSuite:
+        selected = _lower_sha256(
+            snapshot_sha256,
+            "observation_snapshot_sha256",
+        )
+        path = self.observation_snapshot_path(selected)
+        if not path.is_file() or _file_sha256(path) != selected:
+            raise RuntimeDayCycleIntegrityError(
+                "durable observation suite artifact is missing or failed its digest"
+            )
+        try:
+            encoded = path.read_bytes()
+            payload = json.loads(encoded.decode("utf-8"))
+            if _canonical_bytes(payload) != encoded:
+                raise RuntimeDayCycleIntegrityError(
+                    "durable observation suite artifact is not canonical"
+                )
+            return _NativeSm64ObservationSuite.from_payload(payload)
+        except RuntimeDayCycleIntegrityError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            raise RuntimeDayCycleIntegrityError(
+                "durable observation suite artifact could not be decoded safely"
+            ) from error
+
+    def observation_snapshot_path(self, snapshot_sha256: str) -> Path:
+        selected = _lower_sha256(
+            snapshot_sha256,
+            "observation_snapshot_sha256",
+        )
+        path = (
+            self.snapshot_directory / f"{selected}.observation-suite.json"
+        ).resolve()
+        if path.parent != self.snapshot_directory:
+            raise RuntimeDayCycleIntegrityError(
+                "native evaluation observation snapshot escaped its artifact directory"
             )
         return path
 
@@ -2318,10 +3152,11 @@ class NativeSm64FrozenPolicyEvaluator:
         policy: FrozenPActPolicy,
         seed: int,
         device: object,
+        observation_tracker: Callable[[], EvaluationObservationTracker],
         observation_authority_id: str,
     ) -> tuple[EvaluationResult, int, int]:
         self._raise_if_cancelled("before fixed-seed evaluation")
-        tracker = self.observation_tracker()
+        tracker = observation_tracker()
         if (
             not callable(getattr(tracker, "observe", None))
             or not callable(getattr(tracker, "place_graph_coverage", None))
@@ -2419,6 +3254,7 @@ class NativeSm64FrozenPolicyEvaluator:
         *,
         policy: FrozenPActPolicy,
         missing: Sequence[tuple[int, str]],
+        observation_tracker: Callable[[], EvaluationObservationTracker],
         observation_authority_id: str,
     ) -> tuple[dict[int, EvaluationResult], int, int, int]:
         produced: dict[int, EvaluationResult] = {}
@@ -2438,6 +3274,7 @@ class NativeSm64FrozenPolicyEvaluator:
                         policy=policy,
                         seed=seed,
                         device=device,
+                        observation_tracker=observation_tracker,
                         observation_authority_id=observation_authority_id,
                     )
                     appended += int(self._append_idempotent(result))
@@ -2477,16 +3314,121 @@ class NativeSm64FrozenPolicyEvaluator:
                 "native evaluation requires the nightly run_evaluation job"
             )
         self._raise_if_cancelled("before snapshot capture")
-        observation_authority_id = _nonblank(
-            getattr(self.observation_tracker, "authority_id", None),
-            "observation_tracker.authority_id",
-        )
-        suite_digest = self._compute_suite_digest(observation_authority_id)
         binding = self.run_store.binding(
             invocation,
-            suite_sha256=suite_digest,
             config_hash=self.config_hash,
         )
+        if binding is not None and binding.evaluation_absence_claim_id is not None:
+            assert binding.evaluation_absence_claim_sha256 is not None
+            try:
+                self.store.require_results_absence_claim(
+                    claim_id=binding.evaluation_absence_claim_id,
+                    evaluation_ids=binding.legacy_evaluation_ids,
+                    reason="legacy-v2-zero-result-suite-rebind",
+                    claim_sha256=binding.evaluation_absence_claim_sha256,
+                )
+            except ValueError as error:
+                raise RuntimeDayCycleIntegrityError(
+                    "native evaluation repair lost its durable zero-result fence"
+                ) from error
+        tracker_provider = self.observation_tracker
+        observation_snapshot_sha256: str | None = None
+        durable_observation = getattr(
+            self.observation_tracker,
+            "snapshot_for_evaluation",
+            None,
+        )
+        legacy_rebind = False
+        legacy_complete = False
+        legacy_evaluation_ids: tuple[str, ...] = ()
+        if callable(durable_observation):
+            legacy_rebind = (
+                binding is not None
+                and binding.snapshot_sha256 is not None
+                and binding.observation_snapshot_sha256 is None
+            )
+            if legacy_rebind:
+                assert binding is not None
+                legacy_evaluation_ids = tuple(
+                    sorted(
+                        self._evaluation_id(
+                            invocation,
+                            binding.policy_id,
+                            seed,
+                            binding.suite_sha256,
+                        )
+                        for seed in self.bounds.seeds
+                    )
+                )
+                stored = self._stored_results()
+                present = tuple(
+                    evaluation_id
+                    for evaluation_id in legacy_evaluation_ids
+                    if evaluation_id in stored
+                )
+                if present and len(present) != len(legacy_evaluation_ids):
+                    raise RuntimeDayCycleIntegrityError(
+                        "legacy native evaluation suite cannot be rebound after "
+                        "partial results exist"
+                    )
+                legacy_complete = len(present) == len(legacy_evaluation_ids)
+            if not legacy_complete:
+                selected_observation = durable_observation(
+                    self.run_store,
+                    None if legacy_rebind else binding,
+                )
+                if (
+                    not isinstance(selected_observation, tuple)
+                    or len(selected_observation) != 2
+                    or not callable(selected_observation[0])
+                    or not isinstance(selected_observation[1], str)
+                ):
+                    raise TypeError(
+                        "durable observation provider returned a foreign result"
+                    )
+                tracker_provider = selected_observation[0]
+                observation_snapshot_sha256 = selected_observation[1]
+        if legacy_complete:
+            assert binding is not None
+            observation_authority_id = "legacy-v2:unretained-observation-authority"
+            suite_digest = binding.suite_sha256
+        else:
+            observation_authority_id = _nonblank(
+                getattr(tracker_provider, "authority_id", None),
+                "observation_tracker.authority_id",
+            )
+            suite_digest = self._compute_suite_digest(observation_authority_id)
+        if callable(durable_observation) and legacy_rebind and not legacy_complete:
+            assert binding is not None
+            assert observation_snapshot_sha256 is not None
+            absence_claim_id = (
+                f"native-sm64-legacy-v2-repair:{binding.original_manifest_sha256}"
+            )
+            try:
+                absence_claim_sha256 = self.store.claim_results_absent(
+                    claim_id=absence_claim_id,
+                    evaluation_ids=legacy_evaluation_ids,
+                    reason="legacy-v2-zero-result-suite-rebind",
+                )
+            except ValueError as error:
+                raise RuntimeDayCycleIntegrityError(
+                    "legacy native evaluation suite cannot be rebound after "
+                    "results exist or its absence fence changed"
+                ) from error
+            binding = self.run_store.repair_legacy_observation_binding(
+                invocation,
+                binding=binding,
+                replacement_suite_sha256=suite_digest,
+                observation_snapshot_sha256=observation_snapshot_sha256,
+                config_hash=self.config_hash,
+                evaluation_absence_claim_id=absence_claim_id,
+                evaluation_absence_claim_sha256=absence_claim_sha256,
+                legacy_evaluation_ids=legacy_evaluation_ids,
+            )
+        if binding is not None and binding.suite_sha256 != suite_digest:
+            raise RuntimeDayCycleIntegrityError(
+                "pinned native evaluation suite artifact names foreign content"
+            )
         durable_snapshot = getattr(
             self.snapshot_provider,
             "snapshot_for_evaluation",
@@ -2500,9 +3442,7 @@ class NativeSm64FrozenPolicyEvaluator:
                 or len(selected) != 2
                 or not isinstance(selected[1], str)
             ):
-                raise TypeError(
-                    "durable snapshot provider returned a foreign result"
-                )
+                raise TypeError("durable snapshot provider returned a foreign result")
             policy, snapshot_sha256 = selected
         else:
             policy = self.snapshot_provider()
@@ -2518,6 +3458,7 @@ class NativeSm64FrozenPolicyEvaluator:
                 suite_sha256=suite_digest,
                 config_hash=self.config_hash,
                 snapshot_sha256=snapshot_sha256,
+                observation_snapshot_sha256=observation_snapshot_sha256,
             )
             before = self._stored_results()
             selected: dict[int, EvaluationResult] = {}
@@ -2546,6 +3487,7 @@ class NativeSm64FrozenPolicyEvaluator:
                 produced, actions, undecided, appended = self._run_missing(
                     policy=policy,
                     missing=missing,
+                    observation_tracker=tracker_provider,
                     observation_authority_id=observation_authority_id,
                 )
                 selected.update(produced)
@@ -2592,6 +3534,7 @@ class NativeSm64FrozenPolicyEvaluator:
                 "m1_minimum_successful_seeds": self.bounds.minimum_successful_seeds,
                 "m1_target_stars": self.bounds.target_stars,
                 "observation_authority_id": observation_authority_id,
+                "observation_snapshot_sha256": observation_snapshot_sha256,
                 "policy_id": policy_id,
                 "policy_sampling": "env-local-torch-generator-v1",
                 "run_manifest_sha256": run_manifest_sha256,

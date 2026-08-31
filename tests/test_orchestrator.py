@@ -17,11 +17,19 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
+from pydantic import BaseModel
 import pytest
 import yaml
 
 import autodidact.orchestrator.run as orchestrator_run_module
 from autodidact.contracts import Action, Observation
+from autodidact.culture import (
+    CultureClient,
+    HttpRequest,
+    HttpResponse,
+    Sm64BootTerminalVerifier,
+    load_culture_model_spec,
+)
 from autodidact.device import ResetTier
 from autodidact.orchestrator.boot import (
     BootCertification,
@@ -60,6 +68,7 @@ from autodidact.orchestrator.run import (
     run_with_factory,
 )
 from autodidact.orchestrator.runtime_factory import (
+    _CultureClientLanes,
     _DeferredDayCycleBindings,
     IntegratedRuntime,
     RuntimeIntegrationError,
@@ -67,6 +76,7 @@ from autodidact.orchestrator.runtime_factory import (
 )
 from autodidact.orchestrator.durable_day_cycle import DurableDayCycleScheduler
 from autodidact.orchestrator.supervision import RestartSupervisor
+from autodidact.orchestrator.speed_transitions import SpeedTransitionSnapshot
 from autodidact.orchestrator.tripwires import (
     DisagreementRate,
     RewardRate,
@@ -104,6 +114,141 @@ class BootVerifier:
 
 def _runtime():
     return load_runtime_config(RUNTIME_CONFIG)
+
+
+def test_nightly_evaluation_uses_independent_director_control_culture_lane() -> None:
+    spec = load_culture_model_spec(REPO_ROOT / "configs" / "models.yaml")
+    shared_entered = Event()
+    release_shared = Event()
+    boot_transport_calls = 0
+
+    class LaneReply(BaseModel):
+        answer: str
+
+    def http(request: HttpRequest) -> HttpResponse:
+        nonlocal boot_transport_calls
+        payload = json.loads(request.body)
+        prompt = payload["messages"][1]["content"][0]["text"]
+        if prompt == "shared request":
+            shared_entered.set()
+            if not release_shared.wait(2.0):
+                raise TimeoutError("shared Culture request was not released")
+        if prompt not in {"shared request", "control request"}:
+            boot_transport_calls += 1
+            reply = {
+                "objective_satisfied": True,
+                "visible_evidence": "Mario, gameplay HUD, and world are visible",
+            }
+        else:
+            reply = {"answer": prompt}
+        response = {
+            "choices": [
+                {
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps(reply),
+                    }
+                }
+            ]
+        }
+        return HttpResponse(
+            status_code=200,
+            body=json.dumps(response).encode("utf-8"),
+        )
+
+    shared = CultureClient(spec, http=http, max_in_flight_requests=1)
+    control = CultureClient(spec, http=http)
+    lanes = _CultureClientLanes(shared=shared, control=control)
+
+    judge = lanes.evaluation_judge(max_vlm_wall_seconds=5.0)
+    boot_verifier = Sm64BootTerminalVerifier(shared)
+    terminal = _observation(17)
+    assert boot_verifier(terminal) is True
+    assert boot_transport_calls == 3
+
+    assert shared.max_in_flight_requests == 1
+    assert control.max_in_flight_requests is None
+    assert judge._client is control
+    assert judge._client is not shared
+    with pytest.raises(ValueError, match="must be independent"):
+        _CultureClientLanes(shared=shared, control=shared)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        occupied = executor.submit(
+            shared.complete_model,
+            [],
+            "shared request",
+            LaneReply,
+        )
+        assert shared_entered.wait(1.0)
+        try:
+            # Power-on warmed this exact pixel digest. Evaluation acquisition,
+            # per-seed boots, cleanup, and actor restore therefore stay on the
+            # single certified replayer without touching the blocked transport.
+            assert boot_verifier(terminal) is True
+            assert boot_transport_calls == 3
+            admitted = executor.submit(
+                judge._client.complete_model,
+                [],
+                "control request",
+                LaneReply,
+            )
+            assert admitted.result(timeout=1.0).answer == "control request"
+            assert not occupied.done()
+        finally:
+            release_shared.set()
+        assert occupied.result(timeout=1.0).answer == "shared request"
+
+
+def test_cancelled_shutdown_accepts_pending_speed_restore_but_live_health_does_not() -> (
+    None
+):
+    snapshot = SpeedTransitionSnapshot(
+        device_count=1,
+        active_boundaries=0,
+        pending_devices=1,
+        transitioning_devices=0,
+        requests=0,
+        applications=0,
+        certified_reboots=1,
+        failures=0,
+        latest_request=None,
+        pending_age_seconds=10.0,
+    )
+
+    class Actors:
+        devices = (object(),)
+
+        @staticmethod
+        def speed_transition_snapshot() -> SpeedTransitionSnapshot:
+            return snapshot
+
+    live = IntegratedRuntime(_runtime(), CancellationToken(), RuntimeCounters())
+    live._state = "running"
+    live._actors = Actors()  # type: ignore[assignment]
+    live._speed_pending_timeout_seconds = 1.0
+    with pytest.raises(RuntimeIntegrationError, match="remained pending"):
+        live.raise_if_failed()
+
+    cancellation = CancellationToken()
+    shutdown = IntegratedRuntime(_runtime(), cancellation, RuntimeCounters())
+    shutdown._state = "running"
+    shutdown._actors = Actors()  # type: ignore[assignment]
+    shutdown._speed_pending_timeout_seconds = 1.0
+    cancellation.cancel()
+    shutdown.raise_if_failed(allow_cancelled=True)
+
+
+def test_speed_health_budget_covers_the_entire_fixed_evaluation_lease() -> None:
+    config = _runtime()
+    runtime = IntegratedRuntime(config, CancellationToken(), RuntimeCounters())
+    per_seed_wall_bound = (
+        config.acceptance.m1.max_play_seconds / config.device.minimum_speed_x + 300.0
+    )
+
+    assert runtime._speed_pending_timeout_seconds >= (
+        config.acceptance.m1.eval_runs * per_seed_wall_bound + 600.0
+    )
 
 
 def _observation(t_game_ms: int) -> Observation:

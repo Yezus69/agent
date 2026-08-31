@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import hashlib
 import json
 from pathlib import Path
 
 import numpy as np
+from PIL import Image
 import pytest
 import torch
 
 from autodidact.actor import GOAL_TOKEN_DIM, PAD_ACTION_DIM
+from autodidact.actor.imitation import SELF_IMITATION_RETURN_ARRAY
 from autodidact.actor.policy import GoalConditionedActor
 from autodidact.contracts import (
     EpisodeMeta,
@@ -22,13 +26,24 @@ from autodidact.contracts import (
 )
 from autodidact.culture.reward_registry import IntrinsicSource, RewardRegistry
 from autodidact.culture.scene_anchor import (
+    AnchorGateEvidence,
+    AnchorModelPin,
     AnchorRuntimeLineage,
     EarnedAnchorOrigin,
     PowerOnAnchorOrigin,
+    SceneAnchorManifest,
+    _anchor_id,
 )
+from autodidact.culture.scene_gate import InCourseScene
 from autodidact.culture.config import load_culture_model_spec
 from autodidact.culture.transport import CultureClient, HttpRequest, HttpResponse
-from autodidact.memory import EvidenceRef, Ledger, SeedSessionRecord
+from autodidact.memory import (
+    AnchorRecord,
+    AuditRecord,
+    EvidenceRef,
+    Ledger,
+    SeedSessionRecord,
+)
 from autodidact.orchestrator import day_cycle_jobs as production
 from autodidact.orchestrator.day_cycle_jobs import (
     ProductionDayCycleJobs,
@@ -386,6 +401,399 @@ def test_duration_and_rm_fail_closed_on_missing_authority(tmp_path: Path) -> Non
             )
     finally:
         labels.close()
+        ledger.close()
+        archive.close()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ("accepted", "late_standing_goal", "raw_append_during_read"),
+)
+def test_hourly_consolidation_uses_exact_seed_replay_for_anchor_verdict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    """Exercise the live director-seed -> SI -> standing-verdict ledger shape."""
+
+    archive = FrontierArchive(tmp_path / "frontier.sqlite")
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    replay = ReplayStore(tmp_path / "replay", shard_steps=4)
+    meta = _meta("ep_seed_anchor", source="director_seed")
+    standing_goal = _goal("goal_live").model_copy(
+        update={
+            "predicate": GoalPredicate(
+                checker_id="sm64/in_course_scene_gate@v1",
+                params={"required_votes": 2, "samples": 3},
+            )
+        }
+    )
+    seed_goal = standing_goal.model_copy(
+        update={
+            "goal_id": "goal_live.seed.dynamic",
+            "text": "Run the accepted director seed to the visible course",
+        }
+    )
+    jobs: ProductionDayCycleJobs | None = None
+    try:
+        archive.begin_power_on_episode(meta, run_id="run-live-seed")
+        if scenario != "late_standing_goal":
+            ledger.append_goal(standing_goal)
+        seed_goal_receipt = ledger.append_goal(seed_goal)
+
+        session_evidence_path = tmp_path / "seed-session.bin"
+        session_evidence_path.write_bytes(b"durable live seed controls")
+        session_evidence_digest = hashlib.sha256(
+            session_evidence_path.read_bytes()
+        ).hexdigest()
+        session_evidence = (
+            EvidenceRef(
+                uri=session_evidence_path.as_uri(),
+                sha256=f"sha256:{session_evidence_digest}",
+                note="Exact seed action trace",
+            ),
+        )
+        session_id = "seed-session-live-shape"
+        started = SeedSessionRecord(
+            session_id=session_id,
+            episode_ids=(meta.episode_id,),
+            goal_ids=(seed_goal.goal_id,),
+            summary="S1 started; outcome=pending",
+            evidence=session_evidence,
+        )
+        started_receipt = ledger.append_seed_session(
+            started,
+            event_id=f"seed_session_start:{session_id}",
+        )
+        completed_receipt = ledger.append_seed_session(
+            started.model_copy(update={"summary": "S1 completed"})
+        )
+        assert seed_goal_receipt.sequence < started_receipt.sequence
+        assert started_receipt.sequence < completed_receipt.sequence
+
+        source_arrays = _arrays()
+        source = replay.write_shard(
+            "collector:ep_seed_anchor:part:00000000",
+            source_arrays,
+            meta,
+            goal_id=seed_goal.goal_id,
+        )
+        ledger.append_verdict(_verdict(seed_goal, meta))
+
+        # The generic actor-success service materializes a derived SI shard.
+        # It must never become the duration source; only the immutable source
+        # identity stamped into the terminal replay audit is authoritative.
+        derived_arrays = _arrays()
+        derived_arrays[SELF_IMITATION_RETURN_ARRAY] = np.ones(
+            source.step_count,
+            dtype=np.float32,
+        )
+        replay.write_shard(
+            f"seed-si:v1:{'d' * 64}",
+            derived_arrays,
+            meta,
+            goal_id=seed_goal.goal_id,
+        )
+
+        anchor_root = tmp_path / "anchors" / "live-seed-anchor"
+        anchor_root.mkdir(parents=True)
+        anchor_state_path = anchor_root / "state.bin"
+        anchor_state_path.write_bytes(b"opaque seed state")
+        anchor_state_digest = hashlib.sha256(anchor_state_path.read_bytes()).hexdigest()
+        anchor_scene = np.zeros((360, 640, 3), dtype=np.uint8)
+        anchor_scene_path = anchor_root / "scene.png"
+        Image.fromarray(anchor_scene, mode="RGB").save(
+            anchor_scene_path,
+            format="PNG",
+        )
+        anchor_scene_digest = hashlib.sha256(anchor_scene_path.read_bytes()).hexdigest()
+        anchor_lineage = AnchorRuntimeLineage(
+            run_id="run-live-seed",
+            lineage_id="lineage-live-seed",
+            place_node="sm64.first_course.live_seed",
+            episode_meta=meta,
+            origin=PowerOnAnchorOrigin(),
+            observed_t_game_ms=300,
+        )
+        anchor_vote = InCourseScene(
+            mario_visible=True,
+            gameplay_hud_visible=True,
+            playable_course_world_visible=True,
+            course_landmark_visible=True,
+            blocking_overlay_visible=False,
+            castle_or_menu_visible=False,
+            in_course=True,
+            visible_evidence="Mario, HUD, terrain, and a landmark are visible",
+        )
+        anchor_gate = AnchorGateEvidence(
+            accepted=True,
+            samples=3,
+            required=2,
+            votes=(anchor_vote, anchor_vote, anchor_vote),
+            invalid_samples=0,
+        )
+        anchor_model = AnchorModelPin(
+            model_id="test/scene-model",
+            revision="revision",
+            model_file="model.gguf",
+            projector_file="projector.gguf",
+        )
+        anchor_identity = {
+            "context": "in_course",
+            "game": "sm64",
+            "gates": tuple(
+                gate.model_dump(mode="json")
+                for gate in (anchor_gate, anchor_gate, anchor_gate)
+            ),
+            "lineage": anchor_lineage.model_dump(mode="json"),
+            "model": anchor_model.model_dump(mode="json"),
+            "scene_image": "scene.png",
+            "scene_image_sha256": anchor_scene_digest,
+            "schema_version": 2,
+            "source": "self_generated_runtime",
+            "state": "state.bin",
+            "state_sha256": anchor_state_digest,
+            "t_game_ms": 300,
+        }
+        anchor_manifest = SceneAnchorManifest(
+            anchor_id=_anchor_id(anchor_identity),
+            context="in_course",
+            game="sm64",
+            gates=(anchor_gate, anchor_gate, anchor_gate),
+            lineage=anchor_lineage,
+            model=anchor_model,
+            scene_image="scene.png",
+            scene_image_sha256=anchor_scene_digest,
+            schema_version=2,
+            source="self_generated_runtime",
+            state="state.bin",
+            state_sha256=anchor_state_digest,
+            t_game_ms=300,
+        )
+        anchor_manifest_path = anchor_root / "anchor.json"
+        anchor_manifest_path.write_text(
+            anchor_manifest.model_dump_json(),
+            encoding="utf-8",
+        )
+        anchor_manifest_digest = hashlib.sha256(
+            anchor_manifest_path.read_bytes()
+        ).hexdigest()
+        anchor_receipt = ledger.append_anchor(
+            AnchorRecord(
+                anchor_id=anchor_manifest.anchor_id,
+                lineage_id="lineage-live-seed",
+                run_id="run-live-seed",
+                place_node="sm64.first_course.live_seed",
+                episode=meta,
+                origin="power_on",
+                observed_t_game_ms=300,
+                manifest_ref=str(anchor_manifest_path.resolve()),
+                manifest_sha256=anchor_manifest_digest,
+                state_sha256=anchor_state_digest,
+            )
+        )
+
+        terminal_audit_sha256 = hashlib.sha256(
+            source_arrays[AUDIT_FRAME_ARRAY][-1].tobytes(order="C")
+        ).hexdigest()
+        replay_audit_payload = json.dumps(
+            {
+                "episode_id": meta.episode_id,
+                "goal_id": seed_goal.goal_id,
+                "schema_version": 1,
+                "source_identity": [
+                    [
+                        source.shard_id,
+                        source.generation_id,
+                        source.manifest_sha256,
+                    ]
+                ],
+                "terminal_audit_sha256": terminal_audit_sha256,
+                "terminal_t_game_ms": 300,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        replay_audit_digest = hashlib.sha256(replay_audit_payload).hexdigest()
+        replay_audit_path = tmp_path / f"{replay_audit_digest}.seed-scene-replay.json"
+        replay_audit_path.write_bytes(replay_audit_payload)
+        replay_audit_receipt = ledger.append_audit(
+            AuditRecord(
+                audit_id=f"seed_scene_replay_{replay_audit_digest}",
+                subject_id=meta.episode_id,
+                auditor="autodidact.seed_scene_replay.v1",
+                finding=(
+                    "Completed and stamped exact terminal seed replay before "
+                    "scene success."
+                ),
+                evidence=(
+                    EvidenceRef(
+                        uri=replay_audit_path.as_uri(),
+                        sha256=f"sha256:{replay_audit_digest}",
+                        note=(
+                            "Exact terminal seed replay catalog identity and "
+                            "audit frame"
+                        ),
+                        t_ms=300,
+                    ),
+                ),
+            ),
+            event_id=(
+                "audit:seed-scene-replay:"
+                + hashlib.sha256(meta.episode_id.encode("utf-8")).hexdigest()
+            ),
+        )
+        assert completed_receipt.sequence < anchor_receipt.sequence
+        assert anchor_receipt.sequence < replay_audit_receipt.sequence
+
+        if scenario == "late_standing_goal":
+            late_standing_goal_receipt = ledger.append_goal(standing_goal)
+            assert replay_audit_receipt.sequence < late_standing_goal_receipt.sequence
+
+        frame_bytes = np.zeros((360, 640, 3), dtype=np.uint8).tobytes(order="C")
+        frame_digest = hashlib.sha256(frame_bytes).hexdigest()
+        frame_path = tmp_path / f"{frame_digest}.rgb"
+        frame_path.write_bytes(frame_bytes)
+        vote = {
+            "blocking_overlay_visible": False,
+            "castle_or_menu_visible": False,
+            "course_landmark_visible": True,
+            "gameplay_hud_visible": True,
+            "in_course": True,
+            "mario_visible": True,
+            "playable_course_world_visible": True,
+            "visible_evidence": "Mario, HUD, terrain, and a landmark are visible",
+        }
+        gate_payload = json.dumps(
+            {
+                "accepted": True,
+                "invalid_samples": 0,
+                "required": 2,
+                "samples": 3,
+                "votes": [vote, vote, vote],
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        ).encode("utf-8")
+        gate_digest = hashlib.sha256(gate_payload).hexdigest()
+        gate_path = tmp_path / f"{gate_digest}.scene-gate.json"
+        gate_path.write_bytes(gate_payload)
+        standing_verdict = Verdict(
+            goal_id=standing_goal.goal_id,
+            episode_id=meta.episode_id,
+            result="achieved",
+            confidence=1.0,
+            source="vlm",
+            evidence=(
+                VerdictEvidence(
+                    t_ms=300,
+                    note=(
+                        "scene-gate quorum 3/3; "
+                        f"frame=sha256:{frame_digest}; "
+                        f"gate=sha256:{gate_digest}; uri={gate_path.as_uri()}"
+                    ),
+                ),
+            ),
+            flips=0,
+        )
+        ledger.append_verdict(standing_verdict)
+
+        durations = ReplayVerdictDurationProvider(replay)
+        with pytest.raises(
+            RuntimeDayCycleIntegrityError,
+            match="no exact durable source replay",
+        ):
+            durations.duration_ms_for(standing_goal, standing_verdict)
+
+        jobs = ProductionDayCycleJobs(
+            root=tmp_path / "production-day-cycle",
+            ledger=ledger,
+            archive=archive,
+            goal_embeddings=FrozenGoalEmbeddingProvider(),
+            verdict_durations=durations,
+            place_courses=None,
+        )
+        invocation = DayCycleInvocation(
+            cadence="hourly",
+            cycle_key="2026-08-30T12:00:00Z",
+            due_at_utc=datetime(2026, 8, 30, 12, tzinfo=timezone.utc),
+            callback="consolidate_skill_stats",
+            attempt=1,
+        )
+        monkeypatch.setattr(
+            production,
+            "current_day_cycle_invocation",
+            lambda: invocation,
+        )
+
+        # The source audit is content-addressed authority, not a label hint.
+        # A changed artifact fails before a skill projection is admitted.
+        replay_audit_path.write_bytes(replay_audit_payload + b"\n")
+        with pytest.raises(RuntimeDayCycleIntegrityError, match="content identity"):
+            jobs.consolidate_skill_stats()
+        assert jobs.skill_library.skills() == ()
+        replay_audit_path.write_bytes(replay_audit_payload)
+
+        if scenario == "late_standing_goal":
+            with pytest.raises(
+                RuntimeDayCycleIntegrityError,
+                match="standing scene goal did not predate",
+            ):
+                jobs.consolidate_skill_stats()
+            assert jobs.skill_library.skills() == ()
+            assert jobs.skill_library.attempts() == ()
+            return
+
+        if scenario == "raw_append_during_read":
+            original_open_sample = replay.open_sample
+            appended = False
+
+            @contextmanager
+            def append_raw_shard_during_read(info):
+                nonlocal appended
+                with original_open_sample(info) as opened:
+                    yield opened
+                if not appended:
+                    appended = True
+                    appended_arrays = _arrays()
+                    appended_arrays[GAME_TIME_MS_ARRAY] = np.array(
+                        [400, 500, 600],
+                        dtype=np.int64,
+                    )
+                    appended_arrays[IS_FIRST_ARRAY] = np.zeros(3, dtype=np.bool_)
+                    replay.write_shard(
+                        "collector:ep_seed_anchor:part:00000001",
+                        appended_arrays,
+                        meta,
+                        goal_id=seed_goal.goal_id,
+                    )
+
+            monkeypatch.setattr(replay, "open_sample", append_raw_shard_during_read)
+            with pytest.raises(
+                RuntimeDayCycleIntegrityError,
+                match="source catalog changed while arrays were read",
+            ):
+                jobs.consolidate_skill_stats()
+            assert appended
+            assert jobs.skill_library.skills() == ()
+            assert jobs.skill_library.attempts() == ()
+            return
+
+        jobs.consolidate_skill_stats()
+        skills = jobs.skill_library.skills()
+        attempts = jobs.skill_library.attempts()
+        assert len(skills) == 2
+        assert len(attempts) == 2
+        assert {(skill.n, skill.n_success, skill.dur_ms_p50) for skill in skills} == {
+            (1, 1, 200)
+        }
+        assert {attempt.duration_ms for attempt in attempts} == {200}
+        assert jobs._state.ledger_high_water() == len(ledger.records()) - 1
+    finally:
+        if jobs is not None:
+            jobs.close()
         ledger.close()
         archive.close()
 

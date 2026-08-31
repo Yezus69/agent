@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import sqlite3
 import time
@@ -209,6 +210,31 @@ class EvaluationStore:
                 WHERE evaluation_id = NEW.evaluation_id
             )
             BEGIN SELECT RAISE(ABORT, 'evaluation history is append-only'); END;
+        CREATE TABLE IF NOT EXISTS evaluation_result_absence_claims (
+            claim_id TEXT PRIMARY KEY,
+            claim_json TEXT NOT NULL,
+            claim_sha256 TEXT NOT NULL
+        ) STRICT;
+        CREATE TRIGGER IF NOT EXISTS evaluation_result_absence_claims_no_update
+            BEFORE UPDATE ON evaluation_result_absence_claims
+            BEGIN SELECT RAISE(ABORT, 'evaluation absence claims are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS evaluation_result_absence_claims_no_delete
+            BEFORE DELETE ON evaluation_result_absence_claims
+            BEGIN SELECT RAISE(ABORT, 'evaluation absence claims are immutable'); END;
+        CREATE TRIGGER IF NOT EXISTS evaluation_results_no_claimed_insert
+            BEFORE INSERT ON evaluation_results
+            WHEN EXISTS (
+                SELECT 1
+                FROM evaluation_result_absence_claims AS claim,
+                     json_each(claim.claim_json, '$.evaluation_ids') AS claimed
+                WHERE claimed.value = NEW.evaluation_id
+            )
+            BEGIN
+                SELECT RAISE(
+                    ABORT,
+                    'evaluation identity has a durable absence claim'
+                );
+            END;
         COMMIT;
     """
 
@@ -262,6 +288,146 @@ class EvaluationStore:
                     payload,
                 ),
             )
+
+    @staticmethod
+    def _absence_claim_payload(
+        *,
+        claim_id: str,
+        evaluation_ids: tuple[str, ...],
+        reason: str,
+    ) -> tuple[str, str]:
+        selected_claim = _require_identifier("claim_id", claim_id)
+        selected_reason = _require_identifier("reason", reason)
+        if not evaluation_ids:
+            raise ValueError("evaluation_ids must not be empty")
+        selected_ids = tuple(
+            sorted(
+                _require_identifier("evaluation_id", value) for value in evaluation_ids
+            )
+        )
+        if len(selected_ids) != len(set(selected_ids)):
+            raise ValueError("evaluation_ids must be unique")
+        payload = {
+            "claim_id": selected_claim,
+            "evaluation_ids": list(selected_ids),
+            "reason": selected_reason,
+            "version": 1,
+        }
+        encoded = json.dumps(
+            payload,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+        return encoded, hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    def claim_results_absent(
+        self,
+        *,
+        claim_id: str,
+        evaluation_ids: tuple[str, ...],
+        reason: str,
+    ) -> str:
+        """Durably fence exact result identities after proving they are absent.
+
+        The claim and the absence check share one ``BEGIN IMMEDIATE``
+        transaction.  The insert trigger then prevents a concurrent or stale
+        evaluator from publishing any claimed identity after the transaction
+        commits.
+        """
+
+        encoded, digest = self._absence_claim_payload(
+            claim_id=claim_id,
+            evaluation_ids=evaluation_ids,
+            reason=reason,
+        )
+        payload = json.loads(encoded)
+        selected_ids = tuple(payload["evaluation_ids"])
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            placeholders = ",".join("?" for _ in selected_ids)
+            prior = connection.execute(
+                f"""
+                SELECT evaluation_id
+                FROM evaluation_results
+                WHERE evaluation_id IN ({placeholders})
+                ORDER BY evaluation_id
+                """,
+                selected_ids,
+            ).fetchall()
+            if prior:
+                connection.rollback()
+                raise ValueError(
+                    "cannot claim evaluation identities absent after results exist"
+                )
+            row = connection.execute(
+                """
+                SELECT claim_json, claim_sha256
+                FROM evaluation_result_absence_claims
+                WHERE claim_id = ?
+                """,
+                (payload["claim_id"],),
+            ).fetchone()
+            if row is None:
+                connection.execute(
+                    """
+                    INSERT INTO evaluation_result_absence_claims(
+                        claim_id, claim_json, claim_sha256
+                    ) VALUES (?, ?, ?)
+                    """,
+                    (payload["claim_id"], encoded, digest),
+                )
+                connection.commit()
+            else:
+                connection.rollback()
+                if row != (encoded, digest):
+                    raise ValueError(
+                        "evaluation absence claim already names other content"
+                    )
+        return digest
+
+    def require_results_absence_claim(
+        self,
+        *,
+        claim_id: str,
+        evaluation_ids: tuple[str, ...],
+        reason: str,
+        claim_sha256: str,
+    ) -> None:
+        """Verify an immutable result-absence fence and its continuing effect."""
+
+        encoded, digest = self._absence_claim_payload(
+            claim_id=claim_id,
+            evaluation_ids=evaluation_ids,
+            reason=reason,
+        )
+        if claim_sha256 != digest:
+            raise ValueError("evaluation absence claim digest names foreign content")
+        payload = json.loads(encoded)
+        selected_ids = tuple(payload["evaluation_ids"])
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT claim_json, claim_sha256
+                FROM evaluation_result_absence_claims
+                WHERE claim_id = ?
+                """,
+                (payload["claim_id"],),
+            ).fetchone()
+            placeholders = ",".join("?" for _ in selected_ids)
+            prior = connection.execute(
+                f"""
+                SELECT evaluation_id
+                FROM evaluation_results
+                WHERE evaluation_id IN ({placeholders})
+                ORDER BY evaluation_id
+                """,
+                selected_ids,
+            ).fetchall()
+        if row != (encoded, digest):
+            raise ValueError("evaluation absence claim is missing or corrupt")
+        if prior:
+            raise ValueError("claimed-absent evaluation results exist")
 
     def results(self, *, policy_id: str | None = None) -> tuple[EvaluationResult, ...]:
         parameters: tuple[object, ...] = ()
