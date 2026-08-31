@@ -90,6 +90,7 @@ class PlacementSpec(_ClosedModel):
     learning: GpuSelection
     culture: GpuSelection
     acting: ActingPlacement | None = None
+    stamping: ActingPlacement | None = None
 
 
 class SupervisionSpec(_ClosedModel):

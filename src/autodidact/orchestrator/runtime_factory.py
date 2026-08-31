@@ -5126,8 +5126,16 @@ class IntegratedRuntime:
         self._own("p_act", lambda: pact.close(wait=True))
         pact.start()
 
+        stamping_placement = self.config.placement.stamping
+        if stamping_placement is None:
+            stamping_device = acting_device
+        else:
+            stamping_device = select_cuda_device_by_name(
+                stamping_placement.name_contains,
+                occurrence=stamping_placement.occurrence,
+            )
         semantic = SemanticEncoder(
-            device=acting_device,
+            device=stamping_device,
             config_path=_MODEL_CONFIG,
         )
         # Small microbatches keep individual stamping kernels short enough that
@@ -5137,7 +5145,7 @@ class IntegratedRuntime:
         # >20x throughput headroom.
         async_semantic = AsyncSemanticStamper(
             semantic,
-            device=acting_device,
+            device=stamping_device,
             max_batch_frames=32,
         )
         feature_stamper = ReplayFeatureStamper(
