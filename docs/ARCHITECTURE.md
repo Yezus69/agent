@@ -86,6 +86,14 @@ Pydantic models + JSON-schema exports. **This module imports nothing from the re
  "verify": {"clip_pre_s": 3, "clip_post_s": 5, "vlm_spotcheck_p": 0.1}}
 ```
 
+*Pending serialized contract change (land at the start of the next session,
+one owner, all dependents in one commit):* GoalSpec gains optional
+`rationale` (one sentence: why this goal now) and `parent_objective` (the
+longer-horizon objective it serves, e.g. "collect stars → beat the game").
+Purpose: the ledger then records the full short-term-serves-long-term
+decomposition chain (I4), so when the *decomposition itself* is wrong it is
+readable as text instead of inferred from behavior.
+
 **3.4 Verdict** — `{goal_id, episode_id, result: "achieved|failed|undecided", confidence, source: "checker|vlm|auditor", evidence: [{t_ms, note}], flips: int}`.
 
 **3.5 SkillRecord / PlaceNode / Edge** — skill: `{skill_id, name, goal_embedding: f32[256], context_sig, n, n_success, dur_ms_p50}`; place node: `{node_id, embedding f32[384], thumb_ref, name, visits}`; edge: `{src, dst, n, n_success, dur_ms_p50}`.
@@ -167,7 +175,7 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 
 ### 4.7 The judge stack — predicate compilation (this is the reward system)
 
-**4.7.1 Principle.** The VLM is smart but slow; reward must be fast and cheap. So culture **compiles** its judgment into code: small audited pixel-checkers run at frame rate; the VLM handles only novel/ambiguous cases and audits. (Pattern: slow intelligence compiles fast competence.)
+**4.7.1 Principle.** The VLM is smart but slow; reward must be fast and cheap. So culture **compiles** its judgment into code: small audited pixel-checkers run at frame rate; the VLM handles only novel/ambiguous cases and audits. (Pattern: slow intelligence compiles fast competence.) Checkers are **receipts for credit, never eyes for play**: credit assignment needs determinism (same frame → same verdict, forever, for audits) at hundreds of reads/second across instances, which no VLM provides — but nothing about *playing* depends on a checker; the Seed Player and Director read raw frames, and a checker gating play is a bug.
 
 **4.7.2 Compiled checkers** (`culture/checkers/sm64/*.py`): pure functions `(frame_seq | crop_seq) -> PredicateReturn`, authored by the Checker Author via code-gen, e.g. `star_count_delta` (OCR on the HUD star digits), `health_pie_delta`, `entered_painting` (transition template), `star_jingle` (audio, if tapped). Constraints: whitelist imports (numpy, cv2), no I/O, no randomness; executed in a sandboxed subprocess; **versioned in git**.
 **Validation loop:** Author writes checker → Auditor validates against N≥50 labeled clips (labels from VLM ensemble + human-free cross-checks like temporal consistency) → only then registered. Runtime drift alarm: spot-check disagreement (checker vs Clip Judge) >5% → checker suspended, alarm raised.
@@ -176,7 +184,7 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 
 **4.7.4 Reward registry.** The *only* way any reward reaches the learner: `reward_registry.register(channel, source ∈ {checker_id, vlm_verdict, intrinsic}, cap, decay)`. Guard G4: any reward tensor entering `P-LEARN` must trace to a registry entry; the pixel-decoder and hand-written arithmetic are not registrable.
 
-**4.7.5 Intrinsic channel.** World-model ensemble disagreement, gated by Director salience labels, capped per place node (novelty budget), globally decaying. Bounded and non-stationary by construction.
+**4.7.5 Intrinsic channel.** World-model ensemble disagreement **computed in DINO feature space, never pixel space** — semantic features barely move on water/particle shimmer, so the classic noisy-TV attractors (the moat, the waterfall) present a far smaller surface than pixel-curiosity. Scale is a **controller, not a constant**: the channel rides the learner's return normalization, and a regulator holds its share of total advantage to a schedule (~50% of drive at hour zero, decaying toward ~10% as extrinsic verdicts come online) — the same pattern as entropy-coefficient auto-tuning. Per-place novelty budgets and Director salience gating stay. Observability is mandatory: dashboard panels for intrinsic share, per-place novelty spend, and frontier growth; tripwires at both pathologies (share stuck >80% after the early hours = wandering; share <5% before castle entry = no drive).
 
 ### 4.8 Goal engine & curricula (`selfplay/`)
 
@@ -185,7 +193,7 @@ One local OpenAI-compatible server on cuda:1 (default llama.cpp server, GGUF Q4,
 **4.8.2 Frontier archive.** Keyed by place node + embedding. Tier A: return via save state. Tier B/C: return via navigation goal.
 
 **4.8.3 Seeding — internal teaching, used aggressively (I2-legal).** Three modes, all provenance-tagged:
-- **S1 Direct seed play:** the Seed Player plays via macro actions (e.g. `{stick:(0,1), hold_ms:1500}`, `press A`). It *knows SM64 from pretraining* — controls, objectives, level layouts. Its play is slow and imperfect; it does not need to be good, only informative. Seed sessions run on 2–4 dedicated instances continuously during early training and on demand when the policy stalls (stuck tripwire).
+- **S1 Direct seed play:** the Seed Player plays via macro actions (e.g. `{stick:(0,1), hold_ms:1500}`, `press A`). It *knows SM64 from pretraining* — controls, objectives, level layouts. Its play is slow and imperfect; it does not need to be good, only informative. Seed sessions run on 2–4 dedicated instances continuously during early training and on demand when the policy stalls (stuck tripwire). **Reasoning protocol (mandatory):** seed decisions are two-phase — the model reasons freely first (unconstrained tokens: what changed, what failed, what next), then emits the schema-constrained macro; never force a reasoning model straight into JSON (schema-constrained decoding suppresses exactly the deliberation being paid for — this, plus missing scene-change feedback, was the real cause of early "VLM navigates poorly" results, not model capability). Every decision receives outcome feedback (what its last macro did, whether the scene changed) and scene-change interrupts. Seed-play progress is a measured dashboard quantity, never an assumption in either direction.
 - **S2 Hint-biased exploration:** proposer attaches control hints compiled to a macro library; the actor's exploration ε-mixes toward hinted macros near the relevant context.
 - **S3 Reverse curriculum from save states:** for a hard goal, orchestrator generates starts progressively farther from success (last-3-seconds first). This is the single biggest wall-clock lever on Tier A games.
 - The student exceeds the teacher because RL against verified outcomes continues past seed-play skill, and self-imitation only ever imitates *verified successes* — whoever produced them.
@@ -354,8 +362,20 @@ Run generations and the four-hour discovery clock are opened at power-on;
 agent-reached anchor/scene receipts reconcile without allowing historical
 anchors to satisfy a fresh run. On 2026-08-30 the authoritative pre-live gate
 completed with **694 passed, 11 skipped** from `python -m pytest tests/` and
-**G1-G5, zero violations** from `python -m ci_guards.check`. M0 and M0.5 remain
-pending until their exact live commands complete.
+**G1-G5, zero violations** from `python -m ci_guards.check`.
+
+**First live M0 attempt (2026-08-31): the training loop ran, and the ledger
+proves it.** The 600-second live interval completed with zero crashes:
+25,985 observations / 25,975 actions / 20,769 replay steps / 15 learner
+updates; healthy actor entropy. The run's hash-chained ledger recorded
+**57 agent-earned anchors** (provenance `hint_bias`/actor episodes;
+`save_slot_origin: null` on firsts, later anchors chained from earlier
+agent-earned ones — I7 intact end to end), 131 seed sessions, 36 goals,
+100 verdicts, 1,107 audits, 29 alarms. M0 was held **honestly red on one
+defect**: ordered shutdown raised `RuntimeShutdownError` (actor-success
+admission thread exceeded its 180 s stop bound). That repair is landed and
+green (commit 96fb3a9, focused suite 16/16, full suite 821 passed). Remaining
+before training: **rerun the exact M0 gate clean, then the M0.5 soak.**
 
 **Environment facts:** torch 2.13+cu126. **GPUs by PCI order: 0 = RTX 2080 Ti
 (11 GB), 1–2 = RTX 4090** — never trust bare `cuda:0`; select devices by name.
