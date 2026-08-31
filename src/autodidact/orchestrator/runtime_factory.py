@@ -116,7 +116,7 @@ from .actor_success import (
     actor_success_batch_idempotency_key,
 )
 from .config import RuntimeConfig
-from .day_cycle import DayCycleError
+from .day_cycle import DayCycleError, DayCycleJobs
 from .day_cycle_jobs import (
     ProductionDayCycleJobs,
     RuntimeDayCycleCapabilityError,
@@ -194,6 +194,7 @@ from .tripwires import (
 _MODEL_CONFIG = Path(__file__).resolve().parents[3] / "configs" / "models.yaml"
 _DIRECTOR_OWNER = "sm64-runtime-primary-frame"
 _FIRST_COURSE_MILESTONE = "first_course"
+_FIRST_COURSE_GOAL_ID = "sm64.frontier.first_course.v1"
 _FIRST_COURSE_NODE_PREFIX = "sm64.first_course."
 _FIRST_COURSE_NAME = "First agent-reached playable course"
 _AGENT_AREA_NODE_PREFIX = "sm64.agent_area."
@@ -215,7 +216,11 @@ class RuntimeShutdownError(RuntimeIntegrationError):
     def __init__(self, errors: tuple[tuple[str, BaseException], ...]) -> None:
         self.errors = errors
         super().__init__(
-            "runtime cleanup failed for: " + ", ".join(name for name, _ in errors)
+            "runtime cleanup failed for: "
+            + "; ".join(
+                f"{name} ({type(error).__name__}: {error})"
+                for name, error in errors
+            )
         )
 
 
@@ -333,6 +338,87 @@ def _is_agent_scene_anchor(entry: EarnedState) -> bool:
     )
 
 
+def _is_anchor_from_run_generation(
+    entry: EarnedState,
+    run_generation_id: str,
+) -> bool:
+    reference = entry.return_reference
+    return (
+        isinstance(reference, TierAAnchorReference)
+        and reference.runtime_lineage.run_id == run_generation_id
+    )
+
+
+def _discovery_reach_event_prefix(run_generation_id: str) -> str:
+    digest = hashlib.sha256(run_generation_id.encode("utf-8")).hexdigest()
+    return f"discovery_reach:{digest}:"
+
+
+def _has_discovery_reach_record(
+    ledger: Ledger,
+    run_generation_id: str,
+) -> bool:
+    prefix = _discovery_reach_event_prefix(run_generation_id)
+    for record in ledger.records(kind="verdict"):
+        verdict = record.payload
+        if not isinstance(verdict, Verdict):
+            continue
+        expected_event_id = prefix + hashlib.sha256(
+            verdict.episode_id.encode("utf-8")
+        ).hexdigest()
+        if record.event_id != expected_event_id:
+            continue
+        if (
+            verdict.goal_id != _FIRST_COURSE_GOAL_ID
+            or verdict.result != "achieved"
+            or verdict.source != "vlm"
+            or verdict.flips != 0
+            or len(verdict.evidence) != 1
+        ):
+            continue
+        parts = verdict.evidence[0].note.split("; ")
+        if (
+            len(parts) != 4
+            or not parts[0].startswith("scene-gate quorum ")
+            or not parts[1].startswith("frame=sha256:")
+            or not parts[2].startswith("gate=sha256:")
+            or not parts[3].startswith("uri=")
+        ):
+            continue
+        quorum = parts[0].removeprefix("scene-gate quorum ").split("/")
+        if (
+            len(quorum) != 2
+            or not all(value.isdigit() for value in quorum)
+        ):
+            continue
+        positives, samples = (int(value) for value in quorum)
+        if samples != 3 or positives not in {2, 3}:
+            continue
+        if not math.isclose(
+            verdict.confidence,
+            positives / samples,
+            rel_tol=0.0,
+            abs_tol=1e-12,
+        ):
+            continue
+        frame_digest = parts[1].removeprefix("frame=sha256:")
+        gate_digest = parts[2].removeprefix("gate=sha256:")
+        if not all(
+            len(digest) == 64
+            and all(character in "0123456789abcdef" for character in digest)
+            for digest in (frame_digest, gate_digest)
+        ):
+            continue
+        gate_uri = parts[3].removeprefix("uri=")
+        if (
+            not gate_uri.startswith("file:")
+            or not gate_uri.endswith(f"/{gate_digest}.scene-gate.json")
+        ):
+            continue
+        return True
+    return False
+
+
 def _file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -366,7 +452,7 @@ def _configuration_sha256(config: RuntimeConfig) -> str:
 
 def _standing_goal() -> GoalSpec:
     return GoalSpec(
-        goal_id="sm64.frontier.first_course.v1",
+        goal_id=_FIRST_COURSE_GOAL_ID,
         text=(
             "Explore from the visible castle grounds, enter the castle, and "
             "discover a first playable course."
@@ -589,6 +675,69 @@ class _LatestFrameHub:
             )
 
 
+class _DeferredDayCycleBindings:
+    """Hold the durable clock from power-on until live callbacks exist."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._bound_jobs: DayCycleJobs | None = None
+        self._bound_director: object | None = None
+        self.jobs = DayCycleJobs(
+            consolidate_skill_stats=lambda: self._run_job(
+                "consolidate_skill_stats"
+            ),
+            consolidate_place_graph=lambda: self._run_job(
+                "consolidate_place_graph"
+            ),
+            run_auditor=lambda: self._run_job("run_auditor"),
+            refresh_rm_labels=lambda: self._run_job("refresh_rm_labels"),
+            update_curriculum=lambda: self._run_job("update_curriculum"),
+            run_evaluation=lambda: self._run_job("run_evaluation"),
+            render_dashboard=lambda: self._run_job("render_dashboard"),
+        )
+
+    def bind(self, jobs: DayCycleJobs, director: object) -> None:
+        if not isinstance(jobs, DayCycleJobs):
+            raise TypeError("jobs must be DayCycleJobs")
+        if not callable(getattr(director, "pause", None)) or not callable(
+            getattr(director, "resume", None)
+        ):
+            raise TypeError("director must expose pause() and resume()")
+        with self._lock:
+            if self._bound_jobs is not None or self._bound_director is not None:
+                raise RuntimeIntegrationError(
+                    "durable day-cycle callbacks are already bound"
+                )
+            self._bound_jobs = jobs
+            self._bound_director = director
+
+    def _run_job(self, name: str) -> None:
+        with self._lock:
+            jobs = self._bound_jobs
+        if jobs is None:
+            raise RuntimeIntegrationError(
+                "durable day-cycle callback ran before live bindings"
+            )
+        callback = getattr(jobs, name)
+        callback()
+
+    def pause(self) -> None:
+        self._run_director("pause")
+
+    def resume(self) -> None:
+        self._run_director("resume")
+
+    def _run_director(self, name: str) -> None:
+        with self._lock:
+            director = self._bound_director
+        if director is None:
+            raise RuntimeIntegrationError(
+                "durable day-cycle Director ran before live bindings"
+            )
+        callback = getattr(director, name)
+        callback()
+
+
 class _DirectorControl:
     def __init__(
         self,
@@ -770,6 +919,7 @@ class _ActorCollection:
         self.restart_policy = restart_policy
         self.session_id = session_id
         self.run_id = run_id
+        self._run_generation_bound = False
         self.config_hash = config_hash
         if any(device.speed_x != float(speed_x) for device in devices):
             raise RuntimeIntegrationError(
@@ -811,9 +961,26 @@ class _ActorCollection:
             for device in devices
         }
 
+    def bind_run_generation(self, run_generation_id: str) -> None:
+        if (
+            not isinstance(run_generation_id, str)
+            or not run_generation_id
+            or run_generation_id.strip() != run_generation_id
+        ):
+            raise ValueError("run_generation_id must be nonblank and trimmed")
+        with self._lock:
+            if self._thread is not None or self._active_envs:
+                raise RuntimeError("cannot rebind a started actor collection")
+            self.run_id = run_generation_id
+            self._run_generation_bound = True
+
     def start(self) -> None:
         if not self.devices:
             raise RuntimeIntegrationError("at least one actor device is required")
+        if not self._run_generation_bound:
+            raise RuntimeIntegrationError(
+                "actor collection has no durable run-generation binding"
+            )
         try:
             for device in self.devices:
                 env_id = f"actor-env-{device.instance_id:02d}"
@@ -1854,6 +2021,7 @@ class _SeedCoordinator:
         self._cancellation = cancellation
         self._goal = goal
         self._run_id = run_id
+        self._run_generation_bound = False
         self._config_hash = config_hash
         if any(device.speed_x != float(speed_x) for device in self._devices):
             raise RuntimeIntegrationError(
@@ -1884,7 +2052,23 @@ class _SeedCoordinator:
         self._failure_bus = failure_bus
         self._s3 = s3
 
+    def bind_run_generation(self, run_generation_id: str) -> None:
+        if (
+            not isinstance(run_generation_id, str)
+            or not run_generation_id
+            or run_generation_id.strip() != run_generation_id
+        ):
+            raise ValueError("run_generation_id must be nonblank and trimmed")
+        if self._threads:
+            raise RuntimeError("cannot rebind a started seed coordinator")
+        self._run_id = run_generation_id
+        self._run_generation_bound = True
+
     def start(self) -> None:
+        if not self._run_generation_bound:
+            raise RuntimeIntegrationError(
+                "seed coordinator has no durable run-generation binding"
+            )
         for replay_device in self._devices:
             thread = Thread(
                 target=self._run_one,
@@ -2216,7 +2400,6 @@ class _DayCycleService:
             thread.join(180.0)
             if thread.is_alive():
                 raise TimeoutError("durable day-cycle thread did not stop")
-        self.scheduler.close()
 
 
 class _TripwireService:
@@ -2336,9 +2519,19 @@ class _SceneGateService:
             np.asarray(entry.place_node.embedding, dtype=np.float32).copy()
             for entry in existing_areas
         ]
+        self._first_course_embeddings = [
+            np.asarray(entry.place_node.embedding, dtype=np.float32).copy()
+            for entry in existing_areas
+            if _is_first_course_anchor(entry)
+        ]
         self._has_first_course = any(
-            _is_first_course_anchor(entry) for entry in existing_areas
-        )
+            _is_first_course_anchor(entry)
+            and _is_anchor_from_run_generation(
+                entry,
+                self._scheduler.run_generation_id,
+            )
+            for entry in existing_areas
+        ) or self._scheduler.discovery_stall.reached_at_utc is not None
 
     def start(self) -> None:
         if self._has_first_course:
@@ -2369,14 +2562,22 @@ class _SceneGateService:
                     with self._actors.lease_scene(candidate) as initial_lease:
                         lease = self._actors.refresh_scene_keyframe(initial_lease)
                         embedding = self._place_embedding(lease.observation)
-                        if self._is_novel_area(embedding):
+                        novel = self._is_novel_area(embedding)
+                        known_first_course = (
+                            not self._has_first_course
+                            and self._matches_first_course(embedding)
+                        )
+                        if novel or known_first_course:
                             result = verify_in_course_scene(
                                 self._client,
                                 lease.observation,
                             )
                             accepted = result.accepted
                             if accepted:
-                                self._capture_actor(lease, result, embedding)
+                                if novel:
+                                    self._capture_actor(lease, result, embedding)
+                                else:
+                                    self._record_known_first_course_actor(lease, result)
                 except EpisodeAbortedError as error:
                     if self._cancellation.cancelled:
                         return
@@ -2440,19 +2641,31 @@ class _SceneGateService:
         accepted = False
         try:
             embedding = self._place_embedding(observation)
-            if not self._is_novel_area(embedding):
+            novel = self._is_novel_area(embedding)
+            known_first_course = (
+                not self._has_first_course
+                and self._matches_first_course(embedding)
+            )
+            if not novel and not known_first_course:
                 return
             result = verify_in_course_scene(self._client, observation)
             accepted = result.accepted
             if not accepted:
                 return
-            self._capture_seed(
-                replay_device,
-                observation,
-                episode_meta,
-                result,
-                embedding,
-            )
+            if novel:
+                self._capture_seed(
+                    replay_device,
+                    observation,
+                    episode_meta,
+                    result,
+                    embedding,
+                )
+            else:
+                self._record_known_first_course_seed(
+                    observation,
+                    episode_meta,
+                    result,
+                )
         except EpisodeAbortedError:
             # Let the S1 restart supervisor repair the exact native owner. A
             # positive quorum followed by an aborted capture remains terminal.
@@ -2521,16 +2734,65 @@ class _SceneGateService:
             first_course=first_course,
         )
 
-    def _publish_anchor(
+    def _record_known_first_course_actor(
         self,
-        device: object,
+        lease: _ActorSceneLease,
+        result: SceneGateResult,
+    ) -> None:
+        observation = lease.observation
+        _frame_path, frame_digest, gate_path, gate_digest = (
+            self._publish_scene_evidence(
+                observation,
+                result,
+            )
+        )
+        # This historical-area path does not mint a new Tier-A anchor. Commit
+        # the generation-scoped reach receipt before retiring the only actor
+        # episode that carries its provenance. A crash or reboot failure after
+        # this point is reconciled from the ledger on the next runtime start.
+        self._append_scene_verdict(
+            lease.episode_meta,
+            observation,
+            result,
+            frame_digest=frame_digest,
+            gate_digest=gate_digest,
+            gate_path=gate_path,
+            first_course=True,
+        )
+        self._actors.complete_success(lease)
+        self._has_first_course = True
+
+    def _record_known_first_course_seed(
+        self,
+        observation: Observation,
+        episode_meta: EpisodeMeta,
+        result: SceneGateResult,
+    ) -> None:
+        _frame_path, frame_digest, gate_path, gate_digest = (
+            self._publish_scene_evidence(
+                observation,
+                result,
+            )
+        )
+        self._append_scene_verdict(
+            episode_meta,
+            observation,
+            result,
+            frame_digest=frame_digest,
+            gate_digest=gate_digest,
+            gate_path=gate_path,
+            first_course=True,
+        )
+        self._has_first_course = True
+
+    def _publish_scene_evidence(
+        self,
         observation: Observation,
         result: SceneGateResult,
-        embedding: np.ndarray,
-    ) -> tuple[str, str, Path, bool]:
+    ) -> tuple[Path, str, Path, str]:
         frame = observation.frame_hi_u8
         if frame is None:
-            raise RuntimeIntegrationError("course anchor requires a keyframe")
+            raise RuntimeIntegrationError("course evidence requires a keyframe")
         frame_payload = np.ascontiguousarray(frame, dtype=np.uint8).tobytes(order="C")
         frame_path, frame_digest = _write_new_content_addressed(
             self._evidence_root,
@@ -2541,6 +2803,19 @@ class _SceneGateService:
             self._evidence_root,
             payload=_canonical_bytes(result.as_json()),
             suffix=".scene-gate.json",
+        )
+        return frame_path, frame_digest, gate_path, gate_digest
+
+    def _publish_anchor(
+        self,
+        device: object,
+        observation: Observation,
+        result: SceneGateResult,
+        embedding: np.ndarray,
+    ) -> tuple[str, str, Path, bool]:
+        frame_path, frame_digest, gate_path, gate_digest = self._publish_scene_evidence(
+            observation,
+            result,
         )
         # Recheck under the exclusive publication lock so every actor and S1
         # callback linearizes against the same in-memory view of reconciled
@@ -2568,6 +2843,9 @@ class _SceneGateService:
             raise RuntimeIntegrationError("scene-gate evidence publication vanished")
         if first_course:
             self._has_first_course = True
+            self._first_course_embeddings.append(
+                np.asarray(embedding, dtype=np.float32).copy()
+            )
         self._area_embeddings.append(np.asarray(embedding, dtype=np.float32).copy())
         return frame_digest, gate_digest, gate_path, first_course
 
@@ -2582,6 +2860,19 @@ class _SceneGateService:
         return embedding
 
     def _is_novel_area(self, embedding: np.ndarray) -> bool:
+        return not self._matches_known_embedding(embedding, self._area_embeddings)
+
+    def _matches_first_course(self, embedding: np.ndarray) -> bool:
+        return self._matches_known_embedding(
+            embedding,
+            self._first_course_embeddings,
+        )
+
+    @staticmethod
+    def _matches_known_embedding(
+        embedding: np.ndarray,
+        known_embeddings: list[np.ndarray],
+    ) -> bool:
         left = embedding.astype(np.float64, copy=False)
         left_norm = float(np.linalg.norm(left))
         if left_norm == 0.0:
@@ -2589,16 +2880,16 @@ class _SceneGateService:
             # one as novel here so the canonical PlaceNode validation remains
             # the fail-closed authority and lightweight contract tests stay
             # independent of model weights.
-            return True
-        for known in self._area_embeddings:
+            return False
+        for known in known_embeddings:
             right = known.astype(np.float64, copy=False)
             denominator = left_norm * float(np.linalg.norm(right))
             if denominator == 0.0:
                 continue
             similarity = float(np.dot(left, right) / denominator)
             if similarity >= _AGENT_AREA_LOOP_CLOSURE_COSINE:
-                return False
-        return True
+                return True
+        return False
 
     def _append_scene_verdict(
         self,
@@ -2630,7 +2921,18 @@ class _SceneGateService:
             ),
             flips=0,
         )
-        self._ledger.append_verdict(verdict)
+        event_id = None
+        if first_course:
+            episode_digest = hashlib.sha256(
+                verdict.episode_id.encode("utf-8")
+            ).hexdigest()
+            event_id = (
+                _discovery_reach_event_prefix(
+                    self._scheduler.run_generation_id,
+                )
+                + episode_digest
+            )
+        self._ledger.append_verdict(verdict, event_id=event_id)
         if first_course:
             self._scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
         self._ledger_counter.synchronize()
@@ -2674,6 +2976,7 @@ class IntegratedRuntime:
         self._state = "new"
         self._cleanup: list[_Cleanup] = []
         self._failure_bus = _FailureBus(cancellation)
+        self._operational_failure: BaseException | None = None
         self._server: LocalLlamaCppServer | None = None
         self._culture_supervisor: _CultureServerSupervisorService | None = None
         self._fleet: Sm64Fleet | None = None
@@ -2687,6 +2990,7 @@ class IntegratedRuntime:
         self._observability: object | None = None
         self._actors: _ActorCollection | None = None
         self._seed_coordinator: _SeedCoordinator | None = None
+        self._day_cycle_scheduler: DurableDayCycleScheduler | None = None
         # A native M1 suite may legitimately hold one actor through every fixed
         # seed, while an S1 session may finish its full simulated-time bound.
         # Anything pending beyond both accepted bounds plus ten minutes is a
@@ -2704,6 +3008,11 @@ class IntegratedRuntime:
     def _own(self, name: str, callback: Callable[[], object]) -> None:
         self._cleanup.append(_Cleanup(name, callback))
 
+    def _latch_operational_failure(self, error: BaseException) -> None:
+        with self._state_lock:
+            if self._operational_failure is None:
+                self._operational_failure = error
+
     def start(self) -> "IntegratedRuntime":
         with self._state_lock:
             if self._state != "new":
@@ -2711,7 +3020,8 @@ class IntegratedRuntime:
             self._state = "starting"
         try:
             self._start_graph()
-        except BaseException:
+        except BaseException as startup_error:
+            self._latch_operational_failure(startup_error)
             self.cancellation.cancel()
             try:
                 if self._stop_owned():
@@ -2719,6 +3029,11 @@ class IntegratedRuntime:
                     # released a timed-out worker. Retry every retained owner.
                     self._stop_owned()
             finally:
+                for owner, error in self._close_day_cycle_generation(clean=False):
+                    startup_error.add_note(
+                        f"startup cleanup failed for {owner}: "
+                        f"{type(error).__name__}: {error}"
+                    )
                 with self._state_lock:
                     self._state = "failed"
             raise
@@ -2732,6 +3047,29 @@ class IntegratedRuntime:
         power_on_monotonic = time.monotonic()
         power_on_utc = datetime.now(timezone.utc)
         session_id = f"{self.config.run_id}-{uuid4().hex}"
+        deferred_day_cycle = _DeferredDayCycleBindings()
+        scheduler = DurableDayCycleScheduler(
+            self.config.day_cycle,
+            deferred_day_cycle.jobs,
+            deferred_day_cycle,
+            state_path=self.config.paths.runtime_root / "day_cycle.sqlite",
+            process_session_id=session_id,
+            run_opened_at=power_on_utc,
+            timezone_name="America/Chicago",
+            nightly_local_time="00:00",
+            cancellation=self.cancellation,
+        )
+        self._day_cycle_scheduler = scheduler
+        discovery = scheduler.discovery_stall
+        if not discovery.armed:
+            scheduler.arm_discovery_stall(
+                _FIRST_COURSE_MILESTONE,
+                origin=scheduler.run_generation_opened_at,
+            )
+        elif discovery.milestone != _FIRST_COURSE_MILESTONE:
+            raise RuntimeIntegrationError(
+                "durable discovery tripwire is armed for a foreign milestone"
+            )
         session_root = self.config.paths.runtime_root / "sessions" / session_id
         session_root.mkdir(parents=True, exist_ok=False)
         config_sha256 = _configuration_sha256(self.config)
@@ -2842,7 +3180,9 @@ class IntegratedRuntime:
             )
         if len(results) != self.config.device.instances:
             raise RuntimeIntegrationError("certified boot did not cover every device")
-
+        seed_count = min(_SEED_INSTANCE_COUNT, max(1, len(fleet.devices) - 1))
+        actor_devices = fleet.devices[:-seed_count]
+        seed_devices = fleet.devices[-seed_count:]
         lineage_scope = RuntimeSeedLineageScope(archive)
         anchors = RuntimeAnchorCoordinator(
             archive,
@@ -3079,9 +3419,9 @@ class IntegratedRuntime:
 
         def stop_actor_success() -> None:
             # Do not close the durable outbox underneath a timed-out worker;
-            # retaining this cleanup lets a later stop retry the same owner.
-            actor_success.stop(timeout_seconds=180.0)
-            actor_success.close()
+            # close() retains it for retry until the thread is reaped, but
+            # closes a joined terminal worker before surfacing its evidence.
+            actor_success.close(timeout_seconds=180.0)
 
         self._own("actor_success", stop_actor_success)
         actor_success.start()
@@ -3093,9 +3433,6 @@ class IntegratedRuntime:
             VLMClipJudge(culture_client, ledger=ledger),
         )
 
-        seed_count = min(_SEED_INSTANCE_COUNT, max(1, len(fleet.devices) - 1))
-        actor_devices = fleet.devices[:-seed_count]
-        seed_devices = fleet.devices[-seed_count:]
         environment_goals = {
             f"actor-env-{device.instance_id:02d}": goal for device in actor_devices
         }
@@ -3137,7 +3474,6 @@ class IntegratedRuntime:
         )
         self._actors = actors
         self._own("actor_collection", actors.stop)
-        actors.start()
 
         seed_coordinator = _SeedCoordinator(
             devices=seed_devices,
@@ -3260,27 +3596,24 @@ class IntegratedRuntime:
         )
         cycle_jobs_holder["jobs"] = cycle_jobs
         self._own("production_day_cycle_jobs", cycle_jobs.close)
-        scheduler = DurableDayCycleScheduler(
-            self.config.day_cycle,
-            cycle_jobs.bindings(),
-            director_control,
-            state_path=self.config.paths.runtime_root / "day_cycle.sqlite",
-            timezone_name="America/Chicago",
-            nightly_local_time="00:00",
-            cancellation=self.cancellation,
-        )
-        discovery = scheduler.discovery_stall
-        if not discovery.armed:
-            scheduler.arm_discovery_stall(
-                _FIRST_COURSE_MILESTONE,
-                origin=power_on_utc,
-            )
-        elif discovery.milestone != _FIRST_COURSE_MILESTONE:
-            raise RuntimeIntegrationError(
-                "durable discovery tripwire is armed for a foreign milestone"
-            )
+        deferred_day_cycle.bind(cycle_jobs.bindings(), director_control)
+        actors.bind_run_generation(scheduler.run_generation_id)
+        seed_coordinator.bind_run_generation(scheduler.run_generation_id)
         if (
-            any(_is_first_course_anchor(entry) for entry in archive.entries())
+            (
+                any(
+                    _is_first_course_anchor(entry)
+                    and _is_anchor_from_run_generation(
+                        entry,
+                        scheduler.run_generation_id,
+                    )
+                    for entry in archive.entries()
+                )
+                or _has_discovery_reach_record(
+                    ledger,
+                    scheduler.run_generation_id,
+                )
+            )
             and scheduler.discovery_stall.reached_at_utc is None
         ):
             scheduler.mark_discovery_reached(_FIRST_COURSE_MILESTONE)
@@ -3290,6 +3623,7 @@ class IntegratedRuntime:
             failure_bus=self._failure_bus,
         )
         self._own("durable_day_cycle", day_cycle.stop)
+        actors.start()
         day_cycle.start()
 
         telemetry = RollingTripwireTelemetry(
@@ -3481,6 +3815,15 @@ class IntegratedRuntime:
     def accept_keyboard_interrupt(self) -> None:
         """Accept manual soak termination only after durable M0.5 evidence."""
 
+        try:
+            self._accept_keyboard_interrupt()
+        except BaseException as error:
+            self._latch_operational_failure(error)
+            raise
+
+    def _accept_keyboard_interrupt(self) -> None:
+        """Validate the durable M0.5 receipt before accepting an interrupt."""
+
         self.raise_if_failed()
         observability = self._observability
         if observability is None:
@@ -3509,6 +3852,15 @@ class IntegratedRuntime:
 
     def raise_if_failed(self, *, allow_cancelled: bool = False) -> None:
         """Fail closed when any owned background component has terminated."""
+
+        try:
+            self._raise_if_failed(allow_cancelled=allow_cancelled)
+        except BaseException as error:
+            self._latch_operational_failure(error)
+            raise
+
+    def _raise_if_failed(self, *, allow_cancelled: bool = False) -> None:
+        """Run health checks without losing their first terminal exception."""
 
         with self._state_lock:
             state = self._state
@@ -3611,9 +3963,61 @@ class IntegratedRuntime:
         if errors:
             errors = self._stop_owned()
         with self._state_lock:
+            operational_failure = self._operational_failure
+        clean = (
+            not errors
+            and operational_failure is None
+            and self._failure_bus.failure is None
+        )
+        errors = errors + self._close_day_cycle_generation(clean=clean)
+        with self._state_lock:
             self._state = "stopped" if not errors else "failed"
         if errors:
             raise RuntimeShutdownError(errors)
+
+    def _close_day_cycle_generation(
+        self,
+        *,
+        clean: bool,
+    ) -> tuple[tuple[str, BaseException], ...]:
+        scheduler = self._day_cycle_scheduler
+        if scheduler is None:
+            return ()
+        # Every remaining owner may still call into the scheduler (the scene
+        # gate marks discovery, while tripwires and observability read it).
+        # Keep both the SQLite lease and generation live until reverse-order
+        # cleanup has actually reaped every consumer; a later stop() retries
+        # the retained callbacks before reaching this boundary again.
+        if self._cleanup:
+            return ()
+        errors: list[tuple[str, BaseException]] = []
+        if clean:
+            try:
+                scheduler.finish_run_generation()
+            except BaseException as error:
+                errors.append(("day_cycle_run_generation", error))
+                # The active generation is still authoritative. Keep its DB
+                # lease and scheduler pointer so a later stop() can retry the
+                # durable close instead of falsely reporting a clean teardown.
+                return tuple(errors)
+        first_close_error: BaseException | None = None
+        for attempt in range(2):
+            try:
+                scheduler.close()
+            except BaseException as error:
+                if attempt == 0:
+                    first_close_error = error
+                    continue
+                if first_close_error is not None:
+                    error.add_note(
+                        "first durable day-cycle close attempt failed with "
+                        f"{type(first_close_error).__name__}: {first_close_error}"
+                    )
+                errors.append(("durable_day_cycle_store", error))
+            else:
+                self._day_cycle_scheduler = None
+                break
+        return tuple(errors)
 
     def _stop_owned(self) -> tuple[tuple[str, BaseException], ...]:
         errors: list[tuple[str, BaseException]] = []

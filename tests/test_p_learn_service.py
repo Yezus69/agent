@@ -67,6 +67,8 @@ from autodidact.worldmodel.config import WorldModelConfig
 from autodidact.worldmodel.model import WorldModel
 from autodidact.worldmodel.replay import ReplayStore, RetentionPolicy
 from autodidact.worldmodel.sequences import (
+    CONTINUE_ARRAY,
+    IS_FIRST_ARRAY,
     ReplaySequenceLoader,
     ReplayWindow,
     StampedReplayUnavailableError,
@@ -322,6 +324,8 @@ def _self_imitation_arrays(
             goal_id,
             steps,
         ),
+        IS_FIRST_ARRAY: np.array([True, False, False], dtype=np.bool_),
+        CONTINUE_ARRAY: np.array([1.0, 1.0, 0.0], dtype=np.float32),
     }
     if include_return:
         arrays[SELF_IMITATION_RETURN_ARRAY] = np.full(

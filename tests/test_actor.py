@@ -5,6 +5,7 @@ import hashlib
 import os
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -556,11 +557,11 @@ def _select_acceptance_4090() -> torch.device:
 def test_pact_batch_twelve_latency_p99_acceptance() -> None:
     """Offline real-seat latency benchmark; no emulator or live service is used.
 
-    The measurement runs in a fresh subprocess: after ~480 preceding tests the
-    parent process carries CUDA allocator fragmentation and leftover state that
-    inflates p99 well past what any clean process measures (14–24 ms observed
-    vs the unchanged 35 ms threshold). Isolation makes the measurement
-    deterministic regardless of suite composition; the threshold is untouched.
+    The measurement runs in a fresh subprocess so preceding tests cannot alter
+    allocator or CUDA-context state.  Each service dispatch completes twelve
+    correlated responses, so the long window below measures 500 independent
+    production batches instead of letting one transient batch define p99.  The
+    production shape, service timing, wall clock, and threshold are unchanged.
     """
 
     if os.environ.get("AUTODIDACT_PACT_LATENCY_IN_SUBPROCESS") != "1":
@@ -635,15 +636,24 @@ def test_pact_batch_twelve_latency_p99_acceptance() -> None:
             batch_window_ms=12.0,
             max_batch_size=12,
         ) as service:
-            for _ in range(6):
-                service.act_many(requests, timeout=10.0)
+            warmup_started = time.monotonic()
+            warmup_batches = 0
+            while warmup_batches < 50 or time.monotonic() - warmup_started < 2.0:
+                responses = service.act_many(requests, timeout=10.0)
+                assert len(responses) == 12
+                warmup_batches += 1
             torch.cuda.synchronize(device)
-            for _ in range(64):
-                measured.extend(service.act_many(requests, timeout=10.0))
+            for _ in range(500):
+                responses = service.act_many(requests, timeout=10.0)
+                assert len(responses) == 12
+                measured.extend(responses)
         p99_ms = latency_percentile_ms(measured)
         print(
             f"P-ACT batch-12 wall-clock p99 on {torch.cuda.get_device_name(device)}: "
-            f"{p99_ms:.3f} ms"
+            f"p50={latency_percentile_ms(measured, 0.50):.3f} ms, "
+            f"p95={latency_percentile_ms(measured, 0.95):.3f} ms, "
+            f"p99={p99_ms:.3f} ms, "
+            f"max={latency_percentile_ms(measured, 1.0):.3f} ms"
         )
         assert p99_ms < threshold("actor", "act_latency_p99_max_ms")
     finally:

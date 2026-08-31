@@ -55,6 +55,7 @@ class _CollectionLoad:
         self.service = service
         self.requests = requests
         self.stop = threading.Event()
+        self.ready = threading.Event()
         self.errors: list[BaseException] = []
         self.thread = threading.Thread(
             target=self._run,
@@ -68,6 +69,7 @@ class _CollectionLoad:
             started = time.perf_counter()
             try:
                 self.service.act_many(self.requests, timeout=10.0)  # type: ignore[attr-defined]
+                self.ready.set()
             except BaseException as error:
                 self.errors.append(error)
                 self.stop.set()
@@ -76,6 +78,13 @@ class _CollectionLoad:
 
     def __enter__(self) -> "_CollectionLoad":
         self.thread.start()
+        if not self.ready.wait(timeout=15.0):
+            self.stop.set()
+            self.thread.join(timeout=15.0)
+            self.service.close(wait=True)  # type: ignore[attr-defined]
+            if self.errors:
+                raise RuntimeError("P-ACT collection load failed") from self.errors[0]
+            raise RuntimeError("P-ACT collection load did not become ready")
         return self
 
     def __exit__(self, *_: object) -> None:
@@ -720,8 +729,12 @@ def test_gradient_throughput_on_name_selected_rtx_4090() -> None:
             trainer,
             batch,
             registered,
-            warmup_steps=2,
-            measured_steps=5,
+            # Continuous operation is the acceptance target.  Settle both the
+            # learner and the already-live co-resident collection cadence,
+            # then measure one long synchronized wall-clock interval so a
+            # single 200 ms P-ACT phase boundary cannot decide the result.
+            warmup_steps=5,
+            measured_steps=20,
         )
     minimum = threshold(
         "worldmodel", "min_gradient_steps_per_second", root=REPO_ROOT

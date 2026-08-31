@@ -332,28 +332,30 @@ zero-skill fixture generator, and request-size-bounded transport.
 
 **WP-04 live certification is a during-training measurement, never a gate
 (I7).** It runs when early training has produced the needed states. The
-checked-in boot document is an empty, schema-valid, intentionally uncertified
-placeholder, and the runtime refuses to replay it. A future certified record
-must bind its executable behavior, device manifest, terminal verifier, and
-baseline-plus-every-action pixel evidence. Only then may file-select frames
-come from that declarative boot record. Course-entry and babble-pair frames are
-captured at the agent's own first course entry, whose state the runtime
-auto-mints as the first anchor. Nothing schedules a human, coding agent, or VLM
-to produce these states — the training loop does. This is application-managed
+checked-in `sm64_menu_v1` boot record is now certified from live pixel evidence
+and binds its executable behavior, device manifest, terminal verifier, and
+baseline-plus-every-action evidence. Its authority ends at the controllable
+castle-grounds scene. Course-entry and babble-pair frames are captured at the
+agent's own first course entry, whose state the runtime auto-mints as the first
+anchor. Nothing schedules a human, coding agent, or VLM to produce those
+playable-course states - the training loop does. This is application-managed
 semantic evidence, not PKI or hardware attestation.
 
 **WP-11 is done and accepted:** its hardware-free DoD is green, including
 archive-owned reachability provenance, bounded S1/S2 seeding, verified-success
 handoff, and agent-earned S3 ladders.
 
-**WP-12 is in progress:** its hardware-free control-plane primitives cover
-closed-schema runtime validation, certified-boot enforcement,
-lifecycle/supervision, monotonic day-cycle callbacks, all seven tripwires, and
-crash-durable tripwire transitions plus capture-intent-based anchor publication.
-Wall-clock scheduling, crash-durable scheduler state, concrete process wiring,
-and a live evidence producer remain part of the real `RuntimeFactory`. No concrete
-factory is wired and the checked-in boot record remains intentionally
-uncertified. M0 and M0.5 have not been run or achieved.
+**WP-12's concrete runtime is implemented and its pre-live gate is accepted.**
+The real `RuntimeFactory` owns the certified 12-device fleet, batched P-ACT,
+concurrent P-LEARN, replay ingest plus feature stamping, S1/S2/S3 and generic
+actor-success self-imitation, the continuous Director, crash-durable wall-clock
+day cycle, all seven tripwires, and durable dashboard/evidence production.
+Run generations and the four-hour discovery clock are opened at power-on;
+agent-reached anchor/scene receipts reconcile without allowing historical
+anchors to satisfy a fresh run. On 2026-08-30 the authoritative pre-live gate
+completed with **694 passed, 11 skipped** from `python -m pytest tests/` and
+**G1-G5, zero violations** from `python -m ci_guards.check`. M0 and M0.5 remain
+pending until their exact live commands complete.
 
 **Environment facts:** torch 2.13+cu126. **GPUs by PCI order: 0 = RTX 2080 Ti
 (11 GB), 1–2 = RTX 4090** — never trust bare `cuda:0`; select devices by name.

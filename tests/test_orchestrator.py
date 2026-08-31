@@ -6,11 +6,13 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import hashlib
 from io import BytesIO
 import json
 from math import ceil, log2
 from pathlib import Path
+from threading import Event, Thread
 from typing import Any
 
 import numpy as np
@@ -57,7 +59,13 @@ from autodidact.orchestrator.run import (
     main as orchestrator_main,
     run_with_factory,
 )
-from autodidact.orchestrator.runtime_factory import IntegratedRuntime
+from autodidact.orchestrator.runtime_factory import (
+    _DeferredDayCycleBindings,
+    IntegratedRuntime,
+    RuntimeIntegrationError,
+    RuntimeShutdownError,
+)
+from autodidact.orchestrator.durable_day_cycle import DurableDayCycleScheduler
 from autodidact.orchestrator.supervision import RestartSupervisor
 from autodidact.orchestrator.tripwires import (
     DisagreementRate,
@@ -978,3 +986,258 @@ def test_integrated_cleanup_continues_below_failure_and_retries_owner() -> None:
     assert runtime._stop_owned() == ()
     assert events[-1] == "flaky-2"
     assert runtime._cleanup == []
+
+
+def test_day_cycle_bindings_fail_closed_then_bind_exactly_once(
+    tmp_path: Path,
+) -> None:
+    config = _runtime()
+    power_on = datetime(2026, 8, 30, 0, 30, tzinfo=timezone.utc)
+    first_due = power_on + timedelta(minutes=30)
+    state_path = tmp_path / "day-cycle.sqlite"
+    deferred = _DeferredDayCycleBindings()
+    scheduler = DurableDayCycleScheduler(
+        config.day_cycle,
+        deferred.jobs,
+        deferred,
+        state_path=state_path,
+        process_session_id="power-on-generation",
+        run_opened_at=power_on,
+        timezone_name="UTC",
+        nightly_local_time="01:30",
+        clock=lambda: power_on,
+    )
+    try:
+        with pytest.raises(DayCycleError, match="consolidate_skill_stats"):
+            scheduler.tick(first_due)
+
+        events: list[str] = []
+        director = FakeDirector(events)
+        deferred.bind(_day_jobs(events), director)
+        with pytest.raises(RuntimeIntegrationError, match="already bound"):
+            deferred.bind(_day_jobs(events), director)
+
+        retry = first_due + timedelta(
+            seconds=config.day_cycle.retry_interval_seconds
+        )
+        result = scheduler.tick(retry)
+        assert result.hourly_attempted
+        assert events[:2] == [
+            "consolidate_skill_stats",
+            "consolidate_place_graph",
+        ]
+    finally:
+        scheduler.close()
+
+    # A hard exit anywhere in startup before binding leaves the generation
+    # active. The next process resumes the original power-on identity/time.
+    restart = power_on + timedelta(hours=1)
+    deferred_restart = _DeferredDayCycleBindings()
+    with DurableDayCycleScheduler(
+        config.day_cycle,
+        deferred_restart.jobs,
+        deferred_restart,
+        state_path=state_path,
+        process_session_id="replacement-process",
+        run_opened_at=restart,
+        timezone_name="UTC",
+        nightly_local_time="01:30",
+        clock=lambda: restart,
+    ) as resumed:
+        assert resumed.run_generation_id == "power-on-generation"
+        assert resumed.run_generation_opened_at == power_on
+
+
+def test_scheduler_store_stays_open_until_retained_consumer_is_reaped() -> None:
+    release = Event()
+    consumer = Thread(target=release.wait, name="gated-day-cycle-consumer")
+    consumer.start()
+    runtime = object.__new__(IntegratedRuntime)
+    runtime._cleanup = []
+
+    class Scheduler:
+        def __init__(self) -> None:
+            self.finished = False
+            self.closed = False
+
+        def finish_run_generation(self) -> None:
+            assert not consumer.is_alive()
+            self.finished = True
+
+        def close(self) -> None:
+            assert not consumer.is_alive()
+            self.closed = True
+
+    scheduler = Scheduler()
+    runtime._day_cycle_scheduler = scheduler
+
+    def stop_consumer() -> None:
+        consumer.join(0.01)
+        if consumer.is_alive():
+            raise TimeoutError("gated day-cycle consumer did not stop")
+
+    runtime._own("durable_day_cycle", stop_consumer)
+    try:
+        for _attempt in range(2):
+            errors = runtime._stop_owned()
+            assert tuple(name for name, _error in errors) == (
+                "durable_day_cycle",
+            )
+        assert runtime._close_day_cycle_generation(clean=False) == ()
+        assert not scheduler.finished
+        assert not scheduler.closed
+        assert tuple(item.name for item in runtime._cleanup) == (
+            "durable_day_cycle",
+        )
+
+        release.set()
+        assert runtime._stop_owned() == ()
+        assert not consumer.is_alive()
+        assert runtime._close_day_cycle_generation(clean=True) == ()
+        assert scheduler.finished
+        assert scheduler.closed
+        assert runtime._day_cycle_scheduler is None
+    finally:
+        release.set()
+        consumer.join(1.0)
+
+
+def test_scheduler_store_remains_owned_until_generation_finish_retries() -> None:
+    runtime = IntegratedRuntime(
+        _runtime(),
+        CancellationToken(),
+        RuntimeCounters(),
+    )
+    runtime._state = "running"
+
+    class Scheduler:
+        def __init__(self) -> None:
+            self.finish_attempts = 0
+            self.close_attempts = 0
+
+        def finish_run_generation(self) -> None:
+            self.finish_attempts += 1
+            if self.finish_attempts == 1:
+                raise RuntimeError("transient generation commit failure")
+
+        def close(self) -> None:
+            self.close_attempts += 1
+
+    scheduler = Scheduler()
+    runtime._day_cycle_scheduler = scheduler
+
+    with pytest.raises(RuntimeShutdownError) as raised:
+        runtime.stop()
+    assert tuple(name for name, _error in raised.value.errors) == (
+        "day_cycle_run_generation",
+    )
+    assert scheduler.finish_attempts == 1
+    assert scheduler.close_attempts == 0
+    assert runtime._day_cycle_scheduler is scheduler
+    assert runtime._state == "failed"
+
+    runtime.stop()
+    assert scheduler.finish_attempts == 2
+    assert scheduler.close_attempts == 1
+    assert runtime._day_cycle_scheduler is None
+    assert runtime._state == "stopped"
+
+
+@pytest.mark.parametrize("failure_source", ("worker", "rejected_interrupt"))
+def test_operational_failure_keeps_generation_active_on_successful_cleanup(
+    failure_source: str,
+) -> None:
+    runtime = IntegratedRuntime(
+        _runtime(),
+        CancellationToken(),
+        RuntimeCounters(),
+    )
+    runtime._state = "running"
+
+    class Scheduler:
+        def __init__(self) -> None:
+            self.finish_attempts = 0
+            self.close_attempts = 0
+
+        def finish_run_generation(self) -> None:
+            self.finish_attempts += 1
+
+        def close(self) -> None:
+            self.close_attempts += 1
+
+    scheduler = Scheduler()
+    runtime._day_cycle_scheduler = scheduler
+
+    if failure_source == "worker":
+        runtime._failure_bus.fail(RuntimeError("learner worker failed"))
+        with pytest.raises(RuntimeIntegrationError, match="learner worker failed"):
+            runtime.wait()
+    else:
+        with pytest.raises(RuntimeIntegrationError, match="M0.5.*unavailable"):
+            runtime.accept_keyboard_interrupt()
+
+    runtime.stop()
+    assert runtime._operational_failure is not None
+    assert scheduler.finish_attempts == 0
+    assert scheduler.close_attempts == 1
+    assert runtime._day_cycle_scheduler is None
+    assert runtime._state == "stopped"
+
+
+def test_startup_failure_latch_survives_retained_cleanup_retry() -> None:
+    runtime = IntegratedRuntime(
+        _runtime(),
+        CancellationToken(),
+        RuntimeCounters(),
+    )
+    cleanup_attempts = 0
+
+    class Scheduler:
+        def __init__(self) -> None:
+            self.finish_attempts = 0
+            self.close_attempts = 0
+
+        def finish_run_generation(self) -> None:
+            self.finish_attempts += 1
+
+        def close(self) -> None:
+            self.close_attempts += 1
+
+    scheduler = Scheduler()
+
+    def retained_cleanup() -> None:
+        nonlocal cleanup_attempts
+        cleanup_attempts += 1
+        if cleanup_attempts <= 2:
+            raise TimeoutError("startup worker is still live")
+
+    def fail_startup() -> None:
+        runtime._day_cycle_scheduler = scheduler
+        runtime._own("startup_worker", retained_cleanup)
+        raise RuntimeError("startup graph failed")
+
+    runtime._start_graph = fail_startup  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="startup graph failed"):
+        runtime.start()
+    assert runtime._state == "failed"
+    assert runtime._operational_failure is not None
+    assert runtime._day_cycle_scheduler is scheduler
+    assert cleanup_attempts == 2
+
+    runtime.stop()
+    assert cleanup_attempts == 3
+    assert scheduler.finish_attempts == 0
+    assert scheduler.close_attempts == 1
+    assert runtime._day_cycle_scheduler is None
+
+
+def test_runtime_shutdown_error_preserves_nested_cleanup_evidence() -> None:
+    nested = TimeoutError("replay collector stamping did not drain")
+
+    error = RuntimeShutdownError((("replay_collector", nested),))
+
+    assert error.errors == (("replay_collector", nested),)
+    assert str(error) == (
+        "runtime cleanup failed for: replay_collector "
+        "(TimeoutError: replay collector stamping did not drain)"
+    )

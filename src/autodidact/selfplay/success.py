@@ -8,6 +8,8 @@ from threading import RLock
 from typing import TYPE_CHECKING
 from weakref import ReferenceType, ref
 
+import numpy as np
+
 from autodidact.contracts import EpisodeMeta, GoalSpec, Verdict
 from autodidact.memory import LedgerRecord
 
@@ -28,6 +30,10 @@ if TYPE_CHECKING:
 
 _ACTOR_HANDOFF_AUTHORITY_SEAL = object()
 _ACTOR_SI_SOURCES = frozenset({"actor", "hint_biased"})
+
+
+class ActorSuccessReplayDeferred(ValueError):
+    """The actor episode replay is still growing and may be retried safely."""
 
 
 class _WeakReferenceableActorHandoff:
@@ -299,27 +305,120 @@ def _verified_replay_snapshot(
     episode_meta: EpisodeMeta,
     goal_id: str,
 ) -> tuple[tuple[str, str, str], ...]:
-    matching_episode = tuple(
+    matching_episode = _stable_actor_replay_catalog(
+        replay,
+        episode_meta=episode_meta,
+        goal_id=goal_id,
+    )
+    if not matching_episode:
+        raise ActorSuccessReplayDeferred(
+            "verified actor episode has no durable replay shards yet"
+        )
+    # Runtime admission derives immutable return-labelled shards from the
+    # collector originals.  Once those exist, the full catalog must remain
+    # frozen for handoff identity, but only the unlabelled collector shards
+    # describe the episode boundary.  Direct callers with an already-labelled
+    # replay still have to prove the same terminal boundary.
+    collector_shards = _collector_boundary_shards(matching_episode)
+    _require_terminal_episode(
+        replay,
+        collector_shards or matching_episode,
+    )
+    return _catalog_identity(matching_episode)
+
+
+def _collector_boundary_shards(
+    shards: tuple["ShardInfo", ...],
+) -> tuple["ShardInfo", ...]:
+    from autodidact.actor.imitation import SELF_IMITATION_RETURN_ARRAY
+
+    return tuple(
+        info
+        for info in shards
+        if SELF_IMITATION_RETURN_ARRAY not in info.array_names
+    )
+
+
+def _stable_actor_replay_catalog(
+    replay: "ReplayStore",
+    *,
+    episode_meta: EpisodeMeta,
+    goal_id: str,
+) -> tuple["ShardInfo", ...]:
+    """Open one immutable catalog view and reject an in-flight growth race."""
+
+    first = tuple(
         info
         for info in replay.list_shards()
         if info.episode_meta.episode_id == episode_meta.episode_id
     )
-    if not matching_episode:
-        raise ValueError("verified actor episode has no durable replay shards")
-    for info in matching_episode:
+    for info in first:
         _require_replay_info(info, episode_meta=episode_meta, goal_id=goal_id)
         with replay.open_sample(info):
             pass
+    second = tuple(
+        info
+        for info in replay.list_shards()
+        if info.episode_meta.episode_id == episode_meta.episode_id
+    )
+    if _catalog_identity(first) != _catalog_identity(second):
+        raise ActorSuccessReplayDeferred(
+            "actor replay catalog changed while establishing its episode boundary"
+        )
+    return first
+
+
+def _catalog_identity(
+    shards: tuple["ShardInfo", ...],
+) -> tuple[tuple[str, str, str], ...]:
     return tuple(
         sorted(
-            (
-                info.shard_id,
-                info.generation_id,
-                info.manifest_sha256,
-            )
-            for info in matching_episode
+            (info.shard_id, info.generation_id, info.manifest_sha256)
+            for info in shards
         )
     )
+
+
+def _require_terminal_episode(
+    replay: "ReplayStore",
+    shards: tuple["ShardInfo", ...],
+) -> None:
+    """Require a single durable reset-to-terminal actor episode."""
+
+    from autodidact.worldmodel.sequences import CONTINUE_ARRAY, IS_FIRST_ARRAY
+
+    resets: list[np.ndarray] = []
+    continuations: list[np.ndarray] = []
+    for info in shards:
+        required = {CONTINUE_ARRAY, IS_FIRST_ARRAY}
+        if not required <= set(info.immutable_array_names):
+            raise ValueError(
+                "actor replay lacks immutable continue/is_first episode boundaries"
+            )
+        with replay.open_sample(info) as opened:
+            reset = np.array(opened[IS_FIRST_ARRAY], copy=True)
+            continuation = np.array(opened[CONTINUE_ARRAY], copy=True)
+        if reset.shape != (info.step_count,) or continuation.shape != (
+            info.step_count,
+        ):
+            raise ValueError("actor replay episode boundary arrays are malformed")
+        if not np.isin(reset, (False, True, 0, 1)).all():
+            raise ValueError("actor replay reset flags are invalid")
+        if not np.isin(continuation, (0.0, 1.0)).all():
+            raise ValueError("actor replay continuation labels are invalid")
+        resets.append(reset.astype(np.bool_, copy=False))
+        continuations.append(continuation.astype(np.float32, copy=False))
+
+    reset_all = np.concatenate(resets)
+    continue_all = np.concatenate(continuations)
+    if not bool(reset_all[0]) or int(np.count_nonzero(reset_all)) != 1:
+        raise ValueError("actor replay is not one complete reset-bounded episode")
+    if bool(np.any(continue_all[:-1] != 1.0)):
+        raise ValueError("actor replay contains a terminal before its final row")
+    if continue_all[-1] != 0.0:
+        raise ActorSuccessReplayDeferred(
+            "actor replay has not published its durable terminal transition yet"
+        )
 
 
 def _require_replay_info(
@@ -417,13 +516,18 @@ def _revalidate_actor_handoff_durability(issuance: _ActorHandoffIssuance) -> Non
         )
     if durable_lineage != issuance.lineage:
         raise ValueError("actor handoff lineage no longer matches the durable archive")
-    replay_snapshot = _verified_replay_snapshot(
+    replay_infos = _stable_actor_replay_catalog(
         issuance.replay,
         episode_meta=issuance.episode_meta,
         goal_id=issuance.verdict.goal_id,
     )
+    replay_snapshot = _catalog_identity(replay_infos)
     if replay_snapshot != issuance.replay_snapshot:
         raise ValueError("actor replay snapshot changed after durable admission")
+    _require_terminal_episode(
+        issuance.replay,
+        _collector_boundary_shards(replay_infos) or replay_infos,
+    )
 
 
-__all__ = ["VerifiedActorSuccessHandoff"]
+__all__ = ["ActorSuccessReplayDeferred", "VerifiedActorSuccessHandoff"]

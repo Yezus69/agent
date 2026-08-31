@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from threading import Event
+from queue import Empty
+from threading import Event, Thread
 import time
 
 import numpy as np
@@ -32,7 +33,10 @@ from autodidact.orchestrator.replay_collector import (
     ReplayCollectorBackpressureError,
     ReplayCollectorFailedError,
 )
-from autodidact.substrate.stamping import ReplayFeatureStamper
+from autodidact.substrate.stamping import (
+    DINO_FEATURE_ARRAY_NAME,
+    ReplayFeatureStamper,
+)
 from autodidact.worldmodel.config import WorldModelConfig
 from autodidact.worldmodel.replay import ReplayStore
 from autodidact.worldmodel.sequences import (
@@ -254,6 +258,130 @@ def test_seed_episode_short_tail_is_not_flushed_until_stop(tmp_path: Path) -> No
         # Process stop is not a false gameplay terminal.
         assert opened["continue"].tolist() == [1.0, 1.0, 1.0]
         assert opened[GAME_TIME_MS_ARRAY].tolist() == [100, 200, 300]
+
+
+def test_stop_drains_tail_when_writer_empty_poll_overlaps_stop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ReplayStore(tmp_path / "replay", shard_steps=4)
+    stamper = ReplayFeatureStamper(store, DeterministicSemanticEncoder())
+    collector = ReplayCollector(store, stamper)
+    collector.begin_episode("env-race", _meta("ep-stop-race"), "goal-race")
+    _record_steps(collector, "env-race", 1)
+
+    empty_poll_entered = Event()
+    release_empty_poll = Event()
+    original_get = collector._queue.get
+
+    def controlled_get(
+        block: bool = True,
+        timeout: float | None = None,
+    ) -> object:
+        if not empty_poll_entered.is_set():
+            empty_poll_entered.set()
+            if not release_empty_poll.wait(timeout=5.0):
+                raise TimeoutError("test did not release the writer empty poll")
+            raise Empty
+        return original_get(block=block, timeout=timeout)
+
+    monkeypatch.setattr(collector._queue, "get", controlled_get)
+    assert empty_poll_entered.wait(timeout=5.0)
+
+    failures: list[BaseException] = []
+
+    def stop_collector() -> None:
+        try:
+            collector.stop(timeout_seconds=5.0)
+        except BaseException as error:
+            failures.append(error)
+
+    stopper = Thread(target=stop_collector, name="test-replay-stop-race")
+    stopper.start()
+    deadline = time.monotonic() + 5.0
+    while collector.snapshot().accepting and time.monotonic() < deadline:
+        Event().wait(0.01)
+    assert not collector.snapshot().accepting
+    release_empty_poll.set()
+    stopper.join(timeout=10.0)
+
+    assert not stopper.is_alive()
+    assert failures == []
+    assert collector.snapshot().stopped
+    stamper.close()
+
+    (shard,) = store.list_shards()
+    assert shard.step_count == 1
+    assert DINO_FEATURE_ARRAY_NAME in shard.array_names
+
+
+def test_stop_timeout_remains_retryable_until_writer_and_tail_are_reaped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ReplayStore(tmp_path / "replay", shard_steps=4)
+    stamper = ReplayFeatureStamper(store, DeterministicSemanticEncoder())
+    collector = ReplayCollector(store, stamper)
+    collector.begin_episode("env-timeout", _meta("ep-stop-timeout"), "goal-timeout")
+    _record_steps(collector, "env-timeout", 1)
+
+    empty_poll_entered = Event()
+    release_empty_poll = Event()
+    original_get = collector._queue.get
+
+    def controlled_get(
+        block: bool = True,
+        timeout: float | None = None,
+    ) -> object:
+        if not empty_poll_entered.is_set():
+            empty_poll_entered.set()
+            if not release_empty_poll.wait(timeout=5.0):
+                raise TimeoutError("test did not release the writer empty poll")
+            raise Empty
+        return original_get(block=block, timeout=timeout)
+
+    monkeypatch.setattr(collector._queue, "get", controlled_get)
+    assert empty_poll_entered.wait(timeout=5.0)
+
+    try:
+        with pytest.raises(
+            ReplayCollectorFailedError,
+            match="writer did not stop",
+        ):
+            collector.stop(timeout_seconds=0.01)
+
+        timed_out = collector.snapshot()
+        assert not timed_out.accepting
+        assert not timed_out.stopped
+        assert timed_out.pending_shards == 1
+        assert collector._writer.is_alive()
+        first_failure = collector.last_fatal_error
+        assert isinstance(first_failure, TimeoutError)
+
+        release_empty_poll.set()
+        with pytest.raises(
+            ReplayCollectorFailedError,
+            match="writer did not stop",
+        ):
+            collector.stop(timeout_seconds=10.0)
+
+        reaped = collector.snapshot()
+        assert reaped.stopped
+        assert reaped.pending_shards == 0
+        assert not collector._writer.is_alive()
+        assert collector.last_fatal_error is first_failure
+    finally:
+        release_empty_poll.set()
+        if collector._writer.is_alive() or not collector.stopped:
+            try:
+                collector.stop(timeout_seconds=10.0)
+            except ReplayCollectorFailedError:
+                pass
+        stamper.close()
+
+    (shard,) = store.list_shards()
+    assert shard.step_count == 1
+    assert DINO_FEATURE_ARRAY_NAME in shard.array_names
 
 
 def test_aborted_episode_tail_marks_real_discontinuity(tmp_path: Path) -> None:

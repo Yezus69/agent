@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 from queue import Empty
+from threading import Event
 
 import numpy as np
 import pytest
@@ -31,6 +32,7 @@ from autodidact.orchestrator.actor_success import (
     ACTOR_SI_SOURCE_MANIFEST_ARRAY,
     ACTOR_SI_VERDICT_HASH_ARRAY,
     ACTOR_SI_VERDICT_SEQUENCE_ARRAY,
+    ActorSuccessAdmissionFailed,
     ActorSuccessAdmissionService,
     SEED_SI_DERIVED_PREFIX,
     SelfImitationDelivery,
@@ -38,6 +40,7 @@ from autodidact.orchestrator.actor_success import (
 )
 from autodidact.selfplay import FrontierArchive, VerifiedSuccessHandoff
 from autodidact.worldmodel.replay import ReplayStore
+from autodidact.worldmodel.sequences import CONTINUE_ARRAY, IS_FIRST_ARRAY
 
 
 def _meta(episode_id: str, *, source: str = "actor") -> EpisodeMeta:
@@ -95,6 +98,8 @@ def _source_arrays(
     *,
     steps: int = 3,
     fabricated_return: bool = False,
+    is_first: bool = True,
+    terminal: bool = True,
 ) -> dict[str, np.ndarray]:
     actions = np.zeros((steps, PAD_ACTION_DIM), dtype=np.float32)
     actions[:, 0] = np.linspace(-0.5, 0.5, steps, dtype=np.float32)
@@ -114,6 +119,14 @@ def _source_arrays(
             goal_id,
             steps,
         ),
+        IS_FIRST_ARRAY: np.array(
+            [is_first, *([False] * (steps - 1))],
+            dtype=np.bool_,
+        ),
+        CONTINUE_ARRAY: np.array(
+            [1.0] * (steps - 1) + [0.0 if terminal else 1.0],
+            dtype=np.float32,
+        ),
     }
     if fabricated_return:
         arrays[SELF_IMITATION_RETURN_ARRAY] = np.full(
@@ -132,6 +145,7 @@ def _durable_success(
     result: str = "achieved",
     flips: int = 0,
     fabricated_return: bool = False,
+    terminal: bool = True,
 ):
     meta = _meta(episode_id, source=source)
     goal = _goal(f"goal_{episode_id}")
@@ -143,7 +157,11 @@ def _durable_success(
     goal_receipt = ledger.append_goal(goal)
     source_info = replay.write_shard(
         f"collector:{episode_id}:part:00000000",
-        _source_arrays(goal.goal_id, fabricated_return=fabricated_return),
+        _source_arrays(
+            goal.goal_id,
+            fabricated_return=fabricated_return,
+            terminal=terminal,
+        ),
         meta,
         goal_id=goal.goal_id,
     )
@@ -484,10 +502,13 @@ def test_seed_handoff_recovery_rejects_noncanonical_completion_event(
 def test_service_derives_all_episode_parts_before_minting_batches(
     tmp_path: Path,
 ) -> None:
-    archive, ledger, replay, goal, first_source, *_ = _durable_success(tmp_path)
+    archive, ledger, replay, goal, first_source, *_ = _durable_success(
+        tmp_path,
+        terminal=False,
+    )
     replay.write_shard(
         f"collector:{first_source.episode_meta.episode_id}:part:00000001",
-        _source_arrays(goal.goal_id, steps=2),
+        _source_arrays(goal.goal_id, steps=2, is_first=False),
         first_source.episode_meta,
         goal_id=goal.goal_id,
     )
@@ -511,6 +532,145 @@ def test_service_derives_all_episode_parts_before_minting_batches(
         assert second.callback_publications == 0
         service.close()
     finally:
+        ledger.close()
+        archive.close()
+
+
+def test_growing_episode_is_deferred_until_terminal_without_partial_ack(
+    tmp_path: Path,
+) -> None:
+    archive, ledger, replay, goal, first_source, *_ = _durable_success(
+        tmp_path,
+        terminal=False,
+    )
+    published: list[VerifiedSelfImitationBatch] = []
+    scan_results = []
+    first_scan = Event()
+    published_all = Event()
+    service: ActorSuccessAdmissionService | None = None
+
+    def publish(batch: VerifiedSelfImitationBatch) -> None:
+        published.append(batch)
+        if len(published) == 2:
+            published_all.set()
+
+    try:
+        service = ActorSuccessAdmissionService(
+            ledger,
+            archive,
+            replay,
+            state_path=tmp_path / "actor-si.sqlite",
+            publish=publish,
+            poll_interval_seconds=0.01,
+        )
+        original_scan = service.scan_once
+
+        def observed_scan():
+            result = original_scan()
+            scan_results.append(result)
+            first_scan.set()
+            return result
+
+        service.scan_once = observed_scan  # type: ignore[method-assign]
+        service.start()
+        assert first_scan.wait(5.0)
+        assert published == []
+        assert scan_results[0].deferred_episode_snapshots == 1
+        assert service.snapshot().pending_admissions == 0
+        assert service.last_fatal_error is None
+        assert len(replay.list_shards()) == 1
+
+        replay.write_shard(
+            f"collector:{first_source.episode_meta.episode_id}:part:00000001",
+            _source_arrays(goal.goal_id, steps=2, is_first=False),
+            first_source.episode_meta,
+            goal_id=goal.goal_id,
+        )
+        assert published_all.wait(5.0)
+        service.close(timeout_seconds=5.0)
+
+        assert sorted(batch.si_returns.shape[0] for batch in published) == [2, 3]
+        assert service.last_fatal_error is None
+        assert len(replay.list_shards()) == 4
+    finally:
+        if service is not None:
+            service.close(timeout_seconds=5.0)
+        ledger.close()
+        archive.close()
+
+
+def test_close_keeps_live_timeout_retryable_and_does_not_close_outbox(
+    tmp_path: Path,
+) -> None:
+    archive, ledger, replay, *_ = _durable_success(tmp_path)
+    entered = Event()
+    release = Event()
+    service: ActorSuccessAdmissionService | None = None
+
+    def blocking_publish(_batch: VerifiedSelfImitationBatch) -> None:
+        entered.set()
+        assert release.wait(5.0)
+
+    try:
+        service = ActorSuccessAdmissionService(
+            ledger,
+            archive,
+            replay,
+            state_path=tmp_path / "actor-si.sqlite",
+            publish=blocking_publish,
+            poll_interval_seconds=0.01,
+        )
+        service.start()
+        assert entered.wait(5.0)
+
+        with pytest.raises(TimeoutError, match="did not stop"):
+            service.close(timeout_seconds=0.0)
+        timed_out = service.snapshot()
+        assert timed_out.running
+        assert not timed_out.stopped
+
+        release.set()
+        service.close(timeout_seconds=5.0)
+        service.close(timeout_seconds=0.0)
+    finally:
+        release.set()
+        if service is not None:
+            service.close(timeout_seconds=5.0)
+        ledger.close()
+        archive.close()
+
+
+def test_close_reaps_joined_terminal_worker_and_surfaces_failure_once(
+    tmp_path: Path,
+) -> None:
+    archive, ledger, replay, *_ = _durable_success(tmp_path)
+    entered = Event()
+    original = RuntimeError("learner callback unavailable")
+    service: ActorSuccessAdmissionService | None = None
+
+    def failing_publish(_batch: VerifiedSelfImitationBatch) -> None:
+        entered.set()
+        raise original
+
+    try:
+        service = ActorSuccessAdmissionService(
+            ledger,
+            archive,
+            replay,
+            state_path=tmp_path / "actor-si.sqlite",
+            publish=failing_publish,
+            poll_interval_seconds=0.01,
+        )
+        service.start()
+        assert entered.wait(5.0)
+
+        with pytest.raises(ActorSuccessAdmissionFailed) as failure:
+            service.close(timeout_seconds=5.0)
+        assert failure.value.cause is original
+        service.close(timeout_seconds=0.0)
+    finally:
+        if service is not None:
+            service.close(timeout_seconds=5.0)
         ledger.close()
         archive.close()
 

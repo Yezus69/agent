@@ -51,12 +51,13 @@ from .seeding import (
     SeedStartController,
     VerifiedSuccessHandoff,
 )
-from .success import VerifiedActorSuccessHandoff
+from .success import ActorSuccessReplayDeferred, VerifiedActorSuccessHandoff
 
 __all__ = [
     "ActiveSeedSessionObserver",
     "ActiveLineageAuthority",
     "ArchiveTier",
+    "ActorSuccessReplayDeferred",
     "CapturedCheckpoint",
     "CheckpointCapture",
     "ContextualControlHint",

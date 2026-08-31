@@ -236,6 +236,7 @@ class ReplayCollector:
         self._stopping = False
         self._stopped = False
         self._fatal_error: BaseException | None = None
+        self._abort_writer_work = False
         self._pending_shards = 0
         self._recorded_steps = 0
         self._durable_shards = 0
@@ -536,8 +537,15 @@ class ReplayCollector:
             None if deadline is None else max(0.0, deadline - time.monotonic())
         )
         if self._writer.is_alive():
-            self._set_fatal(TimeoutError("replay collector writer did not stop"))
-        self._wait_pending_for_stop(deadline)
+            with self._state:
+                self._set_fatal_locked(
+                    TimeoutError("replay collector writer did not stop"),
+                    abort_writer_work=False,
+                )
+                self._raise_if_failed_locked()
+        if not self._wait_pending_for_stop(deadline):
+            with self._state:
+                self._raise_if_failed_locked()
         with self._state:
             self._stopped = True
             self._state.notify_all()
@@ -620,7 +628,7 @@ class ReplayCollector:
                 item = self._queue.get(timeout=0.1)
             except Empty:
                 with self._state:
-                    if self._fatal_error is not None or self._stopping:
+                    if self._abort_writer_work:
                         return
                 continue
             try:
@@ -628,7 +636,7 @@ class ReplayCollector:
                     return
                 assert isinstance(item, _ShardJob)
                 with self._state:
-                    failed = self._fatal_error is not None
+                    failed = self._abort_writer_work
                 if failed:
                     self._complete_pending_job()
                     continue
@@ -714,22 +722,31 @@ class ReplayCollector:
         with self._state:
             self._set_fatal_locked(error)
 
-    def _set_fatal_locked(self, error: BaseException) -> None:
+    def _set_fatal_locked(
+        self,
+        error: BaseException,
+        *,
+        abort_writer_work: bool = True,
+    ) -> None:
+        if abort_writer_work:
+            self._abort_writer_work = True
         if self._fatal_error is None:
             self._fatal_error = error
             self._accepting = False
         self._state.notify_all()
 
-    def _wait_pending_for_stop(self, deadline: float | None) -> None:
+    def _wait_pending_for_stop(self, deadline: float | None) -> bool:
         with self._state:
             while self._pending_shards > 0:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0.0:
                     self._set_fatal_locked(
-                        TimeoutError("replay collector stamping did not drain")
+                        TimeoutError("replay collector stamping did not drain"),
+                        abort_writer_work=False,
                     )
-                    return
+                    return False
                 self._state.wait(remaining)
+            return True
 
 
 __all__ = [

@@ -43,6 +43,7 @@ from autodidact.actor.imitation import (
 from autodidact.contracts import GoalSpec, Verdict
 from autodidact.memory import Ledger, LedgerRecord, SeedSessionRecord
 from autodidact.selfplay import (
+    ActorSuccessReplayDeferred,
     FrontierArchive,
     VerifiedActorSuccessHandoff,
     VerifiedSuccessHandoff,
@@ -54,6 +55,7 @@ from autodidact.worldmodel.replay import (
     RetentionFlags,
     ShardInfo,
 )
+from autodidact.worldmodel.sequences import CONTINUE_ARRAY, IS_FIRST_ARRAY
 
 ACTOR_SI_DERIVED_PREFIX = "actor-si:v1:"
 SEED_SI_DERIVED_PREFIX = "seed-si:v1:"
@@ -109,6 +111,7 @@ class ActorSuccessScanResult:
     pending_admissions: int
     acknowledged_admissions: int
     deferred_publications: int = 0
+    deferred_episode_snapshots: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,20 +459,24 @@ class ActorSuccessAdmissionService:
         if error is not None:
             raise ActorSuccessAdmissionFailed(error)
 
-    def close(self) -> None:
+    def close(self, timeout_seconds: float = 30.0) -> None:
         with self._lifecycle_lock:
             if self._closed:
                 return
         stop_error: BaseException | None = None
         try:
-            self.stop()
+            self.stop(timeout_seconds)
+        except TimeoutError:
+            # The worker can still be inside replay/ledger I/O or a consumer
+            # callback.  Its SQLite outbox must remain open until a later call
+            # actually joins it.
+            raise
         except BaseException as error:
             stop_error = error
-        finally:
-            with self._lifecycle_lock:
-                if not self._closed:
-                    self._state_store.close()
-                    self._closed = True
+        with self._lifecycle_lock:
+            if not self._closed:
+                self._state_store.close()
+                self._closed = True
         if stop_error is not None:
             raise stop_error
 
@@ -585,6 +592,7 @@ class ActorSuccessAdmissionService:
         created = 0
         callback_publications = 0
         deferred_publications = 0
+        deferred_episode_snapshots = 0
         queue_publications = 0
         eligible_count = 0
         for verdict_receipt in candidates:
@@ -612,6 +620,13 @@ class ActorSuccessAdmissionService:
                 raise ActorSuccessAdmissionError(
                     "one success identity resolved conflicting EpisodeMeta values"
                 )
+            if not _is_complete_stable_episode_snapshot(self.replay, sources):
+                # A verdict can become durable just before ReplayCollector
+                # commits its terminal tail.  That is normal concurrent
+                # growth, not a terminal admission-worker failure.  Nothing
+                # is derived or acknowledged until a later full snapshot.
+                deferred_episode_snapshots += 1
+                continue
             seed_receipts: tuple[LedgerRecord, LedgerRecord] | None = None
             if meta.source == "director_seed":
                 seed_receipts = _seed_receipts_before(
@@ -637,14 +652,18 @@ class ActorSuccessAdmissionService:
                     replay=self.replay,
                 )
             else:
-                VerifiedActorSuccessHandoff.admit(
-                    meta,
-                    goal_receipt,
-                    verdict_receipt,
-                    ledger=ledger,
-                    archive=archive,
-                    replay=self.replay,
-                )
+                try:
+                    VerifiedActorSuccessHandoff.admit(
+                        meta,
+                        goal_receipt,
+                        verdict_receipt,
+                        ledger=ledger,
+                        archive=archive,
+                        replay=self.replay,
+                    )
+                except ActorSuccessReplayDeferred:
+                    deferred_episode_snapshots += 1
+                    continue
 
             derived: list[tuple[_AdmissionIdentity, ShardInfo]] = []
             for source in sources:
@@ -668,14 +687,18 @@ class ActorSuccessAdmissionService:
                 continue
 
             if meta.source in _ACTOR_SOURCES:
-                handoff = VerifiedActorSuccessHandoff.admit(
-                    meta,
-                    goal_receipt,
-                    verdict_receipt,
-                    ledger=ledger,
-                    archive=archive,
-                    replay=self.replay,
-                )
+                try:
+                    handoff = VerifiedActorSuccessHandoff.admit(
+                        meta,
+                        goal_receipt,
+                        verdict_receipt,
+                        ledger=ledger,
+                        archive=archive,
+                        replay=self.replay,
+                    )
+                except ActorSuccessReplayDeferred:
+                    deferred_episode_snapshots += 1
+                    continue
             else:
                 assert seed_receipts is not None
                 seed_start_receipt, seed_session_receipt = seed_receipts
@@ -726,6 +749,7 @@ class ActorSuccessAdmissionService:
             pending_admissions=pending,
             acknowledged_admissions=acknowledged,
             deferred_publications=deferred_publications,
+            deferred_episode_snapshots=deferred_episode_snapshots,
         )
 
     def _derive_shard(
@@ -795,6 +819,88 @@ class ActorSuccessAdmissionService:
             expected_arrays=arrays,
         )
         return derived, created
+
+
+def _is_complete_stable_episode_snapshot(
+    replay: ReplayStore,
+    sources: tuple[ShardInfo, ...],
+) -> bool:
+    """Prove that ``sources`` is one immutable reset-to-terminal episode.
+
+    A missing final terminal is retryable: ReplayCollector publishes full
+    non-terminal parts before the final short tail.  Malformed or split
+    boundaries are permanent because committed shard manifests are immutable,
+    so those fail closed.
+    """
+
+    if not sources:
+        return False
+    resets: list[np.ndarray] = []
+    continuations: list[np.ndarray] = []
+    for source in sources:
+        required = {CONTINUE_ARRAY, IS_FIRST_ARRAY}
+        if not required <= set(source.immutable_array_names):
+            raise ActorSuccessAdmissionError(
+                "success replay lacks immutable continue/is_first episode boundaries"
+            )
+        with replay.open_sample(source) as opened:
+            reset = np.array(opened[IS_FIRST_ARRAY], copy=True)
+            continuation = np.array(opened[CONTINUE_ARRAY], copy=True)
+        if reset.shape != (source.step_count,) or continuation.shape != (
+            source.step_count,
+        ):
+            raise ActorSuccessAdmissionError(
+                "success replay episode boundary arrays are malformed"
+            )
+        if not np.isin(reset, (False, True, 0, 1)).all():
+            raise ActorSuccessAdmissionError("success replay reset flags are invalid")
+        if not np.isin(continuation, (0.0, 1.0)).all():
+            raise ActorSuccessAdmissionError(
+                "success replay continuation labels are invalid"
+            )
+        resets.append(reset.astype(np.bool_, copy=False))
+        continuations.append(continuation.astype(np.float32, copy=False))
+
+    reset_all = np.concatenate(resets)
+    continue_all = np.concatenate(continuations)
+    if not bool(reset_all[0]) or int(np.count_nonzero(reset_all)) != 1:
+        raise ActorSuccessAdmissionError(
+            "success replay is not one complete reset-bounded episode"
+        )
+    if bool(np.any(continue_all[:-1] != 1.0)):
+        raise ActorSuccessAdmissionError(
+            "success replay contains a terminal before its final row"
+        )
+    if continue_all[-1] != 0.0:
+        return False
+
+    expected = _source_snapshot_identity(sources)
+    episode_meta = sources[0].episode_meta
+    goal_id = sources[0].goal_id
+    current = tuple(
+        sorted(
+            (
+                info
+                for info in replay.list_shards()
+                if info.episode_meta == episode_meta
+                and info.goal_id == goal_id
+                and info.episode_meta.source in _ELIGIBLE_SOURCES
+                and not _is_derived_shard(info)
+                and SELF_IMITATION_RETURN_ARRAY not in info.array_names
+            ),
+            key=lambda item: (item.created_ns, item.shard_id),
+        )
+    )
+    return _source_snapshot_identity(current) == expected
+
+
+def _source_snapshot_identity(
+    sources: tuple[ShardInfo, ...],
+) -> tuple[tuple[str, str, str], ...]:
+    return tuple(
+        (source.shard_id, source.generation_id, source.manifest_sha256)
+        for source in sources
+    )
 
 
 def _eligible_latest_verdicts(

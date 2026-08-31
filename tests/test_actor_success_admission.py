@@ -27,11 +27,13 @@ from autodidact.contracts import (
 )
 from autodidact.memory import Ledger
 from autodidact.selfplay import (
+    ActorSuccessReplayDeferred,
     FrontierArchive,
     LedgerReceiptError,
     VerifiedActorSuccessHandoff,
 )
 from autodidact.worldmodel.replay import ReplayStore
+from autodidact.worldmodel.sequences import CONTINUE_ARRAY, IS_FIRST_ARRAY
 
 
 def _meta(
@@ -84,7 +86,13 @@ def _verdict(
     )
 
 
-def _si_arrays(goal_id: str, *, steps: int = 3) -> dict[str, np.ndarray]:
+def _si_arrays(
+    goal_id: str,
+    *,
+    steps: int = 3,
+    is_first: bool = True,
+    terminal: bool = True,
+) -> dict[str, np.ndarray]:
     actions = np.zeros((steps, PAD_ACTION_DIM), dtype=np.float32)
     actions[:, 0] = np.linspace(-0.5, 0.5, steps, dtype=np.float32)
     return {
@@ -93,6 +101,14 @@ def _si_arrays(goal_id: str, *, steps: int = 3) -> dict[str, np.ndarray]:
         SELF_IMITATION_ACTION_ARRAY: actions,
         SELF_IMITATION_RETURN_ARRAY: np.full(steps, 4.0, dtype=np.float32),
         SELF_IMITATION_GOAL_ID_ARRAY: self_imitation_goal_identity(goal_id, steps),
+        IS_FIRST_ARRAY: np.array(
+            [is_first, *([False] * (steps - 1))],
+            dtype=np.bool_,
+        ),
+        CONTINUE_ARRAY: np.array(
+            [1.0] * (steps - 1) + [0.0 if terminal else 1.0],
+            dtype=np.float32,
+        ),
     }
 
 
@@ -140,6 +156,55 @@ def test_actor_success_handoff_admits_exact_durable_internal_episode(
         retained = replay.get_info(shard.shard_id)
         assert retained.retention.has_verdict
         assert retained.training.verified
+
+
+def test_actor_success_handoff_defers_until_durable_terminal_tail(
+    tmp_path: Path,
+) -> None:
+    meta = _meta("ep_growing")
+    goal = _goal("g_growing")
+    with (
+        FrontierArchive(tmp_path / "frontier.sqlite") as archive,
+        Ledger(tmp_path / "ledger.sqlite") as ledger,
+    ):
+        archive.begin_power_on_episode(meta, run_id="run_actor")
+        goal_receipt = ledger.append_goal(goal)
+        replay = ReplayStore(tmp_path / "replay", shard_steps=4)
+        replay.write_shard(
+            "actor-success-part-0",
+            _si_arrays(goal.goal_id, terminal=False),
+            meta,
+            goal_id=goal.goal_id,
+        )
+        verdict_receipt = ledger.append_verdict(_verdict(goal, meta.episode_id))
+
+        with pytest.raises(ActorSuccessReplayDeferred, match="terminal transition"):
+            VerifiedActorSuccessHandoff.admit(
+                meta,
+                goal_receipt,
+                verdict_receipt,
+                ledger=ledger,
+                archive=archive,
+                replay=replay,
+            )
+
+        tail = replay.write_shard(
+            "actor-success-part-1",
+            _si_arrays(goal.goal_id, steps=2, is_first=False),
+            meta,
+            goal_id=goal.goal_id,
+        )
+        handoff = VerifiedActorSuccessHandoff.admit(
+            meta,
+            goal_receipt,
+            verdict_receipt,
+            ledger=ledger,
+            archive=archive,
+            replay=replay,
+        )
+        assert handoff.to_self_imitation_batch(
+            shard_id=tail.shard_id
+        ).si_returns.shape == (2,)
 
 
 @pytest.mark.parametrize("source", ["director_seed", "eval"])

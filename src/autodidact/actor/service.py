@@ -30,6 +30,7 @@ from .policy import (
     ACTION_CHUNK_LEN,
     GOAL_TOKEN_DIM,
     PAD_ACTION_DIM,
+    STICK_DIM,
     GoalConditionedActor,
     action_vectors_to_contracts,
     contracts_to_action_vectors,
@@ -180,6 +181,46 @@ class PActTrace:
 def _newest_frame_sha256(frames_u8: Tensor) -> str:
     newest = frames_u8[-1].detach().to(device="cpu").contiguous().numpy()
     return hashlib.sha256(newest.tobytes(order="C")).hexdigest()
+
+
+def _canonical_executed_vectors(vectors: Tensor) -> Tensor:
+    """Match the canonical Action round-trip without copying back to CUDA."""
+
+    # action_vectors_to_contracts canonicalizes from a float32 CPU view: stick
+    # axes are clamped and button values are thresholded. Reproduce those exact
+    # operations on the inference device so the recurrent prior and trace stay
+    # bound to the Action sent to the device, without a CPU -> CUDA rebuild.
+    canonical_f32 = vectors.detach().to(dtype=torch.float32)
+    executed_f32 = torch.cat(
+        (
+            canonical_f32[:, :STICK_DIM].clamp(-1.0, 1.0),
+            (canonical_f32[:, STICK_DIM:] >= 0.5).to(dtype=torch.float32),
+        ),
+        dim=-1,
+    )
+    return executed_f32.to(dtype=vectors.dtype)
+
+
+def _materialize_trace_columns(*values: Tensor) -> tuple[Tensor, ...]:
+    """Materialize several batched trace fields with one packed D2H copy."""
+
+    if not values:
+        raise ValueError("trace materialization requires at least one tensor")
+    batch_size = values[0].shape[0]
+    device = values[0].device
+    if any(
+        value.ndim != 2
+        or value.shape[0] != batch_size
+        or value.device != device
+        for value in values
+    ):
+        raise ValueError("trace tensors must be rank-two batches on one device")
+    widths = tuple(value.shape[1] for value in values)
+    packed = torch.cat(
+        tuple(value.detach().to(dtype=torch.float32) for value in values),
+        dim=-1,
+    ).to(device="cpu", dtype=torch.float32)
+    return packed.split(widths, dim=-1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -496,8 +537,11 @@ class PActPipeline:
             visual = visual.to(device=self.device, dtype=model_dtype)
             audio = self._audio_features(items, model_dtype)
             embeddings = torch.cat((visual, audio), dim=-1)
+            reset_flags = tuple(
+                item.is_first or item.env_id not in self._states for item in items
+            )
             resets = torch.tensor(
-                [item.is_first or item.env_id not in self._states for item in items],
+                reset_flags,
                 device=self.device,
                 dtype=torch.bool,
             )
@@ -535,7 +579,8 @@ class PActPipeline:
                 raise ValueError("state stepper returned the wrong state count")
             actor_dtype = self._parameter_dtype(self.actor)
             latent = latent_batch.latents.to(device=self.device, dtype=actor_dtype)
-            goals = torch.stack([item.goal for item in items], dim=0).to(
+            request_goals = torch.stack([item.goal for item in items], dim=0)
+            goals = request_goals.to(
                 device=self.device,
                 dtype=actor_dtype,
             )
@@ -555,10 +600,23 @@ class PActPipeline:
                     deterministic[:, None], distribution.mode, sampled
                 )
             actions = action_vectors_to_contracts(vectors)
-            executed_vectors = contracts_to_action_vectors(
-                actions,
-                device=self.device,
-                dtype=vectors.dtype,
+            executed_vectors = _canonical_executed_vectors(vectors)
+            (
+                trace_visual,
+                trace_audio,
+                trace_latent,
+                trace_previous_actions,
+                trace_executed_actions,
+            ) = _materialize_trace_columns(
+                visual,
+                audio,
+                latent_batch.latents,
+                prior_actions,
+                executed_vectors,
+            )
+            trace_goals = request_goals.detach().to(
+                device="cpu",
+                dtype=torch.float32,
             )
             for index, item in enumerate(items):
                 self._states[item.env_id] = latent_batch.states[index]
@@ -566,23 +624,13 @@ class PActPipeline:
                 self._traces[item.env_id] = PActTrace(
                     env_id=item.env_id,
                     newest_frame_sha256=_newest_frame_sha256(item.frames_u8),
-                    act_embedding=visual[index]
-                    .detach()
-                    .to(device="cpu", dtype=torch.float32),
-                    audio_embedding=audio[index]
-                    .detach()
-                    .to(device="cpu", dtype=torch.float32),
-                    latent=latent_batch.latents[index]
-                    .detach()
-                    .to(device="cpu", dtype=torch.float32),
-                    previous_action=prior_actions[index]
-                    .detach()
-                    .to(device="cpu", dtype=torch.float32),
-                    action_vector=executed_vectors[index]
-                    .detach()
-                    .to(device="cpu", dtype=torch.float32),
-                    goal=item.goal.detach().to(device="cpu", dtype=torch.float32),
-                    is_first=bool(resets[index].item()),
+                    act_embedding=trace_visual[index],
+                    audio_embedding=trace_audio[index],
+                    latent=trace_latent[index],
+                    previous_action=trace_previous_actions[index],
+                    action_vector=trace_executed_actions[index],
+                    goal=trace_goals[index],
+                    is_first=reset_flags[index],
                 )
             return actions
 

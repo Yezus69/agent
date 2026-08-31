@@ -42,7 +42,9 @@ from .day_cycle import (
 from .lifecycle import CancellationToken
 
 
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
+_LEGACY_RUN_GENERATION_ID = "legacy-v1"
+_DEFAULT_RUN_GENERATION_ID = "default"
 UTC = timezone.utc
 _HOURLY_JOB_NAMES = (
     "consolidate_skill_stats",
@@ -54,6 +56,20 @@ _NIGHTLY_JOB_NAMES = (
     "update_curriculum",
     "run_evaluation",
     "render_dashboard",
+)
+_DISCOVERY_COLUMNS_V1 = (
+    "singleton",
+    "milestone",
+    "origin_utc",
+    "armed",
+    "reached_at_utc",
+)
+_DISCOVERY_COLUMNS = (
+    *_DISCOVERY_COLUMNS_V1,
+    "run_generation_id",
+    "generation_state",
+    "generation_opened_at_utc",
+    "generation_closed_at_utc",
 )
 
 
@@ -79,6 +95,23 @@ def _aware(value: object, name: str) -> datetime:
     if offset is None:
         raise TypeError(f"{name} must be an aware datetime")
     return value.astimezone(UTC)
+
+
+def _run_generation_id(value: object) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value.strip() != value
+        or "\x00" in value
+    ):
+        raise ValueError("run_generation_id must be a non-empty trimmed string")
+    return value
+
+
+def _normalized_sql(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise DurableDayCycleIntegrityError("schema SQL must be non-empty text")
+    return "".join(value.casefold().split())
 
 
 def _utc_text(value: datetime) -> str:
@@ -244,6 +277,7 @@ class DiscoveryStallClock:
     origin_utc: datetime | None
     armed: bool
     reached_at_utc: datetime | None
+    run_generation_id: str | None = None
 
     def elapsed_seconds(self, now: datetime) -> float | None:
         selected = _aware(now, "now")
@@ -331,8 +365,51 @@ CREATE TABLE discovery_stall_clock (
     origin_utc TEXT,
     armed INTEGER NOT NULL CHECK (armed IN (0, 1)),
     reached_at_utc TEXT,
-    CHECK ((armed = 1) = (origin_utc IS NOT NULL)),
-    CHECK (armed = 0 OR reached_at_utc IS NULL)
+    run_generation_id TEXT,
+    generation_state TEXT CHECK (generation_state IN ('active', 'closed')),
+    generation_opened_at_utc TEXT,
+    generation_closed_at_utc TEXT,
+    CHECK (
+        (
+            run_generation_id IS NULL
+            AND generation_state IS NULL
+            AND generation_opened_at_utc IS NULL
+            AND generation_closed_at_utc IS NULL
+        ) OR (
+            run_generation_id IS NOT NULL
+            AND generation_state = 'active'
+            AND generation_opened_at_utc IS NOT NULL
+            AND generation_closed_at_utc IS NULL
+        ) OR (
+            run_generation_id IS NOT NULL
+            AND generation_state = 'closed'
+            AND generation_opened_at_utc IS NOT NULL
+            AND generation_closed_at_utc IS NOT NULL
+        )
+    ),
+    CHECK (
+        (
+            milestone IS NULL
+            AND origin_utc IS NULL
+            AND armed = 0
+            AND reached_at_utc IS NULL
+        ) OR (
+            milestone IS NOT NULL
+            AND origin_utc IS NOT NULL
+            AND armed = 1
+            AND reached_at_utc IS NULL
+        ) OR (
+            milestone IS NOT NULL
+            AND origin_utc IS NULL
+            AND armed = 0
+            AND reached_at_utc IS NOT NULL
+        )
+    ),
+    CHECK (milestone IS NULL OR run_generation_id IS NOT NULL),
+    CHECK (
+        generation_state != 'closed'
+        OR generation_closed_at_utc >= generation_opened_at_utc
+    )
 )
 """
 
@@ -467,8 +544,10 @@ class SQLiteDayCycleStateStore(SQLiteStore):
                 connection.execute(
                     """
                     INSERT INTO discovery_stall_clock(
-                        singleton, milestone, origin_utc, armed, reached_at_utc
-                    ) VALUES (1, NULL, NULL, 0, NULL)
+                        singleton, milestone, origin_utc, armed, reached_at_utc,
+                        run_generation_id, generation_state,
+                        generation_opened_at_utc, generation_closed_at_utc
+                    ) VALUES (1, NULL, NULL, 0, NULL, NULL, NULL, NULL, NULL)
                     """
                 )
             expected_names = {
@@ -494,9 +573,103 @@ class SQLiteDayCycleStateStore(SQLiteStore):
                     "SELECT key, value FROM day_cycle_metadata"
                 ).fetchall()
             }
+            legacy_identity = {**identity, "schema_version": "1"}
+            if actual_identity == legacy_identity:
+                columns = tuple(
+                    str(row["name"])
+                    for row in connection.execute(
+                        "PRAGMA table_info(discovery_stall_clock)"
+                    ).fetchall()
+                )
+                if columns != _DISCOVERY_COLUMNS_V1:
+                    raise DurableDayCycleIntegrityError(
+                        "legacy discovery-stall schema is invalid"
+                    )
+                legacy_rows = connection.execute(
+                    "SELECT * FROM discovery_stall_clock WHERE singleton = 1"
+                ).fetchall()
+                if len(legacy_rows) != 1:
+                    raise DurableDayCycleIntegrityError(
+                        "legacy discovery-stall singleton is missing"
+                    )
+                legacy = legacy_rows[0]
+                migrated_at = _utc_text(now)
+                opened_at = (
+                    legacy["origin_utc"]
+                    or legacy["reached_at_utc"]
+                    or migrated_at
+                )
+                opened = _load_utc(opened_at, "legacy run generation opened time")
+                unfinished = bool(legacy["armed"])
+                generation_state = "active" if unfinished else "closed"
+                closed_at = None if unfinished else _utc_text(max(opened, now))
+                connection.execute(
+                    "ALTER TABLE discovery_stall_clock "
+                    "RENAME TO discovery_stall_clock_v1"
+                )
+                connection.execute(_DISCOVERY_SQL)
+                connection.execute(
+                    """
+                    INSERT INTO discovery_stall_clock(
+                        singleton, milestone, origin_utc, armed, reached_at_utc,
+                        run_generation_id, generation_state,
+                        generation_opened_at_utc, generation_closed_at_utc
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        legacy["singleton"],
+                        legacy["milestone"],
+                        legacy["origin_utc"],
+                        legacy["armed"],
+                        legacy["reached_at_utc"],
+                        _LEGACY_RUN_GENERATION_ID,
+                        generation_state,
+                        _utc_text(opened),
+                        closed_at,
+                    ),
+                )
+                # An armed V1 clock is unambiguously unfinished and retains its
+                # origin. A reached row has no V1 clean-close marker, so it is
+                # historical/ambiguous and cannot satisfy a fresh V2 power-on.
+                connection.execute("DROP TABLE discovery_stall_clock_v1")
+                cursor = connection.execute(
+                    """
+                    UPDATE day_cycle_metadata
+                    SET value = ?
+                    WHERE key = 'schema_version' AND value = '1'
+                    """,
+                    (_SCHEMA_VERSION,),
+                )
+                if cursor.rowcount != 1:
+                    raise DurableDayCycleIntegrityError(
+                        "legacy day-cycle schema migration lost its identity"
+                    )
+                actual_identity = identity
             if actual_identity != identity:
                 raise DurableDayCycleIntegrityError(
                     "durable day-cycle identity does not match this scheduler"
+                )
+            columns = tuple(
+                str(row["name"])
+                for row in connection.execute(
+                    "PRAGMA table_info(discovery_stall_clock)"
+                ).fetchall()
+            )
+            if columns != _DISCOVERY_COLUMNS:
+                raise DurableDayCycleIntegrityError(
+                    "discovery-stall schema is invalid"
+                )
+            discovery_schema = connection.execute(
+                "SELECT sql FROM sqlite_master "
+                "WHERE type = 'table' AND name = 'discovery_stall_clock'"
+            ).fetchone()
+            if (
+                discovery_schema is None
+                or _normalized_sql(discovery_schema[0])
+                != _normalized_sql(_DISCOVERY_SQL)
+            ):
+                raise DurableDayCycleIntegrityError(
+                    "discovery-stall constraints do not match this scheduler"
                 )
             clock_rows = connection.execute(
                 "SELECT * FROM day_cycle_clock WHERE singleton = 1"
@@ -1011,10 +1184,123 @@ class SQLiteDayCycleStateStore(SQLiteStore):
                     (_utc_text(now), cycle.key),
                 )
 
+    @staticmethod
+    def _decode_run_generation(
+        row: sqlite3.Row,
+    ) -> tuple[str | None, str | None, datetime | None, datetime | None]:
+        generation = row["run_generation_id"]
+        state = row["generation_state"]
+        opened_raw = row["generation_opened_at_utc"]
+        closed_raw = row["generation_closed_at_utc"]
+        if generation is None:
+            if state is not None or opened_raw is not None or closed_raw is not None:
+                raise DurableDayCycleIntegrityError(
+                    "empty run generation has durable lifecycle fields"
+                )
+            return None, None, None, None
+        try:
+            selected_generation = _run_generation_id(generation)
+        except ValueError as error:
+            raise DurableDayCycleIntegrityError(
+                "discovery run generation is invalid"
+            ) from error
+        if state not in {"active", "closed"} or opened_raw is None:
+            raise DurableDayCycleIntegrityError(
+                "discovery run generation lifecycle is invalid"
+            )
+        opened = _load_utc(opened_raw, "run generation opened time")
+        closed = (
+            None
+            if closed_raw is None
+            else _load_utc(closed_raw, "run generation closed time")
+        )
+        if state == "active" and closed is not None:
+            raise DurableDayCycleIntegrityError(
+                "active run generation has a closed timestamp"
+            )
+        if state == "closed" and (closed is None or closed < opened):
+            raise DurableDayCycleIntegrityError(
+                "closed run generation has an invalid closed timestamp"
+            )
+        return selected_generation, state, opened, closed
+
+    def begin_run_generation(
+        self,
+        proposed_generation_id: str,
+        now_utc: datetime,
+    ) -> tuple[str, datetime]:
+        """Resume an active crash-recovery generation or begin a fresh one."""
+
+        proposed = _run_generation_id(proposed_generation_id)
+        now = _aware(now_utc, "now_utc")
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM discovery_stall_clock WHERE singleton = 1"
+            ).fetchone()
+            assert row is not None
+            generation, state, opened, _closed = self._decode_run_generation(row)
+            if state == "active":
+                assert generation is not None and opened is not None
+                return generation, opened
+            connection.execute(
+                """
+                UPDATE discovery_stall_clock
+                SET milestone = NULL, origin_utc = NULL, armed = 0,
+                    reached_at_utc = NULL, run_generation_id = ?,
+                    generation_state = 'active', generation_opened_at_utc = ?,
+                    generation_closed_at_utc = NULL
+                WHERE singleton = 1
+                """,
+                (proposed, _utc_text(now)),
+            )
+            return proposed, now
+
+    def finish_run_generation(
+        self,
+        run_generation_id: str,
+        now_utc: datetime,
+    ) -> None:
+        """Close one generation only after its whole runtime stopped cleanly."""
+
+        expected = _run_generation_id(run_generation_id)
+        now = _aware(now_utc, "now_utc")
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT * FROM discovery_stall_clock WHERE singleton = 1"
+            ).fetchone()
+            assert row is not None
+            generation, state, opened, _closed = self._decode_run_generation(row)
+            if generation != expected:
+                raise DurableDayCycleError(
+                    "cannot finish a different run generation"
+                )
+            if state == "closed":
+                return
+            if state != "active" or opened is None:
+                raise DurableDayCycleIntegrityError(
+                    "run generation is not active or closed"
+                )
+            if now < opened:
+                raise ValueError("run generation cannot close before it opened")
+            cursor = connection.execute(
+                """
+                UPDATE discovery_stall_clock
+                SET generation_state = 'closed', generation_closed_at_utc = ?
+                WHERE singleton = 1 AND run_generation_id = ?
+                  AND generation_state = 'active'
+                """,
+                (_utc_text(now), expected),
+            )
+            if cursor.rowcount != 1:
+                raise DurableDayCycleIntegrityError(
+                    "run generation completion displaced its active owner"
+                )
+
     def arm_discovery(
         self,
         milestone: str,
         origin_utc: datetime,
+        run_generation_id: str,
     ) -> DiscoveryStallClock:
         if (
             not isinstance(milestone, str)
@@ -1023,41 +1309,97 @@ class SQLiteDayCycleStateStore(SQLiteStore):
         ):
             raise ValueError("milestone must be a non-empty trimmed string")
         origin = _aware(origin_utc, "origin_utc")
+        generation = _run_generation_id(run_generation_id)
         with self._transaction() as connection:
             row = connection.execute(
                 "SELECT * FROM discovery_stall_clock WHERE singleton = 1"
             ).fetchone()
             assert row is not None
-            if bool(row["armed"]):
-                state = self._decode_discovery(row)
+            active_generation, generation_state, _opened, _closed = (
+                self._decode_run_generation(row)
+            )
+            if generation_state != "active" or active_generation != generation:
+                raise DurableDayCycleError(
+                    "discovery clock does not belong to the active run generation"
+                )
+            state = self._decode_discovery(row)
+            if state.armed:
                 if state.milestone != milestone or state.origin_utc != origin:
                     raise DurableDayCycleError(
                         "a different discovery-stall clock is already armed"
                     )
                 return state
+            if state.reached_at_utc is not None:
+                if state.milestone != milestone:
+                    raise DurableDayCycleError(
+                        "a different discovery-stall milestone is already reached"
+                    )
+                # Completion is a durable fact, not an invitation to start a
+                # fresh four-hour clock.  Runtime restarts intentionally call
+                # arm during reconciliation; returning the original receipt
+                # preserves both idempotency and the one-shot tripwire.
+                return state
             connection.execute(
                 """
                 UPDATE discovery_stall_clock
-                SET milestone = ?, origin_utc = ?, armed = 1, reached_at_utc = NULL
+                SET milestone = ?, origin_utc = ?, armed = 1,
+                    reached_at_utc = NULL, run_generation_id = ?
                 WHERE singleton = 1
                 """,
-                (milestone, _utc_text(origin)),
+                (milestone, _utc_text(origin), generation),
             )
-            return DiscoveryStallClock(milestone, origin, True, None)
+            return DiscoveryStallClock(
+                milestone,
+                origin,
+                True,
+                None,
+                generation,
+            )
 
     def mark_discovery_reached(
         self,
         milestone: str,
         reached_at_utc: datetime,
+        run_generation_id: str,
     ) -> DiscoveryStallClock:
+        if (
+            not isinstance(milestone, str)
+            or not milestone
+            or milestone.strip() != milestone
+        ):
+            raise ValueError("milestone must be a non-empty trimmed string")
         reached = _aware(reached_at_utc, "reached_at_utc")
+        generation = _run_generation_id(run_generation_id)
         with self._transaction() as connection:
             row = connection.execute(
                 "SELECT * FROM discovery_stall_clock WHERE singleton = 1"
             ).fetchone()
             assert row is not None
+            active_generation, generation_state, _opened, _closed = (
+                self._decode_run_generation(row)
+            )
+            if generation_state != "active" or active_generation != generation:
+                raise DurableDayCycleError(
+                    "discovery clock does not belong to the active run generation"
+                )
             state = self._decode_discovery(row)
-            if not state.armed or state.milestone != milestone:
+            if state.run_generation_id != generation:
+                raise DurableDayCycleError(
+                    "the discovery milestone belongs to a different run generation"
+                )
+            if not state.armed:
+                if (
+                    state.milestone == milestone
+                    and state.reached_at_utc is not None
+                ):
+                    # A scene-gate reconciliation may repeat after the archive
+                    # and clock were both durably committed.  Never replace the
+                    # first reached timestamp with restart wall time.
+                    return state
+                raise DurableDayCycleError(
+                    "the requested discovery milestone is not armed"
+                )
+            if state.milestone != milestone:
                 raise DurableDayCycleError(
                     "the requested discovery milestone is not armed"
                 )
@@ -1072,7 +1414,13 @@ class SQLiteDayCycleStateStore(SQLiteStore):
                 """,
                 (_utc_text(reached),),
             )
-            return DiscoveryStallClock(milestone, None, False, reached)
+            return DiscoveryStallClock(
+                milestone,
+                None,
+                False,
+                reached,
+                generation,
+            )
 
     def discovery(self) -> DiscoveryStallClock:
         with self._read_transaction() as connection:
@@ -1096,11 +1444,35 @@ class SQLiteDayCycleStateStore(SQLiteStore):
             else _load_utc(row["reached_at_utc"], "discovery reached time")
         )
         milestone = row["milestone"]
-        if milestone is not None and not isinstance(milestone, str):
+        if milestone is not None and (
+            not isinstance(milestone, str)
+            or not milestone
+            or milestone.strip() != milestone
+        ):
             raise DurableDayCycleIntegrityError(
-                "discovery milestone has an invalid type"
+                "discovery milestone is invalid"
             )
-        return DiscoveryStallClock(milestone, origin, bool(row["armed"]), reached)
+        armed = bool(row["armed"])
+        generation, _state, _opened, _closed = (
+            SQLiteDayCycleStateStore._decode_run_generation(row)
+        )
+        if armed and milestone is None:
+            raise DurableDayCycleIntegrityError(
+                "armed discovery clock has no milestone"
+            )
+        if not armed and reached is None and milestone is not None:
+            raise DurableDayCycleIntegrityError(
+                "disarmed discovery clock has an unresolved milestone"
+            )
+        if reached is not None and milestone is None:
+            raise DurableDayCycleIntegrityError(
+                "reached discovery clock has no milestone"
+            )
+        if milestone is not None and generation is None:
+            raise DurableDayCycleIntegrityError(
+                "discovery milestone has no run generation"
+            )
+        return DiscoveryStallClock(milestone, origin, armed, reached, generation)
 
     def next_wake_at(self) -> datetime:
         with self._read_transaction() as connection:
@@ -1161,6 +1533,8 @@ class DurableDayCycleScheduler:
         director: DirectorControl,
         *,
         state_path: str | Path,
+        process_session_id: str = _DEFAULT_RUN_GENERATION_ID,
+        run_opened_at: datetime | None = None,
         timezone_name: str = "UTC",
         nightly_local_time: time | str = time(0, 0),
         cancellation: CancellationToken | None = None,
@@ -1176,10 +1550,18 @@ class DurableDayCycleScheduler:
             raise TypeError("director must expose pause() and resume()")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        proposed_generation = _run_generation_id(process_session_id)
         selected_time = _local_time(nightly_local_time)
         selected_zone = _zone(timezone_name)
         _nightly_stride_days(schedule)
         started = _aware(clock(), "day-cycle clock")
+        proposed_opened_at = (
+            started
+            if run_opened_at is None
+            else _aware(run_opened_at, "run_opened_at")
+        )
+        if proposed_opened_at > started:
+            raise ValueError("run_opened_at cannot follow scheduler construction")
         self.schedule = schedule
         self.jobs = jobs
         self.director = director
@@ -1198,6 +1580,13 @@ class DurableDayCycleScheduler:
                 nightly_local_time=self.nightly_local_time,
                 now_utc=started,
             )
+            (
+                self._run_generation_id,
+                self._run_generation_opened_at,
+            ) = self._store.begin_run_generation(
+                proposed_generation,
+                proposed_opened_at,
+            )
         except BaseException:
             self._store.close()
             raise
@@ -1205,6 +1594,18 @@ class DurableDayCycleScheduler:
     @property
     def state_path(self) -> Path:
         return self._store.database_path
+
+    @property
+    def run_generation_id(self) -> str:
+        return self._run_generation_id
+
+    @property
+    def run_generation_opened_at(self) -> datetime:
+        return self._run_generation_opened_at
+
+    def finish_run_generation(self, at: datetime | None = None) -> None:
+        selected = self._now(None) if at is None else self._now(at)
+        self._store.finish_run_generation(self._run_generation_id, selected)
 
     def close(self) -> None:
         self._store.close()
@@ -1513,7 +1914,11 @@ class DurableDayCycleScheduler:
         origin: datetime | None = None,
     ) -> DiscoveryStallClock:
         selected = self._now(None) if origin is None else _aware(origin, "origin")
-        return self._store.arm_discovery(milestone, selected)
+        return self._store.arm_discovery(
+            milestone,
+            selected,
+            self._run_generation_id,
+        )
 
     def mark_discovery_reached(
         self,
@@ -1524,7 +1929,11 @@ class DurableDayCycleScheduler:
         selected = (
             self._now(None) if reached_at is None else _aware(reached_at, "reached_at")
         )
-        return self._store.mark_discovery_reached(milestone, selected)
+        return self._store.mark_discovery_reached(
+            milestone,
+            selected,
+            self._run_generation_id,
+        )
 
     @property
     def discovery_stall(self) -> DiscoveryStallClock:
