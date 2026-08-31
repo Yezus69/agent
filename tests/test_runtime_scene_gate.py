@@ -1441,6 +1441,52 @@ def test_seed_scene_gate_mints_anchor_and_agent_verdict(tmp_path: Path) -> None:
     assert len(ledger.verdicts) == 1
 
 
+def test_seed_anchor_capture_reentry_cannot_reserve_another_intent(
+    tmp_path: Path,
+) -> None:
+    (
+        service,
+        client,
+        anchors,
+        ledger,
+        scheduler,
+        counter,
+        cancellation,
+    ) = _service(tmp_path, accepted=True)
+    device = _SeedDevice()
+    observation = _observation()
+    meta = _meta()
+    capture = anchors.capture_first
+
+    def capture_with_stability_write(
+        place: object,
+        selected_device: object,
+        *,
+        observed_t_game_ms: int,
+    ) -> None:
+        capture(
+            place,
+            selected_device,
+            observed_t_game_ms=observed_t_game_ms,
+        )
+        # A real seed anchor's one-second stability action calls the installed
+        # observer synchronously. Force the probe interval open to reproduce the
+        # live recursion independent of model latency.
+        service._last_seed_probe[device.instance_id] = float("-inf")
+        service.consider_seed(device, observation, meta)  # type: ignore[arg-type]
+
+    anchors.capture_first = capture_with_stability_write  # type: ignore[method-assign]
+
+    service.consider_seed(device, observation, meta)  # type: ignore[arg-type]
+
+    assert client.calls == 3
+    assert len(anchors.captures) == 1
+    assert len(ledger.verdicts) == 1
+    assert scheduler.milestones == ["first_course"]
+    assert counter.synchronizations == 1
+    assert not cancellation.cancelled
+
+
 def test_seed_scene_gate_throttles_rejected_frame_rechecks(tmp_path: Path) -> None:
     service, client, anchors, ledger, scheduler, counter, cancellation = _service(
         tmp_path,

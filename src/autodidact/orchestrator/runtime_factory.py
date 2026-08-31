@@ -23,7 +23,7 @@ import json
 import math
 import os
 from pathlib import Path
-from threading import Condition, Event, RLock, Thread, current_thread
+from threading import Condition, Event, Lock, RLock, Thread, current_thread
 import time
 from typing import Any
 from uuid import uuid4
@@ -3374,7 +3374,14 @@ class _SceneGateService:
         self._thread: Thread | None = None
         self._errors: deque[str] = deque(maxlen=16)
         self._next_candidate_index = 0
-        self._capture_lock = RLock()
+        # Capture is a linear authority boundary, never a re-entrant operation.
+        # Seed anchor minting advances the wrapped device for a stability check;
+        # that write synchronously invokes consider_seed again.  A re-entrant
+        # lock lets the callback reserve another Tier-A intent before the outer
+        # capture can complete, recursively starving publication.  Nonblocking
+        # acquisition on a plain Lock makes that observer callback a bounded
+        # no-op while preserving exclusion across actor and seed producers.
+        self._capture_lock = Lock()
         self._seed_probe_lock = RLock()
         self._last_seed_probe: dict[int, float] = {}
         existing_areas = tuple(
