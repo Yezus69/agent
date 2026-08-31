@@ -572,6 +572,8 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
             "m0_5_soak_seconds",
             "m0_5_min_collection_steps",
             "m0_5_min_gradient_steps",
+            "m0_5_max_replay_progress_gap_seconds",
+            "m0_5_max_learner_progress_gap_seconds",
             "m0_5_max_device_crashes",
             "m0_5_max_non_agent_anchors",
             "e2_hud_min_agreement",
@@ -623,6 +625,8 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
         ("milestones", "m0_5_soak_seconds"),
         ("milestones", "m0_5_min_collection_steps"),
         ("milestones", "m0_5_min_gradient_steps"),
+        ("milestones", "m0_5_max_replay_progress_gap_seconds"),
+        ("milestones", "m0_5_max_learner_progress_gap_seconds"),
         ("milestones", "m0_5_max_device_crashes"),
         ("milestones", "m0_5_max_non_agent_anchors"),
         ("milestones", "m1_eval_runs"),
@@ -677,3 +681,11 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
     assert (
         config["milestones"]["m1_min_successes"] <= config["milestones"]["m1_eval_runs"]
     )
+    for progress_gap in (
+        "m0_5_max_replay_progress_gap_seconds",
+        "m0_5_max_learner_progress_gap_seconds",
+    ):
+        assert (
+            config["milestones"][progress_gap]
+            < config["milestones"]["m0_5_soak_seconds"]
+        )

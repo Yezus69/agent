@@ -59,6 +59,8 @@ milestones:
   m0_5_soak_seconds: 21600
   m0_5_min_collection_steps: 1
   m0_5_min_gradient_steps: 1
+  m0_5_max_replay_progress_gap_seconds: 300
+  m0_5_max_learner_progress_gap_seconds: 300
   m0_5_max_device_crashes: 0
   m0_5_max_non_agent_anchors: 0
   e2_hud_min_agreement: 0.95

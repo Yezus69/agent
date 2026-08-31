@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 import importlib
 import os
 from pathlib import Path
+import signal
 from threading import RLock
 from typing import Mapping, Protocol, runtime_checkable
 
@@ -37,6 +38,31 @@ _DEFAULT_RUNTIME_CONFIG = (
     Path(__file__).resolve().parents[3] / "configs" / "runs" / "sm64_m1.yaml"
 )
 _RUNTIME_CONFIG_ENV = "AUTODIDACT_RUNTIME_CONFIG"
+_WINDOWS_BREAK_SIGNAL = getattr(signal, "SIGBREAK", None) if os.name == "nt" else None
+
+
+def _reset_windows_ctrl_c_ignore() -> bool:
+    import ctypes
+
+    return bool(ctypes.windll.kernel32.SetConsoleCtrlHandler(None, False))
+
+
+_WINDOWS_CTRL_C_RESET: Callable[[], bool] | None = (
+    _reset_windows_ctrl_c_ignore if os.name == "nt" else None
+)
+
+
+def _install_platform_interrupt_handler() -> None:
+    """Make Windows console events follow the normal cleanup path."""
+
+    reset_ctrl_c = _WINDOWS_CTRL_C_RESET
+    if reset_ctrl_c is None:
+        return
+    if not reset_ctrl_c():
+        raise OSError("failed to restore Windows Ctrl-C handling")
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    if _WINDOWS_BREAK_SIGNAL is not None:
+        signal.signal(_WINDOWS_BREAK_SIGNAL, signal.default_int_handler)
 
 
 def _load_factory(reference: str) -> RuntimeFactory:
@@ -58,13 +84,20 @@ def _require_certified_boot(config: RuntimeConfig) -> None:
         )
 
 
-def run_with_factory(config: RuntimeConfig, factory: RuntimeFactory) -> None:
+def run_with_factory(
+    config: RuntimeConfig,
+    factory: RuntimeFactory,
+    *,
+    install_interrupt_handler: bool = False,
+) -> None:
     """Run a real injected data plane; cleanup is attempted even after start fails."""
 
     if not isinstance(config, RuntimeConfig):
         raise TypeError("config must be RuntimeConfig")
     if not callable(factory):
         raise TypeError("factory must be callable")
+    if not isinstance(install_interrupt_handler, bool):
+        raise TypeError("install_interrupt_handler must be a boolean")
     _require_certified_boot(config)
     cancellation = CancellationToken()
     counters = RuntimeCounters()
@@ -73,6 +106,12 @@ def run_with_factory(config: RuntimeConfig, factory: RuntimeFactory) -> None:
         raise TypeError("runtime factory must return a RuntimeHandle")
     try:
         runtime.start()
+        # The launcher can mark its process group Ctrl-C-ignored.  Restore the
+        # coordinator only after runtime children have inherited that flag, so
+        # a later console event enters Python cleanup instead of killing the
+        # device/Culture processes ahead of their owners.
+        if install_interrupt_handler:
+            _install_platform_interrupt_handler()
         runtime.wait()
     except KeyboardInterrupt:
         # The production runtime exposes an evidence-backed interrupt gate, so
@@ -254,7 +293,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "runtime config is valid, but no real RuntimeFactory is supplied; "
             "WP-12 collection/learner wiring is not complete"
         )
-    run_with_factory(config, _load_factory(reference))
+    run_with_factory(
+        config,
+        _load_factory(reference),
+        install_interrupt_handler=True,
+    )
     return 0
 
 

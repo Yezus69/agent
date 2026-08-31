@@ -61,11 +61,18 @@ class _Fleet:
         return self.crashes
 
 
-def _thresholds(*, soak_seconds: int = 21_600) -> M05Thresholds:
+def _thresholds(
+    *,
+    soak_seconds: int = 21_600,
+    max_replay_progress_gap_seconds: int = 300,
+    max_learner_progress_gap_seconds: int = 300,
+) -> M05Thresholds:
     return M05Thresholds(
         soak_seconds=soak_seconds,
         min_collection_steps=1,
         min_gradient_steps=1,
+        max_replay_progress_gap_seconds=max_replay_progress_gap_seconds,
+        max_learner_progress_gap_seconds=max_learner_progress_gap_seconds,
         max_non_agent_anchors=0,
     )
 
@@ -444,7 +451,9 @@ def test_m0_5_receipt_is_published_only_by_hardened_store_api(
     evidence = _start_evidence(tmp_path / "runtime-evidence.sqlite")
     _append_persisted_sample(evidence, elapsed=0, progress=0)
     _append_persisted_sample(evidence, elapsed=1, progress=1)
-    runtime.advance(21_601)
+    for progress, elapsed in enumerate(range(21, 82, 20), start=2):
+        _append_persisted_sample(evidence, elapsed=elapsed, progress=progress)
+    runtime.advance(101)
     evaluations = EvaluationStore(tmp_path / "evaluations.sqlite")
     calls: list[dict[str, object]] = []
     write_receipt = evidence.write_m0_5_receipt
@@ -454,6 +463,11 @@ def test_m0_5_receipt_is_published_only_by_hardened_store_api(
         return write_receipt(path, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(evidence, "write_m0_5_receipt", observed_write)
+    receipt_thresholds = _thresholds(
+        soak_seconds=100,
+        max_replay_progress_gap_seconds=30,
+        max_learner_progress_gap_seconds=30,
+    )
     with Ledger(tmp_path / "ledger.sqlite", clock=runtime.clock) as ledger:
         service = _service(
             tmp_path,
@@ -463,7 +477,7 @@ def test_m0_5_receipt_is_published_only_by_hardened_store_api(
             ledger=ledger,
             evaluations=evaluations,
             runtime=runtime,
-            thresholds=_thresholds(),
+            thresholds=receipt_thresholds,
         )
         service.start()
         assert service.last_m0_5 is not None
@@ -472,7 +486,7 @@ def test_m0_5_receipt_is_published_only_by_hardened_store_api(
         assert len(calls) == 1
         assert calls[0] == {
             "session_id": SESSION_ID,
-            "thresholds": _thresholds(),
+            "thresholds": receipt_thresholds,
             "ledger": ledger,
         }
         receipt = json.loads((tmp_path / "m0.5.json").read_text(encoding="utf-8"))
@@ -480,6 +494,55 @@ def test_m0_5_receipt_is_published_only_by_hardened_store_api(
         assert receipt["evidence"]["session_id"] == SESSION_ID
         assert ledger.records(kind="anchor") == ()
         service.stop()
+    evidence.close()
+
+
+def test_later_progress_stall_invalidates_a_published_m0_5_receipt(
+    tmp_path: Path,
+) -> None:
+    counters = RuntimeCounters()
+    for name in FLOW_COUNTER_NAMES:
+        if name != "ledger_events":
+            counters.increment(name, 20)
+    runtime = _ManualRuntime()
+    evidence = _start_evidence(tmp_path / "runtime-evidence.sqlite")
+    _append_persisted_sample(evidence, elapsed=0, progress=0)
+    _append_persisted_sample(evidence, elapsed=1, progress=1)
+    for progress, elapsed in enumerate(range(21, 82, 20), start=2):
+        _append_persisted_sample(evidence, elapsed=elapsed, progress=progress)
+    runtime.advance(101)
+    evaluations = EvaluationStore(tmp_path / "evaluations.sqlite")
+    thresholds = _thresholds(
+        soak_seconds=100,
+        max_replay_progress_gap_seconds=30,
+        max_learner_progress_gap_seconds=30,
+    )
+    with Ledger(tmp_path / "ledger.sqlite", clock=runtime.clock) as ledger:
+        service = _service(
+            tmp_path,
+            counters=counters,
+            fleet=_Fleet(),
+            evidence_store=evidence,
+            ledger=ledger,
+            evaluations=evaluations,
+            runtime=runtime,
+            thresholds=thresholds,
+            cadence_seconds=0.1,
+        )
+        service.start()
+        assert service.receipt_digest is not None
+
+        runtime.advance(31)
+        counters.increment("observations")
+        counters.increment("actions")
+        with pytest.raises(
+            RuntimeObservabilityTerminalError,
+            match="receipt exists before this session satisfies acceptance",
+        ):
+            service.wait(timeout=1.0)
+        assert service.state is RuntimeObservabilityState.FAILED
+        with pytest.raises(RuntimeObservabilityTerminalError):
+            service.stop()
     evidence.close()
 
 

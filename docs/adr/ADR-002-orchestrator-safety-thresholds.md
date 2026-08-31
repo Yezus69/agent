@@ -52,11 +52,21 @@ supervised process lifetime; the concrete runtime must allocate and persist
 that identity rather than inventing it inside the controller.
 
 The M0.5 control-plane thresholds require a six-hour soak, at least one
-collection step and one gradient step, and zero non-agent anchors. These are
-necessary predicates, not proof of M0.5; the eventual real runtime must emit
-the evidence and pass the live acceptance command. They are currently parsed
-thresholds only: no live M0.5 evaluator consumes them, and the smoke harness
-fails closed with the checked-in null factory.
+collection step and one gradient step, zero non-agent anchors, and no device
+crashes. The live evaluator requires observation and action progress in every
+durable interval after full flow begins, aggregate replay and gradient
+progress, and a first interval in which collection, replay, and learning all
+advance. Replay publication is shard-batched and a completed optimizer step
+may legitimately remain in flight across the roughly ten-second evidence
+cadence, so intermediate samples and the exact final adjacent interval do not
+each require both counters to advance. Instead, immutable samples must prove
+independent replay-publication and learner-update gaps of at most five minutes,
+including each tail from the last observed progress to evaluation. Maximum-gap
+proof uses the larger of wall-clock and monotonic elapsed time, while the
+minimum six-hour span uses the smaller; both five-minute bounds must remain
+strictly shorter than the soak. This is a bounded liveness contract, not an
+aggregate-only substitute. The real runtime emits these samples and only
+publishes the M0.5 receipt after the live evaluator accepts them.
 
 ## Consequences
 

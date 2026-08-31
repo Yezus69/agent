@@ -77,14 +77,70 @@ def _append(
     )
 
 
-def _thresholds() -> M05Thresholds:
+def _thresholds(
+    *,
+    soak_seconds: int = 21_600,
+    max_replay_progress_gap_seconds: int = 300,
+    max_learner_progress_gap_seconds: int = 300,
+) -> M05Thresholds:
     return M05Thresholds(
-        soak_seconds=21_600,
+        soak_seconds=soak_seconds,
         min_collection_steps=10,
         min_gradient_steps=2,
+        max_replay_progress_gap_seconds=max_replay_progress_gap_seconds,
+        max_learner_progress_gap_seconds=max_learner_progress_gap_seconds,
         max_non_agent_anchors=0,
         max_device_crashes=0,
     )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value", "error_type"),
+    (
+        ("max_replay_progress_gap_seconds", 0, ValueError),
+        ("max_learner_progress_gap_seconds", True, TypeError),
+        ("max_learner_progress_gap_seconds", 1.5, TypeError),
+        ("max_device_crashes", -1, ValueError),
+    ),
+)
+def test_m0_5_thresholds_reject_invalid_direct_construction(
+    field_name: str,
+    value: object,
+    error_type: type[Exception],
+) -> None:
+    values: dict[str, object] = {
+        "soak_seconds": 100,
+        "min_collection_steps": 1,
+        "min_gradient_steps": 1,
+        "max_replay_progress_gap_seconds": 30,
+        "max_learner_progress_gap_seconds": 30,
+        "max_non_agent_anchors": 0,
+        "max_device_crashes": 0,
+    }
+    values[field_name] = value
+    with pytest.raises(error_type):
+        M05Thresholds(**values)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    ("max_replay_progress_gap_seconds", "max_learner_progress_gap_seconds"),
+)
+def test_m0_5_progress_gap_must_be_strictly_shorter_than_soak(
+    field_name: str,
+) -> None:
+    values: dict[str, int] = {
+        "soak_seconds": 300,
+        "min_collection_steps": 1,
+        "min_gradient_steps": 1,
+        "max_replay_progress_gap_seconds": 30,
+        "max_learner_progress_gap_seconds": 30,
+        "max_non_agent_anchors": 0,
+        "max_device_crashes": 0,
+    }
+    values[field_name] = 300
+    with pytest.raises(ValueError, match="must be shorter than soak_seconds"):
+        M05Thresholds(**values)
 
 
 def _anchor(index: int, *, source: str = "actor") -> AnchorRecord:
@@ -194,28 +250,21 @@ def test_m0_5_accepts_six_wall_clock_hours_with_overlap_and_agent_anchors(
 ) -> None:
     with _start_store(tmp_path / "runtime-evidence.sqlite") as store:
         _append(store, seconds=0, counters=_counters())
-        _append(
-            store,
-            seconds=10,
-            counters=_counters(
-                observations=1,
-                actions=1,
-                replay_steps=1,
-                learner_updates=1,
-                ledger_events=1,
-            ),
-        )
-        _append(
-            store,
-            seconds=21_610,
-            counters=_counters(
-                observations=12,
-                actions=12,
-                replay_steps=12,
-                learner_updates=3,
-                ledger_events=2,
-            ),
-        )
+        # The first full-flow sample establishes the power-on training span.
+        # Subsequent samples prove the entire six hours at the configured
+        # learner-progress boundary rather than hiding the span in aggregates.
+        for index, seconds in enumerate(range(10, 21_611, 300), start=1):
+            _append(
+                store,
+                seconds=seconds,
+                counters=_counters(
+                    observations=index,
+                    actions=index,
+                    replay_steps=index,
+                    learner_updates=index,
+                    ledger_events=min(index, 2),
+                ),
+            )
         with Ledger(tmp_path / "ledger.sqlite") as ledger:
             ledger.append_anchor(_anchor(1, source="actor"))
             ledger.append_anchor(_anchor(2, source="director_seed"))
@@ -224,11 +273,228 @@ def test_m0_5_accepts_six_wall_clock_hours_with_overlap_and_agent_anchors(
         assert evidence.accepted
         assert evidence.reasons == ()
         assert evidence.elapsed_seconds == 21_610
-        assert evidence.collection_steps == 12
-        assert evidence.gradient_steps == 3
+        assert evidence.collection_steps == 73
+        assert evidence.gradient_steps == 73
         assert evidence.ledger_event_delta == 2
-        assert evidence.overlap_intervals == 2
+        assert evidence.overlap_intervals == 73
+        assert evidence.observed_max_replay_progress_gap_seconds == 300
+        assert evidence.final_replay_progress_gap_seconds == 0
+        assert evidence.observed_max_learner_progress_gap_seconds == 300
+        assert evidence.final_learner_progress_gap_seconds == 0
         assert (evidence.anchor_count, evidence.non_agent_anchor_count) == (2, 0)
+
+
+@pytest.mark.parametrize(
+    ("learner_gap_seconds", "accepted"),
+    ((20, True), (30, True), (31, False)),
+)
+def test_m0_5_bounds_in_flight_learner_progress_at_threshold_edges(
+    tmp_path: Path,
+    learner_gap_seconds: int,
+    accepted: bool,
+) -> None:
+    with _start_store(tmp_path / f"gap-{learner_gap_seconds}.sqlite") as store:
+        _append(store, seconds=0, counters=_counters())
+        _append(store, seconds=10, counters=_counters(1))
+        counter = 1
+        for seconds in range(20, 10 + learner_gap_seconds, 10):
+            counter += 10
+            _append(
+                store,
+                seconds=seconds,
+                counters=_counters(
+                    observations=counter,
+                    actions=counter,
+                    replay_steps=counter,
+                    learner_updates=1,
+                    ledger_events=1,
+                ),
+            )
+        counter += 10
+        _append(
+            store,
+            seconds=10 + learner_gap_seconds,
+            counters=_counters(
+                observations=counter,
+                actions=counter,
+                replay_steps=counter,
+                learner_updates=3,
+                ledger_events=1,
+            ),
+        )
+        counter += 10
+        _append(
+            store,
+            seconds=50,
+            counters=_counters(
+                observations=counter,
+                actions=counter,
+                replay_steps=counter,
+                learner_updates=4,
+                ledger_events=1,
+            ),
+        )
+        with Ledger(tmp_path / f"gap-{learner_gap_seconds}-ledger.sqlite") as ledger:
+            evidence = store.evaluate_m0_5(
+                SESSION_ID,
+                _thresholds(
+                    soak_seconds=35,
+                    max_replay_progress_gap_seconds=30,
+                    max_learner_progress_gap_seconds=30,
+                ),
+                ledger,
+            )
+
+    assert evidence.accepted is accepted
+    assert evidence.observed_max_learner_progress_gap_seconds == learner_gap_seconds
+    assert evidence.final_learner_progress_gap_seconds == 0
+    if accepted:
+        assert evidence.reasons == ()
+    else:
+        assert any(
+            "learner progress gap 31.000s" in reason for reason in evidence.reasons
+        )
+
+
+@pytest.mark.parametrize(
+    ("elapsed_seconds", "wall_seconds"),
+    ((41, 30), (30, 41)),
+)
+def test_m0_5_maximum_learner_gap_fails_closed_on_either_clock(
+    tmp_path: Path,
+    elapsed_seconds: int,
+    wall_seconds: int,
+) -> None:
+    with _start_store(
+        tmp_path / f"clock-{elapsed_seconds}-{wall_seconds}.sqlite"
+    ) as store:
+        _append(store, seconds=0, counters=_counters())
+        _append(store, seconds=10, counters=_counters(1))
+        _append(
+            store,
+            seconds=elapsed_seconds,
+            wall_seconds=wall_seconds,
+            counters=_counters(11, learner_updates=3),
+        )
+        with Ledger(
+            tmp_path / f"clock-{elapsed_seconds}-{wall_seconds}-ledger.sqlite"
+        ) as ledger:
+            evidence = store.evaluate_m0_5(
+                SESSION_ID,
+                _thresholds(
+                    soak_seconds=31,
+                    max_replay_progress_gap_seconds=30,
+                    max_learner_progress_gap_seconds=30,
+                ),
+                ledger,
+            )
+
+    assert not evidence.accepted
+    assert evidence.observed_max_learner_progress_gap_seconds == 31
+    assert any("learner progress gap 31.000s" in reason for reason in evidence.reasons)
+
+
+def test_m0_5_rejects_a_halted_learner_at_the_final_sample(tmp_path: Path) -> None:
+    with _start_store(tmp_path / "halted-learner.sqlite") as store:
+        _append(store, seconds=0, counters=_counters())
+        _append(store, seconds=10, counters=_counters(1))
+        _append(store, seconds=40, counters=_counters(11, learner_updates=3))
+        _append(store, seconds=200, counters=_counters(15, learner_updates=3))
+        _append(store, seconds=341, counters=_counters(21, learner_updates=3))
+        with Ledger(tmp_path / "halted-learner-ledger.sqlite") as ledger:
+            evidence = store.evaluate_m0_5(
+                SESSION_ID,
+                _thresholds(
+                    soak_seconds=301,
+                    max_learner_progress_gap_seconds=300,
+                ),
+                ledger,
+            )
+
+    assert not evidence.accepted
+    assert evidence.observed_max_learner_progress_gap_seconds == 301
+    assert evidence.final_learner_progress_gap_seconds == 301
+    assert any("learner progress gap 301.000s" in reason for reason in evidence.reasons)
+    assert evidence.observed_max_replay_progress_gap_seconds == 160
+
+
+def test_m0_5_accepts_batched_replay_without_a_lucky_final_interval(
+    tmp_path: Path,
+) -> None:
+    with _start_store(tmp_path / "batched-replay.sqlite") as store:
+        _append(store, seconds=0, counters=_counters())
+        _append(store, seconds=10, counters=_counters(1))
+        _append(
+            store,
+            seconds=100,
+            counters=_counters(11, replay_steps=1, learner_updates=2),
+        )
+        _append(
+            store,
+            seconds=200,
+            counters=_counters(21, replay_steps=1, learner_updates=3),
+        )
+        _append(
+            store,
+            seconds=310,
+            counters=_counters(31, replay_steps=11, learner_updates=4),
+        )
+        # The exact final interval advances collection only.  Both batched
+        # planes are nevertheless fresh under their independent hard bounds.
+        _append(
+            store,
+            seconds=320,
+            counters=_counters(41, replay_steps=11, learner_updates=4),
+        )
+        with Ledger(tmp_path / "batched-replay-ledger.sqlite") as ledger:
+            evidence = store.evaluate_m0_5(
+                SESSION_ID,
+                _thresholds(soak_seconds=301),
+                ledger,
+            )
+
+    assert evidence.accepted
+    assert evidence.observed_max_replay_progress_gap_seconds == 300
+    assert evidence.final_replay_progress_gap_seconds == 10
+    assert evidence.observed_max_learner_progress_gap_seconds == 110
+    assert evidence.final_learner_progress_gap_seconds == 10
+
+
+def test_m0_5_rejects_replay_halt_despite_later_catch_up(tmp_path: Path) -> None:
+    with _start_store(tmp_path / "halted-replay.sqlite") as store:
+        _append(store, seconds=0, counters=_counters())
+        _append(store, seconds=10, counters=_counters(1))
+        _append(
+            store,
+            seconds=100,
+            counters=_counters(11, replay_steps=1, learner_updates=2),
+        )
+        _append(
+            store,
+            seconds=200,
+            counters=_counters(21, replay_steps=1, learner_updates=3),
+        )
+        _append(
+            store,
+            seconds=311,
+            counters=_counters(31, replay_steps=11, learner_updates=4),
+        )
+        _append(
+            store,
+            seconds=350,
+            counters=_counters(41, replay_steps=21, learner_updates=5),
+        )
+        with Ledger(tmp_path / "halted-replay-ledger.sqlite") as ledger:
+            evidence = store.evaluate_m0_5(
+                SESSION_ID,
+                _thresholds(soak_seconds=301),
+                ledger,
+            )
+
+    assert not evidence.accepted
+    assert evidence.observed_max_replay_progress_gap_seconds == 301
+    assert evidence.final_replay_progress_gap_seconds == 0
+    assert any("replay progress gap 301.000s" in reason for reason in evidence.reasons)
 
 
 def test_m0_5_refuses_short_wall_time_and_nonoverlapping_progress(
@@ -284,7 +550,7 @@ def test_m0_5_refuses_short_wall_time_and_nonoverlapping_progress(
         assert any("concurrent" in reason for reason in disjoint_evidence.reasons)
 
 
-def test_m0_5_refuses_stale_final_flow_and_any_device_crash(
+def test_m0_5_refuses_stale_flow_and_any_device_crash(
     tmp_path: Path,
 ) -> None:
     with Ledger(tmp_path / "ledger.sqlite") as ledger:
@@ -302,9 +568,11 @@ def test_m0_5_refuses_stale_final_flow_and_any_device_crash(
         assert not stale_evidence.accepted
         assert stale_evidence.overlap_intervals == 1
         assert any(
-            "final durable interval lacks concurrent" in reason
+            "observation and action progress did not continue" in reason
             for reason in stale_evidence.reasons
         )
+        assert stale_evidence.final_replay_progress_gap_seconds == 21_600
+        assert stale_evidence.final_learner_progress_gap_seconds == 21_600
 
         interrupted = _start_store(tmp_path / "interrupted.sqlite")
         with interrupted:
@@ -416,17 +684,26 @@ def test_m0_5_receipt_is_canonical_atomic_and_refuses_failed_evidence(
 ) -> None:
     with _start_store(tmp_path / "runtime-evidence.sqlite") as store:
         _append(store, seconds=0, counters=_counters())
-        _append(store, seconds=10, counters=_counters(10))
-        _append(store, seconds=21_610, counters=_counters(20))
+        for index, seconds in enumerate(range(10, 111, 20), start=1):
+            _append(store, seconds=seconds, counters=_counters(index * 10))
         with Ledger(tmp_path / "ledger.sqlite") as ledger:
-            evidence = store.evaluate_m0_5(SESSION_ID, _thresholds(), ledger)
+            receipt_thresholds = _thresholds(
+                soak_seconds=100,
+                max_replay_progress_gap_seconds=30,
+                max_learner_progress_gap_seconds=30,
+            )
+            evidence = store.evaluate_m0_5(
+                SESSION_ID,
+                receipt_thresholds,
+                ledger,
+            )
             assert evidence.accepted
 
             receipt = tmp_path / "m0.5.json"
             digest = store.write_m0_5_receipt(
                 receipt,
                 session_id=SESSION_ID,
-                thresholds=_thresholds(),
+                thresholds=receipt_thresholds,
                 ledger=ledger,
             )
             payload = receipt.read_bytes()
@@ -451,7 +728,7 @@ def test_m0_5_receipt_is_canonical_atomic_and_refuses_failed_evidence(
                 store.write_m0_5_receipt(
                     receipt,
                     session_id=SESSION_ID,
-                    thresholds=_thresholds(),
+                    thresholds=receipt_thresholds,
                     ledger=ledger,
                 )
             assert receipt.read_bytes() == payload
@@ -468,6 +745,10 @@ def test_m0_5_receipt_cannot_publish_caller_fabricated_acceptance(
         gradient_steps=2,
         ledger_event_delta=0,
         overlap_intervals=1,
+        observed_max_replay_progress_gap_seconds=0.0,
+        final_replay_progress_gap_seconds=0.0,
+        observed_max_learner_progress_gap_seconds=0.0,
+        final_learner_progress_gap_seconds=0.0,
         anchor_count=0,
         non_agent_anchor_count=0,
         max_device_crashes=0,

@@ -155,10 +155,7 @@ class CultureRuntimeSpec(_ClosedModel):
                 "max_non_director_in_flight_requests must leave at least one "
                 "server slot for the Director"
             )
-        if (
-            self.s2_max_concurrent_decisions
-            > self.max_non_director_in_flight_requests
-        ):
+        if self.s2_max_concurrent_decisions > self.max_non_director_in_flight_requests:
             raise ValueError(
                 "s2_max_concurrent_decisions cannot exceed the shared "
                 "non-Director request capacity"
@@ -212,8 +209,42 @@ class M05Thresholds:
     soak_seconds: int
     min_collection_steps: int
     min_gradient_steps: int
+    max_replay_progress_gap_seconds: int
+    max_learner_progress_gap_seconds: int
     max_non_agent_anchors: int
     max_device_crashes: int = 0
+
+    def __post_init__(self) -> None:
+        for field_name in (
+            "soak_seconds",
+            "min_collection_steps",
+            "min_gradient_steps",
+            "max_replay_progress_gap_seconds",
+            "max_learner_progress_gap_seconds",
+        ):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{field_name} must be an integer")
+            if value <= 0:
+                raise ValueError(f"{field_name} must be positive")
+        for field_name in ("max_non_agent_anchors", "max_device_crashes"):
+            value = getattr(self, field_name)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{field_name} must be an integer")
+            if value < 0:
+                raise ValueError(f"{field_name} must be nonnegative")
+        for field_name, maximum_gap in (
+            (
+                "max_replay_progress_gap_seconds",
+                self.max_replay_progress_gap_seconds,
+            ),
+            (
+                "max_learner_progress_gap_seconds",
+                self.max_learner_progress_gap_seconds,
+            ),
+        ):
+            if maximum_gap >= self.soak_seconds:
+                raise ValueError(f"{field_name} must be shorter than soak_seconds")
 
 
 @dataclass(frozen=True, slots=True)
@@ -415,6 +446,24 @@ def _acceptance(path: Path) -> AcceptanceThresholds:
                 _number(
                     milestones,
                     "m0_5_min_gradient_steps",
+                    "milestones",
+                    integer=True,
+                    minimum=1,
+                )
+            ),
+            max_replay_progress_gap_seconds=int(
+                _number(
+                    milestones,
+                    "m0_5_max_replay_progress_gap_seconds",
+                    "milestones",
+                    integer=True,
+                    minimum=1,
+                )
+            ),
+            max_learner_progress_gap_seconds=int(
+                _number(
+                    milestones,
+                    "m0_5_max_learner_progress_gap_seconds",
                     "milestones",
                     integer=True,
                     minimum=1,

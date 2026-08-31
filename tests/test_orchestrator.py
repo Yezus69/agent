@@ -417,6 +417,16 @@ def test_checked_in_runtime_config_is_strict_resolved_and_threshold_sourced() ->
     assert config.acceptance.m0_5.max_device_crashes == threshold(
         "milestones", "m0_5_max_device_crashes", root=REPO_ROOT
     )
+    assert config.acceptance.m0_5.max_learner_progress_gap_seconds == threshold(
+        "milestones",
+        "m0_5_max_learner_progress_gap_seconds",
+        root=REPO_ROOT,
+    )
+    assert config.acceptance.m0_5.max_replay_progress_gap_seconds == threshold(
+        "milestones",
+        "m0_5_max_replay_progress_gap_seconds",
+        root=REPO_ROOT,
+    )
     assert config.acceptance.m1.eval_runs == threshold(
         "milestones", "m1_eval_runs", root=REPO_ROOT
     )
@@ -509,6 +519,8 @@ def test_runtime_thresholds_follow_the_referenced_acceptance_file(
     selected = original / 2
     acceptance["tripwires"]["discovery_stall_max_seconds"] = selected
     acceptance["milestones"]["m0_5_max_device_crashes"] = 1
+    acceptance["milestones"]["m0_5_max_replay_progress_gap_seconds"] = 122
+    acceptance["milestones"]["m0_5_max_learner_progress_gap_seconds"] = 123
     acceptance_path = tmp_path / "acceptance.yaml"
     acceptance_path.write_text(
         yaml.safe_dump(acceptance, sort_keys=False),
@@ -525,6 +537,72 @@ def test_runtime_thresholds_follow_the_referenced_acceptance_file(
     loaded = load_runtime_config(runtime_path)
     assert loaded.acceptance.tripwires.discovery_stall_max_seconds == selected
     assert loaded.acceptance.m0_5.max_device_crashes == 1
+    assert loaded.acceptance.m0_5.max_replay_progress_gap_seconds == 122
+    assert loaded.acceptance.m0_5.max_learner_progress_gap_seconds == 123
+
+
+@pytest.mark.parametrize(
+    ("threshold_name", "value", "remove", "message"),
+    (
+        (
+            "m0_5_max_replay_progress_gap_seconds",
+            300,
+            True,
+            "missing acceptance threshold",
+        ),
+        (
+            "m0_5_max_replay_progress_gap_seconds",
+            0,
+            False,
+            "out of range",
+        ),
+        (
+            "m0_5_max_learner_progress_gap_seconds",
+            True,
+            False,
+            "must be numeric",
+        ),
+        (
+            "m0_5_max_learner_progress_gap_seconds",
+            1.5,
+            False,
+            "must be an integer",
+        ),
+        (
+            "m0_5_max_replay_progress_gap_seconds",
+            21_600,
+            False,
+            "must be shorter than soak_seconds",
+        ),
+    ),
+)
+def test_runtime_rejects_invalid_m0_5_progress_gap_thresholds(
+    tmp_path: Path,
+    threshold_name: str,
+    value: object,
+    remove: bool,
+    message: str,
+) -> None:
+    acceptance = copy.deepcopy(load_acceptance(REPO_ROOT))
+    if remove:
+        del acceptance["milestones"][threshold_name]
+    else:
+        acceptance["milestones"][threshold_name] = value
+    acceptance_path = tmp_path / "acceptance.yaml"
+    acceptance_path.write_text(
+        yaml.safe_dump(acceptance, sort_keys=False),
+        encoding="utf-8",
+    )
+    runtime_path = _write_runtime_document(
+        tmp_path / "runtime",
+        lambda payload: payload.__setitem__(
+            "acceptance_config",
+            str(acceptance_path),
+        ),
+    )
+
+    with pytest.raises(RuntimeConfigurationError, match=message):
+        load_runtime_config(runtime_path)
 
 
 def test_boot_schema_has_only_bounded_menu_intro_actions() -> None:
@@ -1037,8 +1115,8 @@ def test_run_entrypoint_validates_and_loads_factory_without_starting_runtime(
     assert "runtime config valid" in capsys.readouterr().out
     loaded: list[tuple[object, object]] = []
 
-    def capture_factory(config, factory) -> None:
-        loaded.append((config, factory))
+    def capture_factory(config, factory, **kwargs) -> None:
+        loaded.append((config, factory, kwargs))
 
     monkeypatch.setattr(
         orchestrator_run_module,
@@ -1047,9 +1125,44 @@ def test_run_entrypoint_validates_and_loads_factory_without_starting_runtime(
     )
     assert orchestrator_main(["--config", str(RUNTIME_CONFIG)]) == 0
     assert len(loaded) == 1
-    config, factory = loaded[0]
+    config, factory, kwargs = loaded[0]
     assert config == _runtime()
     assert callable(factory)
+    assert kwargs == {"install_interrupt_handler": True}
+
+
+def test_windows_console_events_use_the_keyboard_interrupt_cleanup_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    break_signal = object()
+    calls: list[tuple[object, object]] = []
+    resets: list[bool] = []
+    monkeypatch.setattr(
+        orchestrator_run_module,
+        "_WINDOWS_CTRL_C_RESET",
+        lambda: resets.append(True) or True,
+    )
+    monkeypatch.setattr(
+        orchestrator_run_module,
+        "_WINDOWS_BREAK_SIGNAL",
+        break_signal,
+    )
+    monkeypatch.setattr(
+        orchestrator_run_module.signal,
+        "signal",
+        lambda selected, handler: calls.append((selected, handler)),
+    )
+
+    orchestrator_run_module._install_platform_interrupt_handler()
+
+    assert resets == [True]
+    assert calls == [
+        (
+            orchestrator_run_module.signal.SIGINT,
+            orchestrator_run_module.signal.default_int_handler,
+        ),
+        (break_signal, orchestrator_run_module.signal.default_int_handler),
+    ]
 
 
 def test_uncertified_boot_refuses_runtime_before_factory_invocation(
@@ -1067,7 +1180,10 @@ def test_uncertified_boot_refuses_runtime_before_factory_invocation(
     assert not invoked
 
 
-def test_injected_runtime_is_stopped_when_wait_fails(tmp_path: Path) -> None:
+def test_injected_runtime_is_stopped_when_wait_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     events: list[str] = []
     selected_config = _runtime_with_certified_boot(tmp_path)
 
@@ -1088,9 +1204,18 @@ def test_injected_runtime_is_stopped_when_wait_fails(tmp_path: Path) -> None:
         assert counters.snapshot() == {name: 0 for name in FLOW_COUNTER_NAMES}
         return Runtime()
 
+    monkeypatch.setattr(
+        orchestrator_run_module,
+        "_install_platform_interrupt_handler",
+        lambda: events.append("install-interrupt-handler"),
+    )
     with pytest.raises(RuntimeError, match="data plane failed"):
-        run_with_factory(selected_config, factory)
-    assert events == ["start", "wait", "stop"]
+        run_with_factory(
+            selected_config,
+            factory,
+            install_interrupt_handler=True,
+        )
+    assert events == ["start", "install-interrupt-handler", "wait", "stop"]
 
 
 def test_production_interrupt_gate_fails_closed_and_still_stops(tmp_path: Path) -> None:

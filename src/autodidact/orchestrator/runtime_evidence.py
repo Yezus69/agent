@@ -3,7 +3,9 @@
 The runtime records what actually happened; this module never manufactures
 progress.  A six-hour receipt can only be written from one uninterrupted
 wall-clock session whose durable samples show collection, replay publication,
-and learner updates advancing together.
+and learner updates advancing concurrently.  Replay publication and completed
+learner updates may span more than one evidence cadence, but both progress gaps
+are bounded.
 """
 
 from __future__ import annotations
@@ -42,15 +44,11 @@ def _concurrent_flow_interval(
     )
 
 
-def _collection_and_gradient_interval(
+def _collection_interval(
     before: "RuntimeFlowSample",
     after: "RuntimeFlowSample",
 ) -> bool:
-    return (
-        after.observations > before.observations
-        and after.actions > before.actions
-        and after.learner_updates > before.learner_updates
-    )
+    return after.observations > before.observations and after.actions > before.actions
 
 
 def _trusted_elapsed(
@@ -68,6 +66,42 @@ def _trusted_elapsed(
     # Both clocks must independently cover the claimed span.  Taking the
     # lower value prevents either clock from manufacturing soak duration.
     return min(monotonic_elapsed, wall_elapsed)
+
+
+def _conservative_gap_elapsed(
+    before: "RuntimeFlowSample",
+    after: "RuntimeFlowSample",
+) -> float:
+    monotonic_elapsed = after.elapsed_seconds - before.elapsed_seconds
+    before_wall_time = datetime.fromisoformat(
+        before.recorded_at_utc.replace("Z", "+00:00")
+    )
+    after_wall_time = datetime.fromisoformat(
+        after.recorded_at_utc.replace("Z", "+00:00")
+    )
+    wall_elapsed = (after_wall_time - before_wall_time).total_seconds()
+    # A maximum-gap claim must pass both independent clocks.  Taking the
+    # larger value prevents a stalled or slow clock from hiding a data-plane
+    # outage; this is deliberately the inverse of the minimum-soak proof.
+    return max(monotonic_elapsed, wall_elapsed)
+
+
+def _progress_gap_summary(
+    intervals: tuple[tuple["RuntimeFlowSample", "RuntimeFlowSample"], ...],
+    *,
+    initial: "RuntimeFlowSample",
+    final: "RuntimeFlowSample",
+    counter_name: str,
+) -> tuple[float, float]:
+    progress_sample = initial
+    gaps: list[float] = []
+    for before, after in intervals:
+        if after.counters[counter_name] > before.counters[counter_name]:
+            gaps.append(_conservative_gap_elapsed(progress_sample, after))
+            progress_sample = after
+    final_gap = _conservative_gap_elapsed(progress_sample, final)
+    gaps.append(final_gap)
+    return max(gaps), final_gap
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +138,10 @@ class M05Evidence:
     gradient_steps: int
     ledger_event_delta: int
     overlap_intervals: int
+    observed_max_replay_progress_gap_seconds: float
+    final_replay_progress_gap_seconds: float
+    observed_max_learner_progress_gap_seconds: float
+    final_learner_progress_gap_seconds: float
     anchor_count: int
     non_agent_anchor_count: int
     max_device_crashes: int
@@ -477,8 +515,9 @@ class RuntimeEvidenceStore:
         if first is None or last is None:
             elapsed = flow_elapsed = 0.0
             collection = gradient = ledger_delta = overlap = max_crashes = 0
-            final_interval_has_flow = False
-            continuous_collection_and_gradient = False
+            observed_max_replay_gap = final_replay_gap = 0.0
+            observed_max_learner_gap = final_learner_gap = 0.0
+            continuous_collection = False
             continuing_collection = continuing_gradient = 0
         else:
             elapsed = _trusted_elapsed(first, last)
@@ -498,14 +537,15 @@ class RuntimeEvidenceStore:
                 _concurrent_flow_interval(before, after) for before, after in intervals
             )
             overlap = sum(concurrent)
-            final_interval_has_flow = bool(concurrent and concurrent[-1])
             first_flow_index = next(
                 (index for index, active in enumerate(concurrent) if active),
                 None,
             )
             if first_flow_index is None:
                 flow_elapsed = 0.0
-                continuous_collection_and_gradient = False
+                observed_max_replay_gap = final_replay_gap = 0.0
+                observed_max_learner_gap = final_learner_gap = 0.0
+                continuous_collection = False
                 continuing_collection = continuing_gradient = 0
             else:
                 # The first concurrent interval establishes that the complete
@@ -519,9 +559,30 @@ class RuntimeEvidenceStore:
                     last.replay_steps - flow_start.replay_steps,
                 )
                 continuing_gradient = last.learner_updates - flow_start.learner_updates
-                continuous_collection_and_gradient = all(
-                    _collection_and_gradient_interval(before, after)
+                continuous_collection = all(
+                    _collection_interval(before, after)
                     for before, after in intervals[first_flow_index + 1 :]
+                )
+                # Replay publication is shard-batched and learner updates count
+                # completed optimizer steps.  Either can legitimately remain
+                # in flight across several ~10 s samples, so requiring every
+                # adjacent interval (or a lucky final interval) to advance is
+                # structurally stronger than continuous work.  Retain every
+                # sample and bound independent progress-observation gaps,
+                # including each terminal tail so historical work cannot hide
+                # a halted stamper or learner.
+                progress_intervals = intervals[first_flow_index + 1 :]
+                observed_max_replay_gap, final_replay_gap = _progress_gap_summary(
+                    progress_intervals,
+                    initial=flow_start,
+                    final=last,
+                    counter_name="replay_steps",
+                )
+                observed_max_learner_gap, final_learner_gap = _progress_gap_summary(
+                    progress_intervals,
+                    initial=flow_start,
+                    final=last,
+                    counter_name="learner_updates",
                 )
             max_crashes = max(sample.device_crashes for sample in samples)
 
@@ -569,14 +630,21 @@ class RuntimeEvidenceStore:
                 f"gradient progress after flow began {continuing_gradient} is below "
                 f"required {thresholds.min_gradient_steps}"
             )
-        if not final_interval_has_flow:
+        if observed_max_replay_gap > thresholds.max_replay_progress_gap_seconds:
             reasons.append(
-                "final durable interval lacks concurrent collection, replay, and "
-                "learner progress"
+                "replay progress gap "
+                f"{observed_max_replay_gap:.3f}s exceeds allowed "
+                f"{thresholds.max_replay_progress_gap_seconds}s"
             )
-        if not continuous_collection_and_gradient:
+        if observed_max_learner_gap > thresholds.max_learner_progress_gap_seconds:
             reasons.append(
-                "collection and learner progress did not continue through every "
+                "learner progress gap "
+                f"{observed_max_learner_gap:.3f}s exceeds allowed "
+                f"{thresholds.max_learner_progress_gap_seconds}s"
+            )
+        if not continuous_collection:
+            reasons.append(
+                "observation and action progress did not continue through every "
                 "durable interval after flow began"
             )
         if max_crashes > thresholds.max_device_crashes:
@@ -596,6 +664,10 @@ class RuntimeEvidenceStore:
             gradient_steps=gradient,
             ledger_event_delta=ledger_delta,
             overlap_intervals=overlap,
+            observed_max_replay_progress_gap_seconds=observed_max_replay_gap,
+            final_replay_progress_gap_seconds=final_replay_gap,
+            observed_max_learner_progress_gap_seconds=(observed_max_learner_gap),
+            final_learner_progress_gap_seconds=final_learner_gap,
             anchor_count=len(anchors),
             non_agent_anchor_count=non_agent,
             max_device_crashes=max_crashes,
