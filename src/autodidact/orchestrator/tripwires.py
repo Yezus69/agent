@@ -125,6 +125,7 @@ class TripwireThresholds:
     latency_persistence_samples: int
     collapse_actor_entropy_floor: float
     collapse_min_learner_updates: int
+    audit_drift_pause_seconds: float
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -155,6 +156,7 @@ class TripwireThresholds:
             "discovery_stall_max_seconds",
             "latency_p99_max_ms",
             "collapse_actor_entropy_floor",
+            "audit_drift_pause_seconds",
         ):
             selected = _finite(getattr(self, name), name, minimum=0.0)
             if selected <= 0.0:
@@ -472,6 +474,7 @@ def _configuration_sha256(
         },
         "thresholds": {
             "audit_drift_max_disagreement": (thresholds.audit_drift_max_disagreement),
+            "audit_drift_pause_seconds": thresholds.audit_drift_pause_seconds,
             "collapse_actor_entropy_floor": thresholds.collapse_actor_entropy_floor,
             "collapse_min_learner_updates": thresholds.collapse_min_learner_updates,
             "discovery_stall_max_seconds": (thresholds.discovery_stall_max_seconds),

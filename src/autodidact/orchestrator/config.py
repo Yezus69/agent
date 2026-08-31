@@ -437,6 +437,13 @@ def _acceptance(path: Path) -> AcceptanceThresholds:
                     integer=True,
                 )
             ),
+            audit_drift_pause_seconds=float(
+                _number(
+                    tripwires,
+                    "audit_drift_pause_seconds",
+                    "tripwires",
+                )
+            ),
         )
         m0_5 = M05Thresholds(
             soak_seconds=int(

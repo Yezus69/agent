@@ -567,6 +567,8 @@ def test_acceptance_config_is_numeric_and_component_scoped() -> None:
             "latency_p99_max_ms",
             "latency_persistence_samples",
             "collapse_actor_entropy_floor",
+            "collapse_min_learner_updates",
+            "audit_drift_pause_seconds",
         },
         "milestones": {
             "m0_5_soak_seconds",

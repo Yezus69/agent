@@ -1607,3 +1607,56 @@ def test_acting_placement_parses_and_defaults_to_learning_fallback() -> None:
         culture=config.placement.culture,
     )
     assert fallback.acting is None
+
+
+def test_family_pause_is_bounded_and_never_stops_the_director() -> None:
+    from autodidact.orchestrator.runtime_factory import _DirectorControl
+
+    class FakeDirector:
+        def __init__(self) -> None:
+            self.stops = 0
+            self.starts = 0
+
+        def stop(self, timeout_seconds: float) -> None:
+            self.stops += 1
+
+        def start(self) -> None:
+            self.starts += 1
+
+    class FakeCadence:
+        def __init__(self) -> None:
+            self.expected: list[bool] = []
+
+        def set_expected_running(self, value: bool) -> None:
+            self.expected.append(value)
+
+    now = [0.0]
+    director = FakeDirector()
+    cadence = FakeCadence()
+    control = _DirectorControl(
+        director,
+        cadence,
+        family_pause_seconds=100.0,
+        clock=lambda: now[0],
+    )
+
+    control.pause_goal_family("sm64.castle")
+    assert director.stops == 0
+    assert cadence.expected == []
+    assert control.paused_families() == ("sm64.castle",)
+
+    control.pause_goal_family("sm64.star")
+    now[0] = 50.0
+    assert control.paused_families() == ("sm64.castle", "sm64.star")
+
+    control.pause_goal_family("sm64.castle")
+    now[0] = 120.0
+    assert control.paused_families() == ("sm64.castle",)
+    now[0] = 200.0
+    assert control.paused_families() == ()
+
+    control.pause()
+    assert director.stops == 1
+    control.resume()
+    assert director.starts == 1
+    assert cadence.expected == [False, True]

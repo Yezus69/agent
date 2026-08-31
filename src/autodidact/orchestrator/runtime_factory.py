@@ -1848,48 +1848,73 @@ class _DeferredDayCycleBindings:
 
 
 class _DirectorControl:
+    """Scheduler pause stops the Director; family pauses never do.
+
+    An audit-drift family pause is goal-scoped and bounded: the family is
+    withheld from goal-consuming paths until its cooldown expires, while the
+    Director keeps streaming hints, judgments, and cadence revisions. Stopping
+    the whole Director for one drifting family is the failure mode that
+    degenerated the first soak's goal stream.
+    """
+
     def __init__(
         self,
         director: ContinuousDirector,
         cadence: DirectorCadenceMonitor,
+        *,
+        family_pause_seconds: float = 3600.0,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        if (
+            not isinstance(family_pause_seconds, (int, float))
+            or isinstance(family_pause_seconds, bool)
+            or not math.isfinite(family_pause_seconds)
+            or family_pause_seconds <= 0.0
+        ):
+            raise ValueError("family_pause_seconds must be finite and positive")
         self._director = director
         self._cadence = cadence
         self._lock = RLock()
         self._scheduler_paused = False
-        self._safety_paused_families: set[str] = set()
+        self._family_pause_seconds = float(family_pause_seconds)
+        self._clock = clock
+        self._family_deadlines: dict[str, float] = {}
 
     def pause(self) -> None:
         with self._lock:
             if self._scheduler_paused:
                 return
-            if not self._safety_paused_families:
-                self._cadence.set_expected_running(False)
-                self._director.stop(timeout_seconds=3.0)
+            self._cadence.set_expected_running(False)
+            self._director.stop(timeout_seconds=3.0)
             self._scheduler_paused = True
 
     def resume(self) -> None:
         with self._lock:
             if not self._scheduler_paused:
                 return
-            if not self._safety_paused_families:
-                self._director.start()
-                self._cadence.set_expected_running(True)
+            self._director.start()
+            self._cadence.set_expected_running(True)
             self._scheduler_paused = False
 
     def pause_goal_family(self, family: str) -> None:
         if not isinstance(family, str) or not family or family != family.strip():
             raise ValueError("goal family must be a nonblank trimmed string")
         with self._lock:
-            if family in self._safety_paused_families:
-                return
-            was_running = (
-                not self._scheduler_paused and not self._safety_paused_families
+            self._family_deadlines[family] = (
+                self._clock() + self._family_pause_seconds
             )
-            if was_running:
-                self._cadence.set_expected_running(False)
-                self._director.stop(timeout_seconds=3.0)
-            self._safety_paused_families.add(family)
+
+    def paused_families(self) -> tuple[str, ...]:
+        with self._lock:
+            now = self._clock()
+            expired = [
+                family
+                for family, deadline in self._family_deadlines.items()
+                if deadline <= now
+            ]
+            for family in expired:
+                del self._family_deadlines[family]
+            return tuple(sorted(self._family_deadlines))
 
 
 class _CultureServerSupervisorService:
@@ -3878,7 +3903,13 @@ class _SeedCoordinator:
             {
                 "goal_id": goal_id,
                 "text": (
-                    "Explore outward using only visible SM64 scenes and find "
+                    "Explore outward"
+                    + (
+                        ""
+                        if start is None
+                        else f" from {start.place_node.node_id}"
+                    )
+                    + " using only visible SM64 scenes and find "
                     "useful frontier progress"
                     + (
                         "."
@@ -5138,7 +5169,13 @@ class IntegratedRuntime:
         director_cadence = DirectorCadenceMonitor(director)
         self._director_cadence = director_cadence
         director.start()
-        director_control = _DirectorControl(director, director_cadence)
+        director_control = _DirectorControl(
+            director,
+            director_cadence,
+            family_pause_seconds=(
+                self.config.acceptance.tripwires.audit_drift_pause_seconds
+            ),
+        )
 
         loader = ReplaySequenceLoader(replay, world_config)
 
