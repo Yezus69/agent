@@ -791,7 +791,9 @@ class RollingTripwireTelemetry:
         # A spike verdict compares against "the median"; a median spanning
         # minutes of cold-start calibration is not one. The first soak's
         # intrinsic suspension at minute 16 is the incident this gate ends.
-        span = (self._reward[-1].at - self._reward[0].at).total_seconds()
+        span = (
+            self._reward[-1].observed_at - self._reward[0].observed_at
+        ).total_seconds()
         if span < self.policy.reward_min_baseline_span_seconds:
             return MappingProxyType({})
         current = self._reward[-1].value
