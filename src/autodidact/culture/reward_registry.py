@@ -143,6 +143,7 @@ class RewardIssuer:
 class _IssuedReward:
     tensor: Tensor = field(repr=False)
     entries: tuple[tuple[RewardChannel, int], ...]
+    zero: bool = False
 
 
 class RewardRegistry:
@@ -276,7 +277,13 @@ class RewardRegistry:
         _validate_reward_tensor(value)
         with self._lock:
             spec = self._resolve_issuer_locked(issuer)
-            self._require_active_locked(spec)
+            # A suspended channel may issue exactly zero credit: zero is inert
+            # (nothing can be exfiltrated through it), and it lets consumers
+            # that structurally require one credit per step keep training
+            # while the channel pays nothing. Any nonzero value fails closed.
+            zero = bool((value == 0).all().item())
+            if not zero:
+                self._require_active_locked(spec)
             bounded = _bounded(value, spec.cap)
             resolved = bounded * (spec.decay**normalized_step)
             _validate_reward_tensor(resolved)
@@ -285,7 +292,11 @@ class RewardRegistry:
                 _entries=entries,
                 _registry_token=self._token,
             )
-            self._issued[reward] = _IssuedReward(tensor=resolved, entries=entries)
+            self._issued[reward] = _IssuedReward(
+                tensor=resolved,
+                entries=entries,
+                zero=zero,
+            )
             return reward
 
     def aggregate(
@@ -300,11 +311,13 @@ class RewardRegistry:
 
         entries: list[tuple[RewardChannel, int]] = []
         tensors: list[Tensor] = []
+        input_zero: list[bool] = []
         with self._lock:
             for reward in issued:
                 record = self._issued_reward_locked(reward)
                 entries.extend(record.entries)
                 tensors.append(record.tensor)
+                input_zero.append(record.zero)
 
             _require_compatible_tensors(tensors)
             channel_names = [spec.channel for spec, _step in entries]
@@ -324,6 +337,7 @@ class RewardRegistry:
             self._issued[reward] = _IssuedReward(
                 tensor=total,
                 entries=canonical_entries,
+                zero=all(input_zero),
             )
             return reward
 
@@ -343,7 +357,8 @@ class RewardRegistry:
         for spec, step in issued.entries:
             if self._registrations.get(spec.channel) is not spec:
                 raise ValueError("reward has invalid registry provenance")
-            self._require_active_locked(spec)
+            if not issued.zero:
+                self._require_active_locked(spec)
             _validate_step(step)
         _validate_reward_tensor(issued.tensor)
         return issued

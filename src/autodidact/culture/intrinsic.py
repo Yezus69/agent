@@ -113,12 +113,16 @@ class IntrinsicPredictionBinder:
         self,
         issuer: RewardIssuer,
         *,
+        registry: "RewardRegistry",
         channel: str,
         step: int,
         salience: Tensor,
     ) -> None:
         if not isinstance(issuer, RewardIssuer):
             raise TypeError("issuer must be a RewardIssuer")
+        if not isinstance(registry, RewardRegistry):
+            raise TypeError("registry must be RewardRegistry")
+        self._registry = registry
         if isinstance(step, bool) or not isinstance(step, int) or step < 0:
             raise ValueError("step must be a nonnegative integer")
         if (
@@ -137,9 +141,20 @@ class IntrinsicPredictionBinder:
         self._salience = salience.detach()
 
     def bind(self, channel_values: Mapping[str, Tensor]) -> RegisteredReward:
-        if not isinstance(channel_values, Mapping) or set(channel_values) != {
-            self._channel
-        }:
+        if not isinstance(channel_values, Mapping):
+            raise ValueError("imagined credit must be a channel mapping")
+        if self._registry.is_suspended(self._channel):
+            # A suspended channel's head is excluded from imagined channel
+            # values; imagination continues on explicit zero credit.
+            if not set(channel_values) <= {self._channel}:
+                raise ValueError(
+                    "imagined credit may only carry the registered intrinsic channel"
+                )
+            return self._issuer.issue(
+                torch.zeros_like(self._salience),
+                step=self._step,
+            )
+        if set(channel_values) != {self._channel}:
             raise ValueError(
                 "imagined credit must contain exactly the registered intrinsic channel"
             )
@@ -404,6 +419,7 @@ class LearnableDisagreementIntrinsic(nn.Module):
     def binder(self, *, step: int, salience: Tensor) -> IntrinsicPredictionBinder:
         return IntrinsicPredictionBinder(
             self._issuer,
+            registry=self._registry,
             channel=self.channel,
             step=step,
             salience=salience,

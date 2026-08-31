@@ -407,3 +407,25 @@ def test_exact_registration_is_thread_safe() -> None:
 
     assert all(handle is handles[0] for handle in handles)
     assert len(registry.registrations()) == 1
+
+
+def test_suspended_channel_issues_and_materializes_exactly_zero_credit() -> None:
+    registry = RewardRegistry()
+    channel = registry.register(
+        "intrinsic.zero-under-suspension",
+        IntrinsicSource("zero-under-suspension"),
+        cap=1.0,
+        decay=0.5,
+    )
+    issuer = registry.issuer(channel)
+    registry.suspend(channel)
+
+    with pytest.raises(RuntimeError, match="suspended"):
+        issuer.issue(torch.tensor([0.5, 0.0]), step=0)
+
+    zero = issuer.issue(torch.zeros(3), step=0)
+    value = registry.tensor(zero)
+    assert value.shape == (3,)
+    assert bool((value == 0.0).all().item())
+    total = registry.aggregate([zero])
+    assert bool((registry.tensor(total) == 0.0).all().item())

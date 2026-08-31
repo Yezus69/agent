@@ -91,6 +91,7 @@ class TripwireTelemetryPolicy:
     max_goal_records: int = 4096
     reward_min_baseline_samples: int = 8
     reward_min_baseline_span_seconds: float = 3600.0
+    reward_baseline_window_seconds: float = 3600.0
     collapse_window_samples: int = 8
     collapse_min_samples: int = 6
     self_imitation_rise_relative: float = 0.01
@@ -103,6 +104,7 @@ class TripwireTelemetryPolicy:
             "comparison_window_seconds",
             "reward_window_seconds",
             "reward_min_baseline_span_seconds",
+            "reward_baseline_window_seconds",
         ):
             object.__setattr__(
                 self,
@@ -796,6 +798,21 @@ class RollingTripwireTelemetry:
         ).total_seconds()
         if span < self.policy.reward_min_baseline_span_seconds:
             return MappingProxyType({})
+        # The median rolls with a recent window rather than all history: a
+        # channel whose issuance grows steadily during early learning is
+        # improving, not spiking - the second soak died when whole-history
+        # medians turned natural intrinsic growth into a 5x "spike". Only
+        # discontinuities against recent behavior fire.
+        window_start = self._reward[-1].observed_at - timedelta(
+            seconds=self.policy.reward_baseline_window_seconds
+        )
+        windowed = tuple(
+            item.value
+            for item in self._reward
+            if item.observed_at >= window_start
+        )[:-1]
+        if len(windowed) >= minimum:
+            baseline = windowed
         current = self._reward[-1].value
         return MappingProxyType(
             {
