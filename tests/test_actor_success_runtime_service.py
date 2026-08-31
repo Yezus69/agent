@@ -640,6 +640,59 @@ def test_close_keeps_live_timeout_retryable_and_does_not_close_outbox(
         archive.close()
 
 
+def test_stop_finishes_current_delivery_without_starting_the_next(
+    tmp_path: Path,
+) -> None:
+    archive, ledger, replay, goal, first_source, *_ = _durable_success(
+        tmp_path,
+        terminal=False,
+    )
+    replay.write_shard(
+        f"collector:{first_source.episode_meta.episode_id}:part:00000001",
+        _source_arrays(goal.goal_id, steps=2, is_first=False),
+        first_source.episode_meta,
+        goal_id=goal.goal_id,
+    )
+    entered = Event()
+    release = Event()
+    published: list[VerifiedSelfImitationBatch] = []
+    service: ActorSuccessAdmissionService | None = None
+
+    def blocking_publish(batch: VerifiedSelfImitationBatch) -> None:
+        published.append(batch)
+        entered.set()
+        assert release.wait(5.0)
+
+    try:
+        service = ActorSuccessAdmissionService(
+            ledger,
+            archive,
+            replay,
+            state_path=tmp_path / "actor-si.sqlite",
+            publish=blocking_publish,
+            poll_interval_seconds=0.01,
+        )
+        service.start()
+        assert entered.wait(5.0)
+
+        with pytest.raises(TimeoutError, match="did not stop"):
+            service.stop(timeout_seconds=0.0)
+        release.set()
+        service.stop(timeout_seconds=5.0)
+
+        snapshot = service.snapshot()
+        assert len(published) == 1
+        assert snapshot.acknowledged_admissions == 1
+        assert snapshot.pending_admissions == 1
+        service.close(timeout_seconds=0.0)
+    finally:
+        release.set()
+        if service is not None:
+            service.close(timeout_seconds=5.0)
+        ledger.close()
+        archive.close()
+
+
 def test_close_reaps_joined_terminal_worker_and_surfaces_failure_once(
     tmp_path: Path,
 ) -> None:

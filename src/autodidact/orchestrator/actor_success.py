@@ -596,6 +596,8 @@ class ActorSuccessAdmissionService:
         queue_publications = 0
         eligible_count = 0
         for verdict_receipt in candidates:
+            if self._stop.is_set():
+                break
             verdict = verdict_receipt.payload
             assert isinstance(verdict, Verdict)
             sources = tuple(
@@ -667,12 +669,16 @@ class ActorSuccessAdmissionService:
 
             derived: list[tuple[_AdmissionIdentity, ShardInfo]] = []
             for source in sources:
+                if self._stop.is_set():
+                    break
                 info, was_created = self._derive_shard(source, verdict_receipt)
                 created += int(was_created)
                 identity = _admission_identity(source, info, verdict_receipt)
                 status = self._state_store.ensure_pending(identity)
                 if status == "pending":
                     derived.append((identity, info))
+            if self._stop.is_set():
+                break
             if not derived:
                 continue
 
@@ -712,6 +718,8 @@ class ActorSuccessAdmissionService:
                     replay=self.replay,
                 )
             for identity, info in derived:
+                if self._stop.is_set():
+                    break
                 if identity.admission_id in self._queued_admission_ids:
                     continue
                 batch = handoff.to_self_imitation_batch(
@@ -736,6 +744,8 @@ class ActorSuccessAdmissionService:
                         break
                     self._queued_admission_ids.add(identity.admission_id)
                     queue_publications += 1
+            if self._stop.is_set():
+                break
 
         pending, acknowledged = self._state_store.counts()
         return ActorSuccessScanResult(
