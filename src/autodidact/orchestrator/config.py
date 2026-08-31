@@ -422,6 +422,14 @@ def _acceptance(path: Path) -> AcceptanceThresholds:
                     "tripwires",
                 )
             ),
+            collapse_min_learner_updates=int(
+                _number(
+                    tripwires,
+                    "collapse_min_learner_updates",
+                    "tripwires",
+                    integer=True,
+                )
+            ),
         )
         m0_5 = M05Thresholds(
             soak_seconds=int(

@@ -958,6 +958,7 @@ def test_pure_tripwire_evaluation_covers_all_seven_rows_and_latches() -> None:
         discovery_reached=False,
         act_latency_p99_ms=thresholds.latency_p99_max_ms + 1.0,
         actor_entropy=thresholds.collapse_actor_entropy_floor / 2,
+        learner_updates=thresholds.collapse_min_learner_updates,
     )
 
     first = evaluate_tripwires(

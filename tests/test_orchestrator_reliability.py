@@ -532,6 +532,7 @@ def _tripwire_thresholds() -> TripwireThresholds:
         latency_p99_max_ms=35.0,
         latency_persistence_samples=3,
         collapse_actor_entropy_floor=3.0,
+        collapse_min_learner_updates=5000,
     )
 
 

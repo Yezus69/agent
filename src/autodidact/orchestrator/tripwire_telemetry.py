@@ -429,6 +429,7 @@ class RollingTripwireTelemetry:
                 discovery_reached=reached,
                 act_latency_p99_ms=latency,
                 actor_entropy=entropy,
+                learner_updates=self._latest_learner_updates(),
                 self_imitation_loss_increasing=imitation_increasing,
                 rl_return_flat=return_flat,
                 collapse_evidence_json=collapse_evidence_json,
@@ -917,6 +918,12 @@ class RollingTripwireTelemetry:
                 if sample.actor_entropy is not None
             ),
             None,
+        )
+
+    def _latest_learner_updates(self) -> int:
+        return next(
+            (sample.update_count for sample in reversed(self._learner)),
+            0,
         )
 
     @staticmethod

@@ -37,6 +37,7 @@ def _thresholds() -> TripwireThresholds:
         latency_p99_max_ms=35.0,
         latency_persistence_samples=3,
         collapse_actor_entropy_floor=3.0,
+        collapse_min_learner_updates=5000,
     )
 
 
@@ -48,6 +49,7 @@ def _multiple_breaches() -> TripwireInputs:
         },
         reward_channels={},
         actor_entropy=1.0,
+        learner_updates=5000,
     )
 
 
@@ -75,7 +77,8 @@ def test_collapse_alarm_persists_canonical_fixed_reference_evidence() -> None:
             judge_channels={},
             audit_goal_families={},
             reward_channels={},
-            actor_entropy=4.0,
+            actor_entropy=1.0,
+            learner_updates=5000,
             self_imitation_loss_increasing=True,
             rl_return_flat=True,
             collapse_evidence_json=evidence,
@@ -100,7 +103,8 @@ def test_pending_collapse_replay_preserves_exact_reference_evidence(
         judge_channels={},
         audit_goal_families={},
         reward_channels={},
-        actor_entropy=4.0,
+        actor_entropy=1.0,
+        learner_updates=5000,
         self_imitation_loss_increasing=True,
         rl_return_flat=True,
         collapse_evidence_json=evidence,
@@ -380,6 +384,7 @@ def test_pending_recovery_does_not_discard_the_current_safety_observation(
             audit_goal_families={},
             reward_channels={},
             actor_entropy=1.0,
+            learner_updates=5000,
         )
         recovered_and_fresh = controller.observe(collapse)
 

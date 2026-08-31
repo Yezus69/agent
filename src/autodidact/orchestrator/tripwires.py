@@ -124,6 +124,7 @@ class TripwireThresholds:
     latency_p99_max_ms: float
     latency_persistence_samples: int
     collapse_actor_entropy_floor: float
+    collapse_min_learner_updates: int
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -165,6 +166,12 @@ class TripwireThresholds:
             or self.latency_persistence_samples <= 0
         ):
             raise ValueError("latency_persistence_samples must be a positive integer")
+        if (
+            isinstance(self.collapse_min_learner_updates, bool)
+            or not isinstance(self.collapse_min_learner_updates, int)
+            or self.collapse_min_learner_updates <= 0
+        ):
+            raise ValueError("collapse_min_learner_updates must be a positive integer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +218,7 @@ class TripwireInputs:
     discovery_reached: bool = False
     act_latency_p99_ms: float | None = None
     actor_entropy: float | None = None
+    learner_updates: int = 0
     self_imitation_loss_increasing: bool = False
     rl_return_flat: bool = False
     collapse_evidence_json: str | None = None
@@ -259,6 +267,12 @@ class TripwireInputs:
         ):
             if type(getattr(self, name)) is not bool:
                 raise TypeError(f"{name} must be a bool")
+        if (
+            isinstance(self.learner_updates, bool)
+            or not isinstance(self.learner_updates, int)
+            or self.learner_updates < 0
+        ):
+            raise ValueError("learner_updates must be a nonnegative integer")
         if self.collapse_evidence_json is not None:
             if (
                 not isinstance(self.collapse_evidence_json, str)
@@ -459,6 +473,7 @@ def _configuration_sha256(
         "thresholds": {
             "audit_drift_max_disagreement": (thresholds.audit_drift_max_disagreement),
             "collapse_actor_entropy_floor": thresholds.collapse_actor_entropy_floor,
+            "collapse_min_learner_updates": thresholds.collapse_min_learner_updates,
             "discovery_stall_max_seconds": (thresholds.discovery_stall_max_seconds),
             "judge_drift_max_disagreement": (thresholds.judge_drift_max_disagreement),
             "latency_p99_max_ms": thresholds.latency_p99_max_ms,
@@ -646,10 +661,14 @@ def evaluate_tripwires(
         )
         candidates[_candidate_key(candidate.tripwire, candidate.subject)] = candidate
 
+    # Entropy below floor is the necessary collapse signal; the imitation/return
+    # trend pair is corroborating evidence only, and nothing may fire inside the
+    # cold-start grace where flat returns and rising imitation loss are inevitable.
     collapsed = (
-        inputs.actor_entropy is not None
+        inputs.learner_updates >= thresholds.collapse_min_learner_updates
+        and inputs.actor_entropy is not None
         and inputs.actor_entropy < thresholds.collapse_actor_entropy_floor
-    ) or (inputs.self_imitation_loss_increasing and inputs.rl_return_flat)
+    )
     if collapsed:
         candidate = _Candidate(
             Tripwire.COLLAPSE,
@@ -658,6 +677,8 @@ def evaluate_tripwires(
             (
                 f"actor collapse signal: entropy={inputs.actor_entropy!r}, "
                 f"floor={thresholds.collapse_actor_entropy_floor:.6f}, "
+                f"learner_updates={inputs.learner_updates} "
+                f"(grace {thresholds.collapse_min_learner_updates}), "
                 "self_imitation_loss_increasing="
                 f"{inputs.self_imitation_loss_increasing}, "
                 f"rl_return_flat={inputs.rl_return_flat}, "
