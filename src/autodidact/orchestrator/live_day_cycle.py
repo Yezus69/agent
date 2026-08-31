@@ -77,6 +77,8 @@ _TRAINING_SOURCES = frozenset({"actor", "hint_biased", "director_seed"})
 _ACTOR_SOURCES = frozenset({"actor", "hint_biased"})
 _FIRST_COURSE_PATTERN = re.compile(r"sm64\.first_course\.[0-9a-f]{24}\Z")
 _FIRST_COURSE_NAME = "First agent-reached playable course"
+_AGENT_AREA_PATTERN = re.compile(r"sm64\.agent_area\.[0-9a-f]{24}\Z")
+_AGENT_AREA_NAME = "Agent-reached playable area"
 _RM_SCHEMA_VERSION = "1"
 
 
@@ -819,20 +821,34 @@ class ReplayVerdictDurationProvider:
 
 
 class Sm64KnownCourseResolver:
-    """Resolve only place identities established by accepted runtime gates."""
+    """Conservatively partition exact places established by runtime gates."""
 
     def course_id_for(self, entry: EarnedState) -> str:
         if not isinstance(entry, EarnedState):
             raise TypeError("entry must be a FrontierArchive EarnedState")
         node = entry.place_node
-        if (
+        reference = entry.return_reference
+        recognized_name = (
             _FIRST_COURSE_PATTERN.fullmatch(node.node_id) is not None
             and node.name == _FIRST_COURSE_NAME
-            and isinstance(entry.return_reference, TierAAnchorReference)
+        ) or (
+            _AGENT_AREA_PATTERN.fullmatch(node.node_id) is not None
+            and node.name == _AGENT_AREA_NAME
+        )
+        if (
+            recognized_name
+            and isinstance(reference, TierAAnchorReference)
+            and reference.runtime_lineage.place_node == node.node_id
+            and reference.runtime_lineage.episode_meta.source in _TRAINING_SOURCES
         ):
-            return "sm64.first_course"
+            # The binary scene gate proves playable in-course control, not a
+            # stable SM64 course identity. Reset ancestry is also insufficient:
+            # an episode may exit or warp after restore. Until learned course
+            # evidence exists, each node is its own conservative partition;
+            # this can split a course but can never falsely merge two courses.
+            return node.node_id
         raise RuntimeDayCycleIntegrityError(
-            f"unknown SM64 place/course identity {node.node_id!r}"
+            f"unknown SM64 place/course identity {entry.place_node.node_id!r}"
         )
 
 

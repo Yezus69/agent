@@ -23,12 +23,17 @@ from autodidact.contracts import (
 from autodidact.culture.reward_registry import IntrinsicSource, RewardRegistry
 from autodidact.culture.scene_anchor import (
     AnchorRuntimeLineage,
+    EarnedAnchorOrigin,
     PowerOnAnchorOrigin,
 )
 from autodidact.culture.config import load_culture_model_spec
 from autodidact.culture.transport import CultureClient, HttpRequest, HttpResponse
 from autodidact.memory import EvidenceRef, Ledger, SeedSessionRecord
-from autodidact.orchestrator.day_cycle_jobs import RuntimeDayCycleIntegrityError
+from autodidact.orchestrator import day_cycle_jobs as production
+from autodidact.orchestrator.day_cycle_jobs import (
+    ProductionDayCycleJobs,
+    RuntimeDayCycleIntegrityError,
+)
 from autodidact.orchestrator.durable_day_cycle import DayCycleInvocation
 from autodidact.orchestrator.live_day_cycle import (
     DurableEvidenceAuditor,
@@ -511,7 +516,88 @@ def test_hourly_goal_embedding_and_known_course_mapping(
         finally:
             archive.deactivate_lineage(active, device=device)
         resolver = Sm64KnownCourseResolver()
-        assert resolver.course_id_for(entry) == "sm64.first_course"
+        assert resolver.course_id_for(entry) == node.node_id
+
+        area_meta = _meta(
+            "ep_agent_area",
+            origin=reference.anchor_id,
+        )
+        area_lineage = archive.begin_from_earned_state(
+            area_meta,
+            entry,
+            run_id="run-course",
+        )
+        area_node = node.model_copy(
+            update={
+                "node_id": f"sm64.agent_area.{'e' * 24}",
+                "name": "Agent-reached playable area",
+            }
+        )
+        area_reference = TierAAnchorReference(
+            anchor_id=f"anchor_{'2' * 64}",
+            manifest_ref=str((tmp_path / "area-anchor.json").resolve()),
+            manifest_sha256="3" * 64,
+            state_sha256="4" * 64,
+            runtime_lineage=AnchorRuntimeLineage(
+                run_id=area_lineage.run_id,
+                lineage_id=area_lineage.lineage_id,
+                place_node=area_node.node_id,
+                episode_meta=area_meta,
+                origin=EarnedAnchorOrigin(
+                    anchor_id=reference.anchor_id,
+                    manifest_sha256=reference.manifest_sha256,
+                    state_sha256=reference.state_sha256,
+                ),
+                observed_t_game_ms=2_000,
+            ),
+        )
+        area_device = object()
+        active_area = archive.activate_lineage(area_lineage, device=area_device)
+        try:
+            area_intent = archive.reserve_tier_a_capture(
+                active_area,
+                area_node,
+                device=area_device,
+                observed_at_ms=2_000,
+                intent_id="intent-agent-area",
+                manifest_ref=area_reference.manifest_ref,
+            )
+            area = archive.complete_tier_a_capture(area_intent, area_reference)
+        finally:
+            archive.deactivate_lineage(active_area, device=area_device)
+        assert resolver.course_id_for(area) == area_node.node_id
+        assert resolver.course_id_for(area) != resolver.course_id_for(entry)
+
+        ledger = Ledger(tmp_path / "place-ledger.sqlite")
+        jobs = ProductionDayCycleJobs(
+            root=tmp_path / "production-place-cycle",
+            ledger=ledger,
+            archive=archive,
+            goal_embeddings=None,
+            verdict_durations=None,
+            place_courses=resolver,
+        )
+        invocation = DayCycleInvocation(
+            cadence="hourly",
+            cycle_key="2026-08-30T12:00:00Z",
+            due_at_utc=datetime(2026, 8, 30, 12, tzinfo=timezone.utc),
+            callback="consolidate_place_graph",
+            attempt=1,
+        )
+        monkeypatch.setattr(
+            production,
+            "current_day_cycle_invocation",
+            lambda: invocation,
+        )
+        try:
+            jobs.consolidate_place_graph()
+            assert jobs.place_graph.course_of(node.node_id) == node.node_id
+            assert jobs.place_graph.course_of(area_node.node_id) == area_node.node_id
+            jobs.consolidate_place_graph()
+            assert len(ledger.records(kind="audit")) == 1
+        finally:
+            jobs.close()
+            ledger.close()
 
         unknown_node = node.model_copy(
             update={"node_id": "sm64.unknown", "name": "Unknown"}

@@ -140,6 +140,13 @@ class RuntimeSmokeProbe:
                         cancelled = False
                         self._state = "running"
                 if cancelled:
+                    # Background services can fail during a successful-looking
+                    # start() return and cancel the shared token. Ask the
+                    # concrete runtime for the originating failure before
+                    # reducing that evidence to a generic cancellation.
+                    health_check = getattr(runtime, "raise_if_failed", None)
+                    if callable(health_check):
+                        health_check()
                     raise LifecycleCancelled("smoke probe startup was cancelled")
             except BaseException:
                 self._cancellation.cancel()

@@ -126,6 +126,11 @@ class _Courses:
         return "sm64.course.1"
 
 
+class _ChangedCourses:
+    def course_id_for(self, _entry: object) -> str:
+        return "sm64.course.changed"
+
+
 class _Durations:
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -277,10 +282,60 @@ def test_hourly_jobs_incrementally_ingest_real_sources_and_restart(
     assert receipt.payload.evidence[0].sha256.endswith(
         Path(receipt.payload.evidence[0].uri).stem.removeprefix("sha256-")
     )
-
     reopened.close()
     ledger.close()
     archive.close()
+
+
+def test_place_projection_revalidates_prior_course_assignment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive = FrontierArchive(tmp_path / "frontier.sqlite")
+    entry, _goal_spec = _entry(archive)
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    root = tmp_path / "production-day-cycle"
+    first = ProductionDayCycleJobs(
+        root=root,
+        ledger=ledger,
+        archive=archive,
+        goal_embeddings=None,
+        verdict_durations=None,
+        place_courses=_Courses(),
+    )
+    first_invocation = _invocation(
+        "consolidate_place_graph",
+        "2026-08-30T12:00:00Z",
+    )
+    _select_invocation(monkeypatch, first_invocation)
+    first.consolidate_place_graph()
+    assert first.place_graph.course_of(entry.place_node.node_id) == "sm64.course.1"
+    first.close()
+
+    reopened = ProductionDayCycleJobs(
+        root=root,
+        ledger=ledger,
+        archive=archive,
+        goal_embeddings=None,
+        verdict_durations=None,
+        place_courses=_ChangedCourses(),
+    )
+    second_invocation = _invocation(
+        "consolidate_place_graph",
+        "2026-08-30T13:00:00Z",
+    )
+    _select_invocation(monkeypatch, second_invocation)
+    try:
+        with pytest.raises(
+            RuntimeDayCycleIntegrityError,
+            match="place-course projection changed",
+        ) as caught:
+            reopened.consolidate_place_graph()
+        assert caught.value.__cause__ is not None
+    finally:
+        reopened.close()
+        ledger.close()
+        archive.close()
 
 
 def test_skill_consolidation_excludes_unstable_and_undecided_histories(

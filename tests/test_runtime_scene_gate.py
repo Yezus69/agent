@@ -533,11 +533,7 @@ def _anchor_episode_replay(
         if final_audit_frame is None
         else np.asarray(final_audit_frame, dtype=np.uint8)
     )
-    selected_time = (
-        default_time
-        if final_t_game_ms is None
-        else final_t_game_ms
-    )
+    selected_time = default_time if final_t_game_ms is None else final_t_game_ms
     replay = ReplayStore(root / "replay", shard_steps=4)
     replay.write_shard(
         "anchored-episode-part-00000000",
@@ -625,12 +621,10 @@ def test_current_anchor_without_receipt_does_not_disarm_discovery_clock(
     tmp_path: Path,
 ) -> None:
     current = _first_course_entry("generation-current", "b")
-    service, _client, _anchors, _ledger, scheduler, _counter, _cancellation = (
-        _service(
-            tmp_path,
-            accepted=True,
-            archive_entries=(current,),
-        )
+    service, _client, _anchors, _ledger, scheduler, _counter, _cancellation = _service(
+        tmp_path,
+        accepted=True,
+        archive_entries=(current,),
     )
     service._run = lambda: None  # type: ignore[method-assign]
 
@@ -641,6 +635,33 @@ def test_current_anchor_without_receipt_does_not_disarm_discovery_clock(
     assert not service._has_first_course
     assert scheduler.milestones == []
     assert scheduler.discovery_stall.reached_at_utc is None
+
+
+def test_pending_discovery_capture_retains_first_course_node_identity(
+    tmp_path: Path,
+) -> None:
+    current = _first_course_entry("generation-current", "b")
+    service, client, anchors, _ledger, _scheduler, _counter, _cancellation = _service(
+        tmp_path,
+        accepted=True,
+        archive_entries=(current,),
+    )
+    observation = _observation()
+    result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
+    novel = np.zeros((384,), dtype=np.float32)
+    novel[0] = 1.0
+
+    published = service._publish_anchor(
+        _SeedDevice(observation=observation),
+        observation,
+        result,
+        novel,
+    )
+
+    assert published.first_course
+    place = anchors.captures[0][0]
+    assert place.node_id.startswith(_FIRST_COURSE_NODE_PREFIX)
+    assert place.name == _FIRST_COURSE_NAME
 
 
 def test_discovery_clock_rearms_when_reached_state_has_no_exact_authority(
@@ -669,8 +690,8 @@ def test_discovery_clock_rearms_when_reached_state_has_no_exact_authority(
 def test_discovery_clock_preserves_only_reach_with_intact_exact_evidence(
     tmp_path: Path,
 ) -> None:
-    service, _client, _anchors, ledger, scheduler, _counter, _cancellation = (
-        _service(tmp_path, accepted=True)
+    service, _client, _anchors, ledger, scheduler, _counter, _cancellation = _service(
+        tmp_path, accepted=True
     )
     service.consider_seed(  # type: ignore[arg-type]
         _SeedDevice(),
@@ -1053,7 +1074,10 @@ def test_checked_current_anchor_recovers_missing_discovery_verdict(
     assert recovered == 1
     assert anchors.calls == [entry]
     assert len(ledger.verdicts) == 1
-    assert ledger.verdicts[0].episode_id == reference.runtime_lineage.episode_meta.episode_id
+    assert (
+        ledger.verdicts[0].episode_id
+        == reference.runtime_lineage.episode_meta.episode_id
+    )
     raw_digest = hashlib.sha256(raw_frame).hexdigest()
     assert raw_digest != png_digest
     assert (tmp_path / f"{raw_digest}.rgb").read_bytes() == raw_frame
@@ -1082,12 +1106,14 @@ def test_checked_current_anchor_recovers_missing_discovery_verdict(
     )
 
 
-def test_recovery_promotes_replay_authorized_area_after_unsealed_first_anchor(
+@pytest.mark.parametrize("agent_area", [False, True])
+def test_recovery_promotes_replay_authorized_candidate_after_unsealed_first_anchor(
     tmp_path: Path,
+    agent_area: bool,
 ) -> None:
     root = tmp_path / "promotion"
     first = _recovery_entry(root, suffix="b")
-    area = _recovery_entry(root, suffix="c", agent_area=True)
+    area = _recovery_entry(root, suffix="c", agent_area=agent_area)
     client = _CultureClient(accepted=True)
     result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
     gate = SimpleNamespace(
@@ -1133,14 +1159,17 @@ def test_recovery_promotes_replay_authorized_area_after_unsealed_first_anchor(
     )
     ledger = Ledger(root / "ledger.sqlite")
     try:
-        assert _reconcile_current_generation_anchor_verdicts(
-            _MappedAnchors(),  # type: ignore[arg-type]
-            _Archive((first, area)),  # type: ignore[arg-type]
-            ledger,
-            replay,
-            run_generation_id="generation-current",
-            evidence_root=root,
-        ) == 1
+        assert (
+            _reconcile_current_generation_anchor_verdicts(
+                _MappedAnchors(),  # type: ignore[arg-type]
+                _Archive((first, area)),  # type: ignore[arg-type]
+                ledger,
+                replay,
+                run_generation_id="generation-current",
+                evidence_root=root,
+            )
+            == 1
+        )
         reaches = _discovery_reach_records(ledger, "generation-current")
         assert len(reaches) == 1
         assert reaches[0].payload.episode_id == (
@@ -1262,14 +1291,17 @@ def test_director_seed_anchor_requires_exact_session_and_replay_audit(
                 after_sequence=completion_receipt.sequence,
             )
 
-        assert _reconcile_current_generation_anchor_verdicts(
-            anchors,  # type: ignore[arg-type]
-            archive,  # type: ignore[arg-type]
-            ledger,
-            replay,
-            run_generation_id="generation-current",
-            evidence_root=tmp_path,
-        ) == 1
+        assert (
+            _reconcile_current_generation_anchor_verdicts(
+                anchors,  # type: ignore[arg-type]
+                archive,  # type: ignore[arg-type]
+                ledger,
+                replay,
+                run_generation_id="generation-current",
+                evidence_root=tmp_path,
+            )
+            == 1
+        )
         verdicts = ledger.records(kind="verdict")
         assert len(verdicts) == 1
         assert verdicts[0].payload.goal_id == _FIRST_COURSE_GOAL_ID
@@ -1466,13 +1498,12 @@ def test_invalid_existing_discovery_receipt_is_retracted_idempotently(
         # agent episode with its own generation-bound exact receipt can still
         # satisfy discovery without rewriting the failed history.
         fresh_episode = "episode-new-agent-reach"
-        fresh = verdicts[0].payload.model_copy(
-            update={"episode_id": fresh_episode}
-        )
+        fresh = verdicts[0].payload.model_copy(update={"episode_id": fresh_episode})
         (root / f"{frame_digest}.rgb").write_bytes(raw_frame)
-        fresh_event_id = _discovery_reach_event_prefix(
-            "generation-current"
-        ) + hashlib.sha256(fresh_episode.encode("utf-8")).hexdigest()
+        fresh_event_id = (
+            _discovery_reach_event_prefix("generation-current")
+            + hashlib.sha256(fresh_episode.encode("utf-8")).hexdigest()
+        )
         ledger.append_verdict(fresh, event_id=fresh_event_id)
         assert _has_discovery_reach_record(
             ledger,
@@ -1486,8 +1517,8 @@ def test_invalid_existing_discovery_receipt_is_retracted_idempotently(
 def test_discovery_history_never_reauthorizes_after_undecided(
     tmp_path: Path,
 ) -> None:
-    service, _client, _anchors, ledger, _scheduler, _counter, _cancellation = (
-        _service(tmp_path, accepted=True)
+    service, _client, _anchors, ledger, _scheduler, _counter, _cancellation = _service(
+        tmp_path, accepted=True
     )
     service.consider_seed(  # type: ignore[arg-type]
         _SeedDevice(),
@@ -1512,8 +1543,8 @@ def test_discovery_history_never_reauthorizes_after_undecided(
 def test_generic_scene_success_requires_all_achieved_history(
     tmp_path: Path,
 ) -> None:
-    service, _client, _anchors, fixture, _scheduler, _counter, _cancellation = (
-        _service(tmp_path, accepted=True)
+    service, _client, _anchors, fixture, _scheduler, _counter, _cancellation = _service(
+        tmp_path, accepted=True
     )
     service.consider_seed(  # type: ignore[arg-type]
         _SeedDevice(),
@@ -1573,9 +1604,10 @@ def test_discovery_receipt_id_cannot_hide_mismatched_episode(
         )
         achieved = source.records(kind="verdict")[0].payload
         episode_id = entry.return_reference.runtime_lineage.episode_meta.episode_id
-        expected_event_id = _discovery_reach_event_prefix(
-            "generation-current"
-        ) + hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+        expected_event_id = (
+            _discovery_reach_event_prefix("generation-current")
+            + hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+        )
         target.append_verdict(
             achieved.model_copy(update={"episode_id": "episode-mismatched"}),
             event_id=expected_event_id,
@@ -1997,8 +2029,8 @@ def test_actor_publication_error_after_positive_quorum_remains_terminal(
         _owner=object(),
     )
     actors = _SingleSceneActors(lease)
-    service, _client, anchors, ledger, _scheduler, _counter, cancellation = (
-        _service(tmp_path, accepted=True, actors=actors)
+    service, _client, anchors, ledger, _scheduler, _counter, cancellation = _service(
+        tmp_path, accepted=True, actors=actors
     )
     actors.bind_stop(service._stop.set)
 

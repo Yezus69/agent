@@ -33,6 +33,7 @@ from autodidact.memory import (
     Ledger,
     LedgerRecord,
     PlaceGraph,
+    PlaceGraphConflictError,
     SkillLibrary,
 )
 from autodidact.memory._sqlite import SQLiteStore
@@ -48,7 +49,7 @@ from .durable_day_cycle import DayCycleInvocation, current_day_cycle_invocation
 from .runtime_evidence import atomic_write_bytes
 
 
-_SCHEMA_VERSION = "1"
+_SCHEMA_VERSION = "2"
 _AUDITOR_ID = "autodidact.production_day_cycle.v1"
 _JOB_NAMES = frozenset(
     {
@@ -708,9 +709,12 @@ class ProductionDayCycleJobs:
         self.archive = archive
         self.skill_library = SkillLibrary(selected_root / "skills.sqlite")
         try:
-            self.place_graph = PlaceGraph(selected_root / "places.sqlite")
+            # v2 uses conservative singleton partitions for scene-gated SM64
+            # nodes. Keep the v1 files as immutable migration evidence and
+            # reconstruct this projection from the verified source archive.
+            self.place_graph = PlaceGraph(selected_root / "places-v2.sqlite")
             try:
-                self._state = _JobState(selected_root / "job_state.sqlite")
+                self._state = _JobState(selected_root / "job_state-v2.sqlite")
             except BaseException:
                 self.place_graph.close()
                 raise
@@ -1014,17 +1018,28 @@ class ProductionDayCycleJobs:
         for entry in entries:
             digest = _sha256(_canonical_bytes(_entry_payload(entry)))
             current_digests[entry.entry_id] = digest
+            course_id = _opaque(resolver.course_id_for(entry), "course_id")
             prior_digest = previous.get(entry.entry_id)
             if prior_digest is not None:
                 if prior_digest != digest:
                     raise RuntimeDayCycleIntegrityError(
                         f"frontier entry {entry.entry_id!r} changed after ingest"
                     )
+                try:
+                    self.place_graph.add_node(entry.place_node, course_id=course_id)
+                except PlaceGraphConflictError as error:
+                    raise RuntimeDayCycleIntegrityError(
+                        f"place-course projection changed for {entry.entry_id!r}"
+                    ) from error
                 continue
-            course_id = _opaque(resolver.course_id_for(entry), "course_id")
             if self.place_graph.get_node(entry.place_node.node_id) is None:
                 new_nodes += 1
-            self.place_graph.add_node(entry.place_node, course_id=course_id)
+            try:
+                self.place_graph.add_node(entry.place_node, course_id=course_id)
+            except PlaceGraphConflictError as error:
+                raise RuntimeDayCycleIntegrityError(
+                    f"place-course projection conflicts for {entry.entry_id!r}"
+                ) from error
             new_digests[entry.entry_id] = digest
         missing = set(previous) - set(current_digests)
         if missing:

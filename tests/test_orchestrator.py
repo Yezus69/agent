@@ -323,6 +323,7 @@ def test_runtime_config_reserves_director_and_s1_culture_capacity(
     with pytest.raises(RuntimeConfigurationError, match="leave at least one"):
         load_runtime_config(director_starved)
 
+
 def _write_runtime_document(
     tmp_path: Path,
     mutate: Callable[[dict[str, Any]], None],
@@ -1027,9 +1028,7 @@ def test_day_cycle_bindings_fail_closed_then_bind_exactly_once(
         with pytest.raises(RuntimeIntegrationError, match="already bound"):
             deferred.bind(_day_jobs(events), director)
 
-        retry = first_due + timedelta(
-            seconds=config.day_cycle.retry_interval_seconds
-        )
+        retry = first_due + timedelta(seconds=config.day_cycle.retry_interval_seconds)
         result = scheduler.tick(retry)
         assert result.hourly_attempted
         assert events[:2] == [
@@ -1090,15 +1089,11 @@ def test_scheduler_store_stays_open_until_retained_consumer_is_reaped() -> None:
     try:
         for _attempt in range(2):
             errors = runtime._stop_owned()
-            assert tuple(name for name, _error in errors) == (
-                "durable_day_cycle",
-            )
+            assert tuple(name for name, _error in errors) == ("durable_day_cycle",)
         assert runtime._close_day_cycle_generation(clean=False) == ()
         assert not scheduler.finished
         assert not scheduler.closed
-        assert tuple(item.name for item in runtime._cleanup) == (
-            "durable_day_cycle",
-        )
+        assert tuple(item.name for item in runtime._cleanup) == ("durable_day_cycle",)
 
         release.set()
         assert runtime._stop_owned() == ()
@@ -1239,6 +1234,26 @@ def test_startup_failure_latch_survives_retained_cleanup_retry() -> None:
     assert scheduler.finish_attempts == 0
     assert scheduler.close_attempts == 1
     assert runtime._day_cycle_scheduler is None
+
+
+def test_startup_surfaces_failure_bus_error_before_returning_running() -> None:
+    runtime = IntegratedRuntime(
+        _runtime(),
+        CancellationToken(),
+        RuntimeCounters(),
+    )
+
+    def fail_in_background_during_startup() -> None:
+        runtime._failure_bus.fail(RuntimeError("day-cycle startup failed"))
+
+    runtime._start_graph = fail_in_background_during_startup  # type: ignore[method-assign]
+    with pytest.raises(
+        RuntimeIntegrationError, match="day-cycle startup failed"
+    ) as caught:
+        runtime.start()
+    assert isinstance(caught.value.__cause__, RuntimeError)
+    assert runtime._state == "failed"
+    assert runtime.cancellation.cancelled
 
 
 def test_runtime_shutdown_error_preserves_nested_cleanup_evidence() -> None:

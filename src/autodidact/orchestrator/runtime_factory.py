@@ -254,8 +254,7 @@ class RuntimeShutdownError(RuntimeIntegrationError):
         super().__init__(
             "runtime cleanup failed for: "
             + "; ".join(
-                f"{name} ({type(error).__name__}: {error})"
-                for name, error in errors
+                f"{name} ({type(error).__name__}: {error})" for name, error in errors
             )
         )
 
@@ -299,8 +298,7 @@ def _await_first_director_publication(
                 else f"; latest Director error: {snapshot.last_error}"
             )
             raise RuntimeIntegrationError(
-                "Director startup grace expired without a real publication"
-                + detail
+                "Director startup grace expired without a real publication" + detail
             )
         if wait(min(0.05, remaining)):
             raise RuntimeIntegrationError(
@@ -356,8 +354,7 @@ def _terminal_day_cycle_error(error: BaseException) -> bool:
         return True
     if isinstance(error, DayCycleError):
         return any(
-            _terminal_day_cycle_error(failure)
-            for _name, failure in error.failures
+            _terminal_day_cycle_error(failure) for _name, failure in error.failures
         )
     return type(error).__name__.endswith("IntegrityError")
 
@@ -448,9 +445,9 @@ def _discovery_reach_records(
 
     prefix = _discovery_reach_event_prefix(run_generation_id)
     if episode_id is not None:
-        expected_event_id = prefix + hashlib.sha256(
-            episode_id.encode("utf-8")
-        ).hexdigest()
+        expected_event_id = (
+            prefix + hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+        )
         return tuple(
             record
             for record in ledger.records(kind="verdict")
@@ -461,9 +458,9 @@ def _discovery_reach_records(
         verdict = record.payload
         if not isinstance(verdict, Verdict):
             continue
-        expected_event_id = prefix + hashlib.sha256(
-            verdict.episode_id.encode("utf-8")
-        ).hexdigest()
+        expected_event_id = (
+            prefix + hashlib.sha256(verdict.episode_id.encode("utf-8")).hexdigest()
+        )
         if record.event_id == expected_event_id:
             selected.append(record)
     return tuple(selected)
@@ -695,9 +692,12 @@ def _has_generic_scene_success_record(
             )
         ):
             continue
-        stable_id = "verdict:" + hashlib.sha256(
-            _canonical_bytes(verdict.model_dump(mode="json"))
-        ).hexdigest()
+        stable_id = (
+            "verdict:"
+            + hashlib.sha256(
+                _canonical_bytes(verdict.model_dump(mode="json"))
+            ).hexdigest()
+        )
         if record.event_id == stable_id and _is_stable_achieved_verdict_history(
             records,
             verdict,
@@ -715,9 +715,9 @@ def _load_checked_anchor_scene_frame(loaded: LoadedSceneAnchor) -> np.ndarray:
         )
     manifest = loaded.manifest
     try:
-        declared_scene = (
-            loaded.manifest_path.parent / manifest.scene_image
-        ).resolve(strict=True)
+        declared_scene = (loaded.manifest_path.parent / manifest.scene_image).resolve(
+            strict=True
+        )
         loaded_scene = loaded.scene_image_path.resolve(strict=True)
         encoded = loaded_scene.read_bytes()
     except (OSError, RuntimeError, ValueError) as error:
@@ -745,8 +745,7 @@ def _load_checked_anchor_scene_frame(loaded: LoadedSceneAnchor) -> np.ndarray:
                 or image.size != (640, 360)
             ):
                 raise RuntimeIntegrationError(
-                    "checked scene anchor cannot reproduce canonical raw-RGB "
-                    "evidence"
+                    "checked scene anchor cannot reproduce canonical raw-RGB evidence"
                 )
             image.load()
             frame = np.ascontiguousarray(
@@ -838,20 +837,17 @@ def _complete_terminal_replay_proof(
         game_times.dtype != np.dtype(np.int64)
         or game_times.shape != (final_source.step_count,)
         or audit_frames.dtype != np.dtype(np.uint8)
-        or audit_frames.shape
-        != (final_source.step_count, *expected_audit_frame.shape)
+        or audit_frames.shape != (final_source.step_count, *expected_audit_frame.shape)
     ):
         raise RuntimeIntegrationError(
             "anchor replay audit/time arrays have invalid dtype or shape"
         )
-    if (
-        int(game_times[-1]) != expected_t_game_ms
-        or not np.array_equal(audit_frames[-1], expected_audit_frame)
+    if int(game_times[-1]) != expected_t_game_ms or not np.array_equal(
+        audit_frames[-1], expected_audit_frame
     ):
         return None
     source_identity = tuple(
-        (info.shard_id, info.generation_id, info.manifest_sha256)
-        for info in sources
+        (info.shard_id, info.generation_id, info.manifest_sha256) for info in sources
     )
     current = tuple(
         sorted(
@@ -868,8 +864,7 @@ def _complete_terminal_replay_proof(
         )
     )
     current_identity = tuple(
-        (info.shard_id, info.generation_id, info.manifest_sha256)
-        for info in current
+        (info.shard_id, info.generation_id, info.manifest_sha256) for info in current
     )
     if current_identity != source_identity:
         return None
@@ -984,8 +979,8 @@ def _append_seed_scene_replay_audit(
 ) -> LedgerRecord:
     """Commit the durable completed-replay boundary before a seed scene verdict."""
 
-    payload, expected_path, expected_digest, audit = (
-        _expected_seed_scene_replay_audit(proof, evidence_root)
+    payload, expected_path, expected_digest, audit = _expected_seed_scene_replay_audit(
+        proof, evidence_root
     )
     path, digest = _write_new_content_addressed(
         evidence_root,
@@ -1028,8 +1023,8 @@ def _has_seed_scene_replay_audit(
         or not isinstance(record.payload, AuditRecord)
     ):
         return False
-    payload, path, _expected_digest, expected_audit = (
-        _expected_seed_scene_replay_audit(proof, evidence_root)
+    payload, path, _expected_digest, expected_audit = _expected_seed_scene_replay_audit(
+        proof, evidence_root
     )
     if record.payload != expected_audit:
         return False
@@ -1099,9 +1094,7 @@ def _has_complete_anchor_episode_replay(
     except FileNotFoundError:
         return False
     except OSError as error:
-        raise RuntimeIntegrationError(
-            "anchor trigger frame cannot be read"
-        ) from error
+        raise RuntimeIntegrationError("anchor trigger frame cannot be read") from error
     if (
         len(frame_payload) != 360 * 640 * 3
         or hashlib.sha256(frame_payload).hexdigest() != frame_digest
@@ -1273,11 +1266,6 @@ def _reconcile_current_generation_anchor_verdicts(
         if _is_agent_scene_anchor(entry)
         and _is_anchor_from_run_generation(entry, run_generation_id)
     )
-    first_courses = tuple(entry for entry in candidates if _is_first_course_anchor(entry))
-    if len(first_courses) > 1:
-        raise RuntimeIntegrationError(
-            "current run generation has ambiguous first-course anchors"
-        )
     recovered = 0
     for entry in candidates:
         reference = entry.return_reference
@@ -1324,9 +1312,10 @@ def _reconcile_current_generation_anchor_verdicts(
                 raise RuntimeIntegrationError(
                     "discovery reach receipt identity contains a non-verdict payload"
                 )
-            expected_event_id = _discovery_reach_event_prefix(
-                run_generation_id
-            ) + hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+            expected_event_id = (
+                _discovery_reach_event_prefix(run_generation_id)
+                + hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+            )
             receipt_identity_valid = (
                 receipt.event_id == expected_event_id
                 and verdict.episode_id == episode_id
@@ -1356,12 +1345,8 @@ def _reconcile_current_generation_anchor_verdicts(
                     and candidate.payload.episode_id == verdict.episode_id
                     and candidate.payload.goal_id == verdict.goal_id
                 )
-                already_quarantined = (
-                    bool(history)
-                    and any(
-                        item.result != "achieved" or item.flips != 0
-                        for item in history
-                    )
+                already_quarantined = bool(history) and any(
+                    item.result != "achieved" or item.flips != 0 for item in history
                 )
                 if already_quarantined:
                     # If this startup independently proves the original reach
@@ -1706,12 +1691,8 @@ class _DeferredDayCycleBindings:
         self._bound_jobs: DayCycleJobs | None = None
         self._bound_director: object | None = None
         self.jobs = DayCycleJobs(
-            consolidate_skill_stats=lambda: self._run_job(
-                "consolidate_skill_stats"
-            ),
-            consolidate_place_graph=lambda: self._run_job(
-                "consolidate_place_graph"
-            ),
+            consolidate_skill_stats=lambda: self._run_job("consolidate_skill_stats"),
+            consolidate_place_graph=lambda: self._run_job("consolidate_place_graph"),
             run_auditor=lambda: self._run_job("run_auditor"),
             refresh_rm_labels=lambda: self._run_job("refresh_rm_labels"),
             update_curriculum=lambda: self._run_job("update_curriculum"),
@@ -2800,8 +2781,7 @@ class _ActorCollection:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
                 raise TimeoutError(
-                    "successful actor replay did not become durable before its "
-                    "verdict"
+                    "successful actor replay did not become durable before its verdict"
                 )
             if self.collector.wait_episode(
                 replay_receipt,
@@ -3440,7 +3420,10 @@ class _SeedSessionObserver:
     ) -> None:
         if not callable(callback):
             raise TypeError("seed scene completion observer must be callable")
-        if self._scene_completion is not None and self._scene_completion is not callback:
+        if (
+            self._scene_completion is not None
+            and self._scene_completion is not callback
+        ):
             raise RuntimeIntegrationError(
                 "seed scene completion observer is already installed"
             )
@@ -3791,9 +3774,7 @@ class _SeedCoordinator:
             verdict = active_outcome.verdict
             verdict_receipt = active_outcome.verdict_receipt
             durable_clip_times = frozenset(clip.t_game_ms)
-            if any(
-                item.t_ms not in durable_clip_times for item in verdict.evidence
-            ):
+            if any(item.t_ms not in durable_clip_times for item in verdict.evidence):
                 raise RuntimeIntegrationError(
                     "active S3 verdict cites a frame outside durable seed replay"
                 )
@@ -4041,9 +4022,7 @@ class _SceneGateService:
         self._seed_probe_lock = RLock()
         self._last_seed_probe: dict[int, float] = {}
         existing_areas = tuple(
-            entry
-            for entry in self._archive.entries()
-            if _is_agent_scene_anchor(entry)
+            entry for entry in self._archive.entries() if _is_agent_scene_anchor(entry)
         )
         self._area_embeddings = [
             np.asarray(entry.place_node.embedding, dtype=np.float32).copy()
@@ -4079,10 +4058,7 @@ class _SceneGateService:
         self._thread.start()
 
     def _run(self) -> None:
-        while (
-            not self._stop.is_set()
-            and not self._cancellation.cancelled
-        ):
+        while not self._stop.is_set() and not self._cancellation.cancelled:
             candidates = self._actors.scene_candidates()
             candidate = None
             if candidates:
@@ -4184,8 +4160,7 @@ class _SceneGateService:
             embedding = self._place_embedding(observation)
             novel = self._is_novel_area(embedding)
             known_first_course = (
-                not self._has_first_course
-                and self._matches_first_course(embedding)
+                not self._has_first_course and self._matches_first_course(embedding)
             )
             if not novel and not known_first_course:
                 return
@@ -4412,12 +4387,16 @@ class _SceneGateService:
         # archive anchors plus captures completed in this lifetime.
         if not self._is_novel_area(embedding):
             raise RuntimeIntegrationError("scene candidate is no longer novel")
-        mint_first_anchor = not self._has_first_course_anchor
         first_course = not self._has_first_course
+        # The node identity is the crash-stable record of this capture's role.
+        # A previous first-course artifact without valid reach authority must
+        # not force a later, still-pending discovery capture into the generic
+        # agent-area namespace. More than one candidate may exist after a
+        # crash; startup promotes the earliest replay-authorized one and treats
+        # later candidates as generic successes.
+        mint_first_anchor = first_course
         node_prefix = (
-            _FIRST_COURSE_NODE_PREFIX
-            if mint_first_anchor
-            else _AGENT_AREA_NODE_PREFIX
+            _FIRST_COURSE_NODE_PREFIX if mint_first_anchor else _AGENT_AREA_NODE_PREFIX
         )
         place = PlaceNode(
             node_id=f"{node_prefix}{frame_digest[:24]}",
@@ -4660,6 +4639,7 @@ class IntegratedRuntime:
             self._state = "starting"
         try:
             self._start_graph()
+            self._failure_bus.raise_if_failed()
         except BaseException as startup_error:
             self._latch_operational_failure(startup_error)
             self.cancellation.cancel()
@@ -5102,9 +5082,7 @@ class IntegratedRuntime:
         hints = S2HintBiasService(
             culture_client,
             environment_goals,
-            max_concurrent_decisions=(
-                self.config.culture.s2_max_concurrent_decisions
-            ),
+            max_concurrent_decisions=(self.config.culture.s2_max_concurrent_decisions),
         )
         self._hints = hints
         self._own("s2_hint_bias", lambda: hints.stop(timeout_seconds=60.0))
@@ -5376,46 +5354,6 @@ class IntegratedRuntime:
             elif decision.action is TripwireAction.NOTIFY_DISCOVERY_STALL:
                 discovery_diagnostic(decision)
 
-        tripwire_lifetime = DurableTripwireLifetime(
-            self.config.paths.runtime_root / "tripwire-lifetimes.sqlite",
-            proposed_incident_namespace=f"{session_id}:tripwires:v1",
-        )
-        tripwire_store: SQLiteTripwireStateStore | None = None
-        try:
-            tripwire_store = SQLiteTripwireStateStore(
-                tripwire_lifetime.state_store_path
-            )
-            controller = TripwireController(
-                state=TripwireState(
-                    active_keys=frozenset(),
-                    occurrences=(),
-                    latency_breaches=0,
-                    speed_x=self.config.device.initial_speed_x,
-                ),
-                thresholds=self.config.acceptance.tripwires,
-                speed_policy=self.config.speed_policy,
-                incident_namespace=tripwire_lifetime.incident_namespace,
-                state_store=tripwire_store,
-                ledger=ledger,
-                action_sink=tripwire_action,
-            )
-        except BaseException:
-            if tripwire_store is not None:
-                tripwire_store.close()
-            tripwire_lifetime.close()
-            raise
-        tripwires = _TripwireService(
-            controller=controller,
-            state_store=tripwire_store,
-            lifetime=tripwire_lifetime,
-            telemetry=telemetry,
-            cancellation=self.cancellation,
-            failure_bus=self._failure_bus,
-            ledger_counter=ledger_counter,
-        )
-        self._own("tripwires", tripwires.stop)
-        tripwires.start()
-
         scene_gate = _SceneGateService(
             client=culture_client,
             actors=actors,
@@ -5455,6 +5393,52 @@ class IntegratedRuntime:
 
         self._own("runtime_observability", observability.stop)
         observability.start()
+
+        # Protective actions may synchronously stop the Director, change every
+        # actor/S1 speed boundary, halt P-LEARN, or inspect live S1 health.
+        # Constructing a controller can replay a pending durable transition,
+        # so even construction belongs after every action target is running.
+        tripwire_lifetime = DurableTripwireLifetime(
+            self.config.paths.runtime_root / "tripwire-lifetimes.sqlite",
+            proposed_incident_namespace=f"{session_id}:tripwires:v1",
+        )
+        tripwire_store: SQLiteTripwireStateStore | None = None
+        try:
+            tripwire_store = SQLiteTripwireStateStore(
+                tripwire_lifetime.state_store_path
+            )
+            controller = TripwireController(
+                state=TripwireState(
+                    active_keys=frozenset(),
+                    occurrences=(),
+                    latency_breaches=0,
+                    speed_x=self.config.device.initial_speed_x,
+                ),
+                thresholds=self.config.acceptance.tripwires,
+                speed_policy=self.config.speed_policy,
+                incident_namespace=tripwire_lifetime.incident_namespace,
+                state_store=tripwire_store,
+                ledger=ledger,
+                action_sink=tripwire_action,
+            )
+        except BaseException:
+            if tripwire_store is not None:
+                tripwire_store.close()
+            tripwire_lifetime.close()
+            raise
+        tripwires = _TripwireService(
+            controller=controller,
+            state_store=tripwire_store,
+            lifetime=tripwire_lifetime,
+            telemetry=telemetry,
+            cancellation=self.cancellation,
+            failure_bus=self._failure_bus,
+            ledger_counter=ledger_counter,
+        )
+        # Own it last so reverse-order teardown stops protection before its
+        # action targets.
+        self._own("tripwires", tripwires.stop)
+        tripwires.start()
 
     def wait(self) -> None:
         with self._state_lock:

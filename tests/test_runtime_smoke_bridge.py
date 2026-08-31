@@ -214,6 +214,40 @@ def test_runtime_smoke_probe_cleans_up_a_partial_start(tmp_path: Path) -> None:
     assert events == ["start", "stop"]
 
 
+def test_runtime_smoke_probe_surfaces_background_startup_failure_before_cancel(
+    tmp_path: Path,
+) -> None:
+    config = _certified_runtime_config(tmp_path)
+    events: list[str] = []
+
+    class Runtime:
+        def __init__(self, cancellation: CancellationToken) -> None:
+            self._cancellation = cancellation
+
+        def start(self) -> None:
+            events.append("start")
+            self._cancellation.cancel()
+
+        def wait(self) -> None:
+            raise AssertionError("smoke probes do not call wait")
+
+        def raise_if_failed(self) -> None:
+            events.append("health")
+            raise RuntimeError("exact background startup failure")
+
+        def stop(self) -> None:
+            events.append("stop")
+
+    probe = RuntimeSmokeProbe(
+        config,
+        lambda _config, cancellation, _counters: Runtime(cancellation),
+    )
+    with pytest.raises(RuntimeError, match="exact background startup failure"):
+        probe.start()
+    probe.stop()
+    assert events == ["start", "health", "stop"]
+
+
 def test_stop_during_blocking_start_cancels_without_runtime_resurrection(
     tmp_path: Path,
 ) -> None:
