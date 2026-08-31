@@ -889,9 +889,11 @@ class PLearnService:
             scopes=context.novelty_scopes,
             valid_mask=batch.loss_mask,
         )
-        registered_targets: Mapping[str, RegisteredReward] = {
-            self.intrinsic.channel: intrinsic_result.registered
-        }
+        registered_targets: Mapping[str, RegisteredReward] = (
+            {}
+            if intrinsic_result.registered is None
+            else {self.intrinsic.channel: intrinsic_result.registered}
+        )
         world_step = self.world_model_trainer.step(batch, registered_targets)
         submission = self._claim_self_imitation()
         try:
@@ -939,7 +941,10 @@ class PLearnService:
                 last_update_seconds=elapsed,
                 last_publication_update=previous_metrics.last_publication_update,
             )
-            if self.intrinsic_evidence_callback is not None:
+            if (
+                self.intrinsic_evidence_callback is not None
+                and intrinsic_result.registered is not None
+            ):
                 self.intrinsic_evidence_callback(
                     PLearnIntrinsicEvidence(
                         reward=intrinsic_result.registered,

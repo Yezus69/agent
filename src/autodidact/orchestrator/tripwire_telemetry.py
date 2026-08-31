@@ -90,6 +90,7 @@ class TripwireTelemetryPolicy:
     max_pending_verdict_attempts: int = 4096
     max_goal_records: int = 4096
     reward_min_baseline_samples: int = 8
+    reward_min_baseline_span_seconds: float = 3600.0
     collapse_window_samples: int = 8
     collapse_min_samples: int = 6
     self_imitation_rise_relative: float = 0.01
@@ -98,7 +99,11 @@ class TripwireTelemetryPolicy:
     rl_return_flat_absolute: float = 1e-6
 
     def __post_init__(self) -> None:
-        for name in ("comparison_window_seconds", "reward_window_seconds"):
+        for name in (
+            "comparison_window_seconds",
+            "reward_window_seconds",
+            "reward_min_baseline_span_seconds",
+        ):
             object.__setattr__(
                 self,
                 name,
@@ -782,6 +787,12 @@ class RollingTripwireTelemetry:
             return MappingProxyType({})
         baseline = tuple(item.value for item in self._reward)[:-1]
         if len(baseline) < minimum:
+            return MappingProxyType({})
+        # A spike verdict compares against "the median"; a median spanning
+        # minutes of cold-start calibration is not one. The first soak's
+        # intrinsic suspension at minute 16 is the incident this gate ends.
+        span = (self._reward[-1].at - self._reward[0].at).total_seconds()
+        if span < self.policy.reward_min_baseline_span_seconds:
             return MappingProxyType({})
         current = self._reward[-1].value
         return MappingProxyType(

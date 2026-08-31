@@ -81,7 +81,7 @@ class NoveltyBudgetSnapshot:
 
 @dataclass(frozen=True, slots=True)
 class IntrinsicTrainingResult:
-    registered: RegisteredReward
+    registered: RegisteredReward | None
     ensemble_loss: float
     raw_disagreement_mean: float
     issued_mean: float
@@ -213,6 +213,7 @@ class LearnableDisagreementIntrinsic(nn.Module):
         self.decay = registration.decay
         self.device = selected_device
         self._issuer = registry.issuer(registration)
+        self._registry = registry
         self.heads = nn.ModuleList(
             _PredictionHead(
                 self.act_embedding_dim,
@@ -329,7 +330,13 @@ class LearnableDisagreementIntrinsic(nn.Module):
             self.optimizer.zero_grad(set_to_none=True)
             raise FloatingPointError("intrinsic ensemble produced nonfinite gradients")
         self.optimizer.step()
-        registered = self._issuer.issue(budgeted.detach(), step=step)
+        # A tripwire-suspended channel pays nothing but the epistemic ensemble
+        # keeps learning; the world model excludes the suspended head, so no
+        # credit is expected and none may be issued (issuing would fail closed).
+        suspended = self._registry.is_suspended(self.channel)
+        registered = (
+            None if suspended else self._issuer.issue(budgeted.detach(), step=step)
+        )
         valid_values = mask.to(dtype=budgeted.dtype)
         denominator = valid_values.sum().clamp_min(1.0)
         return IntrinsicTrainingResult(
@@ -338,7 +345,13 @@ class LearnableDisagreementIntrinsic(nn.Module):
             raw_disagreement_mean=float(
                 (disagreement * valid_values).sum().div(denominator).item()
             ),
-            issued_mean=float((budgeted * valid_values).sum().div(denominator).item()),
+            issued_mean=(
+                0.0
+                if suspended
+                else float(
+                    (budgeted * valid_values).sum().div(denominator).item()
+                )
+            ),
             gradient_norm=float(torch.as_tensor(norm).detach().item()),
         )
 

@@ -203,6 +203,7 @@ def test_learner_window_derives_reward_spike_and_collapse_without_defaults(
     policy = TripwireTelemetryPolicy(
         max_history_samples=5,
         reward_min_baseline_samples=2,
+        reward_min_baseline_span_seconds=1.0,
         collapse_window_samples=4,
         collapse_min_samples=4,
     )
