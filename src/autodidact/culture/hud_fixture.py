@@ -1618,6 +1618,10 @@ def _default_boot_replayer(client: FixtureCultureClient) -> FixtureBootReplayer:
     return BootRecordReplayer(
         load_boot_record(DEFAULT_BOOT_RECORD),
         Sm64BootTerminalVerifier(client),
+        # The checked-in trajectory was certified with the native device at
+        # 4x.  Fixture collection may run gameplay at 1x, but its boot still
+        # needs to satisfy the certification's independent 60-second bound.
+        pacing_speed_x=4.0,
     )
 
 

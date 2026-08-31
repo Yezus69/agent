@@ -9,6 +9,7 @@ injected by the caller and sees only the canonical final Observation.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 import hashlib
 from io import BytesIO
@@ -575,15 +576,26 @@ class BootRecordReplayer:
         terminal_verifier: TerminalVerifier,
         *,
         clock: Callable[[], float] = time.monotonic,
+        pacing_speed_x: float | None = None,
     ) -> None:
         if type(record) is not LoadedBootRecord:
             raise TypeError("record must be returned by load_boot_record")
         if not callable(clock):
             raise TypeError("clock must be callable")
+        if pacing_speed_x is not None and (
+            isinstance(pacing_speed_x, bool)
+            or not isinstance(pacing_speed_x, (int, float))
+            or not math.isfinite(float(pacing_speed_x))
+            or float(pacing_speed_x) <= 0.0
+        ):
+            raise ValueError("pacing_speed_x must be finite and positive")
         self._loaded_record = record
         self._terminal_verifier = terminal_verifier
         self._verifier_identity = terminal_verifier_identity(terminal_verifier)
         self._clock = clock
+        self._pacing_speed_x = (
+            None if pacing_speed_x is None else float(pacing_speed_x)
+        )
 
     @property
     def record(self) -> BootRecord:
@@ -669,6 +681,29 @@ class BootRecordReplayer:
         if token.cancelled:
             raise BootReplayCancelled("boot replay was cancelled before reset")
 
+        pacing_speed_x = self._pacing_speed_x
+        if pacing_speed_x is None:
+            return self._replay_io(record, evidence, device, token)
+        pacing = getattr(device, "certified_boot_pacing", None)
+        if not callable(pacing):
+            raise BootCapabilityVerificationError(
+                "paced boot device must provide certified_boot_pacing(speed_x)"
+            )
+        boundary = pacing(pacing_speed_x)
+        if not isinstance(boundary, AbstractContextManager):
+            raise BootCapabilityVerificationError(
+                "certified_boot_pacing must return a context manager"
+            )
+        with boundary:
+            return self._replay_io(record, evidence, device, token)
+
+    def _replay_io(
+        self,
+        record: BootRecord,
+        evidence: LoadedBootTerminalEvidence,
+        device: BootDevice,
+        token: CancellationToken,
+    ) -> BootReplayResult:
         device.reset(ResetTier.A, None)
         initial = device.read()
         if type(initial) is not Observation:

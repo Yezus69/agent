@@ -536,6 +536,13 @@ def test_speed_control_paces_game_time_without_changing_action_chunk(
         device.set_speed(2.0)
         device.write(_neutral(chunk_len=30))
         assert clock.now == pytest.approx(0.75)
+        with device.certified_boot_pacing(4.0):
+            assert device.speed_x == 2.0
+            device.write(_neutral(chunk_len=30))
+            assert clock.now == pytest.approx(1.0)
+        assert device.speed_x == 2.0
+        device.write(_neutral(chunk_len=30))
+        assert clock.now == pytest.approx(1.5)
     finally:
         device.close()
 

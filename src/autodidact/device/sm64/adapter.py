@@ -210,6 +210,7 @@ class Sm64Device:
         self._save_states: dict[str, bytes] = {}
         self._crashes = 0
         self._anchor_capture_depth = 0
+        self._certified_boot_speed_x: float | None = None
 
     @property
     def active(self) -> bool:
@@ -408,7 +409,12 @@ class Sm64Device:
             advanced_ticks = (
                 action.chunk_len if previous_tick is None else game_tick - previous_tick
             )
-            target_seconds = advanced_ticks / (SM64_NATIVE_HZ * self._speed_x)
+            pacing_speed_x = (
+                self._speed_x
+                if self._certified_boot_speed_x is None
+                else self._certified_boot_speed_x
+            )
+            target_seconds = advanced_ticks / (SM64_NATIVE_HZ * pacing_speed_x)
             remaining = target_seconds - (self._monotonic() - started)
             if remaining > 0.0:
                 self._sleep(remaining)
@@ -463,6 +469,21 @@ class Sm64Device:
     def set_speed(self, speed_x: float) -> None:
         with self._lock:
             self._speed_x = _validate_speed(speed_x)
+
+    @contextmanager
+    def certified_boot_pacing(self, speed_x: float) -> Iterator[None]:
+        """Pace a certified boot without changing gameplay provenance speed."""
+
+        selected = _validate_speed(speed_x)
+        with self._lock:
+            self._require_process()
+            if self._certified_boot_speed_x is not None:
+                raise RuntimeError("certified boot pacing is already active")
+            self._certified_boot_speed_x = selected
+            try:
+                yield
+            finally:
+                self._certified_boot_speed_x = None
 
     def save_state(self) -> str:
         with self._lock:

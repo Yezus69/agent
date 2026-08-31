@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass, field
+from threading import Condition, Event
 
 import pytest
 
 from autodidact.contracts import EpisodeMeta
+from autodidact.device import EpisodeAbortedError
+from autodidact.orchestrator.boot import BootReplayCancelled
+from autodidact.orchestrator.lifecycle import CancellationToken
+from autodidact.orchestrator.runtime_factory import _ActorCollection, _FailureBus
 from autodidact.orchestrator.seeding import RuntimeSeedStartController
 from autodidact.orchestrator.speed_transitions import (
     ActiveSpeedBoundaryError,
@@ -139,6 +145,37 @@ def test_actor_rejects_wrong_meta_and_detects_global_mid_episode_mutation() -> N
         speeds.end_episode(lease)
 
 
+@pytest.mark.parametrize(
+    "failure",
+    [
+        BootReplayCancelled("runtime stopping"),
+        EpisodeAbortedError(0, 0, "native transport closed"),
+    ],
+)
+def test_actor_preapplication_abort_does_not_poison_speed_health(
+    failure: BaseException,
+) -> None:
+    device = _SpeedDevice("actor-0")
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+    lease = speeds.begin_episode(device, _meta("episode", 4.0))
+    speeds.request_speed(2.0)
+    speeds.end_episode(lease)
+    starts = _certified_starts([])
+
+    def fail_boot(_device: object) -> None:
+        raise failure
+
+    starts.start_from_boot = fail_boot  # type: ignore[method-assign]
+
+    with pytest.raises(type(failure), match=str(failure)):
+        speeds.certified_reboot_boundary(device, starts)
+
+    snapshot = speeds.snapshot()
+    assert snapshot.failures == 0
+    assert snapshot.pending_devices == 1
+    assert snapshot.transitioning_devices == 0
+
+
 def test_seed_finishes_current_session_then_applies_latest_request_at_next_boundary() -> (
     None
 ):
@@ -220,3 +257,168 @@ def test_pending_speed_snapshot_exposes_monotonic_request_age() -> None:
     assert settled.pending_devices == 0
     assert settled.pending_age_seconds is None
     speeds.end_session(next_lease)
+
+
+def _boundary_collection() -> tuple[_ActorCollection, CancellationToken, object]:
+    collection = object.__new__(_ActorCollection)
+    cancellation = CancellationToken()
+    device = object()
+    collection._devices_by_env = {"actor-env-00": device}
+    collection._stop = Event()
+    collection.cancellation = cancellation
+    collection.failure_bus = _FailureBus(cancellation)
+    collection._condition = Condition()
+    collection._paused_envs = {"actor-env-00"}
+    collection._end_actor_episode = lambda _env_id, _reason: None
+    return collection, cancellation, device
+
+
+def test_actor_boundary_worker_publishes_exact_terminal_failure() -> None:
+    collection, cancellation, _device = _boundary_collection()
+    failure = RuntimeError("certified boot proof diverged")
+
+    def fail_boundary(
+        _env_id: str,
+        _device: object,
+        *,
+        allow_cancelled: bool = False,
+    ) -> bool:
+        assert allow_cancelled is True
+        raise failure
+
+    collection._certified_reboot_and_begin = fail_boundary
+
+    with pytest.raises(RuntimeError, match="certified boot proof diverged") as caught:
+        collection._rotate_one_speed_episode("actor-env-00")
+
+    assert caught.value is failure
+    assert collection.failure_bus.failure is failure
+    assert cancellation.cancelled is True
+    assert collection._paused_envs == set()
+
+
+def test_actor_boundary_worker_treats_shutdown_boot_cancellation_as_clean() -> None:
+    collection, cancellation, _device = _boundary_collection()
+
+    def cancel_boundary(
+        _env_id: str,
+        _device: object,
+        *,
+        allow_cancelled: bool = False,
+    ) -> bool:
+        assert allow_cancelled is True
+        cancellation.cancel()
+        raise BootReplayCancelled("runtime stopping")
+
+    collection._certified_reboot_and_begin = cancel_boundary
+
+    collection._rotate_one_speed_episode("actor-env-00")
+
+    assert collection.failure_bus.failure is None
+    assert collection._paused_envs == set()
+
+
+def test_actor_boundary_worker_treats_post_boot_shutdown_as_clean() -> None:
+    collection, cancellation, _device = _boundary_collection()
+
+    def cancel_after_boot(
+        _env_id: str,
+        _device: object,
+        *,
+        allow_cancelled: bool = False,
+    ) -> bool:
+        assert allow_cancelled is True
+        cancellation.cancel()
+        return False
+
+    collection._certified_reboot_and_begin = cancel_after_boot
+
+    collection._rotate_one_speed_episode("actor-env-00")
+
+    assert collection.failure_bus.failure is None
+    assert collection._paused_envs == set()
+
+
+def test_actor_boundary_native_abort_uses_supervisor_then_restores_episode() -> None:
+    collection, _cancellation, device = _boundary_collection()
+    failure = EpisodeAbortedError(0, 0, "native transport closed")
+    attempts: list[bool] = []
+
+    def boundary(
+        _env_id: str,
+        selected_device: object,
+        *,
+        allow_cancelled: bool = False,
+    ) -> bool:
+        assert selected_device is device
+        attempts.append(allow_cancelled)
+        if len(attempts) == 1:
+            raise failure
+        return True
+
+    class Supervisor:
+        def __init__(self) -> None:
+            self.failures: list[BaseException] = []
+            self.successes = 0
+
+        def handle_failure(self, error: BaseException, restart):
+            self.failures.append(error)
+            restart()
+
+            class Outcome:
+                cancelled = False
+                restart_error = None
+
+            return Outcome()
+
+        def record_success(self) -> None:
+            self.successes += 1
+
+    supervisor = Supervisor()
+    collection._certified_reboot_and_begin = boundary
+    collection._restart_supervisors = {"actor-env-00": supervisor}
+
+    collection._rotate_one_speed_episode("actor-env-00")
+
+    assert attempts == [True, True]
+    assert supervisor.failures == [failure]
+    assert supervisor.successes == 1
+    assert collection.failure_bus.failure is None
+    assert collection._paused_envs == set()
+
+
+def test_actor_speed_rotation_selects_pending_devices_round_robin() -> None:
+    collection = object.__new__(_ActorCollection)
+    devices = tuple(object() for _ in range(3))
+    env_ids = tuple(f"actor-env-{index:02d}" for index in range(3))
+    collection._devices_by_env = dict(zip(env_ids, devices))
+    collection._active_envs = list(env_ids)
+    collection._next_speed_rotation_index = 0
+    collection._condition = Condition()
+    collection._rotation_futures = {}
+    collection._paused_envs = set()
+    collection._inflight_envs = set()
+    collection._episode_meta = {env_id: object() for env_id in env_ids}
+
+    class PendingSpeeds:
+        @staticmethod
+        def pending_devices() -> tuple[object, ...]:
+            return devices
+
+    class RecordingExecutor:
+        def __init__(self) -> None:
+            self.env_ids: list[str] = []
+
+        def submit(self, _callback, env_id: str) -> Future[None]:
+            self.env_ids.append(env_id)
+            future: Future[None] = Future()
+            future.set_result(None)
+            return future
+
+    collection._speed_transitions = PendingSpeeds()
+    executor = RecordingExecutor()
+
+    for _ in devices:
+        collection._rotate_pending_speed_episodes(executor)
+
+    assert executor.env_ids == list(env_ids)

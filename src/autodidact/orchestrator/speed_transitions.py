@@ -8,7 +8,9 @@ from threading import RLock
 import time
 
 from autodidact.contracts import EpisodeMeta
+from autodidact.device import EpisodeAbortedError
 
+from .boot import BootReplayCancelled
 from .seeding import RuntimeSeedStartController
 
 
@@ -346,10 +348,18 @@ class ActorEpisodeSpeedCoordinator(_BoundarySpeedCoordinator):
             state.transitioning = True
         try:
             starts.start_from_boot(device)
-        except BaseException:
+        except BaseException as error:
             with self._lock:
                 state.transitioning = False
-                self._failures += 1
+                # Cancellation and a native generation abort happen before a
+                # speed application.  Shutdown owns the former; the actor's
+                # per-device RestartSupervisor owns the latter.  Neither may
+                # permanently poison speed provenance health.
+                if not isinstance(
+                    error,
+                    (BootReplayCancelled, EpisodeAbortedError),
+                ):
+                    self._failures += 1
             raise
         with self._lock:
             try:

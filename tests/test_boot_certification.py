@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import contextmanager
 import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
+from typing import Iterator
 
 import numpy as np
 from PIL import Image
@@ -36,6 +38,7 @@ from autodidact.orchestrator.boot import (
     load_boot_record,
 )
 from autodidact.orchestrator.lifecycle import CancellationToken
+from autodidact.orchestrator.speed_transitions import ActorEpisodeSpeedCoordinator
 
 CAPABILITIES: dict[str, object] = {
     "adapter": "fixture",
@@ -114,6 +117,45 @@ class RecordingDevice:
         self.reset_calls.append((tier, slot))
         self.actions.clear()
         self.t_game_ms = 0
+
+
+class PacedRecordingDevice(RecordingDevice):
+    def __init__(self, *args, speed_x: float = 1.0, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.speed_x = float(speed_x)
+        self.pacing_speed_x: float | None = None
+        self.io_pacing: list[tuple[str, float, float | None]] = []
+        self.on_write: Callable[[], None] | None = None
+
+    def set_speed(self, speed_x: float) -> None:
+        self.speed_x = float(speed_x)
+
+    @contextmanager
+    def certified_boot_pacing(self, speed_x: float) -> Iterator[None]:
+        assert self.pacing_speed_x is None
+        self.events.append("pacing-enter")
+        self.pacing_speed_x = float(speed_x)
+        try:
+            yield
+        finally:
+            self.pacing_speed_x = None
+            self.events.append("pacing-exit")
+
+    def read(self) -> Observation:
+        self.io_pacing.append(("read", self.speed_x, self.pacing_speed_x))
+        return super().read()
+
+    def write(self, action: Action) -> None:
+        self.io_pacing.append(("write", self.speed_x, self.pacing_speed_x))
+        callback = self.on_write
+        if callback is not None:
+            self.on_write = None
+            callback()
+        super().write(action)
+
+    def reset(self, tier: ResetTier | str, slot: str | None = None) -> None:
+        self.io_pacing.append(("reset", self.speed_x, self.pacing_speed_x))
+        super().reset(tier, slot)
 
 
 def _template(*, repeat: int = 1, buttons: int = 1) -> BootRecord:
@@ -375,6 +417,61 @@ def test_direct_models_never_confer_replay_authority(tmp_path: Path) -> None:
     assert result.actions_executed == 1
     assert device.events == ["caps", "reset", "read", "write", "read"]
     assert device.reset_calls == [(ResetTier.A, None)]
+
+
+def test_paced_replay_keeps_public_episode_speed_stable_during_io(
+    tmp_path: Path,
+) -> None:
+    device = PacedRecordingDevice(speed_x=1.0)
+    speeds = ActorEpisodeSpeedCoordinator((device,))
+    device.on_write = lambda: speeds.request_speed(2.0)
+
+    result = BootRecordReplayer(
+        _load_certified(tmp_path),
+        FixtureVerifier(),
+        clock=lambda: 0.0,
+        pacing_speed_x=4.0,
+    ).replay(device)
+
+    assert result.actions_executed == 1
+    assert device.speed_x == 1.0
+    assert device.pacing_speed_x is None
+    assert device.io_pacing == [
+        ("reset", 1.0, 4.0),
+        ("read", 1.0, 4.0),
+        ("write", 1.0, 4.0),
+        ("read", 1.0, 4.0),
+    ]
+    assert device.events == [
+        "caps",
+        "pacing-enter",
+        "reset",
+        "read",
+        "write",
+        "read",
+        "pacing-exit",
+    ]
+    snapshot = speeds.snapshot()
+    assert snapshot.pending_devices == 1
+    assert snapshot.failures == 0
+
+
+def test_paced_replay_failure_releases_pacing_context(tmp_path: Path) -> None:
+    device = PacedRecordingDevice(
+        frames=(_frame(99), _frame(20)),
+        speed_x=1.0,
+    )
+
+    with pytest.raises(BootFrameVerificationError, match="frame 0"):
+        BootRecordReplayer(
+            _load_certified(tmp_path),
+            FixtureVerifier(),
+            pacing_speed_x=4.0,
+        ).replay(device)
+
+    assert device.speed_x == 1.0
+    assert device.pacing_speed_x is None
+    assert device.events[-1] == "pacing-exit"
 
 
 def test_uncertified_placeholder_is_refused_before_device_access(

@@ -1950,6 +1950,7 @@ class _ActorCollection:
         self._scene_owner = object()
         self._retired_success_owner = object()
         self._next_evaluation_index = 0
+        self._next_speed_rotation_index = 0
         self._observations: dict[str, Observation] = {}
         self._stacks: dict[str, FrameStack] = {}
         self._episode_meta: dict[str, EpisodeMeta] = {}
@@ -2275,17 +2276,20 @@ class _ActorCollection:
             # boot replay, avoiding a fleet-wide collection outage.
             if self._rotation_futures:
                 return
-            env_id = next(
-                (
-                    candidate
-                    for candidate in self._active_envs
-                    if id(self._devices_by_env[candidate]) in pending
+            env_id = None
+            active_count = len(self._active_envs)
+            for offset in range(active_count):
+                index = (self._next_speed_rotation_index + offset) % active_count
+                candidate = self._active_envs[index]
+                if (
+                    id(self._devices_by_env[candidate]) in pending
                     and candidate not in self._paused_envs
                     and candidate not in self._inflight_envs
                     and candidate in self._episode_meta
-                ),
-                None,
-            )
+                ):
+                    env_id = candidate
+                    self._next_speed_rotation_index = (index + 1) % active_count
+                    break
             if env_id is None:
                 return
             self._paused_envs.add(env_id)
@@ -2303,11 +2307,61 @@ class _ActorCollection:
         device = self._devices_by_env[env_id]
         try:
             self._end_actor_episode(env_id, EpisodeEndReason.STOPPED)
-            self._certified_reboot_and_begin(env_id, device)
+            try:
+                if not self._certified_reboot_and_begin(
+                    env_id,
+                    device,
+                    allow_cancelled=True,
+                ):
+                    return
+            except EpisodeAbortedError as error:
+                self._recover_idle_actor_boundary(env_id, device, error)
+        except BootReplayCancelled as error:
+            if self._stop.is_set() or self.cancellation.cancelled:
+                return
+            self.failure_bus.fail(error)
+            raise
+        except BaseException as error:
+            # Publish the concrete boundary cause from the worker itself.  A
+            # health probe can otherwise observe the coordinator's failure
+            # count before the actor loop gets another chance to consume this
+            # Future, replacing useful evidence with a generic count.
+            self.failure_bus.fail(error)
+            raise
         finally:
             with self._condition:
                 self._paused_envs.discard(env_id)
                 self._condition.notify_all()
+
+    def _recover_idle_actor_boundary(
+        self,
+        env_id: str,
+        device: Sm64Device,
+        error: EpisodeAbortedError,
+    ) -> None:
+        """Supervise a native abort after the old episode already ended."""
+
+        supervisor = self._restart_supervisors[env_id]
+        current_error: EpisodeAbortedError = error
+        while not self._stop.is_set() and not self.cancellation.cancelled:
+            outcome = supervisor.handle_failure(
+                current_error,
+                lambda: self._certified_reboot_and_begin(
+                    env_id,
+                    device,
+                    allow_cancelled=True,
+                ),
+            )
+            if outcome.cancelled:
+                return
+            if outcome.restart_error is None:
+                if self._stop.is_set() or self.cancellation.cancelled:
+                    return
+                supervisor.record_success()
+                return
+            if not isinstance(outcome.restart_error, EpisodeAbortedError):
+                raise outcome.restart_error
+            current_error = outcome.restart_error
 
     def _certified_reboot_and_begin(
         self,
@@ -4784,7 +4838,11 @@ class IntegratedRuntime:
         )
         director_client = CultureClient(culture_spec)
         terminal_verifier = Sm64BootTerminalVerifier(culture_client)
-        boot = BootRecordReplayer(self.config.boot_record, terminal_verifier)
+        boot = BootRecordReplayer(
+            self.config.boot_record,
+            terminal_verifier,
+            pacing_speed_x=self.config.device.initial_speed_x,
+        )
 
         fleet = Sm64Fleet(
             session_root / "devices",
