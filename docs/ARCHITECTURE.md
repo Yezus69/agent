@@ -408,8 +408,29 @@ own ledger/flow samples, define **Session C3**:
    unpause/retry path for paused families, and enforce proposer goal
    diversity.
 
-M0.5 reruns after C3. The run's evidence (ledger, flow samples, dashboard,
-scene-gate captures) is preserved under `runs/sm64_m1/`.
+M0.5 reruns after C3. The first soak's evidence is archived under
+`runs/archive-soak1-2026-08-31/`.
+
+**Session C3 (2026-08-31, implemented and verified live by the reviewing
+agent — commits c5171aa..86ed554):** all three defined fixes landed, plus
+three more that live iteration surfaced: the reward-spike tripwire suspended
+the sole reward channel at minute 16 off a minutes-old "24h median"
+(baseline now requires a 1 h span, and a suspended channel yields no credit
+instead of a terminal learner error — the epistemic ensemble keeps
+learning); the Director cadence watchdog killed a run over a 0.3% target
+miss (failure floor now 0.2 Hz, decoupled from the 0.5–2 Hz display band);
+and py-spy on the live learner found the update loop spending ~19.6 s/update
+re-SHA-256-hashing every sampled shard under the store's exclusive lock,
+twice (digest verification is now cached per unchanged file identity;
+tamper detection preserved and test-proven). Measured across the fix
+sequence: learner 93 updates/5 h → ~0.12/s and climbing; stamping 2.5% →
+80%+ pace; act p99 350 ms → ~140–165 ms (still over the 35 ms budget —
+under autoscale, stable). **Known remaining optimizations, deliberately not
+taken mid-soak (Session D scope):** replay-store exclusive-lock contention
+(writers hold it across fsyncs; learner queues behind 12 collectors —
+py-spy evidence in git history), manifest parse caching, act-service p99
+to budget, and wiring the FrontierGoalEngine Director-proposal loop into
+the live runtime.
 
 **Environment facts:** torch 2.13+cu126. **GPUs by PCI order: 0 = RTX 2080 Ti
 (11 GB), 1–2 = RTX 4090** — never trust bare `cuda:0`; select devices by name.
