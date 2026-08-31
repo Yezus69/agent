@@ -64,6 +64,10 @@ class SceneAnchorError(RuntimeError):
     """A candidate could not be published as a truthful earned anchor."""
 
 
+class SceneAnchorCandidateRejected(SceneAnchorError):
+    """A live candidate failed a scene gate before durable publication."""
+
+
 def _canonical_json(value: object) -> bytes:
     try:
         text = json.dumps(
@@ -448,7 +452,9 @@ def _require_gate(
 ) -> SceneGateResult:
     gate = verify_in_course_scene(client, observation)
     if not gate.accepted:
-        raise SceneAnchorError(f"{label} did not pass the in-course scene gate")
+        raise SceneAnchorCandidateRejected(
+            f"{label} did not pass the in-course scene gate"
+        )
     return gate
 
 
@@ -481,9 +487,10 @@ def mint_scene_anchor(
     """Verify and persist the device's current runtime-earned state.
 
     The function has no source-state parameter and performs no pre-capture
-    restore. The only restore is the post-save roundtrip used to validate the
-    newly written artifact. Runtime orchestration must supply lineage captured
-    at the scene-gate observation that triggered this call.
+    restore. It saves the exact trigger state, advances only for the temporal
+    scene check, and then restores that saved state before publication. Runtime
+    orchestration must supply lineage captured at the scene-gate observation
+    that triggered this call.
     """
 
     if not isinstance(lineage, AnchorRuntimeLineage):
@@ -503,25 +510,10 @@ def mint_scene_anchor(
                 "observation"
             )
         if first.frame_hi_u8 is None:
-            device.write(
-                Action(
-                    stick=(0.0, 0.0),
-                    buttons=0,
-                    chunk_len=SM64_NATIVE_HZ,
-                )
+            raise SceneAnchorError(
+                "runtime anchor candidate must carry a high-resolution frame"
             )
-            first = device.read()
         gate_before = _require_gate(client, first, "candidate")
-
-        device.write(
-            Action(
-                stick=(0.0, 0.0),
-                buttons=0,
-                chunk_len=SM64_NATIVE_HZ,
-            )
-        )
-        stable = device.read()
-        gate_stable = _require_gate(client, stable, "temporal candidate")
 
         state_path = staging / ANCHOR_STATE_NAME
         device.save_anchor(state_path)
@@ -531,7 +523,22 @@ def mint_scene_anchor(
             max_bytes=MAX_ANCHOR_STATE_BYTES,
         )
         _flush_file(state_path, name="state")
-        device.restore_anchor(state_path)
+        # Temporal evidence is rollback-only. Once the state is durable, every
+        # exit from the probe restores it. In particular, a truthful negative
+        # quorum must not leave the live episode one second past the candidate.
+        # A restore failure supersedes a candidate rejection and remains fatal.
+        try:
+            device.write(
+                Action(
+                    stick=(0.0, 0.0),
+                    buttons=0,
+                    chunk_len=SM64_NATIVE_HZ,
+                )
+            )
+            stable = device.read()
+            gate_stable = _require_gate(client, stable, "temporal candidate")
+        finally:
+            device.restore_anchor(state_path)
         restored = device.read()
         gate_restored = _require_gate(client, restored, "restored candidate")
 
@@ -623,6 +630,7 @@ __all__ = [
     "EarnedAnchorOrigin",
     "LoadedSceneAnchor",
     "PowerOnAnchorOrigin",
+    "SceneAnchorCandidateRejected",
     "SceneAnchorError",
     "SceneAnchorManifest",
     "load_scene_anchor",

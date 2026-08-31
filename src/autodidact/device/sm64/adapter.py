@@ -37,6 +37,10 @@ SM64_ACT_SHAPE = (90, 160, 3)
 # untrusted durable artifacts before they can become a large allocation.
 _MAX_ANCHOR_BYTES = 256 * 1024 * 1024
 _NEUTRAL = Action(stick=(0.0, 0.0), buttons=0, chunk_len=1)
+# An anchor minted inside a live episode must return through the same fixed
+# four-tick action boundary used by P-ACT and replay.  Ordinary resets retain
+# the one-tick observation render above because they occur between episodes.
+_ANCHOR_CAPTURE_NEUTRAL = Action(stick=(0.0, 0.0), buttons=0, chunk_len=4)
 
 _ProcessFactory = Callable[[int, int, Path], _native.NativeProcess]
 
@@ -205,6 +209,7 @@ class Sm64Device:
         self._baseline: bytes | None = None
         self._save_states: dict[str, bytes] = {}
         self._crashes = 0
+        self._anchor_capture_depth = 0
 
     @property
     def active(self) -> bool:
@@ -315,7 +320,11 @@ class Sm64Device:
 
         with self._lock:
             self._require_process()
-            yield
+            self._anchor_capture_depth += 1
+            try:
+                yield
+            finally:
+                self._anchor_capture_depth -= 1
 
     def read(self) -> Observation:
         with self._lock:
@@ -488,7 +497,15 @@ class Sm64Device:
             process = self._require_process()
             payload = _read_anchor(path)
             try:
-                self._load_state(process, payload)
+                self._load_state(
+                    process,
+                    payload,
+                    observation_action=(
+                        _ANCHOR_CAPTURE_NEUTRAL
+                        if self._anchor_capture_depth > 0
+                        else _NEUTRAL
+                    ),
+                )
             except Exception as error:
                 self._recover_and_abort(error)
             return self._cache_state(payload)
@@ -506,13 +523,15 @@ class Sm64Device:
         self,
         process: _native.NativeProcess,
         payload: bytes,
+        *,
+        observation_action: Action = _NEUTRAL,
     ) -> None:
         receipt = process.load_blob(payload)
         if not isinstance(receipt, dict) or receipt.get("type") != "obs":
             raise RuntimeError("native LOADB returned an invalid receipt")
         self._last_tick = None
         self._last_keyframe_ms = None
-        self._advance(_NEUTRAL, force_keyframe=True, pace=False)
+        self._advance(observation_action, force_keyframe=True, pace=False)
 
     def _cache_state(self, payload: bytes) -> str:
         slot = f"sm64-{self.instance_id:02d}-{uuid4().hex}"

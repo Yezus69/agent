@@ -284,6 +284,40 @@ def test_save_restore_replays_pixel_identical_branch(tmp_path: Path) -> None:
         device.close()
 
 
+def test_exclusive_anchor_restore_executes_one_canonical_four_tick_action(
+    tmp_path: Path,
+) -> None:
+    factory = _FakeFactory()
+    device = Sm64Device(
+        0,
+        tmp_path / "runtime",
+        process_factory=factory,
+        sleep=lambda _seconds: None,
+    ).start()
+    anchor_path = tmp_path / "anchor.state"
+    try:
+        device.write(Action(stick=(0.5, 0.25), buttons=1, chunk_len=3))
+        saved = device.read()
+        device.save_anchor(anchor_path)
+        device.write(Action(stick=(-0.5, 0.0), buttons=2, chunk_len=7))
+
+        with device.exclusive_anchor_capture():
+            device.restore_anchor(anchor_path)
+            restored = device.read()
+
+        assert factory.created[0].calls[-1] == (0, 0, 0, 4)
+        assert restored.t_game_ms - saved.t_game_ms in {133, 134}
+        assert restored.frame_hi_u8 is not None
+
+        # The canonical render is scoped to an in-episode publication. Normal
+        # between-episode restoration retains its one-tick observation render.
+        device.write(_neutral(7))
+        device.restore_anchor(anchor_path)
+        assert factory.created[0].calls[-1] == (0, 0, 0, 1)
+    finally:
+        device.close()
+
+
 def test_durable_anchor_survives_a_new_device_and_caches_tier_a_slot(
     tmp_path: Path,
 ) -> None:

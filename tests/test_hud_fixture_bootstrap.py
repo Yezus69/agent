@@ -49,6 +49,7 @@ from autodidact.culture.scene_anchor import (
     AnchorRuntimeLineage,
     EarnedAnchorOrigin,
     PowerOnAnchorOrigin,
+    SceneAnchorCandidateRejected,
     SceneAnchorError,
     load_scene_anchor,
     mint_scene_anchor,
@@ -720,6 +721,7 @@ class _AnchorDevice:
         self.actions: list[Action] = []
         self.restored: list[Path] = []
         self.saved: list[Path] = []
+        self.saved_values: dict[str, int] = {}
 
     def read(self) -> Observation:
         self.value += 1
@@ -733,12 +735,14 @@ class _AnchorDevice:
         path = Path(destination)
         path.write_bytes(b"opaque native state")
         self.saved.append(path)
+        self.saved_values[path.name] = self.value
         return "anchor:save"
 
     def restore_anchor(self, source: str | Path) -> str:
         path = Path(source)
         assert path.is_file()
         self.restored.append(path)
+        self.value = self.saved_values[path.name]
         return "anchor:restore"
 
 
@@ -835,7 +839,10 @@ def test_anchor_mint_rejects_failed_scene_gate_without_publishing(
     client.spec = _model_spec()  # type: ignore[attr-defined]
     destination = tmp_path / "anchor"
 
-    with pytest.raises(SceneAnchorError, match="candidate did not pass"):
+    with pytest.raises(
+        SceneAnchorCandidateRejected,
+        match="candidate did not pass",
+    ):
         mint_scene_anchor(
             client,  # type: ignore[arg-type]
             _AnchorDevice(),
@@ -845,6 +852,54 @@ def test_anchor_mint_rejects_failed_scene_gate_without_publishing(
 
     assert not destination.exists()
     assert not list(tmp_path.glob(".anchor.staging-*"))
+
+
+def test_anchor_temporal_rejection_restores_trigger_before_returning(
+    tmp_path: Path,
+) -> None:
+    client = _SceneClient(
+        [_scene_vote(True) for _ in range(3)]
+        + [_scene_vote(False) for _ in range(3)]
+    )
+    client.spec = _model_spec()  # type: ignore[attr-defined]
+    device = _AnchorDevice()
+    destination = tmp_path / "anchor"
+
+    with pytest.raises(SceneAnchorCandidateRejected, match="temporal candidate"):
+        mint_scene_anchor(
+            client,  # type: ignore[arg-type]
+            device,
+            destination,
+            lineage=_power_on_lineage(),
+        )
+
+    assert device.value == 2
+    assert len(device.saved) == 1
+    assert device.restored == device.saved
+    assert not destination.exists()
+
+
+def test_anchor_restore_failure_supersedes_temporal_rejection(
+    tmp_path: Path,
+) -> None:
+    client = _SceneClient(
+        [_scene_vote(True) for _ in range(3)]
+        + [_scene_vote(False) for _ in range(3)]
+    )
+    client.spec = _model_spec()  # type: ignore[attr-defined]
+
+    class _RestoreFailure(_AnchorDevice):
+        def restore_anchor(self, source: str | Path) -> str:
+            del source
+            raise RuntimeError("native restore failed")
+
+    with pytest.raises(RuntimeError, match="native restore failed"):
+        mint_scene_anchor(
+            client,  # type: ignore[arg-type]
+            _RestoreFailure(),
+            tmp_path / "anchor",
+            lineage=_power_on_lineage(),
+        )
 
 
 def test_anchor_mint_has_no_manual_state_or_cli_surface(tmp_path: Path) -> None:

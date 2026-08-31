@@ -19,6 +19,7 @@ from autodidact.culture.scene_anchor import (
     EarnedAnchorOrigin,
     LoadedSceneAnchor,
     PowerOnAnchorOrigin,
+    SceneAnchorCandidateRejected,
     load_scene_anchor,
     mint_scene_anchor,
 )
@@ -209,13 +210,36 @@ class RuntimeAnchorCoordinator:
                             Path(reserved.manifest_ref).parent,
                             runtime_lineage,
                         )
-                        reference = capture.capture_earned_anchor()
+                        try:
+                            reference = capture.capture_earned_anchor()
+                        except SceneAnchorCandidateRejected:
+                            # Scene stability is evidence, not infrastructure.
+                            # A candidate may truthfully pass the trigger gate
+                            # and fail either recheck as gameplay advances. The
+                            # mint has removed its staging directory; close the
+                            # journaled intent so another live observation can
+                            # try without weakening publication failures.
+                            self._archive.abandon_tier_a_capture(
+                                reserved,
+                                reason="scene_gate_candidate_rejected",
+                            )
+                            raise
                         entry = self._archive.complete_tier_a_capture(
                             reserved,
                             reference,
                         )
                 self._ensure_ledger_entries((entry,))
                 return entry
+            except SceneAnchorCandidateRejected:
+                # The intent is durably closed and no archive/ledger authority
+                # was published. Preserve readiness for the next candidate.
+                try:
+                    self._assert_store_agreement()
+                except BaseException:
+                    self._ready = False
+                    raise
+                self._ready = True
+                raise
             except BaseException:
                 self._ready = False
                 raise

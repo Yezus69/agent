@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,25 +21,34 @@ from autodidact.culture.scene_anchor import (
     AnchorRuntimeLineage,
     LoadedSceneAnchor,
     PowerOnAnchorOrigin,
+    SceneAnchorCandidateRejected,
+    SceneAnchorError,
 )
 from autodidact.culture.scene_gate import InCourseScene, verify_in_course_scene
 from autodidact.device.sm64.adapter import _act_frame as _sm64_act_frame
-from autodidact.memory import Ledger
+from autodidact.memory import EvidenceRef, Ledger, SeedSessionRecord
 from autodidact.orchestrator.lifecycle import CancellationToken
 from autodidact.orchestrator.runtime_factory import (
     _FailureBus,
+    _AGENT_AREA_NAME,
+    _AGENT_AREA_NODE_PREFIX,
     _FIRST_COURSE_GOAL_ID,
     _FIRST_COURSE_NAME,
     _FIRST_COURSE_NODE_PREFIX,
     _ActorSceneLease,
     _SceneGateService,
     RuntimeIntegrationError,
+    _append_seed_scene_replay_audit,
     _append_anchor_backed_scene_verdict,
+    _complete_terminal_replay_proof,
     _discovery_reach_event_prefix,
+    _discovery_reach_records,
     _has_discovery_reach_record,
     _has_generic_scene_success_record,
+    _has_seed_scene_replay_audit,
     _reconcile_current_generation_anchor_verdicts,
     _reconcile_discovery_clock_authority,
+    _restored_neutral_ticks,
     _standing_goal,
 )
 from autodidact.selfplay import TierAAnchorReference
@@ -83,11 +93,62 @@ class _Semantic:
 
 
 class _Anchors:
-    def __init__(self) -> None:
+    def __init__(self, root: Path) -> None:
+        self.root = root
         self.captures: list[tuple[object, object, int]] = []
+        self.loaded: dict[int, LoadedSceneAnchor] = {}
 
     def capture_first(self, place, device, *, observed_t_game_ms: int):
         self.captures.append((place, device, observed_t_game_ms))
+        observation = device.read()
+        assert observation.frame_hi_u8 is not None
+        capture_root = self.root / f"fixture-anchor-{len(self.captures)}"
+        capture_root.mkdir(parents=True, exist_ok=True)
+        scene_path = capture_root / "scene.png"
+        Image.fromarray(observation.frame_hi_u8, mode="RGB").save(
+            scene_path,
+            format="PNG",
+        )
+        state_path = capture_root / "state.bin"
+        state_path.write_bytes(b"fixture state")
+        manifest_path = capture_root / "anchor.json"
+        manifest_path.write_bytes(b"fixture manifest")
+        vote = InCourseScene(
+            mario_visible=True,
+            gameplay_hud_visible=True,
+            playable_course_world_visible=True,
+            course_landmark_visible=True,
+            blocking_overlay_visible=False,
+            castle_or_menu_visible=False,
+            in_course=True,
+            visible_evidence=(
+                "Mario, HUD, course terrain, and a course landmark are visible."
+            ),
+        )
+        gate = SimpleNamespace(
+            accepted=True,
+            samples=3,
+            required=2,
+            votes=(vote, vote, vote),
+            invalid_samples=0,
+        )
+        entry = SimpleNamespace(fixture_id=len(self.captures))
+        self.loaded[id(entry)] = LoadedSceneAnchor(
+            manifest_path=manifest_path,
+            manifest_sha256="a" * 64,
+            manifest=SimpleNamespace(
+                scene_image="scene.png",
+                scene_image_sha256=hashlib.sha256(scene_path.read_bytes()).hexdigest(),
+                t_game_ms=observation.t_game_ms,
+                gates=(gate, gate, gate),
+            ),  # type: ignore[arg-type]
+            state_path=state_path,
+            scene_image_path=scene_path,
+        )
+        return entry
+
+    def load_earned(self, entry: object) -> LoadedSceneAnchor:
+        return self.loaded[id(entry)]
 
 
 class _RecoveryAnchors:
@@ -171,12 +232,42 @@ class _Actors:
             raise RuntimeError("actor retirement interrupted")
         return SimpleNamespace(episode_meta=lease.episode_meta)
 
+    def reconcile_anchor_capture(
+        self,
+        lease: _ActorSceneLease,
+        observation: Observation,
+    ) -> _ActorSceneLease:
+        return replace(lease, observation=observation)
+
     def restart_after_success(self, _retired: object) -> bool:
         if self._events is not None:
             self._events.append("restart_after_success")
         if self._fail_restart:
             raise RuntimeError("actor reboot interrupted")
         return True
+
+
+class _SingleSceneActors(_Actors):
+    def __init__(self, lease: _ActorSceneLease) -> None:
+        super().__init__()
+        self._lease = lease
+        self._stop = lambda: None
+
+    def bind_stop(self, stop) -> None:
+        self._stop = stop
+
+    def scene_candidates(self) -> tuple[object, ...]:
+        # Let one already-selected candidate finish, then end the synchronous
+        # service loop without relying on timing or a background thread.
+        self._stop()
+        return (object(),)
+
+    @contextmanager
+    def lease_scene(self, _candidate):
+        yield self._lease
+
+    def refresh_scene_keyframe(self, lease: _ActorSceneLease) -> _ActorSceneLease:
+        return lease
 
 
 class _LedgerCounter:
@@ -196,17 +287,38 @@ class _Archive:
 
 
 class _SeedDevice:
-    def __init__(self, instance_id: int = 11) -> None:
+    def __init__(
+        self,
+        instance_id: int = 11,
+        observation: Observation | None = None,
+    ) -> None:
         self.instance_id = instance_id
+        self._observation = observation or _observation()
+
+    def read(self) -> Observation:
+        return self._observation
+
+    def refresh_scene_keyframe(self) -> Observation:
+        return self._observation
+
+    def mark_scene_anchor_published(self) -> None:
+        return None
+
+    def prepare_scene_success(
+        self,
+        _observation: Observation,
+        _episode_meta: EpisodeMeta,
+        finalize,
+    ) -> None:
+        finalize()
 
 
 def _observation() -> Observation:
-    low = np.zeros((90, 160, 3), dtype=np.uint8)
     high = np.zeros((360, 640, 3), dtype=np.uint8)
     high[40:320, 80:560] = (20, 140, 60)
     high[100:180, 250:330] = (220, 30, 20)
     return Observation(
-        frame_u8=low,
+        frame_u8=_sm64_act_frame(high),
         frame_hi_u8=high,
         audio_i16=None,
         t_game_ms=12_345,
@@ -237,7 +349,7 @@ def _service(
 ):
     cancellation = CancellationToken()
     client = _CultureClient(accepted=accepted)
-    anchors = _Anchors()
+    anchors = _Anchors(tmp_path)
     ledger = ledger or _Ledger()
     scheduler = scheduler or _Scheduler()
     counter = _LedgerCounter()
@@ -258,7 +370,12 @@ def _service(
     return service, client, anchors, ledger, scheduler, counter, cancellation
 
 
-def _first_course_entry(run_generation_id: str, suffix: str) -> object:
+def _first_course_entry(
+    run_generation_id: str,
+    suffix: str,
+    *,
+    source: str = "actor",
+) -> object:
     place = PlaceNode(
         node_id=f"{_FIRST_COURSE_NODE_PREFIX}{suffix * 24}",
         embedding=np.full((384,), 1.0 / np.sqrt(384), dtype=np.float32),
@@ -268,7 +385,7 @@ def _first_course_entry(run_generation_id: str, suffix: str) -> object:
     )
     meta = EpisodeMeta(
         episode_id=f"episode-{suffix}",
-        source="actor",
+        source=source,
         config_hash="sha256:scene-gate-test",
         adapter="sm64",
         speed_x=4.0,
@@ -291,8 +408,14 @@ def _first_course_entry(run_generation_id: str, suffix: str) -> object:
     return SimpleNamespace(place_node=place, return_reference=reference)
 
 
-def _recovery_entry(root: Path) -> object:
-    entry = _first_course_entry("generation-current", "b")
+def _recovery_entry(
+    root: Path,
+    *,
+    source: str = "actor",
+    suffix: str = "b",
+    agent_area: bool = False,
+) -> object:
+    entry = _first_course_entry("generation-current", suffix, source=source)
     reference = entry.return_reference
     assert isinstance(reference, TierAAnchorReference)
     observation = _observation()
@@ -304,8 +427,12 @@ def _recovery_entry(root: Path) -> object:
     frame_path.write_bytes(payload)
     place = entry.place_node.model_copy(
         update={
-            "node_id": f"{_FIRST_COURSE_NODE_PREFIX}{digest[:24]}",
+            "node_id": (
+                f"{_AGENT_AREA_NODE_PREFIX if agent_area else _FIRST_COURSE_NODE_PREFIX}"
+                f"{digest[:24]}"
+            ),
             "thumb_ref": frame_path.as_uri(),
+            "name": _AGENT_AREA_NAME if agent_area else _FIRST_COURSE_NAME,
         }
     )
     lineage = reference.runtime_lineage.model_copy(
@@ -327,10 +454,12 @@ def _loaded_recovery_anchor(
     root: Path,
     entry: object,
     gate: object,
+    *,
+    directory_name: str = "checked-anchor",
 ) -> tuple[LoadedSceneAnchor, bytes, str]:
     reference = entry.return_reference
     assert isinstance(reference, TierAAnchorReference)
-    anchor_root = root / "checked-anchor"
+    anchor_root = root / directory_name
     anchor_root.mkdir(parents=True)
     frame = np.zeros((360, 640, 3), dtype=np.uint8)
     frame[30:330, 60:580] = (17, 113, 211)
@@ -367,24 +496,45 @@ def _anchor_episode_replay(
     final_t_game_ms: int | None = None,
     final_audit_frame: np.ndarray | None = None,
     game_time_dtype: object = np.int64,
+    goal_id: str = _FIRST_COURSE_GOAL_ID,
 ) -> ReplayStore:
     reference = entry.return_reference
     assert isinstance(reference, TierAAnchorReference)
-    frame_digest = entry.place_node.node_id.removeprefix(_FIRST_COURSE_NODE_PREFIX)
+    node_id = entry.place_node.node_id
+    prefix = (
+        _FIRST_COURSE_NODE_PREFIX
+        if node_id.startswith(_FIRST_COURSE_NODE_PREFIX)
+        else _AGENT_AREA_NODE_PREFIX
+    )
+    frame_digest = node_id.removeprefix(prefix)
     matches = tuple(root.glob(f"{frame_digest}*.rgb"))
     assert len(matches) == 1
-    trigger_frame = np.frombuffer(
-        matches[0].read_bytes(),
-        dtype=np.uint8,
-    ).reshape(360, 640, 3)
-    expected_audit = _sm64_act_frame(trigger_frame)
+    restored_scene = root / "checked-anchor" / "scene.png"
+    if restored_scene.is_file():
+        try:
+            with Image.open(restored_scene) as image:
+                expected_frame = np.asarray(image.convert("RGB"), dtype=np.uint8)
+            default_time = 12_500
+        except OSError:
+            expected_frame = np.frombuffer(
+                matches[0].read_bytes(),
+                dtype=np.uint8,
+            ).reshape(360, 640, 3)
+            default_time = reference.runtime_lineage.observed_t_game_ms
+    else:
+        expected_frame = np.frombuffer(
+            matches[0].read_bytes(),
+            dtype=np.uint8,
+        ).reshape(360, 640, 3)
+        default_time = reference.runtime_lineage.observed_t_game_ms
+    expected_audit = _sm64_act_frame(expected_frame)
     selected_audit = (
         expected_audit
         if final_audit_frame is None
         else np.asarray(final_audit_frame, dtype=np.uint8)
     )
     selected_time = (
-        reference.runtime_lineage.observed_t_game_ms
+        default_time
         if final_t_game_ms is None
         else final_t_game_ms
     )
@@ -406,9 +556,19 @@ def _anchor_episode_replay(
             ),
         },
         reference.runtime_lineage.episode_meta,
-        goal_id=_FIRST_COURSE_GOAL_ID,
+        goal_id=goal_id,
     )
     return replay
+
+
+def test_anchor_restore_interval_is_one_canonical_actor_action() -> None:
+    before = _observation()
+    canonical = before.model_copy(update={"t_game_ms": before.t_game_ms + 133})
+    one_tick = before.model_copy(update={"t_game_ms": before.t_game_ms + 33})
+
+    assert _restored_neutral_ticks(before, canonical) == 4
+    with pytest.raises(RuntimeIntegrationError, match="canonical actor action"):
+        _restored_neutral_ticks(before, one_tick)
 
 
 def test_historical_anchor_is_novelty_memory_not_fresh_run_completion(
@@ -605,7 +765,7 @@ def test_actor_reach_retirement_precedes_receipt_and_reboot_failure_is_durable(
     result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
     lease = _ActorSceneLease(
         env_id="actor-01",
-        device=object(),  # type: ignore[arg-type]
+        device=_SeedDevice(observation=observation),  # type: ignore[arg-type]
         observation=observation,
         episode_meta=_meta(),
         _owner=actors,
@@ -642,16 +802,18 @@ def test_novel_actor_anchor_and_retirement_precede_durable_receipt(
         scheduler=scheduler,
     )
 
-    class _EventAnchors:
-        def capture_first(self, *_args, **_kwargs) -> None:
-            events.append("anchor")
+    capture = service._anchors.capture_first
 
-    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    def capture_with_event(*args, **kwargs):
+        events.append("anchor")
+        return capture(*args, **kwargs)
+
+    service._anchors.capture_first = capture_with_event  # type: ignore[method-assign]
     observation = _observation()
     result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
     lease = _ActorSceneLease(
         env_id="actor-01",
-        device=object(),  # type: ignore[arg-type]
+        device=_SeedDevice(observation=observation),  # type: ignore[arg-type]
         observation=observation,
         episode_meta=_meta(),
         _owner=actors,
@@ -689,16 +851,18 @@ def test_novel_actor_retirement_failure_never_publishes_a_verdict(
         scheduler=scheduler,
     )
 
-    class _EventAnchors:
-        def capture_first(self, *_args, **_kwargs) -> None:
-            events.append("anchor")
+    capture = service._anchors.capture_first
 
-    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    def capture_with_event(*args, **kwargs):
+        events.append("anchor")
+        return capture(*args, **kwargs)
+
+    service._anchors.capture_first = capture_with_event  # type: ignore[method-assign]
     observation = _observation()
     result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
     lease = _ActorSceneLease(
         env_id="actor-01",
-        device=object(),  # type: ignore[arg-type]
+        device=_SeedDevice(observation=observation),  # type: ignore[arg-type]
         observation=observation,
         episode_meta=_meta(),
         _owner=actors,
@@ -735,7 +899,7 @@ def test_actor_verdict_failure_never_reboots_the_retired_episode(
     result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
     lease = _ActorSceneLease(
         env_id="actor-01",
-        device=object(),  # type: ignore[arg-type]
+        device=_SeedDevice(observation=observation),  # type: ignore[arg-type]
         observation=observation,
         episode_meta=_meta(),
         _owner=actors,
@@ -773,16 +937,18 @@ def test_post_verdict_reboot_cancellation_is_not_failure_latched(
     # Exercise the exact cancellation token owned by this service/failure bus.
     cancellation = service._cancellation
 
-    class _EventAnchors:
-        def capture_first(self, *_args, **_kwargs) -> None:
-            events.append("anchor")
+    capture = service._anchors.capture_first
 
-    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    def capture_with_event(*args, **kwargs):
+        events.append("anchor")
+        return capture(*args, **kwargs)
+
+    service._anchors.capture_first = capture_with_event  # type: ignore[method-assign]
     observation = _observation()
     result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
     lease = _ActorSceneLease(
         env_id="actor-01",
-        device=object(),  # type: ignore[arg-type]
+        device=_SeedDevice(observation=observation),  # type: ignore[arg-type]
         observation=observation,
         episode_meta=_meta(),
         _owner=actors,
@@ -825,16 +991,18 @@ def test_cancellation_during_replay_retirement_publishes_no_verdict(
         ledger=ledger,
     )
 
-    class _EventAnchors:
-        def capture_first(self, *_args, **_kwargs) -> None:
-            events.append("anchor")
+    capture = service._anchors.capture_first
 
-    service._anchors = _EventAnchors()  # type: ignore[assignment]
+    def capture_with_event(*args, **kwargs):
+        events.append("anchor")
+        return capture(*args, **kwargs)
+
+    service._anchors.capture_first = capture_with_event  # type: ignore[method-assign]
     observation = _observation()
     result = verify_in_course_scene(client, observation)  # type: ignore[arg-type]
     lease = _ActorSceneLease(
         env_id="actor-01",
-        device=object(),  # type: ignore[arg-type]
+        device=_SeedDevice(observation=observation),  # type: ignore[arg-type]
         observation=observation,
         episode_meta=_meta(),
         _owner=actors,
@@ -914,6 +1082,201 @@ def test_checked_current_anchor_recovers_missing_discovery_verdict(
     )
 
 
+def test_recovery_promotes_replay_authorized_area_after_unsealed_first_anchor(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "promotion"
+    first = _recovery_entry(root, suffix="b")
+    area = _recovery_entry(root, suffix="c", agent_area=True)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded_first, _first_raw, _first_png = _loaded_recovery_anchor(
+        root,
+        first,
+        gate,
+        directory_name="checked-anchor-first",
+    )
+    loaded_area, area_raw, _area_png = _loaded_recovery_anchor(
+        root,
+        area,
+        gate,
+        directory_name="checked-anchor-area",
+    )
+    loaded = {id(first): loaded_first, id(area): loaded_area}
+
+    class _MappedAnchors:
+        def load_earned(self, entry: object) -> LoadedSceneAnchor:
+            return loaded[id(entry)]
+
+    area_reference = area.return_reference
+    assert isinstance(area_reference, TierAAnchorReference)
+    area_frame = np.frombuffer(area_raw, dtype=np.uint8).reshape(360, 640, 3)
+    area_audit = _sm64_act_frame(area_frame)
+    replay = ReplayStore(root / "replay", shard_steps=4)
+    replay.write_shard(
+        "area-episode-part-00000000",
+        {
+            AUDIT_FRAME_ARRAY: np.stack((np.zeros_like(area_audit), area_audit)),
+            IS_FIRST_ARRAY: np.array([True, False], dtype=np.bool_),
+            CONTINUE_ARRAY: np.array([1.0, 0.0], dtype=np.float32),
+            GAME_TIME_MS_ARRAY: np.array([1_000, 12_500], dtype=np.int64),
+        },
+        area_reference.runtime_lineage.episode_meta,
+        goal_id=_FIRST_COURSE_GOAL_ID,
+    )
+    ledger = Ledger(root / "ledger.sqlite")
+    try:
+        assert _reconcile_current_generation_anchor_verdicts(
+            _MappedAnchors(),  # type: ignore[arg-type]
+            _Archive((first, area)),  # type: ignore[arg-type]
+            ledger,
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=root,
+        ) == 1
+        reaches = _discovery_reach_records(ledger, "generation-current")
+        assert len(reaches) == 1
+        assert reaches[0].payload.episode_id == (
+            area_reference.runtime_lineage.episode_meta.episode_id
+        )
+        assert _has_discovery_reach_record(
+            ledger,
+            "generation-current",
+            evidence_root=root,
+        )
+    finally:
+        ledger.close()
+
+
+def test_director_seed_anchor_requires_exact_session_and_replay_audit(
+    tmp_path: Path,
+) -> None:
+    entry = _recovery_entry(tmp_path, source="director_seed")
+    reference = entry.return_reference
+    assert isinstance(reference, TierAAnchorReference)
+    client = _CultureClient(accepted=True)
+    result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
+    gate = SimpleNamespace(
+        accepted=result.accepted,
+        samples=result.samples,
+        required=result.required,
+        votes=result.votes,
+        invalid_samples=result.invalid_samples,
+    )
+    loaded, raw_frame, _png_digest = _loaded_recovery_anchor(
+        tmp_path,
+        entry,
+        gate,
+    )
+    goal_id = f"{_FIRST_COURSE_GOAL_ID}.seed.dynamic"
+    replay = _anchor_episode_replay(
+        tmp_path,
+        entry,
+        terminal=True,
+        goal_id=goal_id,
+    )
+    ledger = Ledger(tmp_path / "seed-authority.sqlite")
+    try:
+        goal = _standing_goal().model_copy(update={"goal_id": goal_id})
+        ledger.append_goal(goal)
+        evidence_path = tmp_path / "seed-session-evidence.bin"
+        evidence_path.write_bytes(b"durable seed evidence")
+        evidence_digest = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+        evidence = (
+            EvidenceRef(
+                uri=evidence_path.as_uri(),
+                sha256=f"sha256:{evidence_digest}",
+                note="seed session fixture evidence",
+            ),
+        )
+        session_id = "seed-session-dynamic"
+        started = SeedSessionRecord(
+            session_id=session_id,
+            episode_ids=(reference.runtime_lineage.episode_meta.episode_id,),
+            goal_ids=(goal_id,),
+            summary="S1 started; outcome=pending",
+            evidence=evidence,
+        )
+        ledger.append_seed_session(
+            started,
+            event_id=f"seed_session_start:{session_id}",
+        )
+        completed = started.model_copy(update={"summary": "S1 completed"})
+        completion_receipt = ledger.append_seed_session(completed)
+
+        anchors = _RecoveryAnchors(loaded)
+        archive = _Archive((entry,))
+        assert not _reconcile_current_generation_anchor_verdicts(
+            anchors,  # type: ignore[arg-type]
+            archive,  # type: ignore[arg-type]
+            ledger,
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=tmp_path,
+        )
+        assert ledger.records(kind="verdict") == ()
+
+        frame = np.frombuffer(raw_frame, dtype=np.uint8).reshape(360, 640, 3)
+        proof = _complete_terminal_replay_proof(
+            replay,
+            reference.runtime_lineage.episode_meta,
+            goal_id,
+            expected_t_game_ms=loaded.manifest.t_game_ms,
+            expected_audit_frame=_sm64_act_frame(frame),
+        )
+        assert proof is not None
+        _append_seed_scene_replay_audit(
+            ledger,
+            proof,
+            evidence_root=tmp_path,
+            after_sequence=completion_receipt.sequence,
+        )
+        audit_record = ledger.records(kind="audit")[0]
+        audit = audit_record.payload
+        tampered_audits = (
+            audit.model_copy(update={"finding": "forged replay finding"}),
+            audit.model_copy(
+                update={
+                    "evidence": (
+                        audit.evidence[0].model_copy(
+                            update={"note": "forged replay evidence note"}
+                        ),
+                    )
+                }
+            ),
+        )
+        for tampered in tampered_audits:
+            forged_record = replace(audit_record, payload=tampered)
+            forged_ledger = SimpleNamespace(get=lambda _event_id: forged_record)
+            assert not _has_seed_scene_replay_audit(
+                forged_ledger,  # type: ignore[arg-type]
+                proof,
+                evidence_root=tmp_path,
+                after_sequence=completion_receipt.sequence,
+            )
+
+        assert _reconcile_current_generation_anchor_verdicts(
+            anchors,  # type: ignore[arg-type]
+            archive,  # type: ignore[arg-type]
+            ledger,
+            replay,
+            run_generation_id="generation-current",
+            evidence_root=tmp_path,
+        ) == 1
+        verdicts = ledger.records(kind="verdict")
+        assert len(verdicts) == 1
+        assert verdicts[0].payload.goal_id == _FIRST_COURSE_GOAL_ID
+    finally:
+        ledger.close()
+
+
 def test_current_anchor_recovery_defers_until_terminal_replay(
     tmp_path: Path,
 ) -> None:
@@ -989,11 +1352,13 @@ def test_current_anchor_recovery_rejects_malformed_present_replay_arrays(
         )
 
 
+@pytest.mark.parametrize("agent_area", [False, True])
 def test_invalid_existing_discovery_receipt_is_retracted_idempotently(
     tmp_path: Path,
+    agent_area: bool,
 ) -> None:
     root = tmp_path / "authority-retraction"
-    entry = _recovery_entry(root)
+    entry = _recovery_entry(root, agent_area=agent_area)
     client = _CultureClient(accepted=True)
     result = verify_in_course_scene(client, _observation())  # type: ignore[arg-type]
     gate = SimpleNamespace(
@@ -1014,6 +1379,7 @@ def test_invalid_existing_discovery_receipt_is_retracted_idempotently(
             ledger,
             run_generation_id="generation-current",
             evidence_root=root,
+            first_course=True,
         )
         assert _has_discovery_reach_record(
             ledger,
@@ -1203,6 +1569,7 @@ def test_discovery_receipt_id_cannot_hide_mismatched_episode(
             source,
             run_generation_id="generation-current",
             evidence_root=root,
+            first_course=True,
         )
         achieved = source.records(kind="verdict")[0].payload
         episode_id = entry.return_reference.runtime_lineage.episode_meta.episode_id
@@ -1428,6 +1795,43 @@ def test_seed_scene_gate_mints_anchor_and_agent_verdict(tmp_path: Path) -> None:
     assert len(tuple(tmp_path.glob("*.rgb"))) == 1
     assert len(tuple(tmp_path.glob("*.scene-gate.json"))) == 1
 
+
+def test_seed_scene_verdict_is_deferred_to_replay_finalizer(tmp_path: Path) -> None:
+    service, client, anchors, ledger, scheduler, counter, cancellation = _service(
+        tmp_path,
+        accepted=True,
+    )
+
+    class _DeferredSeedDevice(_SeedDevice):
+        def __init__(self) -> None:
+            super().__init__()
+            self.finalizer = None
+
+        def prepare_scene_success(
+            self,
+            _observation: Observation,
+            _episode_meta: EpisodeMeta,
+            finalize,
+        ) -> None:
+            assert self.finalizer is None
+            self.finalizer = finalize
+
+    device = _DeferredSeedDevice()
+    service.consider_seed(device, _observation(), _meta())  # type: ignore[arg-type]
+
+    assert len(anchors.captures) == 1
+    assert device.finalizer is not None
+    assert ledger.verdicts == []
+    assert scheduler.milestones == []
+    assert counter.synchronizations == 0
+
+    device.finalizer()
+
+    assert len(ledger.verdicts) == 1
+    assert scheduler.milestones == ["first_course"]
+    assert counter.synchronizations == 1
+    assert not cancellation.cancelled
+
     # A second real device observing the same semantic area is rejected before
     # another VLM quorum or state publication. The service remains live for a
     # future embedding-novel area.
@@ -1463,8 +1867,8 @@ def test_seed_anchor_capture_reentry_cannot_reserve_another_intent(
         selected_device: object,
         *,
         observed_t_game_ms: int,
-    ) -> None:
-        capture(
+    ) -> object:
+        entry = capture(
             place,
             selected_device,
             observed_t_game_ms=observed_t_game_ms,
@@ -1474,6 +1878,7 @@ def test_seed_anchor_capture_reentry_cannot_reserve_another_intent(
         # live recursion independent of model latency.
         service._last_seed_probe[device.instance_id] = float("-inf")
         service.consider_seed(device, observation, meta)  # type: ignore[arg-type]
+        return entry
 
     anchors.capture_first = capture_with_stability_write  # type: ignore[method-assign]
 
@@ -1485,6 +1890,130 @@ def test_seed_anchor_capture_reentry_cannot_reserve_another_intent(
     assert scheduler.milestones == ["first_course"]
     assert counter.synchronizations == 1
     assert not cancellation.cancelled
+
+
+def test_seed_temporal_scene_rejection_is_retryable_after_positive_quorum(
+    tmp_path: Path,
+) -> None:
+    (
+        service,
+        client,
+        anchors,
+        ledger,
+        scheduler,
+        counter,
+        cancellation,
+    ) = _service(tmp_path, accepted=True)
+    device = _SeedDevice()
+    observation = _observation()
+    meta = _meta()
+    capture = anchors.capture_first
+    rejected = False
+
+    def reject_once(
+        place: object,
+        selected_device: object,
+        *,
+        observed_t_game_ms: int,
+    ) -> object:
+        nonlocal rejected
+        if not rejected:
+            rejected = True
+            raise SceneAnchorCandidateRejected(
+                "temporal candidate did not pass the in-course scene gate"
+            )
+        return capture(
+            place,
+            selected_device,
+            observed_t_game_ms=observed_t_game_ms,
+        )
+
+    anchors.capture_first = reject_once  # type: ignore[method-assign]
+
+    service.consider_seed(device, observation, meta)  # type: ignore[arg-type]
+
+    assert not cancellation.cancelled
+    service._failure_bus.raise_if_failed()
+    assert anchors.captures == []
+    assert ledger.verdicts == []
+    assert scheduler.milestones == []
+    assert counter.synchronizations == 0
+
+    service._last_seed_probe[device.instance_id] = float("-inf")
+    service.consider_seed(device, observation, meta)  # type: ignore[arg-type]
+
+    assert client.calls == 6
+    assert len(anchors.captures) == 1
+    assert len(ledger.verdicts) == 1
+    assert scheduler.milestones == ["first_course"]
+    assert counter.synchronizations == 1
+    assert not cancellation.cancelled
+    service._failure_bus.raise_if_failed()
+
+
+def test_actor_temporal_scene_rejection_is_retryable_after_positive_quorum(
+    tmp_path: Path,
+) -> None:
+    lease = _ActorSceneLease(
+        env_id="actor-env-00",
+        device=_SeedDevice(),  # type: ignore[arg-type]
+        observation=_observation(),
+        episode_meta=_meta(),
+        _owner=object(),
+    )
+    actors = _SingleSceneActors(lease)
+    service, client, anchors, ledger, scheduler, counter, cancellation = _service(
+        tmp_path,
+        accepted=True,
+        actors=actors,
+    )
+    actors.bind_stop(service._stop.set)
+
+    def reject(*_args, **_kwargs) -> None:
+        raise SceneAnchorCandidateRejected(
+            "temporal candidate did not pass the in-course scene gate"
+        )
+
+    anchors.capture_first = reject  # type: ignore[method-assign]
+    service._run()
+
+    assert client.calls == 3
+    assert anchors.captures == []
+    assert ledger.verdicts == []
+    assert scheduler.milestones == []
+    assert counter.synchronizations == 0
+    assert not cancellation.cancelled
+    service._failure_bus.raise_if_failed()
+
+
+def test_actor_publication_error_after_positive_quorum_remains_terminal(
+    tmp_path: Path,
+) -> None:
+    lease = _ActorSceneLease(
+        env_id="actor-env-00",
+        device=_SeedDevice(),  # type: ignore[arg-type]
+        observation=_observation(),
+        episode_meta=_meta(),
+        _owner=object(),
+    )
+    actors = _SingleSceneActors(lease)
+    service, _client, anchors, ledger, _scheduler, _counter, cancellation = (
+        _service(tmp_path, accepted=True, actors=actors)
+    )
+    actors.bind_stop(service._stop.set)
+
+    publication_error = SceneAnchorError("anchor state digest does not match")
+
+    def fail(*_args, **_kwargs) -> None:
+        raise publication_error
+
+    anchors.capture_first = fail  # type: ignore[method-assign]
+    service._run()
+
+    assert cancellation.cancelled
+    assert service._failure_bus.failure is publication_error
+    assert anchors.captures == []
+    assert ledger.verdicts == []
 
 
 def test_seed_scene_gate_throttles_rejected_frame_rechecks(tmp_path: Path) -> None:

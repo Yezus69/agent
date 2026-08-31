@@ -84,6 +84,7 @@ from autodidact.culture.reward_registry import CheckerSource, RewardRegistry
 from autodidact.culture.scene_anchor import (
     MAX_ANCHOR_SCENE_PNG_BYTES,
     LoadedSceneAnchor,
+    SceneAnchorCandidateRejected,
 )
 from autodidact.culture.scene_gate import SceneGateResult, verify_in_course_scene
 from autodidact.culture.judges import PixelClip, VLMClipJudge
@@ -133,8 +134,10 @@ from .anchors import RuntimeAnchorCoordinator
 from .actor_success import (
     ActorSuccessAdmissionService,
     SelfImitationDelivery,
+    _goal_receipt_before,
     _is_complete_stable_episode_snapshot,
     _is_derived_shard,
+    _seed_receipts_before,
     actor_success_batch_idempotency_key,
 )
 from .config import RuntimeConfig
@@ -233,10 +236,16 @@ _SCENE_GATE_INTERVAL_SECONDS = 12.0
 _SEED_SCENE_GATE_INTERVAL_SECONDS = 12.0
 _SEED_INSTANCE_COUNT = 2
 _ACTOR_SUCCESS_REPLAY_TIMEOUT_SECONDS = 120.0
+_SEED_SCENE_REPLAY_AUDITOR = "autodidact.seed_scene_replay.v1"
+_SEED_SCENE_REPLAY_TIMEOUT_SECONDS = 120.0
 
 
 class RuntimeIntegrationError(RuntimeError):
     """A required live component failed outside a recoverable policy boundary."""
+
+
+class _SeedSceneFinalizationError(RuntimeIntegrationError):
+    """A published seed scene could not cross its durable replay boundary."""
 
 
 class RuntimeShutdownError(RuntimeIntegrationError):
@@ -772,19 +781,278 @@ def _publish_loaded_anchor_scene_frame(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _ReplayTerminalProof:
+    episode_id: str
+    goal_id: str
+    terminal_t_game_ms: int
+    terminal_audit_sha256: str
+    source_identity: tuple[tuple[str, str, str], ...]
+
+
+def _complete_terminal_replay_proof(
+    replay: ReplayStore,
+    episode: EpisodeMeta,
+    goal_id: str,
+    *,
+    expected_t_game_ms: int,
+    expected_audit_frame: np.ndarray,
+) -> _ReplayTerminalProof | None:
+    """Reopen one exact reset-to-terminal source episode and freeze its identity."""
+
+    catalog = replay.list_shards()
+    sources = tuple(
+        sorted(
+            (
+                info
+                for info in catalog
+                if info.episode_meta.episode_id == episode.episode_id
+                and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
+                and not _is_derived_shard(info)
+                and SELF_IMITATION_RETURN_ARRAY not in info.array_names
+            ),
+            key=lambda item: (item.created_ns, item.shard_id),
+        )
+    )
+    if any(info.episode_meta != episode for info in sources):
+        raise RuntimeIntegrationError(
+            "anchor episode resolves conflicting durable replay provenance"
+        )
+    source_goals = {info.goal_id for info in sources}
+    if len(source_goals) > 1:
+        raise RuntimeIntegrationError(
+            "anchor episode resolves multiple durable replay goals"
+        )
+    if source_goals != {goal_id}:
+        return None
+    if not _is_complete_stable_episode_snapshot(replay, sources):
+        return None
+    final_source = sources[-1]
+    required = {AUDIT_FRAME_ARRAY, GAME_TIME_MS_ARRAY}
+    if not required <= set(final_source.immutable_array_names):
+        return None
+    with replay.open_sample(final_source) as opened:
+        game_times = np.array(opened[GAME_TIME_MS_ARRAY], copy=True)
+        audit_frames = np.array(opened[AUDIT_FRAME_ARRAY], copy=True)
+    if (
+        game_times.dtype != np.dtype(np.int64)
+        or game_times.shape != (final_source.step_count,)
+        or audit_frames.dtype != np.dtype(np.uint8)
+        or audit_frames.shape
+        != (final_source.step_count, *expected_audit_frame.shape)
+    ):
+        raise RuntimeIntegrationError(
+            "anchor replay audit/time arrays have invalid dtype or shape"
+        )
+    if (
+        int(game_times[-1]) != expected_t_game_ms
+        or not np.array_equal(audit_frames[-1], expected_audit_frame)
+    ):
+        return None
+    source_identity = tuple(
+        (info.shard_id, info.generation_id, info.manifest_sha256)
+        for info in sources
+    )
+    current = tuple(
+        sorted(
+            (
+                info
+                for info in replay.list_shards()
+                if info.episode_meta == episode
+                and info.goal_id == goal_id
+                and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
+                and not _is_derived_shard(info)
+                and SELF_IMITATION_RETURN_ARRAY not in info.array_names
+            ),
+            key=lambda item: (item.created_ns, item.shard_id),
+        )
+    )
+    current_identity = tuple(
+        (info.shard_id, info.generation_id, info.manifest_sha256)
+        for info in current
+    )
+    if current_identity != source_identity:
+        return None
+    return _ReplayTerminalProof(
+        episode_id=episode.episode_id,
+        goal_id=goal_id,
+        terminal_t_game_ms=expected_t_game_ms,
+        terminal_audit_sha256=hashlib.sha256(
+            expected_audit_frame.tobytes(order="C")
+        ).hexdigest(),
+        source_identity=source_identity,
+    )
+
+
+def _seed_goal_session_chain(
+    ledger: Ledger,
+    episode_id: str,
+    goal_id: str,
+    *,
+    before_sequence: int | None = None,
+) -> tuple[LedgerRecord, LedgerRecord, LedgerRecord] | None:
+    """Resolve one exact durable goal -> seed start -> seed completion chain."""
+
+    ledger.verify_integrity()
+    records = ledger.records()
+    upper = (
+        (records[-1].sequence + 1)
+        if before_sequence is None and records
+        else (1 if before_sequence is None else before_sequence)
+    )
+    goals = tuple(
+        record
+        for record in records
+        if record.kind == "goal"
+        and isinstance(record.payload, GoalSpec)
+        and record.payload.goal_id == goal_id
+        and record.event_id == f"goal:{goal_id}"
+        and record.sequence < upper
+    )
+    if len(goals) != 1:
+        return None
+    goal_receipt = _goal_receipt_before(
+        records,
+        goal_id=goal_id,
+        before_sequence=upper,
+    )
+    if goal_receipt != goals[0]:
+        return None
+    seed_receipts = _seed_receipts_before(
+        records,
+        episode_id=episode_id,
+        goal_id=goal_id,
+        after_sequence=goal_receipt.sequence,
+        before_sequence=upper,
+    )
+    if seed_receipts is None:
+        return None
+    started, completed = seed_receipts
+    return goal_receipt, started, completed
+
+
+def _seed_scene_replay_event_id(episode_id: str) -> str:
+    digest = hashlib.sha256(episode_id.encode("utf-8")).hexdigest()
+    return f"audit:seed-scene-replay:{digest}"
+
+
+def _seed_scene_replay_payload(proof: _ReplayTerminalProof) -> bytes:
+    return _canonical_bytes(
+        {
+            "episode_id": proof.episode_id,
+            "goal_id": proof.goal_id,
+            "schema_version": 1,
+            "source_identity": [list(item) for item in proof.source_identity],
+            "terminal_audit_sha256": proof.terminal_audit_sha256,
+            "terminal_t_game_ms": proof.terminal_t_game_ms,
+        }
+    )
+
+
+def _expected_seed_scene_replay_audit(
+    proof: _ReplayTerminalProof,
+    evidence_root: Path,
+) -> tuple[bytes, Path, str, AuditRecord]:
+    payload = _seed_scene_replay_payload(proof)
+    digest = hashlib.sha256(payload).hexdigest()
+    path = evidence_root.expanduser().resolve(strict=False) / (
+        f"{digest}.seed-scene-replay.json"
+    )
+    audit = AuditRecord(
+        audit_id=f"seed_scene_replay_{digest}",
+        subject_id=proof.episode_id,
+        auditor=_SEED_SCENE_REPLAY_AUDITOR,
+        finding="Completed and stamped exact terminal seed replay before scene success.",
+        evidence=(
+            EvidenceRef(
+                uri=path.as_uri(),
+                sha256=f"sha256:{digest}",
+                note="Exact terminal seed replay catalog identity and audit frame",
+                t_ms=proof.terminal_t_game_ms,
+            ),
+        ),
+    )
+    return payload, path, digest, audit
+
+
+def _append_seed_scene_replay_audit(
+    ledger: Ledger,
+    proof: _ReplayTerminalProof,
+    *,
+    evidence_root: Path,
+    after_sequence: int,
+) -> LedgerRecord:
+    """Commit the durable completed-replay boundary before a seed scene verdict."""
+
+    payload, expected_path, expected_digest, audit = (
+        _expected_seed_scene_replay_audit(proof, evidence_root)
+    )
+    path, digest = _write_new_content_addressed(
+        evidence_root,
+        payload=payload,
+        suffix=".seed-scene-replay.json",
+    )
+    if path != expected_path or digest != expected_digest:
+        raise _SeedSceneFinalizationError(
+            "seed scene replay evidence publication changed its identity"
+        )
+    event_id = _seed_scene_replay_event_id(proof.episode_id)
+    existing = ledger.get(event_id)
+    if existing is not None:
+        if existing.kind != "audit" or existing.payload != audit:
+            raise _SeedSceneFinalizationError(
+                "seed scene replay audit identity is already bound differently"
+            )
+        receipt = existing
+    else:
+        receipt = ledger.append_audit(audit, event_id=event_id)
+    if receipt.sequence <= after_sequence:
+        raise _SeedSceneFinalizationError(
+            "seed scene replay audit did not follow seed-session completion"
+        )
+    return receipt
+
+
+def _has_seed_scene_replay_audit(
+    ledger: Ledger,
+    proof: _ReplayTerminalProof,
+    *,
+    evidence_root: Path,
+    after_sequence: int,
+) -> bool:
+    record = ledger.get(_seed_scene_replay_event_id(proof.episode_id))
+    if (
+        record is None
+        or record.kind != "audit"
+        or record.sequence <= after_sequence
+        or not isinstance(record.payload, AuditRecord)
+    ):
+        return False
+    payload, path, _expected_digest, expected_audit = (
+        _expected_seed_scene_replay_audit(proof, evidence_root)
+    )
+    if record.payload != expected_audit:
+        return False
+    try:
+        return path.read_bytes() == payload
+    except OSError:
+        return False
+
+
 def _has_complete_anchor_episode_replay(
     replay: ReplayStore,
     entry: EarnedState,
     loaded: LoadedSceneAnchor,
+    ledger: Ledger,
     *,
     evidence_root: Path,
 ) -> bool:
-    """Bind terminal replay to the exact scene that triggered the anchor."""
+    """Bind terminal replay to the exact restored scene behind the anchor."""
 
     # RuntimeAnchorCoordinator already loaded the complete artifact. Recheck
     # its image bytes here as a separate anchor-authority boundary before any
     # replay row is considered.
-    _load_checked_anchor_scene_frame(loaded)
+    restored_frame = _load_checked_anchor_scene_frame(loaded)
     reference = entry.return_reference
     if not isinstance(reference, TierAAnchorReference):
         raise RuntimeIntegrationError("scene replay binding requires a Tier-A anchor")
@@ -841,76 +1109,47 @@ def _has_complete_anchor_episode_replay(
         raise RuntimeIntegrationError(
             "anchor trigger frame content does not match its identity"
         )
-    trigger_frame = np.frombuffer(frame_payload, dtype=np.uint8).reshape(360, 640, 3)
-    expected_audit_frame = _sm64_act_frame(trigger_frame)
     episode = reference.runtime_lineage.episode_meta
-    catalog = replay.list_shards()
-    sources = tuple(
-        sorted(
-            (
-                info
-                for info in catalog
-                if info.episode_meta.episode_id == episode.episode_id
-                and info.goal_id == _FIRST_COURSE_GOAL_ID
-                and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
-                and not _is_derived_shard(info)
-                and SELF_IMITATION_RETURN_ARRAY not in info.array_names
-            ),
-            key=lambda item: (item.created_ns, item.shard_id),
-        )
-    )
-    if any(info.episode_meta != episode for info in sources):
+    goals = {
+        info.goal_id
+        for info in replay.list_shards()
+        if info.episode_meta.episode_id == episode.episode_id
+        and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
+        and not _is_derived_shard(info)
+        and SELF_IMITATION_RETURN_ARRAY not in info.array_names
+    }
+    if len(goals) > 1:
         raise RuntimeIntegrationError(
-            "anchor episode resolves conflicting durable replay provenance"
+            "anchor episode resolves multiple durable replay goals"
         )
-    if not _is_complete_stable_episode_snapshot(replay, sources):
+    if len(goals) != 1:
         return False
-    final_source = sources[-1]
-    required = {AUDIT_FRAME_ARRAY, GAME_TIME_MS_ARRAY}
-    if not required <= set(final_source.immutable_array_names):
+    goal_id = next(iter(goals))
+    if goal_id is None:
         return False
-    with replay.open_sample(final_source) as opened:
-        game_times = np.array(opened[GAME_TIME_MS_ARRAY], copy=True)
-        audit_frames = np.array(opened[AUDIT_FRAME_ARRAY], copy=True)
-    if (
-        game_times.dtype != np.dtype(np.int64)
-        or game_times.shape != (final_source.step_count,)
-        or audit_frames.dtype != np.dtype(np.uint8)
-        or audit_frames.shape
-        != (final_source.step_count, *expected_audit_frame.shape)
-    ):
-        raise RuntimeIntegrationError(
-            "anchor replay audit/time arrays have invalid dtype or shape"
-        )
-    if (
-        int(game_times[-1]) != reference.runtime_lineage.observed_t_game_ms
-        or not np.array_equal(audit_frames[-1], expected_audit_frame)
-    ):
+    if episode.source != "director_seed" and goal_id != _FIRST_COURSE_GOAL_ID:
         return False
-
-    current = tuple(
-        sorted(
-            (
-                info
-                for info in replay.list_shards()
-                if info.episode_meta == episode
-                and info.goal_id == _FIRST_COURSE_GOAL_ID
-                and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
-                and not _is_derived_shard(info)
-                and SELF_IMITATION_RETURN_ARRAY not in info.array_names
-            ),
-            key=lambda item: (item.created_ns, item.shard_id),
-        )
+    proof = _complete_terminal_replay_proof(
+        replay,
+        episode,
+        goal_id,
+        expected_t_game_ms=manifest.t_game_ms,
+        expected_audit_frame=_sm64_act_frame(restored_frame),
     )
-    source_identity = tuple(
-        (info.shard_id, info.generation_id, info.manifest_sha256)
-        for info in sources
+    if proof is None:
+        return False
+    if episode.source != "director_seed":
+        return True
+    chain = _seed_goal_session_chain(ledger, episode.episode_id, goal_id)
+    if chain is None:
+        return False
+    _goal_receipt, _start_receipt, completion_receipt = chain
+    return _has_seed_scene_replay_audit(
+        ledger,
+        proof,
+        evidence_root=evidence_root,
+        after_sequence=completion_receipt.sequence,
     )
-    current_identity = tuple(
-        (info.shard_id, info.generation_id, info.manifest_sha256)
-        for info in current
-    )
-    return current_identity == source_identity
 
 
 def _append_anchor_backed_scene_verdict(
@@ -920,6 +1159,7 @@ def _append_anchor_backed_scene_verdict(
     *,
     run_generation_id: str,
     evidence_root: Path,
+    first_course: bool,
 ) -> None:
     """Close a scene-verdict write interrupted after a Tier-A anchor commit.
 
@@ -990,7 +1230,8 @@ def _append_anchor_backed_scene_verdict(
         ),
         flips=0,
     )
-    first_course = _is_first_course_anchor(entry)
+    if type(first_course) is not bool:
+        raise TypeError("first_course must be a bool")
     event_id = None
     if first_course:
         episode_digest = hashlib.sha256(episode.episode_id.encode("utf-8")).hexdigest()
@@ -1042,24 +1283,27 @@ def _reconcile_current_generation_anchor_verdicts(
         reference = entry.return_reference
         assert isinstance(reference, TierAAnchorReference)
         episode_id = reference.runtime_lineage.episode_meta.episode_id
-        first_course = _is_first_course_anchor(entry)
-        reach_records = (
-            _discovery_reach_records(
-                ledger,
-                run_generation_id,
-                episode_id=episode_id,
-            )
-            if first_course
-            else ()
+        reach_records = _discovery_reach_records(
+            ledger,
+            run_generation_id,
+            episode_id=episode_id,
         )
         if len(reach_records) > 1:
             raise RuntimeIntegrationError(
                 "one anchor episode has multiple discovery reach receipts"
             )
-        if not first_course and _has_generic_scene_success_record(
-            ledger,
-            episode_id,
-            evidence_root=evidence_root,
+        if (
+            not reach_records
+            and _has_discovery_reach_record(
+                ledger,
+                run_generation_id,
+                evidence_root=evidence_root,
+            )
+            and _has_generic_scene_success_record(
+                ledger,
+                episode_id,
+                evidence_root=evidence_root,
+            )
         ):
             continue
         # Resolve and recheck the coordinator-owned anchor before consulting
@@ -1070,6 +1314,7 @@ def _reconcile_current_generation_anchor_verdicts(
             replay,
             entry,
             loaded,
+            ledger,
             evidence_root=evidence_root,
         )
         if reach_records:
@@ -1157,6 +1402,11 @@ def _reconcile_current_generation_anchor_verdicts(
             ledger,
             run_generation_id=run_generation_id,
             evidence_root=evidence_root,
+            first_course=not _has_discovery_reach_record(
+                ledger,
+                run_generation_id,
+                evidence_root=evidence_root,
+            ),
         )
         recovered += 1
     return recovered
@@ -2440,6 +2690,73 @@ class _ActorCollection:
             )
         raise RuntimeIntegrationError("actor device did not emit a scene keyframe")
 
+    def reconcile_anchor_capture(
+        self,
+        lease: _ActorSceneLease,
+        restored: Observation,
+    ) -> _ActorSceneLease:
+        """Record the real neutral render performed by durable anchor restore."""
+
+        env_id = self._require_scene_lease(lease)
+        if type(restored) is not Observation:
+            raise TypeError("restored must be the canonical Observation")
+        with self._condition:
+            current = self._observations[env_id]
+            stack = self._stacks[env_id]
+            is_first = self._is_first[env_id]
+        if not _same_visual_observation(current, lease.observation):
+            raise RuntimeIntegrationError(
+                "actor scene lease changed during anchor capture"
+            )
+        if _same_visual_observation(current, restored):
+            return _ActorSceneLease(
+                env_id=env_id,
+                device=lease.device,
+                observation=restored,
+                episode_meta=lease.episode_meta,
+                _owner=self._scene_owner,
+            )
+        _restored_neutral_ticks(current, restored)
+        action = Action(
+            stick=(0.0, 0.0),
+            buttons=0,
+            chunk_len=ACTION_CHUNK_LEN,
+        )
+        request = PActRequest(
+            env_id=env_id,
+            frames_u8=torch.from_numpy(stack.frames.copy()),
+            goal=self.goal_tokens.tensor(self.director),
+            audio_i16=(
+                None
+                if current.audio_i16 is None
+                else torch.from_numpy(np.array(current.audio_i16, copy=True))
+            ),
+            is_first=is_first,
+            deterministic=True,
+        )
+        self.counters.increment("observations")
+        trace = self.pipeline.trace_external_action(request, action)
+        self.counters.increment("actions")
+        self.collector.record_transition(
+            env_id,
+            current,
+            action,
+            trace,
+            continue_target=True,
+        )
+        with self._condition:
+            self._observations[env_id] = restored
+            self._stacks[env_id].push(restored)
+            self._is_first[env_id] = False
+        self.frame_hub.update(restored)
+        return _ActorSceneLease(
+            env_id=env_id,
+            device=lease.device,
+            observation=restored,
+            episode_meta=lease.episode_meta,
+            _owner=self._scene_owner,
+        )
+
     def recover_aborted_scene(
         self,
         lease: _ActorSceneLease,
@@ -2618,6 +2935,47 @@ class _SeedEvidenceCollector:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingSeedSceneSuccess:
+    episode_meta: EpisodeMeta
+    goal_id: str
+    observation: Observation
+    finalize: Callable[[], None]
+
+
+def _same_visual_observation(left: Observation, right: Observation) -> bool:
+    return (
+        left.t_game_ms == right.t_game_ms
+        and np.array_equal(left.frame_u8, right.frame_u8)
+        and (
+            (left.frame_hi_u8 is None and right.frame_hi_u8 is None)
+            or (
+                left.frame_hi_u8 is not None
+                and right.frame_hi_u8 is not None
+                and np.array_equal(left.frame_hi_u8, right.frame_hi_u8)
+            )
+        )
+    )
+
+
+def _restored_neutral_ticks(before: Observation, after: Observation) -> int:
+    delta_ms = after.t_game_ms - before.t_game_ms
+    if delta_ms <= 0:
+        raise RuntimeIntegrationError(
+            "anchor restore did not advance from its saved observation"
+        )
+    ticks = round(delta_ms * SM64_NATIVE_HZ / 1_000)
+    if ticks <= 0 or abs(delta_ms - ticks * 1_000 / SM64_NATIVE_HZ) >= 1.0:
+        raise RuntimeIntegrationError(
+            "anchor restore advanced by a non-native game-time interval"
+        )
+    if ticks != ACTION_CHUNK_LEN:
+        raise RuntimeIntegrationError(
+            "anchor restore did not execute one canonical actor action"
+        )
+    return ticks
+
+
 class _SeedReplayDevice:
     """Quantize direct macro play into exact actor-time replay transitions."""
 
@@ -2650,9 +3008,11 @@ class _SeedReplayDevice:
         self._audit_frames: deque[tuple[np.ndarray, int]] = deque(maxlen=16)
         self._last_clip: PixelClip | None = None
         self._episode_meta: EpisodeMeta | None = None
-        self._scene_observer: (
-            Callable[["_SeedReplayDevice", Observation, EpisodeMeta], object] | None
-        ) = None
+        self._goal_id: str | None = None
+        self._last_receipt: ReplayEpisodeReceipt | None = None
+        self._pending_scene_success: _PendingSeedSceneSuccess | None = None
+        self._anchor_capture_active = False
+        self._unfinalized_anchor_publication = False
 
     @property
     def instance_id(self) -> int:
@@ -2661,6 +3021,10 @@ class _SeedReplayDevice:
     def begin_episode(self, meta: EpisodeMeta, goal_id: str) -> None:
         if self._collecting:
             raise RuntimeError("seed replay episode is already active")
+        if self._pending_scene_success is not None or self._last_receipt is not None:
+            raise RuntimeIntegrationError(
+                "seed replay device retained an unfinalized scene boundary"
+            )
         self._pipeline.reset(self._env_id)
         self._stack.reset()
         self._current = self._device.read()
@@ -2671,11 +3035,12 @@ class _SeedReplayDevice:
         self._last_clip = None
         self._collector.begin_episode(self._env_id, meta, goal_id)
         self._episode_meta = meta
+        self._goal_id = goal_id
         self._collecting = True
 
-    def end_episode(self, reason: EpisodeEndReason) -> None:
+    def end_episode(self, reason: EpisodeEndReason) -> ReplayEpisodeReceipt | None:
         if not self._collecting:
-            return
+            return None
         self._collecting = False
         if self._audit_frames:
             selected_frames = tuple(self._audit_frames)
@@ -2688,23 +3053,21 @@ class _SeedReplayDevice:
                 np.stack(tuple(frame for frame, _ in selected_frames), axis=0),
                 tuple(timestamp for _, timestamp in selected_frames),
             )
+        receipt: ReplayEpisodeReceipt | None = None
         try:
-            self._collector.end_episode(self._env_id, reason=reason)
+            receipt = self._collector.end_episode(self._env_id, reason=reason)
+            self._last_receipt = (
+                receipt if reason is EpisodeEndReason.COMPLETED else None
+            )
+            if reason is not EpisodeEndReason.COMPLETED:
+                self._pending_scene_success = None
         finally:
             self._episode_meta = None
+            self._goal_id = None
             self._current = None
             self._stack.reset()
             self._pipeline.reset(self._env_id)
-
-    def set_scene_observer(
-        self,
-        observer: Callable[["_SeedReplayDevice", Observation, EpisodeMeta], object],
-    ) -> None:
-        if not callable(observer):
-            raise TypeError("seed scene observer must be callable")
-        if self._scene_observer is not None and self._scene_observer is not observer:
-            raise RuntimeIntegrationError("seed scene observer is already installed")
-        self._scene_observer = observer
+        return receipt
 
     def completed_clip(self) -> PixelClip:
         clip = self._last_clip
@@ -2727,15 +3090,121 @@ class _SeedReplayDevice:
             raise _SeedCancelled("seed device read cancelled")
         return self._device.read()
 
+    @contextmanager
+    def exclusive_anchor_capture(self) -> Iterator[None]:
+        """Keep validation actions out of replay, then record their net restore."""
+
+        if self._anchor_capture_active:
+            raise RuntimeIntegrationError("seed anchor capture is re-entrant")
+        exclusive = getattr(self._device, "exclusive_anchor_capture", None)
+        if not callable(exclusive):
+            raise TypeError("seed device must provide exclusive_anchor_capture()")
+        before = self._current
+        candidate_rejected = False
+        with exclusive():
+            self._anchor_capture_active = True
+            try:
+                yield
+            except SceneAnchorCandidateRejected:
+                candidate_rejected = True
+                raise
+            finally:
+                self._anchor_capture_active = False
+                if self._collecting and before is not None:
+                    # The SM64 durable restore renders with a real neutral
+                    # native transition. Record that already-executed net
+                    # action exactly; temporal probe actions were rolled back.
+                    after = self._device.read()
+                    if not _same_visual_observation(before, after):
+                        try:
+                            self._record_observed_transition(before, after)
+                        except BaseException:
+                            if candidate_rejected:
+                                # Exact replay synchronization is stronger than
+                                # a retryable semantic rejection.
+                                raise
+                            raise
+
     def write(self, action: Action) -> None:
         if type(action) is not Action:
             raise TypeError("seed device requires canonical Action values")
         if self._cancellation.cancelled:
             raise _SeedCancelled("seed device write cancelled")
-        if not self._collecting:
+        if not self._collecting or self._anchor_capture_active:
             self._device.write(action)
             return
         self._write_collected(action, continue_target=True)
+
+    def refresh_scene_keyframe(self) -> Observation:
+        if not self._collecting:
+            raise RuntimeIntegrationError("seed scene refresh requires an episode")
+        maximum = math.ceil(SM64_NATIVE_HZ / ACTION_CHUNK_LEN) + 2
+        observation = self._current
+        for _ in range(maximum):
+            if observation is None:
+                raise RuntimeIntegrationError(
+                    "seed replay episode has no current observation"
+                )
+            if observation.frame_hi_u8 is not None:
+                return observation
+            self._write_collected(
+                Action(
+                    stick=(0.0, 0.0),
+                    buttons=0,
+                    chunk_len=ACTION_CHUNK_LEN,
+                ),
+                continue_target=True,
+            )
+            observation = self._current
+        raise RuntimeIntegrationError("seed device did not emit a scene keyframe")
+
+    def mark_scene_anchor_published(self) -> None:
+        if not self._collecting:
+            raise RuntimeIntegrationError(
+                "seed anchor publication requires an active replay episode"
+            )
+        self._unfinalized_anchor_publication = True
+
+    def prepare_scene_success(
+        self,
+        observation: Observation,
+        episode_meta: EpisodeMeta,
+        finalize: Callable[[], None],
+    ) -> None:
+        if not callable(finalize):
+            raise TypeError("seed scene finalizer must be callable")
+        current = self._current
+        goal_id = self._goal_id
+        if (
+            not self._collecting
+            or current is None
+            or self._episode_meta != episode_meta
+            or goal_id is None
+        ):
+            raise RuntimeIntegrationError(
+                "seed scene success does not match the active replay episode"
+            )
+        if not _same_visual_observation(current, observation):
+            raise RuntimeIntegrationError(
+                "seed scene success is not the current replay observation"
+            )
+        if self._pending_scene_success is not None:
+            raise RuntimeIntegrationError(
+                "seed replay episode already has a pending scene success"
+            )
+        self._pending_scene_success = _PendingSeedSceneSuccess(
+            episode_meta=episode_meta,
+            goal_id=goal_id,
+            observation=observation,
+            finalize=finalize,
+        )
+
+    @property
+    def has_unfinalized_scene_boundary(self) -> bool:
+        return (
+            self._unfinalized_anchor_publication
+            or self._pending_scene_success is not None
+        )
 
     def finish_episode(self) -> None:
         if not self._collecting:
@@ -2744,6 +3213,86 @@ class _SeedReplayDevice:
             Action(stick=(0.0, 0.0), buttons=0, chunk_len=ACTION_CHUNK_LEN),
             continue_target=False,
         )
+
+    def finalize_scene_success(
+        self,
+        seed: SeedSessionResult,
+        *,
+        ledger: Ledger,
+        evidence_root: Path,
+    ) -> None:
+        pending = self._pending_scene_success
+        if pending is None:
+            self._last_receipt = None
+            return
+        receipt = self._last_receipt
+        if (
+            receipt is None
+            or pending.episode_meta != seed.episode_meta
+            or receipt.episode_id != seed.episode_meta.episode_id
+            or receipt.goal_id != pending.goal_id
+            or seed.goal.goal_id != pending.goal_id
+        ):
+            raise _SeedSceneFinalizationError(
+                "seed scene boundary does not match its terminal replay receipt"
+            )
+        deadline = time.monotonic() + _SEED_SCENE_REPLAY_TIMEOUT_SECONDS
+        while True:
+            if self._cancellation.cancelled:
+                raise _SeedCancelled("seed scene replay finalization cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise _SeedSceneFinalizationError(
+                    "seed scene replay did not become durable before its verdict"
+                )
+            if self._collector.wait_episode(
+                receipt,
+                timeout_seconds=min(0.25, remaining),
+            ):
+                break
+        frame = pending.observation.frame_hi_u8
+        if frame is None:
+            raise _SeedSceneFinalizationError(
+                "seed scene terminal observation lost its keyframe"
+            )
+        proof = _complete_terminal_replay_proof(
+            self._collector.store,
+            pending.episode_meta,
+            pending.goal_id,
+            expected_t_game_ms=pending.observation.t_game_ms,
+            expected_audit_frame=_sm64_act_frame(frame),
+        )
+        if proof is None:
+            raise _SeedSceneFinalizationError(
+                "seed scene terminal replay does not bind the staged observation"
+            )
+        chain = _seed_goal_session_chain(
+            ledger,
+            pending.episode_meta.episode_id,
+            pending.goal_id,
+        )
+        if chain is None:
+            raise _SeedSceneFinalizationError(
+                "seed scene has no exact durable goal/session chain"
+            )
+        _goal_receipt, start_receipt, completion_receipt = chain
+        if (
+            start_receipt != seed.start_receipt
+            or completion_receipt != seed.session_receipt
+        ):
+            raise _SeedSceneFinalizationError(
+                "seed scene result does not own its durable session chain"
+            )
+        _append_seed_scene_replay_audit(
+            ledger,
+            proof,
+            evidence_root=evidence_root,
+            after_sequence=completion_receipt.sequence,
+        )
+        pending.finalize()
+        self._pending_scene_success = None
+        self._last_receipt = None
+        self._unfinalized_anchor_publication = False
 
     def _write_collected(self, action: Action, *, continue_target: bool) -> None:
         # Macro durations are approximate control hints.  The actual device
@@ -2790,10 +3339,50 @@ class _SeedReplayDevice:
             self._stack.push(next_observation)
             self._remember(next_observation)
             self._frame_hub.update(next_observation)
-            observer = self._scene_observer
-            episode_meta = self._episode_meta
-            if observer is not None and episode_meta is not None:
-                observer(self, next_observation, episode_meta)
+
+    def _record_observed_transition(
+        self,
+        before: Observation,
+        after: Observation,
+    ) -> None:
+        current = self._current
+        if current is None or not _same_visual_observation(current, before):
+            raise RuntimeIntegrationError(
+                "seed anchor restore no longer matches replay state"
+            )
+        _restored_neutral_ticks(before, after)
+        action = Action(
+            stick=(0.0, 0.0),
+            buttons=0,
+            chunk_len=ACTION_CHUNK_LEN,
+        )
+        request = PActRequest(
+            env_id=self._env_id,
+            frames_u8=torch.from_numpy(self._stack.frames.copy()),
+            goal=self._goal_tokens.tensor(self._director),
+            audio_i16=(
+                None
+                if before.audio_i16 is None
+                else torch.from_numpy(np.array(before.audio_i16, copy=True))
+            ),
+            is_first=self._is_first,
+            deterministic=True,
+        )
+        self._counters.increment("observations")
+        trace = self._pipeline.trace_external_action(request, action)
+        self._counters.increment("actions")
+        self._collector.record_transition(
+            self._env_id,
+            before,
+            action,
+            trace,
+            continue_target=True,
+        )
+        self._current = after
+        self._is_first = False
+        self._stack.push(after)
+        self._remember(after)
+        self._frame_hub.update(after)
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._device, name)
@@ -2836,6 +3425,46 @@ class _CollectingSeedScope:
                 self._device.end_episode(reason)
 
 
+class _SeedSessionObserver:
+    """Order S3 completion before the one terminal seed scene admission probe."""
+
+    def __init__(self, s3: LiveS3CurriculumCoordinator) -> None:
+        self._s3 = s3
+        self._scene_completion: (
+            Callable[["_SeedReplayDevice", SeedSessionResult], object] | None
+        ) = None
+
+    def set_scene_completion(
+        self,
+        callback: Callable[["_SeedReplayDevice", SeedSessionResult], object],
+    ) -> None:
+        if not callable(callback):
+            raise TypeError("seed scene completion observer must be callable")
+        if self._scene_completion is not None and self._scene_completion is not callback:
+            raise RuntimeIntegrationError(
+                "seed scene completion observer is already installed"
+            )
+        self._scene_completion = callback
+
+    def session_started(self, **kwargs: object) -> None:
+        self._s3.session_started(**kwargs)  # type: ignore[arg-type]
+
+    def session_completed(
+        self,
+        result: SeedSessionResult,
+        device: object,
+    ) -> None:
+        self._s3.session_completed(result, device)
+        callback = self._scene_completion
+        if callback is not None:
+            if not isinstance(device, _SeedReplayDevice):
+                raise TypeError("seed scene completion received a foreign device")
+            callback(device, result)
+
+    def session_aborted(self, **kwargs: object) -> None:
+        self._s3.session_aborted(**kwargs)  # type: ignore[arg-type]
+
+
 class _SeedCoordinator:
     def __init__(
         self,
@@ -2847,6 +3476,7 @@ class _SeedCoordinator:
         lineage_scope: RuntimeSeedLineageScope,
         archive: FrontierArchive,
         evidence: _SeedEvidenceCollector,
+        scene_evidence_root: Path,
         ledger: Ledger,
         client: CultureClient,
         director: ContinuousDirector,
@@ -2883,6 +3513,9 @@ class _SeedCoordinator:
         self._lineage_scope = lineage_scope
         self._archive = archive
         self._evidence = evidence
+        self._scene_evidence_root = scene_evidence_root.expanduser().resolve(
+            strict=False
+        )
         self._ledger = ledger
         self._client = client
         self._cancellation = cancellation
@@ -2918,6 +3551,7 @@ class _SeedCoordinator:
         self._speed_lease_lock = RLock()
         self._failure_bus = failure_bus
         self._s3 = s3
+        self._session_observer = _SeedSessionObserver(s3)
 
     def bind_run_generation(self, run_generation_id: str) -> None:
         if (
@@ -2978,8 +3612,16 @@ class _SeedCoordinator:
                 self._record_error(error)
                 self._failure_bus.fail(error)
                 return
+            except _SeedSceneFinalizationError as error:
+                self._record_error(error)
+                self._failure_bus.fail(error)
+                return
             except Exception as error:
                 if self._cancellation.cancelled:
+                    return
+                if replay_device.has_unfinalized_scene_boundary:
+                    self._record_error(error)
+                    self._failure_bus.fail(error)
                     return
                 current_error = error
                 self._record_error(error)
@@ -3019,7 +3661,7 @@ class _SeedCoordinator:
                 id_factory=lambda prefix: (
                     f"{prefix}-{replay_device.instance_id:02d}-{uuid4().hex}"
                 ),
-                active_session_observer=self._s3,
+                active_session_observer=self._session_observer,
             )
             pilot = build_sm64_seed_player(self._client, goal.text)
             result = runner.run(pilot, replay_device, goal, start=start)
@@ -3049,6 +3691,11 @@ class _SeedCoordinator:
         assert result is not None and clip is not None
         # Judgment, replay durability, and SI are downstream consumers, not
         # part of the native session. A queued speed can apply while admitting.
+        replay_device.finalize_scene_success(
+            result,
+            ledger=self._ledger,
+            evidence_root=self._scene_evidence_root,
+        )
         self._admit_if_verified(result, clip)
 
     def _record_error(self, error: BaseException) -> None:
@@ -3124,12 +3771,11 @@ class _SeedCoordinator:
 
     def set_scene_observer(
         self,
-        observer: Callable[[_SeedReplayDevice, Observation, EpisodeMeta], object],
+        observer: Callable[[_SeedReplayDevice, SeedSessionResult], object],
     ) -> None:
-        """Expose S1 observations to the same earned-anchor gate as actors."""
+        """Expose completed S1 sessions to the earned-anchor scene gate."""
 
-        for replay_device in self._devices:
-            replay_device.set_scene_observer(observer)
+        self._session_observer.set_scene_completion(observer)
 
     def _admit_if_verified(self, seed: SeedSessionResult, clip: PixelClip) -> None:
         active_outcome = self._s3.outcome_for(seed.episode_meta.episode_id)
@@ -3341,6 +3987,16 @@ class _TripwireService:
         self._closed = True
 
 
+@dataclass(frozen=True, slots=True)
+class _PublishedAnchorScene:
+    observation: Observation
+    gate: SceneGateResult
+    frame_digest: str
+    gate_digest: str
+    gate_path: Path
+    first_course: bool
+
+
 class _SceneGateService:
     def __init__(
         self,
@@ -3457,6 +4113,12 @@ class _SceneGateService:
                                     self._capture_actor(lease, result, embedding)
                                 else:
                                     self._record_known_first_course_actor(lease, result)
+                except SceneAnchorCandidateRejected as error:
+                    # Temporal/restored scene disagreement is a truthful
+                    # admission rejection. The coordinator has durably closed
+                    # its intent, so collection can continue and try a later
+                    # observation even though the trigger quorum was positive.
+                    self._errors.append(f"{type(error).__name__}: {error}")
                 except EpisodeAbortedError as error:
                     if initial_lease is None:
                         self._failure_bus.fail(error)
@@ -3541,10 +4203,16 @@ class _SceneGateService:
                 )
             else:
                 self._record_known_first_course_seed(
+                    replay_device,
                     observation,
                     episode_meta,
                     result,
                 )
+        except SceneAnchorCandidateRejected as error:
+            # The coordinator closed the rejected intent before propagating
+            # this typed non-admission outcome. It is safe to keep S1 live.
+            self._errors.append(f"{type(error).__name__}: {error}")
+            return
         except EpisodeAbortedError:
             # Let the S1 restart supervisor repair the exact native owner. A
             # positive quorum followed by an aborted capture remains terminal.
@@ -3568,6 +4236,20 @@ class _SceneGateService:
         finally:
             self._capture_lock.release()
 
+    def consider_seed_session(
+        self,
+        replay_device: _SeedReplayDevice,
+        result: SeedSessionResult,
+    ) -> None:
+        """Probe once at the natural S1 completion boundary, after S3 writes."""
+
+        observation = replay_device.refresh_scene_keyframe()
+        self.consider_seed(
+            replay_device,
+            observation,
+            result.episode_meta,
+        )
+
     def _capture_actor(
         self,
         lease: _ActorSceneLease,
@@ -3575,11 +4257,21 @@ class _SceneGateService:
         embedding: np.ndarray,
     ) -> None:
         observation = lease.observation
-        frame_digest, gate_digest, gate_path, first_course = self._publish_anchor(
-            lease.device,
-            observation,
-            result,
-            embedding,
+        try:
+            published = self._publish_anchor(
+                lease.device,
+                observation,
+                result,
+                embedding,
+            )
+        except SceneAnchorCandidateRejected:
+            # A rollback restore can itself execute one native render tick.
+            # Keep actor replay aligned even though no anchor was admitted.
+            self._actors.reconcile_anchor_capture(lease, lease.device.read())
+            raise
+        lease = self._actors.reconcile_anchor_capture(
+            lease,
+            published.observation,
         )
         # A verdict is training authority. It may follow only a terminal replay
         # row that has drained durably, never merely an observed success frame.
@@ -3588,12 +4280,12 @@ class _SceneGateService:
             return
         self._append_scene_verdict(
             retired.episode_meta,
-            observation,
-            result,
-            frame_digest=frame_digest,
-            gate_digest=gate_digest,
-            gate_path=gate_path,
-            first_course=first_course,
+            published.observation,
+            published.gate,
+            frame_digest=published.frame_digest,
+            gate_digest=published.gate_digest,
+            gate_path=published.gate_path,
+            first_course=published.first_course,
         )
         self._actors.restart_after_success(retired)
 
@@ -3605,20 +4297,25 @@ class _SceneGateService:
         result: SceneGateResult,
         embedding: np.ndarray,
     ) -> None:
-        frame_digest, gate_digest, gate_path, first_course = self._publish_anchor(
+        published = self._publish_anchor(
             replay_device,
             observation,
             result,
             embedding,
         )
-        self._append_scene_verdict(
+        replay_device.mark_scene_anchor_published()
+        replay_device.prepare_scene_success(
+            published.observation,
             episode_meta,
-            observation,
-            result,
-            frame_digest=frame_digest,
-            gate_digest=gate_digest,
-            gate_path=gate_path,
-            first_course=first_course,
+            lambda: self._append_scene_verdict(
+                episode_meta,
+                published.observation,
+                published.gate,
+                frame_digest=published.frame_digest,
+                gate_digest=published.gate_digest,
+                gate_path=published.gate_path,
+                first_course=published.first_course,
+            ),
         )
 
     def _record_known_first_course_actor(
@@ -3653,6 +4350,7 @@ class _SceneGateService:
 
     def _record_known_first_course_seed(
         self,
+        replay_device: _SeedReplayDevice,
         observation: Observation,
         episode_meta: EpisodeMeta,
         result: SceneGateResult,
@@ -3663,16 +4361,19 @@ class _SceneGateService:
                 result,
             )
         )
-        self._append_scene_verdict(
-            episode_meta,
+        replay_device.prepare_scene_success(
             observation,
-            result,
-            frame_digest=frame_digest,
-            gate_digest=gate_digest,
-            gate_path=gate_path,
-            first_course=True,
+            episode_meta,
+            lambda: self._append_scene_verdict(
+                episode_meta,
+                observation,
+                result,
+                frame_digest=frame_digest,
+                gate_digest=gate_digest,
+                gate_path=gate_path,
+                first_course=True,
+            ),
         )
-        self._has_first_course = True
 
     def _publish_scene_evidence(
         self,
@@ -3701,7 +4402,7 @@ class _SceneGateService:
         observation: Observation,
         result: SceneGateResult,
         embedding: np.ndarray,
-    ) -> tuple[str, str, Path, bool]:
+    ) -> _PublishedAnchorScene:
         frame_path, frame_digest, gate_path, gate_digest = self._publish_scene_evidence(
             observation,
             result,
@@ -3725,12 +4426,51 @@ class _SceneGateService:
             name=_FIRST_COURSE_NAME if mint_first_anchor else _AGENT_AREA_NAME,
             visits=1,
         )
-        self._anchors.capture_first(
+        entry = self._anchors.capture_first(
             place,
             device,
             observed_t_game_ms=observation.t_game_ms,
         )
-        # The separate gate artifact remains visible beside the anchor evidence.
+        loaded = self._anchors.load_earned(entry)
+        restored_frame = _load_checked_anchor_scene_frame(loaded)
+        read = getattr(device, "read", None)
+        if not callable(read):
+            raise TypeError("scene anchor device must provide read()")
+        restored = read()
+        if type(restored) is not Observation:
+            raise TypeError("scene anchor device returned a noncanonical observation")
+        if (
+            restored.frame_hi_u8 is None
+            or restored.t_game_ms != loaded.manifest.t_game_ms
+            or not np.array_equal(restored.frame_hi_u8, restored_frame)
+            or not np.array_equal(restored.frame_u8, _sm64_act_frame(restored_frame))
+        ):
+            raise RuntimeIntegrationError(
+                "live device does not match the checked restored anchor scene"
+            )
+        gate_record = loaded.manifest.gates[-1]
+        restored_gate = SceneGateResult(
+            accepted=gate_record.accepted,
+            samples=gate_record.samples,
+            required=gate_record.required,
+            votes=gate_record.votes,
+            invalid_samples=gate_record.invalid_samples,
+        )
+        if not restored_gate.accepted:
+            raise RuntimeIntegrationError(
+                "checked restored anchor scene lacks an accepted gate"
+            )
+        _restored_path, restored_digest = _publish_loaded_anchor_scene_frame(
+            loaded,
+            self._evidence_root,
+        )
+        restored_gate_path, restored_gate_digest = _write_new_content_addressed(
+            self._evidence_root,
+            payload=_canonical_bytes(restored_gate.as_json()),
+            suffix=".scene-gate.json",
+        )
+        # The trigger artifacts remain the immutable place-node identity. The
+        # restored artifacts above are the success/replay authority.
         if not gate_path.is_file():
             raise RuntimeIntegrationError("scene-gate evidence publication vanished")
         if mint_first_anchor:
@@ -3739,7 +4479,14 @@ class _SceneGateService:
                 np.asarray(embedding, dtype=np.float32).copy()
             )
         self._area_embeddings.append(np.asarray(embedding, dtype=np.float32).copy())
-        return frame_digest, gate_digest, gate_path, first_course
+        return _PublishedAnchorScene(
+            observation=restored,
+            gate=restored_gate,
+            frame_digest=restored_digest,
+            gate_digest=restored_gate_digest,
+            gate_path=restored_gate_path,
+            first_course=first_course,
+        )
 
     def _place_embedding(self, observation: Observation) -> np.ndarray:
         frame = observation.frame_hi_u8
@@ -4399,6 +5146,9 @@ class IntegratedRuntime:
             lineage_scope=lineage_scope,
             archive=archive,
             evidence=_SeedEvidenceCollector(session_root / "seed-evidence"),
+            scene_evidence_root=(
+                self.config.paths.runtime_root / "scene-gate-evidence"
+            ),
             ledger=ledger,
             client=culture_client,
             director=director,
@@ -4681,7 +5431,7 @@ class IntegratedRuntime:
             failure_bus=self._failure_bus,
         )
         self._own("agent_anchor_coordinator", scene_gate.stop)
-        seed_coordinator.set_scene_observer(scene_gate.consider_seed)
+        seed_coordinator.set_scene_observer(scene_gate.consider_seed_session)
         scene_gate.start()
 
         hud_measurement = RuntimeHudMeasurementService(

@@ -16,6 +16,7 @@ from autodidact.culture.scene_anchor import (
     AnchorRuntimeLineage,
     MAX_ANCHOR_STATE_BYTES,
     PowerOnAnchorOrigin,
+    SceneAnchorCandidateRejected,
     SceneAnchorError,
     load_scene_anchor,
     mint_scene_anchor,
@@ -96,6 +97,42 @@ class _CultureClient:
         )
 
 
+class _RejectTemporalCandidateOnceClient(_CultureClient):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def complete_model(
+        self,
+        images: tuple[np.ndarray, ...],
+        prompt: str,
+        response_model: type[Any],
+        *,
+        max_tokens: int,
+    ) -> InCourseScene:
+        self.calls += 1
+        accepted = not 4 <= self.calls <= 6
+        if accepted:
+            return super().complete_model(
+                images,
+                prompt,
+                response_model,
+                max_tokens=max_tokens,
+            )
+        assert len(images) == 1
+        assert prompt and max_tokens > 0
+        assert response_model is InCourseScene
+        return InCourseScene(
+            mario_visible=False,
+            gameplay_hud_visible=False,
+            playable_course_world_visible=False,
+            course_landmark_visible=False,
+            blocking_overlay_visible=False,
+            castle_or_menu_visible=True,
+            in_course=False,
+            visible_evidence="The temporal frame is no longer a playable course.",
+        )
+
+
 class _AnchorDevice:
     def __init__(self, initial_t_game_ms: int) -> None:
         self.t_game_ms = initial_t_game_ms
@@ -147,16 +184,71 @@ def _runtime_coordinator(
     archive: FrontierArchive,
     ledger: Ledger,
     artifact_root: Path,
+    *,
+    client: _CultureClient | None = None,
 ) -> tuple[RuntimeAnchorCoordinator, RuntimeSeedLineageScope]:
     scope = RuntimeSeedLineageScope(archive)
     coordinator = RuntimeAnchorCoordinator(
         archive,
         ledger,
-        _CultureClient(),  # type: ignore[arg-type]
+        client or _CultureClient(),  # type: ignore[arg-type]
         artifact_root,
         lineage_scope=scope,
     )
     return coordinator, scope
+
+
+def test_scene_rejection_closes_intent_and_keeps_coordinator_ready(
+    tmp_path: Path,
+) -> None:
+    archive = FrontierArchive(tmp_path / "frontier.sqlite")
+    ledger = Ledger(tmp_path / "ledger.sqlite")
+    client = _RejectTemporalCandidateOnceClient()
+    coordinator, scope = _runtime_coordinator(
+        archive,
+        ledger,
+        tmp_path / "anchors",
+        client=client,
+    )
+    assert coordinator.reconcile() == ()
+    lineage = archive.begin_power_on_episode(
+        _episode("ep_scene_rejection"),
+        run_id="run_test",
+    )
+    device = _AnchorDevice(100)
+
+    with scope.activate(lineage, device):
+        with pytest.raises(
+            SceneAnchorCandidateRejected,
+            match="temporal candidate did not pass",
+        ):
+            coordinator.capture_first(
+                _place("place_rejected", 30),
+                device,
+                observed_t_game_ms=100,
+            )
+
+        assert archive.pending_tier_a_captures() == ()
+        assert archive.entries() == ()
+        assert ledger.records(kind="anchor") == ()
+        assert tuple((tmp_path / "anchors").rglob("*.staging")) == ()
+
+        # No reconcile/restart is needed after a truthful non-admission. The
+        # next live candidate can complete through all durable stores.
+        accepted = coordinator.capture_first(
+            _place("place_accepted", 31),
+            device,
+            observed_t_game_ms=device.t_game_ms,
+        )
+
+    assert (
+        archive.require_completed_tier_a_capture(accepted).entry_id
+        == accepted.entry_id
+    )
+    assert len(ledger.records(kind="anchor")) == 1
+    assert client.calls == 15
+    ledger.close()
+    archive.close()
 
 
 def _episode(
