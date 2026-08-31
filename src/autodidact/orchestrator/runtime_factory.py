@@ -5025,6 +5025,16 @@ class IntegratedRuntime:
             self.config.placement.learning.name_contains,
             occurrence=self.config.placement.learning.occurrence,
         )
+        acting_placement = self.config.placement.acting
+        if acting_placement is None:
+            acting_device = learning_device
+            acting_dtype = torch.bfloat16
+        else:
+            acting_device = select_cuda_device_by_name(
+                acting_placement.name_contains,
+                occurrence=acting_placement.occurrence,
+            )
+            acting_dtype = getattr(torch, acting_placement.dtype)
         world_config = load_world_model_config(_MODEL_CONFIG)
         actor_config = load_actor_config(_MODEL_CONFIG)
         day_cycle_root = self.config.paths.runtime_root / "day-cycle"
@@ -5060,20 +5070,20 @@ class IntegratedRuntime:
         inference_world = _copy_inference_world_model(
             world_trainer.model,
             registry,
-            device=learning_device,
-            dtype=torch.bfloat16,
+            device=acting_device,
+            dtype=acting_dtype,
         )
         inference_actor = copy.deepcopy(training_actor).to(
-            device=learning_device,
-            dtype=torch.bfloat16,
+            device=acting_device,
+            dtype=acting_dtype,
         )
         pipeline = PActPipeline(
-            build_act_encoder(device=learning_device, config_path=_MODEL_CONFIG),
+            build_act_encoder(device=acting_device, config_path=_MODEL_CONFIG),
             inference_actor,
             WorldModelActStepper(inference_world),
-            device=learning_device,
+            device=acting_device,
             audio_encoder=build_audio_encoder(
-                device=learning_device,
+                device=acting_device,
                 config_path=_MODEL_CONFIG,
             ),
         )
@@ -5086,12 +5096,12 @@ class IntegratedRuntime:
         pact.start()
 
         semantic = SemanticEncoder(
-            device=learning_device,
+            device=acting_device,
             config_path=_MODEL_CONFIG,
         )
         async_semantic = AsyncSemanticStamper(
             semantic,
-            device=learning_device,
+            device=acting_device,
         )
         feature_stamper = ReplayFeatureStamper(
             replay,

@@ -45,6 +45,7 @@ from autodidact.orchestrator.boot import (
     load_boot_record,
 )
 from autodidact.orchestrator.config import (
+    PlacementSpec,
     RuntimeConfigurationError,
     load_runtime_config,
 )
@@ -1593,3 +1594,16 @@ def test_runtime_shutdown_error_preserves_nested_cleanup_evidence() -> None:
         "runtime cleanup failed for: replay_collector "
         "(TimeoutError: replay collector stamping did not drain)"
     )
+
+
+def test_acting_placement_parses_and_defaults_to_learning_fallback() -> None:
+    config = _runtime()
+    acting = config.placement.acting
+    assert acting is not None
+    assert "2080" in acting.name_contains
+    assert acting.dtype == "float16"
+    fallback = PlacementSpec(
+        learning=config.placement.learning,
+        culture=config.placement.culture,
+    )
+    assert fallback.acting is None

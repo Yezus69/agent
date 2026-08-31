@@ -26,6 +26,10 @@ placement:
   culture:
     name_contains: RTX 4090
     occurrence: 1
+  acting:
+    name_contains: RTX 2080 Ti
+    occurrence: 0
+    dtype: float16
 
 supervision:
   alarm_after_failures: 3

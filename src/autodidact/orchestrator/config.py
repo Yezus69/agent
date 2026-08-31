@@ -80,9 +80,16 @@ class GpuSelection(_ClosedModel):
     occurrence: NonNegativeInt
 
 
+class ActingPlacement(_ClosedModel):
+    name_contains: NonBlank
+    occurrence: NonNegativeInt
+    dtype: Literal["bfloat16", "float16"] = "bfloat16"
+
+
 class PlacementSpec(_ClosedModel):
     learning: GpuSelection
     culture: GpuSelection
+    acting: ActingPlacement | None = None
 
 
 class SupervisionSpec(_ClosedModel):
@@ -663,6 +670,7 @@ def load_runtime_config(path: str | Path) -> RuntimeConfig:
 
 __all__ = [
     "AcceptanceThresholds",
+    "ActingPlacement",
     "CULTURE_MIN_CONTEXT_TOKENS_PER_SLOT",
     "CULTURE_NON_S2_RESERVED_SLOTS",
     "CultureRuntimeSpec",
