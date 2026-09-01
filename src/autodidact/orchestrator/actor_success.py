@@ -557,7 +557,12 @@ class ActorSuccessAdmissionService:
     def _run(self) -> None:
         try:
             while not self._stop.is_set():
-                self.scan_once()
+                try:
+                    self.scan_once()
+                except ActorSuccessAdmissionError:
+                    # Backstop: a candidate-level admission defect defers to
+                    # the next scan rather than latching the service fatal.
+                    pass
                 self._stop.wait(self._poll_interval_seconds)
         except BaseException as error:
             with self._lifecycle_lock:
@@ -619,10 +624,17 @@ class ActorSuccessAdmissionService:
 
             meta = sources[0].episode_meta
             if any(source.episode_meta != meta for source in sources):
-                raise ActorSuccessAdmissionError(
-                    "one success identity resolved conflicting EpisodeMeta values"
+                # Conflicting or malformed candidates are declined data - an
+                # episode spanning a restart boundary legitimately fails these
+                # shape checks - never grounds to kill the admission service.
+                continue
+            try:
+                complete = _is_complete_stable_episode_snapshot(
+                    self.replay, sources
                 )
-            if not _is_complete_stable_episode_snapshot(self.replay, sources):
+            except ActorSuccessAdmissionError:
+                continue
+            if not complete:
                 # A verdict can become durable just before ReplayCollector
                 # commits its terminal tail.  That is normal concurrent
                 # growth, not a terminal admission-worker failure.  Nothing
