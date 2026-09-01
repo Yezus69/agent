@@ -133,6 +133,7 @@ from autodidact.worldmodel.sequences import (
 
 from .anchors import RuntimeAnchorCoordinator
 from .actor_success import (
+    ActorSuccessAdmissionError,
     ActorSuccessAdmissionService,
     SelfImitationDelivery,
     _goal_receipt_before,
@@ -927,7 +928,14 @@ def _complete_terminal_replay_proof(
         )
     if source_goals != {goal_id}:
         return None
-    if not _is_complete_stable_episode_snapshot(replay, sources):
+    try:
+        complete = _is_complete_stable_episode_snapshot(replay, sources)
+    except ActorSuccessAdmissionError:
+        # An episode spanning a restart boundary fails shape validation; a
+        # proof function answers "no proof", it does not kill its caller -
+        # the ninth soak died on this raise reaching boot reconciliation.
+        return None
+    if not complete:
         return None
     final_source = sources[-1]
     required = {AUDIT_FRAME_ARRAY, GAME_TIME_MS_ARRAY}

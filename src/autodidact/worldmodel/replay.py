@@ -569,12 +569,29 @@ class ReplayStore:
             str,
             tuple[tuple[int, int], _Manifest, tuple[int, int], _State],
         ] = {}
+        self._listing_cache: tuple[ShardInfo, ...] | None = None
+        self._listing_cache_key: bytes | None = None
+        self._listing_generation_path = self.root / ".listing-generation"
         with self._lock_path.open("a+b") as lock_file:
             lock_file.seek(0, os.SEEK_END)
             if lock_file.tell() == 0:
                 lock_file.write(b"\0")
                 lock_file.flush()
                 os.fsync(lock_file.fileno())
+
+    def _bump_listing_generation(self) -> None:
+        self._listing_cache = None
+        self._listing_cache_key = None
+        try:
+            self._listing_generation_path.write_bytes(uuid.uuid4().hex.encode())
+        except OSError:
+            pass
+
+    def _listing_generation(self) -> bytes | None:
+        try:
+            return self._listing_generation_path.read_bytes()
+        except OSError:
+            return None
 
     def write_shard(
         self,
@@ -671,6 +688,7 @@ class ReplayStore:
                         f"replay shard already exists: {logical_id!r}"
                     )
                 _rename_with_windows_retry(staging, target)
+                self._bump_listing_generation()
                 published = True
                 _fsync_directory(self._shards)
                 return self._read_info(target, expected_id=logical_id)
@@ -685,6 +703,17 @@ class ReplayStore:
             return self._list_shards_unlocked()
 
     def _list_shards_unlocked(self) -> tuple[ShardInfo, ...]:
+        # The file lock guarantees one live controller, and every durable
+        # mutation goes through this instance's methods, each of which drops
+        # the cache. Boot reconciliation calling list_shards per anchor was
+        # O(anchors x shards) in stat syscalls - twenty minutes and growing.
+        generation = self._listing_generation()
+        if (
+            self._listing_cache is not None
+            and generation is not None
+            and generation == self._listing_cache_key
+        ):
+            return self._listing_cache
         shards: list[ShardInfo] = []
         for path in self._shards.iterdir():
             if not path.is_dir() or not _SHARD_DIRECTORY.fullmatch(path.name):
@@ -696,7 +725,9 @@ class ReplayStore:
                 continue
             shards.append(_info_from_components(path, manifest, state))
         shards.sort(key=lambda shard: (shard.created_ns, shard.shard_id))
-        return tuple(shards)
+        self._listing_cache = tuple(shards)
+        self._listing_cache_key = generation
+        return self._listing_cache
 
     def get_info(self, shard_id: str) -> ShardInfo:
         logical_id = _validate_shard_id(shard_id)
@@ -1009,6 +1040,11 @@ class ReplayStore:
         pending_paths: list[Path] = []
         skipped: list[str] = []
         with self._exclusive_lock():
+            # Retention is the storage auditor: its scan must re-read real
+            # components, never a cached listing, or on-disk corruption goes
+            # unnoticed until sampling.
+            self._listing_cache = None
+            self._listing_cache_key = None
             plan = policy.plan(self._list_shards_unlocked())
             for shard in plan.delete:
                 if self._generation_pins.get(
@@ -1034,6 +1070,7 @@ class ReplayStore:
                 target = self._trash / f"{shard.path.name}-{uuid.uuid4().hex}"
                 try:
                     os.rename(shard.path, target)
+                    self._bump_listing_generation()
                 except OSError:
                     pending_paths.append(shard.path)
                 else:
@@ -1073,6 +1110,7 @@ class ReplayStore:
                 target = self._trash / f"{path.name}-{uuid.uuid4().hex}"
                 try:
                     os.rename(path, target)
+                    self._bump_listing_generation()
                 except OSError:
                     pending_paths.append(path)
                 else:
@@ -1185,6 +1223,7 @@ class ReplayStore:
         try:
             _write_new_file(temporary, _json_bytes(state.to_json()))
             os.replace(temporary, path / "state.json")
+            self._bump_listing_generation()
             _fsync_directory(path)
         finally:
             if temporary.exists():
