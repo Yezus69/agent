@@ -900,10 +900,12 @@ def _complete_terminal_replay_proof(
     *,
     expected_t_game_ms: int,
     expected_audit_frame: np.ndarray,
+    catalog: tuple | None = None,
 ) -> _ReplayTerminalProof | None:
     """Reopen one exact reset-to-terminal source episode and freeze its identity."""
 
-    catalog = replay.list_shards()
+    if catalog is None:
+        catalog = replay.list_shards()
     sources = tuple(
         sorted(
             (
@@ -1152,6 +1154,7 @@ def _has_complete_anchor_episode_replay(
     ledger: Ledger,
     *,
     evidence_root: Path,
+    catalog: tuple | None = None,
 ) -> bool:
     """Bind terminal replay to the exact restored scene behind the anchor."""
 
@@ -1216,7 +1219,7 @@ def _has_complete_anchor_episode_replay(
     episode = reference.runtime_lineage.episode_meta
     goals = {
         info.goal_id
-        for info in replay.list_shards()
+        for info in (replay.list_shards() if catalog is None else catalog)
         if info.episode_meta.episode_id == episode.episode_id
         and info.episode_meta.source in _AGENT_ANCHOR_SOURCES
         and not _is_derived_shard(info)
@@ -1239,6 +1242,7 @@ def _has_complete_anchor_episode_replay(
         goal_id,
         expected_t_game_ms=manifest.t_game_ms,
         expected_audit_frame=_sm64_act_frame(restored_frame),
+        catalog=catalog,
     )
     if proof is None:
         return False
@@ -1377,6 +1381,7 @@ def _reconcile_current_generation_anchor_verdicts(
         if _is_agent_scene_anchor(entry)
         and _is_anchor_from_run_generation(entry, run_generation_id)
     )
+    reconcile_catalog = replay.list_shards()
     recovered = 0
     for entry in candidates:
         reference = entry.return_reference
@@ -1415,6 +1420,7 @@ def _reconcile_current_generation_anchor_verdicts(
             loaded,
             ledger,
             evidence_root=evidence_root,
+            catalog=reconcile_catalog,
         )
         if reach_records:
             receipt = reach_records[0]
