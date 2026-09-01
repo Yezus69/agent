@@ -87,6 +87,18 @@ class StaleShardError(ReplayError):
     """Raised when a catalog record names an older shard generation."""
 
 
+class ReplayDiskFullError(ReplayError):
+    """Raised before staging when free disk space is under the safety floor.
+
+    Refusing early converts an out-of-space incident into one precise,
+    orderly runtime stop instead of a torn mid-write failure; the second
+    M0.5 soak died at 0 bytes written with 3.6 GB free on the volume.
+    """
+
+
+REPLAY_DISK_FLOOR_BYTES = 8 * 1024**3
+
+
 class ProtectionReason(str, Enum):
     """Reasons that exempt replay material from capacity downsampling."""
 
@@ -555,6 +567,12 @@ class ReplayStore:
         meta = _validate_provenance(episode_meta)
         bound_goal_id = _validate_optional_goal_id(goal_id)
         validated_arrays, step_count = _validate_arrays(arrays, self.shard_steps)
+        free_bytes = shutil.disk_usage(self.root).free
+        if free_bytes < REPLAY_DISK_FLOOR_BYTES:
+            raise ReplayDiskFullError(
+                f"free space {free_bytes} is below the "
+                f"{REPLAY_DISK_FLOOR_BYTES} byte replay floor"
+            )
         retention = retention if retention is not None else RetentionFlags()
         training = training if training is not None else TrainingSignals()
         if not isinstance(retention, RetentionFlags):

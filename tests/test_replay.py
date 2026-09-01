@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shutil
 
 import numpy as np
 import pytest
@@ -714,3 +715,24 @@ def test_windows_lock_retries_past_msvcrt_ten_attempt_limit(
 
     assert attempts == 13
     assert sleeps == [replay_module._WINDOWS_LOCK_RETRY_SECONDS] * 12
+
+
+def test_write_refuses_cleanly_below_the_disk_floor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from autodidact.worldmodel import replay as replay_module
+
+    store = ReplayStore(tmp_path / "replay", shard_steps=4)
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(
+        replay_module.shutil,
+        "disk_usage",
+        lambda _root: usage._replace(free=1024),
+    )
+    with pytest.raises(replay_module.ReplayDiskFullError, match="replay floor"):
+        store.write_shard(
+            "shard-disk-floor",
+            payload(),
+            episode_meta(),
+        )
+    assert store.list_shards() == ()
