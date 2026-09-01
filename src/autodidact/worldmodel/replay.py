@@ -98,6 +98,28 @@ class ReplayDiskFullError(ReplayError):
 
 REPLAY_DISK_FLOOR_BYTES = 8 * 1024**3
 
+_RENAME_RETRY_SECONDS = 10.0
+
+
+def _rename_with_windows_retry(source: Path, target: Path) -> None:
+    """Atomic publish rename, retrying transient Windows handle collisions.
+
+    On Windows a directory rename fails with WinError 5/32 while an external
+    handle (antivirus scan, indexer) briefly touches a file inside; the sixth
+    soak died on exactly that. The collision clears in milliseconds, so a
+    bounded retry preserves atomicity without masking real permission errors.
+    """
+
+    deadline = time.monotonic() + _RENAME_RETRY_SECONDS
+    while True:
+        try:
+            os.rename(source, target)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+
 
 class ProtectionReason(str, Enum):
     """Reasons that exempt replay material from capacity downsampling."""
@@ -648,7 +670,7 @@ class ReplayStore:
                     raise FileExistsError(
                         f"replay shard already exists: {logical_id!r}"
                     )
-                os.rename(staging, target)
+                _rename_with_windows_retry(staging, target)
                 published = True
                 _fsync_directory(self._shards)
                 return self._read_info(target, expected_id=logical_id)
