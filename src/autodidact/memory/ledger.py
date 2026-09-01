@@ -421,6 +421,11 @@ class Ledger(SQLiteStore):
         timeout_s: float = 30.0,
     ) -> None:
         self._clock = clock if clock is not None else lambda: datetime.now(timezone.utc)
+        # Records are immutable per sequence - the append-only SQL triggers
+        # forbid UPDATE/DELETE - so parsed records cache permanently by
+        # sequence. Re-decoding and re-hashing every record on every
+        # records() call made boot reconciliation O(anchors x records).
+        self._record_cache: dict[int, LedgerRecord] = {}
         super().__init__(database_path, timeout_s=timeout_s)
         try:
             self._initialize_schema()
@@ -747,7 +752,7 @@ class Ledger(SQLiteStore):
                 "SELECT * FROM ledger_records WHERE sequence = ?", (sequence,)
             ).fetchone()
             assert row is not None
-            return self._row_to_record(row)
+            return self._cached_record(row)
 
     @classmethod
     def _validate_new_anchor(
@@ -810,7 +815,16 @@ class Ledger(SQLiteStore):
             row = self._execute(
                 "SELECT * FROM ledger_records WHERE event_id = ?", (event_id,)
             ).fetchone()
-        return None if row is None else self._row_to_record(row)
+        return None if row is None else self._cached_record(row)
+
+    def _cached_record(self, row: object) -> LedgerRecord:
+        sequence = int(row["sequence"])  # type: ignore[index]
+        cached = self._record_cache.get(sequence)
+        if cached is not None:
+            return cached
+        record = self._row_to_record(row)
+        self._record_cache[sequence] = record
+        return record
 
     def records(
         self,
@@ -847,7 +861,7 @@ class Ledger(SQLiteStore):
             parameters.append(limit)
         with self._lock:
             rows = self._execute(statement, tuple(parameters)).fetchall()
-        return tuple(self._row_to_record(row) for row in rows)
+        return tuple(self._cached_record(row) for row in rows)
 
     def verify_integrity(self) -> LedgerVerification:
         try:
