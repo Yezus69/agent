@@ -2978,9 +2978,12 @@ class _ActorCollection:
                 return None
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
-                raise TimeoutError(
-                    "successful actor replay did not become durable before its verdict"
-                )
+                # A loaded collector flushing late is lateness, not corruption:
+                # the admitted terminal job still drains, and startup recovery
+                # can prove the snapshot and credit it afterwards. Forfeiting
+                # one immediate success credit beats forfeiting the run - the
+                # fifth soak died here waiting out a 120 s flush backlog.
+                return None
             if self.collector.wait_episode(
                 replay_receipt,
                 timeout_seconds=min(0.25, remaining),
