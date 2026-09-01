@@ -197,10 +197,16 @@ class DurableOutcomeScanner:
         ledger_verification = self.ledger.verify_integrity()
         self.archive.verify_integrity()
         records = self.ledger.records()
-        if ledger_verification.record_count != len(records):
+        # The ledger legitimately grows while the runtime lives - a crashed
+        # nightly resumes at boot alongside live collection, which made a
+        # frozen-count assertion poison every restart. The verified chain up
+        # to its own head is the authority; the scan simply bounds itself to
+        # those records and ignores later appends.
+        if len(records) < ledger_verification.record_count:
             raise RuntimeDayCycleIntegrityError(
-                "verified ledger count changed during durable outcome scan"
+                "verified ledger shrank during durable outcome scan"
             )
+        records = records[: ledger_verification.record_count]
         shards = self.replay.list_shards()
         goals = self._goals(records)
         seed_sessions = tuple(
