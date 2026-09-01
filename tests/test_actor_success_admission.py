@@ -535,5 +535,5 @@ def test_actor_success_handoff_freezes_replay_and_rechecks_latest_verdict(
         ledger.append_verdict(
             _verdict(goal, stable_meta.episode_id, result="failed", flips=1)
         )
-        with pytest.raises(ValueError, match="latest durable verdict"):
+        with pytest.raises(ValueError, match="flip-unstable"):
             handoff.to_self_imitation_batch(shard_id=shard.shard_id)

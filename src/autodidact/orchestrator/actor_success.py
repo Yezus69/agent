@@ -644,15 +644,21 @@ class ActorSuccessAdmissionService:
                     # session chain is durably visible.
                     continue
                 seed_start_receipt, seed_session_receipt = seed_receipts
-                VerifiedSuccessHandoff.admit_from_durable_receipts(
-                    goal_receipt,
-                    seed_start_receipt,
-                    seed_session_receipt,
-                    verdict_receipt,
-                    ledger=ledger,
-                    archive=archive,
-                    replay=self.replay,
-                )
+                try:
+                    VerifiedSuccessHandoff.admit_from_durable_receipts(
+                        goal_receipt,
+                        seed_start_receipt,
+                        seed_session_receipt,
+                        verdict_receipt,
+                        ledger=ledger,
+                        archive=archive,
+                        replay=self.replay,
+                    )
+                except ValueError:
+                    # A candidate whose durable chain no longer validates
+                    # (auditor disagreement, flip-instability) is declined,
+                    # not a reason to kill the admission service.
+                    continue
             else:
                 try:
                     VerifiedActorSuccessHandoff.admit(
@@ -665,6 +671,8 @@ class ActorSuccessAdmissionService:
                     )
                 except ActorSuccessReplayDeferred:
                     deferred_episode_snapshots += 1
+                    continue
+                except ValueError:
                     continue
 
             derived: list[tuple[_AdmissionIdentity, ShardInfo]] = []

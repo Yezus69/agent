@@ -289,8 +289,12 @@ def _require_stable_latest_verdict(
         and record.payload.episode_id == verdict.episode_id
         and record.payload.goal_id == verdict.goal_id
     )
-    if not matching or matching[-1] != receipt:
-        raise ValueError("actor verdict receipt is not the latest durable verdict")
+    # Identity, not recency: the nightly auditor legitimately appends its own
+    # re-judgments for the same episode while admission runs, so demanding the
+    # receipt be the newest verdict poisoned live admission (seventh soak).
+    # Disagreement is still fatal to the admission via the stability clause.
+    if receipt not in matching:
+        raise ValueError("actor verdict receipt is not durable for this episode")
     if any(
         record.payload.result != "achieved" or record.payload.flips != 0
         for record in matching
