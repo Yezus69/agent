@@ -1484,18 +1484,25 @@ def _reconcile_current_generation_anchor_verdicts(
             # next startup retries; no success authority is invented from the
             # image/state artifact alone.
             continue
-        _append_anchor_backed_scene_verdict(
-            entry,
-            loaded,
-            ledger,
-            run_generation_id=run_generation_id,
-            evidence_root=evidence_root,
-            first_course=not _has_discovery_reach_record(
+        try:
+            _append_anchor_backed_scene_verdict(
+                entry,
+                loaded,
                 ledger,
-                run_generation_id,
+                run_generation_id=run_generation_id,
                 evidence_root=evidence_root,
-            ),
-        )
+                first_course=not _has_discovery_reach_record(
+                    ledger,
+                    run_generation_id,
+                    evidence_root=evidence_root,
+                ),
+            )
+        except RuntimeIntegrationError:
+            # A crashed run can leave one anchor's evidence chain beyond exact
+            # recovery (the fourth soak died mid-nightly and this validation
+            # then refused to boot at all). The anchor itself stays usable and
+            # re-earnable; only its historical success credit is forfeited.
+            continue
         recovered += 1
     return recovered
 
