@@ -538,6 +538,15 @@ class ReplayStore:
         # publication and stamping are atomic renames, tampering rewrites the
         # file - invalidates it and forces a fresh hash.
         self._verified_payloads: dict[tuple[str, str, str], tuple[int, int]] = {}
+        # Parsed manifest/state are reused while their files' (size, mtime_ns)
+        # are unchanged. Every list_shards() call was re-reading and re-parsing
+        # every shard's JSON from disk; boot-time anchor reconciliation calls
+        # list_shards per anchor, which ground a restart into ~120k parses, and
+        # the same reparse under the exclusive lock throttled the learner.
+        self._component_cache: dict[
+            str,
+            tuple[tuple[int, int], _Manifest, tuple[int, int], _State],
+        ] = {}
         with self._lock_path.open("a+b") as lock_file:
             lock_file.seek(0, os.SEEK_END)
             if lock_file.tell() == 0:
@@ -1103,7 +1112,30 @@ class ReplayStore:
     ) -> tuple[_Manifest, _State]:
         if not path.is_dir() or not (path / "COMMITTED").is_file():
             raise ShardNotFoundError(expected_id or path.name)
-        manifest = _read_manifest(path)
+        try:
+            manifest_stat = (path / "manifest.json").stat()
+            state_stat = (path / "state.json").stat()
+        except OSError as exc:
+            raise CorruptShardError(f"cannot stat components in {path}") from exc
+        manifest_identity = (manifest_stat.st_size, manifest_stat.st_mtime_ns)
+        state_identity = (state_stat.st_size, state_stat.st_mtime_ns)
+        cached = self._component_cache.get(path.name)
+        if cached is not None and cached[0] == manifest_identity:
+            manifest = cached[1]
+            state = (
+                cached[3]
+                if cached[2] == state_identity
+                else _read_state(path / "state.json", manifest.step_count)
+            )
+        else:
+            manifest = _read_manifest(path)
+            state = _read_state(path / "state.json", manifest.step_count)
+        self._component_cache[path.name] = (
+            manifest_identity,
+            manifest,
+            state_identity,
+            state,
+        )
         if expected_id is not None and manifest.shard_id != expected_id:
             raise CorruptShardError(
                 f"shard id mismatch: expected {expected_id!r}, got {manifest.shard_id!r}"
@@ -1113,7 +1145,6 @@ class ReplayStore:
             raise CorruptShardError(
                 f"shard is stored under the wrong directory: {path.name!r}"
             )
-        state = _read_state(path / "state.json", manifest.step_count)
         if state.tombstoned and not allow_tombstoned:
             raise ShardNotFoundError(expected_id or manifest.shard_id)
         overlap = manifest.arrays.keys() & state.stamps.keys()
