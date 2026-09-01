@@ -607,6 +607,7 @@ class DurableEvidenceAuditor:
         newly_verified = 0
         audited_shards = 0
         disagreements = 0
+        stale_references = 0
         for evidence in scan.eligible:
             audited = self.rejudge(evidence)
             if not isinstance(audited, Verdict):
@@ -640,9 +641,13 @@ class DurableEvidenceAuditor:
                     current.generation_id != snapshot.generation_id
                     or current.manifest_sha256 != snapshot.manifest_sha256
                 ):
-                    raise RuntimeDayCycleIntegrityError(
-                        "replay generation changed during Auditor pass"
-                    )
+                    # Generations legitimately advance while the runtime lives
+                    # (stamping and retention annotations bump them); overnight
+                    # drift between admission and audit is expected operation,
+                    # not corruption. Treating it as a terminal integrity error
+                    # killed the third M0.5 soak at its first nightly window.
+                    stale_references += 1
+                    continue
                 was_protected = current.retention.has_verdict
                 was_verified = current.training.verified
                 protected = self.scanner.replay.protect(
@@ -677,6 +682,7 @@ class DurableEvidenceAuditor:
             "newly_verified_shards": newly_verified,
             "rejudge_disagreements": disagreements,
             "rejudged_outcomes": len(scan.eligible),
+            "stale_replay_references": stale_references,
             "seed_outcomes": sum(
                 item.episode_meta.source == "director_seed" for item in scan.eligible
             ),

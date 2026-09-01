@@ -97,7 +97,9 @@ class DayCycleError(RuntimeError):
         failures: tuple[tuple[str, BaseException], ...],
         result: DayCycleResult,
     ) -> None:
-        names = ", ".join(name for name, _error in failures)
+        names = ", ".join(
+            f"{name} ({type(error).__name__}: {error})" for name, error in failures
+        )
         super().__init__(f"day-cycle jobs failed: {names}")
         self.failures = failures
         self.result = result
