@@ -209,6 +209,15 @@ was thrown off the summit every episode; the babble that grabbed him happened to
 him). Whatever moment made the babble succeed is then among the starts, and the first
 successes give the rung its learning signal.
 
+**Self-demonstrations.** Every cell remembers the babble segment that minted it, so the
+archive holds a replayable route from any ancestor to any state it has reached - the agent's
+own lucky successes, however they happened. When a rung has few successes, a share of
+episodes replays the recorded route from that rung to a state satisfying the goal; those
+steps are masked out of the on-policy loss and imitated with a self-imitation term. One
+success by babble becomes a demonstration instead of a one-in-a-thousand event; PPO then
+generalises from the nearby sampled starts. The boss grab was reached once by babble and
+once in 4,000 practice episodes before this.
+
 **A goal is a state, not a spot.** The reference program's success requires the goal
 cell's scene, place, *and* progress counters (a held boss, a collected star). Before this,
 an objective cell's practice was solved by standing next to King Bob-omb; the easiest
