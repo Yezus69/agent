@@ -368,6 +368,14 @@ evaluation. Report zeros. Watch clips before believing curves.
   practice (399k decisions, 17k episodes) held rungs 2–5 at 1.0 while rung 1 (a timed jump
   over the moat) stayed hard, best 0.12 — the report makes such junctions legible.
 
+**7.2 First objective (2026-09-02 12:16, coach 26, unprompted).** After the hunt recipe
+was made concrete, the coach's first call was `explore(focus={"levels": {"9": 5},
+"exclude_levels": [16], "y_min": 1453, "prefer": "high"})`. In 15 minutes the highest
+known point of Bob-omb Battlefield went from y 2,030 to 4,978 and the archive minted
+six cells with `holds_boss` set at the summit: the agent had grabbed King Bob-omb during
+babble. Two hours of uniform "prefer high" across all scenes had not moved the maximum.
+The first such cell is now the objective the advice points practice at.
+
 ## 8. Backlog, with the gain each is worth
 
 - **Async frame readback in the native port** (ring of staging textures, map N frames
