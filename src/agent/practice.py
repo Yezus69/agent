@@ -269,6 +269,8 @@ class _Env:
     demo: list | None = None        # a replayed self-demonstration in progress
     demo_i: int = 0
     demo_episode: bool = False
+    start_cell: int | None = None
+    taken: list = field(default_factory=list)   # actions executed this episode (a success becomes a route)
 
 
 
@@ -359,6 +361,13 @@ class Practice:
         self.stage_successes: dict = collections.defaultdict(int)
         self.boosted = False           # exploration boost: raised uniform mixture while the current rung yields nothing
         self._demo_cache: dict = {}    # rung cell id -> (route, target cell) or (None, None)
+        self._routes_path = self.out / "routes.json"      # successes recorded by practice itself, per start cell
+        try:
+            if self._routes_path.exists():
+                for k, route in json.loads(self._routes_path.read_text()).items():
+                    self._demo_cache[int(k)] = (route, None)
+        except Exception:  # noqa: BLE001
+            pass
         self.demo_episodes = 0
         self.demo_successes = 0
         self.best_rate: dict[int, float] = {s: 0.0 for s in range(self.n_stages)}
@@ -531,6 +540,7 @@ class Practice:
         else:
             cell = self._rung_cell(e.stage)
             self.fleet.load(i, self.archive.blob(cell))
+            e.start_cell = int(cell.id)
             self._maybe_arm_demo(e, cell)
         frame, m = self.fleet.current(i)
         e.step = 0
@@ -544,6 +554,7 @@ class Practice:
         e.prev_action = self.space.neutral()
         e.first = True
         e.ring = [frame]
+        e.taken = []
 
     def _demo_for(self, cell_id: int):
         """A replayable route from this rung cell to a state satisfying the goal, if the archive recorded one."""
@@ -586,6 +597,7 @@ class Practice:
         e.prev_action = self.space.neutral()
         e.first = True
         e.ring = [frame]
+        e.taken = []
 
     def _obs_batch(self, frames: np.ndarray) -> torch.Tensor:
         prev = np.stack([e.prev_frame if e.prev_frame is not None else frames[i] for i, e in enumerate(self.envs)])
@@ -655,6 +667,15 @@ class Practice:
         self.stage_hist[e.stage].append(1.0 if success else 0.0)
         self.stage_episodes[e.stage] += 1
         self.stage_successes[e.stage] += int(success)
+        if success and e.start_cell is not None and e.taken and not e.demo_episode:
+            have = self._demo_cache.get(e.start_cell, (None, None))[0]
+            if not have or len(e.taken) < len(have):
+                self._demo_cache[e.start_cell] = (list(e.taken), None)
+                self.log(f"practice[{self.spec.name}]: success from cell {e.start_cell} recorded as a route ({len(e.taken)} decisions)")
+                try:
+                    self._routes_path.write_text(json.dumps({str(k): r for k, (r, _) in self._demo_cache.items() if r}))
+                except Exception:  # noqa: BLE001
+                    pass
         if e.demo_episode:
             self.demo_successes += int(success)
             e.demo_episode = False
@@ -768,6 +789,9 @@ class Practice:
                     overridden = True
             if overridden:
                 actions = torch.as_tensor(acts_np, device=self.device)
+            for i, e in enumerate(self.envs):
+                if not e.approaching:
+                    e.taken.append([int(x) for x in acts_np[i]])
             if learn:
                 ro.add(obs, prev_oh, skill, first, actions, logp, value, valid=valid, demo=demo)
             for e in self.envs:

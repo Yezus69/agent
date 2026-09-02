@@ -408,3 +408,34 @@ def test_routed_objective_duplicate_is_minted_and_joins_the_final_rung(tmp_path)
     assert route == [[5, 0]] * 4 and target.id == again.id
     ladder = ladder_from_cells(arch.chain(goal), min_rungs=2, schema=fleet.spec.measure, archive=arch)
     assert isinstance(ladder[-1], list) and side.id in ladder[-1] and a.id in ladder[-1]
+
+
+def test_practice_successes_become_routes_and_are_replayed(tmp_path):
+    """The first success from a start cell is recorded as a route (persisted), and later
+    episodes from that cell replay it as a self-demonstration."""
+    import json
+    import torch
+    from agent.archive import Archive
+    from agent.body import Body
+    from agent.mock_env import MockFleet
+    from agent.practice import Practice, PracticeSpec
+    from agent.programs import TEMPLATE_PROGRESS
+
+    fleet = MockFleet(4, seed=3)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    goal = arch.add(fleet.save(0), dict(fleet.boot_measure, x=400.0), parent=root.id, steps_from_parent=10)   # a short walk east
+    body = Body(fleet.spec.actions, frame_stack=2)
+    spec = PracticeSpec(name="sil", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=goal.id, horizon=60,
+                        window=8, curriculum="fixed", demo_prob=0.5, ppo={"rollout_len": 16, "minibatches": 1, "epochs": 1})
+    pr = Practice(fleet, arch, body, spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    rep = pr.run(max_seconds=60.0, max_episodes=120)
+    assert rep["successes"] >= 1 if "successes" in rep else pr.successes >= 1
+    assert pr._demo_cache.get(root.id, (None,))[0], "the first success should have been recorded as a route"
+    assert (tmp_path / "p" / "routes.json").exists() and str(root.id) in json.loads((tmp_path / "p" / "routes.json").read_text())
+    assert pr.demo_episodes >= 1
+    pr.close()
+    # a fresh Practice on the same directory loads the route
+    pr2 = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    assert pr2._demo_cache.get(root.id, (None,))[0]
+    pr2.close()

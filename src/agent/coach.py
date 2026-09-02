@@ -1114,7 +1114,16 @@ class Coach:
                             self._save_skills()
                             return (f"skill '{n}' now has {routes} recorded route(s) to its objective from starts near it: "
                                     f"run_practice(name='{n}', minutes=30) - practice replays them as self-demonstrations.")
-                        if recorded < 40.0:
+                        if recorded >= 20.0:
+                            # enough recording: practice itself records every success as a route now (with the boost on)
+                            s["status"] = "training"
+                            s.pop("stalled", None)
+                            s["ladder_changed_at"] = time.time()
+                            self._save_skills()
+                            return (f"skill '{n}': {recorded:.0f} minutes of route recording near its objective yielded no route "
+                                    f"from a start; practice now records its own successes as routes and replays them, with the "
+                                    f"exploration boost on. run_practice(name='{n}', minutes=30).")
+                        if recorded < 20.0:
                             return (f"skill '{n}' stalled on rung {k} right next to its objective (cell {s['goal_cell']}) and no "
                                     f"recorded route to it exists from its start cells. Record one: explore(minutes=10, "
                                     f"focus={{\"near_cell\": {rep_id}, \"prefer\": \"frontier\"}}) - cells minted now keep the "
