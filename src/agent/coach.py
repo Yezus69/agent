@@ -183,7 +183,10 @@ class Coach:
             if int(sk["start_cell"]) in ids:
                 chain = chain[ids.index(int(sk["start_cell"])):]
         old = list(sk["ladder"])
-        new = ladder_from_cells(chain, min_rungs=max(1, min(len(old), 24)))
+        # rebuild with the rung count the coach asked for, not the count the
+        # rule produced, or every relaunch would re-space (and restart) the ladder
+        requested = sk.get("rungs_requested") or len(old)
+        new = ladder_from_cells(chain, min_rungs=max(1, min(int(requested), 24)))
         if new == old:
             return
         # the rungs changed: restart the climb from the easiest rung. Rungs the
@@ -353,7 +356,8 @@ class Coach:
         self.skills[name] = {"skill_id": spec.skill_id, "goal_cell": goal.id, "ladder": ladder, "status": "defined",
                              "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time(),
                              "program_is_template": program is None,
-                             "start_cell": int(start_cell) if start_cell is not None else None}
+                             "start_cell": int(start_cell) if start_cell is not None else None,
+                             "rungs_requested": max(1, min(int(rungs), 24))}
         self._save_skills()
         lines = [f"practice '{name}' defined (skill {spec.skill_id}); ladder from hard to easy:"]
         for s, cid in enumerate(ladder):
