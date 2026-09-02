@@ -142,28 +142,32 @@ def _thin_by_smallest_gap(rungs: list[int], goal, max_rungs: int, archive, schem
         keep = sorted(set(np.linspace(0, len(rungs) - 1, max_rungs).round().astype(int).tolist()))
         return [rungs[i] for i in keep]
     idx = list(range(len(rungs)))          # candidates; the goal (last point) is fixed and never a rung
-    for pass_protected in (False, True):   # first drop unprotected (filled) rungs, then protected (chain) ones if needed
-        while len(idx) > max_rungs:
-            best, best_cost = None, None
-            for k in range(1, len(idx) - 1):   # never drop rung 0 (the hardest start) nor the last rung (nearest the goal)
-                if (rungs[idx[k]] in protected) != pass_protected:
-                    continue
-                prev_p = pts[idx[k - 1]]
-                next_p = pts[idx[k + 1]]
-                cost = float(np.linalg.norm(next_p - prev_p))   # the gap created by dropping idx[k]
-                if best_cost is None or cost < best_cost:
-                    best, best_cost = k, cost
-            if best is None:
-                break
-            idx.pop(best)
-        if len(idx) <= max_rungs:
+    goal_p = pts[-1]
+    # chain cells near the goal are the starts that matter most and are in the goal's own phase of the game:
+    # never thinned. Everything else (filled rungs, far chain rungs) competes by the gap its removal would open.
+    undroppable = {i for i in idx if rungs[i] in protected and float(np.linalg.norm(pts[i] - goal_p)) <= 1500.0}
+    while len(idx) > max_rungs:
+        best, best_cost = None, None
+        for k in range(1, len(idx) - 1):   # never drop rung 0 (the hardest start) nor the last rung (nearest the goal)
+            if idx[k] in undroppable:
+                continue
+            prev_p = pts[idx[k - 1]]
+            next_p = pts[idx[k + 1]]
+            cost = float(np.linalg.norm(next_p - prev_p))   # the gap created by dropping idx[k]
+            if best_cost is None or cost < best_cost:
+                best, best_cost = k, cost
+        if best is None:
             break
-    # the rung nearest the goal should be a chain cell when the chain has one at least as close as the filled one
-    if protected and len(idx) >= 2 and rungs[idx[-1]] not in protected:
-        chain_near = [i for i in range(len(rungs)) if rungs[i] in protected and i not in idx and
-                      float(np.linalg.norm(pts[i] - pts[-1])) <= float(np.linalg.norm(pts[idx[-1]] - pts[-1])) * 1.6]
-        if chain_near:
-            idx[-1] = max(chain_near)          # the chain cell closest to the goal in chain order
+        idx.pop(best)
+    # a filled rung trailing a chain rung that is nearly as close to the goal is dropped: the chain cell is the
+    # trustworthy start (same branch, same phase)
+    while len(idx) >= 2 and rungs[idx[-1]] not in protected:
+        d_last = float(np.linalg.norm(pts[idx[-1]] - goal_p))
+        chain_kept = [i for i in idx if rungs[i] in protected]
+        if chain_kept and float(np.linalg.norm(pts[chain_kept[-1]] - goal_p)) <= 1.6 * d_last:
+            idx.pop()
+        else:
+            break
     return [rungs[i] for i in idx]
 
 
