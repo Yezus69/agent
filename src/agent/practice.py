@@ -1,0 +1,345 @@
+"""Practice: learn one skill from savestate starts with a coach-written program.
+
+A practice is (ladder of start cells, program, horizon, budget). Reverse
+curriculum starts from the rung nearest the goal and walks back toward
+the hardest rung as the success rate clears ``promote_at``. Episodes end
+on program success (+bonus), program failure, or the horizon. PPO learns
+from every episode; the coach reads the curve and the clips.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from collections import deque
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from agent import actions as A
+from agent.archive import Archive
+from agent.body import Body
+from agent.measure import summarize
+from agent.ppo import PPO, PPOConfig, ReturnNormalizer, Rollout
+from agent.programs import Programs
+
+
+@dataclass
+class PracticeSpec:
+    name: str
+    skill_id: int
+    program: str
+    ladder: list[int]                    # archive cell ids; [0] hardest ... [-1] nearest the goal
+    goal_cell: int | None = None
+    horizon: int = 300                   # decisions per episode
+    frames_per_decision: int = 3
+    success_bonus: float = 10.0
+    curriculum: str = "reverse"          # reverse | uniform | fixed
+    promote_at: float = 0.7
+    window: int = 16
+    budget_decisions: int = 2_000_000
+    frame_stack: int = 2
+    notes: str = ""
+    ppo: dict = field(default_factory=dict)
+
+
+def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
+    """Pick ``rungs`` evenly spaced cells from root->goal (goal excluded)."""
+    if len(chain_ids) <= 1:
+        return list(chain_ids)
+    body = chain_ids[:-1]
+    if len(body) <= rungs:
+        return list(body)
+    idx = np.linspace(0, len(body) - 1, rungs).round().astype(int)
+    return [body[i] for i in sorted(set(idx.tolist()))]
+
+
+class _Env:
+    def __init__(self) -> None:
+        self.stage = 0
+        self.step = 0
+        self.ret = 0.0
+        self.prev: dict | None = None
+        self.start: dict | None = None
+        self.ctx: dict = {}
+        self.prev_frame: np.ndarray | None = None
+        self.prev_action = A.neutral()
+        self.first = True
+        self.ring: list[np.ndarray] = []
+
+
+class Practice:
+    def __init__(self, fleet, archive: Archive, body: Body, spec: PracticeSpec, out_dir: str | Path,
+                 device, *, log=print, ppo: PPO | None = None) -> None:
+        self.fleet = fleet
+        self.archive = archive
+        self.body = body
+        self.spec = spec
+        self.out = Path(out_dir)
+        (self.out / "clips").mkdir(parents=True, exist_ok=True)
+        self.device = device
+        self.log = log
+        self.programs = Programs(spec.program)
+        cfg = PPOConfig(**spec.ppo) if spec.ppo else PPOConfig()
+        self.cfg = cfg
+        self.ppo = ppo or PPO(body, cfg, device)
+        N = fleet.n
+        self.N = N
+        self.ro = Rollout(cfg.rollout_len, N, body.obs_hw, 3 * spec.frame_stack, body.gru_dim, device)
+        self.norm = ReturnNormalizer(N, cfg.gamma)
+        self.envs = [_Env() for _ in range(N)]
+        self.h = body.initial_state(N, device)
+        self.rng = np.random.default_rng(int(time.time()) % 100000)
+        self.n_stages = len(spec.ladder)
+        self.cur_stage = self.n_stages - 1 if spec.curriculum == "reverse" else 0
+        self.stage_hist: dict[int, deque] = {s: deque(maxlen=spec.window) for s in range(self.n_stages)}
+        self.stage_episodes: dict[int, int] = {s: 0 for s in range(self.n_stages)}
+        self.decisions = 0
+        self.episodes = 0
+        self.successes = 0
+        self.clip_times: dict[str, float] = {}
+        self.clips: list[str] = []
+        self.curve: list[dict] = []
+        self.complete = False
+        goal = archive.by_id.get(spec.goal_cell) if spec.goal_cell is not None else None
+        self.goal_measure = dict(goal.measure) if goal else None
+        chain = archive.chain(goal) if goal else [archive.by_id[c] for c in spec.ladder]
+        self.chain_measures = [dict(c.measure) for c in chain]
+        self._log_f = open(self.out / "practice.jsonl", "a", encoding="utf-8")
+        self._ep_f = open(self.out / "episodes.jsonl", "a", encoding="utf-8")
+
+    # -- curriculum ----------------------------------------------------
+    def _pick_stage(self) -> int:
+        s = self.spec.curriculum
+        if s == "fixed" or self.n_stages == 1:
+            return 0 if s == "fixed" else 0
+        if s == "uniform":
+            return int(self.rng.integers(0, self.n_stages))
+        u = self.rng.random()
+        cur = self.cur_stage
+        if u < 0.6 or cur == self.n_stages - 1 and u < 0.85:
+            return cur
+        if u < 0.85 and cur < self.n_stages - 1:
+            return int(self.rng.integers(cur + 1, self.n_stages))
+        return max(0, cur - 1)
+
+    def _maybe_promote(self) -> None:
+        if self.spec.curriculum != "reverse":
+            return
+        hist = self.stage_hist[self.cur_stage]
+        if len(hist) >= self.spec.window and np.mean(hist) >= self.spec.promote_at:
+            if self.cur_stage == 0:
+                self.complete = True
+            else:
+                self.cur_stage -= 1
+                self.log(f"practice[{self.spec.name}]: promoted to stage {self.cur_stage} "
+                         f"(cell {self.spec.ladder[self.cur_stage]})")
+
+    # -- episodes ------------------------------------------------------
+    def _reset_env(self, i: int, stage: int | None = None) -> None:
+        e = self.envs[i]
+        e.stage = self._pick_stage() if stage is None else int(stage)
+        cell = self.archive.by_id[self.spec.ladder[e.stage]]
+        self.fleet.load(i, self.archive.blob(cell))
+        frame, m = self.fleet.current(i)
+        e.step = 0
+        e.ret = 0.0
+        e.prev = dict(m)
+        e.start = dict(m)
+        e.ctx = {"step": 0, "start": e.start, "goal": self.goal_measure, "chain": self.chain_measures,
+                 "state": {}, "rich": None, "frame_change": 0.0}
+        e.prev_frame = frame
+        e.prev_action = A.neutral()
+        e.first = True
+        e.ring = [frame]
+
+    def _obs(self, i: int, frame: np.ndarray) -> np.ndarray:
+        e = self.envs[i]
+        prev = e.prev_frame if e.prev_frame is not None else frame
+        return np.concatenate([prev, frame], axis=-1)
+
+    def _end_episode(self, i: int, success: bool, reason: str) -> None:
+        e = self.envs[i]
+        self.episodes += 1
+        self.successes += int(success)
+        self.stage_hist[e.stage].append(1.0 if success else 0.0)
+        self.stage_episodes[e.stage] += 1
+        self._ep_f.write(json.dumps({"t": time.time(), "stage": e.stage, "success": success, "steps": e.step,
+                                     "ret": round(e.ret, 3), "reason": reason, "decisions": self.decisions}) + "\n")
+        self._save_clip(i, "success" if success else reason)
+        if e.stage == self.cur_stage:
+            self._maybe_promote()
+
+    def _save_clip(self, i: int, kind: str) -> None:
+        e = self.envs[i]
+        key = f"{kind}_s{e.stage}"
+        now = time.time()
+        if now - self.clip_times.get(key, 0.0) < 45.0 or len(e.ring) < 2:
+            return
+        self.clip_times[key] = now
+        from PIL import Image
+        idx = np.linspace(0, len(e.ring) - 1, min(8, len(e.ring))).round().astype(int)
+        sheet = np.concatenate([e.ring[j] for j in idx], axis=1)
+        p = self.out / "clips" / f"{key}_{int(now) % 100000}.png"
+        Image.fromarray(sheet).save(p)
+        self.clips.append(str(p))
+        self.clips = self.clips[-24:]
+
+    # -- main loop -----------------------------------------------------
+    def run(self, *, max_decisions: int | None = None, max_seconds: float | None = None,
+            learn: bool = True, fixed_stage: int | None = None, max_episodes: int | None = None) -> dict:
+        spec = self.spec
+        N = self.N
+        t_start = time.time()
+        start_decisions, start_episodes, start_succ = self.decisions, self.episodes, self.successes
+        budget = spec.budget_decisions if max_decisions is None else max_decisions
+        for i in range(N):
+            self._reset_env(i, fixed_stage)
+        frames = np.stack([e.prev_frame for e in self.envs])
+        self.body.eval()
+        last_log = time.time()
+        while True:
+            if self.decisions - start_decisions >= budget:
+                break
+            if max_seconds is not None and time.time() - t_start >= max_seconds:
+                break
+            if max_episodes is not None and self.episodes - start_episodes >= max_episodes:
+                break
+            if learn and self.complete:
+                break
+            # -- act
+            obs_np = np.stack([self._obs(i, frames[i]) for i in range(N)])
+            obs = torch.as_tensor(obs_np, device=self.device)
+            prev_oh = torch.as_tensor(A.onehot(np.stack([e.prev_action for e in self.envs])), device=self.device)
+            skill = torch.full((N,), spec.skill_id, dtype=torch.long, device=self.device)
+            first = torch.as_tensor([1.0 if e.first else 0.0 for e in self.envs], device=self.device)
+            self.h = self.h * (1.0 - first)[None, :, None]
+            actions, logp, value, self.h = self.body.act(obs, prev_oh, skill, self.h)
+            if learn:
+                self.ro.add(obs, prev_oh, skill, first, actions, logp, value)
+            acts_np = actions.cpu().numpy()
+            for e in self.envs:
+                e.first = False
+            # -- step
+            res = self.fleet.step(acts_np, spec.frames_per_decision)
+            self.decisions += N
+            rewards = np.zeros(N)
+            dones = np.zeros(N)
+            for i in range(N):
+                e = self.envs[i]
+                m = res.measures[i]
+                e.step += 1
+                e.ctx["step"] = e.step
+                fc = float(np.abs(res.frames[i].astype(np.int16) - frames[i].astype(np.int16)).mean() / 255.0)
+                e.ctx["frame_change"] = fc
+                if res.restarted[i]:
+                    r, done, reason = 0.0, True, "restart"
+                else:
+                    try:
+                        r = float(self.programs.reward(e.prev, m, e.ctx))
+                        succ = bool(self.programs.success(e.prev, m, e.ctx))
+                        fail = (not succ) and bool(self.programs.failure(e.prev, m, e.ctx))
+                    except Exception as ex:  # noqa: BLE001
+                        self.log(f"practice[{spec.name}]: program error: {type(ex).__name__}: {ex}")
+                        r, succ, fail = 0.0, False, True
+                    if not np.isfinite(r):
+                        r = 0.0
+                    done, reason = False, ""
+                    if succ:
+                        r += spec.success_bonus
+                        done, reason = True, "success"
+                    elif fail:
+                        done, reason = True, "failure"
+                    elif e.step >= spec.horizon:
+                        done, reason = True, "timeout"
+                e.ret += r
+                rewards[i] = r
+                dones[i] = 1.0 if done else 0.0
+                e.prev = m
+                e.prev_action = acts_np[i]
+                e.ring.append(res.frames[i])
+                if len(e.ring) > 400:
+                    e.ring = e.ring[::2]
+                if done:
+                    self._end_episode(i, reason == "success", reason)
+            if learn:
+                self.ro.set_outcome(self.norm(rewards, dones) if self.cfg.norm_returns else rewards, dones)
+            # -- new frames / resets
+            new_frames = res.frames.copy()
+            for i in range(N):
+                e = self.envs[i]
+                if dones[i]:
+                    self._reset_env(i, fixed_stage)
+                    new_frames[i] = e.prev_frame
+                else:
+                    e.prev_frame = frames[i]
+            frames = new_frames
+            # -- learn
+            if learn and self.ro.full:
+                obs_np = np.stack([self._obs(i, frames[i]) for i in range(N)])
+                obs = torch.as_tensor(obs_np, device=self.device)
+                prev_oh = torch.as_tensor(A.onehot(np.stack([e.prev_action for e in self.envs])), device=self.device)
+                first = torch.as_tensor([1.0 if e.first else 0.0 for e in self.envs], device=self.device)
+                with torch.no_grad():
+                    h_next = self.h * (1.0 - first)[None, :, None]
+                    _, _, last_value, _ = self.body.act(obs, prev_oh, skill, h_next)
+                self.body.train()
+                stats = self.ppo.update(self.ro, last_value)
+                self.body.eval()
+                self.ro.reset(self.h)
+                point = self._log_point(stats, t_start)
+                if self.ppo.updates % 25 == 0:
+                    self.save_checkpoint()
+                if time.time() - last_log > 20.0:
+                    last_log = time.time()
+                    self.log(f"practice[{spec.name}]: " + self._fmt(point))
+        elapsed = time.time() - t_start
+        if learn:
+            self.save_checkpoint()
+        return self.report(elapsed, self.decisions - start_decisions, self.episodes - start_episodes,
+                           self.successes - start_succ)
+
+    # -- reporting -----------------------------------------------------
+    def _stage_rates(self) -> dict:
+        return {s: (round(float(np.mean(h)), 2) if len(h) else None) for s, h in self.stage_hist.items()}
+
+    def _log_point(self, stats: dict, t_start: float) -> dict:
+        point = {"t": round(time.time() - t_start, 1), "decisions": self.decisions, "updates": self.ppo.updates,
+                 "episodes": self.episodes, "cur_stage": self.cur_stage, "stage_rates": self._stage_rates(),
+                 "ent": round(stats["ent"], 3), "kl": round(stats["kl"], 4), "vf": round(stats["vf"], 3),
+                 "pg": round(stats["pg"], 4), "clipfrac": round(stats["clipfrac"], 3)}
+        self.curve.append(point)
+        self._log_f.write(json.dumps(point) + "\n")
+        self._log_f.flush()
+        return point
+
+    def _fmt(self, p: dict) -> str:
+        return (f"{p['decisions']} dec, {p['updates']} upd, {p['episodes']} eps, stage {p['cur_stage']}/{self.n_stages - 1}, "
+                f"rates {p['stage_rates']}, ent {p['ent']}, kl {p['kl']}")
+
+    def report(self, elapsed: float, decisions: int, episodes: int, successes: int) -> dict:
+        return {
+            "name": self.spec.name, "elapsed_s": round(elapsed, 1), "decisions": decisions,
+            "decisions_per_s": round(decisions / max(1e-6, elapsed), 1), "episodes": episodes,
+            "successes": successes, "success_rate": round(successes / max(1, episodes), 3),
+            "cur_stage": self.cur_stage, "n_stages": self.n_stages, "stage_rates": self._stage_rates(),
+            "stage_episodes": self.stage_episodes, "complete": self.complete, "updates": self.ppo.updates,
+            "clips": self.clips[-8:], "curve_tail": self.curve[-6:],
+        }
+
+    def save_checkpoint(self) -> None:
+        torch.save({"body": self.body.state_dict(), "spec": asdict(self.spec), "cur_stage": self.cur_stage,
+                    "updates": self.ppo.updates, "decisions": self.decisions}, self.out / "body.pt")
+
+    def evaluate(self, stage: int, episodes: int, max_seconds: float = 600.0) -> dict:
+        rep = self.run(max_seconds=max_seconds, learn=False, fixed_stage=stage, max_episodes=episodes)
+        return {"stage": stage, "episodes": rep["episodes"], "success_rate": rep["success_rate"], "clips": rep["clips"]}
+
+    def close(self) -> None:
+        self._log_f.close()
+        self._ep_f.close()
+
+
+__all__ = ["Practice", "PracticeSpec", "ladder_from_chain"]

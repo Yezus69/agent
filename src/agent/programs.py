@@ -1,0 +1,138 @@
+"""Reward and success programs: small Python the coach writes per practice.
+
+A program module defines up to three functions over measures:
+
+    def reward(prev, cur, ctx) -> float
+    def success(prev, cur, ctx) -> bool
+    def failure(prev, cur, ctx) -> bool      # optional; default: death
+
+``prev``/``cur`` are measure dicts (see agent.measure). ``ctx`` carries
+``step`` (decisions since start), ``start`` (measure at episode start),
+``goal`` (measure of the goal cell, if any), ``chain`` (list of measures
+root->goal, the reverse-curriculum ladder), ``state`` (a per-episode
+scratch dict), ``rich`` (the rich OBS dict when requested) and
+``frame_change`` (mean absolute pixel change, 0..1).
+
+Programs run with a small builtins whitelist and math/numpy helpers.
+This is fault containment for locally written code, not a security
+boundary: the coach runs on the owner's own machine.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Callable
+
+import numpy as np
+
+from agent.measure import dist, dist_xz, level_name
+
+_SAFE_BUILTINS = {
+    k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
+    for k in ("abs", "min", "max", "float", "int", "len", "range", "sum", "enumerate", "zip",
+              "sorted", "any", "all", "round", "bool", "dict", "list", "tuple", "set", "str",
+              "isinstance", "print", "reversed")
+}
+
+
+def progress_along(chain_positions: list[tuple[float, float, float]], pos: tuple[float, float, float],
+                   last_index: float = 0.0, lookahead: int = 4) -> float:
+    """Fractional index of the nearest ladder point, searched monotonically
+    forward from ``last_index`` (never goes backward more than one rung).
+    Returns a float in [0, len-1]. A dense, route-agnostic progress signal
+    along the agent's OWN discovered path."""
+    n = len(chain_positions)
+    if n == 0:
+        return 0.0
+    lo = max(0, int(last_index) - 1)
+    hi = min(n - 1, int(last_index) + lookahead)
+    best_i, best_d = lo, float("inf")
+    px, py, pz = pos
+    for i in range(lo, hi + 1):
+        x, y, z = chain_positions[i]
+        d = math.sqrt((x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2)
+        if d < best_d:
+            best_i, best_d = i, d
+    # fractional refinement toward the next rung
+    if best_i < n - 1:
+        x0, y0, z0 = chain_positions[best_i]
+        x1, y1, z1 = chain_positions[best_i + 1]
+        seg = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2) + 1e-6
+        t = ((px - x0) * (x1 - x0) + (py - y0) * (y1 - y0) + (pz - z0) * (z1 - z0)) / (seg * seg)
+        return best_i + max(0.0, min(1.0, t))
+    return float(best_i)
+
+
+def _namespace() -> dict[str, Any]:
+    return {
+        "__builtins__": dict(_SAFE_BUILTINS),
+        "math": math, "np": np,
+        "dist": dist, "dist_xz": dist_xz, "level_name": level_name,
+        "progress_along": progress_along,
+    }
+
+
+class ProgramError(RuntimeError):
+    pass
+
+
+class Programs:
+    """Compiled reward/success/failure for one practice."""
+
+    def __init__(self, source: str) -> None:
+        self.source = str(source)
+        ns = _namespace()
+        try:
+            exec(compile(self.source, "<program>", "exec"), ns)  # noqa: S102
+        except Exception as e:  # noqa: BLE001
+            raise ProgramError(f"program failed to compile: {type(e).__name__}: {e}") from e
+        self.reward: Callable = ns.get("reward") or (lambda p, c, ctx: 0.0)
+        self.success: Callable = ns.get("success") or (lambda p, c, ctx: False)
+        self.failure: Callable = ns.get("failure") or (lambda p, c, ctx: bool(c.get("dead")))
+        for name in ("reward", "success", "failure"):
+            fn = getattr(self, name)
+            if not callable(fn):
+                raise ProgramError(f"{name} is not callable")
+
+    def dry_run(self, measures: list[dict], ctx: dict) -> None:
+        """Run over a short measure sequence; raise on exceptions or non-finite."""
+        if len(measures) < 2:
+            measures = list(measures) * 2
+        ctx = dict(ctx)
+        ctx.setdefault("state", {})
+        ctx.setdefault("start", measures[0])
+        for t in range(1, len(measures)):
+            ctx["step"] = t
+            try:
+                r = float(self.reward(measures[t - 1], measures[t], ctx))
+                s = bool(self.success(measures[t - 1], measures[t], ctx))
+                f = bool(self.failure(measures[t - 1], measures[t], ctx))
+            except Exception as e:  # noqa: BLE001
+                raise ProgramError(f"program raised at step {t}: {type(e).__name__}: {e}") from e
+            if not math.isfinite(r):
+                raise ProgramError(f"reward is not finite at step {t}: {r}")
+            del s, f
+
+
+# A template the coach can start from: dense progress along the ladder of
+# its own discovered states, success on reaching the goal scene/cell.
+TEMPLATE_PROGRESS = '''
+def reward(prev, cur, ctx):
+    st = ctx["state"]
+    pts = [(m["x"], m["y"], m["z"]) for m in ctx["chain"] if m["level"] == cur["level"]]
+    if not pts:
+        return 0.0
+    p = progress_along(pts, (cur["x"], cur["y"], cur["z"]), st.get("prog", 0.0))
+    r = (p - st.get("prog", 0.0)) * 1.0
+    st["prog"] = max(st.get("prog", 0.0), p)
+    return r - 0.002
+
+def success(prev, cur, ctx):
+    g = ctx["goal"]
+    return cur["level"] == g["level"] and cur["area"] == g["area"] and dist(cur, g) < 250.0
+
+def failure(prev, cur, ctx):
+    return bool(cur["dead"])
+'''
+
+__all__ = ["Programs", "ProgramError", "progress_along", "TEMPLATE_PROGRESS"]

@@ -1,0 +1,145 @@
+"""Minimal OpenAI-compatible chat client with image support (llama.cpp server).
+
+The coach model is any endpoint that speaks /v1/chat/completions with
+image_url parts. Local Gemma/Qwen via llama-server today; an API model
+for a rare deep review is the same call with a different base_url.
+"""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import numpy as np
+
+
+def _png_data_uri(image, min_width: int = 480) -> str:
+    from PIL import Image
+    if isinstance(image, (str, Path)):
+        im = Image.open(image).convert("RGB")
+    else:
+        im = Image.fromarray(np.asarray(image, dtype=np.uint8))
+    if im.width < min_width:
+        f = int(np.ceil(min_width / im.width))
+        im = im.resize((im.width * f, im.height * f), Image.NEAREST)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+class LLMError(RuntimeError):
+    pass
+
+
+class LLM:
+    def __init__(self, base_url: str = "http://127.0.0.1:8090", *, model: str = "local",
+                 timeout: float = 300.0, max_tokens: int = 1500, temperature: float = 0.5,
+                 log=None) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = float(timeout)
+        self.max_tokens = int(max_tokens)
+        self.temperature = float(temperature)
+        self.log = log
+        self.calls = 0
+        self.total_seconds = 0.0
+        self.prompt_tokens = 0
+        self.completion_tokens = 0
+
+    def health(self) -> bool:
+        try:
+            with urllib.request.urlopen(self.base_url + "/health", timeout=5) as r:
+                return json.loads(r.read().decode())["status"] == "ok"
+        except Exception:  # noqa: BLE001
+            return False
+
+    def chat(self, messages: list[dict], images: list | None = None, *, max_tokens: int | None = None,
+             temperature: float | None = None) -> str:
+        """messages: [{"role","content"}]; images attach to the last user message."""
+        msgs = [dict(m) for m in messages]
+        if images:
+            last = msgs[-1]
+            assert last["role"] == "user"
+            parts = [{"type": "text", "text": last["content"]}]
+            for im in images:
+                parts.append({"type": "image_url", "image_url": {"url": _png_data_uri(im)}})
+            last["content"] = parts
+        payload = {
+            "model": self.model, "messages": msgs,
+            "max_tokens": self.max_tokens if max_tokens is None else int(max_tokens),
+            "temperature": self.temperature if temperature is None else float(temperature),
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(self.base_url + "/v1/chat/completions", data=data,
+                                     headers={"Content-Type": "application/json"})
+        t0 = time.time()
+        last_err: Exception | None = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    body = json.loads(r.read().decode("utf-8"))
+                break
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")[:500]
+                last_err = LLMError(f"HTTP {e.code}: {detail}")
+                if e.code < 500 and e.code != 429:
+                    raise last_err from e
+            except Exception as e:  # noqa: BLE001
+                last_err = e
+            time.sleep(2.0 * (attempt + 1))
+        else:
+            raise LLMError(f"chat failed after retries: {last_err}")
+        dt = time.time() - t0
+        self.calls += 1
+        self.total_seconds += dt
+        usage = body.get("usage") or {}
+        self.prompt_tokens += int(usage.get("prompt_tokens", 0))
+        self.completion_tokens += int(usage.get("completion_tokens", 0))
+        text = body["choices"][0]["message"].get("content") or ""
+        if self.log:
+            self.log(f"llm: {dt:.1f}s, {usage.get('prompt_tokens', '?')}+{usage.get('completion_tokens', '?')} tok")
+        return text
+
+
+_JSON_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+
+
+def extract_tool_call(text: str) -> dict | None:
+    """Find the tool call in a reply: last fenced JSON block, else last
+    balanced top-level object containing a "tool" key."""
+    blocks = _JSON_BLOCK.findall(text)
+    for b in reversed(blocks):
+        try:
+            obj = json.loads(b)
+            if isinstance(obj, dict) and "tool" in obj:
+                return obj
+        except json.JSONDecodeError:
+            continue
+    # fallback: scan for balanced braces from each '{' that precedes '"tool"'
+    for start in [m.start() for m in re.finditer(r"\{", text)][::-1]:
+        depth = 0
+        for i in range(start, len(text)):
+            if text[i] == "{":
+                depth += 1
+            elif text[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    chunk = text[start:i + 1]
+                    if '"tool"' in chunk:
+                        try:
+                            obj = json.loads(chunk)
+                            if isinstance(obj, dict) and "tool" in obj:
+                                return obj
+                        except json.JSONDecodeError:
+                            pass
+                    break
+    return None
+
+
+__all__ = ["LLM", "LLMError", "extract_tool_call"]

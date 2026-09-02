@@ -1,0 +1,96 @@
+"""End-to-end tests of the agent core on the CPU mock gym."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from agent import actions as A  # noqa: E402
+from agent.archive import Archive  # noqa: E402
+from agent.body import Body  # noqa: E402
+from agent.explore import Explorer  # noqa: E402
+from agent.mock_env import GROUNDS, INSIDE, MockFleet  # noqa: E402
+from agent.practice import Practice, PracticeSpec, ladder_from_chain  # noqa: E402
+from agent.programs import TEMPLATE_PROGRESS, ProgramError, Programs  # noqa: E402
+
+
+def _device():
+    return torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+
+
+def test_action_tables():
+    assert len(A.STICK_TABLE) == 25
+    assert A.to_native(np.array([0, 0, 0, 0, 0])) == (0, 0, 0)
+    sx, sy, b = A.to_native(np.array([3, 1, 0, 0, 0]))   # E full + A
+    assert (sx, sy) == (127, 0) and b & 0x8000
+    oh = A.onehot(np.array([[3, 1, 0, 0, 0], [0, 0, 1, 0, 4]]))
+    assert oh.shape == (2, A.ONEHOT_DIM) and oh.sum(axis=1).tolist() == [5.0, 5.0]
+
+
+def test_programs_compile_and_dry_run():
+    p = Programs(TEMPLATE_PROGRESS)
+    ms = [dict(valid=True, level=16, area=1, stars=0, x=float(i * 10), y=0.0, z=0.0, dead=False, paused=False)
+          for i in range(5)]
+    ctx = {"goal": dict(ms[-1]), "chain": ms, "state": {}}
+    p.dry_run(ms, ctx)
+    with pytest.raises(ProgramError):
+        Programs("def reward(prev, cur, ctx):\n    return 1/0\n").dry_run(ms, ctx)
+    with pytest.raises(ProgramError):
+        Programs("import os\n")
+
+
+def test_body_shapes():
+    body = Body(frame_stack=2)
+    obs = torch.zeros(3, 90, 160, 6, dtype=torch.uint8)
+    prev = torch.zeros(3, A.ONEHOT_DIM)
+    skill = torch.zeros(3, dtype=torch.long)
+    h = body.initial_state(3, "cpu")
+    acts, logp, v, h2 = body.act(obs, prev, skill, h)
+    assert acts.shape == (3, A.N_HEADS) and logp.shape == (3,) and v.shape == (3,)
+    logp2, ent, v2 = body.evaluate(obs[None].repeat(4, 1, 1, 1, 1), prev[None].repeat(4, 1, 1), skill[None].repeat(4, 1),
+                                   torch.zeros(4, 3), h, acts[None].repeat(4, 1, 1))
+    assert logp2.shape == (4, 3) and ent.shape == (4, 3) and v2.shape == (4, 3)
+    assert body.n_params() < 12_000_000
+
+
+def test_explore_then_practice(tmp_path: Path):
+    fleet = MockFleet(8, seed=1)
+    arch = Archive(tmp_path / "archive")
+    ex = Explorer(fleet, arch, tmp_path / "explore", log=lambda s: None, seed=1)
+    rep = ex.run(seconds=25.0, rollout_len=80, thumbs=True, max_thumbs_per_batch=2)
+    assert rep["cells_total"] > 20
+    inside = arch.cells_in_level(INSIDE)
+    assert inside, f"exploration never found the inside scene: {json.dumps(arch.summary())[:400]}"
+    first = min(inside, key=lambda c: c.id)
+    assert first.first_of_level
+    chain = arch.chain(first)
+    assert chain[0].parent is None and chain[-1].id == first.id and len(chain) >= 3
+    assert all(c.level == GROUNDS for c in chain[:-1])
+    thumbs = [c for c in arch.by_id.values() if c.thumb]
+    assert thumbs and arch.thumb_path(thumbs[0]).exists()
+
+    ladder = ladder_from_chain([c.id for c in chain], rungs=4)
+    assert 1 <= len(ladder) <= 4
+    device = _device()
+    body = Body(frame_stack=2).to(device)
+    spec = PracticeSpec(name="enter_inside", skill_id=1, program=TEMPLATE_PROGRESS, ladder=ladder,
+                        goal_cell=first.id, horizon=120, success_bonus=10.0, window=12, promote_at=0.7,
+                        ppo={"rollout_len": 32, "minibatches": 2, "epochs": 3})
+    pr = Practice(fleet, arch, body, spec, tmp_path / "practice", device, log=lambda s: None)
+    budget = 400_000 if device.type == "cuda" else 60_000
+    rep = pr.run(max_decisions=budget, max_seconds=420.0)
+    pr.close()
+    easiest = pr.n_stages - 1
+    rates = rep["stage_rates"]
+    assert rep["episodes"] > 20
+    assert (rates[easiest] or 0.0) >= 0.6 or rep["cur_stage"] < easiest, rep
+    assert (tmp_path / "practice" / "body.pt").exists()
+    assert (tmp_path / "practice" / "practice.jsonl").exists()

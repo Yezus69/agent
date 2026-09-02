@@ -1,0 +1,161 @@
+"""Recurrent PPO over the body, for a vectorized fleet.
+
+Boring on purpose: clipped objective, GAE, entropy bonus, truncated BPTT
+over full rollouts, minibatches of whole env sequences, running return
+normalization. The practice loop fills a Rollout; this file updates.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from agent.actions import N_HEADS, ONEHOT_DIM
+from agent.body import Body
+
+
+@dataclass
+class PPOConfig:
+    lr: float = 2.5e-4
+    clip: float = 0.2
+    epochs: int = 3
+    minibatches: int = 4
+    gamma: float = 0.99
+    lam: float = 0.95
+    ent_coef: float = 0.01
+    vf_coef: float = 0.5
+    max_grad_norm: float = 0.5
+    rollout_len: int = 64
+    norm_returns: bool = True
+
+
+class Rollout:
+    """Fixed-size (T, N) storage on the training device."""
+
+    def __init__(self, T: int, N: int, obs_hw: tuple[int, int], obs_ch: int, gru_dim: int, device) -> None:
+        self.T, self.N = int(T), int(N)
+        self.device = device
+        H, W = obs_hw
+        self.obs = torch.zeros(T, N, H, W, obs_ch, dtype=torch.uint8, device=device)
+        self.prev_onehot = torch.zeros(T, N, ONEHOT_DIM, device=device)
+        self.skill = torch.zeros(T, N, dtype=torch.long, device=device)
+        self.first = torch.zeros(T, N, device=device)   # 1: reset hidden before t
+        self.done = torch.zeros(T, N, device=device)    # 1: episode ended after t
+        self.actions = torch.zeros(T, N, N_HEADS, dtype=torch.long, device=device)
+        self.logp = torch.zeros(T, N, device=device)
+        self.value = torch.zeros(T, N, device=device)
+        self.reward = torch.zeros(T, N, device=device)
+        self.h0 = torch.zeros(1, N, gru_dim, device=device)
+        self.t = 0
+
+    def add(self, obs, prev_onehot, skill, first, actions, logp, value) -> None:
+        t = self.t
+        self.obs[t] = obs
+        self.prev_onehot[t] = prev_onehot
+        self.skill[t] = skill
+        self.first[t] = first
+        self.actions[t] = actions
+        self.logp[t] = logp
+        self.value[t] = value
+        self.t += 1
+
+    def set_outcome(self, reward: np.ndarray, done: np.ndarray) -> None:
+        t = self.t - 1
+        self.reward[t] = torch.as_tensor(reward, dtype=torch.float32, device=self.device)
+        self.done[t] = torch.as_tensor(done, dtype=torch.float32, device=self.device)
+
+    @property
+    def full(self) -> bool:
+        return self.t >= self.T
+
+    def reset(self, h0: torch.Tensor) -> None:
+        self.t = 0
+        self.h0.copy_(h0)
+
+
+class ReturnNormalizer:
+    """Scale rewards by the running std of discounted returns (per env)."""
+
+    def __init__(self, N: int, gamma: float, eps: float = 1e-8) -> None:
+        self.ret = np.zeros(N)
+        self.gamma = gamma
+        self.eps = eps
+        self.mean = 0.0
+        self.var = 1.0
+        self.count = 1e-4
+
+    def __call__(self, reward: np.ndarray, done: np.ndarray) -> np.ndarray:
+        self.ret = self.ret * self.gamma + reward
+        b_mean, b_var, b_n = self.ret.mean(), self.ret.var(), len(self.ret)
+        delta = b_mean - self.mean
+        tot = self.count + b_n
+        self.mean += delta * b_n / tot
+        m_a = self.var * self.count
+        m_b = b_var * b_n
+        self.var = (m_a + m_b + delta ** 2 * self.count * b_n / tot) / tot
+        self.count = tot
+        self.ret[done.astype(bool)] = 0.0
+        return np.clip(reward / (np.sqrt(self.var) + self.eps), -10.0, 10.0)
+
+
+class PPO:
+    def __init__(self, body: Body, cfg: PPOConfig, device) -> None:
+        self.body = body
+        self.cfg = cfg
+        self.device = device
+        self.opt = torch.optim.Adam(body.parameters(), lr=cfg.lr, eps=1e-5)
+        self.updates = 0
+
+    @torch.no_grad()
+    def _gae(self, ro: Rollout, last_value: torch.Tensor):
+        T, N = ro.T, ro.N
+        adv = torch.zeros(T, N, device=self.device)
+        gae = torch.zeros(N, device=self.device)
+        for t in reversed(range(T)):
+            nv = last_value if t == T - 1 else ro.value[t + 1]
+            nonterminal = 1.0 - ro.done[t]
+            delta = ro.reward[t] + self.cfg.gamma * nv * nonterminal - ro.value[t]
+            gae = delta + self.cfg.gamma * self.cfg.lam * nonterminal * gae
+            adv[t] = gae
+        return adv, adv + ro.value
+
+    def update(self, ro: Rollout, last_value: torch.Tensor) -> dict:
+        cfg = self.cfg
+        adv, ret = self._gae(ro, last_value)
+        N = ro.N
+        mb = max(1, min(cfg.minibatches, N))
+        env_idx = np.arange(N)
+        stats = {"pg": 0.0, "vf": 0.0, "ent": 0.0, "kl": 0.0, "clipfrac": 0.0}
+        n_mb = 0
+        for _ in range(cfg.epochs):
+            np.random.shuffle(env_idx)
+            for chunk in np.array_split(env_idx, mb):
+                idx = torch.as_tensor(chunk, device=self.device)
+                logp, ent, v = self.body.evaluate(
+                    ro.obs[:, idx], ro.prev_onehot[:, idx], ro.skill[:, idx],
+                    ro.first[:, idx], ro.h0[:, idx], ro.actions[:, idx])
+                a = adv[:, idx]
+                a = (a - a.mean()) / (a.std() + 1e-8)
+                ratio = torch.exp(logp - ro.logp[:, idx])
+                pg = -torch.min(ratio * a, torch.clamp(ratio, 1 - cfg.clip, 1 + cfg.clip) * a).mean()
+                vf = 0.5 * F.mse_loss(v, ret[:, idx])
+                loss = pg + cfg.vf_coef * vf - cfg.ent_coef * ent.mean()
+                self.opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.body.parameters(), cfg.max_grad_norm)
+                self.opt.step()
+                with torch.no_grad():
+                    stats["pg"] += pg.item()
+                    stats["vf"] += vf.item()
+                    stats["ent"] += ent.mean().item()
+                    stats["kl"] += (ro.logp[:, idx] - logp).mean().item()
+                    stats["clipfrac"] += ((ratio - 1).abs() > cfg.clip).float().mean().item()
+                n_mb += 1
+        self.updates += 1
+        return {k: v / max(1, n_mb) for k, v in stats.items()} | {"updates": self.updates}
+
+
+__all__ = ["PPO", "PPOConfig", "Rollout", "ReturnNormalizer"]

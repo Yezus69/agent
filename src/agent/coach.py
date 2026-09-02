@@ -1,0 +1,506 @@
+"""The coach: a local LLM/VLM that runs the agent's learning loop with tools.
+
+It looks at the game, explores the archive, defines practices as code,
+launches them, reads curves and clips, evaluates skills, keeps a notebook
+and a skill library. It never touches the pad at 10 Hz - the body does.
+Everything it decides is written down so a human can read the run.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import traceback
+from dataclasses import asdict
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from agent.archive import Archive
+from agent.body import Body
+from agent.explore import Explorer
+from agent.llm import LLM, extract_tool_call
+from agent.measure import level_name, summarize
+from agent.ppo import PPO, PPOConfig
+from agent.practice import Practice, PracticeSpec, ladder_from_chain
+from agent.programs import TEMPLATE_PROGRESS, ProgramError, Programs
+
+SYSTEM_PROMPT = """You are the MIND of an agent learning to play a video game from its own experience, on its own computer.
+You do not press buttons. A small neural network (the BODY) presses buttons at 10 Hz from pixels only; it learns by
+practice (PPO) from savestate starts. You direct the practice: what to learn, from where, with which reward, and you
+judge whether it worked. The game exposes telemetry (scene id, position x/y/z, stars, death) to YOU and to the reward
+programs you write, never to the body.
+
+Rules you must follow:
+- No external gameplay data: no walkthroughs, no human recordings. Your general knowledge of games is fine.
+- Never try to script a route or a button sequence. Competence comes from practice; you define WHAT, not HOW.
+- Every state we start from must be one the agent reached itself (the archive guarantees this).
+- Be empirical: numbers and clips over hopes. If a practice stalls, change the program, ladder, or horizon.
+- Write important facts, plans, and lessons to the notebook. Future turns only see the notebook and the last few results.
+
+How learning works here:
+1. explore: Go-Explore. The archive holds savestates of every distinct place reached (cells). Exploring branches from
+   archived cells with random pad babble and mints new cells; entering a new scene mints a 'first' cell.
+2. define_practice: pick a goal cell (e.g. the first cell of a new scene, or a high place). The ladder is a list of
+   archived cells from far (hard) to near (easy) the goal, built from the archive chain root->goal. Write a Python
+   program with reward(prev, cur, ctx), success(prev, cur, ctx), failure(prev, cur, ctx). ctx has: step, start, goal,
+   chain (measures root->goal), state (scratch dict), frame_change. Helpers: dist(a,b), dist_xz(a,b),
+   progress_along(points, pos, last) (dense progress along the chain), math, np. Measures have keys:
+   level, area, stars, x, y, z, dead, paused, holds_boss. Keep rewards dense but small; success gives a +bonus.
+3. run_practice: reverse curriculum starts at the easiest rung and promotes when the success rate clears 0.7.
+   Read stage_rates (per rung success), entropy (ent), and the clips (8-frame strips of recent episodes).
+4. evaluate: measure a skill from a given rung without learning. Stage 0 is the full skill.
+5. play: chain skills from the root to see how far the body gets on its own.
+
+Reply format: first a few sentences of reasoning (what you see, what you conclude, why this action), then EXACTLY ONE
+tool call as a fenced json block:
+```json
+{"tool": "<name>", "args": {...}}
+```
+"""
+
+TOOLS_DOC = """Tools:
+- look(n:int=4): screenshots + telemetry of the live instances right now.
+- archive_summary(): cells per scene, firsts, extremes; thumbnails of the first cell of each scene.
+- show_cells(ids:[int]): thumbnails and measures of specific cells.
+- chain(cell:int): the archive chain root->cell (ids, scenes, positions, depth).
+- explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new", near:[x,y,z], near_level:int, exclude_levels:[int]}|null): run discovery.
+- define_practice(name:str, goal_cell:int, program:str|null, rungs:int=6, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str): compile the program (null = default progress template), build the ladder, register the skill.
+- run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
+- evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
+- play(skills:[str], minutes:number=3): from the root state, run the skills in order on all instances; report where each got.
+- notebook_read(): the whole notebook.
+- notebook_write(section:str, text:str): replace one section of the notebook (sections: Game, Map, Skills, Lessons, Plan, Log).
+- done(reason:str): stop the session.
+"""
+
+
+class Notebook:
+    SECTIONS = ("Game", "Map", "Skills", "Lessons", "Plan", "Log")
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        if not path.exists():
+            path.write_text("".join(f"## {s}\n\n" for s in self.SECTIONS), encoding="utf-8")
+
+    def read(self) -> str:
+        return self.path.read_text(encoding="utf-8")
+
+    def sections(self) -> dict[str, str]:
+        out: dict[str, str] = {}
+        cur = None
+        for line in self.read().splitlines():
+            m = re.match(r"^## (\w+)\s*$", line)
+            if m:
+                cur = m.group(1)
+                out[cur] = ""
+            elif cur is not None:
+                out[cur] += line + "\n"
+        return out
+
+    def write(self, section: str, text: str) -> None:
+        secs = self.sections()
+        secs[section] = text.strip() + "\n"
+        order = [s for s in self.SECTIONS] + [s for s in secs if s not in self.SECTIONS]
+        self.path.write_text("".join(f"## {s}\n{secs.get(s, '')}\n" for s in order), encoding="utf-8")
+
+    def log(self, line: str) -> None:
+        secs = self.sections()
+        secs["Log"] = (secs.get("Log", "") + f"- {time.strftime('%m-%d %H:%M')} {line}\n")
+        self.write("Log", secs["Log"])
+
+
+class Coach:
+    def __init__(self, llm: LLM, fleet, archive: Archive, out_dir: str | Path, device, *, log=print,
+                 body: Body | None = None, max_transcript: int = 6) -> None:
+        self.llm = llm
+        self.fleet = fleet
+        self.archive = archive
+        self.out = Path(out_dir)
+        (self.out / "coach").mkdir(parents=True, exist_ok=True)
+        self.device = device
+        self.log = log
+        self.notebook = Notebook(self.out / "coach" / "notebook.md")
+        self.body = body or Body(frame_stack=2).to(device)
+        self.ppo = PPO(self.body, PPOConfig(), device)
+        self.explorer = Explorer(fleet, archive, self.out / "explore", log=log)
+        self.practices: dict[str, Practice] = {}
+        self.specs: dict[str, PracticeSpec] = {}
+        self.skills_path = self.out / "coach" / "skills.json"
+        self.skills: dict[str, dict] = json.loads(self.skills_path.read_text()) if self.skills_path.exists() else {}
+        self.transcript: list[dict] = []
+        self.max_transcript = max_transcript
+        self.turn = 0
+        self.finished = False
+        self._tf = open(self.out / "coach" / "transcript.jsonl", "a", encoding="utf-8")
+        ck = self.out / "coach" / "body.pt"
+        if ck.exists():
+            self.body.load_state_dict(torch.load(ck, map_location=device)["body"])
+            log("coach: resumed body")
+
+    # -- tools ---------------------------------------------------------
+    def t_look(self, n: int = 4) -> tuple[str, list]:
+        res = self.fleet.observe()
+        n = max(1, min(int(n), self.fleet.n))
+        lines = [f"instance {i}: {summarize(m)}" for i, m in enumerate(res.measures[:n])]
+        images = [res.hi0 if res.hi0 is not None else res.frames[0]]
+        if n > 1:
+            rest = res.frames[1:n]
+            cols = min(3, len(rest))
+            rows = [np.concatenate(list(rest[k:k + cols]) + [np.zeros_like(rest[0])] * (cols - len(rest[k:k + cols])), axis=1)
+                    for k in range(0, len(rest), cols)]
+            images.append(np.concatenate(rows, axis=0))
+        return "\n".join(lines) + f"\n(image 1: instance 0; image 2: instances 1..{n - 1} as a grid)", images
+
+    def t_archive_summary(self) -> tuple[str, list]:
+        s = self.archive.summary()
+        lines = [f"cells: {s['cells']}"]
+        images = []
+        for lv, d in sorted(s["levels"].items()):
+            lines.append(f"- scene {lv} {d['name']}: {d['cells']} cells, y in [{d['y_min']:.0f}, {d['y_max']:.0f}], "
+                         f"max depth {d['max_depth']}, first cell {d['first_cell']}")
+        firsts = sorted(self.archive.firsts(), key=lambda c: c.id)
+        for c in firsts[:4]:
+            p = self.archive.thumb_path(c)
+            if p and p.exists():
+                images.append(p)
+                lines.append(f"  (image: first cell {c.id} of {level_name(c.level)}, {summarize(c.measure)})")
+        # extremes: highest cell per scene
+        for lv in sorted(s["levels"]):
+            cells = self.archive.cells_in_level(lv)
+            hi = max(cells, key=lambda c: c.measure["y"])
+            deep = max(cells, key=lambda c: c.depth)
+            lines.append(f"  scene {lv}: highest cell {hi.id} y={hi.measure['y']:.0f}; deepest cell {deep.id} depth {deep.depth}")
+        if s["events"]:
+            lines.append("recent events: " + "; ".join(f"{e['event']} {e.get('name', '')} cell {e.get('cell')}" for e in s["events"][-6:]))
+        return "\n".join(lines), images
+
+    def t_show_cells(self, ids: list[int]) -> tuple[str, list]:
+        lines, images = [], []
+        for cid in list(ids)[:4]:
+            c = self.archive.by_id.get(int(cid))
+            if c is None:
+                lines.append(f"cell {cid}: unknown")
+                continue
+            lines.append(f"cell {c.id}: {summarize(c.measure)} depth {c.depth} parent {c.parent} visits {c.visits}")
+            p = self.archive.thumb_path(c)
+            if p is None or not p.exists():
+                try:
+                    self.fleet.load(0, self.archive.blob(c))
+                    self.archive.set_thumb(c, self.fleet.snapshot(0))
+                    p = self.archive.thumb_path(c)
+                except Exception as e:  # noqa: BLE001
+                    lines.append(f"  (thumbnail failed: {e})")
+            if p and p.exists():
+                images.append(p)
+        return "\n".join(lines), images
+
+    def t_chain(self, cell: int) -> tuple[str, list]:
+        chain = self.archive.chain(int(cell))
+        lines = [f"chain root->{cell}: {len(chain)} cells"]
+        for c in chain:
+            lines.append(f"  {c.id}: {summarize(c.measure)} (+{c.steps_from_parent} steps)")
+        return "\n".join(lines[:60]), []
+
+    def t_explore(self, minutes: float, focus: dict | None = None) -> tuple[str, list]:
+        minutes = max(0.5, min(float(minutes), 60.0))
+        rep = self.explorer.run(minutes * 60.0, focus=focus)
+        lines = [f"explored {rep['elapsed_s']}s: {rep['decisions']} decisions ({rep['decisions_per_s']}/s), "
+                 f"{rep['cells_new']} new cells (total {rep['cells_total']}), new scenes: {rep['levels_new']}"]
+        images = []
+        for ev in rep["new_level_events"][:3]:
+            c = self.archive.by_id[ev["cell"]]
+            p = self.archive.thumb_path(c)
+            lines.append(f"  NEW SCENE {ev['name']}: cell {c.id} {summarize(c.measure)} depth {c.depth}")
+            if p and p.exists():
+                images.append(p)
+        s = rep["summary"]
+        for lv, d in sorted(s["levels"].items()):
+            lines.append(f"- scene {lv} {d['name']}: {d['cells']} cells, y [{d['y_min']:.0f},{d['y_max']:.0f}], first cell {d['first_cell']}")
+        return "\n".join(lines), images
+
+    def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 6,
+                          horizon: int = 300, curriculum: str = "reverse", success_bonus: float = 10.0,
+                          notes: str = "") -> tuple[str, list]:
+        name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))[:48]
+        goal = self.archive.by_id.get(int(goal_cell))
+        if goal is None:
+            return f"unknown goal cell {goal_cell}", []
+        src = program or TEMPLATE_PROGRESS
+        chain = self.archive.chain(goal)
+        try:
+            Programs(src).dry_run([dict(c.measure) for c in chain], {"goal": dict(goal.measure),
+                                                                      "chain": [dict(c.measure) for c in chain], "state": {}})
+        except ProgramError as e:
+            return f"program rejected: {e}", []
+        ladder = ladder_from_chain([c.id for c in chain], int(rungs))
+        if not ladder:
+            return "goal cell has no chain to build a ladder from", []
+        skill_id = self.skills.get(name, {}).get("skill_id") or (1 + len(self.skills))
+        spec = PracticeSpec(name=name, skill_id=int(skill_id), program=src, ladder=ladder, goal_cell=goal.id,
+                            horizon=int(horizon), curriculum=str(curriculum), success_bonus=float(success_bonus),
+                            notes=str(notes))
+        self.specs[name] = spec
+        if name in self.practices:
+            self.practices[name].close()
+            del self.practices[name]
+        self.skills[name] = {"skill_id": spec.skill_id, "goal_cell": goal.id, "ladder": ladder, "status": "defined",
+                             "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time()}
+        self._save_skills()
+        lines = [f"practice '{name}' defined (skill {spec.skill_id}); ladder from hard to easy:"]
+        for s, cid in enumerate(ladder):
+            c = self.archive.by_id[cid]
+            lines.append(f"  stage {s}: cell {cid} {summarize(c.measure)}")
+        lines.append(f"goal: cell {goal.id} {summarize(goal.measure)}")
+        return "\n".join(lines), []
+
+    def _practice(self, name: str) -> Practice:
+        if name not in self.practices:
+            spec = self.specs.get(name)
+            if spec is None:
+                sk = self.skills.get(name)
+                if sk is None:
+                    raise KeyError(f"unknown practice {name}")
+                spec = PracticeSpec(name=name, skill_id=sk["skill_id"], program=sk["program"], ladder=sk["ladder"],
+                                    goal_cell=sk["goal_cell"], horizon=sk.get("horizon", 300))
+                self.specs[name] = spec
+            self.practices[name] = Practice(self.fleet, self.archive, self.body, spec,
+                                            self.out / "practice" / name, self.device, log=self.log, ppo=self.ppo)
+        return self.practices[name]
+
+    def t_run_practice(self, name: str, minutes: float) -> tuple[str, list]:
+        pr = self._practice(str(name))
+        minutes = max(1.0, min(float(minutes), 120.0))
+        rep = pr.run(max_seconds=minutes * 60.0)
+        self.skills[name].update({"status": "complete" if rep["complete"] else "training",
+                                  "stage_rates": rep["stage_rates"], "cur_stage": rep["cur_stage"]})
+        self._save_skills()
+        torch.save({"body": self.body.state_dict()}, self.out / "coach" / "body.pt")
+        lines = [f"practice '{name}': {rep['decisions']} decisions in {rep['elapsed_s']}s ({rep['decisions_per_s']}/s), "
+                 f"{rep['episodes']} episodes, overall success {rep['success_rate']}, "
+                 f"current stage {rep['cur_stage']} of 0..{rep['n_stages'] - 1} (0 = full skill), complete={rep['complete']}",
+                 f"stage success rates (last {pr.spec.window} episodes per rung): {rep['stage_rates']}",
+                 f"episodes per stage: {rep['stage_episodes']}"]
+        for p in rep["curve_tail"]:
+            lines.append(f"  t={p['t']}s dec={p['decisions']} ent={p['ent']} kl={p['kl']} stage={p['cur_stage']} rates={p['stage_rates']}")
+        images = [Path(p) for p in rep["clips"][-3:] if Path(p).exists()]
+        if images:
+            lines.append(f"clips (8 frames left->right, newest last): {[Path(p).name for p in images]}")
+        return "\n".join(lines), images
+
+    def t_evaluate(self, name: str, stage: int = 0, episodes: int = 16) -> tuple[str, list]:
+        pr = self._practice(str(name))
+        stage = max(0, min(int(stage), pr.n_stages - 1))
+        rep = pr.evaluate(stage, int(episodes))
+        self.skills[name].setdefault("evaluations", []).append({"t": time.time(), **rep, "clips": None})
+        self._save_skills()
+        images = [Path(p) for p in rep["clips"][-2:] if Path(p).exists()]
+        return (f"evaluate '{name}' from stage {stage}: success {rep['success_rate']} over {rep['episodes']} episodes",
+                images)
+
+    def t_play(self, skills: list[str], minutes: float = 3.0) -> tuple[str, list]:
+        """Chain skills from the root state on every instance, no learning."""
+        from agent import actions as A
+        names = [str(s) for s in skills]
+        for nm in names:
+            if nm not in self.skills:
+                return f"unknown skill {nm}", []
+        fleet, N = self.fleet, self.fleet.n
+        deadline = time.time() + max(0.5, float(minutes)) * 60.0
+        fleet.load_many([(i, fleet.boot_blob) for i in range(N)])
+        report = []
+        frames = np.stack([fleet.current(i)[0] for i in range(N)])
+        measures = [fleet.current(i)[1] for i in range(N)]
+        strips = [[frames[0]]]
+        for nm in names:
+            spec = self._practice(nm).spec
+            prog = Programs(spec.program)
+            goal = self.archive.by_id[spec.goal_cell].measure if spec.goal_cell is not None else None
+            chain = [dict(c.measure) for c in self.archive.chain(spec.goal_cell)] if spec.goal_cell is not None else []
+            ctx = [{"step": 0, "start": dict(measures[i]), "goal": goal, "chain": chain, "state": {}, "frame_change": 0.0}
+                   for i in range(N)]
+            active = np.ones(N, dtype=bool)
+            success = np.zeros(N, dtype=bool)
+            h = self.body.initial_state(N, self.device)
+            prev_act = np.zeros((N, A.N_HEADS), dtype=np.int64)
+            prev_frames = frames.copy()
+            skill = torch.full((N,), spec.skill_id, dtype=torch.long, device=self.device)
+            for step in range(spec.horizon):
+                if time.time() > deadline:
+                    break
+                obs = torch.as_tensor(np.concatenate([prev_frames, frames], axis=-1), device=self.device)
+                prev_oh = torch.as_tensor(A.onehot(prev_act), device=self.device)
+                acts, _, _, h = self.body.act(obs, prev_oh, skill, h)
+                acts_np = acts.cpu().numpy()
+                acts_np[~active] = 0
+                res = fleet.step(acts_np, spec.frames_per_decision)
+                for i in range(N):
+                    if not active[i]:
+                        continue
+                    ctx[i]["step"] = step + 1
+                    try:
+                        if prog.success(measures[i], res.measures[i], ctx[i]):
+                            success[i] = True
+                            active[i] = False
+                        elif prog.failure(measures[i], res.measures[i], ctx[i]):
+                            active[i] = False
+                    except Exception:  # noqa: BLE001
+                        active[i] = False
+                prev_frames, frames = frames, res.frames
+                measures = res.measures
+                prev_act = acts_np
+                if step % 25 == 0:
+                    strips[-1].append(frames[0])
+                if not active.any():
+                    break
+            report.append(f"skill '{nm}': {int(success.sum())}/{N} instances succeeded; "
+                          f"ends: {[summarize(m) for m in measures[:3]]}")
+            # instances that failed stop here; successful ones continue into the next skill
+            keep = success
+            if not keep.any():
+                break
+            strips.append([frames[0]])
+        from PIL import Image
+        sheet = np.concatenate([np.concatenate(s[:8], axis=1) for s in strips if s], axis=0) if strips else None
+        images = []
+        if sheet is not None:
+            p = self.out / "coach" / f"play_{int(time.time()) % 100000}.png"
+            Image.fromarray(sheet).save(p)
+            images.append(p)
+        return "\n".join(report), images
+
+    def t_notebook_read(self) -> tuple[str, list]:
+        return self.notebook.read(), []
+
+    def t_notebook_write(self, section: str, text: str) -> tuple[str, list]:
+        self.notebook.write(str(section), str(text))
+        return f"notebook section '{section}' updated", []
+
+    def t_done(self, reason: str = "") -> tuple[str, list]:
+        self.finished = True
+        return f"session finished: {reason}", []
+
+    def _save_skills(self) -> None:
+        self.skills_path.write_text(json.dumps(self.skills, indent=2, default=str))
+
+    # -- the loop ------------------------------------------------------
+    def dispatch(self, call: dict) -> tuple[str, list]:
+        tool = str(call.get("tool", ""))
+        args = call.get("args") or {}
+        fn = getattr(self, f"t_{tool}", None)
+        if fn is None:
+            return f"unknown tool '{tool}'. {TOOLS_DOC}", []
+        try:
+            return fn(**args)
+        except TypeError as e:
+            return f"bad arguments for {tool}: {e}\n{TOOLS_DOC}", []
+        except Exception as e:  # noqa: BLE001
+            self.log(f"coach: tool {tool} failed: {e}\n{traceback.format_exc()}")
+            return f"tool {tool} failed: {type(e).__name__}: {e}", []
+
+    def _messages(self) -> tuple[list[dict], list]:
+        msgs = [{"role": "system", "content": SYSTEM_PROMPT + "\n" + TOOLS_DOC}]
+        nb = self.notebook.read()
+        skills = "\n".join(f"- {n}: status {s.get('status')}, stage {s.get('cur_stage')}, rates {s.get('stage_rates')}"
+                           for n, s in self.skills.items()) or "(none yet)"
+        header = (f"Turn {self.turn}. Elapsed {(time.time() - self.t0) / 60:.0f} min. Archive: {len(self.archive.by_id)} cells, "
+                  f"scenes {[level_name(l) for l in sorted(self.archive.levels_seen)]}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n")
+        images: list = []
+        recent = self.transcript[-self.max_transcript:]
+        for k, tr in enumerate(recent):
+            msgs.append({"role": "assistant", "content": tr["reply"][:1500]})
+            content = f"RESULT of {tr['call'].get('tool')}:\n{tr['result'][:3000]}"
+            if k == len(recent) - 1 and tr.get("images"):
+                images = tr["images"][:4]
+                content += f"\n({len(images)} image(s) attached)"
+            msgs.append({"role": "user", "content": content})
+        if not recent:
+            msgs.append({"role": "user", "content": header + "\nThis is the start of the session. Begin by looking at the game."})
+        else:
+            msgs[-1]["content"] = header + "\n" + msgs[-1]["content"] + "\n\nWhat next? Reason briefly, then one tool call."
+        return msgs, images
+
+    def step(self) -> dict:
+        self.turn += 1
+        msgs, images = self._messages()
+        reply = self.llm.chat(msgs, images=images)
+        call = extract_tool_call(reply)
+        if call is None:
+            result, imgs = "No tool call found in your reply. Reply with reasoning, then ONE fenced json tool call.", []
+            call = {"tool": "(none)", "args": {}}
+        else:
+            self.log(f"coach[{self.turn}]: {call.get('tool')} {json.dumps(call.get('args', {}))[:200]}")
+            result, imgs = self.dispatch(call)
+        entry = {"turn": self.turn, "t": time.time(), "reply": reply, "call": call, "result": result,
+                 "images": [str(p) if isinstance(p, Path) else "<array>" for p in imgs]}
+        self._tf.write(json.dumps(entry) + "\n")
+        self._tf.flush()
+        entry["images"] = imgs
+        self.transcript.append(entry)
+        self.notebook.log(f"turn {self.turn}: {call.get('tool')} -> {result.splitlines()[0][:120] if result else ''}")
+        return entry
+
+    def run(self, *, max_turns: int = 50, max_minutes: float = 600.0) -> None:
+        self.t0 = time.time()
+        while not self.finished and self.turn < max_turns and time.time() - self.t0 < max_minutes * 60.0:
+            try:
+                self.step()
+            except Exception as e:  # noqa: BLE001
+                self.log(f"coach: turn failed: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+                time.sleep(5.0)
+        self.close()
+
+    def close(self) -> None:
+        for p in self.practices.values():
+            p.close()
+        self.explorer.close()
+        self._tf.close()
+        torch.save({"body": self.body.state_dict()}, self.out / "coach" / "body.pt")
+
+
+class MockLLM:
+    """Scripted coach for tests: look -> explore -> summary -> define -> run -> evaluate -> notebook -> done."""
+
+    def __init__(self, practice_minutes: float = 2.0) -> None:
+        self.i = 0
+        self.goal: int | None = None
+        self.practice_minutes = practice_minutes
+        self.calls = 0
+
+    def health(self) -> bool:
+        return True
+
+    def chat(self, messages: list[dict], images=None, **_: object) -> str:
+        self.calls += 1
+        last = messages[-1]["content"] if messages else ""
+        m = re.search(r"first cell (\d+) of (?!castle_grounds)", last) or re.search(r"NEW SCENE \w+: cell (\d+)", last)
+        if m and self.goal is None:
+            self.goal = int(m.group(1))
+        script = [
+            {"tool": "look", "args": {"n": 4}},
+            {"tool": "explore", "args": {"minutes": 0.4, "focus": None}},
+            {"tool": "archive_summary", "args": {}},
+        ]
+        if self.i < len(script):
+            call = script[self.i]
+        elif self.goal is None:
+            call = {"tool": "explore", "args": {"minutes": 0.4, "focus": {"prefer": "new"}}}
+            self.i -= 1
+        else:
+            rest = [
+                {"tool": "define_practice", "args": {"name": "enter_scene", "goal_cell": self.goal, "program": None,
+                                                     "rungs": 4, "horizon": 120, "notes": "first new scene"}},
+                {"tool": "run_practice", "args": {"name": "enter_scene", "minutes": self.practice_minutes}},
+                {"tool": "evaluate", "args": {"name": "enter_scene", "stage": 3, "episodes": 8}},
+                {"tool": "play", "args": {"skills": ["enter_scene"], "minutes": 0.5}},
+                {"tool": "notebook_write", "args": {"section": "Lessons", "text": "mock lesson"}},
+                {"tool": "done", "args": {"reason": "script complete"}},
+            ]
+            call = rest[min(self.i - len(script), len(rest) - 1)]
+        self.i += 1
+        return f"Mock reasoning for step {self.i}.\n```json\n{json.dumps(call)}\n```"
+
+
+__all__ = ["Coach", "Notebook", "MockLLM", "SYSTEM_PROMPT", "TOOLS_DOC"]
