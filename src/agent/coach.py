@@ -178,20 +178,19 @@ class Coach:
         if goal is None or not sk.get("ladder"):
             return
         chain = self.archive.chain(goal)
-        new = ladder_from_cells(chain, min_rungs=max(1, min(len(sk["ladder"]), 24)))
-        if new == sk["ladder"]:
+        old = list(sk["ladder"])
+        new = ladder_from_cells(chain, min_rungs=max(1, min(len(old), 24)))
+        if new == old:
             return
-        order = {c.id: k for k, c in enumerate(chain)}
-        old_cur = sk.get("cur_stage")
-        if old_cur is not None and 0 <= int(old_cur) < len(sk["ladder"]):
-            cur_cell = sk["ladder"][int(old_cur)]
-            cur_pos = order.get(cur_cell, 0)
-            eligible = [i for i, cid in enumerate(new) if order.get(cid, 0) >= cur_pos]
-            sk["cur_stage"] = min(eligible) if eligible else len(new) - 1
+        # the rungs changed: restart the climb from the easiest rung. Rungs the
+        # body already masters clear in one window (16 episodes) each, so
+        # this costs minutes, while resuming mid-ladder would leave the new
+        # easier rungs unpractised behind the current one.
         sk["ladder"] = new
+        sk["cur_stage"] = len(new) - 1 if sk.get("cur_stage") is not None else None
         sk["stage_rates"] = None
-        self.log(f"coach: rebuilt ladder for '{name}': {len(new)} rungs (was {len(sk.get('ladder', []))}); "
-                 f"resuming at stage {sk.get('cur_stage')}")
+        self.log(f"coach: rebuilt ladder for '{name}': {len(new)} rungs (was {len(old)}); "
+                 f"curriculum restarts at the easiest rung {sk.get('cur_stage')}")
         self._save_skills()
 
     # -- tools ---------------------------------------------------------
