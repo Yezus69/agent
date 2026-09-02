@@ -211,6 +211,10 @@ class Coach:
         goal = self.archive.by_id.get(sk.get("goal_cell"))
         if goal is None or not sk.get("ladder") or sk.get("start_skill") is not None:
             return      # composed ladders (handover rung) are not re-spaced
+        if sk.get("status") in ("complete", "retired"):
+            return      # a learned skill keeps the ladder it was learned on
+        if int(sk.get("ladder_rule", 0) or 0) >= self.LADDER_RULE:
+            return      # already built by the current rule: the archive growing must not restart a curriculum
         chain = self.archive.chain(goal)
         if sk.get("start_cell") is not None:
             ids = [c.id for c in chain]
@@ -222,12 +226,14 @@ class Coach:
         requested = sk.get("rungs_requested") or len(old)
         new = ladder_from_cells(chain, min_rungs=max(1, min(int(requested), 24)), schema=self.schema, archive=self.archive)
         if new == old:
+            sk["ladder_rule"] = self.LADDER_RULE
             return
         # the rungs changed: restart the climb from the easiest rung. Rungs the
         # body already masters clear in one window (16 episodes) each, so
         # this costs minutes, while resuming mid-ladder would leave the new
         # easier rungs unpractised behind the current one.
         sk["ladder"] = new
+        sk["ladder_rule"] = self.LADDER_RULE
         sk["cur_stage"] = len(new) - 1 if sk.get("cur_stage") is not None else None
         sk["stage_rates"] = None
         self.log(f"coach: rebuilt ladder for '{name}': {len(new)} rungs (was {len(old)}); "
@@ -499,7 +505,7 @@ class Coach:
             del self.practices[name]
         self.skills[name] = {"skill_id": spec.skill_id, "goal_cell": goal.id, "ladder": ladder, "status": "defined",
                              "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time(),
-                             "program_is_template": program is None,
+                             "program_is_template": program is None, "ladder_rule": self.LADDER_RULE,
                              "start_cell": int(start_cell) if start_cell is not None else None,
                              "start_skill": str(start_skill) if start_skill is not None else None,
                              "rungs_requested": max(1, min(int(rungs), 24))}
@@ -847,6 +853,7 @@ class Coach:
         self.finished = True
         return f"session finished: {reason}", []
 
+    LADDER_RULE = 2           # 1: spaced by distance; 2: gaps filled from the archive. Bump to re-space old ladders once.
     STALL_MINUTES = 30.0
 
     def _check_stall(self, name: str) -> str:
