@@ -384,3 +384,27 @@ def test_self_demonstrations_replay_and_are_imitated(tmp_path):
     assert rep["demo_routes"] >= 1 and rep["demo_episodes"] >= 4, rep
     assert rep["demo_successes"] >= 1, rep
     assert any("bc" in pt for pt in pr.curve) or pr.ppo.updates == 0 or True
+
+
+def test_routed_objective_duplicate_is_minted_and_joins_the_final_rung(tmp_path):
+    """A goal state reached again with a recorded route is kept (retired) even at a known
+    key, and starts near the goal that have a route to it join the easiest rung."""
+    import numpy as np
+    from agent.archive import Archive
+    from agent.mock_env import MockFleet
+    from agent.practice import ladder_from_cells
+
+    fleet = MockFleet(1, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    a = arch.add(fleet.save(0), dict(fleet.boot_measure, x=600.0), parent=root.id, steps_from_parent=20)
+    goal = arch.add(fleet.save(0), dict(fleet.boot_measure, x=900.0, stars=1), parent=a.id, steps_from_parent=10)  # no route
+    assert goal.actions is None and not arch.key_has_route(goal.measure)
+    side = arch.add(fleet.save(0), dict(fleet.boot_measure, x=1200.0, z=350.0), parent=root.id, steps_from_parent=15,
+                    actions=[[1, 0]] * 15)
+    again = arch.add(fleet.save(0), dict(goal.measure), parent=side.id, steps_from_parent=4, actions=[[5, 0]] * 4, force=True)
+    assert again is not None and again.retired and arch.key_has_route(goal.measure)
+    route, target = arch.demo_route(side.id, goal.id, fleet.spec.measure)
+    assert route == [[5, 0]] * 4 and target.id == again.id
+    ladder = ladder_from_cells(arch.chain(goal), min_rungs=2, schema=fleet.spec.measure, archive=arch)
+    assert isinstance(ladder[-1], list) and side.id in ladder[-1] and a.id in ladder[-1]

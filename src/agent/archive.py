@@ -422,6 +422,11 @@ class Archive:
     def firsts(self) -> list[Cell]:
         return [c for c in self.by_id.values() if c.first_of_level]
 
+    def key_has_route(self, measure: dict) -> bool:
+        """Does any cell (active or retired) with this measure's key carry a recorded route?"""
+        k = tuple(self.schema.cell_key(measure))
+        return any(tuple(c.key) == k and c.actions for c in self.by_id.values())
+
     def route_actions(self, from_cell, to_cell) -> list | None:
         """The recorded babble from ``from_cell`` down its chain to ``to_cell``
         (``from_cell`` must be an ancestor). None when any segment on the way

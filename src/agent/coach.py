@@ -207,7 +207,7 @@ class Coach:
             self.body.load_state_dict(saved["body"])
             log(f"coach: resumed body from {ck} ({kind} encoder)")
 
-    def _rebuild_ladder(self, name: str, sk: dict) -> None:
+    def _rebuild_ladder(self, name: str, sk: dict, force: bool = False) -> None:
         """Re-space a stored skill's ladder with the current rule and keep
         the curriculum at an equivalent (never harder) rung."""
         goal = self.archive.by_id.get(sk.get("goal_cell"))
@@ -215,7 +215,7 @@ class Coach:
             return
         if sk.get("status") in ("complete", "retired"):
             return      # a learned skill keeps the ladder it was learned on
-        if int(sk.get("ladder_rule", 0) or 0) >= self.LADDER_RULE:
+        if int(sk.get("ladder_rule", 0) or 0) >= self.LADDER_RULE and not force:
             return      # already built by the current rule: the archive growing must not restart a curriculum
         chain = self.archive.chain(goal)
         ids = [c.id for c in chain]
@@ -1097,13 +1097,24 @@ class Coach:
                             pass
                         recorded = sum(float(e.get("minutes", 0)) for e in self.explore_log
                                        if e.get("routes") and e.get("near_cell") in set(members) | {s["goal_cell"]})
+                        # routes may also start from archived cells near the goal that are not rungs yet
+                        if routes == 0:
+                            try:
+                                g = self.archive.by_id[s["goal_cell"]]
+                                routes = sum(1 for cc in self.archive.cells_in_level(g.level)
+                                             if self.schema.has_place(cc.measure) and self.schema.dist(cc.measure, g.measure) <= 700.0
+                                             and self.archive.demo_route(cc.id, g.id, self.schema)[0])
+                            except Exception:  # noqa: BLE001
+                                pass
                         if routes > 0:
                             s["status"] = "training"          # routes exist now: the practice can replay them
                             s.pop("stalled", None)
+                            self._rebuild_ladder(n, s, force=True)   # the routed starts join the easiest rung
                             s["ladder_changed_at"] = time.time()
-                            return (f"skill '{n}' now has {routes} recorded route(s) from its start cells to its objective: "
+                            self._save_skills()
+                            return (f"skill '{n}' now has {routes} recorded route(s) to its objective from starts near it: "
                                     f"run_practice(name='{n}', minutes=30) - practice replays them as self-demonstrations.")
-                        if recorded < 10.0:
+                        if recorded < 40.0:
                             return (f"skill '{n}' stalled on rung {k} right next to its objective (cell {s['goal_cell']}) and no "
                                     f"recorded route to it exists from its start cells. Record one: explore(minutes=10, "
                                     f"focus={{\"near_cell\": {rep_id}, \"prefer\": \"frontier\"}}) - cells minted now keep the "

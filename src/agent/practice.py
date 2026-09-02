@@ -133,6 +133,19 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
         goal = cells[-1]
         near = [c.id for c in cells[:-1] if schema.has_place(c.measure)
                 and schema.dist(c.measure, goal.measure) <= final_radius and not _past_objective(c, goal, schema)]
+        if archive is not None:
+            # any archived start near the goal that has a recorded route to a state satisfying the goal is a
+            # start worth practising from: its route is a self-demonstration
+            for c in archive.cells_in_level(goal.level):
+                if c.id in near or c.id == goal.id or not schema.has_place(c.measure):
+                    continue
+                if schema.dist(c.measure, goal.measure) > final_radius or _past_objective(c, goal, schema):
+                    continue
+                try:
+                    if archive.demo_route(c.id, goal.id, schema)[0]:
+                        near.append(c.id)
+                except Exception:  # noqa: BLE001
+                    continue
         last = rungs[-1] if isinstance(rungs[-1], int) else None
         if len(near) >= 2:
             if last in near:

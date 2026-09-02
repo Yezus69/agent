@@ -82,6 +82,19 @@ class Explorer:
             log(f"explore: archive root = cell {root.id} {self.schema.scene_name(root.level)}")
         self._log_f = open(self.out / "explore.jsonl", "a", encoding="utf-8")
 
+    def _raises_counter(self, m: dict) -> bool:
+        """Does this measure carry a progress counter above the archive root's value?"""
+        root = self.archive.by_id.get(min(self.archive.by_id)) if self.archive.by_id else None
+        if root is None:
+            return False
+        for f in self.schema.progress_fields:
+            try:
+                if float(m.get(f, 0) or 0) > float(root.measure.get(f, 0) or 0):
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
+
     @staticmethod
     def _step(fleet, acts):
         """Blind (measures only) where the adapter offers it; sighted otherwise -
@@ -211,7 +224,11 @@ class Explorer:
                     else:
                         held_key[i], held_for[i] = k, 1
                     new_scene = scene_now not in arch.levels_seen
-                    if held_for[i] >= dwell and (minted[i] < max_new_per_env or new_scene) and not arch.has(m):
+                    # an objective state (a raised progress counter) reached with a recorded route is worth a cell even
+                    # when its key is known: the known cell may predate route recording, and the route is the point
+                    routed_objective = (seg[i] and held_for[i] >= dwell and arch.has(m)
+                                        and self._raises_counter(m) and not arch.key_has_route(m))
+                    if held_for[i] >= dwell and (minted[i] < max_new_per_env or new_scene) and (not arch.has(m) or routed_objective):
                         parent_cell = arch.by_id[parents[i]]
                         rich = None
                         if scene_now != parent_cell.level and last_m[i] is not None \
@@ -220,7 +237,7 @@ class Explorer:
                             arch.note_transition(parent_cell.level, scene_now, last_m[i])
                         blob = fleet.save(i) if hasattr(fleet, "save") else b""      # no restore: a place, not a start
                         c = arch.add(blob, m, parent=parents[i], steps_from_parent=len(seg[i]), rich=rich,
-                                     actions=seg[i])      # the segment IS the count of decisions since the parent
+                                     actions=seg[i], force=bool(routed_objective))   # a routed duplicate is kept retired
                         if c is not None:
                             minted[i] += 1
                             seg[i] = []
