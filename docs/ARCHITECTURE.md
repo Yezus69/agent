@@ -182,7 +182,10 @@ single hop in it can span thousands of units (a fall, a throw). When two consecu
 are farther apart than the gap limit, the ladder takes archived cells that lie in a corridor
 around that stretch, spaced along it (`_fill_gaps_from_archive`). A skill stalled on such
 a rung gets told to explore near it and redefine, which rebuilds the ladder with the new
-cells and keeps the body checkpoint.
+cells and keeps the body checkpoint. Filled rungs are second-class: they come from other
+branches and can sit in another phase of the game (the boss ladder's filled rungs were all
+pre-dialog states; the clip showed the text box opening), so thinning drops them before
+chain rungs and the rung nearest the goal is a chain cell whenever the chain has one.
 
 **Dying is not a free exit.** Every step costs a little, so with no failure cost a
 hopeless episode is best ended by a fall; the boss practice's clips showed exactly that
