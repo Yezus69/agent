@@ -115,10 +115,35 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
     if archive is not None and schema is not None and schema.place_fields:
         rungs = _fill_gaps_from_archive(rungs, cells[-1], archive, schema, max_gap_units)
     if len(rungs) > max_rungs:
-        # thin evenly, keeping both ends: truncating the tail would drop the rungs nearest the goal
-        keep = sorted(set(np.linspace(0, len(rungs) - 1, max_rungs).round().astype(int).tolist()))
-        rungs = [rungs[i] for i in keep]
+        rungs = _thin_by_smallest_gap(rungs, cells[-1], max_rungs, archive, schema)
     return rungs
+
+
+def _thin_by_smallest_gap(rungs: list[int], goal, max_rungs: int, archive, schema) -> list[int]:
+    """Drop rungs where they are densest until max_rungs remain, keeping both
+    ends: even thinning would reopen exactly the long stretches the archive
+    fill closed. Without positions, fall back to even thinning."""
+    def pos(cid):
+        c = archive.by_id.get(cid) if archive is not None else None
+        if c is None or schema is None or not schema.place_fields or not schema.has_place(c.measure):
+            return None
+        return np.array(schema.pos(c.measure), dtype=float)
+    pts = [pos(r) for r in rungs] + [np.array(schema.pos(goal.measure), dtype=float)
+                                     if schema is not None and schema.place_fields and schema.has_place(goal.measure) else None]
+    if any(q is None for q in pts):
+        keep = sorted(set(np.linspace(0, len(rungs) - 1, max_rungs).round().astype(int).tolist()))
+        return [rungs[i] for i in keep]
+    idx = list(range(len(rungs)))          # candidates; the goal (last point) is fixed and never a rung
+    while len(idx) > max_rungs:
+        best, best_cost = None, None
+        for k in range(1, len(idx)):       # never drop rung 0 (the hardest start)
+            prev_p = pts[idx[k - 1]]
+            next_p = pts[idx[k + 1]] if k + 1 < len(idx) else pts[-1]
+            cost = float(np.linalg.norm(next_p - prev_p))   # the gap created by dropping idx[k]
+            if best_cost is None or cost < best_cost:
+                best, best_cost = k, cost
+        idx.pop(best)
+    return [rungs[i] for i in idx]
 
 
 def _fill_gaps_from_archive(rungs: list[int], goal, archive, schema, max_gap_units: float,
