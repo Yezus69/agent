@@ -111,7 +111,11 @@ def failure(prev, cur, ctx) -> bool      # default: death
 path, which is route-agnostic and works for any goal cell. When discovery mints a cell in
 a new scene it records the last measure in the old scene (`entry_from`), and the chain
 carries that point, so progress keeps its gradient through the door instead of peaking at
-the cell before it. Three lessons paid for live: a template whose progress stopped at the
+the cell before it. Cells discovered before entry recording existed get their transition
+point *learned*: a practice records the last spatially continuous old-scene measure of
+every successful scene change (the emulator zeroes Mario's position for a few frames
+while a scene loads, so discontinuous measures are ignored), shapes toward the running
+mean, and persists it into the goal cell. Three lessons paid for live: a template whose progress stopped at the
 last same-scene cell taught the body to loiter there; a template that paid the whole
 starting progress on an episode's first step swamped the return normalizer; and a
 ratchet that charged every step spent below the best progress produced timeout returns
