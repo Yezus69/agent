@@ -978,9 +978,17 @@ class Coach:
                     "kill count, a bar). Its value rides every measure; the first cell where it rises becomes the goal.")
         for field, base, val, c in self.archive.progress_firsts(list(self.detectors.items)):
             if c.id not in targeted:
+                # compose: a complete skill that already reaches the objective's scene makes the ladder cover
+                # only the leg inside it (its handover states become the hardest rung)
+                reach = next((n for n, sk in self.skills.items() if sk.get("status") == "complete"
+                              and self.archive.by_id.get(sk.get("goal_cell")) is not None
+                              and self.archive.by_id[sk["goal_cell"]].level == c.level), None)
+                compose = f", start_skill='{reach}'" if reach else ""
                 return (f"OBJECTIVE reached: {field} went {base}->{val} first at cell {c.id} (scene "
                         f"{self.schema.scene_name(c.level)}, chain depth {c.depth}) and no skill targets it: "
-                        f"define_practice(goal_cell={c.id}) then run_practice - this is what the game is about.")
+                        f"define_practice(name='reach_{field}', goal_cell={c.id}{compose}) then run_practice - this is "
+                        f"what the game is about." + (f" '{reach}' already reaches that scene, so the new skill learns only "
+                                                      f"the leg from where it ends." if reach else ""))
         for c in firsts:
             if c.level == root_level:
                 continue

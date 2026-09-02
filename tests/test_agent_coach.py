@@ -80,6 +80,9 @@ def test_objective_first_outranks_new_scene(tmp_path):
     assert [(f, a, b, c.id) for f, a, b, c in pf] == [("stars", 0, 1, star.id)]
     adv = coach._advice()
     assert "OBJECTIVE" in adv and f"goal_cell={star.id}" in adv, adv
+    coach.skills["enter"] = {"goal_cell": inside.id, "status": "complete"}     # a skill already reaches that scene
+    assert "start_skill='enter'" in coach._advice()
+    del coach.skills["enter"]
     assert "OBJECTIVE stars 0->1" in coach.t_archive_summary()[0]
     coach.skills["get_star"] = {"goal_cell": star.id, "status": "training"}
     assert "OBJECTIVE" not in coach._advice()
