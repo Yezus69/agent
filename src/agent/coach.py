@@ -245,7 +245,7 @@ class Coach:
         for lv, d in sorted(s["levels"].items()):
             lines.append(f"- scene {lv} {d['name']}: {d['cells']} cells, y in [{d['y_min']:.0f}, {d['y_max']:.0f}], "
                          f"max depth {d['max_depth']}, first cell {d['first_cell']}")
-        for field, base, val, c in self.archive.progress_firsts():
+        for field, base, val, c in self.archive.progress_firsts(list(self.detectors.items)):
             lines.append(f"- OBJECTIVE {field} {base}->{val}: first at cell {c.id} ({self.schema.scene_name(c.level)}, depth {c.depth})")
         firsts = sorted(self.archive.firsts(), key=lambda c: c.id)
         for c in firsts[:4]:
@@ -914,7 +914,11 @@ class Coach:
         if len(chain) >= 2 and not self.skills.get(chain[-1], {}).get("played_chain"):
             return (f"complete skills form a chain from the root: play(skills={json.dumps(chain)}) to see how far the body "
                     f"gets on its own; then explore the newest scene (focus={{\"levels\": {{\"<its id>\": 5}}}}) for the next objective.")
-        for field, base, val, c in self.archive.progress_firsts():
+        if not self.schema.progress_fields and not self.detectors.items and self.archive.active > 50:
+            return ("this platform exposes no progress counter and no detector is defined yet: look() at the HUD, then "
+                    "define_detector(name, program) for the readout that tracks the game's objective (a score, a star or "
+                    "kill count, a bar). Its value rides every measure; the first cell where it rises becomes the goal.")
+        for field, base, val, c in self.archive.progress_firsts(list(self.detectors.items)):
             if c.id not in targeted:
                 return (f"OBJECTIVE reached: {field} went {base}->{val} first at cell {c.id} (scene "
                         f"{self.schema.scene_name(c.level)}, chain depth {c.depth}) and no skill targets it: "
@@ -926,7 +930,7 @@ class Coach:
                 return (f"scene {self.schema.scene_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
                         f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus={{\"levels\": {{\"{c.level}\": 5}}}}.")
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
-        if training and self.last_tool == "run_practice" and not self.archive.progress_firsts():
+        if training and self.last_tool == "run_practice" and not self.archive.progress_firsts(list(self.detectors.items)):
             # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
             # not sunk into finishing every scene entry (unbounded in a large game) before the game's point is found
             facts, recipe = self._scene_facts(root_level)

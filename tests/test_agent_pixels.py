@@ -126,3 +126,31 @@ def test_pretrained_body_percepts():
     actor = copy.deepcopy(b)
     assert len(_FROZEN) == n_frozen and actor.perceive(obs).shape == (4, 4608)
     assert all(not k.startswith("cnn") for k in b.state_dict()) and sum(t.numel() for t in b.state_dict().values()) < 6_000_000
+
+
+def test_detector_counts_as_an_objective(tmp_path):
+    """On a platform with no progress counter, the advice asks for a detector;
+    once a coach-written detector's value rises in some cell, that cell is an
+    objective like a star would be."""
+    from agent.coach import Coach, MockLLM
+    from agent.mock_env import MOCK_MEASURE_PIXELS, MockFleet
+    import dataclasses
+
+    fleet = MockFleet(2, seed=0)
+    schema = dataclasses.replace(MOCK_MEASURE_PIXELS, progress_fields=())
+    fleet.spec = dataclasses.replace(fleet.spec, measure=schema)
+    arch = Archive(tmp_path / "a", schema=schema)
+    coach = Coach(MockLLM(), fleet, arch, tmp_path, torch.device("cpu"), log=lambda s: None)
+    coach.t0 = 0.0
+    root = next(iter(arch.by_id.values()))
+    for k in range(60):
+        arch.add(fleet.save(0), dict(fleet.boot_measure, place=k + 1), parent=root.id, steps_from_parent=3)
+    assert "define_detector" in coach._advice()
+    coach.t_define_detector("hud_stars", "def detect(frame):\n    return 0\n", "stars in the HUD")
+    m = dict(fleet.boot_measure, place=99, hud_stars=1)
+    cell = arch.add(fleet.save(0), m, parent=root.id, steps_from_parent=7)
+    assert cell is not None
+    pf = arch.progress_firsts(["hud_stars"])
+    assert [(f, a, b, c.id) for f, a, b, c in pf] == [("hud_stars", 0, 1, cell.id)]
+    assert "OBJECTIVE" in coach._advice() and f"goal_cell={cell.id}" in coach._advice()
+    coach.close()
