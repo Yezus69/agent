@@ -155,7 +155,10 @@ Go-Explore savestate archive). Measured on this box:
   frontier, explore near what it sees, define a practice as a reward program,
   run it, evaluate.
 
-Next bar: body-alone castle entry from the boot root (first live practice),
+- the first live curriculum climb: castle entry practised from savestate rungs
+  spaced by path distance, promoted two rungs in 12 minutes at ~250 decisions/s.
+
+Next bar: body-alone castle entry from the boot root (the running practice),
 then painting entry, then the first star. Run `python src/agent/run.py status
 --out runs/agent/<run>` to see a run's archive, skills, and the coach's recent
 reasoning. `docs/ARCHITECTURE.md` is the design; `src/autodidact/` and
