@@ -234,6 +234,10 @@ class Archive:
         prefer = focus.get("prefer", "none")
         near = focus.get("near")
         near_level = focus.get("near_level")
+        if focus.get("near_cell") is not None and int(focus["near_cell"]) in self.by_id:
+            nc = self.by_id[int(focus["near_cell"])]
+            near = [nc.measure["x"], nc.measure["y"], nc.measure["z"]]
+            near_level = nc.level
         y_min = focus.get("y_min")
         y_max = focus.get("y_max")
         w = np.zeros(len(cells))
@@ -270,6 +274,32 @@ class Archive:
         for c in out:
             c.chosen += 1
         return out
+
+    def survey_candidates(self, rng: np.random.Generator, k: int, focus: dict | None = None) -> list[Cell]:
+        """k spatially spread frontier cells (few explored neighbours), for
+        the coach to look at. Does not count as a selection."""
+        focus = focus or {}
+        cells = [c for c in self.by_id.values() if not c.retired]
+        if focus.get("level") is not None:
+            cells = [c for c in cells if c.level == int(focus["level"])]
+        if focus.get("y_min") is not None:
+            cells = [c for c in cells if c.measure["y"] >= float(focus["y_min"])]
+        if not cells:
+            return []
+        dens = self._density(cells)
+        order = np.argsort(dens + rng.random(len(cells)) * 0.5)
+        pool = [cells[i] for i in order[: max(k * 6, 24)]]
+        chosen: list[Cell] = []
+        while pool and len(chosen) < k:
+            if not chosen:
+                chosen.append(pool.pop(0))
+                continue
+            def far(c):
+                return min((c.measure["x"] - o.measure["x"]) ** 2 + (c.measure["z"] - o.measure["z"]) ** 2
+                           + (c.measure["y"] - o.measure["y"]) ** 2 for o in chosen)
+            best = max(range(len(pool)), key=lambda i: far(pool[i]))
+            chosen.append(pool.pop(best))
+        return chosen
 
     def _density(self, cells: list[Cell], radius: float = 450.0) -> np.ndarray:
         """Explored neighbours per cell (same scene), via a coarse grid hash.

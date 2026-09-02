@@ -42,7 +42,9 @@ Rules you must follow:
 
 How learning works here:
 1. explore: Go-Explore. The archive holds savestates of every distinct place reached (cells). Exploring branches from
-   archived cells with random pad babble and mints new cells; entering a new scene mints a 'first' cell.
+   archived cells with random pad babble and mints new cells; entering a new scene mints a 'first' cell. Random
+   babble is blind: when a scene has been mapped but the way onward (a door, a painting, a pipe, a climb) has not
+   been found, use survey to LOOK at frontier cells and then explore near_cell the ones that show the way onward.
 2. define_practice: pick a goal cell (e.g. the first cell of a new scene, or a high place). The ladder is a list of
    archived cells from far (hard) to near (easy) the goal, built from the archive chain root->goal. Write a Python
    program with reward(prev, cur, ctx), success(prev, cur, ctx), failure(prev, cur, ctx). ctx has: step, start, goal,
@@ -64,9 +66,10 @@ tool call as a fenced json block:
 TOOLS_DOC = """Tools:
 - look(n:int=4): screenshots + telemetry of the live instances right now.
 - archive_summary(): cells per scene, firsts, extremes; thumbnails of the first cell of each scene.
+- survey(k:int=12, level:int|null, y_min:number|null): labelled thumbnails of spread-out frontier cells. Look for doors, entrances, paths, objectives; then explore near the promising ones.
 - show_cells(ids:[int]): thumbnails and measures of specific cells.
 - chain(cell:int): the archive chain root->cell (ids, scenes, positions, depth).
-- explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new|frontier", near:[x,y,z], near_level:int, exclude_levels:[int], y_min:number, y_max:number}|null): run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); y_min/y_max exclude cells outside a height band (e.g. water).
+- explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new|frontier", near_cell:int, near:[x,y,z], near_level:int, exclude_levels:[int], y_min:number, y_max:number}|null): run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); near_cell concentrates starts around one cell; y_min/y_max exclude cells outside a height band (e.g. water).
 - define_practice(name:str, goal_cell:int, program:str|null, rungs:int=6, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str): compile the program (null = default progress template), build the ladder, register the skill.
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
@@ -176,6 +179,44 @@ class Coach:
         if s["events"]:
             lines.append("recent events: " + "; ".join(f"{e['event']} {e.get('name', '')} cell {e.get('cell')}" for e in s["events"][-6:]))
         return "\n".join(lines), images
+
+    def t_survey(self, k: int = 12, level: int | None = None, y_min: float | None = None) -> tuple[str, list]:
+        """Labelled thumbnails of spread-out frontier cells, so the coach can
+        point exploration at what it sees (a door, a building, a path)."""
+        from PIL import Image, ImageDraw
+        k = max(4, min(int(k), 12))
+        focus = {"level": level, "y_min": y_min}
+        cands = self.archive.survey_candidates(np.random.default_rng(self.turn), k, focus)
+        if not cands:
+            return "no cells to survey", []
+        tiles, lines = [], [f"survey of {len(cands)} frontier cells (tile label = cell id):"]
+        for c in cands:
+            p = self.archive.thumb_path(c)
+            if p is None or not p.exists():
+                try:
+                    self.fleet.load(0, self.archive.blob(c))
+                    self.archive.set_thumb(c, self.fleet.snapshot(0))
+                    p = self.archive.thumb_path(c)
+                except Exception as e:  # noqa: BLE001
+                    lines.append(f"  cell {c.id}: thumbnail failed ({e})")
+                    continue
+            im = Image.open(p).convert("RGB").resize((320, 180), Image.NEAREST)
+            dr = ImageDraw.Draw(im)
+            dr.rectangle([0, 0, 92, 22], fill=(0, 0, 0))
+            dr.text((4, 4), f"cell {c.id}", fill=(255, 255, 0))
+            tiles.append(np.array(im))
+            lines.append(f"  cell {c.id}: {summarize(c.measure)} depth {c.depth} chosen {c.chosen}")
+        if not tiles:
+            return "\n".join(lines), []
+        cols = 3
+        while len(tiles) % cols:
+            tiles.append(np.zeros_like(tiles[0]))
+        rows = [np.concatenate(tiles[i:i + cols], axis=1) for i in range(0, len(tiles), cols)]
+        sheet = np.concatenate(rows, axis=0)
+        out = self.out / "coach" / f"survey_{self.turn}.png"
+        Image.fromarray(sheet).save(out)
+        lines.append("Use explore(focus={\"near_cell\": <id>}) to concentrate discovery around a cell you find promising.")
+        return "\n".join(lines), [out]
 
     def t_show_cells(self, ids: list[int]) -> tuple[str, list]:
         lines, images = [], []
