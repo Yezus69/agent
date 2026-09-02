@@ -161,3 +161,53 @@ def test_discovery_without_any_restore_via_approach(tmp_path: Path):
     assert rep["cells_total"] > 10 and far, rep["summary"]
     assert arch.cells_in_level(INSIDE), "the room beyond the approach point was not found"
     assert all(len(arch.blob(c)) == 0 for c in far[:5])
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="practice needs the GPU to be quick")
+def test_skill_chain_is_the_way_back(tmp_path: Path):
+    """Two legs, no restore for the second: leg 1 (enter the room) is learned
+    with archive starts; leg 2 (go deeper into the room) is practised on a
+    platform with no restore, where the only way to its start is to play leg 1
+    from the game's restart (SkillChainApproach with leg 1's own body)."""
+    from agent.approach import SkillChainApproach
+    from agent.body import Body
+    from agent.explore import Explorer
+    from agent.practice import Practice, PracticeSpec, ladder_from_cells
+    from agent.programs import TEMPLATE_PROGRESS, Programs
+
+    base = MockFleet(8, seed=8)
+    arch = Archive(tmp_path / "archive", schema=base.spec.measure)
+    Explorer(base, arch, tmp_path / "explore", log=lambda s: None, seed=8).run(seconds=40.0, rollout_len=80, thumbs=False)
+    inside = sorted(arch.cells_in_level(INSIDE), key=lambda c: c.id)
+    assert len(inside) >= 2
+    goal1 = inside[0]
+    goal2 = max(inside, key=lambda c: c.measure.get("x", 0.0))
+    assert goal2.measure["x"] > goal1.measure["x"] + 200
+    device = torch.device("cuda:0")
+    # leg 1, with restore
+    body1 = Body(base.spec.actions, frame_stack=2).to(device)
+    spec1 = PracticeSpec(name="leg1_enter", skill_id=1, program=TEMPLATE_PROGRESS,
+                         ladder=ladder_from_cells(arch.chain(goal1), min_rungs=3, schema=base.spec.measure),
+                         goal_cell=goal1.id, horizon=120, window=12, promote_at=0.7,
+                         ppo={"rollout_len": 32, "minibatches": 2, "epochs": 3})
+    pr1 = Practice(base, arch, body1, spec1, tmp_path / "leg1", device, log=lambda s: None)
+    rep1 = pr1.run(max_seconds=240.0)
+    pr1.close()
+    assert rep1["complete"] or (rep1["stage_rates"][0] or 0.0) >= 0.5, rep1["stage_rates"]
+    # leg 2, no restore: leg 1's body is the way back
+    fleet = _NoRestore(base)
+    legs = [(body1, Programs(TEMPLATE_PROGRESS, base.spec.measure), dict(goal1.measure),
+             [dict(c.measure) for c in arch.chain(goal1)], 160, 1)]
+    body2 = Body(fleet.spec.actions, frame_stack=2).to(device)
+    spec2 = PracticeSpec(name="leg2_deeper", skill_id=2, program=TEMPLATE_PROGRESS, ladder=[goal2.id], goal_cell=goal2.id,
+                         horizon=160, window=12, promote_at=0.7, curriculum="fixed", starts="approach",
+                         ppo={"rollout_len": 32, "minibatches": 2, "epochs": 3})
+    pr2 = Practice(fleet, arch, body2, spec2, tmp_path / "leg2", device, log=lambda s: None)
+    pr2.approach = SkillChainApproach(fleet, legs, device, fleet.spec.actions)
+    rep2 = pr2.run(max_seconds=300.0)
+    pr2.close()
+    ap = pr2.approach
+    print("leg1 as approach: restarts", ap.restarts, "arrivals", ap.arrivals, "| leg2 episodes", rep2["episodes"],
+          "decisions", rep2["decisions"], "rate", rep2["stage_rates"])
+    assert ap.arrivals >= 10 and rep2["episodes"] >= 10, (ap.restarts, ap.arrivals, rep2["episodes"])
+    assert (rep2["stage_rates"][0] or 0.0) >= 0.4, rep2["stage_rates"]
