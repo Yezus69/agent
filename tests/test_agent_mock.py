@@ -71,6 +71,33 @@ def test_template_pays_for_progress_not_position():
     assert cross > 1.5 and p.success(m(16, 600, 0), m(6, 0, 0), ctx)
 
 
+def test_practice_learns_transition_point(tmp_path: Path):
+    """A practice records where successful scene changes were triggered (from
+    the last continuous old-scene measure), shapes toward it, and persists it."""
+    import pickle
+
+    from agent.mock_env import _State
+
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a")
+    root = arch.add(fleet.boot_blob, fleet.boot_measure, parent=None)
+    s = _State(level=INSIDE)
+    goal = arch.add(pickle.dumps(s), fleet._measure(s), parent=root.id)     # no entry_from recorded
+    spec = PracticeSpec(name="t", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=goal.id, horizon=50)
+    pr = Practice(fleet, arch, Body(frame_stack=2), spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    before = dict(fleet.boot_measure, x=1480.0, z=5.0)
+    after = fleet._measure(s)
+    pr._note_transition(before, after)
+    pr._note_transition(dict(before, x=1500.0, z=-5.0), after)
+    learned = [m for m in pr.chain_measures if m.get("learned")]
+    assert len(learned) == 1 and abs(learned[0]["x"] - 1490.0) < 1e-6 and learned[0]["n"] == 2
+    idx = pr.chain_measures.index(learned[0])
+    assert pr.chain_measures[idx + 1]["level"] == INSIDE                # inserted right before the new scene
+    pr.persist_entry_points()
+    pr.close()
+    assert Archive(tmp_path / "a").by_id[goal.id].rich["entry_from"]["x"] == 1490.0
+
+
 def test_body_shapes():
     body = Body(frame_stack=2)
     obs = torch.zeros(3, 90, 160, 6, dtype=torch.uint8)
