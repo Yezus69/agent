@@ -121,7 +121,10 @@ starting progress on an episode's first step swamped the return normalizer; and 
 ratchet that charged every step spent below the best progress produced timeout returns
 of −100 to −320 against a +10 success. Shaping is now a plain potential difference
 (progress now minus progress last step), so an episode's shaping is bounded by the ladder
-length. Verify a reward program on synthetic transitions before trusting its curve. Reverse curriculum starts at
+length. A mock A/B (same archive and ladder, 2 seeds × 60k decisions) found the ratchet
+and the potential difference within noise of each other (rung-1 rates 0.92/0.75 vs
+0.83/0.50, easier rungs at 1.0 for both), so the bounded one stays. Verify a reward
+program on synthetic transitions before trusting its curve. Reverse curriculum starts at
 the rung nearest the goal and promotes when the last 16 episodes at the current rung
 clear 0.7 success; 25% of episodes replay easier rungs, 15% probe the next harder one.
 Every practice writes `practice.jsonl` (curve), `episodes.jsonl`, 8-frame clip strips
