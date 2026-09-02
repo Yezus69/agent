@@ -252,6 +252,11 @@ evaluation. Report zeros. Watch clips before believing curves.
 - 05:31 the curriculum reached rung 0 (the boot root) and completed at 0.75; coach 14's first
   unprompted turn was `evaluate(stage=0)`: **12/16 body-alone castle entries from power-on**,
   then `play` from the root. Roughly 1.0M decisions and 65 minutes from a fresh body.
+- 07:36, skill composition by the coach's own judgement: after the whole-journey Bob-omb
+  skill stalled on an outside rung, it wrote "castle entry is already a completed skill, I
+  will split the task" and defined `reach_bobomb_battlefield_from_castle_inside` with
+  `start_cell` at the chain's first interior cell (a 10-rung ladder inside the castle), then
+  ran it; two promotions in its first 15 seconds.
 - Observed weakness, now guarded: while the body worked on the stuck rung, an easier rung's
   rate fell from 0.75 to 0.06 (interference; live: 0.81 to 0.12). The curriculum now
   replays easier rungs in proportion to how far they have regressed from their best, with
