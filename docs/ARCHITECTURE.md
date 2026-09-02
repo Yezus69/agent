@@ -213,7 +213,9 @@ evaluation. Report zeros. Watch clips before believing curves.
 - Observed weakness, now guarded: while the body worked on the stuck rung, an easier rung's
   rate fell from 0.75 to 0.06 (interference). The curriculum now replays easier rungs in
   proportion to how far they have regressed from their best, and the practice report
-  lists regressions so the coach sees them.
+  lists regressions so the coach sees them. With the guard, a later 30-minute mock
+  practice (399k decisions, 17k episodes) held rungs 2–5 at 1.0 while rung 1 (a timed jump
+  over the moat) stayed hard, best 0.12 — the report makes such junctions legible.
 
 ## 8. Backlog, with the gain each is worth
 
