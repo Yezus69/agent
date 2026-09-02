@@ -341,6 +341,27 @@ class Sm64Fleet:
         self.blind_steps += 1
         return [dict(i.last_measure) for i in self.inst], restarted
 
+    def step_subset(self, ids: list[int], actions: np.ndarray, blind: bool = True) -> None:
+        """Advance only some instances (input replay restores a few at a time);
+        blind where possible, the others keep their state."""
+        ids = [int(i) for i in ids]
+        actions = np.asarray(actions, dtype=np.int64)
+        natives = {i: A.to_native(actions[k]) for k, i in enumerate(ids)}
+        errors: dict[int, Exception] = {}
+
+        def one(i: int):
+            try:
+                if blind:
+                    self.inst[i].step_blind(*natives[i], self.fpd)
+                else:
+                    self.inst[i].send(*natives[i], self.fpd)
+                    self.inst[i].recv()
+            except Exception as e:  # noqa: BLE001
+                errors[i] = e
+        list(self._pool.map(one, ids))
+        if errors:
+            self._recover(errors)
+
     def _restart(self, i: int) -> None:
         inst = self.inst[i]
         inst.crashes += 1

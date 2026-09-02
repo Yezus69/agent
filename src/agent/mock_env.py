@@ -140,6 +140,12 @@ class MockFleet:
         self.steps += 1
         return self.observe()
 
+    def step_subset(self, ids: list[int], actions: np.ndarray, blind: bool = True) -> None:
+        """Advance only some instances (input replay restores a few at a time)."""
+        actions = np.asarray(actions, dtype=np.int64)
+        for i, a in zip(ids, actions):
+            self._advance(self.states[int(i)], a)
+
     def step_blind(self, actions: np.ndarray, frames_per_decision: int | None = None):
         actions = np.asarray(actions, dtype=np.int64)
         for s, a in zip(self.states, actions):

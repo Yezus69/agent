@@ -251,13 +251,29 @@ on live frames, and the value rides every sighted step as a measure field, usabl
 reward programs, cell keys, and `look()`. The slow model compiles its judgement once;
 the cheap function runs at frame rate. Sandboxed: an allowlisted importer only.
 
-**Restore tiers.** Go-Explore needs "go back there". A: savestates (SM64, Isaac Lab,
-any emulator). B: a VM/hypervisor snapshot around the game process is a universal
-savestate for single-player PC games (seconds per restore, so ladders are shorter and
-starts are reused longer), plus in-game checkpoints/interiors as anchors. C: a live
-match cannot be restored: the archive keys on place codes, "return to this place"
-is itself a skill the body learns, and opponents come from league play against the
-agent's own past checkpoints in private matches (the only legitimate setting).
+**TV mode** (`tv.py`, `--tv`): the setting to design for is a person on a couch: a
+screen and a controller, nothing else. `TVFleet` wraps any fleet and discards every
+measurement the platform happens to expose; what remains is the frame, a place code
+from the frame, and the detectors the coach writes. The mock discovers and learns
+its second room this way with its coordinates and scene id hidden
+(`tests/test_agent_tv.py`). SM64 telemetry, where the run keeps it, is an
+accelerator for the coach, never something the loop requires.
+
+**Restore tiers.** Go-Explore needs "go back there", and platforms differ:
+- **A** savestates (SM64, Isaac Lab, any emulator): instant.
+- **B** a VM/hypervisor snapshot around the game process: a universal savestate for
+  single-player PC games (seconds per restore), plus in-game checkpoints as anchors.
+- **C1** no snapshot, deterministic restart (`restore.py`, `ReplayFleet`): the blob
+  *is* the input history since the restart; restore = restart and press the same
+  buttons again, on just the instances being restored (`step_subset`). A restore
+  costs as many decisions as the route is long, so ladders stay short and starts
+  are reused. Stochastic games land nearby rather than exactly; practice trains the
+  body to cope. The couch setup (TV mode over replay restore) runs the whole loop on
+  the mock (`tests/test_agent_restore.py`).
+- **C2** no restore at all (a live match): the learned skills themselves are the way
+  back - each practice episode starts from the game's restart and replays the skill
+  chain live; opponents come from league play against the agent's own checkpoints in
+  private matches. Not built yet; it needs masked PPO rollouts for the approach phase.
 
 **Honest compute.** SM64 gives 255 decisions/s across 8 native instances here; the
 sealed castle entry took about 1.4 M decisions (~1.5 h). A PC game running at 1× on
