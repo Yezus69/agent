@@ -185,3 +185,25 @@ def test_tool_call_parser_accepts_python_style_json():
     call2 = extract_tool_call(reply2)
     assert call2 and call2["tool"] == "run_practice" and call2["args"]["fresh"] is True and call2["args"]["note"] is None
     assert extract_tool_call("no call here") is None
+
+
+def test_unknown_scene_ids_are_refused(tmp_path):
+    """explore/survey with a scene id the archive has not reached return a
+    correction listing the known ids instead of running (coach 22 spent an
+    explore on scene 4, which did not exist)."""
+    import torch
+    from agent.archive import Archive
+    from agent.coach import Coach, MockLLM
+    from agent.mock_env import MockFleet
+
+    fleet = MockFleet(2, seed=0)
+    coach = Coach(MockLLM(), fleet, Archive(tmp_path / "a", schema=fleet.spec.measure), tmp_path, torch.device("cpu"),
+                  log=lambda s: None)
+    coach.t0 = 0.0
+    text, _ = coach.t_explore(minutes=1.0, focus={"levels": {"4": 5}, "prefer": "high"})
+    assert text.startswith("explore not run") and "16=castle_grounds" in text
+    text, _ = coach.t_survey(level=4)
+    assert text.startswith("survey not run")
+    msgs, _ = coach._messages()
+    assert "16=castle_grounds" in msgs[1]["content"]
+    coach.close()

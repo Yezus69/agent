@@ -117,9 +117,12 @@ the same frozen DINOv2-small used for place codes (grid-pooled patch features, 4
 and trains only the head, GRU and policy (~4 M). The frozen model is shared per device,
 never checkpointed, and its features are cached as the rollout's percept, so PPO never
 re-runs it. Checkpoints record their encoder and the coach keeps each skill's kind; a
-run's `--encoder` sets the kind for new skills. Which learns faster on a real game is
-measured (same starts, same ladder, `scratchpad/ab_encoder.py`), not assumed: on the
-mock both reach the same rungs in a minute, the pretrained one at 250 vs 394 decisions/s.
+run's `--encoder` sets the kind for new skills. Measured on SM64 (2026-09-02, same
+13-rung castle-entry ladder, fresh bodies, 20 minutes each): both reached rung 10 of 12;
+the pretrained body climbed a rung slightly sooner per decision but ran at 183 vs 235
+decisions/s (the frozen model runs every step), so in wall-clock it was a wash and the
+CNN stays the default. The option matters for photoreal games where vision from scratch
+is the bottleneck, not for SM64's flat-shaded frames; it will be re-measured there.
 
 ### 3.3 Practice — `practice.py`, `programs.py`
 A practice is (ladder of archive cells hard→easy, program, horizon, budget). The

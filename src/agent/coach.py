@@ -270,6 +270,10 @@ class Coach:
         return "\n".join(lines), images
 
     def t_survey(self, k: int = 12, level: int | None = None, y_min: float | None = None) -> tuple[str, list]:
+        if level is not None:
+            msg = self._check_scene_ids([int(level)])
+            if msg:
+                return "survey not run: " + msg, []
         """Labelled thumbnails of spread-out frontier cells, so the coach can
         point exploration at what it sees (a door, a building, a path)."""
         from PIL import Image, ImageDraw
@@ -334,7 +338,23 @@ class Coach:
             lines.append(f"  {c.id}: {self.schema.summarize(c.measure)} (+{c.steps_from_parent} steps)")
         return "\n".join(lines[:60]), []
 
+    def _check_scene_ids(self, ids) -> str:
+        known = sorted(self.archive.levels_seen)
+        bad = [i for i in ids if i not in known]
+        if bad:
+            return (f"unknown scene id(s) {bad}: the archive has reached only "
+                    + ", ".join(f"{l}={self.schema.scene_name(l)}" for l in known) + ". Use one of those ids.")
+        return ""
+
     def t_explore(self, minutes: float = 5.0, focus: dict | None = None) -> tuple[str, list]:
+        if focus and focus.get("levels"):
+            try:
+                ids = [int(k) for k in dict(focus["levels"]).keys()]
+            except Exception:  # noqa: BLE001
+                return 'focus.levels must map scene ids (strings) to weights, e.g. {"levels": {"9": 5}}', []
+            msg = self._check_scene_ids(ids)
+            if msg:
+                return "explore not run: " + msg, []
         minutes = max(0.5, min(float(minutes), 60.0))
         rep = self.explorer.run(minutes * 60.0, focus=focus)
         lines = [f"explored {rep['elapsed_s']}s: {rep['decisions']} decisions ({rep['decisions_per_s']}/s), "
@@ -806,8 +826,9 @@ class Coach:
         nb = self.notebook.read()
         skills = "\n".join(f"- {n}: status {s.get('status')}, stage {s.get('cur_stage')}, rates {s.get('stage_rates')}"
                            for n, s in self.skills.items()) or "(none yet)"
+        seen = ", ".join(f"{l}={self.schema.scene_name(l)}" for l in sorted(self.archive.levels_seen))
         header = (f"Turn {self.turn}. Elapsed {(time.time() - self.t0) / 60:.0f} min. Archive: {self.archive.active} places, "
-                  f"scenes {[self.schema.scene_name(l) for l in sorted(self.archive.levels_seen)]}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n"
+                  f"scenes reached (id=name; only these ids exist for explore/survey): {seen}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n"
                   f"\nSUGGESTED NEXT (mechanical, from the default policy): {self._advice()}\n")
         images: list = []
         recent = self.transcript[-self.max_transcript:]
