@@ -322,8 +322,13 @@ class Coach:
 
     def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 8,
                           horizon: int = 300, curriculum: str = "reverse", success_bonus: float = 10.0,
-                          notes: str = "", start_cell: int | None = None) -> tuple[str, list]:
+                          notes: str = "", start_cell: int | None = None, replace: bool = False) -> tuple[str, list]:
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))[:48]
+        existing = self.skills.get(name)
+        if existing is not None and existing.get("status") in ("complete", "training") and not replace:
+            return (f"skill '{name}' already exists with status {existing['status']} (stage {existing.get('cur_stage')}, "
+                    f"rates {existing.get('stage_rates')}). Use run_practice/evaluate/play on it, pick a new name, or pass "
+                    f"replace=true to redefine it deliberately."), []
         goal = self.archive.by_id.get(int(goal_cell))
         if goal is None:
             return f"unknown goal cell {goal_cell}", []
