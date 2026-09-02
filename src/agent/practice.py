@@ -437,6 +437,7 @@ class Practice:
 
     BOOST_AFTER = 200          # episodes at a rung with no success before the uniform mixture is raised
     BOOST_UNIMIX = 0.10
+    BOOST_UNTIL = 3            # successes at the rung before the mixture drops back (one is too few to learn from)
 
     def _exploration_boost(self) -> float:
         """Go-Explore found the goal by babble; when the trained policy's own
@@ -445,7 +446,7 @@ class Practice:
         mixture is part of the behaviour policy, so PPO's ratio stays exact."""
         cur = self.cur_stage
         want = self.BOOST_UNIMIX if (self.stage_episodes.get(cur, 0) >= self.BOOST_AFTER
-                                     and self.stage_successes.get(cur, 0) == 0) else 0.01
+                                     and self.stage_successes.get(cur, 0) < self.BOOST_UNTIL) else 0.01
         if want != self.actor.unimix:
             self.actor.unimix = want
             self.body.unimix = want
