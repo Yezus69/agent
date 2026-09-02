@@ -1042,13 +1042,19 @@ class Coach:
                 if isinstance(cur_id, int) and isinstance(nxt_id, int) and cur_id in self.archive.by_id and nxt_id in self.archive.by_id:
                     a, b = self.archive.by_id[cur_id], self.archive.by_id[nxt_id]
                     gap = self.schema.dist(a.measure, b.measure) if self.schema.has_place(a.measure) and self.schema.has_place(b.measure) else 0.0
+                    obj_hint = ""
+                    if any(s["goal_cell"] == oc.id for _, _, _, oc in self.archive.progress_firsts(list(self.detectors.items))):
+                        obj_hint = (f" Also explore(minutes=10, focus={{\"near_cell\": {s['goal_cell']}}}): babbling from the "
+                                    f"objective state itself finds what comes after it (the next counter), which may be the "
+                                    f"better goal.")
                     if gap > 800.0:
                         return (f"skill '{n}' stalled on rung {k}: its start (cell {cur_id}) is {gap:.0f} units from the next rung "
                                 f"(cell {nxt_id}) with nothing in between. Mint states along that stretch, then rebuild: "
                                 f"explore(minutes=10, focus={{\"near_cell\": {cur_id}, \"prefer\": \"frontier\"}}), then "
                                 f"define_practice(name='{n}', goal_cell={s['goal_cell']}, program=null, replace=true"
                                 + (f", start_skill='{s['start_skill']}'" if s.get("start_skill") else "") + ") and run_practice it "
-                                f"(the ladder now takes archived cells near that stretch as rungs; the body checkpoint is kept).")
+                                f"(the ladder now takes archived cells near that stretch as rungs; the body checkpoint is kept)."
+                                + obj_hint)
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
         if training and self.last_tool == "run_practice" and not self.archive.progress_firsts(list(self.detectors.items)):
             # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
