@@ -139,10 +139,26 @@ class Archive:
         prefer = focus.get("prefer", "none")
         near = focus.get("near")
         near_level = focus.get("near_level")
+        y_min = focus.get("y_min")
+        y_max = focus.get("y_max")
         w = np.zeros(len(cells))
         now = time.time()
+        density = None
+        if prefer == "frontier" and cells:
+            # neighbours within ~2 cells in the same scene: boundary cells have few
+            pos = np.array([[c.measure["x"], c.measure["y"], c.measure["z"]] for c in cells])
+            lev = np.array([c.level for c in cells])
+            density = np.zeros(len(cells))
+            for i in range(len(cells)):
+                same = lev == lev[i]
+                d2 = ((pos[same] - pos[i]) ** 2).sum(axis=1)
+                density[i] = float((d2 < 450.0 ** 2).sum()) - 1.0
         for i, c in enumerate(cells):
             if c.level in excl:
+                continue
+            if y_min is not None and c.measure["y"] < float(y_min):
+                continue
+            if y_max is not None and c.measure["y"] > float(y_max):
                 continue
             base = 1.0 / np.sqrt(1.0 + c.chosen)
             base *= lv_w.get(c.level, 1.0)
@@ -152,6 +168,8 @@ class Archive:
                 base *= 1.0 + 0.1 * c.depth
             elif prefer == "new":
                 base *= 1.0 + 4.0 * np.exp(-(now - c.created_at) / 300.0)
+            elif prefer == "frontier" and density is not None:
+                base *= 1.0 / (1.0 + 0.5 * density[i])
             if near is not None and (near_level is None or int(near_level) == c.level):
                 d = np.sqrt((c.measure["x"] - near[0]) ** 2 + (c.measure["y"] - near[1]) ** 2 + (c.measure["z"] - near[2]) ** 2)
                 base *= 1.0 + 4.0 * np.exp(-d / 800.0)

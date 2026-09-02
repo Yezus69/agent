@@ -66,7 +66,7 @@ TOOLS_DOC = """Tools:
 - archive_summary(): cells per scene, firsts, extremes; thumbnails of the first cell of each scene.
 - show_cells(ids:[int]): thumbnails and measures of specific cells.
 - chain(cell:int): the archive chain root->cell (ids, scenes, positions, depth).
-- explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new", near:[x,y,z], near_level:int, exclude_levels:[int]}|null): run discovery.
+- explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new|frontier", near:[x,y,z], near_level:int, exclude_levels:[int], y_min:number, y_max:number}|null): run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); y_min/y_max exclude cells outside a height band (e.g. water).
 - define_practice(name:str, goal_cell:int, program:str|null, rungs:int=6, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str): compile the program (null = default progress template), build the ladder, register the skill.
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
@@ -444,7 +444,11 @@ class Coach:
 
     def run(self, *, max_turns: int = 50, max_minutes: float = 600.0) -> None:
         self.t0 = time.time()
+        stop_file = self.out / "STOP"
         while not self.finished and self.turn < max_turns and time.time() - self.t0 < max_minutes * 60.0:
+            if stop_file.exists():
+                self.log("coach: STOP file found; finishing")
+                break
             try:
                 self.step()
             except Exception as e:  # noqa: BLE001
