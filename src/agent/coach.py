@@ -505,6 +505,7 @@ class Coach:
         frames = np.stack([fleet.current(i)[0] for i in range(N)])
         measures = [fleet.current(i)[1] for i in range(N)]
         strips = [[frames[0]]]
+        keep_prev = np.ones(N, dtype=bool)
         for nm in names:
             pr = self._practice(nm)
             spec = pr.spec
@@ -514,7 +515,7 @@ class Coach:
             chain = [dict(c.measure) for c in self.archive.chain(spec.goal_cell)] if spec.goal_cell is not None else []
             ctx = [{"step": 0, "start": dict(measures[i]), "goal": goal, "chain": chain, "state": {}, "frame_change": 0.0}
                    for i in range(N)]
-            active = np.ones(N, dtype=bool)
+            active = keep_prev.copy()      # only instances the previous skill delivered
             success = np.zeros(N, dtype=bool)
             h = body.initial_state(N, self.device)
             prev_act = np.zeros((N, A.N_HEADS), dtype=np.int64)
@@ -552,11 +553,15 @@ class Coach:
                     strips[-1].append(frames[0])
                 if not active.any():
                     break
-            report.append(f"skill '{nm}': {int(success.sum())}/{N} instances succeeded; "
+            attempted = int(N) if nm == names[0] else int(keep_prev.sum())
+            report.append(f"skill '{nm}': {int(success.sum())}/{attempted} instances succeeded; "
                           f"ends: {[summarize(m) for m in measures[:3]]}")
+            if nm in self.skills:
+                self.skills[nm]["play_rate"] = round(float(success.sum()) / max(1, attempted), 2)
+                self.skills[nm]["play_prev"] = names[names.index(nm) - 1] if names.index(nm) > 0 else None
             # instances that failed stop here; successful ones continue into the next skill
-            keep = success
-            if not keep.any():
+            keep_prev = success
+            if not keep_prev.any():
                 break
             strips.append([frames[0]])
         for nm in names:
@@ -709,6 +714,17 @@ class Coach:
                 if by:
                     return (f"skill '{n}' is superseded: '{by}' (complete) covers the same goal from a scene another "
                             f"complete skill reaches. retire_skill(name='{n}') and do not practise it again.")
+        # 1b. a skill that fails when handed over from the previous one in play:
+        #     it was practised from the wrong states - re-derive it from the
+        #     previous skill's handover states
+        for n, s in self.skills.items():
+            prev = s.get("play_prev")
+            if s.get("status") == "complete" and prev and s.get("play_rate") is not None and s["play_rate"] < 0.25 \
+                    and self.skills.get(prev, {}).get("play_rate", 0) >= 0.5 and s.get("start_skill") != prev:
+                return (f"skill '{n}' succeeds in its own practice but only {s['play_rate']} of the time when '{prev}' hands "
+                        f"over to it in play: it was practised from other start states. define_practice(name='{n}_v2', "
+                        f"goal_cell={s.get('goal_cell')}, start_skill='{prev}') and run it (fast: warm start), then "
+                        f"retire_skill('{n}').")
         # 2. a composed chain of complete skills that has not been played since it formed
         chain = self._composed_chain()
         if len(chain) >= 2 and not self.skills.get(chain[-1], {}).get("played_chain"):
