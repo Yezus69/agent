@@ -170,6 +170,9 @@ Go-Explore savestate archive). Measured on this box:
   loop gets. Restore without savestates (`ReplayFleet`) returns to a place by
   replaying the inputs from the restart. Both pass the mock end to end, alone and
   together; SM64 telemetry and savestates are accelerators the loop no longer needs.
+  On real SM64, TV-mode discovery runs at ~100 decisions/s sighted (the frozen embedder
+  runs every step). With no restore at all, practice starts by playing the learned skill
+  chain from the game's restart, and PPO masks those steps out (`approach.py`).
 - **two body encoders**, from-scratch CNN or a frozen pretrained transformer with
   cached features; which learns faster on SM64 is measured, not assumed.
 
