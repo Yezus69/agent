@@ -184,6 +184,14 @@ around that stretch, spaced along it (`_fill_gaps_from_archive`). A skill stalle
 a rung gets told to explore near it and redefine, which rebuilds the ladder with the new
 cells and keeps the body checkpoint.
 
+**Dying is not a free exit.** Every step costs a little, so with no failure cost a
+hopeless episode is best ended by a fall; the boss practice's clips showed exactly that
+(start next to King Bob-omb, run off the summit, die). Failure now costs
+`failure_penalty` (1.0), and inside the last 800 units to a goal the reference program adds
+a fine distance potential, since chain points there are hundreds of units apart.
+`define_practice(fresh=true)` starts a body from scratch when warm-start habits are the
+problem.
+
 **A goal is a state, not a spot.** The reference program's success requires the goal
 cell's scene, place, *and* progress counters (a held boss, a collected star). Before this,
 an objective cell's practice was solved by standing next to King Bob-omb; the easiest
