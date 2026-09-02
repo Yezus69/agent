@@ -192,7 +192,23 @@ llama-server line; health at `http://127.0.0.1:8090/health`.
 **Verification bar** (unchanged in spirit from the README): body-alone, fresh-boot
 evaluation. Report zeros. Watch clips before believing curves.
 
+## 7.1 Evidence that the coach loop works (2026-09-02, Gemma-4-26B-A4B, unprompted)
+
+- Live SM64, third session: `archive_summary` → `chain(9508)` → `define_practice(reach_castle_inside,
+  rungs=10)` → `run_practice(30 min)` as its first four turns.
+- Live SM64, first session: `survey` of frontier thumbnails → `explore(near_cell=…)`.
+- Mock gym: after two 10-minute practices it saw stage 2 stuck at 0.0 while rungs 3–5 were
+  0.62–1.0, ran `evaluate(stage=2)` (0.0/16), wrote "the curriculum is too coarse", and
+  defined a second practice with a 15-rung ladder. That is the Eureka-style reflection loop
+  running on a local model, on data the agent generated itself.
+- Observed weakness (backlog): while the body worked on the stuck rung, an easier rung's
+  rate fell from 0.75 to 0.06 (interference). The curriculum should replay rungs whose
+  recent rate drops, and the coach should be told when that happens.
+
 ## 8. Backlog, with the gain each is worth
+
+- **Rung-regression guard**: raise replay weight of any rung whose windowed success fell
+  by more than 0.3; report regressions in the practice summary.
 
 - **Async frame readback in the native port** (ring of staging textures, map N frames
   late): sighted stepping from 360 to ~1000+ decisions/s. Requires a native rebuild.
