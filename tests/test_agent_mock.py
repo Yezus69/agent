@@ -266,3 +266,31 @@ def test_failure_costs_and_close_in_shaping():
     ctx2 = {"goal": goal, "chain": chain, "state": {}, "step": 1}
     away_step = p.reward(m(750.0), m(700.0), ctx2)         # 50 units farther: charged
     assert near_step > 0.05 and away_step < -0.05, (near_step, away_step)
+
+
+def test_exploration_boost_raises_uniform_mixture_until_first_success(tmp_path):
+    """200 episodes at a rung with no success -> the behaviour policy mixes 10% uniform
+    action; the first success there drops it back to 1%."""
+    import torch
+    from agent.archive import Archive
+    from agent.body import Body, _mixed_log_probs
+    from agent.mock_env import MockFleet
+    from agent.practice import Practice, PracticeSpec
+    from agent.programs import TEMPLATE_PROGRESS
+
+    lsm = _mixed_log_probs(torch.tensor([[10.0, -10.0, -10.0, -10.0]]), 0.10)
+    assert float(lsm.exp().min()) >= 0.10 / 4 - 1e-6
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    goal = arch.add(fleet.save(0), dict(fleet.boot_measure, x=900.0), parent=root.id, steps_from_parent=30)
+    body = Body(fleet.spec.actions, frame_stack=2)
+    spec = PracticeSpec(name="b", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=goal.id, horizon=20,
+                        ppo={"rollout_len": 8, "minibatches": 1, "epochs": 1})
+    pr = Practice(fleet, arch, body, spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    assert pr._exploration_boost() == 0.01
+    pr.stage_episodes[pr.cur_stage] = 200
+    assert pr._exploration_boost() == 0.10 and pr.actor.unimix == 0.10 and pr.body.unimix == 0.10
+    pr.stage_successes[pr.cur_stage] = 1
+    assert pr._exploration_boost() == 0.01 and pr.actor.unimix == 0.01
+    pr.close()

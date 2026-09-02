@@ -18,11 +18,11 @@ MAX_SKILLS = 256
 UNIMIX = 0.01   # 1% uniform mixture on every head: a hard floor against entropy collapse
 
 
-def _mixed_log_probs(logits: torch.Tensor) -> torch.Tensor:
+def _mixed_log_probs(logits: torch.Tensor, unimix: float = UNIMIX) -> torch.Tensor:
     """log of (1-UNIMIX) * softmax(logits) + UNIMIX / K. Used for sampling,
     log-probs, and entropy alike so the policy gradient is consistent."""
     k = logits.shape[-1]
-    probs = F.softmax(logits, -1) * (1.0 - UNIMIX) + UNIMIX / k
+    probs = F.softmax(logits, -1) * (1.0 - unimix) + unimix / k
     return torch.log(probs)
 
 
@@ -87,6 +87,7 @@ class Body(nn.Module):
         self.frame_stack = int(frame_stack)
         self.gru_dim = int(gru)
         self.encoder = str(encoder)
+        self.unimix = UNIMIX           # uniform mixture on every head; practice raises it when a rung yields no success
         if self.encoder == "cnn":
             cin = 3 * self.frame_stack
             stages = []
@@ -156,7 +157,7 @@ class Body(nn.Module):
         out = out[0]
         acts, logps = [], []
         for head in self.heads:
-            lsm = _mixed_log_probs(head(out))
+            lsm = _mixed_log_probs(head(out), self.unimix)
             if deterministic:
                 a = lsm.argmax(-1)
             else:
@@ -170,7 +171,7 @@ class Body(nn.Module):
 
     # -- sequence (training) -----------------------------------------
     def evaluate(self, percept: torch.Tensor, prev_onehot: torch.Tensor, skill: torch.Tensor,
-                 done: torch.Tensor, h0: torch.Tensor, actions: torch.Tensor):
+                 done: torch.Tensor, h0: torch.Tensor, actions: torch.Tensor, unimix: float | None = None):
         """percept (T,B,*percept_shape) as stored by the rollout; prev_onehot (T,B,onehot_dim);
         skill (T,B); done (T,B) float with 1 where the state before step t was terminal
         (reset h); h0 (1,B,G); actions (T,B,n_heads). Returns logp, entropy, value, each (T,B)."""
@@ -186,8 +187,9 @@ class Body(nn.Module):
         out = torch.stack(outs)  # (T,B,G)
         logp = torch.zeros(T, B, device=out.device)
         ent = torch.zeros(T, B, device=out.device)
+        um = self.unimix if unimix is None else float(unimix)
         for i, head in enumerate(self.heads):
-            lsm = _mixed_log_probs(head(out))
+            lsm = _mixed_log_probs(head(out), um)
             logp = logp + lsm.gather(-1, actions[..., i:i + 1])[..., 0]
             ent = ent - (lsm.exp() * lsm).sum(-1)
         v = self.value(out)[..., 0]

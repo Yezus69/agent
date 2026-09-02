@@ -61,6 +61,7 @@ class Rollout:
         self.value = torch.zeros(T, N, device=device)
         self.reward = torch.zeros(T, N, device=device)
         self.valid = torch.ones(T, N, device=device)    # 0: an approach step (another skill drove; no learning)
+        self.unimix = 0.01
         self.h0 = torch.zeros(1, N, gru_dim, device=device)
         self.t = 0
 
@@ -85,7 +86,8 @@ class Rollout:
     def full(self) -> bool:
         return self.t >= self.T
 
-    def reset(self, h0: torch.Tensor) -> None:
+    def reset(self, h0: torch.Tensor, unimix: float = 0.01) -> None:
+        self.unimix = float(unimix)
         self.valid.fill_(1.0)
         self.t = 0
         self.h0.copy_(h0)
@@ -154,7 +156,7 @@ class PPO:
                 idx = torch.as_tensor(chunk, device=self.device)
                 logp, ent, v = self.body.evaluate(
                     ro.obs[:, idx], ro.prev_onehot[:, idx], ro.skill[:, idx],
-                    ro.first[:, idx], ro.h0[:, idx], ro.actions[:, idx])
+                    ro.first[:, idx], ro.h0[:, idx], ro.actions[:, idx], unimix=ro.unimix)
                 w = ro.valid[:, idx]
                 wsum = w.sum().clamp_min(1.0)
                 a = adv[:, idx]

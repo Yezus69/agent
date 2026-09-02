@@ -16,6 +16,7 @@ from the fleet's GameSpec.
 
 from __future__ import annotations
 
+import collections
 import copy
 import json
 import threading
@@ -305,6 +306,8 @@ class Practice:
         self.cur_stage = self.n_stages - 1 if spec.curriculum == "reverse" else 0
         self.stage_hist: dict[int, deque] = {s: deque(maxlen=spec.window) for s in range(self.n_stages)}
         self.stage_episodes: dict[int, int] = {s: 0 for s in range(self.n_stages)}
+        self.stage_successes: dict = collections.defaultdict(int)
+        self.boosted = False           # exploration boost: raised uniform mixture while the current rung yields nothing
         self.best_rate: dict[int, float] = {s: 0.0 for s in range(self.n_stages)}
         self.decisions = 0
         self.episodes = 0
@@ -398,6 +401,26 @@ class Practice:
             if r is not None and self.best_rate[s] - r > threshold:
                 out[s] = (round(self.best_rate[s], 2), round(r, 2))
         return out
+
+    BOOST_AFTER = 200          # episodes at a rung with no success before the uniform mixture is raised
+    BOOST_UNIMIX = 0.10
+
+    def _exploration_boost(self) -> float:
+        """Go-Explore found the goal by babble; when the trained policy's own
+        distribution never reaches it from a rung, mix in more uniform action
+        (10% instead of 1%) until the first success there, then drop back. The
+        mixture is part of the behaviour policy, so PPO's ratio stays exact."""
+        cur = self.cur_stage
+        want = self.BOOST_UNIMIX if (self.stage_episodes.get(cur, 0) >= self.BOOST_AFTER
+                                     and self.stage_successes.get(cur, 0) == 0) else 0.01
+        if want != self.actor.unimix:
+            self.actor.unimix = want
+            self.body.unimix = want
+            self.boosted = want > 0.01
+            self.log(f"practice[{self.spec.name}]: exploration boost {'ON' if self.boosted else 'off'} at rung {cur} "
+                     f"(uniform mixture {want:.2f}; {self.stage_episodes.get(cur, 0)} episodes, "
+                     f"{self.stage_successes.get(cur, 0)} successes there)")
+        return self.actor.unimix
 
     def _maybe_promote(self) -> None:
         hist = self.stage_hist[self.cur_stage]
@@ -547,6 +570,7 @@ class Practice:
         self.successes += int(success)
         self.stage_hist[e.stage].append(1.0 if success else 0.0)
         self.stage_episodes[e.stage] += 1
+        self.stage_successes[e.stage] += int(success)
         if e.stage != self.cur_stage and len(self.stage_hist[e.stage]) >= self.spec.window:
             self.best_rate[e.stage] = max(self.best_rate[e.stage], float(np.mean(self.stage_hist[e.stage])))
         self._ep_f.write(json.dumps({"t": time.time(), "stage": e.stage, "success": success, "steps": e.step,
@@ -610,7 +634,7 @@ class Practice:
             self._reset_env(i, fixed_stage)
         frames = np.stack([e.prev_frame for e in self.envs])
         ro = self.rollouts[self.ro_idx]
-        ro.reset(self.h)
+        ro.reset(self.h, unimix=self._exploration_boost())
         last_log = time.time()
         skill = torch.full((N,), spec.skill_id, dtype=torch.long, device=self.device)
         while True:
@@ -737,7 +761,7 @@ class Practice:
                 self._pending = self._learner.submit(self._train, ro, last_value.clone())
                 self.ro_idx ^= 1
                 ro = self.rollouts[self.ro_idx]
-                ro.reset(self.h)
+                ro.reset(self.h, unimix=self._exploration_boost())
         if learn:
             last_log = self._finish_pending(t_start, last_log)
         elapsed = time.time() - t_start
