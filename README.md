@@ -165,6 +165,13 @@ Go-Explore savestate archive). Measured on this box:
   on its own two-head pad with no coordinates (cells keyed by a visual place code),
   and the coach can write pixel detectors for anything a game does not expose.
   See `docs/ARCHITECTURE.md` §6 for the contract and the honest compute numbers.
+- **the couch setup runs.** TV mode (`--tv`) throws away every platform measurement:
+  the frame, a place code from the frame, and coach-written detectors are all the
+  loop gets. Restore without savestates (`ReplayFleet`) returns to a place by
+  replaying the inputs from the restart. Both pass the mock end to end, alone and
+  together; SM64 telemetry and savestates are accelerators the loop no longer needs.
+- **two body encoders**, from-scratch CNN or a frozen pretrained transformer with
+  cached features; which learns faster on SM64 is measured, not assumed.
 
 Next bar: painting entry into Bob-omb Battlefield (the coach has already defined
 the practice),
