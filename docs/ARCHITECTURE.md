@@ -76,7 +76,14 @@ is a true agent: it improves itself without a paid session in the loop.
 - `Archive`: Go-Explore cells keyed by (scene, area, stars, x/200, y/120, z/200) with
   the savestate that first reached them, parent cell, depth, thumbnail. `chain(cell)` is
   the root→cell path and doubles as the reverse-curriculum ladder. Selection weight
-  1/√(1+chosen) shaped by the coach's focus (scene weights, prefer high/far/new, near).
+  1/√(1+chosen) shaped by the coach's focus (scene weights, prefer high/far/new/frontier,
+  near, height band). A cell is minted only after its key has held for 3 decisions (a
+  place is somewhere you can stay, so mid-jump states are not cells), at most 4 per env
+  per rollout (the rest are rediscovered from those). Savestates are stored as zlib'd
+  xor-deltas against the parent with a full keyframe every 8 levels (a 2-step child is
+  57 KB instead of 2.6 MB), compressed and written on a background thread parent-first
+  with backpressure, so discovery never waits on zlib. The first live run wrote 6 GB
+  and ran at 55 decisions/s because it did none of this.
 - `MockFleet`: a CPU world with the same interface (two scenes, a moat with one bridge,
   a door, a star) so the whole loop is tested in minutes without the emulator.
 

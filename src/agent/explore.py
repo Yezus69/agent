@@ -74,7 +74,15 @@ class Explorer:
         self._log_f = open(self.out / "explore.jsonl", "a", encoding="utf-8")
 
     def run(self, seconds: float, *, focus: dict | None = None, rollout_len: int = 100,
-            thumbs: bool = True, max_thumbs_per_batch: int = 8) -> dict:
+            thumbs: bool = True, max_thumbs_per_batch: int = 3, dwell: int = 3,
+            max_new_per_env: int = 4) -> dict:
+        """``dwell``: a new cell is minted only after its key has held for this
+        many consecutive decisions - a place is somewhere you can stay, so
+        mid-jump and mid-transition states do not become cells.
+        ``max_new_per_env``: cells minted per env per rollout; the first ones
+        found are the closest to a known state, and the rest will be found
+        again from them. Keeps savestate traffic bounded."""
+        from agent.measure import cell_key
         fleet, arch = self.fleet, self.archive
         n = fleet.n
         t0 = time.time()
@@ -92,6 +100,9 @@ class Explorer:
             parents = [c.id for c in starts]
             last_new = [0] * n
             alive = [True] * n
+            held_key: list[tuple | None] = [None] * n
+            held_for = [0] * n
+            minted = [0] * n
             for i in range(n):
                 self.babble.reset(i)
             fresh: list[tuple[int, object]] = []
@@ -111,9 +122,16 @@ class Explorer:
                         continue
                     if not in_world(m) or m["paused"]:
                         continue
-                    if not arch.has(m):
+                    k = cell_key(m)
+                    if k == held_key[i]:
+                        held_for[i] += 1
+                    else:
+                        held_key[i], held_for[i] = k, 1
+                    new_scene = int(m["level"]) not in arch.levels_seen
+                    if held_for[i] >= dwell and (minted[i] < max_new_per_env or new_scene) and not arch.has(m):
                         c = arch.add(fleet.save(i), m, parent=parents[i], steps_from_parent=t - last_new[i])
                         if c is not None:
+                            minted[i] += 1
                             fresh.append((i, c))
                             parents[i] = c.id
                             last_new[i] = t
@@ -142,7 +160,8 @@ class Explorer:
                 last_log = now
                 rate = decisions / (now - t0)
                 self.log(f"explore: {len(arch.by_id)} cells (+{len(arch.by_id) - cells_before}), "
-                         f"{batches} batches, {rate:.0f} dec/s, levels {sorted(arch.levels_seen)}")
+                         f"{batches} batches, {rate:.0f} dec/s, {arch.bytes_written / 1e6:.0f} MB, "
+                         f"levels {sorted(arch.levels_seen)}")
         arch.save()
         elapsed = time.time() - t0
         rep = {
