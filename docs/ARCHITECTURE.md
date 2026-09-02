@@ -292,10 +292,11 @@ accelerator for the coach, never something the loop requires.
   steps are recorded with `valid=0`, so PPO's advantages, losses and bootstrapping
   skip them. The coach switches to this automatically when the platform has no
   `load`. Tested on the mock with a scripted approach: the body learns the room
-  entry while every episode is paid for from the restart. What C2 does not yet
-  cover: discovery on such a platform is forward-only from wherever the skill chain
-  delivers the agent, and opponents in live games need league play against the
-  agent's own checkpoints in private matches.
+  entry while every episode is paid for from the restart. Discovery works the same way: every batch restarts, the approach plays the skill
+  chain to the edge of the known world, and babble starts there; cells minted this way
+  are places (empty blobs), not starts, and the frontier moves only as new skills reach
+  farther. What C2 does not cover: opponents in live games, which need league play
+  against the agent's own checkpoints in private matches.
 
 **Honest compute.** SM64 gives 255 decisions/s across 8 native instances here; the
 sealed castle entry took about 1.4 M decisions (~1.5 h). A PC game running at 1× on
