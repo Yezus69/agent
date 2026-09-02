@@ -5,13 +5,20 @@ curriculum starts from the rung nearest the goal and walks back toward
 the hardest rung as the success rate clears ``promote_at``. Episodes end
 on program success (+bonus), program failure, or the horizon. PPO learns
 from every episode; the coach reads the curve and the clips.
+
+Acting and learning overlap: the fleet is stepped with an actor copy of
+the body while the previous rollout trains on a background thread; the
+actor is refreshed after every update (one rollout stale at most).
 """
 
 from __future__ import annotations
 
+import copy
 import json
+import threading
 import time
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -87,10 +94,16 @@ class Practice:
         self.ppo = ppo or PPO(body, cfg, device)
         N = fleet.n
         self.N = N
-        self.ro = Rollout(cfg.rollout_len, N, body.obs_hw, 3 * spec.frame_stack, body.gru_dim, device)
+        obs_ch = 3 * spec.frame_stack
+        self.rollouts = [Rollout(cfg.rollout_len, N, body.obs_hw, obs_ch, body.gru_dim, device) for _ in range(2)]
+        self.ro_idx = 0
         self.norm = ReturnNormalizer(N, cfg.gamma)
         self.envs = [_Env() for _ in range(N)]
+        self.actor = copy.deepcopy(body).eval()
         self.h = body.initial_state(N, device)
+        self._learner = ThreadPoolExecutor(max_workers=1)
+        self._pending: Future | None = None
+        self._weights_lock = threading.Lock()
         self.rng = np.random.default_rng(int(time.time()) % 100000)
         self.n_stages = len(spec.ladder)
         self.cur_stage = self.n_stages - 1 if spec.curriculum == "reverse" else 0
@@ -114,7 +127,7 @@ class Practice:
     def _pick_stage(self) -> int:
         s = self.spec.curriculum
         if s == "fixed" or self.n_stages == 1:
-            return 0 if s == "fixed" else 0
+            return 0
         if s == "uniform":
             return int(self.rng.integers(0, self.n_stages))
         u = self.rng.random()
@@ -187,6 +200,33 @@ class Practice:
         self.clips.append(str(p))
         self.clips = self.clips[-24:]
 
+    # -- learner hand-off ---------------------------------------------
+    def _sync_actor(self) -> None:
+        with self._weights_lock:
+            self.actor.load_state_dict(self.body.state_dict())
+
+    def _finish_pending(self, t_start: float, last_log: float) -> float:
+        """Collect the in-flight update (if any), refresh the actor, log."""
+        if self._pending is None:
+            return last_log
+        stats = self._pending.result()
+        self._pending = None
+        self._sync_actor()
+        point = self._log_point(stats, t_start)
+        if self.ppo.updates % 25 == 0:
+            self.save_checkpoint()
+        if time.time() - last_log > 20.0:
+            last_log = time.time()
+            self.log(f"practice[{self.spec.name}]: " + self._fmt(point))
+        return last_log
+
+    def _train(self, ro: Rollout, last_value: torch.Tensor) -> dict:
+        with self._weights_lock:
+            self.body.train()
+            stats = self.ppo.update(ro, last_value)
+            self.body.eval()
+        return stats
+
     # -- main loop -----------------------------------------------------
     def run(self, *, max_decisions: int | None = None, max_seconds: float | None = None,
             learn: bool = True, fixed_stage: int | None = None, max_episodes: int | None = None) -> dict:
@@ -195,11 +235,14 @@ class Practice:
         t_start = time.time()
         start_decisions, start_episodes, start_succ = self.decisions, self.episodes, self.successes
         budget = spec.budget_decisions if max_decisions is None else max_decisions
+        self._sync_actor()
         for i in range(N):
             self._reset_env(i, fixed_stage)
         frames = np.stack([e.prev_frame for e in self.envs])
-        self.body.eval()
+        ro = self.rollouts[self.ro_idx]
+        ro.reset(self.h)
         last_log = time.time()
+        skill = torch.full((N,), spec.skill_id, dtype=torch.long, device=self.device)
         while True:
             if self.decisions - start_decisions >= budget:
                 break
@@ -213,12 +256,11 @@ class Practice:
             obs_np = np.stack([self._obs(i, frames[i]) for i in range(N)])
             obs = torch.as_tensor(obs_np, device=self.device)
             prev_oh = torch.as_tensor(A.onehot(np.stack([e.prev_action for e in self.envs])), device=self.device)
-            skill = torch.full((N,), spec.skill_id, dtype=torch.long, device=self.device)
             first = torch.as_tensor([1.0 if e.first else 0.0 for e in self.envs], device=self.device)
             self.h = self.h * (1.0 - first)[None, :, None]
-            actions, logp, value, self.h = self.body.act(obs, prev_oh, skill, self.h)
+            actions, logp, value, self.h = self.actor.act(obs, prev_oh, skill, self.h)
             if learn:
-                self.ro.add(obs, prev_oh, skill, first, actions, logp, value)
+                ro.add(obs, prev_oh, skill, first, actions, logp, value)
             acts_np = actions.cpu().numpy()
             for e in self.envs:
                 e.first = False
@@ -265,7 +307,7 @@ class Practice:
                 if done:
                     self._end_episode(i, reason == "success", reason)
             if learn:
-                self.ro.set_outcome(self.norm(rewards, dones) if self.cfg.norm_returns else rewards, dones)
+                ro.set_outcome(self.norm(rewards, dones) if self.cfg.norm_returns else rewards, dones)
             # -- new frames / resets
             new_frames = res.frames.copy()
             for i in range(N):
@@ -276,25 +318,22 @@ class Practice:
                 else:
                     e.prev_frame = frames[i]
             frames = new_frames
-            # -- learn
-            if learn and self.ro.full:
+            # -- learn (asynchronously: hand the full rollout to the learner thread)
+            if learn and ro.full:
                 obs_np = np.stack([self._obs(i, frames[i]) for i in range(N)])
                 obs = torch.as_tensor(obs_np, device=self.device)
                 prev_oh = torch.as_tensor(A.onehot(np.stack([e.prev_action for e in self.envs])), device=self.device)
                 first = torch.as_tensor([1.0 if e.first else 0.0 for e in self.envs], device=self.device)
                 with torch.no_grad():
                     h_next = self.h * (1.0 - first)[None, :, None]
-                    _, _, last_value, _ = self.body.act(obs, prev_oh, skill, h_next)
-                self.body.train()
-                stats = self.ppo.update(self.ro, last_value)
-                self.body.eval()
-                self.ro.reset(self.h)
-                point = self._log_point(stats, t_start)
-                if self.ppo.updates % 25 == 0:
-                    self.save_checkpoint()
-                if time.time() - last_log > 20.0:
-                    last_log = time.time()
-                    self.log(f"practice[{spec.name}]: " + self._fmt(point))
+                    _, _, last_value, _ = self.actor.act(obs, prev_oh, skill, h_next)
+                last_log = self._finish_pending(t_start, last_log)
+                self._pending = self._learner.submit(self._train, ro, last_value.clone())
+                self.ro_idx ^= 1
+                ro = self.rollouts[self.ro_idx]
+                ro.reset(self.h)
+        if learn:
+            last_log = self._finish_pending(t_start, last_log)
         elapsed = time.time() - t_start
         if learn:
             self.save_checkpoint()
@@ -330,7 +369,9 @@ class Practice:
         }
 
     def save_checkpoint(self) -> None:
-        torch.save({"body": self.body.state_dict(), "spec": asdict(self.spec), "cur_stage": self.cur_stage,
+        with self._weights_lock:
+            state = {k: v.detach().cpu().clone() for k, v in self.body.state_dict().items()}
+        torch.save({"body": state, "spec": asdict(self.spec), "cur_stage": self.cur_stage,
                     "updates": self.ppo.updates, "decisions": self.decisions}, self.out / "body.pt")
 
     def evaluate(self, stage: int, episodes: int, max_seconds: float = 600.0) -> dict:
@@ -338,6 +379,13 @@ class Practice:
         return {"stage": stage, "episodes": rep["episodes"], "success_rate": rep["success_rate"], "clips": rep["clips"]}
 
     def close(self) -> None:
+        if self._pending is not None:
+            try:
+                self._pending.result()
+            except Exception:  # noqa: BLE001
+                pass
+            self._pending = None
+        self._learner.shutdown(wait=True)
         self._log_f.close()
         self._ep_f.close()
 

@@ -92,7 +92,10 @@ is a true agent: it improves itself without a paid session in the loop.
   embedding (32) and previous action one-hot (36) → GRU 512 → five categorical pad heads
   (stick 25, A, B, Z, C 5) and a value head. 10M parameters, ~2 ms per batched step.
 - Recurrent PPO: rollouts of 64 steps, GAE, clipped objective, entropy bonus, running
-  return normalization, minibatches of whole env sequences. Nothing exotic.
+  return normalization, minibatches of whole env sequences. Nothing exotic. Acting and
+  learning overlap: the fleet is stepped with an actor copy while the previous rollout
+  trains on a background thread; the actor is refreshed after each update (one rollout
+  stale at most), so PPO updates no longer block the emulators.
 - One body serves many skills through the skill embedding; a practice sets the skill id.
 
 ### 3.3 Practice — `practice.py`, `programs.py`
@@ -148,6 +151,7 @@ practice it to the root, play the chain, explore again from the new frontier.
 | blind discovery incl. archive writes, 8 instances (round 3) | ~1200 decisions/s |
 | sighted stepping, 8 or 12 instances, 160×90 | 360 decisions/s |
 | sighted stepping, 8 instances, 320×180 | 157 decisions/s |
+| sighted practice incl. PPO updates and resets, 8 instances | ~150 decisions/s (updates block stepping; overlap is backlog) |
 | savestate | 6.6 MB, save/load < 1 ms |
 | coach decision (Gemma-4-26B-A4B, one image) | ~2–5 s |
 | mock gym: discovery → full skill from root | 134 s, 45k decisions, 0.67 success |
