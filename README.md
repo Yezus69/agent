@@ -1,18 +1,10 @@
 # SM64RL
 
-> **Migration note:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) is the
-> authoritative AUTODIDACT v3 build specification. The `scripts/core` design
-> described below is the preserved legacy stack; do not extend its privileged
-> telemetry or hand-shaped reward paths into `autodidact`.
-
-SM64RL is a general learning-agent project for sparse-reward visual worlds,
-with Super Mario 64 as the first proving ground. The agent must learn from its
-own interaction with pixels, improve with experience, and transfer to other
-games without carrying SM64-specific exploration logic with it.
-
-The near-term mission is concrete: from a fresh boot, enter the castle, enter a
-painting, and collect the first Power Star. Game-specific knowledge belongs in
-the thin adapter and prompts; the learning system stays game-agnostic.
+> **Architecture v4 (2026-09-01):** the agent is now `src/agent/` — a coach
+> (local LLM/VLM with tools), a body (recurrent pixel policy, PPO), and a gym
+> (native SM64 fleet with savestates and a Go-Explore archive). Read
+> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). `src/autodidact/` (v3) and
+> `scripts/core/` (legacy) are retired in place; nothing new imports them.
 
 ## Architecture
 

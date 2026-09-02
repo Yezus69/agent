@@ -153,9 +153,53 @@ def cmd_practice(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_coach(args: argparse.Namespace) -> int:
+    from agent.archive import Archive
+    from agent.coach import Coach, MockLLM
+    from agent.llm import LLM
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if args.mock_llm:
+        llm = MockLLM(practice_minutes=args.mock_practice_minutes)
+    else:
+        llm = LLM(args.llm_url, log=_log, max_tokens=args.max_tokens)
+        if not llm.health():
+            print(f"coach model server at {args.llm_url} is not healthy. Launch llama-server on the second 4090, e.g.\n"
+                  "  CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 llama-server.exe -m <gemma.gguf> --mmproj <mmproj.gguf> "
+                  "--host 127.0.0.1 --port 8090 -np 2 -c 32768 -ngl 99 -fa on --jinja --image-max-tokens 1120",
+                  file=sys.stderr)
+            return 2
+    device = training_device()
+    _log(f"coach: training device {device}")
+    fleet = make_fleet(args, out)
+    try:
+        arch = Archive(out / "archive")
+        coach = Coach(llm, fleet, arch, out, device, log=_log)
+        coach.run(max_turns=args.max_turns, max_minutes=args.hours * 60.0)
+    finally:
+        fleet.close()
+    _log(f"coach: done after {coach.turn} turns; llm calls {getattr(llm, 'calls', '?')}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agent")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    c = sub.add_parser("coach", help="run the agent: the LLM coach drives explore/practice/play")
+    c.add_argument("--out", required=True)
+    c.add_argument("--envs", type=int, default=8)
+    c.add_argument("--hours", type=float, default=8.0)
+    c.add_argument("--max-turns", type=int, default=400)
+    c.add_argument("--llm-url", default="http://127.0.0.1:8090")
+    c.add_argument("--max-tokens", type=int, default=1500)
+    c.add_argument("--mock", action="store_true", help="mock gym instead of SM64")
+    c.add_argument("--mock-llm", action="store_true", help="scripted coach instead of the model")
+    c.add_argument("--mock-practice-minutes", type=float, default=2.0)
+    c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--show-window", action="store_true")
+    c.set_defaults(fn=cmd_coach)
 
     b = sub.add_parser("bench", help="boot a fleet and measure throughput")
     b.add_argument("--envs", type=int, default=8)
