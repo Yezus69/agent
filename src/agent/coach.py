@@ -62,6 +62,16 @@ How learning works here:
 4. evaluate: measure a skill from a given rung without learning. Stage 0 is the full skill.
 5. play: chain skills from the root to see how far the body gets on its own.
 
+Default policy (deviate only with a reason you write down):
+- A newly discovered scene is the most valuable thing in the archive. When a scene has a first cell and no skill
+  targets it yet, define_practice the way INTO it (goal = its first cell) and run it, and explore INSIDE it
+  (focus levels={that scene: 5}) - long before re-exploring a scene that already has thousands of cells.
+- Give a practice real time: run_practice 20-40 minutes per check-in, then read stage_rates. Promote your attention
+  only when the full skill (stage 0) is learned or the curve is flat across two check-ins.
+- After a skill reaches stage 0, evaluate it, play it from the root, write the result in the notebook, and move on
+  to the next scene or objective (stars, high places, doors).
+- Keep exploring while skills train only if there is nothing to practice.
+
 Reply format: first a few sentences of reasoning (what you see, what you conclude, why this action), then EXACTLY ONE
 tool call as a fenced json block:
 ```json
@@ -256,7 +266,7 @@ class Coach:
             lines.append(f"  {c.id}: {summarize(c.measure)} (+{c.steps_from_parent} steps)")
         return "\n".join(lines[:60]), []
 
-    def t_explore(self, minutes: float, focus: dict | None = None) -> tuple[str, list]:
+    def t_explore(self, minutes: float = 5.0, focus: dict | None = None) -> tuple[str, list]:
         minutes = max(0.5, min(float(minutes), 60.0))
         rep = self.explorer.run(minutes * 60.0, focus=focus)
         lines = [f"explored {rep['elapsed_s']}s: {rep['decisions']} decisions ({rep['decisions_per_s']}/s), "
@@ -458,8 +468,9 @@ class Coach:
         nb = self.notebook.read()
         skills = "\n".join(f"- {n}: status {s.get('status')}, stage {s.get('cur_stage')}, rates {s.get('stage_rates')}"
                            for n, s in self.skills.items()) or "(none yet)"
-        header = (f"Turn {self.turn}. Elapsed {(time.time() - self.t0) / 60:.0f} min. Archive: {len(self.archive.by_id)} cells, "
-                  f"scenes {[level_name(l) for l in sorted(self.archive.levels_seen)]}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n")
+        header = (f"Turn {self.turn}. Elapsed {(time.time() - self.t0) / 60:.0f} min. Archive: {self.archive.active} places, "
+                  f"scenes {[level_name(l) for l in sorted(self.archive.levels_seen)]}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n"
+                  f"\nSUGGESTED NEXT (mechanical, from the default policy): {self._advice()}\n")
         images: list = []
         recent = self.transcript[-self.max_transcript:]
         for k, tr in enumerate(recent):
@@ -474,6 +485,27 @@ class Coach:
         else:
             msgs[-1]["content"] = header + "\n" + msgs[-1]["content"] + "\n\nWhat next? Reason briefly, then one tool call."
         return msgs, images
+
+    def _advice(self) -> str:
+        """A one-line mechanical suggestion derived from the archive and skill
+        library. Not route knowledge: it only reads what the run has found."""
+        targeted = {s.get("goal_cell") for s in self.skills.values()}
+        firsts = sorted(self.archive.firsts(), key=lambda c: c.id)
+        root_level = firsts[0].level if firsts else None
+        for c in firsts:
+            if c.level == root_level:
+                continue
+            if c.id not in targeted:
+                return (f"scene {level_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
+                        f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus levels={{{c.level}: 5}}.")
+        training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
+        if training:
+            n, s = training[0]
+            return f"skill '{n}' is at stage {s.get('cur_stage')} with rates {s.get('stage_rates')}: run_practice it for 20-40 minutes."
+        complete = [n for n, s in self.skills.items() if s.get("status") == "complete"]
+        if complete:
+            return f"skills complete: {complete}. evaluate/play them, then explore the newest scene for the next objective."
+        return "no scene beyond the root yet: survey, then explore near cells that show a way onward."
 
     def step(self) -> dict:
         self.turn += 1
