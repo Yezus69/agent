@@ -303,7 +303,11 @@ class Coach:
         except ProgramError as e:
             return (f"program rejected: {e}\nMeasures have keys x, y, z (no 'pos'). Reference program:\n"
                     f"```python\n{TEMPLATE_PROGRESS.strip()}\n```"), []
-        ladder = ladder_from_chain([c.id for c in chain], max(1, min(int(rungs), 24)))
+        # never coarser than one rung per 8 chain cells: a too-coarse ladder
+        # makes even the nearest rung hard and the curriculum never starts
+        floor = int(np.ceil(max(1, len(chain) - 1) / 8.0))
+        rungs = max(int(rungs), floor)
+        ladder = ladder_from_chain([c.id for c in chain], max(1, min(rungs, 24)))
         if not ladder:
             return "goal cell has no chain to build a ladder from", []
         skill_id = self.skills.get(name, {}).get("skill_id") or (1 + len(self.skills))
