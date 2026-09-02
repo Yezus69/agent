@@ -70,7 +70,8 @@ def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
 
 
 def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.0,
-                      max_gap_steps: int = 80, max_rungs: int = 32, schema=None, archive=None) -> list[int]:
+                      max_gap_steps: int = 80, max_rungs: int = 32, schema=None, archive=None,
+                      final_radius: float = 700.0) -> list:
     """Rungs from root->goal spaced so that consecutive rungs are never more
     than ``max_gap_units`` apart along the chain, nor more than
     ``max_gap_steps`` babble decisions apart, and a rung sits at every
@@ -124,6 +125,18 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
         # (before a dialog, another state of a boss); the goal's own chain cells are the trustworthy starts,
         # so thinning removes filled rungs first and chain rungs only if it must
         rungs = _thin_by_smallest_gap(rungs, cells[-1], max_rungs, archive, schema, protected=chain_ids)
+    if schema is not None and schema.place_fields and len(rungs) >= 1:
+        # the easiest rung is a SET of the goal's own chain cells near the goal: varied positions and moments
+        # around the objective (in front of a boss, behind it, mid-turn), so that whatever made the babble succeed
+        # is among the starts. The practice samples one per episode.
+        goal = cells[-1]
+        near = [c.id for c in cells[:-1] if schema.has_place(c.measure)
+                and schema.dist(c.measure, goal.measure) <= final_radius and not _past_objective(c, goal, schema)]
+        last = rungs[-1] if isinstance(rungs[-1], int) else None
+        if len(near) >= 2:
+            if last in near:
+                rungs = rungs[:-1]
+            rungs = [r for r in rungs if r not in near] + [sorted(set(near))]
     return rungs
 
 

@@ -294,3 +294,27 @@ def test_exploration_boost_raises_uniform_mixture_until_first_success(tmp_path):
     pr.stage_successes[pr.cur_stage] = 1
     assert pr._exploration_boost() == 0.01 and pr.actor.unimix == 0.01
     pr.close()
+
+
+def test_easiest_rung_is_a_set_of_chain_cells_near_the_goal(tmp_path):
+    """Several chain cells within the final radius become one sampled rung, so
+    starts vary around the objective (the practice samples one per episode)."""
+    from agent.archive import Archive
+    from agent.mock_env import MockFleet
+    from agent.practice import ladder_from_cells
+
+    fleet = MockFleet(1, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    prev = root
+    xs = [600.0, 1200.0, 1800.0, 2400.0, 2800.0, 3100.0, 3400.0, 3700.0]     # distinct 300-unit bins
+    cells = []
+    for x in xs:
+        c = arch.add(fleet.save(0), dict(fleet.boot_measure, x=x, z=50.0 * len(cells)), parent=prev.id, steps_from_parent=30)
+        assert c is not None
+        cells.append(c); prev = c
+    goal = cells[-1]
+    ladder = ladder_from_cells(arch.chain(goal), min_rungs=3, schema=fleet.spec.measure, archive=arch)
+    assert isinstance(ladder[-1], list) and len(ladder[-1]) >= 2
+    assert all(arch.by_id[i].measure["x"] >= 3000.0 for i in ladder[-1])
+    assert all(isinstance(r, int) for r in ladder[:-1]) and goal.id not in ladder[-1]
