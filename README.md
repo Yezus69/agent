@@ -175,6 +175,11 @@ Go-Explore savestate archive). Measured on this box:
   chain from the game's restart, and PPO masks those steps out (`approach.py`).
 - **two body encoders**, from-scratch CNN or a frozen pretrained transformer with
   cached features; which learns faster on SM64 is measured, not assumed.
+- **first objective, unprompted (2026-09-02 12:16).** Told only that a rising progress
+  counter is the point, the coach explored Bob-omb Battlefield inside a height band,
+  raised the highest known point from y 2,030 to 4,978 in 15 minutes, and the archive
+  minted cells where the agent holds King Bob-omb at the summit. The coach then defined
+  and composed a skill to reach that state on its own; practising it is where the run is.
 
 Next bar: painting entry into Bob-omb Battlefield (the coach has already defined
 the practice),
