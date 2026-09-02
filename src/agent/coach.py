@@ -139,9 +139,14 @@ class Coach:
         self.finished = False
         self._tf = open(self.out / "coach" / "transcript.jsonl", "a", encoding="utf-8")
         ck = self.out / "coach" / "body.pt"
+        if not ck.exists() and (self.out / "practice").exists():
+            # a body trained by the standalone practice command is worth keeping
+            cands = sorted((self.out / "practice").glob("*/body.pt"), key=lambda p: p.stat().st_mtime)
+            if cands:
+                ck = cands[-1]
         if ck.exists():
             self.body.load_state_dict(torch.load(ck, map_location=device)["body"])
-            log("coach: resumed body")
+            log(f"coach: resumed body from {ck}")
 
     # -- tools ---------------------------------------------------------
     def t_look(self, n: int = 4) -> tuple[str, list]:

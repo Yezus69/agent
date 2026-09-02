@@ -145,6 +145,7 @@ practice it to the root, play the chain, explore again from the new frontier.
 |---|---|
 | boot 8 instances from power-on to playable | 3.3 s |
 | blind stepping, 8 instances | 2970 decisions/s |
+| blind discovery incl. archive writes, 8 instances (round 3) | ~1200 decisions/s |
 | sighted stepping, 8 or 12 instances, 160×90 | 360 decisions/s |
 | sighted stepping, 8 instances, 320×180 | 157 decisions/s |
 | savestate | 6.6 MB, save/load < 1 ms |
