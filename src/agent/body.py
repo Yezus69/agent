@@ -15,6 +15,15 @@ import torch.nn.functional as F
 from agent.actions import HEAD_SIZES, N_HEADS, ONEHOT_DIM
 
 MAX_SKILLS = 256
+UNIMIX = 0.01   # 1% uniform mixture on every head: a hard floor against entropy collapse
+
+
+def _mixed_log_probs(logits: torch.Tensor) -> torch.Tensor:
+    """log of (1-UNIMIX) * softmax(logits) + UNIMIX / K. Used for sampling,
+    log-probs, and entropy alike so the policy gradient is consistent."""
+    k = logits.shape[-1]
+    probs = F.softmax(logits, -1) * (1.0 - UNIMIX) + UNIMIX / k
+    return torch.log(probs)
 
 
 class _ResBlock(nn.Module):
@@ -93,13 +102,13 @@ class Body(nn.Module):
         out = out[0]
         acts, logps = [], []
         for head in self.heads:
-            logits = head(out)
+            lsm = _mixed_log_probs(head(out))
             if deterministic:
-                a = logits.argmax(-1)
+                a = lsm.argmax(-1)
             else:
-                u = torch.rand_like(logits).clamp_(1e-10, 1.0)
-                a = (logits - torch.log(-torch.log(u))).argmax(-1)
-            logp = F.log_softmax(logits, -1).gather(-1, a[..., None])[..., 0]
+                u = torch.rand_like(lsm).clamp_(1e-10, 1.0)
+                a = (lsm - torch.log(-torch.log(u))).argmax(-1)
+            logp = lsm.gather(-1, a[..., None])[..., 0]
             acts.append(a)
             logps.append(logp)
         v = self.value(out)[..., 0]
@@ -124,8 +133,7 @@ class Body(nn.Module):
         logp = torch.zeros(T, B, device=out.device)
         ent = torch.zeros(T, B, device=out.device)
         for i, head in enumerate(self.heads):
-            logits = head(out)
-            lsm = F.log_softmax(logits, -1)
+            lsm = _mixed_log_probs(head(out))
             logp = logp + lsm.gather(-1, actions[..., i:i + 1])[..., 0]
             ent = ent - (lsm.exp() * lsm).sum(-1)
         v = self.value(out)[..., 0]

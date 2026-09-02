@@ -33,6 +33,14 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     rollout_len: int = 128
     norm_returns: bool = True
+    # entropy controller: the coefficient rises when policy entropy falls
+    # below the band and decays when it rises above it (max entropy of the
+    # five heads is ~6.9). A collapsed policy cannot explore; a uniform one
+    # cannot act. Live: 0.01 sat at ~6.0 forever, 0.004 collapsed to 0.12.
+    ent_target_low: float = 2.5
+    ent_target_high: float = 4.5
+    ent_coef_min: float = 0.001
+    ent_coef_max: float = 0.05
 
 
 class Rollout:
@@ -111,6 +119,7 @@ class PPO:
         self.device = device
         self.opt = torch.optim.Adam(body.parameters(), lr=cfg.lr, eps=1e-5)
         self.updates = 0
+        self.ent_coef = float(cfg.ent_coef)
 
     @torch.no_grad()
     def _gae(self, ro: Rollout, last_value: torch.Tensor):
@@ -145,7 +154,7 @@ class PPO:
                 ratio = torch.exp(logp - ro.logp[:, idx])
                 pg = -torch.min(ratio * a, torch.clamp(ratio, 1 - cfg.clip, 1 + cfg.clip) * a).mean()
                 vf = 0.5 * F.mse_loss(v, ret[:, idx])
-                loss = pg + cfg.vf_coef * vf - cfg.ent_coef * ent.mean()
+                loss = pg + cfg.vf_coef * vf - self.ent_coef * ent.mean()
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.body.parameters(), cfg.max_grad_norm)
@@ -158,7 +167,14 @@ class PPO:
                     stats["clipfrac"] += ((ratio - 1).abs() > cfg.clip).float().mean().item()
                 n_mb += 1
         self.updates += 1
-        return {k: v / max(1, n_mb) for k, v in stats.items()} | {"updates": self.updates}
+        out = {k: v / max(1, n_mb) for k, v in stats.items()}
+        # entropy controller: multiplicative steps, bounded
+        if out["ent"] < cfg.ent_target_low:
+            self.ent_coef = min(cfg.ent_coef_max, self.ent_coef * 1.1)
+        elif out["ent"] > cfg.ent_target_high:
+            self.ent_coef = max(cfg.ent_coef_min, self.ent_coef * 0.95)
+        out["ent_coef"] = self.ent_coef
+        return out | {"updates": self.updates}
 
 
 __all__ = ["PPO", "PPOConfig", "Rollout", "ReturnNormalizer"]

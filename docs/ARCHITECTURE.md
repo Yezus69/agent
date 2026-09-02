@@ -96,7 +96,10 @@ is a true agent: it improves itself without a paid session in the loop.
   return normalization, two minibatches of whole env sequences, lr 1.5e-4. Nothing exotic.
   The step size was tuned from live evidence: 512-sample rollouts in 128-sample
   minibatches at 2.5e-4 gave clip fractions of 0.44 and rung rates that slid while
-  "training" (policy churn); healthy is 0.1–0.2 with entropy trending down. Acting and
+  "training" (policy churn); healthy is 0.1–0.2 with entropy trending down. Entropy is
+  kept in a band [2.5, 4.5] by a controller on the coefficient (a fixed 0.01 sat at ~6.0
+  forever; a fixed 0.004 collapsed to 0.12 and the body could no longer explore), and
+  every head mixes in 1% uniform probability as a hard floor against collapse. Acting and
   learning overlap: the fleet is stepped with an actor copy while the previous rollout
   trains on a background thread; the actor is refreshed after each update (one rollout
   stale at most), so PPO updates no longer block the emulators.
