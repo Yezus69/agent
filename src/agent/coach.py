@@ -240,8 +240,12 @@ class Coach:
             new[0] = old[0]                   # keep the handover rung of a composed skill
         sk["ladder"] = new
         sk["ladder_rule"] = self.LADDER_RULE
+        sk["ladder_changed_at"] = time.time()
         sk["cur_stage"] = len(new) - 1 if sk.get("cur_stage") is not None else None
         sk["stage_rates"] = None
+        if sk.get("status") == "stalled":
+            sk["status"] = "training"          # a new ladder is a new attempt; the stall rule may park it again later
+            sk.pop("stalled", None)
         self.log(f"coach: rebuilt ladder for '{name}': {len(new)} rungs (was {len(old)}); "
                  f"curriculum restarts at the easiest rung {sk.get('cur_stage')}")
         self._save_skills()
@@ -516,6 +520,7 @@ class Coach:
                 ck.rename(ck.with_suffix(".pt.replaced"))
             self.fresh_bodies.add(name)     # the next body for this skill starts from scratch, not from the latest body
         self.skills[name] = {"skill_id": spec.skill_id, "goal_cell": goal.id, "ladder": ladder, "status": "defined",
+                             "ladder_changed_at": time.time(),
                              "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time(),
                              "program_is_template": program is None, "ladder_rule": self.LADDER_RULE,
                              "start_cell": int(start_cell) if start_cell is not None else None,
@@ -879,7 +884,7 @@ class Coach:
         s = self.skills.get(name)
         if not s or s.get("status") not in ("training", "stalled"):
             return ""
-        mins, stage, best = stalled_minutes(self.out / "practice" / name)
+        mins, stage, best = stalled_minutes(self.out / "practice" / name, since=s.get("ladder_changed_at"))
         if mins >= self.STALL_MINUTES:
             s["status"] = "stalled"
             s["stalled"] = {"stage": stage, "minutes": round(mins), "best_rate": best}

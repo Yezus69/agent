@@ -111,6 +111,7 @@ def test_flat_rung_parks_the_skill(tmp_path):
                                     "stage_rates": rates, "ent": 3.0, "kl": 0.01}) + "\n")
     mins, stage, best = stalled_minutes(pdir)
     assert stage == 3 and 39 <= mins <= 41 and best == 0.0, (mins, stage, best)
+    assert stalled_minutes(pdir, since=1e12)[0] == 0.0          # points before a ladder change do not count
     (tmp_path / "coach").mkdir()
     (tmp_path / "coach" / "skills.json").write_text(json.dumps({"flat": {"goal_cell": 1, "status": "training", "cur_stage": 3}}))
     fleet = MockFleet(2, seed=0)

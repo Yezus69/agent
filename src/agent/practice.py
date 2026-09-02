@@ -224,7 +224,7 @@ class _Env:
 
 
 
-def stalled_minutes(practice_dir: str | Path, *, max_rate: float = 0.2) -> tuple[float, int | None, float]:
+def stalled_minutes(practice_dir: str | Path, *, max_rate: float = 0.2, since: float | None = None) -> tuple[float, int | None, float]:
     """How long a practice has sat on its current rung without learning it,
     from its persisted curve (practice.jsonl, appended across runs; ``t`` is
     per run). Returns (minutes at the current rung with that rung's success
@@ -240,6 +240,8 @@ def stalled_minutes(practice_dir: str | Path, *, max_rate: float = 0.2) -> tuple
             pts.append(json.loads(line))
         except Exception:  # noqa: BLE001
             continue
+    if since is not None:
+        pts = [q for q in pts if float(q.get("wall", 0.0) or 0.0) >= float(since)]   # a rebuilt ladder starts a new count
     if not pts:
         return 0.0, None, 0.0
     stage = pts[-1].get("cur_stage")
@@ -776,7 +778,7 @@ class Practice:
         return {s: (round(float(np.mean(h)), 2) if len(h) else None) for s, h in self.stage_hist.items()}
 
     def _log_point(self, stats: dict, t_start: float) -> dict:
-        point = {"t": round(time.time() - t_start, 1), "decisions": self.decisions, "updates": self.ppo.updates,
+        point = {"t": round(time.time() - t_start, 1), "wall": round(time.time(), 1), "decisions": self.decisions, "updates": self.ppo.updates,
                  "episodes": self.episodes, "cur_stage": self.cur_stage, "stage_rates": self._stage_rates(),
                  "ent": round(stats["ent"], 3), "kl": round(stats["kl"], 4), "vf": round(stats["vf"], 3),
                  "pg": round(stats["pg"], 4), "clipfrac": round(stats["clipfrac"], 3),
