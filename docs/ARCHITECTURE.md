@@ -167,7 +167,7 @@ practice it to the root, play the chain, explore again from the new frontier.
 | blind discovery incl. archive writes, 8 instances (round 3) | ~1200 decisions/s |
 | sighted stepping, 8 or 12 instances, 160×90 | 360 decisions/s |
 | sighted stepping, 8 instances, 320×180 | 157 decisions/s |
-| sighted practice incl. PPO updates and resets, 8 instances | ~150 decisions/s (updates block stepping; overlap is backlog) |
+| sighted practice incl. PPO updates and resets, 8 instances | 148 decisions/s with a blocking learner; 193 with the asynchronous learner (30-min live block); sampling fixes since |
 | savestate | 6.6 MB, save/load < 1 ms |
 | coach decision (Gemma-4-26B-A4B, one image) | ~2–5 s |
 | mock gym: discovery → full skill from root | 47 s, 16k decisions, 0.75 success (was 134 s / 45k before the async learner and template fixes) |
