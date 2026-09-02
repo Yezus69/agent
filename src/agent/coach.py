@@ -211,17 +211,19 @@ class Coach:
         """Re-space a stored skill's ladder with the current rule and keep
         the curriculum at an equivalent (never harder) rung."""
         goal = self.archive.by_id.get(sk.get("goal_cell"))
-        if goal is None or not sk.get("ladder") or sk.get("start_skill") is not None:
-            return      # composed ladders (handover rung) are not re-spaced
+        if goal is None or not sk.get("ladder"):
+            return
         if sk.get("status") in ("complete", "retired"):
             return      # a learned skill keeps the ladder it was learned on
         if int(sk.get("ladder_rule", 0) or 0) >= self.LADDER_RULE:
             return      # already built by the current rule: the archive growing must not restart a curriculum
         chain = self.archive.chain(goal)
-        if sk.get("start_cell") is not None:
-            ids = [c.id for c in chain]
-            if int(sk["start_cell"]) in ids:
-                chain = chain[ids.index(int(sk["start_cell"])):]
+        ids = [c.id for c in chain]
+        start_cell = sk.get("start_cell")
+        if start_cell is None and sk.get("start_skill") in self.skills:
+            start_cell = self.skills[sk["start_skill"]].get("goal_cell")      # a composed leg starts where that skill ends
+        if start_cell is not None and int(start_cell) in ids:
+            chain = chain[ids.index(int(start_cell)):]
         old = list(sk["ladder"])
         # rebuild with the rung count the coach asked for, not the count the
         # rule produced, or every relaunch would re-space (and restart) the ladder
@@ -234,6 +236,8 @@ class Coach:
         # body already masters clear in one window (16 episodes) each, so
         # this costs minutes, while resuming mid-ladder would leave the new
         # easier rungs unpractised behind the current one.
+        if sk.get("start_skill") is not None and isinstance(old[0], list):
+            new[0] = old[0]                   # keep the handover rung of a composed skill
         sk["ladder"] = new
         sk["ladder_rule"] = self.LADDER_RULE
         sk["cur_stage"] = len(new) - 1 if sk.get("cur_stage") is not None else None
@@ -864,7 +868,7 @@ class Coach:
         self.finished = True
         return f"session finished: {reason}", []
 
-    LADDER_RULE = 2           # 1: spaced by distance; 2: gaps filled from the archive. Bump to re-space old ladders once.
+    LADDER_RULE = 3           # 1: distance-spaced; 2: archive-filled gaps; 3: dense final approach, last rung kept. Bump to re-space once.
     STALL_MINUTES = 30.0
 
     def _check_stall(self, name: str) -> str:

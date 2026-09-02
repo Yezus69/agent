@@ -78,6 +78,8 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
     units from the next one. At least ``min_rungs`` (evenly by path
     distance), at most ``max_rungs``. The goal itself is excluded."""
     body = list(cells[:-1]) if len(cells) > 1 else list(cells)
+    if schema is not None and len(cells) > 1:
+        body = [c for k, c in enumerate(body) if k == 0 or not _past_objective(c, cells[-1], schema)]
     if schema is not None and not schema.place_fields and len(cells) > 1:
         # place is a label: a rung that already carries the goal's label is the goal (instant success), skip it
         goal_code = cells[-1].measure.get(schema.place_code_field)
@@ -137,14 +139,29 @@ def _thin_by_smallest_gap(rungs: list[int], goal, max_rungs: int, archive, schem
     idx = list(range(len(rungs)))          # candidates; the goal (last point) is fixed and never a rung
     while len(idx) > max_rungs:
         best, best_cost = None, None
-        for k in range(1, len(idx)):       # never drop rung 0 (the hardest start)
+        for k in range(1, len(idx) - 1):   # never drop rung 0 (the hardest start) nor the last rung (nearest the goal)
             prev_p = pts[idx[k - 1]]
-            next_p = pts[idx[k + 1]] if k + 1 < len(idx) else pts[-1]
+            next_p = pts[idx[k + 1]]
             cost = float(np.linalg.norm(next_p - prev_p))   # the gap created by dropping idx[k]
-            if best_cost is None or cost < best_cost:
-                best, best_cost = k, cost
+            if best_cost is None or cost <= best_cost:      # ties: drop the later of two equal candidates? no - the earlier
+                if best_cost is None or cost < best_cost:
+                    best, best_cost = k, cost
+        if best is None:
+            break
         idx.pop(best)
     return [rungs[i] for i in idx]
+
+
+def _past_objective(cell, goal, schema) -> bool:
+    """True when the cell already satisfies every progress counter the goal raised
+    above the root's zero (e.g. it is holding the boss the goal is about):
+    starting there is not practice."""
+    if schema is None or not schema.progress_fields:
+        return False
+    raised = [f for f in schema.progress_fields if float(goal.measure.get(f, 0) or 0) > 0]
+    if not raised:
+        return False
+    return all(float(cell.measure.get(f, 0) or 0) >= float(goal.measure.get(f, 0) or 0) for f in raised)
 
 
 def _fill_gaps_from_archive(rungs: list[int], goal, archive, schema, max_gap_units: float,
@@ -163,16 +180,18 @@ def _fill_gaps_from_archive(rungs: list[int], goal, archive, schema, max_gap_uni
         pb = np.array(schema.pos(b.measure), dtype=float)
         seg = pb - pa
         length = float(np.linalg.norm(seg))
-        if length <= max_gap_units:
+        final = b is goal
+        if length <= (2 * 150.0 if final else max_gap_units):
             continue
         u = seg / length
+        sp = 150.0 if final else spacing          # the last approach gets dense rungs: the easiest starts matter most
         cands = []
         for c in archive.cells_in_level(a.level):
-            if c.id in (a.id, b.id) or not schema.has_place(c.measure):
+            if c.id in (a.id, b.id) or not schema.has_place(c.measure) or _past_objective(c, goal, schema):
                 continue
             pc = np.array(schema.pos(c.measure), dtype=float) - pa
             t = float(pc @ u)
-            if t <= spacing * 0.5 or t >= length - spacing * 0.5:
+            if t <= sp * 0.5 or t >= length - sp * 0.5:
                 continue
             off = float(np.linalg.norm(pc - t * u))
             if off <= corridor:
@@ -180,7 +199,7 @@ def _fill_gaps_from_archive(rungs: list[int], goal, archive, schema, max_gap_uni
         cands.sort()
         last_t = 0.0
         for t, off, cid in cands:
-            if t - last_t >= spacing:
+            if t - last_t >= sp:
                 out.append(cid)
                 last_t = t
     return out
