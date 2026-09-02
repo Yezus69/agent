@@ -571,9 +571,11 @@ class Coach:
             goal = self.archive.by_id.get(s.get("goal_cell"))
             if goal is not None and s.get("start_cell") is None:
                 chain = self.archive.chain(goal)
-                done_goals = {self.archive.by_id.get(t.get("goal_cell")) for t in self.skills.values()
-                              if t.get("status") == "complete"}
-                done_levels = {g.level for g in done_goals if g is not None}
+                done_levels = set()
+                for t in self.skills.values():
+                    g = self.archive.by_id.get(t.get("goal_cell")) if t.get("status") == "complete" else None
+                    if g is not None:
+                        done_levels.add(g.level)
                 for k, c in enumerate(chain):
                     if c.level in done_levels and k > 0 and chain[k - 1].level != c.level:
                         hint = (f" A complete skill already reaches scene {level_name(c.level)}; consider "
