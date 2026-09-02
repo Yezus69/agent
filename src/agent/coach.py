@@ -814,7 +814,12 @@ class Coach:
             return f"skill '{n}' is at stage {s.get('cur_stage')} with rates {s.get('stage_rates')}: run_practice it for 20-40 minutes.{hint}"
         complete = [n for n, s in self.skills.items() if s.get("status") == "complete"]
         if complete:
-            return f"skills complete: {complete}. evaluate/play them, then explore the newest scene for the next objective."
+            newest = max((c for c in firsts if c.level != root_level), key=lambda c: c.id, default=None)
+            where = (f"explore(focus={{'levels': {{{newest.level}: 5}}, 'prefer': 'high'}}) and then 'frontier' in scene "
+                     f"{self.schema.scene_name(newest.level)}, survey it, and explore near_cell what shows a way up or onward"
+                     if newest is not None else "explore the newest scene")
+            return (f"skills complete: {complete}; no objective (a progress counter going up) has been reached yet: "
+                    f"{where}. The first cell where a counter rises becomes the next practice goal.")
         return "no scene beyond the root yet: survey, then explore near cells that show a way onward."
 
     def step(self) -> dict:
