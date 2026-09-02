@@ -183,9 +183,54 @@ def cmd_coach(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_status(args: argparse.Namespace) -> int:
+    """Owner's window into a run: archive, skills, last coach turns, practice curves."""
+    from agent.archive import Archive
+
+    out = Path(args.out)
+    if (out / "archive" / "index.json").exists():
+        arch = Archive(out / "archive")
+        s = arch.summary()
+        print(f"ARCHIVE: {s['cells']} places ({s['stored']} stored)")
+        for lv, d in sorted(s["levels"].items()):
+            print(f"  scene {lv:>2} {d['name']:<22} {d['cells']:>5} cells  y[{d['y_min']:.0f},{d['y_max']:.0f}]  depth<= {d['max_depth']}  first cell {d['first_cell']}")
+        for e in s["events"][-5:]:
+            print(f"  event: {e.get('event')} {e.get('name', '')} cell {e.get('cell')}")
+    sk = out / "coach" / "skills.json"
+    if sk.exists():
+        print("SKILLS:")
+        for name, d in json.loads(sk.read_text()).items():
+            print(f"  {name}: {d.get('status')} stage {d.get('cur_stage')} rates {d.get('stage_rates')} goal cell {d.get('goal_cell')}")
+    tr = out / "coach" / "transcript.jsonl"
+    if tr.exists():
+        lines = tr.read_text(encoding="utf-8").splitlines()
+        print(f"COACH: {len(lines)} turns; last {min(args.turns, len(lines))}:")
+        for l in lines[-args.turns:]:
+            e = json.loads(l)
+            reasoning = e["reply"].split("```")[0].strip().replace("\n", " ")[:300]
+            print(f"  [{e['turn']}] {e['call'].get('tool')} {json.dumps(e['call'].get('args', {}))[:120]}")
+            print(f"       why: {reasoning}")
+            print(f"       -> {e['result'].splitlines()[0][:160] if e['result'] else ''}")
+    for pj in sorted((out / "practice").glob("*/practice.jsonl")) if (out / "practice").exists() else []:
+        rows = [json.loads(l) for l in pj.read_text().splitlines()[-1:]]
+        if rows:
+            r = rows[0]
+            print(f"PRACTICE {pj.parent.name}: {r['decisions']} dec, {r['episodes']} eps, stage {r['cur_stage']}, rates {r['stage_rates']}, ent {r['ent']}")
+    nb = out / "coach" / "notebook.md"
+    if nb.exists() and args.notebook:
+        print("NOTEBOOK:\n" + nb.read_text(encoding="utf-8"))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agent")
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("status", help="print a run's archive, skills, and recent coach turns")
+    s.add_argument("--out", required=True)
+    s.add_argument("--turns", type=int, default=6)
+    s.add_argument("--notebook", action="store_true")
+    s.set_defaults(fn=cmd_status)
 
     c = sub.add_parser("coach", help="run the agent: the LLM coach drives explore/practice/play")
     c.add_argument("--out", required=True)
