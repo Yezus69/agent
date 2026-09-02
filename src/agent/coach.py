@@ -469,7 +469,17 @@ class Coach:
                 break
             strips.append([frames[0]])
         from PIL import Image
-        sheet = np.concatenate([np.concatenate(s[:8], axis=1) for s in strips if s], axis=0) if strips else None
+        sheet = None
+        rows = []
+        for s in strips:
+            if not s:
+                continue
+            tiles = list(s[:8])
+            while len(tiles) < 8:             # pad short strips so every row has equal width
+                tiles.append(np.zeros_like(tiles[0]))
+            rows.append(np.concatenate(tiles, axis=1))
+        if rows:
+            sheet = np.concatenate(rows, axis=0)
         images = []
         if sheet is not None:
             p = self.out / "coach" / f"play_{int(time.time()) % 100000}.png"
