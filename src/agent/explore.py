@@ -66,8 +66,9 @@ class Babble:
 
 
 class Explorer:
-    def __init__(self, fleet, archive: Archive, out_dir: str | Path, *, log=print, seed: int = 0) -> None:
+    def __init__(self, fleet, archive: Archive, out_dir: str | Path, *, log=print, seed: int = 0, approach=None) -> None:
         self.fleet = fleet
+        self.approach = approach     # no restore: learned skills play us to the frontier before babbling
         self.archive = archive
         self.schema = archive.schema
         self.out = Path(out_dir)
@@ -91,6 +92,52 @@ class Explorer:
         res = fleet.step(acts)
         return res.measures, list(res.restarted)
 
+    def _approach_starts(self, n: int, max_steps: int = 3000):
+        """No restore: restart every instance and let the approach (the learned
+        skill chain) play each to where the leg of known world ends; babble
+        starts there. Returns (parent cells, start measures)."""
+        fleet, arch, schema = self.fleet, self.archive, self.schema
+        ap = self.approach
+        for i in range(n):
+            ap.begin(i)
+        frames = np.stack([fleet.current(i)[0] for i in range(n)])
+        measures = [fleet.current(i)[1] for i in range(n)]
+        prev = frames.copy()
+        arrived = [False] * n
+        neutral = schema_neutral = fleet.spec.actions.neutral()
+        for _ in range(max_steps):
+            if all(arrived):
+                break
+            acts = np.stack([neutral] * n).astype(np.int64)
+            for i in range(n):
+                if arrived[i]:
+                    continue
+                a, done = ap.act(i, frames[i], prev[i], measures[i])
+                if done:
+                    arrived[i] = True
+                elif a is not None:
+                    acts[i] = a
+            res = fleet.step(acts)
+            for i in range(n):
+                if arrived[i]:
+                    continue
+                v = "restart" if res.restarted[i] else ap.after_step(i, res.measures[i])
+                if v == "arrived":
+                    arrived[i] = True
+                elif v == "restart":
+                    ap.begin(i)
+                    fr, mm = fleet.current(i)
+                    res.frames[i] = fr
+                    res.measures[i] = mm
+            prev, frames = frames, res.frames
+            measures = res.measures
+        root = arch.by_id[min(arch.by_id)]
+        parents = []
+        for m in measures:
+            c = arch.cells.get(tuple(schema.cell_key(m))) if m.get("valid", True) else None
+            parents.append(c if c is not None else root)
+        return parents, [dict(m) for m in measures]
+
     def run(self, seconds: float, *, focus: dict | None = None, rollout_len: int = 100,
             thumbs: bool = True, max_thumbs_per_batch: int = 3, dwell: int = 3,
             max_new_per_env: int = 4) -> dict:
@@ -112,15 +159,19 @@ class Explorer:
         last_save = t0
         new_level_events: list[dict] = []
         while time.time() < deadline:
-            starts = arch.select(self.rng, n, focus)
-            fleet.load_many([(i, arch.blob(c)) for i, c in enumerate(starts)])
+            if self.approach is not None:
+                starts, start_measures = self._approach_starts(n)
+            else:
+                starts = arch.select(self.rng, n, focus)
+                fleet.load_many([(i, arch.blob(c)) for i, c in enumerate(starts)])
+                start_measures = [dict(c.measure) for c in starts]
             parents = [c.id for c in starts]
             last_new = [0] * n
             alive = [True] * n
             held_key: list[tuple | None] = [None] * n
             held_for = [0] * n
             minted = [0] * n
-            last_m: list[dict | None] = [dict(c.measure) for c in starts]
+            last_m: list[dict | None] = [dict(sm) for sm in start_measures]
             for i in range(n):
                 self.babble.reset(i)
             fresh: list[tuple[int, object]] = []
@@ -163,7 +214,8 @@ class Explorer:
                                 and int(last_m[i].get(schema.scene_field, -1)) == parent_cell.level:
                             rich = {"entry_from": dict(last_m[i])}
                             arch.note_transition(parent_cell.level, scene_now, last_m[i])
-                        c = arch.add(fleet.save(i), m, parent=parents[i], steps_from_parent=t - last_new[i], rich=rich)
+                        blob = fleet.save(i) if hasattr(fleet, "save") else b""      # no restore: a place, not a start
+                        c = arch.add(blob, m, parent=parents[i], steps_from_parent=t - last_new[i], rich=rich)
                         if c is not None:
                             minted[i] += 1
                             fresh.append((i, c))
@@ -177,7 +229,7 @@ class Explorer:
                 if not any(alive):
                     break
             batches += 1
-            if thumbs and fresh:
+            if thumbs and fresh and hasattr(fleet, "load"):
                 fresh.sort(key=lambda ic: (not ic[1].first_of_level, -ic[1].id))
                 for i, c in fresh[:max_thumbs_per_batch]:
                     try:

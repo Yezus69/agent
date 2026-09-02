@@ -136,3 +136,28 @@ def test_practice_without_any_restore_via_approach(tmp_path: Path):
     assert rep["episodes"] > 20 and rep["decisions"] > 5000, rep
     assert pr.approach.restarts >= rep["episodes"]
     assert (rep["stage_rates"][0] or 0.0) >= 0.5, rep["stage_rates"]
+
+
+def test_discovery_without_any_restore_via_approach(tmp_path: Path):
+    """No restore: discovery restarts, lets the approach play to the edge of the
+    known world, and babbles from there. Cells are places (empty blobs), not
+    starts; the second room is still found beyond the approach point."""
+    from agent.approach import ScriptedApproach
+    from agent.explore import Explorer
+    from agent.mock_env import DOOR
+
+    base = MockFleet(8, seed=7)
+    fleet = _NoRestore(base)
+    arch = Archive(tmp_path / "archive", schema=fleet.spec.measure)
+
+    def walk(i, step, m):
+        return None if m.get("x", 0.0) >= DOOR[0] - 400.0 else np.array([1, 0], dtype=np.int64)
+
+    ex = Explorer(fleet, arch, tmp_path / "explore", log=lambda s: None, seed=7,
+                  approach=ScriptedApproach(fleet, walk, max_steps=300))
+    rep = ex.run(seconds=45.0, rollout_len=60, thumbs=False)
+    cells = [c for c in arch.by_id.values() if not c.retired]
+    far = [c for c in cells if c.measure.get("x", 0.0) >= DOOR[0] - 400.0]
+    assert rep["cells_total"] > 10 and far, rep["summary"]
+    assert arch.cells_in_level(INSIDE), "the room beyond the approach point was not found"
+    assert all(len(arch.blob(c)) == 0 for c in far[:5])
