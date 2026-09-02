@@ -74,7 +74,9 @@ Default policy (deviate only with a reason you write down):
   only when the full skill (stage 0) is learned or the curve is flat across two check-ins.
 - After a skill reaches stage 0, evaluate it, play it from the root, write the result in the notebook, and move on
   to the next scene or objective (stars, high places, doors).
-- Keep exploring while skills train only if there is nothing to practice.
+- Until an objective exists in the archive, alternate: one practice check-in, then one exploration of the newest
+  scene for objectives (prefer high, then frontier). Finishing every scene entry first does not scale to a large game;
+  objectives decide which scenes matter. Once an objective cell exists, its practice comes first.
 
 Reply format: first a few sentences of reasoning (what you see, what you conclude, why this action), then EXACTLY ONE
 tool call as a fenced json block:
@@ -150,6 +152,7 @@ class Coach:
         self.notebook = Notebook(self.out / "coach" / "notebook.md")
         from agent.detectors import DetectedFleet, Detectors
         self.detectors = Detectors()
+        self.last_tool: str | None = None
         self.fleet = fleet = DetectedFleet(fleet, self.detectors)   # coach-written detectors ride every sighted step
         self.spec = fleet.spec
         self.schema = fleet.spec.measure
@@ -721,6 +724,7 @@ class Coach:
     def dispatch(self, call: dict) -> tuple[str, list]:
         tool = str(call.get("tool", ""))
         args = call.get("args") or {}
+        self.last_tool = tool
         fn = getattr(self, f"t_{tool}", None)
         if fn is None:
             return f"unknown tool '{tool}'. {TOOLS_DOC}", []
@@ -816,6 +820,15 @@ class Coach:
                 return (f"scene {self.schema.scene_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
                         f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus levels={{{c.level}: 5}}.")
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
+        if training and self.last_tool == "run_practice" and not self.archive.progress_firsts():
+            # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
+            # not sunk into finishing every scene entry (unbounded in a large game) before the game's point is found
+            newest = max((c for c in firsts if c.level != root_level), key=lambda c: c.id, default=None)
+            if newest is not None:
+                return (f"alternate: you just practised; no objective (a progress counter going up) exists in the archive yet. "
+                        f"Hunt for one now: explore(minutes=15, focus={{'levels': {{{newest.level}: 5}}, 'prefer': 'high'}}) "
+                        f"in scene {self.schema.scene_name(newest.level)} (then 'frontier', then survey it and explore near_cell "
+                        f"what shows a way up or onward). Come back to '{training[0][0]}' after.")
         if training:
             n, s = training[0]
             hint = ""

@@ -122,3 +122,28 @@ def test_flat_rung_parks_the_skill(tmp_path):
                             "stage_rates": dict(rates, **{"3": 0.5}), "ent": 3.0, "kl": 0.01}) + "\n")
     assert coach._check_stall("flat") == "" and coach.skills["flat"]["status"] == "training"
     coach.close()
+
+
+def test_advice_alternates_practice_and_objective_hunting(tmp_path):
+    """With a training skill and no objective in the archive, the advice after a
+    run_practice asks for an exploration of the newest scene (prefer high);
+    after any other tool it asks for the practice again."""
+    import torch
+    from agent.archive import Archive
+    from agent.coach import Coach, MockLLM
+    from agent.mock_env import INSIDE, MockFleet
+
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    coach = Coach(MockLLM(), fleet, arch, tmp_path, torch.device("cpu"), log=lambda s: None)
+    coach.t0 = 0.0
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0, frame=fleet.current(0)[0])         or next(iter(arch.by_id.values()))          # the coach already minted the boot cell
+    inside = arch.add(fleet.save(0), dict(fleet.boot_measure, level=INSIDE, x=600.0), parent=root.id,
+                      steps_from_parent=20, frame=fleet.current(0)[0])
+    coach.skills["enter"] = {"goal_cell": inside.id, "status": "training", "cur_stage": 2, "stage_rates": {}}
+    coach.last_tool = "run_practice"
+    adv = coach._advice()
+    assert "explore(" in adv and f"{{{INSIDE}: 5}}" in adv and "'high'" in adv, adv
+    coach.last_tool = "explore"
+    assert "run_practice" in coach._advice()
+    coach.close()
