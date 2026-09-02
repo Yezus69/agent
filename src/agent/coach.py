@@ -861,13 +861,15 @@ class Coach:
             return "", ""
         facts = "; ".join(f"{lv}={name} ({cells} cells{rng})" for lv, name, cells, _, rng in rows)
         least = min(rows, key=lambda r: r[2])
-        recipe = (f'explore(minutes=15, focus={{"levels": {{"{least[0]}": 5}}, "prefer": "frontier"}}) opens the least explored '
-                  f"scene ({least[1]})")
+        excl = f'"exclude_levels": [{root_level}]' if root_level is not None else '"exclude_levels": []'
+        recipe = (f'explore(minutes=15, focus={{"levels": {{"{least[0]}": 5}}, {excl}, "prefer": "frontier"}}) opens the least '
+                  f"explored scene ({least[1]})")
         if hf:
             tallest = max(rows, key=lambda r: r[3])
             band = tallest[3] - 700.0
-            recipe += (f'; explore(minutes=15, focus={{"levels": {{"{tallest[0]}": 5}}, "y_min": {band:.0f}, "prefer": "high"}}) '
-                       f"climbs {tallest[1]} from its highest known cells (a rising {hf} means a way up is being found)")
+            recipe += (f'; explore(minutes=15, focus={{"levels": {{"{tallest[0]}": 5}}, {excl}, "y_min": {band:.0f}, '
+                       f'"prefer": "high"}}) climbs {tallest[1]} from its highest known cells (a rising {hf} means a way up is '
+                       f"being found; raise y_min as it rises)")
         return facts, recipe
 
     def _advice(self) -> str:
