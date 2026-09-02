@@ -424,7 +424,8 @@ class Coach:
         after = {lv: d["cells"] for lv, d in self.archive.summary()["levels"].items()}
         for lv in (targets or sorted(after)):
             self.explore_log.append({"t": time.time(), "scene": int(lv), "minutes": float(minutes),
-                                     "gained": int(after.get(lv, 0) - before.get(lv, 0)), "targeted": bool(targets)})
+                                     "gained": int(after.get(lv, 0) - before.get(lv, 0)), "targeted": bool(targets),
+                                     "near_cell": int(focus["near_cell"]) if focus and focus.get("near_cell") is not None else None})
         self.explore_log = self.explore_log[-200:]
         try:
             self.explore_log_path.write_text(json.dumps(self.explore_log))
@@ -1052,19 +1053,21 @@ class Coach:
                 if isinstance(cur_id, int) and isinstance(nxt_id, int) and cur_id in self.archive.by_id and nxt_id in self.archive.by_id:
                     a, b = self.archive.by_id[cur_id], self.archive.by_id[nxt_id]
                     gap = self.schema.dist(a.measure, b.measure) if self.schema.has_place(a.measure) and self.schema.has_place(b.measure) else 0.0
-                    obj_hint = ""
-                    if any(s["goal_cell"] == oc.id for _, _, _, oc in self.archive.progress_firsts(list(self.detectors.items))):
-                        obj_hint = (f" Also explore(minutes=10, focus={{\"near_cell\": {s['goal_cell']}}}): babbling from the "
-                                    f"objective state itself finds what comes after it (the next counter), which may be the "
-                                    f"better goal.")
-                    if gap > 800.0:
+                    redefine = (f"define_practice(name='{n}', goal_cell={s['goal_cell']}, program=null, replace=true"
+                                + (f", start_skill='{s['start_skill']}'" if s.get("start_skill") else "") + ")")
+                    densified = sum(float(e.get("minutes", 0)) for e in self.explore_log
+                                    if e.get("near_cell") in (cur_id, nxt_id, s["goal_cell"]))
+                    if gap > 800.0 and densified < 10.0:
                         return (f"skill '{n}' stalled on rung {k}: its start (cell {cur_id}) is {gap:.0f} units from the next rung "
-                                f"(cell {nxt_id}) with nothing in between. Mint states along that stretch, then rebuild: "
-                                f"explore(minutes=10, focus={{\"near_cell\": {cur_id}, \"prefer\": \"frontier\"}}), then "
-                                f"define_practice(name='{n}', goal_cell={s['goal_cell']}, program=null, replace=true"
-                                + (f", start_skill='{s['start_skill']}'" if s.get("start_skill") else "") + ") and run_practice it "
-                                f"(the ladder now takes archived cells near that stretch as rungs; the body checkpoint is kept)."
-                                + obj_hint)
+                                f"(cell {nxt_id}) with nothing in between. Mint states along that stretch ONCE: "
+                                f"explore(minutes=10, focus={{\"near_cell\": {cur_id}, \"prefer\": \"frontier\"}}); the next "
+                                f"step after that is {redefine} and run_practice (the ladder then takes archived cells near "
+                                f"that stretch as rungs; the body checkpoint is kept).")
+                    if gap > 800.0:
+                        return (f"skill '{n}' stalled on rung {k}; {densified:.0f} minutes of exploration near that stretch are "
+                                f"done - do NOT explore it again. Rebuild the ladder and continue now: {redefine}, then "
+                                f"run_practice(name='{n}', minutes=40). If it stalls again, redefine with fresh=true "
+                                f"(a body without the warm start's habits) or write a program that pays the counter's rise.")
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
         if training and self.last_tool == "run_practice" and not self.archive.progress_firsts(list(self.detectors.items)):
             # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
