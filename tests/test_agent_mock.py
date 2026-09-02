@@ -242,3 +242,27 @@ def test_ladder_fills_large_gaps_from_the_archive(tmp_path):
     assert len(filled) > len(plain) and all(c.id in filled for c in side[:3])
     xs = [arch.by_id[i].measure["x"] for i in filled]
     assert xs == sorted(xs)
+
+
+def test_failure_costs_and_close_in_shaping():
+    """Dying ends an episode with a penalty (not a free exit from the time cost), and the
+    reference template pays finer progress inside the last 800 units to the goal."""
+    from agent.mock_env import MOCK_MEASURE
+    from agent.practice import PracticeSpec
+    from agent.programs import TEMPLATE_PROGRESS, Programs
+
+    assert PracticeSpec(name="x", skill_id=1, program="", ladder=[0], goal_cell=0).failure_penalty > 0.0
+    p = Programs(TEMPLATE_PROGRESS, MOCK_MEASURE)
+
+    def m(x, **k):
+        d = dict(valid=True, level=6, area=1, stars=0, x=x, y=0.0, z=0.0, dead=False, paused=False)
+        d.update(k)
+        return d
+
+    goal = m(1000.0)
+    chain = [m(0.0), m(500.0), goal]
+    ctx = {"goal": goal, "chain": chain, "state": {}, "step": 1}
+    near_step = p.reward(m(700.0), m(650.0), ctx)          # 50 units closer inside the last 800: paid
+    ctx2 = {"goal": goal, "chain": chain, "state": {}, "step": 1}
+    away_step = p.reward(m(650.0), m(700.0), ctx2)         # 50 units farther: charged
+    assert near_step > 0.05 and away_step < -0.05, (near_step, away_step)

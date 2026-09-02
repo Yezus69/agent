@@ -104,6 +104,7 @@ TOOLS_DOC = """Tools:
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
 - play(skills:[str], minutes:number=3): from the root state, run the skills in order on all instances; report where each got.
 - define_detector(name:str, program:str, notes:str): compile a pixel detector `def detect(frame): ...` (frame is the body's HxWx3 uint8 image; numpy/cv2/math available; return a number) into a measure field m[name] on every sighted step, e.g. a HUD counter read from a crop. Use it when the game does not expose a quantity you need for a reward or a cell key.
+- (define_practice also takes fresh:bool - start the skill's body from scratch instead of warm-starting from the latest body; use it when the warm start's habits are the problem, e.g. the body keeps running off instead of engaging.)
 - retire_skill(name:str, reason:str): stop suggesting/practising a skill (e.g. one superseded by a composed pair).
 - notebook_read(): the whole notebook.
 - notebook_write(section:str, text:str): replace one section of the notebook (sections: Game, Map, Skills, Lessons, Plan, Log).
@@ -161,6 +162,7 @@ class Coach:
         self.detectors = Detectors()
         self.encoder = str(encoder)          # body encoder for NEW skills; checkpoints keep their own
         self.last_tool: str | None = None
+        self.fresh_bodies: set[str] = set()
         self.explore_log_path = None      # set once out is known; per-scene (minutes, cells gained) history
         self.fleet = fleet = DetectedFleet(fleet, self.detectors)   # coach-written detectors ride every sighted step
         self.spec = fleet.spec
@@ -445,7 +447,7 @@ class Coach:
 
     def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 8,
                           horizon: int = 300, curriculum: str = "reverse", success_bonus: float = 10.0,
-                          notes: str = "", start_cell: int | None = None, replace: bool = False,
+                          notes: str = "", start_cell: int | None = None, replace: bool = False, fresh: bool = False,
                           start_skill: str | None = None) -> tuple[str, list]:
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))[:48]
         existing = self.skills.get(name)
@@ -503,6 +505,11 @@ class Coach:
         if name in self.practices:
             self.practices[name].close()
             del self.practices[name]
+        if fresh:
+            ck = self.out / "practice" / name / "body.pt"
+            if ck.exists():
+                ck.rename(ck.with_suffix(".pt.replaced"))
+            self.fresh_bodies.add(name)     # the next body for this skill starts from scratch, not from the latest body
         self.skills[name] = {"skill_id": spec.skill_id, "goal_cell": goal.id, "ladder": ladder, "status": "defined",
                              "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time(),
                              "program_is_template": program is None, "ladder_rule": self.LADDER_RULE,
@@ -537,7 +544,10 @@ class Coach:
             body.load_state_dict(torch.load(ck, map_location=self.device)["body"])
             self.log(f"coach: body for '{name}' loaded from its checkpoint")
         else:
-            if getattr(self.body, "encoder", "cnn") == kind:
+            if name in self.fresh_bodies:
+                self.fresh_bodies.discard(name)
+                self.log(f"coach: body for '{name}' starts from scratch (fresh=true)")
+            elif getattr(self.body, "encoder", "cnn") == kind:
                 body.load_state_dict(self.body.state_dict())
                 self.log(f"coach: body for '{name}' warm-started from the latest body")
             else:

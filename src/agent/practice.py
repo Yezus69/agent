@@ -52,6 +52,7 @@ class PracticeSpec:
     notes: str = ""
     ppo: dict = field(default_factory=dict)
     starts: str = "archive"          # "archive": load the rung's savestate; "approach": play there from the restart
+    failure_penalty: float = 1.0     # dying must cost more than the time it saves, or a hopeless episode ends itself
 
 
 def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
@@ -674,6 +675,7 @@ class Practice:
                             except Exception as ex:  # noqa: BLE001
                                 self.log(f"practice[{spec.name}]: on_success hook failed: {ex}")
                     elif fail:
+                        r -= float(spec.failure_penalty)
                         done, reason = True, "failure"
                     elif e.step >= self._horizon(e.stage):
                         done, reason = True, "timeout"

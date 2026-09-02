@@ -292,6 +292,12 @@ def reward(prev, cur, ctx):
     st[key] = p
     if prev[SCENE] != scene and scene == ctx["goal"][SCENE]:
         r += 2.0   # crossed into the goal scene
+    g = ctx["goal"]
+    if cur[SCENE] == g[SCENE]:
+        # close in: chain points are hundreds of units apart, so the last stretch needs a finer potential
+        d_prev, d_cur = dist(prev, g), dist(cur, g)
+        if d_cur < 800.0 or d_prev < 800.0:
+            r += (min(d_prev, 800.0) - min(d_cur, 800.0)) / 400.0
     return r - 0.002
 
 def success(prev, cur, ctx):
