@@ -262,7 +262,7 @@ def test_failure_costs_and_close_in_shaping():
     goal = m(1000.0)
     chain = [m(0.0), m(500.0), goal]
     ctx = {"goal": goal, "chain": chain, "state": {}, "step": 1}
-    near_step = p.reward(m(700.0), m(650.0), ctx)          # 50 units closer inside the last 800: paid
+    near_step = p.reward(m(700.0), m(750.0), ctx)          # 50 units closer to the goal at x=1000: paid
     ctx2 = {"goal": goal, "chain": chain, "state": {}, "step": 1}
-    away_step = p.reward(m(650.0), m(700.0), ctx2)         # 50 units farther: charged
+    away_step = p.reward(m(750.0), m(700.0), ctx2)         # 50 units farther: charged
     assert near_step > 0.05 and away_step < -0.05, (near_step, away_step)
