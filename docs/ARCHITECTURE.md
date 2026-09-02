@@ -108,7 +108,11 @@ def failure(prev, cur, ctx) -> bool      # default: death
 ```
 `ctx` carries the start and goal measures, the chain root→goal, a scratch dict, and
 `progress_along(points, pos, last)`: dense progress along the agent's *own* discovered
-path, which is route-agnostic and works for any goal cell. When discovery mints a cell in
+path, which is route-agnostic and works for any goal cell. Rungs are spaced by distance
+travelled along the chain (≤1200 units) and by babble time (≤80 decisions), with a rung at
+every scene change: discovery chains wander and neighbouring cells can be a whole rollout
+apart, so spacing by cell count once put a rung on a hilltop 4,700 units from the next
+one, and that rung sat at 0.0 success for a thousand episodes. When discovery mints a cell in
 a new scene it records the last measure in the old scene (`entry_from`), and the chain
 carries that point, so progress keeps its gradient through the door instead of peaking at
 the cell before it. Cells discovered before entry recording existed get their transition

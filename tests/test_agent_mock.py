@@ -71,6 +71,33 @@ def test_template_pays_for_progress_not_position():
     assert cross > 1.5 and p.success(m(16, 600, 0), m(6, 0, 0), ctx)
 
 
+def test_ladder_spacing_by_distance():
+    """Rungs are spaced by distance travelled along the chain (and babble
+    time), with a rung at every scene change, never coarser than min_rungs."""
+    from types import SimpleNamespace
+
+    from agent.practice import ladder_from_cells
+
+    def cell(i, x, level=16, steps=5):
+        return SimpleNamespace(id=i, measure={"x": x, "y": 0.0, "z": 0.0}, level=level, steps_from_parent=steps)
+
+    # 12 cells: a long 5000-unit hop between cells 3 and 4 cannot be split, but
+    # everything else stays within the gap; the scene change gets its own rung
+    xs = [0, 300, 600, 900, 5900, 6200, 6500, 6800, 7100, 7400, 7700, 8000]
+    cells = [cell(i, x) for i, x in enumerate(xs)] + [cell(12, 0.0, level=6)]
+    ladder = ladder_from_cells(cells, min_rungs=3, max_gap_units=1000.0, max_gap_steps=1000)
+    assert ladder[0] == 0 and ladder[-1] == 11
+    pos = {c.id: c.measure["x"] for c in cells}
+    gaps = [pos[b] - pos[a] for a, b in zip(ladder, ladder[1:])]
+    assert max(g for g in gaps if g < 5000) <= 1200.0 and 5000.0 in gaps
+    # babble time also forces rungs
+    slow = [cell(i, i * 100.0, steps=90) for i in range(6)] + [cell(6, 0.0, level=6)]
+    assert len(ladder_from_cells(slow, min_rungs=2, max_gap_units=10_000.0, max_gap_steps=80)) == 6
+    # min_rungs is honoured on a short, dense chain
+    dense = [cell(i, i * 50.0) for i in range(30)] + [cell(30, 0.0, level=6)]
+    assert len(ladder_from_cells(dense, min_rungs=8)) >= 8
+
+
 def test_practice_learns_transition_point(tmp_path: Path):
     """A practice records where successful scene changes were triggered (from
     the last continuous old-scene measure), shapes toward it, and persists it."""

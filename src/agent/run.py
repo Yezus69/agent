@@ -119,7 +119,7 @@ def cmd_practice(args: argparse.Namespace) -> int:
 
     from agent.archive import Archive
     from agent.body import Body
-    from agent.practice import Practice, PracticeSpec, ladder_from_chain
+    from agent.practice import Practice, PracticeSpec, ladder_from_cells
     from agent.programs import TEMPLATE_PROGRESS
 
     out = Path(args.out)
@@ -131,9 +131,9 @@ def cmd_practice(args: argparse.Namespace) -> int:
         spec = PracticeSpec(**json.loads(Path(args.spec).read_text()))
     else:
         goal = arch.by_id[args.goal_cell]
-        chain = [c.id for c in arch.chain(goal)]
+        chain = arch.chain(goal)
         spec = PracticeSpec(name=args.name, skill_id=args.skill_id, program=TEMPLATE_PROGRESS,
-                            ladder=ladder_from_chain(chain, args.rungs), goal_cell=goal.id, horizon=args.horizon)
+                            ladder=ladder_from_cells(chain, min_rungs=args.rungs), goal_cell=goal.id, horizon=args.horizon)
     device = training_device()
     body = Body(frame_stack=spec.frame_stack).to(device)
     ck = out / "practice" / spec.name / "body.pt"

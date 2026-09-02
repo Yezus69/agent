@@ -24,7 +24,7 @@ from agent.explore import Explorer
 from agent.llm import LLM, extract_tool_call
 from agent.measure import level_name, summarize
 from agent.ppo import PPO, PPOConfig
-from agent.practice import Practice, PracticeSpec, ladder_from_chain
+from agent.practice import Practice, PracticeSpec, ladder_from_cells
 from agent.programs import TEMPLATE_HISTORY, TEMPLATE_PROGRESS, ProgramError, Programs
 
 SYSTEM_PROMPT = """You are the MIND of an agent learning to play a video game from its own experience, on its own computer.
@@ -151,10 +151,11 @@ class Coach:
         self.skills: dict[str, dict] = json.loads(self.skills_path.read_text()) if self.skills_path.exists() else {}
         # practices defined with an older reference program follow the current one
         old = {t.strip() for t in TEMPLATE_HISTORY}
-        for sk in self.skills.values():
+        for name, sk in self.skills.items():
             if sk.get("program_is_template") or sk.get("program", "").strip() in old:
                 sk["program"] = TEMPLATE_PROGRESS
                 sk["program_is_template"] = True
+            self._rebuild_ladder(name, sk)
         self.transcript: list[dict] = []
         self.max_transcript = max_transcript
         self.turn = 0
@@ -169,6 +170,29 @@ class Coach:
         if ck.exists():
             self.body.load_state_dict(torch.load(ck, map_location=device)["body"])
             log(f"coach: resumed body from {ck}")
+
+    def _rebuild_ladder(self, name: str, sk: dict) -> None:
+        """Re-space a stored skill's ladder with the current rule and keep
+        the curriculum at an equivalent (never harder) rung."""
+        goal = self.archive.by_id.get(sk.get("goal_cell"))
+        if goal is None or not sk.get("ladder"):
+            return
+        chain = self.archive.chain(goal)
+        new = ladder_from_cells(chain, min_rungs=max(1, min(len(sk["ladder"]), 24)))
+        if new == sk["ladder"]:
+            return
+        order = {c.id: k for k, c in enumerate(chain)}
+        old_cur = sk.get("cur_stage")
+        if old_cur is not None and 0 <= int(old_cur) < len(sk["ladder"]):
+            cur_cell = sk["ladder"][int(old_cur)]
+            cur_pos = order.get(cur_cell, 0)
+            eligible = [i for i, cid in enumerate(new) if order.get(cid, 0) >= cur_pos]
+            sk["cur_stage"] = min(eligible) if eligible else len(new) - 1
+        sk["ladder"] = new
+        sk["stage_rates"] = None
+        self.log(f"coach: rebuilt ladder for '{name}': {len(new)} rungs (was {len(sk.get('ladder', []))}); "
+                 f"resuming at stage {sk.get('cur_stage')}")
+        self._save_skills()
 
     # -- tools ---------------------------------------------------------
     def t_look(self, n: int = 4) -> tuple[str, list]:
@@ -304,11 +328,9 @@ class Coach:
         except ProgramError as e:
             return (f"program rejected: {e}\nMeasures have keys x, y, z (no 'pos'). Reference program:\n"
                     f"```python\n{TEMPLATE_PROGRESS.strip()}\n```"), []
-        # never coarser than one rung per 8 chain cells: a too-coarse ladder
-        # makes even the nearest rung hard and the curriculum never starts
-        floor = int(np.ceil(max(1, len(chain) - 1) / 8.0))
-        rungs = max(int(rungs), floor)
-        ladder = ladder_from_chain([c.id for c in chain], max(1, min(rungs, 24)))
+        # rungs are spaced by distance travelled along the chain (and babble
+        # time), never coarser than the coach asked for
+        ladder = ladder_from_cells(chain, min_rungs=max(1, min(int(rungs), 24)))
         if not ladder:
             return "goal cell has no chain to build a ladder from", []
         skill_id = self.skills.get(name, {}).get("skill_id") or (1 + len(self.skills))

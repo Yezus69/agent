@@ -53,7 +53,9 @@ class PracticeSpec:
 
 
 def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
-    """Pick ``rungs`` evenly spaced cells from root->goal (goal excluded)."""
+    """Pick ``rungs`` evenly spaced cells from root->goal (goal excluded), by
+    cell count. Prefer :func:`ladder_from_cells`, which spaces rungs by the
+    distance actually travelled between them."""
     if len(chain_ids) <= 1:
         return list(chain_ids)
     body = chain_ids[:-1]
@@ -61,6 +63,45 @@ def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
         return list(body)
     idx = np.linspace(0, len(body) - 1, rungs).round().astype(int)
     return [body[i] for i in sorted(set(idx.tolist()))]
+
+
+def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.0,
+                      max_gap_steps: int = 80, max_rungs: int = 24) -> list[int]:
+    """Rungs from root->goal spaced so that consecutive rungs are never more
+    than ``max_gap_units`` apart along the chain, nor more than
+    ``max_gap_steps`` babble decisions apart, and a rung sits at every
+    scene change. Discovery chains wander: neighbouring cells can be a
+    whole rollout apart, so spacing by cell count produced rungs 4,700
+    units from the next one. At least ``min_rungs`` (evenly by path
+    distance), at most ``max_rungs``. The goal itself is excluded."""
+    body = list(cells[:-1]) if len(cells) > 1 else list(cells)
+    if len(body) <= 1:
+        return [c.id for c in body]
+    pos = np.array([[c.measure["x"], c.measure["y"], c.measure["z"]] for c in body])
+    seg = np.r_[0.0, np.sqrt(((pos[1:] - pos[:-1]) ** 2).sum(axis=1))]
+    steps = np.array([int(getattr(c, "steps_from_parent", 0) or 0) for c in body])
+    levels = [c.level for c in body] + [cells[-1].level]
+    chosen = {0}
+    acc_d, acc_s = 0.0, 0
+    for i in range(1, len(body)):
+        acc_d += seg[i]
+        acc_s += steps[i]
+        if acc_d > max_gap_units or acc_s > max_gap_steps or levels[i] != levels[i - 1]:
+            chosen.add(i)
+            acc_d, acc_s = 0.0, 0
+    # the rung nearest the goal is always a rung
+    chosen.add(len(body) - 1)
+    # guarantee min_rungs by even path-distance spacing
+    cum = np.cumsum(seg)
+    if len(chosen) < min_rungs and len(body) >= min_rungs:
+        targets = np.linspace(0, cum[-1], min_rungs)
+        for t in targets:
+            chosen.add(int(np.argmin(np.abs(cum - t))))
+    idx = sorted(chosen)
+    if len(idx) > max_rungs:
+        keep = np.linspace(0, len(idx) - 1, max_rungs).round().astype(int)
+        idx = [idx[k] for k in sorted(set(keep.tolist()))]
+    return [body[i].id for i in idx]
 
 
 class _Env:
@@ -529,4 +570,4 @@ class Practice:
         self._ep_f.close()
 
 
-__all__ = ["Practice", "PracticeSpec", "ladder_from_chain"]
+__all__ = ["Practice", "PracticeSpec", "ladder_from_chain", "ladder_from_cells"]
