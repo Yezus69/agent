@@ -86,7 +86,7 @@ TOOLS_DOC = """Tools:
 - show_cells(ids:[int]): thumbnails and measures of specific cells.
 - chain(cell:int): the archive chain root->cell (ids, scenes, positions, depth).
 - explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new|frontier", near_cell:int, near:[x,y,z], near_level:int, exclude_levels:[int], y_min:number, y_max:number}|null): run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); near_cell concentrates starts around one cell; y_min/y_max exclude cells outside a height band (e.g. water).
-- define_practice(name:str, goal_cell:int, program:str|null, rungs:int=8, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str): compile the program (null = default progress template), build the ladder, register the skill. Rungs are spread evenly along the chain root->goal: use about one rung per 6-8 chain cells (check chain() first; a 100-cell chain wants 12-16 rungs) so the nearest rung is genuinely easy. Prefer goals whose chain stays within one or two scenes; chain long journeys as several skills.
+- define_practice(name:str, goal_cell:int, program:str|null, rungs:int=8, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str, start_cell:int|null): compile the program (null = default progress template), build the ladder, register the skill. Rungs are spaced by distance along the chain root->goal (at least `rungs`). Skills compose: when an existing skill already delivers the body to a scene, start the next skill's ladder THERE with start_cell = the chain's first cell in that scene (see chain()); play() then runs the skills in sequence. One skill per scene-to-scene leg learns far faster than one skill for a whole journey.
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
 - play(skills:[str], minutes:number=3): from the root state, run the skills in order on all instances; report where each got.
@@ -178,6 +178,10 @@ class Coach:
         if goal is None or not sk.get("ladder"):
             return
         chain = self.archive.chain(goal)
+        if sk.get("start_cell") is not None:
+            ids = [c.id for c in chain]
+            if int(sk["start_cell"]) in ids:
+                chain = chain[ids.index(int(sk["start_cell"])):]
         old = list(sk["ladder"])
         new = ladder_from_cells(chain, min_rungs=max(1, min(len(old), 24)))
         if new == old:
@@ -314,13 +318,19 @@ class Coach:
 
     def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 8,
                           horizon: int = 300, curriculum: str = "reverse", success_bonus: float = 10.0,
-                          notes: str = "") -> tuple[str, list]:
+                          notes: str = "", start_cell: int | None = None) -> tuple[str, list]:
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))[:48]
         goal = self.archive.by_id.get(int(goal_cell))
         if goal is None:
             return f"unknown goal cell {goal_cell}", []
         src = program or TEMPLATE_PROGRESS
         chain = self.archive.chain(goal)
+        if start_cell is not None:
+            ids = [c.id for c in chain]
+            if int(start_cell) not in ids:
+                return (f"start_cell {start_cell} is not on the chain root->{goal.id}; chain cells: "
+                        f"{ids[:5]}...{ids[-5:]}"), []
+            chain = chain[ids.index(int(start_cell)):]
         try:
             Programs(src).dry_run([dict(c.measure) for c in chain], {"goal": dict(goal.measure),
                                                                       "chain": [dict(c.measure) for c in chain], "state": {}})
@@ -342,7 +352,8 @@ class Coach:
             del self.practices[name]
         self.skills[name] = {"skill_id": spec.skill_id, "goal_cell": goal.id, "ladder": ladder, "status": "defined",
                              "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time(),
-                             "program_is_template": program is None}
+                             "program_is_template": program is None,
+                             "start_cell": int(start_cell) if start_cell is not None else None}
         self._save_skills()
         lines = [f"practice '{name}' defined (skill {spec.skill_id}); ladder from hard to easy:"]
         for s, cid in enumerate(ladder):
@@ -554,7 +565,22 @@ class Coach:
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
         if training:
             n, s = training[0]
-            return f"skill '{n}' is at stage {s.get('cur_stage')} with rates {s.get('stage_rates')}: run_practice it for 20-40 minutes."
+            hint = ""
+            # a training skill whose ladder starts in a scene another skill already
+            # reaches: suggest composing instead of re-learning the whole journey
+            goal = self.archive.by_id.get(s.get("goal_cell"))
+            if goal is not None and s.get("start_cell") is None:
+                chain = self.archive.chain(goal)
+                done_goals = {self.archive.by_id.get(t.get("goal_cell")) for t in self.skills.values()
+                              if t.get("status") == "complete"}
+                done_levels = {g.level for g in done_goals if g is not None}
+                for k, c in enumerate(chain):
+                    if c.level in done_levels and k > 0 and chain[k - 1].level != c.level:
+                        hint = (f" A complete skill already reaches scene {level_name(c.level)}; consider "
+                                f"define_practice(name='{n}_from_{level_name(c.level)}', goal_cell={goal.id}, "
+                                f"start_cell={c.id}) so this skill only learns the leg from there, and play() the two in sequence.")
+                        break
+            return f"skill '{n}' is at stage {s.get('cur_stage')} with rates {s.get('stage_rates')}: run_practice it for 20-40 minutes.{hint}"
         complete = [n for n, s in self.skills.items() if s.get("status") == "complete"]
         if complete:
             return f"skills complete: {complete}. evaluate/play them, then explore the newest scene for the next objective."

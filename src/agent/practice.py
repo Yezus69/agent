@@ -169,10 +169,12 @@ class Practice:
         self.goal_measure = dict(goal.measure) if goal else None
         chain = archive.chain(goal) if goal else [archive.by_id[c] for c in spec.ladder]
         self.chain_measures = []
-        # transition points learned from this practice's own successes: the
-        # last measure before a scene change on a successful episode
+        # transition points learned from scene changes the body triggers
+        # (any forward change along the chain's scene order, not only the
+        # final one): the last continuous measure in the old scene
         self.entry_samples: dict[int, list[tuple[float, float, float]]] = {}
         self.entry_learned: dict[int, dict] = {}
+        prev_level: int | None = None
         for c in chain:
             rich = c.rich if isinstance(c.rich, dict) else {}
             entry = rich.get("entry_from")
@@ -180,12 +182,27 @@ class Practice:
                 e = dict(entry)
                 e["entry_point"] = True
                 if rich.get("entry_from_learned_n") is not None:
-                    # persisted by an earlier practice: keep refining it
                     e["learned"] = True
                     e["n"] = 0
                     self.entry_learned[int(e["level"])] = e
                 self.chain_measures.append(e)
+            elif prev_level is not None and c.level != prev_level:
+                # no point recorded on this chain: use the world's knowledge of
+                # how prev_level -> c.level is entered, if any skill learned it
+                known = archive.transition_point(prev_level, c.level)
+                if known is not None:
+                    e = {"valid": True, "level": prev_level, "area": 1, "stars": 0, "x": known["x"],
+                         "y": known["y"], "z": known["z"], "dead": False, "paused": False,
+                         "entry_point": True, "learned": True, "n": 0}
+                    self.entry_learned[prev_level] = e
+                    self.chain_measures.append(e)
             self.chain_measures.append(dict(c.measure))
+            prev_level = c.level
+        # scene order along the chain, to tell forward transitions from detours
+        self.level_order: list[int] = []
+        for c in chain:
+            if not self.level_order or self.level_order[-1] != c.level:
+                self.level_order.append(c.level)
         self._log_f = open(self.out / "practice.jsonl", "a", encoding="utf-8")
         self._ep_f = open(self.out / "episodes.jsonl", "a", encoding="utf-8")
 
@@ -303,6 +320,21 @@ class Practice:
         host[..., c:].copy_(torch.from_numpy(frames))
         return host.to(self.device, non_blocking=True)
 
+    def _forward(self, from_level, to_level) -> bool:
+        """True when to_level comes after from_level in the chain's scene order."""
+        lo = self.level_order
+        try:
+            return lo.index(int(to_level)) > lo.index(int(from_level))
+        except ValueError:
+            return False
+
+    def _horizon(self, stage: int) -> int:
+        """Episode horizon grows with the rung's distance from the goal: 60 more
+        decisions per rung between it and the goal, capped at 3x the base."""
+        base = int(self.spec.horizon)
+        rungs_to_go = max(0, self.n_stages - 1 - int(stage))
+        return int(min(3 * base, base + 60 * rungs_to_go))
+
     def _note_transition(self, before: dict, after: dict) -> None:
         """A successful scene change: remember where it was triggered and keep
         the chain's entry point for that scene at the running mean, so shaping
@@ -314,6 +346,7 @@ class Practice:
         samples.append((float(before["x"]), float(before["y"]), float(before["z"])))
         if len(samples) > 40:
             del samples[:-40]
+        self.archive.note_transition(lvl, int(after["level"]), before)   # world knowledge, shared by every skill
         if any(m.get("entry_point") and not m.get("learned") and int(m["level"]) == lvl for m in self.chain_measures):
             return   # discovery recorded the exact point already
         xs = np.array(samples)
@@ -450,16 +483,19 @@ class Practice:
                     if not np.isfinite(r):
                         r = 0.0
                     done, reason = False, ""
+                    if e.stable is not None and int(m["level"]) != int(e.prev["level"]) \
+                            and int(e.stable["level"]) == int(e.prev["level"]) and self._forward(e.stable["level"], m["level"]):
+                        # a forward scene change (toward the goal along the chain's scene
+                        # order): remember where it was triggered. The emulator zeroes the
+                        # position for a few frames while a scene loads, so the last
+                        # continuous old-scene measure is the point, not e.prev.
+                        self._note_transition(e.stable, m)
                     if succ:
                         r += spec.success_bonus
                         done, reason = True, "success"
-                        if e.stable is not None and int(m["level"]) != int(e.stable["level"]):
-                            # the emulator zeroes the position for a few frames while a
-                            # scene loads, so use the last continuous old-scene measure
-                            self._note_transition(e.stable, m)
                     elif fail:
                         done, reason = True, "failure"
-                    elif e.step >= spec.horizon:
+                    elif e.step >= self._horizon(e.stage):
                         done, reason = True, "timeout"
                 e.ret += r
                 rewards[i] = r

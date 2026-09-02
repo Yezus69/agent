@@ -136,6 +136,39 @@ def test_practice_learns_transition_point(tmp_path: Path):
     pr2.close()
 
 
+def test_transitions_are_world_knowledge(tmp_path: Path):
+    """A scene transition learned by one practice is available to a later
+    practice on a different chain through the archive."""
+    import pickle
+
+    from agent.mock_env import _State
+
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a")
+    root = arch.add(fleet.boot_blob, fleet.boot_measure, parent=None)
+    a1 = arch.add(pickle.dumps(_State(x=600.0)), fleet._measure(_State(x=600.0)), parent=root.id)
+    inside1 = arch.add(pickle.dumps(_State(level=INSIDE)), fleet._measure(_State(level=INSIDE)), parent=a1.id)
+    a2 = arch.add(pickle.dumps(_State(x=900.0, z=300.0)), fleet._measure(_State(x=900.0, z=300.0)), parent=root.id)
+    inside2 = arch.add(pickle.dumps(_State(level=INSIDE, x=300.0)), fleet._measure(_State(level=INSIDE, x=300.0)), parent=a2.id)
+    spec1 = PracticeSpec(name="one", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=inside1.id, horizon=50)
+    p1 = Practice(fleet, arch, Body(frame_stack=2), spec1, tmp_path / "p1", torch.device("cpu"), log=lambda s: None)
+    before = dict(fleet.boot_measure, x=1495.0, z=0.0)
+    for k in range(4):
+        p1._note_transition(dict(before, z=float(k)), fleet._measure(_State(level=INSIDE)))
+    p1.close()
+    arch.save()
+    known = Archive(tmp_path / "a").transition_point(GROUNDS, INSIDE)
+    assert known is not None and abs(known["x"] - 1495.0) < 1e-6 and known["n"] == 4
+    # a second practice on another chain gets the door point inserted before the scene change
+    spec2 = PracticeSpec(name="two", skill_id=2, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=inside2.id, horizon=50)
+    p2 = Practice(fleet, Archive(tmp_path / "a"), Body(frame_stack=2), spec2, tmp_path / "p2", torch.device("cpu"), log=lambda s: None)
+    entries = [m for m in p2.chain_measures if m.get("entry_point")]
+    assert len(entries) == 1 and abs(entries[0]["x"] - 1495.0) < 1e-6 and entries[0]["level"] == GROUNDS
+    assert p2._forward(GROUNDS, INSIDE) and not p2._forward(INSIDE, GROUNDS)
+    assert p2._horizon(0) == 50 and p2._horizon(0) <= 150
+    p2.close()
+
+
 def test_body_shapes():
     body = Body(frame_stack=2)
     obs = torch.zeros(3, 90, 160, 6, dtype=torch.uint8)

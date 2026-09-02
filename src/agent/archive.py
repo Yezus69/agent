@@ -70,6 +70,10 @@ class Archive:
         self._futures: dict[int, Future] = {}
         self.levels_seen: dict[int, int] = {}
         self.events: list[dict] = []
+        # scene transitions are properties of the world, not of one chain:
+        # "from scene A you enter scene B at about (x,y,z)". Learned by
+        # practices from their own scene changes; shared by every skill.
+        self.transitions: dict[str, list[list[float]]] = {}
         self.bytes_written = 0
         if (self.root / "index.json").exists():
             self.load()
@@ -77,10 +81,33 @@ class Archive:
     # -- persistence ---------------------------------------------------
     def save(self) -> None:
         self.flush()
-        data = {"cells": [asdict(c) for c in self.by_id.values()], "events": self.events[-500:]}
+        data = {"cells": [asdict(c) for c in self.by_id.values()], "events": self.events[-500:],
+                "transitions": self.transitions}
         tmp = self.root / "index.json.tmp"
         tmp.write_text(json.dumps(data))
         tmp.replace(self.root / "index.json")
+
+    # -- scene transitions (world knowledge) ---------------------------
+    @staticmethod
+    def _tkey(from_level: int, to_level: int) -> str:
+        return f"{int(from_level)}->{int(to_level)}"
+
+    def note_transition(self, from_level: int, to_level: int, measure: dict, keep: int = 40) -> None:
+        pts = self.transitions.setdefault(self._tkey(from_level, to_level), [])
+        pts.append([float(measure["x"]), float(measure["y"]), float(measure["z"])])
+        if len(pts) > keep:
+            del pts[:-keep]
+
+    def transition_point(self, from_level: int, to_level: int, min_n: int = 3) -> dict | None:
+        """Mean recorded point (in the from-scene) where from->to was triggered."""
+        pts = self.transitions.get(self._tkey(from_level, to_level))
+        if not pts or len(pts) < min_n:
+            return None
+        arr = np.array(pts)
+        mean = arr.mean(axis=0)
+        spread = float(np.sqrt(((arr - mean) ** 2).sum(axis=1).mean()))
+        return {"level": int(from_level), "x": float(mean[0]), "y": float(mean[1]), "z": float(mean[2]),
+                "n": len(pts), "spread": spread}
 
     def load(self) -> None:
         """Load the index, recomputing keys under the current cell_key. When
@@ -102,6 +129,7 @@ class Archive:
                 self.cells[k] = c
             self.levels_seen[c.level] = self.levels_seen.get(c.level, 0) + 1
         self.events = list(data.get("events", []))
+        self.transitions = {str(k): [list(map(float, p)) for p in v] for k, v in (data.get("transitions") or {}).items()}
         self.retired_on_load = retired
 
     def flush(self) -> None:

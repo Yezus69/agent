@@ -126,7 +126,15 @@ apart, so spacing by cell count once put a rung on a hilltop 4,700 units from th
 one, and that rung sat at 0.0 success for a thousand episodes. When discovery mints a cell in
 a new scene it records the last measure in the old scene (`entry_from`), and the chain
 carries that point, so progress keeps its gradient through the door instead of peaking at
-the cell before it. Cells discovered before entry recording existed get their transition
+the cell before it. Scene transitions are also **world knowledge**: every forward scene
+change a practice triggers is recorded in the archive as "from scene A you enter B at about
+(x,y,z)", and any later practice whose chain crosses A→B without its own point inserts the
+shared one (live: the Bob-omb skill's outside rungs had no castle-door shaping until this,
+because the door had been learned on the castle-entry skill's chain). The episode horizon
+grows with a rung's distance from the goal (60 decisions per rung to go, capped at 3× the
+base). Skills compose: `define_practice(start_cell=…)` starts a ladder where an existing
+skill already delivers the body, `play` runs skills in sequence, and the advice line points
+the coach at that decomposition when a chain crosses a scene another skill already reaches. Cells discovered before entry recording existed get their transition
 point *learned*: a practice records the last spatially continuous old-scene measure of
 every successful scene change (the emulator zeroes Mario's position for a few frames
 while a scene loads, so discontinuous measures are ignored), shapes toward the running
