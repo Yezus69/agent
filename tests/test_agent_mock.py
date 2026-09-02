@@ -293,6 +293,9 @@ def test_exploration_boost_raises_uniform_mixture_until_first_success(tmp_path):
     assert pr._exploration_boost() == 0.10 and pr.actor.unimix == 0.10 and pr.body.unimix == 0.10
     pr.stage_successes[pr.cur_stage] = 1
     assert pr._exploration_boost() == 0.10                    # one success is not enough to learn from
+    pr.stage_successes[pr.cur_stage] = 0
+    pr.stage_episodes[pr.cur_stage] = 900
+    assert pr._exploration_boost() == 0.25                    # escalates when 4x the threshold yields nothing
     pr.stage_successes[pr.cur_stage] = 3
     assert pr._exploration_boost() == 0.01 and pr.actor.unimix == 0.01
     pr.close()
