@@ -433,7 +433,8 @@ class Coach:
         for lv in (targets or sorted(after)):
             self.explore_log.append({"t": time.time(), "scene": int(lv), "minutes": float(minutes),
                                      "gained": int(after.get(lv, 0) - before.get(lv, 0)), "targeted": bool(targets),
-                                     "near_cell": int(focus["near_cell"]) if focus and focus.get("near_cell") is not None else None})
+                                     "near_cell": int(focus["near_cell"]) if focus and focus.get("near_cell") is not None else None,
+                                     "routes": True})     # cells minted by this explore carry their babble (replayable)
         self.explore_log = self.explore_log[-200:]
         try:
             self.explore_log_path.write_text(json.dumps(self.explore_log))
@@ -1094,7 +1095,15 @@ class Coach:
                                          and self.archive.demo_route(int(mid), s["goal_cell"], self.schema)[0])
                         except Exception:  # noqa: BLE001
                             pass
-                        if routes == 0 and densified < 10.0:
+                        recorded = sum(float(e.get("minutes", 0)) for e in self.explore_log
+                                       if e.get("routes") and e.get("near_cell") in set(members) | {s["goal_cell"]})
+                        if routes > 0:
+                            s["status"] = "training"          # routes exist now: the practice can replay them
+                            s.pop("stalled", None)
+                            s["ladder_changed_at"] = time.time()
+                            return (f"skill '{n}' now has {routes} recorded route(s) from its start cells to its objective: "
+                                    f"run_practice(name='{n}', minutes=30) - practice replays them as self-demonstrations.")
+                        if recorded < 10.0:
                             return (f"skill '{n}' stalled on rung {k} right next to its objective (cell {s['goal_cell']}) and no "
                                     f"recorded route to it exists from its start cells. Record one: explore(minutes=10, "
                                     f"focus={{\"near_cell\": {rep_id}, \"prefer\": \"frontier\"}}) - cells minted now keep the "
