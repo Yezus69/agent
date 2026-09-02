@@ -114,9 +114,9 @@ class Programs:
             del s, f
 
 
-# A template the coach can start from: dense progress along the ladder of
-# its own discovered states, success on reaching the goal scene/cell.
-TEMPLATE_PROGRESS = '''
+# The first template: progress along same-scene chain points only. Kept so
+# stored practices that used it can be refreshed to the current template.
+TEMPLATE_PROGRESS_V1 = '''
 def reward(prev, cur, ctx):
     st = ctx["state"]
     pts = [(m["x"], m["y"], m["z"]) for m in ctx["chain"] if m["level"] == cur["level"]]
@@ -135,4 +135,47 @@ def failure(prev, cur, ctx):
     return bool(cur["dead"])
 '''
 
-__all__ = ["Programs", "ProgramError", "progress_along", "TEMPLATE_PROGRESS"]
+# A template the coach can start from: dense progress along the ladder of
+# its own discovered states, success on reaching the goal scene/cell. The
+# chain carries the exact point where a scene transition was triggered
+# (entry points recorded at discovery), so progress keeps its gradient all
+# the way through a door instead of stopping at the last cell before it.
+# When no entry point is known, the last segment is extrapolated.
+TEMPLATE_PROGRESS = '''
+def scene_points(ctx, level):
+    pts = [(m["x"], m["y"], m["z"]) for m in ctx["chain"] if m["level"] == level]
+    g = ctx["goal"]
+    has_entry = any(m.get("entry_point") for m in ctx["chain"] if m["level"] == level)
+    if pts and g and g["level"] != level and len(pts) >= 2 and not has_entry:
+        (x0, y0, z0), (x1, y1, z1) = pts[-2], pts[-1]
+        d = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2) + 1e-6
+        k = 400.0 / d
+        pts.append((x1 + (x1 - x0) * k, y1 + (y1 - y0) * k, z1 + (z1 - z0) * k))
+    return pts
+
+def reward(prev, cur, ctx):
+    st = ctx["state"]
+    pts = scene_points(ctx, cur["level"])
+    if not pts:
+        return 0.0
+    key = "prog_%d" % cur["level"]
+    if key not in st:
+        # first step in this scene: locate the start on the ladder (search the
+        # whole chain), pay nothing for where the episode began
+        st[key] = progress_along(pts, (prev["x"], prev["y"], prev["z"]), 0.0, lookahead=len(pts))
+    p = progress_along(pts, (cur["x"], cur["y"], cur["z"]), st[key])
+    r = (p - st[key]) * 1.0
+    st[key] = max(st[key], p)
+    if prev["level"] != cur["level"] and cur["level"] == ctx["goal"]["level"]:
+        r += 2.0   # crossed into the goal scene
+    return r - 0.002
+
+def success(prev, cur, ctx):
+    g = ctx["goal"]
+    return cur["level"] == g["level"] and cur["area"] == g["area"] and dist(cur, g) < 250.0
+
+def failure(prev, cur, ctx):
+    return bool(cur["dead"])
+'''
+
+__all__ = ["Programs", "ProgramError", "progress_along", "TEMPLATE_PROGRESS", "TEMPLATE_PROGRESS_V1"]

@@ -108,7 +108,13 @@ def failure(prev, cur, ctx) -> bool      # default: death
 ```
 `ctx` carries the start and goal measures, the chain root→goal, a scratch dict, and
 `progress_along(points, pos, last)`: dense progress along the agent's *own* discovered
-path, which is route-agnostic and works for any goal cell. Reverse curriculum starts at
+path, which is route-agnostic and works for any goal cell. When discovery mints a cell in
+a new scene it records the last measure in the old scene (`entry_from`), and the chain
+carries that point, so progress keeps its gradient through the door instead of peaking at
+the cell before it. Two lessons paid for live: a template whose progress stopped at the
+last same-scene cell taught the body to loiter there, and a template that paid the whole
+starting progress on an episode's first step swamped the return normalizer. Verify a
+reward program on synthetic transitions before trusting its curve. Reverse curriculum starts at
 the rung nearest the goal and promotes when the last 16 episodes at the current rung
 clear 0.7 success; 25% of episodes replay easier rungs, 15% probe the next harder one.
 Every practice writes `practice.jsonl` (curve), `episodes.jsonl`, 8-frame clip strips

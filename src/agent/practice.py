@@ -120,7 +120,14 @@ class Practice:
         goal = archive.by_id.get(spec.goal_cell) if spec.goal_cell is not None else None
         self.goal_measure = dict(goal.measure) if goal else None
         chain = archive.chain(goal) if goal else [archive.by_id[c] for c in spec.ladder]
-        self.chain_measures = [dict(c.measure) for c in chain]
+        self.chain_measures = []
+        for c in chain:
+            entry = (c.rich or {}).get("entry_from") if isinstance(c.rich, dict) else None
+            if entry:
+                e = dict(entry)
+                e["entry_point"] = True
+                self.chain_measures.append(e)
+            self.chain_measures.append(dict(c.measure))
         self._log_f = open(self.out / "practice.jsonl", "a", encoding="utf-8")
         self._ep_f = open(self.out / "episodes.jsonl", "a", encoding="utf-8")
 

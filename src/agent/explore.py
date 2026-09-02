@@ -106,6 +106,7 @@ class Explorer:
             held_key: list[tuple | None] = [None] * n
             held_for = [0] * n
             minted = [0] * n
+            last_m: list[dict | None] = [dict(c.measure) for c in starts]
             for i in range(n):
                 self.babble.reset(i)
             fresh: list[tuple[int, object]] = []
@@ -126,13 +127,27 @@ class Explorer:
                     if not in_world(m) or m["paused"]:
                         continue
                     k = cell_key(m)
+                    if last_m[i] is not None and int(last_m[i]["level"]) == int(m["level"]):
+                        pass
+                    prev_m, last_m[i] = last_m[i], (dict(m) if int(m["level"]) == int(m["level"]) else last_m[i])
+                    if prev_m is not None and int(prev_m["level"]) != int(m["level"]):
+                        # keep the old-scene point until the new-scene cell is minted
+                        last_m[i] = prev_m
                     if k == held_key[i]:
                         held_for[i] += 1
                     else:
                         held_key[i], held_for[i] = k, 1
                     new_scene = int(m["level"]) not in arch.levels_seen
                     if held_for[i] >= dwell and (minted[i] < max_new_per_env or new_scene) and not arch.has(m):
-                        c = arch.add(fleet.save(i), m, parent=parents[i], steps_from_parent=t - last_new[i])
+                        # a scene change: remember the last measure in the old
+                        # scene - the exact point where the transition was
+                        # triggered - so practices can reward progress through it
+                        parent_cell = arch.by_id[parents[i]]
+                        rich = None
+                        if int(m["level"]) != parent_cell.level and last_m[i] is not None \
+                                and int(last_m[i]["level"]) == parent_cell.level:
+                            rich = {"entry_from": dict(last_m[i])}
+                        c = arch.add(fleet.save(i), m, parent=parents[i], steps_from_parent=t - last_new[i], rich=rich)
                         if c is not None:
                             minted[i] += 1
                             fresh.append((i, c))

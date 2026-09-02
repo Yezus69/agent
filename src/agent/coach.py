@@ -25,7 +25,7 @@ from agent.llm import LLM, extract_tool_call
 from agent.measure import level_name, summarize
 from agent.ppo import PPO, PPOConfig
 from agent.practice import Practice, PracticeSpec, ladder_from_chain
-from agent.programs import TEMPLATE_PROGRESS, ProgramError, Programs
+from agent.programs import TEMPLATE_PROGRESS, TEMPLATE_PROGRESS_V1, ProgramError, Programs
 
 SYSTEM_PROMPT = """You are the MIND of an agent learning to play a video game from its own experience, on its own computer.
 You do not press buttons. A small neural network (the BODY) presses buttons at 10 Hz from pixels only; it learns by
@@ -149,6 +149,11 @@ class Coach:
         self.specs: dict[str, PracticeSpec] = {}
         self.skills_path = self.out / "coach" / "skills.json"
         self.skills: dict[str, dict] = json.loads(self.skills_path.read_text()) if self.skills_path.exists() else {}
+        # practices defined with an older reference program follow the current one
+        for sk in self.skills.values():
+            if sk.get("program", "").strip() == TEMPLATE_PROGRESS_V1.strip():
+                sk["program"] = TEMPLATE_PROGRESS
+                sk["program_is_template"] = True
         self.transcript: list[dict] = []
         self.max_transcript = max_transcript
         self.turn = 0
@@ -310,7 +315,8 @@ class Coach:
             self.practices[name].close()
             del self.practices[name]
         self.skills[name] = {"skill_id": spec.skill_id, "goal_cell": goal.id, "ladder": ladder, "status": "defined",
-                             "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time()}
+                             "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time(),
+                             "program_is_template": program is None}
         self._save_skills()
         lines = [f"practice '{name}' defined (skill {spec.skill_id}); ladder from hard to easy:"]
         for s, cid in enumerate(ladder):

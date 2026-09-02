@@ -47,6 +47,30 @@ def test_programs_compile_and_dry_run():
         Programs("import os\n")
 
 
+def test_template_pays_for_progress_not_position():
+    """The first step of an episode must not pay the starting progress, and
+    progress must continue through a scene transition point."""
+    p = Programs(TEMPLATE_PROGRESS)
+
+    def m(level, x, z, **k):
+        d = dict(valid=True, level=level, area=1, stars=0, x=x, y=0.0, z=z, dead=False, paused=False)
+        d.update(k)
+        return d
+
+    goal = m(6, 0, 0)
+    chain = [m(16, 0, 0), m(16, 300, 0), m(16, 600, 0, entry_point=True), goal]
+    ctx = {"goal": goal, "chain": chain, "state": {}, "step": 1}
+    first = p.reward(m(16, 600, 0), m(16, 600, 0), ctx)
+    assert abs(first + 0.002) < 1e-6, first            # standing still at a far rung pays nothing
+    ctx = {"goal": goal, "chain": chain, "state": {}, "step": 1}
+    fwd = p.reward(m(16, 300, 0), m(16, 360, 0), ctx)
+    assert 0.15 < fwd < 0.25, fwd                       # 60 units of a 300-unit rung
+    back = p.reward(m(16, 360, 0), m(16, 300, 0), ctx)
+    assert back < 0, back                               # retreat is penalized
+    cross = p.reward(m(16, 600, 0), m(6, 0, 0), ctx)
+    assert cross > 1.5 and p.success(m(16, 600, 0), m(6, 0, 0), ctx)
+
+
 def test_body_shapes():
     body = Body(frame_stack=2)
     obs = torch.zeros(3, 90, 160, 6, dtype=torch.uint8)
