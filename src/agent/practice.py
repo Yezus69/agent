@@ -235,13 +235,23 @@ class Practice:
             self.best_rate[self.cur_stage] = max(self.best_rate[self.cur_stage], float(np.mean(hist)))
         if self.spec.curriculum != "reverse":
             return
-        if len(hist) >= self.spec.window and np.mean(hist) >= self.spec.promote_at:
+        cleared = len(hist) >= self.spec.window and np.mean(hist) >= self.spec.promote_at
+        # ladders are not always monotone in difficulty (a rung can sit on a
+        # detour the discovery babble took): if the next harder rung's probe
+        # episodes already clear the bar, the current rung is not the bottleneck
+        harder = self.stage_hist.get(self.cur_stage - 1) if self.cur_stage > 0 else None
+        skip = harder is not None and len(harder) >= self.spec.window and np.mean(harder) >= self.spec.promote_at
+        if cleared or skip:
             if self.cur_stage == 0:
                 self.complete = True
             else:
                 self.cur_stage -= 1
                 self.log(f"practice[{self.spec.name}]: promoted to stage {self.cur_stage} "
-                         f"(cell {self.spec.ladder[self.cur_stage]})")
+                         f"(cell {self.spec.ladder[self.cur_stage]})" + (" via the harder rung's probes" if skip and not cleared else ""))
+                if skip and not cleared:
+                    # the skipped rung stays in the replay pool; mark its best so
+                    # regressions there are still noticed
+                    self.best_rate[self.cur_stage + 1] = max(self.best_rate[self.cur_stage + 1], float(np.mean(hist)) if len(hist) else 0.0)
 
     # -- episodes ------------------------------------------------------
     def _reset_env(self, i: int, stage: int | None = None) -> None:
