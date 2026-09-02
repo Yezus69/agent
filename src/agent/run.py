@@ -238,7 +238,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--hours", type=float, default=8.0)
     c.add_argument("--max-turns", type=int, default=400)
     c.add_argument("--llm-url", default="http://127.0.0.1:8090")
-    c.add_argument("--max-tokens", type=int, default=1500)
+    c.add_argument("--max-tokens", type=int, default=2500)
     c.add_argument("--mock", action="store_true", help="mock gym instead of SM64")
     c.add_argument("--mock-llm", action="store_true", help="scripted coach instead of the model")
     c.add_argument("--mock-practice-minutes", type=float, default=2.0)

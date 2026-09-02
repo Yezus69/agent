@@ -46,11 +46,17 @@ How learning works here:
    babble is blind: when a scene has been mapped but the way onward (a door, a painting, a pipe, a climb) has not
    been found, use survey to LOOK at frontier cells and then explore near_cell the ones that show the way onward.
 2. define_practice: pick a goal cell (e.g. the first cell of a new scene, or a high place). The ladder is a list of
-   archived cells from far (hard) to near (easy) the goal, built from the archive chain root->goal. Write a Python
-   program with reward(prev, cur, ctx), success(prev, cur, ctx), failure(prev, cur, ctx). ctx has: step, start, goal,
-   chain (measures root->goal), state (scratch dict), frame_change. Helpers: dist(a,b), dist_xz(a,b),
-   progress_along(points, pos, last) (dense progress along the chain), math, np. Measures have keys:
-   level, area, stars, x, y, z, dead, paused, holds_boss. Keep rewards dense but small; success gives a +bonus.
+   archived cells from far (hard) to near (easy) the goal, built from the archive chain root->goal. Pass program=null
+   to use the reference program below, or write your own with the same three functions. Measures are dicts with
+   keys level, area, stars, x, y, z, dead, paused, holds_boss (there is NO 'pos' key; use m["x"], m["y"], m["z"]).
+   ctx has: step, start, goal, chain (list of measures root->goal), state (a scratch dict that persists within an
+   episode), frame_change. Helpers: dist(a,b), dist_xz(a,b), progress_along(points, pos, last_index), math, np.
+   Keep rewards dense but small; success ends the episode with +success_bonus. Put a long program in a separate
+   ```python fenced block and set "program": "python" in the json; it will be attached.
+   Reference program (this is what program=null uses):
+```python
+""" + TEMPLATE_PROGRESS.strip() + """
+```
 3. run_practice: reverse curriculum starts at the easiest rung and promotes when the success rate clears 0.7.
    Read stage_rates (per rung success), entropy (ent), and the clips (8-frame strips of recent episodes).
 4. evaluate: measure a skill from a given rung without learning. Stage 0 is the full skill.
@@ -280,7 +286,8 @@ class Coach:
             Programs(src).dry_run([dict(c.measure) for c in chain], {"goal": dict(goal.measure),
                                                                       "chain": [dict(c.measure) for c in chain], "state": {}})
         except ProgramError as e:
-            return f"program rejected: {e}", []
+            return (f"program rejected: {e}\nMeasures have keys x, y, z (no 'pos'). Reference program:\n"
+                    f"```python\n{TEMPLATE_PROGRESS.strip()}\n```"), []
         ladder = ladder_from_chain([c.id for c in chain], int(rungs))
         if not ladder:
             return "goal cell has no chain to build a ladder from", []
@@ -474,7 +481,9 @@ class Coach:
         reply = self.llm.chat(msgs, images=images)
         call = extract_tool_call(reply)
         if call is None:
-            result, imgs = "No tool call found in your reply. Reply with reasoning, then ONE fenced json tool call.", []
+            tail = reply[-600:].replace("\n", " ")
+            result, imgs = ("No tool call found in your reply. Reply with reasoning, then ONE fenced json tool call "
+                            "like ```json\\n{\"tool\": \"look\", \"args\": {}}\\n```. Your reply ended with: " + tail), []
             call = {"tool": "(none)", "args": {}}
         else:
             self.log(f"coach[{self.turn}]: {call.get('tool')} {json.dumps(call.get('args', {}))[:200]}")

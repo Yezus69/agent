@@ -108,38 +108,72 @@ class LLM:
 
 
 _JSON_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_PY_BLOCK = re.compile(r"```python\s*(.*?)```", re.DOTALL)
+
+
+def _loads(s: str):
+    # strict=False lets raw newlines/tabs inside strings through - models
+    # routinely paste multi-line programs into JSON strings unescaped
+    return json.loads(s, strict=False)
 
 
 def extract_tool_call(text: str) -> dict | None:
     """Find the tool call in a reply: last fenced JSON block, else last
-    balanced top-level object containing a "tool" key."""
+    balanced top-level object containing a "tool" key. A fenced ```python
+    block in the same reply is attached as args["program"] when the call
+    has no usable program of its own."""
+    found: dict | None = None
     blocks = _JSON_BLOCK.findall(text)
     for b in reversed(blocks):
         try:
-            obj = json.loads(b)
+            obj = _loads(b)
             if isinstance(obj, dict) and "tool" in obj:
-                return obj
+                found = obj
+                break
         except json.JSONDecodeError:
             continue
-    # fallback: scan for balanced braces from each '{' that precedes '"tool"'
-    for start in [m.start() for m in re.finditer(r"\{", text)][::-1]:
-        depth = 0
-        for i in range(start, len(text)):
-            if text[i] == "{":
-                depth += 1
-            elif text[i] == "}":
-                depth -= 1
-                if depth == 0:
-                    chunk = text[start:i + 1]
-                    if '"tool"' in chunk:
-                        try:
-                            obj = json.loads(chunk)
-                            if isinstance(obj, dict) and "tool" in obj:
-                                return obj
-                        except json.JSONDecodeError:
-                            pass
-                    break
-    return None
+    if found is None:
+        # fallback: scan for balanced braces from each '{' that precedes '"tool"'
+        for start in [m.start() for m in re.finditer(r"\{", text)][::-1]:
+            depth = 0
+            in_str = False
+            esc = False
+            for i in range(start, len(text)):
+                ch = text[i]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                    continue
+                if ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        chunk = text[start:i + 1]
+                        if '"tool"' in chunk:
+                            try:
+                                obj = _loads(chunk)
+                                if isinstance(obj, dict) and "tool" in obj:
+                                    found = obj
+                            except json.JSONDecodeError:
+                                pass
+                        break
+            if found is not None:
+                break
+    if found is not None:
+        py = _PY_BLOCK.findall(text)
+        args = found.get("args")
+        if py and isinstance(args, dict):
+            prog = args.get("program")
+            if not isinstance(prog, str) or "def " not in prog:
+                args["program"] = py[-1].strip() + "\n"
+    return found
 
 
 __all__ = ["LLM", "LLMError", "extract_tool_call"]
