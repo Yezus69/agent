@@ -52,6 +52,7 @@ class Cell:
     tags: list = field(default_factory=list)
     retired: bool = False   # duplicate under the current cell key (or a handover state); kept for chains only
     scene: int = -1         # the measure's scene id under the archive's schema
+    actions: list | None = None   # the babble segment that led here from the parent (one [n_heads] row per decision)
 
     @property
     def level(self) -> int:
@@ -243,7 +244,7 @@ class Archive:
     # -- minting -------------------------------------------------------
     def add(self, blob: bytes, measure: dict, *, parent: int | None, steps_from_parent: int = 0,
             frame: np.ndarray | None = None, rich: dict | None = None, tags: list | None = None,
-            force: bool = False) -> Cell | None:
+            force: bool = False, actions=None) -> Cell | None:
         """Mint a cell if its key is new. Returns the new cell or None.
         ``force`` mints even when the key exists (e.g. a skill's handover
         states); such cells are retired from exploration selection."""
@@ -259,7 +260,8 @@ class Archive:
         c = Cell(id=cid, key=list(key), parent=parent, depth=depth, measure=dict(measure),
                  created_at=time.time(), blob="pending", first_of_level=first,
                  steps_from_parent=int(steps_from_parent), rich=rich, tags=list(tags or []),
-                 retired=duplicate or force, scene=scene)
+                 retired=duplicate or force, scene=scene,
+                 actions=[[int(x) for x in row] for row in actions] if actions is not None else None)
         self.by_id[cid] = c
         if not duplicate and not force:
             self.cells[key] = c
@@ -419,6 +421,48 @@ class Archive:
 
     def firsts(self) -> list[Cell]:
         return [c for c in self.by_id.values() if c.first_of_level]
+
+    def route_actions(self, from_cell, to_cell) -> list | None:
+        """The recorded babble from ``from_cell`` down its chain to ``to_cell``
+        (``from_cell`` must be an ancestor). None when any segment on the way
+        was minted before segments were recorded. This is the agent's own
+        lucky experience, replayable as a self-demonstration."""
+        a = self.by_id[from_cell] if isinstance(from_cell, int) else from_cell
+        b = self.by_id[to_cell] if isinstance(to_cell, int) else to_cell
+        segs = []
+        c = b
+        while c is not None and c.id != a.id:
+            if c.actions is None:
+                return None
+            segs.append(c.actions)
+            c = self.by_id.get(c.parent) if c.parent is not None else None
+        if c is None:
+            return None            # a is not an ancestor of b
+        out = []
+        for s in reversed(segs):
+            out.extend(s)
+        return out
+
+    def demo_route(self, from_cell, goal, schema, radius: float = 250.0) -> tuple[list | None, Cell | None]:
+        """A replayable route from ``from_cell`` to some archived state that
+        satisfies ``goal`` (same scene, within ``radius``, the goal's raised
+        counters met) - the goal cell itself or any descendant state like it.
+        Returns (actions, target cell) or (None, None)."""
+        start = self.by_id[from_cell] if isinstance(from_cell, int) else from_cell
+        g = self.by_id[goal] if isinstance(goal, int) else goal
+        raised = [f for f in schema.progress_fields if float(g.measure.get(f, 0) or 0) > 0]
+        best = None
+        for c in self.by_id.values():
+            if c.level != g.level:
+                continue
+            if not all(float(c.measure.get(f, 0) or 0) >= float(g.measure.get(f, 0) or 0) for f in raised):
+                continue
+            if schema.place_fields and (not schema.has_place(c.measure) or schema.dist(c.measure, g.measure) > radius):
+                continue
+            route = self.route_actions(start, c)
+            if route is not None and (best is None or len(route) < len(best[0])):
+                best = (route, c)
+        return best if best is not None else (None, None)
 
     def progress_firsts(self, fields=None) -> list[tuple[str, int, int, Cell]]:
         """Objectives reached: for each progress counter (the schema's, plus any

@@ -323,3 +323,35 @@ def test_easiest_rung_is_a_set_of_chain_cells_near_the_goal(tmp_path):
     assert isinstance(ladder[-1], list) and len(ladder[-1]) >= 2
     assert all(arch.by_id[i].measure["x"] >= 3000.0 for i in ladder[-1])
     assert all(isinstance(r, int) for r in ladder[:-1]) and goal.id not in ladder[-1]
+
+
+def test_cells_remember_their_babble_and_routes_replay(tmp_path):
+    """Each minted cell keeps the babble segment that led to it; the route from an
+    ancestor replays to the same state on a deterministic platform."""
+    import numpy as np
+    from agent.archive import Archive
+    from agent.explore import Explorer
+    from agent.mock_env import MockFleet
+
+    fleet = MockFleet(4, seed=11)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    Explorer(fleet, arch, tmp_path / "e", log=lambda s: None, seed=11).run(seconds=6.0, rollout_len=40, thumbs=False)
+    cells = [c for c in arch.by_id.values() if c.parent is not None and not c.retired]
+    assert cells and all(c.actions is not None and len(c.actions) == c.steps_from_parent for c in cells)
+    deep = max(cells, key=lambda c: c.depth)
+    chain = arch.chain(deep)
+    start = chain[max(0, len(chain) - 3)]
+    route = arch.route_actions(start, deep)
+    assert route is not None and len(route) == sum(c.steps_from_parent for c in chain[chain.index(start) + 1:])
+    fleet.load(0, arch.blob(start))
+    for a in route:
+        fleet.step_subset([0], np.array([a], dtype=np.int64))
+    m = fleet.current(0)[1]
+    assert fleet.spec.measure.cell_key(m) == tuple(deep.key)
+    # reload of the index keeps the segments
+    arch.save()
+    arch2 = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    assert arch2.by_id[deep.id].actions == deep.actions
+    # demo_route finds a state that satisfies a goal near the target
+    acts, target = arch2.demo_route(start.id, deep.id, fleet.spec.measure)
+    assert acts is not None and target is not None

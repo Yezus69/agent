@@ -171,6 +171,7 @@ class Explorer:
             held_key: list[tuple | None] = [None] * n
             held_for = [0] * n
             minted = [0] * n
+            seg: list[list] = [[] for _ in range(n)]      # babble since the last mint, per env
             last_m: list[dict | None] = [dict(sm) for sm in start_measures]
             for i in range(n):
                 self.babble.reset(i)
@@ -178,6 +179,9 @@ class Explorer:
             for t in range(rollout_len):
                 acts = self.babble.draw()
                 measures, restarted = self._step(fleet, acts)
+                for i in range(n):
+                    if alive[i]:
+                        seg[i].append([int(x) for x in acts[i]])
                 decisions += n
                 for i in range(n):
                     if not alive[i]:
@@ -215,9 +219,11 @@ class Explorer:
                             rich = {"entry_from": dict(last_m[i])}
                             arch.note_transition(parent_cell.level, scene_now, last_m[i])
                         blob = fleet.save(i) if hasattr(fleet, "save") else b""      # no restore: a place, not a start
-                        c = arch.add(blob, m, parent=parents[i], steps_from_parent=t - last_new[i], rich=rich)
+                        c = arch.add(blob, m, parent=parents[i], steps_from_parent=len(seg[i]), rich=rich,
+                                     actions=seg[i])      # the segment IS the count of decisions since the parent
                         if c is not None:
                             minted[i] += 1
+                            seg[i] = []
                             fresh.append((i, c))
                             parents[i] = c.id
                             last_new[i] = t
