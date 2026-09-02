@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="place emb
 
 def _tv(n: int, tmp_path: Path, seed: int = 3):
     from agent.tv import TVFleet
-    return TVFleet(MockFleet(n, seed=seed), codebook_path=tmp_path / "place" / "codebook.json", log=lambda s: None)
+    return TVFleet(MockFleet(n, seed=seed), codebook_path=tmp_path / "place" / "codebook.json", log=lambda s: None, place_threshold=0.95)
 
 
 def test_tv_measures_are_pixels_only(tmp_path: Path):

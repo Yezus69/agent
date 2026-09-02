@@ -197,6 +197,11 @@ class MockFleet:
         for i, b in pairs:
             self.load(i, b)
 
+    def restart(self, ids) -> None:
+        """The game's own restart (power-on / the save file): no archive state."""
+        for i in ids:
+            self.states[int(i)] = _State()
+
     # -- measure / render ---------------------------------------------
     def _measure(self, s: _State, code: bool = True) -> dict:
         m = invalid_measure()

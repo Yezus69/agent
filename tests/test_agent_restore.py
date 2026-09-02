@@ -48,7 +48,7 @@ def test_couch_setup_discovers_and_learns_the_room(tmp_path: Path):
     from agent.tv import TVFleet
 
     fleet = TVFleet(ReplayFleet(MockFleet(8, seed=4), log=lambda s: None),
-                    codebook_path=tmp_path / "place" / "codebook.json", log=lambda s: None)
+                    codebook_path=tmp_path / "place" / "codebook.json", log=lambda s: None, place_threshold=0.95)
     arch = Archive(tmp_path / "archive", schema=fleet.spec.measure)
     ex = Explorer(fleet, arch, tmp_path / "explore", log=lambda s: None, seed=4)
     rep = ex.run(seconds=120.0, rollout_len=60, thumbs=False)
@@ -79,3 +79,60 @@ def test_couch_setup_discovers_and_learns_the_room(tmp_path: Path):
     assert (rep["stage_rates"][easiest] or 0.0) >= 0.6 or rep["cur_stage"] < easiest, rep
     print("replayed decisions:", inner.replayed, "practice decisions:", rep["decisions"])
     fleet.close()
+
+
+class _NoRestore:
+    """A platform with no restore at all: only the game's own restart."""
+
+    def __init__(self, fleet):
+        self._fleet = fleet
+        self.n = fleet.n
+        self.spec = fleet.spec
+        self.boot_measure = fleet.boot_measure
+
+    def __getattr__(self, name):
+        if name in ("load", "load_many", "save", "step_blind", "boot_blob"):
+            raise AttributeError(f"no {name} on this platform")
+        return getattr(self._fleet, name)
+
+    def restart(self, ids):
+        self._fleet.restart(ids)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="practice needs the GPU to be quick")
+def test_practice_without_any_restore_via_approach(tmp_path: Path):
+    """No savestates, no replay: each episode starts from the game's restart and
+    an approach (here scripted: walk east until near the door) plays the agent
+    to the start of the leg. The body must still learn the leg (entering the
+    room) while approach steps are masked out of PPO."""
+    from agent.approach import ScriptedApproach
+    from agent.body import Body
+    from agent.explore import Explorer
+    from agent.mock_env import DOOR
+    from agent.practice import Practice, PracticeSpec
+    from agent.programs import TEMPLATE_PROGRESS
+
+    base = MockFleet(8, seed=6)
+    arch = Archive(tmp_path / "archive", schema=base.spec.measure)     # discovery may use the mock's savestates
+    Explorer(base, arch, tmp_path / "explore", log=lambda s: None, seed=6).run(seconds=25.0, rollout_len=80, thumbs=False)
+    inside = arch.cells_in_level(INSIDE)
+    assert inside
+    goal = min(inside, key=lambda c: c.id)
+    fleet = _NoRestore(base)
+    east = 1          # the mock's move index that increases x (see mock_env._MOVE_DIRS)
+
+    def walk(i, step, m):
+        return None if m.get("x", 0.0) >= DOOR[0] - 350.0 else np.array([east, 0], dtype=np.int64)
+
+    device = torch.device("cuda:0")
+    body = Body(fleet.spec.actions, frame_stack=2).to(device)
+    spec = PracticeSpec(name="enter_room_no_restore", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[goal.id],
+                        goal_cell=goal.id, horizon=160, window=12, promote_at=0.7, curriculum="fixed", starts="approach",
+                        ppo={"rollout_len": 32, "minibatches": 2, "epochs": 3})
+    pr = Practice(fleet, arch, body, spec, tmp_path / "practice", device, log=lambda s: None)
+    pr.approach = ScriptedApproach(fleet, walk, max_steps=300)
+    rep = pr.run(max_decisions=300_000, max_seconds=360.0)
+    pr.close()
+    assert rep["episodes"] > 20 and rep["decisions"] > 5000, rep
+    assert pr.approach.restarts >= rep["episodes"]
+    assert (rep["stage_rates"][0] or 0.0) >= 0.5, rep["stage_rates"]

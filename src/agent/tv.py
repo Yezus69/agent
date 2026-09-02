@@ -28,14 +28,18 @@ TV_MEASURE = MeasureSchema(scene_field="scene", place_fields=(), place_res=(), h
 class TVFleet:
     """A fleet whose measures come from pixels only."""
 
-    def __init__(self, fleet, place_coder=None, *, codebook_path: str | Path | None = None, log=print) -> None:
+    PLACE_THRESHOLD = 0.85     # real-game frames: ~1.7 telemetry bins (~500 units) per code on SM64; 0.95 = one code per frame
+
+    def __init__(self, fleet, place_coder=None, *, codebook_path: str | Path | None = None, log=print,
+                 place_threshold: float | None = None) -> None:
         self._fleet = fleet
         self.log = log
         if codebook_path is not None:
             Path(codebook_path).parent.mkdir(parents=True, exist_ok=True)
         if place_coder is None:
             from agent.place import PlaceCodebook, PlaceCoder, PlaceEmbedder
-            place_coder = PlaceCoder(PlaceEmbedder(), PlaceCodebook(path=codebook_path))
+            th = self.PLACE_THRESHOLD if place_threshold is None else float(place_threshold)
+            place_coder = PlaceCoder(PlaceEmbedder(), PlaceCodebook(threshold=th, path=codebook_path))
         self.coder = place_coder
         inner = fleet.spec
         self.spec = GameSpec(inner.name + "_tv", inner.actions, TV_MEASURE, inner.frames_per_decision, inner.policy_hw,

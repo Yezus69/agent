@@ -413,6 +413,11 @@ class Sm64Fleet:
             self._restart(i)
             self.inst[i].load(blob)
 
+    def restart(self, ids) -> None:
+        """The game's own restart: the power-on state the boot record reaches.
+        (A platform without savestates would reboot here; the emulator loads it.)"""
+        self.load_many([(int(i), self.boot_blob) for i in ids])
+
     def load_many(self, pairs: list[tuple[int, bytes]]) -> None:
         list(self._pool.map(lambda p: self.load(p[0], p[1]), pairs))
 

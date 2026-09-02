@@ -76,7 +76,7 @@ class Explorer:
         self.rng = np.random.default_rng(seed)
         self.babble = Babble(fleet.n, self.rng, fleet.spec.actions)
         if not archive.by_id:
-            root = archive.add(fleet.boot_blob, fleet.boot_measure, parent=None, frame=fleet.boot_frame,
+            root = archive.add(getattr(fleet, "boot_blob", None) or b"", fleet.boot_measure, parent=None, frame=fleet.boot_frame,
                                tags=["root"])
             log(f"explore: archive root = cell {root.id} {self.schema.scene_name(root.level)}")
         self._log_f = open(self.out / "explore.jsonl", "a", encoding="utf-8")

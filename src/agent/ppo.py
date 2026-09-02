@@ -60,12 +60,14 @@ class Rollout:
         self.logp = torch.zeros(T, N, device=device)
         self.value = torch.zeros(T, N, device=device)
         self.reward = torch.zeros(T, N, device=device)
+        self.valid = torch.ones(T, N, device=device)    # 0: an approach step (another skill drove; no learning)
         self.h0 = torch.zeros(1, N, gru_dim, device=device)
         self.t = 0
 
-    def add(self, obs, prev_onehot, skill, first, actions, logp, value) -> None:
+    def add(self, obs, prev_onehot, skill, first, actions, logp, value, valid=None) -> None:
         t = self.t
         self.obs[t] = obs
+        self.valid[t] = 1.0 if valid is None else torch.as_tensor(valid, dtype=torch.float32, device=self.device)
         self.prev_onehot[t] = prev_onehot
         self.skill[t] = skill
         self.first[t] = first
@@ -84,6 +86,7 @@ class Rollout:
         return self.t >= self.T
 
     def reset(self, h0: torch.Tensor) -> None:
+        self.valid.fill_(1.0)
         self.t = 0
         self.h0.copy_(h0)
 
@@ -124,15 +127,17 @@ class PPO:
 
     @torch.no_grad()
     def _gae(self, ro: Rollout, last_value: torch.Tensor):
-        T, N = ro.T, ro.N
-        adv = torch.zeros(T, N, device=self.device)
-        gae = torch.zeros(N, device=self.device)
+        T = ro.T
+        adv = torch.zeros(T, ro.N, device=self.device)
+        lastgaelam = torch.zeros(ro.N, device=self.device)
         for t in reversed(range(T)):
             nv = last_value if t == T - 1 else ro.value[t + 1]
             nonterminal = 1.0 - ro.done[t]
+            if t < T - 1:
+                nonterminal = nonterminal * ro.valid[t + 1]     # the next step was not ours: nothing to bootstrap from
             delta = ro.reward[t] + self.cfg.gamma * nv * nonterminal - ro.value[t]
-            gae = delta + self.cfg.gamma * self.cfg.lam * nonterminal * gae
-            adv[t] = gae
+            lastgaelam = (delta + self.cfg.gamma * self.cfg.lam * nonterminal * lastgaelam) * ro.valid[t]
+            adv[t] = lastgaelam
         return adv, adv + ro.value
 
     def update(self, ro: Rollout, last_value: torch.Tensor) -> dict:
@@ -150,12 +155,17 @@ class PPO:
                 logp, ent, v = self.body.evaluate(
                     ro.obs[:, idx], ro.prev_onehot[:, idx], ro.skill[:, idx],
                     ro.first[:, idx], ro.h0[:, idx], ro.actions[:, idx])
+                w = ro.valid[:, idx]
+                wsum = w.sum().clamp_min(1.0)
                 a = adv[:, idx]
-                a = (a - a.mean()) / (a.std() + 1e-8)
+                a_mean = (a * w).sum() / wsum
+                a_std = torch.sqrt(((a - a_mean) ** 2 * w).sum() / wsum)
+                a = (a - a_mean) / (a_std + 1e-8)
                 ratio = torch.exp(logp - ro.logp[:, idx])
-                pg = -torch.min(ratio * a, torch.clamp(ratio, 1 - cfg.clip, 1 + cfg.clip) * a).mean()
-                vf = 0.5 * F.mse_loss(v, ret[:, idx])
-                loss = pg + cfg.vf_coef * vf - self.ent_coef * ent.mean()
+                pg = -(torch.min(ratio * a, torch.clamp(ratio, 1 - cfg.clip, 1 + cfg.clip) * a) * w).sum() / wsum
+                vf = 0.5 * (((v - ret[:, idx]) ** 2) * w).sum() / wsum
+                ent_m = (ent * w).sum() / wsum
+                loss = pg + cfg.vf_coef * vf - self.ent_coef * ent_m
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.body.parameters(), cfg.max_grad_norm)
@@ -163,9 +173,9 @@ class PPO:
                 with torch.no_grad():
                     stats["pg"] += pg.item()
                     stats["vf"] += vf.item()
-                    stats["ent"] += ent.mean().item()
-                    stats["kl"] += (ro.logp[:, idx] - logp).mean().item()
-                    stats["clipfrac"] += ((ratio - 1).abs() > cfg.clip).float().mean().item()
+                    stats["ent"] += ent_m.item()
+                    stats["kl"] += (((ro.logp[:, idx] - logp) * w).sum() / wsum).item()
+                    stats["clipfrac"] += ((((ratio - 1).abs() > cfg.clip).float() * w).sum() / wsum).item()
                 n_mb += 1
         self.updates += 1
         out = {k: v / max(1, n_mb) for k, v in stats.items()}

@@ -252,8 +252,13 @@ second scene discovered, its entry learned by practice.
 tokens average-pooled onto a 3×4 grid and concatenated (the global CLS token is
 useless for place: 0.94–0.98 cosine across a whole field; the grid feature falls from
 0.98 at 30 units to 0.89 at 1,200 and 0.69 across scenes), then an online
-nearest-centroid codebook (threshold 0.95 ≈ a 300–600 unit place). A code is a
-label, so progress along a chain of codes is the chain index (`code_progress`).
+nearest-centroid codebook. The threshold is the place size, and real frames need a looser one
+than synthetic ones: on 2,500 archived SM64 frames (one per 300-unit cell, camera free), the
+visual nearest neighbour is a median 787 units away in the world and in the same scene 99% of
+the time; at threshold 0.85 a code covers 1.7 telemetry bins (~500 units), at 0.95 every frame
+is its own code (TV-mode discovery minted 934 cells in five minutes that way). TV mode defaults
+to 0.85; the mock's near-identical frames use 0.95. A code is a label, so progress along a
+chain of codes is the chain index (`code_progress`).
 
 **Measurement the game does not expose** (`detectors.py`): the coach writes
 `detect(frame) -> number` (a HUD crop, a colour count, a bar length), it is validated
@@ -277,13 +282,20 @@ accelerator for the coach, never something the loop requires.
   *is* the input history since the restart; restore = restart and press the same
   buttons again, on just the instances being restored (`step_subset`). A restore
   costs as many decisions as the route is long, so ladders stay short and starts
-  are reused. Stochastic games land nearby rather than exactly; practice trains the
-  body to cope. The couch setup (TV mode over replay restore) runs the whole loop on
-  the mock (`tests/test_agent_restore.py`).
-- **C2** no restore at all (a live match): the learned skills themselves are the way
-  back - each practice episode starts from the game's restart and replays the skill
-  chain live; opponents come from league play against the agent's own checkpoints in
-  private matches. Not built yet; it needs masked PPO rollouts for the approach phase.
+  are reused: in the mock's couch test the replays cost 1.5× the decisions the
+  practice itself made. Stochastic games land nearby rather than exactly; practice
+  trains the body to cope. The couch setup (TV mode over replay restore) runs the
+  whole loop on the mock (`tests/test_agent_restore.py`).
+- **C2** no restore at all (`approach.py`): each practice episode starts from the
+  game's own restart (`fleet.restart`) and an *approach* plays the already-learned
+  skill chain (each with its own body) until the leg being practised begins; those
+  steps are recorded with `valid=0`, so PPO's advantages, losses and bootstrapping
+  skip them. The coach switches to this automatically when the platform has no
+  `load`. Tested on the mock with a scripted approach: the body learns the room
+  entry while every episode is paid for from the restart. What C2 does not yet
+  cover: discovery on such a platform is forward-only from wherever the skill chain
+  delivers the agent, and opponents in live games need league play against the
+  agent's own checkpoints in private matches.
 
 **Honest compute.** SM64 gives 255 decisions/s across 8 native instances here; the
 sealed castle entry took about 1.4 M decisions (~1.5 h). A PC game running at 1× on

@@ -51,6 +51,7 @@ class PracticeSpec:
     frame_stack: int = 2
     notes: str = ""
     ppo: dict = field(default_factory=dict)
+    starts: str = "archive"          # "archive": load the rung's savestate; "approach": play there from the restart
 
 
 def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
@@ -126,6 +127,9 @@ class _Env:
         self.prev_action = None
         self.first = True
         self.ring: list[np.ndarray] = []
+    approaching: bool = False
+    approach_steps: int = 0
+
 
 
 def stalled_minutes(practice_dir: str | Path, *, max_rate: float = 0.2) -> tuple[float, int | None, float]:
@@ -219,6 +223,7 @@ class Practice:
         self.curve: list[dict] = []
         self.complete = False
         self.on_success = None      # optional callable(i, measure) - e.g. mint handover states
+        self.approach = None        # tier C2: an approach provider (see approach.py) when spec.starts == 'approach'
         SC = self.schema.scene_field
         goal = archive.by_id.get(spec.goal_cell) if spec.goal_cell is not None else None
         self.goal_measure = dict(goal.measure) if goal else None
@@ -348,13 +353,34 @@ class Practice:
     def _reset_env(self, i: int, stage: int | None = None) -> None:
         e = self.envs[i]
         e.stage = self._pick_stage() if stage is None else int(stage)
-        cell = self._rung_cell(e.stage)
-        self.fleet.load(i, self.archive.blob(cell))
+        if self.spec.starts == "approach" and self.approach is not None:
+            self.approach.begin(i)                 # the game's restart; learned skills play us to the start
+            e.approaching = True
+            e.approach_steps = 0
+        else:
+            cell = self._rung_cell(e.stage)
+            self.fleet.load(i, self.archive.blob(cell))
         frame, m = self.fleet.current(i)
         e.step = 0
         e.ret = 0.0
         e.prev = dict(m)
         e.stable = dict(m)
+        e.start = dict(m)
+        e.ctx = {"step": 0, "start": e.start, "goal": self.goal_measure, "chain": self.chain_measures,
+                 "state": {}, "rich": None, "frame_change": 0.0}
+        e.prev_frame = frame
+        e.prev_action = self.space.neutral()
+        e.first = True
+        e.ring = [frame]
+
+    def _begin_episode(self, i: int, frame: np.ndarray, m: dict) -> None:
+        """Start an episode here (after an approach arrived)."""
+        e = self.envs[i]
+        e.approaching = False
+        e.step = 0
+        e.ret = 0.0
+        e.prev = dict(m)
+        e.stable = None
         e.start = dict(m)
         e.ctx = {"step": 0, "start": e.start, "goal": self.goal_measure, "chain": self.chain_measures,
                  "state": {}, "rich": None, "frame_change": 0.0}
@@ -510,9 +536,20 @@ class Practice:
             prev_oh, first = self._meta_batch()
             self.h = self.h * (1.0 - first)[None, :, None]
             actions, logp, value, self.h = self.actor.act(obs, prev_oh, skill, self.h)
-            if learn:
-                ro.add(obs, prev_oh, skill, first, actions, logp, value)
             acts_np = actions.cpu().numpy()
+            valid = None
+            if self.approach is not None:
+                valid = np.ones(N, dtype=np.float32)
+                for i, e in enumerate(self.envs):
+                    if e.approaching:
+                        a, arrived = self.approach.act(i, frames[i], e.prev_frame, e.prev)
+                        if a is not None:
+                            acts_np[i] = a
+                        valid[i] = 0.0
+                        e.approach_steps += 1
+                actions = torch.as_tensor(acts_np, device=self.device)
+            if learn:
+                ro.add(obs, prev_oh, skill, first, actions, logp, value, valid=valid)
             for e in self.envs:
                 e.first = False
             # -- step
@@ -527,6 +564,20 @@ class Practice:
                 e.ctx["step"] = e.step
                 fc = float(np.abs(res.frames[i].astype(np.int16) - frames[i].astype(np.int16)).mean() / 255.0)
                 e.ctx["frame_change"] = fc
+                if e.approaching:
+                    verdict = "restart" if res.restarted[i] else self.approach.after_step(i, m)
+                    if verdict == "arrived":
+                        self._begin_episode(i, res.frames[i], m)
+                    elif verdict == "restart":
+                        self.approach.begin(i)
+                        e.approach_steps = 0
+                        fr, mm = self.fleet.current(i)
+                        e.prev_frame, e.prev = fr, dict(mm)
+                    else:
+                        e.prev = dict(m)
+                    rewards[i] = 0.0
+                    dones[i] = 0.0
+                    continue
                 if res.restarted[i]:
                     r, done, reason = 0.0, True, "restart"
                 else:

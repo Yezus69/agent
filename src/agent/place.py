@@ -129,8 +129,9 @@ class PlaceCoder:
     """frame -> place code, for adapters without coordinates."""
 
     def __init__(self, embedder: PlaceEmbedder | None = None, codebook: PlaceCodebook | None = None) -> None:
-        self.embedder = embedder or PlaceEmbedder()
-        self.codebook = codebook or PlaceCodebook()
+        # `or` would drop an EMPTY codebook (len 0 is falsy) and with it its path and threshold
+        self.embedder = embedder if embedder is not None else PlaceEmbedder()
+        self.codebook = codebook if codebook is not None else PlaceCodebook()
 
     def __call__(self, frame: np.ndarray) -> int:
         return self.codebook.assign(self.embedder(frame)[0])

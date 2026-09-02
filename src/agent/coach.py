@@ -458,13 +458,37 @@ class Coach:
                                     goal_cell=sk["goal_cell"], horizon=sk.get("horizon", 300))
                 self.specs[name] = spec
             body = self._body_for(name)
+            if not hasattr(self.fleet, "load"):
+                spec.starts = "approach"       # tier C2: no restore on this platform - play there from the restart
             pr = Practice(self.fleet, self.archive, body, spec,
                           self.out / "practice" / name, self.device, log=self.log)
+            if spec.starts == "approach":
+                pr.approach = self._approach_for(name)
             saved = self.skills.get(name, {}).get("cur_stage")
             if saved is not None and 0 <= int(saved) < pr.n_stages:
                 pr.cur_stage = int(saved)      # resume the curriculum where it was
             self.practices[name] = pr
         return self.practices[name]
+
+    def _approach_for(self, name: str):
+        """The learned skills that lead to this skill's start, played live from
+        the game's restart (start_skill chain, innermost last). No start_skill:
+        the leg begins at the restart itself."""
+        from agent.approach import SkillChainApproach
+        legs = []
+        chain_names = []
+        cur = self.skills.get(name, {}).get("start_skill")
+        while cur and cur not in chain_names and cur in self.skills:
+            chain_names.append(cur)
+            cur = self.skills[cur].get("start_skill")
+        for nm in reversed(chain_names):
+            sk = self.skills[nm]
+            prog = Programs(sk["program"], self.schema)
+            goal = self.archive.by_id[sk["goal_cell"]].measure if sk.get("goal_cell") in self.archive.by_id else None
+            chain = [dict(c.measure) for c in self.archive.chain(sk["goal_cell"])] if goal is not None else []
+            legs.append((self._body_for(nm), prog, goal, chain, int(sk.get("horizon", 300)), int(sk["skill_id"])))
+        self.log(f"coach: practice '{name}' starts by approach through {chain_names[::-1] or 'nothing (the restart)'}")
+        return SkillChainApproach(self.fleet, legs, self.device, self.spec.actions)
 
     def t_run_practice(self, name: str, minutes: float) -> tuple[str, list]:
         pr = self._practice(str(name))
@@ -533,7 +557,10 @@ class Coach:
                 return f"unknown skill {nm}", []
         fleet, N = self.fleet, self.fleet.n
         deadline = time.time() + max(0.5, float(minutes)) * 60.0
-        fleet.load_many([(i, fleet.boot_blob) for i in range(N)])
+        if hasattr(fleet, "load_many"):
+            fleet.load_many([(i, fleet.boot_blob) for i in range(N)])
+        else:
+            fleet.restart(list(range(N)))      # no restore on this platform: the game's own restart
         report = []
         frames = np.stack([fleet.current(i)[0] for i in range(N)])
         measures = [fleet.current(i)[1] for i in range(N)]
