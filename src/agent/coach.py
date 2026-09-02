@@ -90,6 +90,7 @@ TOOLS_DOC = """Tools:
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
 - play(skills:[str], minutes:number=3): from the root state, run the skills in order on all instances; report where each got.
+- retire_skill(name:str, reason:str): stop suggesting/practising a skill (e.g. one superseded by a composed pair).
 - notebook_read(): the whole notebook.
 - notebook_write(section:str, text:str): replace one section of the notebook (sections: Game, Map, Skills, Lessons, Plan, Log).
 - done(reason:str): stop the session.
@@ -510,6 +511,10 @@ class Coach:
             if not keep.any():
                 break
             strips.append([frames[0]])
+        for nm in names:
+            if nm in self.skills:
+                self.skills[nm]["played_chain"] = list(names)
+        self._save_skills()
         from PIL import Image
         sheet = None
         rows = []
@@ -528,6 +533,67 @@ class Coach:
             Image.fromarray(sheet).save(p)
             images.append(p)
         return "\n".join(report), images
+
+    def t_retire_skill(self, name: str, reason: str = "") -> tuple[str, list]:
+        """Mark a skill retired: it is no longer suggested or practised (its
+        body checkpoint stays on disk)."""
+        sk = self.skills.get(str(name))
+        if sk is None:
+            return f"unknown skill {name}", []
+        sk["status"] = "retired"
+        sk["retired_reason"] = str(reason)
+        self._save_skills()
+        return f"skill '{name}' retired ({reason})", []
+
+    def _composed_chain(self) -> list[str]:
+        """Complete skills ordered into a chain from the root: a skill whose
+        start_cell lies in the scene another complete skill reaches follows it."""
+        complete = {n: s for n, s in self.skills.items() if s.get("status") == "complete"}
+        if not complete:
+            return []
+        def scene_of_goal(s):
+            g = self.archive.by_id.get(s.get("goal_cell"))
+            return g.level if g else None
+        def scene_of_start(s):
+            if s.get("start_cell") is None:
+                return None
+            c = self.archive.by_id.get(s["start_cell"])
+            return c.level if c else None
+        roots = [n for n, s in complete.items() if s.get("start_cell") is None]
+        chain: list[str] = []
+        if not roots:
+            return list(complete)[:1]
+        cur = roots[0]
+        chain.append(cur)
+        seen = {cur}
+        while True:
+            reach = scene_of_goal(complete[cur])
+            nxt = next((n for n, s in complete.items() if n not in seen and scene_of_start(s) == reach), None)
+            if nxt is None:
+                break
+            chain.append(nxt)
+            seen.add(nxt)
+            cur = nxt
+        return chain
+
+    def _superseded(self, name: str, sk: dict) -> str | None:
+        """A training skill is superseded when a complete skill with a start_cell
+        has the same goal and another complete skill reaches that start scene."""
+        if sk.get("start_cell") is not None:
+            return None
+        for other, o in self.skills.items():
+            if other == name or o.get("status") != "complete" or o.get("start_cell") is None:
+                continue
+            if o.get("goal_cell") != sk.get("goal_cell"):
+                continue
+            start = self.archive.by_id.get(o["start_cell"])
+            if start is None:
+                continue
+            for third, t in self.skills.items():
+                g = self.archive.by_id.get(t.get("goal_cell")) if t.get("status") == "complete" else None
+                if g is not None and g.level == start.level and third != other:
+                    return other
+        return None
 
     def t_notebook_read(self) -> tuple[str, list]:
         return self.notebook.read(), []
@@ -584,9 +650,21 @@ class Coach:
     def _advice(self) -> str:
         """A one-line mechanical suggestion derived from the archive and skill
         library. Not route knowledge: it only reads what the run has found."""
-        targeted = {s.get("goal_cell") for s in self.skills.values()}
+        targeted = {s.get("goal_cell") for s in self.skills.values() if s.get("status") != "retired"}
         firsts = sorted(self.archive.firsts(), key=lambda c: c.id)
         root_level = firsts[0].level if firsts else None
+        # 1. a training skill made redundant by a complete composed pair: retire it
+        for n, s in self.skills.items():
+            if s.get("status") == "training":
+                by = self._superseded(n, s)
+                if by:
+                    return (f"skill '{n}' is superseded: '{by}' (complete) covers the same goal from a scene another "
+                            f"complete skill reaches. retire_skill(name='{n}') and do not practise it again.")
+        # 2. a composed chain of complete skills that has not been played since it formed
+        chain = self._composed_chain()
+        if len(chain) >= 2 and not self.skills.get(chain[-1], {}).get("played_chain"):
+            return (f"complete skills form a chain from the root: play(skills={json.dumps(chain)}) to see how far the body "
+                    f"gets on its own; then explore the newest scene (focus levels={{<its id>: 5}}) for the next objective.")
         for c in firsts:
             if c.level == root_level:
                 continue
