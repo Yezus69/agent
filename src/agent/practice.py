@@ -114,7 +114,11 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
     rungs = [body[i].id for i in idx]
     if archive is not None and schema is not None and schema.place_fields:
         rungs = _fill_gaps_from_archive(rungs, cells[-1], archive, schema, max_gap_units)
-    return rungs[:max_rungs] if len(rungs) > max_rungs else rungs
+    if len(rungs) > max_rungs:
+        # thin evenly, keeping both ends: truncating the tail would drop the rungs nearest the goal
+        keep = sorted(set(np.linspace(0, len(rungs) - 1, max_rungs).round().astype(int).tolist()))
+        rungs = [rungs[i] for i in keep]
+    return rungs
 
 
 def _fill_gaps_from_archive(rungs: list[int], goal, archive, schema, max_gap_units: float,
