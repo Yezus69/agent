@@ -45,6 +45,7 @@ class Cell:
     steps_from_parent: int = 0
     rich: dict | None = None
     tags: list = field(default_factory=list)
+    retired: bool = False   # duplicate under the current cell key; kept for chains only
 
     @property
     def level(self) -> int:
@@ -82,13 +83,26 @@ class Archive:
         tmp.replace(self.root / "index.json")
 
     def load(self) -> None:
+        """Load the index, recomputing keys under the current cell_key. When
+        several stored cells fall into one key, the earliest stays active and
+        the rest are retired (still resolvable for chains and blobs)."""
         data = json.loads((self.root / "index.json").read_text())
-        for d in data["cells"]:
+        retired = 0
+        for d in sorted(data["cells"], key=lambda d: d["id"]):
             c = Cell(**d)
+            c.key = list(cell_key(c.measure))
+            c.retired = False
             self.by_id[c.id] = c
-            self.cells[tuple(c.key)] = c
+            k = tuple(c.key)
+            if k in self.cells:
+                c.retired = True
+                self.cells[k].visits += c.visits
+                retired += 1
+            else:
+                self.cells[k] = c
             self.levels_seen[c.level] = self.levels_seen.get(c.level, 0) + 1
         self.events = list(data.get("events", []))
+        self.retired_on_load = retired
 
     def flush(self) -> None:
         """Wait for every queued blob write."""
@@ -213,7 +227,7 @@ class Archive:
         """Go-Explore selection: rarely-chosen cells first, shaped by the
         coach's focus: {"levels": {id: weight}, "prefer": "none|high|far|new|frontier",
         "near": [x,y,z], "near_level": id, "exclude_levels": [...], "y_min": v, "y_max": v}"""
-        cells = list(self.by_id.values())
+        cells = [c for c in self.by_id.values() if not c.retired]
         focus = focus or {}
         lv_w = {int(k): float(v) for k, v in (focus.get("levels") or {}).items()}
         excl = {int(v) for v in (focus.get("exclude_levels") or [])}
@@ -297,14 +311,20 @@ class Archive:
         return out[::-1]
 
     def cells_in_level(self, level: int) -> list[Cell]:
-        return [c for c in self.by_id.values() if c.level == int(level)]
+        return [c for c in self.by_id.values() if c.level == int(level) and not c.retired]
 
     def firsts(self) -> list[Cell]:
         return [c for c in self.by_id.values() if c.first_of_level]
 
+    @property
+    def active(self) -> int:
+        return len(self.cells)
+
     def summary(self) -> dict:
         per_level = {}
         for c in self.by_id.values():
+            if c.retired:
+                continue
             d = per_level.setdefault(c.level, {"name": level_name(c.level), "cells": 0, "y_min": 1e9, "y_max": -1e9,
                                                "first_cell": None, "max_depth": 0})
             d["cells"] += 1
@@ -313,8 +333,8 @@ class Archive:
             d["max_depth"] = max(d["max_depth"], c.depth)
             if c.first_of_level:
                 d["first_cell"] = c.id
-        return {"cells": len(self.by_id), "levels": per_level, "events": self.events[-20:],
-                "disk_mb": round(self.bytes_written / 1e6, 1)}
+        return {"cells": len(self.cells), "stored": len(self.by_id), "levels": per_level,
+                "events": self.events[-20:], "disk_mb": round(self.bytes_written / 1e6, 1)}
 
 
 __all__ = ["Archive", "Cell"]

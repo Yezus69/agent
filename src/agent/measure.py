@@ -73,9 +73,11 @@ def dist_xz(a: dict, b: dict) -> float:
     return math.sqrt((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2)
 
 
-def cell_key(m: dict, xz_res: float = 200.0, y_res: float = 120.0) -> tuple:
-    """Go-Explore cell: scene plus coarse position. Coarser than a body
-    step so one cell means 'about here', fine enough to climb with."""
+def cell_key(m: dict, xz_res: float = 300.0, y_res: float = 300.0) -> tuple:
+    """Go-Explore cell: scene plus coarse position. Coarse on purpose: one
+    cell means 'about here' (a Mario is ~160 tall), the fine structure is
+    found by the rollouts. Finer keys inflated the archive 3x with
+    mid-jump duplicates and diluted selection."""
     if not m.get("valid"):
         return ("invalid",)
     return (

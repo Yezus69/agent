@@ -43,7 +43,10 @@ class Babble:
                     d = int(self.rng.integers(0, 8))
                     m = 2 if self.rng.random() < 0.75 else 1
                     self.stick[i] = 1 + 3 * d + m
-                self.hold[i] = int(self.rng.geometric(1 / 8.0))
+                # mostly short segments; sometimes commit to a direction long
+                # enough to push through a door or along a ledge
+                mean = 25.0 if self.rng.random() < 0.3 else 6.0
+                self.hold[i] = int(self.rng.geometric(1 / mean))
             self.hold[i] -= 1
             acts[i, 0] = self.stick[i]
             if self.a_hold[i] > 0:
@@ -159,7 +162,7 @@ class Explorer:
             if now - last_log > 15.0:
                 last_log = now
                 rate = decisions / (now - t0)
-                self.log(f"explore: {len(arch.by_id)} cells (+{len(arch.by_id) - cells_before}), "
+                self.log(f"explore: {arch.active} cells (+{len(arch.by_id) - cells_before}), "
                          f"{batches} batches, {rate:.0f} dec/s, {arch.bytes_written / 1e6:.0f} MB, "
                          f"levels {sorted(arch.levels_seen)}")
         arch.save()
