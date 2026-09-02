@@ -123,8 +123,8 @@ class DetectedFleet:
         self.detectors.apply(frame[None], [m])
         return frame, m
 
-    def step_blind(self, actions, frames_per_decision=None):
-        return self._fleet.step_blind(actions, frames_per_decision)
+    # step_blind is NOT defined here: __getattr__ delegates it when the inner fleet has one,
+    # and raises AttributeError (so the explorer steps sighted) when it does not - e.g. TV mode.
 
 
 __all__ = ["Detector", "Detectors", "DetectedFleet", "DetectorError"]

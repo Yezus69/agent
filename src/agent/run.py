@@ -37,13 +37,15 @@ def training_device():
 def make_fleet(args: argparse.Namespace, out: Path):
     if getattr(args, "mock", False):
         from agent.mock_env import MockFleet
-        return MockFleet(args.envs, out, seed=args.seed, log=_log)
-    from agent.sm64_env import Sm64Fleet
-    fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=getattr(args, "show_window", False),
-                      log=_log).start()
+        fleet = MockFleet(args.envs, out, seed=args.seed, log=_log)
+    else:
+        from agent.sm64_env import Sm64Fleet
+        fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=getattr(args, "show_window", False),
+                          log=_log).start()
     if getattr(args, "tv", False):
         from agent.tv import TVFleet
-        fleet = TVFleet(fleet, codebook_path=out / "place" / "codebook.json", log=_log)
+        fleet = TVFleet(fleet, codebook_path=out / "place" / "codebook.json", log=_log,
+                        place_threshold=0.95 if getattr(args, "mock", False) else None)
         _log(f"TV mode: measures are pixels only (place codes + detectors); spec {fleet.spec.name}")
     return fleet
 

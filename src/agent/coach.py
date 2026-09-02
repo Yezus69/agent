@@ -254,11 +254,17 @@ class Coach:
                 images.append(p)
                 lines.append(f"  (image: first cell {c.id} of {self.schema.scene_name(c.level)}, {self.schema.summarize(c.measure)})")
         # extremes: highest cell per scene
+        hf = self.schema.height_field
         for lv in sorted(s["levels"]):
             cells = self.archive.cells_in_level(lv)
-            hi = max(cells, key=lambda c: c.measure["y"])
+            if not cells:
+                continue
             deep = max(cells, key=lambda c: c.depth)
-            lines.append(f"  scene {lv}: highest cell {hi.id} y={hi.measure['y']:.0f}; deepest cell {deep.id} depth {deep.depth}")
+            if hf and all(hf in c.measure for c in cells):
+                hi = max(cells, key=lambda c: float(c.measure[hf]))
+                lines.append(f"  scene {lv}: highest cell {hi.id} {hf}={float(hi.measure[hf]):.0f}; deepest cell {deep.id} depth {deep.depth}")
+            else:
+                lines.append(f"  scene {lv}: deepest cell {deep.id} depth {deep.depth} (no height measure on this platform)")
         if s["events"]:
             lines.append("recent events: " + "; ".join(f"{e['event']} {e.get('name', '')} cell {e.get('cell')}" for e in s["events"][-6:]))
         return "\n".join(lines), images
