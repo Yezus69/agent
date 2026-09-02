@@ -177,6 +177,13 @@ clear 0.7 success; 25% of episodes replay easier rungs, 15% probe the next harde
 Every practice writes `practice.jsonl` (curve), `episodes.jsonl`, 8-frame clip strips
 of recent successes and failures, and `body.pt`.
 
+**Rungs come from the archive, not only from the chain.** A chain is one babble path; a
+single hop in it can span thousands of units (a fall, a throw). When two consecutive rungs
+are farther apart than the gap limit, the ladder takes archived cells that lie in a corridor
+around that stretch, spaced along it (`_fill_gaps_from_archive`). A skill stalled on such
+a rung gets told to explore near it and redefine, which rebuilds the ladder with the new
+cells and keeps the body checkpoint.
+
 **A goal is a state, not a spot.** The reference program's success requires the goal
 cell's scene, place, *and* progress counters (a held boss, a collected star). Before this,
 an objective cell's practice was solved by standing next to King Bob-omb; the easiest

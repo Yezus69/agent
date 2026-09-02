@@ -68,7 +68,7 @@ def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
 
 
 def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.0,
-                      max_gap_steps: int = 80, max_rungs: int = 24, schema=None) -> list[int]:
+                      max_gap_steps: int = 80, max_rungs: int = 24, schema=None, archive=None) -> list[int]:
     """Rungs from root->goal spaced so that consecutive rungs are never more
     than ``max_gap_units`` apart along the chain, nor more than
     ``max_gap_steps`` babble decisions apart, and a rung sits at every
@@ -111,7 +111,49 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
     if len(idx) > max_rungs:
         keep = np.linspace(0, len(idx) - 1, max_rungs).round().astype(int)
         idx = [idx[k] for k in sorted(set(keep.tolist()))]
-    return [body[i].id for i in idx]
+    rungs = [body[i].id for i in idx]
+    if archive is not None and schema is not None and schema.place_fields:
+        rungs = _fill_gaps_from_archive(rungs, cells[-1], archive, schema, max_gap_units)
+    return rungs[:max_rungs] if len(rungs) > max_rungs else rungs
+
+
+def _fill_gaps_from_archive(rungs: list[int], goal, archive, schema, max_gap_units: float,
+                            corridor: float = 350.0, spacing: float = 450.0) -> list[int]:
+    """The chain is one babble path; when two consecutive rungs are far apart (a
+    fall, a throw, a long run), the archive usually holds other cells along that
+    stretch. Insert those that lie in a corridor around the straight segment,
+    spaced along it, so the reverse curriculum has a rung there."""
+    seq = [archive.by_id[r] for r in rungs if r in archive.by_id] + [goal]
+    out: list[int] = []
+    for a, b in zip(seq[:-1], seq[1:]):
+        out.append(a.id)
+        if a.level != b.level or not (schema.has_place(a.measure) and schema.has_place(b.measure)):
+            continue
+        pa = np.array(schema.pos(a.measure), dtype=float)
+        pb = np.array(schema.pos(b.measure), dtype=float)
+        seg = pb - pa
+        length = float(np.linalg.norm(seg))
+        if length <= max_gap_units:
+            continue
+        u = seg / length
+        cands = []
+        for c in archive.cells_in_level(a.level):
+            if c.id in (a.id, b.id) or not schema.has_place(c.measure):
+                continue
+            pc = np.array(schema.pos(c.measure), dtype=float) - pa
+            t = float(pc @ u)
+            if t <= spacing * 0.5 or t >= length - spacing * 0.5:
+                continue
+            off = float(np.linalg.norm(pc - t * u))
+            if off <= corridor:
+                cands.append((t, off, c.id))
+        cands.sort()
+        last_t = 0.0
+        for t, off, cid in cands:
+            if t - last_t >= spacing:
+                out.append(cid)
+                last_t = t
+    return out
 
 
 class _Env:

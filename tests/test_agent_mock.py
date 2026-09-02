@@ -221,3 +221,24 @@ def test_explore_then_practice(tmp_path: Path):
     assert (rates[easiest] or 0.0) >= 0.6 or rep["cur_stage"] < easiest, rep
     assert (tmp_path / "practice" / "body.pt").exists()
     assert (tmp_path / "practice" / "practice.jsonl").exists()
+
+
+def test_ladder_fills_large_gaps_from_the_archive(tmp_path):
+    """A chain hop of 3,000 units gets rungs from archived cells that lie along it."""
+    from agent.archive import Archive
+    from agent.mock_env import MockFleet
+    from agent.practice import ladder_from_cells
+
+    fleet = MockFleet(1, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    a = arch.add(fleet.save(0), dict(fleet.boot_measure, x=300.0), parent=root.id, steps_from_parent=10)
+    goal = arch.add(fleet.save(0), dict(fleet.boot_measure, x=3300.0), parent=a.id, steps_from_parent=70)   # one long hop
+    side = [arch.add(fleet.save(0), dict(fleet.boot_measure, x=300.0 + 500.0 * k, z=100.0), parent=a.id, steps_from_parent=5)
+            for k in range(1, 6)]                                                                          # cells along it
+    chain = arch.chain(goal)
+    plain = ladder_from_cells(chain, min_rungs=2, schema=fleet.spec.measure)
+    filled = ladder_from_cells(chain, min_rungs=2, schema=fleet.spec.measure, archive=arch)
+    assert len(filled) > len(plain) and all(c.id in filled for c in side[:3])
+    xs = [arch.by_id[i].measure["x"] for i in filled]
+    assert xs == sorted(xs)

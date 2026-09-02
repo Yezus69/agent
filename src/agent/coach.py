@@ -220,7 +220,7 @@ class Coach:
         # rebuild with the rung count the coach asked for, not the count the
         # rule produced, or every relaunch would re-space (and restart) the ladder
         requested = sk.get("rungs_requested") or len(old)
-        new = ladder_from_cells(chain, min_rungs=max(1, min(int(requested), 24)), schema=self.schema)
+        new = ladder_from_cells(chain, min_rungs=max(1, min(int(requested), 24)), schema=self.schema, archive=self.archive)
         if new == old:
             return
         # the rungs changed: restart the climb from the easiest rung. Rungs the
@@ -484,7 +484,7 @@ class Coach:
                     f"```python\n{TEMPLATE_PROGRESS.strip()}\n```"), []
         # rungs are spaced by distance travelled along the chain (and babble
         # time), never coarser than the coach asked for
-        ladder = ladder_from_cells(chain, min_rungs=max(1, min(int(rungs), 24)), schema=self.schema)
+        ladder = ladder_from_cells(chain, min_rungs=max(1, min(int(rungs), 24)), schema=self.schema, archive=self.archive)
         if not ladder:
             return "goal cell has no chain to build a ladder from", []
         if start_skill is not None and len(handover) >= 4:
@@ -1025,6 +1025,23 @@ class Coach:
             if c.id not in targeted:
                 return (f"scene {self.schema.scene_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
                         f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus={{\"levels\": {{\"{c.level}\": 5}}}}.")
+        for n, s in self.skills.items():
+            st = s.get("stalled") if s.get("status") == "stalled" else None
+            if st and st.get("stage") is not None and s.get("goal_cell") in self.archive.by_id and s.get("ladder"):
+                ladder = list(s["ladder"])
+                k = int(st["stage"])
+                cur_id = ladder[k] if 0 <= k < len(ladder) else None
+                nxt_id = ladder[k + 1] if 0 <= k + 1 < len(ladder) else s["goal_cell"]
+                if isinstance(cur_id, int) and isinstance(nxt_id, int) and cur_id in self.archive.by_id and nxt_id in self.archive.by_id:
+                    a, b = self.archive.by_id[cur_id], self.archive.by_id[nxt_id]
+                    gap = self.schema.dist(a.measure, b.measure) if self.schema.has_place(a.measure) and self.schema.has_place(b.measure) else 0.0
+                    if gap > 800.0:
+                        return (f"skill '{n}' stalled on rung {k}: its start (cell {cur_id}) is {gap:.0f} units from the next rung "
+                                f"(cell {nxt_id}) with nothing in between. Mint states along that stretch, then rebuild: "
+                                f"explore(minutes=10, focus={{\"near_cell\": {cur_id}, \"prefer\": \"frontier\"}}), then "
+                                f"define_practice(name='{n}', goal_cell={s['goal_cell']}, program=null, replace=true"
+                                + (f", start_skill='{s['start_skill']}'" if s.get("start_skill") else "") + ") and run_practice it "
+                                f"(the ladder now takes archived cells near that stretch as rungs; the body checkpoint is kept).")
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
         if training and self.last_tool == "run_practice" and not self.archive.progress_firsts(list(self.detectors.items)):
             # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
