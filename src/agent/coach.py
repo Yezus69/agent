@@ -346,7 +346,12 @@ class Coach:
                     + ", ".join(f"{l}={self.schema.scene_name(l)}" for l in known) + ". Use one of those ids.")
         return ""
 
-    def t_explore(self, minutes: float = 5.0, focus: dict | None = None) -> tuple[str, list]:
+    def t_explore(self, minutes: float = 5.0, focus: dict | None = None, **extra) -> tuple[str, list]:
+        if extra:                                   # focus keys given at the top level: fold them in
+            focus = dict(focus or {})
+            for k in ("levels", "prefer", "near_cell", "near", "near_level", "exclude_levels", "y_min", "y_max"):
+                if k in extra:
+                    focus[k] = extra[k]
         if focus and focus.get("levels"):
             try:
                 ids = [int(k) for k in dict(focus["levels"]).keys()]
@@ -846,31 +851,39 @@ class Coach:
         return msgs, images
 
     def _scene_facts(self, root_level) -> tuple[str, str]:
-        """Per-scene facts beyond the root (cells, height range) and a concrete hunt
-        recipe: climb the tallest scene inside a height band, or open the least
-        explored one. Numbers from the archive, no route knowledge."""
+        """Per-scene facts beyond the root (cells, height range, cells minted in the
+        last 20 minutes) and a concrete hunt recipe: climb the tallest scene inside a
+        height band first (objectives tend to be up and far), else open the least
+        explored scene that is still yielding. Numbers from the archive, no route
+        knowledge."""
         summ = self.archive.summary()["levels"]
         hf = self.schema.height_field
+        now = time.time()
+        recent = {}
+        for cell in self.archive.by_id.values():
+            if not cell.retired and now - float(getattr(cell, "created_at", 0.0) or 0.0) < 1200.0:
+                recent[cell.level] = recent.get(cell.level, 0) + 1
         rows = []
         for lv, d in sorted(summ.items()):
             if lv == root_level:
                 continue
             rng = f", {hf} {d['y_min']:.0f}..{d['y_max']:.0f}" if hf and d.get("y_max", -1e9) > -1e8 else ""
-            rows.append((lv, d["name"], d["cells"], d.get("y_max", 0.0) if hf else 0.0, rng))
+            rows.append((lv, d["name"], d["cells"], d.get("y_max", 0.0) if hf else 0.0, rng, recent.get(lv, 0)))
         if not rows:
             return "", ""
-        facts = "; ".join(f"{lv}={name} ({cells} cells{rng})" for lv, name, cells, _, rng in rows)
-        least = min(rows, key=lambda r: r[2])
+        facts = "; ".join(f"{lv}={name} ({cells} cells{rng}, +{rec} in the last 20 min)" for lv, name, cells, _, rng, rec in rows)
         excl = f'"exclude_levels": [{root_level}]' if root_level is not None else '"exclude_levels": []'
-        recipe = (f'explore(minutes=15, focus={{"levels": {{"{least[0]}": 5}}, {excl}, "prefer": "frontier"}}) opens the least '
-                  f"explored scene ({least[1]})")
+        parts = []
         if hf:
             tallest = max(rows, key=lambda r: r[3])
             band = tallest[3] - 700.0
-            recipe += (f'; explore(minutes=15, focus={{"levels": {{"{tallest[0]}": 5}}, {excl}, "y_min": {band:.0f}, '
-                       f'"prefer": "high"}}) climbs {tallest[1]} from its highest known cells (a rising {hf} means a way up is '
-                       f"being found; raise y_min as it rises)")
-        return facts, recipe
+            parts.append(f'explore(minutes=15, focus={{"levels": {{"{tallest[0]}": 5}}, {excl}, "y_min": {band:.0f}, '
+                         f'"prefer": "high"}}) climbs {tallest[1]} from its highest known cells (a rising {hf} means a way up '
+                         f"is being found; raise y_min as it rises)")
+        least = min(rows, key=lambda r: r[2])
+        parts.append(f'explore(minutes=15, focus={{"levels": {{"{least[0]}": 5}}, {excl}, "prefer": "frontier"}}) opens the '
+                     f"least explored scene ({least[1]}) - only worth it while it still yields new cells")
+        return facts, "; or ".join(parts)
 
     def _advice(self) -> str:
         """A one-line mechanical suggestion derived from the archive and skill
