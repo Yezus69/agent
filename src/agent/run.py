@@ -249,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     b = sub.add_parser("bench", help="boot a fleet and measure throughput")
     b.add_argument("--envs", type=int, default=8)
     b.add_argument("--steps", type=int, default=200)
-    b.add_argument("--width", type=int, default=160)
+    b.add_argument("--width", type=int, default=240)
     b.add_argument("--height", type=int, default=90)
     b.add_argument("--seed", type=int, default=0)
     b.add_argument("--show-window", action="store_true")

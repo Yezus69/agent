@@ -11,8 +11,9 @@ readback on this box:
   * ``step``        sighted: ACTFRAME, frames + telemetry (practice, eval)
   * ``step_blind``  blind: STEP with rendering muted, telemetry only
                     (Go-Explore discovery; thumbnails captured lazily)
-Instance 0 captures at a higher resolution for the coach's eyes; the
-others capture at policy resolution to keep the readback cheap.
+All instances capture at one size (default 240x90: the hidden window's
+minimum width, and a wide field of view at a small readback cost); frames
+are area-resampled to the body's 160x90.
 """
 
 from __future__ import annotations
@@ -52,10 +53,18 @@ def downsample2(frames: np.ndarray) -> np.ndarray:
 
 
 def to_policy_res(frame: np.ndarray) -> np.ndarray:
-    """Any capture size that is a power-of-two multiple of policy res -> policy res."""
-    while frame.shape[0] > POLICY_HW[0]:
-        frame = downsample2(frame)
-    return frame
+    """Any capture size -> exact policy resolution (area resampling).
+
+    The native hidden window does not honour every requested size (a 160x90
+    request comes back 232x90 on Windows), so never assume the capture size:
+    always resample to POLICY_HW so every instance feeds the body identically."""
+    h, w = frame.shape[:2]
+    if (h, w) == POLICY_HW:
+        return frame
+    if h == 2 * POLICY_HW[0] and w == 2 * POLICY_HW[1]:
+        return downsample2(frame)
+    import cv2
+    return cv2.resize(frame, (POLICY_HW[1], POLICY_HW[0]), interpolation=cv2.INTER_AREA)
 
 
 @dataclass
@@ -182,8 +191,8 @@ class Sm64Fleet:
         n: int,
         run_dir: str | Path,
         *,
-        capture: tuple[int, int] = (160, 90),
-        hi_capture: tuple[int, int] = (320, 180),
+        capture: tuple[int, int] = (240, 90),
+        hi_capture: tuple[int, int] | None = None,
         frames_per_decision: int = 3,
         boot_record: Path = DEFAULT_BOOT,
         seed: int = 0,
@@ -195,7 +204,9 @@ class Sm64Fleet:
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.capture = (int(capture[0]), int(capture[1]))
-        self.hi_capture = (int(hi_capture[0]), int(hi_capture[1]))
+        # One capture size for every instance: the body must see the same
+        # field of view on all of them. The coach's looks are upscaled.
+        self.hi_capture = self.capture if hi_capture is None else (int(hi_capture[0]), int(hi_capture[1]))
         self.policy_hw = POLICY_HW
         self.fpd = int(frames_per_decision)
         self.boot_record = Path(boot_record)
