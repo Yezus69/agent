@@ -138,9 +138,14 @@ change a practice triggers is recorded in the archive as "from scene A you enter
 shared one (live: the Bob-omb skill's outside rungs had no castle-door shaping until this,
 because the door had been learned on the castle-entry skill's chain). The episode horizon
 grows with a rung's distance from the goal (60 decisions per rung to go, capped at 3× the
-base). Skills compose: `define_practice(start_cell=…)` starts a ladder where an existing
-skill already delivers the body, `play` runs skills in sequence, and the advice line points
-the coach at that decomposition when a chain crosses a scene another skill already reaches. Cells discovered before entry recording existed get their transition
+base). Skills compose: `define_practice(start_skill=A)` makes the new skill's hardest rung
+the **handover states** of A, the actual end states of A's successful episodes (minted as
+retired archive cells during A's evaluations and plays), so the next skill is practised
+from exactly the distribution it will be handed in `play`. Live lesson: an inside-the-castle
+leg practised from a deeper lobby savestate went 0/8 when handed the interior spawn by the
+castle-entry skill, and walked back out the door. `start_cell` is the manual form. The
+advice line points the coach at this decomposition when a chain crosses a scene another
+skill already reaches, and at retiring whole-journey skills a composed pair supersedes. Cells discovered before entry recording existed get their transition
 point *learned*: a practice records the last spatially continuous old-scene measure of
 every successful scene change (the emulator zeroes Mario's position for a few frames
 while a scene loads, so discontinuous measures are ignored), shapes toward the running

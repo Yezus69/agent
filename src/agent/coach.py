@@ -86,7 +86,7 @@ TOOLS_DOC = """Tools:
 - show_cells(ids:[int]): thumbnails and measures of specific cells.
 - chain(cell:int): the archive chain root->cell (ids, scenes, positions, depth).
 - explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new|frontier", near_cell:int, near:[x,y,z], near_level:int, exclude_levels:[int], y_min:number, y_max:number}|null): run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); near_cell concentrates starts around one cell; y_min/y_max exclude cells outside a height band (e.g. water).
-- define_practice(name:str, goal_cell:int, program:str|null, rungs:int=8, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str, start_cell:int|null): compile the program (null = default progress template), build the ladder, register the skill. Rungs are spaced by distance along the chain root->goal (at least `rungs`). Skills compose: when an existing skill already delivers the body to a scene, start the next skill's ladder THERE with start_cell = the chain's first cell in that scene (see chain()); play() then runs the skills in sequence. One skill per scene-to-scene leg learns far faster than one skill for a whole journey.
+- define_practice(name:str, goal_cell:int, program:str|null, rungs:int=8, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str, start_skill:str|null, start_cell:int|null): compile the program (null = default progress template), build the ladder, register the skill. Rungs are spaced by distance along the chain root->goal (at least `rungs`). Skills compose: pass start_skill=<a complete skill> and this skill's hardest rung becomes the states that skill actually ends in (its handover states, collected by evaluate/play), so play() can run them in sequence. start_cell=<a chain cell> is the manual form. One skill per scene-to-scene leg learns far faster than one skill for a whole journey.
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
 - play(skills:[str], minutes:number=3): from the root state, run the skills in order on all instances; report where each got.
@@ -176,8 +176,8 @@ class Coach:
         """Re-space a stored skill's ladder with the current rule and keep
         the curriculum at an equivalent (never harder) rung."""
         goal = self.archive.by_id.get(sk.get("goal_cell"))
-        if goal is None or not sk.get("ladder"):
-            return
+        if goal is None or not sk.get("ladder") or sk.get("start_skill") is not None:
+            return      # composed ladders (handover rung) are not re-spaced
         chain = self.archive.chain(goal)
         if sk.get("start_cell") is not None:
             ids = [c.id for c in chain]
@@ -322,7 +322,8 @@ class Coach:
 
     def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 8,
                           horizon: int = 300, curriculum: str = "reverse", success_bonus: float = 10.0,
-                          notes: str = "", start_cell: int | None = None, replace: bool = False) -> tuple[str, list]:
+                          notes: str = "", start_cell: int | None = None, replace: bool = False,
+                          start_skill: str | None = None) -> tuple[str, list]:
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))[:48]
         existing = self.skills.get(name)
         if existing is not None and existing.get("status") in ("complete", "training") and not replace:
@@ -334,7 +335,25 @@ class Coach:
             return f"unknown goal cell {goal_cell}", []
         src = program or TEMPLATE_PROGRESS
         chain = self.archive.chain(goal)
-        if start_cell is not None:
+        handover: list[int] = []
+        if start_skill is not None:
+            # compose: this skill starts where a complete skill delivers the body -
+            # its handover states (end states of its successful episodes), or its
+            # goal cell until handover states exist
+            prev = self.skills.get(str(start_skill))
+            if prev is None or prev.get("status") != "complete":
+                return f"start_skill {start_skill} is unknown or not complete", []
+            prev_goal = self.archive.by_id.get(prev.get("goal_cell"))
+            if prev_goal is None:
+                return f"start_skill {start_skill} has no goal cell", []
+            handover = [c.id for c in self.archive.tagged(f"handover:{start_skill}")][-16:]
+            start_cell = prev_goal.id
+            k = next((j for j, c in enumerate(chain) if c.level == prev_goal.level), None)
+            if k is None:
+                return (f"the chain to {goal.id} never passes through scene {level_name(prev_goal.level)}, "
+                        f"which is where '{start_skill}' ends"), []
+            chain = [prev_goal] + chain[k:]
+        elif start_cell is not None:
             ids = [c.id for c in chain]
             if int(start_cell) not in ids:
                 return (f"start_cell {start_cell} is not on the chain root->{goal.id}; chain cells: "
@@ -351,6 +370,8 @@ class Coach:
         ladder = ladder_from_cells(chain, min_rungs=max(1, min(int(rungs), 24)))
         if not ladder:
             return "goal cell has no chain to build a ladder from", []
+        if start_skill is not None and len(handover) >= 4:
+            ladder[0] = handover      # rung 0 samples the previous skill's real end states
         skill_id = self.skills.get(name, {}).get("skill_id") or (1 + len(self.skills))
         spec = PracticeSpec(name=name, skill_id=int(skill_id), program=src, ladder=ladder, goal_cell=goal.id,
                             horizon=int(horizon), curriculum=str(curriculum), success_bonus=float(success_bonus),
@@ -363,10 +384,14 @@ class Coach:
                              "notes": notes, "program": src, "horizon": horizon, "defined_at": time.time(),
                              "program_is_template": program is None,
                              "start_cell": int(start_cell) if start_cell is not None else None,
+                             "start_skill": str(start_skill) if start_skill is not None else None,
                              "rungs_requested": max(1, min(int(rungs), 24))}
         self._save_skills()
         lines = [f"practice '{name}' defined (skill {spec.skill_id}); ladder from hard to easy:"]
         for s, cid in enumerate(ladder):
+            if isinstance(cid, list):
+                lines.append(f"  stage {s}: {len(cid)} handover states of '{start_skill}' (sampled)")
+                continue
             c = self.archive.by_id[cid]
             lines.append(f"  stage {s}: cell {cid} {summarize(c.measure)}")
         lines.append(f"goal: cell {goal.id} {summarize(goal.measure)}")
@@ -440,10 +465,26 @@ class Coach:
             lines.append(f"clips (8 frames left->right, newest last): {[Path(p).name for p in images]}")
         return "\n".join(lines), images
 
+    def _mint_handover(self, skill: str, i: int, measure: dict) -> None:
+        """Save the end state of a successful episode as a handover state of
+        ``skill``: where the skill delivers the body, for the next skill to
+        practise from. Capped at 16 per skill."""
+        have = self.archive.tagged(f"handover:{skill}")
+        if len(have) >= 16:
+            return
+        goal = self.skills.get(skill, {}).get("goal_cell")
+        c = self.archive.add(self.fleet.save(i), measure, parent=goal, tags=[f"handover:{skill}"], force=True)
+        if c is not None and len(have) + 1 in (1, 4, 16):
+            self.log(f"coach: {len(have) + 1} handover states minted for '{skill}'")
+
     def t_evaluate(self, name: str, stage: int = 0, episodes: int = 16) -> tuple[str, list]:
         pr = self._practice(str(name))
         stage = max(0, min(int(stage), pr.n_stages - 1))
+        if stage == 0 and self.skills.get(name, {}).get("status") == "complete":
+            pr.on_success = lambda i, m, _n=str(name): self._mint_handover(_n, i, m)
         rep = pr.evaluate(stage, int(episodes))
+        pr.on_success = None
+        self.archive.save()
         self.skills[name].setdefault("evaluations", []).append({"t": time.time(), **rep, "clips": None})
         self._save_skills()
         images = [Path(p) for p in rep["clips"][-2:] if Path(p).exists()]
@@ -498,6 +539,8 @@ class Coach:
                         if prog.success(measures[i], res.measures[i], ctx[i]):
                             success[i] = True
                             active[i] = False
+                            if self.skills.get(nm, {}).get("status") == "complete":
+                                self._mint_handover(nm, i, res.measures[i])
                         elif prog.failure(measures[i], res.measures[i], ctx[i]):
                             active[i] = False
                     except Exception:  # noqa: BLE001
@@ -520,6 +563,7 @@ class Coach:
             if nm in self.skills:
                 self.skills[nm]["played_chain"] = list(names)
         self._save_skills()
+        self.archive.save()
         from PIL import Image
         sheet = None
         rows = []
@@ -564,7 +608,7 @@ class Coach:
                 return None
             c = self.archive.by_id.get(s["start_cell"])
             return c.level if c else None
-        roots = [n for n, s in complete.items() if s.get("start_cell") is None]
+        roots = [n for n, s in complete.items() if s.get("start_cell") is None and s.get("start_skill") is None]
         chain: list[str] = []
         if not roots:
             return list(complete)[:1]
@@ -692,9 +736,12 @@ class Coach:
                         done_levels.add(g.level)
                 for k, c in enumerate(chain):
                     if c.level in done_levels and k > 0 and chain[k - 1].level != c.level:
-                        hint = (f" A complete skill already reaches scene {level_name(c.level)}; consider "
+                        prev_name = next((t_n for t_n, t in self.skills.items() if t.get("status") == "complete"
+                                          and (self.archive.by_id.get(t.get("goal_cell")) or c).level == c.level), None)
+                        hint = (f" A complete skill ('{prev_name}') already reaches scene {level_name(c.level)}; consider "
                                 f"define_practice(name='{n}_from_{level_name(c.level)}', goal_cell={goal.id}, "
-                                f"start_cell={c.id}) so this skill only learns the leg from there, and play() the two in sequence.")
+                                f"start_skill='{prev_name}') so this skill learns only the leg from where that skill ends, "
+                                f"and play() the two in sequence.")
                         break
             return f"skill '{n}' is at stage {s.get('cur_stage')} with rates {s.get('stage_rates')}: run_practice it for 20-40 minutes.{hint}"
         complete = [n for n, s in self.skills.items() if s.get("status") == "complete"]

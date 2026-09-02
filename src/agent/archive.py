@@ -224,10 +224,14 @@ class Archive:
 
     # -- minting -------------------------------------------------------
     def add(self, blob: bytes, measure: dict, *, parent: int | None, steps_from_parent: int = 0,
-            frame: np.ndarray | None = None, rich: dict | None = None, tags: list | None = None) -> Cell | None:
-        """Mint a cell if its key is new. Returns the new cell or None."""
+            frame: np.ndarray | None = None, rich: dict | None = None, tags: list | None = None,
+            force: bool = False) -> Cell | None:
+        """Mint a cell if its key is new. Returns the new cell or None.
+        ``force`` mints even when the key exists (e.g. a skill's handover
+        states); such cells are retired from exploration selection."""
         key = cell_key(measure)
-        if key in self.cells:
+        duplicate = key in self.cells
+        if duplicate and not force:
             self.cells[key].visits += 1
             return None
         cid = len(self.by_id)
@@ -235,9 +239,11 @@ class Archive:
         depth = 0 if parent is None else self.by_id[parent].depth + 1
         c = Cell(id=cid, key=list(key), parent=parent, depth=depth, measure=dict(measure),
                  created_at=time.time(), blob="pending", first_of_level=first,
-                 steps_from_parent=int(steps_from_parent), rich=rich, tags=list(tags or []))
+                 steps_from_parent=int(steps_from_parent), rich=rich, tags=list(tags or []),
+                 retired=duplicate)
         self.by_id[cid] = c
-        self.cells[key] = c
+        if not duplicate:
+            self.cells[key] = c
         self.levels_seen[c.level] = self.levels_seen.get(c.level, 0) + 1
         c.blob = self._queue_blob(cid, blob, parent, depth)
         if frame is not None:
@@ -367,6 +373,9 @@ class Archive:
             c = self.by_id[c.parent]
             out.append(c)
         return out[::-1]
+
+    def tagged(self, tag: str) -> list[Cell]:
+        return [c for c in self.by_id.values() if tag in (c.tags or [])]
 
     def cells_in_level(self, level: int) -> list[Cell]:
         return [c for c in self.by_id.values() if c.level == int(level) and not c.retired]

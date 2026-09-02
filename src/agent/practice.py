@@ -165,9 +165,19 @@ class Practice:
         self.clips: list[str] = []
         self.curve: list[dict] = []
         self.complete = False
+        self.on_success = None      # optional callable(i, measure) — e.g. mint handover states
         goal = archive.by_id.get(spec.goal_cell) if spec.goal_cell is not None else None
         self.goal_measure = dict(goal.measure) if goal else None
-        chain = archive.chain(goal) if goal else [archive.by_id[c] for c in spec.ladder]
+        first_rung = spec.ladder[0] if spec.ladder else None
+        if isinstance(first_rung, (list, tuple)):
+            first_rung = first_rung[0]
+        chain = archive.chain(goal) if goal else [archive.by_id[int(c if not isinstance(c, (list, tuple)) else c[0])] for c in spec.ladder]
+        if goal and first_rung is not None and int(first_rung) not in {c.id for c in chain}:
+            # the ladder starts off this chain (a handover from another skill):
+            # prepend the start cell and keep only the chain from its scene onward
+            start = archive.by_id[int(first_rung)]
+            k = next((j for j, c in enumerate(chain) if c.level == start.level), 0)
+            chain = [start] + chain[k:]
         self.chain_measures = []
         # transition points learned from scene changes the body triggers
         # (any forward change along the chain's scene order, not only the
@@ -271,10 +281,18 @@ class Practice:
                     self.best_rate[self.cur_stage + 1] = max(self.best_rate[self.cur_stage + 1], float(np.mean(hist)) if len(hist) else 0.0)
 
     # -- episodes ------------------------------------------------------
+    def _rung_cell(self, stage: int):
+        """A rung is one cell id or a list of them (e.g. a previous skill's
+        handover states); lists are sampled uniformly."""
+        entry = self.spec.ladder[int(stage)]
+        if isinstance(entry, (list, tuple)):
+            entry = entry[int(self.rng.integers(0, len(entry)))]
+        return self.archive.by_id[int(entry)]
+
     def _reset_env(self, i: int, stage: int | None = None) -> None:
         e = self.envs[i]
         e.stage = self._pick_stage() if stage is None else int(stage)
-        cell = self.archive.by_id[self.spec.ladder[e.stage]]
+        cell = self._rung_cell(e.stage)
         self.fleet.load(i, self.archive.blob(cell))
         frame, m = self.fleet.current(i)
         e.step = 0
@@ -493,6 +511,11 @@ class Practice:
                     if succ:
                         r += spec.success_bonus
                         done, reason = True, "success"
+                        if self.on_success is not None:
+                            try:
+                                self.on_success(i, m)
+                            except Exception as ex:  # noqa: BLE001
+                                self.log(f"practice[{spec.name}]: on_success hook failed: {ex}")
                     elif fail:
                         done, reason = True, "failure"
                     elif e.step >= self._horizon(e.stage):
