@@ -111,10 +111,13 @@ def failure(prev, cur, ctx) -> bool      # default: death
 path, which is route-agnostic and works for any goal cell. When discovery mints a cell in
 a new scene it records the last measure in the old scene (`entry_from`), and the chain
 carries that point, so progress keeps its gradient through the door instead of peaking at
-the cell before it. Two lessons paid for live: a template whose progress stopped at the
-last same-scene cell taught the body to loiter there, and a template that paid the whole
-starting progress on an episode's first step swamped the return normalizer. Verify a
-reward program on synthetic transitions before trusting its curve. Reverse curriculum starts at
+the cell before it. Three lessons paid for live: a template whose progress stopped at the
+last same-scene cell taught the body to loiter there; a template that paid the whole
+starting progress on an episode's first step swamped the return normalizer; and a
+ratchet that charged every step spent below the best progress produced timeout returns
+of −100 to −320 against a +10 success. Shaping is now a plain potential difference
+(progress now minus progress last step), so an episode's shaping is bounded by the ladder
+length. Verify a reward program on synthetic transitions before trusting its curve. Reverse curriculum starts at
 the rung nearest the goal and promotes when the last 16 episodes at the current rung
 clear 0.7 success; 25% of episodes replay easier rungs, 15% probe the next harder one.
 Every practice writes `practice.jsonl` (curve), `episodes.jsonl`, 8-frame clip strips

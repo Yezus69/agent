@@ -25,7 +25,7 @@ from agent.llm import LLM, extract_tool_call
 from agent.measure import level_name, summarize
 from agent.ppo import PPO, PPOConfig
 from agent.practice import Practice, PracticeSpec, ladder_from_chain
-from agent.programs import TEMPLATE_PROGRESS, TEMPLATE_PROGRESS_V1, ProgramError, Programs
+from agent.programs import TEMPLATE_HISTORY, TEMPLATE_PROGRESS, ProgramError, Programs
 
 SYSTEM_PROMPT = """You are the MIND of an agent learning to play a video game from its own experience, on its own computer.
 You do not press buttons. A small neural network (the BODY) presses buttons at 10 Hz from pixels only; it learns by
@@ -150,8 +150,9 @@ class Coach:
         self.skills_path = self.out / "coach" / "skills.json"
         self.skills: dict[str, dict] = json.loads(self.skills_path.read_text()) if self.skills_path.exists() else {}
         # practices defined with an older reference program follow the current one
+        old = {t.strip() for t in TEMPLATE_HISTORY}
         for sk in self.skills.values():
-            if sk.get("program", "").strip() == TEMPLATE_PROGRESS_V1.strip():
+            if sk.get("program_is_template") or sk.get("program", "").strip() in old:
                 sk["program"] = TEMPLATE_PROGRESS
                 sk["program_is_template"] = True
         self.transcript: list[dict] = []
@@ -339,8 +340,12 @@ class Coach:
                 spec = PracticeSpec(name=name, skill_id=sk["skill_id"], program=sk["program"], ladder=sk["ladder"],
                                     goal_cell=sk["goal_cell"], horizon=sk.get("horizon", 300))
                 self.specs[name] = spec
-            self.practices[name] = Practice(self.fleet, self.archive, self.body, spec,
-                                            self.out / "practice" / name, self.device, log=self.log, ppo=self.ppo)
+            pr = Practice(self.fleet, self.archive, self.body, spec,
+                          self.out / "practice" / name, self.device, log=self.log, ppo=self.ppo)
+            saved = self.skills.get(name, {}).get("cur_stage")
+            if saved is not None and 0 <= int(saved) < pr.n_stages:
+                pr.cur_stage = int(saved)      # resume the curriculum where it was
+            self.practices[name] = pr
         return self.practices[name]
 
     def t_run_practice(self, name: str, minutes: float) -> tuple[str, list]:
