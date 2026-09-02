@@ -55,3 +55,32 @@ def test_coach_loop_mock(tmp_path: Path):
     assert (tmp_path / "coach" / "body.pt").exists()
     nb = (tmp_path / "coach" / "notebook.md").read_text()
     assert "mock lesson" in nb and "turn 1: look" in nb
+
+
+def test_objective_first_outranks_new_scene(tmp_path):
+    """A cell where a progress counter first increased is an objective: the
+    archive reports it and the advice points a practice at it before further
+    scenes; a skill targeting it silences the advice."""
+    import torch
+    from agent.archive import Archive
+    from agent.coach import Coach, MockLLM
+    from agent.mock_env import INSIDE, MockFleet
+
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    coach = Coach(MockLLM(), fleet, arch, tmp_path, torch.device("cpu"), log=lambda s: None)
+    coach.t0 = 0.0
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0, frame=fleet.current(0)[0])
+    m_in = dict(fleet.boot_measure, level=INSIDE, x=600.0)
+    inside = arch.add(fleet.save(0), m_in, parent=root.id if root else None, steps_from_parent=20, frame=fleet.current(0)[0])
+    m_star = dict(m_in, x=900.0, stars=1)
+    star = arch.add(fleet.save(0), m_star, parent=inside.id, steps_from_parent=40, frame=fleet.current(0)[0])
+    assert star is not None
+    pf = arch.progress_firsts()
+    assert [(f, a, b, c.id) for f, a, b, c in pf] == [("stars", 0, 1, star.id)]
+    adv = coach._advice()
+    assert "OBJECTIVE" in adv and f"goal_cell={star.id}" in adv, adv
+    assert "OBJECTIVE stars 0->1" in coach.t_archive_summary()[0]
+    coach.skills["get_star"] = {"goal_cell": star.id, "status": "training"}
+    assert "OBJECTIVE" not in coach._advice()
+    coach.close()

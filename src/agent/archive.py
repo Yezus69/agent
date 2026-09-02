@@ -419,6 +419,26 @@ class Archive:
     def firsts(self) -> list[Cell]:
         return [c for c in self.by_id.values() if c.first_of_level]
 
+    def progress_firsts(self) -> list[tuple[str, int, int, Cell]]:
+        """Objectives reached: for each progress counter in the schema, the
+        earliest cell where it first exceeded its root value (a star collected,
+        a boss held, a counter the coach's detector reads). Game-agnostic: any
+        counter in ``progress_fields`` counts. Returns (field, from, to, cell)."""
+        out = []
+        cells = [c for c in self.by_id.values() if not c.retired]
+        for f in self.schema.progress_fields:
+            vals = [c.measure.get(f) for c in cells if isinstance(c.measure.get(f), (int, float))]
+            if not vals:
+                continue
+            base = min(vals)
+            seen = set()
+            for c in sorted(cells, key=lambda c: c.id):
+                v = c.measure.get(f)
+                if isinstance(v, (int, float)) and v > base and v not in seen:
+                    seen.add(v)
+                    out.append((f, int(base), int(v), c))
+        return out
+
     @property
     def active(self) -> int:
         return len(self.cells)

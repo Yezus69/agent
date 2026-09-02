@@ -159,6 +159,12 @@ Go-Explore savestate archive). Measured on this box:
   evaluation** (2026-09-02 05:33), after 65 minutes of practice from a fresh body on
   a 13-rung reverse curriculum the coach defined and ran unprompted. The previous
   stacks scored 0/12 and 1/16 on this bar.
+- **nothing outside the adapter names a game.** Each game supplies a `GameSpec`
+  (action heads, measure schema, restore tier); body, babble, archive, ladders,
+  reward programs and the coach's prompt read it. The test gym runs the whole loop
+  on its own two-head pad with no coordinates (cells keyed by a visual place code),
+  and the coach can write pixel detectors for anything a game does not expose.
+  See `docs/ARCHITECTURE.md` §6 for the contract and the honest compute numbers.
 
 Next bar: painting entry into Bob-omb Battlefield (the coach has already defined
 the practice),

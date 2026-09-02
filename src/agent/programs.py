@@ -36,6 +36,23 @@ _SAFE_BUILTINS = {
               "isinstance", "print", "reversed")
 }
 
+_IMPORT_OK = ("numpy", "math", "cv2", "warnings", "collections", "functools", "itertools", "operator",
+              "statistics", "random", "json", "re", "string")
+
+
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    """Restricted importer for coach-written code. Needed even for programs
+    that never write `import`: numpy forwards array methods (`.mean()`,
+    `.sum()`) through the C import API, which looks `__import__` up in the
+    *calling* frame's builtins and raises KeyError when it is missing."""
+    top = str(name).split(".")[0]
+    if level == 0 and top in _IMPORT_OK:
+        return __import__(name, globals, locals, fromlist, level)
+    raise ImportError(f"import of {name!r} is not allowed in a coach program")
+
+
+_SAFE_BUILTINS["__import__"] = _safe_import
+
 
 def progress_along(chain_positions, pos, last_index: float = 0.0, lookahead: int = 4) -> float:
     """Fractional index of the nearest ladder point, searched monotonically

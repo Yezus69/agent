@@ -145,15 +145,28 @@ class MockFleet:
         for s, a in zip(self.states, actions):
             self._advance(s, a)
         self.blind_steps += 1
-        return [self._measure(s) for s in self.states], [False] * self.n
+        return self.measures(), [False] * self.n
 
     def observe(self) -> StepResult:
         frames = np.stack([self._render(s, self.capture) for s in self.states])
-        return StepResult(frames=frames, measures=[self._measure(s) for s in self.states],
+        return StepResult(frames=frames, measures=self._measures(frames),
                           restarted=[False] * self.n, hi0=self._render(self.states[0], self.hi_capture))
 
     def measures(self) -> list[dict]:
-        return [self._measure(s) for s in self.states]
+        return self._measures(None)
+
+    def _measures(self, frames) -> list[dict]:
+        """All measures at once: when positions are hidden the place coder
+        embeds the whole fleet's frames in one batch (one model call per
+        step instead of one per instance)."""
+        ms = [self._measure(s, code=False) for s in self.states]
+        if self.hide_position and self.place_coder is not None:
+            if frames is None:
+                frames = np.stack([self._render(s, self.capture) for s in self.states])
+            codes = self.place_coder.batch(frames) if hasattr(self.place_coder, "batch") else [self.place_coder(f) for f in frames]
+            for m, c in zip(ms, codes):
+                m["place"] = int(c)
+        return ms
 
     def current(self, i: int):
         return self._render(self.states[i], self.capture), self._measure(self.states[i])
@@ -179,7 +192,7 @@ class MockFleet:
             self.load(i, b)
 
     # -- measure / render ---------------------------------------------
-    def _measure(self, s: _State) -> dict:
+    def _measure(self, s: _State, code: bool = True) -> dict:
         m = invalid_measure()
         m.update({
             "valid": True, "level": s.level, "area": 1, "stars": s.stars,
@@ -189,7 +202,7 @@ class MockFleet:
         if self.hide_position:
             for k in ("x", "y", "z"):
                 m.pop(k, None)
-            if self.place_coder is not None:
+            if code and self.place_coder is not None:
                 m["place"] = int(self.place_coder(self._render(s, self.capture)))
         return m
 

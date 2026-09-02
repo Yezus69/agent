@@ -66,6 +66,10 @@ Default policy (deviate only with a reason you write down):
 - A newly discovered scene is the most valuable thing in the archive. When a scene has a first cell and no skill
   targets it yet, define_practice the way INTO it (goal = its first cell) and run it, and explore INSIDE it
   (focus levels={that scene: 5}) - long before re-exploring a scene that already has thousands of cells.
+- A progress counter going up (a star collected, a boss held, a counter your detector reads) is an OBJECTIVE. When
+  the archive holds a cell where one first increased and no skill targets it, define_practice the way to that cell
+  (the ladder runs through whatever the agent did to get there). To find objectives inside a course, explore it with
+  prefer high or frontier and survey what the frontier shows.
 - Give a practice real time: run_practice 20-40 minutes per check-in, then read stage_rates. Promote your attention
   only when the full skill (stage 0) is learned or the curve is flat across two check-ins.
 - After a skill reaches stage 0, evaluate it, play it from the root, write the result in the notebook, and move on
@@ -90,6 +94,7 @@ TOOLS_DOC = """Tools:
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
 - play(skills:[str], minutes:number=3): from the root state, run the skills in order on all instances; report where each got.
+- define_detector(name:str, program:str, notes:str): compile a pixel detector `def detect(frame): ...` (frame is the body's HxWx3 uint8 image; numpy/cv2/math available; return a number) into a measure field m[name] on every sighted step, e.g. a HUD counter read from a crop. Use it when the game does not expose a quantity you need for a reward or a cell key.
 - retire_skill(name:str, reason:str): stop suggesting/practising a skill (e.g. one superseded by a composed pair).
 - notebook_read(): the whole notebook.
 - notebook_write(section:str, text:str): replace one section of the notebook (sections: Game, Map, Skills, Lessons, Plan, Log).
@@ -143,6 +148,9 @@ class Coach:
         self.device = device
         self.log = log
         self.notebook = Notebook(self.out / "coach" / "notebook.md")
+        from agent.detectors import DetectedFleet, Detectors
+        self.detectors = Detectors()
+        self.fleet = fleet = DetectedFleet(fleet, self.detectors)   # coach-written detectors ride every sighted step
         self.spec = fleet.spec
         self.schema = fleet.spec.measure
         self.body = body or Body(self.spec.actions, frame_stack=2).to(device)     # the latest trained body: warm-start source
@@ -207,7 +215,9 @@ class Coach:
     def t_look(self, n: int = 4) -> tuple[str, list]:
         res = self.fleet.observe()
         n = max(1, min(int(n), self.fleet.n))
-        lines = [f"instance {i}: {self.schema.summarize(m)}" for i, m in enumerate(res.measures[:n])]
+        det = list(self.detectors.items)
+        lines = [f"instance {i}: {self.schema.summarize(m)}" + (" | " + ", ".join(f"{k}={m.get(k)}" for k in det) if det else "")
+                 for i, m in enumerate(res.measures[:n])]
         images = [res.hi0 if res.hi0 is not None else res.frames[0]]
         if n > 1:
             rest = res.frames[1:n]
@@ -224,6 +234,8 @@ class Coach:
         for lv, d in sorted(s["levels"].items()):
             lines.append(f"- scene {lv} {d['name']}: {d['cells']} cells, y in [{d['y_min']:.0f}, {d['y_max']:.0f}], "
                          f"max depth {d['max_depth']}, first cell {d['first_cell']}")
+        for field, base, val, c in self.archive.progress_firsts():
+            lines.append(f"- OBJECTIVE {field} {base}->{val}: first at cell {c.id} ({self.schema.scene_name(c.level)}, depth {c.depth})")
         firsts = sorted(self.archive.firsts(), key=lambda c: c.id)
         for c in firsts[:4]:
             p = self.archive.thumb_path(c)
@@ -650,6 +662,20 @@ class Coach:
                     return other
         return None
 
+    def t_define_detector(self, name: str, program: str, notes: str = "") -> tuple[str, list]:
+        """Compile a pixel detector detect(frame)->number; it becomes a measure
+        field on every sighted step (reward programs may use it; the coach can
+        read it via look). Validated on the live instances' current frames."""
+        from agent.detectors import DetectorError
+        res = self.fleet.observe()
+        try:
+            d = self.detectors.define(name, program, sample_frames=list(res.frames[:4]), notes=notes)
+        except DetectorError as e:
+            return f"detector rejected: {e}", []
+        vals = [d.fn(f) for f in res.frames[:min(4, len(res.frames))]]
+        return (f"detector '{d.name}' defined; on the current frames it reads {vals}. It now appears in every "
+                f"measure as m['{d.name}'] and in look()."), []
+
     def t_notebook_read(self) -> tuple[str, list]:
         return self.notebook.read(), []
 
@@ -751,6 +777,11 @@ class Coach:
         if len(chain) >= 2 and not self.skills.get(chain[-1], {}).get("played_chain"):
             return (f"complete skills form a chain from the root: play(skills={json.dumps(chain)}) to see how far the body "
                     f"gets on its own; then explore the newest scene (focus levels={{<its id>: 5}}) for the next objective.")
+        for field, base, val, c in self.archive.progress_firsts():
+            if c.id not in targeted:
+                return (f"OBJECTIVE reached: {field} went {base}->{val} first at cell {c.id} (scene "
+                        f"{self.schema.scene_name(c.level)}, chain depth {c.depth}) and no skill targets it: "
+                        f"define_practice(goal_cell={c.id}) then run_practice - this is what the game is about.")
         for c in firsts:
             if c.level == root_level:
                 continue

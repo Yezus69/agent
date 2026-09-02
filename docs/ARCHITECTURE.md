@@ -210,23 +210,56 @@ practice it to the root, play the chain, explore again from the new frontier.
 
 ## 6. From SM64 to "any 3D game"
 
-What stays fixed at every rung: pixels→pad body, PPO practice from starts, the archive,
-coach-written programs, the notebook. What changes per game:
+Nothing outside the adapter names a game. The whole loop reads one object,
+the **GameSpec** (`gamespec.py`), which a new game supplies and nothing else has
+to know about:
 
-- **Adapter** (`*_env.py`): capture + input injection + reset/savestate tier + whatever
-  measurement the game exposes. SM64: native port with savestates (tier A). Isaac Lab:
-  sim state and resets (tier A, richest measurement — the Eureka regime). GTA-class:
-  checkpoints and interiors as tier-B anchors, pixel/HUD detectors for measurement.
-  Fortnite/COD private matches: no savestates (tier C) — the archive keys on place
-  embeddings and "return" is a navigation skill; opponents come from league self-play
-  against own checkpoints.
-- **Cell key**: privileged position when available; a frozen visual embedding (DINOv2)
-  otherwise. Same archive.
-- **Coach prompts**: none game-specific. The coach reads the screen.
+| Part of the spec | What it declares | SM64 | Mock gym (tests) | A PC game (GTA/Fortnite-class) |
+|---|---|---|---|---|
+| `ActionSpace` | factored discrete heads (name, size) | stick 25, A/B/Z 2, C 5 | move 9, jump 2 | mouse-delta bins + key chords |
+| `MeasureSchema.scene_field` | which measure names the scene | `level` | `level` | a HUD/loading detector, or place code cluster |
+| `place_fields` / `place_res` | coordinates for the cell key, or **empty** | x,y,z / 300 units | x,z or none | none: `m["place"]` from pixels |
+| `progress_fields` | counters that split cells | stars, holds_boss | stars | coach-defined detectors (kills, cash, objective) |
+| `death_field`, `pause_field` | episode ends the adapter can see | `dead`, `paused` | same | detectors |
+| `tier` | restore ability: A savestate / B checkpoints, VM snapshot / C none | A | A | B (VM snapshot) or C (live match) |
 
-Scale is a database problem, not a weights problem: a 100 km² map is many cells and
-many skills, and the skill library plus notebook are what make it tractable on fixed
-compute.
+The body is built from `spec.actions`; babble, the archive's cell key and density
+grid, ladders (`ladder_from_cells` spaces by distance when there are coordinates and
+by babble time when there are none), the reference reward program (`pos`, `dist`,
+`SCENE`, `code_progress`), the coach's MEASURE documentation and its advice all read
+the schema. `tests/test_agent_pixels.py` runs the entire loop on the mock with **its own
+two-head pad and no coordinates at all**: cells keyed by a visual place code, the
+second scene discovered, its entry learned by practice.
+
+**Place without coordinates** (`place.py`): DINOv2-small (frozen, on disk) patch
+tokens average-pooled onto a 3×4 grid and concatenated (the global CLS token is
+useless for place: 0.94–0.98 cosine across a whole field; the grid feature falls from
+0.98 at 30 units to 0.89 at 1,200 and 0.69 across scenes), then an online
+nearest-centroid codebook (threshold 0.95 ≈ a 300–600 unit place). A code is a
+label, so progress along a chain of codes is the chain index (`code_progress`).
+
+**Measurement the game does not expose** (`detectors.py`): the coach writes
+`detect(frame) -> number` (a HUD crop, a colour count, a bar length), it is validated
+on live frames, and the value rides every sighted step as a measure field, usable in
+reward programs, cell keys, and `look()`. The slow model compiles its judgement once;
+the cheap function runs at frame rate. Sandboxed: an allowlisted importer only.
+
+**Restore tiers.** Go-Explore needs "go back there". A: savestates (SM64, Isaac Lab,
+any emulator). B: a VM/hypervisor snapshot around the game process is a universal
+savestate for single-player PC games (seconds per restore, so ladders are shorter and
+starts are reused longer), plus in-game checkpoints/interiors as anchors. C: a live
+match cannot be restored: the archive keys on place codes, "return to this place"
+is itself a skill the body learns, and opponents come from league play against the
+agent's own past checkpoints in private matches (the only legitimate setting).
+
+**Honest compute.** SM64 gives 255 decisions/s across 8 native instances here; the
+sealed castle entry took about 1.4 M decisions (~1.5 h). A PC game running at 1× on
+one GPU gives 10–20 decisions/s per instance, so 8 instances give 100–160/s: the
+same skill would take 2–4 h, a hundred-skill city weeks, and the second 4090 is
+needed to run instances, not to train. The library of one-leg skills, the notebook, and
+warm starts are what keep that linear rather than exponential in map size. What does
+not transfer without new work: multi-agent play (league infrastructure), and input at
+20 Hz through a real windowing stack (the injection latency budget).
 
 ## 7. Running it
 
