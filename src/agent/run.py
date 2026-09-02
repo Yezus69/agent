@@ -39,8 +39,13 @@ def make_fleet(args: argparse.Namespace, out: Path):
         from agent.mock_env import MockFleet
         return MockFleet(args.envs, out, seed=args.seed, log=_log)
     from agent.sm64_env import Sm64Fleet
-    return Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=getattr(args, "show_window", False),
-                     log=_log).start()
+    fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=getattr(args, "show_window", False),
+                      log=_log).start()
+    if getattr(args, "tv", False):
+        from agent.tv import TVFleet
+        fleet = TVFleet(fleet, codebook_path=out / "place" / "codebook.json", log=_log)
+        _log(f"TV mode: measures are pixels only (place codes + detectors); spec {fleet.spec.name}")
+    return fleet
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
@@ -240,6 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--llm-url", default="http://127.0.0.1:8090")
     c.add_argument("--max-tokens", type=int, default=2500)
     c.add_argument("--mock", action="store_true", help="mock gym instead of SM64")
+    c.add_argument("--tv", action="store_true", help="pixels only: no telemetry, place codes + detectors")
     c.add_argument("--mock-llm", action="store_true", help="scripted coach instead of the model")
     c.add_argument("--mock-practice-minutes", type=float, default=2.0)
     c.add_argument("--seed", type=int, default=0)
@@ -264,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--focus", default=None, help="JSON focus dict for cell selection")
     e.add_argument("--seed", type=int, default=0)
     e.add_argument("--mock", action="store_true")
+    e.add_argument("--tv", action="store_true", help="pixels only: no telemetry")
     e.add_argument("--show-window", action="store_true")
     e.set_defaults(fn=cmd_explore)
 
@@ -281,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--fresh", action="store_true")
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--mock", action="store_true")
+    r.add_argument("--tv", action="store_true", help="pixels only: no telemetry")
     r.add_argument("--show-window", action="store_true")
     r.set_defaults(fn=cmd_practice)
 

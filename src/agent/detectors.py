@@ -45,7 +45,7 @@ class Detectors:
 
     def define(self, name: str, source: str, sample_frames: list[np.ndarray] | None = None, notes: str = "") -> Detector:
         name = "".join(ch for ch in str(name) if ch.isalnum() or ch == "_")[:32]
-        if not name or name in ("valid", "level", "x", "y", "z", "dead", "paused", "place"):
+        if not name or name in ("valid", "level", "x", "y", "z", "place"):   # dead/paused may be taught from pixels
             raise DetectorError(f"bad detector name {name!r}")
         ns = {"__builtins__": dict(_SAFE_BUILTINS), "np": np, "math": math}
         try:

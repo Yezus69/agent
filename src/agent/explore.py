@@ -81,6 +81,16 @@ class Explorer:
             log(f"explore: archive root = cell {root.id} {self.schema.scene_name(root.level)}")
         self._log_f = open(self.out / "explore.jsonl", "a", encoding="utf-8")
 
+    @staticmethod
+    def _step(fleet, acts):
+        """Blind (measures only) where the adapter offers it; sighted otherwise -
+        a TV-mode fleet has no measure without a frame."""
+        blind = getattr(fleet, "step_blind", None)
+        if blind is not None:
+            return blind(acts)
+        res = fleet.step(acts)
+        return res.measures, list(res.restarted)
+
     def run(self, seconds: float, *, focus: dict | None = None, rollout_len: int = 100,
             thumbs: bool = True, max_thumbs_per_batch: int = 3, dwell: int = 3,
             max_new_per_env: int = 4) -> dict:
@@ -116,7 +126,7 @@ class Explorer:
             fresh: list[tuple[int, object]] = []
             for t in range(rollout_len):
                 acts = self.babble.draw()
-                measures, restarted = fleet.step_blind(acts)
+                measures, restarted = self._step(fleet, acts)
                 decisions += n
                 for i in range(n):
                     if not alive[i]:
