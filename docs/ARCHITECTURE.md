@@ -115,7 +115,11 @@ def failure(prev, cur, ctx) -> bool      # default: death
 ```
 `ctx` carries the start and goal measures, the chain root→goal, a scratch dict, and
 `progress_along(points, pos, last)`: dense progress along the agent's *own* discovered
-path, which is route-agnostic and works for any goal cell. Rungs are spaced by distance
+path, which is route-agnostic and works for any goal cell. Promotion happens when the
+current rung clears 0.7 over its last 16 episodes, or when the next harder rung's probe
+episodes already do (ladders are not monotone in difficulty: a rung can sit on a hilltop
+detour the babble took, and live the harder rung ran 0.75–0.94 while the detour rung sat at
+0.4). Rungs are spaced by distance
 travelled along the chain (≤1200 units) and by babble time (≤80 decisions), with a rung at
 every scene change: discovery chains wander and neighbouring cells can be a whole rollout
 apart, so spacing by cell count once put a rung on a hilltop 4,700 units from the next
