@@ -365,6 +365,9 @@ class Coach:
         if rep.get("regressions"):
             lines.append(f"REGRESSIONS (rung: best -> now): {rep['regressions']} - easier rungs are being forgotten while "
                          f"the hard one trains; the curriculum is already replaying them more.")
+        if rep.get("entry_points_learned"):
+            lines.append(f"transition points learned from successes (scene -> where the change was triggered): "
+                         f"{rep['entry_points_learned']}")
         for p in rep["curve_tail"]:
             lines.append(f"  t={p['t']}s dec={p['decisions']} ent={p['ent']} kl={p['kl']} stage={p['cur_stage']} rates={p['stage_rates']}")
         images = [Path(p) for p in rep["clips"][-3:] if Path(p).exists()]

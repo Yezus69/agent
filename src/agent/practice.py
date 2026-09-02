@@ -128,6 +128,10 @@ class Practice:
                 e["entry_point"] = True
                 self.chain_measures.append(e)
             self.chain_measures.append(dict(c.measure))
+        # transition points learned from this practice's own successes: the
+        # last measure before a scene change on a successful episode
+        self.entry_samples: dict[int, list[tuple[float, float, float]]] = {}
+        self.entry_learned: dict[int, dict] = {}
         self._log_f = open(self.out / "practice.jsonl", "a", encoding="utf-8")
         self._ep_f = open(self.out / "episodes.jsonl", "a", encoding="utf-8")
 
@@ -202,6 +206,36 @@ class Practice:
         e = self.envs[i]
         prev = e.prev_frame if e.prev_frame is not None else frame
         return np.concatenate([prev, frame], axis=-1)
+
+    def _note_transition(self, before: dict, after: dict) -> None:
+        """A successful scene change: remember where it was triggered and keep
+        the chain's entry point for that scene at the running mean, so shaping
+        points at the real door even when discovery did not record it."""
+        lvl = int(before["level"])
+        if lvl == int(after["level"]):
+            return
+        samples = self.entry_samples.setdefault(lvl, [])
+        samples.append((float(before["x"]), float(before["y"]), float(before["z"])))
+        if len(samples) > 40:
+            del samples[:-40]
+        if any(m.get("entry_point") and not m.get("learned") and int(m["level"]) == lvl for m in self.chain_measures):
+            return   # discovery recorded the exact point already
+        xs = np.array(samples)
+        mean = xs.mean(axis=0)
+        entry = self.entry_learned.get(lvl)
+        if entry is None:
+            entry = dict(before)
+            entry["entry_point"] = True
+            entry["learned"] = True
+            # insert before the first chain measure of the next scene
+            idx = next((k for k, m in enumerate(self.chain_measures) if int(m["level"]) != lvl
+                        and k > 0 and int(self.chain_measures[k - 1]["level"]) == lvl), len(self.chain_measures))
+            self.chain_measures.insert(idx, entry)
+            self.entry_learned[lvl] = entry
+            self.log(f"practice[{self.spec.name}]: learned transition point out of scene {lvl} at "
+                     f"({mean[0]:.0f},{mean[1]:.0f},{mean[2]:.0f})")
+        entry["x"], entry["y"], entry["z"] = float(mean[0]), float(mean[1]), float(mean[2])
+        entry["n"] = len(samples)
 
     def _end_episode(self, i: int, success: bool, reason: str) -> None:
         e = self.envs[i]
@@ -324,6 +358,8 @@ class Practice:
                     if succ:
                         r += spec.success_bonus
                         done, reason = True, "success"
+                        if int(m["level"]) != int(e.prev["level"]):
+                            self._note_transition(e.prev, m)
                     elif fail:
                         done, reason = True, "failure"
                     elif e.step >= spec.horizon:
@@ -369,6 +405,7 @@ class Practice:
         elapsed = time.time() - t_start
         if learn:
             self.save_checkpoint()
+            self.persist_entry_points()
         return self.report(elapsed, self.decisions - start_decisions, self.episodes - start_episodes,
                            self.successes - start_succ)
 
@@ -398,8 +435,26 @@ class Practice:
             "cur_stage": self.cur_stage, "n_stages": self.n_stages, "stage_rates": self._stage_rates(),
             "stage_episodes": self.stage_episodes, "complete": self.complete, "updates": self.ppo.updates,
             "best_rates": {s: round(v, 2) for s, v in self.best_rate.items()}, "regressions": self.regressions(),
+            "entry_points_learned": {lvl: {"x": round(m["x"]), "y": round(m["y"]), "z": round(m["z"]), "n": m.get("n")}
+                                     for lvl, m in self.entry_learned.items()},
             "clips": self.clips[-8:], "curve_tail": self.curve[-6:],
         }
+
+    def persist_entry_points(self) -> None:
+        """Write learned transition points into the archive's goal cell so
+        later practices and the coach see them."""
+        if not self.entry_learned or self.spec.goal_cell is None:
+            return
+        goal = self.archive.by_id.get(self.spec.goal_cell)
+        if goal is None:
+            return
+        for lvl, m in self.entry_learned.items():
+            rich = dict(goal.rich or {})
+            if "entry_from" not in rich:
+                rich["entry_from"] = {k: v for k, v in m.items() if k not in ("entry_point", "learned", "n")}
+                rich["entry_from_learned_n"] = m.get("n")
+                goal.rich = rich
+                self.archive.save()
 
     def save_checkpoint(self) -> None:
         with self._weights_lock:
