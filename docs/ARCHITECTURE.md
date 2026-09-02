@@ -103,7 +103,13 @@ is a true agent: it improves itself without a paid session in the loop.
   learning overlap: the fleet is stepped with an actor copy while the previous rollout
   trains on a background thread; the actor is refreshed after each update (one rollout
   stale at most), so PPO updates no longer block the emulators.
-- One body serves many skills through the skill embedding; a practice sets the skill id.
+- One body **per skill**, warm-started from the latest trained body. Sharing one body across
+  skills forgot them: live, castle entry went from 12/16 to 0/16 while the same body spent
+  two hours on the Bob-omb skills, even with distinct skill embeddings. Warm starts keep the
+  transfer (the inside leg of the castle learned in 150 s from the castle-entry body);
+  separate checkpoints keep finished skills finished. `play` and `evaluate` switch bodies
+  per skill. Distilling the library back into one body is the road to a single 20 Hz agent
+  and stays on the backlog until the library is worth distilling.
 
 ### 3.3 Practice — `practice.py`, `programs.py`
 A practice is (ladder of archive cells hard→easy, program, horizon, budget). The

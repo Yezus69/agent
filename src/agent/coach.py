@@ -142,8 +142,8 @@ class Coach:
         self.device = device
         self.log = log
         self.notebook = Notebook(self.out / "coach" / "notebook.md")
-        self.body = body or Body(frame_stack=2).to(device)
-        self.ppo = PPO(self.body, PPOConfig(), device)
+        self.body = body or Body(frame_stack=2).to(device)     # the latest trained body: warm-start source
+        self.bodies: dict[str, Body] = {}                        # one body per skill
         self.explorer = Explorer(fleet, archive, self.out / "explore", log=log)
         self.practices: dict[str, Practice] = {}
         self.specs: dict[str, PracticeSpec] = {}
@@ -362,6 +362,25 @@ class Coach:
         lines.append(f"goal: cell {goal.id} {summarize(goal.measure)}")
         return "\n".join(lines), []
 
+    def _body_for(self, name: str) -> Body:
+        """One body per skill. A skill's body is its own checkpoint if it has
+        one, else a warm-started copy of the latest trained body: transfer
+        helps a new skill start fast, and a finished skill can no longer be
+        forgotten by training the next one (live: castle entry went from
+        12/16 to 0/16 while one shared body trained the Bob-omb skills)."""
+        if name in self.bodies:
+            return self.bodies[name]
+        body = Body(frame_stack=2).to(self.device)
+        ck = self.out / "practice" / name / "body.pt"
+        if ck.exists():
+            body.load_state_dict(torch.load(ck, map_location=self.device)["body"])
+            self.log(f"coach: body for '{name}' loaded from its checkpoint")
+        else:
+            body.load_state_dict(self.body.state_dict())
+            self.log(f"coach: body for '{name}' warm-started from the latest body")
+        self.bodies[name] = body
+        return body
+
     def _practice(self, name: str) -> Practice:
         if name not in self.practices:
             spec = self.specs.get(name)
@@ -372,8 +391,9 @@ class Coach:
                 spec = PracticeSpec(name=name, skill_id=sk["skill_id"], program=sk["program"], ladder=sk["ladder"],
                                     goal_cell=sk["goal_cell"], horizon=sk.get("horizon", 300))
                 self.specs[name] = spec
-            pr = Practice(self.fleet, self.archive, self.body, spec,
-                          self.out / "practice" / name, self.device, log=self.log, ppo=self.ppo)
+            body = self._body_for(name)
+            pr = Practice(self.fleet, self.archive, body, spec,
+                          self.out / "practice" / name, self.device, log=self.log)
             saved = self.skills.get(name, {}).get("cur_stage")
             if saved is not None and 0 <= int(saved) < pr.n_stages:
                 pr.cur_stage = int(saved)      # resume the curriculum where it was
@@ -387,6 +407,9 @@ class Coach:
         self.skills[name].update({"status": "complete" if rep["complete"] else "training",
                                   "stage_rates": rep["stage_rates"], "cur_stage": rep["cur_stage"]})
         self._save_skills()
+        # the skill's own checkpoint is written by the practice; the latest body
+        # (warm-start source for new skills) follows whatever trained last
+        self.body.load_state_dict(pr.body.state_dict())
         torch.save({"body": self.body.state_dict()}, self.out / "coach" / "body.pt")
         lines = [f"practice '{name}': {rep['decisions']} decisions in {rep['elapsed_s']}s ({rep['decisions_per_s']}/s), "
                  f"{rep['episodes']} episodes, overall success {rep['success_rate']}, "
@@ -432,7 +455,9 @@ class Coach:
         measures = [fleet.current(i)[1] for i in range(N)]
         strips = [[frames[0]]]
         for nm in names:
-            spec = self._practice(nm).spec
+            pr = self._practice(nm)
+            spec = pr.spec
+            body = pr.body            # each skill plays with its own body
             prog = Programs(spec.program)
             goal = self.archive.by_id[spec.goal_cell].measure if spec.goal_cell is not None else None
             chain = [dict(c.measure) for c in self.archive.chain(spec.goal_cell)] if spec.goal_cell is not None else []
@@ -440,16 +465,18 @@ class Coach:
                    for i in range(N)]
             active = np.ones(N, dtype=bool)
             success = np.zeros(N, dtype=bool)
-            h = self.body.initial_state(N, self.device)
+            h = body.initial_state(N, self.device)
             prev_act = np.zeros((N, A.N_HEADS), dtype=np.int64)
             prev_frames = frames.copy()
             skill = torch.full((N,), spec.skill_id, dtype=torch.long, device=self.device)
-            for step in range(spec.horizon):
+            horizon = pr._horizon(0)
+            body.eval()
+            for step in range(horizon):
                 if time.time() > deadline:
                     break
                 obs = torch.as_tensor(np.concatenate([prev_frames, frames], axis=-1), device=self.device)
                 prev_oh = torch.as_tensor(A.onehot(prev_act), device=self.device)
-                acts, _, _, h = self.body.act(obs, prev_oh, skill, h)
+                acts, _, _, h = body.act(obs, prev_oh, skill, h)
                 acts_np = acts.cpu().numpy()
                 acts_np[~active] = 0
                 res = fleet.step(acts_np, spec.frames_per_decision)
@@ -630,6 +657,11 @@ class Coach:
         self.explorer.close()
         self._tf.close()
         torch.save({"body": self.body.state_dict()}, self.out / "coach" / "body.pt")
+        for name, b in self.bodies.items():
+            d = self.out / "practice" / name
+            d.mkdir(parents=True, exist_ok=True)
+            if not (d / "body.pt").exists():
+                torch.save({"body": b.state_dict()}, d / "body.pt")
 
 
 class MockLLM:
