@@ -160,7 +160,7 @@ practice it to the root, play the chain, explore again from the new frontier.
 | sighted practice incl. PPO updates and resets, 8 instances | ~150 decisions/s (updates block stepping; overlap is backlog) |
 | savestate | 6.6 MB, save/load < 1 ms |
 | coach decision (Gemma-4-26B-A4B, one image) | ~2–5 s |
-| mock gym: discovery → full skill from root | 134 s, 45k decisions, 0.67 success |
+| mock gym: discovery → full skill from root | 47 s, 16k decisions, 0.75 success (was 134 s / 45k before the async learner and template fixes) |
 | live SM64: power-on → castle interior discovered, no teacher, no route knowledge | ~30 min of blind discovery (three rounds; the fast archive did it in 5 min) |
 
 ## 6. From SM64 to "any 3D game"
