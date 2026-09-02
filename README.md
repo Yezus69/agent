@@ -142,22 +142,21 @@ python scripts/core/tests/run_all.py
 
 ## Current status and next bar
 
-Hardware-free implementations now cover WP-00 through WP-11. WP-00–03 and
-WP-05–11 are accepted; WP-04's code and hardware-free suite are green, but its
-agent-earned live certification remains pending. The CPU/stub suites are the
-default CI gate; native, CUDA, live-VLM, and E2 judge-reliability capability
-tests remain explicit opt-ins. WP-12 has tested hardware-free control-plane
-primitives. A `RuntimeFactory` protocol and runner exist, but no concrete
-factory is configured (`runtime_factory: null`), the checked-in boot record is
-an empty uncertified placeholder, and M0/M0.5 have not been run.
+**v4 (2026-09-02).** The agent is `src/agent/`: a coach (local VLM with tools), a
+body (recurrent pixel policy, PPO from savestate starts with a reverse
+curriculum), and a gym (native SM64 fleet with blind and sighted stepping, a
+Go-Explore savestate archive). Measured on this box:
 
-The Python stack learns in the synthetic proof world, the portability suites
-verify that training signals do not change when coordinate telemetry lies, and
-the patched native transport has been exercised on Windows and Apple Silicon.
+- blind discovery ~1,200 decisions/s including archive writes; sighted practice
+  ~360 decisions/s; boot from power-on in 3 s.
+- from power-on, with no teacher and no route knowledge, discovery reached the
+  castle interior in ~30 min and Bob-omb Battlefield ~15 min later.
+- the local coach (Gemma-4-26B) drives the loop on its own: survey the
+  frontier, explore near what it sees, define a practice as a reward program,
+  run it, evaluate.
 
-The latest recorded live run entered the castle during VLM-guided practice,
-but its student-alone fresh-boot evaluation entered the castle **0/12** times
-and collected no star.
-
-The next validation target is repeatable student-alone castle entry. The next
-mission target is the first Power Star. Neither has been achieved yet.
+Next bar: body-alone castle entry from the boot root (first live practice),
+then painting entry, then the first star. Run `python src/agent/run.py status
+--out runs/agent/<run>` to see a run's archive, skills, and the coach's recent
+reasoning. `docs/ARCHITECTURE.md` is the design; `src/autodidact/` and
+`scripts/core/` are retired.
