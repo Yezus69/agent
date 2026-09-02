@@ -91,7 +91,8 @@ is a true agent: it improves itself without a paid session in the loop.
 - IMPALA-style residual CNN over 2 stacked 160×90 RGB frames → 512 → concat skill
   embedding (32) and previous action one-hot (36) → GRU 512 → five categorical pad heads
   (stick 25, A, B, Z, C 5) and a value head. 10M parameters, ~2 ms per batched step.
-- Recurrent PPO: rollouts of 64 steps, GAE, clipped objective, entropy bonus, running
+- Recurrent PPO: rollouts of 64 steps, GAE, clipped objective, entropy bonus (0.004: the
+  five heads' entropies add, so this matches the usual single-head 0.01–0.02), running
   return normalization, minibatches of whole env sequences. Nothing exotic. Acting and
   learning overlap: the fleet is stepped with an actor copy while the previous rollout
   trains on a background thread; the actor is refreshed after each update (one rollout
@@ -221,10 +222,14 @@ evaluation. Report zeros. Watch clips before believing curves.
   0.62–1.0, ran `evaluate(stage=2)` (0.0/16), wrote "the curriculum is too coarse", and
   defined a second practice with a 15-rung ladder. That is the Eureka-style reflection loop
   running on a local model, on data the agent generated itself.
+- Live SM64, castle entry: with rungs spaced by cell count the curriculum sat at 0.0 on a
+  hilltop rung for 2,000 episodes; with rungs spaced by path distance it promoted twice in
+  the first 12 minutes (rung 12 → 10 of 13, 251 decisions/s), the first live climb.
 - Observed weakness, now guarded: while the body worked on the stuck rung, an easier rung's
-  rate fell from 0.75 to 0.06 (interference). The curriculum now replays easier rungs in
-  proportion to how far they have regressed from their best, and the practice report
-  lists regressions so the coach sees them. With the guard, a later 30-minute mock
+  rate fell from 0.75 to 0.06 (interference; live: 0.81 to 0.12). The curriculum now
+  replays easier rungs in proportion to how far they have regressed from their best, with
+  the replay share itself growing from 30% to 60% with the worst regression, and the
+  practice report lists regressions so the coach sees them. With the guard, a later 30-minute mock
   practice (399k decisions, 17k episodes) held rungs 2–5 at 1.0 while rung 1 (a timed jump
   over the moat) stayed hard, best 0.12 — the report makes such junctions legible.
 

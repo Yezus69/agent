@@ -25,7 +25,7 @@ class PPOConfig:
     minibatches: int = 4
     gamma: float = 0.99
     lam: float = 0.95
-    ent_coef: float = 0.01
+    ent_coef: float = 0.004   # five factored heads: their entropies add, so this is ~0.02 per single-head Atari convention
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
     rollout_len: int = 64

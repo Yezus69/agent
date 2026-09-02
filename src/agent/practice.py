@@ -198,11 +198,16 @@ class Practice:
             return int(self.rng.integers(0, self.n_stages))
         u = self.rng.random()
         cur = self.cur_stage
-        if u < 0.55 or cur == self.n_stages - 1 and u < 0.85:
+        easier = list(range(cur + 1, self.n_stages))
+        # replay share of easier rungs grows with the worst regression among
+        # them: 30% when all is well, up to 60% while a mastered rung is
+        # being forgotten, so interference is paid for immediately
+        worst = max((self._regression(s) for s in easier), default=0.0)
+        easier_share = min(0.6, 0.3 + 0.5 * worst) if easier else 0.0
+        harder_share = 0.15 if cur > 0 else 0.0
+        if u < 1.0 - easier_share - harder_share:
             return cur
-        if u < 0.85 and cur < self.n_stages - 1:
-            # replay an easier rung, favouring rungs whose success has regressed
-            easier = list(range(cur + 1, self.n_stages))
+        if u < 1.0 - harder_share and easier:
             w = np.array([0.2 + self._regression(s) for s in easier])
             return int(self.rng.choice(easier, p=w / w.sum()))
         return max(0, cur - 1)
