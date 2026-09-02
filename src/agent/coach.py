@@ -76,7 +76,7 @@ TOOLS_DOC = """Tools:
 - show_cells(ids:[int]): thumbnails and measures of specific cells.
 - chain(cell:int): the archive chain root->cell (ids, scenes, positions, depth).
 - explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new|frontier", near_cell:int, near:[x,y,z], near_level:int, exclude_levels:[int], y_min:number, y_max:number}|null): run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); near_cell concentrates starts around one cell; y_min/y_max exclude cells outside a height band (e.g. water).
-- define_practice(name:str, goal_cell:int, program:str|null, rungs:int=6, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str): compile the program (null = default progress template), build the ladder, register the skill.
+- define_practice(name:str, goal_cell:int, program:str|null, rungs:int=8, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str): compile the program (null = default progress template), build the ladder, register the skill. Rungs are spread evenly along the chain root->goal: use about one rung per 6-8 chain cells (check chain() first; a 100-cell chain wants 12-16 rungs) so the nearest rung is genuinely easy. Prefer goals whose chain stays within one or two scenes; chain long journeys as several skills.
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
 - play(skills:[str], minutes:number=3): from the root state, run the skills in order on all instances; report where each got.
@@ -273,7 +273,7 @@ class Coach:
             lines.append(f"- scene {lv} {d['name']}: {d['cells']} cells, y [{d['y_min']:.0f},{d['y_max']:.0f}], first cell {d['first_cell']}")
         return "\n".join(lines), images
 
-    def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 6,
+    def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 8,
                           horizon: int = 300, curriculum: str = "reverse", success_bonus: float = 10.0,
                           notes: str = "") -> tuple[str, list]:
         name = re.sub(r"[^a-zA-Z0-9_-]", "_", str(name))[:48]
@@ -288,7 +288,7 @@ class Coach:
         except ProgramError as e:
             return (f"program rejected: {e}\nMeasures have keys x, y, z (no 'pos'). Reference program:\n"
                     f"```python\n{TEMPLATE_PROGRESS.strip()}\n```"), []
-        ladder = ladder_from_chain([c.id for c in chain], int(rungs))
+        ladder = ladder_from_chain([c.id for c in chain], max(1, min(int(rungs), 24)))
         if not ladder:
             return "goal cell has no chain to build a ladder from", []
         skill_id = self.skills.get(name, {}).get("skill_id") or (1 + len(self.skills))
