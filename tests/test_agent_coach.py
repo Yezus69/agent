@@ -21,6 +21,13 @@ def test_extract_tool_call():
     assert extract_tool_call('reasoning\n```json\n{"tool": "look", "args": {"n": 2}}\n```') == {"tool": "look", "args": {"n": 2}}
     assert extract_tool_call('no fence {"tool": "done", "args": {"reason": "x"}} trailing')["tool"] == "done"
     assert extract_tool_call("nothing here") is None
+    # raw newlines inside a JSON string (models paste programs unescaped)
+    raw = '```json\n{"tool": "define_practice", "args": {"name": "a", "goal_cell": 1, "program": "def reward(prev, cur, ctx):\n    return 1.0\n"}}\n```'
+    assert "def reward" in extract_tool_call(raw)["args"]["program"]
+    # program delivered in a separate python fence
+    fenced = ('```python\ndef reward(prev, cur, ctx):\n    return 0.5\n```\n'
+              '```json\n{"tool": "define_practice", "args": {"name": "b", "goal_cell": 1, "program": "python"}}\n```')
+    assert extract_tool_call(fenced)["args"]["program"].startswith("def reward")
 
 
 def test_notebook(tmp_path: Path):
