@@ -1085,6 +1085,10 @@ class Coach:
                                 f"run_practice(name='{n}', minutes=40). If it stalls again, redefine with fresh=true "
                                 f"(a body without the warm start's habits) or write a program that pays the counter's rise.")
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
+        # an objective's skill comes before any other training skill (coach 33 practised a courtyard entry
+        # for 30 minutes while the held-boss skill waited)
+        objective_cells = {oc.id for _, _, _, oc in self.archive.progress_firsts(list(self.detectors.items))}
+        training.sort(key=lambda ns: 0 if ns[1].get("goal_cell") in objective_cells else 1)
         if training and self.last_tool == "run_practice" and not self.archive.progress_firsts(list(self.detectors.items)):
             # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
             # not sunk into finishing every scene entry (unbounded in a large game) before the game's point is found

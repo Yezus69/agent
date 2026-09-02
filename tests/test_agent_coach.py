@@ -84,8 +84,12 @@ def test_objective_first_outranks_new_scene(tmp_path):
     assert "start_skill='enter'" in coach._advice()
     del coach.skills["enter"]
     assert "OBJECTIVE stars 0->1" in coach.t_archive_summary()[0]
-    coach.skills["get_star"] = {"goal_cell": star.id, "status": "training"}
+    coach.skills["get_star"] = {"goal_cell": star.id, "status": "training", "cur_stage": 2, "stage_rates": {}}
     assert "OBJECTIVE" not in coach._advice()
+    # among training skills, the objective's comes first regardless of definition order
+    coach.skills = {"enter": {"goal_cell": inside.id, "status": "training", "cur_stage": 1, "stage_rates": {}}, **coach.skills}
+    coach.last_tool = "look"
+    assert "run_practice" in coach._advice() and "'get_star'" in coach._advice(), coach._advice()
     coach.close()
 
 
