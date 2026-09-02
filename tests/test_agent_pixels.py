@@ -42,6 +42,10 @@ def test_template_runs_on_place_codes():
     assert p.reward(m(16, 2), m(16, 2), ctx) < 0                       # nothing new: time penalty only
     assert p.reward(m(16, 3), m(6, 40), ctx) > 1.5 and p.success(m(16, 3), m(6, 40), ctx)
     assert not p.success(m(6, 39), m(6, 41), ctx)      # same scene, another label: not there yet
+    # the goal is a state: at the star's spot without the star is not success
+    star_goal = m(6, 40, stars=1)
+    ctx2 = {"goal": star_goal, "chain": chain[:-1] + [star_goal], "state": {}, "step": 1}
+    assert not p.success(m(6, 3), m(6, 40), ctx2) and p.success(m(6, 3), m(6, 40, stars=1), ctx2)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="place embedding needs the GPU to be quick")

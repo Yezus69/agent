@@ -49,7 +49,7 @@ How learning works here:
    to use the reference program below, or write your own with the same three functions. Measures are dicts with
    the keys listed under MEASURE below. Use the helpers pos(m) (a tuple of the game's place coordinates, or a
    one-element place code when the game has none), dist(a,b), at_goal(m, goal) (within 250 units, or the same place
-   label when places are labels), SCENE (the scene field name), scene_name(id),
+   label when places are labels), PROGRESS (the progress counter names; the reference success requires the goal's counters), SCENE (the scene field name), scene_name(id),
    progress_along(points, pos, last_index), code_progress(codes, code, last_index), math, np.
    ctx has: step, start, goal, chain (list of measures root->goal), state (a scratch dict that persists within an
    episode), frame_change. Keep rewards dense but small; success ends the episode with +success_bonus. Put a long
@@ -74,6 +74,9 @@ Default policy (deviate only with a reason you write down):
   the archive holds a cell where one first increased and no skill targets it, define_practice the way to that cell
   (the ladder runs through whatever the agent did to get there). To find objectives inside a course, explore it with
   prefer high or frontier and survey what the frontier shows.
+- A flag objective (a counter that only goes 0/1, like holding something) is usually a step of a longer act; once
+  the skill to reach it is learned, write a program that pays each rise of the flag inside an episode (count them in
+  ctx['state']) and succeeds when a higher counter rises (stars, score), from that skill's handover states.
 - Give a practice real time: run_practice 20-40 minutes per check-in, then read stage_rates. Promote your attention
   only when the full skill (stage 0) is learned or the curve is flat across two check-ins.
 - After a skill reaches stage 0, evaluate it, play it from the root, write the result in the notebook, and move on
@@ -976,6 +979,13 @@ class Coach:
             return ("this platform exposes no progress counter and no detector is defined yet: look() at the HUD, then "
                     "define_detector(name, program) for the readout that tracks the game's objective (a score, a star or "
                     "kill count, a bar). Its value rides every measure; the first cell where it rises becomes the goal.")
+        for field, base, val, c in self.archive.progress_firsts(list(self.detectors.items)):
+            for n, sk in self.skills.items():
+                if sk.get("goal_cell") == c.id and sk.get("status") in ("training", "stalled")                         and sk.get("program_is_template") and "PROGRESS" not in str(sk.get("program", "")):
+                    return (f"skill '{n}' targets the objective cell {c.id} ({field} {base}->{val}) but its program was compiled "
+                            f"before success required the goal's counters: standing at the spot counts as success. Redefine it: "
+                            f"define_practice(name='{n}', goal_cell={c.id}, program=null, replace=true"
+                            + (f", start_skill='{sk['start_skill']}'" if sk.get("start_skill") else "") + ") then run_practice.")
         for field, base, val, c in self.archive.progress_firsts(list(self.detectors.items)):
             if c.id not in targeted:
                 # compose: a complete skill that already reaches the objective's scene makes the ladder cover

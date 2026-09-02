@@ -177,6 +177,11 @@ clear 0.7 success; 25% of episodes replay easier rungs, 15% probe the next harde
 Every practice writes `practice.jsonl` (curve), `episodes.jsonl`, 8-frame clip strips
 of recent successes and failures, and `body.pt`.
 
+**A goal is a state, not a spot.** The reference program's success requires the goal
+cell's scene, place, *and* progress counters (a held boss, a collected star). Before this,
+an objective cell's practice was solved by standing next to King Bob-omb; the easiest
+rung passed at once and the skill would have learned nothing about the grab.
+
 ### 3.4 Coach — `coach.py`, `llm.py`
 Any OpenAI-compatible endpoint with images. Today: Gemma-4-26B-A4B (Q4) on the second
 4090 via llama-server, ~5 s per decision. Tools: `look`, `archive_summary`,

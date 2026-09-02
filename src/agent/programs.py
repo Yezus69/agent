@@ -89,6 +89,7 @@ def _namespace(schema: MeasureSchema) -> dict[str, Any]:
         "__builtins__": dict(_SAFE_BUILTINS),
         "math": math, "np": np,
         "dist": schema.dist, "dist_xz": dist_xz, "level_name": schema.scene_name, "scene_name": schema.scene_name,
+        "PROGRESS": tuple(schema.progress_fields),
         "pos": schema.pos if schema.place_fields else (lambda m: (float(m.get(schema.place_code_field, -1)),)),
         # at the goal: within a radius when place is a coordinate; the same label (and scene) when it is a code
         "at_goal": (lambda m, g, radius=250.0: schema.dist(m, g) < radius) if schema.place_fields else
@@ -295,7 +296,9 @@ def reward(prev, cur, ctx):
 
 def success(prev, cur, ctx):
     g = ctx["goal"]
-    return cur[SCENE] == g[SCENE] and cur.get("area", 0) == g.get("area", 0) and at_goal(cur, g)
+    # the goal is a STATE: its place and its counters (a held boss, a collected star), not just its spot
+    counters = all(float(cur.get(f, 0) or 0) >= float(g.get(f, 0) or 0) for f in PROGRESS)
+    return cur[SCENE] == g[SCENE] and cur.get("area", 0) == g.get("area", 0) and at_goal(cur, g) and counters
 
 def failure(prev, cur, ctx):
     return bool(cur.get("dead"))
