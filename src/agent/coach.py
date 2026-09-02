@@ -582,7 +582,28 @@ class Coach:
         self.log(f"coach: practice '{name}' starts by approach through {chain_names[::-1] or 'nothing (the restart)'}")
         return SkillChainApproach(self.fleet, legs, self.device, self.spec.actions)
 
+    def _stale_objective_skill(self, name: str) -> str:
+        """A skill whose goal cell carries a progress counter but whose reference
+        program was compiled before success required the goal's counters would be
+        'learned' by standing at the spot. Returns the redefine instruction, or ''."""
+        sk = self.skills.get(name) or {}
+        if not (sk.get("program_is_template") and "PROGRESS" not in str(sk.get("program", ""))):
+            return ""
+        goal = self.archive.by_id.get(sk.get("goal_cell"))
+        if goal is None:
+            return ""
+        objective = any(goal.id == c.id for _, _, _, c in self.archive.progress_firsts(list(self.detectors.items)))
+        if not objective:
+            return ""
+        compose = f", start_skill='{sk['start_skill']}'" if sk.get("start_skill") else ""
+        return (f"skill '{name}' targets an objective cell ({goal.id}) but its program predates the rule that success requires "
+                f"the goal's counters: standing at the spot would count. Redefine it first: define_practice(name='{name}', "
+                f"goal_cell={goal.id}, program=null, replace=true{compose}); the body checkpoint is kept.")
+
     def t_run_practice(self, name: str, minutes: float) -> tuple[str, list]:
+        stale = self._stale_objective_skill(str(name))
+        if stale:
+            return "practice not run: " + stale, []
         pr = self._practice(str(name))
         minutes = max(1.0, min(float(minutes), 120.0))
         rep = pr.run(max_seconds=minutes * 60.0)
@@ -952,6 +973,12 @@ class Coach:
         targeted = {s.get("goal_cell") for s in self.skills.values() if s.get("status") != "retired"}
         firsts = sorted(self.archive.firsts(), key=lambda c: c.id)
         root_level = firsts[0].level if firsts else None
+        # 0. a skill that cannot be learned as defined comes before everything else
+        for n, sk in self.skills.items():
+            if sk.get("status") in ("training", "stalled"):
+                stale = self._stale_objective_skill(n)
+                if stale:
+                    return "REDEFINE FIRST: " + stale
         # 1. a training skill made redundant by a complete composed pair: retire it
         for n, s in self.skills.items():
             if s.get("status") == "training":
@@ -979,13 +1006,6 @@ class Coach:
             return ("this platform exposes no progress counter and no detector is defined yet: look() at the HUD, then "
                     "define_detector(name, program) for the readout that tracks the game's objective (a score, a star or "
                     "kill count, a bar). Its value rides every measure; the first cell where it rises becomes the goal.")
-        for field, base, val, c in self.archive.progress_firsts(list(self.detectors.items)):
-            for n, sk in self.skills.items():
-                if sk.get("goal_cell") == c.id and sk.get("status") in ("training", "stalled")                         and sk.get("program_is_template") and "PROGRESS" not in str(sk.get("program", "")):
-                    return (f"skill '{n}' targets the objective cell {c.id} ({field} {base}->{val}) but its program was compiled "
-                            f"before success required the goal's counters: standing at the spot counts as success. Redefine it: "
-                            f"define_practice(name='{n}', goal_cell={c.id}, program=null, replace=true"
-                            + (f", start_skill='{sk['start_skill']}'" if sk.get("start_skill") else "") + ") then run_practice.")
         for field, base, val, c in self.archive.progress_firsts(list(self.detectors.items)):
             if c.id not in targeted:
                 # compose: a complete skill that already reaches the objective's scene makes the ladder cover

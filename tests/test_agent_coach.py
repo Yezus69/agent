@@ -237,3 +237,29 @@ def test_saturated_scene_is_refused(tmp_path):
     text, _ = coach.t_explore(minutes=0.05, focus={"levels": {str(INSIDE): 5}})
     assert not text.startswith("explore not run") and coach.explore_log[-1]["scene"] == INSIDE
     coach.close()
+
+
+def test_stale_objective_skill_must_be_redefined(tmp_path):
+    """A skill targeting an objective cell with a pre-fix reference program is
+    refused by run_practice and put first in the advice; redefining it clears it."""
+    import torch
+    from agent.archive import Archive
+    from agent.coach import Coach, MockLLM
+    from agent.mock_env import INSIDE, MockFleet
+
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    coach = Coach(MockLLM(), fleet, arch, tmp_path, torch.device("cpu"), log=lambda s: None)
+    coach.t0 = 0.0
+    root = next(iter(arch.by_id.values()))
+    inside = arch.add(fleet.save(0), dict(fleet.boot_measure, level=INSIDE, x=600.0), parent=root.id, steps_from_parent=20)
+    star = arch.add(fleet.save(0), dict(fleet.boot_measure, level=INSIDE, x=900.0, stars=1), parent=inside.id, steps_from_parent=40)
+    coach.skills["get_star"] = {"skill_id": 3, "goal_cell": star.id, "status": "training", "program_is_template": True,
+                                "program": "def reward(prev, cur, ctx): return 0.0", "ladder": [inside.id], "horizon": 60}
+    adv = coach._advice()
+    assert adv.startswith("REDEFINE FIRST") and "replace=true" in adv, adv
+    text, _ = coach.t_run_practice("get_star", 1.0)
+    assert text.startswith("practice not run")
+    text, _ = coach.t_define_practice(name="get_star", goal_cell=star.id, program=None, rungs=2, horizon=60, replace=True)
+    assert "PROGRESS" in coach.skills["get_star"]["program"] and coach._stale_objective_skill("get_star") == ""
+    coach.close()
