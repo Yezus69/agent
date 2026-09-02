@@ -113,7 +113,8 @@ def test_flat_rung_parks_the_skill(tmp_path):
     assert stage == 3 and 39 <= mins <= 41 and best == 0.0, (mins, stage, best)
     assert stalled_minutes(pdir, since=1e12)[0] == 0.0          # points before a ladder change do not count
     (tmp_path / "coach").mkdir()
-    (tmp_path / "coach" / "skills.json").write_text(json.dumps({"flat": {"goal_cell": 1, "status": "training", "cur_stage": 3}}))
+    (tmp_path / "coach" / "skills.json").write_text(json.dumps({"flat": {"goal_cell": 1, "status": "training", "cur_stage": 3,
+                                                                          "ladder_changed_at": 0.0}}))   # the curve is all since the ladder
     fleet = MockFleet(2, seed=0)
     coach = Coach(MockLLM(), fleet, Archive(tmp_path / "a", schema=fleet.spec.measure), tmp_path, torch.device("cpu"),
                   log=lambda s: None)

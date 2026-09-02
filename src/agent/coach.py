@@ -884,6 +884,13 @@ class Coach:
         s = self.skills.get(name)
         if not s or s.get("status") not in ("training", "stalled"):
             return ""
+        if s.get("ladder_changed_at") is None:
+            # first sight of this skill under the since-rule: its history predates the stamp - start the count now
+            s["ladder_changed_at"] = time.time()
+            if s.get("status") == "stalled":
+                s["status"] = "training"
+                s.pop("stalled", None)
+            return ""
         mins, stage, best = stalled_minutes(self.out / "practice" / name, since=s.get("ladder_changed_at"))
         if mins >= self.STALL_MINUTES:
             s["status"] = "stalled"
