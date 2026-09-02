@@ -19,16 +19,19 @@ from agent.body import Body
 
 @dataclass
 class PPOConfig:
-    lr: float = 2.5e-4
+    # Live clip fractions of ~0.44 (healthy: 0.1-0.2) came from 512-sample
+    # rollouts cut into 128-sample minibatches at 2.5e-4: the policy churned
+    # instead of sharpening. Larger rollouts, larger minibatches, smaller lr.
+    lr: float = 1.5e-4
     clip: float = 0.2
     epochs: int = 3
-    minibatches: int = 4
+    minibatches: int = 2
     gamma: float = 0.99
     lam: float = 0.95
     ent_coef: float = 0.004   # five factored heads: their entropies add, so this is ~0.02 per single-head Atari convention
     vf_coef: float = 0.5
     max_grad_norm: float = 0.5
-    rollout_len: int = 64
+    rollout_len: int = 128
     norm_returns: bool = True
 
 

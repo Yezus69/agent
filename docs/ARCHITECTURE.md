@@ -91,9 +91,12 @@ is a true agent: it improves itself without a paid session in the loop.
 - IMPALA-style residual CNN over 2 stacked 160×90 RGB frames → 512 → concat skill
   embedding (32) and previous action one-hot (36) → GRU 512 → five categorical pad heads
   (stick 25, A, B, Z, C 5) and a value head. 10M parameters, ~2 ms per batched step.
-- Recurrent PPO: rollouts of 64 steps, GAE, clipped objective, entropy bonus (0.004: the
+- Recurrent PPO: rollouts of 128 steps, GAE, clipped objective, entropy bonus (0.004: the
   five heads' entropies add, so this matches the usual single-head 0.01–0.02), running
-  return normalization, minibatches of whole env sequences. Nothing exotic. Acting and
+  return normalization, two minibatches of whole env sequences, lr 1.5e-4. Nothing exotic.
+  The step size was tuned from live evidence: 512-sample rollouts in 128-sample
+  minibatches at 2.5e-4 gave clip fractions of 0.44 and rung rates that slid while
+  "training" (policy churn); healthy is 0.1–0.2 with entropy trending down. Acting and
   learning overlap: the fleet is stepped with an actor copy while the previous rollout
   trains on a background thread; the actor is refreshed after each update (one rollout
   stale at most), so PPO updates no longer block the emulators.
