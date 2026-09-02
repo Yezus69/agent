@@ -155,6 +155,7 @@ class Coach:
         self.detectors = Detectors()
         self.encoder = str(encoder)          # body encoder for NEW skills; checkpoints keep their own
         self.last_tool: str | None = None
+        self.explore_log_path = None      # set once out is known; per-scene (minutes, cells gained) history
         self.fleet = fleet = DetectedFleet(fleet, self.detectors)   # coach-written detectors ride every sighted step
         self.spec = fleet.spec
         self.schema = fleet.spec.measure
@@ -164,6 +165,11 @@ class Coach:
         self.practices: dict[str, Practice] = {}
         self.specs: dict[str, PracticeSpec] = {}
         self.skills_path = self.out / "coach" / "skills.json"
+        self.explore_log_path = self.out / "coach" / "explore_log.json"
+        try:
+            self.explore_log = json.loads(self.explore_log_path.read_text()) if self.explore_log_path.exists() else []
+        except Exception:  # noqa: BLE001
+            self.explore_log = []
         self.skills: dict[str, dict] = json.loads(self.skills_path.read_text()) if self.skills_path.exists() else {}
         for _n in list(self.skills):          # a rung flat for 30 min in the persisted curve parks the skill at load
             self._check_stall(_n)
@@ -338,6 +344,23 @@ class Coach:
             lines.append(f"  {c.id}: {self.schema.summarize(c.measure)} (+{c.steps_from_parent} steps)")
         return "\n".join(lines[:60]), []
 
+    SATURATED_MIN = 15.0      # minutes of targeted exploration considered
+    SATURATED_RATE = 3.0      # cells per minute below which a scene is saturated
+
+    def _saturated(self, targets) -> str:
+        """A scene that the last 15+ targeted minutes of exploration barely grew is
+        saturated: refuse to keep mining it (the exploration analogue of a stalled
+        practice). Returns a message, or ''."""
+        for lv in targets:
+            hist = [e for e in self.explore_log if int(e.get("scene", -1)) == int(lv) and e.get("targeted")][-6:]
+            mins = sum(float(e["minutes"]) for e in hist)
+            gained = sum(int(e["gained"]) for e in hist)
+            if mins >= self.SATURATED_MIN and gained / max(mins, 1e-6) < self.SATURATED_RATE:
+                return (f"scene {lv}={self.schema.scene_name(lv)} is SATURATED: the last {mins:.0f} targeted minutes gained "
+                        f"{gained} cells ({gained / mins:.1f}/min). Do not explore it again unless a new skill reaches a new "
+                        f"part of it. Pick another target (see SUGGESTED NEXT), or define/run a practice.")
+        return ""
+
     def _check_scene_ids(self, ids) -> str:
         known = sorted(self.archive.levels_seen)
         bad = [i for i in ids if i not in known]
@@ -352,6 +375,7 @@ class Coach:
             for k in ("levels", "prefer", "near_cell", "near", "near_level", "exclude_levels", "y_min", "y_max"):
                 if k in extra:
                     focus[k] = extra[k]
+        targets: list[int] = []
         if focus and focus.get("levels"):
             try:
                 ids = [int(k) for k in dict(focus["levels"]).keys()]
@@ -360,8 +384,24 @@ class Coach:
             msg = self._check_scene_ids(ids)
             if msg:
                 return "explore not run: " + msg, []
+            targets = ids
+        elif focus and focus.get("near_cell") is not None and int(focus["near_cell"]) in self.archive.by_id:
+            targets = [self.archive.by_id[int(focus["near_cell"])].level]
+        sat = self._saturated(targets)
+        if sat:
+            return "explore not run: " + sat, []
+        before = {lv: d["cells"] for lv, d in self.archive.summary()["levels"].items()}
         minutes = max(0.5, min(float(minutes), 60.0))
         rep = self.explorer.run(minutes * 60.0, focus=focus)
+        after = {lv: d["cells"] for lv, d in self.archive.summary()["levels"].items()}
+        for lv in (targets or sorted(after)):
+            self.explore_log.append({"t": time.time(), "scene": int(lv), "minutes": float(minutes),
+                                     "gained": int(after.get(lv, 0) - before.get(lv, 0)), "targeted": bool(targets)})
+        self.explore_log = self.explore_log[-200:]
+        try:
+            self.explore_log_path.write_text(json.dumps(self.explore_log))
+        except Exception:  # noqa: BLE001
+            pass
         lines = [f"explored {rep['elapsed_s']}s: {rep['decisions']} decisions ({rep['decisions_per_s']}/s), "
                  f"{rep['cells_new']} new cells (total {rep['cells_total']}), new scenes: {rep['levels_new']}"]
         images = []

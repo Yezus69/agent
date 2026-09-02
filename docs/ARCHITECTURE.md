@@ -196,6 +196,12 @@ stops asking for it and moves to objectives (a progress counter that first rose)
 exploration of the newest scene. Running it again after changing the ladder, program,
 or horizon un-parks it.
 
+**Saturation is read from yield.** Every `explore` records, per targeted scene, the
+minutes spent and the cells gained (`coach/explore_log.json`). A scene whose last 15+
+targeted minutes gained under 3 cells a minute is saturated and `explore` refuses it
+with the numbers, until a new skill reaches a new part of it. Coaches 23 and 24 would
+otherwise have kept mining a 100-cell courtyard at 2 cells a minute.
+
 ## 4. The learning loop
 
 1. **Explore** (blind, fast): branch from archived cells, babble, mint firsts. Entering a

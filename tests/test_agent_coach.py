@@ -207,3 +207,30 @@ def test_unknown_scene_ids_are_refused(tmp_path):
     msgs, _ = coach._messages()
     assert "16=castle_grounds" in msgs[1]["content"]
     coach.close()
+
+
+def test_saturated_scene_is_refused(tmp_path):
+    """After 15+ targeted minutes that gained almost nothing, explore refuses that
+    scene (coach 23/24 kept mining a 100-cell courtyard at 2 cells/min)."""
+    import torch
+    from agent.archive import Archive
+    from agent.coach import Coach, MockLLM
+    from agent.mock_env import INSIDE, MockFleet
+
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    coach = Coach(MockLLM(), fleet, arch, tmp_path, torch.device("cpu"), log=lambda s: None)
+    coach.t0 = 0.0
+    root = next(iter(arch.by_id.values()))
+    cell = arch.add(fleet.save(0), dict(fleet.boot_measure, level=INSIDE, x=600.0), parent=root.id, steps_from_parent=20)
+    coach.explore_log = [{"t": 0, "scene": INSIDE, "minutes": 8.0, "gained": 10, "targeted": True},
+                         {"t": 0, "scene": INSIDE, "minutes": 8.0, "gained": 6, "targeted": True}]
+    text, _ = coach.t_explore(minutes=1.0, focus={"levels": {str(INSIDE): 5}})
+    assert text.startswith("explore not run") and "SATURATED" in text
+    text, _ = coach.t_explore(minutes=1.0, focus={"near_cell": cell.id})
+    assert "SATURATED" in text
+    # a scene with a healthy yield is fine, and the run is recorded
+    coach.explore_log = [{"t": 0, "scene": INSIDE, "minutes": 8.0, "gained": 100, "targeted": True}]
+    text, _ = coach.t_explore(minutes=0.05, focus={"levels": {str(INSIDE): 5}})
+    assert not text.startswith("explore not run") and coach.explore_log[-1]["scene"] == INSIDE
+    coach.close()
