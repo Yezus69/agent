@@ -64,9 +64,12 @@ How learning works here:
 5. play: chain skills from the root to see how far the body gets on its own.
 
 Default policy (deviate only with a reason you write down):
-- A newly discovered scene is the most valuable thing in the archive. When a scene has a first cell and no skill
-  targets it yet, define_practice the way INTO it (goal = its first cell) and run it, and explore INSIDE it
-  (focus={"levels": {"<that scene id>": 5}}) - long before re-exploring a scene that already has thousands of cells.
+- A newly discovered scene gets a skill: when a scene has a first cell and no skill targets it yet, define_practice
+  the way INTO it (goal = its first cell) and run it. That is about reaching it, not about where objectives are.
+- Objectives (progress counters) are found by height and frontier, not by recency: SUGGESTED NEXT names the scene and
+  the explore call (a height band on the tallest scene, or the least explored scene while it still yields). Follow it
+  rather than returning to the newest or smallest scene; a scene that has been surveyed twice without showing a way
+  onward is not where the next objective is.
 - A progress counter going up (a star collected, a boss held, a counter your detector reads) is an OBJECTIVE. When
   the archive holds a cell where one first increased and no skill targets it, define_practice the way to that cell
   (the ladder runs through whatever the agent did to get there). To find objectives inside a course, explore it with
@@ -315,6 +318,7 @@ class Coach:
         out = self.out / "coach" / f"survey_{self.turn}.png"
         Image.fromarray(sheet).save(out)
         lines.append("Use explore(focus={\"near_cell\": <id>}) to concentrate discovery around a cell you find promising.")
+        lines.append(self._next_footer())
         return "\n".join(lines), [out]
 
     def t_show_cells(self, ids: list[int]) -> tuple[str, list]:
@@ -360,6 +364,19 @@ class Coach:
                         f"{gained} cells ({gained / mins:.1f}/min). Do not explore it again unless a new skill reaches a new "
                         f"part of it. Pick another target (see SUGGESTED NEXT), or define/run a practice.")
         return ""
+
+    def _next_footer(self) -> str:
+        """Appended to explore/survey results while no objective exists: the model
+        reads results closely, the header less so."""
+        try:
+            if self.archive.progress_firsts(list(self.detectors.items)):
+                return ""
+            firsts = sorted(self.archive.firsts(), key=lambda c: c.id)
+            root_level = firsts[0].level if firsts else None
+            facts, recipe = self._scene_facts(root_level)
+            return f"NEXT (no objective yet): {recipe}." if recipe else ""
+        except Exception:  # noqa: BLE001
+            return ""
 
     def _check_scene_ids(self, ids) -> str:
         known = sorted(self.archive.levels_seen)
@@ -414,6 +431,7 @@ class Coach:
         s = rep["summary"]
         for lv, d in sorted(s["levels"].items()):
             lines.append(f"- scene {lv} {d['name']}: {d['cells']} cells, y [{d['y_min']:.0f},{d['y_max']:.0f}], first cell {d['first_cell']}")
+        lines.append(self._next_footer())
         return "\n".join(lines), images
 
     def t_define_practice(self, name: str, goal_cell: int, program: str | None = None, rungs: int = 8,
