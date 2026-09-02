@@ -68,7 +68,7 @@ def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
 
 
 def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.0,
-                      max_gap_steps: int = 80, max_rungs: int = 24, schema=None, archive=None) -> list[int]:
+                      max_gap_steps: int = 80, max_rungs: int = 32, schema=None, archive=None) -> list[int]:
     """Rungs from root->goal spaced so that consecutive rungs are never more
     than ``max_gap_units`` apart along the chain, nor more than
     ``max_gap_steps`` babble decisions apart, and a rung sits at every
