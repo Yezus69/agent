@@ -127,12 +127,16 @@ class Explorer:
                     if not in_world(m) or m["paused"]:
                         continue
                     k = cell_key(m)
-                    if last_m[i] is not None and int(last_m[i]["level"]) == int(m["level"]):
-                        pass
-                    prev_m, last_m[i] = last_m[i], (dict(m) if int(m["level"]) == int(m["level"]) else last_m[i])
-                    if prev_m is not None and int(prev_m["level"]) != int(m["level"]):
-                        # keep the old-scene point until the new-scene cell is minted
-                        last_m[i] = prev_m
+                    lm = last_m[i]
+                    if lm is None:
+                        last_m[i] = dict(m)
+                    elif int(lm["level"]) == int(m["level"]) and \
+                            abs(m["x"] - lm["x"]) + abs(m["y"] - lm["y"]) + abs(m["z"] - lm["z"]) < 400.0:
+                        # continuous motion in the same scene: this is the newest
+                        # candidate transition point. A scene change or a position
+                        # reset (the emulator zeroes Mario while a scene loads)
+                        # leaves the previous point in place.
+                        last_m[i] = dict(m)
                     if k == held_key[i]:
                         held_for[i] += 1
                     else:

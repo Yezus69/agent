@@ -69,6 +69,7 @@ class _Env:
         self.step = 0
         self.ret = 0.0
         self.prev: dict | None = None
+        self.stable: dict | None = None    # last measure spatially continuous with its predecessor
         self.start: dict | None = None
         self.ctx: dict = {}
         self.prev_frame: np.ndarray | None = None
@@ -194,6 +195,7 @@ class Practice:
         e.step = 0
         e.ret = 0.0
         e.prev = dict(m)
+        e.stable = dict(m)
         e.start = dict(m)
         e.ctx = {"step": 0, "start": e.start, "goal": self.goal_measure, "chain": self.chain_measures,
                  "state": {}, "rich": None, "frame_change": 0.0}
@@ -358,8 +360,10 @@ class Practice:
                     if succ:
                         r += spec.success_bonus
                         done, reason = True, "success"
-                        if int(m["level"]) != int(e.prev["level"]):
-                            self._note_transition(e.prev, m)
+                        if e.stable is not None and int(m["level"]) != int(e.stable["level"]):
+                            # the emulator zeroes the position for a few frames while a
+                            # scene loads, so use the last continuous old-scene measure
+                            self._note_transition(e.stable, m)
                     elif fail:
                         done, reason = True, "failure"
                     elif e.step >= spec.horizon:
@@ -367,6 +371,9 @@ class Practice:
                 e.ret += r
                 rewards[i] = r
                 dones[i] = 1.0 if done else 0.0
+                if e.prev is not None and int(m["level"]) == int(e.prev["level"]) \
+                        and abs(m["x"] - e.prev["x"]) + abs(m["y"] - e.prev["y"]) + abs(m["z"] - e.prev["z"]) < 400.0:
+                    e.stable = m
                 e.prev = m
                 e.prev_action = acts_np[i]
                 e.ring.append(res.frames[i])
