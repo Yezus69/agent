@@ -873,7 +873,7 @@ class Coach:
         self.finished = True
         return f"session finished: {reason}", []
 
-    LADDER_RULE = 3           # 1: distance-spaced; 2: archive-filled gaps; 3: dense final approach, last rung kept. Bump to re-space once.
+    LADDER_RULE = 4           # 1: distance-spaced; 2: archive-filled; 3: dense final approach; 4: chain rungs outrank filled ones. Bump to re-space once.
     STALL_MINUTES = 30.0
 
     def _check_stall(self, name: str) -> str:

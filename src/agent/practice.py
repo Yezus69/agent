@@ -116,14 +116,18 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
         keep = np.linspace(0, len(idx) - 1, max_rungs).round().astype(int)
         idx = [idx[k] for k in sorted(set(keep.tolist()))]
     rungs = [body[i].id for i in idx]
+    chain_ids = {c.id for c in cells}
     if archive is not None and schema is not None and schema.place_fields:
         rungs = _fill_gaps_from_archive(rungs, cells[-1], archive, schema, max_gap_units)
     if len(rungs) > max_rungs:
-        rungs = _thin_by_smallest_gap(rungs, cells[-1], max_rungs, archive, schema)
+        # filled rungs come from other branches of the archive and can sit in another phase of the game
+        # (before a dialog, another state of a boss); the goal's own chain cells are the trustworthy starts,
+        # so thinning removes filled rungs first and chain rungs only if it must
+        rungs = _thin_by_smallest_gap(rungs, cells[-1], max_rungs, archive, schema, protected=chain_ids)
     return rungs
 
 
-def _thin_by_smallest_gap(rungs: list[int], goal, max_rungs: int, archive, schema) -> list[int]:
+def _thin_by_smallest_gap(rungs: list[int], goal, max_rungs: int, archive, schema, protected=frozenset()) -> list[int]:
     """Drop rungs where they are densest until max_rungs remain, keeping both
     ends: even thinning would reopen exactly the long stretches the archive
     fill closed. Without positions, fall back to even thinning."""
@@ -138,18 +142,28 @@ def _thin_by_smallest_gap(rungs: list[int], goal, max_rungs: int, archive, schem
         keep = sorted(set(np.linspace(0, len(rungs) - 1, max_rungs).round().astype(int).tolist()))
         return [rungs[i] for i in keep]
     idx = list(range(len(rungs)))          # candidates; the goal (last point) is fixed and never a rung
-    while len(idx) > max_rungs:
-        best, best_cost = None, None
-        for k in range(1, len(idx) - 1):   # never drop rung 0 (the hardest start) nor the last rung (nearest the goal)
-            prev_p = pts[idx[k - 1]]
-            next_p = pts[idx[k + 1]]
-            cost = float(np.linalg.norm(next_p - prev_p))   # the gap created by dropping idx[k]
-            if best_cost is None or cost <= best_cost:      # ties: drop the later of two equal candidates? no - the earlier
+    for pass_protected in (False, True):   # first drop unprotected (filled) rungs, then protected (chain) ones if needed
+        while len(idx) > max_rungs:
+            best, best_cost = None, None
+            for k in range(1, len(idx) - 1):   # never drop rung 0 (the hardest start) nor the last rung (nearest the goal)
+                if (rungs[idx[k]] in protected) != pass_protected:
+                    continue
+                prev_p = pts[idx[k - 1]]
+                next_p = pts[idx[k + 1]]
+                cost = float(np.linalg.norm(next_p - prev_p))   # the gap created by dropping idx[k]
                 if best_cost is None or cost < best_cost:
                     best, best_cost = k, cost
-        if best is None:
+            if best is None:
+                break
+            idx.pop(best)
+        if len(idx) <= max_rungs:
             break
-        idx.pop(best)
+    # the rung nearest the goal should be a chain cell when the chain has one at least as close as the filled one
+    if protected and len(idx) >= 2 and rungs[idx[-1]] not in protected:
+        chain_near = [i for i in range(len(rungs)) if rungs[i] in protected and i not in idx and
+                      float(np.linalg.norm(pts[i] - pts[-1])) <= float(np.linalg.norm(pts[idx[-1]] - pts[-1])) * 1.6]
+        if chain_near:
+            idx[-1] = max(chain_near)          # the chain cell closest to the goal in chain order
     return [rungs[i] for i in idx]
 
 
