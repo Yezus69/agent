@@ -266,8 +266,10 @@ chain of codes is the chain index (`code_progress`).
 **Measurement the game does not expose** (`detectors.py`): the coach writes
 `detect(frame) -> number` (a HUD crop, a colour count, a bar length), it is validated
 on live frames, and the value rides every sighted step as a measure field, usable in
-reward programs, cell keys, and `look()`. The slow model compiles its judgement once;
-the cheap function runs at frame rate. Sandboxed: an allowlisted importer only.
+reward programs, cell keys, and `look()`, and a detector's first rise in some cell is an
+objective exactly like a star counter's. On a platform that exposes no counter at all the
+advice asks for a detector first. The slow model compiles its judgement once; the cheap
+function runs at frame rate. Sandboxed: an allowlisted importer only.
 
 **TV mode** (`tv.py`, `--tv`): the setting to design for is a person on a couch: a
 screen and a controller, nothing else. `TVFleet` wraps any fleet and discards every
