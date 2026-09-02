@@ -192,6 +192,13 @@ a fine distance potential, since chain points there are hundreds of units apart.
 `define_practice(fresh=true)` starts a body from scratch when warm-start habits are the
 problem.
 
+**Exploration boost.** Go-Explore finds objectives by uniform babble; a trained body's own
+action distribution can be unable to reproduce one from a rung (the boss grab: 2,000
+episodes from 300-800 units without a single grab, the runner's habits leading it off the
+summit). When a rung has 200 episodes and no success, the behaviour policy's uniform
+mixture rises from 1% to 10% until the first success there; the mixture is recorded per
+rollout so PPO's importance ratio stays exact.
+
 **A goal is a state, not a spot.** The reference program's success requires the goal
 cell's scene, place, *and* progress counters (a held boss, a collected star). Before this,
 an objective cell's practice was solved by standing next to King Bob-omb; the easiest
