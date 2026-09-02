@@ -45,12 +45,13 @@ class PPOConfig:
 class Rollout:
     """Fixed-size (T, N) storage on the training device."""
 
-    def __init__(self, T: int, N: int, obs_hw: tuple[int, int], obs_ch: int, gru_dim: int, device,
-                 n_heads: int = 5, onehot_dim: int = 36) -> None:
+    def __init__(self, T: int, N: int, percept_shape: tuple[int, ...], gru_dim: int, device,
+                 n_heads: int = 5, onehot_dim: int = 36, percept_dtype=torch.uint8) -> None:
+        """percept_shape/dtype come from the body (raw frames for the CNN body,
+        frozen features for a pretrained one)."""
         self.T, self.N = int(T), int(N)
         self.device = device
-        H, W = obs_hw
-        self.obs = torch.zeros(T, N, H, W, obs_ch, dtype=torch.uint8, device=device)
+        self.obs = torch.zeros(T, N, *percept_shape, dtype=percept_dtype, device=device)
         self.prev_onehot = torch.zeros(T, N, int(onehot_dim), device=device)
         self.skill = torch.zeros(T, N, dtype=torch.long, device=device)
         self.first = torch.zeros(T, N, device=device)   # 1: reset hidden before t

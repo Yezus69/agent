@@ -41,6 +41,7 @@ def test_template_runs_on_place_codes():
     assert p.reward(m(16, 1), m(16, 2), ctx) > 0.9                     # one rung of progress
     assert p.reward(m(16, 2), m(16, 2), ctx) < 0                       # nothing new: time penalty only
     assert p.reward(m(16, 3), m(6, 40), ctx) > 1.5 and p.success(m(16, 3), m(6, 40), ctx)
+    assert not p.success(m(6, 39), m(6, 41), ctx)      # same scene, another label: not there yet
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="place embedding needs the GPU to be quick")
@@ -97,3 +98,31 @@ def test_coach_detector_reads_hud(tmp_path: Path):
     text, _ = coach.t_define_detector("evil", "import os\ndef detect(frame):\n    return 1\n")
     assert "rejected" in text and "os" in text
     coach.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="pretrained encoder needs the GPU")
+def test_pretrained_body_percepts():
+    """The frozen-encoder body: percepts are cached features, act/evaluate agree
+    on shapes with the CNN body, the frozen model is shared (not deep-copied),
+    and checkpoints hold only the trainable part."""
+    import copy
+    from agent.body import Body, _FROZEN
+    from agent.mock_env import MOCK_ACTIONS
+    dev = torch.device("cuda:0")
+    b = Body(MOCK_ACTIONS, frame_stack=2, encoder="dino").to(dev)
+    obs = torch.randint(0, 255, (4, 90, 160, 6), dtype=torch.uint8, device=dev)
+    p = b.perceive(obs)
+    assert p.shape == (4, 4608) and p.dtype == torch.float16 and b.percept_shape == (4608,)
+    h = b.initial_state(4, dev)
+    prev = torch.zeros(4, MOCK_ACTIONS.onehot_dim, device=dev)
+    skill = torch.ones(4, dtype=torch.long, device=dev)
+    a1, lp1, v1, _ = b.act(obs, prev, skill, h)            # from frames
+    a2, lp2, v2, _ = b.act(p, prev, skill, h)              # from cached percepts
+    assert a1.shape == (4, 2) and lp1.shape == (4,) and v1.shape == (4,)
+    logp, ent, v = b.evaluate(p[None].repeat(3, 1, 1), prev[None].repeat(3, 1, 1), skill[None].repeat(3, 1),
+                              torch.zeros(3, 4, device=dev), h, a1[None].repeat(3, 1, 1))
+    assert logp.shape == ent.shape == v.shape == (3, 4)
+    n_frozen = len(_FROZEN)
+    actor = copy.deepcopy(b)
+    assert len(_FROZEN) == n_frozen and actor.perceive(obs).shape == (4, 4608)
+    assert all(not k.startswith("cnn") for k in b.state_dict()) and sum(t.numel() for t in b.state_dict().values()) < 6_000_000

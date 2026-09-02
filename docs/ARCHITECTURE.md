@@ -111,6 +111,16 @@ is a true agent: it improves itself without a paid session in the loop.
   per skill. Distilling the library back into one body is the road to a single 20 Hz agent
   and stays on the backlog until the library is worth distilling.
 
+**Two encoders, one body.** `encoder="cnn"` learns vision from scratch (IMPALA CNN on a
+two-frame stack, ~10 M parameters). `encoder="dino"` reads the current frame through
+the same frozen DINOv2-small used for place codes (grid-pooled patch features, 4,608-d)
+and trains only the head, GRU and policy (~4 M). The frozen model is shared per device,
+never checkpointed, and its features are cached as the rollout's percept, so PPO never
+re-runs it. Checkpoints record their encoder and the coach keeps each skill's kind; a
+run's `--encoder` sets the kind for new skills. Which learns faster on a real game is
+measured (same starts, same ladder, `scratchpad/ab_encoder.py`), not assumed: on the
+mock both reach the same rungs in a minute, the pretrained one at 250 vs 394 decisions/s.
+
 ### 3.3 Practice — `practice.py`, `programs.py`
 A practice is (ladder of archive cells hard→easy, program, horizon, budget). The
 program is small Python the coach writes:

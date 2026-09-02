@@ -111,10 +111,33 @@ _JSON_BLOCK = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _PY_BLOCK = re.compile(r"```python\s*(.*?)```", re.DOTALL)
 
 
+_INT_KEY = re.compile(r'([{,]\s*)(-?\d+)(\s*:)')
+
+
 def _loads(s: str):
-    # strict=False lets raw newlines/tabs inside strings through - models
-    # routinely paste multi-line programs into JSON strings unescaped
-    return json.loads(s, strict=False)
+    """JSON as local models write it: strict=False lets raw newlines inside
+    strings through (programs pasted unescaped); unquoted integer keys
+    ({26: 5}) are quoted; failing that, a Python literal (single quotes,
+    True/False/None) is accepted. Raises json.JSONDecodeError otherwise."""
+    try:
+        return json.loads(s, strict=False)
+    except json.JSONDecodeError as e:
+        err = e
+    fixed = _INT_KEY.sub(lambda m: f'{m.group(1)}"{m.group(2)}"{m.group(3)}', s)
+    if fixed != s:
+        try:
+            return json.loads(fixed, strict=False)
+        except json.JSONDecodeError:
+            pass
+    try:
+        import ast
+        py = re.sub(r"true", "True", re.sub(r"false", "False", re.sub(r"null", "None", s)))
+        obj = ast.literal_eval(py.strip())
+        if isinstance(obj, dict):
+            return json.loads(json.dumps(obj))       # normalise keys to strings, values to JSON types
+    except Exception:  # noqa: BLE001
+        pass
+    raise err
 
 
 def extract_tool_call(text: str) -> dict | None:

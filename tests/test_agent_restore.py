@@ -74,6 +74,8 @@ def test_couch_setup_discovers_and_learns_the_room(tmp_path: Path):
     pr.close()
     easiest = pr.n_stages - 1
     assert rep["episodes"] > 20, rep
+    # real practice, not instant successes from a rung that already sits at the goal's place
+    assert rep["decisions"] > 5000 and rep["decisions"] / rep["episodes"] > 3, (rep["decisions"], rep["episodes"])
     assert (rep["stage_rates"][easiest] or 0.0) >= 0.6 or rep["cur_stage"] < easiest, rep
     print("replayed decisions:", inner.replayed, "practice decisions:", rep["decisions"])
     fleet.close()

@@ -76,6 +76,11 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
     units from the next one. At least ``min_rungs`` (evenly by path
     distance), at most ``max_rungs``. The goal itself is excluded."""
     body = list(cells[:-1]) if len(cells) > 1 else list(cells)
+    if schema is not None and not schema.place_fields and len(cells) > 1:
+        # place is a label: a rung that already carries the goal's label is the goal (instant success), skip it
+        goal_code = cells[-1].measure.get(schema.place_code_field)
+        kept = [c for c in body if c.measure.get(schema.place_code_field) != goal_code]
+        body = kept if kept else body[:1]
     if len(body) <= 1:
         return [c.id for c in body]
     if schema is not None and schema.place_fields and all(schema.has_place(c.measure) for c in body):
@@ -184,8 +189,9 @@ class Practice:
         N = fleet.n
         self.N = N
         obs_ch = 3 * spec.frame_stack
-        self.rollouts = [Rollout(cfg.rollout_len, N, body.obs_hw, obs_ch, body.gru_dim, device,
-                                 n_heads=self.space.n_heads, onehot_dim=self.space.onehot_dim) for _ in range(2)]
+        self.rollouts = [Rollout(cfg.rollout_len, N, body.percept_shape, body.gru_dim, device,
+                                 n_heads=self.space.n_heads, onehot_dim=self.space.onehot_dim,
+                                 percept_dtype=body.percept_dtype) for _ in range(2)]
         self.ro_idx = 0
         self.norm = ReturnNormalizer(N, cfg.gamma)
         self.envs = [_Env() for _ in range(N)]
@@ -500,7 +506,7 @@ class Practice:
             if learn and self.complete:
                 break
             # -- act
-            obs = self._obs_batch(frames)
+            obs = self.actor.perceive(self._obs_batch(frames))      # frames, or frozen features
             prev_oh, first = self._meta_batch()
             self.h = self.h * (1.0 - first)[None, :, None]
             actions, logp, value, self.h = self.actor.act(obs, prev_oh, skill, self.h)
@@ -653,7 +659,7 @@ class Practice:
     def save_checkpoint(self) -> None:
         with self._weights_lock:
             state = {k: v.detach().cpu().clone() for k, v in self.body.state_dict().items()}
-        torch.save({"body": state, "spec": asdict(self.spec), "cur_stage": self.cur_stage,
+        torch.save({"body": state, "spec": asdict(self.spec), "cur_stage": self.cur_stage, "encoder": self.body.encoder,
                     "updates": self.ppo.updates, "decisions": self.decisions}, self.out / "body.pt")
 
     def evaluate(self, stage: int, episodes: int, max_seconds: float = 600.0) -> dict:

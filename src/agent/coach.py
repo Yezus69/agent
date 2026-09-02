@@ -48,7 +48,8 @@ How learning works here:
    archived cells from far (hard) to near (easy) the goal, built from the archive chain root->goal. Pass program=null
    to use the reference program below, or write your own with the same three functions. Measures are dicts with
    the keys listed under MEASURE below. Use the helpers pos(m) (a tuple of the game's place coordinates, or a
-   one-element place code when the game has none), dist(a,b), SCENE (the scene field name), scene_name(id),
+   one-element place code when the game has none), dist(a,b), at_goal(m, goal) (within 250 units, or the same place
+   label when places are labels), SCENE (the scene field name), scene_name(id),
    progress_along(points, pos, last_index), code_progress(codes, code, last_index), math, np.
    ctx has: step, start, goal, chain (list of measures root->goal), state (a scratch dict that persists within an
    episode), frame_change. Keep rewards dense but small; success ends the episode with +success_bonus. Put a long
@@ -65,7 +66,7 @@ How learning works here:
 Default policy (deviate only with a reason you write down):
 - A newly discovered scene is the most valuable thing in the archive. When a scene has a first cell and no skill
   targets it yet, define_practice the way INTO it (goal = its first cell) and run it, and explore INSIDE it
-  (focus levels={that scene: 5}) - long before re-exploring a scene that already has thousands of cells.
+  (focus={"levels": {"<that scene id>": 5}}) - long before re-exploring a scene that already has thousands of cells.
 - A progress counter going up (a star collected, a boss held, a counter your detector reads) is an OBJECTIVE. When
   the archive holds a cell where one first increased and no skill targets it, define_practice the way to that cell
   (the ladder runs through whatever the agent did to get there). To find objectives inside a course, explore it with
@@ -91,7 +92,7 @@ TOOLS_DOC = """Tools:
 - survey(k:int=12, level:int|null, y_min:number|null): labelled thumbnails of spread-out frontier cells. Look for doors, entrances, paths, objectives; then explore near the promising ones.
 - show_cells(ids:[int]): thumbnails and measures of specific cells.
 - chain(cell:int): the archive chain root->cell (ids, scenes, positions, depth).
-- explore(minutes:number, focus:{levels:{id:weight}, prefer:"none|high|far|new|frontier", near_cell:int, near:[x,y,z], near_level:int, exclude_levels:[int], y_min:number, y_max:number}|null): run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); near_cell concentrates starts around one cell; y_min/y_max exclude cells outside a height band (e.g. water).
+- explore(minutes:number, focus:{"levels":{"<scene id>":weight}, "prefer":"none|high|far|new|frontier", "near_cell":int, "near":[x,y,z], "near_level":int, "exclude_levels":[int], "y_min":number, "y_max":number}|null). JSON: every key is a quoted string, including scene ids: run discovery. "frontier" favours cells with few explored neighbours (the boundary of the known world); near_cell concentrates starts around one cell; y_min/y_max exclude cells outside a height band (e.g. water).
 - define_practice(name:str, goal_cell:int, program:str|null, rungs:int=8, horizon:int=300, curriculum:"reverse|uniform|fixed", success_bonus:number=10, notes:str, start_skill:str|null, start_cell:int|null): compile the program (null = default progress template), build the ladder, register the skill. Rungs are spaced by distance along the chain root->goal (at least `rungs`). Skills compose: pass start_skill=<a complete skill> and this skill's hardest rung becomes the states that skill actually ends in (its handover states, collected by evaluate/play), so play() can run them in sequence. start_cell=<a chain cell> is the manual form. One skill per scene-to-scene leg learns far faster than one skill for a whole journey.
 - run_practice(name:str, minutes:number): train that skill for a while; returns curve, stage_rates, clips.
 - evaluate(name:str, stage:int=0, episodes:int=16): success rate from that rung, no learning.
@@ -141,7 +142,7 @@ class Notebook:
 
 class Coach:
     def __init__(self, llm: LLM, fleet, archive: Archive, out_dir: str | Path, device, *, log=print,
-                 body: Body | None = None, max_transcript: int = 6) -> None:
+                 body: Body | None = None, max_transcript: int = 6, encoder: str = "cnn") -> None:
         self.llm = llm
         self.fleet = fleet
         self.archive = archive
@@ -152,11 +153,12 @@ class Coach:
         self.notebook = Notebook(self.out / "coach" / "notebook.md")
         from agent.detectors import DetectedFleet, Detectors
         self.detectors = Detectors()
+        self.encoder = str(encoder)          # body encoder for NEW skills; checkpoints keep their own
         self.last_tool: str | None = None
         self.fleet = fleet = DetectedFleet(fleet, self.detectors)   # coach-written detectors ride every sighted step
         self.spec = fleet.spec
         self.schema = fleet.spec.measure
-        self.body = body or Body(self.spec.actions, frame_stack=2).to(device)     # the latest trained body: warm-start source
+        self.body = body or Body(self.spec.actions, frame_stack=2, encoder=self.encoder).to(device)     # the latest trained body: warm-start source
         self.bodies: dict[str, Body] = {}                        # one body per skill
         self.explorer = Explorer(fleet, archive, self.out / "explore", log=log)
         self.practices: dict[str, Practice] = {}
@@ -184,8 +186,12 @@ class Coach:
             if cands:
                 ck = cands[-1]
         if ck.exists():
-            self.body.load_state_dict(torch.load(ck, map_location=device)["body"])
-            log(f"coach: resumed body from {ck}")
+            saved = torch.load(ck, map_location=device)
+            kind = str(saved.get("encoder", "cnn"))
+            if kind != self.body.encoder:      # the latest body keeps its own encoder; new skills use --encoder
+                self.body = Body(self.spec.actions, frame_stack=2, encoder=kind).to(device)
+            self.body.load_state_dict(saved["body"])
+            log(f"coach: resumed body from {ck} ({kind} encoder)")
 
     def _rebuild_ladder(self, name: str, sk: dict) -> None:
         """Re-space a stored skill's ladder with the current rule and keep
@@ -424,14 +430,20 @@ class Coach:
         12/16 to 0/16 while one shared body trained the Bob-omb skills)."""
         if name in self.bodies:
             return self.bodies[name]
-        body = Body(self.spec.actions, frame_stack=2).to(self.device)
         ck = self.out / "practice" / name / "body.pt"
+        kind = self.encoder
+        if ck.exists():
+            kind = str(torch.load(ck, map_location="cpu").get("encoder", "cnn"))
+        body = Body(self.spec.actions, frame_stack=2, encoder=kind).to(self.device)
         if ck.exists():
             body.load_state_dict(torch.load(ck, map_location=self.device)["body"])
             self.log(f"coach: body for '{name}' loaded from its checkpoint")
         else:
-            body.load_state_dict(self.body.state_dict())
-            self.log(f"coach: body for '{name}' warm-started from the latest body")
+            if getattr(self.body, "encoder", "cnn") == kind:
+                body.load_state_dict(self.body.state_dict())
+                self.log(f"coach: body for '{name}' warm-started from the latest body")
+            else:
+                self.log(f"coach: body for '{name}' starts fresh ({kind} encoder; latest body is {self.body.encoder})")
         self.bodies[name] = body
         return body
 
@@ -465,7 +477,7 @@ class Coach:
         # the skill's own checkpoint is written by the practice; the latest body
         # (warm-start source for new skills) follows whatever trained last
         self.body.load_state_dict(pr.body.state_dict())
-        torch.save({"body": self.body.state_dict()}, self.out / "coach" / "body.pt")
+        torch.save({"body": self.body.state_dict(), "encoder": self.body.encoder}, self.out / "coach" / "body.pt")
         lines = [f"practice '{name}': {rep['decisions']} decisions in {rep['elapsed_s']}s ({rep['decisions_per_s']}/s), "
                  f"{rep['episodes']} episodes, overall success {rep['success_rate']}, "
                  f"current stage {rep['cur_stage']} of 0..{rep['n_stages'] - 1} (0 = full skill), complete={rep['complete']}",
@@ -807,7 +819,7 @@ class Coach:
         chain = self._composed_chain()
         if len(chain) >= 2 and not self.skills.get(chain[-1], {}).get("played_chain"):
             return (f"complete skills form a chain from the root: play(skills={json.dumps(chain)}) to see how far the body "
-                    f"gets on its own; then explore the newest scene (focus levels={{<its id>: 5}}) for the next objective.")
+                    f"gets on its own; then explore the newest scene (focus={{\"levels\": {{\"<its id>\": 5}}}}) for the next objective.")
         for field, base, val, c in self.archive.progress_firsts():
             if c.id not in targeted:
                 return (f"OBJECTIVE reached: {field} went {base}->{val} first at cell {c.id} (scene "
@@ -818,7 +830,7 @@ class Coach:
                 continue
             if c.id not in targeted:
                 return (f"scene {self.schema.scene_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
-                        f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus levels={{{c.level}: 5}}.")
+                        f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus={{\"levels\": {{\"{c.level}\": 5}}}}.")
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
         if training and self.last_tool == "run_practice" and not self.archive.progress_firsts():
             # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
@@ -826,7 +838,7 @@ class Coach:
             newest = max((c for c in firsts if c.level != root_level), key=lambda c: c.id, default=None)
             if newest is not None:
                 return (f"alternate: you just practised; no objective (a progress counter going up) exists in the archive yet. "
-                        f"Hunt for one now: explore(minutes=15, focus={{'levels': {{{newest.level}: 5}}, 'prefer': 'high'}}) "
+                        f"Hunt for one now: explore(minutes=15, focus={{\"levels\": {{\"{newest.level}\": 5}}, \"prefer\": \"high\"}}) "
                         f"in scene {self.schema.scene_name(newest.level)} (then 'frontier', then survey it and explore near_cell "
                         f"what shows a way up or onward). Come back to '{training[0][0]}' after.")
         if training:
@@ -855,7 +867,7 @@ class Coach:
         complete = [n for n, s in self.skills.items() if s.get("status") == "complete"]
         if complete:
             newest = max((c for c in firsts if c.level != root_level), key=lambda c: c.id, default=None)
-            where = (f"explore(focus={{'levels': {{{newest.level}: 5}}, 'prefer': 'high'}}) and then 'frontier' in scene "
+            where = (f"explore(focus={{\"levels\": {{\"{newest.level}\": 5}}, \"prefer\": \"high\"}}) and then 'frontier' in scene "
                      f"{self.schema.scene_name(newest.level)}, survey it, and explore near_cell what shows a way up or onward"
                      if newest is not None else "explore the newest scene")
             return (f"skills complete: {complete}; no objective (a progress counter going up) has been reached yet: "
@@ -869,7 +881,14 @@ class Coach:
         call = extract_tool_call(reply)
         if call is None:
             tail = reply[-600:].replace("\n", " ")
-            result, imgs = ("No tool call found in your reply. Reply with reasoning, then ONE fenced json tool call "
+            why = ""
+            for blk in re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", reply, flags=re.S)[-1:]:
+                try:
+                    json.loads(blk, strict=False)
+                except Exception as e:  # noqa: BLE001
+                    why = (" Your json block failed to parse (" + str(e) + "). JSON needs double quotes and string keys,"
+                           " e.g. {\"levels\": {\"26\": 5}}.")
+            result, imgs = ("No tool call was executed." + why + " Reply with reasoning, then ONE fenced json tool call "
                             "like ```json\\n{\"tool\": \"look\", \"args\": {}}\\n```. Your reply ended with: " + tail), []
             call = {"tool": "(none)", "args": {}}
         else:
@@ -903,12 +922,12 @@ class Coach:
             p.close()
         self.explorer.close()
         self._tf.close()
-        torch.save({"body": self.body.state_dict()}, self.out / "coach" / "body.pt")
+        torch.save({"body": self.body.state_dict(), "encoder": self.body.encoder}, self.out / "coach" / "body.pt")
         for name, b in self.bodies.items():
             d = self.out / "practice" / name
             d.mkdir(parents=True, exist_ok=True)
             if not (d / "body.pt").exists():
-                torch.save({"body": b.state_dict()}, d / "body.pt")
+                torch.save({"body": b.state_dict(), "encoder": b.encoder}, d / "body.pt")
 
 
 class MockLLM:

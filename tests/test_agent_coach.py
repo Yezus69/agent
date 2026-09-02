@@ -143,7 +143,45 @@ def test_advice_alternates_practice_and_objective_hunting(tmp_path):
     coach.skills["enter"] = {"goal_cell": inside.id, "status": "training", "cur_stage": 2, "stage_rates": {}}
     coach.last_tool = "run_practice"
     adv = coach._advice()
-    assert "explore(" in adv and f"{{{INSIDE}: 5}}" in adv and "'high'" in adv, adv
+    assert "explore(" in adv and f"{{\"{INSIDE}\": 5}}" in adv and "\"high\"" in adv, adv
     coach.last_tool = "explore"
     assert "run_practice" in coach._advice()
     coach.close()
+
+
+def test_survey_scene_filter_after_full_density(tmp_path):
+    """A survey of one scene after a full-archive density pass must not reuse
+    the full-archive density array (coach 21 crashed on this)."""
+    import numpy as np
+    from agent.archive import Archive
+    from agent.mock_env import INSIDE, MockFleet
+
+    fleet = MockFleet(1, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    for k in range(30):
+        arch.add(fleet.save(0), dict(fleet.boot_measure, x=300.0 * (k + 1)), parent=root.id, steps_from_parent=5)
+    for k in range(3):
+        arch.add(fleet.save(0), dict(fleet.boot_measure, level=INSIDE, x=300.0 * (k + 1)), parent=root.id, steps_from_parent=5)
+    rng = np.random.default_rng(0)
+    assert len(arch.survey_candidates(rng, 6)) == 6
+    inside = arch.survey_candidates(rng, 6, {"level": INSIDE})
+    assert 1 <= len(inside) <= 3 and all(c.level == INSIDE for c in inside)
+    assert len(arch.survey_candidates(rng, 6)) == 6
+
+
+def test_tool_call_parser_accepts_python_style_json():
+    """Local models write {26: 5}, single quotes, True/None. The parser must
+    still find the call (coach 21 looped for 10 minutes on unparsed explores)."""
+    from agent.llm import extract_tool_call
+
+    reply = ('I will explore the courtyard.\n\n```json\n{"tool": "explore", "args": {"minutes": 20, '
+             '"focus": {"levels": {26: 5}, "prefer": "frontier", "near_cell": 11694}}}\n```')
+    call = extract_tool_call(reply)
+    assert call and call["tool"] == "explore"
+    levels = call["args"]["focus"]["levels"]
+    assert {int(k): v for k, v in levels.items()} == {26: 5} and call["args"]["focus"]["near_cell"] == 11694
+    reply2 = "```json\n{'tool': 'run_practice', 'args': {'name': 'x', 'minutes': 30, 'fresh': True, 'note': None}}\n```"
+    call2 = extract_tool_call(reply2)
+    assert call2 and call2["tool"] == "run_practice" and call2["args"]["fresh"] is True and call2["args"]["note"] is None
+    assert extract_tool_call("no call here") is None

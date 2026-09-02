@@ -371,16 +371,17 @@ class Archive:
         Cached; recomputed when the archive has grown by more than 5%.
         Without continuous place fields every cell counts as frontier."""
         n = len(cells)
+        key = (cells[0].id, cells[-1].id) if cells else (None, None)     # which list this is (a scene filter differs)
         cached = getattr(self, "_density_cache", None)
-        if cached is not None and cached[0] * 1.05 >= n:
-            d = cached[1]
+        if cached is not None and cached[1] == key and cached[0] * 1.05 >= n and len(cached[2]) <= n:
+            d = cached[2]
             if len(d) < n:
                 d = np.concatenate([d, np.zeros(n - len(d))])
             return d
         sch = self.schema
         if not sch.place_fields or not all(sch.has_place(c.measure) for c in cells):
             density = np.zeros(n)
-            self._density_cache = (n, density)
+            self._density_cache = (n, key, density)
             return density
         pos = np.array([list(sch.pos(c.measure)) for c in cells])
         lev = np.array([c.level for c in cells])
@@ -398,7 +399,7 @@ class Archive:
             if cand:
                 d2 = ((pos[cand] - pos[i]) ** 2).sum(axis=1)
                 density[i] = float((d2 < r2).sum()) - 1.0
-        self._density_cache = (n, density)
+        self._density_cache = (n, key, density)
         return density
 
     # -- structure -----------------------------------------------------

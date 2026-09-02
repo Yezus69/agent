@@ -56,23 +56,53 @@ def _default_space() -> ActionSpace:
     return N64_ACTIONS
 
 
+_FROZEN: dict = {}     # (kind, device) -> frozen pretrained encoder, shared by every body and its actor copy
+
+
+def _frozen_encoder(kind: str, device):
+    """A frozen pretrained visual encoder, built once per device. Not a
+    submodule: it is never trained, never checkpointed, never deep-copied."""
+    key = (kind, str(device))
+    if key not in _FROZEN:
+        if kind != "dino":
+            raise ValueError(f"unknown encoder {kind!r}")
+        from agent.place import PlaceEmbedder
+        _FROZEN[key] = PlaceEmbedder(device=torch.device(device), grid=(3, 4))
+    return _FROZEN[key]
+
+
 class Body(nn.Module):
+    """The pixels-to-pad policy. ``encoder="cnn"`` learns vision from scratch
+    (IMPALA CNN over a 2-frame stack); ``encoder="dino"`` reads the current
+    frame through a frozen pretrained transformer (grid-pooled patch
+    features) and learns only what sits on top. The frozen path caches its
+    features (``perceive``) so PPO never re-runs the big model."""
+
     def __init__(self, space: ActionSpace | None = None, obs_hw: tuple[int, int] = (90, 160), frame_stack: int = 2,
                  channels: tuple[int, ...] = (32, 64, 64), fc: int = 512,
-                 gru: int = 512, skill_dim: int = 32) -> None:
+                 gru: int = 512, skill_dim: int = 32, encoder: str = "cnn") -> None:
         super().__init__()
         self.space = space or _default_space()
         self.obs_hw = tuple(obs_hw)
         self.frame_stack = int(frame_stack)
         self.gru_dim = int(gru)
-        cin = 3 * self.frame_stack
-        stages = []
-        for c in channels:
-            stages.append(_Stage(cin, c))
-            cin = c
-        self.cnn = nn.Sequential(*stages)
-        with torch.no_grad():
-            flat = self.cnn(torch.zeros(1, 3 * self.frame_stack, *self.obs_hw)).numel()
+        self.encoder = str(encoder)
+        if self.encoder == "cnn":
+            cin = 3 * self.frame_stack
+            stages = []
+            for c in channels:
+                stages.append(_Stage(cin, c))
+                cin = c
+            self.cnn = nn.Sequential(*stages)
+            with torch.no_grad():
+                flat = self.cnn(torch.zeros(1, 3 * self.frame_stack, *self.obs_hw)).numel()
+            self.percept_shape = (*self.obs_hw, 3 * self.frame_stack)
+            self.percept_dtype = torch.uint8
+        else:
+            self.cnn = None
+            flat = 384 * 3 * 4
+            self.percept_shape = (flat,)
+            self.percept_dtype = torch.float16
         self.fc = nn.Linear(flat, fc)
         self.skill = nn.Embedding(MAX_SKILLS, skill_dim)
         self.gru = nn.GRU(fc + skill_dim + self.space.onehot_dim, gru, batch_first=False)
@@ -87,12 +117,25 @@ class Body(nn.Module):
         return self.space.n_heads
 
     # -- encoders ------------------------------------------------------
-    def encode(self, obs_u8: torch.Tensor) -> torch.Tensor:
-        """obs_u8: (B, H, W, 3*F) uint8 -> (B, fc) float."""
-        x = obs_u8.permute(0, 3, 1, 2).float() / 255.0
-        x = self.cnn(x)
-        x = F.relu(self.fc(torch.flatten(F.relu(x), 1)))
-        return x
+    @torch.no_grad()
+    def perceive(self, obs_u8: torch.Tensor) -> torch.Tensor:
+        """The frozen part. (B, H, W, 3*F) uint8 -> percept: the same tensor
+        for the CNN body; (B, 4608) float16 features of the current frame for
+        the pretrained body. Rollouts store percepts."""
+        if self.encoder == "cnn":
+            return obs_u8
+        enc = _frozen_encoder(self.encoder, self.fc.weight.device)
+        cur = obs_u8[..., -3:]                                  # the newest frame of the stack
+        feats = enc.embed_tensor(cur)                           # (B, 4608) float32, unit norm
+        return feats.to(torch.float16)
+
+    def encode(self, percept: torch.Tensor) -> torch.Tensor:
+        """percept (from perceive) -> (B, fc) float."""
+        if self.encoder == "cnn":
+            x = percept.permute(0, 3, 1, 2).float() / 255.0
+            x = self.cnn(x)
+            return F.relu(self.fc(torch.flatten(F.relu(x), 1)))
+        return F.relu(self.fc(percept.float()))
 
     def initial_state(self, batch: int, device) -> torch.Tensor:
         return torch.zeros(1, batch, self.gru_dim, device=device)
@@ -106,7 +149,8 @@ class Body(nn.Module):
         Sampling uses the Gumbel-max trick on the mixed log-probs: no
         torch.distributions objects, whose validation and multinomial each
         force a GPU sync per head per step."""
-        feat = self.encode(obs_u8)
+        percept = obs_u8 if (self.encoder != "cnn" and obs_u8.dtype != torch.uint8) else self.perceive(obs_u8)
+        feat = self.encode(percept)
         z = torch.cat([feat, self.skill(skill), prev_onehot], dim=-1)[None]
         out, h = self.gru(z, h)
         out = out[0]
@@ -125,13 +169,13 @@ class Body(nn.Module):
         return torch.stack(acts, -1), torch.stack(logps, -1).sum(-1), v, h
 
     # -- sequence (training) -----------------------------------------
-    def evaluate(self, obs_u8: torch.Tensor, prev_onehot: torch.Tensor, skill: torch.Tensor,
+    def evaluate(self, percept: torch.Tensor, prev_onehot: torch.Tensor, skill: torch.Tensor,
                  done: torch.Tensor, h0: torch.Tensor, actions: torch.Tensor):
-        """obs (T,B,H,W,C) uint8; prev_onehot (T,B,onehot_dim); skill (T,B); done (T,B) float
-        with 1 where the state before step t was terminal (reset h); h0 (1,B,G);
-        actions (T,B,n_heads). Returns logp (T,B), entropy (T,B), value (T,B)."""
-        T, B = obs_u8.shape[:2]
-        feat = self.encode(obs_u8.reshape(T * B, *obs_u8.shape[2:])).reshape(T, B, -1)
+        """percept (T,B,*percept_shape) as stored by the rollout; prev_onehot (T,B,onehot_dim);
+        skill (T,B); done (T,B) float with 1 where the state before step t was terminal
+        (reset h); h0 (1,B,G); actions (T,B,n_heads). Returns logp, entropy, value, each (T,B)."""
+        T, B = percept.shape[:2]
+        feat = self.encode(percept.reshape(T * B, *percept.shape[2:])).reshape(T, B, -1)
         z = torch.cat([feat, self.skill(skill), prev_onehot], dim=-1)
         outs = []
         h = h0

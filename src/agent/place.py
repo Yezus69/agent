@@ -52,12 +52,17 @@ class PlaceEmbedder:
 
     def __call__(self, frames: np.ndarray) -> np.ndarray:
         """frames: (N,H,W,3) or (H,W,3) uint8 -> (N,dim) float32, unit norm."""
-        torch = self.torch
         x = np.asarray(frames)
         if x.ndim == 3:
             x = x[None]
+        t = self.torch.from_numpy(np.ascontiguousarray(x)).to(self.device)
+        return self.embed_tensor(t).float().cpu().numpy()
+
+    def embed_tensor(self, frames_u8):
+        """frames_u8: (N,H,W,3) uint8 tensor on any device -> (N,dim) float32 on this device."""
+        torch = self.torch
         with torch.no_grad():
-            t = torch.from_numpy(np.ascontiguousarray(x)).to(self.device).permute(0, 3, 1, 2).float() / 255.0
+            t = frames_u8.to(self.device).permute(0, 3, 1, 2).float() / 255.0
             t = torch.nn.functional.interpolate(t, size=self.input_hw, mode="bilinear", align_corners=False)
             t = (t - self.mean) / self.std
             out = self.model(pixel_values=t).last_hidden_state
@@ -66,7 +71,7 @@ class PlaceEmbedder:
             grid = patches.reshape(n, self.tokens_hw[0], self.tokens_hw[1], d).permute(0, 3, 1, 2)
             pooled = torch.nn.functional.adaptive_avg_pool2d(grid, self.grid)     # (n, d, gh, gw)
             emb = torch.nn.functional.normalize(pooled.flatten(1), dim=-1)
-        return emb.float().cpu().numpy()
+        return emb.float()
 
 
 class PlaceCodebook:

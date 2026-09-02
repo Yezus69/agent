@@ -141,11 +141,15 @@ def cmd_practice(args: argparse.Namespace) -> int:
                             ladder=ladder_from_cells(chain, min_rungs=args.rungs, schema=arch.schema), goal_cell=goal.id, horizon=args.horizon)
     device = training_device()
     fleet = make_fleet(args, out)
-    body = Body(fleet.spec.actions, frame_stack=spec.frame_stack).to(device)
     ck = out / "practice" / spec.name / "body.pt"
-    if ck.exists() and not args.fresh:
-        body.load_state_dict(torch.load(ck, map_location=device)["body"])
-        _log(f"practice: resumed body from {ck}")
+    kind = getattr(args, "encoder", "cnn")
+    saved = torch.load(ck, map_location=device) if ck.exists() and not args.fresh else None
+    if saved is not None:
+        kind = str(saved.get("encoder", "cnn"))
+    body = Body(fleet.spec.actions, frame_stack=spec.frame_stack, encoder=kind).to(device)
+    if saved is not None:
+        body.load_state_dict(saved["body"])
+        _log(f"practice: resumed body from {ck} ({kind} encoder)")
     try:
         pr = Practice(fleet, arch, body, spec, out / "practice" / spec.name, device, log=_log)
         (out / "practice" / spec.name / "spec.json").write_text(json.dumps(spec.__dict__, indent=2))
@@ -180,7 +184,7 @@ def cmd_coach(args: argparse.Namespace) -> int:
     fleet = make_fleet(args, out)
     try:
         arch = Archive(out / "archive", schema=fleet.spec.measure)
-        coach = Coach(llm, fleet, arch, out, device, log=_log)
+        coach = Coach(llm, fleet, arch, out, device, log=_log, encoder=getattr(args, "encoder", "cnn"))
         coach.run(max_turns=args.max_turns, max_minutes=args.hours * 60.0)
     finally:
         fleet.close()
@@ -246,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--max-tokens", type=int, default=2500)
     c.add_argument("--mock", action="store_true", help="mock gym instead of SM64")
     c.add_argument("--tv", action="store_true", help="pixels only: no telemetry, place codes + detectors")
+    c.add_argument("--encoder", default="cnn", choices=["cnn", "dino"], help="body encoder for new skills")
     c.add_argument("--mock-llm", action="store_true", help="scripted coach instead of the model")
     c.add_argument("--mock-practice-minutes", type=float, default=2.0)
     c.add_argument("--seed", type=int, default=0)
@@ -289,6 +294,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--seed", type=int, default=0)
     r.add_argument("--mock", action="store_true")
     r.add_argument("--tv", action="store_true", help="pixels only: no telemetry")
+    r.add_argument("--encoder", default="cnn", choices=["cnn", "dino"])
     r.add_argument("--show-window", action="store_true")
     r.set_defaults(fn=cmd_practice)
 
