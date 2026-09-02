@@ -93,9 +93,18 @@ def test_practice_learns_transition_point(tmp_path: Path):
     assert len(learned) == 1 and abs(learned[0]["x"] - 1490.0) < 1e-6 and learned[0]["n"] == 2
     idx = pr.chain_measures.index(learned[0])
     assert pr.chain_measures[idx + 1]["level"] == INSIDE                # inserted right before the new scene
+    pr.persist_entry_points()                                           # too few samples: not persisted
+    assert not (arch.by_id[goal.id].rich or {}).get("entry_from")
+    for k in range(8):
+        pr._note_transition(dict(before, x=1490.0 + (k % 2) * 10, z=0.0), after)
     pr.persist_entry_points()
     pr.close()
-    assert Archive(tmp_path / "a").by_id[goal.id].rich["entry_from"]["x"] == 1490.0
+    rich = Archive(tmp_path / "a").by_id[goal.id].rich
+    assert abs(rich["entry_from"]["x"] - 1494.0) < 1.0 and rich["entry_from_learned_n"] == 10
+    # a later practice treats the persisted point as refinable
+    pr2 = Practice(fleet, arch, Body(frame_stack=2), spec, tmp_path / "p2", torch.device("cpu"), log=lambda s: None)
+    assert any(m.get("learned") for m in pr2.chain_measures)
+    pr2.close()
 
 
 def test_body_shapes():

@@ -128,17 +128,23 @@ class Practice:
         self.goal_measure = dict(goal.measure) if goal else None
         chain = archive.chain(goal) if goal else [archive.by_id[c] for c in spec.ladder]
         self.chain_measures = []
-        for c in chain:
-            entry = (c.rich or {}).get("entry_from") if isinstance(c.rich, dict) else None
-            if entry:
-                e = dict(entry)
-                e["entry_point"] = True
-                self.chain_measures.append(e)
-            self.chain_measures.append(dict(c.measure))
         # transition points learned from this practice's own successes: the
         # last measure before a scene change on a successful episode
         self.entry_samples: dict[int, list[tuple[float, float, float]]] = {}
         self.entry_learned: dict[int, dict] = {}
+        for c in chain:
+            rich = c.rich if isinstance(c.rich, dict) else {}
+            entry = rich.get("entry_from")
+            if entry:
+                e = dict(entry)
+                e["entry_point"] = True
+                if rich.get("entry_from_learned_n") is not None:
+                    # persisted by an earlier practice: keep refining it
+                    e["learned"] = True
+                    e["n"] = 0
+                    self.entry_learned[int(e["level"])] = e
+                self.chain_measures.append(e)
+            self.chain_measures.append(dict(c.measure))
         self._log_f = open(self.out / "practice.jsonl", "a", encoding="utf-8")
         self._ep_f = open(self.out / "episodes.jsonl", "a", encoding="utf-8")
 
@@ -256,6 +262,7 @@ class Practice:
             return   # discovery recorded the exact point already
         xs = np.array(samples)
         mean = xs.mean(axis=0)
+        self.entry_spread = float(np.sqrt(((xs - mean) ** 2).sum(axis=1).mean())) if len(xs) > 1 else 0.0
         entry = self.entry_learned.get(lvl)
         if entry is None:
             entry = dict(before)
@@ -488,10 +495,15 @@ class Practice:
         if goal is None:
             return
         for lvl, m in self.entry_learned.items():
+            n = int(m.get("n") or 0)
+            spread = float(getattr(self, "entry_spread", 0.0))
+            if n < 8 or spread > 350.0:
+                continue      # not enough consistent evidence to write into the archive
             rich = dict(goal.rich or {})
-            if "entry_from" not in rich:
+            if "entry_from" not in rich or rich.get("entry_from_learned_n") is not None:
                 rich["entry_from"] = {k: v for k, v in m.items() if k not in ("entry_point", "learned", "n")}
-                rich["entry_from_learned_n"] = m.get("n")
+                rich["entry_from_learned_n"] = n
+                rich["entry_from_spread"] = round(spread, 1)
                 goal.rich = rich
                 self.archive.save()
 
