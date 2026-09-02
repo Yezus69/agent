@@ -149,8 +149,9 @@ practice it to the root, play the chain, explore again from the new frontier.
 | sighted stepping, 8 or 12 instances, 160×90 | 360 decisions/s |
 | sighted stepping, 8 instances, 320×180 | 157 decisions/s |
 | savestate | 6.6 MB, save/load < 1 ms |
-| coach decision (Gemma-4-26B-A4B, one image) | ~5.5 s |
+| coach decision (Gemma-4-26B-A4B, one image) | ~2–5 s |
 | mock gym: discovery → full skill from root | 134 s, 45k decisions, 0.67 success |
+| live SM64: power-on → castle interior discovered, no teacher, no route knowledge | ~30 min of blind discovery (three rounds; the fast archive did it in 5 min) |
 
 ## 6. From SM64 to "any 3D game"
 
