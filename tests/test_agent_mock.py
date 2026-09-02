@@ -89,7 +89,9 @@ def test_ladder_spacing_by_distance():
     assert ladder[0] == 0 and ladder[-1] == 11
     pos = {c.id: c.measure["x"] for c in cells}
     gaps = [pos[b] - pos[a] for a, b in zip(ladder, ladder[1:])]
-    assert max(g for g in gaps if g < 5000) <= 1200.0 and 5000.0 in gaps
+    big = max(gaps)
+    assert big >= 5000.0 and gaps.count(big) == 1                 # the one unavoidable hop
+    assert max(g for g in gaps if g != big) <= 1200.0
     # babble time also forces rungs
     slow = [cell(i, i * 100.0, steps=90) for i in range(6)] + [cell(6, 0.0, level=6)]
     assert len(ladder_from_cells(slow, min_rungs=2, max_gap_units=10_000.0, max_gap_steps=80)) == 6
