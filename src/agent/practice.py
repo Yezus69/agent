@@ -123,6 +123,47 @@ class _Env:
         self.ring: list[np.ndarray] = []
 
 
+def stalled_minutes(practice_dir: str | Path, *, max_rate: float = 0.2) -> tuple[float, int | None, float]:
+    """How long a practice has sat on its current rung without learning it,
+    from its persisted curve (practice.jsonl, appended across runs; ``t`` is
+    per run). Returns (minutes at the current rung with that rung's success
+    rate never above max_rate, rung, best rate seen there). A flat rung is
+    the coach's cue to park the skill and change the ladder, the program, or
+    the objective - the curve is the evidence, not the number of check-ins."""
+    path = Path(practice_dir) / "practice.jsonl"
+    if not path.exists():
+        return 0.0, None, 0.0
+    pts = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            pts.append(json.loads(line))
+        except Exception:  # noqa: BLE001
+            continue
+    if not pts:
+        return 0.0, None, 0.0
+    stage = pts[-1].get("cur_stage")
+    seconds = 0.0
+    best = 0.0
+    prev_t = None
+    for q in reversed(pts):
+        if q.get("cur_stage") != stage:
+            break
+        r = (q.get("stage_rates") or {}).get(str(stage))
+        if r is None:
+            r = (q.get("stage_rates") or {}).get(stage)
+        if r is not None:
+            best = max(best, float(r))
+        if best > max_rate:
+            return 0.0, stage, best
+        t_q = float(q.get("t", 0.0))
+        if prev_t is not None:
+            seconds += (prev_t - t_q) if prev_t >= t_q else prev_t   # a run boundary: count the later run's time
+        prev_t = t_q
+    if prev_t is not None:
+        seconds += prev_t
+    return seconds / 60.0, stage, best
+
+
 class Practice:
     def __init__(self, fleet, archive: Archive, body: Body, spec: PracticeSpec, out_dir: str | Path,
                  device, *, log=print, ppo: PPO | None = None) -> None:
@@ -631,4 +672,4 @@ class Practice:
         self._ep_f.close()
 
 
-__all__ = ["Practice", "PracticeSpec", "ladder_from_chain", "ladder_from_cells"]
+__all__ = ["stalled_minutes", "Practice", "PracticeSpec", "ladder_from_chain", "ladder_from_cells"]

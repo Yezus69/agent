@@ -23,7 +23,7 @@ from agent.body import Body
 from agent.explore import Explorer
 from agent.llm import LLM, extract_tool_call
 from agent.ppo import PPO, PPOConfig
-from agent.practice import Practice, PracticeSpec, ladder_from_cells
+from agent.practice import Practice, PracticeSpec, ladder_from_cells, stalled_minutes
 from agent.programs import TEMPLATE_HISTORY, TEMPLATE_PROGRESS, ProgramError, Programs
 
 SYSTEM_PROMPT = """You are the MIND of an agent learning to play a video game from its own experience, on its own computer.
@@ -160,6 +160,8 @@ class Coach:
         self.specs: dict[str, PracticeSpec] = {}
         self.skills_path = self.out / "coach" / "skills.json"
         self.skills: dict[str, dict] = json.loads(self.skills_path.read_text()) if self.skills_path.exists() else {}
+        for _n in list(self.skills):          # a rung flat for 30 min in the persisted curve parks the skill at load
+            self._check_stall(_n)
         # practices defined with an older reference program follow the current one
         old = {t.strip() for t in TEMPLATE_HISTORY}
         for name, sk in self.skills.items():
@@ -455,6 +457,7 @@ class Coach:
         rep = pr.run(max_seconds=minutes * 60.0)
         self.skills[name].update({"status": "complete" if rep["complete"] else "training",
                                   "stage_rates": rep["stage_rates"], "cur_stage": rep["cur_stage"]})
+        stall = self._check_stall(name)
         self._save_skills()
         # the skill's own checkpoint is written by the practice; the latest body
         # (warm-start source for new skills) follows whatever trained last
@@ -466,6 +469,8 @@ class Coach:
                  f"stage success rates (last {pr.spec.window} episodes per rung): {rep['stage_rates']}",
                  f"best rate ever per rung: {rep.get('best_rates')}",
                  f"episodes per stage: {rep['stage_episodes']}"]
+        if stall:
+            lines.append(stall)
         if rep.get("regressions"):
             lines.append(f"REGRESSIONS (rung: best -> now): {rep['regressions']} - easier rungs are being forgotten while "
                          f"the hard one trains; the curriculum is already replaying them more.")
@@ -686,6 +691,28 @@ class Coach:
     def t_done(self, reason: str = "") -> tuple[str, list]:
         self.finished = True
         return f"session finished: {reason}", []
+
+    STALL_MINUTES = 30.0
+
+    def _check_stall(self, name: str) -> str:
+        """Park a training skill whose current rung has been flat for
+        STALL_MINUTES (from its persisted curve). Returns a line for the
+        coach, or ''. A stalled skill is not retired: run_practice on it
+        again (after changing something) makes it training again."""
+        s = self.skills.get(name)
+        if not s or s.get("status") not in ("training", "stalled"):
+            return ""
+        mins, stage, best = stalled_minutes(self.out / "practice" / name)
+        if mins >= self.STALL_MINUTES:
+            s["status"] = "stalled"
+            s["stalled"] = {"stage": stage, "minutes": round(mins), "best_rate": best}
+            return (f"STALLED: '{name}' has sat on rung {stage} for {mins:.0f} minutes with a success rate never above "
+                    f"{best:.2f}; it is parked (status stalled). Do not simply run it again: redefine it with a different "
+                    f"ladder (more rungs, or start_cell nearer), program, or horizon - or move to another objective.")
+        if s.get("status") == "stalled":
+            s["status"] = "training"
+            s.pop("stalled", None)
+        return ""
 
     def _save_skills(self) -> None:
         self.skills_path.write_text(json.dumps(self.skills, indent=2, default=str))

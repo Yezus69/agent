@@ -84,3 +84,41 @@ def test_objective_first_outranks_new_scene(tmp_path):
     coach.skills["get_star"] = {"goal_cell": star.id, "status": "training"}
     assert "OBJECTIVE" not in coach._advice()
     coach.close()
+
+
+def test_flat_rung_parks_the_skill(tmp_path):
+    """A training skill whose current rung has been flat for 30 minutes (from
+    its persisted curve, across runs) is parked as 'stalled' when the coach
+    loads, and the advice stops asking to run it."""
+    import json
+    import torch
+    from agent.archive import Archive
+    from agent.coach import Coach, MockLLM
+    from agent.mock_env import MockFleet
+    from agent.practice import stalled_minutes
+
+    pdir = tmp_path / "practice" / "flat"
+    pdir.mkdir(parents=True)
+    rates = {str(i): None for i in range(6)}
+    rates.update({"4": 0.6, "3": 0.0})
+    with open(pdir / "practice.jsonl", "w") as f:
+        for run in range(2):                    # two runs of 20 minutes, t restarts per run
+            for k in range(1, 41):
+                f.write(json.dumps({"t": 30.0 * k, "decisions": k, "updates": k, "episodes": k, "cur_stage": 3,
+                                    "stage_rates": rates, "ent": 3.0, "kl": 0.01}) + "\n")
+    mins, stage, best = stalled_minutes(pdir)
+    assert stage == 3 and 39 <= mins <= 41 and best == 0.0, (mins, stage, best)
+    (tmp_path / "coach").mkdir()
+    (tmp_path / "coach" / "skills.json").write_text(json.dumps({"flat": {"goal_cell": 1, "status": "training", "cur_stage": 3}}))
+    fleet = MockFleet(2, seed=0)
+    coach = Coach(MockLLM(), fleet, Archive(tmp_path / "a", schema=fleet.spec.measure), tmp_path, torch.device("cpu"),
+                  log=lambda s: None)
+    coach.t0 = 0.0
+    assert coach.skills["flat"]["status"] == "stalled" and coach.skills["flat"]["stalled"]["stage"] == 3
+    assert "run_practice it" not in coach._advice()
+    # a rung that is being learned is not a stall
+    with open(pdir / "practice.jsonl", "a") as f:
+        f.write(json.dumps({"t": 1230.0, "decisions": 99, "updates": 99, "episodes": 99, "cur_stage": 3,
+                            "stage_rates": dict(rates, **{"3": 0.5}), "ent": 3.0, "kl": 0.01}) + "\n")
+    assert coach._check_stall("flat") == "" and coach.skills["flat"]["status"] == "training"
+    coach.close()

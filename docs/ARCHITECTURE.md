@@ -176,6 +176,13 @@ The coach is the only component that "knows" anything about games. A stronger mo
 drops in by changing `--llm-url`; an API model can be pointed at for a rare deep
 review; a `MockLLM` scripts the loop for tests.
 
+**Stalls are read from the curve, not from patience.** A training skill whose current
+rung has been flat for 30 minutes in its persisted curve (`stalled_minutes`, across
+runs) is parked as `stalled` at coach start and after every `run_practice`; the advice
+stops asking for it and moves to objectives (a progress counter that first rose) or to
+exploration of the newest scene. Running it again after changing the ladder, program,
+or horizon un-parks it.
+
 ## 4. The learning loop
 
 1. **Explore** (blind, fast): branch from archived cells, babble, mint firsts. Entering a
