@@ -102,7 +102,7 @@ def cmd_explore(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     fleet = make_fleet(args, out)
     try:
-        arch = Archive(out / "archive")
+        arch = Archive(out / "archive", schema=fleet.spec.measure)
         ex = Explorer(fleet, arch, out / "explore", log=_log, seed=args.seed)
         focus = json.loads(args.focus) if args.focus else None
         rep = ex.run(args.minutes * 60.0, focus=focus, rollout_len=args.rollout)
@@ -133,14 +133,14 @@ def cmd_practice(args: argparse.Namespace) -> int:
         goal = arch.by_id[args.goal_cell]
         chain = arch.chain(goal)
         spec = PracticeSpec(name=args.name, skill_id=args.skill_id, program=TEMPLATE_PROGRESS,
-                            ladder=ladder_from_cells(chain, min_rungs=args.rungs), goal_cell=goal.id, horizon=args.horizon)
+                            ladder=ladder_from_cells(chain, min_rungs=args.rungs, schema=arch.schema), goal_cell=goal.id, horizon=args.horizon)
     device = training_device()
-    body = Body(frame_stack=spec.frame_stack).to(device)
+    fleet = make_fleet(args, out)
+    body = Body(fleet.spec.actions, frame_stack=spec.frame_stack).to(device)
     ck = out / "practice" / spec.name / "body.pt"
     if ck.exists() and not args.fresh:
         body.load_state_dict(torch.load(ck, map_location=device)["body"])
         _log(f"practice: resumed body from {ck}")
-    fleet = make_fleet(args, out)
     try:
         pr = Practice(fleet, arch, body, spec, out / "practice" / spec.name, device, log=_log)
         (out / "practice" / spec.name / "spec.json").write_text(json.dumps(spec.__dict__, indent=2))
@@ -174,7 +174,7 @@ def cmd_coach(args: argparse.Namespace) -> int:
     _log(f"coach: training device {device}")
     fleet = make_fleet(args, out)
     try:
-        arch = Archive(out / "archive")
+        arch = Archive(out / "archive", schema=fleet.spec.measure)
         coach = Coach(llm, fleet, arch, out, device, log=_log)
         coach.run(max_turns=args.max_turns, max_minutes=args.hours * 60.0)
     finally:

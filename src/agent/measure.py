@@ -2,15 +2,19 @@
 
 A Measure is a plain dict per instance per step. The body never sees it.
 The coach and the reward/success programs it writes may use every field
-the environment offers — a privileged coach with a pixel-only student is
+the environment offers - a privileged coach with a pixel-only student is
 how simulation labs train, and how a human coach with a map works.
-Games that expose nothing (a live shooter) fill only the pixel-derived
-fields and the coach writes pixel detectors instead.
+Games that expose nothing fill only pixel-derived fields (a place code
+from a learned embedding, coach-written HUD detectors) and the same
+schema machinery adapts.
+
+This module holds the SM64 schema and the telemetry projection; the
+generic contract lives in ``agent.gamespec``.
 """
 
 from __future__ import annotations
 
-import math
+from agent.gamespec import MeasureSchema
 
 # SM64's own level table (extern/sm64-port/levels/level_defines.h order).
 # These are the environment's names for its scenes, not route knowledge.
@@ -30,9 +34,21 @@ LEVEL_NAMES = {
 }
 FIRST_PLAYABLE_LEVEL = 4
 
+SM64_MEASURE = MeasureSchema(
+    scene_field="level",
+    place_fields=("x", "y", "z"),
+    place_res=(300.0, 300.0, 300.0),
+    height_field="y",
+    progress_fields=("stars", "holds_boss"),   # stars collected; carrying a boss (grab-and-throw fights)
+    death_field="dead",
+    pause_field="paused",
+    scene_names=dict(LEVEL_NAMES),
+    first_playable_scene=FIRST_PLAYABLE_LEVEL,
+)
+
 
 def level_name(level: int) -> str:
-    return LEVEL_NAMES.get(int(level), f"level_{int(level)}")
+    return SM64_MEASURE.scene_name(level)
 
 
 def invalid_measure() -> dict:
@@ -62,49 +78,26 @@ def measure_from_telem(t) -> dict:
 
 
 def in_world(m: dict) -> bool:
-    return bool(m.get("valid")) and int(m.get("level", -1)) >= FIRST_PLAYABLE_LEVEL
+    return SM64_MEASURE.playable(m)
 
 
 def dist(a: dict, b: dict) -> float:
-    return math.sqrt((a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2 + (a["z"] - b["z"]) ** 2)
+    return SM64_MEASURE.dist(a, b)
 
 
 def dist_xz(a: dict, b: dict) -> float:
-    return math.sqrt((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2)
+    return ((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2) ** 0.5
 
 
-def cell_key(m: dict, xz_res: float = 300.0, y_res: float = 300.0) -> tuple:
-    """Go-Explore cell: scene plus coarse position. Coarse on purpose: one
-    cell means 'about here' (a Mario is ~160 tall), the fine structure is
-    found by the rollouts. Finer keys inflated the archive 3x with
-    mid-jump duplicates and diluted selection."""
-    if not m.get("valid"):
-        return ("invalid",)
-    return (
-        int(m["level"]), int(m["area"]), int(m["stars"]),
-        int(math.floor(m["x"] / xz_res)),
-        int(math.floor(m["y"] / y_res)),
-        int(math.floor(m["z"] / xz_res)),
-    )
+def cell_key(m: dict) -> tuple:
+    return SM64_MEASURE.cell_key(m)
 
 
 def summarize(m: dict) -> str:
-    if not m.get("valid"):
-        return "no telemetry"
-    flags = []
-    if m["dead"]:
-        flags.append("DEAD")
-    if m["paused"]:
-        flags.append("PAUSED")
-    if m["holds_boss"]:
-        flags.append("holding-boss")
-    return (
-        f"{level_name(m['level'])} area{m['area']} stars={m['stars']} "
-        f"pos=({m['x']:.0f},{m['y']:.0f},{m['z']:.0f}) {' '.join(flags)}"
-    ).strip()
+    return SM64_MEASURE.summarize(m)
 
 
 __all__ = [
-    "LEVEL_NAMES", "FIRST_PLAYABLE_LEVEL", "level_name", "invalid_measure",
+    "LEVEL_NAMES", "FIRST_PLAYABLE_LEVEL", "SM64_MEASURE", "level_name", "invalid_measure",
     "measure_from_telem", "in_world", "dist", "dist_xz", "cell_key", "summarize",
 ]

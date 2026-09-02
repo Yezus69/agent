@@ -1,9 +1,9 @@
-"""The body: a small recurrent pixel policy with factored pad heads.
+"""The body: a small recurrent pixel policy with factored action heads.
 
 IMPALA-style residual CNN over a short frame stack, a GRU for memory,
-a learned skill embedding so many skills share one network, and one
-categorical head per pad head plus a value head. Pixels in, pad out.
-Nothing privileged ever enters this module.
+a learned skill embedding so a body can serve several skills, and one
+categorical head per action head (from the game's ActionSpace) plus a
+value head. Pixels in, actions out. Nothing privileged ever enters here.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from agent.actions import HEAD_SIZES, N_HEADS, ONEHOT_DIM
+from agent.gamespec import ActionSpace
 
 MAX_SKILLS = 256
 UNIMIX = 0.01   # 1% uniform mixture on every head: a hard floor against entropy collapse
@@ -51,11 +51,17 @@ class _Stage(nn.Module):
         return self.r2(self.r1(x))
 
 
+def _default_space() -> ActionSpace:
+    from agent.actions import N64_ACTIONS
+    return N64_ACTIONS
+
+
 class Body(nn.Module):
-    def __init__(self, obs_hw: tuple[int, int] = (90, 160), frame_stack: int = 2,
+    def __init__(self, space: ActionSpace | None = None, obs_hw: tuple[int, int] = (90, 160), frame_stack: int = 2,
                  channels: tuple[int, ...] = (32, 64, 64), fc: int = 512,
                  gru: int = 512, skill_dim: int = 32) -> None:
         super().__init__()
+        self.space = space or _default_space()
         self.obs_hw = tuple(obs_hw)
         self.frame_stack = int(frame_stack)
         self.gru_dim = int(gru)
@@ -69,12 +75,16 @@ class Body(nn.Module):
             flat = self.cnn(torch.zeros(1, 3 * self.frame_stack, *self.obs_hw)).numel()
         self.fc = nn.Linear(flat, fc)
         self.skill = nn.Embedding(MAX_SKILLS, skill_dim)
-        self.gru = nn.GRU(fc + skill_dim + ONEHOT_DIM, gru, batch_first=False)
-        self.heads = nn.ModuleList([nn.Linear(gru, k) for k in HEAD_SIZES])
+        self.gru = nn.GRU(fc + skill_dim + self.space.onehot_dim, gru, batch_first=False)
+        self.heads = nn.ModuleList([nn.Linear(gru, k) for k in self.space.sizes])
         self.value = nn.Sequential(nn.Linear(gru, 256), nn.ReLU(), nn.Linear(256, 1))
         for h in self.heads:
             nn.init.orthogonal_(h.weight, gain=0.01)
             nn.init.zeros_(h.bias)
+
+    @property
+    def n_heads(self) -> int:
+        return self.space.n_heads
 
     # -- encoders ------------------------------------------------------
     def encode(self, obs_u8: torch.Tensor) -> torch.Tensor:
@@ -91,11 +101,11 @@ class Body(nn.Module):
     @torch.no_grad()
     def act(self, obs_u8: torch.Tensor, prev_onehot: torch.Tensor, skill: torch.Tensor,
             h: torch.Tensor, deterministic: bool = False):
-        """Single step for B envs. Returns actions (B,N_HEADS), logp (B,), value (B,), h.
+        """Single step for B envs. Returns actions (B,n_heads), logp (B,), value (B,), h.
 
-        Sampling uses the Gumbel-max trick on the logits: no
-        torch.distributions objects, whose argument validation and
-        multinomial each force a GPU sync per head per step."""
+        Sampling uses the Gumbel-max trick on the mixed log-probs: no
+        torch.distributions objects, whose validation and multinomial each
+        force a GPU sync per head per step."""
         feat = self.encode(obs_u8)
         z = torch.cat([feat, self.skill(skill), prev_onehot], dim=-1)[None]
         out, h = self.gru(z, h)
@@ -117,9 +127,9 @@ class Body(nn.Module):
     # -- sequence (training) -----------------------------------------
     def evaluate(self, obs_u8: torch.Tensor, prev_onehot: torch.Tensor, skill: torch.Tensor,
                  done: torch.Tensor, h0: torch.Tensor, actions: torch.Tensor):
-        """obs (T,B,H,W,C) uint8; prev_onehot (T,B,36); skill (T,B); done (T,B) float
+        """obs (T,B,H,W,C) uint8; prev_onehot (T,B,onehot_dim); skill (T,B); done (T,B) float
         with 1 where the state before step t was terminal (reset h); h0 (1,B,G);
-        actions (T,B,N_HEADS). Returns logp (T,B), entropy (T,B), value (T,B)."""
+        actions (T,B,n_heads). Returns logp (T,B), entropy (T,B), value (T,B)."""
         T, B = obs_u8.shape[:2]
         feat = self.encode(obs_u8.reshape(T * B, *obs_u8.shape[2:])).reshape(T, B, -1)
         z = torch.cat([feat, self.skill(skill), prev_onehot], dim=-1)
@@ -143,4 +153,4 @@ class Body(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
-__all__ = ["Body", "MAX_SKILLS", "N_HEADS"]
+__all__ = ["Body", "MAX_SKILLS"]

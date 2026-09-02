@@ -25,7 +25,9 @@ from typing import Any, Callable
 
 import numpy as np
 
-from agent.measure import dist, dist_xz, level_name
+from agent.gamespec import MeasureSchema
+from agent.measure import SM64_MEASURE, dist_xz
+from agent.place import code_progress
 
 _SAFE_BUILTINS = {
     k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k)
@@ -35,8 +37,7 @@ _SAFE_BUILTINS = {
 }
 
 
-def progress_along(chain_positions: list[tuple[float, float, float]], pos: tuple[float, float, float],
-                   last_index: float = 0.0, lookahead: int = 4) -> float:
+def progress_along(chain_positions, pos, last_index: float = 0.0, lookahead: int = 4) -> float:
     """Fractional index of the nearest ladder point, searched monotonically
     forward from ``last_index`` (never goes backward more than one rung).
     Returns a float in [0, len-1]. A dense, route-agnostic progress signal
@@ -47,28 +48,33 @@ def progress_along(chain_positions: list[tuple[float, float, float]], pos: tuple
     lo = max(0, int(last_index) - 1)
     hi = min(n - 1, int(last_index) + lookahead)
     best_i, best_d = lo, float("inf")
-    px, py, pz = pos
+    p = tuple(float(v) for v in pos)
     for i in range(lo, hi + 1):
-        x, y, z = chain_positions[i]
-        d = math.sqrt((x - px) ** 2 + (y - py) ** 2 + (z - pz) ** 2)
+        q = chain_positions[i]
+        d = math.sqrt(sum((float(q[k]) - p[k]) ** 2 for k in range(len(p))))
         if d < best_d:
             best_i, best_d = i, d
     # fractional refinement toward the next rung
     if best_i < n - 1:
-        x0, y0, z0 = chain_positions[best_i]
-        x1, y1, z1 = chain_positions[best_i + 1]
-        seg = math.sqrt((x1 - x0) ** 2 + (y1 - y0) ** 2 + (z1 - z0) ** 2) + 1e-6
-        t = ((px - x0) * (x1 - x0) + (py - y0) * (y1 - y0) + (pz - z0) * (z1 - z0)) / (seg * seg)
+        a = chain_positions[best_i]
+        b = chain_positions[best_i + 1]
+        seg = math.sqrt(sum((float(b[k]) - float(a[k])) ** 2 for k in range(len(p)))) + 1e-6
+        t = sum((p[k] - float(a[k])) * (float(b[k]) - float(a[k])) for k in range(len(p))) / (seg * seg)
         return best_i + max(0.0, min(1.0, t))
     return float(best_i)
 
 
-def _namespace() -> dict[str, Any]:
+def _namespace(schema: MeasureSchema) -> dict[str, Any]:
+    """Helpers a program may use. ``pos(m)`` and ``dist(a,b)`` follow the
+    game's schema, so the same program text works with telemetry
+    coordinates or with a learned place code."""
     return {
         "__builtins__": dict(_SAFE_BUILTINS),
         "math": math, "np": np,
-        "dist": dist, "dist_xz": dist_xz, "level_name": level_name,
-        "progress_along": progress_along,
+        "dist": schema.dist, "dist_xz": dist_xz, "level_name": schema.scene_name, "scene_name": schema.scene_name,
+        "pos": schema.pos if schema.place_fields else (lambda m: (float(m.get(schema.place_code_field, -1)),)),
+        "SCENE": schema.scene_field, "HEIGHT": schema.height_field,
+        "progress_along": progress_along, "code_progress": code_progress,
     }
 
 
@@ -79,16 +85,18 @@ class ProgramError(RuntimeError):
 class Programs:
     """Compiled reward/success/failure for one practice."""
 
-    def __init__(self, source: str) -> None:
+    def __init__(self, source: str, schema: MeasureSchema | None = None) -> None:
         self.source = str(source)
-        ns = _namespace()
+        self.schema = schema or SM64_MEASURE
+        ns = _namespace(self.schema)
         try:
             exec(compile(self.source, "<program>", "exec"), ns)  # noqa: S102
         except Exception as e:  # noqa: BLE001
             raise ProgramError(f"program failed to compile: {type(e).__name__}: {e}") from e
         self.reward: Callable = ns.get("reward") or (lambda p, c, ctx: 0.0)
         self.success: Callable = ns.get("success") or (lambda p, c, ctx: False)
-        self.failure: Callable = ns.get("failure") or (lambda p, c, ctx: bool(c.get("dead")))
+        death = self.schema.death_field
+        self.failure: Callable = ns.get("failure") or (lambda p, c, ctx: bool(death and c.get(death)))
         for name in ("reward", "success", "failure"):
             fn = getattr(self, name)
             if not callable(fn):
@@ -175,7 +183,8 @@ def failure(prev, cur, ctx):
     return bool(cur["dead"])
 '''
 
-# A template the coach can start from: dense progress along the ladder of
+# Third template (telemetry x/y/z only). Kept for refresh detection.
+# Originally: dense progress along the ladder of
 # its own discovered states, success on reaching the goal scene/cell. The
 # chain carries the exact point where a scene transition was triggered
 # (entry points recorded at discovery), so progress keeps its gradient all
@@ -184,7 +193,7 @@ def failure(prev, cur, ctx):
 # is a plain potential difference (progress now minus progress last step):
 # retreat costs exactly what advance paid, nothing accumulates, and an
 # episode's total shaping is bounded by the ladder length.
-TEMPLATE_PROGRESS = '''
+TEMPLATE_PROGRESS_V3 = '''
 def scene_points(ctx, level):
     pts = [(m["x"], m["y"], m["z"]) for m in ctx["chain"] if m["level"] == level]
     g = ctx["goal"]
@@ -221,8 +230,57 @@ def failure(prev, cur, ctx):
     return bool(cur["dead"])
 '''
 
+# The reference program: dense progress along the ladder of the agent's own
+# discovered states, success on reaching the goal scene/cell. Written against
+# the schema helpers (pos, dist, SCENE) so the same text works for telemetry
+# coordinates or a learned place code. Shaping is a plain potential
+# difference; the chain carries scene-transition points so progress keeps
+# its gradient through a door.
+TEMPLATE_PROGRESS = '''
+def scene_points(ctx, scene):
+    pts = [pos(m) for m in ctx["chain"] if m[SCENE] == scene]
+    g = ctx["goal"]
+    has_entry = any(m.get("entry_point") for m in ctx["chain"] if m[SCENE] == scene)
+    if pts and g and g[SCENE] != scene and len(pts) >= 2 and not has_entry and len(pts[0]) >= 2:
+        a, b = pts[-2], pts[-1]
+        d = math.sqrt(sum((b[k] - a[k]) ** 2 for k in range(len(a)))) + 1e-6
+        k = 400.0 / d
+        pts.append(tuple(b[i] + (b[i] - a[i]) * k for i in range(len(a))))
+    return pts
+
+def reward(prev, cur, ctx):
+    st = ctx["state"]
+    scene = cur[SCENE]
+    pts = scene_points(ctx, scene)
+    if not pts:
+        return 0.0
+    key = "prog_%d" % scene
+    if len(pts[0]) == 1:
+        # place codes are labels, not coordinates: progress is the chain index
+        codes = [int(q[0]) for q in pts]
+        if key not in st:
+            st[key] = code_progress(codes, int(pos(prev)[0]), 0.0, lookahead=len(codes))
+        p = code_progress(codes, int(pos(cur)[0]), st[key])
+    else:
+        if key not in st:
+            st[key] = progress_along(pts, pos(prev), 0.0, lookahead=len(pts))
+        p = progress_along(pts, pos(cur), st[key])
+    r = (p - st[key]) * 1.0
+    st[key] = p
+    if prev[SCENE] != scene and scene == ctx["goal"][SCENE]:
+        r += 2.0   # crossed into the goal scene
+    return r - 0.002
+
+def success(prev, cur, ctx):
+    g = ctx["goal"]
+    return cur[SCENE] == g[SCENE] and cur.get("area", 0) == g.get("area", 0) and dist(cur, g) < 250.0
+
+def failure(prev, cur, ctx):
+    return bool(cur.get("dead"))
+'''
+
 # Every earlier reference program, so stored practices can be refreshed.
-TEMPLATE_HISTORY = (TEMPLATE_PROGRESS_V1, TEMPLATE_PROGRESS_V2)
+TEMPLATE_HISTORY = (TEMPLATE_PROGRESS_V1, TEMPLATE_PROGRESS_V2, TEMPLATE_PROGRESS_V3)
 
 __all__ = ["Programs", "ProgramError", "progress_along", "TEMPLATE_PROGRESS", "TEMPLATE_PROGRESS_V1",
-           "TEMPLATE_PROGRESS_V2", "TEMPLATE_HISTORY"]
+           "TEMPLATE_PROGRESS_V2", "TEMPLATE_PROGRESS_V3", "TEMPLATE_HISTORY"]

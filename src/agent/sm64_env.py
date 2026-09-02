@@ -32,13 +32,24 @@ from sm64rl.backend2 import NativeProcessBatchLease, Sm64Process
 from sm64rl.env.telemetry import parse_telem_v1
 
 from agent import actions as A
-from agent.measure import in_world, invalid_measure, measure_from_telem, summarize
+from agent.gamespec import GameSpec
+from agent.measure import SM64_MEASURE, in_world, invalid_measure, measure_from_telem, summarize
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_BOOT = REPO / "configs" / "boot" / "sm64_menu_v1.yaml"
 NATIVE_HZ = 30
 A_BUTTON_MASK = 0x8000
 POLICY_HW = (90, 160)
+
+SM64_SPEC = GameSpec(
+    name="sm64",
+    actions=A.N64_ACTIONS,
+    measure=SM64_MEASURE,
+    frames_per_decision=3,
+    policy_hw=POLICY_HW,
+    tier="A",
+    notes="native port; telemetry place x/y/z; savestates; blind stepping available",
+)
 
 
 def _axis(v: float) -> int:
@@ -201,6 +212,7 @@ class Sm64Fleet:
         log: Callable[[str], None] = print,
     ) -> None:
         self.n = int(n)
+        self.spec = SM64_SPEC
         self.run_dir = Path(run_dir)
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self.capture = (int(capture[0]), int(capture[1]))
@@ -392,4 +404,4 @@ class Sm64Fleet:
         Image.fromarray(frame).save(path)
 
 
-__all__ = ["Sm64Fleet", "StepResult", "downsample2", "to_policy_res", "DEFAULT_BOOT", "NATIVE_HZ", "POLICY_HW"]
+__all__ = ["Sm64Fleet", "SM64_SPEC", "StepResult", "downsample2", "to_policy_res", "DEFAULT_BOOT", "NATIVE_HZ", "POLICY_HW"]

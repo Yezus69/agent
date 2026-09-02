@@ -9,6 +9,9 @@ from every episode; the coach reads the curve and the clips.
 Acting and learning overlap: the fleet is stepped with an actor copy of
 the body while the previous rollout trains on a background thread; the
 actor is refreshed after every update (one rollout stale at most).
+
+Nothing here names a game: the action space and the measure schema come
+from the fleet's GameSpec.
 """
 
 from __future__ import annotations
@@ -25,10 +28,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from agent import actions as A
 from agent.archive import Archive
 from agent.body import Body
-from agent.measure import summarize
 from agent.ppo import PPO, PPOConfig, ReturnNormalizer, Rollout
 from agent.programs import Programs
 
@@ -38,9 +39,9 @@ class PracticeSpec:
     name: str
     skill_id: int
     program: str
-    ladder: list[int]                    # archive cell ids; [0] hardest ... [-1] nearest the goal
+    ladder: list                         # archive cell ids (or lists of ids); [0] hardest ... [-1] nearest the goal
     goal_cell: int | None = None
-    horizon: int = 300                   # decisions per episode
+    horizon: int = 300                   # decisions per episode (base; grows with distance from the goal)
     frames_per_decision: int = 3
     success_bonus: float = 10.0
     curriculum: str = "reverse"          # reverse | uniform | fixed
@@ -66,7 +67,7 @@ def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
 
 
 def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.0,
-                      max_gap_steps: int = 80, max_rungs: int = 24) -> list[int]:
+                      max_gap_steps: int = 80, max_rungs: int = 24, schema=None) -> list[int]:
     """Rungs from root->goal spaced so that consecutive rungs are never more
     than ``max_gap_units`` apart along the chain, nor more than
     ``max_gap_steps`` babble decisions apart, and a rung sits at every
@@ -77,7 +78,12 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
     body = list(cells[:-1]) if len(cells) > 1 else list(cells)
     if len(body) <= 1:
         return [c.id for c in body]
-    pos = np.array([[c.measure["x"], c.measure["y"], c.measure["z"]] for c in body])
+    if schema is not None and schema.place_fields and all(schema.has_place(c.measure) for c in body):
+        pos = np.array([list(schema.pos(c.measure)) for c in body])
+    elif all(k in body[0].measure for k in ("x", "y", "z")):
+        pos = np.array([[c.measure["x"], c.measure["y"], c.measure["z"]] for c in body])
+    else:
+        pos = np.zeros((len(body), 1))       # no continuous place: space by babble time only
     seg = np.r_[0.0, np.sqrt(((pos[1:] - pos[:-1]) ** 2).sum(axis=1))]
     steps = np.array([int(getattr(c, "steps_from_parent", 0) or 0) for c in body])
     levels = [c.level for c in body] + [cells[-1].level]
@@ -89,14 +95,12 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
         if acc_d > max_gap_units or acc_s > max_gap_steps or levels[i] != levels[i - 1]:
             chosen.add(i)
             acc_d, acc_s = 0.0, 0
-    # the rung nearest the goal is always a rung
     chosen.add(len(body) - 1)
-    # guarantee min_rungs by even path-distance spacing
     cum = np.cumsum(seg)
     if len(chosen) < min_rungs and len(body) >= min_rungs:
-        targets = np.linspace(0, cum[-1], min_rungs)
+        targets = np.linspace(0, cum[-1], min_rungs) if cum[-1] > 0 else np.linspace(0, len(body) - 1, min_rungs)
         for t in targets:
-            chosen.add(int(np.argmin(np.abs(cum - t))))
+            chosen.add(int(np.argmin(np.abs(cum - t))) if cum[-1] > 0 else int(round(t)))
     idx = sorted(chosen)
     if len(idx) > max_rungs:
         keep = np.linspace(0, len(idx) - 1, max_rungs).round().astype(int)
@@ -114,7 +118,7 @@ class _Env:
         self.start: dict | None = None
         self.ctx: dict = {}
         self.prev_frame: np.ndarray | None = None
-        self.prev_action = A.neutral()
+        self.prev_action = None
         self.first = True
         self.ring: list[np.ndarray] = []
 
@@ -130,14 +134,17 @@ class Practice:
         (self.out / "clips").mkdir(parents=True, exist_ok=True)
         self.device = device
         self.log = log
-        self.programs = Programs(spec.program)
+        self.space = fleet.spec.actions
+        self.schema = fleet.spec.measure
+        self.programs = Programs(spec.program, self.schema)
         cfg = PPOConfig(**spec.ppo) if spec.ppo else PPOConfig()
         self.cfg = cfg
         self.ppo = ppo or PPO(body, cfg, device)
         N = fleet.n
         self.N = N
         obs_ch = 3 * spec.frame_stack
-        self.rollouts = [Rollout(cfg.rollout_len, N, body.obs_hw, obs_ch, body.gru_dim, device) for _ in range(2)]
+        self.rollouts = [Rollout(cfg.rollout_len, N, body.obs_hw, obs_ch, body.gru_dim, device,
+                                 n_heads=self.space.n_heads, onehot_dim=self.space.onehot_dim) for _ in range(2)]
         self.ro_idx = 0
         self.norm = ReturnNormalizer(N, cfg.gamma)
         self.envs = [_Env() for _ in range(N)]
@@ -146,9 +153,8 @@ class Practice:
         H, W = body.obs_hw
         pin = device.type == "cuda"
         self._obs_host = torch.empty((N, H, W, obs_ch), dtype=torch.uint8, pin_memory=pin)
-        self._meta_host = torch.empty((N, A.N_HEADS + 1), dtype=torch.int64, pin_memory=pin)  # prev action + first
-        self._out_host = torch.empty((2, N), dtype=torch.float32, pin_memory=pin)             # reward, done
-        self._prev_frames: np.ndarray | None = None
+        self._meta_host = torch.empty((N, self.space.n_heads + 1), dtype=torch.int64, pin_memory=pin)
+        self._out_host = torch.empty((2, N), dtype=torch.float32, pin_memory=pin)
         self._learner = ThreadPoolExecutor(max_workers=1)
         self._pending: Future | None = None
         self._weights_lock = threading.Lock()
@@ -165,7 +171,8 @@ class Practice:
         self.clips: list[str] = []
         self.curve: list[dict] = []
         self.complete = False
-        self.on_success = None      # optional callable(i, measure) — e.g. mint handover states
+        self.on_success = None      # optional callable(i, measure) - e.g. mint handover states
+        SC = self.schema.scene_field
         goal = archive.by_id.get(spec.goal_cell) if spec.goal_cell is not None else None
         self.goal_measure = dict(goal.measure) if goal else None
         first_rung = spec.ladder[0] if spec.ladder else None
@@ -178,11 +185,11 @@ class Practice:
             start = archive.by_id[int(first_rung)]
             k = next((j for j, c in enumerate(chain) if c.level == start.level), 0)
             chain = [start] + chain[k:]
-        self.chain_measures = []
-        # transition points learned from scene changes the body triggers
-        # (any forward change along the chain's scene order, not only the
-        # final one): the last continuous measure in the old scene
-        self.entry_samples: dict[int, list[tuple[float, float, float]]] = {}
+        self.chain_measures: list[dict] = []
+        # transition points learned from scene changes the body triggers (any
+        # forward change along the chain's scene order): the last continuous
+        # measure in the old scene
+        self.entry_samples: dict[int, list[tuple]] = {}
         self.entry_learned: dict[int, dict] = {}
         prev_level: int | None = None
         for c in chain:
@@ -194,21 +201,18 @@ class Practice:
                 if rich.get("entry_from_learned_n") is not None:
                     e["learned"] = True
                     e["n"] = 0
-                    self.entry_learned[int(e["level"])] = e
+                    self.entry_learned[int(e[SC])] = e
                 self.chain_measures.append(e)
             elif prev_level is not None and c.level != prev_level:
-                # no point recorded on this chain: use the world's knowledge of
-                # how prev_level -> c.level is entered, if any skill learned it
                 known = archive.transition_point(prev_level, c.level)
                 if known is not None:
-                    e = {"valid": True, "level": prev_level, "area": 1, "stars": 0, "x": known["x"],
-                         "y": known["y"], "z": known["z"], "dead": False, "paused": False,
+                    e = {"valid": True, "area": 1, "stars": 0, "dead": False, "paused": False,
                          "entry_point": True, "learned": True, "n": 0}
+                    e.update({k: v for k, v in known.items() if k not in ("n", "spread")})
                     self.entry_learned[prev_level] = e
                     self.chain_measures.append(e)
             self.chain_measures.append(dict(c.measure))
             prev_level = c.level
-        # scene order along the chain, to tell forward transitions from detours
         self.level_order: list[int] = []
         for c in chain:
             if not self.level_order or self.level_order[-1] != c.level:
@@ -226,9 +230,6 @@ class Practice:
         u = self.rng.random()
         cur = self.cur_stage
         easier = list(range(cur + 1, self.n_stages))
-        # replay share of easier rungs grows with the worst regression among
-        # them: 30% when all is well, up to 60% while a mastered rung is
-        # being forgotten, so interference is paid for immediately
         worst = max((self._regression(s) for s in easier), default=0.0)
         easier_share = min(0.6, 0.3 + 0.5 * worst) if easier else 0.0
         harder_share = 0.15 if cur > 0 else 0.0
@@ -248,7 +249,6 @@ class Practice:
         return 0.0 if r is None else max(0.0, self.best_rate[s] - r)
 
     def regressions(self, threshold: float = 0.3) -> dict[int, tuple[float, float]]:
-        """Rungs whose windowed success fell by more than ``threshold`` from their best."""
         out = {}
         for s in range(self.n_stages):
             r = self._rate(s)
@@ -263,9 +263,6 @@ class Practice:
         if self.spec.curriculum != "reverse":
             return
         cleared = len(hist) >= self.spec.window and np.mean(hist) >= self.spec.promote_at
-        # ladders are not always monotone in difficulty (a rung can sit on a
-        # detour the discovery babble took): if the next harder rung's probe
-        # episodes already clear the bar, the current rung is not the bottleneck
         harder = self.stage_hist.get(self.cur_stage - 1) if self.cur_stage > 0 else None
         skip = harder is not None and len(harder) >= self.spec.window and np.mean(harder) >= self.spec.promote_at
         if cleared or skip:
@@ -274,21 +271,33 @@ class Practice:
             else:
                 self.cur_stage -= 1
                 self.log(f"practice[{self.spec.name}]: promoted to stage {self.cur_stage} "
-                         f"(cell {self.spec.ladder[self.cur_stage]})" + (" via the harder rung's probes" if skip and not cleared else ""))
+                         f"(rung {self._rung_label(self.cur_stage)})" + (" via the harder rung's probes" if skip and not cleared else ""))
                 if skip and not cleared:
-                    # the skipped rung stays in the replay pool; mark its best so
-                    # regressions there are still noticed
                     self.best_rate[self.cur_stage + 1] = max(self.best_rate[self.cur_stage + 1], float(np.mean(hist)) if len(hist) else 0.0)
 
-    # -- episodes ------------------------------------------------------
+    def _rung_label(self, stage: int) -> str:
+        entry = self.spec.ladder[int(stage)]
+        return f"{len(entry)} handover states" if isinstance(entry, (list, tuple)) else f"cell {entry}"
+
     def _rung_cell(self, stage: int):
-        """A rung is one cell id or a list of them (e.g. a previous skill's
-        handover states); lists are sampled uniformly."""
         entry = self.spec.ladder[int(stage)]
         if isinstance(entry, (list, tuple)):
             entry = entry[int(self.rng.integers(0, len(entry)))]
         return self.archive.by_id[int(entry)]
 
+    def _horizon(self, stage: int) -> int:
+        base = int(self.spec.horizon)
+        rungs_to_go = max(0, self.n_stages - 1 - int(stage))
+        return int(min(3 * base, base + 60 * rungs_to_go))
+
+    def _forward(self, from_level, to_level) -> bool:
+        lo = self.level_order
+        try:
+            return lo.index(int(to_level)) > lo.index(int(from_level))
+        except ValueError:
+            return False
+
+    # -- episodes ------------------------------------------------------
     def _reset_env(self, i: int, stage: int | None = None) -> None:
         e = self.envs[i]
         e.stage = self._pick_stage() if stage is None else int(stage)
@@ -303,34 +312,11 @@ class Practice:
         e.ctx = {"step": 0, "start": e.start, "goal": self.goal_measure, "chain": self.chain_measures,
                  "state": {}, "rich": None, "frame_change": 0.0}
         e.prev_frame = frame
-        e.prev_action = A.neutral()
+        e.prev_action = self.space.neutral()
         e.first = True
         e.ring = [frame]
 
-    def _obs(self, i: int, frame: np.ndarray) -> np.ndarray:
-        e = self.envs[i]
-        prev = e.prev_frame if e.prev_frame is not None else frame
-        return np.concatenate([prev, frame], axis=-1)
-
-    def _meta_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
-        """prev-action one-hot (N,36) and first flags (N,) on the device, one copy."""
-        meta_np = np.empty((self.N, A.N_HEADS + 1), dtype=np.int64)
-        for i, e in enumerate(self.envs):
-            meta_np[i, :A.N_HEADS] = e.prev_action
-            meta_np[i, A.N_HEADS] = 1 if e.first else 0
-        self._meta_host.copy_(torch.from_numpy(meta_np))
-        dev = self._meta_host.to(self.device, non_blocking=True)
-        if not hasattr(self, "_head_offsets"):
-            self._head_offsets = torch.as_tensor([0, 25, 27, 29, 31], device=self.device)
-        idx = dev[:, :A.N_HEADS] + self._head_offsets
-        onehot = torch.zeros((self.N, A.ONEHOT_DIM), device=self.device)
-        onehot.scatter_(1, idx, 1.0)
-        return onehot, dev[:, A.N_HEADS].float()
-
     def _obs_batch(self, frames: np.ndarray) -> torch.Tensor:
-        """Stack (prev, cur) for every env into the pinned host buffer and ship
-        it to the device in one asynchronous copy."""
-        N = self.N
         prev = np.stack([e.prev_frame if e.prev_frame is not None else frames[i] for i, e in enumerate(self.envs)])
         host = self._obs_host
         c = frames.shape[-1]
@@ -338,35 +324,38 @@ class Practice:
         host[..., c:].copy_(torch.from_numpy(frames))
         return host.to(self.device, non_blocking=True)
 
-    def _forward(self, from_level, to_level) -> bool:
-        """True when to_level comes after from_level in the chain's scene order."""
-        lo = self.level_order
-        try:
-            return lo.index(int(to_level)) > lo.index(int(from_level))
-        except ValueError:
-            return False
-
-    def _horizon(self, stage: int) -> int:
-        """Episode horizon grows with the rung's distance from the goal: 60 more
-        decisions per rung between it and the goal, capped at 3x the base."""
-        base = int(self.spec.horizon)
-        rungs_to_go = max(0, self.n_stages - 1 - int(stage))
-        return int(min(3 * base, base + 60 * rungs_to_go))
+    def _meta_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        nh = self.space.n_heads
+        meta_np = np.empty((self.N, nh + 1), dtype=np.int64)
+        for i, e in enumerate(self.envs):
+            meta_np[i, :nh] = e.prev_action
+            meta_np[i, nh] = 1 if e.first else 0
+        self._meta_host.copy_(torch.from_numpy(meta_np))
+        dev = self._meta_host.to(self.device, non_blocking=True)
+        if not hasattr(self, "_head_offsets"):
+            self._head_offsets = torch.as_tensor(list(self.space.offsets), device=self.device)
+        idx = dev[:, :nh] + self._head_offsets
+        onehot = torch.zeros((self.N, self.space.onehot_dim), device=self.device)
+        onehot.scatter_(1, idx, 1.0)
+        return onehot, dev[:, nh].float()
 
     def _note_transition(self, before: dict, after: dict) -> None:
-        """A successful scene change: remember where it was triggered and keep
+        """A forward scene change: remember where it was triggered and keep
         the chain's entry point for that scene at the running mean, so shaping
         points at the real door even when discovery did not record it."""
-        lvl = int(before["level"])
-        if lvl == int(after["level"]):
+        SC = self.schema.scene_field
+        lvl = int(before[SC])
+        if lvl == int(after[SC]):
             return
         samples = self.entry_samples.setdefault(lvl, [])
-        samples.append((float(before["x"]), float(before["y"]), float(before["z"])))
+        vec = tuple(float(v) for v in self.schema.pos(before)) if self.schema.has_place(before) \
+            else (float(before.get(self.schema.place_code_field, -1)),)
+        samples.append(vec)
         if len(samples) > 40:
             del samples[:-40]
-        self.archive.note_transition(lvl, int(after["level"]), before)   # world knowledge, shared by every skill
-        if any(m.get("entry_point") and not m.get("learned") and int(m["level"]) == lvl for m in self.chain_measures):
-            return   # discovery recorded the exact point already
+        self.archive.note_transition(lvl, int(after[SC]), before)
+        if any(m.get("entry_point") and not m.get("learned") and int(m[SC]) == lvl for m in self.chain_measures):
+            return
         xs = np.array(samples)
         mean = xs.mean(axis=0)
         self.entry_spread = float(np.sqrt(((xs - mean) ** 2).sum(axis=1).mean())) if len(xs) > 1 else 0.0
@@ -375,14 +364,17 @@ class Practice:
             entry = dict(before)
             entry["entry_point"] = True
             entry["learned"] = True
-            # insert before the first chain measure of the next scene
-            idx = next((k for k, m in enumerate(self.chain_measures) if int(m["level"]) != lvl
-                        and k > 0 and int(self.chain_measures[k - 1]["level"]) == lvl), len(self.chain_measures))
+            idx = next((k for k, m in enumerate(self.chain_measures) if int(m[SC]) != lvl
+                        and k > 0 and int(self.chain_measures[k - 1][SC]) == lvl), len(self.chain_measures))
             self.chain_measures.insert(idx, entry)
             self.entry_learned[lvl] = entry
-            self.log(f"practice[{self.spec.name}]: learned transition point out of scene {lvl} at "
-                     f"({mean[0]:.0f},{mean[1]:.0f},{mean[2]:.0f})")
-        entry["x"], entry["y"], entry["z"] = float(mean[0]), float(mean[1]), float(mean[2])
+            self.log(f"practice[{self.spec.name}]: learned transition point out of scene {lvl} at ("
+                     + ",".join(f"{v:.0f}" for v in mean) + ")")
+        if self.schema.place_fields and len(mean) == len(self.schema.place_fields):
+            for f, v in zip(self.schema.place_fields, mean):
+                entry[f] = float(v)
+        else:
+            entry[self.schema.place_code_field] = int(round(float(mean[0])))
         entry["n"] = len(samples)
 
     def _end_episode(self, i: int, success: bool, reason: str) -> None:
@@ -420,7 +412,6 @@ class Practice:
             self.actor.load_state_dict(self.body.state_dict())
 
     def _finish_pending(self, t_start: float, last_log: float) -> float:
-        """Collect the in-flight update (if any), refresh the actor, log."""
         if self._pending is None:
             return last_log
         stats = self._pending.result()
@@ -446,6 +437,7 @@ class Practice:
             learn: bool = True, fixed_stage: int | None = None, max_episodes: int | None = None) -> dict:
         spec = self.spec
         N = self.N
+        SC = self.schema.scene_field
         t_start = time.time()
         start_decisions, start_episodes, start_succ = self.decisions, self.episodes, self.successes
         budget = spec.budget_decisions if max_decisions is None else max_decisions
@@ -501,12 +493,8 @@ class Practice:
                     if not np.isfinite(r):
                         r = 0.0
                     done, reason = False, ""
-                    if e.stable is not None and int(m["level"]) != int(e.prev["level"]) \
-                            and int(e.stable["level"]) == int(e.prev["level"]) and self._forward(e.stable["level"], m["level"]):
-                        # a forward scene change (toward the goal along the chain's scene
-                        # order): remember where it was triggered. The emulator zeroes the
-                        # position for a few frames while a scene loads, so the last
-                        # continuous old-scene measure is the point, not e.prev.
+                    if e.stable is not None and int(m[SC]) != int(e.prev[SC]) \
+                            and int(e.stable[SC]) == int(e.prev[SC]) and self._forward(e.stable[SC], m[SC]):
                         self._note_transition(e.stable, m)
                     if succ:
                         r += spec.success_bonus
@@ -523,8 +511,7 @@ class Practice:
                 e.ret += r
                 rewards[i] = r
                 dones[i] = 1.0 if done else 0.0
-                if e.prev is not None and int(m["level"]) == int(e.prev["level"]) \
-                        and abs(m["x"] - e.prev["x"]) + abs(m["y"] - e.prev["y"]) + abs(m["z"] - e.prev["z"]) < 400.0:
+                if e.prev is not None and int(m[SC]) == int(e.prev[SC]) and self.schema.dist(e.prev, m) < 400.0:
                     e.stable = m
                 e.prev = m
                 e.prev_action = acts_np[i]
@@ -549,7 +536,7 @@ class Practice:
                 else:
                     e.prev_frame = frames[i]
             frames = new_frames
-            # -- learn (asynchronously: hand the full rollout to the learner thread)
+            # -- learn (asynchronously)
             if learn and ro.full:
                 obs = self._obs_batch(frames).clone()
                 prev_oh, first = self._meta_batch()
@@ -578,7 +565,8 @@ class Practice:
         point = {"t": round(time.time() - t_start, 1), "decisions": self.decisions, "updates": self.ppo.updates,
                  "episodes": self.episodes, "cur_stage": self.cur_stage, "stage_rates": self._stage_rates(),
                  "ent": round(stats["ent"], 3), "kl": round(stats["kl"], 4), "vf": round(stats["vf"], 3),
-                 "pg": round(stats["pg"], 4), "clipfrac": round(stats["clipfrac"], 3)}
+                 "pg": round(stats["pg"], 4), "clipfrac": round(stats["clipfrac"], 3),
+                 "ent_coef": round(stats.get("ent_coef", 0.0), 4)}
         self.curve.append(point)
         self._log_f.write(json.dumps(point) + "\n")
         self._log_f.flush()
@@ -596,14 +584,13 @@ class Practice:
             "cur_stage": self.cur_stage, "n_stages": self.n_stages, "stage_rates": self._stage_rates(),
             "stage_episodes": self.stage_episodes, "complete": self.complete, "updates": self.ppo.updates,
             "best_rates": {s: round(v, 2) for s, v in self.best_rate.items()}, "regressions": self.regressions(),
-            "entry_points_learned": {lvl: {"x": round(m["x"]), "y": round(m["y"]), "z": round(m["z"]), "n": m.get("n")}
+            "entry_points_learned": {lvl: {k: (round(v) if isinstance(v, float) else v) for k, v in m.items()
+                                           if k in self.schema.place_fields or k in (self.schema.place_code_field, "n")}
                                      for lvl, m in self.entry_learned.items()},
             "clips": self.clips[-8:], "curve_tail": self.curve[-6:],
         }
 
     def persist_entry_points(self) -> None:
-        """Write learned transition points into the archive's goal cell so
-        later practices and the coach see them."""
         if not self.entry_learned or self.spec.goal_cell is None:
             return
         goal = self.archive.by_id.get(self.spec.goal_cell)
@@ -613,7 +600,7 @@ class Practice:
             n = int(m.get("n") or 0)
             spread = float(getattr(self, "entry_spread", 0.0))
             if n < 8 or spread > 350.0:
-                continue      # not enough consistent evidence to write into the archive
+                continue
             rich = dict(goal.rich or {})
             if "entry_from" not in rich or rich.get("entry_from_learned_n") is not None:
                 rich["entry_from"] = {k: v for k, v in m.items() if k not in ("entry_point", "learned", "n")}

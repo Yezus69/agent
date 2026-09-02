@@ -13,7 +13,6 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from agent.actions import N_HEADS, ONEHOT_DIM
 from agent.body import Body
 
 
@@ -46,16 +45,17 @@ class PPOConfig:
 class Rollout:
     """Fixed-size (T, N) storage on the training device."""
 
-    def __init__(self, T: int, N: int, obs_hw: tuple[int, int], obs_ch: int, gru_dim: int, device) -> None:
+    def __init__(self, T: int, N: int, obs_hw: tuple[int, int], obs_ch: int, gru_dim: int, device,
+                 n_heads: int = 5, onehot_dim: int = 36) -> None:
         self.T, self.N = int(T), int(N)
         self.device = device
         H, W = obs_hw
         self.obs = torch.zeros(T, N, H, W, obs_ch, dtype=torch.uint8, device=device)
-        self.prev_onehot = torch.zeros(T, N, ONEHOT_DIM, device=device)
+        self.prev_onehot = torch.zeros(T, N, int(onehot_dim), device=device)
         self.skill = torch.zeros(T, N, dtype=torch.long, device=device)
         self.first = torch.zeros(T, N, device=device)   # 1: reset hidden before t
         self.done = torch.zeros(T, N, device=device)    # 1: episode ended after t
-        self.actions = torch.zeros(T, N, N_HEADS, dtype=torch.long, device=device)
+        self.actions = torch.zeros(T, N, int(n_heads), dtype=torch.long, device=device)
         self.logp = torch.zeros(T, N, device=device)
         self.value = torch.zeros(T, N, device=device)
         self.reward = torch.zeros(T, N, device=device)

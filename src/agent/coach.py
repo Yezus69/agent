@@ -22,16 +22,15 @@ from agent.archive import Archive
 from agent.body import Body
 from agent.explore import Explorer
 from agent.llm import LLM, extract_tool_call
-from agent.measure import level_name, summarize
 from agent.ppo import PPO, PPOConfig
 from agent.practice import Practice, PracticeSpec, ladder_from_cells
 from agent.programs import TEMPLATE_HISTORY, TEMPLATE_PROGRESS, ProgramError, Programs
 
 SYSTEM_PROMPT = """You are the MIND of an agent learning to play a video game from its own experience, on its own computer.
-You do not press buttons. A small neural network (the BODY) presses buttons at 10 Hz from pixels only; it learns by
-practice (PPO) from savestate starts. You direct the practice: what to learn, from where, with which reward, and you
-judge whether it worked. The game exposes telemetry (scene id, position x/y/z, stars, death) to YOU and to the reward
-programs you write, never to the body.
+You do not press buttons. A small neural network (the BODY) acts at 10-20 Hz from pixels only; it learns by
+practice (PPO) from archived starts. You direct the practice: what to learn, from where, with which reward, and you
+judge whether it worked. The game's measurements (see MEASURE below: scene, place, progress counters, death) go to
+YOU and to the reward programs you write, never to the body.
 
 Rules you must follow:
 - No external gameplay data: no walkthroughs, no human recordings. Your general knowledge of games is fine.
@@ -48,11 +47,12 @@ How learning works here:
 2. define_practice: pick a goal cell (e.g. the first cell of a new scene, or a high place). The ladder is a list of
    archived cells from far (hard) to near (easy) the goal, built from the archive chain root->goal. Pass program=null
    to use the reference program below, or write your own with the same three functions. Measures are dicts with
-   keys level, area, stars, x, y, z, dead, paused, holds_boss (there is NO 'pos' key; use m["x"], m["y"], m["z"]).
+   the keys listed under MEASURE below. Use the helpers pos(m) (a tuple of the game's place coordinates, or a
+   one-element place code when the game has none), dist(a,b), SCENE (the scene field name), scene_name(id),
+   progress_along(points, pos, last_index), code_progress(codes, code, last_index), math, np.
    ctx has: step, start, goal, chain (list of measures root->goal), state (a scratch dict that persists within an
-   episode), frame_change. Helpers: dist(a,b), dist_xz(a,b), progress_along(points, pos, last_index), math, np.
-   Keep rewards dense but small; success ends the episode with +success_bonus. Put a long program in a separate
-   ```python fenced block and set "program": "python" in the json; it will be attached.
+   episode), frame_change. Keep rewards dense but small; success ends the episode with +success_bonus. Put a long
+   program in a separate ```python fenced block and set "program": "python" in the json; it will be attached.
    Reference program (this is what program=null uses):
 ```python
 """ + TEMPLATE_PROGRESS.strip() + """
@@ -143,7 +143,9 @@ class Coach:
         self.device = device
         self.log = log
         self.notebook = Notebook(self.out / "coach" / "notebook.md")
-        self.body = body or Body(frame_stack=2).to(device)     # the latest trained body: warm-start source
+        self.spec = fleet.spec
+        self.schema = fleet.spec.measure
+        self.body = body or Body(self.spec.actions, frame_stack=2).to(device)     # the latest trained body: warm-start source
         self.bodies: dict[str, Body] = {}                        # one body per skill
         self.explorer = Explorer(fleet, archive, self.out / "explore", log=log)
         self.practices: dict[str, Practice] = {}
@@ -187,7 +189,7 @@ class Coach:
         # rebuild with the rung count the coach asked for, not the count the
         # rule produced, or every relaunch would re-space (and restart) the ladder
         requested = sk.get("rungs_requested") or len(old)
-        new = ladder_from_cells(chain, min_rungs=max(1, min(int(requested), 24)))
+        new = ladder_from_cells(chain, min_rungs=max(1, min(int(requested), 24)), schema=self.schema)
         if new == old:
             return
         # the rungs changed: restart the climb from the easiest rung. Rungs the
@@ -205,7 +207,7 @@ class Coach:
     def t_look(self, n: int = 4) -> tuple[str, list]:
         res = self.fleet.observe()
         n = max(1, min(int(n), self.fleet.n))
-        lines = [f"instance {i}: {summarize(m)}" for i, m in enumerate(res.measures[:n])]
+        lines = [f"instance {i}: {self.schema.summarize(m)}" for i, m in enumerate(res.measures[:n])]
         images = [res.hi0 if res.hi0 is not None else res.frames[0]]
         if n > 1:
             rest = res.frames[1:n]
@@ -227,7 +229,7 @@ class Coach:
             p = self.archive.thumb_path(c)
             if p and p.exists():
                 images.append(p)
-                lines.append(f"  (image: first cell {c.id} of {level_name(c.level)}, {summarize(c.measure)})")
+                lines.append(f"  (image: first cell {c.id} of {self.schema.scene_name(c.level)}, {self.schema.summarize(c.measure)})")
         # extremes: highest cell per scene
         for lv in sorted(s["levels"]):
             cells = self.archive.cells_in_level(lv)
@@ -263,7 +265,7 @@ class Coach:
             dr.rectangle([0, 0, 92, 22], fill=(0, 0, 0))
             dr.text((4, 4), f"cell {c.id}", fill=(255, 255, 0))
             tiles.append(np.array(im))
-            lines.append(f"  cell {c.id}: {summarize(c.measure)} depth {c.depth} chosen {c.chosen}")
+            lines.append(f"  cell {c.id}: {self.schema.summarize(c.measure)} depth {c.depth} chosen {c.chosen}")
         if not tiles:
             return "\n".join(lines), []
         cols = 3
@@ -283,7 +285,7 @@ class Coach:
             if c is None:
                 lines.append(f"cell {cid}: unknown")
                 continue
-            lines.append(f"cell {c.id}: {summarize(c.measure)} depth {c.depth} parent {c.parent} visits {c.visits}")
+            lines.append(f"cell {c.id}: {self.schema.summarize(c.measure)} depth {c.depth} parent {c.parent} visits {c.visits}")
             p = self.archive.thumb_path(c)
             if p is None or not p.exists():
                 try:
@@ -300,7 +302,7 @@ class Coach:
         chain = self.archive.chain(int(cell))
         lines = [f"chain root->{cell}: {len(chain)} cells"]
         for c in chain:
-            lines.append(f"  {c.id}: {summarize(c.measure)} (+{c.steps_from_parent} steps)")
+            lines.append(f"  {c.id}: {self.schema.summarize(c.measure)} (+{c.steps_from_parent} steps)")
         return "\n".join(lines[:60]), []
 
     def t_explore(self, minutes: float = 5.0, focus: dict | None = None) -> tuple[str, list]:
@@ -312,7 +314,7 @@ class Coach:
         for ev in rep["new_level_events"][:3]:
             c = self.archive.by_id[ev["cell"]]
             p = self.archive.thumb_path(c)
-            lines.append(f"  NEW SCENE {ev['name']}: cell {c.id} {summarize(c.measure)} depth {c.depth}")
+            lines.append(f"  NEW SCENE {ev['name']}: cell {c.id} {self.schema.summarize(c.measure)} depth {c.depth}")
             if p and p.exists():
                 images.append(p)
         s = rep["summary"]
@@ -350,7 +352,7 @@ class Coach:
             start_cell = prev_goal.id
             k = next((j for j, c in enumerate(chain) if c.level == prev_goal.level), None)
             if k is None:
-                return (f"the chain to {goal.id} never passes through scene {level_name(prev_goal.level)}, "
+                return (f"the chain to {goal.id} never passes through scene {self.schema.scene_name(prev_goal.level)}, "
                         f"which is where '{start_skill}' ends"), []
             chain = [prev_goal] + chain[k:]
         elif start_cell is not None:
@@ -360,14 +362,14 @@ class Coach:
                         f"{ids[:5]}...{ids[-5:]}"), []
             chain = chain[ids.index(int(start_cell)):]
         try:
-            Programs(src).dry_run([dict(c.measure) for c in chain], {"goal": dict(goal.measure),
+            Programs(src, self.schema).dry_run([dict(c.measure) for c in chain], {"goal": dict(goal.measure),
                                                                       "chain": [dict(c.measure) for c in chain], "state": {}})
         except ProgramError as e:
             return (f"program rejected: {e}\nMeasures have keys x, y, z (no 'pos'). Reference program:\n"
                     f"```python\n{TEMPLATE_PROGRESS.strip()}\n```"), []
         # rungs are spaced by distance travelled along the chain (and babble
         # time), never coarser than the coach asked for
-        ladder = ladder_from_cells(chain, min_rungs=max(1, min(int(rungs), 24)))
+        ladder = ladder_from_cells(chain, min_rungs=max(1, min(int(rungs), 24)), schema=self.schema)
         if not ladder:
             return "goal cell has no chain to build a ladder from", []
         if start_skill is not None and len(handover) >= 4:
@@ -393,8 +395,8 @@ class Coach:
                 lines.append(f"  stage {s}: {len(cid)} handover states of '{start_skill}' (sampled)")
                 continue
             c = self.archive.by_id[cid]
-            lines.append(f"  stage {s}: cell {cid} {summarize(c.measure)}")
-        lines.append(f"goal: cell {goal.id} {summarize(goal.measure)}")
+            lines.append(f"  stage {s}: cell {cid} {self.schema.summarize(c.measure)}")
+        lines.append(f"goal: cell {goal.id} {self.schema.summarize(goal.measure)}")
         return "\n".join(lines), []
 
     def _body_for(self, name: str) -> Body:
@@ -405,7 +407,7 @@ class Coach:
         12/16 to 0/16 while one shared body trained the Bob-omb skills)."""
         if name in self.bodies:
             return self.bodies[name]
-        body = Body(frame_stack=2).to(self.device)
+        body = Body(self.spec.actions, frame_stack=2).to(self.device)
         ck = self.out / "practice" / name / "body.pt"
         if ck.exists():
             body.load_state_dict(torch.load(ck, map_location=self.device)["body"])
@@ -493,7 +495,6 @@ class Coach:
 
     def t_play(self, skills: list[str], minutes: float = 3.0) -> tuple[str, list]:
         """Chain skills from the root state on every instance, no learning."""
-        from agent import actions as A
         names = [str(s) for s in skills]
         for nm in names:
             if nm not in self.skills:
@@ -510,7 +511,7 @@ class Coach:
             pr = self._practice(nm)
             spec = pr.spec
             body = pr.body            # each skill plays with its own body
-            prog = Programs(spec.program)
+            prog = Programs(spec.program, self.schema)
             goal = self.archive.by_id[spec.goal_cell].measure if spec.goal_cell is not None else None
             chain = [dict(c.measure) for c in self.archive.chain(spec.goal_cell)] if spec.goal_cell is not None else []
             ctx = [{"step": 0, "start": dict(measures[i]), "goal": goal, "chain": chain, "state": {}, "frame_change": 0.0}
@@ -518,7 +519,7 @@ class Coach:
             active = keep_prev.copy()      # only instances the previous skill delivered
             success = np.zeros(N, dtype=bool)
             h = body.initial_state(N, self.device)
-            prev_act = np.zeros((N, A.N_HEADS), dtype=np.int64)
+            prev_act = np.zeros((N, self.spec.actions.n_heads), dtype=np.int64)
             prev_frames = frames.copy()
             skill = torch.full((N,), spec.skill_id, dtype=torch.long, device=self.device)
             horizon = pr._horizon(0)
@@ -527,7 +528,7 @@ class Coach:
                 if time.time() > deadline:
                     break
                 obs = torch.as_tensor(np.concatenate([prev_frames, frames], axis=-1), device=self.device)
-                prev_oh = torch.as_tensor(A.onehot(prev_act), device=self.device)
+                prev_oh = torch.as_tensor(self.spec.actions.onehot(prev_act), device=self.device)
                 acts, _, _, h = body.act(obs, prev_oh, skill, h)
                 acts_np = acts.cpu().numpy()
                 acts_np[~active] = 0
@@ -555,7 +556,7 @@ class Coach:
                     break
             attempted = int(N) if nm == names[0] else int(keep_prev.sum())
             report.append(f"skill '{nm}': {int(success.sum())}/{attempted} instances succeeded; "
-                          f"ends: {[summarize(m) for m in measures[:3]]}")
+                          f"ends: {[self.schema.summarize(m) for m in measures[:3]]}")
             if nm in self.skills:
                 self.skills[nm]["play_rate"] = round(float(success.sum()) / max(1, attempted), 2)
                 self.skills[nm]["play_prev"] = names[names.index(nm) - 1] if names.index(nm) > 0 else None
@@ -678,13 +679,33 @@ class Coach:
             self.log(f"coach: tool {tool} failed: {e}\n{traceback.format_exc()}")
             return f"tool {tool} failed: {type(e).__name__}: {e}", []
 
+    def _measure_doc(self) -> str:
+        """What this game's measures contain, from the schema: the prompt names
+        nothing game-specific itself."""
+        s = self.schema
+        fields = [f"{s.scene_field} (scene id; names: "
+                  + ", ".join(f"{k}={v}" for k, v in list(s.scene_names.items())[:12]) + (", ..." if len(s.scene_names) > 12 else "") + ")"]
+        if s.place_fields:
+            fields.append("place coordinates " + "/".join(s.place_fields) + (f" (height: {s.height_field})" if s.height_field else ""))
+        else:
+            fields.append(f"{s.place_code_field}: a discrete place code from a learned visual embedding (a label, not a coordinate)")
+        if s.progress_fields:
+            fields.append("progress counters/flags: " + ", ".join(s.progress_fields))
+        if s.death_field:
+            fields.append(f"{s.death_field}: the avatar is dying")
+        if s.pause_field:
+            fields.append(f"{s.pause_field}: a menu is open")
+        acts = ", ".join(f"{h.name}x{h.size}" for h in self.spec.actions.heads)
+        return (f"MEASURE ({self.spec.name}): " + "; ".join(fields) + f".\nBODY ACTIONS: {acts} at {self.spec.frames_per_decision} frames per decision. "
+                f"State control tier {self.spec.tier} (A: savestates; B: checkpoints; C: none).")
+
     def _messages(self) -> tuple[list[dict], list]:
-        msgs = [{"role": "system", "content": SYSTEM_PROMPT + "\n" + TOOLS_DOC}]
+        msgs = [{"role": "system", "content": SYSTEM_PROMPT + "\n" + self._measure_doc() + "\n" + TOOLS_DOC}]
         nb = self.notebook.read()
         skills = "\n".join(f"- {n}: status {s.get('status')}, stage {s.get('cur_stage')}, rates {s.get('stage_rates')}"
                            for n, s in self.skills.items()) or "(none yet)"
         header = (f"Turn {self.turn}. Elapsed {(time.time() - self.t0) / 60:.0f} min. Archive: {self.archive.active} places, "
-                  f"scenes {[level_name(l) for l in sorted(self.archive.levels_seen)]}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n"
+                  f"scenes {[self.schema.scene_name(l) for l in sorted(self.archive.levels_seen)]}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n"
                   f"\nSUGGESTED NEXT (mechanical, from the default policy): {self._advice()}\n")
         images: list = []
         recent = self.transcript[-self.max_transcript:]
@@ -734,7 +755,7 @@ class Coach:
             if c.level == root_level:
                 continue
             if c.id not in targeted:
-                return (f"scene {level_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
+                return (f"scene {self.schema.scene_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
                         f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus levels={{{c.level}: 5}}.")
         training = [(n, s) for n, s in self.skills.items() if s.get("status") == "training"]
         if training:
@@ -754,8 +775,8 @@ class Coach:
                     if c.level in done_levels and k > 0 and chain[k - 1].level != c.level:
                         prev_name = next((t_n for t_n, t in self.skills.items() if t.get("status") == "complete"
                                           and (self.archive.by_id.get(t.get("goal_cell")) or c).level == c.level), None)
-                        hint = (f" A complete skill ('{prev_name}') already reaches scene {level_name(c.level)}; consider "
-                                f"define_practice(name='{n}_from_{level_name(c.level)}', goal_cell={goal.id}, "
+                        hint = (f" A complete skill ('{prev_name}') already reaches scene {self.schema.scene_name(c.level)}; consider "
+                                f"define_practice(name='{n}_from_{self.schema.scene_name(c.level)}', goal_cell={goal.id}, "
                                 f"start_skill='{prev_name}') so this skill learns only the leg from where that skill ends, "
                                 f"and play() the two in sequence.")
                         break

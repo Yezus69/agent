@@ -113,7 +113,7 @@ def test_practice_learns_transition_point(tmp_path: Path):
     s = _State(level=INSIDE)
     goal = arch.add(pickle.dumps(s), fleet._measure(s), parent=root.id)     # no entry_from recorded
     spec = PracticeSpec(name="t", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=goal.id, horizon=50)
-    pr = Practice(fleet, arch, Body(frame_stack=2), spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    pr = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
     before = dict(fleet.boot_measure, x=1480.0, z=5.0)
     after = fleet._measure(s)
     pr._note_transition(before, after)
@@ -131,7 +131,7 @@ def test_practice_learns_transition_point(tmp_path: Path):
     rich = Archive(tmp_path / "a").by_id[goal.id].rich
     assert abs(rich["entry_from"]["x"] - 1494.0) < 1.0 and rich["entry_from_learned_n"] == 10
     # a later practice treats the persisted point as refinable
-    pr2 = Practice(fleet, arch, Body(frame_stack=2), spec, tmp_path / "p2", torch.device("cpu"), log=lambda s: None)
+    pr2 = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec, tmp_path / "p2", torch.device("cpu"), log=lambda s: None)
     assert any(m.get("learned") for m in pr2.chain_measures)
     pr2.close()
 
@@ -151,7 +151,7 @@ def test_transitions_are_world_knowledge(tmp_path: Path):
     a2 = arch.add(pickle.dumps(_State(x=900.0, z=300.0)), fleet._measure(_State(x=900.0, z=300.0)), parent=root.id)
     inside2 = arch.add(pickle.dumps(_State(level=INSIDE, x=300.0)), fleet._measure(_State(level=INSIDE, x=300.0)), parent=a2.id)
     spec1 = PracticeSpec(name="one", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=inside1.id, horizon=50)
-    p1 = Practice(fleet, arch, Body(frame_stack=2), spec1, tmp_path / "p1", torch.device("cpu"), log=lambda s: None)
+    p1 = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec1, tmp_path / "p1", torch.device("cpu"), log=lambda s: None)
     before = dict(fleet.boot_measure, x=1495.0, z=0.0)
     for k in range(4):
         p1._note_transition(dict(before, z=float(k)), fleet._measure(_State(level=INSIDE)))
@@ -161,7 +161,7 @@ def test_transitions_are_world_knowledge(tmp_path: Path):
     assert known is not None and abs(known["x"] - 1495.0) < 1e-6 and known["n"] == 4
     # a second practice on another chain gets the door point inserted before the scene change
     spec2 = PracticeSpec(name="two", skill_id=2, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=inside2.id, horizon=50)
-    p2 = Practice(fleet, Archive(tmp_path / "a"), Body(frame_stack=2), spec2, tmp_path / "p2", torch.device("cpu"), log=lambda s: None)
+    p2 = Practice(fleet, Archive(tmp_path / "a"), Body(fleet.spec.actions, frame_stack=2), spec2, tmp_path / "p2", torch.device("cpu"), log=lambda s: None)
     entries = [m for m in p2.chain_measures if m.get("entry_point")]
     assert len(entries) == 1 and abs(entries[0]["x"] - 1495.0) < 1e-6 and entries[0]["level"] == GROUNDS
     assert p2._forward(GROUNDS, INSIDE) and not p2._forward(INSIDE, GROUNDS)
@@ -170,17 +170,22 @@ def test_transitions_are_world_knowledge(tmp_path: Path):
 
 
 def test_body_shapes():
-    body = Body(frame_stack=2)
-    obs = torch.zeros(3, 90, 160, 6, dtype=torch.uint8)
-    prev = torch.zeros(3, A.ONEHOT_DIM)
-    skill = torch.zeros(3, dtype=torch.long)
-    h = body.initial_state(3, "cpu")
-    acts, logp, v, h2 = body.act(obs, prev, skill, h)
-    assert acts.shape == (3, A.N_HEADS) and logp.shape == (3,) and v.shape == (3,)
-    logp2, ent, v2 = body.evaluate(obs[None].repeat(4, 1, 1, 1, 1), prev[None].repeat(4, 1, 1), skill[None].repeat(4, 1),
-                                   torch.zeros(4, 3), h, acts[None].repeat(4, 1, 1))
-    assert logp2.shape == (4, 3) and ent.shape == (4, 3) and v2.shape == (4, 3)
-    assert body.n_params() < 12_000_000
+    """The body derives its heads from any ActionSpace: the N64 pad and a
+    two-head keyboard-like space behave identically in shape."""
+    from agent.gamespec import ActionHead, ActionSpace
+
+    for space in (A.N64_ACTIONS, ActionSpace((ActionHead("move", 9), ActionHead("jump", 2)))):
+        body = Body(space, frame_stack=2)
+        obs = torch.zeros(3, 90, 160, 6, dtype=torch.uint8)
+        prev = torch.zeros(3, space.onehot_dim)
+        skill = torch.zeros(3, dtype=torch.long)
+        h = body.initial_state(3, "cpu")
+        acts, logp, v, h2 = body.act(obs, prev, skill, h)
+        assert acts.shape == (3, space.n_heads) and logp.shape == (3,) and v.shape == (3,)
+        logp2, ent, v2 = body.evaluate(obs[None].repeat(4, 1, 1, 1, 1), prev[None].repeat(4, 1, 1), skill[None].repeat(4, 1),
+                                       torch.zeros(4, 3), h, acts[None].repeat(4, 1, 1))
+        assert logp2.shape == (4, 3) and ent.shape == (4, 3) and v2.shape == (4, 3)
+        assert body.n_params() < 12_000_000
 
 
 def test_explore_then_practice(tmp_path: Path):
@@ -202,7 +207,7 @@ def test_explore_then_practice(tmp_path: Path):
     ladder = ladder_from_chain([c.id for c in chain], rungs=4)
     assert 1 <= len(ladder) <= 4
     device = _device()
-    body = Body(frame_stack=2).to(device)
+    body = Body(fleet.spec.actions, frame_stack=2).to(device)
     spec = PracticeSpec(name="enter_inside", skill_id=1, program=TEMPLATE_PROGRESS, ladder=ladder,
                         goal_cell=first.id, horizon=120, success_bonus=10.0, window=12, promote_at=0.7,
                         ppo={"rollout_len": 32, "minibatches": 2, "epochs": 3})

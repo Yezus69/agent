@@ -3,9 +3,15 @@
 Two scenes. Scene 16 ("grounds") is a field with a moat running north to
 south, crossed by one bridge; a door on the far side leads to scene 6
 ("inside") where a star sits some distance from the entrance. Walking
-into the moat kills unless airborne (A jumps for a few steps). Frames are
-an egocentric top-down window, so a pixel policy must read relative cues.
-Measures mirror the SM64 telemetry fields. Savestates are pickled state.
+into the moat kills unless airborne. Frames are an egocentric top-down
+window, so a pixel policy must read relative cues. Savestates are pickled
+state.
+
+The mock deliberately has its OWN action space (move x9, jump x2), not the
+N64 pad, so the body, babble, and practice are exercised as pad-agnostic.
+With ``hide_position=True`` the measures carry no coordinates at all: the
+place code comes from a frame embedding, which is how a game without
+telemetry is handled.
 """
 
 from __future__ import annotations
@@ -15,7 +21,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from agent import actions as A
+from agent.gamespec import ActionHead, ActionSpace, GameSpec, MeasureSchema
 from agent.measure import invalid_measure
 from agent.sm64_env import POLICY_HW, StepResult
 
@@ -32,6 +38,20 @@ JUMP_STEPS = 4
 DEATH_STEPS = 3
 BOUND = 1800.0
 VIEW = 900.0          # egocentric window half-span (units)
+
+# direction index (1..8) -> unit (x, z); 0 = stand still
+_MOVE_DIRS = ((0, 0), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
+MOCK_ACTIONS = ActionSpace((
+    ActionHead("move", 9, ("stay", "E", "NE", "N", "NW", "W", "SW", "S", "SE")),
+    ActionHead("jump", 2, ("", "jump")),
+))
+MOCK_SCENES = {GROUNDS: "castle_grounds", INSIDE: "castle_inside"}
+MOCK_MEASURE = MeasureSchema(scene_field="level", place_fields=("x", "y", "z"), place_res=(300.0, 300.0, 300.0),
+                             height_field="y", progress_fields=("stars",), death_field="dead", pause_field="paused",
+                             scene_names=dict(MOCK_SCENES), first_playable_scene=4)
+MOCK_MEASURE_PIXELS = MeasureSchema(scene_field="level", place_fields=(), place_res=(), height_field=None,
+                                    progress_fields=("stars",), death_field="dead", pause_field="paused",
+                                    scene_names=dict(MOCK_SCENES), first_playable_scene=4)
 
 
 @dataclass
@@ -50,7 +70,7 @@ class MockFleet:
     """Same surface as Sm64Fleet; thousands of steps per second on CPU."""
 
     def __init__(self, n: int, run_dir=None, *, frames_per_decision: int = 3, seed: int = 0,
-                 log=print, **_: object) -> None:
+                 log=print, hide_position: bool = False, place_coder=None, **_: object) -> None:
         self.n = int(n)
         self.run_dir = run_dir
         self.capture = (POLICY_HW[1], POLICY_HW[0])
@@ -59,6 +79,10 @@ class MockFleet:
         self.fpd = int(frames_per_decision)
         self.log = log
         self.rng = np.random.default_rng(seed)
+        self.hide_position = bool(hide_position)
+        self.place_coder = place_coder      # callable(frame_u8) -> int place code, when positions are hidden
+        self.spec = GameSpec("mock", MOCK_ACTIONS, MOCK_MEASURE_PIXELS if hide_position else MOCK_MEASURE,
+                             frames_per_decision=self.fpd, policy_hw=POLICY_HW, tier="A")
         self.states = [_State() for _ in range(self.n)]
         self.steps = 0
         self.blind_steps = 0
@@ -88,11 +112,12 @@ class MockFleet:
             if s.dead == 0:
                 s.x, s.z, s.air = (START[0], START[1], 0) if s.level == GROUNDS else (0.0, 0.0, 0)
             return
-        sx, sz = A.STICK_TABLE[int(a[0])]
+        dx, dz = _MOVE_DIRS[int(a[0]) % 9]
+        norm = (dx * dx + dz * dz) ** 0.5 or 1.0
         if int(a[1]) and s.air == 0:
             s.air = JUMP_STEPS
-        s.x = float(np.clip(s.x + SPEED * sx / 127.0, -BOUND, BOUND))
-        s.z = float(np.clip(s.z + SPEED * sz / 127.0, -BOUND, BOUND))
+        s.x = float(np.clip(s.x + SPEED * dx / norm, -BOUND, BOUND))
+        s.z = float(np.clip(s.z + SPEED * dz / norm, -BOUND, BOUND))
         if s.air > 0:
             s.air -= 1
         if s.level == GROUNDS:
@@ -109,7 +134,7 @@ class MockFleet:
 
     def step(self, actions: np.ndarray, frames_per_decision: int | None = None) -> StepResult:
         actions = np.asarray(actions, dtype=np.int64)
-        assert actions.shape == (self.n, A.N_HEADS)
+        assert actions.shape == (self.n, self.spec.actions.n_heads)
         for s, a in zip(self.states, actions):
             self._advance(s, a)
         self.steps += 1
@@ -154,14 +179,18 @@ class MockFleet:
             self.load(i, b)
 
     # -- measure / render ---------------------------------------------
-    @staticmethod
-    def _measure(s: _State) -> dict:
+    def _measure(self, s: _State) -> dict:
         m = invalid_measure()
         m.update({
             "valid": True, "level": s.level, "area": 1, "stars": s.stars,
             "x": s.x, "y": 30.0 * s.air, "z": s.z, "dead": s.dead > 0,
             "paused": False, "holds_boss": False, "complete": False, "tick": s.tick,
         })
+        if self.hide_position:
+            for k in ("x", "y", "z"):
+                m.pop(k, None)
+            if self.place_coder is not None:
+                m["place"] = int(self.place_coder(self._render(s, self.capture)))
         return m
 
     @staticmethod
@@ -190,8 +219,14 @@ class MockFleet:
             rect(MOAT_X[0], MOAT_X[1], -BOUND, BOUND, (30, 60, 200))
             rect(MOAT_X[0], MOAT_X[1], BRIDGE_Z[0], BRIDGE_Z[1], (140, 90, 40))
             rect(DOOR[0], DOOR[0] + 60, DOOR[1] - DOOR_HALF, DOOR[1] + DOOR_HALF, (240, 220, 40))
+            # a few landmarks so frames differ across the field (a game world is not featureless)
+            for lx, lz in ((-1200, -1200), (-400, 900), (300, -700), (-1500, 300), (1200, 1200), (1100, -1300)):
+                rect(lx - 40, lx + 40, lz - 40, lz + 40, (200, 200, 200))
         elif not s.star_taken:
             rect(STAR[0] - STAR_R, STAR[0] + STAR_R, STAR[1] - STAR_R, STAR[1] + STAR_R, (255, 240, 60))
+        if s.level == INSIDE:
+            for lx, lz in ((-900, -900), (900, 900), (-900, 900), (900, -900)):
+                rect(lx - 50, lx + 50, lz - 50, lz + 50, (60, 40, 30))
         col = (230, 40, 40) if s.dead == 0 else (120, 120, 120)
         if s.air > 0:
             col = (255, 140, 140)
@@ -201,4 +236,4 @@ class MockFleet:
         return img
 
 
-__all__ = ["MockFleet", "GROUNDS", "INSIDE", "DOOR", "STAR"]
+__all__ = ["MockFleet", "MOCK_ACTIONS", "MOCK_MEASURE", "MOCK_MEASURE_PIXELS", "GROUNDS", "INSIDE", "DOOR", "STAR"]
