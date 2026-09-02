@@ -143,7 +143,7 @@ def test_advice_alternates_practice_and_objective_hunting(tmp_path):
     coach.skills["enter"] = {"goal_cell": inside.id, "status": "training", "cur_stage": 2, "stage_rates": {}}
     coach.last_tool = "run_practice"
     adv = coach._advice()
-    assert "explore(" in adv and f"{{\"{INSIDE}\": 5}}" in adv and "\"high\"" in adv, adv
+    assert "explore(" in adv and f"{{\"{INSIDE}\": 5}}" in adv and ("\"high\"" in adv or "\"frontier\"" in adv), adv
     coach.last_tool = "explore"
     assert "run_practice" in coach._advice()
     coach.close()

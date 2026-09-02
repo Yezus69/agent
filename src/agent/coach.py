@@ -845,6 +845,31 @@ class Coach:
             msgs[-1]["content"] = header + "\n" + msgs[-1]["content"] + "\n\nWhat next? Reason briefly, then one tool call."
         return msgs, images
 
+    def _scene_facts(self, root_level) -> tuple[str, str]:
+        """Per-scene facts beyond the root (cells, height range) and a concrete hunt
+        recipe: climb the tallest scene inside a height band, or open the least
+        explored one. Numbers from the archive, no route knowledge."""
+        summ = self.archive.summary()["levels"]
+        hf = self.schema.height_field
+        rows = []
+        for lv, d in sorted(summ.items()):
+            if lv == root_level:
+                continue
+            rng = f", {hf} {d['y_min']:.0f}..{d['y_max']:.0f}" if hf and d.get("y_max", -1e9) > -1e8 else ""
+            rows.append((lv, d["name"], d["cells"], d.get("y_max", 0.0) if hf else 0.0, rng))
+        if not rows:
+            return "", ""
+        facts = "; ".join(f"{lv}={name} ({cells} cells{rng})" for lv, name, cells, _, rng in rows)
+        least = min(rows, key=lambda r: r[2])
+        recipe = (f'explore(minutes=15, focus={{"levels": {{"{least[0]}": 5}}, "prefer": "frontier"}}) opens the least explored '
+                  f"scene ({least[1]})")
+        if hf:
+            tallest = max(rows, key=lambda r: r[3])
+            band = tallest[3] - 700.0
+            recipe += (f'; explore(minutes=15, focus={{"levels": {{"{tallest[0]}": 5}}, "y_min": {band:.0f}, "prefer": "high"}}) '
+                       f"climbs {tallest[1]} from its highest known cells (a rising {hf} means a way up is being found)")
+        return facts, recipe
+
     def _advice(self) -> str:
         """A one-line mechanical suggestion derived from the archive and skill
         library. Not route knowledge: it only reads what the run has found."""
@@ -889,12 +914,11 @@ class Coach:
         if training and self.last_tool == "run_practice" and not self.archive.progress_firsts():
             # no objective anywhere yet: alternate one practice check-in with one hunt for objectives, so time is
             # not sunk into finishing every scene entry (unbounded in a large game) before the game's point is found
-            newest = max((c for c in firsts if c.level != root_level), key=lambda c: c.id, default=None)
-            if newest is not None:
+            facts, recipe = self._scene_facts(root_level)
+            if facts:
                 return (f"alternate: you just practised; no objective (a progress counter going up) exists in the archive yet. "
-                        f"Hunt for one now: explore(minutes=15, focus={{\"levels\": {{\"{newest.level}\": 5}}, \"prefer\": \"high\"}}) "
-                        f"in scene {self.schema.scene_name(newest.level)} (then 'frontier', then survey it and explore near_cell "
-                        f"what shows a way up or onward). Come back to '{training[0][0]}' after.")
+                        f"Scenes beyond the root: {facts}. Hunt for one now: {recipe}; then survey the scene and explore "
+                        f"near_cell what shows a way up or onward. Come back to '{training[0][0]}' after.")
         if training:
             n, s = training[0]
             hint = ""
@@ -920,10 +944,9 @@ class Coach:
             return f"skill '{n}' is at stage {s.get('cur_stage')} with rates {s.get('stage_rates')}: run_practice it for 20-40 minutes.{hint}"
         complete = [n for n, s in self.skills.items() if s.get("status") == "complete"]
         if complete:
-            newest = max((c for c in firsts if c.level != root_level), key=lambda c: c.id, default=None)
-            where = (f"explore(focus={{\"levels\": {{\"{newest.level}\": 5}}, \"prefer\": \"high\"}}) and then 'frontier' in scene "
-                     f"{self.schema.scene_name(newest.level)}, survey it, and explore near_cell what shows a way up or onward"
-                     if newest is not None else "explore the newest scene")
+            facts, recipe = self._scene_facts(root_level)
+            where = (f"scenes beyond the root: {facts}. {recipe}; then survey the scene and explore near_cell what shows a "
+                     f"way up or onward") if facts else "explore the newest scene"
             return (f"skills complete: {complete}; no objective (a progress counter going up) has been reached yet: "
                     f"{where}. The first cell where a counter rises becomes the next practice goal.")
         return "no scene beyond the root yet: survey, then explore near cells that show a way onward."
