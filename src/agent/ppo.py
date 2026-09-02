@@ -62,7 +62,7 @@ class Rollout:
         self.value[t] = value
         self.t += 1
 
-    def set_outcome(self, reward: np.ndarray, done: np.ndarray) -> None:
+    def set_outcome(self, reward, done) -> None:
         t = self.t - 1
         self.reward[t] = torch.as_tensor(reward, dtype=torch.float32, device=self.device)
         self.done[t] = torch.as_tensor(done, dtype=torch.float32, device=self.device)

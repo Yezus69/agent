@@ -102,6 +102,12 @@ class Practice:
         self.envs = [_Env() for _ in range(N)]
         self.actor = copy.deepcopy(body).eval()
         self.h = body.initial_state(N, device)
+        H, W = body.obs_hw
+        pin = device.type == "cuda"
+        self._obs_host = torch.empty((N, H, W, obs_ch), dtype=torch.uint8, pin_memory=pin)
+        self._meta_host = torch.empty((N, A.N_HEADS + 1), dtype=torch.int64, pin_memory=pin)  # prev action + first
+        self._out_host = torch.empty((2, N), dtype=torch.float32, pin_memory=pin)             # reward, done
+        self._prev_frames: np.ndarray | None = None
         self._learner = ThreadPoolExecutor(max_workers=1)
         self._pending: Future | None = None
         self._weights_lock = threading.Lock()
@@ -208,6 +214,32 @@ class Practice:
         e = self.envs[i]
         prev = e.prev_frame if e.prev_frame is not None else frame
         return np.concatenate([prev, frame], axis=-1)
+
+    def _meta_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """prev-action one-hot (N,36) and first flags (N,) on the device, one copy."""
+        meta_np = np.empty((self.N, A.N_HEADS + 1), dtype=np.int64)
+        for i, e in enumerate(self.envs):
+            meta_np[i, :A.N_HEADS] = e.prev_action
+            meta_np[i, A.N_HEADS] = 1 if e.first else 0
+        self._meta_host.copy_(torch.from_numpy(meta_np))
+        dev = self._meta_host.to(self.device, non_blocking=True)
+        if not hasattr(self, "_head_offsets"):
+            self._head_offsets = torch.as_tensor([0, 25, 27, 29, 31], device=self.device)
+        idx = dev[:, :A.N_HEADS] + self._head_offsets
+        onehot = torch.zeros((self.N, A.ONEHOT_DIM), device=self.device)
+        onehot.scatter_(1, idx, 1.0)
+        return onehot, dev[:, A.N_HEADS].float()
+
+    def _obs_batch(self, frames: np.ndarray) -> torch.Tensor:
+        """Stack (prev, cur) for every env into the pinned host buffer and ship
+        it to the device in one asynchronous copy."""
+        N = self.N
+        prev = np.stack([e.prev_frame if e.prev_frame is not None else frames[i] for i, e in enumerate(self.envs)])
+        host = self._obs_host
+        c = frames.shape[-1]
+        host[..., :c].copy_(torch.from_numpy(prev))
+        host[..., c:].copy_(torch.from_numpy(frames))
+        return host.to(self.device, non_blocking=True)
 
     def _note_transition(self, before: dict, after: dict) -> None:
         """A successful scene change: remember where it was triggered and keep
@@ -321,10 +353,8 @@ class Practice:
             if learn and self.complete:
                 break
             # -- act
-            obs_np = np.stack([self._obs(i, frames[i]) for i in range(N)])
-            obs = torch.as_tensor(obs_np, device=self.device)
-            prev_oh = torch.as_tensor(A.onehot(np.stack([e.prev_action for e in self.envs])), device=self.device)
-            first = torch.as_tensor([1.0 if e.first else 0.0 for e in self.envs], device=self.device)
+            obs = self._obs_batch(frames)
+            prev_oh, first = self._meta_batch()
             self.h = self.h * (1.0 - first)[None, :, None]
             actions, logp, value, self.h = self.actor.act(obs, prev_oh, skill, self.h)
             if learn:
@@ -382,7 +412,11 @@ class Practice:
                 if done:
                     self._end_episode(i, reason == "success", reason)
             if learn:
-                ro.set_outcome(self.norm(rewards, dones) if self.cfg.norm_returns else rewards, dones)
+                scaled = self.norm(rewards, dones) if self.cfg.norm_returns else rewards
+                self._out_host[0].copy_(torch.from_numpy(np.asarray(scaled, dtype=np.float32)))
+                self._out_host[1].copy_(torch.from_numpy(np.asarray(dones, dtype=np.float32)))
+                out_dev = self._out_host.to(self.device, non_blocking=True)
+                ro.set_outcome(out_dev[0], out_dev[1])
             # -- new frames / resets
             new_frames = res.frames.copy()
             for i in range(N):
@@ -395,10 +429,8 @@ class Practice:
             frames = new_frames
             # -- learn (asynchronously: hand the full rollout to the learner thread)
             if learn and ro.full:
-                obs_np = np.stack([self._obs(i, frames[i]) for i in range(N)])
-                obs = torch.as_tensor(obs_np, device=self.device)
-                prev_oh = torch.as_tensor(A.onehot(np.stack([e.prev_action for e in self.envs])), device=self.device)
-                first = torch.as_tensor([1.0 if e.first else 0.0 for e in self.envs], device=self.device)
+                obs = self._obs_batch(frames).clone()
+                prev_oh, first = self._meta_batch()
                 with torch.no_grad():
                     h_next = self.h * (1.0 - first)[None, :, None]
                     _, _, last_value, _ = self.actor.act(obs, prev_oh, skill, h_next)

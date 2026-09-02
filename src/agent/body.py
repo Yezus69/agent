@@ -82,7 +82,11 @@ class Body(nn.Module):
     @torch.no_grad()
     def act(self, obs_u8: torch.Tensor, prev_onehot: torch.Tensor, skill: torch.Tensor,
             h: torch.Tensor, deterministic: bool = False):
-        """Single step for B envs. Returns actions (B,N_HEADS), logp (B,), value (B,), h."""
+        """Single step for B envs. Returns actions (B,N_HEADS), logp (B,), value (B,), h.
+
+        Sampling uses the Gumbel-max trick on the logits: no
+        torch.distributions objects, whose argument validation and
+        multinomial each force a GPU sync per head per step."""
         feat = self.encode(obs_u8)
         z = torch.cat([feat, self.skill(skill), prev_onehot], dim=-1)[None]
         out, h = self.gru(z, h)
@@ -93,7 +97,8 @@ class Body(nn.Module):
             if deterministic:
                 a = logits.argmax(-1)
             else:
-                a = torch.distributions.Categorical(logits=logits).sample()
+                u = torch.rand_like(logits).clamp_(1e-10, 1.0)
+                a = (logits - torch.log(-torch.log(u))).argmax(-1)
             logp = F.log_softmax(logits, -1).gather(-1, a[..., None])[..., 0]
             acts.append(a)
             logps.append(logp)
