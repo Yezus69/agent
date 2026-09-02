@@ -202,6 +202,13 @@ summit). When a rung has 200 episodes and no success, the behaviour policy's uni
 mixture rises from 1% to 10% until the first success there; the mixture is recorded per
 rollout so PPO's importance ratio stays exact.
 
+**Start diversity at the objective.** The easiest rung is a *set* of the goal's own chain
+cells within 700 units of the goal, sampled per episode. A single start near an objective
+can be systematically wrong for it (from the post-dialog cell beside King Bob-omb the body
+was thrown off the summit every episode; the babble that grabbed him happened to be behind
+him). Whatever moment made the babble succeed is then among the starts, and the first
+successes give the rung its learning signal.
+
 **A goal is a state, not a spot.** The reference program's success requires the goal
 cell's scene, place, *and* progress counters (a held boss, a collected star). Before this,
 an objective cell's practice was solved by standing next to King Bob-omb; the easiest
