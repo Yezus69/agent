@@ -54,6 +54,7 @@ class PracticeSpec:
     ppo: dict = field(default_factory=dict)
     starts: str = "archive"          # "archive": load the rung's savestate; "approach": play there from the restart
     failure_penalty: float = 1.0     # dying must cost more than the time it saves, or a hopeless episode ends itself
+    demo_prob: float = 0.2          # share of episodes that replay a recorded route while the rung has few successes
 
 
 def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
@@ -252,6 +253,9 @@ class _Env:
         self.ring: list[np.ndarray] = []
     approaching: bool = False
     approach_steps: int = 0
+    demo: list | None = None        # a replayed self-demonstration in progress
+    demo_i: int = 0
+    demo_episode: bool = False
 
 
 
@@ -341,6 +345,9 @@ class Practice:
         self.stage_episodes: dict[int, int] = {s: 0 for s in range(self.n_stages)}
         self.stage_successes: dict = collections.defaultdict(int)
         self.boosted = False           # exploration boost: raised uniform mixture while the current rung yields nothing
+        self._demo_cache: dict = {}    # rung cell id -> (route, target cell) or (None, None)
+        self.demo_episodes = 0
+        self.demo_successes = 0
         self.best_rate: dict[int, float] = {s: 0.0 for s in range(self.n_stages)}
         self.decisions = 0
         self.episodes = 0
@@ -511,6 +518,7 @@ class Practice:
         else:
             cell = self._rung_cell(e.stage)
             self.fleet.load(i, self.archive.blob(cell))
+            self._maybe_arm_demo(e, cell)
         frame, m = self.fleet.current(i)
         e.step = 0
         e.ret = 0.0
@@ -523,6 +531,32 @@ class Practice:
         e.prev_action = self.space.neutral()
         e.first = True
         e.ring = [frame]
+
+    def _demo_for(self, cell_id: int):
+        """A replayable route from this rung cell to a state satisfying the goal, if the archive recorded one."""
+        if cell_id not in self._demo_cache:
+            try:
+                route, target = self.archive.demo_route(cell_id, self.spec.goal_cell, self.schema)
+            except Exception:  # noqa: BLE001
+                route, target = None, None
+            self._demo_cache[cell_id] = (route, target)
+            if route is not None:
+                self.log(f"practice[{self.spec.name}]: self-demonstration available from cell {cell_id}: {len(route)} decisions to cell {target.id}")
+        return self._demo_cache[cell_id][0]
+
+    def _maybe_arm_demo(self, e, cell) -> None:
+        """Decide whether this episode replays the recorded route from its start cell."""
+        e.demo, e.demo_i, e.demo_episode = None, 0, False
+        if cell is None or self.spec.demo_prob <= 0:
+            return
+        few = self.stage_successes.get(e.stage, 0) < self.BOOST_UNTIL
+        prob = float(self.spec.demo_prob) if few else 0.02
+        if self.rng.random() >= prob:
+            return
+        route = self._demo_for(int(cell.id))
+        if route:
+            e.demo, e.demo_i, e.demo_episode = list(route), 0, True
+            self.demo_episodes += 1
 
     def _begin_episode(self, i: int, frame: np.ndarray, m: dict) -> None:
         """Start an episode here (after an approach arrived)."""
@@ -608,6 +642,10 @@ class Practice:
         self.stage_hist[e.stage].append(1.0 if success else 0.0)
         self.stage_episodes[e.stage] += 1
         self.stage_successes[e.stage] += int(success)
+        if e.demo_episode:
+            self.demo_successes += int(success)
+            e.demo_episode = False
+            e.demo = None
         if e.stage != self.cur_stage and len(self.stage_hist[e.stage]) >= self.spec.window:
             self.best_rate[e.stage] = max(self.best_rate[e.stage], float(np.mean(self.stage_hist[e.stage])))
         self._ep_f.write(json.dumps({"t": time.time(), "stage": e.stage, "success": success, "steps": e.step,
@@ -690,6 +728,8 @@ class Practice:
             actions, logp, value, self.h = self.actor.act(obs, prev_oh, skill, self.h)
             acts_np = actions.cpu().numpy()
             valid = None
+            demo = None
+            overridden = False
             if self.approach is not None:
                 valid = np.ones(N, dtype=np.float32)
                 for i, e in enumerate(self.envs):
@@ -699,9 +739,24 @@ class Practice:
                             acts_np[i] = a
                         valid[i] = 0.0
                         e.approach_steps += 1
+                        overridden = True
+            for i, e in enumerate(self.envs):
+                if e.demo is not None:
+                    if valid is None:
+                        valid = np.ones(N, dtype=np.float32)
+                    if demo is None:
+                        demo = np.zeros(N, dtype=np.float32)
+                    acts_np[i] = np.asarray(e.demo[e.demo_i], dtype=np.int64)
+                    e.demo_i += 1
+                    if e.demo_i >= len(e.demo):
+                        e.demo = None                      # the policy takes over where the recording ends
+                    valid[i] = 0.0
+                    demo[i] = 1.0
+                    overridden = True
+            if overridden:
                 actions = torch.as_tensor(acts_np, device=self.device)
             if learn:
-                ro.add(obs, prev_oh, skill, first, actions, logp, value, valid=valid)
+                ro.add(obs, prev_oh, skill, first, actions, logp, value, valid=valid, demo=demo)
             for e in self.envs:
                 e.first = False
             # -- step
@@ -839,6 +894,8 @@ class Practice:
                                            if k in self.schema.place_fields or k in (self.schema.place_code_field, "n")}
                                      for lvl, m in self.entry_learned.items()},
             "clips": self.clips[-8:], "curve_tail": self.curve[-6:],
+            "demo_episodes": self.demo_episodes, "demo_successes": self.demo_successes,
+            "demo_routes": sum(1 for r, _ in self._demo_cache.values() if r),
         }
 
     def persist_entry_points(self) -> None:

@@ -646,7 +646,9 @@ class Coach:
                  f"current stage {rep['cur_stage']} of 0..{rep['n_stages'] - 1} (0 = full skill), complete={rep['complete']}",
                  f"stage success rates (last {pr.spec.window} episodes per rung): {rep['stage_rates']}",
                  f"best rate ever per rung: {rep.get('best_rates')}",
-                 f"episodes per stage: {rep['stage_episodes']}"]
+                 f"episodes per stage: {rep['stage_episodes']}",
+                 f"self-demonstrations: {rep.get('demo_routes', 0)} rung cells with a recorded route to the goal, "
+                 f"{rep.get('demo_episodes', 0)} replayed episodes ({rep.get('demo_successes', 0)} succeeded)"]
         if stall:
             lines.append(stall)
         if rep.get("regressions"):
@@ -1059,6 +1061,7 @@ class Coach:
             if c.id not in targeted:
                 return (f"scene {self.schema.scene_name(c.level)} (first cell {c.id}, chain depth {c.depth}) has no skill yet: "
                         f"define_practice(goal_cell={c.id}) then run_practice; also explore with focus={{\"levels\": {{\"{c.level}\": 5}}}}.")
+        objective_cells_for_stall = {oc.id for _, _, _, oc in self.archive.progress_firsts(list(self.detectors.items))}
         for n, s in self.skills.items():
             st = s.get("stalled") if s.get("status") == "stalled" else None
             if st and st.get("stage") is not None and s.get("goal_cell") in self.archive.by_id and s.get("ladder"):
@@ -1066,8 +1069,11 @@ class Coach:
                 k = int(st["stage"])
                 cur_id = ladder[k] if 0 <= k < len(ladder) else None
                 nxt_id = ladder[k + 1] if 0 <= k + 1 < len(ladder) else s["goal_cell"]
-                if isinstance(cur_id, int) and isinstance(nxt_id, int) and cur_id in self.archive.by_id and nxt_id in self.archive.by_id:
-                    a, b = self.archive.by_id[cur_id], self.archive.by_id[nxt_id]
+                members = cur_id if isinstance(cur_id, list) else [cur_id]
+                rep_id = members[0] if members else None
+                nxt_rep = nxt_id[0] if isinstance(nxt_id, list) and nxt_id else nxt_id
+                if isinstance(rep_id, int) and isinstance(nxt_rep, int) and rep_id in self.archive.by_id and nxt_rep in self.archive.by_id:
+                    a, b = self.archive.by_id[rep_id], self.archive.by_id[nxt_rep]
                     gap = self.schema.dist(a.measure, b.measure) if self.schema.has_place(a.measure) and self.schema.has_place(b.measure) else 0.0
                     redefine = (f"define_practice(name='{n}', goal_cell={s['goal_cell']}, program=null, replace=true"
                                 + (f", start_skill='{s['start_skill']}'" if s.get("start_skill") else "") + ")")
@@ -1079,6 +1085,21 @@ class Coach:
                                 f"explore(minutes=10, focus={{\"near_cell\": {cur_id}, \"prefer\": \"frontier\"}}); the next "
                                 f"step after that is {redefine} and run_practice (the ladder then takes archived cells near "
                                 f"that stretch as rungs; the body checkpoint is kept).")
+                    if gap <= 800.0 and s.get("goal_cell") in objective_cells_for_stall:
+                        # the start is close but the objective is not being reproduced: record routes (cells minted from
+                        # now on carry their babble) so practice can replay the agent's own successes
+                        routes = 0
+                        try:
+                            routes = sum(1 for mid in members if isinstance(mid, int)
+                                         and self.archive.demo_route(int(mid), s["goal_cell"], self.schema)[0])
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if routes == 0 and densified < 10.0:
+                            return (f"skill '{n}' stalled on rung {k} right next to its objective (cell {s['goal_cell']}) and no "
+                                    f"recorded route to it exists from its start cells. Record one: explore(minutes=10, "
+                                    f"focus={{\"near_cell\": {rep_id}, \"prefer\": \"frontier\"}}) - cells minted now keep the "
+                                    f"babble that reached them - then run_practice(name='{n}', minutes=30): practice replays "
+                                    f"those routes as self-demonstrations.")
                     if gap > 800.0:
                         return (f"skill '{n}' stalled on rung {k}; {densified:.0f} minutes of exploration near that stretch are "
                                 f"done - do NOT explore it again. Rebuild the ladder and continue now: {redefine}, then "

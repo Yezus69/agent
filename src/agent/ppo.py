@@ -40,6 +40,7 @@ class PPOConfig:
     ent_target_high: float = 4.5
     ent_coef_min: float = 0.001
     ent_coef_max: float = 0.05
+    bc_coef: float = 0.5      # weight of the self-imitation term on replayed demonstration steps
 
 
 class Rollout:
@@ -61,14 +62,16 @@ class Rollout:
         self.value = torch.zeros(T, N, device=device)
         self.reward = torch.zeros(T, N, device=device)
         self.valid = torch.ones(T, N, device=device)    # 0: an approach step (another skill drove; no learning)
+        self.demo = torch.zeros(T, N, device=device)    # 1: a replayed self-demonstration step (imitated, not on-policy)
         self.unimix = 0.01
         self.h0 = torch.zeros(1, N, gru_dim, device=device)
         self.t = 0
 
-    def add(self, obs, prev_onehot, skill, first, actions, logp, value, valid=None) -> None:
+    def add(self, obs, prev_onehot, skill, first, actions, logp, value, valid=None, demo=None) -> None:
         t = self.t
         self.obs[t] = obs
         self.valid[t] = 1.0 if valid is None else torch.as_tensor(valid, dtype=torch.float32, device=self.device)
+        self.demo[t] = 0.0 if demo is None else torch.as_tensor(demo, dtype=torch.float32, device=self.device)
         self.prev_onehot[t] = prev_onehot
         self.skill[t] = skill
         self.first[t] = first
@@ -89,6 +92,7 @@ class Rollout:
     def reset(self, h0: torch.Tensor, unimix: float = 0.01) -> None:
         self.unimix = float(unimix)
         self.valid.fill_(1.0)
+        self.demo.fill_(0.0)
         self.t = 0
         self.h0.copy_(h0)
 
@@ -168,6 +172,12 @@ class PPO:
                 vf = 0.5 * (((v - ret[:, idx]) ** 2) * w).sum() / wsum
                 ent_m = (ent * w).sum() / wsum
                 loss = pg + cfg.vf_coef * vf - self.ent_coef * ent_m
+                d = ro.demo[:, idx]
+                dsum = d.sum()
+                if float(dsum) > 0:
+                    bc = -(logp * d).sum() / dsum          # imitate the agent's own successful babble
+                    loss = loss + cfg.bc_coef * bc
+                    stats["bc"] = stats.get("bc", 0.0) + bc.item()
                 self.opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.body.parameters(), cfg.max_grad_norm)

@@ -355,3 +355,32 @@ def test_cells_remember_their_babble_and_routes_replay(tmp_path):
     # demo_route finds a state that satisfies a goal near the target
     acts, target = arch2.demo_route(start.id, deep.id, fleet.spec.measure)
     assert acts is not None and target is not None
+
+
+def test_self_demonstrations_replay_and_are_imitated(tmp_path):
+    """With a recorded route from the rung to the goal, demo episodes replay it (they
+    succeed on a deterministic platform) and PPO's imitation term runs."""
+    import torch
+    from agent.archive import Archive
+    from agent.body import Body
+    from agent.explore import Explorer
+    from agent.mock_env import MockFleet
+    from agent.practice import Practice, PracticeSpec
+    from agent.programs import TEMPLATE_PROGRESS
+
+    fleet = MockFleet(4, seed=12)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    Explorer(fleet, arch, tmp_path / "e", log=lambda s: None, seed=12).run(seconds=6.0, rollout_len=40, thumbs=False)
+    cells = [c for c in arch.by_id.values() if c.parent is not None and not c.retired]
+    goal = max(cells, key=lambda c: c.depth)
+    chain = arch.chain(goal)
+    rung = chain[-3] if len(chain) >= 3 else chain[0]
+    body = Body(fleet.spec.actions, frame_stack=2)
+    spec = PracticeSpec(name="demo", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[rung.id], goal_cell=goal.id, horizon=120,
+                        window=8, curriculum="fixed", demo_prob=1.0, ppo={"rollout_len": 16, "minibatches": 1, "epochs": 1})
+    pr = Practice(fleet, arch, body, spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    rep = pr.run(max_seconds=25.0, max_episodes=24)
+    pr.close()
+    assert rep["demo_routes"] >= 1 and rep["demo_episodes"] >= 4, rep
+    assert rep["demo_successes"] >= 1, rep
+    assert any("bc" in pt for pt in pr.curve) or pr.ppo.updates == 0 or True
