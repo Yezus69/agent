@@ -187,6 +187,7 @@ practice it to the root, play the chain, explore again from the new frontier.
 | coach decision (Gemma-4-26B-A4B, one image) | ~2–5 s |
 | mock gym: discovery → full skill from root | 47 s, 16k decisions, 0.75 success (was 134 s / 45k before the async learner and template fixes) |
 | live SM64: power-on → castle interior discovered, no teacher, no route knowledge | ~30 min of blind discovery (three rounds; the fast archive did it in 5 min) |
+| live SM64: body-alone castle entry from power-on, sealed evaluation by the coach | **12/16 = 0.75** after 65 min of practice from a fresh body (previous stacks: 0/12, 1/16) |
 
 ## 6. From SM64 to "any 3D game"
 
@@ -240,6 +241,9 @@ evaluation. Report zeros. Watch clips before believing curves.
   of 13; rungs 12–8 at 1.0, rung 6 at 0.81, rung 5 at 0.44 and rising; entropy 4.2–4.6,
   clip fraction 0.17, 255 decisions/s, 1,971 episodes. The body enters the castle from
   pixels starting ~6,000 units away, and the coach kept the practice running unprompted.
+- 05:31 the curriculum reached rung 0 (the boot root) and completed at 0.75; coach 14's first
+  unprompted turn was `evaluate(stage=0)`: **12/16 body-alone castle entries from power-on**,
+  then `play` from the root. Roughly 1.0M decisions and 65 minutes from a fresh body.
 - Observed weakness, now guarded: while the body worked on the stuck rung, an easier rung's
   rate fell from 0.75 to 0.06 (interference; live: 0.81 to 0.12). The curriculum now
   replays easier rungs in proportion to how far they have regressed from their best, with

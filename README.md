@@ -155,11 +155,13 @@ Go-Explore savestate archive). Measured on this box:
   frontier, explore near what it sees, define a practice as a reward program,
   run it, evaluate.
 
-- the castle-entry skill climbing its reverse curriculum from pixels: seven rungs
-  promoted in one 30-minute block (rung 12 -> 5 of 13) at ~255 decisions/s, with
-  the coach running the practice unprompted.
+- **body-alone castle entry from power-on: 12/16 (0.75) in the coach's own sealed
+  evaluation** (2026-09-02 05:33), after 65 minutes of practice from a fresh body on
+  a 13-rung reverse curriculum the coach defined and ran unprompted. The previous
+  stacks scored 0/12 and 1/16 on this bar.
 
-Next bar: body-alone castle entry from the boot root (the running practice),
+Next bar: painting entry into Bob-omb Battlefield (the coach has already defined
+the practice),
 then painting entry, then the first star. Run `python src/agent/run.py status
 --out runs/agent/<run>` to see a run's archive, skills, and the coach's recent
 reasoning. `docs/ARCHITECTURE.md` is the design; `src/autodidact/` and
