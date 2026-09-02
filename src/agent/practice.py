@@ -109,6 +109,7 @@ class Practice:
         self.cur_stage = self.n_stages - 1 if spec.curriculum == "reverse" else 0
         self.stage_hist: dict[int, deque] = {s: deque(maxlen=spec.window) for s in range(self.n_stages)}
         self.stage_episodes: dict[int, int] = {s: 0 for s in range(self.n_stages)}
+        self.best_rate: dict[int, float] = {s: 0.0 for s in range(self.n_stages)}
         self.decisions = 0
         self.episodes = 0
         self.successes = 0
@@ -132,16 +133,38 @@ class Practice:
             return int(self.rng.integers(0, self.n_stages))
         u = self.rng.random()
         cur = self.cur_stage
-        if u < 0.6 or cur == self.n_stages - 1 and u < 0.85:
+        if u < 0.55 or cur == self.n_stages - 1 and u < 0.85:
             return cur
         if u < 0.85 and cur < self.n_stages - 1:
-            return int(self.rng.integers(cur + 1, self.n_stages))
+            # replay an easier rung, favouring rungs whose success has regressed
+            easier = list(range(cur + 1, self.n_stages))
+            w = np.array([0.2 + self._regression(s) for s in easier])
+            return int(self.rng.choice(easier, p=w / w.sum()))
         return max(0, cur - 1)
 
+    def _rate(self, s: int) -> float | None:
+        h = self.stage_hist[s]
+        return float(np.mean(h)) if len(h) else None
+
+    def _regression(self, s: int) -> float:
+        r = self._rate(s)
+        return 0.0 if r is None else max(0.0, self.best_rate[s] - r)
+
+    def regressions(self, threshold: float = 0.3) -> dict[int, tuple[float, float]]:
+        """Rungs whose windowed success fell by more than ``threshold`` from their best."""
+        out = {}
+        for s in range(self.n_stages):
+            r = self._rate(s)
+            if r is not None and self.best_rate[s] - r > threshold:
+                out[s] = (round(self.best_rate[s], 2), round(r, 2))
+        return out
+
     def _maybe_promote(self) -> None:
+        hist = self.stage_hist[self.cur_stage]
+        if len(hist) >= self.spec.window:
+            self.best_rate[self.cur_stage] = max(self.best_rate[self.cur_stage], float(np.mean(hist)))
         if self.spec.curriculum != "reverse":
             return
-        hist = self.stage_hist[self.cur_stage]
         if len(hist) >= self.spec.window and np.mean(hist) >= self.spec.promote_at:
             if self.cur_stage == 0:
                 self.complete = True
@@ -179,6 +202,8 @@ class Practice:
         self.successes += int(success)
         self.stage_hist[e.stage].append(1.0 if success else 0.0)
         self.stage_episodes[e.stage] += 1
+        if e.stage != self.cur_stage and len(self.stage_hist[e.stage]) >= self.spec.window:
+            self.best_rate[e.stage] = max(self.best_rate[e.stage], float(np.mean(self.stage_hist[e.stage])))
         self._ep_f.write(json.dumps({"t": time.time(), "stage": e.stage, "success": success, "steps": e.step,
                                      "ret": round(e.ret, 3), "reason": reason, "decisions": self.decisions}) + "\n")
         self._save_clip(i, "success" if success else reason)
@@ -365,6 +390,7 @@ class Practice:
             "successes": successes, "success_rate": round(successes / max(1, episodes), 3),
             "cur_stage": self.cur_stage, "n_stages": self.n_stages, "stage_rates": self._stage_rates(),
             "stage_episodes": self.stage_episodes, "complete": self.complete, "updates": self.ppo.updates,
+            "best_rates": {s: round(v, 2) for s, v in self.best_rate.items()}, "regressions": self.regressions(),
             "clips": self.clips[-8:], "curve_tail": self.curve[-6:],
         }
 

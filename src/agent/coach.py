@@ -345,7 +345,11 @@ class Coach:
                  f"{rep['episodes']} episodes, overall success {rep['success_rate']}, "
                  f"current stage {rep['cur_stage']} of 0..{rep['n_stages'] - 1} (0 = full skill), complete={rep['complete']}",
                  f"stage success rates (last {pr.spec.window} episodes per rung): {rep['stage_rates']}",
+                 f"best rate ever per rung: {rep.get('best_rates')}",
                  f"episodes per stage: {rep['stage_episodes']}"]
+        if rep.get("regressions"):
+            lines.append(f"REGRESSIONS (rung: best -> now): {rep['regressions']} - easier rungs are being forgotten while "
+                         f"the hard one trains; the curriculum is already replaying them more.")
         for p in rep["curve_tail"]:
             lines.append(f"  t={p['t']}s dec={p['decisions']} ent={p['ent']} kl={p['kl']} stage={p['cur_stage']} rates={p['stage_rates']}")
         images = [Path(p) for p in rep["clips"][-3:] if Path(p).exists()]
