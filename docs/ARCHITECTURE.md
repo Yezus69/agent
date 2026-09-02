@@ -231,6 +231,11 @@ evaluation. Report zeros. Watch clips before believing curves.
 - Live SM64, castle entry: with rungs spaced by cell count the curriculum sat at 0.0 on a
   hilltop rung for 2,000 episodes; with rungs spaced by path distance it promoted twice in
   the first 12 minutes (rung 12 → 10 of 13, 251 decisions/s), the first live climb.
+- Live SM64, castle entry, fresh body with the entropy floor/controller and the tuned step
+  size (2026-09-02 04:27–04:57): **seven promotions in one 30-minute block**, rung 12 → 5
+  of 13; rungs 12–8 at 1.0, rung 6 at 0.81, rung 5 at 0.44 and rising; entropy 4.2–4.6,
+  clip fraction 0.17, 255 decisions/s, 1,971 episodes. The body enters the castle from
+  pixels starting ~6,000 units away, and the coach kept the practice running unprompted.
 - Observed weakness, now guarded: while the body worked on the stuck rung, an easier rung's
   rate fell from 0.75 to 0.06 (interference; live: 0.81 to 0.12). The curriculum now
   replays easier rungs in proportion to how far they have regressed from their best, with

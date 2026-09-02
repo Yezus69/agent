@@ -155,8 +155,9 @@ Go-Explore savestate archive). Measured on this box:
   frontier, explore near what it sees, define a practice as a reward program,
   run it, evaluate.
 
-- the first live curriculum climb: castle entry practised from savestate rungs
-  spaced by path distance, promoted two rungs in 12 minutes at ~250 decisions/s.
+- the castle-entry skill climbing its reverse curriculum from pixels: seven rungs
+  promoted in one 30-minute block (rung 12 -> 5 of 13) at ~255 decisions/s, with
+  the coach running the practice unprompted.
 
 Next bar: body-alone castle entry from the boot root (the running practice),
 then painting entry, then the first star. Run `python src/agent/run.py status
