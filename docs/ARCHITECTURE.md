@@ -199,8 +199,11 @@ problem.
 action distribution can be unable to reproduce one from a rung (the boss grab: 2,000
 episodes from 300-800 units without a single grab, the runner's habits leading it off the
 summit). When a rung has 200 episodes and no success, the behaviour policy's uniform
-mixture rises from 1% to 10% until the first success there; the mixture is recorded per
-rollout so PPO's importance ratio stays exact.
+mixture rises from 1% to 10%, then 25%, then 60% while the rung yields nothing, until it has
+three successes; the mixture is recorded per rollout so PPO's importance ratio stays exact.
+Per-step uniform noise jitters in place, so at the top level half the episodes are driven by
+discovery's coherent babble from the start instead (off-policy, masked out of PPO); their
+successes, like every practice success, are kept as routes and imitated.
 
 **Start diversity at the objective.** The easiest rung is a *set* of the goal's own chain
 cells within 700 units of the goal, sampled per episode. A single start near an objective
