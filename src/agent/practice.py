@@ -367,6 +367,17 @@ class Practice:
         self.babble_episodes = 0
         self.babble_successes = 0
         self._demo_cache: dict = {}    # rung cell id -> (route, target cell) or (None, None)
+        self._counts_path = self.out / "rung_counts.json"  # episodes/successes per rung, so a relaunch does not restart the boost
+        try:
+            if self._counts_path.exists():
+                saved = json.loads(self._counts_path.read_text())
+                if saved.get("ladder") == json.dumps(spec.ladder):
+                    for k, n in saved.get("episodes", {}).items():
+                        self.stage_episodes[int(k)] = int(n)
+                    for k, n in saved.get("successes", {}).items():
+                        self.stage_successes[int(k)] = int(n)
+        except Exception:  # noqa: BLE001
+            pass
         self._routes_path = self.out / "routes.json"      # successes recorded by practice itself, per start cell
         try:
             if self._routes_path.exists():
@@ -985,6 +996,12 @@ class Practice:
                 self.archive.save()
 
     def save_checkpoint(self) -> None:
+        try:
+            self._counts_path.write_text(json.dumps({"ladder": json.dumps(self.spec.ladder),
+                                                     "episodes": {str(k): int(n) for k, n in self.stage_episodes.items()},
+                                                     "successes": {str(k): int(n) for k, n in self.stage_successes.items()}}))
+        except Exception:  # noqa: BLE001
+            pass
         with self._weights_lock:
             state = {k: v.detach().cpu().clone() for k, v in self.body.state_dict().items()}
         torch.save({"body": state, "spec": asdict(self.spec), "cur_stage": self.cur_stage, "encoder": self.body.encoder,

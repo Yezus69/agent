@@ -469,3 +469,34 @@ def test_babble_episodes_at_max_boost_record_routes(tmp_path):
     pr.run(max_seconds=40.0, max_episodes=80)
     pr.close()
     assert pr.successes >= 1 and pr._demo_cache.get(root.id, (None,))[0], "a success should have been kept as a route"
+
+
+def test_rung_counts_persist_across_relaunch_for_the_same_ladder(tmp_path):
+    """Episodes and successes per rung survive a relaunch (same ladder), so the boost does not
+    restart from zero; a changed ladder starts fresh."""
+    import torch
+    from agent.archive import Archive
+    from agent.body import Body
+    from agent.mock_env import MockFleet
+    from agent.practice import Practice, PracticeSpec
+    from agent.programs import TEMPLATE_PROGRESS
+
+    fleet = MockFleet(2, seed=0)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    goal = arch.add(fleet.save(0), dict(fleet.boot_measure, x=900.0), parent=root.id, steps_from_parent=30)
+    spec = PracticeSpec(name="c", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=goal.id, horizon=20,
+                        ppo={"rollout_len": 8, "minibatches": 1, "epochs": 1})
+    pr = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    pr.stage_episodes[pr.cur_stage] = 777
+    pr.stage_successes[pr.cur_stage] = 2
+    pr.save_checkpoint()
+    pr.close()
+    pr2 = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    assert pr2.stage_episodes[pr2.cur_stage] == 777 and pr2.stage_successes[pr2.cur_stage] == 2
+    pr2.close()
+    spec2 = PracticeSpec(name="c", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id, goal.id], goal_cell=goal.id, horizon=20,
+                         ppo={"rollout_len": 8, "minibatches": 1, "epochs": 1})
+    pr3 = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec2, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    assert pr3.stage_episodes.get(pr3.cur_stage, 0) == 0
+    pr3.close()
