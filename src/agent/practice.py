@@ -272,6 +272,7 @@ class _Env:
     demo_episode: bool = False
     start_cell: int | None = None
     taken: list = field(default_factory=list)   # actions executed this episode (a success becomes a route)
+    babble: bool = False            # this episode is driven by coherent babble (off-policy; a success becomes a route)
 
 
 
@@ -361,6 +362,10 @@ class Practice:
         self.stage_episodes: dict[int, int] = {s: 0 for s in range(self.n_stages)}
         self.stage_successes: dict = collections.defaultdict(int)
         self.boosted = False           # exploration boost: raised uniform mixture while the current rung yields nothing
+        from agent.explore import Babble
+        self.babbler = Babble(N, self.rng, self.space)   # coherent random walks, the way discovery moves
+        self.babble_episodes = 0
+        self.babble_successes = 0
         self._demo_cache: dict = {}    # rung cell id -> (route, target cell) or (None, None)
         self._routes_path = self.out / "routes.json"      # successes recorded by practice itself, per start cell
         try:
@@ -550,6 +555,11 @@ class Practice:
             self.fleet.load(i, self.archive.blob(cell))
             e.start_cell = int(cell.id)
             self._maybe_arm_demo(e, cell)
+            e.babble = False
+            if e.demo is None and self.actor.unimix >= self.BOOST_UNIMIX_MAX and self.rng.random() < 0.5:
+                e.babble = True                # the policy cannot find it: babble from here, keep what works
+                self.babbler.reset(i)
+                self.babble_episodes += 1
         frame, m = self.fleet.current(i)
         e.step = 0
         e.ret = 0.0
@@ -684,6 +694,9 @@ class Practice:
                     self._routes_path.write_text(json.dumps({str(k): r for k, (r, _) in self._demo_cache.items() if r}))
                 except Exception:  # noqa: BLE001
                     pass
+        if e.babble:
+            self.babble_successes += int(success)
+            e.babble = False
         if e.demo_episode:
             self.demo_successes += int(success)
             e.demo_episode = False
@@ -782,6 +795,14 @@ class Practice:
                         valid[i] = 0.0
                         e.approach_steps += 1
                         overridden = True
+            babble_acts = self.babbler.draw() if any(e.babble for e in self.envs) else None
+            for i, e in enumerate(self.envs):
+                if e.babble and e.demo is None:
+                    if valid is None:
+                        valid = np.ones(N, dtype=np.float32)
+                    acts_np[i] = np.asarray(babble_acts[i], dtype=np.int64)
+                    valid[i] = 0.0
+                    overridden = True
             for i, e in enumerate(self.envs):
                 if e.demo is not None:
                     if valid is None:
@@ -941,6 +962,7 @@ class Practice:
             "clips": self.clips[-8:], "curve_tail": self.curve[-6:],
             "demo_episodes": self.demo_episodes, "demo_successes": self.demo_successes,
             "demo_routes": sum(1 for r, _ in self._demo_cache.values() if r),
+            "babble_episodes": self.babble_episodes, "babble_successes": self.babble_successes,
         }
 
     def persist_entry_points(self) -> None:

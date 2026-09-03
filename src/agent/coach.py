@@ -649,7 +649,8 @@ class Coach:
                  f"best rate ever per rung: {rep.get('best_rates')}",
                  f"episodes per stage: {rep['stage_episodes']}",
                  f"self-demonstrations: {rep.get('demo_routes', 0)} rung cells with a recorded route to the goal, "
-                 f"{rep.get('demo_episodes', 0)} replayed episodes ({rep.get('demo_successes', 0)} succeeded)"]
+                 f"{rep.get('demo_episodes', 0)} replayed episodes ({rep.get('demo_successes', 0)} succeeded); "
+                 f"babble episodes {rep.get('babble_episodes', 0)} ({rep.get('babble_successes', 0)} succeeded)"]
         if stall:
             lines.append(stall)
         if rep.get("regressions"):
@@ -1071,7 +1072,13 @@ class Coach:
                 cur_id = ladder[k] if 0 <= k < len(ladder) else None
                 nxt_id = ladder[k + 1] if 0 <= k + 1 < len(ladder) else s["goal_cell"]
                 members = cur_id if isinstance(cur_id, list) else [cur_id]
-                rep_id = members[0] if members else None
+                # judge and record from the member nearest the objective (the latest pass of the chain)
+                try:
+                    gcell = self.archive.by_id[s["goal_cell"]]
+                    rep_id = min((mm for mm in members if isinstance(mm, int) and mm in self.archive.by_id),
+                                 key=lambda mm: self.schema.dist(self.archive.by_id[mm].measure, gcell.measure))
+                except Exception:  # noqa: BLE001
+                    rep_id = members[0] if members else None
                 nxt_rep = nxt_id[0] if isinstance(nxt_id, list) and nxt_id else nxt_id
                 if isinstance(rep_id, int) and isinstance(nxt_rep, int) and rep_id in self.archive.by_id and nxt_rep in self.archive.by_id:
                     a, b = self.archive.by_id[rep_id], self.archive.by_id[nxt_rep]

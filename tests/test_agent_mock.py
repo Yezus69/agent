@@ -441,3 +441,31 @@ def test_practice_successes_become_routes_and_are_replayed(tmp_path):
     pr2 = Practice(fleet, arch, Body(fleet.spec.actions, frame_stack=2), spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
     assert pr2._demo_cache.get(root.id, (None,))[0]
     pr2.close()
+
+
+def test_babble_episodes_at_max_boost_record_routes(tmp_path):
+    """At the maximum boost half the episodes are coherent babble from the start; a
+    babble success is recorded as a route like any other."""
+    import torch
+    from agent.archive import Archive
+    from agent.body import Body
+    from agent.mock_env import MockFleet
+    from agent.practice import Practice, PracticeSpec
+    from agent.programs import TEMPLATE_PROGRESS
+
+    fleet = MockFleet(4, seed=5)
+    arch = Archive(tmp_path / "a", schema=fleet.spec.measure)
+    root = arch.add(fleet.save(0), fleet.boot_measure, parent=None, steps_from_parent=0)
+    goal = arch.add(fleet.save(0), dict(fleet.boot_measure, x=300.0), parent=root.id, steps_from_parent=8)
+    body = Body(fleet.spec.actions, frame_stack=2)
+    spec = PracticeSpec(name="bab", skill_id=1, program=TEMPLATE_PROGRESS, ladder=[root.id], goal_cell=goal.id, horizon=40,
+                        window=8, curriculum="fixed", demo_prob=0.0, ppo={"rollout_len": 16, "minibatches": 1, "epochs": 1})
+    pr = Practice(fleet, arch, body, spec, tmp_path / "p", torch.device("cpu"), log=lambda s: None)
+    pr.actor.unimix = pr.BOOST_UNIMIX_MAX          # as if the rung had yielded nothing for a long time
+    pr.body.unimix = pr.BOOST_UNIMIX_MAX
+    pr.stage_episodes[pr.cur_stage] = 2000
+    rep = pr.run(max_seconds=30.0, max_episodes=12)        # before successes switch the boost back off
+    assert rep["babble_episodes"] >= 3, rep
+    pr.run(max_seconds=40.0, max_episodes=80)
+    pr.close()
+    assert pr.successes >= 1 and pr._demo_cache.get(root.id, (None,))[0], "a success should have been kept as a route"
