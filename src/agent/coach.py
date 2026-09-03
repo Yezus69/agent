@@ -876,7 +876,7 @@ class Coach:
         self.finished = True
         return f"session finished: {reason}", []
 
-    LADDER_RULE = 5           # 1 distance-spaced; 2 archive-filled; 3 dense final; 4 chain over fill; 5 easiest rung = set of chain cells near the goal.
+    LADDER_RULE = 6           # ...; 5 easiest rung = set near the goal; 6 only the last chain passes (phase) + routed starts.
     STALL_MINUTES = 30.0
 
     def _check_stall(self, name: str) -> str:

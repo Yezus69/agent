@@ -72,7 +72,7 @@ def ladder_from_chain(chain_ids: list[int], rungs: int) -> list[int]:
 
 def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.0,
                       max_gap_steps: int = 80, max_rungs: int = 32, schema=None, archive=None,
-                      final_radius: float = 700.0) -> list:
+                      final_radius: float = 700.0, final_recent: int = 3) -> list:
     """Rungs from root->goal spaced so that consecutive rungs are never more
     than ``max_gap_units`` apart along the chain, nor more than
     ``max_gap_steps`` babble decisions apart, and a rung sits at every
@@ -131,8 +131,11 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
         # around the objective (in front of a boss, behind it, mid-turn), so that whatever made the babble succeed
         # is among the starts. The practice samples one per episode.
         goal = cells[-1]
-        near = [c.id for c in cells[:-1] if schema.has_place(c.measure)
-                and schema.dist(c.measure, goal.measure) <= final_radius and not _past_objective(c, goal, schema)]
+        # chain cells near the goal, but only the LAST few in chain order: earlier passes through the same place can
+        # be in another phase of the game (before a dialog that the chain later triggered); recency is the proxy
+        near_all = [c.id for c in cells[:-1] if schema.has_place(c.measure)
+                    and schema.dist(c.measure, goal.measure) <= final_radius and not _past_objective(c, goal, schema)]
+        near = near_all[-final_recent:] if len(near_all) > final_recent else near_all
         if archive is not None:
             # any archived start near the goal that has a recorded route to a state satisfying the goal is a
             # start worth practising from: its route is a self-demonstration
@@ -146,11 +149,9 @@ def ladder_from_cells(cells, min_rungs: int = 8, *, max_gap_units: float = 1200.
                         near.append(c.id)
                 except Exception:  # noqa: BLE001
                     continue
-        last = rungs[-1] if isinstance(rungs[-1], int) else None
         if len(near) >= 2:
-            if last in near:
-                rungs = rungs[:-1]
-            rungs = [r for r in rungs if r not in near] + [sorted(set(near))]
+            drop = set(near) | set(near_all)          # earlier same-place chain cells are not separate rungs either
+            rungs = [r for r in rungs if r not in drop] + [sorted(set(near))]
     return rungs
 
 
@@ -468,6 +469,7 @@ class Practice:
     BOOST_UNIMIX = 0.10
     BOOST_UNTIL = 3            # successes at the rung before the mixture drops back (one is too few to learn from)
     BOOST_UNIMIX_HIGH = 0.25   # after 4x BOOST_AFTER episodes still without successes
+    BOOST_UNIMIX_MAX = 0.60    # after 8x: nearly babble, with every success kept as a route
 
     def _exploration_boost(self) -> float:
         """Go-Explore found the goal by babble; when the trained policy's own
@@ -478,7 +480,13 @@ class Practice:
         eps, succ = self.stage_episodes.get(cur, 0), self.stage_successes.get(cur, 0)
         want = 0.01
         if eps >= self.BOOST_AFTER and succ < self.BOOST_UNTIL:
-            want = self.BOOST_UNIMIX if eps < 4 * self.BOOST_AFTER else self.BOOST_UNIMIX_HIGH   # escalate when even that yields nothing
+            # escalate toward babble while nothing works: babble is what found the objective in the first place,
+            # and the first success is kept as a route and imitated
+            want = self.BOOST_UNIMIX
+            if eps >= 4 * self.BOOST_AFTER:
+                want = self.BOOST_UNIMIX_HIGH
+            if eps >= 8 * self.BOOST_AFTER:
+                want = self.BOOST_UNIMIX_MAX
         if want != self.actor.unimix:
             self.actor.unimix = want
             self.body.unimix = want

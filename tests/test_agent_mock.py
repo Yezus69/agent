@@ -296,6 +296,8 @@ def test_exploration_boost_raises_uniform_mixture_until_first_success(tmp_path):
     pr.stage_successes[pr.cur_stage] = 0
     pr.stage_episodes[pr.cur_stage] = 900
     assert pr._exploration_boost() == 0.25                    # escalates when 4x the threshold yields nothing
+    pr.stage_episodes[pr.cur_stage] = 1700
+    assert pr._exploration_boost() == 0.60                    # and toward babble after 8x
     pr.stage_successes[pr.cur_stage] = 3
     assert pr._exploration_boost() == 0.01 and pr.actor.unimix == 0.01
     pr.close()
