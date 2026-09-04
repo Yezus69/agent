@@ -216,14 +216,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     if tr.exists():
         lines = tr.read_text(encoding="utf-8").splitlines()
         print(f"COACH: {len(lines)} turns; last {min(args.turns, len(lines))}:")
-        for l in lines[-args.turns:]:
-            e = json.loads(l)
+        for line in lines[-args.turns:]:
+            e = json.loads(line)
             reasoning = e["reply"].split("```")[0].strip().replace("\n", " ")[:300]
             print(f"  [{e['turn']}] {e['call'].get('tool')} {json.dumps(e['call'].get('args', {}))[:120]}")
             print(f"       why: {reasoning}")
             print(f"       -> {e['result'].splitlines()[0][:160] if e['result'] else ''}")
     for pj in sorted((out / "practice").glob("*/practice.jsonl")) if (out / "practice").exists() else []:
-        rows = [json.loads(l) for l in pj.read_text().splitlines()[-1:]]
+        rows = [json.loads(line) for line in pj.read_text().splitlines()[-1:]]
         if rows:
             r = rows[0]
             print(f"PRACTICE {pj.parent.name}: {r['decisions']} dec, {r['episodes']} eps, stage {r['cur_stage']}, rates {r['stage_rates']}, ent {r['ent']}")

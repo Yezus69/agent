@@ -117,7 +117,7 @@ class Explorer:
         measures = [fleet.current(i)[1] for i in range(n)]
         prev = frames.copy()
         arrived = [False] * n
-        neutral = schema_neutral = fleet.spec.actions.neutral()
+        neutral = fleet.spec.actions.neutral()
         for _ in range(max_steps):
             if all(arrived):
                 break
@@ -275,7 +275,7 @@ class Explorer:
         rep = {
             "elapsed_s": round(elapsed, 1), "decisions": decisions, "decisions_per_s": round(decisions / max(1e-6, elapsed)),
             "batches": batches, "cells_total": len(arch.by_id), "cells_new": len(arch.by_id) - cells_before,
-            "levels_new": [schema.scene_name(l) for l in sorted(set(arch.levels_seen) - levels_before)],
+            "levels_new": [schema.scene_name(level) for level in sorted(set(arch.levels_seen) - levels_before)],
             "new_level_events": new_level_events, "summary": arch.summary(),
         }
         self._log_f.write(json.dumps(rep) + "\n")

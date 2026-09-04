@@ -1,8 +1,8 @@
 # AGENT — architecture v4: a coach, a body, and a gym
 
 **Status: v4 replaces the AUTODIDACT v3 specification (2026-09-01).** The v3 text is in
-this file's git history. Code under `src/autodidact/` is retired: nothing new may import
-it. The live implementation is `src/agent/`.
+this file's git history, and its retired implementations are summarized in
+`docs/RETROSPECTIVE.md`. The live implementation is `src/agent/`.
 
 ## 0. Why the previous two stacks failed (from their own evidence)
 
@@ -64,7 +64,7 @@ is a true agent: it improves itself without a paid session in the loop.
 ## 3. Components (`src/agent/`)
 
 ### 3.1 Gym — `sm64_env.py`, `archive.py`, `mock_env.py`
-- `Sm64Fleet(n)`: N hidden native instances. Boots from power-on via the certified boot
+- `Sm64Fleet(n)`: N hidden native instances. Boots from power-on via the declarative boot
   record in ~3 s. Two stepping modes because frame readback, not game logic, is the
   bottleneck on this box:
   - **blind** (`step_blind`): STEP with rendering muted, telemetry only — **~3000
@@ -302,9 +302,9 @@ The body is built from `spec.actions`; babble, the archive's cell key and densit
 grid, ladders (`ladder_from_cells` spaces by distance when there are coordinates and
 by babble time when there are none), the reference reward program (`pos`, `dist`,
 `SCENE`, `code_progress`), the coach's MEASURE documentation and its advice all read
-the schema. `tests/test_agent_pixels.py` runs the entire loop on the mock with **its own
-two-head pad and no coordinates at all**: cells keyed by a visual place code, the
-second scene discovered, its entry learned by practice.
+the schema. The mock validation ran the entire loop with **its own two-head pad and no
+coordinates at all**: cells keyed by a visual place code, the second scene discovered,
+its entry learned by practice. That validation remains available in git history.
 
 **Place without coordinates** (`place.py`): DINOv2-small (frozen, on disk) patch
 tokens average-pooled onto a 3×4 grid and concatenated (the global CLS token is
@@ -329,9 +329,9 @@ function runs at frame rate. Sandboxed: an allowlisted importer only.
 **TV mode** (`tv.py`, `--tv`): the setting to design for is a person on a couch: a
 screen and a controller, nothing else. `TVFleet` wraps any fleet and discards every
 measurement the platform happens to expose; what remains is the frame, a place code
-from the frame, and the detectors the coach writes. The mock discovers and learns
-its second room this way with its coordinates and scene id hidden
-(`tests/test_agent_tv.py`). SM64 telemetry, where the run keeps it, is an
+from the frame, and the detectors the coach writes. The mock validation discovered and
+learned its second room this way with its coordinates and scene id hidden. SM64
+telemetry, where the run keeps it, is an
 accelerator for the coach, never something the loop requires.
 
 **Restore tiers.** Go-Explore needs "go back there", and platforms differ:
@@ -345,7 +345,7 @@ accelerator for the coach, never something the loop requires.
   are reused: in the mock's couch test the replays cost 1.5× the decisions the
   practice itself made. Stochastic games land nearby rather than exactly; practice
   trains the body to cope. The couch setup (TV mode over replay restore) runs the
-  whole loop on the mock (`tests/test_agent_restore.py`).
+  whole loop in the historical mock validation.
 - **C2** no restore at all (`approach.py`): each practice episode starts from the
   game's own restart (`fleet.restart`) and an *approach* plays the already-learned
   skill chain (each with its own body) until the leg being practised begins; those
@@ -376,12 +376,11 @@ python src/agent/run.py bench --envs 8                               # throughpu
 python src/agent/run.py explore --out runs/agent/<run> --minutes 10  # discovery
 python src/agent/run.py practice --out runs/agent/<run> --goal-cell <id> --minutes 60
 python src/agent/run.py coach --out runs/agent/<run> --hours 8       # the agent
-python -m pytest tests/test_agent_mock.py tests/test_agent_coach.py  # ~6 min, mock gym
 ```
 Coach model server (second 4090): see `src/agent/run.py coach --help` for the
 llama-server line; health at `http://127.0.0.1:8090/health`.
 
-**Verification bar** (unchanged in spirit from the README): body-alone, fresh-boot
+**Verification bar:** body-alone, fresh-boot
 evaluation. Report zeros. Watch clips before believing curves.
 
 ## 7.1 Evidence that the coach loop works (2026-09-02, Gemma-4-26B-A4B, unprompted)
@@ -439,7 +438,7 @@ The first such cell is now the objective the advice points practice at.
 
 ## 9. What happened to the v3 code
 
-Kept and reused: `src/sm64rl/` (native transport, telemetry, artifacts) and the certified
-boot record `configs/boot/sm64_menu_v1.yaml`. Retired in place, not deleted:
-`src/autodidact/*` and `scripts/core/*`. Their tests still run but are not the gate; the
-gate is the mock-gym suite above plus live behaviour.
+Kept and reused: `src/sm64rl/` (native transport, telemetry, artifacts) and the boot
+action record `configs/boot/sm64_menu_v1.yaml`. The v3 and earlier implementations were
+removed after their measured results were preserved in `docs/RETROSPECTIVE.md`. The gate
+is fresh-start, body-alone behaviour in mock environments and live games.

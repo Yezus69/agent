@@ -12,7 +12,6 @@ import json
 import re
 import time
 import traceback
-from dataclasses import asdict
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +21,6 @@ from agent.archive import Archive
 from agent.body import Body
 from agent.explore import Explorer
 from agent.llm import LLM, extract_tool_call
-from agent.ppo import PPO, PPOConfig
 from agent.practice import Practice, PracticeSpec, ladder_from_cells, stalled_minutes
 from agent.programs import TEMPLATE_HISTORY, TEMPLATE_PROGRESS, ProgramError, Programs
 
@@ -402,7 +400,7 @@ class Coach:
         bad = [i for i in ids if i not in known]
         if bad:
             return (f"unknown scene id(s) {bad}: the archive has reached only "
-                    + ", ".join(f"{l}={self.schema.scene_name(l)}" for l in known) + ". Use one of those ids.")
+                    + ", ".join(f"{level}={self.schema.scene_name(level)}" for level in known) + ". Use one of those ids.")
         return ""
 
     def t_explore(self, minutes: float = 5.0, focus: dict | None = None, **extra) -> tuple[str, list]:
@@ -951,7 +949,7 @@ class Coach:
         nb = self.notebook.read()
         skills = "\n".join(f"- {n}: status {s.get('status')}, stage {s.get('cur_stage')}, rates {s.get('stage_rates')}"
                            for n, s in self.skills.items()) or "(none yet)"
-        seen = ", ".join(f"{l}={self.schema.scene_name(l)}" for l in sorted(self.archive.levels_seen))
+        seen = ", ".join(f"{level}={self.schema.scene_name(level)}" for level in sorted(self.archive.levels_seen))
         header = (f"Turn {self.turn}. Elapsed {(time.time() - self.t0) / 60:.0f} min. Archive: {self.archive.active} places, "
                   f"scenes reached (id=name; only these ids exist for explore/survey): {seen}.\n\nNOTEBOOK:\n{nb}\n\nSKILLS:\n{skills}\n"
                   f"\nSUGGESTED NEXT (mechanical, from the default policy): {self._advice()}\n")

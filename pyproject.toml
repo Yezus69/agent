@@ -5,50 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sm64rl"
 version = "0.6.0"
-description = "Visual-world learning agent with native SM64 transport and a compact core learner."
-readme = "README.md"
+description = "Self-learning visual game agent with a native SM64 environment."
+readme = "docs/ARCHITECTURE.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "opencv-python-headless>=4.10,<6",
     "Pillow>=12.2",
-    "pydantic==2.13.4",
     "PyYAML>=6,<7",
-    "safetensors>=0.4,<1",
     "torch>=2.6",
     "transformers>=5,<6",
 ]
 
 [project.optional-dependencies]
-dev = [
-    "jsonschema>=4.23,<5",
-    "pytest>=8,<10",
-    "PyYAML>=6,<7",
-    "ruff>=0.5",
-    "tomli>=2,<3; python_version < '3.11'",
-]
+dev = ["ruff>=0.5"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-"autodidact.contracts" = ["schemas/*.json"]
-"autodidact.culture" = [
-    "prompts/capability/*.txt",
-    "prompts/generic/*.txt",
-    "prompts/sm64/*.txt",
-]
+include = ["agent*", "sm64rl*"]
 
 [tool.setuptools.data-files]
-"configs" = ["configs/acceptance.yaml", "configs/models.yaml"]
 "configs/boot" = ["configs/boot/sm64_menu_v1.yaml"]
-"configs/runs" = ["configs/runs/sm64_m1.yaml"]
-
-[tool.pytest.ini_options]
-pythonpath = ["src"]
-# Red-team fixtures are adversarial inputs for ci_guards, not part of the suite;
-# collecting them makes the canonical `python -m pytest tests/` fail by design.
-norecursedirs = ["tests/fixtures"]
-
-[tool.ruff.lint.per-file-ignores]
-"scripts/*.py" = ["E402"]

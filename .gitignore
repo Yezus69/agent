@@ -2,12 +2,9 @@
 __pycache__/
 *.py[cod]
 .venv/
-.venv-vlm26/
 .DS_Store
 
-.pytest_cache/
 .ruff_cache/
-.mypy_cache/
 *.egg-info/
 build/
 
@@ -21,14 +18,8 @@ build/
 # Native source/build dependencies, legal ROMs, generated binaries, and the
 # runtime capability manifest are local. The sm64-port gitlink remains tracked.
 extern/*
-!extern/dreamerv3-torch-reference/
-extern/dreamerv3-torch-reference/*
-!extern/dreamerv3-torch-reference/LICENSE
-!extern/dreamerv3-torch-reference/README.md
-!extern/dreamerv3-torch-reference/rssm_reference.py
 binaries/
 *.z64
 
 # Claude Code local state
 .claude/
-artifacts/

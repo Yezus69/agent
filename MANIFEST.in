@@ -1,3 +1,2 @@
-include configs/acceptance.yaml
-include configs/models.yaml
-recursive-include src/autodidact/contracts/schemas *.json
+include docs/ARCHITECTURE.md
+include configs/boot/sm64_menu_v1.yaml

@@ -82,7 +82,7 @@ class SkillChainApproach:
     def __init__(self, fleet, legs: list[tuple], device, space, restart_grace: int = 0) -> None:
         """legs: [(body, programs, goal_measure_or_None, chain_measures, horizon, skill_id), ...]."""
         self.fleet = fleet
-        self.legs = [_Leg(*l) for l in legs]
+        self.legs = [_Leg(*leg) for leg in legs]
         self.device = device
         self.space = space
         self.env: dict[int, _EnvState] = {}

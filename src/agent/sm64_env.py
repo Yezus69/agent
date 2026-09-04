@@ -2,7 +2,7 @@
 
 Every instance is a hidden pixel build with savestates and TELEMv1
 telemetry. Frames go to the body, telemetry goes to the coach and the
-reward programs. Boot from power-on replays the certified declarative
+reward programs. Boot from power-on replays the declarative
 boot record (menus + intro) - the one scripted sequence allowed - and the
 resulting playable state is the root of every archive.
 
