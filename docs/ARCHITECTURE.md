@@ -1,4 +1,93 @@
-# AGENT — architecture v4: a coach, a body, and a gym
+# AGENT — architecture v5: a TV, a controller, and a mind that learns from its own play
+
+**Status: v5 (2026-09-05) is the live design; the v4 coach path below is kept as the assisted
+baseline.** v5 lives in `src/agent/{life,arbiter,atlas,pilot,replay,events,cortex}.py`; the gym,
+eyes and LLM client are shared with v4. Run it with `run.py live`.
+
+## 0. The objective, restated
+
+An autonomous learner enters an unfamiliar interactive 3D world, discovers what its controls do,
+keeps beliefs and goals, experiments, learns from mistakes, retains useful behaviour and keeps
+making progress without a human repairing rewards or writing routes. The same code must play SM64,
+a PC shooter, an open-world game or a fresh Isaac Lab environment given only a per-game adapter
+(frames in, pad out). No human gameplay data. No privileged state: **the agent sees frames and holds
+a controller**, like a person on a couch. No savestates or state restore inside the agent: a live
+game has none. Two RTX 4090s, 10-20 Hz play, learning fast enough to matter in hours.
+
+What v4 got wrong against that bar: its practical advantages came from information and reset
+mechanisms a commercial game does not provide (coordinates for the archive key, coach-written reward
+programs over telemetry, savestate reverse curricula, one PPO body per skill, a hand-picked
+`holds_boss` counter). A pixel-only low-level policy did not make the rest of the system pixel-only.
+
+## 1. What the agent is (the fly with a cortex)
+
+The male fruit-fly connectome (Berg et al., Cell 2026: 166,700 neurons that navigate a 3D world)
+is the structural inspiration: a fixed sensory periphery, a narrow descending command bottleneck
+onto a nerve cord that holds the motor programs, a central complex that keeps heading and goal
+vectors, a mushroom body that learns valence in one shot, neuromodulators as drives. Structure over
+scale. Each part maps to a small, measurable module:
+
+| Fly | Module | What it does | Learns from |
+|---|---|---|---|
+| optic lobe (fixed) | **Eyes** `place.PlaceEmbedder` | frozen DINOv2-small grid features of every frame (4608-d), shared by everything downstream | nothing (frozen) |
+| central complex | **Atlas** `atlas.py` | a topological map: nodes = bags of views, edges = transitions taken (walk/cut/death/drop) with counts, durations and success; a forward-filtered **belief** localises each instance; Dijkstra plans; frontier scores say where to go next | its own visits and leg results (no gradients) |
+| descending command + nerve cord | **Pilot** `pilot.py` | ONE goal-conditioned policy for the whole game: eye feature, motion, three breadcrumb goal views, previous action, a tiny CNN on two 45x80 thumbnails → GRU → a 4-decision **action chunk** for every pad head, a temporal-distance head and an inverse-dynamics head | hindsight goal-conditioned supervised learning (GCSL) on its own replay, weighted by reachability advantage (WGCSL) and by event valence |
+| mushroom body | **Replay valued store** + node valence | windows that ended in an event with positive valence are kept forever and sampled at a fixed share; the nodes that led there are credited; a valued window's actions can be replayed open-loop from its start node | events |
+| retina/periphery of the game | **Events** `events.py` | from pixels only: scene CUTs, BLACK loading, HUD changes (low temporal variance while the world moves AND edges in the average picture), FREEZEs (dialog/cutscene); reset = a cut that lands on a known start place (death or level exit) | nothing (thresholds) |
+| neuromodulators | **Arbiter** `arbiter.py` | intents per instance: BABBLE (control discovery), FRONTIER (go somewhere new by skill, then babble), OBJECTIVE (go where something good happened), REPLAY_ROUTE, EXPERIMENT (a cortex proposal), REHEARSE; legs of at most 8 hops with budgets; stuck detector | counters |
+| higher centres | **Cortex** `cortex.py` | the local VLM (Gemma-4-26B on the second GPU, ≤ 1 call / 20 s): labels each event key once (name, kind, valence), ranks frontier thumbnails, proposes experiments (a button bias at a node), keeps a notebook; its picks are scored and its weight halves when it under-performs the mechanical frontier | nothing; it is consulted |
+| memory | **Replay** `replay.py` | features-only tiers: a recent ring, a per-node reservoir (no region of the world is ever fully evicted), the permanent valued store; ~20 KB per decision so hours fit in RAM. Retention, not the loss, is the anti-forgetting mechanism | – |
+| the body's life | **Life** `life.py` | the loop, one decision late so the eyes and pilot overlap the emulators; learner and cortex threads; checkpoints; the **sealed Scoreboard** (telemetry read only for the owner's milestones and the probes, never by the agent) | – |
+
+Principles that changed from v4: nothing privileged anywhere in the agent; one policy for the whole
+game (goals, not skill ids); no reward programs and no PPO in v1 (hindsight supervision plus valence
+weighting); places are beliefs over views, not coordinates; deaths and doors are what the screen
+shows; the cortex labels and prefers, it never presses buttons and never produces a reward.
+
+## 2. The loop, at 10 Hz per instance
+
+```
+frame t ─ eyes ─┬─ events (cut/black/HUD/freeze)  ─┐
+                ├─ atlas belief update, minting     ├─ arbiter: intent, leg, waypoints ─ pilot chunk ─► pad (executes t+1→t+2)
+                └─ replay row (feature, thumb, action executed t→t+1, node, flags)
+learner thread: GCSL windows from ring/reservoir/valued (60/20/20) ─► pilot weights, actor refreshed
+cortex thread : label pending event keys → rank frontiers every 60 s → notebook every 10 min
+```
+Every instance lives one continuous life. A cut starts a new replay segment, so hindsight windows
+never span a death (else "jump off the cliff" is the way to reach the spawn). A cut that lands on a
+start place (the boot place, or a place cuts from several places land on) is a reset: danger is
+written along the preceding decisions and a death edge the planner never traverses. A cut into a new
+place is provisionally progress (+0.5) until the cortex labels it; the window that led there is
+pinned and its actions become a route.
+
+## 3. Gates (each a minutes-long probe; no long run until they pass)
+
+| gate | probe | first result (2026-09-05) |
+|---|---|---|
+| mechanism: pilot learns to reach hindsight goals | `tests/test_pilot.py` on the mock (babble → GCSL → arrival vs babble) | pilot 3-5x babble arrival (0.13-0.16 vs 0.03); the featureless mock aliases most goals |
+| end to end on the mock | `tests/test_life_mock.py` (4 instances, 4000 steps, pixels only) | maps 200+ places, door crossed, cut event credited, deaths caught, learner and legs active |
+| live throughput | `run.py live` status line timers | 148 → 111 dec/s over 6 min with 8 instances (decays with atlas size and the learner) — below the 200 target |
+| live events | scoreboard deaths/levels vs detected | false cuts 0/min after the camera-babble fix; deaths caught by the start-landing rule; HUD keys still ~40/min (under review) |
+| live atlas | `scripts/probe_localisation.py` (within 600 units of the node centroid, purity) | pending |
+| live castle entry (TV mode) | scoreboard `castle_inside` | **entered at minute 4 of the second smoke (instance 2, step 3485)**, credited as a novel-scene event |
+| pilot hop rate live | legs arrived / started in the status line | 0/206 in the first 6 min (young pilot; legs were 10-20 hops, now chained at 8) |
+
+## 4. Running v5
+
+```bash
+"C:/Program Files/Python310/python.exe" -u src/agent/run.py live --out runs/agent/<run> --envs 8 --minutes 15 --discovery-steps 1500 [--cortex]
+"C:/Program Files/Python310/python.exe" scripts/probe_localisation.py runs/agent/<run>     # sealed atlas probe
+"C:/Program Files/Python310/python.exe" scripts/atlas_sheet.py runs/agent/<run>            # thumbnails of the map
+"C:/Program Files/Python310/python.exe" scripts/cortex_check.py runs/agent/<run>           # the VLM on the run's own clips
+```
+`--cortex` needs the llama-server line from `run.py coach --help` on the second GPU. `touch <run>/STOP`
+ends a life cleanly (checkpoint written). Every run leaves `life.jsonl` (status every 30 s),
+`score.jsonl` and `score_rows.npy` (sealed), `clips/` (event and death filmstrips), `atlas/`,
+`pilot.pt`, `hud_mask.png`.
+
+---
+
+# (v4, kept as the assisted baseline) architecture v4: a coach, a body, and a gym
 
 **Status: v4 replaces the AUTODIDACT v3 specification (2026-09-01).** The v3 text is in
 this file's git history, and its retired implementations are summarized in

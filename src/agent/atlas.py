@@ -379,22 +379,15 @@ class Atlas:
         return node, changed, minted
 
     def _reset_after_cut(self, tr: "Atlas.Tracker") -> None:
-        """The belief after a cut is where cuts from the last node led before;
-        failing that, anywhere a cut has ever led; failing that, nothing."""
+        """The belief after a cut is where cuts from the last node led before; failing that, nothing
+        (the picture decides). A global "anywhere a cut has ever led" prior put a death's respawn
+        onto the castle lobby node, because the lobby was where the door cut had led (live, 2026-09-05)."""
         u = tr.last
         tr.cut_pending = True
         tr.cut_from = u
         tr.cut_t = tr.t
         tr.pre_cut_hist = list(tr.hist)
         targets = {v: float(e.count) for v, e in self.edges.get(u, {}).items() if e.kind == "cut"} if u >= 0 else {}
-        if not targets:
-            for d in self.edges.values():
-                for v, e in d.items():
-                    if e.kind == "cut":
-                        targets[v] = targets.get(v, 0.0) + 1.0
-            if len(targets) > self.MAX_CAND:
-                keep = sorted(targets, key=lambda v: -self.last_seen[v])[:self.MAX_CAND]
-                targets = {v: targets[v] for v in keep}
         if targets:
             tr.b_nodes = np.array(list(targets), dtype=np.int64)
             p = np.array(list(targets.values()), dtype=np.float64)
@@ -661,7 +654,7 @@ class Atlas:
         if src is not None and src >= 0:
             reach = self.reachable_from(src)
             cost = np.array([reach.get(j, np.inf) for j in range(n)])
-            score = score / (1.0 + cost / 200.0)
+            score = score / (1.0 + cost / 60.0)      # nearer frontiers first: a trip is paid in decisions
             score[np.isinf(cost)] = 0.0
         if weights:
             for j, w in weights.items():

@@ -48,7 +48,7 @@ class LifeConfig:
     event_span: int = 60                     # decisions credited before an event
     cortex_frontier_every_s: float = 60.0
     cortex_notebook_every_s: float = 600.0
-    atlas_threshold: float = 0.92            # place size for DINO grid features on SM64 (~0.89 at 1,200 units)
+    atlas_threshold: float = 0.94            # place size for DINO grid features on SM64 (0.92 gave a 700-unit median radius)
     atlas_new_margin: float = 0.02           # how far below the threshold the "elsewhere" hypothesis emits
     atlas_temp: float = 0.03                 # emission temperature: sharper than the belief prior
     lag: int = 1                             # act one decision late so the eyes and pilot overlap the emulators
@@ -169,6 +169,11 @@ class Life:
         self.step = 0
         self.t0 = time.time()
         self.stats = {"events": 0, "deaths": 0, "positive": 0, "cuts": 0, "hud": 0}
+        self.timers: dict[str, float] = {}       # EMA seconds per loop stage (where the step time goes)
+        self.film: list | None = None            # instance 0's current leg, filmed for the owner
+        self.film_meta: dict = {}
+        self.films = 0
+        self.objective_keys: dict[int, str] = {}  # objective node -> the event key that created it
         self.milestones: list[dict] = []
         self._last_status = self.t0
         self._last_ckpt = self.t0
@@ -215,11 +220,13 @@ class Life:
         hist = [n for n, _ in getattr(self.trackers[i], "hist", [])]
         self.atlas.credit(hist[-20:] + ([node] if node >= 0 else []), valence)
         self.arbiter.note_event(i, node, valence, key, slot, actions, start_node)
+        if node >= 0:
+            self.objective_keys[node] = key
         self._clip(f"event_{key.replace(':', '_').replace('>', '-')}_{self.step}", frames_before + [frame_after])
 
     def _clip(self, name: str, frames: list) -> None:
         try:
-            strip = np.concatenate([np.asarray(f) for f in frames[-8:]], axis=1)
+            strip = np.concatenate([np.asarray(f) for f in frames[-16:]], axis=1)
             cv2.imwrite(str(self.out / "clips" / f"{name}.png"), cv2.cvtColor(strip, cv2.COLOR_RGB2BGR))
         except Exception:  # noqa: BLE001
             pass
@@ -244,7 +251,8 @@ class Life:
                     if len(land) >= 2 and not self.atlas.is_start(node):
                         self.atlas.start_flag(node)
                         self.log(f"life: node {node} is a START (cuts land here from {sorted(land)[:6]})")
-                if self.atlas.is_start(node):
+                known = 0 <= node < self.atlas.n and self.atlas.visits[node] >= 30
+                if self.atlas.is_start(node) or (known and src >= 0 and src != node):
                     self.stats["deaths"] += 1
                     self.atlas.mark_death(self.trackers[i])
                     self.arbiter.note_death(i, node)
@@ -276,6 +284,8 @@ class Life:
                                         "node": node, "inst": i})
         if valence >= 0.5:
             self._positive_event(i, node, key, valence, rf, frames[i], previous)
+        elif self.event_counts[key] <= 2:
+            self._clip(f"event_{key.replace(':', '_').replace('>', '-')}_{self.step}", rf[-3:] + [frames[i]])
         if self.event_counts[key] <= 3:
             self.log(f"life: event {key} (x{self.event_counts[key]}) instance {i} node {node} valence {valence:+.2f}")
 
@@ -291,6 +301,12 @@ class Life:
                                          f"node {job['node']}; events so far: {sorted(self.event_counts.items())[:12]}")
                     if lab is not None:
                         self.labels[job["key"]] = lab
+                        if float(lab.get("valence", 0.0)) < 0.5:
+                            for n_, k_ in list(self.objective_keys.items()):
+                                if k_ == job["key"] and n_ in self.arbiter.objectives:
+                                    self.arbiter.objectives.remove(n_)
+                                    self.objective_keys.pop(n_, None)
+                                    self.log(f"cortex: objective at node {n_} retracted ({job['key']} is not progress)")
                         self.log(f"cortex: {job['key']} -> {lab.get('name')} ({lab.get('kind')}, valence {lab.get('valence')})")
                         did = True
                 now = time.time()
@@ -329,16 +345,72 @@ class Life:
                 "atlas": self.atlas.summary(), "replay": self.replay.summary(), "arbiter": self.arbiter.summary(),
                 "learner": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self.learner.last.items()},
                 "events": dict(self.stats), "event_keys": len(self.event_counts), "labels": len(self.labels),
+                "timers_ms": {k: round(v * 1000, 1) for k, v in self.timers.items()},
                 "scoreboard": self.scoreboard.summary()}
 
     def checkpoint(self) -> None:
         self.atlas.save()
         torch.save(self.learner.state(), self.out / "pilot.pt")
+        try:
+            ev = self.events
+            if ev.seen >= ev.warmup:
+                mask = (ev.hud_mask.astype(np.uint8) * 255)
+                cv2.imwrite(str(self.out / "hud_mask.png"), cv2.resize(mask, (320, 180), interpolation=cv2.INTER_NEAREST))
+                cv2.imwrite(str(self.out / "hud_mean.png"), cv2.resize(np.clip(ev.mean, 0, 255).astype(np.uint8), (320, 180),
+                                                                        interpolation=cv2.INTER_NEAREST))
+        except Exception:  # noqa: BLE001
+            pass
         (self.out / "state.json").write_text(json.dumps({
             "labels": self.labels, "event_counts": self.event_counts, "objectives": self.arbiter.objectives,
             "cortex_weights": self.arbiter.cortex_weights, "step": self.step, "milestones": self.milestones,
             "status": self.status()}, indent=1, default=str))
         self.scoreboard.save_rows(self.out)
+
+    def _watchdog(self, stall_s: float = 45.0) -> None:
+        """If the loop makes no progress for ``stall_s``, dump every thread's stack to stderr (and a file)
+        so a hang is diagnosable from the log instead of from a guess."""
+        import faulthandler
+        import sys
+
+        def loop():
+            last, t_last = self.step, time.time()
+            while not self._stop:
+                time.sleep(5.0)
+                if self.step != last:
+                    last, t_last = self.step, time.time()
+                elif time.time() - t_last > stall_s:
+                    t_last = time.time()
+                    self.log(f"life: WATCHDOG no progress for {stall_s:.0f}s at step {self.step}; dumping stacks")
+                    try:
+                        with open(self.out / "stall_stacks.txt", "a", encoding="utf-8") as f:
+                            faulthandler.dump_traceback(file=f, all_threads=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+
+        threading.Thread(target=loop, name="watchdog", daemon=True).start()
+
+    def _film_leg(self, frame: np.ndarray, arrived_before: int) -> None:
+        """Film instance 0's legs (every 3rd decision, up to 16 frames) so the owner can watch the pilot."""
+        st = self.arbiter.inst[0]
+        if self.film is None:
+            if st.leg is not None and self.films < 400:
+                self.film = [frame.copy()]
+                self.film_meta = {"target": st.leg.target, "final": st.leg.final, "start": self.step, "node": int(self.trackers[0].node)}
+            return
+        if len(self.film) < 16 and (self.step - self.film_meta["start"]) % 3 == 0:
+            self.film.append(frame.copy())
+        if st.leg is None or st.leg.target != self.film_meta["target"]:
+            ok = self.arbiter.legs_arrived > arrived_before
+            m = self.film_meta
+            self._clip(f"leg_{m['start']}_n{m['node']}_to{m['target']}_{'ok' if ok else 'fail'}_{self.step - m['start']}d", self.film)
+            self.films += 1
+            self.film = None
+
+    def _tick(self, name: str, t0: float) -> float:
+        now = time.perf_counter()
+        self.timers[name] = 0.98 * self.timers.get(name, now - t0) + 0.02 * (now - t0)
+        return now
 
     def run(self, max_minutes: float, *, max_steps: int | None = None) -> dict:
         """The loop. With lag 1 (a fleet that can step asynchronously): the action decided from frame t
@@ -363,6 +435,7 @@ class Life:
             if j >= 0 and not self.atlas.is_start(int(j)):
                 self.atlas.start_flag(int(j))          # the boot place is where the game puts us
         (self.out / "life.jsonl").touch()
+        self._watchdog()
         executing = np.zeros((N, self.space.n_heads), dtype=np.int64)      # the action running during t -> t+1
         deadline = time.time() + max_minutes * 60.0
         while time.time() < deadline and not self._stop and not (self.out / "STOP").exists():
@@ -371,13 +444,18 @@ class Life:
             if lag:
                 fleet.step_async(executing)             # the emulators work on t+1 while we think about t
             thumbs2 = np.concatenate([prev_thumbs, th], axis=-1)
+            t0 = time.perf_counter()
+            arrived_before = self.arbiter.legs_arrived
             decided, intents, goal_nodes = self.arbiter.act(feats, thumbs2, nodes, changed, minted, prev_feats)
+            t0 = self._tick("arbiter", t0)
+            self._film_leg(frames[0], arrived_before)
             if lag:
                 stored = executing                      # the row for frame t holds the action executed from it
             else:
                 stored = decided
                 fleet.step_async(decided) if hasattr(fleet, "step_async") else None
             self.replay.add(feats, th, stored, nodes, np.zeros(N, dtype=np.uint8), goal_nodes, intents)
+            t0 = self._tick("replay", t0)
             self.step += 1
             if self.step % self.replay.L == 0:
                 for i in range(N):
@@ -387,14 +465,18 @@ class Life:
                 rf.append(frames[i])
                 if len(rf) > 8:
                     rf.pop(0)
+            t0 = time.perf_counter()
             res = fleet.step_wait() if hasattr(fleet, "step_async") else fleet.step(decided)
+            t0 = self._tick("fleet_wait", t0)
             executing = decided
             prev_feats, prev_thumbs = feats, th
             frames = res.frames
             feats = self.eyes(frames)
+            t0 = self._tick("eyes", t0)
             th = thumbs_of(frames)
             feat_cos = (feats * prev_feats).sum(axis=1)
             flags, details = self.events.update(frames, feat_cos)
+            t0 = self._tick("events", t0)
             for i in range(N):
                 if res.restarted[i]:
                     flags[i] |= FLAG_CUT
@@ -403,12 +485,14 @@ class Life:
                     self.replay.new_segment(i)
             prev_nodes = nodes.copy()
             nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, (flags & FLAG_CUT) > 0)
+            t0 = self._tick("atlas", t0)
             rows = self.replay._block_rows(self.step - 1)
             self.replay.flags[rows] |= flags                       # the flags describe the transition into this frame
             for i in range(N):
                 if flags[i] & (FLAG_CUT | FLAG_HUD | FLAG_FREEZE) or self.cut_watch[i] > 0:
                     self._handle_events(i, int(flags[i]), details[i], int(nodes[i]), int(prev_nodes[i]), frames)
             self.scoreboard.update(self.step, nodes)
+            self._tick("events_score", t0)
             if not self.learner_started and self.step >= cfg.learner_warmup_steps:
                 self.learner.start()
                 self.learner_started = True
@@ -422,7 +506,7 @@ class Life:
                 ln = st["learner"]
                 ar = st["arbiter"]
                 why = {k[4:]: ar[k] for k in ("leg_nochange", "leg_budget", "leg_noplan", "leg_death", "leg_hops") if k in ar}
-                self.log(f"life: {st['minutes']} min, {st['dec_per_s']} dec/s, atlas {st['atlas']['nodes']} nodes/{st['atlas']['edges']} edges, "
+                self.log(f"life: {st['minutes']} min, {st['dec_per_s']} dec/s {st['timers_ms']}, atlas {st['atlas']['nodes']} nodes/{st['atlas']['edges']} edges, "
                          f"legs {ar['legs']} {why}, intents {ar['intents']}, events {st['events']}, "
                          f"learner upd {ln.get('updates', 0)} stick {ln.get('acc_stick', 0)} shuf {ln.get('acc_stick_shuffled_goal', 0)} "
                          f"idm {ln.get('acc_idm', 0)} | score {st['scoreboard']}")

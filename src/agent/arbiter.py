@@ -55,6 +55,7 @@ class Leg:
     last_change: int
     hops_done: int = 0
     expected: int = -1          # the next node on the path
+    final: int = -1             # the destination this leg is a stretch of (== target for a short trip)
 
 
 @dataclass
@@ -62,7 +63,7 @@ class ArbiterConfig:
     discovery_steps: int = 6000      # fleet steps of all-instance babble at the start (10 min at 10 Hz)
     babble_share: float = 0.125      # share of instances kept babbling afterwards
     explore_steps: tuple = (40, 100)  # babble decisions after reaching a frontier
-    leg_no_change: int = 40          # decisions without a node change before a leg is aborted
+    leg_no_change: int = 60          # decisions without a node change before a leg is aborted
     leg_budget_mult: float = 3.0     # budget = mult * planned cost + 40
     stuck_window: int = 30
     stuck_cos: float = 0.98
@@ -71,6 +72,7 @@ class ArbiterConfig:
     temperature: float = 0.7
     quotas: tuple = (3, 3, 1, 1)     # OBJECTIVE, FRONTIER, REPLAY/EXPERIMENT/REHEARSE, BABBLE at N=8
     frontier_pool: int = 12
+    max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs
     rehearse_every: int = 3000
 
 
@@ -151,15 +153,21 @@ class Arbiter:
         return Intent.FRONTIER
 
     def _start_leg(self, i: int, node: int, target: int) -> bool:
+        """Plan node -> target. A long trip becomes a chain of legs of at most ``max_hops`` hops, each
+        with its own budget, so a stall or a budget overrun costs one stretch, not the whole trip."""
         st = self.inst[i]
         if node < 0 or target < 0:
             return False
         path = self.atlas.plan(node, target)
         if not path or len(path) < 2:
             return False
+        final = target
+        if len(path) - 1 > self.cfg.max_hops:
+            path = path[:self.cfg.max_hops + 1]
+            target = path[-1]
         cost = sum(self.atlas.edge_cost(a, b) for a, b in zip(path[:-1], path[1:]))
         st.leg = Leg(target=target, path=path, budget=int(self.cfg.leg_budget_mult * cost + 40), start_step=self.step,
-                     last_change=self.step, expected=path[1])
+                     last_change=self.step, expected=path[1], final=final)
         self._set_goals(i, node, path)
         self.legs_started += 1
         return True
@@ -330,8 +338,12 @@ class Arbiter:
                     leg.last_change = self.step
                     if node == leg.target:
                         self.atlas.leg_result(leg.path[-2] if len(leg.path) >= 2 else node, leg.target, True)
+                        final = leg.final
                         self._end_leg(i, True, node)
-                        self._on_arrival(i, node)
+                        if final >= 0 and final != node and self._start_leg(i, node, final):
+                            pass                                  # the next stretch of the same trip
+                        else:
+                            self._on_arrival(i, node)
                     elif node >= 0:
                         if node == leg.expected:
                             k = leg.path.index(node) if node in leg.path else 0
