@@ -188,7 +188,7 @@ class Arbiter:
         if len(path) - 1 > self.cfg.max_hops:
             path = path[:self.cfg.max_hops + 1]
             target = path[-1]
-        cost = sum(self.atlas.edge_cost(a, b) for a, b in zip(path[:-1], path[1:]))
+        cost = self.atlas.path_cost(path)
         st.leg = Leg(target=target, path=path, budget=int(self.cfg.leg_budget_mult * cost + 40), start_step=self.step,
                      last_change=self.step, expected=path[1], final=final)
         self._set_goals(i, node, path)

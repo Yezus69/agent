@@ -532,7 +532,11 @@ class Atlas:
         close the edge until something succeeds or an instance walks it."""
         e = self.edges.get(u, {}).get(v)
         if e is None:
-            e = self.add_edge(u, v, "walk", steps=1, count=0)
+            back = self.edges.get(v, {}).get(u)
+            if back is not None and back.kind == "walk":
+                e = back                                   # a hop planned backwards: the evidence is about that edge
+            else:
+                e = self.add_edge(u, v, "walk", steps=1, count=0)
         e.attempts += 1
         e.ema *= 0.98
         e.ema += 0.2 * ((1.0 if success else 0.0) - e.ema)
@@ -635,6 +639,18 @@ class Atlas:
             if not frontier:
                 break
         return False
+
+    def hop_cost(self, a: int, b: int) -> float:
+        """Cost of the hop a -> b as the planner sees it: the edge, or a walk edge b -> a taken backwards."""
+        if b in self.edges.get(a, {}):
+            return self.edge_cost(a, b)
+        back = self.edges.get(b, {}).get(a)
+        if back is not None and back.kind == "walk":
+            return self.REVERSE_WALK * self.edge_cost(b, a)
+        return 1e9
+
+    def path_cost(self, path: list[int]) -> float:
+        return float(sum(self.hop_cost(a, b) for a, b in zip(path[:-1], path[1:])))
 
     def plan(self, src: int, dst: int, max_cost: float = 1e9) -> list[int] | None:
         """Cheapest expected-decisions path src -> dst over open, non-deadly edges."""
