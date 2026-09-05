@@ -66,7 +66,7 @@ class ArbiterConfig:
     babble_share: float = 0.125      # share of instances kept babbling afterwards
     explore_steps: tuple = (40, 100)  # babble decisions after reaching a frontier
     leg_no_change: int = 60          # decisions without a node change before a leg is aborted
-    leg_budget_mult: float = 3.0     # budget = mult * planned cost + 40
+    leg_budget_mult: float = 5.0     # budget = mult * planned cost + 60 (edge durations come from babble: the pilot is slower)
     stuck_window: int = 30
     stuck_cos: float = 0.98
     stuck_babble: int = 20
@@ -189,7 +189,7 @@ class Arbiter:
             path = path[:self.cfg.max_hops + 1]
             target = path[-1]
         cost = self.atlas.path_cost(path)
-        st.leg = Leg(target=target, path=path, budget=int(self.cfg.leg_budget_mult * cost + 40), start_step=self.step,
+        st.leg = Leg(target=target, path=path, budget=int(self.cfg.leg_budget_mult * cost + 60), start_step=self.step,
                      last_change=self.step, expected=path[1], final=final)
         self._set_goals(i, node, path)
         self.legs_started += 1
@@ -421,8 +421,7 @@ class Arbiter:
                 # candidates = policy proposals + primitives; pick what the forward model says brings the first
                 # goal view closest (instances without a goal keep the first proposal)
                 cands = torch.cat([chunks, self._prims[None].expand(N, -1, -1, -1)], dim=1)        # (N,M,C,n)
-                pred = self.actor.forward_predict(feats_t, prev_t, cands)                          # (N,M,D)
-                score = (pred * goals_t[:, 0][:, None]).sum(-1)                                    # (N,M)
+                score = self.actor.score_chunks(feats_t, prev_t, cands, goals_t[:, 0])              # (N,M)
                 best = score.argmax(1)
                 has_goal = torch.from_numpy(np.array([st.goal_feats is not None for st in self.inst])).to(self.device)
                 best = torch.where(has_goal, best, torch.zeros_like(best))

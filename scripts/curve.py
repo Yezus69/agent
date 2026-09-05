@@ -19,14 +19,14 @@ def main() -> int:
     ap.add_argument("--every", type=int, default=2)
     args = ap.parse_args()
     rows = [json.loads(l) for l in open(Path(args.run) / "life.jsonl", encoding="utf-8") if l.strip()]
-    print("  min  dec/s  nodes   legs(start/arr/fail)  hops   upd stick  shuf   idm  fwd/stay  valued deaths  scenes")
+    print("  min  dec/s  nodes   legs(start/arr/fail)  hops   upd stick  shuf   idm  dcos/fwd/stay  valued deaths  scenes")
     for r in rows[::args.every]:
         a, l, at = r["arbiter"], r["learner"], r["atlas"]
         sb = r.get("scoreboard", {})
         scenes = ",".join(v["name"][:8] for v in sb.get("levels", {}).values())
         print(f"{r['minutes']:5} {r['dec_per_s']:6} {at['nodes']:6}  {a['legs']['started']:5}/{a['legs']['arrived']:<4}/{a['legs']['failed']:<5} "
               f"{a.get('leg_hops', 0):5} {l.get('updates', 0):5}  {l.get('acc_stick', 0):.2f}  {l.get('acc_stick_shuffled_goal', 0):.2f}  "
-              f"{l.get('acc_idm', 0):.2f}  {l.get('fwd_cos', 0):.3f}/{l.get('fwd_cos_stay', 0):.3f}  {r['replay']['valued_windows']:5} "
+              f"{l.get('acc_idm', 0):.2f}  {l.get('fwd_dcos', 0):.3f}/{l.get('fwd_cos', 0):.3f}/{l.get('fwd_cos_stay', 0):.3f}  {r['replay']['valued_windows']:5} "
               f"{r['events']['deaths']:5}  {scenes}")
     return 0
 

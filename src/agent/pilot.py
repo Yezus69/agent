@@ -138,15 +138,26 @@ class Pilot(nn.Module):
         oh.scatter_(-1, idx, 1.0)
         return oh.reshape(*chunks.shape[:-2], self.chunk * self.space.onehot_dim)
 
-    def forward_predict(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
-        """feat, prev_feat (B,D); chunks (B,K,C,n) -> predicted eye feature after the chunk, (B,K,D), unit norm."""
-        e = self.eye(feat.float())
-        m = self.motion(feat.float() - prev_feat.float())
+    def forward_delta(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+        """feat, prev_feat (B,D); chunks (B,K,C,n) -> predicted CHANGE of the eye feature over the chunk, (B,K,D).
+        The change is what an action decides; the feature itself is mostly the place."""
+        e = self.eye(feat.float()).detach()                                   # the model reads the policy's
+        m = self.motion(feat.float() - prev_feat.float()).detach()            # projections but never trains them
         K = chunks.shape[1]
         oh = self.chunk_onehot(chunks)                                        # (B,K,C*O)
         x = torch.cat([e[:, None].expand(-1, K, -1), m[:, None].expand(-1, K, -1), oh], -1)
-        delta = self.fwd(x)
-        return F.normalize(feat.float()[:, None] + delta, dim=-1)
+        return self.fwd(x)
+
+    def forward_predict(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+        """Predicted eye feature after the chunk, (B,K,D), unit norm."""
+        return F.normalize(feat.float()[:, None] + self.forward_delta(feat, prev_feat, chunks), dim=-1)
+
+    def score_chunks(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor,
+                     goal: torch.Tensor) -> torch.Tensor:
+        """(B,K): does the predicted change point toward the goal view? cos(delta_pred, goal - feat)."""
+        delta = self.forward_delta(feat, prev_feat, chunks)
+        want = (goal.float() - feat.float())[:, None]
+        return F.cosine_similarity(delta, want, dim=-1)
 
     def _chunk_logits(self, out: torch.Tensor) -> list[torch.Tensor]:
         """Per-head logits (chunk-major: m*n_heads + i), split from the fused layer."""
@@ -222,7 +233,7 @@ class GCSLConfig:
     prev_drop: float = 0.5     # zero the previous-action input on this share of windows (see pilot docstring)
     dist_coef: float = 0.5
     idm_coef: float = 0.5
-    fwd_coef: float = 1.0      # forward model (what the eyes see after a chunk)
+    fwd_coef: float = 0.5      # forward model (how the eyes' feature changes over a chunk)
     wgcsl: bool = True         # reachability-advantage weights
     w_clip: tuple = (0.25, 4.0)
     max_grad_norm: float = 1.0
@@ -343,14 +354,21 @@ class GCSL:
             if i == 0:
                 with torch.no_grad():
                     idm_acc = float((lg.argmax(-1) == tgt).float().mean())
-        # forward model: the eye feature after executing this window's chunk from each step
-        pred = pilot.forward_predict(feat.reshape(T * B, -1), prev_feat.reshape(T * B, -1),
-                                     acts.reshape(T * B, 1, pilot.chunk, n))[:, 0].reshape(T, B, -1)
-        fwd_cos = (pred * F.normalize(fwd_feat, dim=-1)).sum(-1)                              # (T,B)
-        fwd_loss = ((1.0 - fwd_cos) * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0)
+        # forward model: the CHANGE of the eye feature over this window's chunk from each step. The loss is on the
+        # direction and size of the change (a loss on the resulting feature is dominated by the place and learns
+        # nothing about the action: live, 0.90 vs a 0.88 "nothing changes" baseline)
+        delta_pred = pilot.forward_delta(feat.reshape(T * B, -1), prev_feat.reshape(T * B, -1),
+                                         acts.reshape(T * B, 1, pilot.chunk, n))[:, 0].reshape(T, B, -1)
+        delta_true = fwd_feat - feat
+        dcos = F.cosine_similarity(delta_pred, delta_true, dim=-1)                             # (T,B)
+        scale = ((delta_true ** 2).sum(-1) * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0)       # batch-wide size
+        mag = ((delta_pred - delta_true) ** 2).sum(-1) / scale.clamp_min(1e-6)
+        fwd_loss = (((1.0 - dcos) + 0.1 * mag) * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0)
         with torch.no_grad():
+            stats["fwd_dcos"] = float((dcos * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0))
+            pred = F.normalize(feat + delta_pred, dim=-1)
+            stats["fwd_cos"] = float(((pred * F.normalize(fwd_feat, dim=-1)).sum(-1) * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0))
             stay_cos = (F.normalize(feat, dim=-1) * F.normalize(fwd_feat, dim=-1)).sum(-1)
-            stats["fwd_cos"] = float((fwd_cos * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0))
             stats["fwd_cos_stay"] = float((stay_cos * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0))
         loss = chunk_loss + cfg.dist_coef * d_loss.mean() + cfg.idm_coef * idm_loss + cfg.fwd_coef * fwd_loss
         if self.updates % 10 == 0:

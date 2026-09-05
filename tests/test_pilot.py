@@ -107,8 +107,7 @@ def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: in
                 if t % commit == 0:
                     if rerank:
                         cands = torch.cat([ch, prims[None].expand(N, -1, -1, -1)], 1)
-                        pred = pilot.forward_predict(ft, pt, cands)
-                        best = (pred * goals[:, 0][:, None]).sum(-1).argmax(1)
+                        best = pilot.score_chunks(ft, pt, cands, goals[:, 0]).argmax(1)
                         chunk = cands[torch.arange(N, device=DEV), best].cpu().numpy()
                     else:
                         chunk = ch[:, 0].cpu().numpy()
@@ -175,7 +174,7 @@ def test_gcsl_learns_goal_reaching_on_mock():
     r_pilot = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=False)
     r_rerank = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=False, rerank=True)
     print(f"reach rate: babble {r_rand:.2f} vs pilot {r_pilot:.2f} vs model re-ranked {r_rerank:.2f}; "
-          f"forward model cos {last.get('fwd_cos', 0):.3f} (stay baseline {last.get('fwd_cos_stay', 0):.3f})")
+          f"forward model delta-cos {last.get('fwd_dcos', 0):.3f}; cos {last.get('fwd_cos', 0):.3f} (stay {last.get('fwd_cos_stay', 0):.3f})")
     # the mock is a nearly featureless field (most goal views are aliased), so the gate is relative:
     # the pilot must arrive several times as often as babble. Absolute skill is judged on SM64.
     assert max(r_pilot, r_rerank) >= max(0.06, 2.0 * r_rand), (r_rand, r_pilot, r_rerank)
