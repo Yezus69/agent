@@ -305,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
     lv.add_argument("--mock", action="store_true")
     lv.add_argument("--cortex", action="store_true", help="use the local VLM (llama-server) as the cortex")
     lv.add_argument("--llm-url", default="http://127.0.0.1:8090")
-    lv.add_argument("--max-tokens", type=int, default=1200)
+    lv.add_argument("--max-tokens", type=int, default=2000)
     lv.add_argument("--config", default=None, help="LifeConfig JSON overrides")
     lv.add_argument("--discovery-steps", type=int, default=None, help="fleet steps of all-instance babble at the start")
     lv.add_argument("--seed", type=int, default=0)

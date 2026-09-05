@@ -146,11 +146,15 @@ class Life:
         gcfg.setdefault("lag", self.lag)
         self.replay = Replay(self.N, D, self.space.n_heads, ring_steps=self.cfg.ring_steps, window_len=self.cfg.window_len,
                              reservoir_windows=self.cfg.reservoir_windows, valued_windows=self.cfg.valued_windows, seed=seed)
-        self.pilot = Pilot(self.space, feat_dim=D).to(device)
-        self.learner = GCSL(self.pilot, self.replay, device, GCSLConfig(**gcfg))
+        # the learner trains on a second GPU when there is one (next to the VLM, which leaves a few GB), so the
+        # eyes, atlas and actor on the first GPU never queue behind training kernels
+        self.learner_device = self._learner_device(device)
+        self.pilot = Pilot(self.space, feat_dim=D).to(self.learner_device)
+        self.learner = GCSL(self.pilot, self.replay, self.learner_device, GCSLConfig(**gcfg), actor_device=device)
+        log(f"life: acting on {device}, learning on {self.learner_device}")
         ck = self.out / "pilot.pt"
         if ck.exists():
-            self.learner.load(torch.load(ck, map_location=device))
+            self.learner.load(torch.load(ck, map_location=self.learner_device))
             log(f"life: resumed pilot from {ck} ({self.learner.updates} updates)")
         self.arbiter = Arbiter(self.atlas, self.learner.actor, self.space, self.N, device, self.rng,
                                cfg=ArbiterConfig(**self.cfg.arbiter), log=log)
@@ -389,6 +393,25 @@ class Life:
                     faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
 
         threading.Thread(target=loop, name="watchdog", daemon=True).start()
+
+    @staticmethod
+    def _learner_device(act_device):
+        """Another CUDA device with >= 3 GB free, else the acting device."""
+        try:
+            if act_device.type != "cuda" or torch.cuda.device_count() < 2:
+                return act_device
+            best, best_free = None, 0
+            for i in range(torch.cuda.device_count()):
+                if i == act_device.index or "4090" not in torch.cuda.get_device_name(i):
+                    continue
+                free, _ = torch.cuda.mem_get_info(i)
+                if free > best_free:
+                    best, best_free = i, free
+            if best is not None and best_free >= 3 * 1024 ** 3:
+                return torch.device(f"cuda:{best}")
+        except Exception:  # noqa: BLE001
+            pass
+        return act_device
 
     def _film_leg(self, frame: np.ndarray, arrived_before: int) -> None:
         """Film instance 0's legs (every 3rd decision, up to 16 frames) so the owner can watch the pilot."""

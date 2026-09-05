@@ -31,6 +31,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import IntEnum
 
+import time
+
 import numpy as np
 import torch
 
@@ -385,12 +387,14 @@ class Arbiter:
             if gf is not None:
                 goals[i] = gf
         prev_oh = self.space.onehot(np.stack([st.prev_action for st in self.inst]))
+        t_pilot = time.perf_counter()
         with torch.no_grad():
             chunk, dist, self.h = self.actor.act(
                 torch.from_numpy(feats).to(self.device), torch.from_numpy(prev_feats).to(self.device),
                 torch.from_numpy(goals).to(self.device), torch.from_numpy(thumbs2).to(self.device),
                 torch.from_numpy(prev_oh).to(self.device), self.h, temperature=cfg.temperature)
         chunk = chunk.cpu().numpy()
+        self.stats["pilot_ms"] = 0.98 * self.stats.get("pilot_ms", 0.0) + 0.02 * 1000.0 * (time.perf_counter() - t_pilot)
         babble_acts = self.babble.draw()
         actions = np.zeros((N, self.space.n_heads), dtype=np.int64)
         intents = np.zeros(N, dtype=np.int8)

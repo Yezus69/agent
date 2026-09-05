@@ -60,8 +60,10 @@ class LLM:
             return False
 
     def chat(self, messages: list[dict], images: list | None = None, *, max_tokens: int | None = None,
-             temperature: float | None = None) -> str:
-        """messages: [{"role","content"}]; images attach to the last user message."""
+             temperature: float | None = None, extra: dict | None = None) -> str:
+        """messages: [{"role","content"}]; images attach to the last user message. ``extra`` is merged into
+        the request (e.g. {"chat_template_kwargs": {"enable_thinking": False}} for a model that thinks by
+        default and can spend its whole token budget doing so)."""
         msgs = [dict(m) for m in messages]
         if images:
             last = msgs[-1]
@@ -75,6 +77,8 @@ class LLM:
             "max_tokens": self.max_tokens if max_tokens is None else int(max_tokens),
             "temperature": self.temperature if temperature is None else float(temperature),
         }
+        if extra:
+            payload.update(extra)
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(self.base_url + "/v1/chat/completions", data=data,
                                      headers={"Content-Type": "application/json"})
@@ -101,7 +105,9 @@ class LLM:
         usage = body.get("usage") or {}
         self.prompt_tokens += int(usage.get("prompt_tokens", 0))
         self.completion_tokens += int(usage.get("completion_tokens", 0))
-        text = body["choices"][0]["message"].get("content") or ""
+        choice = body["choices"][0]
+        text = choice["message"].get("content") or ""
+        self.last_finish = choice.get("finish_reason")
         if self.log:
             self.log(f"llm: {dt:.1f}s, {usage.get('prompt_tokens', '?')}+{usage.get('completion_tokens', '?')} tok")
         return text

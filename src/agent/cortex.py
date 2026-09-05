@@ -318,8 +318,11 @@ class Cortex:
         self.calls += 1
         messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         for attempt, text in enumerate((prompt, short_prompt)):
+            # a model that thinks by default can spend the whole budget thinking and return nothing;
+            # the retry asks it not to think (faster, a little less careful)
+            extra = {"chat_template_kwargs": {"enable_thinking": False}} if attempt == 1 else None
             try:
-                reply = self.llm.chat(messages + [{"role": "user", "content": text}], images)
+                reply = self.llm.chat(messages + [{"role": "user", "content": text}], images, extra=extra)
             except Exception as e:  # noqa: BLE001
                 self.log(f"cortex: {job} call failed: {e}")
                 self._transcript(job, attempt, text, f"<error: {e}>", None)

@@ -187,13 +187,17 @@ class GCSLConfig:
 class GCSL:
     """Trains a Pilot from the Replay; hands out an actor copy for acting, refreshed after each update."""
 
-    def __init__(self, pilot: Pilot, replay, device, cfg: GCSLConfig | None = None) -> None:
+    def __init__(self, pilot: Pilot, replay, device, cfg: GCSLConfig | None = None, actor_device=None) -> None:
+        """``device`` is where the learner trains (may be a second GPU, next to the VLM); ``actor_device``
+        is where the acting copy lives (with the eyes and the atlas). Weights are copied across after
+        every update."""
         self.pilot = pilot
         self.replay = replay
         self.device = device
+        self.actor_device = actor_device if actor_device is not None else device
         self.cfg = cfg or GCSLConfig()
         self.opt = torch.optim.Adam(pilot.parameters(), lr=self.cfg.lr)
-        self.actor = copy.deepcopy(pilot).eval()
+        self.actor = copy.deepcopy(pilot).to(self.actor_device).eval()
         self.lock = threading.Lock()
         self.updates = 0
         self.last: dict = {}
@@ -312,7 +316,7 @@ class GCSL:
                 "src_valued": float((s.source == 2).mean()), "updates": self.updates,
             })
         with self.lock:
-            self.actor.load_state_dict(pilot.state_dict())
+            self.actor.load_state_dict({k: v.to(self.actor_device, non_blocking=True) for k, v in pilot.state_dict().items()})
         self.last = stats
         return stats
 
