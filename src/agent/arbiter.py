@@ -80,6 +80,9 @@ class ArbiterConfig:
     max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs
     rehearse_every: int = 3000
     look_around: int = 14            # decisions of standing still and tapping the camera on arrival (0 = off)
+    futile_legs: int = 2             # after this many hop-less legs in a row the instance babbles its way out
+    escape_steps: int = 250          # (a slow, self-similar region plans legs inside itself: live, an instance that
+                                     # fell into the moat stayed there for the rest of the run, 62% of leg rows)
     use_heading: bool = True         # legs hold the movement axis where the pilot's heading head points
 
 
@@ -103,6 +106,7 @@ class _Inst:
     experiment: dict | None = None
     frontier_target: int = -1
     last_death_step: int = -1
+    futile: int = 0                  # consecutive legs that ended without a single hop
 
 
 class Arbiter:
@@ -217,10 +221,12 @@ class Arbiter:
             return
         if success:
             self.legs_arrived += 1
+            st.futile = 0
         else:
             self.legs_failed += 1
             if node >= 0 and leg.expected >= 0 and node != leg.expected:
                 self.atlas.leg_result(node, leg.expected, False)
+            st.futile = st.futile + 1 if leg.hops_done == 0 else 0
         st.leg = None
         st.goals = [-1, -1, -1]
         st.goal_feats = None
@@ -229,6 +235,13 @@ class Arbiter:
     def _choose(self, i: int, node: int) -> None:
         """The instance is free: pick an intent and a target."""
         st = self.inst[i]
+        if st.futile >= self.cfg.futile_legs:
+            # nothing planned from here works: leave the region by play, not by plan
+            st.futile = 0
+            st.intent = Intent.BABBLE
+            st.babble_left = int(self.cfg.escape_steps)
+            self.stats["escapes"] = self.stats.get("escapes", 0) + 1
+            return
         intent = self._quota_intent(i)
         st.intent = intent
         if intent == Intent.BABBLE:

@@ -75,7 +75,8 @@ class _ThumbCNN(nn.Module):
 class Pilot(nn.Module):
     def __init__(self, space: ActionSpace, feat_dim: int = 4608, *, eye_proj: int = 256, goal_proj: int = 128,
                  thumb_proj: int = 128, gru: int = 512, chunk: int = CHUNK, use_thumb: bool = True,
-                 use_corr: bool = False, corr_cells: int = 12, corr_proj: int = 128, use_heading: bool = True) -> None:
+                 use_corr: bool = False, corr_cells: int = 12, corr_proj: int = 128, use_heading: bool = True,
+                 heading_static: bool = True) -> None:
         super().__init__()
         self.space = space
         self.axis = space.axis
@@ -112,7 +113,13 @@ class Pilot(nn.Module):
         self.head_sizes = sizes
         self.out_all = nn.Linear(gru, sum(sizes))
         self.dist = nn.Sequential(nn.Linear(gru + goal_proj, 256), nn.ReLU(), nn.Linear(256, len(DIST_EDGES) + 1))
-        self.heading = nn.Linear(gru, space.heads[self.axis].size)
+        # the heading head reads ONLY the current view and the goal views when ``heading_static``: no previous
+        # action, no motion, no recurrent state. With those inputs the head learns momentum instead (its label
+        # is the executing direction on nine windows in ten): offline it scored +0.4 on babble's previous
+        # action and live, fed its own output, it walked a fixed camera-relative direction (progress -0.23)
+        self.heading_static = bool(heading_static)
+        self.static_dim = eye_proj + 5 * goal_proj + (corr_proj if self.use_corr else 0)
+        self.heading = nn.Sequential(nn.Linear(self.static_dim, 512), nn.ReLU(), nn.Linear(512, space.heads[self.axis].size))             if self.heading_static else nn.Linear(gru, space.heads[self.axis].size)
         self.idm = nn.ModuleList([nn.Linear(gru + eye_proj, h.size) for h in space.heads])
         # the forward model: what the eyes will see after executing a chunk from here. Trained on every
         # window, it lets the arbiter re-rank candidate chunks by how close they bring the goal view -
@@ -151,12 +158,22 @@ class Pilot(nn.Module):
         g = self.goal(goals.float().reshape(B * 3, self.D)).reshape(B, 3, -1)
         c = self.goal(feat.float())
         parts = [e, m, g[:, 0], g[:, 1], g[:, 2], g[:, 0] - c, g[:, 2] - c]
+        static = [e, g[:, 0], g[:, 1], g[:, 2], g[:, 0] - c, g[:, 2] - c]
         if self.use_thumb:
             parts.append(self.thumb(thumbs))
         if self.use_corr:
-            parts.append(self.corr(self.correspondence(feat, goals)))
+            cr = self.corr(self.correspondence(feat, goals))
+            parts.append(cr)
+            static.append(cr)
         parts.append(prev_onehot)
+        self._static = torch.cat(static, dim=-1)       # what the heading head sees (set per call)
         return torch.cat(parts, dim=-1), e, g
+
+    def heading_logits(self, out: torch.Tensor) -> torch.Tensor:
+        """Heading logits for the last _inputs call: from the static view/goal features, or the GRU output."""
+        if self.heading_static:
+            return self.heading(self._static.reshape(*out.shape[:-1], self.static_dim))
+        return self.heading(out)
 
     def correspondence(self, feat: torch.Tensor, goals: torch.Tensor) -> torch.Tensor:
         """(B, 2*cells*cells): cell-by-cell cosines between the current view and goal views 0 and 2."""
@@ -239,7 +256,7 @@ class Pilot(nn.Module):
     @torch.no_grad()
     def head_direction(self, out: torch.Tensor, moving: bool = True) -> torch.Tensor:
         """(B,) the axis value the heading head prefers; ``moving`` excludes the neutral value (a leg must move)."""
-        lg = self.heading(out)
+        lg = self.heading_logits(out)
         if moving:
             lg = lg.clone()
             lg[:, 0] = float("-inf")
@@ -472,7 +489,7 @@ class GCSL:
         loss = chunk_loss + cfg.dist_coef * d_loss.mean() + cfg.idm_coef * idm_loss + cfg.fwd_coef * fwd_loss
         head_acc = 0.0
         if pilot.use_heading and cfg.heading_coef > 0:
-            h_logits = pilot.heading(out)                                                    # (T,B,S)
+            h_logits = pilot.heading_logits(out)                                             # (T,B,S)
             h_ce = F.cross_entropy(h_logits.reshape(T * B, -1), head_label.reshape(-1), reduction="none").reshape(T, B)
             head_loss = (h_ce * w * head_mask).sum() / head_mask.sum().clamp_min(1.0)      # head_mask carries the bend weights
             loss = loss + cfg.heading_coef * head_loss
@@ -491,7 +508,7 @@ class GCSL:
                                            * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
                 if pilot.use_heading:
                     hm = (head_mask > 0).float()
-                    self.acc_heading_shuffled = float(((pilot.heading(out_s).argmax(-1) == head_label).float()
+                    self.acc_heading_shuffled = float(((pilot.heading_logits(out_s).argmax(-1) == head_label).float()
                                                        * hm).sum() / hm.sum().clamp_min(1))
         self.opt.zero_grad(set_to_none=True)
         loss.backward()

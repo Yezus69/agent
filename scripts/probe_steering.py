@@ -329,9 +329,32 @@ def build_replay(st: Stream, last_step: int) -> Replay:
     return rp
 
 
+def atlas_goal_feats(st: Stream, atlas_dir: Path, pairs: dict) -> np.ndarray | None:
+    """(B,3,D) goals as a LEG hands them out: for the node the goal row was localised at, the stored view most
+    like the current frame (Atlas.goal_views), for all three breadcrumbs. Pairs whose goal row has no node
+    get their exact frame. This is the act-time condition; hindsight training only ever sees exact frames."""
+    z = np.load(atlas_dir / "atlas.npz")
+    views, n_views = z["views"].astype(np.float32), z["n_views"]
+    rows, goals = pairs["rows"], pairs["goal_rows"]
+    out = st.feat[goals].astype(np.float32)
+    replaced = 0
+    for b, r in enumerate(rows):
+        cur = st.feat[r].astype(np.float32)
+        for j in range(3):
+            node = int(st.node[goals[b, j]])
+            if 0 <= node < len(n_views):
+                vs = views[node, :n_views[node]]
+                out[b, j] = vs[int(np.argmax(vs @ cur))]
+                replaced += 1
+    log(f"atlas goals: {replaced}/{3 * len(rows)} breadcrumbs replaced by stored node views")
+    return out
+
+
 @torch.no_grad()
-def pilot_sticks(st: Stream, pilot: Pilot, pairs: dict, device, T: int = 8, batch: int = 256) -> np.ndarray:
-    """What the pilot would press at t, having watched the previous T-1 frames with these goals."""
+def pilot_sticks(st: Stream, pilot: Pilot, pairs: dict, device, T: int = 8, batch: int = 256, lag: int = 0,
+                 goal_feats: np.ndarray | None = None) -> np.ndarray:
+    """What the pilot would press at t, having watched the previous T-1 frames with these goals. ``lag`` 1:
+    the live pipeline's semantics (the previous-action input is the action executing from the current frame)."""
     pilot.eval()
     rows, goals = pairs["rows"], pairs["goal_rows"]
     out = np.zeros(len(rows), dtype=np.int64)
@@ -344,11 +367,12 @@ def pilot_sticks(st: Stream, pilot: Pilot, pairs: dict, device, T: int = 8, batc
         prev = np.where(prev >= 0, prev, seq)
         feat = torch.from_numpy(st.feat[seq].astype(np.float32)).to(device).permute(1, 0, 2)
         pfeat = torch.from_numpy(st.feat[prev].astype(np.float32)).to(device).permute(1, 0, 2)
-        g = torch.from_numpy(st.feat[goals[b0:b0 + batch]].astype(np.float32)).to(device)
+        gf = goal_feats[b0:b0 + batch] if goal_feats is not None else st.feat[goals[b0:b0 + batch]].astype(np.float32)
+        g = torch.from_numpy(np.ascontiguousarray(gf)).to(device)
         th = None
         if pilot.use_thumb:
             th = torch.from_numpy(np.concatenate([st.thumb[prev], st.thumb[seq]], axis=-1)).to(device).permute(1, 0, 2, 3, 4)
-        pa = st.action[prev]                                                  # the action executing at each frame
+        pa = st.action[seq] if lag else st.action[prev]                      # the action executing at each frame
         poh = torch.from_numpy(space.onehot(pa.reshape(B * T, -1)).reshape(B, T, -1)).to(device).permute(1, 0, 2)
         first = torch.zeros(T, B, device=device)
         first[0] = 1.0
@@ -448,10 +472,10 @@ VARIANTS = {
     "turn": {"pilot": {"use_heading": False}, "gcsl": {"turn_weight": 4.0}},
     "corr": {"pilot": {"use_heading": False, "use_corr": True}},
     "corr_turn": {"pilot": {"use_heading": False, "use_corr": True}, "gcsl": {"turn_weight": 4.0}},
-    "heading": {"gcsl": {"bend_weight": 0.0}},
-    "heading_bend": {},
-    "heading_corr": {"pilot": {"use_corr": True}, "gcsl": {"bend_weight": 0.0}},
-    "heading_bend_corr": {"pilot": {"use_corr": True}},
+    "heading": {"pilot": {"heading_static": False}, "gcsl": {"bend_weight": 0.0}},
+    "heading_bend": {"pilot": {"heading_static": False}},
+    "heading_static": {},
+    "heading_static_corr": {"pilot": {"use_corr": True}},
 }
 
 
@@ -464,6 +488,9 @@ def main() -> int:
     ap.add_argument("--holdout", type=float, default=0.2)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=None)
+    ap.add_argument("--pilot", default=None, help="a live run's pilot.pt to evaluate instead of training variants")
+    ap.add_argument("--lag", type=int, default=0, help="1 for a pilot trained by the live loop")
+    ap.add_argument("--atlas", default=None, help="atlas dir: also score goals as stored node views (the act-time condition)")
     args = ap.parse_args()
     from agent.run import training_device
     device = training_device()
@@ -495,6 +522,21 @@ def main() -> int:
     results["edge_memory"]["oracle_on_covered"] = round(score_sticks(st, sub, st.action[sub["rows"], st.axis])["cos"], 3)
     results["edge_memory"]["knn_on_covered"] = round(score_sticks(st, sub, knn[cover])["cos"], 3)
     log(f"{'edge_memory':14s} {results['edge_memory']}")
+    if args.pilot:
+        ck = torch.load(args.pilot, map_location=device)
+        pilot = Pilot(N64_ACTIONS, feat_dim=st.D).to(device)
+        pilot.load_state_dict(ck["pilot"])
+        stick = pilot_sticks(st, pilot, pairs, device, lag=args.lag)
+        results["live_pilot_exact_goals"] = score_sticks(st, pairs, stick)
+        log(f"{'live exact':14s} {results['live_pilot_exact_goals']}")
+        if args.atlas:
+            gf = atlas_goal_feats(st, Path(args.atlas), pairs)
+            stick = pilot_sticks(st, pilot, pairs, device, lag=args.lag, goal_feats=gf)
+            results["live_pilot_atlas_goals"] = score_sticks(st, pairs, stick)
+            log(f"{'live atlas':14s} {results['live_pilot_atlas_goals']}")
+        out = Path(args.out) if args.out else Path(args.rec) / "steering_live.json"
+        out.write_text(json.dumps(results, indent=1))
+        return 0
     rp = build_replay(st, first_eval)
     log(f"replay: {rp.summary()}")
     for name in args.variants.split(","):
