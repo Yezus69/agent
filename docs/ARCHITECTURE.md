@@ -67,10 +67,35 @@ pinned and its actions become a route.
 | mechanism: pilot learns to reach hindsight goals | `tests/test_pilot.py` on the mock (babble → GCSL → arrival vs babble) | pilot 3-5x babble arrival (0.13-0.16 vs 0.03); the featureless mock aliases most goals |
 | end to end on the mock | `tests/test_life_mock.py` (4 instances, 4000 steps, pixels only) | maps 200+ places, door crossed, cut event credited, deaths caught, learner and legs active |
 | live throughput | `run.py live` status line timers | 148 → 111 dec/s at first (eyes 24 ms, arbiter 22 ms, emulators idle); after the fused output layer, cv2 downsampler and the learner on the second GPU: 216 → 156 dec/s over 6.5 min (eyes still ~20-30 ms: DINO plus a GPU sync) |
-| live events | scoreboard deaths/levels vs detected | false cuts 0/min after the camera-babble fix; deaths caught by the start-landing rule; HUD keys still ~40/min (under review) |
+| live events | scoreboard deaths/levels vs detected; `hud_mask.png` | false cuts 0/min after the camera-babble fix; the HUD mask found exactly SM64's lives, star and camera icons; the cortex labelled the camera icon 'camera_cut, neutral' and the death iris 'skull screen'; deaths caught by landing near a start node (smoke 6: 27 resets seen vs 19 sealed deaths, the surplus are level exits and one mislocalised landing) |
 | live atlas | `scripts/probe_localisation.py` (within 600 units of the node centroid, purity) and `probe_stalls.py` (units walked while the node stays put) | first tuning (0.92, view bags, soft emission): 45-51% within 600, median 580-690 units, and 1,040 units walked per stuck node. Tuned (0.94, no view creep, emission 0.015, elsewhere prior 0.10): **88% within 600, median 137 units, purity 1.0, 0.2% of nodes spread over 1,500**; stuck-node walks fell to 243 units |
-| live castle entry (TV mode) | scoreboard `castle_inside` | **entered at minute 4 of the second smoke (instance 2, step 3485)**, credited as a novel-scene event |
-| pilot hop rate live | legs arrived / started and hops in the status line | smoke 3 (coarse atlas): 0/259 arrived, 46 hops; smoke 4 (tuned atlas): 1/194 arrived, 124 hops, 146 legs lost to 'no plan' on a fragmented directed graph (now planned with reverse walks) and a pilot that imitates momentum (shuffled-goal accuracy 0.55 vs 0.78) — the forward model + chunk re-ranking is the answer under test |
+| live castle entry (TV mode) | scoreboard `castle_inside` | entered in smokes 2 (min 4), 3 (min 8), 4 (min 5) and 6 (min 20); not in 5. Each entry is a filmed cut event credited +0.5 and pinned as a valued window; the lobby became an objective |
+| pilot hop rate live | legs arrived / started and hops in the status line; leg films in `clips/leg_*.png` | smoke 3 (coarse atlas): 0/259 arrived, 46 hops. smoke 4 (tuned atlas): 1/194, 124 hops, 146 legs lost to 'no plan' (fixed: reverse-walk planning). smoke 5 (+re-ranking on a feature-space forward model, which learned nothing: 0.90 vs 0.88 'nothing changes'): 6/426, 2.4 hops per leg. smoke 6 (forward model on the feature CHANGE, delta-cosine 0.2; policy overridden only above a 0.15 margin; larger budgets): **14/453 arrived, 4.6 hops per leg**, a filmed arrival inside the castle lobby; 343 of 432 failures are budget overruns, many spent swimming in the moat |
+
+## 3.1 Where it stands (2026-09-05, end of the first day) and what the next compute buys
+
+What is demonstrated, sealed and filmed, in pure TV mode: the agent maps the castle grounds and lobby from
+pixels (88% of decisions within 600 units of their place, purity 1.0), grounds its controls in minutes (inverse
+dynamics 0.8), finds the HUD and names its parts through the cortex, enters the castle by exploration in four of
+six runs, credits the door as progress, catches its deaths, and navigates planned legs with a learned pilot that
+arrives a few percent of the time and makes ~4-5 hops per leg. What is not yet demonstrated: reliable navigation
+(arrivals), the painting, the mountain, the fight, the star.
+
+The bottleneck is the pilot's steering, and the evidence says why: hindsight imitation of a random walk cannot
+learn to turn toward a goal (its goals are always downstream of its motion; shuffled-goal accuracy sits within
+0.1 of the real one), and a forward model in eye space only starts to help once it is trained on the feature
+CHANGE. The next steps, in order, each gated by the hop probe (`scripts/curve.py`, leg films):
+1. Forward model capacity and horizon: predict the change over 2 and 4 decisions, more data per update (the learner
+   makes ~4 updates/s: batch assembly is the limit, move it to a worker), and score candidates over 8-decision
+   rollouts (two chunks) instead of one.
+2. Self-imitation of arrivals: an arrived leg is a valued window; sample them at a fixed share so the pilot learns
+   from its own successes rather than from babble alone (the store exists; the share is 20% of batches).
+3. Water and other slow, self-similar regions: the frontier discount by hop duration is in; measure whether the
+   moat stops absorbing legs.
+4. Then the lobby: the painting is a cut event with a black frame; the cortex ranks lobby frontiers; every
+   painting entry pins a route the mushroom body replays.
+A first star from power-on in TV mode needs all four legs of the route to be repeatable; the day's evidence
+supports spending compute on step 1-2 now (minutes-long probes decide), not on a long run yet.
 
 ## 4. Running v5
 
