@@ -517,7 +517,9 @@ class Life:
                 if res.restarted[i]:
                     flags[i] |= FLAG_CUT
                     self.events.reset(i)
-                if flags[i] & FLAG_CUT:
+                if flags[i] & FLAG_CUT and self.replay.seg_len[i] >= 8:
+                    # a load is cut -> black -> cut; the black stub is not a segment of its own, else the
+                    # "previous segment" a door event credits would be the stub
                     self.replay.new_segment(i)
             prev_nodes = nodes.copy()
             still = np.where(executing[:, axis] == 0, still + 1, 0)
