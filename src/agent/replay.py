@@ -260,6 +260,19 @@ class Replay:
         self.stats["valued_pinned"] += 1
         return slot
 
+    def unpin_valued(self, slot: int) -> bool:
+        """Free a valued window (its event turned out to precede a death): it is training data no more."""
+        if slot not in self.val_used:
+            return False
+        self.val_used.remove(slot)
+        self.val_free.append(slot)
+        key = self.val_key.pop(slot, None)
+        if key is not None:
+            self.val_count[key] = max(0, self.val_count.get(key, 1) - 1)
+        self.valence[self._slot_rows(slot)] = 0.0
+        self.stats["valued_unpinned"] = self.stats.get("valued_unpinned", 0) + 1
+        return True
+
     # -- row arithmetic across both regions ----------------------------------------------------
     def advance(self, rows: np.ndarray, m: int) -> tuple[np.ndarray, np.ndarray]:
         """rows + m decisions of the same instance: (new rows, valid mask). Ring rows step by N

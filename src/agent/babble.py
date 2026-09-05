@@ -22,7 +22,7 @@ class Babble:
 
     def __init__(self, n: int, rng: np.random.Generator, space: ActionSpace, *,
                  hold_mean: float = 6.0, long_hold_mean: float = 25.0, long_p: float = 0.3,
-                 tap_p: float = 0.06) -> None:
+                 tap_p: float = 0.06, hold_button_p: float = 0.25, hold_button_mean: float = 8.0) -> None:
         self.n = n
         self.rng = rng
         self.space = space
@@ -32,6 +32,8 @@ class Babble:
         self.long_hold_mean = long_hold_mean
         self.long_p = long_p
         self.tap_p = tap_p
+        self.hold_button_p = hold_button_p
+        self.hold_button_mean = hold_button_mean
 
     def reset(self, i: int) -> None:
         self.hold[i] = 0
@@ -47,8 +49,13 @@ class Babble:
                         self.hold[i, h] -= 1
                         acts[i, h] = self.value[i, h]
                     elif self.rng.random() < (self.tap_p if head.size <= 2 else 0.4 * self.tap_p):
-                        # button groups (a camera cluster) are tapped more rarely: every tap changes the view
-                        self.hold[i, h] = int(self.rng.integers(0, 3))
+                        # button groups (a camera cluster) are tapped more rarely: every tap changes the view;
+                        # a plain button is sometimes held for a while (a swim stroke, a charged or long move
+                        # needs a press the pilot can imitate: live, nothing demonstrated swimming)
+                        if head.size <= 2 and self.rng.random() < self.hold_button_p:
+                            self.hold[i, h] = int(self.rng.geometric(1.0 / self.hold_button_mean))
+                        else:
+                            self.hold[i, h] = int(self.rng.integers(0, 3))
                         self.value[i, h] = 1 if head.size <= 2 else int(self.rng.integers(1, head.size))
                         acts[i, h] = self.value[i, h]
                     continue

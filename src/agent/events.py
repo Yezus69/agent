@@ -43,7 +43,7 @@ class EventDetector:
     def __init__(self, n_inst: int, hw: tuple[int, int] = (45, 80), *, cut_diff: float = 90.0,
                  black_mean: float = 12.0, hud_var_max: float = 60.0, hud_grad_min: float = 12.0, hud_change_min: float = 25.0,
                  hud_min_pixels: int = 3, warmup: int = 300, ema: float = 0.995, moving_min: float = 3.0,
-                 freeze_diff: float = 1.0, freeze_steps: int = 30) -> None:
+                 freeze_diff: float = 1.0, freeze_steps: int = 30, fade_lum: float = 6.0, hud_max_area: float = 0.25) -> None:
         self.N = int(n_inst)
         self.hw = hw
         self.cut_diff = float(cut_diff)
@@ -62,6 +62,8 @@ class EventDetector:
         self.seen = 0
         self.last_hud_box: list[tuple | None] = [None] * self.N
         self.moving_min = float(moving_min)      # mean abs frame diff below which the world is "still"
+        self.fade_lum = float(fade_lum)          # mean-luminance change that marks a fade/flash, not a HUD event
+        self.hud_max_area = float(hud_max_area)  # a HUD change's bounding box may cover at most this screen share
         self.freeze_diff = float(freeze_diff)
         self.freeze_steps = int(freeze_steps)
         self.still_for = np.zeros(self.N, dtype=np.int64)
@@ -118,15 +120,21 @@ class EventDetector:
                 cos_cut = feat_cos is not None and float(feat_cos[i]) < cut_cos
                 if mean_diff[i] > self.cut_diff or cos_cut or (d["black"] != bool(self.prev[i].mean() < self.black_mean)):
                     flags[i] |= FLAG_CUT
-                elif mask.any():
+                elif mask.any() and abs(float(mean_lum[i]) - float(self.prev[i].mean())) < self.fade_lum:
+                    # a global luminance shift (a fade to black before a death, a flash) changes every HUD
+                    # pixel too; it is not a counter changing (live: the death fade became the most
+                    # frequent "progress" event and the objectives it made were drowning sites)
                     changed = (diff[i] > self.hud_change_min) & mask
                     n = int(changed.sum())
                     if n >= self.hud_min_pixels:
                         ys, xs = np.nonzero(changed)
-                        d["hud"] = (int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1)
-                        d["hud_delta"] = float(diff[i][changed].mean())
-                        flags[i] |= FLAG_HUD
-                        self.last_hud_box[i] = d["hud"]
+                        box = (int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1)
+                        area = (box[1] - box[0]) * (box[3] - box[2])
+                        if area <= self.hud_max_area * self.hw[0] * self.hw[1]:     # a counter, not the whole screen
+                            d["hud"] = box
+                            d["hud_delta"] = float(diff[i][changed].mean())
+                            flags[i] |= FLAG_HUD
+                            self.last_hud_box[i] = d["hud"]
             details.append(d)
         # learn the variance map from continuous MOVING frames only: cuts would make everything look volatile,
         # and a still world would make everything look like HUD

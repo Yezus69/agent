@@ -187,6 +187,8 @@ class Life:
         self.film_meta: dict = {}
         self.films = 0
         self.objective_keys: dict[int, str] = {}  # objective node -> the event key that created it
+        self.recent_pins: list[list] = [[] for _ in range(self.N)]   # per instance: (step, slot, key, node, valence, hist)
+        self.key_deaths: dict[str, int] = {}     # event key -> times a reset followed within death_lookback
         self.milestones: list[dict] = []
         self._last_status = self.t0
         self._last_ckpt = self.t0
@@ -231,11 +233,44 @@ class Life:
             actions = rp.action[rows].astype(int).tolist()
             start_node = int(rp.node[rows.start])
         hist = [n for n, _ in getattr(self.trackers[i], "hist", [])]
-        self.atlas.credit(hist[-20:] + ([node] if node >= 0 else []), valence)
+        credited = hist[-20:] + ([node] if node >= 0 else [])
+        self.atlas.credit(credited, valence)
+        new_objective = node >= 0 and node not in self.arbiter.objectives
         self.arbiter.note_event(i, node, valence, key, slot, actions, start_node)
         if node >= 0:
             self.objective_keys[node] = key
+        self.recent_pins[i].append((self.step, slot, key, node if new_objective else -1, valence, credited))
+        if len(self.recent_pins[i]) > 16:
+            self.recent_pins[i].pop(0)
         self._clip(f"event_{key.replace(':', '_').replace('>', '-')}_{self.step}", frames_before + [frame_after])
+
+    def _retract_before_death(self, i: int) -> None:
+        """Valence by consequence: an event followed by a reset within death_lookback decisions was not
+        progress, whatever it looked like (live: the fade to black before drowning was pinned 67 times as
+        'moving to a new part of the level' and its nodes became objectives). Its window is unpinned, its
+        node credit reversed, its objective withdrawn, and a key that keeps preceding deaths is relabelled."""
+        cfg = self.cfg
+        kept = []
+        for step, slot, key, obj_node, valence, credited in self.recent_pins[i]:
+            if self.step - step > cfg.death_lookback:
+                kept.append((step, slot, key, obj_node, valence, credited))
+                continue
+            if slot is not None:
+                self.replay.unpin_valued(slot)
+                self.arbiter.forget_route(slot)
+            self.atlas.credit(credited, -valence)
+            if obj_node >= 0 and obj_node in self.arbiter.objectives:
+                self.arbiter.objectives.remove(obj_node)
+                self.objective_keys.pop(obj_node, None)
+            self.key_deaths[key] = self.key_deaths.get(key, 0) + 1
+            n = self.event_counts.get(key, 1)
+            if self.key_deaths[key] >= 3 and self.key_deaths[key] >= 0.4 * n:
+                lab = dict(self.labels.get(key, {}))
+                if float(lab.get("valence", 1.0)) > 0:
+                    lab.update({"valence": -0.5, "kind": "danger", "consequence": f"{self.key_deaths[key]}/{n} preceded a reset"})
+                    self.labels[key] = lab
+                    self.log(f"life: event {key} relabelled by consequence: {self.key_deaths[key]} of {n} preceded a reset")
+        self.recent_pins[i] = kept
 
     def _clip(self, name: str, frames: list) -> None:
         try:
@@ -271,6 +306,8 @@ class Life:
                 if self.atlas.near_start(node) or (known and src >= 0 and src != node):
                     self.stats["deaths"] += 1
                     self.atlas.mark_death(self.trackers[i])
+                    self._retract_before_death(i)
+                    self.replay.mark_valence(i, -0.5, cfg.death_lookback, previous=True)
                     self.arbiter.note_death(i, node)
                     self.cut_watch[i] = 0
                     self._clip(f"death_{self.step}_i{i}", rf)

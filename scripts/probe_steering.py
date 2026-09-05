@@ -83,7 +83,33 @@ class Stream:
                 self.segment[r] = seg[i]
                 seg_len[i] += 1
         self.playable = (self.level >= 4) & ~self.dead
+        self.clean = self._clean_rows()
         self.yaw, self.yaw_sign, self.yaw_ok = self._camera_yaw()
+
+    def _clean_rows(self) -> np.ndarray:
+        """Rows where the stick decides the motion: on land (the recording's first scene has its water below
+        y = -100: swimming answers to strokes, not the stick), no B press in the last 8 decisions (punch,
+        dive), no camera-group press in the last 5, no cut within 15. Sealed filters for the probe only."""
+        N = self.N
+        clean = self.playable & ~((self.level == 16) & (self.pos[:, 1] < -100.0))
+        heads = N64_ACTIONS.heads
+        b = next((k for k, h in enumerate(heads) if h.name == "B"), None)
+        c = next((k for k, h in enumerate(heads) if h.size > 2 and k != self.axis), None)
+        for k, back in ((b, 8), (c, 5)):
+            if k is None:
+                continue
+            pressed = self.action[:, k] > 0
+            for m in range(back + 1):
+                sh = m * N
+                clean[sh:] &= ~pressed[:self.R - sh]
+        cut = (self.flags & FLAG_CUT) > 0
+        for m in range(-15, 16):
+            sh = m * N
+            if sh >= 0:
+                clean[sh:] &= ~cut[:self.R - sh]
+            else:
+                clean[:self.R + sh] &= ~cut[-sh:]
+        return clean
 
     def row(self, step: int, inst: int) -> int:
         return step * self.N + inst
@@ -182,6 +208,8 @@ def hindsight_pairs(st: Stream, rng: np.random.Generator, first_step: int, n_pai
             continue
         if not (st.playable[r] and st.playable[g] and st.yaw_ok[r]):
             continue
+        if not st.clean[r]:
+            continue
         _, n = st.goal_dir(np.array([r]), np.array([g]))
         if n[0] < MIN_GOAL:
             continue
@@ -195,13 +223,27 @@ def hindsight_pairs(st: Stream, rng: np.random.Generator, first_step: int, n_pai
 
 
 def score_sticks(st: Stream, pairs: dict, stick: np.ndarray) -> dict:
+    """cos: mean steering cosine over all pairs. off: over pairs whose goal lies OFF the current motion
+    (the previous action's implied direction has cosine < 0.5 with the goal direction) - the pairs where a
+    hop needs a turn and momentum is wrong; on: the rest."""
     rows, goals = pairs["rows"], pairs["goal_rows"][:, 2]
     d = st.implied_dir(stick, rows)
     g, _ = st.goal_dir(rows, goals)
     cos = (d * g).sum(1)
     moving = STICK_MAG[stick] > 0
     hit = (cos > np.cos(np.deg2rad(45))) & moving
-    out = {"cos": float(cos.mean()), "hit": float(hit.mean()), "neutral": float((~moving).mean()), "n": int(len(rows))}
+    mom = (st.implied_dir(st.action[rows - st.N, st.axis], rows) * g).sum(1)
+    # the bend subset: the goal lies off the current motion AND far enough ahead (k >= 6) for a turn taken
+    # now to have moved the avatar (with inertia, a goal 2-4 decisions out still lies along the old heading,
+    # so babble's own action scores badly there and nothing can be learned from that subset)
+    off = (mom < 0.5) & (pairs["k"] >= 6)
+    # the ceiling on the bend subset: the best of the 8 stick directions under the estimated yaw
+    best8 = np.stack([(st.implied_dir(np.full(len(rows), v), rows) * g).sum(1) for v in range(2, 25, 3)], 1).max(1)
+    out = {"cos": round(float(cos.mean()), 3), "off": round(float(cos[off].mean()), 3) if off.any() else None,
+           "off_norm": round(float((cos[off].mean() - mom[off].mean()) / max(1e-6, best8[off].mean() - mom[off].mean())), 3) if off.any() else None,
+           "on": round(float(cos[~off].mean()), 3), "hit": round(float(hit.mean()), 3),
+           "hit_off": round(float(hit[off].mean()), 3) if off.any() else None,
+           "neutral": round(float((~moving).mean()), 3), "n": int(len(rows)), "n_off": int(off.sum())}
     for lo, hi, name in ((2, 4, "k2-4"), (5, 8, "k5-8"), (9, 24, "k9-24")):
         m = (pairs["k"] >= lo) & (pairs["k"] <= hi)
         if m.any():

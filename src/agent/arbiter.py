@@ -190,8 +190,12 @@ class Arbiter:
             path = path[:self.cfg.max_hops + 1]
             target = path[-1]
         cost = self.atlas.path_cost(path)
+        fresh = st.leg is None
         st.leg = Leg(target=target, path=path, budget=int(self.cfg.leg_budget_mult * cost + 60), start_step=self.step,
                      last_change=self.step, expected=path[1], final=final)
+        if fresh:
+            self.h[:, i].zero_()                # the pilot trains from a zero state over short windows; a state
+                                                # carried through minutes of goal-less babble is nothing it has seen
         self._set_goals(i, node, path)
         self.legs_started += 1
         return True
@@ -311,9 +315,20 @@ class Arbiter:
                     if r[0] == st.route_slot:
                         r[2] = 0          # the route worked: reset its failure count
 
+    def forget_route(self, slot: int) -> None:
+        """The valued window behind a route was retracted (it preceded a death)."""
+        for start, rs in list(self.routes.items()):
+            rs[:] = [r for r in rs if r[0] != slot]
+            if not rs:
+                self.routes.pop(start, None)
+        for st in self.inst:
+            if st.route_slot == slot:
+                st.route, st.route_slot = None, None
+
     def note_death(self, i: int, node: int) -> None:
         st = self.inst[i]
         st.last_death_step = self.step
+        self.h[:, i].zero_()                    # the recurrent state belongs to a life that just ended
         if st.leg is not None:
             self.stats["leg_death"] += 1
             self._end_leg(i, False, node)

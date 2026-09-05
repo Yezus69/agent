@@ -221,6 +221,7 @@ class Pilot(nn.Module):
         else:
             u = torch.rand(B, K, *lsm.shape[1:], device=lsm.device).clamp_(1e-10, 1.0)
             a = (lsm[:, None] - torch.log(-torch.log(u))).argmax(-1)
+            a[:, 0] = lsm.argmax(-1)              # candidate 0 is the policy's best guess; the rest are samples
         chunks = a.reshape(B, K, self.chunk, self.n_heads)
         d = self.expected_distance(out, g[:, 2])
         return chunks, d, h
