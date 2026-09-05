@@ -714,8 +714,15 @@ class Atlas:
         deaths = np.array(self.deaths[:n], dtype=np.float64)
         danger = np.clip(np.array(self.danger[:n], dtype=np.float64), 0.0, 1.0)
         fruitless = np.array(self.fruitless[:n], dtype=np.float64)
+        # slow places (water, ledges: many decisions per hop into them) are discounted - a large, slow,
+        # self-similar region otherwise wins every frontier draw by minting endless near-duplicates
+        slow = np.ones(n, dtype=np.float64)
+        for j in range(n):
+            ins = [self.edges[u][j].mean_steps for u in self.rev.get(j, ()) if j in self.edges.get(u, {})]
+            if ins:
+                slow[j] = 1.0 + max(0.0, float(np.mean(ins)) - 6.0) / 8.0
         score = 1.0 / np.sqrt(1.0 + visits) * 1.0 / (1.0 + 0.5 * outdeg) * (1.0 + 0.5 * (1.0 - age)) \
-            * np.exp(np.clip(val, -3, 3)) / (1.0 + deaths) * (1.0 - danger) * 0.3 ** fruitless
+            * np.exp(np.clip(val, -3, 3)) / (1.0 + deaths) * (1.0 - danger) * 0.3 ** fruitless / slow
         if src is not None and src >= 0:
             reach = self.reachable_from(src)
             cost = np.array([reach.get(j, np.inf) for j in range(n)])

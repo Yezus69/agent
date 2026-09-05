@@ -334,7 +334,7 @@ class Life:
                     if items:
                         res = cx.rank_frontiers(items, "places that lead onward or upward, doors, paths, objectives")
                         if res and res.get("picks"):
-                            self.arbiter.cortex_weights = {int(p): 1.0 + 2.0 * cx.pick_bonus(int(p)) for p in res["picks"]}
+                            self.arbiter.cortex_weights = {int(p): 1.0 + 4.0 * cx.pick_bonus(int(p)) for p in res["picks"]}
                             self.log(f"cortex: frontier picks {res['picks']}: {str(res.get('hypothesis', ''))[:160]}")
                             did = True
                 if not did and now - self._last_notebook > self.cfg.cortex_notebook_every_s:
