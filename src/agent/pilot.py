@@ -301,6 +301,8 @@ class GCSLConfig:
     updates_per_s: float = 12.0    # throttle so the eyes keep their GPU share
     lag: int = 0                   # 1 when the life loop acts one decision late (see Replay.sample)
     heading_coef: float = 1.0      # the heading head's loss (mean-axis-vector hindsight label)
+    bend_weight: float = 3.0       # extra weight where the heading label differs from the direction executing now:
+                                   # the windows that teach a turn (a tenth of them; the rest say "keep going")
     turn_weight: float = 0.0       # extra weight on decisions where the imitated movement differs from the one
                                    # executing: there momentum is wrong and the goal is the only explanation
 
@@ -379,15 +381,20 @@ class GCSL:
         mean_vec = suffix[:, t_idx] / np.maximum(counts[:, t_idx], 1)[..., None]          # (B,T,2)
         head_mask = torch.from_numpy((counts[:, t_idx] >= 1).astype(np.float32)).to(dev).permute(1, 0)
         head_label = self.pilot.quantise_heading(torch.from_numpy(np.ascontiguousarray(mean_vec)).to(dev)).permute(1, 0)
+        exec_axis = torch.from_numpy(prev_a[..., axis]).to(dev).permute(1, 0)        # (T,B) the direction executing now
+        bend = ((head_label != exec_axis) & (head_label > 0)).float() * head_mask
+        head_w = head_mask * (1.0 + cfg.bend_weight * bend)
         return (feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask,
-                turn, head_label, head_mask)
+                turn, head_label, head_w)
 
     @property
     def _axis(self) -> int:
         return next((k for k, h in enumerate(self.space.heads) if h.kind == "axis"), 0)
 
-    def update(self) -> dict | None:
-        b = self.batch()
+    def update(self, b=None) -> dict | None:
+        """One gradient step on a batch (assembled here, or handed in by the prefetch thread)."""
+        if b is None:
+            b = self.batch()
         if b is None:
             return None
         (feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask,
@@ -467,10 +474,13 @@ class GCSL:
         if pilot.use_heading and cfg.heading_coef > 0:
             h_logits = pilot.heading(out)                                                    # (T,B,S)
             h_ce = F.cross_entropy(h_logits.reshape(T * B, -1), head_label.reshape(-1), reduction="none").reshape(T, B)
-            head_loss = (h_ce * w * head_mask).sum() / head_mask.sum().clamp_min(1.0)
+            head_loss = (h_ce * w * head_mask).sum() / head_mask.sum().clamp_min(1.0)      # head_mask carries the bend weights
             loss = loss + cfg.heading_coef * head_loss
             with torch.no_grad():
-                head_acc = float(((h_logits.argmax(-1) == head_label).float() * head_mask).sum() / head_mask.sum().clamp_min(1))
+                hm = (head_mask > 0).float()
+                head_acc = float(((h_logits.argmax(-1) == head_label).float() * hm).sum() / hm.sum().clamp_min(1))
+                bend = (head_mask > 1.0).float()
+                stats["acc_heading_bend"] = float(((h_logits.argmax(-1) == head_label).float() * bend).sum() / bend.sum().clamp_min(1))
                 stats["heading"] = float(head_loss.detach())
         if self.updates % 10 == 0:
             with torch.no_grad():
@@ -480,8 +490,9 @@ class GCSL:
                 self.acc_shuffled = float(((lg0.argmax(-1) == acts[:, :, 0, 0]).float()
                                            * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
                 if pilot.use_heading:
+                    hm = (head_mask > 0).float()
                     self.acc_heading_shuffled = float(((pilot.heading(out_s).argmax(-1) == head_label).float()
-                                                       * head_mask).sum() / head_mask.sum().clamp_min(1))
+                                                       * hm).sum() / hm.sum().clamp_min(1))
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(pilot.parameters(), cfg.max_grad_norm)
@@ -507,21 +518,47 @@ class GCSL:
             return
         self._stop = False
 
+        import queue
+        q: queue.Queue = queue.Queue(maxsize=2)
+
+        def produce():
+            # batch assembly (gathers from the replay, host-to-device copies) is ~4x the gradient step; it runs
+            # here so the GPU step never waits for it
+            while not self._stop:
+                try:
+                    b = self.batch()
+                except Exception as e:  # noqa: BLE001
+                    self.last = {"error": repr(e)}
+                    b = None
+                if b is None:
+                    time.sleep(0.5)
+                    continue
+                while not self._stop:
+                    try:
+                        q.put(b, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+
         def loop():
             period = 1.0 / max(0.1, self.cfg.updates_per_s)
             while not self._stop:
                 t0 = time.time()
                 try:
-                    st = self.update()
+                    b = q.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                try:
+                    st = self.update(b)
                 except Exception as e:  # noqa: BLE001
                     self.last = {"error": repr(e)}
                     st = None
                 dt = time.time() - t0
-                if st is None:
-                    time.sleep(0.5)
-                elif dt < period:
+                if st is not None and dt < period:
                     time.sleep(period - dt)
 
+        self._producer = threading.Thread(target=produce, name="gcsl-batch", daemon=True)
+        self._producer.start()
         self._thread = threading.Thread(target=loop, name="gcsl", daemon=True)
         self._thread.start()
 

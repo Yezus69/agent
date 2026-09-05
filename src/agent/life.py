@@ -45,6 +45,7 @@ class LifeConfig:
     new_scene_valence: float = 0.5           # a cut into a never-seen place is provisionally progress
     death_lookback: int = 60
     reset_watch: int = 10                    # decisions after a cut in which landing on a start node = death
+    reset_refractory: int = 40               # one respawn's black flicker is one death, not five (live: 5 resets in 4 s)
     event_span: int = 60                     # decisions credited before an event
     cortex_frontier_every_s: float = 60.0
     cortex_notebook_every_s: float = 600.0
@@ -178,6 +179,7 @@ class Life:
         self.cut_watch: list[int] = [0] * self.N  # decisions left to watch for a reset landing
         self.cut_from: list[int] = [-1] * self.N
         self.cut_black: list[bool] = [False] * self.N   # did the cut pass through a black frame (a load)?
+        self.last_reset_step: list[int] = [-10**9] * self.N
         self.recent_frames: list[list] = [[] for _ in range(self.N)]   # short frame history for filmstrips
         self.step = 0
         self.t0 = time.time()
@@ -303,8 +305,12 @@ class Life:
                         self.atlas.start_flag(node)
                         self.log(f"life: node {node} is a START (cuts land here from {sorted(land)[:6]})")
                 known = 0 <= node < self.atlas.n and self.atlas.visits[node] >= 30
-                if self.atlas.near_start(node) or (known and src >= 0 and src != node):
+                recent = self.step - self.last_reset_step[i] < cfg.reset_refractory
+                if recent and self.atlas.near_start(node):
+                    self.cut_watch[i] = 0             # the same respawn flickering black again is not another death
+                elif self.atlas.near_start(node) or (known and src >= 0 and src != node):
                     self.stats["deaths"] += 1
+                    self.last_reset_step[i] = self.step
                     self.atlas.mark_death(self.trackers[i])
                     self._retract_before_death(i)
                     self.replay.mark_valence(i, -0.5, cfg.death_lookback, previous=True)

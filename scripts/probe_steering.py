@@ -372,7 +372,7 @@ def train_variant(st: Stream, rp: Replay, name: str, opts: dict, updates: int, d
             continue
         if (u + 1) % log_every == 0:
             log(f"  {name}: upd {u + 1} chunk {s['chunk']:.3f} stick {s['acc_stick']:.2f} shuf {s['acc_stick_shuffled_goal']:.2f} "
-                f"heading {s.get('acc_heading', 0):.2f} shuf {s.get('acc_heading_shuffled_goal', 0):.2f} "
+                f"heading {s.get('acc_heading', 0):.2f} shuf {s.get('acc_heading_shuffled_goal', 0):.2f} bend {s.get('acc_heading_bend', 0):.2f} "
                 f"idm {s['acc_idm']:.2f} dcos {s.get('fwd_dcos', 0):.3f} ({(time.time() - t0) / (u + 1) * 1000:.0f} ms/upd)")
     return pilot
 
@@ -448,8 +448,10 @@ VARIANTS = {
     "turn": {"pilot": {"use_heading": False}, "gcsl": {"turn_weight": 4.0}},
     "corr": {"pilot": {"use_heading": False, "use_corr": True}},
     "corr_turn": {"pilot": {"use_heading": False, "use_corr": True}, "gcsl": {"turn_weight": 4.0}},
-    "heading": {},
-    "heading_corr": {"pilot": {"use_corr": True}},
+    "heading": {"gcsl": {"bend_weight": 0.0}},
+    "heading_bend": {},
+    "heading_corr": {"pilot": {"use_corr": True}, "gcsl": {"bend_weight": 0.0}},
+    "heading_bend_corr": {"pilot": {"use_corr": True}},
 }
 
 
