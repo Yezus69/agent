@@ -79,6 +79,7 @@ class ArbiterConfig:
     rerank_margin: float = 0.15      # the model overrides the policy's own proposal only by this much cosine
     max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs
     rehearse_every: int = 3000
+    look_around: int = 14            # decisions of standing still and tapping the camera on arrival (0 = off)
 
 
 @dataclass
@@ -375,7 +376,7 @@ class Arbiter:
             if leg is not None:
                 if changed[i]:
                     leg.last_change = self.step
-                    if node == leg.target:
+                    if node >= 0 and self.atlas.same_place(node, leg.target):
                         self.atlas.leg_result(leg.path[-2] if len(leg.path) >= 2 else node, leg.target, True)
                         final = leg.final
                         self._end_leg(i, True, node)
@@ -384,7 +385,12 @@ class Arbiter:
                         else:
                             self._on_arrival(i, node)
                     elif node >= 0:
-                        if node in leg.path:
+                        if node not in leg.path and leg.expected >= 0 and self.atlas.same_place(node, leg.expected):
+                            node_on_path = leg.expected      # another heading of the expected place
+                        else:
+                            node_on_path = node
+                        if node_on_path in leg.path:
+                            node = node_on_path
                             # on the planned path: advance along it, no re-planning (a Dijkstra over a few thousand
                             # nodes per node change per instance was most of the arbiter's time)
                             k = leg.path.index(node)
@@ -471,6 +477,10 @@ class Arbiter:
                     a = np.asarray(st.route[st.route_i], dtype=np.int64)
                     st.route_i += 1
                     self.stats["route"] += 1
+                elif st.route_slot is None:
+                    st.route = None                 # a look-around ended; the intent's own plan continues
+                    a = babble_acts[i]
+                    self.stats["babble"] += 1
                 else:
                     self._route_failed(st)          # ran out without an event: counts as a failure until note_event resets it
                     st.intent = Intent.BABBLE
@@ -513,9 +523,28 @@ class Arbiter:
                 a[h] = 1
         return a
 
+    def _look_around(self, i: int) -> None:
+        """A few decisions of standing still while tapping the camera group: the place gets seen from other
+        angles and its bag of views grows (the atlas joins stationary views to the node). Generic: the axis
+        head goes neutral, the button-group head is tapped."""
+        st = self.inst[i]
+        space = self.space
+        group = next((k for k, h in enumerate(space.heads) if h.kind != "axis" and h.size > 2), None)
+        seq = []
+        for v in (range(1, space.heads[group].size) if group is not None else []):
+            a = space.neutral()
+            a[group] = v
+            seq += [a.copy(), space.neutral(), space.neutral()]
+        seq = [space.neutral()] * 3 + seq + [space.neutral()] * 2
+        st.route = seq[:self.cfg.look_around]
+        st.route_i = 0
+        st.route_slot = None
+
     def _on_arrival(self, i: int, node: int) -> None:
         """Reached the leg's target: what to do there depends on the intent."""
         st = self.inst[i]
+        if self.cfg.look_around > 0 and st.intent in (Intent.FRONTIER, Intent.OBJECTIVE, Intent.REHEARSE):
+            self._look_around(i)
         if st.intent == Intent.FRONTIER:
             self.frontier_visits[node] = self.frontier_visits.get(node, 0) + 1
             st.minted_during = 0

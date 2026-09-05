@@ -52,7 +52,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-KINDS = ("walk", "cut", "death", "drop")
+KINDS = ("walk", "cut", "death", "drop", "same")   # same: two nodes seen from one spot without moving (headings of one place)
 
 
 class Edge:
@@ -129,6 +129,8 @@ class Atlas:
         self._hood: dict[int, list[int]] = {}           # node -> its 3-hop out-neighbourhood (cache; cleared on a new edge)
         self.step = 0
         self.events: list[dict] = []
+        self.stats_same = 0      # "same place" edges written
+        self.stats_still = 0     # mints avoided because the avatar stood still
         if self.path and (self.path / "atlas.npz").exists():
             self.load()
 
@@ -325,21 +327,39 @@ class Atlas:
                                                                 bool(stationary[i]))
         return nodes, changed, minted
 
+    STATIONARY_HOLD = 12   # decisions after leaving a node during which standing still means "still there"
+
     def _observe_one(self, tr: "Atlas.Tracker", emb: np.ndarray, sims: np.ndarray, frame, cut: bool,
                      stationary: bool = False) -> tuple[int, bool, bool]:
         """``stationary``: the avatar did not move over the last decisions (neutral movement axis), so a changed
-        picture is the same place from another angle: it joins the node's bag of views. That is how a place
-        becomes recognisable from every approach without the bag creeping along a walk."""
+        picture is the same place from another angle: it joins the node's bag of views instead of minting a
+        duplicate, and a belief that flips to another known node while standing still makes the two nodes one
+        place (a "same" edge). That is how a place becomes recognisable from every approach without the bag
+        creeping along a walk (live before this: 1.2 views per node, 6,000 nodes on one lawn, and a third of
+        planned hops aimed at a heading the pilot could never see on arrival)."""
         tr.t += 1
         prev = tr.node
         if cut:
             self._reset_after_cut(tr)
         node, bmax, pred_mass, best_cos, best_j = self._filter(tr, sims)
         minted = False
+        still_here = stationary and not cut and tr.last >= 0 and tr.t - tr.t_last <= self.STATIONARY_HOLD
+        if still_here and node >= 0 and node != tr.last and not self._same(node, tr.last):
+            self._traverse(tr.last, node, 1, False, kind="same")
+            self._traverse(node, tr.last, 1, False, kind="same")
+            self.stats_same += 1
         if self.n == 0 or best_cos < self.threshold:
             e = np.asarray(emb, dtype=np.float32)
             explained = pred_mass >= 0.5 and self.n > 0
-            if explained:
+            if still_here and node < 0:
+                # standing where we were, seeing it from a new angle: a view of that place, not a new place
+                node = tr.last
+                self.add_view(node, e, self.STATIONARY_MIN_CENT)
+                tr.b_nodes, tr.b_prob = np.array([node]), np.array([1.0])
+                bmax = 1.0
+                tr.cand, tr.cand_n, tr.low_n = None, 0, 0
+                self.stats_still += 1
+            elif explained:
                 tr.cand, tr.cand_n, tr.low_n = None, 0, 0
             else:
                 if tr.cand is None:
@@ -576,12 +596,37 @@ class Atlas:
         if 0 <= j < self.n:
             self.deaths[j] += 1
 
+    # -- places: nodes joined by "same" edges are one place -------------------------------------
+    def _same(self, a: int, b: int) -> bool:
+        e = self.edges.get(a, {}).get(b)
+        return e is not None and e.kind == "same"
+
+    def place_nodes(self, j: int) -> list[int]:
+        """j and every node reachable from it over "same" edges (a place's headings)."""
+        if j < 0 or j >= self.n:
+            return []
+        out = [j]
+        seen = {j}
+        k = 0
+        while k < len(out) and len(out) < 16:
+            for v, e in self.edges.get(out[k], {}).items():
+                if e.kind == "same" and v not in seen:
+                    seen.add(v)
+                    out.append(v)
+            k += 1
+        return out
+
+    def same_place(self, a: int, b: int) -> bool:
+        return a == b or (a >= 0 and b >= 0 and b in self.place_nodes(a))
+
     # -- planning ------------------------------------------------------------------
     def traversable(self, e: Edge) -> bool:
         return e.kind != "death" and not e.closed
 
     def edge_cost(self, u: int, v: int) -> float:
         e = self.edges[u][v]
+        if e.kind == "same":
+            return 1.0                                # a turn of the head
         if e.kind == "cut":
             return e.mean_steps                       # a load costs what it costs
         cost = e.mean_steps / max(e.ema, 0.1) + 50.0 * self.danger[v]
@@ -633,11 +678,11 @@ class Atlas:
             nxt = set()
             for u in frontier:
                 for v, e in self.edges.get(u, {}).items():
-                    if e.kind == "walk" and v not in seen:
+                    if e.kind in ("walk", "same") and v not in seen:
                         nxt.add(v)
                 for w in self.rev.get(u, ()):
                     e = self.edges.get(w, {}).get(u)
-                    if e is not None and e.kind == "walk" and w not in seen:
+                    if e is not None and e.kind in ("walk", "same") and w not in seen:
                         nxt.add(w)
             for v in nxt:
                 if self.start[v]:
@@ -689,13 +734,13 @@ class Atlas:
         return nxt
 
     def goal_views(self, node_ids, cur_emb) -> np.ndarray:
-        """(len(node_ids), D) float32: per node the stored view most like ``cur_emb``,
-        so the pilot's goal is the angle it will actually recognise."""
+        """(len(node_ids), D) float32: per node the stored view most like ``cur_emb`` over the node and the
+        other headings of its place, so the pilot's goal is the angle it will actually recognise."""
         cur = self._unit(cur_emb)
         out = np.zeros((len(node_ids), self.D), dtype=np.float32)
         for i, j in enumerate(node_ids):
             if 0 <= j < self.n:
-                vs = self.node_views(int(j))
+                vs = np.concatenate([self.node_views(int(k)) for k in self.place_nodes(int(j))], axis=0)
                 out[i] = vs[int(np.argmax(vs @ cur))]
         return out
 
@@ -821,7 +866,8 @@ class Atlas:
                 kinds[e.kind] += 1
                 closed += int(e.closed)
         return {"nodes": n, "edges": sum(kinds.values()), "cut_edges": kinds["cut"], "death_edges": kinds["death"],
-                "drop_edges": kinds["drop"], "closed_edges": closed, "views": int(sum(self.n_views[:n])),
+                "drop_edges": kinds["drop"], "same_edges": kinds["same"], "closed_edges": closed,
+                "views": int(sum(self.n_views[:n])), "still_views": self.stats_still,
                 "step": self.step, "visits_total": int(sum(self.visits[:n])),
                 "valued": int(sum(1 for v in self.valence[:n] if v > 0.5)),
                 "deadly": int(sum(1 for d in self.deaths[:n] if d > 0)),
@@ -840,7 +886,7 @@ class Atlas:
 
         for u, d in self.edges.items():
             for v, e in d.items():
-                if e.kind in ("walk", "drop"):
+                if e.kind in ("walk", "drop", "same"):
                     ra, rb = find(u), find(v)
                     if ra != rb:
                         parent[ra] = rb

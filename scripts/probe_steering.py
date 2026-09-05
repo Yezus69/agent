@@ -248,6 +248,65 @@ def score_sticks(st: Stream, pairs: dict, stick: np.ndarray) -> dict:
         m = (pairs["k"] >= lo) & (pairs["k"] <= hi)
         if m.any():
             out[name] = round(float(cos[m].mean()), 3)
+    # by the camera's turn between now and the goal frame: views overlap only below ~55 degrees, so a policy
+    # that reads the goal's layout can only win the first two bins; beyond that only memory can steer
+    dyaw = np.abs(np.angle(np.exp(1j * (st.yaw[goals] - st.yaw[rows]))))
+    for lo, hi, name in ((0, 25, "dyaw0-25"), (25, 55, "dyaw25-55"), (55, 180, "dyaw55+")):
+        m = (dyaw >= np.deg2rad(lo)) & (dyaw < np.deg2rad(hi)) & (pairs["k"] >= 6)
+        if m.sum() >= 20:
+            out[name] = f"{cos[m].mean():.3f}/n{int(m.sum())}"
+    return out
+
+
+def servo_sticks(st: Stream, pairs: dict, cells_hw: tuple[int, int] = (3, 4), min_match: float = 0.6) -> np.ndarray:
+    """Zero-training visual servo on the eyes' grid: for every cell of the goal view find the best-matching
+    cell of the current view; the mean horizontal offset (goal column - current column, over confident
+    matches) says whether the goal's content sits left or right of where it should be. Left -> stick NW,
+    right -> NE, centred -> N (forward); no confident match -> N. A floor every learned variant must beat."""
+    rows, goals = pairs["rows"], pairs["goal_rows"][:, 2]
+    gh, gw = cells_hw
+    c = gh * gw
+    d = st.D // c
+    f = st.feat[rows].astype(np.float32).reshape(-1, d, c)
+    g = st.feat[goals].astype(np.float32).reshape(-1, d, c)
+    f /= np.linalg.norm(f, axis=1, keepdims=True) + 1e-6
+    g /= np.linalg.norm(g, axis=1, keepdims=True) + 1e-6
+    sim = np.einsum("bdi,bdj->bij", f, g)                      # (B, cur cell i, goal cell j)
+    col = np.arange(c) % gw
+    best_i = sim.argmax(1)                                      # (B, j): current cell matching goal cell j
+    conf = sim.max(1)                                           # (B, j)
+    offset = (col[None, :] - col[best_i]).astype(np.float64)    # goal column - current column of its match
+    w = (conf > min_match).astype(np.float64)
+    shift = (offset * w).sum(1) / np.maximum(w.sum(1), 1e-6)
+    labels = N64_ACTIONS.heads[st.axis].labels
+    north, nw, ne = labels.index("N++"), labels.index("NW++"), labels.index("NE++")
+    out = np.full(len(rows), north, dtype=np.int64)
+    # goal column > matched current column: the goal's content sits to the RIGHT of where it should be in the
+    # current view... no: the goal cell j at column c_j is found at current column c_i; the content will be at
+    # column c_j once we face the goal, so it must move from c_i to c_j: c_i < c_j means it is currently to
+    # the LEFT and we turn left
+    out[(shift > 0.5) & (w.sum(1) > 0)] = nw
+    out[(shift < -0.5) & (w.sum(1) > 0)] = ne
+    return out
+
+
+def mean_stick_label(st: Stream, rows: np.ndarray, ks: np.ndarray) -> np.ndarray:
+    """A pixel-free, telemetry-free hindsight label the AGENT can compute: the mean of its own stick vectors
+    over the remaining path to the goal, quantised to the nearest held direction. A detour (north for three,
+    then east for three) labels as north-east: the direct camera-relative direction, which the action taken at
+    t is not. Neutral when the path barely moved the stick."""
+    out = np.zeros(len(rows), dtype=np.int64)
+    labels = N64_ACTIONS.heads[st.axis].labels
+    dirs = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
+    for j, (r, k) in enumerate(zip(rows, ks)):
+        sticks = st.action[r:r + k * st.N:st.N, st.axis]
+        v = STICK_DIRS[sticks].mean(0)
+        if np.linalg.norm(v) < 0.25 * STICK_MAG[STICK_DIRS.shape[0] - 1]:
+            out[j] = 0
+            continue
+        ang = np.arctan2(v[1], v[0])
+        d = int(np.round(ang / (np.pi / 4))) % 8
+        out[j] = labels.index(dirs[d] + "++")
     return out
 
 
@@ -412,6 +471,9 @@ def main() -> int:
     results["oracle_babble"] = score_sticks(st, pairs, st.action[rows, st.axis])
     results["momentum_prev"] = score_sticks(st, pairs, st.action[rows - st.N, st.axis])
     results["random"] = score_sticks(st, pairs, rng.integers(1, 25, size=len(rows)))
+    results["forward_only"] = score_sticks(st, pairs, np.full(len(rows), N64_ACTIONS.heads[st.axis].labels.index("N++")))
+    results["servo_corr"] = score_sticks(st, pairs, servo_sticks(st, pairs))
+    results["label_mean_stick"] = score_sticks(st, pairs, mean_stick_label(st, rows, pairs["k"]))
     for k, v in results.items():
         log(f"{k:14s} {v}")
     last_train_row = first_eval * st.N
