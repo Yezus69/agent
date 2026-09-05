@@ -320,7 +320,7 @@ class Replay:
         decision late (its decision at frame t is executed during t+1 -> t+2, overlapping the emulators), so
         the chunk targets for row t are the actions at rows t+1.., and its "previous action" input is the
         one executing now, action[row]."""
-        rows_l, k_l, src_l, w_l = [], [], [], []
+        rows_l, k_l, src_l = [], [], []
         tries = 0
         while len(rows_l) < B and tries < B * 8:
             tries += 1

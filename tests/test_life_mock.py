@@ -16,7 +16,6 @@ import torch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from agent.arbiter import Intent  # noqa: E402
 from agent.life import Life, LifeConfig  # noqa: E402
 from agent.mock_env import MockFleet  # noqa: E402
 

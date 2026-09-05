@@ -36,7 +36,7 @@ import time
 import numpy as np
 import torch
 
-from agent.explore import Babble
+from agent.babble import Babble
 
 
 class Intent(IntEnum):

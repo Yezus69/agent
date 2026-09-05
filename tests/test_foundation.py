@@ -278,7 +278,7 @@ def test_events_cut_black_and_hud():
 
 # ----------------------------------------------------------------------------- mock stream end to end
 def test_mock_stream_builds_a_map_the_planner_can_use():
-    from agent.explore import Babble
+    from agent.babble import Babble
     from agent.mock_env import MockFleet
 
     N = 4

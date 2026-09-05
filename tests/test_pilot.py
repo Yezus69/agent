@@ -14,7 +14,7 @@ import torch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from agent.explore import Babble  # noqa: E402
+from agent.babble import Babble  # noqa: E402
 from agent.mock_env import MockFleet  # noqa: E402
 from agent.pilot import GCSL, GCSLConfig, Pilot  # noqa: E402
 from agent.replay import Replay  # noqa: E402

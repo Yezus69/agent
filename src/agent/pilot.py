@@ -35,7 +35,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from agent.body import _mixed_log_probs
 from agent.gamespec import ActionSpace
 
 CHUNK = 4
@@ -46,6 +45,13 @@ UNIMIX = 0.01
 
 def dist_bucket(k: np.ndarray) -> np.ndarray:
     return np.searchsorted(np.array(DIST_EDGES), k, side="left")
+
+
+def _mixed_log_probs(logits: torch.Tensor, unimix: float = UNIMIX) -> torch.Tensor:
+    """log of (1-unimix) * softmax(logits) + unimix / K: a hard floor against a collapsed head."""
+    k = logits.shape[-1]
+    probs = F.softmax(logits, -1) * (1.0 - unimix) + unimix / k
+    return torch.log(probs)
 
 
 class _ThumbCNN(nn.Module):
@@ -100,7 +106,7 @@ class Pilot(nn.Module):
         nn.init.orthogonal_(self.out_all.weight, gain=0.01)
         nn.init.zeros_(self.out_all.bias)
         self.register_buffer("dist_centers", torch.tensor(DIST_CENTERS))
-        H, S = len(sizes), max(sizes)
+        S = max(sizes)
         offsets = np.cumsum([0] + sizes[:-1])
         idx = np.minimum(offsets[:, None] + np.arange(S)[None, :], sum(sizes) - 1)
         mask = (np.arange(S)[None, :] < np.array(sizes)[:, None])
@@ -334,12 +340,12 @@ class GCSL:
             for i in range(n):
                 lg = logits[m * n + i]
                 tgt = acts[:, :, m, i]
-                l = F.cross_entropy(lg.reshape(T * B, -1), tgt.reshape(-1), reduction="none").reshape(T, B)
-                ce = ce + l * amask[:, :, m]
+                ce_h = F.cross_entropy(lg.reshape(T * B, -1), tgt.reshape(-1), reduction="none").reshape(T, B)
+                ce = ce + ce_h * amask[:, :, m]
                 if m == 0 and i == 0:
                     with torch.no_grad():
                         acc_first = float(((lg.argmax(-1) == tgt).float() * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
-                        stats[f"ce_{self.space.heads[0].name}"] = float((l * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
+                        stats[f"ce_{self.space.heads[0].name}"] = float((ce_h * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
         ce = ce / amask.sum(-1).clamp_min(1.0)
         chunk_loss = (ce * w).mean()
         # inverse dynamics: p(a_t | h_t, e_{t+1})
