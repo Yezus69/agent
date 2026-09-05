@@ -184,11 +184,13 @@ class Pilot(nn.Module):
 @dataclass
 class GCSLConfig:
     lr: float = 3e-4
-    batch: int = 48            # windows
-    T: int = 12                # decisions per window
-    k_min: int = 4
-    k_max: int = 32
-    geometric: float = 0.08    # k ~ geometric (mean ~12), clipped to [k_min, k_max]
+    batch: int = 64            # windows
+    T: int = 8                 # decisions per window
+    k_min: int = 2
+    k_max: int = 24
+    geometric: float = 0.2     # k ~ geometric (mean ~5), clipped to [k_min, k_max]: short hops, where the
+                               # action is determined by (here, goal); babble's first action toward a goal 12+
+                               # decisions away is nearly random (live: legs wandered, 0/216 arrivals)
     mix: tuple = (0.6, 0.2, 0.2)   # ring / reservoir / valued
     prev_drop: float = 0.5     # zero the previous-action input on this share of windows (see pilot docstring)
     dist_coef: float = 0.5

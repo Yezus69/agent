@@ -71,7 +71,7 @@ class ArbiterConfig:
     stuck_cos: float = 0.98
     stuck_babble: int = 20
     commit: int = 2                  # decisions executed from a chunk before re-querying
-    temperature: float = 0.7
+    temperature: float = 0.5           # legs decode sharply; babble supplies the variety
     quotas: tuple = (3, 3, 1, 1)     # OBJECTIVE, FRONTIER, REPLAY/EXPERIMENT/REHEARSE, BABBLE at N=8
     frontier_pool: int = 12
     max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs

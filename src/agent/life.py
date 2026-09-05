@@ -50,7 +50,10 @@ class LifeConfig:
     cortex_notebook_every_s: float = 600.0
     atlas_threshold: float = 0.94            # place size for DINO grid features on SM64 (0.92 gave a 700-unit median radius)
     atlas_new_margin: float = 0.02           # how far below the threshold the "elsewhere" hypothesis emits
-    atlas_temp: float = 0.03                 # emission temperature: sharper than the belief prior
+    atlas_new_prior: float = 0.10            # prior mass of "elsewhere" each decision (0.05 never let a walk leave a node)
+    atlas_temp: float = 0.015                # emission temperature: a 0.04 cosine deficit must beat the stay prior
+    atlas_view_min_cent: float = 0.99        # views added to a node must be this close to its centroid: 0.5 let nodes
+                                             # swallow the whole field (sealed probe: 1,040 units walked per stuck node)
     lag: int = 1                             # act one decision late so the eyes and pilot overlap the emulators
     arbiter: dict = field(default_factory=dict)
     gcsl: dict = field(default_factory=dict)
@@ -140,7 +143,9 @@ class Life:
         self.D = D
         self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas")
         self.atlas.NEW_MARGIN = float(self.cfg.atlas_new_margin)
+        self.atlas.NEW = float(self.cfg.atlas_new_prior)
         self.atlas.TEMP = float(self.cfg.atlas_temp)
+        self.atlas.VIEW_MIN_CENT = float(self.cfg.atlas_view_min_cent)
         self.lag = int(self.cfg.lag) if hasattr(fleet, "step_async") else 0
         gcfg = dict(self.cfg.gcsl)
         gcfg.setdefault("lag", self.lag)

@@ -50,7 +50,8 @@ class Babble:
                     if self.hold[i, h] > 0:
                         self.hold[i, h] -= 1
                         acts[i, h] = self.value[i, h]
-                    elif self.rng.random() < self.tap_p:
+                    elif self.rng.random() < (self.tap_p if head.size <= 2 else 0.4 * self.tap_p):
+                        # button groups (a camera cluster) are tapped more rarely: every tap changes the view
                         self.hold[i, h] = int(self.rng.integers(0, 3))
                         self.value[i, h] = 1 if head.size <= 2 else int(self.rng.integers(1, head.size))
                         acts[i, h] = self.value[i, h]
