@@ -66,11 +66,11 @@ pinned and its actions become a route.
 |---|---|---|
 | mechanism: pilot learns to reach hindsight goals | `tests/test_pilot.py` on the mock (babble → GCSL → arrival vs babble) | pilot 3-5x babble arrival (0.13-0.16 vs 0.03); the featureless mock aliases most goals |
 | end to end on the mock | `tests/test_life_mock.py` (4 instances, 4000 steps, pixels only) | maps 200+ places, door crossed, cut event credited, deaths caught, learner and legs active |
-| live throughput | `run.py live` status line timers | 148 → 111 dec/s over 6 min with 8 instances (decays with atlas size and the learner) — below the 200 target |
+| live throughput | `run.py live` status line timers | 148 → 111 dec/s at first (eyes 24 ms, arbiter 22 ms, emulators idle); after the fused output layer, cv2 downsampler and the learner on the second GPU: 216 → 156 dec/s over 6.5 min (eyes still ~20-30 ms: DINO plus a GPU sync) |
 | live events | scoreboard deaths/levels vs detected | false cuts 0/min after the camera-babble fix; deaths caught by the start-landing rule; HUD keys still ~40/min (under review) |
-| live atlas | `scripts/probe_localisation.py` (within 600 units of the node centroid, purity) | pending |
+| live atlas | `scripts/probe_localisation.py` (within 600 units of the node centroid, purity) and `probe_stalls.py` (units walked while the node stays put) | first tuning (0.92, view bags, soft emission): 45-51% within 600, median 580-690 units, and 1,040 units walked per stuck node. Tuned (0.94, no view creep, emission 0.015, elsewhere prior 0.10): **88% within 600, median 137 units, purity 1.0, 0.2% of nodes spread over 1,500**; stuck-node walks fell to 243 units |
 | live castle entry (TV mode) | scoreboard `castle_inside` | **entered at minute 4 of the second smoke (instance 2, step 3485)**, credited as a novel-scene event |
-| pilot hop rate live | legs arrived / started in the status line | 0/206 in the first 6 min (young pilot; legs were 10-20 hops, now chained at 8) |
+| pilot hop rate live | legs arrived / started and hops in the status line | smoke 3 (coarse atlas): 0/259 arrived, 46 hops; smoke 4 (tuned atlas): 1/194 arrived, 124 hops, 146 legs lost to 'no plan' on a fragmented directed graph (now planned with reverse walks) and a pilot that imitates momentum (shuffled-goal accuracy 0.55 vs 0.78) — the forward model + chunk re-ranking is the answer under test |
 
 ## 4. Running v5
 
