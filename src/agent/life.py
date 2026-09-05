@@ -465,6 +465,8 @@ class Life:
         (self.out / "life.jsonl").touch()
         self._watchdog()
         executing = np.zeros((N, self.space.n_heads), dtype=np.int64)      # the action running during t -> t+1
+        axis = next((k for k, h in enumerate(self.space.heads) if h.kind == "axis"), 0)
+        still = np.zeros(N, dtype=np.int64)                                 # decisions in a row with a neutral axis
         deadline = time.time() + max_minutes * 60.0
         while time.time() < deadline and not self._stop and not (self.out / "STOP").exists():
             if max_steps is not None and self.step >= max_steps:
@@ -512,7 +514,9 @@ class Life:
                 if flags[i] & FLAG_CUT:
                     self.replay.new_segment(i)
             prev_nodes = nodes.copy()
-            nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, (flags & FLAG_CUT) > 0)
+            still = np.where(executing[:, axis] == 0, still + 1, 0)
+            nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, (flags & FLAG_CUT) > 0,
+                                                            stationary=still >= 3)
             t0 = self._tick("atlas", t0)
             rows = self.replay._block_rows(self.step - 1)
             self.replay.flags[rows] |= flags                       # the flags describe the transition into this frame

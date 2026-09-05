@@ -192,11 +192,11 @@ class Atlas:
         """(k, D) float32: the centroid then the extra views of node j."""
         return self.views[j, :self.n_views[j]]
 
-    def add_view(self, j: int, emb: np.ndarray) -> bool:
+    def add_view(self, j: int, emb: np.ndarray, min_cent: float | None = None) -> bool:
         """Add a view to node j; when the bag is full, replace the most redundant
         view (highest cosine to another view) so the bag keeps its spread."""
         e = self._unit(emb)
-        if float(e @ self.views[j, 0]) < self.VIEW_MIN_CENT:
+        if float(e @ self.views[j, 0]) < (self.VIEW_MIN_CENT if min_cent is None else float(min_cent)):
             return False
         k = self.n_views[j]
         if k < self.S:
@@ -300,7 +300,9 @@ class Atlas:
         return int(nodes[0]), bool(changed[0]), bool(minted[0])
 
     @torch.no_grad()
-    def observe_all(self, trackers: list, feats, frames=None, cuts=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    STATIONARY_MIN_CENT = 0.5   # a view seen while the avatar stood still may be this far from the centroid
+
+    def observe_all(self, trackers: list, feats, frames=None, cuts=None, stationary=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """All instances, one fleet step. ``feats`` (B,D) tensor on any device or
         array. Returns (node, changed, minted) per instance. Edges are recorded
         here: last node -> new node with the decisions it took; a cut makes the
@@ -314,14 +316,20 @@ class Atlas:
         sims = self.emission(feats)          # one GPU pass for the whole fleet
         frames = frames if frames is not None else [None] * B
         cuts = cuts if cuts is not None else [False] * B
+        stationary = stationary if stationary is not None else [False] * B
         nodes = np.full(B, -1, dtype=np.int64)
         changed = np.zeros(B, dtype=bool)
         minted = np.zeros(B, dtype=bool)
         for i, tr in enumerate(trackers):
-            nodes[i], changed[i], minted[i] = self._observe_one(tr, embs[i], sims[i], frames[i], bool(cuts[i]))
+            nodes[i], changed[i], minted[i] = self._observe_one(tr, embs[i], sims[i], frames[i], bool(cuts[i]),
+                                                                bool(stationary[i]))
         return nodes, changed, minted
 
-    def _observe_one(self, tr: "Atlas.Tracker", emb: np.ndarray, sims: np.ndarray, frame, cut: bool) -> tuple[int, bool, bool]:
+    def _observe_one(self, tr: "Atlas.Tracker", emb: np.ndarray, sims: np.ndarray, frame, cut: bool,
+                     stationary: bool = False) -> tuple[int, bool, bool]:
+        """``stationary``: the avatar did not move over the last decisions (neutral movement axis), so a changed
+        picture is the same place from another angle: it joins the node's bag of views. That is how a place
+        becomes recognisable from every approach without the bag creeping along a walk."""
         tr.t += 1
         prev = tr.node
         if cut:
@@ -370,7 +378,7 @@ class Atlas:
                 if best_cos >= self.threshold and best_j == node:
                     self._update_centroid(node, emb)
                 elif float(sims[node]) < self.threshold:
-                    self.add_view(node, emb)
+                    self.add_view(node, emb, self.STATIONARY_MIN_CENT if stationary else None)
             if changed and self.thumbs[node] is None and frame is not None:
                 self.thumbs[node] = self._thumb(frame)
         else:
