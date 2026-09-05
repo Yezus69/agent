@@ -73,31 +73,71 @@ pinned and its actions become a route.
 | live castle entry (TV mode) | scoreboard `castle_inside` | entered in smokes 2 (min 4), 3 (min 8), 4 (min 5) and 6 (min 20); not in 5. Each entry is a filmed cut event credited +0.5 and pinned as a valued window; the lobby became an objective |
 | pilot hop rate live | legs arrived / started and hops in the status line; leg films in `clips/leg_*.png` | smoke 3 (coarse atlas): 0/259 arrived, 46 hops. smoke 4 (tuned atlas): 1/194, 124 hops, 146 legs lost to 'no plan' (fixed: reverse-walk planning). smoke 5 (+re-ranking on a feature-space forward model, which learned nothing: 0.90 vs 0.88 'nothing changes'): 6/426, 2.4 hops per leg. smoke 6 (forward model on the feature CHANGE, delta-cosine 0.2; policy overridden only above a 0.15 margin; larger budgets): **14/453 arrived, 4.6 hops per leg**, a filmed arrival inside the castle lobby; 343 of 432 failures are budget overruns, many spent swimming in the moat. smoke 7 (stationary views, slow-place discount, black-gated credit): 12/498, 3.4 hops per leg, castle entered at min 20, atlas 90% within 600 units (median 155) |
 
-## 3.1 Where it stands (2026-09-05, end of the first day) and what the next compute buys
+## 3.1 Where it stands (2026-09-05, evening) and what the evidence says
 
-What is demonstrated, sealed and filmed, in pure TV mode: the agent maps the castle grounds and lobby from
-pixels (88% of decisions within 600 units of their place, purity 1.0), grounds its controls in minutes (inverse
-dynamics 0.8), finds the HUD and names its parts through the cortex, enters the castle by exploration in four of
-six runs, credits the door as progress, catches its deaths, and navigates planned legs with a learned pilot that
-arrives a few percent of the time and makes ~4-5 hops per leg. What is not yet demonstrated: reliable navigation
-(arrivals), the painting, the mountain, the fight, the star.
+The day's first reading (above) was that the pilot's steering was the bottleneck and that arrivals measured it. A sealed
+critique of run v5g and a sealed offline benchmark built the same evening say otherwise on both counts. Everything in
+this section is measured with instruments the agent never reads (`scripts/record_stream.py`, `scripts/probe_steering.py`,
+`scripts/probe_hops.py`; see section 4).
 
-The bottleneck is the pilot's steering, and the evidence says why: hindsight imitation of a random walk cannot
-learn to turn toward a goal (its goals are always downstream of its motion; shuffled-goal accuracy sits within
-0.1 of the real one), and a forward model in eye space only starts to help once it is trained on the feature
-CHANGE. The next steps, in order, each gated by the hop probe (`scripts/curve.py`, leg films):
-1. Forward model capacity and horizon: predict the change over 2 and 4 decisions, more data per update (the learner
-   makes ~4 updates/s: batch assembly is the limit, move it to a worker), and score candidates over 8-decision
-   rollouts (two chunks) instead of one.
-2. Self-imitation of arrivals: an arrived leg is a valued window; sample them at a fixed share so the pilot learns
-   from its own successes rather than from babble alone (the store exists; the share is 20% of batches).
-3. Water and other slow, self-similar regions: the frontier discount by hop duration is in; measure whether the
-   moat stops absorbing legs.
-4. Then the lobby: the painting is a cut event with a black frame; the cortex ranks lobby frontiers; every
-   painting entry pins a route the mushroom body replays.
-A first star from power-on in TV mode needs all four legs of the route to be repeatable; the day's evidence
-supports spending compute on step 1-2 now (minutes-long probes decide), not on a long run yet.
+**What the arrival count was hiding (sealed analysis of v5g, three independent critics).**
+1. After discovery the fleet lived in the moat: 63% of all rows in water, three instances at ~90%, 48 of 56 filmed legs
+   starting in water. The pilot treads water at 0.3 units per decision (babble 9.5); on land it moves at babble speed.
+   Legs are planned INSIDE the water (nearby frontiers are cheap on paper), so an instance that falls in stays in:
+   in v5h 34% of babble rows but 62% of leg rows were in water, and 91% of a swimming instance's leg goals were water nodes.
+2. The death fade was credited as progress: a screen-wide fade keyed as HUD event `hud:0:0:+`, the cortex called it
+   "moving to a new part of the level" (+0.5), and 67 of 108 valued windows and 8-13 of 23 objectives were drowning sites.
+   The OBJECTIVE quota sent instances to drown. Fixed: a HUD event must be local and not a global luminance shift, and
+   VALENCE BY CONSEQUENCE: any event followed by a reset within 60 decisions is unpinned, uncredited, its objective
+   withdrawn, and a key that keeps preceding resets is relabelled as danger. In v5h the valued store held only door cuts.
+3. Atlas nodes were headings, not places (1.2 views per node; nodes within 100 units have view cosine 0.77), so a third of
+   planned hops (reversed or turn-in-place) aimed at a view the pilot could never see on arrival. Added: standing still
+   means still here (views join the node; a belief flip while still writes a "same" edge that planning, arrival credit and
+   goal views honour) and a look-around on arrival. First effect small (v5h: 1.09 views per node, 33 same edges) because
+   babble rarely stands still; the lever needs the look-around to fire more often.
+4. Smaller: the GRU state was never reset (now reset at leg start and death); one respawn's black flicker counted as
+   five deaths (refractory 40 decisions); babble never held a button, so nothing demonstrated swimming (buttons are now
+   held sometimes: hold_button_p 0.25). Sealed deaths doubled in v5h (36 in 20 min vs 17 in 25) - the holds are suspect.
 
+**The steering benchmark (`probe_steering.py` on a 12-minute babble recording, 3000 hindsight pairs, camera yaw
+recovered from babble's own displacements; score = cosine between the direction the chosen stick implies and the
+direction to the goal's sealed position).**
+
+| policy | all pairs | bend pairs (goal off the current motion, k >= 6) |
+|---|---|---|
+| babble's own action (the imitation label) | 0.86 | 0.03 |
+| previous action (pure momentum) | 0.83 | -0.24 |
+| random | -0.01 | -0.08 |
+| best of the 8 directions (ceiling) | - | ~0.97 |
+| **mean of the agent's own stick vectors over the remaining path (the heading label)** | 0.83 | **0.47** |
+| base pilot (imitation, 1500 updates) | 0.62 | -0.15 |
+| + turn-point weighting / + 12x12 cell correspondence / both | 0.58-0.62 | -0.12 to -0.13 |
+| k-NN hindsight over stored rows | 0.20 | 0.00 |
+| edge memory (rows at u whose future reached v; 5% coverage) | 0.33 | -0.24 |
+| heading head on the GRU (1500 / 5000 updates) | 0.67 / 0.47 | -0.06 / +0.17 |
+| v5h's live pilot (heading on the GRU), exact-frame goals / stored-node-view goals | 0.50 / 0.42 | +0.03 / -0.04 |
+| heading head on the static view+goal features only | see `runs/agent/rec1/steering_v4.log` | |
+
+Three conclusions. (a) Momentum scores 96% of the label on hindsight pairs, so hindsight imitation of a random walk has
+almost no incentive to read the goal; every representation or weighting variant of imitation failed on bends because the
+LABEL is a detour: bend pairs are windows where babble turned later, and its action at t points the old way. (b) A
+telemetry-free relabelling fixes the label: the mean of the agent's own axis vectors over the remaining path is the direct
+camera-relative direction (0.47 on bends, 0.83 overall, still 0.58 when the camera turns more than 55 degrees). The pilot
+now has a HEADING head trained on it; legs hold the movement axis where it points. (c) The head must not see momentum:
+on the GRU (previous action, motion) it learned momentum anyway, scored +0.4 offline on babble's previous action, and live,
+fed its own previous action, walked a fixed camera-relative direction (v5h: progress cosine -0.23 on land while moving).
+The head now reads only the current view and the goal views.
+
+**Live, v5h (20 min, every fix above except the static head and the escape rule):** castle entered at minute 3; 317 legs,
+6 arrived; progress cosine -0.115 (a random walk scores 0); water 58%; 36 sealed deaths; learner 4.6k updates (the batch
+prefetch thread later took an update from 201 to 118 ms). Navigation is NOT better than v5g yet; the fade fix, the
+consequence retraction and the reset refractory are.
+
+**What next compute buys, in order.** (1) The static heading head live, with the escape rule (two hop-less legs in a row
+end planning and babble the instance out of the region); judge by `probe_hops.py` progress cosine on land, then arrivals.
+(2) Make places: the look-around must fire on every mint in a new region, not only on arrival, until views per node
+passes 3. (3) Deaths: find what the button holds kill Mario with (death films) before keeping them. (4) Only then the
+lobby and the painting.
 ## 4. Running v5
 
 ```bash
@@ -106,7 +146,13 @@ supports spending compute on step 1-2 now (minutes-long probes decide), not on a
 "C:/Program Files/Python310/python.exe" scripts/atlas_sheet.py runs/agent/<run>            # thumbnails of the map
 "C:/Program Files/Python310/python.exe" scripts/cortex_check.py runs/agent/<run>           # the VLM on the run's own clips
 ```
-`--cortex` needs the llama-server line from `run.py coach --help` on the second GPU. `touch <run>/STOP`
+```bash
+"C:/Program Files/Python310/python.exe" scripts/record_stream.py --out runs/agent/rec1 --envs 8 --minutes 12   # babble through the agent's pipeline + sealed positions
+"C:/Program Files/Python310/python.exe" scripts/probe_steering.py runs/agent/rec1 --variants heading_static --updates 3000   # the offline steering benchmark
+"C:/Program Files/Python310/python.exe" scripts/probe_steering.py runs/agent/rec1 --pilot runs/agent/<run>/pilot.pt --lag 1 --atlas runs/agent/rec1/atlas   # a live pilot, act-time goals
+"C:/Program Files/Python310/python.exe" scripts/probe_hops.py runs/agent/<run>          # sealed: progress toward goal nodes, water share, valued composition
+```
+`--cortex` needs the llama-server line in `run.py` (LLAMA_SERVER_HINT) on the second GPU. `touch <run>/STOP`
 ends a life cleanly (checkpoint written). Every run leaves `life.jsonl` (status every 30 s),
 `score.jsonl` and `score_rows.npy` (sealed), `clips/` (event and death filmstrips), `atlas/`,
 `pilot.pt`, `hud_mask.png`.
