@@ -353,8 +353,11 @@ def pilot_sticks(st: Stream, pilot: Pilot, pairs: dict, device, T: int = 8, batc
         first = torch.zeros(T, B, device=device)
         first[0] = 1.0
         o, _, _ = pilot.forward_seq(feat, pfeat, g, th, poh, first, pilot.initial_state(B, device))
-        lg = pilot._chunk_logits(o[-1:])[st.axis][0]                          # first chunk step, stick head
-        out[b0:b0 + batch] = lg.argmax(-1).cpu().numpy()
+        if getattr(pilot, "use_heading", False):
+            out[b0:b0 + batch] = pilot.head_direction(o[-1]).cpu().numpy()
+        else:
+            lg = pilot._chunk_logits(o[-1:])[st.axis][0]                      # first chunk step, stick head
+            out[b0:b0 + batch] = lg.argmax(-1).cpu().numpy()
     return out
 
 
@@ -369,6 +372,7 @@ def train_variant(st: Stream, rp: Replay, name: str, opts: dict, updates: int, d
             continue
         if (u + 1) % log_every == 0:
             log(f"  {name}: upd {u + 1} chunk {s['chunk']:.3f} stick {s['acc_stick']:.2f} shuf {s['acc_stick_shuffled_goal']:.2f} "
+                f"heading {s.get('acc_heading', 0):.2f} shuf {s.get('acc_heading_shuffled_goal', 0):.2f} "
                 f"idm {s['acc_idm']:.2f} dcos {s.get('fwd_dcos', 0):.3f} ({(time.time() - t0) / (u + 1) * 1000:.0f} ms/upd)")
     return pilot
 
@@ -440,10 +444,12 @@ def edge_sticks(st: Stream, pairs: dict, last_train_row: int, device, top: int =
 
 
 VARIANTS = {
-    "base": {},
-    "turn": {"gcsl": {"turn_weight": 4.0}},
-    "corr": {"pilot": {"use_corr": True}},
-    "corr_turn": {"pilot": {"use_corr": True}, "gcsl": {"turn_weight": 4.0}},
+    "base": {"pilot": {"use_heading": False}},
+    "turn": {"pilot": {"use_heading": False}, "gcsl": {"turn_weight": 4.0}},
+    "corr": {"pilot": {"use_heading": False, "use_corr": True}},
+    "corr_turn": {"pilot": {"use_heading": False, "use_corr": True}, "gcsl": {"turn_weight": 4.0}},
+    "heading": {},
+    "heading_corr": {"pilot": {"use_corr": True}},
 }
 
 

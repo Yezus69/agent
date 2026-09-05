@@ -75,9 +75,17 @@ class _ThumbCNN(nn.Module):
 class Pilot(nn.Module):
     def __init__(self, space: ActionSpace, feat_dim: int = 4608, *, eye_proj: int = 256, goal_proj: int = 128,
                  thumb_proj: int = 128, gru: int = 512, chunk: int = CHUNK, use_thumb: bool = True,
-                 use_corr: bool = False, corr_cells: int = 12, corr_proj: int = 128) -> None:
+                 use_corr: bool = False, corr_cells: int = 12, corr_proj: int = 128, use_heading: bool = True) -> None:
         super().__init__()
         self.space = space
+        self.axis = space.axis
+        # the HEADING head: which way to hold the movement axis to go straight for the goal. Its target is not
+        # the action taken (hindsight imitation of a random walk labels a detour's first leg as "the way to
+        # the goal": on the sealed benchmark babble's own action scores 0.03 on bend pairs, momentum -0.24)
+        # but the mean of the agent's own axis vectors over the remaining path to the goal, quantised: a
+        # pixel-only, telemetry-free label that scores 0.47 on the same pairs
+        self.use_heading = bool(use_heading)
+        self.register_buffer("axis_vec", torch.tensor(space.axis_vectors()))          # (S,2)
         self.D = int(feat_dim)
         self.chunk = int(chunk)
         self.gru_dim = int(gru)
@@ -104,6 +112,7 @@ class Pilot(nn.Module):
         self.head_sizes = sizes
         self.out_all = nn.Linear(gru, sum(sizes))
         self.dist = nn.Sequential(nn.Linear(gru + goal_proj, 256), nn.ReLU(), nn.Linear(256, len(DIST_EDGES) + 1))
+        self.heading = nn.Linear(gru, space.heads[self.axis].size)
         self.idm = nn.ModuleList([nn.Linear(gru + eye_proj, h.size) for h in space.heads])
         # the forward model: what the eyes will see after executing a chunk from here. Trained on every
         # window, it lets the arbiter re-rank candidate chunks by how close they bring the goal view -
@@ -205,7 +214,7 @@ class Pilot(nn.Module):
     # -- acting -------------------------------------------------------------------------------------
     @torch.no_grad()
     def act(self, feat, prev_feat, goals, thumbs, prev_onehot, h, *, deterministic: bool = False,
-            temperature: float = 1.0, n_samples: int = 1):
+            temperature: float = 1.0, n_samples: int = 1, argmax_first: bool = False):
         """One decision for B instances. Returns chunks (B,K,C,n_heads) int64 (K = n_samples; the first is the
         argmax when deterministic), expected distance (B,), h."""
         z, _, g = self._inputs(feat, prev_feat, goals, thumbs, prev_onehot)
@@ -221,10 +230,32 @@ class Pilot(nn.Module):
         else:
             u = torch.rand(B, K, *lsm.shape[1:], device=lsm.device).clamp_(1e-10, 1.0)
             a = (lsm[:, None] - torch.log(-torch.log(u))).argmax(-1)
-            a[:, 0] = lsm.argmax(-1)              # candidate 0 is the policy's best guess; the rest are samples
+            if argmax_first:
+                a[:, 0] = lsm.argmax(-1)          # candidate 0 is the policy's best guess; the rest are samples
         chunks = a.reshape(B, K, self.chunk, self.n_heads)
         d = self.expected_distance(out, g[:, 2])
         return chunks, d, h
+
+    @torch.no_grad()
+    def head_direction(self, out: torch.Tensor, moving: bool = True) -> torch.Tensor:
+        """(B,) the axis value the heading head prefers; ``moving`` excludes the neutral value (a leg must move)."""
+        lg = self.heading(out)
+        if moving:
+            lg = lg.clone()
+            lg[:, 0] = float("-inf")
+        return lg.argmax(-1)
+
+    def quantise_heading(self, mean_vec: torch.Tensor) -> torch.Tensor:
+        """(...,2) mean axis vectors -> (...) the axis value nearest in direction among the full-magnitude
+        values; neutral where the mean is short (the path wandered)."""
+        v = self.axis_vec                                                     # (S,2)
+        mag = v.norm(dim=-1)
+        full = mag >= 0.9 * mag.max()
+        n = mean_vec.norm(dim=-1, keepdim=True)
+        cos = (mean_vec[..., None, :] * v).sum(-1) / (n * mag.clamp_min(1e-6) + 1e-6)   # (...,S)
+        cos = cos.masked_fill(~full, -2.0)
+        lab = cos.argmax(-1)
+        return torch.where(n[..., 0] < 0.25, torch.zeros_like(lab), lab)
 
     # -- sequences (training) ---------------------------------------------------------------------------
     def forward_seq(self, feat, prev_feat, goals, thumbs, prev_onehot, first, h0):
@@ -269,6 +300,7 @@ class GCSLConfig:
     max_grad_norm: float = 1.0
     updates_per_s: float = 12.0    # throttle so the eyes keep their GPU share
     lag: int = 0                   # 1 when the life loop acts one decision late (see Replay.sample)
+    heading_coef: float = 1.0      # the heading head's loss (mean-axis-vector hindsight label)
     turn_weight: float = 0.0       # extra weight on decisions where the imitated movement differs from the one
                                    # executing: there momentum is wrong and the goal is the only explanation
 
@@ -330,7 +362,25 @@ class GCSL:
         axis = self._axis
         turn = (rp.action[s.act_rows[:, :, 0]][..., axis] != prev_a[..., axis]).astype(np.float32) * s.act_mask[:, :, 0]
         turn = torch.from_numpy(turn).to(dev).permute(1, 0)               # (T,B)
-        return feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask, turn
+        # the heading label: the mean of the axis vectors executed from the decision's own frame to the frame
+        # before the goal (with lag 1 the decision at t executes from t+1)
+        ks = s.k_rem[:, -1]                                                # k past the window end, per window
+        M = T - 1 + int(ks.max())
+        vec = self.pilot.axis_vec.cpu().numpy()
+        path = np.zeros((B, M + 1, 2), dtype=np.float32)
+        for m in range(M + 1):
+            r, ok = rp.advance(s.rows[:, 0], m)
+            within = ok & (m <= T - 2 + ks)                                # actions executed up to the goal frame
+            path[:, m] = vec[rp.action[r, axis]] * within[:, None]
+        suffix = np.cumsum(path[:, ::-1], axis=1)[:, ::-1]                 # (B,M+1,2): sum from m to the end
+        counts = np.cumsum((np.abs(path).sum(-1) > 0) | (np.arange(M + 1)[None, :] <= T - 2 + ks[:, None]), axis=1)
+        counts = counts[:, -1][:, None] - np.concatenate([np.zeros((B, 1)), counts[:, :-1]], axis=1)   # remaining rows
+        t_idx = np.arange(T) + cfg.lag
+        mean_vec = suffix[:, t_idx] / np.maximum(counts[:, t_idx], 1)[..., None]          # (B,T,2)
+        head_mask = torch.from_numpy((counts[:, t_idx] >= 1).astype(np.float32)).to(dev).permute(1, 0)
+        head_label = self.pilot.quantise_heading(torch.from_numpy(np.ascontiguousarray(mean_vec)).to(dev)).permute(1, 0)
+        return (feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask,
+                turn, head_label, head_mask)
 
     @property
     def _axis(self) -> int:
@@ -340,7 +390,8 @@ class GCSL:
         b = self.batch()
         if b is None:
             return None
-        feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask, turn = b
+        (feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask,
+         turn, head_label, head_mask) = b
         cfg = self.cfg
         T, B = feat.shape[:2]
         pilot = self.pilot
@@ -412,6 +463,15 @@ class GCSL:
             stay_cos = (F.normalize(feat, dim=-1) * F.normalize(fwd_feat, dim=-1)).sum(-1)
             stats["fwd_cos_stay"] = float((stay_cos * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0))
         loss = chunk_loss + cfg.dist_coef * d_loss.mean() + cfg.idm_coef * idm_loss + cfg.fwd_coef * fwd_loss
+        head_acc = 0.0
+        if pilot.use_heading and cfg.heading_coef > 0:
+            h_logits = pilot.heading(out)                                                    # (T,B,S)
+            h_ce = F.cross_entropy(h_logits.reshape(T * B, -1), head_label.reshape(-1), reduction="none").reshape(T, B)
+            head_loss = (h_ce * w * head_mask).sum() / head_mask.sum().clamp_min(1.0)
+            loss = loss + cfg.heading_coef * head_loss
+            with torch.no_grad():
+                head_acc = float(((h_logits.argmax(-1) == head_label).float() * head_mask).sum() / head_mask.sum().clamp_min(1))
+                stats["heading"] = float(head_loss.detach())
         if self.updates % 10 == 0:
             with torch.no_grad():
                 perm = torch.randperm(B, device=self.device)
@@ -419,6 +479,9 @@ class GCSL:
                 lg0 = pilot._chunk_logits(out_s)[0]
                 self.acc_shuffled = float(((lg0.argmax(-1) == acts[:, :, 0, 0]).float()
                                            * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
+                if pilot.use_heading:
+                    self.acc_heading_shuffled = float(((pilot.heading(out_s).argmax(-1) == head_label).float()
+                                                       * head_mask).sum() / head_mask.sum().clamp_min(1))
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(pilot.parameters(), cfg.max_grad_norm)
@@ -429,6 +492,7 @@ class GCSL:
                 "loss": float(loss.detach()), "chunk": float(chunk_loss.detach()), "dist": float(d_loss.mean().detach()),
                 "idm": float(idm_loss.detach()), "acc_stick": acc_first, "acc_stick_shuffled_goal": self.acc_shuffled,
                 "acc_idm": idm_acc, "acc_dist": float((d_logits.argmax(-1).reshape(-1) == d_target).float().mean()),
+                "acc_heading": head_acc, "acc_heading_shuffled_goal": getattr(self, "acc_heading_shuffled", -1.0),
                 "w_mean_adv": float(w_adv.mean()), "src_ring": float((s.source == 0).mean()),
                 "src_valued": float((s.source == 2).mean()), "updates": self.updates,
             })

@@ -80,6 +80,7 @@ class ArbiterConfig:
     max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs
     rehearse_every: int = 3000
     look_around: int = 14            # decisions of standing still and tapping the camera on arrival (0 = off)
+    use_heading: bool = True         # legs hold the movement axis where the pilot's heading head points
 
 
 @dataclass
@@ -442,6 +443,7 @@ class Arbiter:
                 feats_t, prev_t, goals_t, torch.from_numpy(thumbs2).to(self.device),
                 torch.from_numpy(prev_oh).to(self.device), self.h, temperature=cfg.temperature,
                 n_samples=cfg.n_policy_samples if cfg.rerank else 1)
+            heading = self.actor.head_direction(self.h[0]) if getattr(self.actor, "use_heading", False) else None
             if cfg.rerank:
                 # candidates = policy proposals + primitives; pick what the forward model says brings the first
                 # goal view closest (instances without a goal keep the first proposal)
@@ -459,6 +461,13 @@ class Arbiter:
                 self.stats["rerank_n"] = self.stats.get("rerank_n", 0) + int(has_goal.sum())
             else:
                 chunk = chunks[:, 0]
+            if heading is not None and cfg.use_heading:
+                # on a leg the movement axis follows the heading head for the whole chunk; buttons (jumps,
+                # strokes) stay with the imitated chunk
+                has_goal = torch.from_numpy(np.array([st.goal_feats is not None for st in self.inst])).to(self.device)
+                ax = self.space.axis
+                chunk = chunk.clone()
+                chunk[:, :, ax] = torch.where(has_goal[:, None], heading[:, None].expand(-1, chunk.shape[1]), chunk[:, :, ax])
         chunk = chunk.cpu().numpy()
         self.stats["pilot_ms"] = 0.98 * self.stats.get("pilot_ms", 0.0) + 0.02 * 1000.0 * (time.perf_counter() - t_pilot)
         babble_acts = self.babble.draw()

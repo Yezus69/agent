@@ -27,8 +27,19 @@ from agent.gamespec import ActionHead, ActionSpace
 _DIR_NAMES = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
 _STICK_LABELS = ("neutral",) + tuple(f"{d}{m}" for d in _DIR_NAMES for m in ("-", "+", "++"))
 
+# direction index -> unit (x, y) sign pattern; north is +y
+_DIRS = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
+_STICK_TABLE: list[tuple[int, int]] = [(0, 0)]
+for _d in range(8):
+    for _m in range(3):
+        _sx, _sy = _DIRS[_d]
+        _mag = STICK_DIAGONAL_COMPONENTS[_m] if (_sx and _sy) else STICK_NATIVE_MAGNITUDES[_m]
+        _STICK_TABLE.append((_sx * _mag, _sy * _mag))
+STICK_TABLE = tuple(_STICK_TABLE)
+assert len(STICK_TABLE) == 25
+
 N64_ACTIONS = ActionSpace((
-    ActionHead("stick", 25, _STICK_LABELS, kind="axis"),
+    ActionHead("stick", 25, _STICK_LABELS, kind="axis", vectors=STICK_TABLE),
     ActionHead("A", 2, ("", "A")),
     ActionHead("B", 2, ("", "B")),
     ActionHead("Z", 2, ("", "Z")),
@@ -40,16 +51,6 @@ HEAD_SIZES = N64_ACTIONS.sizes
 N_HEADS = N64_ACTIONS.n_heads
 ONEHOT_DIM = N64_ACTIONS.onehot_dim
 
-# direction index -> unit (x, y) sign pattern; north is +y
-_DIRS = ((1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
-_STICK_TABLE: list[tuple[int, int]] = [(0, 0)]
-for _d in range(8):
-    for _m in range(3):
-        _sx, _sy = _DIRS[_d]
-        _mag = STICK_DIAGONAL_COMPONENTS[_m] if (_sx and _sy) else STICK_NATIVE_MAGNITUDES[_m]
-        _STICK_TABLE.append((_sx * _mag, _sy * _mag))
-STICK_TABLE = tuple(_STICK_TABLE)
-assert len(STICK_TABLE) == 25
 
 
 def neutral() -> np.ndarray:

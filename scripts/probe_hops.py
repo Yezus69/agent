@@ -66,6 +66,27 @@ def main() -> int:
     print(f"units toward the goal per decision {prog_all.mean():.1f} (median {np.median(prog_all):.1f})")
     for i, v in sorted(per_inst.items()):
         print(f"  instance {i}: cos {np.mean(v):.3f} over {len(v)} rows")
+    # water share (the first scene's moat lies below y = -100), per instance, early vs late
+    grounds = level == 16
+    water = grounds & (y < -100)
+    late = step > np.percentile(step, 50)
+    print(f"water share (scene 16 rows): first half {water[grounds & ~late].mean():.2f}, second half {water[grounds & late].mean():.2f}; "
+          f"per instance late: {[round(float(water[(inst == i) & grounds & late].mean()), 2) for i in np.unique(inst)]}")
+    lj = Path(args.run) / "life.jsonl"
+    if lj.exists():
+        import json
+        rows_j = [json.loads(l) for l in lj.read_text(encoding="utf-8").splitlines() if l.strip()]
+        last = rows_j[-1]
+        at, rp = last["atlas"], last["replay"]
+        print(f"atlas: {at['nodes']} nodes, {at.get('views', 0) / max(1, at['nodes']):.2f} views/node, same edges {at.get('same_edges', 0)}, "
+              f"still views {at.get('still_views', 0)}, {at['nodes'] / max(1e-6, last['minutes']):.0f} mints/min")
+        print(f"valued windows {rp['valued_windows']} keys {rp.get('valued_keys')} unpinned {rp.get('valued_unpinned', 0)}")
+        print(f"legs {last['arbiter']['legs']} hops {last['arbiter'].get('leg_hops')} fails: " +
+              ", ".join(f"{k[4:]} {last['arbiter'][k]}" for k in ("leg_nochange", "leg_budget", "leg_noplan", "leg_death") if k in last["arbiter"]))
+        ln = last["learner"]
+        print(f"learner: upd {ln.get('updates')} heading acc {ln.get('acc_heading')} shuffled {ln.get('acc_heading_shuffled_goal')} "
+              f"stick {ln.get('acc_stick')} shuffled {ln.get('acc_stick_shuffled_goal')}")
+        print(f"scoreboard: {last.get('scoreboard')}")
     return 0
 
 

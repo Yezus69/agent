@@ -29,6 +29,8 @@ class ActionHead:
     size: int
     labels: tuple[str, ...] = ()
     kind: str = "button"      # "axis": a direction that is held (a stick); "button": tapped, mostly released
+    vectors: tuple = ()       # axis heads: the (x, y) the pad reports per value, so the agent can average its own
+                              # movement commands over a path (the direct direction to a hindsight goal)
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,22 @@ class ActionSpace:
 
     def neutral(self) -> np.ndarray:
         return np.zeros(self.n_heads, dtype=np.int64)
+
+    @property
+    def axis(self) -> int:
+        """The movement axis head (the first head of kind "axis"; 0 if none)."""
+        return next((k for k, h in enumerate(self.heads) if h.kind == "axis"), 0)
+
+    def axis_vectors(self) -> np.ndarray:
+        """(size, 2) float32 unit-scaled vectors of the movement axis' values (zeros without vectors)."""
+        h = self.heads[self.axis]
+        v = np.zeros((h.size, 2), dtype=np.float32)
+        if h.vectors:
+            v[:len(h.vectors)] = np.asarray(h.vectors, dtype=np.float32)[:, :2]
+            m = float(np.linalg.norm(v, axis=1).max())
+            if m > 0:
+                v /= m
+        return v
 
     def onehot(self, actions: np.ndarray) -> np.ndarray:
         actions = np.asarray(actions, dtype=np.int64)

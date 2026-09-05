@@ -42,7 +42,7 @@ VIEW = 900.0          # egocentric window half-span (units)
 # direction index (1..8) -> unit (x, z); 0 = stand still
 _MOVE_DIRS = ((0, 0), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
 MOCK_ACTIONS = ActionSpace((
-    ActionHead("move", 9, ("stay", "E", "NE", "N", "NW", "W", "SW", "S", "SE"), kind="axis"),
+    ActionHead("move", 9, ("stay", "E", "NE", "N", "NW", "W", "SW", "S", "SE"), kind="axis", vectors=_MOVE_DIRS),
     ActionHead("jump", 2, ("", "jump")),
 ))
 MOCK_SCENES = {GROUNDS: "castle_grounds", INSIDE: "castle_inside"}
