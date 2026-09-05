@@ -194,6 +194,45 @@ def cmd_coach(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_live(args: argparse.Namespace) -> int:
+    """v5: one continuous life in TV mode. The agent sees frames and holds the pad; nothing else."""
+    from agent.life import Life, LifeConfig
+    from agent.place import PlaceEmbedder
+
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    device = training_device()
+    _log(f"live: device {device}")
+    if args.mock:
+        from agent.mock_env import MockFleet
+        fleet = MockFleet(args.envs, out, seed=args.seed, log=_log)
+    else:
+        from agent.sm64_env import Sm64Fleet
+        fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=args.show_window, log=_log).start()
+    eyes = PlaceEmbedder(device=device)
+    cortex = None
+    if args.cortex:
+        from agent.cortex import Cortex
+        from agent.llm import LLM
+        llm = LLM(args.llm_url, log=_log, max_tokens=args.max_tokens)
+        if not llm.health():
+            print(f"cortex model server at {args.llm_url} is not healthy; run without --cortex or launch llama-server "
+                  "(see `coach --help`)", file=sys.stderr)
+            fleet.close()
+            return 2
+        cortex = Cortex(llm, out / "cortex", log=_log)
+    cfg = LifeConfig(**(json.loads(Path(args.config).read_text()) if args.config else {}))
+    if args.discovery_steps is not None:
+        cfg.arbiter["discovery_steps"] = int(args.discovery_steps)
+    try:
+        life = Life(fleet, eyes, out, device, cortex=cortex, cfg=cfg, log=_log, seed=args.seed)
+        rep = life.run(args.minutes)
+        print(json.dumps(rep, indent=1, default=str)[:4000])
+    finally:
+        fleet.close()
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """Owner's window into a run: archive, skills, last coach turns, practice curves."""
     from agent.archive import Archive
@@ -258,6 +297,20 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--seed", type=int, default=0)
     c.add_argument("--show-window", action="store_true")
     c.set_defaults(fn=cmd_coach)
+
+    lv = sub.add_parser("live", help="v5: one continuous TV-mode life (eyes, atlas, pilot, arbiter, optional cortex)")
+    lv.add_argument("--out", required=True)
+    lv.add_argument("--envs", type=int, default=8)
+    lv.add_argument("--minutes", type=float, default=60.0)
+    lv.add_argument("--mock", action="store_true")
+    lv.add_argument("--cortex", action="store_true", help="use the local VLM (llama-server) as the cortex")
+    lv.add_argument("--llm-url", default="http://127.0.0.1:8090")
+    lv.add_argument("--max-tokens", type=int, default=1200)
+    lv.add_argument("--config", default=None, help="LifeConfig JSON overrides")
+    lv.add_argument("--discovery-steps", type=int, default=None, help="fleet steps of all-instance babble at the start")
+    lv.add_argument("--seed", type=int, default=0)
+    lv.add_argument("--show-window", action="store_true")
+    lv.set_defaults(fn=cmd_live)
 
     b = sub.add_parser("bench", help="boot a fleet and measure throughput")
     b.add_argument("--envs", type=int, default=8)

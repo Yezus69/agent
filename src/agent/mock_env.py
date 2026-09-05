@@ -42,7 +42,7 @@ VIEW = 900.0          # egocentric window half-span (units)
 # direction index (1..8) -> unit (x, z); 0 = stand still
 _MOVE_DIRS = ((0, 0), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
 MOCK_ACTIONS = ActionSpace((
-    ActionHead("move", 9, ("stay", "E", "NE", "N", "NW", "W", "SW", "S", "SE")),
+    ActionHead("move", 9, ("stay", "E", "NE", "N", "NW", "W", "SW", "S", "SE"), kind="axis"),
     ActionHead("jump", 2, ("", "jump")),
 ))
 MOCK_SCENES = {GROUNDS: "castle_grounds", INSIDE: "castle_inside"}
@@ -139,6 +139,12 @@ class MockFleet:
             self._advance(s, a)
         self.steps += 1
         return self.observe()
+
+    def step_async(self, actions: np.ndarray, frames_per_decision: int | None = None) -> None:
+        self._pending_actions = np.asarray(actions, dtype=np.int64).copy()
+
+    def step_wait(self) -> StepResult:
+        return self.step(self._pending_actions)
 
     def step_subset(self, ids: list[int], actions: np.ndarray, blind: bool = True) -> None:
         """Advance only some instances (input replay restores a few at a time)."""

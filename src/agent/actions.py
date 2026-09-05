@@ -28,11 +28,11 @@ _DIR_NAMES = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
 _STICK_LABELS = ("neutral",) + tuple(f"{d}{m}" for d in _DIR_NAMES for m in ("-", "+", "++"))
 
 N64_ACTIONS = ActionSpace((
-    ActionHead("stick", 25, _STICK_LABELS),
+    ActionHead("stick", 25, _STICK_LABELS, kind="axis"),
     ActionHead("A", 2, ("", "A")),
     ActionHead("B", 2, ("", "B")),
     ActionHead("Z", 2, ("", "Z")),
-    ActionHead("C", 5, ("", "C<", "C>", "C^", "Cv")),
+    ActionHead("C", 5, ("", "C<", "C>", "C^", "Cv")),        # camera: a button group, tapped, never held
 ))
 
 HEAD_NAMES = tuple(h.name for h in N64_ACTIONS.heads)

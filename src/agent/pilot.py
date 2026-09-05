@@ -1,0 +1,364 @@
+"""The pilot: one goal-conditioned policy for the whole game.
+
+Nerve cord and descending command in one small network. Inputs per
+decision: the frozen eye feature of the current frame, its difference from
+the previous one (motion), three breadcrumb goals (the next waypoints'
+views, in the same feature space, so "how does the goal differ from here"
+is a subtraction), the previous action, and a tiny CNN over the last two
+45x80 thumbnails for ledge-level detail the 3x4 grid feature loses. A GRU
+carries context. Outputs: a CHUNK of the next 4 decisions for every pad
+head (timed chords like Z-then-A are one command), a temporal-distance
+head (how far the last goal is, in decisions) and an inverse-dynamics head
+(what action took us from this frame to the next; it grounds the controls
+in the first minutes of babble).
+
+It learns from the agent's own replay, off-policy, with no reward:
+hindsight goal-conditioned supervised learning. A window of T decisions is
+a demonstration of how to reach any frame after it; the frames k decisions
+past its end are the goals and the actions taken are the targets. Windows
+that reached their goal faster than the distance head expects are weighted
+up (WGCSL), and windows credited by events (a HUD counter, a scene change
+the cortex called progress) are weighted by their valence, so one success
+teaches more than a thousand detours. Long routes are the atlas's business:
+the pilot only ever gets the next few waypoints.
+"""
+
+from __future__ import annotations
+
+import copy
+import threading
+import time
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from agent.body import _mixed_log_probs
+from agent.gamespec import ActionSpace
+
+CHUNK = 4
+DIST_EDGES = (2, 4, 8, 16, 32, 64)     # buckets: <=2, <=4, ..., <=64, >64
+DIST_CENTERS = (1.5, 3.0, 6.0, 12.0, 24.0, 48.0, 96.0)
+UNIMIX = 0.01
+
+
+def dist_bucket(k: np.ndarray) -> np.ndarray:
+    return np.searchsorted(np.array(DIST_EDGES), k, side="left")
+
+
+class _ThumbCNN(nn.Module):
+    """Two stacked 45x80 colour thumbnails -> 128 features."""
+
+    def __init__(self, out: int = 128) -> None:
+        super().__init__()
+        self.c1 = nn.Conv2d(6, 16, 5, stride=2, padding=2)     # 23x40
+        self.c2 = nn.Conv2d(16, 32, 3, stride=2, padding=1)    # 12x20
+        self.c3 = nn.Conv2d(32, 32, 3, stride=2, padding=1)    # 6x10
+        self.fc = nn.Linear(32 * 6 * 10, out)
+
+    def forward(self, x_u8: torch.Tensor) -> torch.Tensor:
+        x = x_u8.permute(0, 3, 1, 2).float() / 255.0
+        x = F.relu(self.c1(x))
+        x = F.relu(self.c2(x))
+        x = F.relu(self.c3(x))
+        return F.relu(self.fc(torch.flatten(x, 1)))
+
+
+class Pilot(nn.Module):
+    def __init__(self, space: ActionSpace, feat_dim: int = 4608, *, eye_proj: int = 256, goal_proj: int = 128,
+                 thumb_proj: int = 128, gru: int = 512, chunk: int = CHUNK, use_thumb: bool = True) -> None:
+        super().__init__()
+        self.space = space
+        self.D = int(feat_dim)
+        self.chunk = int(chunk)
+        self.gru_dim = int(gru)
+        self.unimix = UNIMIX
+        self.use_thumb = bool(use_thumb)
+        self.eye = nn.Sequential(nn.Linear(self.D, eye_proj), nn.LayerNorm(eye_proj), nn.ReLU())
+        self.motion = nn.Sequential(nn.Linear(self.D, eye_proj), nn.LayerNorm(eye_proj), nn.ReLU())
+        self.goal = nn.Sequential(nn.Linear(self.D, goal_proj), nn.LayerNorm(goal_proj), nn.ReLU())
+        self.thumb = _ThumbCNN(thumb_proj) if self.use_thumb else None
+        zin = 2 * eye_proj + 5 * goal_proj + (thumb_proj if self.use_thumb else 0) + space.onehot_dim
+        self.gru = nn.GRU(zin, gru, batch_first=False)
+        self.heads = nn.ModuleList([nn.Linear(gru, h.size) for _ in range(self.chunk) for h in space.heads])
+        self.dist = nn.Sequential(nn.Linear(gru + goal_proj, 256), nn.ReLU(), nn.Linear(256, len(DIST_EDGES) + 1))
+        self.idm = nn.ModuleList([nn.Linear(gru + eye_proj, h.size) for h in space.heads])
+        self.value = nn.Sequential(nn.Linear(gru, 256), nn.ReLU(), nn.Linear(256, 1))
+        for h in self.heads:
+            nn.init.orthogonal_(h.weight, gain=0.01)
+            nn.init.zeros_(h.bias)
+        self.register_buffer("dist_centers", torch.tensor(DIST_CENTERS))
+
+    @property
+    def n_heads(self) -> int:
+        return self.space.n_heads
+
+    def initial_state(self, batch: int, device) -> torch.Tensor:
+        return torch.zeros(1, batch, self.gru_dim, device=device)
+
+    # -- the shared input stack ------------------------------------------------------------------
+    def _inputs(self, feat: torch.Tensor, prev_feat: torch.Tensor, goals: torch.Tensor, thumbs: torch.Tensor | None,
+                prev_onehot: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """feat, prev_feat (B,D); goals (B,3,D); thumbs (B,45,80,6) uint8; prev_onehot (B,O).
+        Returns z (B,zin), eye projection (B,E), goal projections (B,3,G)."""
+        e = self.eye(feat.float())
+        m = self.motion(feat.float() - prev_feat.float())
+        B = feat.shape[0]
+        g = self.goal(goals.float().reshape(B * 3, self.D)).reshape(B, 3, -1)
+        c = self.goal(feat.float())
+        parts = [e, m, g[:, 0], g[:, 1], g[:, 2], g[:, 0] - c, g[:, 2] - c]
+        if self.use_thumb:
+            parts.append(self.thumb(thumbs))
+        parts.append(prev_onehot)
+        return torch.cat(parts, dim=-1), e, g
+
+    def _chunk_logits(self, out: torch.Tensor) -> list[torch.Tensor]:
+        return [h(out) for h in self.heads]
+
+    def expected_distance(self, out: torch.Tensor, g_last: torch.Tensor) -> torch.Tensor:
+        p = F.softmax(self.dist(torch.cat([out, g_last], -1)), -1)
+        return (p * self.dist_centers).sum(-1)
+
+    # -- acting -------------------------------------------------------------------------------------
+    @torch.no_grad()
+    def act(self, feat, prev_feat, goals, thumbs, prev_onehot, h, *, deterministic: bool = False,
+            temperature: float = 1.0):
+        """One decision for B instances. Returns chunk (B,C,n_heads) int64, expected distance (B,), h."""
+        z, _, g = self._inputs(feat, prev_feat, goals, thumbs, prev_onehot)
+        out, h = self.gru(z[None], h)
+        out = out[0]
+        acts = []
+        for lg in self._chunk_logits(out):
+            lsm = _mixed_log_probs(lg / max(1e-3, temperature), self.unimix)
+            if deterministic:
+                a = lsm.argmax(-1)
+            else:
+                u = torch.rand_like(lsm).clamp_(1e-10, 1.0)
+                a = (lsm - torch.log(-torch.log(u))).argmax(-1)
+            acts.append(a)
+        chunk = torch.stack(acts, -1).reshape(feat.shape[0], self.chunk, self.n_heads)
+        d = self.expected_distance(out, g[:, 2])
+        return chunk, d, h
+
+    # -- sequences (training) ---------------------------------------------------------------------------
+    def forward_seq(self, feat, prev_feat, goals, thumbs, prev_onehot, first, h0):
+        """feat/prev_feat (T,B,D); goals (B,3,D); thumbs (T,B,45,80,6) or None; prev_onehot (T,B,O); first (T,B).
+        Returns gru out (T,B,G), eye proj (T,B,E), goal proj (B,3,G)."""
+        T, B = feat.shape[:2]
+        gexp = goals[None].expand(T, B, 3, self.D).reshape(T * B, 3, self.D)
+        th = thumbs.reshape(T * B, *thumbs.shape[2:]) if thumbs is not None else None
+        z, e, g = self._inputs(feat.reshape(T * B, self.D), prev_feat.reshape(T * B, self.D), gexp, th,
+                               prev_onehot.reshape(T * B, -1))
+        z = z.reshape(T, B, -1)
+        outs = []
+        h = h0
+        for t in range(T):
+            h = h * (1.0 - first[t])[None, :, None]
+            o, h = self.gru(z[t:t + 1], h)
+            outs.append(o[0])
+        return torch.stack(outs), e.reshape(T, B, -1), g.reshape(T, B, 3, -1)[0]
+
+    def n_params(self) -> int:
+        return sum(p.numel() for p in self.parameters())
+
+
+# ------------------------------------------------------------------------------------------- learning
+@dataclass
+class GCSLConfig:
+    lr: float = 3e-4
+    batch: int = 48            # windows
+    T: int = 12                # decisions per window
+    k_min: int = 4
+    k_max: int = 32
+    geometric: float = 0.08    # k ~ geometric (mean ~12), clipped to [k_min, k_max]
+    mix: tuple = (0.6, 0.2, 0.2)   # ring / reservoir / valued
+    prev_drop: float = 0.5     # zero the previous-action input on this share of windows (see pilot docstring)
+    dist_coef: float = 0.5
+    idm_coef: float = 0.5
+    wgcsl: bool = True         # reachability-advantage weights
+    w_clip: tuple = (0.25, 4.0)
+    max_grad_norm: float = 1.0
+    updates_per_s: float = 12.0    # throttle so the eyes keep their GPU share
+    lag: int = 0                   # 1 when the life loop acts one decision late (see Replay.sample)
+
+
+class GCSL:
+    """Trains a Pilot from the Replay; hands out an actor copy for acting, refreshed after each update."""
+
+    def __init__(self, pilot: Pilot, replay, device, cfg: GCSLConfig | None = None) -> None:
+        self.pilot = pilot
+        self.replay = replay
+        self.device = device
+        self.cfg = cfg or GCSLConfig()
+        self.opt = torch.optim.Adam(pilot.parameters(), lr=self.cfg.lr)
+        self.actor = copy.deepcopy(pilot).eval()
+        self.lock = threading.Lock()
+        self.updates = 0
+        self.last: dict = {}
+        self.space = pilot.space
+        self.acc_shuffled = -1.0
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    # -- batches ---------------------------------------------------------------------------------
+    def batch(self):
+        cfg = self.cfg
+        rp = self.replay
+        s = rp.sample(cfg.batch, cfg.T, k_min=cfg.k_min, k_max=cfg.k_max, geometric=cfg.geometric,
+                      chunk=self.pilot.chunk, mix=cfg.mix, lag=cfg.lag)
+        if s is None:
+            return None
+        dev = self.device
+        B, T = s.rows.shape
+
+        def f(rows):
+            return torch.from_numpy(rp.feat[rows].astype(np.float32)).to(dev, non_blocking=True)
+
+        feat = f(s.rows).permute(1, 0, 2)                                # (T,B,D)
+        prev_feat = f(s.prev).permute(1, 0, 2)
+        next_feat = f(s.nxt).permute(1, 0, 2)
+        goals = f(s.goal_rows)                                           # (B,3,D)
+        thumbs = None
+        if self.pilot.use_thumb:
+            th = np.concatenate([rp.thumb[s.prev], rp.thumb[s.rows]], axis=-1)   # (B,T,45,80,6)
+            thumbs = torch.from_numpy(th).to(dev, non_blocking=True).permute(1, 0, 2, 3, 4)
+        acts = torch.from_numpy(rp.action[s.act_rows].astype(np.int64)).to(dev).permute(1, 0, 2, 3)   # (T,B,C,n)
+        amask = torch.from_numpy(s.act_mask).to(dev).permute(1, 0, 2)                                # (T,B,C)
+        prev_a = rp.action[s.rows if cfg.lag else s.prev].astype(np.int64)   # the action executing at this frame
+        prev_oh = torch.from_numpy(self.space.onehot(prev_a.reshape(B * T, -1)).reshape(B, T, -1)).to(dev).permute(1, 0, 2)
+        first = torch.zeros(T, B, device=dev)
+        first[0] = 1.0
+        k_rem = torch.from_numpy(s.k_rem).to(dev).permute(1, 0)          # (T,B)
+        weight = torch.from_numpy(s.weight).to(dev)                       # (B,)
+        return feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s
+
+    def update(self) -> dict | None:
+        b = self.batch()
+        if b is None:
+            return None
+        feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s = b
+        cfg = self.cfg
+        T, B = feat.shape[:2]
+        pilot = self.pilot
+        pilot.train()
+        if cfg.prev_drop > 0:
+            keep = (torch.rand(B, device=self.device) >= cfg.prev_drop).float()
+            prev_oh = prev_oh * keep[None, :, None]
+        h0 = pilot.initial_state(B, self.device)
+        out, e, g = pilot.forward_seq(feat, prev_feat, goals, thumbs, prev_oh, first, h0)
+        # distance head (and the reachability weights it yields)
+        g_last = g[:, 2][None].expand(T, B, g.shape[-1])
+        d_logits = pilot.dist(torch.cat([out, g_last], -1))                          # (T,B,K)
+        d_target = torch.from_numpy(dist_bucket(k_rem.cpu().numpy().reshape(-1))).to(self.device)
+        d_loss = F.cross_entropy(d_logits.reshape(T * B, -1), d_target, reduction="none").reshape(T, B)
+        with torch.no_grad():
+            d_pred = (F.softmax(d_logits, -1) * pilot.dist_centers).sum(-1)              # (T,B)
+            if cfg.wgcsl:
+                w_adv = torch.exp((d_pred - k_rem.float()) / 8.0).clamp(*cfg.w_clip)
+            else:
+                w_adv = torch.ones_like(d_pred)
+            w = w_adv * weight[None, :]
+            w = w / w.mean()
+        # chunk imitation
+        logits = pilot._chunk_logits(out)                                             # C*n tensors (T,B,size)
+        n = pilot.n_heads
+        ce = torch.zeros(T, B, device=self.device)
+        stats: dict = {}
+        acc_first = 0.0
+        for m in range(pilot.chunk):
+            for i in range(n):
+                lg = logits[m * n + i]
+                tgt = acts[:, :, m, i]
+                l = F.cross_entropy(lg.reshape(T * B, -1), tgt.reshape(-1), reduction="none").reshape(T, B)
+                ce = ce + l * amask[:, :, m]
+                if m == 0 and i == 0:
+                    with torch.no_grad():
+                        acc_first = float(((lg.argmax(-1) == tgt).float() * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
+                        stats[f"ce_{self.space.heads[0].name}"] = float((l * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
+        ce = ce / amask.sum(-1).clamp_min(1.0)
+        chunk_loss = (ce * w).mean()
+        # inverse dynamics: p(a_t | h_t, e_{t+1})
+        e_next = pilot.eye(next_feat.reshape(T * B, -1).float()).reshape(T, B, -1)
+        idm_in = torch.cat([out, e_next], -1)
+        idm_loss = torch.zeros((), device=self.device)
+        idm_acc = 0.0
+        for i, head in enumerate(pilot.idm):
+            lg = head(idm_in)
+            tgt = acts[:, :, 0, i]
+            idm_loss = idm_loss + F.cross_entropy(lg.reshape(T * B, -1), tgt.reshape(-1))
+            if i == 0:
+                with torch.no_grad():
+                    idm_acc = float((lg.argmax(-1) == tgt).float().mean())
+        loss = chunk_loss + cfg.dist_coef * d_loss.mean() + cfg.idm_coef * idm_loss
+        if self.updates % 10 == 0:
+            with torch.no_grad():
+                perm = torch.randperm(B, device=self.device)
+                out_s, _, _ = pilot.forward_seq(feat, prev_feat, goals[perm], thumbs, prev_oh, first, h0)
+                self.acc_shuffled = float(((pilot.heads[0](out_s).argmax(-1) == acts[:, :, 0, 0]).float()
+                                           * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
+        self.opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(pilot.parameters(), cfg.max_grad_norm)
+        self.opt.step()
+        self.updates += 1
+        with torch.no_grad():
+            stats.update({
+                "loss": float(loss.detach()), "chunk": float(chunk_loss.detach()), "dist": float(d_loss.mean().detach()),
+                "idm": float(idm_loss.detach()), "acc_stick": acc_first, "acc_stick_shuffled_goal": self.acc_shuffled,
+                "acc_idm": idm_acc, "acc_dist": float((d_logits.argmax(-1).reshape(-1) == d_target).float().mean()),
+                "w_mean_adv": float(w_adv.mean()), "src_ring": float((s.source == 0).mean()),
+                "src_valued": float((s.source == 2).mean()), "updates": self.updates,
+            })
+        with self.lock:
+            self.actor.load_state_dict(pilot.state_dict())
+        self.last = stats
+        return stats
+
+    # -- background training ---------------------------------------------------------------------------------
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._stop = False
+
+        def loop():
+            period = 1.0 / max(0.1, self.cfg.updates_per_s)
+            while not self._stop:
+                t0 = time.time()
+                try:
+                    st = self.update()
+                except Exception as e:  # noqa: BLE001
+                    self.last = {"error": repr(e)}
+                    st = None
+                dt = time.time() - t0
+                if st is None:
+                    time.sleep(0.5)
+                elif dt < period:
+                    time.sleep(period - dt)
+
+        self._thread = threading.Thread(target=loop, name="gcsl", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop = True
+        if self._thread is not None:
+            self._thread.join(timeout=10.0)
+            self._thread = None
+
+    def state(self) -> dict:
+        return {"pilot": self.pilot.state_dict(), "opt": self.opt.state_dict(), "updates": self.updates,
+                "cfg": self.cfg.__dict__}
+
+    def load(self, st: dict) -> None:
+        self.pilot.load_state_dict(st["pilot"])
+        try:
+            self.opt.load_state_dict(st["opt"])
+        except Exception:  # noqa: BLE001
+            pass
+        self.updates = int(st.get("updates", 0))
+        with self.lock:
+            self.actor.load_state_dict(self.pilot.state_dict())
+
+
+__all__ = ["Pilot", "GCSL", "GCSLConfig", "CHUNK", "DIST_EDGES", "dist_bucket"]

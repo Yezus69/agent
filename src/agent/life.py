@@ -1,0 +1,438 @@
+"""A life: the continuous loop that is the agent.
+
+Every fleet step: frames -> eyes (frozen features) -> events (cut, black,
+HUD, freeze) -> atlas localisation and minting -> deaths and objectives ->
+arbiter (intents, legs, pilot or babble) -> actions -> replay. A learner
+thread trains the pilot from the replay while the fleet plays; a cortex
+thread (optional) labels events, ranks frontiers and proposes experiments.
+Nothing in this loop reads game telemetry or loads a state: the agent
+watches the screen and holds the pad. The one exception is the
+SCOREBOARD, which reads telemetry for the owner's milestones and for the
+probes' ground truth and is never read by any module of the agent.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+from agent.arbiter import Arbiter, ArbiterConfig
+from agent.atlas import Atlas
+from agent.events import EventDetector
+from agent.pilot import GCSL, GCSLConfig, Pilot
+from agent.replay import FLAG_BLACK, FLAG_CUT, FLAG_EVENT, FLAG_FREEZE, FLAG_HUD, Replay
+
+THUMB_HW = (45, 80)
+
+
+@dataclass
+class LifeConfig:
+    ring_steps: int = 50_000
+    window_len: int = 48
+    reservoir_windows: int = 3000
+    valued_windows: int = 1000
+    learner_warmup_steps: int = 1500         # fleet steps before the learner starts
+    checkpoint_every_s: float = 600.0
+    status_every_s: float = 30.0
+    hud_provisional_valence: float = 0.25    # a HUD counter changing is provisionally mild progress
+    new_scene_valence: float = 0.5           # a cut into a never-seen place is provisionally progress
+    death_lookback: int = 60
+    reset_watch: int = 10                    # decisions after a cut in which landing on a start node = death
+    event_span: int = 60                     # decisions credited before an event
+    cortex_frontier_every_s: float = 60.0
+    cortex_notebook_every_s: float = 600.0
+    atlas_threshold: float = 0.92            # place size for DINO grid features on SM64 (~0.89 at 1,200 units)
+    atlas_new_margin: float = 0.02           # how far below the threshold the "elsewhere" hypothesis emits
+    atlas_temp: float = 0.03                 # emission temperature: sharper than the belief prior
+    lag: int = 1                             # act one decision late so the eyes and pilot overlap the emulators
+    arbiter: dict = field(default_factory=dict)
+    gcsl: dict = field(default_factory=dict)
+
+
+class Scoreboard:
+    """Privileged telemetry for the OWNER: milestones and probe ground truth. Never read by the agent."""
+
+    def __init__(self, fleet, out: Path, log) -> None:
+        self.fleet = fleet
+        self.log = log
+        self.path = out / "score.jsonl"
+        self.f = open(self.path, "a", encoding="utf-8")
+        self.levels: dict[int, dict] = {}
+        self.stars = 0
+        self.deaths = 0
+        self.holds = 0
+        self.prev: list[dict] = [{} for _ in range(fleet.n)]
+        self.rows: list = []            # per-step (step, inst, node, level, x, y, z) for localisation probes
+        self.have = hasattr(fleet, "measures")
+
+    def update(self, step: int, nodes: np.ndarray) -> None:
+        if not self.have:
+            return
+        try:
+            ms = self.fleet.measures()
+        except Exception:  # noqa: BLE001
+            return
+        names = getattr(getattr(self.fleet, "spec", None), "measure", None)
+        for i, m in enumerate(ms):
+            if not m.get("valid"):
+                continue
+            lv = int(m.get("level", -1))
+            d = self.levels.setdefault(lv, {"name": names.scene_name(lv) if names else str(lv), "first_step": step,
+                                             "y_max": -1e9, "visits": 0})
+            d["visits"] += 1
+            if float(m.get("y", -1e9)) > d["y_max"]:
+                d["y_max"] = float(m.get("y", -1e9))
+            if d["visits"] == 1:
+                self.log(f"SCOREBOARD: instance {i} entered scene {lv} ({d['name']}) at step {step}")
+            p = self.prev[i]
+            if int(m.get("stars", 0)) > int(p.get("stars", 0)):
+                self.stars += 1
+                self.log(f"SCOREBOARD: *** STAR *** instance {i} stars={m.get('stars')} at step {step}")
+            if m.get("dead") and not p.get("dead"):
+                self.deaths += 1
+            if m.get("holds_boss") and not p.get("holds_boss"):
+                self.holds += 1
+                self.log(f"SCOREBOARD: instance {i} holds a boss at step {step}")
+            self.prev[i] = dict(m)
+            if step % 5 == 0:
+                self.rows.append((step, i, int(nodes[i]), lv, float(m.get("x", 0)), float(m.get("y", 0)), float(m.get("z", 0))))
+        if step % 50 == 0:
+            self.f.write(json.dumps({"step": step, "stars": self.stars, "deaths": self.deaths, "holds": self.holds,
+                                     "levels": {str(k): v for k, v in self.levels.items()}}) + "\n")
+            self.f.flush()
+
+    def save_rows(self, out: Path) -> None:
+        if self.rows:
+            np.save(out / "score_rows.npy", np.array(self.rows, dtype=np.float64))
+
+    def summary(self) -> dict:
+        return {"stars": self.stars, "deaths": self.deaths, "holds": self.holds,
+                "levels": {str(k): {"name": v["name"], "y_max": round(v["y_max"]), "visits": v["visits"]} for k, v in self.levels.items()}}
+
+
+def thumbs_of(frames: np.ndarray) -> np.ndarray:
+    return np.stack([cv2.resize(f, (THUMB_HW[1], THUMB_HW[0]), interpolation=cv2.INTER_AREA) for f in frames])
+
+
+class Life:
+    def __init__(self, fleet, eyes, out: str | Path, device, *, cortex=None, cfg: LifeConfig | None = None, log=print,
+                 seed: int = 0) -> None:
+        self.fleet = fleet
+        self.eyes = eyes                      # callable(frames uint8 (N,H,W,3)) -> (N,D) float32 unit vectors; .dim
+        self.out = Path(out)
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / "clips").mkdir(exist_ok=True)
+        self.device = device
+        self.cortex = cortex
+        self.cfg = cfg or LifeConfig()
+        self.log = log
+        self.rng = np.random.default_rng(seed)
+        self.N = fleet.n
+        self.space = fleet.spec.actions
+        D = int(eyes.dim)
+        self.D = D
+        self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas")
+        self.atlas.NEW_MARGIN = float(self.cfg.atlas_new_margin)
+        self.atlas.TEMP = float(self.cfg.atlas_temp)
+        self.lag = int(self.cfg.lag) if hasattr(fleet, "step_async") else 0
+        gcfg = dict(self.cfg.gcsl)
+        gcfg.setdefault("lag", self.lag)
+        self.replay = Replay(self.N, D, self.space.n_heads, ring_steps=self.cfg.ring_steps, window_len=self.cfg.window_len,
+                             reservoir_windows=self.cfg.reservoir_windows, valued_windows=self.cfg.valued_windows, seed=seed)
+        self.pilot = Pilot(self.space, feat_dim=D).to(device)
+        self.learner = GCSL(self.pilot, self.replay, device, GCSLConfig(**gcfg))
+        ck = self.out / "pilot.pt"
+        if ck.exists():
+            self.learner.load(torch.load(ck, map_location=device))
+            log(f"life: resumed pilot from {ck} ({self.learner.updates} updates)")
+        self.arbiter = Arbiter(self.atlas, self.learner.actor, self.space, self.N, device, self.rng,
+                               cfg=ArbiterConfig(**self.cfg.arbiter), log=log)
+        if cortex is not None:
+            self.arbiter.on_frontier_visit = lambda node, new_nodes: cortex.report_pick(node, new_nodes)
+        self.events = EventDetector(self.N)
+        self.trackers = [self.atlas.new_tracker() for _ in range(self.N)]
+        self.scoreboard = Scoreboard(fleet, self.out, log)
+        self.labels: dict[str, dict] = {}        # event key -> cortex label
+        self.event_counts: dict[str, int] = {}
+        self.pending_labels: list[dict] = []     # for the cortex
+        self.cut_landings: dict[int, set] = {}   # node -> source nodes of cuts that landed there
+        self.cut_watch: list[int] = [0] * self.N  # decisions left to watch for a reset landing
+        self.cut_from: list[int] = [-1] * self.N
+        self.recent_frames: list[list] = [[] for _ in range(self.N)]   # short frame history for filmstrips
+        self.step = 0
+        self.t0 = time.time()
+        self.stats = {"events": 0, "deaths": 0, "positive": 0, "cuts": 0, "hud": 0}
+        self.milestones: list[dict] = []
+        self._last_status = self.t0
+        self._last_ckpt = self.t0
+        self._last_frontier_rank = 0.0
+        self._last_notebook = self.t0
+        self._stop = False
+        self.learner_started = False
+        self.objective_visits: dict[int, int] = {}
+        self._cortex_thread: threading.Thread | None = None
+        self._cortex_lock = threading.Lock()
+        self._cortex_jobs: list = []
+
+    # -- events ---------------------------------------------------------------------------------------
+    def _event_key(self, kind: str, i: int, detail: dict, node_from: int, node_to: int) -> str:
+        if kind == "hud" and detail.get("hud"):
+            y0, y1, x0, x1 = detail["hud"]
+            return f"hud:{y0 // 4}:{x0 // 8}:{'+' if detail.get('hud_delta', 0) > 0 else '-'}"
+        if kind == "cut":
+            return f"cut:{node_from}>{node_to}"
+        return kind
+
+    def _valence_for(self, key: str, default: float) -> float:
+        lab = self.labels.get(key)
+        if lab is None:
+            return default
+        return float(lab.get("valence", 0.0))
+
+    def _positive_event(self, i: int, node: int, key: str, valence: float, frames_before: list, frame_after: np.ndarray,
+                        previous: bool = False) -> None:
+        """``previous``: the event is a cut, so the rows that earned it are in the segment before the cut."""
+        cfg = self.cfg
+        rp = self.replay
+        self.stats["positive"] += 1
+        rp.mark_valence(i, valence, cfg.event_span, previous=previous)
+        row = rp.row_of(i, 0, previous)
+        if row is not None:
+            rp.flags[row] |= FLAG_EVENT
+        slot = rp.pin_valued(i, key, previous)
+        actions, start_node = None, -1
+        if slot is not None:
+            rows = rp._slot_rows(slot)
+            actions = rp.action[rows].astype(int).tolist()
+            start_node = int(rp.node[rows.start])
+        hist = [n for n, _ in getattr(self.trackers[i], "hist", [])]
+        self.atlas.credit(hist[-20:] + ([node] if node >= 0 else []), valence)
+        self.arbiter.note_event(i, node, valence, key, slot, actions, start_node)
+        self._clip(f"event_{key.replace(':', '_').replace('>', '-')}_{self.step}", frames_before + [frame_after])
+
+    def _clip(self, name: str, frames: list) -> None:
+        try:
+            strip = np.concatenate([np.asarray(f) for f in frames[-8:]], axis=1)
+            cv2.imwrite(str(self.out / "clips" / f"{name}.png"), cv2.cvtColor(strip, cv2.COLOR_RGB2BGR))
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _handle_events(self, i: int, flags: int, detail: dict, node: int, prev_node: int, frames: np.ndarray) -> None:
+        cfg = self.cfg
+        rf = self.recent_frames[i]
+        if flags & FLAG_CUT:
+            self.stats["cuts"] += 1
+            if self.cut_watch[i] <= 0 or prev_node >= 0:
+                self.cut_from[i] = prev_node          # a load is cut -> black -> cut: keep the first cut's origin
+            self.cut_watch[i] = cfg.reset_watch
+        # reset cut = landing on a start node shortly after a cut: that is death (or a level exit), the game put us back
+        if self.cut_watch[i] > 0:
+            if not (flags & FLAG_BLACK):
+                self.cut_watch[i] -= 1                 # loading frames do not count against the watch
+            if node >= 0:
+                src = self.cut_from[i]
+                if src >= 0 and src != node:
+                    land = self.cut_landings.setdefault(node, set())
+                    land.add(src)
+                    if len(land) >= 2 and not self.atlas.is_start(node):
+                        self.atlas.start_flag(node)
+                        self.log(f"life: node {node} is a START (cuts land here from {sorted(land)[:6]})")
+                if self.atlas.is_start(node):
+                    self.stats["deaths"] += 1
+                    self.atlas.mark_death(self.trackers[i])
+                    self.arbiter.note_death(i, node)
+                    self.cut_watch[i] = 0
+                    self._clip(f"death_{self.step}_i{i}", rf)
+                    if self.stats["deaths"] <= 5:
+                        self.log(f"life: instance {i} RESET (death/exit) from node {src} to start node {node}")
+                elif src >= 0:
+                    # a cut into somewhere else: a door, a load, a level entered
+                    key = self._event_key("cut", i, detail, src, node)
+                    novel = self.atlas.visits[node] <= 3 if node < self.atlas.n else True
+                    v = self._valence_for(key, cfg.new_scene_valence if novel else 0.0)
+                    self._record_event(i, key, node, v, frames, rf, previous=True)
+                    self.cut_watch[i] = 0
+        if flags & FLAG_HUD and detail.get("hud") is not None and not (flags & FLAG_CUT):
+            self.stats["hud"] += 1
+            key = self._event_key("hud", i, detail, prev_node, node)
+            v = self._valence_for(key, cfg.hud_provisional_valence)
+            self._record_event(i, key, node, v, frames, rf)
+
+    def _record_event(self, i: int, key: str, node: int, valence: float, frames: np.ndarray, rf: list,
+                      previous: bool = False) -> None:
+        self.stats["events"] += 1
+        self.event_counts[key] = self.event_counts.get(key, 0) + 1
+        self.atlas.record_event({"key": key, "inst": i, "node": node, "valence": valence})
+        if key not in self.labels and self.cortex is not None and len(self.pending_labels) < 32 \
+                and not any(p["key"] == key for p in self.pending_labels):
+            self.pending_labels.append({"key": key, "before": [f.copy() for f in rf[-3:]], "after": [frames[i].copy()],
+                                        "node": node, "inst": i})
+        if valence >= 0.5:
+            self._positive_event(i, node, key, valence, rf, frames[i], previous)
+        if self.event_counts[key] <= 3:
+            self.log(f"life: event {key} (x{self.event_counts[key]}) instance {i} node {node} valence {valence:+.2f}")
+
+    # -- the cortex thread -----------------------------------------------------------------------------------
+    def _cortex_loop(self) -> None:
+        cx = self.cortex
+        while not self._stop:
+            try:
+                did = False
+                if self.pending_labels:
+                    job = self.pending_labels.pop(0)
+                    lab = cx.label_event(job["key"], job["before"], job["after"], None,
+                                         f"node {job['node']}; events so far: {sorted(self.event_counts.items())[:12]}")
+                    if lab is not None:
+                        self.labels[job["key"]] = lab
+                        self.log(f"cortex: {job['key']} -> {lab.get('name')} ({lab.get('kind')}, valence {lab.get('valence')})")
+                        did = True
+                now = time.time()
+                if not did and now - self._last_frontier_rank > self.cfg.cortex_frontier_every_s and self.atlas.n > 8:
+                    self._last_frontier_rank = now
+                    src = next((t.node for t in self.trackers if t.node >= 0), -1)
+                    cands = self.atlas.frontier(12, src if src >= 0 else None, rng=self.rng)
+                    items = []
+                    for c in cands:
+                        th = self.atlas.thumbs[c]
+                        if th is None:
+                            continue
+                        items.append({"node": c, "thumb": th, "hops": 0, "visits": int(self.atlas.visits[c]),
+                                      "danger": float(self.atlas.danger[c]) if hasattr(self.atlas, "danger") else 0.0,
+                                      "context": f"valence {self.atlas.valence[c]:+.1f}"})
+                    if items:
+                        res = cx.rank_frontiers(items, "places that lead onward or upward, doors, paths, objectives")
+                        if res and res.get("picks"):
+                            self.arbiter.cortex_weights = {int(p): 1.0 + 2.0 * cx.pick_bonus(int(p)) for p in res["picks"]}
+                            self.log(f"cortex: frontier picks {res['picks']}: {str(res.get('hypothesis', ''))[:160]}")
+                            did = True
+                if not did and now - self._last_notebook > self.cfg.cortex_notebook_every_s:
+                    self._last_notebook = now
+                    cx.notebook_update(json.dumps(self.status(), default=str)[:4000])
+                    did = True
+                if not did:
+                    time.sleep(2.0)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"cortex thread: {e!r}")
+                time.sleep(5.0)
+
+    # -- the loop ---------------------------------------------------------------------------------------------------
+    def status(self) -> dict:
+        el = time.time() - self.t0
+        return {"step": self.step, "minutes": round(el / 60, 1), "dec_per_s": round(self.step * self.N / max(1e-6, el)),
+                "atlas": self.atlas.summary(), "replay": self.replay.summary(), "arbiter": self.arbiter.summary(),
+                "learner": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self.learner.last.items()},
+                "events": dict(self.stats), "event_keys": len(self.event_counts), "labels": len(self.labels),
+                "scoreboard": self.scoreboard.summary()}
+
+    def checkpoint(self) -> None:
+        self.atlas.save()
+        torch.save(self.learner.state(), self.out / "pilot.pt")
+        (self.out / "state.json").write_text(json.dumps({
+            "labels": self.labels, "event_counts": self.event_counts, "objectives": self.arbiter.objectives,
+            "cortex_weights": self.arbiter.cortex_weights, "step": self.step, "milestones": self.milestones,
+            "status": self.status()}, indent=1, default=str))
+        self.scoreboard.save_rows(self.out)
+
+    def run(self, max_minutes: float, *, max_steps: int | None = None) -> dict:
+        """The loop. With lag 1 (a fleet that can step asynchronously): the action decided from frame t
+        is sent when frame t+1 arrives and executes during t+1 -> t+2, so the eyes, atlas and pilot work
+        on frame t while the emulators render t+1. Replay rows store the action EXECUTED from their frame."""
+        cfg = self.cfg
+        N = self.N
+        fleet = self.fleet
+        lag = self.lag
+        if self.cortex is not None:
+            self._cortex_thread = threading.Thread(target=self._cortex_loop, name="cortex", daemon=True)
+            self._cortex_thread.start()
+        res = fleet.observe()
+        frames = res.frames
+        feats = self.eyes(frames)
+        prev_feats = feats.copy()
+        th = thumbs_of(frames)
+        prev_thumbs = th.copy()
+        self.events.update(frames)
+        nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, np.zeros(N, dtype=bool))
+        for j in nodes:
+            if j >= 0 and not self.atlas.is_start(int(j)):
+                self.atlas.start_flag(int(j))          # the boot place is where the game puts us
+        (self.out / "life.jsonl").touch()
+        executing = np.zeros((N, self.space.n_heads), dtype=np.int64)      # the action running during t -> t+1
+        deadline = time.time() + max_minutes * 60.0
+        while time.time() < deadline and not self._stop and not (self.out / "STOP").exists():
+            if max_steps is not None and self.step >= max_steps:
+                break
+            if lag:
+                fleet.step_async(executing)             # the emulators work on t+1 while we think about t
+            thumbs2 = np.concatenate([prev_thumbs, th], axis=-1)
+            decided, intents, goal_nodes = self.arbiter.act(feats, thumbs2, nodes, changed, minted, prev_feats)
+            if lag:
+                stored = executing                      # the row for frame t holds the action executed from it
+            else:
+                stored = decided
+                fleet.step_async(decided) if hasattr(fleet, "step_async") else None
+            self.replay.add(feats, th, stored, nodes, np.zeros(N, dtype=np.uint8), goal_nodes, intents)
+            self.step += 1
+            if self.step % self.replay.L == 0:
+                for i in range(N):
+                    self.replay.offer_reservoir(i)
+            for i in range(N):
+                rf = self.recent_frames[i]
+                rf.append(frames[i])
+                if len(rf) > 8:
+                    rf.pop(0)
+            res = fleet.step_wait() if hasattr(fleet, "step_async") else fleet.step(decided)
+            executing = decided
+            prev_feats, prev_thumbs = feats, th
+            frames = res.frames
+            feats = self.eyes(frames)
+            th = thumbs_of(frames)
+            feat_cos = (feats * prev_feats).sum(axis=1)
+            flags, details = self.events.update(frames, feat_cos)
+            for i in range(N):
+                if res.restarted[i]:
+                    flags[i] |= FLAG_CUT
+                    self.events.reset(i)
+                if flags[i] & FLAG_CUT:
+                    self.replay.new_segment(i)
+            prev_nodes = nodes.copy()
+            nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, (flags & FLAG_CUT) > 0)
+            rows = self.replay._block_rows(self.step - 1)
+            self.replay.flags[rows] |= flags                       # the flags describe the transition into this frame
+            for i in range(N):
+                if flags[i] & (FLAG_CUT | FLAG_HUD | FLAG_FREEZE) or self.cut_watch[i] > 0:
+                    self._handle_events(i, int(flags[i]), details[i], int(nodes[i]), int(prev_nodes[i]), frames)
+            self.scoreboard.update(self.step, nodes)
+            if not self.learner_started and self.step >= cfg.learner_warmup_steps:
+                self.learner.start()
+                self.learner_started = True
+                self.log("life: learner started")
+            now = time.time()
+            if now - self._last_status > cfg.status_every_s:
+                self._last_status = now
+                st = self.status()
+                with open(self.out / "life.jsonl", "a", encoding="utf-8") as f:
+                    f.write(json.dumps(st, default=str) + "\n")
+                ln = st["learner"]
+                ar = st["arbiter"]
+                why = {k[4:]: ar[k] for k in ("leg_nochange", "leg_budget", "leg_noplan", "leg_death", "leg_hops") if k in ar}
+                self.log(f"life: {st['minutes']} min, {st['dec_per_s']} dec/s, atlas {st['atlas']['nodes']} nodes/{st['atlas']['edges']} edges, "
+                         f"legs {ar['legs']} {why}, intents {ar['intents']}, events {st['events']}, "
+                         f"learner upd {ln.get('updates', 0)} stick {ln.get('acc_stick', 0)} shuf {ln.get('acc_stick_shuffled_goal', 0)} "
+                         f"idm {ln.get('acc_idm', 0)} | score {st['scoreboard']}")
+            if now - self._last_ckpt > cfg.checkpoint_every_s:
+                self._last_ckpt = now
+                self.checkpoint()
+        self._stop = True
+        self.learner.stop()
+        self.checkpoint()
+        return self.status()
+
+
+__all__ = ["Life", "LifeConfig", "Scoreboard", "thumbs_of"]

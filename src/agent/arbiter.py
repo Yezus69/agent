@@ -1,0 +1,465 @@
+"""The arbiter: drives, intents and legs. Mechanical, fast, game-agnostic.
+
+Neuromodulators, not thoughts: every decision each instance is in one
+INTENT and the arbiter turns it into an action.
+
+  BABBLE        coherent random pad play (control discovery; the data every
+                other intent learns from). All instances babble for the first
+                minutes of a life, and a small share keep doing so.
+  FRONTIER      go to a place worth exploring (few visits, few known ways
+                onward, recently found, valued, cheap to reach, preferred by
+                the cortex), then babble there for a while. Go-Explore's
+                "return, then explore" with the return done by skill.
+  OBJECTIVE     go to a node where something good happened (an event with
+                positive valence) and try again from there.
+  REPLAY_ROUTE  at the start node of a valued window, press its actions
+                again open-loop (the mushroom body's one-shot recall); three
+                failures in a row demote the route to training data only.
+  EXPERIMENT    a cortex proposal: at a node, babble with a button bias for
+                a few dozen decisions (how a grab gets found).
+  REHEARSE      revisit an old objective now and then so the pilot keeps it.
+
+A LEG is a navigation to a target node: the atlas plans a path, the pilot
+gets the next three waypoints' views as goals, the arbiter re-plans when
+the node changes, declares arrival when localised at the target, and
+aborts when the budget runs out or nothing changes for a while (the edge
+gets a failure). Death (a reset cut) ends the leg and writes danger.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import IntEnum
+
+import numpy as np
+import torch
+
+from agent.explore import Babble
+
+
+class Intent(IntEnum):
+    BABBLE = 0
+    FRONTIER = 1
+    OBJECTIVE = 2
+    REPLAY_ROUTE = 3
+    EXPERIMENT = 4
+    REHEARSE = 5
+
+
+@dataclass
+class Leg:
+    target: int
+    path: list[int]
+    budget: int
+    start_step: int
+    last_change: int
+    hops_done: int = 0
+    expected: int = -1          # the next node on the path
+
+
+@dataclass
+class ArbiterConfig:
+    discovery_steps: int = 6000      # fleet steps of all-instance babble at the start (10 min at 10 Hz)
+    babble_share: float = 0.125      # share of instances kept babbling afterwards
+    explore_steps: tuple = (40, 100)  # babble decisions after reaching a frontier
+    leg_no_change: int = 40          # decisions without a node change before a leg is aborted
+    leg_budget_mult: float = 3.0     # budget = mult * planned cost + 40
+    stuck_window: int = 30
+    stuck_cos: float = 0.98
+    stuck_babble: int = 20
+    commit: int = 2                  # decisions executed from a chunk before re-querying
+    temperature: float = 0.7
+    quotas: tuple = (3, 3, 1, 1)     # OBJECTIVE, FRONTIER, REPLAY/EXPERIMENT/REHEARSE, BABBLE at N=8
+    frontier_pool: int = 12
+    rehearse_every: int = 3000
+
+
+@dataclass
+class _Inst:
+    intent: Intent = Intent.BABBLE
+    leg: Leg | None = None
+    babble_left: int = 0
+    stuck_left: int = 0
+    goals: list = field(default_factory=lambda: [-1, -1, -1])
+    goal_feats: np.ndarray | None = None
+    chunk: np.ndarray | None = None
+    chunk_i: int = 0
+    prev_action: np.ndarray | None = None
+    route: list | None = None        # actions being replayed
+    route_i: int = 0
+    route_slot: int | None = None
+    minted_during: int = 0
+    feat_hist: list = field(default_factory=list)
+    node_hist: list = field(default_factory=list)
+    experiment: dict | None = None
+    frontier_target: int = -1
+    last_death_step: int = -1
+
+
+class Arbiter:
+    def __init__(self, atlas, pilot_actor, space, N: int, device, rng: np.random.Generator, *, cfg: ArbiterConfig | None = None,
+                 log=print) -> None:
+        self.atlas = atlas
+        self.actor = pilot_actor
+        self.space = space
+        self.N = int(N)
+        self.device = device
+        self.rng = rng
+        self.cfg = cfg or ArbiterConfig()
+        self.log = log
+        self.inst = [_Inst() for _ in range(self.N)]
+        self.babble = Babble(self.N, rng, space)
+        self.h = pilot_actor.initial_state(self.N, device)
+        self.step = 0
+        self.cortex_weights: dict = {}         # node -> multiplicative frontier weight (from the cortex)
+        self.button_bias: dict = {}            # node -> {head: prob} (cortex experiments)
+        self.objectives: list[int] = []        # nodes where positive events happened
+        self.routes: dict[int, list] = {}      # start node -> [(slot, actions, fails)]
+        self.pending_experiments: list[dict] = []
+        self.legs_started = 0
+        self.legs_arrived = 0
+        self.legs_failed = 0
+        self.frontier_visits: dict[int, int] = {}
+        self.on_frontier_visit = None          # callable(node, new_nodes) set by the life loop (cortex pick scoring)
+        self.stats = {"babble": 0, "pilot": 0, "route": 0, "leg_nochange": 0, "leg_budget": 0, "leg_noplan": 0,
+                      "leg_death": 0, "leg_hops": 0}
+        for i in range(self.N):
+            self.inst[i].prev_action = space.neutral()
+
+    # -- intents ------------------------------------------------------------------------------
+    def _quota_intent(self, i: int) -> Intent:
+        """Which intent this instance should be in when it is free."""
+        n_obj, n_fr, n_misc, n_bab = self.cfg.quotas
+        counts = {k: 0 for k in Intent}
+        for j, st in enumerate(self.inst):
+            if j != i:
+                counts[st.intent] += 1
+        if self.step < self.cfg.discovery_steps:
+            return Intent.BABBLE
+        if counts[Intent.BABBLE] < n_bab:
+            return Intent.BABBLE
+        if self.objectives and counts[Intent.OBJECTIVE] < n_obj:
+            return Intent.OBJECTIVE
+        misc = counts[Intent.REPLAY_ROUTE] + counts[Intent.EXPERIMENT] + counts[Intent.REHEARSE]
+        if misc < n_misc:
+            if self.pending_experiments:
+                return Intent.EXPERIMENT
+            if self.routes:
+                return Intent.REPLAY_ROUTE
+            if self.objectives and self.step % self.cfg.rehearse_every < 300:
+                return Intent.REHEARSE
+        return Intent.FRONTIER
+
+    def _start_leg(self, i: int, node: int, target: int) -> bool:
+        st = self.inst[i]
+        if node < 0 or target < 0:
+            return False
+        path = self.atlas.plan(node, target)
+        if not path or len(path) < 2:
+            return False
+        cost = sum(self.atlas.edge_cost(a, b) for a, b in zip(path[:-1], path[1:]))
+        st.leg = Leg(target=target, path=path, budget=int(self.cfg.leg_budget_mult * cost + 40), start_step=self.step,
+                     last_change=self.step, expected=path[1])
+        self._set_goals(i, node, path)
+        self.legs_started += 1
+        return True
+
+    def _set_goals(self, i: int, node: int, path: list[int]) -> None:
+        st = self.inst[i]
+        wps = self.atlas.waypoints(path, 3)
+        st.goals = list(wps)
+        feat = st.feat_hist[-1] if st.feat_hist else None
+        st.goal_feats = self.atlas.goal_views(wps, feat) if feat is not None else None
+        st.chunk = None
+
+    def _end_leg(self, i: int, success: bool, node: int) -> None:
+        st = self.inst[i]
+        leg = st.leg
+        if leg is None:
+            return
+        if success:
+            self.legs_arrived += 1
+        else:
+            self.legs_failed += 1
+            if node >= 0 and leg.expected >= 0 and node != leg.expected:
+                self.atlas.leg_result(node, leg.expected, False)
+        st.leg = None
+        st.goals = [-1, -1, -1]
+        st.goal_feats = None
+        st.chunk = None
+
+    def _choose(self, i: int, node: int) -> None:
+        """The instance is free: pick an intent and a target."""
+        st = self.inst[i]
+        intent = self._quota_intent(i)
+        st.intent = intent
+        if intent == Intent.BABBLE:
+            st.babble_left = int(self.rng.integers(100, 300))
+            return
+        if node < 0:
+            st.intent = Intent.BABBLE
+            st.babble_left = 20
+            return
+        if intent == Intent.FRONTIER:
+            cands = self.atlas.frontier(self.cfg.frontier_pool, node, weights=self.cortex_weights or None, rng=self.rng)
+            cands = [c for c in cands if c != node]
+            if not cands:
+                st.intent = Intent.BABBLE
+                st.babble_left = int(self.rng.integers(*self.cfg.explore_steps))
+                return
+            target = cands[0]
+            st.frontier_target = target
+            if not self._start_leg(i, node, target):
+                self.atlas.note_fruitless(target)
+                st.intent = Intent.BABBLE
+                st.babble_left = int(self.rng.integers(*self.cfg.explore_steps))
+            return
+        if intent in (Intent.OBJECTIVE, Intent.REHEARSE):
+            target = int(self.rng.choice(self.objectives))
+            if target == node or not self._start_leg(i, node, target):
+                st.intent = Intent.BABBLE
+                st.babble_left = int(self.rng.integers(*self.cfg.explore_steps))
+            return
+        if intent == Intent.REPLAY_ROUTE:
+            starts = [n for n, rs in self.routes.items() if any(r[2] < 3 for r in rs)]
+            if not starts:
+                st.intent = Intent.FRONTIER
+                self._choose(i, node)
+                return
+            target = node if node in starts else int(self.rng.choice(starts))
+            if target == node:
+                self._begin_route(i, node)
+            elif not self._start_leg(i, node, target):
+                st.intent = Intent.BABBLE
+                st.babble_left = 40
+            return
+        if intent == Intent.EXPERIMENT:
+            ex = self.pending_experiments.pop(0)
+            st.experiment = ex
+            target = int(ex.get("node", node))
+            if target == node:
+                self._begin_experiment(i)
+            elif not self._start_leg(i, node, target):
+                st.experiment = None
+                st.intent = Intent.BABBLE
+                st.babble_left = 40
+            return
+
+    def _begin_route(self, i: int, node: int) -> None:
+        st = self.inst[i]
+        rs = [r for r in self.routes.get(node, []) if r[2] < 3]
+        if not rs:
+            st.intent = Intent.BABBLE
+            st.babble_left = 40
+            return
+        slot, actions, _ = rs[int(self.rng.integers(0, len(rs)))]
+        st.route = actions
+        st.route_i = 0
+        st.route_slot = slot
+        st.intent = Intent.REPLAY_ROUTE
+
+    def _begin_experiment(self, i: int) -> None:
+        st = self.inst[i]
+        ex = st.experiment or {}
+        st.babble_left = int(ex.get("steps", 40))
+        st.intent = Intent.EXPERIMENT
+
+    # -- what the events tell the arbiter ------------------------------------------------------------------
+    def note_event(self, i: int, node: int, valence: float, key: str, slot: int | None, actions: list | None,
+                   start_node: int) -> None:
+        """A positive event happened at ``node`` for instance i; its valued window is ``slot``."""
+        if valence > 0 and node >= 0 and node not in self.objectives:
+            self.objectives.append(node)
+        if slot is not None and actions is not None and start_node >= 0:
+            self.routes.setdefault(start_node, []).append([slot, list(actions), 0])
+        st = self.inst[i]
+        if st.intent == Intent.REPLAY_ROUTE and st.route_slot is not None:
+            for rs in self.routes.values():
+                for r in rs:
+                    if r[0] == st.route_slot:
+                        r[2] = 0          # the route worked: reset its failure count
+
+    def note_death(self, i: int, node: int) -> None:
+        st = self.inst[i]
+        st.last_death_step = self.step
+        if st.leg is not None:
+            self.stats["leg_death"] += 1
+            self._end_leg(i, False, node)
+        if st.intent == Intent.REPLAY_ROUTE and st.route_slot is not None:
+            self._route_failed(st)
+        st.route = None
+        st.intent = Intent.BABBLE
+        st.babble_left = 10
+        st.chunk = None
+
+    def _route_failed(self, st: _Inst) -> None:
+        for rs in self.routes.values():
+            for r in rs:
+                if r[0] == st.route_slot:
+                    r[2] += 1
+        st.route = None
+        st.route_slot = None
+
+    def add_experiment(self, ex: dict) -> None:
+        self.pending_experiments.append(dict(ex))
+
+    # -- one decision for the whole fleet -------------------------------------------------------------------------
+    def act(self, feats: np.ndarray, thumbs2: np.ndarray, nodes: np.ndarray, changed: np.ndarray, minted: np.ndarray,
+            prev_feats: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """feats (N,D) current eye features; thumbs2 (N,45,80,6) prev+cur thumbnails; nodes (N,) localisation;
+        changed/minted (N,) bools; prev_feats (N,D). Returns actions (N,n_heads), intents (N,), goal nodes (N,)."""
+        cfg = self.cfg
+        N = self.N
+        self.step += 1
+        # bookkeeping per instance
+        for i in range(N):
+            st = self.inst[i]
+            st.feat_hist.append(feats[i])
+            if len(st.feat_hist) > cfg.stuck_window + 1:
+                st.feat_hist.pop(0)
+            if changed[i]:
+                st.node_hist.append((int(nodes[i]), self.step))
+                if len(st.node_hist) > 64:
+                    st.node_hist.pop(0)
+            if minted[i]:
+                st.minted_during += 1
+            node = int(nodes[i])
+            leg = st.leg
+            if leg is not None:
+                if changed[i]:
+                    leg.last_change = self.step
+                    if node == leg.target:
+                        self.atlas.leg_result(leg.path[-2] if len(leg.path) >= 2 else node, leg.target, True)
+                        self._end_leg(i, True, node)
+                        self._on_arrival(i, node)
+                    elif node >= 0:
+                        if node == leg.expected:
+                            k = leg.path.index(node) if node in leg.path else 0
+                            if k >= 1:
+                                self.atlas.leg_result(leg.path[k - 1], node, True)
+                            leg.hops_done += 1
+                            self.stats["leg_hops"] += 1
+                        # re-plan from wherever we are
+                        path = self.atlas.plan(node, leg.target)
+                        if path and len(path) >= 2:
+                            leg.path = path
+                            leg.expected = path[1]
+                            self._set_goals(i, node, path)
+                        else:
+                            self.stats["leg_noplan"] += 1
+                            self._end_leg(i, False, node)
+                            st.intent = Intent.BABBLE
+                            st.babble_left = 20
+                elif self.step - leg.last_change > cfg.leg_no_change or self.step - leg.start_step > leg.budget:
+                    self.stats["leg_nochange" if self.step - leg.last_change > cfg.leg_no_change else "leg_budget"] += 1
+                    self._end_leg(i, False, node)
+                    st.intent = Intent.BABBLE
+                    st.babble_left = 20
+            # stuck detector: the view has not changed for a while although we act
+            if st.stuck_left <= 0 and len(st.feat_hist) > cfg.stuck_window and st.intent != Intent.BABBLE:
+                if float(np.dot(st.feat_hist[-1], st.feat_hist[0])) > cfg.stuck_cos:
+                    st.stuck_left = cfg.stuck_babble
+                    st.feat_hist = st.feat_hist[-1:]
+            if st.leg is None and st.intent in (Intent.FRONTIER, Intent.OBJECTIVE, Intent.REHEARSE) and st.route is None:
+                self._choose(i, node)
+            if st.intent == Intent.BABBLE and st.babble_left <= 0 and st.stuck_left <= 0:
+                self._choose(i, node)
+            if st.intent == Intent.EXPERIMENT and st.leg is None and st.babble_left <= 0 and st.experiment is None:
+                self._choose(i, node)
+        # the pilot for everyone (cheap); only pilot-driven instances use it
+        goals = np.zeros((N, 3, feats.shape[1]), dtype=np.float32)
+        for i in range(N):
+            gf = self.inst[i].goal_feats
+            if gf is not None:
+                goals[i] = gf
+        prev_oh = self.space.onehot(np.stack([st.prev_action for st in self.inst]))
+        with torch.no_grad():
+            chunk, dist, self.h = self.actor.act(
+                torch.from_numpy(feats).to(self.device), torch.from_numpy(prev_feats).to(self.device),
+                torch.from_numpy(goals).to(self.device), torch.from_numpy(thumbs2).to(self.device),
+                torch.from_numpy(prev_oh).to(self.device), self.h, temperature=cfg.temperature)
+        chunk = chunk.cpu().numpy()
+        babble_acts = self.babble.draw()
+        actions = np.zeros((N, self.space.n_heads), dtype=np.int64)
+        intents = np.zeros(N, dtype=np.int8)
+        goal_nodes = np.full(N, -1, dtype=np.int32)
+        for i in range(N):
+            st = self.inst[i]
+            a = None
+            if st.stuck_left > 0:
+                st.stuck_left -= 1
+                a = babble_acts[i]
+                self.stats["babble"] += 1
+            elif st.route is not None:
+                if st.route_i < len(st.route):
+                    a = np.asarray(st.route[st.route_i], dtype=np.int64)
+                    st.route_i += 1
+                    self.stats["route"] += 1
+                else:
+                    self._route_failed(st)          # ran out without an event: counts as a failure until note_event resets it
+                    st.intent = Intent.BABBLE
+                    st.babble_left = 30
+                    a = babble_acts[i]
+            elif st.leg is not None and st.goal_feats is not None:
+                if st.chunk is None or st.chunk_i >= cfg.commit:
+                    st.chunk = chunk[i]
+                    st.chunk_i = 0
+                a = st.chunk[st.chunk_i]
+                st.chunk_i += 1
+                goal_nodes[i] = st.goals[0]
+                self.stats["pilot"] += 1
+            else:
+                a = babble_acts[i]
+                if st.intent == Intent.EXPERIMENT and st.experiment is not None:
+                    a = self._bias(a, st.experiment.get("button_bias", {}))
+                st.babble_left -= 1
+                self.stats["babble"] += 1
+                if st.babble_left <= 0:
+                    if st.intent == Intent.FRONTIER and st.frontier_target >= 0:
+                        if st.minted_during == 0:
+                            self.atlas.note_fruitless(st.frontier_target)
+                        if self.on_frontier_visit is not None and st.frontier_target in self.cortex_weights:
+                            self.on_frontier_visit(st.frontier_target, st.minted_during)
+                        st.frontier_target = -1
+                    if st.intent == Intent.EXPERIMENT:
+                        st.experiment = None
+                    st.intent = Intent.BABBLE if st.intent == Intent.BABBLE else st.intent
+            actions[i] = a
+            intents[i] = int(st.intent)
+            st.prev_action = actions[i].copy()
+        return actions, intents, goal_nodes
+
+    def _bias(self, a: np.ndarray, bias: dict) -> np.ndarray:
+        a = a.copy()
+        for h, head in enumerate(self.space.heads):
+            p = bias.get(head.name)
+            if p is not None and head.size == 2 and self.rng.random() < float(p):
+                a[h] = 1
+        return a
+
+    def _on_arrival(self, i: int, node: int) -> None:
+        """Reached the leg's target: what to do there depends on the intent."""
+        st = self.inst[i]
+        if st.intent == Intent.FRONTIER:
+            self.frontier_visits[node] = self.frontier_visits.get(node, 0) + 1
+            st.minted_during = 0
+            st.babble_left = int(self.rng.integers(*self.cfg.explore_steps))
+        elif st.intent in (Intent.OBJECTIVE, Intent.REHEARSE):
+            bias = self.button_bias.get(node, {})
+            st.experiment = {"node": node, "button_bias": bias, "steps": 60} if bias else None
+            st.babble_left = 60
+        elif st.intent == Intent.REPLAY_ROUTE:
+            self._begin_route(i, node)
+        elif st.intent == Intent.EXPERIMENT:
+            self._begin_experiment(i)
+
+    def summary(self) -> dict:
+        counts = {k.name: 0 for k in Intent}
+        for st in self.inst:
+            counts[st.intent.name] += 1
+        return {"step": self.step, "intents": counts, "legs": {"started": self.legs_started, "arrived": self.legs_arrived,
+                "failed": self.legs_failed}, "objectives": list(self.objectives), "routes": sum(len(v) for v in self.routes.values()),
+                "experiments_pending": len(self.pending_experiments), **self.stats}
+
+
+__all__ = ["Arbiter", "ArbiterConfig", "Intent", "Leg"]

@@ -28,6 +28,7 @@ class ActionHead:
     name: str
     size: int
     labels: tuple[str, ...] = ()
+    kind: str = "button"      # "axis": a direction that is held (a stick); "button": tapped, mostly released
 
 
 @dataclass(frozen=True)

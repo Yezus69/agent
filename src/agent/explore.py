@@ -45,14 +45,15 @@ class Babble:
         acts = np.zeros((self.n, self.space.n_heads), dtype=np.int64)
         for i in range(self.n):
             for h, head in enumerate(self.space.heads):
-                if head.size <= 2:
-                    # a button: short taps, otherwise released
+                if head.kind != "axis":
+                    # a button (or a button group like the camera keys): short taps, otherwise released
                     if self.hold[i, h] > 0:
                         self.hold[i, h] -= 1
-                        acts[i, h] = 1
+                        acts[i, h] = self.value[i, h]
                     elif self.rng.random() < self.tap_p:
                         self.hold[i, h] = int(self.rng.integers(0, 3))
-                        acts[i, h] = 1
+                        self.value[i, h] = 1 if head.size <= 2 else int(self.rng.integers(1, head.size))
+                        acts[i, h] = self.value[i, h]
                     continue
                 if self.hold[i, h] <= 0:
                     # mostly move; sometimes commit to a direction long enough

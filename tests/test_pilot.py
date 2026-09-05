@@ -1,0 +1,157 @@
+"""Does the pilot learn to reach hindsight goals from its own babble? (mock gym, pixels only)"""
+
+from __future__ import annotations
+
+import pickle
+import sys
+import time
+from pathlib import Path
+
+import cv2
+import numpy as np
+import torch
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+from agent.explore import Babble  # noqa: E402
+from agent.mock_env import MockFleet  # noqa: E402
+from agent.pilot import GCSL, GCSLConfig, Pilot  # noqa: E402
+from agent.replay import Replay  # noqa: E402
+
+
+def _device():
+    if not torch.cuda.is_available():
+        return torch.device("cpu")
+    for i in range(torch.cuda.device_count()):
+        if "4090" in torch.cuda.get_device_name(i):
+            return torch.device(f"cuda:{i}")
+    return torch.device("cuda:0")
+
+
+DEV = _device()
+GH, GW = 18, 32
+EMB_DIM = GH * GW * 3
+
+
+def pixel_embed(frames: np.ndarray) -> np.ndarray:
+    """A stand-in for the frozen eyes: a colour thumbnail, centred and unit-norm."""
+    N, H, W, _ = frames.shape
+    fh, fw = H // GH, W // GW
+    g = frames[:, :GH * fh, :GW * fw].astype(np.float32).reshape(N, GH, fh, GW, fw, 3).mean(axis=(2, 4)).reshape(N, -1)
+    g = g - g.mean(axis=1, keepdims=True)
+    return (g / (np.linalg.norm(g, axis=1, keepdims=True) + 1e-6)).astype(np.float32)
+
+
+def thumbs(frames: np.ndarray) -> np.ndarray:
+    return np.stack([cv2.resize(f, (80, 45), interpolation=cv2.INTER_AREA) for f in frames])
+
+
+rp_state_lookup: dict = {}
+
+
+@torch.no_grad()
+def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: int = 24, random_policy: bool = False,
+               commit: int = 2):
+    """Start where a replay row was (the test, not the agent, uses the mock's savestates for that), take as
+    goals the breadcrumbs a recorded babble trajectory reached k steps later, and let the pilot (or babble)
+    act for ``horizon`` decisions with receding-horizon chunks. Success: ended within 150 units of the
+    last goal's true position after starting more than 150 away."""
+    N = fleet.n
+    space = fleet.spec.actions
+    bab = Babble(N, rng, space)
+    succ, total = 0, 0
+    d0s, d1s = [], []
+    for _ in range(trials // N):
+        s = rp.sample(N, 1, k_min=k, k_max=k, mix=(1.0, 0.0, 0.0), jitter=0)
+        if s is None or len(s.rows) < N:
+            continue
+        start_rows = s.rows[:, 0]
+        blobs = [rp_state_lookup[int(r)] for r in start_rows]
+        gp = [pickle.loads(rp_state_lookup[int(r)]) for r in s.goal_rows[:, 2]]
+        goal_xy = np.array([[g.x, g.z] for g in gp])
+        fleet.load_many(list(enumerate(blobs)))
+        res = fleet.observe()
+        start_xy = np.array([[fleet.states[i].x, fleet.states[i].z] for i in range(N)])
+        goals = torch.from_numpy(rp.feat[s.goal_rows].astype(np.float32)).to(DEV)      # (N,3,D)
+        h = pilot.initial_state(N, DEV)
+        prev_a = np.zeros((N, space.n_heads), dtype=np.int64)
+        prev_feat = pixel_embed(res.frames)
+        prev_th = thumbs(res.frames)
+        chunk = None
+        for t in range(horizon):
+            feat = pixel_embed(res.frames)
+            th = thumbs(res.frames)
+            if random_policy:
+                acts = bab.draw()
+            else:
+                ch, _, h = pilot.act(torch.from_numpy(feat).to(DEV), torch.from_numpy(prev_feat).to(DEV), goals,
+                                     torch.from_numpy(np.concatenate([prev_th, th], -1)).to(DEV),
+                                     torch.from_numpy(space.onehot(prev_a)).to(DEV), h, temperature=0.7)
+                if t % commit == 0:
+                    chunk = ch.cpu().numpy()
+                acts = chunk[:, t % commit]
+            prev_feat, prev_th = feat, th
+            res = fleet.step(acts)
+            prev_a = acts
+        end_xy = np.array([[fleet.states[i].x, fleet.states[i].z] for i in range(N)])
+        d0 = np.linalg.norm(start_xy - goal_xy, axis=1)
+        d1 = np.linalg.norm(end_xy - goal_xy, axis=1)
+        far = d0 > 150.0
+        succ += int(((d1 < 150.0) & far).sum())
+        total += int(far.sum())
+        d0s.append(d0.mean())
+        d1s.append(d1.mean())
+    print(f"  {'babble' if random_policy else 'pilot '}: start->goal {np.mean(d0s):.0f} units, end->goal {np.mean(d1s):.0f}, "
+          f"arrived {succ}/{total}")
+    return succ / max(1, total)
+
+
+def test_gcsl_learns_goal_reaching_on_mock():
+    N = 8
+    fleet = MockFleet(N, seed=0)
+    space = fleet.spec.actions
+    rp = Replay(N, EMB_DIM, space.n_heads, ring_steps=2000, window_len=48, reservoir_windows=200, valued_windows=20)
+    rng = np.random.default_rng(0)
+    bab = Babble(N, rng, space, hold_mean=4.0, long_hold_mean=12.0)
+    res = fleet.observe()
+    for s in range(1500):
+        acts = bab.draw()
+        res = fleet.step(acts)
+        for i in range(N):
+            if res.measures[i]["dead"]:
+                rp.new_segment(i)
+        rows = rp.add(pixel_embed(res.frames), thumbs(res.frames), acts, np.zeros(N), np.zeros(N, np.uint8),
+                      np.full(N, -1), np.zeros(N))
+        for i in range(N):
+            rp_state_lookup[int(rows[i])] = fleet.save(i)          # test-only: lets the probe start where a row was
+        if (s + 1) % rp.L == 0:
+            for i in range(N):
+                rp.offer_reservoir(i)
+    pilot = Pilot(space, feat_dim=EMB_DIM).to(DEV)
+    print(f"pilot params {pilot.n_params() / 1e6:.2f} M; replay {rp.summary()}")
+    cfg = GCSLConfig(batch=32, T=8, k_min=4, k_max=24, mix=(0.7, 0.3, 0.0))
+    learner = GCSL(pilot, rp, DEV, cfg)
+    t0 = time.time()
+    first = None
+    for u in range(600):
+        st = learner.update()
+        if st is None:
+            continue
+        if first is None:
+            first = st
+    last = learner.last
+    print(f"gcsl: {learner.updates} updates in {time.time() - t0:.1f}s ({(time.time() - t0) / learner.updates * 1000:.0f} ms each); "
+          f"chunk {first['chunk']:.2f} -> {last['chunk']:.2f}; stick acc {first['acc_stick']:.2f} -> {last['acc_stick']:.2f} "
+          f"(shuffled goals {last['acc_stick_shuffled_goal']:.2f}); idm acc {first['acc_idm']:.2f} -> {last['acc_idm']:.2f}; "
+          f"dist acc {first['acc_dist']:.2f} -> {last['acc_dist']:.2f}; w_adv {last['w_mean_adv']:.2f}")
+    assert last["chunk"] < first["chunk"] - 0.3, (first, last)
+    assert last["acc_idm"] > 0.5                          # the controls are grounded (inverse dynamics)
+    assert last["acc_stick"] > last["acc_stick_shuffled_goal"] + 0.05   # the goal is used
+    pilot.eval()
+    r_rand = reach_rate(fleet, pilot, rp, np.random.default_rng(1), random_policy=True)
+    r_pilot = reach_rate(fleet, pilot, rp, np.random.default_rng(1), random_policy=False)
+    print(f"reach rate: babble {r_rand:.2f} vs pilot {r_pilot:.2f}")
+    # the mock is a nearly featureless field (most goal views are aliased), so the gate is relative:
+    # the pilot must arrive several times as often as babble. Absolute skill is judged on SM64.
+    assert r_pilot >= max(0.10, 3.0 * r_rand), (r_rand, r_pilot)

@@ -330,6 +330,23 @@ class Sm64Fleet:
         self.steps += 1
         return self._result(restarted)
 
+    def step_async(self, actions: np.ndarray, frames_per_decision: int | None = None) -> None:
+        """Send the actions and return at once; ``step_wait`` collects the frames. Lets the agent's
+        GPU work for the current frame overlap the emulators' work on the next one."""
+        actions = np.asarray(actions, dtype=np.int64)
+        assert actions.shape == (self.n, A.N_HEADS), actions.shape
+        fpd = self.fpd if frames_per_decision is None else int(frames_per_decision)
+        natives = [A.to_native(actions[i]) for i in range(self.n)]
+        self._pending_errors = self._run_all(lambda i: self.inst[i].send(*natives[i], fpd))
+
+    def step_wait(self) -> StepResult:
+        errors = dict(getattr(self, "_pending_errors", {}))
+        errors.update(self._run_all(lambda i: None if i in errors else self.inst[i].recv()))
+        self._pending_errors = {}
+        restarted = self._recover(errors)
+        self.steps += 1
+        return self._result(restarted)
+
     def step_blind(self, actions: np.ndarray, frames_per_decision: int | None = None) -> tuple[list[dict], list[bool]]:
         """Blind step: telemetry only, rendering muted. ~15x faster."""
         actions = np.asarray(actions, dtype=np.int64)
