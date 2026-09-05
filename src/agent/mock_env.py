@@ -64,6 +64,7 @@ class _State:
     stars: int = 0
     tick: int = 0
     star_taken: bool = False
+    black: int = 0          # frames of black after a scene change (a load), as real games fade
 
 
 class MockFleet:
@@ -107,6 +108,8 @@ class MockFleet:
     # -- dynamics ------------------------------------------------------
     def _advance(self, s: _State, a: np.ndarray) -> None:
         s.tick += self.fpd
+        if s.black > 0:
+            s.black -= 1
         if s.dead > 0:
             s.dead -= 1
             if s.dead == 0:
@@ -128,6 +131,7 @@ class MockFleet:
             if s.x >= DOOR[0] and abs(s.z - DOOR[1]) <= DOOR_HALF:
                 s.level = INSIDE
                 s.x, s.z, s.air = 0.0, 0.0, 0
+                s.black = 2
         elif not s.star_taken and (s.x - STAR[0]) ** 2 + (s.z - STAR[1]) ** 2 <= STAR_R ** 2:
             s.star_taken = True
             s.stars += 1
@@ -227,6 +231,8 @@ class MockFleet:
     def _render(s: _State, size: tuple[int, int]) -> np.ndarray:
         w, h = size
         img = np.zeros((h, w, 3), dtype=np.uint8)
+        if s.black > 0:
+            return img                          # loading: the screen is black
         img[:] = (40, 120, 40) if s.level == GROUNDS else (90, 90, 100)
         scale = w / (2 * VIEW)
 

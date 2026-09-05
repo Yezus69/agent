@@ -174,6 +174,7 @@ class Life:
         self.cut_landings: dict[int, set] = {}   # node -> source nodes of cuts that landed there
         self.cut_watch: list[int] = [0] * self.N  # decisions left to watch for a reset landing
         self.cut_from: list[int] = [-1] * self.N
+        self.cut_black: list[bool] = [False] * self.N   # did the cut pass through a black frame (a load)?
         self.recent_frames: list[list] = [[] for _ in range(self.N)]   # short frame history for filmstrips
         self.step = 0
         self.t0 = time.time()
@@ -247,7 +248,10 @@ class Life:
             self.stats["cuts"] += 1
             if self.cut_watch[i] <= 0 or prev_node >= 0:
                 self.cut_from[i] = prev_node          # a load is cut -> black -> cut: keep the first cut's origin
+                self.cut_black[i] = False
             self.cut_watch[i] = cfg.reset_watch
+        if flags & FLAG_BLACK:
+            self.cut_black[i] = True
         # reset cut = landing on a start node shortly after a cut: that is death (or a level exit), the game put us back
         if self.cut_watch[i] > 0:
             if not (flags & FLAG_BLACK):
@@ -273,7 +277,9 @@ class Life:
                     # a cut into somewhere else: a door, a load, a level entered
                     key = self._event_key("cut", i, detail, src, node)
                     novel = self.atlas.visits[node] <= 3 if node < self.atlas.n else True
-                    v = self._valence_for(key, cfg.new_scene_valence if novel else 0.0)
+                    # provisional progress only for a LOAD into somewhere new (a door, a painting); a cut without a
+                    # black frame (surfacing from water, a camera snap) is not credited until the cortex says so
+                    v = self._valence_for(key, cfg.new_scene_valence if (novel and self.cut_black[i]) else 0.0)
                     self._record_event(i, key, node, v, frames, rf, previous=True)
                     self.cut_watch[i] = 0
         if flags & FLAG_HUD and detail.get("hud") is not None and not (flags & FLAG_CUT):
