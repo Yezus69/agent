@@ -299,9 +299,9 @@ class Atlas:
         nodes, changed, minted = self.observe_all([tr], e, [frame], [cut])
         return int(nodes[0]), bool(changed[0]), bool(minted[0])
 
-    @torch.no_grad()
     STATIONARY_MIN_CENT = 0.5   # a view seen while the avatar stood still may be this far from the centroid
 
+    @torch.no_grad()
     def observe_all(self, trackers: list, feats, frames=None, cuts=None, stationary=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """All instances, one fleet step. ``feats`` (B,D) tensor on any device or
         array. Returns (node, changed, minted) per instance. Edges are recorded
