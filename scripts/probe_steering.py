@@ -1,0 +1,400 @@
+"""The sealed OFFLINE steering benchmark: does a policy's chosen stick point at its goal?
+
+Input: a recording from scripts/record_stream.py (the agent's replay rows plus sealed x/y/z per row).
+The probe never enters the agent; it judges pilot variants in minutes instead of by a live run's arrivals.
+
+Method
+  1. Camera yaw per row (sealed): SM64's stick is camera-relative and Mario runs where the stick points, so
+     on rows where babble held one non-neutral stick direction for 3 decisions and Mario moved > MIN_MOVE
+     units over the next 2 decisions, yaw = angle(xz displacement) - sign * stick angle. The sign convention
+     is chosen by which one makes babble's OWN actions predict its displacement best; the yaw series is
+     interpolated per instance across the gaps (the camera swings slowly).
+  2. Hindsight pairs on a held-out time slice: (t, goal = t + k) inside one replay segment, k ~ the pilot's
+     training distribution, goal at least MIN_GOAL units away. Each policy sees what the pilot sees (feature,
+     motion, three breadcrumb goal views, previous action, thumbnails) and answers with a stick value.
+  3. Score = cosine between the world direction the stick implies (under the estimated yaw) and the
+     direction to the goal position; neutral counts 0. Also the share within 45 degrees ("hit").
+     Oracles: babble's own action at t (the ceiling the yaw estimate allows), the previous action
+     (momentum), random.
+
+Usage: python scripts/probe_steering.py runs/agent/rec1 [--updates 2000] [--variants base,corr,turn,...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "src"))
+
+from agent.actions import N64_ACTIONS, STICK_TABLE  # noqa: E402
+from agent.pilot import GCSL, GCSLConfig, Pilot  # noqa: E402
+from agent.replay import FLAG_CUT, Replay  # noqa: E402
+
+MIN_MOVE = 60.0        # units over 2 decisions for a yaw sample (Mario runs ~200 at full stick)
+MIN_GOAL = 120.0       # a hindsight goal closer than this has no direction worth scoring
+STICK_DIRS = np.array([(0.0, 0.0)] + [(sx, sy) for sx, sy in STICK_TABLE[1:]], dtype=np.float64)
+STICK_ANGLE = np.arctan2(STICK_DIRS[:, 1], STICK_DIRS[:, 0])      # camera-relative angle per stick value
+STICK_MAG = np.linalg.norm(STICK_DIRS, axis=1)
+
+
+def log(msg: str) -> None:
+    print(time.strftime("%H:%M:%S"), msg, flush=True)
+
+
+# ---------------------------------------------------------------------------------------- recording
+class Stream:
+    def __init__(self, path: Path) -> None:
+        z = np.load(path / "stream.npz")
+        self.N = int(z["n_inst"])
+        self.steps = int(z["steps"])
+        self.feat = z["feat"]                  # (R,D) fp16
+        self.thumb = z["thumb"]
+        self.action = z["action"].astype(np.int64)
+        self.node = z["node"]
+        self.flags = z["flags"]
+        self.pos = z["pos"].astype(np.float64)
+        self.level = z["level"]
+        self.dead = z["dead"]
+        self.restarted = z["restarted"]
+        self.axis = int(z["axis_head"])
+        self.R, self.D = self.feat.shape
+        # segments as the life loop would cut them (a cut starts a new segment; short stubs stay)
+        self.segment = np.zeros(self.R, dtype=np.int64)
+        seg = np.arange(self.N)
+        seg_len = np.zeros(self.N, dtype=np.int64)
+        nxt = self.N
+        for s in range(self.steps):
+            for i in range(self.N):
+                r = s * self.N + i
+                if (self.flags[r] & FLAG_CUT) and seg_len[i] >= 8:
+                    seg[i] = nxt
+                    nxt += 1
+                    seg_len[i] = 0
+                self.segment[r] = seg[i]
+                seg_len[i] += 1
+        self.playable = (self.level >= 4) & ~self.dead
+        self.yaw, self.yaw_sign, self.yaw_ok = self._camera_yaw()
+
+    def row(self, step: int, inst: int) -> int:
+        return step * self.N + inst
+
+    def _camera_yaw(self) -> tuple[np.ndarray, int, np.ndarray]:
+        """Per-row camera yaw estimate (radians), the sign convention, and a validity mask."""
+        N, S = self.N, self.steps
+        stick = self.action[:, self.axis].reshape(S, N)
+        pos = self.pos.reshape(S, N, 3)
+        seg = self.segment.reshape(S, N)
+        play = self.playable.reshape(S, N)
+        best = None
+        for sign in (1, -1):
+            yaw = np.full((S, N), np.nan)
+            for i in range(N):
+                for s in range(1, S - 2):
+                    v = stick[s, i]
+                    if v == 0 or stick[s - 1, i] != v or stick[s + 1, i] != v:
+                        continue
+                    if not (play[s, i] and play[s + 2, i]) or seg[s, i] != seg[s + 2, i]:
+                        continue
+                    d = pos[s + 2, i] - pos[s, i]
+                    dx, dz = d[0], d[2]
+                    if np.hypot(dx, dz) < MIN_MOVE or abs(d[1]) > 150:
+                        continue
+                    yaw[s, i] = np.arctan2(dz, dx) - sign * STICK_ANGLE[v]
+            # interpolate per instance across gaps (unit-circle average), then score the oracle
+            full = np.full((S, N), np.nan)
+            ok = np.zeros((S, N), dtype=bool)
+            for i in range(N):
+                idx = np.flatnonzero(~np.isnan(yaw[:, i]))
+                if idx.size < 4:
+                    continue
+                c = np.interp(np.arange(S), idx, np.cos(yaw[idx, i]))
+                sn = np.interp(np.arange(S), idx, np.sin(yaw[idx, i]))
+                full[:, i] = np.arctan2(sn, c)
+                # valid within 15 decisions of a sample and inside the sampled span
+                near = np.zeros(S, dtype=bool)
+                for j in idx:
+                    near[max(0, j - 15):j + 16] = True
+                ok[:, i] = near
+            score = self._oracle_cos(full.reshape(-1), sign, ok.reshape(-1))
+            turn = self._oracle_cos(full.reshape(-1), sign, ok.reshape(-1), turn_only=True)
+            log(f"yaw: sign {sign:+d}: babble oracle cosine {score:.3f} on {int(ok.sum())} valid rows; "
+                f"on TURN rows (never used for the fit) {turn:.3f}")
+            if best is None or turn > best[0]:
+                best = (turn, full.reshape(-1), sign, ok.reshape(-1))
+        return best[1], best[2], best[3]
+
+    def implied_dir(self, stick: np.ndarray, rows: np.ndarray, sign: int | None = None) -> np.ndarray:
+        """(n,2) unit world xz direction implied by stick values at rows (zeros for neutral)."""
+        sign = self.yaw_sign if sign is None else sign
+        ang = self.yaw[rows] + sign * STICK_ANGLE[stick]
+        d = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+        d[STICK_MAG[stick] == 0] = 0.0
+        return d
+
+    def goal_dir(self, rows: np.ndarray, goal_rows: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        d = self.pos[goal_rows] - self.pos[rows]
+        dxz = d[:, [0, 2]]
+        n = np.linalg.norm(dxz, axis=1)
+        return dxz / np.maximum(n, 1e-6)[:, None], n
+
+    def _oracle_cos(self, yaw: np.ndarray, sign: int, ok: np.ndarray, turn_only: bool = False) -> float:
+        """Babble's own action at t vs its displacement over t -> t+3, under this yaw series. ``turn_only``:
+        rows where the stick direction just changed (held-stick rows fitted the yaw; these did not)."""
+        rows = np.flatnonzero(ok)
+        rows = rows[(rows + 3 * self.N < self.R) & (rows >= self.N)]
+        rows = rows[self.segment[rows] == self.segment[rows + 3 * self.N]]
+        stick = self.action[rows, self.axis]
+        keep = stick > 0
+        if turn_only:
+            keep &= self.action[rows - self.N, self.axis] != stick
+        rows, stick = rows[keep], stick[keep]
+        ang = yaw[rows] + sign * STICK_ANGLE[stick]
+        d = np.stack([np.cos(ang), np.sin(ang)], axis=1)
+        g, n = self.goal_dir(rows, rows + 3 * self.N)
+        m = n > MIN_MOVE
+        return float((d[m] * g[m]).sum(1).mean()) if m.any() else -1.0
+
+
+# --------------------------------------------------------------------------------- pairs and scoring
+def hindsight_pairs(st: Stream, rng: np.random.Generator, first_step: int, n_pairs: int, k_min: int, k_max: int,
+                    geometric: float, T: int = 8) -> dict:
+    """Pairs (t, k) with t >= first_step (held-out slice), goal inside the segment and >= MIN_GOAL away."""
+    rows, ks = [], []
+    tries = 0
+    while len(rows) < n_pairs and tries < n_pairs * 40:
+        tries += 1
+        s = int(rng.integers(first_step + T, st.steps - k_max - 1))
+        i = int(rng.integers(0, st.N))
+        r = st.row(s, i)
+        k = int(min(k_max, max(k_min, rng.geometric(geometric))))
+        g = r + k * st.N
+        if st.segment[r] != st.segment[g] or st.segment[r - T * st.N] != st.segment[r]:
+            continue
+        if not (st.playable[r] and st.playable[g] and st.yaw_ok[r]):
+            continue
+        _, n = st.goal_dir(np.array([r]), np.array([g]))
+        if n[0] < MIN_GOAL:
+            continue
+        rows.append(r)
+        ks.append(k)
+    rows = np.array(rows)
+    ks = np.array(ks)
+    goals = np.stack([rows + np.maximum(1, np.ceil(ks / 3)).astype(int) * st.N,
+                      rows + np.maximum(1, np.ceil(2 * ks / 3)).astype(int) * st.N, rows + ks * st.N], axis=1)
+    return {"rows": rows, "k": ks, "goal_rows": goals}
+
+
+def score_sticks(st: Stream, pairs: dict, stick: np.ndarray) -> dict:
+    rows, goals = pairs["rows"], pairs["goal_rows"][:, 2]
+    d = st.implied_dir(stick, rows)
+    g, _ = st.goal_dir(rows, goals)
+    cos = (d * g).sum(1)
+    moving = STICK_MAG[stick] > 0
+    hit = (cos > np.cos(np.deg2rad(45))) & moving
+    out = {"cos": float(cos.mean()), "hit": float(hit.mean()), "neutral": float((~moving).mean()), "n": int(len(rows))}
+    for lo, hi, name in ((2, 4, "k2-4"), (5, 8, "k5-8"), (9, 24, "k9-24")):
+        m = (pairs["k"] >= lo) & (pairs["k"] <= hi)
+        if m.any():
+            out[name] = round(float(cos[m].mean()), 3)
+    return out
+
+
+# ------------------------------------------------------------------------------------------ policies
+def build_replay(st: Stream, last_step: int) -> Replay:
+    """The agent's replay, filled row by row up to last_step (training data only)."""
+    rp = Replay(st.N, st.D, N64_ACTIONS.n_heads, ring_steps=max(last_step + 8, 64), window_len=48,
+                reservoir_windows=1000, valued_windows=10)
+    for s in range(last_step):
+        rows = slice(s * st.N, (s + 1) * st.N)
+        for i in range(st.N):
+            r = s * st.N + i
+            if (st.flags[r] & FLAG_CUT) and rp.seg_len[i] >= 8:
+                rp.new_segment(i)
+        rp.add(st.feat[rows].astype(np.float32), st.thumb[rows], st.action[rows], st.node[rows], st.flags[rows],
+               np.full(st.N, -1), np.zeros(st.N))
+        if (s + 1) % rp.L == 0:
+            for i in range(st.N):
+                rp.offer_reservoir(i)
+    return rp
+
+
+@torch.no_grad()
+def pilot_sticks(st: Stream, pilot: Pilot, pairs: dict, device, T: int = 8, batch: int = 256) -> np.ndarray:
+    """What the pilot would press at t, having watched the previous T-1 frames with these goals."""
+    pilot.eval()
+    rows, goals = pairs["rows"], pairs["goal_rows"]
+    out = np.zeros(len(rows), dtype=np.int64)
+    space = pilot.space
+    for b0 in range(0, len(rows), batch):
+        r = rows[b0:b0 + batch]
+        B = len(r)
+        seq = r[:, None] + (np.arange(T) - (T - 1))[None, :] * st.N          # (B,T) rows ending at t
+        prev = seq - st.N
+        prev = np.where(prev >= 0, prev, seq)
+        feat = torch.from_numpy(st.feat[seq].astype(np.float32)).to(device).permute(1, 0, 2)
+        pfeat = torch.from_numpy(st.feat[prev].astype(np.float32)).to(device).permute(1, 0, 2)
+        g = torch.from_numpy(st.feat[goals[b0:b0 + batch]].astype(np.float32)).to(device)
+        th = None
+        if pilot.use_thumb:
+            th = torch.from_numpy(np.concatenate([st.thumb[prev], st.thumb[seq]], axis=-1)).to(device).permute(1, 0, 2, 3, 4)
+        pa = st.action[prev]                                                  # the action executing at each frame
+        poh = torch.from_numpy(space.onehot(pa.reshape(B * T, -1)).reshape(B, T, -1)).to(device).permute(1, 0, 2)
+        first = torch.zeros(T, B, device=device)
+        first[0] = 1.0
+        o, _, _ = pilot.forward_seq(feat, pfeat, g, th, poh, first, pilot.initial_state(B, device))
+        lg = pilot._chunk_logits(o[-1:])[st.axis][0]                          # first chunk step, stick head
+        out[b0:b0 + batch] = lg.argmax(-1).cpu().numpy()
+    return out
+
+
+def train_variant(st: Stream, rp: Replay, name: str, opts: dict, updates: int, device, log_every: int = 250) -> Pilot:
+    pilot = Pilot(N64_ACTIONS, feat_dim=st.D, **opts.get("pilot", {})).to(device)
+    cfg = GCSLConfig(**opts.get("gcsl", {}))
+    learner = GCSL(pilot, rp, device, cfg)
+    t0 = time.time()
+    for u in range(updates):
+        s = learner.update()
+        if s is None:
+            continue
+        if (u + 1) % log_every == 0:
+            log(f"  {name}: upd {u + 1} chunk {s['chunk']:.3f} stick {s['acc_stick']:.2f} shuf {s['acc_stick_shuffled_goal']:.2f} "
+                f"idm {s['acc_idm']:.2f} dcos {s.get('fwd_dcos', 0):.3f} ({(time.time() - t0) / (u + 1) * 1000:.0f} ms/upd)")
+    return pilot
+
+
+@torch.no_grad()
+def knn_sticks(st: Stream, pairs: dict, last_train_row: int, device, top: int = 5, m_min: int = 2, m_max: int = 12) -> np.ndarray:
+    """Hindsight nearest neighbours: stored rows that looked like here AND whose near future looked like the
+    goal; the stick they held wins by vote. No learning; conditioned on both ends, so momentum cannot win."""
+    F = torch.from_numpy(st.feat[:last_train_row]).to(device)                      # (R,D) fp16
+    seg = torch.from_numpy(st.segment[:last_train_row]).to(device)
+    R = F.shape[0]
+    rows, goals = pairs["rows"], pairs["goal_rows"][:, 2]
+    out = np.zeros(len(rows), dtype=np.int64)
+    acts = torch.from_numpy(st.action[:last_train_row, st.axis]).to(device)
+    for b0 in range(0, len(rows), 64):
+        r = rows[b0:b0 + 64]
+        q = torch.from_numpy(st.feat[r]).to(device)                                # (b,D)
+        g = torch.from_numpy(st.feat[goals[b0:b0 + 64]]).to(device)
+        S = (q @ F.T).float()                                                       # (b,R)
+        G = (g @ F.T).float()
+        Gmax = torch.full_like(G, -1.0)
+        for m in range(m_min, m_max + 1):
+            sh = m * st.N
+            ok = (seg[:R - sh] == seg[sh:])
+            cand = torch.where(ok[None], G[:, sh:], torch.full_like(G[:, sh:], -1.0))
+            Gmax[:, :R - sh] = torch.maximum(Gmax[:, :R - sh], cand)
+        score = S + Gmax
+        idx = score.topk(top, dim=1).indices                                        # (b,top)
+        a = acts[idx]                                                               # (b,top)
+        for j in range(len(r)):
+            vals, counts = torch.unique(a[j], return_counts=True)
+            out[b0 + j] = int(vals[counts.argmax()])
+    return out
+
+
+@torch.no_grad()
+def edge_sticks(st: Stream, pairs: dict, last_train_row: int, device, top: int = 3, m_max: int = 12) -> tuple[np.ndarray, np.ndarray]:
+    """Edge memory: at node u aiming at node v, the stick held by stored rows at u whose future reached v,
+    the most similar views first. Returns sticks and a coverage mask (pairs where memory had an answer)."""
+    node = st.node[:last_train_row]
+    seg = st.segment[:last_train_row]
+    R = last_train_row
+    by_node: dict[int, np.ndarray] = {}
+    for u in np.unique(node[node >= 0]):
+        by_node[int(u)] = np.flatnonzero(node == u)
+    rows, goals = pairs["rows"], pairs["goal_rows"][:, 2]
+    out = np.zeros(len(rows), dtype=np.int64)
+    cover = np.zeros(len(rows), dtype=bool)
+    for j, (r, g) in enumerate(zip(rows, goals)):
+        u, v = int(st.node[r]), int(st.node[g])
+        if u < 0 or v < 0 or u == v or u not in by_node:
+            continue
+        cand = by_node[u]
+        keep = np.zeros(len(cand), dtype=bool)
+        for m in range(1, m_max + 1):
+            nr = cand + m * st.N
+            ok = nr < R
+            keep[ok] |= (node[nr[ok]] == v) & (seg[nr[ok]] == seg[cand[ok]])
+        cand = cand[keep]
+        if len(cand) == 0:
+            continue
+        sims = st.feat[cand].astype(np.float32) @ st.feat[r].astype(np.float32)
+        best = cand[np.argsort(-sims)[:top]]
+        a = st.action[best, st.axis]
+        vals, counts = np.unique(a, return_counts=True)
+        out[j] = int(vals[counts.argmax()])
+        cover[j] = True
+    return out, cover
+
+
+VARIANTS = {
+    "base": {},
+    "turn": {"gcsl": {"turn_weight": 4.0}},
+    "corr": {"pilot": {"use_corr": True}},
+    "corr_turn": {"pilot": {"use_corr": True}, "gcsl": {"turn_weight": 4.0}},
+}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("rec")
+    ap.add_argument("--updates", type=int, default=2000)
+    ap.add_argument("--variants", default="base")
+    ap.add_argument("--pairs", type=int, default=3000)
+    ap.add_argument("--holdout", type=float, default=0.2)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+    from agent.run import training_device
+    device = training_device()
+    st = Stream(Path(args.rec))
+    log(f"stream: {st.R} rows ({st.steps} steps x {st.N}), {int((st.flags & FLAG_CUT).sum())} cuts, "
+        f"{len(np.unique(st.segment))} segments, yaw valid {st.yaw_ok.mean():.2f}, sign {st.yaw_sign:+d}")
+    rng = np.random.default_rng(args.seed)
+    first_eval = int(st.steps * (1.0 - args.holdout))
+    cfg0 = GCSLConfig()
+    pairs = hindsight_pairs(st, rng, first_eval, args.pairs, cfg0.k_min, cfg0.k_max, cfg0.geometric)
+    rows = pairs["rows"]
+    results = {}
+    results["oracle_babble"] = score_sticks(st, pairs, st.action[rows, st.axis])
+    results["momentum_prev"] = score_sticks(st, pairs, st.action[rows - st.N, st.axis])
+    results["random"] = score_sticks(st, pairs, rng.integers(1, 25, size=len(rows)))
+    for k, v in results.items():
+        log(f"{k:14s} {v}")
+    last_train_row = first_eval * st.N
+    t0 = time.time()
+    knn = knn_sticks(st, pairs, last_train_row, device)
+    results["knn_hindsight"] = score_sticks(st, pairs, knn)
+    log(f"{'knn_hindsight':14s} {results['knn_hindsight']} ({time.time() - t0:.1f}s)")
+    edge, cover = edge_sticks(st, pairs, last_train_row, device)
+    sub = {k: v[cover] if isinstance(v, np.ndarray) else v for k, v in pairs.items()}
+    results["edge_memory"] = {**score_sticks(st, sub, edge[cover]), "coverage": round(float(cover.mean()), 3)}
+    results["edge_memory"]["oracle_on_covered"] = round(score_sticks(st, sub, st.action[sub["rows"], st.axis])["cos"], 3)
+    results["edge_memory"]["knn_on_covered"] = round(score_sticks(st, sub, knn[cover])["cos"], 3)
+    log(f"{'edge_memory':14s} {results['edge_memory']}")
+    rp = build_replay(st, first_eval)
+    log(f"replay: {rp.summary()}")
+    for name in args.variants.split(","):
+        opts = VARIANTS[name]
+        pilot = train_variant(st, rp, name, opts, args.updates, device)
+        stick = pilot_sticks(st, pilot, pairs, device)
+        results[name] = score_sticks(st, pairs, stick)
+        log(f"{name:14s} {results[name]}")
+    out = Path(args.out) if args.out else Path(args.rec) / "steering.json"
+    out.write_text(json.dumps(results, indent=1))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

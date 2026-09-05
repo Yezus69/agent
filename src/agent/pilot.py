@@ -74,7 +74,8 @@ class _ThumbCNN(nn.Module):
 
 class Pilot(nn.Module):
     def __init__(self, space: ActionSpace, feat_dim: int = 4608, *, eye_proj: int = 256, goal_proj: int = 128,
-                 thumb_proj: int = 128, gru: int = 512, chunk: int = CHUNK, use_thumb: bool = True) -> None:
+                 thumb_proj: int = 128, gru: int = 512, chunk: int = CHUNK, use_thumb: bool = True,
+                 use_corr: bool = False, corr_cells: int = 12, corr_proj: int = 128) -> None:
         super().__init__()
         self.space = space
         self.D = int(feat_dim)
@@ -86,7 +87,16 @@ class Pilot(nn.Module):
         self.motion = nn.Sequential(nn.Linear(self.D, eye_proj), nn.LayerNorm(eye_proj), nn.ReLU())
         self.goal = nn.Sequential(nn.Linear(self.D, goal_proj), nn.LayerNorm(goal_proj), nn.ReLU())
         self.thumb = _ThumbCNN(thumb_proj) if self.use_thumb else None
-        zin = 2 * eye_proj + 5 * goal_proj + (thumb_proj if self.use_thumb else 0) + space.onehot_dim
+        # correspondence: the eye feature is a grid of cells (the eyes pool patch tokens onto gh x gw cells,
+        # cell-minor); the cosine between every cell of the current view and every cell of a goal view says
+        # WHERE in the current view the goal's content sits - the turn is a shift of that matrix, which a
+        # subtraction of two 128-d projections cannot express
+        self.use_corr = bool(use_corr) and self.D % int(corr_cells) == 0
+        self.cells = int(corr_cells)
+        self.corr = nn.Sequential(nn.Linear(2 * self.cells * self.cells, corr_proj), nn.LayerNorm(corr_proj), nn.ReLU()) \
+            if self.use_corr else None
+        zin = 2 * eye_proj + 5 * goal_proj + (thumb_proj if self.use_thumb else 0) + space.onehot_dim \
+            + (corr_proj if self.use_corr else 0)
         self.gru = nn.GRU(zin, gru, batch_first=False)
         # one fused output layer for all chunk x pad heads; sampling is vectorised over heads (a Python
         # loop over 20 heads with a GPU sync each was 9 ms of a 14 ms decision)
@@ -134,8 +144,21 @@ class Pilot(nn.Module):
         parts = [e, m, g[:, 0], g[:, 1], g[:, 2], g[:, 0] - c, g[:, 2] - c]
         if self.use_thumb:
             parts.append(self.thumb(thumbs))
+        if self.use_corr:
+            parts.append(self.corr(self.correspondence(feat, goals)))
         parts.append(prev_onehot)
         return torch.cat(parts, dim=-1), e, g
+
+    def correspondence(self, feat: torch.Tensor, goals: torch.Tensor) -> torch.Tensor:
+        """(B, 2*cells*cells): cell-by-cell cosines between the current view and goal views 0 and 2."""
+        B = feat.shape[0]
+        c = self.cells
+        d = self.D // c
+        f = F.normalize(feat.float().reshape(B, d, c), dim=1)
+        g = F.normalize(goals.float().reshape(B, 3, d, c), dim=2)
+        s0 = torch.einsum("bdi,bdj->bij", f, g[:, 0]).reshape(B, -1)
+        s2 = torch.einsum("bdi,bdj->bij", f, g[:, 2]).reshape(B, -1)
+        return torch.cat([s0, s2], dim=-1)
 
     def chunk_onehot(self, chunks: torch.Tensor) -> torch.Tensor:
         """chunks (..., C, n_heads) int64 -> (..., C * onehot_dim) float."""
@@ -245,6 +268,8 @@ class GCSLConfig:
     max_grad_norm: float = 1.0
     updates_per_s: float = 12.0    # throttle so the eyes keep their GPU share
     lag: int = 0                   # 1 when the life loop acts one decision late (see Replay.sample)
+    turn_weight: float = 0.0       # extra weight on decisions where the imitated movement differs from the one
+                                   # executing: there momentum is wrong and the goal is the only explanation
 
 
 class GCSL:
@@ -301,13 +326,20 @@ class GCSL:
         first[0] = 1.0
         k_rem = torch.from_numpy(s.k_rem).to(dev).permute(1, 0)          # (T,B)
         weight = torch.from_numpy(s.weight).to(dev)                       # (B,)
-        return feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask
+        axis = self._axis
+        turn = (rp.action[s.act_rows[:, :, 0]][..., axis] != prev_a[..., axis]).astype(np.float32) * s.act_mask[:, :, 0]
+        turn = torch.from_numpy(turn).to(dev).permute(1, 0)               # (T,B)
+        return feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask, turn
+
+    @property
+    def _axis(self) -> int:
+        return next((k for k, h in enumerate(self.space.heads) if h.kind == "axis"), 0)
 
     def update(self) -> dict | None:
         b = self.batch()
         if b is None:
             return None
-        feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask = b
+        feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask, turn = b
         cfg = self.cfg
         T, B = feat.shape[:2]
         pilot = self.pilot
@@ -329,6 +361,8 @@ class GCSL:
             else:
                 w_adv = torch.ones_like(d_pred)
             w = w_adv * weight[None, :]
+            if cfg.turn_weight > 0:
+                w = w * (1.0 + cfg.turn_weight * turn)
             w = w / w.mean()
         # chunk imitation
         logits = pilot._chunk_logits(out)                                             # C*n tensors (T,B,size)

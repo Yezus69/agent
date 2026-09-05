@@ -75,7 +75,9 @@ class Scoreboard:
         self.rows: list = []            # per-step (step, inst, node, level, x, y, z) for localisation probes
         self.have = hasattr(fleet, "measures")
 
-    def update(self, step: int, nodes: np.ndarray) -> None:
+    def update(self, step: int, nodes: np.ndarray, goals: np.ndarray | None = None) -> None:
+        """``goals``: the agent's own goal node per instance (-1 when not on a leg); joined with the sealed
+        position here so scripts/probe_hops.py can score whether legs move toward their goals."""
         if not self.have:
             return
         try:
@@ -104,8 +106,9 @@ class Scoreboard:
                 self.holds += 1
                 self.log(f"SCOREBOARD: instance {i} holds a boss at step {step}")
             self.prev[i] = dict(m)
-            if step % 5 == 0:
-                self.rows.append((step, i, int(nodes[i]), lv, float(m.get("x", 0)), float(m.get("y", 0)), float(m.get("z", 0))))
+            g = int(goals[i]) if goals is not None else -1
+            if step % 5 == 0 or g >= 0:
+                self.rows.append((step, i, int(nodes[i]), lv, float(m.get("x", 0)), float(m.get("y", 0)), float(m.get("z", 0)), g))
         if step % 50 == 0:
             self.f.write(json.dumps({"step": step, "stars": self.stars, "deaths": self.deaths, "holds": self.holds,
                                      "levels": {str(k): v for k, v in self.levels.items()}}) + "\n")
@@ -531,7 +534,7 @@ class Life:
             for i in range(N):
                 if flags[i] & (FLAG_CUT | FLAG_HUD | FLAG_FREEZE) or self.cut_watch[i] > 0:
                     self._handle_events(i, int(flags[i]), details[i], int(nodes[i]), int(prev_nodes[i]), frames)
-            self.scoreboard.update(self.step, nodes)
+            self.scoreboard.update(self.step, nodes, goal_nodes)
             self._tick("events_score", t0)
             if not self.learner_started and self.step >= cfg.learner_warmup_steps:
                 self.learner.start()
