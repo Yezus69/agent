@@ -76,6 +76,7 @@ class ArbiterConfig:
     frontier_pool: int = 12
     rerank: bool = True              # score candidate chunks with the forward model against the next goal view
     n_policy_samples: int = 16       # policy proposals per decision (plus the held-stick primitives)
+    rerank_margin: float = 0.15      # the model overrides the policy's own proposal only by this much cosine
     max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs
     rehearse_every: int = 3000
 
@@ -424,9 +425,13 @@ class Arbiter:
                 score = self.actor.score_chunks(feats_t, prev_t, cands, goals_t[:, 0])              # (N,M)
                 best = score.argmax(1)
                 has_goal = torch.from_numpy(np.array([st.goal_feats is not None for st in self.inst])).to(self.device)
-                best = torch.where(has_goal, best, torch.zeros_like(best))
+                # the policy's first proposal stands unless the model is clearly surer about another candidate
+                gain = score.gather(1, best[:, None])[:, 0] - score[:, 0]
+                use = has_goal & (gain > cfg.rerank_margin)
+                best = torch.where(use, best, torch.zeros_like(best))
                 chunk = cands[torch.arange(N, device=self.device), best]
-                self.stats["rerank_prim"] = self.stats.get("rerank_prim", 0) + int(((best >= chunks.shape[1]) & has_goal).sum())
+                self.stats["rerank_prim"] = self.stats.get("rerank_prim", 0) + int(((best >= chunks.shape[1]) & use).sum())
+                self.stats["rerank_used"] = self.stats.get("rerank_used", 0) + int(use.sum())
                 self.stats["rerank_n"] = self.stats.get("rerank_n", 0) + int(has_goal.sum())
             else:
                 chunk = chunks[:, 0]

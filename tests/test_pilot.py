@@ -107,7 +107,10 @@ def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: in
                 if t % commit == 0:
                     if rerank:
                         cands = torch.cat([ch, prims[None].expand(N, -1, -1, -1)], 1)
-                        best = pilot.score_chunks(ft, pt, cands, goals[:, 0]).argmax(1)
+                        sc = pilot.score_chunks(ft, pt, cands, goals[:, 0])
+                        best = sc.argmax(1)
+                        gain = sc.gather(1, best[:, None])[:, 0] - sc[:, 0]
+                        best = torch.where(gain > 0.15, best, torch.zeros_like(best))
                         chunk = cands[torch.arange(N, device=DEV), best].cpu().numpy()
                     else:
                         chunk = ch[:, 0].cpu().numpy()
