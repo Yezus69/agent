@@ -369,14 +369,17 @@ class Arbiter:
                         else:
                             self._on_arrival(i, node)
                     elif node >= 0:
-                        if node == leg.expected:
-                            k = leg.path.index(node) if node in leg.path else 0
-                            if k >= 1:
+                        if node in leg.path:
+                            # on the planned path: advance along it, no re-planning (a Dijkstra over a few thousand
+                            # nodes per node change per instance was most of the arbiter's time)
+                            k = leg.path.index(node)
+                            if node == leg.expected and k >= 1:
                                 self.atlas.leg_result(leg.path[k - 1], node, True)
-                            leg.hops_done += 1
-                            self.stats["leg_hops"] += 1
-                        # re-plan from wherever we are
-                        path = self.atlas.plan(node, leg.target)
+                                leg.hops_done += 1
+                                self.stats["leg_hops"] += 1
+                            path = leg.path[k:]
+                        else:
+                            path = self.atlas.plan(node, leg.target)
                         if path and len(path) >= 2:
                             leg.path = path
                             leg.expected = path[1]
