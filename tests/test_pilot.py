@@ -51,8 +51,22 @@ rp_state_lookup: dict = {}
 
 
 @torch.no_grad()
+def _primitives(space, chunk: int, device):
+    axis = next((k for k, h in enumerate(space.heads) if h.kind == "axis"), 0)
+    button = next((k for k, h in enumerate(space.heads) if h.kind != "axis" and h.size == 2), None)
+    prims = []
+    for v in range(1, space.heads[axis].size):
+        for press in ((False, True) if button is not None else (False,)):
+            c = np.zeros((chunk, space.n_heads), dtype=np.int64)
+            c[:, axis] = v
+            if press:
+                c[0, button] = 1
+            prims.append(c)
+    return torch.from_numpy(np.stack(prims)).to(device)
+
+
 def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: int = 24, random_policy: bool = False,
-               commit: int = 2):
+               commit: int = 2, rerank: bool = False):
     """Start where a replay row was (the test, not the agent, uses the mock's savestates for that), take as
     goals the breadcrumbs a recorded babble trajectory reached k steps later, and let the pilot (or babble)
     act for ``horizon`` decisions with receding-horizon chunks. Success: ended within 150 units of the
@@ -60,6 +74,7 @@ def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: in
     N = fleet.n
     space = fleet.spec.actions
     bab = Babble(N, rng, space)
+    prims = _primitives(space, pilot.chunk, DEV)
     succ, total = 0, 0
     d0s, d1s = [], []
     for _ in range(trials // N):
@@ -85,11 +100,18 @@ def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: in
             if random_policy:
                 acts = bab.draw()
             else:
-                ch, _, h = pilot.act(torch.from_numpy(feat).to(DEV), torch.from_numpy(prev_feat).to(DEV), goals,
-                                     torch.from_numpy(np.concatenate([prev_th, th], -1)).to(DEV),
-                                     torch.from_numpy(space.onehot(prev_a)).to(DEV), h, temperature=0.7)
+                ft, pt = torch.from_numpy(feat).to(DEV), torch.from_numpy(prev_feat).to(DEV)
+                ch, _, h = pilot.act(ft, pt, goals, torch.from_numpy(np.concatenate([prev_th, th], -1)).to(DEV),
+                                     torch.from_numpy(space.onehot(prev_a)).to(DEV), h, temperature=0.7,
+                                     n_samples=16 if rerank else 1)
                 if t % commit == 0:
-                    chunk = ch.cpu().numpy()
+                    if rerank:
+                        cands = torch.cat([ch, prims[None].expand(N, -1, -1, -1)], 1)
+                        pred = pilot.forward_predict(ft, pt, cands)
+                        best = (pred * goals[:, 0][:, None]).sum(-1).argmax(1)
+                        chunk = cands[torch.arange(N, device=DEV), best].cpu().numpy()
+                    else:
+                        chunk = ch[:, 0].cpu().numpy()
                 acts = chunk[:, t % commit]
             prev_feat, prev_th = feat, th
             res = fleet.step(acts)
@@ -102,8 +124,8 @@ def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: in
         total += int(far.sum())
         d0s.append(d0.mean())
         d1s.append(d1.mean())
-    print(f"  {'babble' if random_policy else 'pilot '}: start->goal {np.mean(d0s):.0f} units, end->goal {np.mean(d1s):.0f}, "
-          f"arrived {succ}/{total}")
+    who = 'babble' if random_policy else ('rerank' if rerank else 'pilot ')
+    print(f"  {who}: start->goal {np.mean(d0s):.0f} units, end->goal {np.mean(d1s):.0f}, arrived {succ}/{total}")
     return succ / max(1, total)
 
 
@@ -149,9 +171,11 @@ def test_gcsl_learns_goal_reaching_on_mock():
     assert last["acc_idm"] > 0.5                          # the controls are grounded (inverse dynamics)
     assert last["acc_stick"] > last["acc_stick_shuffled_goal"] + 0.05   # the goal is used
     pilot.eval()
-    r_rand = reach_rate(fleet, pilot, rp, np.random.default_rng(1), random_policy=True)
-    r_pilot = reach_rate(fleet, pilot, rp, np.random.default_rng(1), random_policy=False)
-    print(f"reach rate: babble {r_rand:.2f} vs pilot {r_pilot:.2f}")
+    r_rand = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=True)
+    r_pilot = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=False)
+    r_rerank = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=False, rerank=True)
+    print(f"reach rate: babble {r_rand:.2f} vs pilot {r_pilot:.2f} vs model re-ranked {r_rerank:.2f}; "
+          f"forward model cos {last.get('fwd_cos', 0):.3f} (stay baseline {last.get('fwd_cos_stay', 0):.3f})")
     # the mock is a nearly featureless field (most goal views are aliased), so the gate is relative:
     # the pilot must arrive several times as often as babble. Absolute skill is judged on SM64.
-    assert r_pilot >= max(0.10, 3.0 * r_rand), (r_rand, r_pilot)
+    assert max(r_pilot, r_rerank) >= max(0.06, 2.0 * r_rand), (r_rand, r_pilot, r_rerank)

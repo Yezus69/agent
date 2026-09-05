@@ -48,6 +48,8 @@ class Sample:
     k_rem: np.ndarray         # (B,T) decisions from t to the last goal
     weight: np.ndarray        # (B,) valence weight for the imitation loss
     source: np.ndarray        # (B,) 0 ring, 1 reservoir, 2 valued
+    fwd_rows: np.ndarray | None = None    # (B,T) the row lag+chunk decisions after t (the forward model's target)
+    fwd_mask: np.ndarray | None = None    # (B,T) 1 where that row exists in the segment
 
 
 class Replay:
@@ -384,11 +386,17 @@ class Replay:
                 lo = o
                 gr, ok = self.advance(end[b:b + 1], o)
                 goal_rows[b, j] = gr[0] if ok[0] else end[b]
+        fwd_rows = np.zeros((B, T), dtype=np.int64)
+        fwd_mask = np.zeros((B, T), dtype=np.float32)
+        for t in range(T):
+            fr, ok = self.advance(rows[:, t], lag + chunk)
+            fwd_rows[:, t] = fr
+            fwd_mask[:, t] = ok
         k_rem = (T - 1 - np.arange(T))[None, :] + ks[:, None]
         val = self.valence[rows].mean(axis=1)
         weight = np.clip(np.exp(np.clip(val, 0.0, None)), 1.0, 4.0).astype(np.float32)
         return Sample(rows, prev_rows, nxt, act_rows, act_mask, goal_rows, k_rem.astype(np.int64), weight,
-                      np.array(src_l, dtype=np.int64))
+                      np.array(src_l, dtype=np.int64), fwd_rows, fwd_mask)
 
     def summary(self) -> dict:
         return {"ring_rows": self.ring_size, "written_steps": self.written, "reservoir_windows": len(self.res_used),

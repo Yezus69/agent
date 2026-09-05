@@ -575,6 +575,10 @@ class Atlas:
         cost = e.mean_steps / max(e.ema, 0.1) + 50.0 * self.danger[v]
         return cost * (2.0 if e.count < 3 else 1.0)  # rarely taken edges are less trusted
 
+    REVERSE_WALK = 1.5   # a walk edge may be planned backwards at this cost factor: in a 3D world most walks are
+                         # reversible, and a fine-grained atlas records each direction only where the agent
+                         # happened to go (live: 146 of 177 legs died with "no plan" from the node just entered)
+
     def _dijkstra(self, src: int, dst: int | None, max_cost: float) -> tuple[dict[int, float], dict[int, int]]:
         dist = {src: 0.0}
         prev: dict[int, int] = {}
@@ -593,7 +597,44 @@ class Atlas:
                     dist[v] = nd
                     prev[v] = u
                     heapq.heappush(pq, (nd, v))
+            for w in self.rev.get(u, ()):                      # walk edges w -> u, taken backwards
+                e = self.edges.get(w, {}).get(u)
+                if e is None or e.kind != "walk" or not self.traversable(e):
+                    continue
+                nd = d + self.REVERSE_WALK * self.edge_cost(w, u)
+                if nd < dist.get(w, 1e18):
+                    dist[w] = nd
+                    prev[w] = u
+                    heapq.heappush(pq, (nd, w))
         return dist, prev
+
+    def near_start(self, j: int, hops: int = 2) -> bool:
+        """Is node j a start node or within ``hops`` walk edges (either direction) of one? Where the game puts
+        the avatar back is a small region, and a fine atlas has several nodes in it."""
+        if j < 0 or j >= self.n:
+            return False
+        if self.start[j]:
+            return True
+        frontier = {j}
+        seen = {j}
+        for _ in range(int(hops)):
+            nxt = set()
+            for u in frontier:
+                for v, e in self.edges.get(u, {}).items():
+                    if e.kind == "walk" and v not in seen:
+                        nxt.add(v)
+                for w in self.rev.get(u, ()):
+                    e = self.edges.get(w, {}).get(u)
+                    if e is not None and e.kind == "walk" and w not in seen:
+                        nxt.add(w)
+            for v in nxt:
+                if self.start[v]:
+                    return True
+            seen |= nxt
+            frontier = nxt
+            if not frontier:
+                break
+        return False
 
     def plan(self, src: int, dst: int, max_cost: float = 1e9) -> list[int] | None:
         """Cheapest expected-decisions path src -> dst over open, non-deadly edges."""

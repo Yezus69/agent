@@ -74,6 +74,8 @@ class ArbiterConfig:
     temperature: float = 0.5           # legs decode sharply; babble supplies the variety
     quotas: tuple = (3, 3, 1, 1)     # OBJECTIVE, FRONTIER, REPLAY/EXPERIMENT/REHEARSE, BABBLE at N=8
     frontier_pool: int = 12
+    rerank: bool = True              # score candidate chunks with the forward model against the next goal view
+    n_policy_samples: int = 16       # policy proposals per decision (plus the held-stick primitives)
     max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs
     rehearse_every: int = 3000
 
@@ -125,10 +127,29 @@ class Arbiter:
         self.legs_failed = 0
         self.frontier_visits: dict[int, int] = {}
         self.on_frontier_visit = None          # callable(node, new_nodes) set by the life loop (cortex pick scoring)
+        self._prims = self._primitives()       # (P,C,n) held-stick chunks, with and without the first button
         self.stats = {"babble": 0, "pilot": 0, "route": 0, "leg_nochange": 0, "leg_budget": 0, "leg_noplan": 0,
                       "leg_death": 0, "leg_hops": 0}
         for i in range(self.N):
             self.inst[i].prev_action = space.neutral()
+
+    def _primitives(self) -> torch.Tensor:
+        """Candidate chunks that do not come from the policy: hold each value of the first axis head for the
+        whole chunk, with the first button head released or pressed on the first decision (a jump). Generic:
+        every game has a movement axis; the model decides which candidate brings the goal closer."""
+        space = self.space
+        C, n = self.actor.chunk, space.n_heads
+        axis = next((k for k, h in enumerate(space.heads) if h.kind == "axis"), 0)
+        button = next((k for k, h in enumerate(space.heads) if h.kind != "axis" and h.size == 2), None)
+        prims = []
+        for v in range(1, space.heads[axis].size):
+            for press in ((False, True) if button is not None else (False,)):
+                c = np.zeros((C, n), dtype=np.int64)
+                c[:, axis] = v
+                if press:
+                    c[0, button] = 1
+                prims.append(c)
+        return torch.from_numpy(np.stack(prims)).to(self.device)
 
     # -- intents ------------------------------------------------------------------------------
     def _quota_intent(self, i: int) -> Intent:
@@ -389,10 +410,27 @@ class Arbiter:
         prev_oh = self.space.onehot(np.stack([st.prev_action for st in self.inst]))
         t_pilot = time.perf_counter()
         with torch.no_grad():
-            chunk, dist, self.h = self.actor.act(
-                torch.from_numpy(feats).to(self.device), torch.from_numpy(prev_feats).to(self.device),
-                torch.from_numpy(goals).to(self.device), torch.from_numpy(thumbs2).to(self.device),
-                torch.from_numpy(prev_oh).to(self.device), self.h, temperature=cfg.temperature)
+            feats_t = torch.from_numpy(feats).to(self.device)
+            prev_t = torch.from_numpy(prev_feats).to(self.device)
+            goals_t = torch.from_numpy(goals).to(self.device)
+            chunks, dist, self.h = self.actor.act(
+                feats_t, prev_t, goals_t, torch.from_numpy(thumbs2).to(self.device),
+                torch.from_numpy(prev_oh).to(self.device), self.h, temperature=cfg.temperature,
+                n_samples=cfg.n_policy_samples if cfg.rerank else 1)
+            if cfg.rerank:
+                # candidates = policy proposals + primitives; pick what the forward model says brings the first
+                # goal view closest (instances without a goal keep the first proposal)
+                cands = torch.cat([chunks, self._prims[None].expand(N, -1, -1, -1)], dim=1)        # (N,M,C,n)
+                pred = self.actor.forward_predict(feats_t, prev_t, cands)                          # (N,M,D)
+                score = (pred * goals_t[:, 0][:, None]).sum(-1)                                    # (N,M)
+                best = score.argmax(1)
+                has_goal = torch.from_numpy(np.array([st.goal_feats is not None for st in self.inst])).to(self.device)
+                best = torch.where(has_goal, best, torch.zeros_like(best))
+                chunk = cands[torch.arange(N, device=self.device), best]
+                self.stats["rerank_prim"] = self.stats.get("rerank_prim", 0) + int(((best >= chunks.shape[1]) & has_goal).sum())
+                self.stats["rerank_n"] = self.stats.get("rerank_n", 0) + int(has_goal.sum())
+            else:
+                chunk = chunks[:, 0]
         chunk = chunk.cpu().numpy()
         self.stats["pilot_ms"] = 0.98 * self.stats.get("pilot_ms", 0.0) + 0.02 * 1000.0 * (time.perf_counter() - t_pilot)
         babble_acts = self.babble.draw()

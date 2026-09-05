@@ -89,6 +89,13 @@ class Pilot(nn.Module):
         self.out_all = nn.Linear(gru, sum(sizes))
         self.dist = nn.Sequential(nn.Linear(gru + goal_proj, 256), nn.ReLU(), nn.Linear(256, len(DIST_EDGES) + 1))
         self.idm = nn.ModuleList([nn.Linear(gru + eye_proj, h.size) for h in space.heads])
+        # the forward model: what the eyes will see after executing a chunk from here. Trained on every
+        # window, it lets the arbiter re-rank candidate chunks by how close they bring the goal view -
+        # steering that hindsight imitation of a random walk cannot learn (its goals are always downstream
+        # of the current motion, so it learns to keep going)
+        self.fwd = nn.Sequential(nn.Linear(2 * eye_proj + self.chunk * space.onehot_dim, 1024), nn.ReLU(),
+                                 nn.Linear(1024, self.D))
+        self.register_buffer("head_offsets", torch.tensor(space.offsets, dtype=torch.long))
         self.value = nn.Sequential(nn.Linear(gru, 256), nn.ReLU(), nn.Linear(256, 1))
         nn.init.orthogonal_(self.out_all.weight, gain=0.01)
         nn.init.zeros_(self.out_all.bias)
@@ -124,6 +131,23 @@ class Pilot(nn.Module):
         parts.append(prev_onehot)
         return torch.cat(parts, dim=-1), e, g
 
+    def chunk_onehot(self, chunks: torch.Tensor) -> torch.Tensor:
+        """chunks (..., C, n_heads) int64 -> (..., C * onehot_dim) float."""
+        idx = chunks + self.head_offsets
+        oh = torch.zeros(*chunks.shape[:-1], self.space.onehot_dim, device=chunks.device)
+        oh.scatter_(-1, idx, 1.0)
+        return oh.reshape(*chunks.shape[:-2], self.chunk * self.space.onehot_dim)
+
+    def forward_predict(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+        """feat, prev_feat (B,D); chunks (B,K,C,n) -> predicted eye feature after the chunk, (B,K,D), unit norm."""
+        e = self.eye(feat.float())
+        m = self.motion(feat.float() - prev_feat.float())
+        K = chunks.shape[1]
+        oh = self.chunk_onehot(chunks)                                        # (B,K,C*O)
+        x = torch.cat([e[:, None].expand(-1, K, -1), m[:, None].expand(-1, K, -1), oh], -1)
+        delta = self.fwd(x)
+        return F.normalize(feat.float()[:, None] + delta, dim=-1)
+
     def _chunk_logits(self, out: torch.Tensor) -> list[torch.Tensor]:
         """Per-head logits (chunk-major: m*n_heads + i), split from the fused layer."""
         return list(torch.split(self.out_all(out), self.head_sizes, dim=-1))
@@ -141,22 +165,25 @@ class Pilot(nn.Module):
     # -- acting -------------------------------------------------------------------------------------
     @torch.no_grad()
     def act(self, feat, prev_feat, goals, thumbs, prev_onehot, h, *, deterministic: bool = False,
-            temperature: float = 1.0):
-        """One decision for B instances. Returns chunk (B,C,n_heads) int64, expected distance (B,), h."""
+            temperature: float = 1.0, n_samples: int = 1):
+        """One decision for B instances. Returns chunks (B,K,C,n_heads) int64 (K = n_samples; the first is the
+        argmax when deterministic), expected distance (B,), h."""
         z, _, g = self._inputs(feat, prev_feat, goals, thumbs, prev_onehot)
         out, h = self.gru(z[None], h)
         out = out[0]
         lg = self._padded_logits(out) / max(1e-3, temperature)     # (B,H,S)
         p = F.softmax(lg, -1) * (1.0 - self.unimix) + self.head_mask[None] * (self.unimix / self.head_k)[None, :, None]
         lsm = torch.log(p.clamp_min(1e-30)).masked_fill(~self.head_mask[None], float("-inf"))
+        B = feat.shape[0]
+        K = max(1, int(n_samples))
         if deterministic:
-            a = lsm.argmax(-1)
+            a = lsm.argmax(-1)[:, None].expand(B, K, -1)
         else:
-            u = torch.rand_like(lsm).clamp_(1e-10, 1.0)
-            a = (lsm - torch.log(-torch.log(u))).argmax(-1)
-        chunk = a.reshape(feat.shape[0], self.chunk, self.n_heads)
+            u = torch.rand(B, K, *lsm.shape[1:], device=lsm.device).clamp_(1e-10, 1.0)
+            a = (lsm[:, None] - torch.log(-torch.log(u))).argmax(-1)
+        chunks = a.reshape(B, K, self.chunk, self.n_heads)
         d = self.expected_distance(out, g[:, 2])
-        return chunk, d, h
+        return chunks, d, h
 
     # -- sequences (training) ---------------------------------------------------------------------------
     def forward_seq(self, feat, prev_feat, goals, thumbs, prev_onehot, first, h0):
@@ -195,6 +222,7 @@ class GCSLConfig:
     prev_drop: float = 0.5     # zero the previous-action input on this share of windows (see pilot docstring)
     dist_coef: float = 0.5
     idm_coef: float = 0.5
+    fwd_coef: float = 1.0      # forward model (what the eyes see after a chunk)
     wgcsl: bool = True         # reachability-advantage weights
     w_clip: tuple = (0.25, 4.0)
     max_grad_norm: float = 1.0
@@ -242,6 +270,8 @@ class GCSL:
         prev_feat = f(s.prev).permute(1, 0, 2)
         next_feat = f(s.nxt).permute(1, 0, 2)
         goals = f(s.goal_rows)                                           # (B,3,D)
+        fwd_feat = f(s.fwd_rows).permute(1, 0, 2)                        # (T,B,D)
+        fwd_mask = torch.from_numpy(s.fwd_mask).to(dev).permute(1, 0)    # (T,B)
         thumbs = None
         if self.pilot.use_thumb:
             th = np.concatenate([rp.thumb[s.prev], rp.thumb[s.rows]], axis=-1)   # (B,T,45,80,6)
@@ -254,13 +284,13 @@ class GCSL:
         first[0] = 1.0
         k_rem = torch.from_numpy(s.k_rem).to(dev).permute(1, 0)          # (T,B)
         weight = torch.from_numpy(s.weight).to(dev)                       # (B,)
-        return feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s
+        return feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask
 
     def update(self) -> dict | None:
         b = self.batch()
         if b is None:
             return None
-        feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s = b
+        feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask = b
         cfg = self.cfg
         T, B = feat.shape[:2]
         pilot = self.pilot
@@ -313,7 +343,16 @@ class GCSL:
             if i == 0:
                 with torch.no_grad():
                     idm_acc = float((lg.argmax(-1) == tgt).float().mean())
-        loss = chunk_loss + cfg.dist_coef * d_loss.mean() + cfg.idm_coef * idm_loss
+        # forward model: the eye feature after executing this window's chunk from each step
+        pred = pilot.forward_predict(feat.reshape(T * B, -1), prev_feat.reshape(T * B, -1),
+                                     acts.reshape(T * B, 1, pilot.chunk, n))[:, 0].reshape(T, B, -1)
+        fwd_cos = (pred * F.normalize(fwd_feat, dim=-1)).sum(-1)                              # (T,B)
+        fwd_loss = ((1.0 - fwd_cos) * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0)
+        with torch.no_grad():
+            stay_cos = (F.normalize(feat, dim=-1) * F.normalize(fwd_feat, dim=-1)).sum(-1)
+            stats["fwd_cos"] = float((fwd_cos * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0))
+            stats["fwd_cos_stay"] = float((stay_cos * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0))
+        loss = chunk_loss + cfg.dist_coef * d_loss.mean() + cfg.idm_coef * idm_loss + cfg.fwd_coef * fwd_loss
         if self.updates % 10 == 0:
             with torch.no_grad():
                 perm = torch.randperm(B, device=self.device)

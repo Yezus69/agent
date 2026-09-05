@@ -261,7 +261,7 @@ class Life:
                         self.atlas.start_flag(node)
                         self.log(f"life: node {node} is a START (cuts land here from {sorted(land)[:6]})")
                 known = 0 <= node < self.atlas.n and self.atlas.visits[node] >= 30
-                if self.atlas.is_start(node) or (known and src >= 0 and src != node):
+                if self.atlas.near_start(node) or (known and src >= 0 and src != node):
                     self.stats["deaths"] += 1
                     self.atlas.mark_death(self.trackers[i])
                     self.arbiter.note_death(i, node)

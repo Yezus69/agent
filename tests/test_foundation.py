@@ -49,7 +49,7 @@ def test_atlas_mints_edges_plans_and_persists(tmp_path):
     assert at.n == 5
     assert at.plan(0, 3) == [0, 1, 2, 3]
     assert at.plan(0, 4) == [0, 1, 2, 3, 4]
-    assert at.plan(3, 0) is None            # edges are directed: never walked back
+    assert at.plan(3, 0) == [3, 2, 1, 0]    # walk edges may be planned backwards (at a cost)
     assert at.edges[3][4].kind == "cut"     # the cut is recorded on the edge
     assert at.edges[0][1].kind == "walk" and at.edges[0][1].count == 1
     assert at.waypoints(at.plan(0, 4), 3) == [1, 2, 3]
@@ -154,7 +154,7 @@ def test_atlas_death_edge_and_danger():
     assert tr.node == 0
     assert at.mark_death(tr)
     assert at.edges[3][0].kind == "death"
-    assert at.plan(3, 0) is None                         # the planner never walks through a death
+    assert at.plan(3, 0) == [3, 2, 1, 0]                 # never through the death edge; walking back is fine
     assert at.plan(0, 3) == [0, 1, 2, 3]
     assert at.danger[3] > at.danger[2] > at.danger[1] > 0
     assert at.danger[3] == pytest.approx(0.97 ** 1)
@@ -189,7 +189,7 @@ def test_atlas_leg_failures_close_an_edge():
     at.leg_result(0, 1, True)                            # one success reopens
     assert not at.edges[0][1].closed and at.plan(0, 3) == [0, 1, 3]
     at.mark_drop(3, 0)
-    assert at.edges[3][0].kind == "drop" and at.plan(3, 1) == [3, 0, 1]
+    assert at.edges[3][0].kind == "drop" and at.plan(3, 0) == [3, 0] and at.plan(3, 1) in ([3, 0, 1], [3, 1])
     assert at.components() == [0, 0, 0, 0]
 
 
