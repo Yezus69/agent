@@ -82,14 +82,24 @@ class Pilot(nn.Module):
         self.thumb = _ThumbCNN(thumb_proj) if self.use_thumb else None
         zin = 2 * eye_proj + 5 * goal_proj + (thumb_proj if self.use_thumb else 0) + space.onehot_dim
         self.gru = nn.GRU(zin, gru, batch_first=False)
-        self.heads = nn.ModuleList([nn.Linear(gru, h.size) for _ in range(self.chunk) for h in space.heads])
+        # one fused output layer for all chunk x pad heads; sampling is vectorised over heads (a Python
+        # loop over 20 heads with a GPU sync each was 9 ms of a 14 ms decision)
+        sizes = list(space.sizes) * self.chunk
+        self.head_sizes = sizes
+        self.out_all = nn.Linear(gru, sum(sizes))
         self.dist = nn.Sequential(nn.Linear(gru + goal_proj, 256), nn.ReLU(), nn.Linear(256, len(DIST_EDGES) + 1))
         self.idm = nn.ModuleList([nn.Linear(gru + eye_proj, h.size) for h in space.heads])
         self.value = nn.Sequential(nn.Linear(gru, 256), nn.ReLU(), nn.Linear(256, 1))
-        for h in self.heads:
-            nn.init.orthogonal_(h.weight, gain=0.01)
-            nn.init.zeros_(h.bias)
+        nn.init.orthogonal_(self.out_all.weight, gain=0.01)
+        nn.init.zeros_(self.out_all.bias)
         self.register_buffer("dist_centers", torch.tensor(DIST_CENTERS))
+        H, S = len(sizes), max(sizes)
+        offsets = np.cumsum([0] + sizes[:-1])
+        idx = np.minimum(offsets[:, None] + np.arange(S)[None, :], sum(sizes) - 1)
+        mask = (np.arange(S)[None, :] < np.array(sizes)[:, None])
+        self.register_buffer("head_idx", torch.tensor(idx, dtype=torch.long))            # (H,S)
+        self.register_buffer("head_mask", torch.tensor(mask, dtype=torch.bool))          # (H,S)
+        self.register_buffer("head_k", torch.tensor(sizes, dtype=torch.float32))         # (H,)
 
     @property
     def n_heads(self) -> int:
@@ -115,7 +125,14 @@ class Pilot(nn.Module):
         return torch.cat(parts, dim=-1), e, g
 
     def _chunk_logits(self, out: torch.Tensor) -> list[torch.Tensor]:
-        return [h(out) for h in self.heads]
+        """Per-head logits (chunk-major: m*n_heads + i), split from the fused layer."""
+        return list(torch.split(self.out_all(out), self.head_sizes, dim=-1))
+
+    def _padded_logits(self, out: torch.Tensor) -> torch.Tensor:
+        """(B,H,S) logits with -inf padding beyond each head's size."""
+        big = self.out_all(out)                                     # (B,total)
+        padded = big[:, self.head_idx]                               # (B,H,S)
+        return padded.masked_fill(~self.head_mask[None], float("-inf"))
 
     def expected_distance(self, out: torch.Tensor, g_last: torch.Tensor) -> torch.Tensor:
         p = F.softmax(self.dist(torch.cat([out, g_last], -1)), -1)
@@ -129,16 +146,15 @@ class Pilot(nn.Module):
         z, _, g = self._inputs(feat, prev_feat, goals, thumbs, prev_onehot)
         out, h = self.gru(z[None], h)
         out = out[0]
-        acts = []
-        for lg in self._chunk_logits(out):
-            lsm = _mixed_log_probs(lg / max(1e-3, temperature), self.unimix)
-            if deterministic:
-                a = lsm.argmax(-1)
-            else:
-                u = torch.rand_like(lsm).clamp_(1e-10, 1.0)
-                a = (lsm - torch.log(-torch.log(u))).argmax(-1)
-            acts.append(a)
-        chunk = torch.stack(acts, -1).reshape(feat.shape[0], self.chunk, self.n_heads)
+        lg = self._padded_logits(out) / max(1e-3, temperature)     # (B,H,S)
+        p = F.softmax(lg, -1) * (1.0 - self.unimix) + self.head_mask[None] * (self.unimix / self.head_k)[None, :, None]
+        lsm = torch.log(p.clamp_min(1e-30)).masked_fill(~self.head_mask[None], float("-inf"))
+        if deterministic:
+            a = lsm.argmax(-1)
+        else:
+            u = torch.rand_like(lsm).clamp_(1e-10, 1.0)
+            a = (lsm - torch.log(-torch.log(u))).argmax(-1)
+        chunk = a.reshape(feat.shape[0], self.chunk, self.n_heads)
         d = self.expected_distance(out, g[:, 2])
         return chunk, d, h
 
@@ -300,7 +316,8 @@ class GCSL:
             with torch.no_grad():
                 perm = torch.randperm(B, device=self.device)
                 out_s, _, _ = pilot.forward_seq(feat, prev_feat, goals[perm], thumbs, prev_oh, first, h0)
-                self.acc_shuffled = float(((pilot.heads[0](out_s).argmax(-1) == acts[:, :, 0, 0]).float()
+                lg0 = pilot._chunk_logits(out_s)[0]
+                self.acc_shuffled = float(((lg0.argmax(-1) == acts[:, :, 0, 0]).float()
                                            * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
