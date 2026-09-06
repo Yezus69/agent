@@ -175,14 +175,15 @@ discounts every node that looks like them, now and at minting.
 | v5j (static heading head) | 150 / 3 | +0.08 / -0.32 | - | 84% | 15 (11 min) |
 | v5k (route memory, 4-hop legs, cortex) | 330 / 29 (8.8%) | -0.00 / -0.20 | - | 86% | 7 |
 | **v5l (+ turn-then-rewind, pre-roll, ballistic escape)** | **330 / 38 (11.5%)** | **+0.08 / +0.00** | **+0.10 / +0.07 / -0.03** | 74% | 6 |
-| v5m (+ wasted regions, arrival pinning) | see `runs/agent/v5m` | | | | |
+| v5m (+ wasted regions, arrival pinning) | 341 / 34 (10.0%) | +0.05 / +0.02 | +0.07 / +0.10 / -0.05 | 36% at 10 min, 76% at 20 | 9 |
 
 The mock life test now arrives 17-19 of ~70 legs (was ~7 of 19) and, in one run, took the mock's star.
 
-**What next compute buys, in order (revised after v5l).** (1) The moat is the remaining sink of time (water 74% late):
-judge the cortex's wasted-region discount by the water share of v5m; if it does not fall below ~30%, the escape must
-be earlier and longer, and legs from a region whose legs never arrive must target exits the atlas already holds
-(edges from water nodes to land nodes). (2) Route replays succeed 16% per hop as counted (the target place exactly);
+**What next compute buys, in order (revised after v5m).** (1) The moat is the remaining sink of time: the cortex's
+wasted-region discount kept water at 36% through minute 10 of v5m but instances drift in later (76% at 20); the
+escape must be earlier and longer, and legs from a region whose legs never arrive must target exits the atlas already
+holds (edges from water nodes to land nodes). Arrivals are 10-11.5% per leg in three consecutive runs (2% before route
+memory); the castle was entered in v5k and v5m. (2) Route replays succeed 16% per hop as counted (the target place exactly);
 closed-loop replay - abort when the current view stops matching the route's expected view at that offset - needs the
 routes to keep a coarse view every few steps. (3) The pilot: with arrivals pinned it now sees its own successes;
 the static heading head's bend score (+0.19 offline) should rise with them. (4) Then the lobby and the painting,
