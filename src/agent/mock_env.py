@@ -4,26 +4,22 @@ Two scenes. Scene 16 ("grounds") is a field with a moat running north to
 south, crossed by one bridge; a door on the far side leads to scene 6
 ("inside") where a star sits some distance from the entrance. Walking
 into the moat kills unless airborne. Frames are an egocentric top-down
-window, so a pixel policy must read relative cues. Savestates are pickled
-state.
+window, so a pixel policy must read relative cues.
 
 The mock deliberately has its OWN action space (move x9, jump x2), not the
-N64 pad, so the body, babble, and practice are exercised as pad-agnostic.
-With ``hide_position=True`` the measures carry no coordinates at all: the
-place code comes from a frame embedding, which is how a game without
-telemetry is handled.
+N64 pad, so the learner is exercised with a different controller.
 """
 
 from __future__ import annotations
 
-import pickle
 from dataclasses import dataclass
 
 import numpy as np
 
-from agent.gamespec import ActionHead, ActionSpace, GameSpec, MeasureSchema
+from agent.gamespec import ActionHead, ActionSpace, GameSpec, MeasureSchema, StepResult
 from agent.measure import invalid_measure
-from agent.sm64_env import POLICY_HW, StepResult
+
+POLICY_HW = (90, 160)
 
 GROUNDS, INSIDE = 16, 6
 START = (0.0, 0.0)
@@ -46,12 +42,7 @@ MOCK_ACTIONS = ActionSpace((
     ActionHead("jump", 2, ("", "jump")),
 ))
 MOCK_SCENES = {GROUNDS: "castle_grounds", INSIDE: "castle_inside"}
-MOCK_MEASURE = MeasureSchema(scene_field="level", place_fields=("x", "y", "z"), place_res=(300.0, 300.0, 300.0),
-                             height_field="y", progress_fields=("stars",), death_field="dead", pause_field="paused",
-                             scene_names=dict(MOCK_SCENES), first_playable_scene=4)
-MOCK_MEASURE_PIXELS = MeasureSchema(scene_field="level", place_fields=(), place_res=(), height_field=None,
-                                    progress_fields=("stars",), death_field="dead", pause_field="paused",
-                                    scene_names=dict(MOCK_SCENES), first_playable_scene=4)
+MOCK_MEASURE = MeasureSchema(scene_names=dict(MOCK_SCENES))
 
 
 @dataclass
@@ -71,7 +62,7 @@ class MockFleet:
     """Same surface as Sm64Fleet; thousands of steps per second on CPU."""
 
     def __init__(self, n: int, run_dir=None, *, frames_per_decision: int = 3, seed: int = 0,
-                 log=print, hide_position: bool = False, place_coder=None, **_: object) -> None:
+                 log=print) -> None:
         self.n = int(n)
         self.run_dir = run_dir
         self.capture = (POLICY_HW[1], POLICY_HW[0])
@@ -80,15 +71,11 @@ class MockFleet:
         self.fpd = int(frames_per_decision)
         self.log = log
         self.rng = np.random.default_rng(seed)
-        self.hide_position = bool(hide_position)
-        self.place_coder = place_coder      # callable(frame_u8) -> int place code, when positions are hidden
-        self.spec = GameSpec("mock", MOCK_ACTIONS, MOCK_MEASURE_PIXELS if hide_position else MOCK_MEASURE,
-                             frames_per_decision=self.fpd, policy_hw=POLICY_HW, tier="A", camera="top_down")
+        self.spec = GameSpec("mock", MOCK_ACTIONS, MOCK_MEASURE,
+                             frames_per_decision=self.fpd, policy_hw=POLICY_HW)
         self.states = [_State() for _ in range(self.n)]
         self.steps = 0
         self.blind_steps = 0
-        self.boot_blob = pickle.dumps(_State())
-        self.boot_measure = self._measure(_State())
         self.boot_frame = self._render(_State(), self.capture)
         self.native_sha256 = "mock"
 
@@ -152,81 +139,29 @@ class MockFleet:
     def step_wait(self) -> StepResult:
         return self.step(self._pending_actions)
 
-    def step_subset(self, ids: list[int], actions: np.ndarray, blind: bool = True) -> None:
-        """Advance only some instances (input replay restores a few at a time)."""
-        actions = np.asarray(actions, dtype=np.int64)
-        for i, a in zip(ids, actions):
-            self._advance(self.states[int(i)], a)
-
     def step_blind(self, actions: np.ndarray, frames_per_decision: int | None = None):
         actions = np.asarray(actions, dtype=np.int64)
         for s, a in zip(self.states, actions):
             self._advance(s, a)
         self.blind_steps += 1
-        return self.measures(), [False] * self.n
 
     def observe(self) -> StepResult:
         frames = np.stack([self._render(s, self.capture) for s in self.states])
-        return StepResult(frames=frames, measures=self._measures(frames),
-                          restarted=[False] * self.n, hi0=self._render(self.states[0], self.hi_capture))
+        return StepResult(frames=frames, restarted=[False] * self.n,
+                          hi0=self._render(self.states[0], self.hi_capture))
 
     def measures(self) -> list[dict]:
-        return self._measures(None)
-
-    def _measures(self, frames) -> list[dict]:
-        """All measures at once: when positions are hidden the place coder
-        embeds the whole fleet's frames in one batch (one model call per
-        step instead of one per instance)."""
-        ms = [self._measure(s, code=False) for s in self.states]
-        if self.hide_position and self.place_coder is not None:
-            if frames is None:
-                frames = np.stack([self._render(s, self.capture) for s in self.states])
-            codes = self.place_coder.batch(frames) if hasattr(self.place_coder, "batch") else [self.place_coder(f) for f in frames]
-            for m, c in zip(ms, codes):
-                m["place"] = int(c)
-        return ms
-
-    def current(self, i: int):
-        return self._render(self.states[i], self.capture), self._measure(self.states[i])
-
-    def snapshot(self, i: int) -> np.ndarray:
-        return self._render(self.states[i], self.capture)
-
-    def observe_rich(self, i: int) -> dict:
-        return self._measure(self.states[i])
-
-    def set_render(self, on: bool) -> None:
-        pass
-
-    # -- savestates ----------------------------------------------------
-    def save(self, i: int) -> bytes:
-        return pickle.dumps(self.states[i])
-
-    def load(self, i: int, blob: bytes) -> None:
-        self.states[i] = pickle.loads(blob)
-
-    def load_many(self, pairs) -> None:
-        for i, b in pairs:
-            self.load(i, b)
-
-    def restart(self, ids) -> None:
-        """The game's own restart (power-on / the save file): no archive state."""
-        for i in ids:
-            self.states[int(i)] = _State()
+        """Owner evaluation only, separate from rendered observations."""
+        return [self._measure(s) for s in self.states]
 
     # -- measure / render ---------------------------------------------
-    def _measure(self, s: _State, code: bool = True) -> dict:
+    def _measure(self, s: _State) -> dict:
         m = invalid_measure()
         m.update({
             "valid": True, "level": s.level, "area": 1, "stars": s.stars,
             "x": s.x, "y": 30.0 * s.air, "z": s.z, "dead": s.dead > 0,
             "paused": False, "holds_boss": False, "complete": False, "tick": s.tick,
         })
-        if self.hide_position:
-            for k in ("x", "y", "z"):
-                m.pop(k, None)
-            if code and self.place_coder is not None:
-                m["place"] = int(self.place_coder(self._render(s, self.capture)))
         return m
 
     @staticmethod
@@ -286,4 +221,4 @@ class MockFleet:
         return img
 
 
-__all__ = ["MockFleet", "MOCK_ACTIONS", "MOCK_MEASURE", "MOCK_MEASURE_PIXELS", "GROUNDS", "INSIDE", "DOOR", "STAR"]
+__all__ = ["MockFleet", "MOCK_ACTIONS", "MOCK_MEASURE", "GROUNDS", "INSIDE", "DOOR", "STAR"]

@@ -18,7 +18,6 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
@@ -45,7 +44,6 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--mock", action="store_true")
     args = ap.parse_args()
-    import torch
     from agent.run import training_device
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -75,8 +73,6 @@ def main() -> int:
     R = max_steps * N
     feat = np.zeros((R, D), dtype=np.float16)
     thumb = np.zeros((R, 45, 80, 3), dtype=np.uint8)
-    H, W = fleet.policy_hw
-    gray = np.zeros((R, H, W), dtype=np.uint8)           # full policy-resolution grey frames (odometry probes)
     action = np.zeros((R, space.n_heads), dtype=np.int8)
     node = np.full(R, -1, dtype=np.int32)
     flags = np.zeros(R, dtype=np.uint8)
@@ -101,11 +97,10 @@ def main() -> int:
         rows = slice(step * N, (step + 1) * N)
         feat[rows] = feats.astype(np.float16)
         thumb[rows] = thumbs_of(frames)
-        gray[rows] = np.stack([cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2GRAY) for f in frames])
         action[rows] = acts
         node[rows] = nodes
         flags[rows] = fl                                   # the transition INTO this frame
-        ms = res.measures
+        ms = fleet.measures()  # evaluation columns only, never used by the replay/learner
         for i in range(N):
             m = ms[i]
             pos[step * N + i] = (m.get("x", 0.0), m.get("y", 0.0), m.get("z", 0.0))
@@ -131,7 +126,7 @@ def main() -> int:
             log(f"record: {step} steps, {step * N / el:.0f} dec/s, atlas {atlas.n} nodes, cuts {int((flags[:step * N] & FLAG_CUT).sum())}")
     fleet.close()
     R = step * N
-    np.savez(out / "stream.npz", feat=feat[:R], thumb=thumb[:R], gray=gray[:R], action=action[:R], node=node[:R], flags=flags[:R],
+    np.savez(out / "stream.npz", feat=feat[:R], thumb=thumb[:R], action=action[:R], node=node[:R], flags=flags[:R],
              pos=pos[:R], level=level[:R], dead=dead[:R], restarted=restarted[:R], n_inst=N, steps=step,
              head_sizes=np.array(space.sizes), axis_head=axis)
     atlas.path = out / "atlas"

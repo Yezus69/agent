@@ -282,7 +282,7 @@ def test_mock_stream_builds_a_map_the_planner_can_use():
     from agent.mock_env import MockFleet
 
     N = 4
-    fleet = MockFleet(N, seed=0, hide_position=False)
+    fleet = MockFleet(N, seed=0)
     at = Atlas(9 * 16, DEV, threshold=0.93, dwell=3)
     trs = [at.new_tracker() for _ in range(N)]
     det = EventDetector(N, warmup=50)
@@ -298,7 +298,7 @@ def test_mock_stream_builds_a_map_the_planner_can_use():
         flags, _ = det.update(res.frames)
         nodes = np.zeros(N, np.int64)
         for i in range(N):
-            cut = bool(flags[i] & FLAG_CUT) or bool(res.measures[i]["dead"])
+            cut = bool(flags[i] & FLAG_CUT)
             if cut:
                 rp.new_segment(i)
                 cuts += 1

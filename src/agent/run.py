@@ -52,7 +52,8 @@ def cmd_live(args: argparse.Namespace) -> int:
         fleet = MockFleet(args.envs, out, seed=args.seed, log=_log)
     else:
         from agent.sm64_env import Sm64Fleet
-        fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=args.show_window, log=_log).start()
+        fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=args.show_window, log=_log,
+                          **({'capture': (640, 360)} if args.visible else {})).start()
     eyes = PlaceEmbedder(device=device)
     cortex = None
     if args.cortex:
@@ -66,11 +67,24 @@ def cmd_live(args: argparse.Namespace) -> int:
             return 2
         cortex = Cortex(llm, out / "cortex", log=_log, heads=tuple(h.name for h in fleet.spec.actions.heads))
     cfg = LifeConfig(**(json.loads(Path(args.config).read_text()) if args.config else {}))
+    visible_mind = None
+    if args.visible:
+        from agent.intent import VisibleMind
+        from agent.llm import LLM
+        llm = LLM(args.llm_url, log=_log, timeout=30.0)
+        if not llm.health():
+            fleet.close()
+            raise RuntimeError('visible goals need the local vision-language model')
+        visible_mind = VisibleMind(llm, out / 'visible' / 'mind', log=_log)
+        cfg.lag = 0
     if args.discovery_steps is not None:
         cfg.arbiter["discovery_steps"] = int(args.discovery_steps)
     try:
-        life = Life(fleet, eyes, out, device, cortex=cortex, cfg=cfg, log=_log, seed=args.seed)
+        life = Life(fleet, eyes, out, device, cortex=cortex, cfg=cfg, log=_log, seed=args.seed, visible_mind=visible_mind)
         rep = life.run(args.minutes)
+        if not args.mock:
+            rep['native_commands'] = {str(i): inst.proc.command_counts for i, inst in enumerate(fleet.inst)}
+        (out / 'result.json').write_text(json.dumps(rep, indent=2, default=str))
         print(json.dumps(rep, indent=1, default=str)[:4000])
     finally:
         fleet.close()
@@ -105,6 +119,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         r = fleet.step(acts)
         restarts += sum(r.restarted)
     dt = time.time() - t
+    measures = fleet.measures()
     t = time.time()
     for k in range(args.steps):
         fleet.step_blind(acts)
@@ -114,7 +129,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
         "envs": fleet.n, "boot_seconds": round(boot_s, 1), "steps": args.steps,
         "sighted_decisions_per_s": round(args.steps * fleet.n / dt, 1),
         "blind_decisions_per_s": round(args.steps * fleet.n / dt_blind, 1),
-        "restarts": restarts, "measures": [summarize(m) for m in r.measures],
+        "restarts": restarts, "measures": [summarize(m) for m in measures],
     }
     (out / "bench.json").write_text(json.dumps(report, indent=2))
     print(json.dumps(report, indent=2))
@@ -160,6 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     lv.add_argument("--minutes", type=float, default=60.0)
     lv.add_argument("--mock", action="store_true", help="the CPU mock gym instead of SM64")
     lv.add_argument("--cortex", action="store_true", help="use the local VLM (llama-server) as the cortex")
+    lv.add_argument("--visible", action="store_true", help="learn controller effects to approach presently visible goals")
     lv.add_argument("--llm-url", default="http://127.0.0.1:8090")
     lv.add_argument("--max-tokens", type=int, default=2000)
     lv.add_argument("--config", default=None, help="LifeConfig JSON overrides")

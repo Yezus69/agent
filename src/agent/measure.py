@@ -1,16 +1,4 @@
-"""Measurement: what the gym can tell the coach and the reward programs.
-
-A Measure is a plain dict per instance per step. The body never sees it.
-The coach and the reward/success programs it writes may use every field
-the environment offers - a privileged coach with a pixel-only student is
-how simulation labs train, and how a human coach with a map works.
-Games that expose nothing fill only pixel-derived fields (a place code
-from a learned embedding, coach-written HUD detectors) and the same
-schema machinery adapts.
-
-This module holds the SM64 schema and the telemetry projection; the
-generic contract lives in ``agent.gamespec``.
-"""
+"""SM64 telemetry for owner evaluation. No learner or goal selector may use it."""
 
 from __future__ import annotations
 
@@ -32,23 +20,15 @@ LEVEL_NAMES = {
     31: "wing_mario_rainbow", 33: "bowser_2_fight", 34: "bowser_3_fight",
     36: "tall_tall_mountain",
 }
-FIRST_PLAYABLE_LEVEL = 4
 
 SM64_MEASURE = MeasureSchema(
     scene_field="level",
     place_fields=("x", "y", "z"),
-    place_res=(300.0, 300.0, 300.0),
-    height_field="y",
     progress_fields=("stars", "holds_boss"),   # stars collected; carrying a boss (grab-and-throw fights)
     death_field="dead",
     pause_field="paused",
     scene_names=dict(LEVEL_NAMES),
-    first_playable_scene=FIRST_PLAYABLE_LEVEL,
 )
-
-
-def level_name(level: int) -> str:
-    return SM64_MEASURE.scene_name(level)
 
 
 def invalid_measure() -> dict:
@@ -77,27 +57,10 @@ def measure_from_telem(t) -> dict:
     }
 
 
-def in_world(m: dict) -> bool:
-    return SM64_MEASURE.playable(m)
-
-
-def dist(a: dict, b: dict) -> float:
-    return SM64_MEASURE.dist(a, b)
-
-
-def dist_xz(a: dict, b: dict) -> float:
-    return ((a["x"] - b["x"]) ** 2 + (a["z"] - b["z"]) ** 2) ** 0.5
-
-
-def cell_key(m: dict) -> tuple:
-    return SM64_MEASURE.cell_key(m)
-
-
 def summarize(m: dict) -> str:
     return SM64_MEASURE.summarize(m)
 
 
 __all__ = [
-    "LEVEL_NAMES", "FIRST_PLAYABLE_LEVEL", "SM64_MEASURE", "level_name", "invalid_measure",
-    "measure_from_telem", "in_world", "dist", "dist_xz", "cell_key", "summarize",
+    "LEVEL_NAMES", "SM64_MEASURE", "invalid_measure", "measure_from_telem", "summarize",
 ]

@@ -63,6 +63,7 @@ class LifeConfig:
     arbiter: dict = field(default_factory=dict)
     gcsl: dict = field(default_factory=dict)
     experiments: dict = field(default_factory=dict)
+    visible: dict = field(default_factory=dict)
 
 
 class Scoreboard:
@@ -150,7 +151,7 @@ class Life:
             if provenance != RUN_PROVENANCE:
                 raise RuntimeError(error)
             return out
-        learned = [out / name for name in ("pilot.pt", "state.json", "atlas", "routes", "cortex")]
+        learned = [out / name for name in ("pilot.pt", "state.json", "atlas", "routes", "cortex", "visible")]
         if any(path.exists() for path in learned) or any(out.glob("experiments*.npz")):
             raise RuntimeError(error)
         out.mkdir(parents=True, exist_ok=True)
@@ -159,7 +160,7 @@ class Life:
         return out
 
     def __init__(self, fleet, eyes, out: str | Path, device, *, cortex=None, cfg: LifeConfig | None = None, log=print,
-                 seed: int = 0) -> None:
+                 seed: int = 0, visible_mind=None) -> None:
         self.fleet = fleet
         self.eyes = eyes                      # callable(frames uint8 (N,H,W,3)) -> (N,D) float32 unit vectors; .dim
         self.out = self.prepare_output(out)
@@ -171,6 +172,13 @@ class Life:
         self.rng = np.random.default_rng(seed)
         self.N = fleet.n
         self.space = fleet.spec.actions
+        self.visible = None
+        if visible_mind is not None:
+            from agent.visuomotor import VisibleControl
+            if self.cfg.lag:
+                raise ValueError('visible intervention learning requires synchronous control (lag=0)')
+            self.visible = VisibleControl(self.space, self.N, visible_mind, self.out / 'visible',
+                                          seed=seed, **self.cfg.visible)
         D = int(eyes.dim)
         self.D = D
         self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas")
@@ -233,7 +241,6 @@ class Life:
         self.objective_keys: dict[int, str] = {}  # objective node -> the event key that created it
         self.recent_pins: list[list] = [[] for _ in range(self.N)]   # per instance: (step, slot, key, node, valence, hist)
         self.key_deaths: dict[str, int] = {}     # event key -> times a reset followed within death_lookback
-        self.milestones: list[dict] = []
         self._last_status = self.t0
         self._last_ckpt = self.t0
         self._last_frontier_rank = 0.0
@@ -358,7 +365,7 @@ class Life:
         rf = self.recent_frames[i]
         if flags & FLAG_CUT:
             self.stats["cuts"] += 1
-            if self.cut_watch[i] <= 0 or prev_node >= 0:
+            if self.cut_watch[i] <= 0:
                 self.cut_from[i] = prev_node          # a load is cut -> black -> cut: keep the first cut's origin
                 self.cut_black[i] = False
             self.cut_watch[i] = cfg.reset_watch
@@ -368,7 +375,7 @@ class Life:
         if self.cut_watch[i] > 0:
             if not (flags & FLAG_BLACK):
                 self.cut_watch[i] -= 1                 # loading frames do not count against the watch
-            if node >= 0:
+            if node >= 0 and not (flags & FLAG_BLACK):
                 src = self.cut_from[i]
                 recent = self.step - self.last_reset_step[i] < cfg.reset_refractory
                 if recent and self.atlas.near_start(node):
@@ -393,6 +400,8 @@ class Life:
                     v = self._valence_for(key, cfg.new_scene_valence if (novel and self.cut_black[i]) else 0.0)
                     self._record_event(i, key, node, v, frames, rf, previous=True)
                     self.cut_watch[i] = 0
+                else:
+                    self.cut_watch[i] = 0  # a visible landing ends the cut even if its origin was unknown
         if flags & FLAG_HUD and detail.get("hud") is not None and not (flags & FLAG_CUT):
             self.stats["hud"] += 1
             key = self._event_key("hud", i, detail, prev_node, node)
@@ -479,6 +488,7 @@ class Life:
                 "atlas": self.atlas.summary(), "replay": self.replay.summary(), "arbiter": self.arbiter.summary(),
                 "routes": self.routes.summary(),
                 "experiments": self.experiments.summary() if self.experiments is not None else {},
+                "visible": self.visible.summary() if self.visible is not None else {},
                 "learner": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self.learner.last.items()},
                 "events": dict(self.stats), "event_keys": len(self.event_counts), "labels": len(self.labels),
                 "timers_ms": {k: round(v * 1000, 1) for k, v in self.timers.items()},
@@ -488,6 +498,8 @@ class Life:
         self.prepare_output(self.out)
         self.atlas.save()
         self.routes.save(self.out / "routes")
+        if self.visible is not None:
+            self.visible.save()
         if self.experiments is not None:
             self.experiments.save(self.out / "experiments.npz")
         torch.save(self.learner.state(), self.out / "pilot.pt")
@@ -503,8 +515,7 @@ class Life:
         (self.out / "state.json").write_text(json.dumps({
             "run_provenance": RUN_PROVENANCE,
             "labels": self.labels, "event_counts": self.event_counts, "objectives": self.arbiter.objectives,
-            "cortex_weights": self.arbiter.cortex_weights, "step": self.step, "milestones": self.milestones,
-            "status": self.status()}, indent=1, default=str))
+            "cortex_weights": self.arbiter.cortex_weights, "step": self.step}, indent=1, default=str))
         self.scoreboard.save_rows(self.out)
 
     def _watchdog(self, stall_s: float = 45.0) -> None:
@@ -579,6 +590,8 @@ class Life:
             # A failed live connection ends play, but must not erase what was learned.
             self._stop = True
             self.learner.stop()
+            if self.visible is not None:
+                self.visible.close()
             self.checkpoint()
         return self.status()
 
@@ -595,12 +608,18 @@ class Life:
             self._cortex_thread.start()
         res = fleet.observe()
         frames = res.frames
+        visual_frames = getattr(res, 'full_frames', None)
+        if visual_frames is None:
+            visual_frames = frames
         feats = self.eyes(frames)
+        if self.visible is not None:
+            self.visible.observe(visual_frames, feats)
         prev_feats = feats.copy()
         th = thumbs_of(frames)
         prev_thumbs = th.copy()
         self.events.update(frames)
         nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, np.zeros(N, dtype=bool))
+        pending_start = nodes < 0
         for j in nodes:
             if j >= 0 and not self.atlas.is_start(int(j)):
                 self.atlas.start_flag(int(j))          # the boot place is where the game puts us
@@ -619,8 +638,14 @@ class Life:
             thumbs2 = np.concatenate([prev_thumbs, th], axis=-1)
             t0 = time.perf_counter()
             arrived_before = self.arbiter.legs_arrived
-            decided, intents, goal_nodes = self.arbiter.act(feats, thumbs2, nodes, changed, minted, prev_feats)
-            decided_trials = self.arbiter.trial_ids.copy()
+            if self.visible is None:
+                decided, intents, goal_nodes = self.arbiter.act(feats, thumbs2, nodes, changed, minted, prev_feats)
+                decided_trials = self.arbiter.trial_ids.copy()
+            else:
+                decided = self.visible.act(visual_frames, feats)
+                intents = np.full(N, 4, np.int64)
+                goal_nodes = np.full(N, -1, np.int64)
+                decided_trials = np.full(N, -1, np.int64)
             t0 = self._tick("arbiter", t0)
             self._film_leg(frames[0], arrived_before)
             if lag:
@@ -648,6 +673,9 @@ class Life:
             executing_trials = decided_trials
             prev_feats, prev_thumbs = feats, th
             frames = res.frames
+            visual_frames = getattr(res, 'full_frames', None)
+            if visual_frames is None:
+                visual_frames = frames
             feats = self.eyes(frames)
             t0 = self._tick("eyes", t0)
             th = thumbs_of(frames)
@@ -664,10 +692,20 @@ class Life:
                     self.replay.new_segment(i)
             if self.experiments is not None:
                 self.experiments.observe(prev_feats, acted, feats, acted_trials, flags)
+            if self.visible is not None:
+                self.visible.observe(visual_frames, feats, acted, flags)
             prev_nodes = nodes.copy()
             still = np.where(acted[:, axis] == 0, still + 1, 0)
             nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, (flags & FLAG_CUT) > 0,
                                                             stationary=still >= 3)
+            # A fresh atlas needs several observations before it can localise.
+            # Keep the boot marking pending until then; a cut ends that evidence.
+            for i in np.flatnonzero(pending_start):
+                if flags[i] & FLAG_CUT:
+                    pending_start[i] = False
+                elif nodes[i] >= 0:
+                    self.atlas.start_flag(int(nodes[i]))
+                    pending_start[i] = False
             t0 = self._tick("atlas", t0)
             rows = self.replay._block_rows(self.step - 1)
             self.replay.flags[rows] |= flags                       # the flags describe the transition into this frame
@@ -677,7 +715,7 @@ class Life:
                     self._handle_events(i, int(flags[i]), details[i], int(nodes[i]), int(prev_nodes[i]), frames)
             self.scoreboard.update(self.step, nodes, goal_nodes, getattr(self.arbiter, "hop_kinds", None))
             self._tick("events_score", t0)
-            if not self.learner_started and self.step >= cfg.learner_warmup_steps:
+            if self.visible is None and not self.learner_started and self.step >= cfg.learner_warmup_steps:
                 self.learner.start()
                 self.learner_started = True
                 self.log("life: learner started")

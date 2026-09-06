@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -22,7 +21,7 @@ from sm64rl.backend2 import NativeProcessBatchLease, Sm64Process
 from sm64rl.env.telemetry import parse_telem_v1
 
 from agent import actions as A
-from agent.gamespec import GameSpec
+from agent.gamespec import GameSpec, StepResult
 from agent.measure import SM64_MEASURE, invalid_measure, measure_from_telem
 
 REPO = Path(__file__).resolve().parents[2]
@@ -37,10 +36,7 @@ SM64_SPEC = GameSpec(
     measure=SM64_MEASURE,
     frames_per_decision=3,
     policy_hw=POLICY_HW,
-    tier="C",
     notes="strict native pixel/controller interface; sealed evaluation telemetry; no state control",
-    camera="third_person",
-    hfov_deg=70.0,           # sealed probe (rec2): the far field shifts 114 px per radian at 160 px wide
 )
 
 
@@ -68,14 +64,6 @@ def to_policy_res(frame: np.ndarray) -> np.ndarray:
         return downsample2(frame)
     import cv2
     return cv2.resize(frame, (POLICY_HW[1], POLICY_HW[0]), interpolation=cv2.INTER_AREA)
-
-
-@dataclass
-class StepResult:
-    frames: np.ndarray            # (n, 90, 160, 3) uint8 policy resolution
-    measures: list[dict]
-    restarted: list[bool] = field(default_factory=list)
-    hi0: np.ndarray | None = None  # instance 0 at its capture resolution
 
 
 class _Instance:
@@ -250,7 +238,7 @@ class Sm64Fleet:
             raise RuntimeError(f"continuous life interrupted; native failure ({detail})") from next(iter(errors.values()))
 
     def step(self, actions: np.ndarray, frames_per_decision: int | None = None) -> StepResult:
-        """Sighted step: frames + telemetry for every instance."""
+        """Controller input to RGB observations. Evaluation uses measures() separately."""
         actions = np.asarray(actions, dtype=np.int64)
         assert actions.shape == (self.n, A.N_HEADS), actions.shape
         fpd = self.fpd if frames_per_decision is None else int(frames_per_decision)
@@ -278,16 +266,16 @@ class Sm64Fleet:
         self.steps += 1
         return self._result()
 
-    def step_blind(self, actions: np.ndarray, frames_per_decision: int | None = None) -> tuple[list[dict], list[bool]]:
+    def step_blind(self, actions: np.ndarray, frames_per_decision: int | None = None) -> None:
         """Compatibility for observers discarding images; still uses strict ACTFRAME."""
-        result = self.step(actions, frames_per_decision)
+        self.step(actions, frames_per_decision)
         self.blind_steps += 1
-        return result.measures, result.restarted
 
     def _result(self) -> StepResult:
         frames = np.stack([i.last_frame for i in self.inst])
-        return StepResult(frames=frames, measures=[dict(i.last_measure) for i in self.inst],
-                          restarted=[False] * self.n, hi0=self.inst[0].last_hi)
+        return StepResult(frames=frames, restarted=[False] * self.n, hi0=self.inst[0].last_hi,
+                          full_frames=np.stack([i.last_hi for i in self.inst])
+                          if all(i.last_hi.shape == self.inst[0].last_hi.shape for i in self.inst) else None)
 
     def observe(self) -> StepResult:
         """Last controller-produced frames; no game state query is issued."""
@@ -295,17 +283,8 @@ class Sm64Fleet:
         return self._result()
 
     def measures(self) -> list[dict]:
+        """Owner evaluation only; never included in controller observations."""
         return [dict(i.last_measure) for i in self.inst]
-
-    def current(self, i: int) -> tuple[np.ndarray, dict]:
-        """Latest frame and sealed measurement of one instance."""
-        inst = self.inst[i]
-        if inst.last_frame is None:
-            inst.snapshot()
-        return inst.last_frame, dict(inst.last_measure)
-
-    def snapshot(self, i: int) -> np.ndarray:
-        return self.inst[i].snapshot()
 
 
 __all__ = ["Sm64Fleet", "SM64_SPEC", "StepResult", "downsample2", "to_policy_res", "DEFAULT_BOOT", "NATIVE_HZ", "POLICY_HW"]

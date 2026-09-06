@@ -31,7 +31,6 @@ scale. Each part maps to a small, measurable module:
 | Fly | Module | What it does | Learns from |
 |---|---|---|---|
 | optic lobe (fixed) | **Eyes** `place.PlaceEmbedder` | frozen DINOv2-small grid features of every frame (4608-d), shared by everything downstream | nothing (frozen) |
-| central complex (heading ring, path integrator) | **Odometry** `odometry.py` | a heading from the far band's optic-flow shift and a position from the stick it holds (gated by the eye feature's change); frames start at cuts. A sealed INSTRUMENT for now: validated for its heading, written beside the true position in the scoreboard rows, read by no agent module (the dead-reckoned hops built on it were removed, see 3.2) | nothing (geometry) |
 | central complex (map) | **Atlas** `atlas.py` | a topological map: nodes = bags of views, edges = transitions taken (walk/cut/death/drop) with counts, durations and success; a forward-filtered **belief** localises each instance; Dijkstra plans; frontier scores say where to go next | its own visits and leg results (no gradients) |
 | descending command + nerve cord | **Pilot** `pilot.py` | ONE goal-conditioned policy for the whole game: eye feature, motion, three breadcrumb goal views, previous action, a tiny CNN on two 45x80 thumbnails → GRU → a 4-decision **action chunk** for every pad head, a temporal-distance head and an inverse-dynamics head | hindsight goal-conditioned supervised learning (GCSL) on its own replay, weighted by reachability advantage (WGCSL) and by event valence |
 | mushroom body | **Replay valued store** + node valence | windows that ended in an event with positive valence are kept forever and sampled at a fixed share; the nodes that led there are credited; a valued window's actions can be replayed open-loop from its start node | events |
@@ -200,12 +199,12 @@ Judge by the hop-kind split of `probe_hops.py`: reverse hops must leave the nega
 in the atlas as edges, so a leg from water should target a land node it has reached from water before. (4) Make places:
 the look-around must fire on mints in new regions, not only on arrival, until views per node passes 3. (5) Only then
 the lobby and the painting.
-## 3.2 Path integration: a central complex (2026-09-05, night)
+## 3.2 Removed path integration experiment (2026-09-05, night)
 
 Every steering attempt above learned from pairs of views; the sealed benchmark ceilinged that at +0.19 on bends and
 live legs arrive one time in ten. The fly does not learn its bearings: its central complex integrates self-motion
 (optic flow turns a heading ring, the efference copy of its own steps advances a position) and landmarks reset the
-compass. `src/agent/odometry.py` gives each instance the same, from pixels and its own presses only:
+compass. The removed odometry module attempted the same:
 
 * **Heading** from the FAR band of the picture (rows 12-45%, above the horizon): the band's whole shift by phase
   correlation, divided by the focal length (70 degrees horizontal, the value the port's frames implied on the sealed
@@ -229,9 +228,8 @@ on the rows it calls turns: Mario slides down the moat's banks, bounces off wall
 is fixed, and the camera does not turn (frame strips verified). Judged that way the flow looked useless (30-degree
 errors on "turns"). On CLEAN samples (stick held five decisions, steady running 25-40 units per decision, flat land,
 no buttons; 948 of 86k rows) with sample-to-sample windows the far-band yaw reads: median error 1 degree over 3
-decisions, 2 over 6, 4 over 12, 5 over 50 (p90 30), sharp turns ~25% short. `scripts/probe_odometry.py` is that
-instrument; `scripts/record_stream.py` now keeps 90x160 grey frames (`runs/agent/rec2`, 8 min). TELEMv1 carries no
-camera yaw (the bridge zeroes it on purpose); a TELEMv2 would need the attested native rebuild.
+decisions, 2 over 6, 4 over 12, 5 over 50 (p90 30), sharp turns ~25% short, measured on the recorded grey frames
+in `runs/agent/rec2` (8 min). TELEMv1 carries no camera yaw.
 
 **What the label test says.** Hindsight pairs starting on clean rows, scored like the steering benchmark: babble's
 own action 0.12 on bends, the mean-stick label 0.37-0.46, the odometric bearing 0.47-0.49, ceiling 0.96 - a tie within
@@ -262,12 +260,8 @@ only mode with positive progress (+0.13 to +0.16).
 (arbiter modes 3/4, the reckon logs), the route geometry and its recall (`reckon`, `reckon_path`), the atlas's
 heading-tagged views with the compass and frame links, the replay's odometry columns, and the reckoning probes
 (`probe_reckon.py`, `probe_routes.py`, `probe_reckon_plans.py`). `arbiter.py`, `routes.py`, `atlas.py` and `replay.py`
-are back at their 2026-09-05 state. Kept, because they were validated or make the instruments honest: `odometry.py`
-(heading + displacement + frames; runs each step as a sealed instrument only, ~6 ms per fleet step), its probe
-`probe_odometry.py` with the clean reference, the recorder's 90x160 grey frames, `GameSpec.camera/hfov_deg`, the
-odometry columns in the sealed scoreboard rows (`probe_hops.py` judges it live), the mock's death fade and ground
-texture. The findings above stand; the next attempt should start from the two blockers the microscope named (node
-flips without displacement, slides on the banks), not from the hop program.
+are back at their 2026-09-05 state. The unused odometry module, its probe and test, grey-frame recording, and
+obsolete camera fields and scoreboard analysis have also been removed.
 
 What the per-walk and per-route probes established: a recorded route is the walk from where the agent left one place to
 where it entered the next (~150 units, 2-6 decisions) while the places' centres sit ~500 units apart and a place's
@@ -277,7 +271,7 @@ magnitude 35% short, turn angle within ~20 degrees for two thirds); and a view m
 heading to ~2 degrees (0.90-0.93: 9 degrees, heavy tail), which is why the heading relation between a route's recording
 and its use must come from the route's own start (or arrival) view, not from an integrated heading corrected at 0.90.
 
-The live check that found the fault (`probe_hops.py` now reads the odometry beside the sealed track): per step the
+The historical live check compared odometry with the sealed track: per step the
 odometric direction changes match the true ones (median error 12 degrees; turns > 20 degrees read 29 vs 33), speed
 reads 0.58 of the truth on average - but nothing corrected the heading between a route's recording and its use.
 
@@ -293,8 +287,7 @@ reads 0.58 of the truth on average - but nothing corrected the heading between a
 "C:/Program Files/Python310/python.exe" scripts/record_stream.py --out runs/agent/rec1 --envs 8 --minutes 12   # babble through the agent's pipeline + sealed positions
 "C:/Program Files/Python310/python.exe" scripts/probe_steering.py runs/agent/rec1 --variants heading_static --updates 3000   # the offline steering benchmark
 "C:/Program Files/Python310/python.exe" scripts/probe_steering.py runs/agent/rec1 --pilot runs/agent/<run>/pilot.pt --lag 1 --atlas runs/agent/rec1/atlas   # a live pilot, act-time goals
-"C:/Program Files/Python310/python.exe" scripts/probe_hops.py runs/agent/<run>          # sealed: progress toward goal nodes, water share, valued composition, odometry vs track
-"C:/Program Files/Python310/python.exe" scripts/probe_odometry.py runs/agent/rec2        # sealed: far-band yaw vs clean samples, bearing labels
+"C:/Program Files/Python310/python.exe" scripts/probe_hops.py runs/agent/<run>          # sealed: progress toward goal nodes, water share, valued composition
 ```
 `--cortex` needs the llama-server line in `run.py` (LLAMA_SERVER_HINT) on the second GPU. `touch <run>/STOP`
 ends a life cleanly (checkpoint written). Every run leaves `life.jsonl` (status every 30 s),

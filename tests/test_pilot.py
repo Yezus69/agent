@@ -15,9 +15,10 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
 from agent.babble import Babble  # noqa: E402
+from agent.events import EventDetector  # noqa: E402
 from agent.mock_env import MockFleet  # noqa: E402
 from agent.pilot import GCSL, GCSLConfig, Pilot  # noqa: E402
-from agent.replay import Replay  # noqa: E402
+from agent.replay import FLAG_CUT, Replay  # noqa: E402
 
 
 def _device():
@@ -85,7 +86,7 @@ def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: in
         blobs = [rp_state_lookup[int(r)] for r in start_rows]
         gp = [pickle.loads(rp_state_lookup[int(r)]) for r in s.goal_rows[:, 2]]
         goal_xy = np.array([[g.x, g.z] for g in gp])
-        fleet.load_many(list(enumerate(blobs)))
+        fleet.states = [pickle.loads(blob) for blob in blobs]  # controlled evaluation starts, outside the learner
         res = fleet.observe()
         start_xy = np.array([[fleet.states[i].x, fleet.states[i].z] for i in range(N)])
         goals = torch.from_numpy(rp.feat[s.goal_rows].astype(np.float32)).to(DEV)      # (N,3,D)
@@ -138,16 +139,18 @@ def test_gcsl_learns_goal_reaching_on_mock():
     rp = Replay(N, EMB_DIM, space.n_heads, ring_steps=2000, window_len=48, reservoir_windows=200, valued_windows=20)
     rng = np.random.default_rng(0)
     bab = Babble(N, rng, space, hold_mean=4.0, long_hold_mean=12.0)
+    events = EventDetector(N)
     res = fleet.observe()
     for s in range(1500):
         acts = bab.draw()
+        flags, _ = events.update(res.frames)
         for i in range(N):
-            if res.measures[i]["dead"]:
+            if flags[i] & FLAG_CUT:
                 rp.new_segment(i)
         rows = rp.add(pixel_embed(res.frames), thumbs(res.frames), acts, np.zeros(N), np.zeros(N, np.uint8),
                       np.full(N, -1), np.zeros(N))
         for i in range(N):
-            rp_state_lookup[int(rows[i])] = fleet.save(i)          # test-only: lets the probe start where a row was
+            rp_state_lookup[int(rows[i])] = pickle.dumps(fleet.states[i])  # evaluation only
         if (s + 1) % rp.L == 0:
             for i in range(N):
                 rp.offer_reservoir(i)
