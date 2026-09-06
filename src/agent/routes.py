@@ -173,6 +173,32 @@ class RouteStore:
         _, rid, r_now, f_now, dist, backwards = best
         return rid, float(r_now), float(f_now), float(dist), bool(backwards)
 
+    def reckon_path(self, path: list[int], frame_now: int, psi_now: float, links, feat: np.ndarray | None = None
+                    ) -> tuple[int, float, float, float, int] | None:
+        """The far end of a planned path as one point in the current camera frame: the hops' recorded walks
+        composed (each hop's point in the current frame, summed), as far along the path as geometry exists.
+        A single hop is ~1-3 map units while a place's localisation region is a similar size, so one hop's point
+        is mostly the start-position mismatch; a leg-long target (3-4 hops) makes that mismatch a small angle.
+        Returns (first route id, right, forward, distance, hops composed) or None."""
+        r_sum = f_sum = 0.0
+        first, hops = -1, 0
+        for a, b in zip(path[:-1], path[1:]):
+            rk = self.reckon(a, b, frame_now, psi_now, links, feat if hops == 0 else None, min_dist=0.0)
+            if rk is None:
+                break
+            rid, r_now, f_now, dist, backwards = rk
+            r_sum += r_now
+            f_sum += f_now
+            if first < 0:
+                first = rid
+            hops += 1
+        if hops == 0:
+            return None
+        d = float(np.hypot(r_sum, f_sum))
+        if d < 0.5:
+            return None
+        return first, float(r_sum), float(f_sum), d, hops
+
     def report(self, rid: int, success: bool, reckoned: bool = False) -> None:
         if rid < 0 or rid >= self.n or self.actions[rid] is None:
             return

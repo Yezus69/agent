@@ -111,8 +111,10 @@ class Odometry:
     FACING_LAG = 0.5      # the avatar's facing follows the stick with this first-order gain per decision
     HORIZON = 0.45        # share of the height above which the picture is "far" (sky, distant geometry)
     HUD_TOP = 0.12        # the top rows a HUD usually occupies, excluded from the far band before the mask is learnt
-    EVIDENCE_LO = 0.020   # eye-feature change (1 - cosine) at which the avatar is standing still ...
-    EVIDENCE_HI = 0.040   # ... and at which it is certainly moving (sealed medians: stuck 0.022, running 0.043)
+    EVIDENCE_LO = 0.015   # eye-feature change (1 - cosine) at which the avatar is standing still ...
+    EVIDENCE_HI = 0.030   # ... and at which it is certainly moving (sealed medians: stuck 0.022, running 0.043)
+    STILL_RESP = 0.93     # a far band this well correlated (and unshifted) is a picture that did not move at all:
+    STILL_FACTOR = 0.3    # the evidence is cut to this share (a wall, a ledge; sealed: stuck 0.28 vs running 0.95)
     MOMENTUM = 0.5        # speed kept per decision when the stick is neutral (the avatar slides to a stop)
 
     def __init__(self, n_inst: int, hw: tuple[int, int], axis_vectors: np.ndarray, *, axis: int = 0,
@@ -292,8 +294,12 @@ class Odometry:
                 if feat_cos is not None:
                     change = 1.0 - float(feat_cos[i])
                     ev = float(np.clip((change - self.EVIDENCE_LO) / (self.EVIDENCE_HI - self.EVIDENCE_LO), 0.0, 1.0))
+                    if fresp > self.STILL_RESP and abs(fdx) < 2.0:
+                        ev *= self.STILL_FACTOR
                 self.evidence[i] = 0.5 * self.evidence[i] + 0.5 * ev
-                sp = float(self.axis_mag[v]) * self.evidence[i]
+                # any held stick moves the avatar at close to its running speed (sealed: the inner ring of the
+                # N64 stick runs at 75% of the outer, the middle at 95%): the magnitude is not a speed
+                sp = self.evidence[i]
             else:
                 sp = self.speed[i] * self.MOMENTUM
             speed[i] = sp
