@@ -46,7 +46,8 @@ def main() -> int:
         if a is None or len(rec) != 1:
             continue
         j = rec[0]
-        end_true = pos[key[(born, j)]][[0, 2]]              # where the route truly ended (its recorder's position)
+        backwards = (u == p["target"] and v == p["node"])   # the hop runs the route the other way: its start is the target
+        end_true = pos[key[(dep if backwards else born, j)]][[0, 2]]   # where the hop's target truly is (the recorder's position)
         start_true = pos[a][[0, 2]]                         # where the planner truly stands now
         # the planner's true walk over the next 6 steps
         b = key.get((s0 + 6, i))
@@ -74,6 +75,7 @@ def main() -> int:
         out["geom_mirror"].append(float(np.cos(-b_pred - b_true)))
         out["dist_ratio"].append(float(np.linalg.norm(tv) / (p["dist"] * 32.0)))
         out["anch"].append(p["start_sim"] >= 0.95)
+        out.setdefault("back", []).append(backwards)
     print(f"plans {len(plans)}, matched to sealed rows with a 6-step walk: {n_matched}")
     st = np.array(out["steer"])
     print(f"STEERING: odometric walk vs planned point (agent's own frame): mean cos {st.mean():.3f}, share > 0.7: {(st > 0.7).mean():.2f}")
@@ -83,6 +85,10 @@ def main() -> int:
     if an.any():
         print(f"  anchored plans (start view >= 0.95): n {int(an.sum())}, same {gs[an].mean():.3f}, mirrored {gm[an].mean():.3f}; "
               f"unanchored: n {int((~an).sum())}, same {gs[~an].mean():.3f}, mirrored {gm[~an].mean():.3f}")
+    bk = np.array(out["back"])
+    if bk.any() and (~bk).any():
+        print(f"  forward plans: n {int((~bk).sum())}, same {gs[~bk].mean():.3f}, mirrored {gm[~bk].mean():.3f}; "
+              f"backwards plans: n {int(bk.sum())}, same {gs[bk].mean():.3f}, mirrored {gm[bk].mean():.3f}")
     print(f"  true distance to the route's end / planned (x32): median {np.median(out['dist_ratio']):.2f}")
     return 0
 

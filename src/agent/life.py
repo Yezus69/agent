@@ -154,8 +154,10 @@ class Life:
         D = int(eyes.dim)
         self.D = D
         spec = fleet.spec
+        cam_head = next((k for k, h in enumerate(self.space.heads) if h.kind != "axis" and h.size > 2), None)
         self.odo = Odometry(self.N, tuple(fleet.policy_hw), self.space.axis_vectors(), axis=self.space.axis,
-                            camera=getattr(spec, "camera", "third_person"), hfov_deg=getattr(spec, "hfov_deg", None))
+                            camera=getattr(spec, "camera", "third_person"), hfov_deg=getattr(spec, "hfov_deg", None),
+                            camera_head=cam_head)
         self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas", links=self.odo.links)
         self.atlas.compass = self.odo
         self.atlas.NEW_MARGIN = float(self.cfg.atlas_new_margin)

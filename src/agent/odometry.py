@@ -118,10 +118,13 @@ class Odometry:
     MOMENTUM = 0.5        # speed kept per decision when the stick is neutral (the avatar slides to a stop)
 
     def __init__(self, n_inst: int, hw: tuple[int, int], axis_vectors: np.ndarray, *, axis: int = 0,
-                 camera: str = THIRD_PERSON, hfov_deg: float | None = None, avatar_box: tuple | None = None) -> None:
+                 camera: str = THIRD_PERSON, hfov_deg: float | None = None, avatar_box: tuple | None = None,
+                 camera_head: int | None = None) -> None:
         """``axis_vectors`` (S,2): the (right, forward) vector the movement axis' values command; ``hfov_deg``:
-        the horizontal field of view when the adapter knows it (None: 70 degrees)."""
+        the horizontal field of view when the adapter knows it (None: 70 degrees); ``camera_head``: the pad head
+        whose presses turn the camera (the picture then changes without the avatar moving)."""
         self.N = int(n_inst)
+        self.camera_head = camera_head
         self.H, self.W = int(hw[0]), int(hw[1])
         self.camera = camera
         self.axis = int(axis)
@@ -155,6 +158,7 @@ class Odometry:
         self.facing = np.tile(np.array([0.0, 1.0]), (self.N, 1))   # camera-relative (right, forward) unit
         self.speed = np.zeros(self.N, dtype=np.float64)
         self.evidence = np.ones(self.N, dtype=np.float64)      # smoothed movement evidence
+        self.cam_hold = np.zeros(self.N, dtype=np.int64)       # decisions left in which the picture change is the camera's
         self.prev: list[np.ndarray | None] = [None] * self.N
         self.quality = np.zeros(self.N, dtype=np.float64)
         self.top_shift = -1.0                                  # top-down camera: running full-stick shift (px)
@@ -238,10 +242,13 @@ class Odometry:
         mask = self._mask(hud_mask)
         acts = np.asarray(actions)
         stick = acts[:, self.axis].astype(np.int64)
+        cam = acts[:, self.camera_head] > 0 if (self.camera_head is not None and acts.shape[1] > self.camera_head) else np.zeros(N, dtype=bool)
         for i in range(N):
             cur = gray[i]
             prev = self.prev[i]
             self.prev[i] = cur
+            if cam[i]:
+                self.cam_hold[i] = 2
             if broken is not None and broken[i]:
                 lost[i] = True
                 self.prev[i] = None
@@ -296,6 +303,10 @@ class Odometry:
                     ev = float(np.clip((change - self.EVIDENCE_LO) / (self.EVIDENCE_HI - self.EVIDENCE_LO), 0.0, 1.0))
                     if fresp > self.STILL_RESP and abs(fdx) < 2.0:
                         ev *= self.STILL_FACTOR
+                if self.cam_hold[i] > 0:
+                    # a camera press changed the picture, not the avatar's place: keep the last evidence instead
+                    self.cam_hold[i] -= 1
+                    ev = self.evidence[i]
                 self.evidence[i] = 0.5 * self.evidence[i] + 0.5 * ev
                 # any held stick moves the avatar at close to its running speed (sealed: the inner ring of the
                 # N64 stick runs at 75% of the outer, the middle at 95%): the magnitude is not a speed

@@ -98,6 +98,8 @@ class ArbiterConfig:
     reckon_arrive: float = 0.6       # map units (full-stick decisions) within which the reckoned point counts as
                                      # reached: the instance looks around for the place, then the pilot continues
     reckon_overshoot: float = 1.6    # the reckoned walk gives up after this multiple of the recorded distance
+    reckon_stuck: int = 4            # decisions of no movement evidence on a reckoned walk before a jump is tried
+    reckon_stuck_abort: int = 14     # ... and before the walk is abandoned
 
 
 @dataclass
@@ -133,6 +135,7 @@ class _Inst:
     reckon_frame: int = -1
     reckon_dist0: float = 0.0        # the recorded distance (a budget: overshooting it ends the reckoning)
     reckon_walked: float = 0.0
+    reckon_still: int = 0            # consecutive decisions the odometry saw no movement on this walk
     escaping: bool = False
     failed_run: int = 0              # consecutive failed legs
 
@@ -268,7 +271,7 @@ class Arbiter:
         else steer a backwards hop by the recorded walk's stick sum when the arrival view matches; else the pilot."""
         st = self.inst[i]
         st.hop_route, st.hop_target, st.forced_left, st.forced_axis = -1, target, 0, -1
-        st.reckon, st.reckon_frame, st.reckon_walked = None, -1, 0.0
+        st.reckon, st.reckon_frame, st.reckon_walked, st.reckon_still = None, -1, 0.0, 0
         if st.route is not None and st.route_slot is None:
             st.route = None                              # a previous hop's replay ends here
         if self.route_store is None or feat is None or node < 0 or target < 0:
@@ -677,6 +680,26 @@ class Arbiter:
                             self.stats["reckon_over"] += 1
                         else:
                             a[self.space.axis] = v
+                            # a walk holds the stick and nothing else: the imitated chunk's buttons (a crouch, a
+                            # punch, a camera tap) stop the avatar or spin the camera - live, reckoned walks were
+                            # crawling in place under Z and C presses. Stuck (no movement evidence for a few
+                            # decisions): one jump, then give the walk up.
+                            a[[k for k in range(self.space.n_heads) if k != self.space.axis]] = 0
+                            moved = bool(self.odo.last.moved[i]) if self.odo.last is not None else True
+                            st.reckon_still = 0 if moved else st.reckon_still + 1
+                            if st.reckon_still == cfg.reckon_stuck:
+                                jump = next((k for k, h in enumerate(self.space.heads) if h.kind != "axis" and h.size == 2), None)
+                                if jump is not None:
+                                    a[jump] = 1
+                                self.stats["reckon_jump"] = self.stats.get("reckon_jump", 0) + 1
+                            elif st.reckon_still >= cfg.reckon_stuck_abort:
+                                st.reckon, st.hop_mode = None, 0
+                                self.stats["reckon_stuck"] = self.stats.get("reckon_stuck", 0) + 1
+                            if self.reckon_log is not None and len(self.reckon_log) < 200_000:
+                                self.reckon_log.append({"walk": 1, "step": self.step, "inst": i, "v": int(v), "dist": round(dist, 3),
+                                                        "x": round(x, 3), "z": round(z, 3), "psi": round(psi, 4),
+                                                        "tx": round(float(st.reckon[0]), 3), "tz": round(float(st.reckon[1]), 3),
+                                                        "buttons": [int(b) for b in a[1:]]})
                 if st.forced_left > 0 and st.forced_axis >= 0:
                     a[self.space.axis] = st.forced_axis      # a backwards hop, phase 1: turn toward the way back
                     st.forced_left -= 1
