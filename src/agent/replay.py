@@ -77,6 +77,7 @@ class Replay:
         self.intent = np.zeros((n_rows,), dtype=np.int8)
         self.step = np.full((n_rows,), -1, dtype=np.int64)
         self.inst = np.zeros((n_rows,), dtype=np.int8)
+        self.odo = np.zeros((n_rows, 6), dtype=np.float32)    # frame, x, z, heading, speed, quality (path integration)
         self.written = 0
         self._next_segment = 0
         self.cur_segment = np.full((self.N,), -1, dtype=np.int64)
@@ -116,10 +117,12 @@ class Replay:
         return slice(b * self.N, (b + 1) * self.N)
 
     def add(self, feat: np.ndarray, thumb: np.ndarray, action: np.ndarray, node: np.ndarray, flags: np.ndarray,
-            goal_node: np.ndarray, intent: np.ndarray) -> np.ndarray:
-        """One fleet step for all instances (start new segments BEFORE adding a cut row). Returns rows."""
+            goal_node: np.ndarray, intent: np.ndarray, odo: np.ndarray | None = None) -> np.ndarray:
+        """One fleet step for all instances (start new segments BEFORE adding a cut row). Returns rows.
+        ``odo`` (N,6): the path integration's (frame, x, z, heading, speed, quality) at this frame, if any."""
         rows = self._block_rows(self.written)
         r = np.arange(rows.start, rows.stop)
+        self.odo[rows] = odo if odo is not None else 0.0
         self.feat[rows] = feat.astype(np.float16, copy=False)
         self.thumb[rows] = thumb
         self.action[rows] = action
@@ -203,7 +206,7 @@ class Replay:
     def _copy(self, src_rows: np.ndarray, slot: int) -> None:
         dst = self._slot_rows(slot)
         for name in ("feat", "thumb", "action", "node", "segment", "flags", "valence", "goal_node", "intent",
-                     "step", "inst"):
+                     "step", "inst", "odo"):
             arr = getattr(self, name)
             arr[dst] = arr[src_rows]
 

@@ -83,7 +83,7 @@ class MockFleet:
         self.hide_position = bool(hide_position)
         self.place_coder = place_coder      # callable(frame_u8) -> int place code, when positions are hidden
         self.spec = GameSpec("mock", MOCK_ACTIONS, MOCK_MEASURE_PIXELS if hide_position else MOCK_MEASURE,
-                             frames_per_decision=self.fpd, policy_hw=POLICY_HW, tier="A")
+                             frames_per_decision=self.fpd, policy_hw=POLICY_HW, tier="A", camera="top_down")
         self.states = [_State() for _ in range(self.n)]
         self.steps = 0
         self.blind_steps = 0
@@ -114,6 +114,7 @@ class MockFleet:
             s.dead -= 1
             if s.dead == 0:
                 s.x, s.z, s.air = (START[0], START[1], 0) if s.level == GROUNDS else (0.0, 0.0, 0)
+                s.black = 1                    # the respawn arrives through one more black frame
             return
         dx, dz = _MOVE_DIRS[int(a[0]) % 9]
         norm = (dx * dx + dz * dz) ** 0.5 or 1.0
@@ -127,6 +128,7 @@ class MockFleet:
             in_moat = MOAT_X[0] <= s.x <= MOAT_X[1] and not (BRIDGE_Z[0] <= s.z <= BRIDGE_Z[1])
             if in_moat and s.air == 0:
                 s.dead = DEATH_STEPS
+                s.black = DEATH_STEPS          # a death fades to black, as the real game does
                 return
             if s.x >= DOOR[0] and abs(s.z - DOOR[1]) <= DOOR_HALF:
                 s.level = INSIDE
@@ -235,6 +237,18 @@ class MockFleet:
             return img                          # loading: the screen is black
         img[:] = (40, 120, 40) if s.level == GROUNDS else (90, 90, 100)
         scale = w / (2 * VIEW)
+        # a faint ground texture (pebbles on a fixed world lattice): real ground has texture, and a flat
+        # colour is the one world where self-motion cannot be seen at all
+        pitch = 150.0
+        gx0 = int(np.floor((s.x - VIEW) / pitch)) * pitch
+        gz0 = int(np.floor((s.z - VIEW) / pitch)) * pitch
+        for lx in np.arange(gx0, s.x + VIEW + pitch, pitch):
+            for lz in np.arange(gz0, s.z + VIEW + pitch, pitch):
+                jx = 37.0 * np.sin(0.013 * lx + 0.007 * lz)            # a fixed pseudo-random offset per cell
+                jz = 37.0 * np.cos(0.011 * lx - 0.009 * lz)
+                px_, py_ = int((lx + jx - s.x) * scale + w / 2), int((lz + jz - s.z) * scale + h / 2)
+                if 0 <= px_ < w - 1 and 0 <= py_ < h - 1:
+                    img[py_:py_ + 2, px_:px_ + 2] = (70, 150, 70) if s.level == GROUNDS else (120, 120, 130)
 
         def to_px(x: float, z: float) -> tuple[int, int]:
             return int((x - s.x) * scale + w / 2), int((z - s.z) * scale + h / 2)

@@ -72,9 +72,46 @@ def main() -> int:
     for i, v in sorted(per_inst.items()):
         print(f"  instance {i}: cos {np.mean(v):.3f} over {len(v)} rows")
     names = {0: "unknown", 1: "forward edge", 2: "reverse edge", 3: "same place", 100: "MODE pilot", 101: "MODE route replay",
-             102: "MODE backwards program"}
+             102: "MODE backwards program", 103: "MODE reckoned walk"}
     for k, v in sorted(per_kind.items()):
         print(f"  land & moving, hop {names.get(k, k):13s}: cos {np.mean(v):+.3f} over {len(v)} rows (share > 0.5: {(np.array(v) > 0.5).mean():.2f})")
+    # the agent's own path integration against the sealed track: per instance and odometry frame, the cosine
+    # between odometric and true displacements over 10 / 30 sampled-row windows after one similarity alignment
+    if rows.shape[1] >= 14:
+        ofr, ox, oz = rows[:, 9].astype(int), rows[:, 10], rows[:, 11]
+        res = {10: [], 30: []}
+        for i in np.unique(inst):
+            idx = order[inst[order] == i]
+            for fr in np.unique(ofr[idx]):
+                sel = idx[(ofr[idx] == fr) & (ofr[idx] >= 0)]
+                if len(sel) < 40:
+                    continue
+                do = np.stack([np.diff(ox[sel]), np.diff(oz[sel])], 1)
+                dt = np.stack([np.diff(x[sel]), np.diff(z[sel])], 1)
+                zt = dt[:, 0] + 1j * dt[:, 1]
+                best = None
+                for refl in (1j, -1j):
+                    zo = do[:, 0] + refl * do[:, 1]
+                    den = (np.abs(zo) ** 2).sum()
+                    if den < 1e-6:
+                        continue
+                    c = (np.conj(zo) * zt).sum() / den
+                    fit = float(np.abs(c * zo - zt).sum())
+                    if best is None or fit < best[0]:
+                        best = (fit, c * zo)
+                if best is None:
+                    continue
+                al = np.stack([np.real(best[1]), np.imag(best[1])], 1)
+                for w in res:
+                    for s in range(0, len(sel) - 1 - w, max(1, w // 3)):
+                        d_o, d_t = al[s:s + w].sum(0), dt[s:s + w].sum(0)
+                        n_o, n_t = np.linalg.norm(d_o), np.linalg.norm(d_t)
+                        if n_t > 60.0 and n_o > 1e-6:
+                            res[w].append(float(d_o @ d_t / (n_o * n_t)))
+        for w, v in res.items():
+            if v:
+                v = np.array(v)
+                print(f"odometry vs sealed track, {w}-row windows: cosine mean {v.mean():.3f} (share > 0.7: {(v > 0.7).mean():.2f}, n {len(v)})")
     # water share (the first scene's moat lies below y = -100), per instance, early vs late
     grounds = level == 16
     water = grounds & (y < -100)

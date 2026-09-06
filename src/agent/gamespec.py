@@ -168,6 +168,10 @@ class GameSpec:
     policy_hw: tuple[int, int] = (90, 160)
     tier: str = "A"          # A: savestates; B: checkpoints; C: no state control
     notes: str = ""
+    camera: str = "third_person"     # how the picture moves with the avatar: "third_person" (a following camera:
+                                     # the far field turns with the camera, the stick is camera-relative) or
+                                     # "top_down" (the picture slides with the avatar); read by the odometry
+    hfov_deg: float | None = None    # horizontal field of view when the adapter knows it (None: a generic 70)
 
 
 __all__ = ["ActionHead", "ActionSpace", "MeasureSchema", "GameSpec"]

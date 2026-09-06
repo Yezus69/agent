@@ -49,6 +49,8 @@ SM64_SPEC = GameSpec(
     policy_hw=POLICY_HW,
     tier="A",
     notes="native port; telemetry place x/y/z; savestates; blind stepping available",
+    camera="third_person",
+    hfov_deg=70.0,           # sealed probe (rec2): the far field shifts 114 px per radian at 160 px wide
 )
 
 

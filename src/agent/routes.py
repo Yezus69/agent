@@ -1,23 +1,26 @@
 """Route memory: how the agent itself walked each hop of its map.
 
 The atlas records THAT the agent went from place u to place v; this store records HOW: the view it saw at
-u when it set off, the actions it pressed until it was localised at v, and the view it arrived with. That
-is the mushroom body's one-shot memory applied to every hop, not only to valued windows: in a world that
-answers the same way to the same presses from the same spot, a walk the agent made once is a walk it can
-make again by replaying it, and the pilot (a learned generaliser) only has to fill the gaps.
+u when it set off, the actions it pressed until it was localised at v, the view it arrived with, and - from
+the odometry - WHERE v lies relative to u: the displacement walked, in the frame of the camera at departure,
+with the camera headings at departure and arrival. That is the mushroom body's one-shot memory applied to
+every hop, not only to valued windows.
 
-Two rules make the replay honest without coordinates or state restore, both pixel-only:
-  * a route is replayed only when the current view matches its start view closely (the camera looks the
-    same way as when the presses were recorded: a stick is camera-relative, so a matching view means a
-    matching frame of reference);
-  * a hop planned BACKWARDS along an edge (v -> u was walked, u -> v was not) has no forward route, but if
-    the current view at u matches the view the recorded walk ARRIVED with, the frame of reference matches
-    and the way back is the opposite of the recorded stick sum: a heading, held for as long as the walk
-    took. Live, backwards hops were the majority of land hops and drove the avatar away from its goal
-    (sealed progress cosine -0.32); nothing the pilot was trained on could answer them.
+Three ways to use a route, all pixel-only:
+  * RECKON (the default when the odometry can relate the camera's heading now to the heading at the route's
+    departure - the same odometry frame, or frames linked through a recognised place): the hop's target is a
+    point at a known bearing and distance in the current camera frame; the arbiter walks toward it by dead
+    reckoning, re-aiming every decision. A hop planned BACKWARDS along an edge is the same point negated:
+    the way back is exactly the walk, whatever the sticks did. Live before this, backwards hops were the
+    majority of land hops and were steered by heuristics (progress cosine -0.32 to +0.02).
+  * REPLAY: when the current view matches the route's start view closely (the camera looks the same way as
+    when the presses were recorded, so the camera-relative presses transfer), press the recorded actions
+    again. Exact but open-loop: the fallback when the frames cannot be related.
+  * TURN-AND-REWIND: a backwards hop whose arrival view matches the current view: hold "back" until the
+    picture stops rotating, then the recorded sticks in reverse order. The last fallback.
 
-Every replay reports back: a route that keeps failing is retired; the edge's own success statistics live
-in the atlas.
+Every use reports back: a route that keeps failing is retired; the edge's own success statistics live in
+the atlas.
 """
 
 from __future__ import annotations
@@ -26,6 +29,8 @@ import json
 from pathlib import Path
 
 import numpy as np
+
+from agent.odometry import wrap
 
 
 class RouteStore:
@@ -47,15 +52,24 @@ class RouteStore:
         self.ok = np.zeros(self.cap, dtype=np.int32)
         self.fail = np.zeros(self.cap, dtype=np.int32)
         self.born = np.zeros(self.cap, dtype=np.int64)
+        # geometry from the odometry: displacement (right, forward) in the departure camera frame, the
+        # departure and arrival headings and their odometry frame, and whether the walk pressed the camera
+        self.disp = np.zeros((self.cap, 2), dtype=np.float32)
+        self.psi = np.zeros((self.cap, 2), dtype=np.float32)          # departure, arrival heading
+        self.frame = np.full(self.cap, -1, dtype=np.int64)            # odometry frame of the walk (-1: no geometry)
+        self.has_cam = np.zeros(self.cap, dtype=bool)
         self.by_edge: dict[tuple[int, int], list[int]] = {}
         self.n = 0
         self.free: list[int] = []
         self.step = 0
-        self.stats = {"routes": 0, "replays": 0, "replay_ok": 0, "replay_fail": 0, "reverse": 0, "retired": 0}
+        self.stats = {"routes": 0, "replays": 0, "replay_ok": 0, "replay_fail": 0, "reverse": 0, "retired": 0,
+                      "reckon": 0, "reckon_ok": 0}
 
     # -- recording --------------------------------------------------------------------------------
-    def add(self, u: int, v: int, start_feat: np.ndarray, end_feat: np.ndarray, actions: np.ndarray, step: int) -> int | None:
-        """A walk u -> v just happened with these presses (k, n_heads). Returns the route id."""
+    def add(self, u: int, v: int, start_feat: np.ndarray, end_feat: np.ndarray, actions: np.ndarray, step: int,
+            geometry: tuple | None = None) -> int | None:
+        """A walk u -> v just happened with these presses (k, n_heads). ``geometry``: (frame, psi_dep, psi_arr,
+        disp_right, disp_forward, has_cam) from the odometry, or None. Returns the route id."""
         if u < 0 or v < 0 or u == v:
             return None
         k = len(actions)
@@ -81,6 +95,16 @@ class RouteStore:
         self.ok[rid] = 0
         self.fail[rid] = 0
         self.born[rid] = int(step)
+        if geometry is not None:
+            frame, psi_dep, psi_arr, dr, df, has_cam = geometry
+            self.frame[rid] = int(frame)
+            self.psi[rid] = (float(psi_dep), float(psi_arr))
+            self.disp[rid] = (float(dr), float(df))
+            self.has_cam[rid] = bool(has_cam)
+        else:
+            self.frame[rid] = -1
+            self.disp[rid] = 0.0
+            self.has_cam[rid] = False
         ids.append(rid)
         self.stats["routes"] = sum(len(x) for x in self.by_edge.values())
         return rid
@@ -113,13 +137,53 @@ class RouteStore:
         way = -self.vec[acts[:, self.axis].astype(np.int64)].mean(0)
         return rid, float(sims[k]), way, int(len(acts))
 
-    def report(self, rid: int, success: bool) -> None:
+    def reckon(self, u: int, v: int, frame_now: int, psi_now: float, links, feat: np.ndarray | None = None,
+               min_dist: float = 0.5) -> tuple[int, float, float, float, bool] | None:
+        """The hop u -> v as a point in the CURRENT camera frame, from a recorded walk u -> v (forward) or
+        v -> u (backwards, the point negated), when the odometry can relate the camera heading now to the
+        heading at that walk's departure (same frame, or frames linked by a recognised place).
+        Returns (route id, right, forward, distance, backwards) or None. Prefers forward walks, then the
+        most trusted route (successes minus failures, then the closest start view when ``feat`` is given)."""
+        best = None
+        for backwards, key in ((False, (int(u), int(v))), (True, (int(v), int(u)))):
+            ids = [j for j in self.by_edge.get(key, []) if self._alive(j) and self.frame[j] >= 0]
+            for rid in ids:
+                turn = links.between(int(self.frame[rid]), int(frame_now))  # add to a route heading -> now's frame
+                if turn is None:
+                    continue
+                dr, df = float(self.disp[rid, 0]), float(self.disp[rid, 1])
+                if backwards:
+                    dr, df = -dr, -df
+                dist = float(np.hypot(dr, df))
+                if dist < min_dist:
+                    continue
+                # the point in the departure camera frame -> the current camera frame, which has turned left by
+                # delta since departure: right' = right cos d + fwd sin d, fwd' = fwd cos d - right sin d
+                delta = float(wrap(psi_now - (float(self.psi[rid, 0]) + turn)))
+                cs, sn = np.cos(delta), np.sin(delta)
+                r_now = dr * cs + df * sn
+                f_now = df * cs - dr * sn
+                trust = int(self.ok[rid]) - int(self.fail[rid]) - (2 if backwards else 0)
+                sim = float(self.start[rid].astype(np.float32) @ np.asarray(feat, dtype=np.float32)) if feat is not None and not backwards else 0.0
+                score = (trust, sim)
+                if best is None or score > best[0]:
+                    best = (score, rid, r_now, f_now, dist, backwards)
+        if best is None:
+            return None
+        _, rid, r_now, f_now, dist, backwards = best
+        return rid, float(r_now), float(f_now), float(dist), bool(backwards)
+
+    def report(self, rid: int, success: bool, reckoned: bool = False) -> None:
         if rid < 0 or rid >= self.n or self.actions[rid] is None:
             return
         self.stats["replays"] += 1
+        if reckoned:
+            self.stats["reckon"] += 1
         if success:
             self.ok[rid] += 1
             self.stats["replay_ok"] += 1
+            if reckoned:
+                self.stats["reckon_ok"] += 1
         else:
             self.fail[rid] += 1
             self.stats["replay_fail"] += 1
@@ -136,20 +200,28 @@ class RouteStore:
         lens = np.array([len(self.actions[j]) for j in ids])
         acts = np.concatenate([self.actions[j] for j in ids]) if ids else np.zeros((0, 1), np.int8)
         np.savez(path / "routes.npz", ids=np.array(ids), start=self.start[ids], end=self.end[ids], edge=self.edge[ids],
-                 ok=self.ok[ids], fail=self.fail[ids], born=self.born[ids], lens=lens, acts=acts)
+                 ok=self.ok[ids], fail=self.fail[ids], born=self.born[ids], lens=lens, acts=acts,
+                 disp=self.disp[ids], psi=self.psi[ids], frame=self.frame[ids], has_cam=self.has_cam[ids])
         (path / "routes.json").write_text(json.dumps(self.stats))
 
     def load(self, path: str | Path) -> None:
         z = np.load(Path(path) / "routes.npz")
         offs = np.concatenate([[0], np.cumsum(z["lens"])])
+        has_geo = "disp" in z.files
         for k, _ in enumerate(z["ids"]):
             u, v = z["edge"][k]
-            rid = self.add(int(u), int(v), z["start"][k], z["end"][k], z["acts"][offs[k]:offs[k + 1]], int(z["born"][k]))
+            geo = None
+            if has_geo and int(z["frame"][k]) >= 0:
+                geo = (int(z["frame"][k]), float(z["psi"][k][0]), float(z["psi"][k][1]), float(z["disp"][k][0]),
+                       float(z["disp"][k][1]), bool(z["has_cam"][k]))
+            rid = self.add(int(u), int(v), z["start"][k], z["end"][k], z["acts"][offs[k]:offs[k + 1]], int(z["born"][k]), geo)
             if rid is not None:
                 self.ok[rid], self.fail[rid] = int(z["ok"][k]), int(z["fail"][k])
 
     def summary(self) -> dict:
-        return {"routes": self.stats["routes"], "edges_with_routes": len(self.by_edge), **{k: v for k, v in self.stats.items() if k != "routes"}}
+        return {"routes": self.stats["routes"], "edges_with_routes": len(self.by_edge),
+                "with_geometry": int((self.frame[:self.n] >= 0).sum()),
+                **{k: v for k, v in self.stats.items() if k != "routes"}}
 
 
 __all__ = ["RouteStore"]
