@@ -100,13 +100,9 @@ class Atlas:
     HISTORY = 60
 
     def __init__(self, feat_dim: int, device, *, threshold: float = 0.85, dwell: int = 3, max_nodes: int = 60_000,
-                 path: str | Path | None = None, links=None) -> None:
-        """``links``: the odometry's FrameLinks; every view is tagged with the camera heading and odometry frame
-        it was seen in, and recognising a place from another frame links the frames (a compass across cuts)."""
+                 path: str | Path | None = None) -> None:
         self.D = int(feat_dim)
         self.device = device
-        self.links = links
-        self.compass = None          # the Odometry (set by the life loop): recognised views correct its heading
         self.threshold = float(threshold)
         self.dwell = int(dwell)
         self.max_nodes = int(max_nodes)
@@ -115,8 +111,6 @@ class Atlas:
         cap = 1024
         # views[j, 0] is the centroid; unused slots repeat the centroid so a max over slots is exact
         self.views = np.zeros((cap, self.S, self.D), dtype=np.float32)
-        self.view_yaw = np.zeros((cap, self.S), dtype=np.float32)       # camera heading when the view was stored ...
-        self.view_frame = np.full((cap, self.S), -1, dtype=np.int64)    # ... and its odometry frame (-1: untagged)
         self._views = torch.zeros((cap, self.S, self.D), dtype=torch.float16, device=device)   # GPU mirror
         self._dirty: list[tuple[int, int, np.ndarray]] = []   # (node, slot, vec) not yet copied to the mirror
         self.n_views: list[int] = []
@@ -152,12 +146,6 @@ class Atlas:
         v = np.zeros((new, self.S, self.D), dtype=np.float32)
         v[:self.n] = self.views[:self.n]
         self.views = v
-        vy = np.zeros((new, self.S), dtype=np.float32)
-        vy[:self.n] = self.view_yaw[:self.n]
-        self.view_yaw = vy
-        vf = np.full((new, self.S), -1, dtype=np.int64)
-        vf[:self.n] = self.view_frame[:self.n]
-        self.view_frame = vf
         self._flush()
         g = torch.zeros((new, self.S, self.D), dtype=torch.float16, device=self.device)
         g[:self.n] = self._views[:self.n]
@@ -181,15 +169,12 @@ class Atlas:
         e = np.asarray(e, dtype=np.float32).reshape(-1)
         return e / (np.linalg.norm(e) + 1e-8)
 
-    def add_node(self, emb: np.ndarray, thumb: np.ndarray | None = None, pose=None) -> int:
+    def add_node(self, emb: np.ndarray, thumb: np.ndarray | None = None) -> int:
         self._grow(self.n + 1)
         e = self._unit(emb)
         j = self.n
         self.views[j, :] = e[None]
         self._dirty.extend((j, s, e) for s in range(self.S))
-        self.view_frame[j, :] = -1
-        if pose is not None:
-            self.view_frame[j, 0], self.view_yaw[j, 0] = int(pose[0]), float(pose[1])
         self.n_views.append(1)
         self.n += 1
         self.visits.append(0)
@@ -213,7 +198,7 @@ class Atlas:
         """(k, D) float32: the centroid then the extra views of node j."""
         return self.views[j, :self.n_views[j]]
 
-    def add_view(self, j: int, emb: np.ndarray, min_cent: float | None = None, pose=None) -> bool:
+    def add_view(self, j: int, emb: np.ndarray, min_cent: float | None = None) -> bool:
         """Add a view to node j; when the bag is full, replace the most redundant
         view (highest cosine to another view) so the bag keeps its spread."""
         e = self._unit(emb)
@@ -221,50 +206,14 @@ class Atlas:
             return False
         k = self.n_views[j]
         if k < self.S:
-            slot = k
+            self._set_view(j, k, e)
             self.n_views[j] = k + 1
-        else:
-            vs = self.views[j, 1:]                      # never replace the centroid
-            g = vs @ vs.T
-            np.fill_diagonal(g, -1.0)
-            slot = 1 + int(np.argmax(g.max(axis=1)))
+            return True
+        vs = self.views[j, 1:]                      # never replace the centroid
+        g = vs @ vs.T
+        np.fill_diagonal(g, -1.0)
+        slot = 1 + int(np.argmax(g.max(axis=1)))
         self._set_view(j, slot, e)
-        if pose is not None:
-            self.view_frame[j, slot], self.view_yaw[j, slot] = int(pose[0]), float(pose[1])
-        else:
-            self.view_frame[j, slot] = -1
-        return True
-
-    COMPASS_COS = 0.95    # a stored view this alike says the camera looks the way it looked when the view was tagged
-                          # (sealed: cosine >= 0.95 -> heading within ~2 degrees; 0.90-0.93 -> 9 degrees with a heavy
-                          # tail, and a compass at 0.90 made the heading worse than the flow alone)
-    COMPASS_GAIN = 0.25   # share of the disagreement corrected per decision (a landmark resets the compass gradually)
-
-    def link_frames(self, j: int, emb: np.ndarray, pose, inst: int = -1) -> bool:
-        """Localised at node j with camera heading pose = (frame, psi): the best-matching stored view of j carries
-        the heading it was tagged with. Same odometry frame: that heading is what the compass should read now -
-        pull the odometry's heading toward it (drift and the flow's short reading of turns otherwise leave the
-        heading random within a minute of babble). Another frame: link the frames, and once linked, correct too."""
-        if self.links is None or pose is None or j < 0 or j >= self.n:
-            return False
-        vs = self.views[j, :self.n_views[j]]
-        sims = vs @ self._unit(emb)
-        s = int(np.argmax(sims))
-        cos = float(sims[s])
-        if cos < self.COMPASS_COS or self.view_frame[j, s] < 0:
-            return False
-        w = float(np.clip((cos - self.COMPASS_COS) / 0.03, 0.2, 1.0))
-        f_tag, psi_tag = int(self.view_frame[j, s]), float(self.view_yaw[j, s])
-        f_now, psi_now = int(pose[0]), float(pose[1])
-        if f_tag != f_now:
-            self.links.note_match(f_now, psi_now, f_tag, psi_tag, w)
-            turn = self.links.between(f_tag, f_now)
-            if turn is None:
-                return True
-            psi_tag = psi_tag + turn
-        if self.compass is not None and inst >= 0:
-            self.compass.correct_heading(inst, psi_tag, self.COMPASS_GAIN * w)
-            self.compass.stats["compass"] += 1
         return True
 
     def _thumb(self, frame) -> np.ndarray | None:
@@ -383,7 +332,7 @@ class Atlas:
     STATIONARY_MIN_CENT = 0.5   # a view seen while the avatar stood still may be this far from the centroid
 
     @torch.no_grad()
-    def observe_all(self, trackers: list, feats, frames=None, cuts=None, stationary=None, poses=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def observe_all(self, trackers: list, feats, frames=None, cuts=None, stationary=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """All instances, one fleet step. ``feats`` (B,D) tensor on any device or
         array. Returns (node, changed, minted) per instance. Edges are recorded
         here: last node -> new node with the decisions it took; a cut makes the
@@ -398,19 +347,18 @@ class Atlas:
         frames = frames if frames is not None else [None] * B
         cuts = cuts if cuts is not None else [False] * B
         stationary = stationary if stationary is not None else [False] * B
-        poses = poses if poses is not None else [None] * B
         nodes = np.full(B, -1, dtype=np.int64)
         changed = np.zeros(B, dtype=bool)
         minted = np.zeros(B, dtype=bool)
         for i, tr in enumerate(trackers):
             nodes[i], changed[i], minted[i] = self._observe_one(tr, embs[i], sims[i], frames[i], bool(cuts[i]),
-                                                                bool(stationary[i]), poses[i], i)
+                                                                bool(stationary[i]))
         return nodes, changed, minted
 
     STATIONARY_HOLD = 12   # decisions after leaving a node during which standing still means "still there"
 
     def _observe_one(self, tr: "Atlas.Tracker", emb: np.ndarray, sims: np.ndarray, frame, cut: bool,
-                     stationary: bool = False, pose=None, inst: int = -1) -> tuple[int, bool, bool]:
+                     stationary: bool = False) -> tuple[int, bool, bool]:
         """``stationary``: the avatar did not move over the last decisions (neutral movement axis), so a changed
         picture is the same place from another angle: it joins the node's bag of views instead of minting a
         duplicate, and a belief that flips to another known node while standing still makes the two nodes one
@@ -434,7 +382,7 @@ class Atlas:
             if still_here and node < 0:
                 # standing where we were, seeing it from a new angle: a view of that place, not a new place
                 node = tr.last
-                self.add_view(node, e, self.STATIONARY_MIN_CENT, pose)
+                self.add_view(node, e, self.STATIONARY_MIN_CENT)
                 tr.b_nodes, tr.b_prob = np.array([node]), np.array([1.0])
                 bmax = 1.0
                 tr.cand, tr.cand_n, tr.low_n = None, 0, 0
@@ -449,7 +397,7 @@ class Atlas:
                     tr.cand_n += 1
                 tr.low_n += 1
                 if tr.low_n >= self.dwell and self.n < self.max_nodes:
-                    node = self.add_node(tr.cand / tr.cand_n, frame, pose)
+                    node = self.add_node(tr.cand / tr.cand_n, frame)
                     minted = True
                     bmax = 1.0
                     tr.b_nodes, tr.b_prob = np.array([node]), np.array([1.0])
@@ -477,12 +425,8 @@ class Atlas:
             if not minted and bmax > self.VIEW_ADD:
                 if best_cos >= self.threshold and best_j == node:
                     self._update_centroid(node, emb)
-                    if pose is not None and self.view_frame[node, 0] < 0:
-                        self.view_frame[node, 0], self.view_yaw[node, 0] = int(pose[0]), float(pose[1])
                 elif float(sims[node]) < self.threshold:
-                    self.add_view(node, emb, self.STATIONARY_MIN_CENT if stationary else None, pose)
-                if pose is not None:
-                    self.link_frames(node, emb, pose, inst)
+                    self.add_view(node, emb, self.STATIONARY_MIN_CENT if stationary else None)
             if changed and self.thumbs[node] is None and frame is not None:
                 self.thumbs[node] = self._thumb(frame)
         else:
@@ -906,7 +850,6 @@ class Atlas:
             if n else np.zeros((0, *self.THUMB_HW, 3), np.uint8)
         has_thumb = np.array([t is not None for t in self.thumbs[:n]], dtype=bool)
         np.savez(self.path / "atlas.npz", views=self.views[:n].astype(np.float16), n_views=np.array(self.n_views[:n]),
-                 view_yaw=self.view_yaw[:n], view_frame=self.view_frame[:n],
                  thumbs=thumbs, has_thumb=has_thumb,
                  visits=np.array(self.visits[:n]), first_seen=np.array(self.first_seen[:n]),
                  last_seen=np.array(self.last_seen[:n]), valence=np.array(self.valence[:n], dtype=np.float32),
@@ -938,9 +881,6 @@ class Atlas:
             s = min(views.shape[1], self.S)
             self.views[:n, :s] = views[:, :s]
             self.n_views = [int(min(k, self.S)) for k in z["n_views"]]
-            if "view_yaw" in z.files:
-                self.view_yaw[:n, :s] = z["view_yaw"][:, :s]
-                self.view_frame[:n, :s] = z["view_frame"][:, :s]
             self._dirty.clear()
             self._views[:n] = torch.from_numpy(self.views[:n]).to(self.device, torch.float16)
         self.visits = [int(v) for v in z["visits"]]
@@ -969,8 +909,7 @@ class Atlas:
             for e in d.values():
                 kinds[e.kind] += 1
                 closed += int(e.closed)
-        tagged = int((self.view_frame[:n, 0] >= 0).sum()) if n else 0
-        return {"nodes": n, "tagged": tagged, "edges": sum(kinds.values()), "cut_edges": kinds["cut"], "death_edges": kinds["death"],
+        return {"nodes": n, "edges": sum(kinds.values()), "cut_edges": kinds["cut"], "death_edges": kinds["death"],
                 "drop_edges": kinds["drop"], "same_edges": kinds["same"], "closed_edges": closed,
                 "views": int(sum(self.n_views[:n])), "still_views": self.stats_still,
                 "step": self.step, "visits_total": int(sum(self.visits[:n])),

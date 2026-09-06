@@ -61,19 +61,7 @@ def test_top_down_odometry_tracks_the_mock_track():
     assert odo.summary()["measured"] > 1500
 
 
-def test_frame_links_and_bearing():
-    from agent.odometry import FrameLinks
-    links = FrameLinks()
-    assert links.known(0) and not links.known(3)
-    # frame 3's heading 0.2 looked the same way as frame 0's heading 1.0: rot[3] = 0.8
-    links.note_match(3, 0.2, 0, 1.0)
-    assert links.known(3) and abs(links.to_root(0.2, 3) - 1.0) < 1e-9
-    assert abs(links.between(3, 0) - 0.8) < 1e-9 and abs(links.between(0, 3) + 0.8) < 1e-9
-    # a second frame linked through frame 3, then a repeat match refines rather than replaces
-    links.note_match(7, 0.0, 3, 0.2)
-    assert abs(links.to_root(0.0, 7) - 1.0) < 1e-9
-    links.note_match(7, 0.0, 3, 0.4)
-    assert 1.0 < links.to_root(0.0, 7) < 1.2
+def test_geometry_helpers():
     odo = Odometry(1, (90, 160), MOCK_ACTIONS.axis_vectors(), axis=0, camera=TOP_DOWN)
     # a goal straight ahead of a camera heading psi lies at bearing (right 0, forward 1)
     r, f, d = Odometry.bearing(0.0, 0.0, np.pi / 2, 0.0, 3.0)

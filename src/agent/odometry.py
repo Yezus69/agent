@@ -17,9 +17,12 @@ assumed except that the view is a camera. This module does the same for any 3D g
     the avatar less than 3 units). The direction is the stick's camera-relative vector with a first-order lag
     for the avatar's turning inertia, rotated by the integrated heading. Swimming reads as land speed: the
     map's unit is "decisions at full stick", consistent for the agent's own routes.
-  * FRAMES: every scene cut (a door, a death, a load) starts a new coordinate frame. Frames are linked when a
-    known place is recognised: a view stored with its heading in one frame matched now in another gives the
-    rotation between the frames (FrameLinks), so a walk recorded in one life can be replayed in the next.
+  * FRAMES: every scene cut (a door, a death, a load) starts a new coordinate frame; positions are comparable
+    only within a frame.
+
+Status (2026-09-06): the heading is sealed-validated (scripts/probe_odometry.py); dead-reckoned hops built on it did
+not beat the view-matched route replay live and were removed (docs/ARCHITECTURE.md 3.2). The module runs as a sealed
+instrument (its pose sits beside the true position in the scoreboard rows) and is not read by any agent module.
 
 A top-down camera (the mock gym) is the degenerate case: the whole picture's shift is the translation and
 there is no rotation. The camera model and, when known, the field of view are the adapter's choice
@@ -48,58 +51,6 @@ class OdoReading:
     quality: np.ndarray     # (N,) phase-correlation response of the far band (0 = nothing read)
     lost: np.ndarray        # (N,) bool: the picture jumped or could not be read: no heading was integrated
     moved: np.ndarray       # (N,) bool: displacement above the standing threshold
-
-
-class FrameLinks:
-    """Rotations between odometry frames, learnt from places recognised across cuts. ``rot[f]`` turns a
-    heading measured in frame f into the root frame (the boot frame, rot 0); a frame is known once one of
-    its views matched a view stored in a known frame. Estimates are circular running means."""
-
-    def __init__(self) -> None:
-        self.vec: dict[int, complex] = {0: 1.0 + 0j}    # frame -> unit-ish vector of its rotation (weight = |vec|)
-        self.stats = {"links": 0}
-
-    def known(self, f: int) -> bool:
-        return int(f) in self.vec
-
-    def rot(self, f: int) -> float | None:
-        v = self.vec.get(int(f))
-        return None if v is None else float(np.angle(v))
-
-    def to_root(self, psi: float, f: int) -> float | None:
-        r = self.rot(f)
-        return None if r is None else float(wrap(psi + r))
-
-    def between(self, f_from: int, f_to: int) -> float | None:
-        """The angle to add to a heading in f_from to express it in f_to."""
-        if int(f_from) == int(f_to):
-            return 0.0
-        a, b = self.rot(f_from), self.rot(f_to)
-        return None if a is None or b is None else float(wrap(a - b))
-
-    def note_match(self, f_now: int, psi_now: float, f_ref: int, psi_ref: float, weight: float = 1.0) -> None:
-        """The camera looked the same way at psi_now (frame f_now) as at psi_ref (frame f_ref)."""
-        f_now, f_ref = int(f_now), int(f_ref)
-        if f_now == f_ref:
-            return
-        self.stats["links"] += 1
-        a, b = self.vec.get(f_now), self.vec.get(f_ref)
-        if b is not None and a is None:
-            self.vec[f_now] = weight * np.exp(1j * (np.angle(b) + psi_ref - psi_now))
-        elif a is not None and b is None:
-            self.vec[f_ref] = weight * np.exp(1j * (np.angle(a) + psi_now - psi_ref))
-        elif a is not None and b is not None:
-            # both known: pull the less certain one toward consistency
-            want_now = np.angle(b) + psi_ref - psi_now
-            want_ref = np.angle(a) + psi_now - psi_ref
-            if abs(a) <= abs(b):
-                self.vec[f_now] = a + weight * np.exp(1j * want_now)
-            else:
-                self.vec[f_ref] = b + weight * np.exp(1j * want_ref)
-        # two unknown frames: nothing to anchor to yet
-
-    def summary(self) -> dict:
-        return {"frames_known": len(self.vec), **self.stats}
 
 
 class Odometry:
@@ -163,10 +114,8 @@ class Odometry:
         self.quality = np.zeros(self.N, dtype=np.float64)
         self.top_shift = -1.0                                  # top-down camera: running full-stick shift (px)
         self._shift_samples: list[float] = []
-        self.links = FrameLinks()
-        self.corrected = np.zeros(self.N, dtype=np.float64)   # |heading corrections| accumulated (reset by the caller)
         self._next_frame = 1
-        self.stats = {"measured": 0, "unmeasured": 0, "snaps": 0, "cuts": 0, "compass": 0}
+        self.stats = {"measured": 0, "unmeasured": 0, "snaps": 0, "cuts": 0}
         self.last = OdoReading(np.zeros(self.N), np.zeros(self.N), np.zeros(self.N), np.zeros(self.N, dtype=bool),
                                np.zeros(self.N, dtype=bool))
 
@@ -180,14 +129,6 @@ class Odometry:
         self.prev[i] = None
         self.stats["cuts"] += 1
         return int(self.frame[i])
-
-    def correct_heading(self, i: int, psi_ref: float, gain: float) -> float:
-        """A landmark reset of the compass: the camera is known to look the way it looked when a stored view was
-        tagged with heading ``psi_ref`` (same frame); pull the integrated heading toward it. Returns the change."""
-        d = float(wrap(float(psi_ref) - self.psi[i])) * float(np.clip(gain, 0.0, 1.0))
-        self.psi[i] = float(wrap(self.psi[i] + d))
-        self.corrected[i] += abs(d)
-        return d
 
     def pose(self, i: int) -> tuple[int, float, float, float]:
         return int(self.frame[i]), float(self.x[i]), float(self.z[i]), float(self.psi[i])
@@ -373,7 +314,7 @@ class Odometry:
         return self.stick_for(r, fwd), dist
 
     def summary(self) -> dict:
-        return {**self.stats, "frames": int(self._next_frame), **self.links.summary()}
+        return {**self.stats, "frames": int(self._next_frame)}
 
 
-__all__ = ["Odometry", "OdoReading", "FrameLinks", "THIRD_PERSON", "TOP_DOWN", "wrap"]
+__all__ = ["Odometry", "OdoReading", "THIRD_PERSON", "TOP_DOWN", "wrap"]

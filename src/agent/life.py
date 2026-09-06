@@ -153,13 +153,15 @@ class Life:
         self.space = fleet.spec.actions
         D = int(eyes.dim)
         self.D = D
+        # path integration (heading from the far band's optic flow, displacement from the stick): sealed-validated
+        # for its heading, NOT yet used by any module of the agent - it only goes into the sealed scoreboard rows
+        # so scripts/probe_hops.py can judge it live (docs 3.2)
         spec = fleet.spec
         cam_head = next((k for k, h in enumerate(self.space.heads) if h.kind != "axis" and h.size > 2), None)
         self.odo = Odometry(self.N, tuple(fleet.policy_hw), self.space.axis_vectors(), axis=self.space.axis,
                             camera=getattr(spec, "camera", "third_person"), hfov_deg=getattr(spec, "hfov_deg", None),
                             camera_head=cam_head)
-        self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas", links=self.odo.links)
-        self.atlas.compass = self.odo
+        self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas")
         self.atlas.NEW_MARGIN = float(self.cfg.atlas_new_margin)
         self.atlas.NEW = float(self.cfg.atlas_new_prior)
         self.atlas.TEMP = float(self.cfg.atlas_temp)
@@ -183,12 +185,10 @@ class Life:
         if (self.out / "routes" / "routes.npz").exists():
             self.routes.load(self.out / "routes")
         self.arbiter = Arbiter(self.atlas, self.learner.actor, self.space, self.N, device, self.rng,
-                               cfg=ArbiterConfig(**self.cfg.arbiter), log=log, routes=self.routes, odo=self.odo)
+                               cfg=ArbiterConfig(**self.cfg.arbiter), log=log, routes=self.routes)
         self.loc_step = [-1] * self.N          # fleet step at which each instance was last localised ...
         self.loc_node = [-1] * self.N          # ... and at which node (the start of the walk a route records)
         self.loc_broken = [False] * self.N     # a cut/black/restart since then: the walk is not a route
-        self.loc_pose = [None] * self.N        # the odometry's (frame, x, z, heading) at the start of that walk
-        self.cam_head = next((k for k, h in enumerate(self.space.heads) if h.kind != "axis" and h.size > 2), None)
         if cortex is not None:
             self.arbiter.on_frontier_visit = lambda node, new_nodes: cortex.report_pick(node, new_nodes)
         self.arbiter.on_leg_arrived = self._pin_arrival
@@ -324,18 +324,8 @@ class Life:
                     steps = np.arange(s0, self.step)
                     rows = (steps % rp.blocks) * rp.N + i
                     if np.all(rp.step[rows] == steps) and not np.any(rp.flags[rows] & (FLAG_CUT | FLAG_BLACK)):
-                        geo = None
-                        dep = self.loc_pose[i]
-                        frame, x, z, psi = self.odo.pose(i)
-                        if dep is not None and dep[0] == frame and self.odo.corrected[i] < 0.35:
-                            dr, df = Odometry.to_camera(x - dep[1], z - dep[2], dep[3])
-                            acts = rp.action[rows]
-                            has_cam = bool((acts[:, self.cam_head] > 0).any()) if self.cam_head is not None else False
-                            geo = (frame, dep[3], psi, dr, df, has_cam)
-                        self.routes.add(u, node, rp.feat[rows[0]], feats[i], rp.action[rows], self.step, geo)
+                        self.routes.add(u, node, rp.feat[rows[0]], feats[i], rp.action[rows], self.step)
             self.loc_node[i], self.loc_step[i], self.loc_broken[i] = node, self.step, False
-            self.loc_pose[i] = self.odo.pose(i)
-            self.odo.corrected[i] = 0.0
 
     def _clip(self, name: str, frames: list) -> None:
         try:
@@ -493,10 +483,6 @@ class Life:
             "cortex_weights": self.arbiter.cortex_weights, "step": self.step, "milestones": self.milestones,
             "status": self.status()}, indent=1, default=str))
         self.scoreboard.save_rows(self.out)
-        if self.arbiter.reckon_log:
-            with open(self.out / "reckon_log.jsonl", "w", encoding="utf-8") as f:
-                for rec in self.arbiter.reckon_log:
-                    f.write(json.dumps(rec) + "\n")
 
     def _watchdog(self, stall_s: float = 45.0) -> None:
         """If the loop makes no progress for ``stall_s``, dump every thread's stack to stderr (and a file)
@@ -583,8 +569,7 @@ class Life:
         self.events.update(frames)
         gray = np.stack([cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2GRAY) for f in frames])
         self.odo.update(gray, np.zeros((N, self.space.n_heads), dtype=np.int64))
-        nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, np.zeros(N, dtype=bool),
-                                                        poses=np.stack([self.odo.frame, self.odo.psi], axis=1))
+        nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, np.zeros(N, dtype=bool))
         for j in nodes:
             if j >= 0 and not self.atlas.is_start(int(j)):
                 self.atlas.start_flag(int(j))          # the boot place is where the game puts us
@@ -610,7 +595,7 @@ class Life:
             else:
                 stored = decided
                 fleet.step_async(decided) if hasattr(fleet, "step_async") else None
-            self.replay.add(feats, th, stored, nodes, np.zeros(N, dtype=np.uint8), goal_nodes, intents, odo=self.odo.rows())
+            self.replay.add(feats, th, stored, nodes, np.zeros(N, dtype=np.uint8), goal_nodes, intents)
             t0 = self._tick("replay", t0)
             self.step += 1
             if self.step % self.replay.L == 0:
@@ -644,8 +629,7 @@ class Life:
                     self.replay.new_segment(i)
             prev_nodes = nodes.copy()
             still = np.where(executing[:, axis] == 0, still + 1, 0)
-            # path integration: the far band's shift turns the heading, the stick just executed moves the position;
-            # a cut, a black frame or a restart starts a new odometry frame
+            # the sealed odometry instrument: a cut, a black frame or a restart starts a new odometry frame
             gray = np.stack([cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2GRAY) for f in frames])
             broken = ((flags & (FLAG_CUT | FLAG_BLACK)) > 0) | np.array(res.restarted, dtype=bool)
             for i in range(N):
@@ -658,8 +642,7 @@ class Life:
             self.odo.update(gray, acted, broken=broken, feat_cos=feat_cos, hud_mask=hud)
             t0 = self._tick("odometry", t0)
             nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, (flags & FLAG_CUT) > 0,
-                                                            stationary=still >= 3,
-                                                            poses=np.stack([self.odo.frame, self.odo.psi], axis=1))
+                                                            stationary=still >= 3)
             t0 = self._tick("atlas", t0)
             rows = self.replay._block_rows(self.step - 1)
             self.replay.flags[rows] |= flags                       # the flags describe the transition into this frame
@@ -683,8 +666,7 @@ class Life:
                 ar = st["arbiter"]
                 why = {k[4:]: ar[k] for k in ("leg_nochange", "leg_budget", "leg_noplan", "leg_death", "leg_hops") if k in ar}
                 self.log(f"life: {st['minutes']} min, {st['dec_per_s']} dec/s {st['timers_ms']}, atlas {st['atlas']['nodes']} nodes/{st['atlas']['edges']} edges, "
-                         f"legs {ar['legs']} {why}, hops reckon/routes/reverse/pilot {ar.get('hop_reckon')}/{ar.get('hop_routes')}/{ar.get('hop_reverse')}/{ar.get('hop_pilot')} "
-                         f"(reckon point/cut/over {ar.get('reckon_point')}/{ar.get('reckon_cut')}/{ar.get('reckon_over')}), odometry {st['odometry']}, "
+                         f"legs {ar['legs']} {why}, hops routes/reverse/pilot {ar.get('hop_routes')}/{ar.get('hop_reverse')}/{ar.get('hop_pilot')}, "
                          f"routes {st['routes']}, intents {ar['intents']}, events {st['events']}, "
                          f"learner upd {ln.get('updates', 0)} stick {ln.get('acc_stick', 0)} shuf {ln.get('acc_stick_shuffled_goal', 0)} "
                          f"idm {ln.get('acc_idm', 0)} | score {st['scoreboard']}")

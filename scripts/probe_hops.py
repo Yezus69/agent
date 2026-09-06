@@ -72,21 +72,9 @@ def main() -> int:
     for i, v in sorted(per_inst.items()):
         print(f"  instance {i}: cos {np.mean(v):.3f} over {len(v)} rows")
     names = {0: "unknown", 1: "forward edge", 2: "reverse edge", 3: "same place", 100: "MODE pilot", 101: "MODE route replay",
-             102: "MODE backwards program", 103: "MODE reckoned walk"}
+             102: "MODE backwards program"}
     for k, v in sorted(per_kind.items()):
         print(f"  land & moving, hop {str(names.get(k, k)):13s}: cos {np.mean(v):+.3f} over {len(v)} rows (share > 0.5: {(np.array(v) > 0.5).mean():.2f})")
-    # dead-reckoned walks that declared arrival at their point (mode 4): how far was the goal place really?
-    at_point = (kind // 10 == 4) & (goal >= 0)
-    if at_point.any():
-        d = []
-        for a in np.flatnonzero(at_point):
-            key = (int(goal[a]), int(level[a]))
-            if key in cent:
-                d.append(float(np.linalg.norm((cent[key] - pos[a])[[0, 2]])))
-        if d:
-            d = np.array(d)
-            print(f"reckoned point reached {len(d)} times: true distance to the goal place median {np.median(d):.0f} units, "
-                  f"share < 300: {(d < 300).mean():.2f}, < 600: {(d < 600).mean():.2f}")
     # the agent's own path integration against the sealed track: per instance and odometry frame, the cosine
     # between odometric and true displacements over 10 / 30 sampled-row windows after one similarity alignment
     if rows.shape[1] >= 14:

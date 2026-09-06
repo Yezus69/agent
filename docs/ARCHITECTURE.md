@@ -31,11 +31,11 @@ scale. Each part maps to a small, measurable module:
 | Fly | Module | What it does | Learns from |
 |---|---|---|---|
 | optic lobe (fixed) | **Eyes** `place.PlaceEmbedder` | frozen DINOv2-small grid features of every frame (4608-d), shared by everything downstream | nothing (frozen) |
-| central complex (heading ring, path integrator) | **Odometry** `odometry.py` | a heading from the far band's optic-flow shift and a position from the stick it holds (gated by the eye feature's change); frames start at cuts and are linked when a place is recognised; recognised tagged views reset the compass; hops with a recorded walk are steered by dead reckoning to the walk's end point | nothing (geometry) |
+| central complex (heading ring, path integrator) | **Odometry** `odometry.py` | a heading from the far band's optic-flow shift and a position from the stick it holds (gated by the eye feature's change); frames start at cuts. A sealed INSTRUMENT for now: validated for its heading, written beside the true position in the scoreboard rows, read by no agent module (the dead-reckoned hops built on it were removed, see 3.2) | nothing (geometry) |
 | central complex (map) | **Atlas** `atlas.py` | a topological map: nodes = bags of views, edges = transitions taken (walk/cut/death/drop) with counts, durations and success; a forward-filtered **belief** localises each instance; Dijkstra plans; frontier scores say where to go next | its own visits and leg results (no gradients) |
 | descending command + nerve cord | **Pilot** `pilot.py` | ONE goal-conditioned policy for the whole game: eye feature, motion, three breadcrumb goal views, previous action, a tiny CNN on two 45x80 thumbnails → GRU → a 4-decision **action chunk** for every pad head, a temporal-distance head and an inverse-dynamics head | hindsight goal-conditioned supervised learning (GCSL) on its own replay, weighted by reachability advantage (WGCSL) and by event valence |
 | mushroom body | **Replay valued store** + node valence | windows that ended in an event with positive valence are kept forever and sampled at a fixed share; the nodes that led there are credited; a valued window's actions can be replayed open-loop from its start node | events |
-| mushroom body (every hop) | **Route memory** `routes.py` | every walked hop stores the view it set off from, the presses, the view it arrived with, and the displacement walked in the departure camera frame with the headings at departure and arrival; a hop with a recorded walk (either direction) becomes a point in the current camera frame that the arbiter walks to by dead reckoning; the view-matched replay and the turn-and-rewind program remain as fallbacks; routes that keep failing are retired | its own walks (no gradients) |
+| mushroom body (every hop) | **Route memory** `routes.py` | every walked hop stores the view it set off from, the presses, and the view it arrived with; a leg replays the route whose start view matches the current view (same camera frame), steers a hop planned BACKWARDS by the opposed stick sum of the recorded walk when the arrival view matches, and hands the rest to the pilot; routes that keep failing are retired | its own walks (no gradients) |
 | retina/periphery of the game | **Events** `events.py` | from pixels only: scene CUTs, BLACK loading, HUD changes (low temporal variance while the world moves AND edges in the average picture), FREEZEs (dialog/cutscene); reset = a cut that lands on a known start place (death or level exit) | nothing (thresholds) |
 | neuromodulators | **Arbiter** `arbiter.py` | intents per instance: BABBLE (control discovery), FRONTIER (go somewhere new by skill, then babble), OBJECTIVE (go where something good happened), REPLAY_ROUTE, EXPERIMENT (a cortex proposal), REHEARSE; legs of at most 8 hops with budgets; stuck detector | counters |
 | higher centres | **Cortex** `cortex.py` | the local VLM (Gemma-4-26B on the second GPU, ≤ 1 call / 20 s): labels each event key once (name, kind, valence), ranks frontier thumbnails, proposes experiments (a button bias at a node), keeps a notebook; its picks are scored and its weight halves when it under-performs the mechanical frontier | nothing; it is consulted |
@@ -258,6 +258,17 @@ decision; (4) targets one hop away are shorter than a place's localisation regio
 (fixed: no reckoning under 3 map units). Legs still arrive 7-14% of the time; the view-matched replay remains the
 only mode with positive progress (+0.13 to +0.16).
 
+**Cleaned up (2026-09-06).** Everything that did not deliver was removed from the agent: the dead-reckoned hop program
+(arbiter modes 3/4, the reckon logs), the route geometry and its recall (`reckon`, `reckon_path`), the atlas's
+heading-tagged views with the compass and frame links, the replay's odometry columns, and the reckoning probes
+(`probe_reckon.py`, `probe_routes.py`, `probe_reckon_plans.py`). `arbiter.py`, `routes.py`, `atlas.py` and `replay.py`
+are back at their 2026-09-05 state. Kept, because they were validated or make the instruments honest: `odometry.py`
+(heading + displacement + frames; runs each step as a sealed instrument only, ~6 ms per fleet step), its probe
+`probe_odometry.py` with the clean reference, the recorder's 90x160 grey frames, `GameSpec.camera/hfov_deg`, the
+odometry columns in the sealed scoreboard rows (`probe_hops.py` judges it live), the mock's death fade and ground
+texture. The findings above stand; the next attempt should start from the two blockers the microscope named (node
+flips without displacement, slides on the banks), not from the hop program.
+
 What the per-walk and per-route probes established: a recorded route is the walk from where the agent left one place to
 where it entered the next (~150 units, 2-6 decisions) while the places' centres sit ~500 units apart and a place's
 localisation region is ~137 units in radius, so one hop's point lies inside the start uncertainty (offline: bearing
@@ -284,8 +295,6 @@ reads 0.58 of the truth on average - but nothing corrected the heading between a
 "C:/Program Files/Python310/python.exe" scripts/probe_steering.py runs/agent/rec1 --pilot runs/agent/<run>/pilot.pt --lag 1 --atlas runs/agent/rec1/atlas   # a live pilot, act-time goals
 "C:/Program Files/Python310/python.exe" scripts/probe_hops.py runs/agent/<run>          # sealed: progress toward goal nodes, water share, valued composition, odometry vs track
 "C:/Program Files/Python310/python.exe" scripts/probe_odometry.py runs/agent/rec2        # sealed: far-band yaw vs clean samples, bearing labels
-"C:/Program Files/Python310/python.exe" scripts/probe_reckon.py runs/agent/<run>         # sealed: every dead-reckoned walk vs its goal
-"C:/Program Files/Python310/python.exe" scripts/probe_routes.py runs/agent/<run>         # sealed: recorded route geometry vs the walk it recorded
 ```
 `--cortex` needs the llama-server line in `run.py` (LLAMA_SERVER_HINT) on the second GPU. `touch <run>/STOP`
 ends a life cleanly (checkpoint written). Every run leaves `life.jsonl` (status every 30 s),

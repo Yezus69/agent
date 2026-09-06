@@ -37,7 +37,6 @@ import numpy as np
 import torch
 
 from agent.babble import Babble
-from agent.odometry import Odometry
 
 
 class Intent(IntEnum):
@@ -93,13 +92,6 @@ class ArbiterConfig:
     escape_steps: int = 250          # (a slow, self-similar region plans legs inside itself: live, an instance that
                                      # fell into the moat stayed there for the rest of the run, 62% of leg rows)
     use_heading: bool = True         # legs hold the movement axis where the pilot's heading head points
-    reckon: bool = True              # hops with a recorded walk are steered by dead reckoning toward the walk's
-                                     # end point (the odometry's frame links relate the camera headings)
-    reckon_arrive: float = 0.6       # map units (full-stick decisions) within which the reckoned point counts as
-                                     # reached: the instance looks around for the place, then the pilot continues
-    reckon_overshoot: float = 1.6    # the reckoned walk gives up after this multiple of the recorded distance
-    reckon_stuck: int = 4            # decisions of no movement evidence on a reckoned walk before a jump is tried
-    reckon_stuck_abort: int = 14     # ... and before the walk is abandoned
 
 
 @dataclass
@@ -130,22 +122,16 @@ class _Inst:
     forced_left: int = 0
     turn_started: int = -1           # step the turn-around began (a backwards hop's first phase)
     after_turn: np.ndarray | None = None   # the recorded walk's sticks in reverse order, replayed once turned
-    hop_mode: int = 0                # 0 pilot, 1 route replay, 2 backwards program, 3 reckoned walk (sealed probe)
-    reckon: np.ndarray | None = None # the hop's target point in the instance's odometry frame (map coordinates)
-    reckon_frame: int = -1
-    reckon_dist0: float = 0.0        # the recorded distance (a budget: overshooting it ends the reckoning)
-    reckon_walked: float = 0.0
-    reckon_still: int = 0            # consecutive decisions the odometry saw no movement on this walk
+    hop_mode: int = 0                # 0 pilot, 1 route replay, 2 backwards program (for the sealed probe)
     escaping: bool = False
     failed_run: int = 0              # consecutive failed legs
 
 
 class Arbiter:
     def __init__(self, atlas, pilot_actor, space, N: int, device, rng: np.random.Generator, *, cfg: ArbiterConfig | None = None,
-                 log=print, routes=None, odo=None) -> None:
+                 log=print, routes=None) -> None:
         self.atlas = atlas
         self.route_store = routes              # RouteStore: how the agent walked each hop (None = pilot only)
-        self.odo = odo                         # Odometry: the instance's heading and position by path integration
         self._axis_vec = space.axis_vectors()
         self.actor = pilot_actor
         self.space = space
@@ -169,11 +155,9 @@ class Arbiter:
         self.frontier_visits: dict[int, int] = {}
         self.on_frontier_visit = None          # callable(node, new_nodes) set by the life loop (cortex pick scoring)
         self.on_leg_arrived = None             # callable(i, node): a leg arrived (the life loop pins the window)
-        self.reckon_log: list | None = []      # every dead-reckoned plan (the sealed probes read it; the agent never does)
         self._prims = self._primitives()       # (P,C,n) held-stick chunks, with and without the first button
         self.stats = {"babble": 0, "pilot": 0, "route": 0, "leg_nochange": 0, "leg_budget": 0, "leg_noplan": 0,
-                      "leg_death": 0, "leg_hops": 0, "hop_routes": 0, "hop_reverse": 0, "hop_pilot": 0, "far_legs": 0,
-                      "hop_reckon": 0, "reckon_point": 0, "reckon_cut": 0, "reckon_over": 0}
+                      "leg_death": 0, "leg_hops": 0, "hop_routes": 0, "hop_reverse": 0, "hop_pilot": 0, "far_legs": 0}
         for i in range(self.N):
             self.inst[i].prev_action = space.neutral()
 
@@ -252,7 +236,7 @@ class Arbiter:
         feat = st.feat_hist[-1] if st.feat_hist else None
         st.goal_feats = self.atlas.goal_views(wps, feat) if feat is not None else None
         st.chunk = None
-        self._plan_hop(i, node, wps[0] if wps else -1, feat, path)
+        self._plan_hop(i, node, wps[0] if wps else -1, feat)
 
     def _quantise(self, way: np.ndarray) -> int:
         """A mean axis vector -> the nearest full-magnitude axis value (-1 when too short)."""
@@ -265,13 +249,11 @@ class Arbiter:
         cos[mag < 0.9 * mag.max()] = -2.0
         return int(np.argmax(cos))
 
-    def _plan_hop(self, i: int, node: int, target: int, feat, path: list[int] | None = None) -> None:
-        """The next hop node -> target: replay the agent's own walk when the current view matches its start view
-        (the presses transfer exactly); else reckon toward the far end of the planned path by the composed walks;
-        else steer a backwards hop by the recorded walk's stick sum when the arrival view matches; else the pilot."""
+    def _plan_hop(self, i: int, node: int, target: int, feat) -> None:
+        """The next hop node -> target: replay the agent's own walk when it has one from a matching view; steer
+        a backwards hop by the recorded walk's stick sum when the arrival view matches; else the pilot."""
         st = self.inst[i]
         st.hop_route, st.hop_target, st.forced_left, st.forced_axis = -1, target, 0, -1
-        st.reckon, st.reckon_frame, st.reckon_walked, st.reckon_still = None, -1, 0.0, 0
         if st.route is not None and st.route_slot is None:
             st.route = None                              # a previous hop's replay ends here
         if self.route_store is None or feat is None or node < 0 or target < 0:
@@ -291,27 +273,6 @@ class Arbiter:
                 st.hop_route = rid
                 st.hop_mode = 1
                 self.stats["hop_routes"] += 1
-                return
-        if self.cfg.reckon and self.odo is not None:
-            frame, x, z, psi = self.odo.pose(i)
-            rk = self.route_store.reckon_path(path if path else [node, target], frame, psi, self.odo.links, feat, step=self.step)
-            if rk is not None:
-                rid, r_now, f_now, dist, hops = rk
-                dx, dz = Odometry.to_map(r_now, f_now, psi)
-                st.reckon = np.array([x + dx, z + dz])
-                st.reckon_frame, st.reckon_dist0, st.hop_route, st.hop_mode = frame, dist, rid, 3
-                self.stats["hop_reckon"] += 1
-                self.stats["reckon_hops"] = self.stats.get("reckon_hops", 0) + hops
-                if self.reckon_log is not None:
-                    rs = self.route_store
-                    sim = float(rs.start[rid].astype(np.float32) @ np.asarray(feat, dtype=np.float32))
-                    self.reckon_log.append({"step": self.step, "inst": i, "node": node, "target": target, "rid": int(rid),
-                                            "edge": [int(rs.edge[rid, 0]), int(rs.edge[rid, 1])], "born": int(rs.born[rid]),
-                                            "len": int(len(rs.actions[rid])), "hops": hops, "start_sim": round(sim, 3),
-                                            "r": round(r_now, 3), "f": round(f_now, 3), "dist": round(dist, 3),
-                                            "frame": frame, "x": round(x, 3), "z": round(z, 3), "psi": round(psi, 4),
-                                            "disp": [round(float(rs.disp[rid, 0]), 3), round(float(rs.disp[rid, 1]), 3)],
-                                            "psi_dep": round(float(rs.psi[rid, 0]), 4), "psi_arr": round(float(rs.psi[rid, 1]), 4)})
                 return
         rid, cos, way, k = self.route_store.best_reverse(node, target, feat)
         if rid >= 0 and cos >= self.cfg.route_min_cos and way is not None:
@@ -333,9 +294,8 @@ class Arbiter:
     def _hop_done(self, i: int, success: bool) -> None:
         st = self.inst[i]
         if st.hop_route >= 0 and self.route_store is not None:
-            self.route_store.report(st.hop_route, success, reckoned=st.hop_mode == 3)
+            self.route_store.report(st.hop_route, success)
         st.hop_route, st.forced_left, st.forced_axis, st.after_turn, st.hop_mode = -1, 0, -1, None, 0
-        st.reckon, st.reckon_frame = None, -1
         if st.route is not None and st.route_slot is None:
             st.route = None
 
@@ -659,47 +619,6 @@ class Arbiter:
                     st.chunk_i = 0
                 a = st.chunk[st.chunk_i].copy()
                 st.chunk_i += 1
-                if st.reckon is not None and self.odo is not None:
-                    frame, x, z, psi = self.odo.pose(i)
-                    if frame != st.reckon_frame:
-                        # a cut since the hop was planned: the point is in a frame that no longer exists
-                        st.reckon, st.hop_mode = None, 0
-                        self.stats["reckon_cut"] += 1
-                    else:
-                        v, dist = self.odo.stick_toward(i, float(st.reckon[0]), float(st.reckon[1]))
-                        st.reckon_walked += float(self.odo.speed[i])
-                        if dist <= cfg.reckon_arrive:
-                            # the walk says we are there; the place must still be recognised: look around.
-                            # Mode 4 marks this decision for the sealed probe (how far is the place really?)
-                            st.reckon, st.hop_mode = None, 4
-                            self.stats["reckon_point"] += 1
-                            if cfg.look_around > 0:
-                                self._look_around(i)
-                        elif st.reckon_walked > cfg.reckon_overshoot * st.reckon_dist0 + 2.0:
-                            st.reckon, st.hop_mode = None, 0
-                            self.stats["reckon_over"] += 1
-                        else:
-                            a[self.space.axis] = v
-                            # a walk holds the stick and nothing else: the imitated chunk's buttons (a crouch, a
-                            # punch, a camera tap) stop the avatar or spin the camera - live, reckoned walks were
-                            # crawling in place under Z and C presses. Stuck (no movement evidence for a few
-                            # decisions): one jump, then give the walk up.
-                            a[[k for k in range(self.space.n_heads) if k != self.space.axis]] = 0
-                            moved = bool(self.odo.last.moved[i]) if self.odo.last is not None else True
-                            st.reckon_still = 0 if moved else st.reckon_still + 1
-                            if st.reckon_still == cfg.reckon_stuck:
-                                jump = next((k for k, h in enumerate(self.space.heads) if h.kind != "axis" and h.size == 2), None)
-                                if jump is not None:
-                                    a[jump] = 1
-                                self.stats["reckon_jump"] = self.stats.get("reckon_jump", 0) + 1
-                            elif st.reckon_still >= cfg.reckon_stuck_abort:
-                                st.reckon, st.hop_mode = None, 0
-                                self.stats["reckon_stuck"] = self.stats.get("reckon_stuck", 0) + 1
-                            if st.reckon is not None and self.reckon_log is not None and len(self.reckon_log) < 200_000:
-                                self.reckon_log.append({"walk": 1, "step": self.step, "inst": i, "v": int(v), "dist": round(dist, 3),
-                                                        "x": round(x, 3), "z": round(z, 3), "psi": round(psi, 4),
-                                                        "tx": round(float(st.reckon[0]), 3), "tz": round(float(st.reckon[1]), 3),
-                                                        "buttons": [int(b) for b in a[1:]]})
                 if st.forced_left > 0 and st.forced_axis >= 0:
                     a[self.space.axis] = st.forced_axis      # a backwards hop, phase 1: turn toward the way back
                     st.forced_left -= 1
@@ -710,11 +629,8 @@ class Arbiter:
                     if (turned or st.forced_left <= 0) and st.after_turn is not None:
                         st.route, st.route_i, st.route_slot = st.after_turn, 0, None   # phase 2 from next decision
                         st.after_turn, st.forced_left = None, 0
-                # the sealed goal: the point the walk aims at (the leg's far end when reckoning), else the next waypoint
-                goal_nodes[i] = st.leg.target if (st.hop_mode == 3 and st.leg is not None) else st.goals[0]
+                goal_nodes[i] = st.goals[0]
                 self.hop_kinds[i] = st.hop_kind + 10 * st.hop_mode
-                if st.hop_mode == 4:
-                    st.hop_mode = 0
                 self.stats["pilot"] += 1
             elif a is None:
                 a = babble_acts[i]
