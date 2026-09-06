@@ -45,20 +45,29 @@ def test_reckon_forward_backward_and_across_frames():
     assert rk is not None
     _, r, f, dist, back = rk
     assert not back and abs(r - 3.0) < 1e-6 and abs(f - 4.0) < 1e-6 and abs(dist - 5.0) < 1e-6
+    # a view that does NOT match the route's views: the heading relation comes from the integrated heading
+    other = np.zeros(D, dtype=np.float32)
+    other[0] = 1.0
     # the camera has since turned left by 90 degrees: what was ahead is now to the right
-    rk = rs.reckon(1, 2, 0, psi + np.pi / 2, links, feat)
+    rk = rs.reckon(1, 2, 0, psi + np.pi / 2, links, other, step=20)
     _, r, f, dist, back = rk
     assert abs(r - 4.0) < 1e-6 and abs(f + 3.0) < 1e-6
+    # a matching view anchors the heading: the point is where it was, whatever the integrated heading says
+    rk = rs.reckon(1, 2, 0, psi + np.pi / 2, links, feat, step=20)
+    _, r, f, dist, back = rk
+    assert abs(r - 3.0) < 1e-6 and abs(f - 4.0) < 1e-6
     # backwards: from v to u the point is the negated walk
     rk = rs.reckon(2, 1, 0, psi, links, feat)
     _, r, f, dist, back = rk
     assert back and abs(r + 3.0) < 1e-6 and abs(f + 4.0) < 1e-6 and abs(dist - 5.0) < 1e-6
+    # an old route without a view anchor is not trusted
+    assert rs.reckon(1, 2, 0, psi, links, other, step=10_000) is None
     # another odometry frame (after a death): unknown until a place links the frames
-    assert rs.reckon(1, 2, 5, 0.0, links, feat) is None
+    assert rs.reckon(1, 2, 5, 0.0, links, other, step=20) is None
     # frame 5's heading 1.0 looked the way frame 0's heading 0.3 looked -> the walk's departure heading in
     # frame 5 terms is 1.0, so at heading 1.0 the point is straight where it was
     links.note_match(5, 1.0, 0, 0.3)
-    rk = rs.reckon(1, 2, 5, 1.0, links, feat)
+    rk = rs.reckon(1, 2, 5, 1.0, links, other, step=20)
     assert rk is not None
     _, r, f, dist, back = rk
     assert abs(r - 3.0) < 1e-6 and abs(f - 4.0) < 1e-6
