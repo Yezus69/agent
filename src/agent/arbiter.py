@@ -77,7 +77,11 @@ class ArbiterConfig:
     rerank: bool = True              # score candidate chunks with the forward model against the next goal view
     n_policy_samples: int = 16       # policy proposals per decision (plus the held-stick primitives)
     rerank_margin: float = 0.15      # the model overrides the policy's own proposal only by this much cosine
-    max_hops: int = 8                # a leg is at most this many hops; longer trips are chains of legs
+    max_hops: int = 4                # a leg is at most this many hops; longer trips are chains of legs (8 compounded
+                                     # a ~70% hop into ~2% legs)
+    route_min_cos: float = 0.90      # a stored route is replayed only when the current view matches its start view
+    far_after_fails: int = 3         # consecutive failed legs after which the instance targets far frontiers
+    escape_after_fails: int = 6      # ... and after which it babbles its way out (escape_steps)
     rehearse_every: int = 3000
     look_around: int = 14            # decisions of standing still and tapping the camera on arrival (0 = off)
     futile_legs: int = 2             # after this many hop-less legs in a row the instance babbles its way out
@@ -108,12 +112,19 @@ class _Inst:
     last_death_step: int = -1
     futile: int = 0                  # consecutive legs that ended without a single hop
     hop_kind: int = 0                # how the current hop is planned: 1 along a recorded edge, 2 backwards, 3 same place
+    hop_route: int = -1              # the route being replayed (or steering backwards) for the current hop
+    hop_target: int = -1
+    forced_axis: int = -1            # a heading held for a backwards hop (from a recorded walk's stick sum)
+    forced_left: int = 0
+    failed_run: int = 0              # consecutive failed legs
 
 
 class Arbiter:
     def __init__(self, atlas, pilot_actor, space, N: int, device, rng: np.random.Generator, *, cfg: ArbiterConfig | None = None,
-                 log=print) -> None:
+                 log=print, routes=None) -> None:
         self.atlas = atlas
+        self.route_store = routes              # RouteStore: how the agent walked each hop (None = pilot only)
+        self._axis_vec = space.axis_vectors()
         self.actor = pilot_actor
         self.space = space
         self.N = int(N)
@@ -137,7 +148,7 @@ class Arbiter:
         self.on_frontier_visit = None          # callable(node, new_nodes) set by the life loop (cortex pick scoring)
         self._prims = self._primitives()       # (P,C,n) held-stick chunks, with and without the first button
         self.stats = {"babble": 0, "pilot": 0, "route": 0, "leg_nochange": 0, "leg_budget": 0, "leg_noplan": 0,
-                      "leg_death": 0, "leg_hops": 0}
+                      "leg_death": 0, "leg_hops": 0, "hop_routes": 0, "hop_reverse": 0, "hop_pilot": 0, "far_legs": 0}
         for i in range(self.N):
             self.inst[i].prev_action = space.neutral()
 
@@ -198,7 +209,8 @@ class Arbiter:
             target = path[-1]
         cost = self.atlas.path_cost(path)
         fresh = st.leg is None
-        st.leg = Leg(target=target, path=path, budget=int(self.cfg.leg_budget_mult * cost + 60), start_step=self.step,
+        mult = self.cfg.leg_budget_mult * (2.0 if st.failed_run >= self.cfg.far_after_fails else 1.0)
+        st.leg = Leg(target=target, path=path, budget=int(mult * cost + 60), start_step=self.step,
                      last_change=self.step, expected=path[1], final=final)
         if fresh:
             self.h[:, i].zero_()                # the pilot trains from a zero state over short windows; a state
@@ -215,6 +227,54 @@ class Arbiter:
         feat = st.feat_hist[-1] if st.feat_hist else None
         st.goal_feats = self.atlas.goal_views(wps, feat) if feat is not None else None
         st.chunk = None
+        self._plan_hop(i, node, wps[0] if wps else -1, feat)
+
+    def _quantise(self, way: np.ndarray) -> int:
+        """A mean axis vector -> the nearest full-magnitude axis value (-1 when too short)."""
+        v = self._axis_vec
+        mag = np.linalg.norm(v, axis=1)
+        n = float(np.linalg.norm(way))
+        if n < 0.25 * mag.max():
+            return -1
+        cos = (v @ way) / (mag * n + 1e-6)
+        cos[mag < 0.9 * mag.max()] = -2.0
+        return int(np.argmax(cos))
+
+    def _plan_hop(self, i: int, node: int, target: int, feat) -> None:
+        """The next hop node -> target: replay the agent's own walk when it has one from a matching view; steer
+        a backwards hop by the recorded walk's stick sum when the arrival view matches; else the pilot."""
+        st = self.inst[i]
+        st.hop_route, st.hop_target, st.forced_left, st.forced_axis = -1, target, 0, -1
+        if st.route is not None and st.route_slot is None:
+            st.route = None                              # a previous hop's replay ends here
+        if self.route_store is None or feat is None or node < 0 or target < 0:
+            return
+        kind = st.hop_kind
+        if kind != 2:
+            rid, cos = self.route_store.best(node, target, feat)
+            if rid >= 0 and cos >= self.cfg.route_min_cos:
+                st.route = self.route_store.actions[rid]
+                st.route_i = 0
+                st.route_slot = None
+                st.hop_route = rid
+                self.stats["hop_routes"] += 1
+                return
+        rid, cos, way, k = self.route_store.best_reverse(node, target, feat)
+        if rid >= 0 and cos >= self.cfg.route_min_cos and way is not None:
+            a = self._quantise(way)
+            if a >= 0:
+                st.forced_axis, st.forced_left, st.hop_route = a, int(k), rid
+                self.stats["hop_reverse"] += 1
+                return
+        self.stats["hop_pilot"] += 1
+
+    def _hop_done(self, i: int, success: bool) -> None:
+        st = self.inst[i]
+        if st.hop_route >= 0 and self.route_store is not None:
+            self.route_store.report(st.hop_route, success)
+        st.hop_route, st.forced_left, st.forced_axis = -1, 0, -1
+        if st.route is not None and st.route_slot is None:
+            st.route = None
 
     def _end_leg(self, i: int, success: bool, node: int) -> None:
         st = self.inst[i]
@@ -224,11 +284,14 @@ class Arbiter:
         if success:
             self.legs_arrived += 1
             st.futile = 0
+            st.failed_run = 0
         else:
             self.legs_failed += 1
             if node >= 0 and leg.expected >= 0 and node != leg.expected:
                 self.atlas.leg_result(node, leg.expected, False)
             st.futile = st.futile + 1 if leg.hops_done == 0 else 0
+            st.failed_run += 1
+            self._hop_done(i, False)
         st.leg = None
         st.goals = [-1, -1, -1]
         st.goal_feats = None
@@ -237,9 +300,10 @@ class Arbiter:
     def _choose(self, i: int, node: int) -> None:
         """The instance is free: pick an intent and a target."""
         st = self.inst[i]
-        if st.futile >= self.cfg.futile_legs:
+        if st.futile >= self.cfg.futile_legs or st.failed_run >= self.cfg.escape_after_fails:
             # nothing planned from here works: leave the region by play, not by plan
             st.futile = 0
+            st.failed_run = 0
             st.intent = Intent.BABBLE
             st.babble_left = int(self.cfg.escape_steps)
             self.stats["escapes"] = self.stats.get("escapes", 0) + 1
@@ -261,6 +325,13 @@ class Arbiter:
                 st.babble_left = int(self.rng.integers(*self.cfg.explore_steps))
                 return
             target = cands[0]
+            if st.failed_run >= self.cfg.far_after_fails:
+                # legs from here keep failing (a slow, self-similar region plans legs inside itself): aim far
+                reach = self.atlas.reachable_from(node)
+                far = [c for c in cands if np.isfinite(reach.get(c, np.inf))]
+                if far:
+                    target = max(far, key=lambda c: reach[c])
+                    self.stats["far_legs"] += 1
             st.frontier_target = target
             if not self._start_leg(i, node, target):
                 self.atlas.note_fruitless(target)
@@ -392,6 +463,8 @@ class Arbiter:
             if leg is not None:
                 if changed[i]:
                     leg.last_change = self.step
+                    if node >= 0 and st.hop_route >= 0:
+                        self._hop_done(i, self.atlas.same_place(node, st.hop_target))
                     if node >= 0 and self.atlas.same_place(node, leg.target):
                         self.atlas.leg_result(leg.path[-2] if len(leg.path) >= 2 else node, leg.target, True)
                         final = leg.final
@@ -497,30 +570,35 @@ class Arbiter:
                 st.stuck_left -= 1
                 a = babble_acts[i]
                 self.stats["babble"] += 1
+            elif st.route is not None and st.route_i >= len(st.route) and st.route_slot is None:
+                st.route = None                     # a hop replay or a look-around ended: the plan continues
+                a = None
             elif st.route is not None:
                 if st.route_i < len(st.route):
                     a = np.asarray(st.route[st.route_i], dtype=np.int64)
                     st.route_i += 1
                     self.stats["route"] += 1
-                elif st.route_slot is None:
-                    st.route = None                 # a look-around ended; the intent's own plan continues
-                    a = babble_acts[i]
-                    self.stats["babble"] += 1
+                    if st.hop_route >= 0 and st.leg is not None:
+                        goal_nodes[i] = st.goals[0]
+                        self.hop_kinds[i] = st.hop_kind
                 else:
                     self._route_failed(st)          # ran out without an event: counts as a failure until note_event resets it
                     st.intent = Intent.BABBLE
                     st.babble_left = 30
                     a = babble_acts[i]
-            elif st.leg is not None and st.goal_feats is not None:
+            if a is None and st.leg is not None and st.goal_feats is not None:
                 if st.chunk is None or st.chunk_i >= cfg.commit:
                     st.chunk = chunk[i]
                     st.chunk_i = 0
-                a = st.chunk[st.chunk_i]
+                a = st.chunk[st.chunk_i].copy()
                 st.chunk_i += 1
+                if st.forced_left > 0 and st.forced_axis >= 0:
+                    a[self.space.axis] = st.forced_axis      # a backwards hop: the way back from the recorded walk
+                    st.forced_left -= 1
                 goal_nodes[i] = st.goals[0]
                 self.hop_kinds[i] = st.hop_kind
                 self.stats["pilot"] += 1
-            else:
+            elif a is None:
                 a = babble_acts[i]
                 if st.intent == Intent.EXPERIMENT and st.experiment is not None:
                     a = self._bias(a, st.experiment.get("button_bias", {}))

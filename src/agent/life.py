@@ -28,6 +28,7 @@ from agent.atlas import Atlas
 from agent.events import EventDetector
 from agent.pilot import GCSL, GCSLConfig, Pilot
 from agent.replay import FLAG_BLACK, FLAG_CUT, FLAG_EVENT, FLAG_FREEZE, FLAG_HUD, Replay
+from agent.routes import RouteStore
 
 THUMB_HW = (45, 80)
 
@@ -166,8 +167,14 @@ class Life:
         if ck.exists():
             self.learner.load(torch.load(ck, map_location=self.learner_device))
             log(f"life: resumed pilot from {ck} ({self.learner.updates} updates)")
+        self.routes = RouteStore(D, self.space.axis_vectors(), axis=self.space.axis)
+        if (self.out / "routes" / "routes.npz").exists():
+            self.routes.load(self.out / "routes")
         self.arbiter = Arbiter(self.atlas, self.learner.actor, self.space, self.N, device, self.rng,
-                               cfg=ArbiterConfig(**self.cfg.arbiter), log=log)
+                               cfg=ArbiterConfig(**self.cfg.arbiter), log=log, routes=self.routes)
+        self.loc_step = [-1] * self.N          # fleet step at which each instance was last localised ...
+        self.loc_node = [-1] * self.N          # ... and at which node (the start of the walk a route records)
+        self.loc_broken = [False] * self.N     # a cut/black/restart since then: the walk is not a route
         if cortex is not None:
             self.arbiter.on_frontier_visit = lambda node, new_nodes: cortex.report_pick(node, new_nodes)
         self.events = EventDetector(self.N)
@@ -274,6 +281,26 @@ class Life:
                     self.labels[key] = lab
                     self.log(f"life: event {key} relabelled by consequence: {self.key_deaths[key]} of {n} preceded a reset")
         self.recent_pins[i] = kept
+
+    def _record_routes(self, nodes: np.ndarray, feats: np.ndarray, flags: np.ndarray) -> None:
+        """A walk from one place to another just ended for some instances: store how it was walked (the presses
+        executed from the frame last seen at the start place up to this frame), with its start and end views."""
+        rp = self.replay
+        for i in range(self.N):
+            if flags[i] & (FLAG_CUT | FLAG_BLACK):
+                self.loc_broken[i] = True
+            node = int(nodes[i])
+            if node < 0:
+                continue
+            u, s0 = self.loc_node[i], self.loc_step[i]
+            if u >= 0 and node != u and not self.loc_broken[i] and not self.atlas.same_place(u, node):
+                k = self.step - s0                        # frames s0 .. step-1 have rows; their actions walked u -> node
+                if 2 <= k <= self.routes.max_len and self.step - s0 <= rp.blocks:
+                    steps = np.arange(s0, self.step)
+                    rows = (steps % rp.blocks) * rp.N + i
+                    if np.all(rp.step[rows] == steps) and not np.any(rp.flags[rows] & (FLAG_CUT | FLAG_BLACK)):
+                        self.routes.add(u, node, rp.feat[rows[0]], feats[i], rp.action[rows], self.step)
+            self.loc_node[i], self.loc_step[i], self.loc_broken[i] = node, self.step, False
 
     def _clip(self, name: str, frames: list) -> None:
         try:
@@ -405,6 +432,7 @@ class Life:
         el = time.time() - self.t0
         return {"step": self.step, "minutes": round(el / 60, 1), "dec_per_s": round(self.step * self.N / max(1e-6, el)),
                 "atlas": self.atlas.summary(), "replay": self.replay.summary(), "arbiter": self.arbiter.summary(),
+                "routes": self.routes.summary(),
                 "learner": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self.learner.last.items()},
                 "events": dict(self.stats), "event_keys": len(self.event_counts), "labels": len(self.labels),
                 "timers_ms": {k: round(v * 1000, 1) for k, v in self.timers.items()},
@@ -412,6 +440,7 @@ class Life:
 
     def checkpoint(self) -> None:
         self.atlas.save()
+        self.routes.save(self.out / "routes")
         torch.save(self.learner.state(), self.out / "pilot.pt")
         try:
             ev = self.events
@@ -575,6 +604,7 @@ class Life:
             t0 = self._tick("atlas", t0)
             rows = self.replay._block_rows(self.step - 1)
             self.replay.flags[rows] |= flags                       # the flags describe the transition into this frame
+            self._record_routes(nodes, feats, flags)
             for i in range(N):
                 if flags[i] & (FLAG_CUT | FLAG_HUD | FLAG_FREEZE) or self.cut_watch[i] > 0:
                     self._handle_events(i, int(flags[i]), details[i], int(nodes[i]), int(prev_nodes[i]), frames)
@@ -594,7 +624,8 @@ class Life:
                 ar = st["arbiter"]
                 why = {k[4:]: ar[k] for k in ("leg_nochange", "leg_budget", "leg_noplan", "leg_death", "leg_hops") if k in ar}
                 self.log(f"life: {st['minutes']} min, {st['dec_per_s']} dec/s {st['timers_ms']}, atlas {st['atlas']['nodes']} nodes/{st['atlas']['edges']} edges, "
-                         f"legs {ar['legs']} {why}, intents {ar['intents']}, events {st['events']}, "
+                         f"legs {ar['legs']} {why}, hops routes/reverse/pilot {ar.get('hop_routes')}/{ar.get('hop_reverse')}/{ar.get('hop_pilot')}, "
+                         f"routes {st['routes']}, intents {ar['intents']}, events {st['events']}, "
                          f"learner upd {ln.get('updates', 0)} stick {ln.get('acc_stick', 0)} shuf {ln.get('acc_stick_shuffled_goal', 0)} "
                          f"idm {ln.get('acc_idm', 0)} | score {st['scoreboard']}")
             if now - self._last_ckpt > cfg.checkpoint_every_s:
