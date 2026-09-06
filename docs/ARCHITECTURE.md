@@ -160,9 +160,35 @@ view, the presses and the arrival view. A leg replays the route whose start view
 opposed stick sum of the recorded walk when the current view matches that walk's arrival view (the frame of reference
 matches, and the way back is the way it came), and only otherwise asks the pilot. Legs are 4 hops (8 compounded a ~70%
 hop into ~2% legs); after 3 failed legs an instance aims at far frontiers with a double budget, after 6 it babbles its
-way out. On the mock: 17 of 73 legs arrived, 1,063 hop replays, 41% succeeding. Live numbers: see v5k below.
+way out ballistically (long straight holds: a straight walk leaves a region, a jitter does not). A forward replay
+starts with a 3-decision pre-roll of the route's first stick (the recorded walk was already moving that way). A
+backwards hop is a two-phase program: hold "back" until the picture stops rotating (the avatar turned and the follow
+camera swung behind it), then replay the recorded walk's sticks in REVERSE order - with the camera now facing the
+other way, camera-relative sticks read the same, so the way back is the walk rewound. Arrived legs pin their last
+window into the valued store ("arrive", mild valence): the pilot imitates its own successes, not only babble. The
+cortex's frontier ranking also names tiles where exploring is WASTED (open water, void, sky, walls) and the atlas
+discounts every node that looks like them, now and at minting.
 
-**What next compute buys, in order.** (1) The static heading head live, with the escape rule (two hop-less legs in a row
+| live run (20 min, 8 instances, sealed) | legs / arrived | land progress cosine: forward / reverse hops | by mode: replay / backwards / pilot | water, 2nd half | deaths |
+|---|---|---|---|---|---|
+| v5g (start of the day) | 498 / 12 (2.4%) | - | - | ~63% | 17 (25 min) |
+| v5j (static heading head) | 150 / 3 | +0.08 / -0.32 | - | 84% | 15 (11 min) |
+| v5k (route memory, 4-hop legs, cortex) | 330 / 29 (8.8%) | -0.00 / -0.20 | - | 86% | 7 |
+| **v5l (+ turn-then-rewind, pre-roll, ballistic escape)** | **330 / 38 (11.5%)** | **+0.08 / +0.00** | **+0.10 / +0.07 / -0.03** | 74% | 6 |
+| v5m (+ wasted regions, arrival pinning) | see `runs/agent/v5m` | | | | |
+
+The mock life test now arrives 17-19 of ~70 legs (was ~7 of 19) and, in one run, took the mock's star.
+
+**What next compute buys, in order (revised after v5l).** (1) The moat is the remaining sink of time (water 74% late):
+judge the cortex's wasted-region discount by the water share of v5m; if it does not fall below ~30%, the escape must
+be earlier and longer, and legs from a region whose legs never arrive must target exits the atlas already holds
+(edges from water nodes to land nodes). (2) Route replays succeed 16% per hop as counted (the target place exactly);
+closed-loop replay - abort when the current view stops matching the route's expected view at that offset - needs the
+routes to keep a coarse view every few steps. (3) The pilot: with arrivals pinned it now sees its own successes;
+the static heading head's bend score (+0.19 offline) should rise with them. (4) Then the lobby and the painting,
+which exploration has already reached twice today.
+
+**Earlier plan (kept for the record).** (1) The static heading head live, with the escape rule (two hop-less legs in a row
 end planning and babble the instance out of the region); judge by `probe_hops.py` progress cosine on land, then arrivals.
 (2) Reversed hops ARE the inversion. For a hop planned backwards no valid goal view exists (nobody arrived at the
 waypoint from this side), so: plan forward edges only when the heading head drives, and let same-place edges plus the
