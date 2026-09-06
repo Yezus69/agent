@@ -138,6 +138,8 @@ class RouteStore:
         return rid, float(sims[k]), way, int(len(acts))
 
     ANCHOR_COS = 0.95     # a view this alike means the camera looks the way it looked then (sealed: ~2 degrees)
+    MIN_TARGET = 3.0      # map units (running decisions): a place's localisation region is ~4 decisions across, so a
+                          # nearer target lies inside the start uncertainty
     RECENT = 300          # without a view anchor, a route's recorded heading is trusted only this fresh (decisions)
 
     def reckon(self, u: int, v: int, frame_now: int, psi_now: float, links, feat: np.ndarray | None = None,
@@ -218,8 +220,8 @@ class RouteStore:
         if hops == 0:
             return None
         d = float(np.hypot(r_sum, f_sum))
-        if d < 0.5:
-            return None
+        if d < self.MIN_TARGET:
+            return None                    # inside the start uncertainty: the walk would circle a point (live, v5u)
         return first, float(r_sum), float(f_sum), d, hops
 
     def report(self, rid: int, success: bool, reckoned: bool = False) -> None:

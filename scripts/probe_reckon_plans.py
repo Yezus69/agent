@@ -26,7 +26,7 @@ def main() -> int:
     ap.add_argument("run")
     args = ap.parse_args()
     run = Path(args.run)
-    plans = [json.loads(l) for l in (run / "reckon_log.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    plans = [r for r in (json.loads(l) for l in (run / "reckon_log.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()) if "walk" not in r]
     rows = np.load(run / "score_rows.npy")
     step, inst, node = rows[:, 0].astype(int), rows[:, 1].astype(int), rows[:, 2].astype(int)
     pos = rows[:, 4:7]

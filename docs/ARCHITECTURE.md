@@ -243,7 +243,20 @@ noise (31-41 bend pairs), so the pilot's label is unchanged for now.
 | v5n (odometry, no compass) | 141 / 12 (8.5%) | 2837 / 479 / 17 / 20 | **+0.07 / -0.03** | 61% | reckoned point reached 653 times, hop credited 185; the heading was random relative to the routes' recorded headings (drift + short turns, no correction within a frame) |
 | v5o (+ compass at cosine 0.90) | 131 / 9 (6.9%) | 2726 / 475 / 6 / 12 | +0.05 / -0.05 | 51% | 30,000 corrections; a 0.90 match pins the heading only to ~9 degrees with a heavy tail: the compass made the heading WORSE than the flow alone (offline emulation: 23 -> 52 degrees over 200 decisions) |
 | v5p (+ composed leg-long targets, corrected speed model) | 131 / 18 (13.7%) | 2391 / 422 / 381 / 42 | -0.04 / -0.04 | 63% | per walk (`probe_reckon.py`): straight (0.91) but random in direction; when a walk declared arrival the goal was a median 596 units away |
-| v5q (+ view-anchored reckoning, compass at 0.95) | see the memory note / next docs edit | | | | |
+| v5q (+ view-anchored reckoning, compass at 0.95) | 135 / 11 (8.1%) | 1679 / 1076 / 396 / 181 | +0.03 / -0.03; replay +0.16 | 12% | the view-matched replay is the best mode of all |
+| v5r-v5u (plan and walk logs; walks hold the stick only) | 82 / 8 (v5u, 6 min) | 1044 / 508 / 205 / 108 | +0.05 / -0.12 | - | see the microscope findings below |
+
+**What the sealed microscope on single walks found (`reckon_log.jsonl`, `probe_reckon_plans.py`, scratch `diag_walks.py`).**
+The chain is self-consistent up to the pad: the agent's own odometric walk goes toward the planned point (cosine 0.88 in
+its frame), recorded routes describe the true walk in the departure camera frame (0.90), the stick handedness and the
+flow's yaw sign agree through the sealed data. What defeats it on the castle grounds: (1) many "routes" record a
+node flip with zero true displacement (the camera turned, the place did not change - the atlas's nodes-are-headings
+problem, now made visible by the odometry); (2) with the imitated chunk's buttons, walks crawled under Z, punched with
+B and spun the camera with C (fixed: a walk holds the stick only); (3) on the moat's banks Mario slides at ~95 units
+per decision, three times running speed, with no stick control, while the odometry counts a running step per held
+decision; (4) targets one hop away are shorter than a place's localisation region, so the walk circles a point
+(fixed: no reckoning under 3 map units). Legs still arrive 7-14% of the time; the view-matched replay remains the
+only mode with positive progress (+0.13 to +0.16).
 
 What the per-walk and per-route probes established: a recorded route is the walk from where the agent left one place to
 where it entered the next (~150 units, 2-6 decisions) while the places' centres sit ~500 units apart and a place's
