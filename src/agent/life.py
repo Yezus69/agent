@@ -157,6 +157,7 @@ class Life:
         self.odo = Odometry(self.N, tuple(fleet.policy_hw), self.space.axis_vectors(), axis=self.space.axis,
                             camera=getattr(spec, "camera", "third_person"), hfov_deg=getattr(spec, "hfov_deg", None))
         self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas", links=self.odo.links)
+        self.atlas.compass = self.odo
         self.atlas.NEW_MARGIN = float(self.cfg.atlas_new_margin)
         self.atlas.NEW = float(self.cfg.atlas_new_prior)
         self.atlas.TEMP = float(self.cfg.atlas_temp)
@@ -324,7 +325,7 @@ class Life:
                         geo = None
                         dep = self.loc_pose[i]
                         frame, x, z, psi = self.odo.pose(i)
-                        if dep is not None and dep[0] == frame:
+                        if dep is not None and dep[0] == frame and self.odo.corrected[i] < 0.35:
                             dr, df = Odometry.to_camera(x - dep[1], z - dep[2], dep[3])
                             acts = rp.action[rows]
                             has_cam = bool((acts[:, self.cam_head] > 0).any()) if self.cam_head is not None else False
@@ -332,6 +333,7 @@ class Life:
                         self.routes.add(u, node, rp.feat[rows[0]], feats[i], rp.action[rows], self.step, geo)
             self.loc_node[i], self.loc_step[i], self.loc_broken[i] = node, self.step, False
             self.loc_pose[i] = self.odo.pose(i)
+            self.odo.corrected[i] = 0.0
 
     def _clip(self, name: str, frames: list) -> None:
         try:

@@ -158,8 +158,9 @@ class Odometry:
         self.top_shift = -1.0                                  # top-down camera: running full-stick shift (px)
         self._shift_samples: list[float] = []
         self.links = FrameLinks()
+        self.corrected = np.zeros(self.N, dtype=np.float64)   # |heading corrections| accumulated (reset by the caller)
         self._next_frame = 1
-        self.stats = {"measured": 0, "unmeasured": 0, "snaps": 0, "cuts": 0}
+        self.stats = {"measured": 0, "unmeasured": 0, "snaps": 0, "cuts": 0, "compass": 0}
         self.last = OdoReading(np.zeros(self.N), np.zeros(self.N), np.zeros(self.N), np.zeros(self.N, dtype=bool),
                                np.zeros(self.N, dtype=bool))
 
@@ -173,6 +174,14 @@ class Odometry:
         self.prev[i] = None
         self.stats["cuts"] += 1
         return int(self.frame[i])
+
+    def correct_heading(self, i: int, psi_ref: float, gain: float) -> float:
+        """A landmark reset of the compass: the camera is known to look the way it looked when a stored view was
+        tagged with heading ``psi_ref`` (same frame); pull the integrated heading toward it. Returns the change."""
+        d = float(wrap(float(psi_ref) - self.psi[i])) * float(np.clip(gain, 0.0, 1.0))
+        self.psi[i] = float(wrap(self.psi[i] + d))
+        self.corrected[i] += abs(d)
+        return d
 
     def pose(self, i: int) -> tuple[int, float, float, float]:
         return int(self.frame[i]), float(self.x[i]), float(self.z[i]), float(self.psi[i])

@@ -106,6 +106,7 @@ class Atlas:
         self.D = int(feat_dim)
         self.device = device
         self.links = links
+        self.compass = None          # the Odometry (set by the life loop): recognised views correct its heading
         self.threshold = float(threshold)
         self.dwell = int(dwell)
         self.max_nodes = int(max_nodes)
@@ -234,18 +235,34 @@ class Atlas:
             self.view_frame[j, slot] = -1
         return True
 
-    def link_frames(self, j: int, emb: np.ndarray, pose, min_cos: float = 0.90) -> bool:
-        """Localised at node j with camera heading pose = (frame, psi): if the best-matching stored view of j was
-        seen in another odometry frame, the two frames looked the same way at those headings - link them."""
+    COMPASS_COS = 0.90    # a stored view this alike says the camera looks the way it looked when the view was tagged
+    COMPASS_GAIN = 0.25   # share of the disagreement corrected per decision (a landmark resets the compass gradually)
+
+    def link_frames(self, j: int, emb: np.ndarray, pose, inst: int = -1) -> bool:
+        """Localised at node j with camera heading pose = (frame, psi): the best-matching stored view of j carries
+        the heading it was tagged with. Same odometry frame: that heading is what the compass should read now -
+        pull the odometry's heading toward it (drift and the flow's short reading of turns otherwise leave the
+        heading random within a minute of babble). Another frame: link the frames, and once linked, correct too."""
         if self.links is None or pose is None or j < 0 or j >= self.n:
             return False
         vs = self.views[j, :self.n_views[j]]
         sims = vs @ self._unit(emb)
         s = int(np.argmax(sims))
-        if float(sims[s]) < min_cos or self.view_frame[j, s] < 0 or int(self.view_frame[j, s]) == int(pose[0]):
+        cos = float(sims[s])
+        if cos < self.COMPASS_COS or self.view_frame[j, s] < 0:
             return False
-        w = float(np.clip((float(sims[s]) - min_cos) / 0.08, 0.2, 1.0))
-        self.links.note_match(int(pose[0]), float(pose[1]), int(self.view_frame[j, s]), float(self.view_yaw[j, s]), w)
+        w = float(np.clip((cos - self.COMPASS_COS) / 0.06, 0.2, 1.0))
+        f_tag, psi_tag = int(self.view_frame[j, s]), float(self.view_yaw[j, s])
+        f_now, psi_now = int(pose[0]), float(pose[1])
+        if f_tag != f_now:
+            self.links.note_match(f_now, psi_now, f_tag, psi_tag, w)
+            turn = self.links.between(f_tag, f_now)
+            if turn is None:
+                return True
+            psi_tag = psi_tag + turn
+        if self.compass is not None and inst >= 0:
+            self.compass.correct_heading(inst, psi_tag, self.COMPASS_GAIN * w)
+            self.compass.stats["compass"] += 1
         return True
 
     def _thumb(self, frame) -> np.ndarray | None:
@@ -385,13 +402,13 @@ class Atlas:
         minted = np.zeros(B, dtype=bool)
         for i, tr in enumerate(trackers):
             nodes[i], changed[i], minted[i] = self._observe_one(tr, embs[i], sims[i], frames[i], bool(cuts[i]),
-                                                                bool(stationary[i]), poses[i])
+                                                                bool(stationary[i]), poses[i], i)
         return nodes, changed, minted
 
     STATIONARY_HOLD = 12   # decisions after leaving a node during which standing still means "still there"
 
     def _observe_one(self, tr: "Atlas.Tracker", emb: np.ndarray, sims: np.ndarray, frame, cut: bool,
-                     stationary: bool = False, pose=None) -> tuple[int, bool, bool]:
+                     stationary: bool = False, pose=None, inst: int = -1) -> tuple[int, bool, bool]:
         """``stationary``: the avatar did not move over the last decisions (neutral movement axis), so a changed
         picture is the same place from another angle: it joins the node's bag of views instead of minting a
         duplicate, and a belief that flips to another known node while standing still makes the two nodes one
@@ -463,7 +480,7 @@ class Atlas:
                 elif float(sims[node]) < self.threshold:
                     self.add_view(node, emb, self.STATIONARY_MIN_CENT if stationary else None, pose)
                 if pose is not None:
-                    self.link_frames(node, emb, pose)
+                    self.link_frames(node, emb, pose, inst)
             if changed and self.thumbs[node] is None and frame is not None:
                 self.thumbs[node] = self._thumb(frame)
         else:
