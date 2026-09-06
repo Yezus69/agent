@@ -34,6 +34,7 @@ scale. Each part maps to a small, measurable module:
 | central complex | **Atlas** `atlas.py` | a topological map: nodes = bags of views, edges = transitions taken (walk/cut/death/drop) with counts, durations and success; a forward-filtered **belief** localises each instance; Dijkstra plans; frontier scores say where to go next | its own visits and leg results (no gradients) |
 | descending command + nerve cord | **Pilot** `pilot.py` | ONE goal-conditioned policy for the whole game: eye feature, motion, three breadcrumb goal views, previous action, a tiny CNN on two 45x80 thumbnails → GRU → a 4-decision **action chunk** for every pad head, a temporal-distance head and an inverse-dynamics head | hindsight goal-conditioned supervised learning (GCSL) on its own replay, weighted by reachability advantage (WGCSL) and by event valence |
 | mushroom body | **Replay valued store** + node valence | windows that ended in an event with positive valence are kept forever and sampled at a fixed share; the nodes that led there are credited; a valued window's actions can be replayed open-loop from its start node | events |
+| mushroom body (every hop) | **Route memory** `routes.py` | every walked hop stores the view it set off from, the presses, and the view it arrived with; a leg replays the route whose start view matches the current view (same camera frame), steers a hop planned BACKWARDS by the opposed stick sum of the recorded walk when the arrival view matches, and hands the rest to the pilot; routes that keep failing are retired | its own walks (no gradients) |
 | retina/periphery of the game | **Events** `events.py` | from pixels only: scene CUTs, BLACK loading, HUD changes (low temporal variance while the world moves AND edges in the average picture), FREEZEs (dialog/cutscene); reset = a cut that lands on a known start place (death or level exit) | nothing (thresholds) |
 | neuromodulators | **Arbiter** `arbiter.py` | intents per instance: BABBLE (control discovery), FRONTIER (go somewhere new by skill, then babble), OBJECTIVE (go where something good happened), REPLAY_ROUTE, EXPERIMENT (a cortex proposal), REHEARSE; legs of at most 8 hops with budgets; stuck detector | counters |
 | higher centres | **Cortex** `cortex.py` | the local VLM (Gemma-4-26B on the second GPU, ≤ 1 call / 20 s): labels each event key once (name, kind, valence), ranks frontier thumbnails, proposes experiments (a button bias at a node), keeps a notebook; its picks are scored and its weight halves when it under-performs the mechanical frontier | nothing; it is consulted |
@@ -151,6 +152,15 @@ reverse edge, same place) into the sealed rows; `probe_hops.py` splits the land 
 majority), same-place hops +0.33 (52 rows).** A reversed hop hands the pilot a view that faces it; the hindsight-trained
 head answers "turn back" and Mario walks away. v5j also saw the first painting entered in TV mode: an instance crossed the
 lobby into Bob-omb Battlefield (200 sealed visits) and the courtyard, by exploration, at 150 legs / 3 arrived.
+
+**Route memory (the evening's last change, run v5k).** The agent already held what it needed to navigate: every edge in
+its atlas was walked by itself, from a known view, with known presses. `routes.py` keeps, per walked hop, the start
+view, the presses and the arrival view. A leg replays the route whose start view matches the current view (cosine >=
+0.90: the camera looks the same way, so the camera-relative presses transfer), steers a backwards-planned hop by the
+opposed stick sum of the recorded walk when the current view matches that walk's arrival view (the frame of reference
+matches, and the way back is the way it came), and only otherwise asks the pilot. Legs are 4 hops (8 compounded a ~70%
+hop into ~2% legs); after 3 failed legs an instance aims at far frontiers with a double budget, after 6 it babbles its
+way out. On the mock: 17 of 73 legs arrived, 1,063 hop replays, 41% succeeding. Live numbers: see v5k below.
 
 **What next compute buys, in order.** (1) The static heading head live, with the escape rule (two hop-less legs in a row
 end planning and babble the instance out of the region); judge by `probe_hops.py` progress cosine on land, then arrivals.

@@ -63,14 +63,16 @@ def main() -> int:
             prog_all.append(float((dist0 - np.linalg.norm((c - ps[b])[[0, 2]])) / (st[b] - st[a])))
             per_inst.setdefault(int(i), []).append(cos_all[-1])
             if (lv[a] != 16 or ps[a][1] >= -100) and n > 60:          # on land and moving
-                per_kind.setdefault(int(kd[a]), []).append(cos_all[-1])
+                per_kind.setdefault(int(kd[a]) % 10, []).append(cos_all[-1])
+                per_kind.setdefault(100 + int(kd[a]) // 10, []).append(cos_all[-1])   # by mode
     cos_all, prog_all = np.array(cos_all), np.array(prog_all)
     print(f"leg rows scored {len(cos_all)} (+{len(near)} already within 150 units); horizon {H} decisions")
     print(f"progress cosine {cos_all.mean():.3f} (share > 0.5: {(cos_all > 0.5).mean():.2f}, share < -0.5: {(cos_all < -0.5).mean():.2f})")
     print(f"units toward the goal per decision {prog_all.mean():.1f} (median {np.median(prog_all):.1f})")
     for i, v in sorted(per_inst.items()):
         print(f"  instance {i}: cos {np.mean(v):.3f} over {len(v)} rows")
-    names = {0: "unknown", 1: "forward edge", 2: "reverse edge", 3: "same place"}
+    names = {0: "unknown", 1: "forward edge", 2: "reverse edge", 3: "same place", 100: "MODE pilot", 101: "MODE route replay",
+             102: "MODE backwards program"}
     for k, v in sorted(per_kind.items()):
         print(f"  land & moving, hop {names.get(k, k):13s}: cos {np.mean(v):+.3f} over {len(v)} rows (share > 0.5: {(np.array(v) > 0.5).mean():.2f})")
     # water share (the first scene's moat lies below y = -100), per instance, early vs late

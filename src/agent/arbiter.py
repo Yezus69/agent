@@ -80,6 +80,10 @@ class ArbiterConfig:
     max_hops: int = 4                # a leg is at most this many hops; longer trips are chains of legs (8 compounded
                                      # a ~70% hop into ~2% legs)
     route_min_cos: float = 0.90      # a stored route is replayed only when the current view matches its start view
+    route_preroll: int = 3           # decisions the route's first stick is held before the presses (the recorded walk
+                                     # began already moving that way; the replay begins from whatever the avatar did)
+    turn_max: int = 12               # a backwards hop holds "back" at most this long before replaying the walk reversed
+    turn_still_cos: float = 0.985    # ... or until the picture has stopped rotating for two decisions
     far_after_fails: int = 3         # consecutive failed legs after which the instance targets far frontiers
     escape_after_fails: int = 6      # ... and after which it babbles its way out (escape_steps)
     rehearse_every: int = 3000
@@ -116,6 +120,10 @@ class _Inst:
     hop_target: int = -1
     forced_axis: int = -1            # a heading held for a backwards hop (from a recorded walk's stick sum)
     forced_left: int = 0
+    turn_started: int = -1           # step the turn-around began (a backwards hop's first phase)
+    after_turn: np.ndarray | None = None   # the recorded walk's sticks in reverse order, replayed once turned
+    hop_mode: int = 0                # 0 pilot, 1 route replay, 2 backwards program (for the sealed probe)
+    escaping: bool = False
     failed_run: int = 0              # consecutive failed legs
 
 
@@ -250,20 +258,34 @@ class Arbiter:
         if self.route_store is None or feat is None or node < 0 or target < 0:
             return
         kind = st.hop_kind
+        st.hop_mode, st.after_turn, st.turn_started = 0, None, -1
+        ax = self.space.axis
         if kind != 2:
             rid, cos = self.route_store.best(node, target, feat)
             if rid >= 0 and cos >= self.cfg.route_min_cos:
-                st.route = self.route_store.actions[rid]
+                acts = self.route_store.actions[rid]
+                pre = np.zeros((self.cfg.route_preroll, acts.shape[1]), dtype=acts.dtype)
+                pre[:, ax] = acts[0, ax]
+                st.route = np.concatenate([pre, acts], axis=0)
                 st.route_i = 0
                 st.route_slot = None
                 st.hop_route = rid
+                st.hop_mode = 1
                 self.stats["hop_routes"] += 1
                 return
         rid, cos, way, k = self.route_store.best_reverse(node, target, feat)
         if rid >= 0 and cos >= self.cfg.route_min_cos and way is not None:
             a = self._quantise(way)
             if a >= 0:
-                st.forced_axis, st.forced_left, st.hop_route = a, int(k), rid
+                # phase 1: hold "back" until the picture stops rotating (the avatar turned, the follow camera
+                # swung behind it); phase 2: the recorded walk's sticks in REVERSE order - with the camera now
+                # facing the other way, camera-relative sticks read the same, so the way back is the walk
+                # rewound (buttons released)
+                acts = self.route_store.actions[rid]
+                back = np.zeros_like(acts[::-1])
+                back[:, ax] = acts[::-1][:, ax]
+                st.forced_axis, st.forced_left, st.hop_route = a, int(self.cfg.turn_max), rid
+                st.turn_started, st.after_turn, st.hop_mode = self.step, back, 2
                 self.stats["hop_reverse"] += 1
                 return
         self.stats["hop_pilot"] += 1
@@ -272,7 +294,7 @@ class Arbiter:
         st = self.inst[i]
         if st.hop_route >= 0 and self.route_store is not None:
             self.route_store.report(st.hop_route, success)
-        st.hop_route, st.forced_left, st.forced_axis = -1, 0, -1
+        st.hop_route, st.forced_left, st.forced_axis, st.after_turn, st.hop_mode = -1, 0, -1, None, 0
         if st.route is not None and st.route_slot is None:
             st.route = None
 
@@ -306,6 +328,8 @@ class Arbiter:
             st.failed_run = 0
             st.intent = Intent.BABBLE
             st.babble_left = int(self.cfg.escape_steps)
+            st.escaping = True
+            self.babble.ballistic[i] = True         # commit to directions: a straight walk leaves a region, a jitter does not
             self.stats["escapes"] = self.stats.get("escapes", 0) + 1
             return
         intent = self._quota_intent(i)
@@ -580,7 +604,7 @@ class Arbiter:
                     self.stats["route"] += 1
                     if st.hop_route >= 0 and st.leg is not None:
                         goal_nodes[i] = st.goals[0]
-                        self.hop_kinds[i] = st.hop_kind
+                        self.hop_kinds[i] = st.hop_kind + 10 * st.hop_mode
                 else:
                     self._route_failed(st)          # ran out without an event: counts as a failure until note_event resets it
                     st.intent = Intent.BABBLE
@@ -593,10 +617,17 @@ class Arbiter:
                 a = st.chunk[st.chunk_i].copy()
                 st.chunk_i += 1
                 if st.forced_left > 0 and st.forced_axis >= 0:
-                    a[self.space.axis] = st.forced_axis      # a backwards hop: the way back from the recorded walk
+                    a[self.space.axis] = st.forced_axis      # a backwards hop, phase 1: turn toward the way back
                     st.forced_left -= 1
+                    fh = st.feat_hist
+                    turned = (self.step - st.turn_started >= 3 and len(fh) >= 3
+                              and float(np.dot(fh[-1], fh[-2])) > cfg.turn_still_cos
+                              and float(np.dot(fh[-2], fh[-3])) > cfg.turn_still_cos)
+                    if (turned or st.forced_left <= 0) and st.after_turn is not None:
+                        st.route, st.route_i, st.route_slot = st.after_turn, 0, None   # phase 2 from next decision
+                        st.after_turn, st.forced_left = None, 0
                 goal_nodes[i] = st.goals[0]
-                self.hop_kinds[i] = st.hop_kind
+                self.hop_kinds[i] = st.hop_kind + 10 * st.hop_mode
                 self.stats["pilot"] += 1
             elif a is None:
                 a = babble_acts[i]
@@ -605,6 +636,9 @@ class Arbiter:
                 st.babble_left -= 1
                 self.stats["babble"] += 1
                 if st.babble_left <= 0:
+                    if st.escaping:
+                        st.escaping = False
+                        self.babble.ballistic[i] = False
                     if st.intent == Intent.FRONTIER and st.frontier_target >= 0:
                         if st.minted_during == 0:
                             self.atlas.note_fruitless(st.frontier_target)

@@ -34,6 +34,7 @@ class Babble:
         self.tap_p = tap_p
         self.hold_button_p = hold_button_p
         self.hold_button_mean = hold_button_mean
+        self.ballistic = np.zeros(n, dtype=bool)    # per instance: long straight holds only (leaving a region)
 
     def reset(self, i: int) -> None:
         self.hold[i] = 0
@@ -62,9 +63,13 @@ class Babble:
                 if self.hold[i, h] <= 0:
                     # mostly move; sometimes commit to a direction long enough
                     # to push through a door or along a ledge
-                    self.value[i, h] = 0 if self.rng.random() < 0.08 else int(self.rng.integers(1, head.size))
-                    mean = self.long_hold_mean if self.rng.random() < self.long_p else self.hold_mean
-                    self.hold[i, h] = int(self.rng.geometric(1.0 / mean))
+                    if self.ballistic[i]:
+                        self.value[i, h] = int(self.rng.integers(1, head.size))
+                        self.hold[i, h] = int(self.rng.geometric(1.0 / (2.0 * self.long_hold_mean)))
+                    else:
+                        self.value[i, h] = 0 if self.rng.random() < 0.08 else int(self.rng.integers(1, head.size))
+                        mean = self.long_hold_mean if self.rng.random() < self.long_p else self.hold_mean
+                        self.hold[i, h] = int(self.rng.geometric(1.0 / mean))
                 self.hold[i, h] -= 1
                 acts[i, h] = self.value[i, h]
         return acts
