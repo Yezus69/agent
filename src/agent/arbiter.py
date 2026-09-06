@@ -695,7 +695,7 @@ class Arbiter:
                             elif st.reckon_still >= cfg.reckon_stuck_abort:
                                 st.reckon, st.hop_mode = None, 0
                                 self.stats["reckon_stuck"] = self.stats.get("reckon_stuck", 0) + 1
-                            if self.reckon_log is not None and len(self.reckon_log) < 200_000:
+                            if st.reckon is not None and self.reckon_log is not None and len(self.reckon_log) < 200_000:
                                 self.reckon_log.append({"walk": 1, "step": self.step, "inst": i, "v": int(v), "dist": round(dist, 3),
                                                         "x": round(x, 3), "z": round(z, 3), "psi": round(psi, 4),
                                                         "tx": round(float(st.reckon[0]), 3), "tz": round(float(st.reckon[1]), 3),
