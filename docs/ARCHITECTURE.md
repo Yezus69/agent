@@ -241,7 +241,17 @@ noise (31-41 bend pairs), so the pilot's label is unchanged for now.
 |---|---|---|---|---|---|
 | v5m (20 min, before) | 341 / 34 (10%) | - / 3636 / 1689 / 4499 | replay +0.07, rewind +0.10, pilot -0.05 | 76% | |
 | v5n (odometry, no compass) | 141 / 12 (8.5%) | 2837 / 479 / 17 / 20 | **+0.07 / -0.03** | 61% | reckoned point reached 653 times, hop credited 185; the heading was random relative to the routes' recorded headings (drift + short turns, no correction within a frame) |
-| v5o (+ visual compass) | see below | | | | |
+| v5o (+ compass at cosine 0.90) | 131 / 9 (6.9%) | 2726 / 475 / 6 / 12 | +0.05 / -0.05 | 51% | 30,000 corrections; a 0.90 match pins the heading only to ~9 degrees with a heavy tail: the compass made the heading WORSE than the flow alone (offline emulation: 23 -> 52 degrees over 200 decisions) |
+| v5p (+ composed leg-long targets, corrected speed model) | 131 / 18 (13.7%) | 2391 / 422 / 381 / 42 | -0.04 / -0.04 | 63% | per walk (`probe_reckon.py`): straight (0.91) but random in direction; when a walk declared arrival the goal was a median 596 units away |
+| v5q (+ view-anchored reckoning, compass at 0.95) | see the memory note / next docs edit | | | | |
+
+What the per-walk and per-route probes established: a recorded route is the walk from where the agent left one place to
+where it entered the next (~150 units, 2-6 decisions) while the places' centres sit ~500 units apart and a place's
+localisation region is ~137 units in radius, so one hop's point lies inside the start uncertainty (offline: bearing
+agreement 0.02 even 20-60 decisions after recording); the recorded shapes are roughly right (`probe_routes.py`:
+magnitude 35% short, turn angle within ~20 degrees for two thirds); and a view match at cosine >= 0.95 pins the camera
+heading to ~2 degrees (0.90-0.93: 9 degrees, heavy tail), which is why the heading relation between a route's recording
+and its use must come from the route's own start (or arrival) view, not from an integrated heading corrected at 0.90.
 
 The live check that found the fault (`probe_hops.py` now reads the odometry beside the sealed track): per step the
 odometric direction changes match the true ones (median error 12 degrees; turns > 20 degrees read 29 vs 33), speed
@@ -259,7 +269,10 @@ reads 0.58 of the truth on average - but nothing corrected the heading between a
 "C:/Program Files/Python310/python.exe" scripts/record_stream.py --out runs/agent/rec1 --envs 8 --minutes 12   # babble through the agent's pipeline + sealed positions
 "C:/Program Files/Python310/python.exe" scripts/probe_steering.py runs/agent/rec1 --variants heading_static --updates 3000   # the offline steering benchmark
 "C:/Program Files/Python310/python.exe" scripts/probe_steering.py runs/agent/rec1 --pilot runs/agent/<run>/pilot.pt --lag 1 --atlas runs/agent/rec1/atlas   # a live pilot, act-time goals
-"C:/Program Files/Python310/python.exe" scripts/probe_hops.py runs/agent/<run>          # sealed: progress toward goal nodes, water share, valued composition
+"C:/Program Files/Python310/python.exe" scripts/probe_hops.py runs/agent/<run>          # sealed: progress toward goal nodes, water share, valued composition, odometry vs track
+"C:/Program Files/Python310/python.exe" scripts/probe_odometry.py runs/agent/rec2        # sealed: far-band yaw vs clean samples, bearing labels
+"C:/Program Files/Python310/python.exe" scripts/probe_reckon.py runs/agent/<run>         # sealed: every dead-reckoned walk vs its goal
+"C:/Program Files/Python310/python.exe" scripts/probe_routes.py runs/agent/<run>         # sealed: recorded route geometry vs the walk it recorded
 ```
 `--cortex` needs the llama-server line in `run.py` (LLAMA_SERVER_HINT) on the second GPU. `touch <run>/STOP`
 ends a life cleanly (checkpoint written). Every run leaves `life.jsonl` (status every 30 s),
