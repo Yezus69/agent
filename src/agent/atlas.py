@@ -235,7 +235,9 @@ class Atlas:
             self.view_frame[j, slot] = -1
         return True
 
-    COMPASS_COS = 0.90    # a stored view this alike says the camera looks the way it looked when the view was tagged
+    COMPASS_COS = 0.95    # a stored view this alike says the camera looks the way it looked when the view was tagged
+                          # (sealed: cosine >= 0.95 -> heading within ~2 degrees; 0.90-0.93 -> 9 degrees with a heavy
+                          # tail, and a compass at 0.90 made the heading worse than the flow alone)
     COMPASS_GAIN = 0.25   # share of the disagreement corrected per decision (a landmark resets the compass gradually)
 
     def link_frames(self, j: int, emb: np.ndarray, pose, inst: int = -1) -> bool:
@@ -251,7 +253,7 @@ class Atlas:
         cos = float(sims[s])
         if cos < self.COMPASS_COS or self.view_frame[j, s] < 0:
             return False
-        w = float(np.clip((cos - self.COMPASS_COS) / 0.06, 0.2, 1.0))
+        w = float(np.clip((cos - self.COMPASS_COS) / 0.03, 0.2, 1.0))
         f_tag, psi_tag = int(self.view_frame[j, s]), float(self.view_yaw[j, s])
         f_now, psi_now = int(pose[0]), float(pose[1])
         if f_tag != f_now:

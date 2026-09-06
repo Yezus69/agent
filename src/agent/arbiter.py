@@ -290,7 +290,7 @@ class Arbiter:
                 return
         if self.cfg.reckon and self.odo is not None:
             frame, x, z, psi = self.odo.pose(i)
-            rk = self.route_store.reckon_path(path if path else [node, target], frame, psi, self.odo.links, feat)
+            rk = self.route_store.reckon_path(path if path else [node, target], frame, psi, self.odo.links, feat, step=self.step)
             if rk is not None:
                 rid, r_now, f_now, dist, hops = rk
                 dx, dz = Odometry.to_map(r_now, f_now, psi)
@@ -676,7 +676,8 @@ class Arbiter:
                     if (turned or st.forced_left <= 0) and st.after_turn is not None:
                         st.route, st.route_i, st.route_slot = st.after_turn, 0, None   # phase 2 from next decision
                         st.after_turn, st.forced_left = None, 0
-                goal_nodes[i] = st.goals[0]
+                # the sealed goal: the point the walk aims at (the leg's far end when reckoning), else the next waypoint
+                goal_nodes[i] = st.leg.target if (st.hop_mode == 3 and st.leg is not None) else st.goals[0]
                 self.hop_kinds[i] = st.hop_kind + 10 * st.hop_mode
                 if st.hop_mode == 4:
                     st.hop_mode = 0

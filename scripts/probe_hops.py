@@ -74,7 +74,7 @@ def main() -> int:
     names = {0: "unknown", 1: "forward edge", 2: "reverse edge", 3: "same place", 100: "MODE pilot", 101: "MODE route replay",
              102: "MODE backwards program", 103: "MODE reckoned walk"}
     for k, v in sorted(per_kind.items()):
-        print(f"  land & moving, hop {names.get(k, k):13s}: cos {np.mean(v):+.3f} over {len(v)} rows (share > 0.5: {(np.array(v) > 0.5).mean():.2f})")
+        print(f"  land & moving, hop {str(names.get(k, k)):13s}: cos {np.mean(v):+.3f} over {len(v)} rows (share > 0.5: {(np.array(v) > 0.5).mean():.2f})")
     # dead-reckoned walks that declared arrival at their point (mode 4): how far was the goal place really?
     at_point = (kind // 10 == 4) & (goal >= 0)
     if at_point.any():

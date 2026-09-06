@@ -137,35 +137,52 @@ class RouteStore:
         way = -self.vec[acts[:, self.axis].astype(np.int64)].mean(0)
         return rid, float(sims[k]), way, int(len(acts))
 
+    ANCHOR_COS = 0.95     # a view this alike means the camera looks the way it looked then (sealed: ~2 degrees)
+    RECENT = 300          # without a view anchor, a route's recorded heading is trusted only this fresh (decisions)
+
     def reckon(self, u: int, v: int, frame_now: int, psi_now: float, links, feat: np.ndarray | None = None,
-               min_dist: float = 0.5) -> tuple[int, float, float, float, bool] | None:
+               min_dist: float = 0.5, step: int | None = None) -> tuple[int, float, float, float, bool] | None:
         """The hop u -> v as a point in the CURRENT camera frame, from a recorded walk u -> v (forward) or
-        v -> u (backwards, the point negated), when the odometry can relate the camera heading now to the
-        heading at that walk's departure (same frame, or frames linked by a recognised place).
-        Returns (route id, right, forward, distance, backwards) or None. Prefers forward walks, then the
-        most trusted route (successes minus failures, then the closest start view when ``feat`` is given)."""
+        v -> u (backwards, the point negated). The heading relation between then and now comes from the walk's own
+        view when the current view matches it (the start view forwards, the arrival view backwards: a match at
+        cosine >= ANCHOR_COS pins the heading to ~2 degrees, far better than any integrated heading over
+        minutes), else from the integrated heading for a recent route in a related frame.
+        Returns (route id, right, forward, distance, backwards) or None. Prefers anchored routes, then trust."""
         best = None
+        f_now_view = np.asarray(feat, dtype=np.float32) if feat is not None else None
         for backwards, key in ((False, (int(u), int(v))), (True, (int(v), int(u)))):
             ids = [j for j in self.by_edge.get(key, []) if self._alive(j) and self.frame[j] >= 0]
             for rid in ids:
-                turn = links.between(int(self.frame[rid]), int(frame_now))  # add to a route heading -> now's frame
-                if turn is None:
-                    continue
                 dr, df = float(self.disp[rid, 0]), float(self.disp[rid, 1])
                 if backwards:
                     dr, df = -dr, -df
                 dist = float(np.hypot(dr, df))
                 if dist < min_dist:
                     continue
+                psi_dep, psi_arr = float(self.psi[rid, 0]), float(self.psi[rid, 1])
+                sim = 0.0
+                if f_now_view is not None:
+                    ref = self.end[rid] if backwards else self.start[rid]
+                    sim = float(ref.astype(np.float32) @ f_now_view)
+                if sim >= self.ANCHOR_COS:
+                    # the camera looks the way it looked at the route's departure (forwards) or arrival (backwards)
+                    delta = 0.0 if not backwards else float(wrap(psi_arr - psi_dep))
+                    anchored = True
+                else:
+                    turn = links.between(int(self.frame[rid]), int(frame_now))
+                    if turn is None:
+                        continue
+                    if step is not None and step - int(self.born[rid]) > self.RECENT:
+                        continue
+                    delta = float(wrap(psi_now - (psi_dep + turn)))
+                    anchored = False
                 # the point in the departure camera frame -> the current camera frame, which has turned left by
                 # delta since departure: right' = right cos d + fwd sin d, fwd' = fwd cos d - right sin d
-                delta = float(wrap(psi_now - (float(self.psi[rid, 0]) + turn)))
                 cs, sn = np.cos(delta), np.sin(delta)
                 r_now = dr * cs + df * sn
                 f_now = df * cs - dr * sn
-                trust = int(self.ok[rid]) - int(self.fail[rid]) - (2 if backwards else 0)
-                sim = float(self.start[rid].astype(np.float32) @ np.asarray(feat, dtype=np.float32)) if feat is not None and not backwards else 0.0
-                score = (trust, sim)
+                trust = int(self.ok[rid]) - int(self.fail[rid])
+                score = (1 if anchored else 0, trust, sim)
                 if best is None or score > best[0]:
                     best = (score, rid, r_now, f_now, dist, backwards)
         if best is None:
@@ -173,8 +190,8 @@ class RouteStore:
         _, rid, r_now, f_now, dist, backwards = best
         return rid, float(r_now), float(f_now), float(dist), bool(backwards)
 
-    def reckon_path(self, path: list[int], frame_now: int, psi_now: float, links, feat: np.ndarray | None = None
-                    ) -> tuple[int, float, float, float, int] | None:
+    def reckon_path(self, path: list[int], frame_now: int, psi_now: float, links, feat: np.ndarray | None = None,
+                    step: int | None = None) -> tuple[int, float, float, float, int] | None:
         """The far end of a planned path as one point in the current camera frame: the hops' recorded walks
         composed (each hop's point in the current frame, summed), as far along the path as geometry exists.
         A single hop is ~1-3 map units while a place's localisation region is a similar size, so one hop's point
@@ -182,15 +199,21 @@ class RouteStore:
         Returns (first route id, right, forward, distance, hops composed) or None."""
         r_sum = f_sum = 0.0
         first, hops = -1, 0
+        prev_rid = -1
         for a, b in zip(path[:-1], path[1:]):
-            rk = self.reckon(a, b, frame_now, psi_now, links, feat if hops == 0 else None, min_dist=0.0)
+            rk = self.reckon(a, b, frame_now, psi_now, links, feat if hops == 0 else None, min_dist=0.0, step=step)
             if rk is None:
                 break
             rid, r_now, f_now, dist, backwards = rk
+            # a later hop's heading relates to the first only through the integrated heading: compose only walks
+            # recorded close together in time (drift between their recordings is then small)
+            if prev_rid >= 0 and abs(int(self.born[rid]) - int(self.born[prev_rid])) > self.RECENT:
+                break
             r_sum += r_now
             f_sum += f_now
             if first < 0:
                 first = rid
+            prev_rid = rid
             hops += 1
         if hops == 0:
             return None
