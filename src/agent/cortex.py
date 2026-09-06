@@ -89,9 +89,10 @@ Goal hint from the arbiter: {goal_hint}
 {notebook}
 Which up to {k} tiles most likely lead ONWARD - toward somewhere new, upward, through an opening, toward something
 that looks like a goal - rather than back into explored ground or into danger? Prefer places that show a way to
-continue. Reply with:
+continue. Also name the tiles where exploring is WASTED: open water, a void, sky, a blank wall, featureless ground
+the agent cannot progress through (the map will avoid places that look like them). Reply with:
 ```json
-{{"tool": "rank_frontiers", "args": {{"picks": [<node id>, <node id>, <node id>], "hypothesis": "<one sentence: what you think lies beyond and why>"}}}}
+{{"tool": "rank_frontiers", "args": {{"picks": [<node id>, <node id>, <node id>], "wasted": [<node id>, ...], "hypothesis": "<one sentence: what you think lies beyond and why>"}}}}
 ```
 Use only node ids from the tiles, best first."""
 
@@ -99,9 +100,10 @@ RANK_SHORT = """JOB: rank_frontiers
 Contact sheet of frontier places, each tile labelled #id. Candidates:
 {listing}
 Goal hint: {goal_hint}
-Reply with ONLY this fenced json block, picking up to {k} node ids that lead onward:
+Reply with ONLY this fenced json block, picking up to {k} node ids that lead onward and naming the tiles where exploring
+is wasted (water, void, sky, walls):
 ```json
-{{"tool": "rank_frontiers", "args": {{"picks": [<node id>], "hypothesis": "..."}}}}
+{{"tool": "rank_frontiers", "args": {{"picks": [<node id>], "wasted": [<node id>], "hypothesis": "..."}}}}
 ```"""
 
 EXPERIMENT_PROMPT = """JOB: propose_experiment
@@ -443,7 +445,18 @@ class Cortex:
                 picks.append(n)
         if not picks:
             return None
-        return {"picks": picks[:MAX_PICKS], "hypothesis": str(args.get("hypothesis", "")).strip()[:300]}
+        wasted: list[int] = []
+        raw_w = args.get("wasted", [])
+        if not isinstance(raw_w, (list, tuple)):
+            raw_w = [raw_w]
+        for p in raw_w:
+            try:
+                n = int(str(p).lstrip("#"))
+            except (TypeError, ValueError):
+                continue
+            if n in ids and n not in picks and n not in wasted:
+                wasted.append(n)
+        return {"picks": picks[:MAX_PICKS], "wasted": wasted, "hypothesis": str(args.get("hypothesis", "")).strip()[:300]}
 
     # ------------------------------------------------------------------ job c: an experiment
     def propose_experiment(self, node: int, thumb: np.ndarray, recent_events: str, notes: str, *,

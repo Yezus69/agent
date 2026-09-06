@@ -123,6 +123,9 @@ class Atlas:
         self.danger: list[float] = []
         self.start: list[bool] = []
         self.fruitless: list[int] = []
+        self.explore: list[float] = []    # frontier weight: 1.0, or less when the place looks like one the cortex
+                                          # called wasted (open water, void, sky, a wall); generalised by view similarity
+        self.wasted_views: list[np.ndarray] = []
         self.thumbs: list[np.ndarray | None] = []
         self.edges: dict[int, dict[int, Edge]] = {}      # u -> v -> Edge
         self.rev: dict[int, set] = {}
@@ -182,6 +185,7 @@ class Atlas:
         self.danger.append(0.0)
         self.start.append(False)
         self.fruitless.append(0)
+        self.explore.append(self._explore_for(e))
         self.thumbs.append(self._thumb(thumb))
         self.edges.setdefault(j, {})
         self.rev.setdefault(j, set())
@@ -235,6 +239,30 @@ class Atlas:
 
     def is_start(self, j: int) -> bool:
         return 0 <= j < self.n and self.start[j]
+
+    WASTED_COS = 0.85     # a node this alike to a wasted view inherits its discount
+    WASTED_FACTOR = 0.25
+
+    def _explore_for(self, e: np.ndarray) -> float:
+        if not self.wasted_views:
+            return 1.0
+        sims = np.stack(self.wasted_views) @ e
+        return self.WASTED_FACTOR if float(sims.max()) > self.WASTED_COS else 1.0
+
+    def discourage_like(self, j: int) -> int:
+        """The cortex called node j's place wasted for exploration: every node that looks like it (and every node
+        minted later that does) keeps a fraction of its frontier weight. Returns how many nodes were discounted."""
+        if not (0 <= j < self.n):
+            return 0
+        view = self.views[j, 0].astype(np.float32)
+        self.wasted_views.append(view)
+        if len(self.wasted_views) > 64:
+            self.wasted_views.pop(0)
+        sims = self.emission(view[None])[0]
+        hit = np.flatnonzero(sims > self.WASTED_COS)
+        for k in hit:
+            self.explore[int(k)] = max(0.05, self.explore[int(k)] * self.WASTED_FACTOR)
+        return int(hit.size)
 
     def note_fruitless(self, j: int) -> None:
         """A return to j that found nothing new: its frontier score decays by 0.3 per call."""
@@ -772,6 +800,7 @@ class Atlas:
         deaths = np.array(self.deaths[:n], dtype=np.float64)
         danger = np.clip(np.array(self.danger[:n], dtype=np.float64), 0.0, 1.0)
         fruitless = np.array(self.fruitless[:n], dtype=np.float64)
+        explore = np.array(self.explore[:n], dtype=np.float64)
         # slow places (water, ledges: many decisions per hop into them) are discounted - a large, slow,
         # self-similar region otherwise wins every frontier draw by minting endless near-duplicates
         slow = np.ones(n, dtype=np.float64)
@@ -780,7 +809,7 @@ class Atlas:
             if ins:
                 slow[j] = 1.0 + max(0.0, float(np.mean(ins)) - 6.0) / 8.0
         score = 1.0 / np.sqrt(1.0 + visits) * 1.0 / (1.0 + 0.5 * outdeg) * (1.0 + 0.5 * (1.0 - age)) \
-            * np.exp(np.clip(val, -3, 3)) / (1.0 + deaths) * (1.0 - danger) * 0.3 ** fruitless / slow
+            * np.exp(np.clip(val, -3, 3)) / (1.0 + deaths) * (1.0 - danger) * 0.3 ** fruitless / slow * explore
         if src is not None and src >= 0:
             reach = self.reachable_from(src)
             cost = np.array([reach.get(j, np.inf) for j in range(n)])
@@ -825,7 +854,8 @@ class Atlas:
                  visits=np.array(self.visits[:n]), first_seen=np.array(self.first_seen[:n]),
                  last_seen=np.array(self.last_seen[:n]), valence=np.array(self.valence[:n], dtype=np.float32),
                  deaths=np.array(self.deaths[:n]), danger=np.array(self.danger[:n], dtype=np.float32),
-                 start=np.array(self.start[:n], dtype=bool), fruitless=np.array(self.fruitless[:n]))
+                 start=np.array(self.start[:n], dtype=bool), fruitless=np.array(self.fruitless[:n]),
+                 explore=np.array(self.explore[:n], dtype=np.float32))
         edges = {str(u): {str(v): e.to_list() for v, e in d.items()} for u, d in self.edges.items() if d}
         (self.path / "atlas.json").write_text(json.dumps({"n": n, "step": self.step, "threshold": self.threshold,
                                                           "views": self.VIEWS, "edges": edges,
@@ -839,7 +869,7 @@ class Atlas:
         self.n = 0
         self.n_views = []
         self.visits, self.first_seen, self.last_seen, self.valence, self.deaths, self.thumbs = [], [], [], [], [], []
-        self.danger, self.start, self.fruitless = [], [], []
+        self.danger, self.start, self.fruitless, self.explore = [], [], [], []
         self.edges, self.rev = {}, {}
         self._hood.clear()
         self._dirty.clear()
@@ -861,6 +891,7 @@ class Atlas:
         self.danger = [float(v) for v in z["danger"]] if "danger" in z else [0.0] * n
         self.start = [bool(v) for v in z["start"]] if "start" in z else [False] * n
         self.fruitless = [int(v) for v in z["fruitless"]] if "fruitless" in z else [0] * n
+        self.explore = [float(v) for v in z["explore"]] if "explore" in z else [1.0] * n
         self.step = int(meta.get("step", 0))
         self.threshold = float(meta.get("threshold", self.threshold))
         for u, d in meta.get("edges", {}).items():
@@ -883,6 +914,7 @@ class Atlas:
                 "views": int(sum(self.n_views[:n])), "still_views": self.stats_still,
                 "step": self.step, "visits_total": int(sum(self.visits[:n])),
                 "valued": int(sum(1 for v in self.valence[:n] if v > 0.5)),
+                "discouraged": int(sum(1 for w in self.explore[:n] if w < 1.0)),
                 "deadly": int(sum(1 for d in self.deaths[:n] if d > 0)),
                 "dangerous": int(sum(1 for d in self.danger[:n] if d > 0.5))}
 
