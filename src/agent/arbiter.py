@@ -112,6 +112,9 @@ class _Inst:
     futile: int = 0                  # consecutive legs that ended without a single hop
     hop_kind: int = 0                # how the current hop is planned: 1 along a recorded edge, 2 backwards, 3 same place
     hop_route: int = -1              # the agent's observed route being replayed for the current hop
+    hop_owner: np.ndarray | None = None  # the original tape object; its storage slot may be reused
+    hop_due: int = -1                # decision whose frame contains the final executed route action's outcome
+    route_entry: np.ndarray | None = None  # unowned first-input proposal; suffix requires a fresh view match
     hop_target: int = -1
     hop_mode: int = 0                # 0 pilot, 1 observed route, 3 remembered controller experiment
     escaping: bool = False
@@ -230,7 +233,7 @@ class Arbiter:
         st.chunk = None
         self._plan_hop(i, node, wps[0] if wps else -1, feat)
 
-    def _plan_hop(self, i: int, node: int, target: int, feat) -> None:
+    def _plan_hop(self, i: int, node: int, target: int, feat, *, retry: bool = False) -> None:
         """Replay an observed route from a matching view; otherwise use learned control.
 
         A walk in the opposite direction is evidence of a possible destination, not
@@ -238,28 +241,42 @@ class Arbiter:
         """
         st = self.inst[i]
         st.hop_route, st.hop_target, st.hop_mode = -1, target, 0
+        st.hop_owner = None
+        st.hop_due, st.route_entry = -1, None
         if st.route is not None and st.route_slot is None:
             st.route = None                              # a previous hop's replay ends here
         if self.route_store is None or feat is None or node < 0 or target < 0:
             return
-        kind = st.hop_kind
+        kind = st.hop_kind = self.atlas.hop_kind(node, target)
         if kind != 2:
-            rid, cos = self.route_store.best(node, target, feat)
+            lag = int(getattr(self.actor, "dynamics_lag", 0))
+            rid, cos = self.route_store.best(node, target, feat, pending=st.prev_action if lag else None)
             if rid >= 0 and cos >= self.cfg.route_min_cos:
                 st.route = self.route_store.actions[rid].copy()
-                st.route_i = 0
+                st.route_i = lag                 # the matching first input is already executing
                 st.route_slot = None
                 st.hop_route = rid
+                st.hop_owner = self.route_store.actions[rid]
                 st.hop_mode = 1
                 self.stats["hop_routes"] += 1
                 return
-        self.stats["hop_pilot"] += 1
+            if lag:
+                rid, cos = self.route_store.best(node, target, feat)
+                if rid >= 0 and cos >= self.cfg.route_min_cos and len(self.route_store.actions[rid]) > lag:
+                    # Establish only the missing controller precondition. The next
+                    # observed frame must independently match before the tape is attached.
+                    st.route_entry = self.route_store.actions[rid][0].copy()
+        if not retry:
+            self.stats["hop_pilot"] += 1
 
-    def _hop_done(self, i: int, success: bool) -> None:
+    def _hop_done(self, i: int, success: bool | None) -> None:
         st = self.inst[i]
-        if st.hop_route >= 0 and self.route_store is not None:
+        if (success is not None and st.hop_route >= 0 and self.route_store is not None
+                and self.route_store.actions[st.hop_route] is st.hop_owner):
             self.route_store.report(st.hop_route, success)
         st.hop_route, st.hop_mode = -1, 0
+        st.hop_owner = None
+        st.hop_due, st.route_entry = -1, None
         if st.route is not None and st.route_slot is None:
             st.route = None
 
@@ -280,11 +297,12 @@ class Arbiter:
                 self.atlas.leg_result(node, leg.expected, False)
             st.futile = st.futile + 1 if leg.hops_done == 0 else 0
             st.failed_run += 1
-            self._hop_done(i, False)
+            self._hop_done(i, None)           # a stopped attempt did not execute the canonical suffix
         st.leg = None
         st.goals = [-1, -1, -1]
         st.goal_feats = None
         st.chunk = None
+        st.route_entry = None
 
     def _choose(self, i: int, node: int) -> None:
         """The instance is free: pick an intent and a target."""
@@ -362,14 +380,16 @@ class Arbiter:
 
     def _begin_route(self, i: int, node: int) -> None:
         st = self.inst[i]
-        rs = [r for r in self.routes.get(node, []) if r[2] < 3]
+        lag = int(getattr(self.actor, "dynamics_lag", 0))
+        rs = [r for r in self.routes.get(node, []) if r[2] < 3 and (not lag or
+              (len(r[1]) > lag and np.array_equal(r[1][0], st.prev_action)))]
         if not rs:
             st.intent = Intent.BABBLE
             st.babble_left = 40
             return
         slot, actions, _ = rs[int(self.rng.integers(0, len(rs)))]
         st.route = actions
-        st.route_i = 0
+        st.route_i = lag
         st.route_slot = slot
         st.intent = Intent.REPLAY_ROUTE
 
@@ -410,6 +430,7 @@ class Arbiter:
             self.experiments.note_death(i)
         st.last_death_step = self.step
         self.h[:, i].zero_()                    # the recurrent state belongs to a life that just ended
+        self._hop_done(i, False)                # an observed death is a terminal outcome, even before the tape ends
         if st.leg is not None:
             self.stats["leg_death"] += 1
             self._end_leg(i, False, node)
@@ -442,6 +463,11 @@ class Arbiter:
         # bookkeeping per instance
         for i in range(N):
             st = self.inst[i]
+            st.route_entry = None
+            receipt = None
+            if st.hop_route >= 0 and st.hop_due >= 0 and self.step >= st.hop_due:
+                receipt = (st.hop_route, st.hop_target, st.hop_owner)
+                self._hop_done(i, None)         # detach before arrival/replanning can replace this route
             st.feat_hist.append(feats[i])
             if len(st.feat_hist) > cfg.stuck_window + 1:
                 st.feat_hist.pop(0)
@@ -451,13 +477,13 @@ class Arbiter:
                     st.node_hist.pop(0)
             if minted[i]:
                 st.minted_during += 1
-            node = int(nodes[i])
+            observed_node = node = int(nodes[i])
             leg = st.leg
             if leg is not None:
                 if changed[i]:
                     leg.last_change = self.step
-                    if node >= 0 and st.hop_route >= 0:
-                        self._hop_done(i, self.atlas.same_place(node, st.hop_target))
+                    if node >= 0 and st.hop_route >= 0 and self.atlas.same_place(node, st.hop_target):
+                        self._hop_done(i, True)  # first passage can finish before the full tape
                     if node >= 0 and self.atlas.same_place(node, leg.target):
                         self.atlas.leg_result(leg.path[-2] if len(leg.path) >= 2 else node, leg.target, True)
                         final = leg.final
@@ -509,6 +535,13 @@ class Arbiter:
                 self._choose(i, node)
             if st.intent == Intent.EXPERIMENT and st.leg is None and st.babble_left <= 0 and st.experiment is None:
                 self._choose(i, node)
+            if receipt is not None and observed_node >= 0 and self.route_store is not None:
+                rid, target, owner = receipt
+                if self.route_store.actions[rid] is owner:
+                    self.route_store.report(rid, self.atlas.same_place(observed_node, target))
+            if (st.leg is not None and observed_node >= 0 and st.stuck_left <= 0
+                    and st.hop_route < 0 and st.route is None and st.route_entry is None):
+                self._plan_hop(i, observed_node, st.goals[0], feats[i], retry=True)
         # the pilot for everyone (cheap); only pilot-driven instances use it
         goals = np.zeros((N, 3, feats.shape[1]), dtype=np.float32)
         for i in range(N):
@@ -566,6 +599,16 @@ class Arbiter:
             a = None
             exploring = False
             if st.stuck_left > 0:
+                st.route_entry = None
+                if st.route is not None or st.hop_route >= 0:
+                    # Exploration changes the route's controller history. Its saved
+                    # cursor cannot resume as the original observed intervention.
+                    valued = st.route_slot is not None
+                    st.route = None
+                    st.route_slot, st.route_i = None, 0
+                    self._hop_done(i, None)
+                    if valued:
+                        st.intent, st.babble_left = Intent.BABBLE, 0
                 st.stuck_left -= 1
                 a = babble_acts[i]
                 exploring = True
@@ -577,6 +620,8 @@ class Arbiter:
                 if st.route_i < len(st.route):
                     a = np.asarray(st.route[st.route_i], dtype=np.int64)
                     st.route_i += 1
+                    if st.hop_route >= 0 and st.route_i == len(st.route):
+                        st.hop_due = self.step + 1 + int(getattr(self.actor, "dynamics_lag", 0))
                     self.stats["route"] += 1
                     if st.hop_route >= 0 and st.leg is not None:
                         goal_nodes[i] = st.goals[0]
@@ -587,6 +632,11 @@ class Arbiter:
                     st.babble_left = 30
                     a = babble_acts[i]
                     exploring = True
+            if a is None and st.route_entry is not None:
+                a = st.route_entry.copy()
+                st.route_entry = None
+                goal_nodes[i] = st.goals[0]
+                self.stats["route_primes"] = self.stats.get("route_primes", 0) + 1
             if a is None and st.leg is not None and st.goal_feats is not None:
                 recall = self.experiments.toward(i, feats[i], prev_feats[i], st.prev_action, st.goal_feats[0]) \
                     if self.experiments is not None else None

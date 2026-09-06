@@ -57,7 +57,8 @@ KINDS = ("walk", "cut", "death", "drop", "same")   # same: two nodes seen from o
 
 class Edge:
     """A directed transition u -> v. ``count``/``steps`` come from observed
-    traversals; ``ema``/``closed``/``fails`` from the pilot's leg reports."""
+    traversals; ``ema``/``closed``/``fails`` from reports for THIS direction.
+    A count-zero record holds an attempted hypothesis, never a witnessed traversal."""
     __slots__ = ("kind", "count", "steps", "ema", "closed", "fails", "attempts", "successes")
 
     def __init__(self, kind: str = "walk", count: int = 0, steps: int = 0, ema: float = 1.0, closed: bool = False,
@@ -443,7 +444,8 @@ class Atlas:
         tr.cut_from = u
         tr.cut_t = tr.t
         tr.pre_cut_hist = list(tr.hist)
-        targets = {v: float(e.count) for v, e in self.edges.get(u, {}).items() if e.kind == "cut"} if u >= 0 else {}
+        targets = {v: float(e.count) for v, e in self.edges.get(u, {}).items()
+                   if e.kind == "cut" and e.count > 0} if u >= 0 else {}
         if targets:
             tr.b_nodes = np.array(list(targets), dtype=np.int64)
             p = np.array(list(targets.values()), dtype=np.float64)
@@ -464,7 +466,7 @@ class Atlas:
                 nxt = []
                 for a in ring:
                     for v, e in self.edges.get(a, {}).items():
-                        if e.kind != "death" and v not in seen:
+                        if e.count > 0 and e.kind != "death" and v not in seen:
                             seen.add(v)
                             hood.append(v)
                             nxt.append(v)
@@ -516,7 +518,8 @@ class Atlas:
             if i is None:
                 continue                      # fell out of the candidate set: its mass is dropped
             pred[i] = True
-            out = [(pos[v], e.ema) for v, e in self.edges.get(j, {}).items() if e.kind != "death" and v in pos]
+            out = [(pos[v], e.ema) for v, e in self.edges.get(j, {}).items()
+                   if e.count > 0 and e.kind != "death" and v in pos]
             ws = sum(w for _, w in out)
             if ws <= 0:
                 prior[i] += (self.STAY + self.SPREAD) * b
@@ -557,8 +560,13 @@ class Atlas:
         if e is None:
             e = d[v] = Edge(kind, count, int(steps) * count)
             self.rev.setdefault(v, set()).add(u)
-            self._hood.clear()                # neighbourhoods changed shape
-        else:
+            if count > 0:
+                self._hood.clear()
+        elif count > 0:
+            if e.count == 0:
+                # The first witnessed transition establishes its actual kind and location support.
+                e.kind = kind
+                self._hood.clear()
             e.count += count
             e.steps += int(steps) * count
             # a fresh traversal is the strongest evidence a leg works
@@ -577,6 +585,7 @@ class Atlas:
             self.add_edge(u, v, kind, steps=1, count=0)
         else:
             e.kind = kind
+            self._hood.clear()
 
     def mark_drop(self, u: int, v: int, steps: int = 1) -> None:
         """A one-way transition the caller saw (a big fall without a death)."""
@@ -588,11 +597,7 @@ class Atlas:
         close the edge until something succeeds or an instance walks it."""
         e = self.edges.get(u, {}).get(v)
         if e is None:
-            back = self.edges.get(v, {}).get(u)
-            if back is not None and back.kind == "walk":
-                e = back                                   # a hop planned backwards: the evidence is about that edge
-            else:
-                e = self.add_edge(u, v, "walk", steps=1, count=0)
+            e = self.add_edge(u, v, "walk", count=0)
         e.attempts += 1
         e.ema *= 0.98
         e.ema += 0.2 * ((1.0 if success else 0.0) - e.ema)
@@ -627,7 +632,7 @@ class Atlas:
     # -- places: nodes joined by "same" edges are one place -------------------------------------
     def _same(self, a: int, b: int) -> bool:
         e = self.edges.get(a, {}).get(b)
-        return e is not None and e.kind == "same"
+        return e is not None and e.count > 0 and e.kind == "same"
 
     def place_nodes(self, j: int) -> list[int]:
         """j and every node reachable from it over "same" edges (a place's headings)."""
@@ -638,24 +643,23 @@ class Atlas:
         k = 0
         while k < len(out) and len(out) < 16:
             for v, e in self.edges.get(out[k], {}).items():
-                if e.kind == "same" and v not in seen:
+                if e.count > 0 and e.kind == "same" and v not in seen:
                     seen.add(v)
                     out.append(v)
             k += 1
         return out
 
     def hop_kind(self, a: int, b: int) -> int:
-        """1: a recorded edge a -> b (walk/cut/drop); 2: only the reverse b -> a exists (planned backwards);
+        """1: a witnessed edge a -> b; 2: an unobserved reversal hypothesis, possibly attempted;
         3: b is another heading of a's place; 0: nothing known."""
         if a < 0 or b < 0:
             return 0
         e = self.edges.get(a, {}).get(b)
-        if e is not None and e.kind == "same":
-            return 3
-        if e is not None:
-            return 1
-        back = self.edges.get(b, {}).get(a)
-        return 2 if back is not None else 0
+        if e is not None and e.count > 0:
+            return 3 if e.kind == "same" else 1
+        if e is not None and e.kind != "walk":
+            return 0
+        return 2 if self._reverse_prior(a, b) is not None else 0
 
     def same_place(self, a: int, b: int) -> bool:
         return a == b or (a >= 0 and b >= 0 and b in self.place_nodes(a))
@@ -666,6 +670,13 @@ class Atlas:
 
     def edge_cost(self, u: int, v: int) -> float:
         e = self.edges[u][v]
+        if not self.traversable(e):
+            return float("inf")
+        if e.count == 0:
+            prior = self._reverse_prior(u, v) if e.kind == "walk" else None
+            if prior is None:
+                return float("inf")                 # a failed attempt alone does not establish a connection
+            return prior / max(e.ema, 0.1) + 50.0 * self.danger[v]
         if e.kind == "same":
             return 1.0                                # a turn of the head
         if e.kind == "cut":
@@ -676,6 +687,13 @@ class Atlas:
     REVERSE_WALK = 1.5   # a walk edge may be planned backwards at this cost factor: in a 3D world most walks are
                          # reversible, and a fine-grained atlas records each direction only where the agent
                          # happened to go (live: 146 of 177 legs died with "no plan" from the node just entered)
+
+    def _reverse_prior(self, u: int, v: int) -> float | None:
+        """Duration prior for u -> v from a witnessed v -> u walk, without borrowing its leg outcomes."""
+        back = self.edges.get(v, {}).get(u)
+        if back is None or back.count <= 0 or back.kind != "walk":
+            return None
+        return self.REVERSE_WALK * back.mean_steps * (2.0 if back.count < 3 else 1.0)
 
     def _dijkstra(self, src: int, dst: int | None, max_cost: float) -> tuple[dict[int, float], dict[int, int]]:
         dist = {src: 0.0}
@@ -696,10 +714,13 @@ class Atlas:
                     prev[v] = u
                     heapq.heappush(pq, (nd, v))
             for w in self.rev.get(u, ()):                      # walk edges w -> u, taken backwards
-                e = self.edges.get(w, {}).get(u)
-                if e is None or e.kind != "walk" or not self.traversable(e):
+                # Explicit directional evidence, including a failed/closed hypothesis, takes precedence.
+                if w in self.edges.get(u, {}):
                     continue
-                nd = d + self.REVERSE_WALK * self.edge_cost(w, u)
+                prior = self._reverse_prior(u, w)
+                if prior is None:
+                    continue
+                nd = d + prior + 50.0 * self.danger[w]
                 if nd < dist.get(w, 1e18):
                     dist[w] = nd
                     prev[w] = u
@@ -719,11 +740,11 @@ class Atlas:
             nxt = set()
             for u in frontier:
                 for v, e in self.edges.get(u, {}).items():
-                    if e.kind in ("walk", "same") and v not in seen:
+                    if e.count > 0 and e.kind in ("walk", "same") and v not in seen:
                         nxt.add(v)
                 for w in self.rev.get(u, ()):
                     e = self.edges.get(w, {}).get(u)
-                    if e is not None and e.kind in ("walk", "same") and w not in seen:
+                    if e is not None and e.count > 0 and e.kind in ("walk", "same") and w not in seen:
                         nxt.add(w)
             for v in nxt:
                 if self.start[v]:
@@ -738,10 +759,8 @@ class Atlas:
         """Cost of the hop a -> b as the planner sees it: the edge, or a walk edge b -> a taken backwards."""
         if b in self.edges.get(a, {}):
             return self.edge_cost(a, b)
-        back = self.edges.get(b, {}).get(a)
-        if back is not None and back.kind == "walk":
-            return self.REVERSE_WALK * self.edge_cost(b, a)
-        return 1e9
+        prior = self._reverse_prior(a, b)
+        return prior + 50.0 * self.danger[b] if prior is not None else float("inf")
 
     def path_cost(self, path: list[int]) -> float:
         return float(sum(self.hop_cost(a, b) for a, b in zip(path[:-1], path[1:])))
@@ -794,7 +813,7 @@ class Atlas:
         if n == 0:
             return np.zeros(0)
         visits = np.array(self.visits[:n], dtype=np.float64)
-        outdeg = np.array([len(self.edges.get(j, {})) for j in range(n)], dtype=np.float64)
+        outdeg = np.array([sum(e.count > 0 for e in self.edges.get(j, {}).values()) for j in range(n)], dtype=np.float64)
         age = (self.step - np.array(self.first_seen[:n], dtype=np.float64)) / max(1.0, float(self.step))
         val = np.array(self.valence[:n], dtype=np.float64)
         deaths = np.array(self.deaths[:n], dtype=np.float64)
@@ -805,7 +824,8 @@ class Atlas:
         # self-similar region otherwise wins every frontier draw by minting endless near-duplicates
         slow = np.ones(n, dtype=np.float64)
         for j in range(n):
-            ins = [self.edges[u][j].mean_steps for u in self.rev.get(j, ()) if j in self.edges.get(u, {})]
+            ins = [e.mean_steps for u in self.rev.get(j, ())
+                   if (e := self.edges.get(u, {}).get(j)) is not None and e.count > 0]
             if ins:
                 slow[j] = 1.0 + max(0.0, float(np.mean(ins)) - 6.0) / 8.0
         score = 1.0 / np.sqrt(1.0 + visits) * 1.0 / (1.0 + 0.5 * outdeg) * (1.0 + 0.5 * (1.0 - age)) \
@@ -931,7 +951,7 @@ class Atlas:
 
         for u, d in self.edges.items():
             for v, e in d.items():
-                if e.kind in ("walk", "drop", "same"):
+                if e.count > 0 and e.kind in ("walk", "drop", "same"):
                     ra, rb = find(u), find(v)
                     if ra != rb:
                         parent[ra] = rb

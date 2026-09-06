@@ -77,9 +77,13 @@ class RouteStore:
     def _alive(self, rid: int) -> bool:
         return self.actions[rid] is not None and not (self.fail[rid] >= self.MAX_FAILS and self.ok[rid] == 0)
 
-    def best(self, u: int, v: int, feat: np.ndarray) -> tuple[int, float]:
+    def best(self, u: int, v: int, feat: np.ndarray, *, pending: np.ndarray | None = None) -> tuple[int, float]:
         """The route u -> v whose START view is most like ``feat``: (id, cosine) or (-1, 0)."""
         ids = [j for j in self.by_edge.get((int(u), int(v)), []) if self._alive(j)]
+        if pending is not None:
+            # The first transition is already in flight. Only a matching prefix can
+            # reproduce the observed intervention from this view.
+            ids = [j for j in ids if len(self.actions[j]) > 1 and np.array_equal(self.actions[j][0], pending)]
         if not ids:
             return -1, 0.0
         f = np.asarray(feat, dtype=np.float32)
