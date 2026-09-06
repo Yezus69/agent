@@ -146,13 +146,18 @@ changes FASTER: waves). Deaths in v5h were drownings on the moat floor (56 of 69
 A steering inversion remains on land (-0.14 while the head demonstrably reads goals). Top suspect: reversed hops (39% of
 planned hops walk an edge backwards); the waypoint's stored view then faces toward the agent, which in hindsight training
 only ever meant "you turned around", so the head answers "turn back". Run v5j logs each leg row's hop kind (forward edge,
-reverse edge, same place) into the sealed rows; `probe_hops.py` splits the land progress cosine by it.
+reverse edge, same place) into the sealed rows; `probe_hops.py` splits the land progress cosine by it. **Confirmed (v5j,
+11 min): on land while moving, forward-edge hops score +0.08 (3,062 rows), reverse-edge hops -0.32 (4,907 rows, the
+majority), same-place hops +0.33 (52 rows).** A reversed hop hands the pilot a view that faces it; the hindsight-trained
+head answers "turn back" and Mario walks away. v5j also saw the first painting entered in TV mode: an instance crossed the
+lobby into Bob-omb Battlefield (200 sealed visits) and the courtyard, by exploration, at 150 legs / 3 arrived.
 
 **What next compute buys, in order.** (1) The static heading head live, with the escape rule (two hop-less legs in a row
 end planning and babble the instance out of the region); judge by `probe_hops.py` progress cosine on land, then arrivals.
-(2) If reversed hops are the inversion: give views a provenance (the node the agent came from when the view was added)
-and hand the pilot the view recorded arriving from its side; where none exists, plan forward edges only, or use edge
-memory. (3) The moat: the agent needs a region-level notion of futility it can see - legs that never ARRIVE from a region
+(2) Reversed hops ARE the inversion. For a hop planned backwards no valid goal view exists (nobody arrived at the
+waypoint from this side), so: plan forward edges only when the heading head drives, and let same-place edges plus the
+look-around make places bidirectional; or steer reversed hops by edge memory (the recorded traversal's stick, opposed).
+Judge by the hop-kind split of `probe_hops.py`: reverse hops must leave the negative. (3) The moat: the agent needs a region-level notion of futility it can see - legs that never ARRIVE from a region
 (not hop credits), and frontier targets outside it; and exits: the transitions that took babble from water to land are
 in the atlas as edges, so a leg from water should target a land node it has reached from water before. (4) Make places:
 the look-around must fire on mints in new regions, not only on arrival, until views per node passes 3. (5) Only then
