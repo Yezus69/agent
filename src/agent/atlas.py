@@ -616,6 +616,19 @@ class Atlas:
             k += 1
         return out
 
+    def hop_kind(self, a: int, b: int) -> int:
+        """1: a recorded edge a -> b (walk/cut/drop); 2: only the reverse b -> a exists (planned backwards);
+        3: b is another heading of a's place; 0: nothing known."""
+        if a < 0 or b < 0:
+            return 0
+        e = self.edges.get(a, {}).get(b)
+        if e is not None and e.kind == "same":
+            return 3
+        if e is not None:
+            return 1
+        back = self.edges.get(b, {}).get(a)
+        return 2 if back is not None else 0
+
     def same_place(self, a: int, b: int) -> bool:
         return a == b or (a >= 0 and b >= 0 and b in self.place_nodes(a))
 

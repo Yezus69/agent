@@ -107,6 +107,7 @@ class _Inst:
     frontier_target: int = -1
     last_death_step: int = -1
     futile: int = 0                  # consecutive legs that ended without a single hop
+    hop_kind: int = 0                # how the current hop is planned: 1 along a recorded edge, 2 backwards, 3 same place
 
 
 class Arbiter:
@@ -210,6 +211,7 @@ class Arbiter:
         st = self.inst[i]
         wps = self.atlas.waypoints(path, 3)
         st.goals = list(wps)
+        st.hop_kind = self.atlas.hop_kind(node, wps[0]) if wps else 0
         feat = st.feat_hist[-1] if st.feat_hist else None
         st.goal_feats = self.atlas.goal_views(wps, feat) if feat is not None else None
         st.chunk = None
@@ -487,6 +489,7 @@ class Arbiter:
         actions = np.zeros((N, self.space.n_heads), dtype=np.int64)
         intents = np.zeros(N, dtype=np.int8)
         goal_nodes = np.full(N, -1, dtype=np.int32)
+        self.hop_kinds = np.zeros(N, dtype=np.int8)      # how each instance's goal was planned (for the sealed probe)
         for i in range(N):
             st = self.inst[i]
             a = None
@@ -515,6 +518,7 @@ class Arbiter:
                 a = st.chunk[st.chunk_i]
                 st.chunk_i += 1
                 goal_nodes[i] = st.goals[0]
+                self.hop_kinds[i] = st.hop_kind
                 self.stats["pilot"] += 1
             else:
                 a = babble_acts[i]

@@ -25,7 +25,8 @@ def main() -> int:
     if rows.shape[1] < 8:
         print("no goal column in score_rows.npy (older run)")
         return 1
-    step, inst, node, level, x, y, z, goal = rows.T
+    kind = rows[:, 8].astype(int) if rows.shape[1] > 8 else np.zeros(len(rows), dtype=int)
+    step, inst, node, level, x, y, z, goal = rows[:, :8].T
     node, goal, inst, level = node.astype(int), goal.astype(int), inst.astype(int), level.astype(int)
     pos = np.stack([x, y, z], axis=1)
     cent: dict[tuple[int, int], np.ndarray] = {}
@@ -36,10 +37,11 @@ def main() -> int:
     H = args.horizon
     cos_all, prog_all, near = [], [], []
     per_inst = {}
+    per_kind = {}
     order = np.lexsort((step, inst))
     rows_i = {i: order[inst[order] == i] for i in np.unique(inst)}
     for i, idx in rows_i.items():
-        st, nd, lv, ps, gl = step[idx], node[idx], level[idx], pos[idx], goal[idx]
+        st, nd, lv, ps, gl, kd = step[idx], node[idx], level[idx], pos[idx], goal[idx], kind[idx]
         for a in range(len(idx)):
             g = gl[a]
             if g < 0 or (g, lv[a]) not in cent:
@@ -60,12 +62,17 @@ def main() -> int:
             cos_all.append(float(d @ to_goal / (n * dist0)) if n > 20 else 0.0)
             prog_all.append(float((dist0 - np.linalg.norm((c - ps[b])[[0, 2]])) / (st[b] - st[a])))
             per_inst.setdefault(int(i), []).append(cos_all[-1])
+            if (lv[a] != 16 or ps[a][1] >= -100) and n > 60:          # on land and moving
+                per_kind.setdefault(int(kd[a]), []).append(cos_all[-1])
     cos_all, prog_all = np.array(cos_all), np.array(prog_all)
     print(f"leg rows scored {len(cos_all)} (+{len(near)} already within 150 units); horizon {H} decisions")
     print(f"progress cosine {cos_all.mean():.3f} (share > 0.5: {(cos_all > 0.5).mean():.2f}, share < -0.5: {(cos_all < -0.5).mean():.2f})")
     print(f"units toward the goal per decision {prog_all.mean():.1f} (median {np.median(prog_all):.1f})")
     for i, v in sorted(per_inst.items()):
         print(f"  instance {i}: cos {np.mean(v):.3f} over {len(v)} rows")
+    names = {0: "unknown", 1: "forward edge", 2: "reverse edge", 3: "same place"}
+    for k, v in sorted(per_kind.items()):
+        print(f"  land & moving, hop {names.get(k, k):13s}: cos {np.mean(v):+.3f} over {len(v)} rows (share > 0.5: {(np.array(v) > 0.5).mean():.2f})")
     # water share (the first scene's moat lies below y = -100), per instance, early vs late
     grounds = level == 16
     water = grounds & (y < -100)

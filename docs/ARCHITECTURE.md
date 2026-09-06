@@ -116,7 +116,8 @@ direction to the goal's sealed position).**
 | edge memory (rows at u whose future reached v; 5% coverage) | 0.33 | -0.24 |
 | heading head on the GRU (1500 / 5000 updates) | 0.67 / 0.47 | -0.06 / +0.17 |
 | v5h's live pilot (heading on the GRU), exact-frame goals / stored-node-view goals | 0.50 / 0.42 | +0.03 / -0.04 |
-| heading head on the static view+goal features only | see `runs/agent/rec1/steering_v4.log` | |
+| heading head on the GRU with bend weighting (5000 updates) | 0.41 | +0.03 |
+| **heading head on the static view+goal features only (3000 updates)** | 0.42 | **+0.19** (hit 31%) |
 
 Three conclusions. (a) Momentum scores 96% of the label on hindsight pairs, so hindsight imitation of a random walk has
 almost no incentive to read the goal; every representation or weighting variant of imitation failed on bends because the
@@ -133,11 +134,29 @@ The head now reads only the current view and the goal views.
 prefetch thread later took an update from 201 to 118 ms). Navigation is NOT better than v5g yet; the fade fix, the
 consequence retraction and the reset refractory are.
 
+**Live, v5i (20 min, static head + escape rule + refractory + prefetch):** 268 legs, 5 arrived; progress cosine -0.05
+(land and moving: -0.14, v5h -0.24); the static head reads goals live (accuracy 0.77 vs 0.26 with shuffled goals); sealed
+deaths 15; but water share 89% in the second half, seven of eight instances - fewer drownings meant fewer respawns, and a
+respawn was the only way out of the moat. The escape rule fired 4 times in 10 minutes (hops in water are camera swings,
+so legs there are rarely hop-less). Even the pure-babble recording spent 57% of its held-stick rows in the moat: the moat
+is an absorbing region for the random walk itself. Two pixel-only "slow region" detectors were tried and refuted on
+sealed data: near-duplicate count at minting (water median 10 vs land 9) and eye-feature change per decision (water
+changes FASTER: waves). Deaths in v5h were drownings on the moat floor (56 of 69), 78% during pilot legs.
+
+A steering inversion remains on land (-0.14 while the head demonstrably reads goals). Top suspect: reversed hops (39% of
+planned hops walk an edge backwards); the waypoint's stored view then faces toward the agent, which in hindsight training
+only ever meant "you turned around", so the head answers "turn back". Run v5j logs each leg row's hop kind (forward edge,
+reverse edge, same place) into the sealed rows; `probe_hops.py` splits the land progress cosine by it.
+
 **What next compute buys, in order.** (1) The static heading head live, with the escape rule (two hop-less legs in a row
 end planning and babble the instance out of the region); judge by `probe_hops.py` progress cosine on land, then arrivals.
-(2) Make places: the look-around must fire on every mint in a new region, not only on arrival, until views per node
-passes 3. (3) Deaths: find what the button holds kill Mario with (death films) before keeping them. (4) Only then the
-lobby and the painting.
+(2) If reversed hops are the inversion: give views a provenance (the node the agent came from when the view was added)
+and hand the pilot the view recorded arriving from its side; where none exists, plan forward edges only, or use edge
+memory. (3) The moat: the agent needs a region-level notion of futility it can see - legs that never ARRIVE from a region
+(not hop credits), and frontier targets outside it; and exits: the transitions that took babble from water to land are
+in the atlas as edges, so a leg from water should target a land node it has reached from water before. (4) Make places:
+the look-around must fire on mints in new regions, not only on arrival, until views per node passes 3. (5) Only then
+the lobby and the painting.
 ## 4. Running v5
 
 ```bash

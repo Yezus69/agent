@@ -172,7 +172,9 @@ class Pilot(nn.Module):
     def heading_logits(self, out: torch.Tensor) -> torch.Tensor:
         """Heading logits for the last _inputs call: from the static view/goal features, or the GRU output."""
         if self.heading_static:
-            return self.heading(self._static.reshape(*out.shape[:-1], self.static_dim))
+            n = int(np.prod(out.shape[:-1]))
+            st = self._static[-n:]                  # the last rows: ``out`` may be the final step of a sequence
+            return self.heading(st.reshape(*out.shape[:-1], self.static_dim))
         return self.heading(out)
 
     def correspondence(self, feat: torch.Tensor, goals: torch.Tensor) -> torch.Tensor:
