@@ -387,7 +387,9 @@ class Replay:
             for m in range(chunk):
                 ar, ok = self.advance(rows[:, t], m + lag)
                 act_rows[:, t, m] = ar
-                act_mask[:, t, m] = ok & (t + m + lag <= (T - 1) + ks)    # never imitate past the goal
+                # The action at the goal frame moves AWAY from it; only actions whose outcome is at
+                # or before that frame demonstrated reaching the goal.
+                act_mask[:, t, m] = ok & (t + m + lag < (T - 1) + ks)
         goal_rows = np.zeros((B, 3), dtype=np.int64)
         for b in range(B):
             k = int(ks[b])

@@ -313,3 +313,26 @@ def test_mock_stream_builds_a_map_the_planner_can_use():
     assert path and path[0] == trs[0].node and path[-1] == far
     smp = rp.sample(64, 4, k_min=1, k_max=8, mix=(1.0, 0.0, 0.0))
     assert smp is not None and len(smp.rows) >= 32
+
+
+def test_frontier_arrival_explores_before_choosing_another_goal(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent.arbiter import Arbiter, ArbiterConfig, Intent, Leg
+    from agent.gamespec import ActionHead, ActionSpace
+    from agent.pilot import Pilot
+
+    space = ActionSpace((ActionHead("stick", 3, kind="axis", vectors=((0, 0), (1, 0), (-1, 0))),))
+    pilot = Pilot(space, feat_dim=8, eye_proj=8, goal_proj=4, gru=16, use_thumb=False, use_heading=False)
+    atlas = SimpleNamespace(same_place=lambda a, b: a == b, leg_result=lambda *args: None)
+    arbiter = Arbiter(atlas, pilot, space, 1, torch.device("cpu"), np.random.default_rng(0),
+                      cfg=ArbiterConfig(explore_steps=(10, 11), rerank=False, use_heading=False))
+    st = arbiter.inst[0]
+    st.intent = Intent.FRONTIER
+    st.leg = Leg(target=1, path=[0, 1], budget=100, start_step=0, last_change=0, final=1)
+    monkeypatch.setattr(arbiter, "_choose", lambda *args: pytest.fail("arrival exploration was skipped"))
+    feats = np.eye(8, dtype=np.float32)[:1]
+    arbiter.act(feats, np.zeros((1, 45, 80, 6), np.uint8), np.array([1]),
+                np.array([True]), np.array([False]), feats)
+    assert arbiter.legs_arrived == 1 and st.leg is None
+    assert st.babble_left == 9 and st.route is None

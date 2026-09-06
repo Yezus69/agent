@@ -44,8 +44,7 @@ def cmd_live(args: argparse.Namespace) -> int:
     from agent.life import Life, LifeConfig
     from agent.place import PlaceEmbedder
 
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
+    out = Life.prepare_output(args.out)
     device = training_device()
     _log(f"live: device {device}")
     if args.mock:

@@ -89,6 +89,7 @@ class Pilot(nn.Module):
         self.register_buffer("axis_vec", torch.tensor(space.axis_vectors()))          # (S,2)
         self.D = int(feat_dim)
         self.chunk = int(chunk)
+        self.dynamics_lag = 0                 # set by GCSL to the live controller's delay
         self.gru_dim = int(gru)
         self.unimix = UNIMIX
         self.use_thumb = bool(use_thumb)
@@ -120,13 +121,17 @@ class Pilot(nn.Module):
         self.heading_static = bool(heading_static)
         self.static_dim = eye_proj + 5 * goal_proj + (corr_proj if self.use_corr else 0)
         self.heading = nn.Sequential(nn.Linear(self.static_dim, 512), nn.ReLU(), nn.Linear(512, space.heads[self.axis].size))             if self.heading_static else nn.Linear(gru, space.heads[self.axis].size)
-        self.idm = nn.ModuleList([nn.Linear(gru + eye_proj, h.size) for h in space.heads])
+        # Inverse dynamics reads only the two observations. The GRU contains the previous/executing
+        # action; with delayed control that action IS the label, so using the GRU leaks the answer.
+        self.idm = nn.ModuleList([nn.Linear(2 * eye_proj, h.size) for h in space.heads])
         # the forward model: what the eyes will see after executing a chunk from here. Trained on every
         # window, it lets the arbiter re-rank candidate chunks by how close they bring the goal view -
         # steering that hindsight imitation of a random walk cannot learn (its goals are always downstream
         # of the current motion, so it learns to keep going)
         self.fwd = nn.Sequential(nn.Linear(2 * eye_proj + self.chunk * space.onehot_dim, 1024), nn.ReLU(),
                                  nn.Linear(1024, self.D))
+        self.fwd_pending = nn.Linear(space.onehot_dim, 1024, bias=False)
+        nn.init.zeros_(self.fwd_pending.weight)
         self.register_buffer("head_offsets", torch.tensor(space.offsets, dtype=torch.long))
         self.value = nn.Sequential(nn.Linear(gru, 256), nn.ReLU(), nn.Linear(256, 1))
         nn.init.orthogonal_(self.out_all.weight, gain=0.01)
@@ -195,24 +200,34 @@ class Pilot(nn.Module):
         oh.scatter_(-1, idx, 1.0)
         return oh.reshape(*chunks.shape[:-2], self.chunk * self.space.onehot_dim)
 
-    def forward_delta(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+    def forward_delta(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor, *,
+                      pending_onehot: torch.Tensor | None = None) -> torch.Tensor:
         """feat, prev_feat (B,D); chunks (B,K,C,n) -> predicted CHANGE of the eye feature over the chunk, (B,K,D).
+        With delay 1, pending_onehot is the action executing BEFORE the proposed chunk. The target then
+        lies chunk+1 steps ahead; omitting that intervention makes its outcome partly unidentifiable.
         The change is what an action decides; the feature itself is mostly the place."""
+        if self.dynamics_lag and pending_onehot is None:
+            raise ValueError("delayed dynamics requires the currently executing action (pending_onehot)")
         e = self.eye(feat.float()).detach()                                   # the model reads the policy's
         m = self.motion(feat.float() - prev_feat.float()).detach()            # projections but never trains them
         K = chunks.shape[1]
         oh = self.chunk_onehot(chunks)                                        # (B,K,C*O)
         x = torch.cat([e[:, None].expand(-1, K, -1), m[:, None].expand(-1, K, -1), oh], -1)
-        return self.fwd(x)
+        hidden = self.fwd[0](x)
+        if pending_onehot is not None:
+            hidden = hidden + self.fwd_pending(pending_onehot.float())[:, None]
+        return self.fwd[2](self.fwd[1](hidden))
 
-    def forward_predict(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor) -> torch.Tensor:
+    def forward_predict(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor, *,
+                        pending_onehot: torch.Tensor | None = None) -> torch.Tensor:
         """Predicted eye feature after the chunk, (B,K,D), unit norm."""
-        return F.normalize(feat.float()[:, None] + self.forward_delta(feat, prev_feat, chunks), dim=-1)
+        return F.normalize(feat.float()[:, None] + self.forward_delta(
+            feat, prev_feat, chunks, pending_onehot=pending_onehot), dim=-1)
 
     def score_chunks(self, feat: torch.Tensor, prev_feat: torch.Tensor, chunks: torch.Tensor,
-                     goal: torch.Tensor) -> torch.Tensor:
+                     goal: torch.Tensor, *, pending_onehot: torch.Tensor | None = None) -> torch.Tensor:
         """(B,K): does the predicted change point toward the goal view? cos(delta_pred, goal - feat)."""
-        delta = self.forward_delta(feat, prev_feat, chunks)
+        delta = self.forward_delta(feat, prev_feat, chunks, pending_onehot=pending_onehot)
         want = (goal.float() - feat.float())[:, None]
         return F.cosine_similarity(delta, want, dim=-1)
 
@@ -297,6 +312,18 @@ class Pilot(nn.Module):
     def n_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
+        if "fwd_pending.weight" not in state_dict:
+            # Existing policies keep their behaviour. Only the new causal input and the inverse heads
+            # (previously trained on delayed labels with action leakage) need fresh parameters.
+            state_dict = dict(state_dict)
+            state_dict["fwd_pending.weight"] = torch.zeros_like(self.fwd_pending.weight)
+            fresh = super().state_dict()
+            for key in fresh:
+                if key.startswith("idm."):
+                    state_dict[key] = fresh[key]
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
 
 # ------------------------------------------------------------------------------------------- learning
 @dataclass
@@ -338,6 +365,9 @@ class GCSL:
         self.device = device
         self.actor_device = actor_device if actor_device is not None else device
         self.cfg = cfg or GCSLConfig()
+        if self.cfg.lag not in (0, 1):
+            raise ValueError("GCSL supports synchronous control or one pending action (lag 0 or 1)")
+        pilot.dynamics_lag = int(self.cfg.lag)
         self.opt = torch.optim.Adam(pilot.parameters(), lr=self.cfg.lr)
         self.actor = copy.deepcopy(pilot).to(self.actor_device).eval()
         self.lock = threading.Lock()
@@ -373,9 +403,11 @@ class GCSL:
             th = np.concatenate([rp.thumb[s.prev], rp.thumb[s.rows]], axis=-1)   # (B,T,45,80,6)
             thumbs = torch.from_numpy(th).to(dev, non_blocking=True).permute(1, 0, 2, 3, 4)
         acts = torch.from_numpy(rp.action[s.act_rows].astype(np.int64)).to(dev).permute(1, 0, 2, 3)   # (T,B,C,n)
+        executed = torch.from_numpy(rp.action[s.rows].astype(np.int64)).to(dev).permute(1, 0, 2)
         amask = torch.from_numpy(s.act_mask).to(dev).permute(1, 0, 2)                                # (T,B,C)
         prev_a = rp.action[s.rows if cfg.lag else s.prev].astype(np.int64)   # the action executing at this frame
         prev_oh = torch.from_numpy(self.space.onehot(prev_a.reshape(B * T, -1)).reshape(B, T, -1)).to(dev).permute(1, 0, 2)
+        pending_oh = prev_oh.clone() if cfg.lag else None
         first = torch.zeros(T, B, device=dev)
         first[0] = 1.0
         k_rem = torch.from_numpy(s.k_rem).to(dev).permute(1, 0)          # (T,B)
@@ -404,7 +436,7 @@ class GCSL:
         bend = ((head_label != exec_axis) & (head_label > 0)).float() * head_mask
         head_w = head_mask * (1.0 + cfg.bend_weight * bend)
         return (feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask,
-                turn, head_label, head_w)
+                turn, head_label, head_w, executed, pending_oh)
 
     @property
     def _axis(self) -> int:
@@ -417,7 +449,7 @@ class GCSL:
         if b is None:
             return None
         (feat, prev_feat, next_feat, goals, thumbs, acts, amask, prev_oh, first, k_rem, weight, s, fwd_feat, fwd_mask,
-         turn, head_label, head_mask) = b
+         turn, head_label, head_mask, executed, pending_oh) = b
         cfg = self.cfg
         T, B = feat.shape[:2]
         pilot = self.pilot
@@ -460,14 +492,14 @@ class GCSL:
                         stats[f"ce_{self.space.heads[0].name}"] = float((ce_h * amask[:, :, 0]).sum() / amask[:, :, 0].sum().clamp_min(1))
         ce = ce / amask.sum(-1).clamp_min(1.0)
         chunk_loss = (ce * w).mean()
-        # inverse dynamics: p(a_t | h_t, e_{t+1})
+        # inverse dynamics: p(executed a_t | e_t, e_{t+1}), regardless of decision delay
         e_next = pilot.eye(next_feat.reshape(T * B, -1).float()).reshape(T, B, -1)
-        idm_in = torch.cat([out, e_next], -1)
+        idm_in = torch.cat([e, e_next], -1)
         idm_loss = torch.zeros((), device=self.device)
         idm_acc = 0.0
         for i, head in enumerate(pilot.idm):
             lg = head(idm_in)
-            tgt = acts[:, :, 0, i]
+            tgt = executed[:, :, i]
             idm_loss = idm_loss + F.cross_entropy(lg.reshape(T * B, -1), tgt.reshape(-1))
             if i == 0:
                 with torch.no_grad():
@@ -476,7 +508,9 @@ class GCSL:
         # direction and size of the change (a loss on the resulting feature is dominated by the place and learns
         # nothing about the action: live, 0.90 vs a 0.88 "nothing changes" baseline)
         delta_pred = pilot.forward_delta(feat.reshape(T * B, -1), prev_feat.reshape(T * B, -1),
-                                         acts.reshape(T * B, 1, pilot.chunk, n))[:, 0].reshape(T, B, -1)
+                                         acts.reshape(T * B, 1, pilot.chunk, n),
+                                         pending_onehot=pending_oh.reshape(T * B, -1) if pending_oh is not None else None
+                                         )[:, 0].reshape(T, B, -1)
         delta_true = fwd_feat - feat
         dcos = F.cosine_similarity(delta_pred, delta_true, dim=-1)                             # (T,B)
         scale = ((delta_true ** 2).sum(-1) * fwd_mask).sum() / fwd_mask.sum().clamp_min(1.0)       # batch-wide size

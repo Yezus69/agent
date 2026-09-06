@@ -6,18 +6,8 @@ is the mushroom body's one-shot memory applied to every hop, not only to valued 
 answers the same way to the same presses from the same spot, a walk the agent made once is a walk it can
 make again by replaying it, and the pilot (a learned generaliser) only has to fill the gaps.
 
-Two rules make the replay honest without coordinates or state restore, both pixel-only:
-  * a route is replayed only when the current view matches its start view closely (the camera looks the
-    same way as when the presses were recorded: a stick is camera-relative, so a matching view means a
-    matching frame of reference);
-  * a hop planned BACKWARDS along an edge (v -> u was walked, u -> v was not) has no forward route, but if
-    the current view at u matches the view the recorded walk ARRIVED with, the frame of reference matches
-    and the way back is the opposite of the recorded stick sum: a heading, held for as long as the walk
-    took. Live, backwards hops were the majority of land hops and drove the avatar away from its goal
-    (sealed progress cosine -0.32); nothing the pilot was trained on could answer them.
-
-Every replay reports back: a route that keeps failing is retired; the edge's own success statistics live
-in the atlas.
+Recall requires a matching start view and the observed direction of travel. Every replay reports
+back: a route that keeps failing is retired; the edge's own success statistics live in the atlas.
 """
 
 from __future__ import annotations
@@ -32,14 +22,12 @@ class RouteStore:
     PER_EDGE = 4          # routes kept per directed edge (different camera frames, different walks)
     MAX_FAILS = 3         # a route that failed this often without a success is retired
 
-    def __init__(self, feat_dim: int, axis_vectors: np.ndarray, *, axis: int = 0, capacity: int = 12_000, min_len: int = 2,
+    def __init__(self, feat_dim: int, *, capacity: int = 12_000, min_len: int = 2,
                  max_len: int = 60) -> None:
         self.D = int(feat_dim)
-        self.axis = int(axis)
         self.cap = int(capacity)
         self.min_len = int(min_len)
         self.max_len = int(max_len)
-        self.vec = np.asarray(axis_vectors, dtype=np.float32)          # (S,2) per axis value
         self.start = np.zeros((self.cap, self.D), dtype=np.float16)
         self.end = np.zeros((self.cap, self.D), dtype=np.float16)
         self.actions: list[np.ndarray | None] = [None] * self.cap
@@ -51,7 +39,7 @@ class RouteStore:
         self.n = 0
         self.free: list[int] = []
         self.step = 0
-        self.stats = {"routes": 0, "replays": 0, "replay_ok": 0, "replay_fail": 0, "reverse": 0, "retired": 0}
+        self.stats = {"routes": 0, "replays": 0, "replay_ok": 0, "replay_fail": 0, "retired": 0}
 
     # -- recording --------------------------------------------------------------------------------
     def add(self, u: int, v: int, start_feat: np.ndarray, end_feat: np.ndarray, actions: np.ndarray, step: int) -> int | None:
@@ -98,20 +86,6 @@ class RouteStore:
         sims = self.start[ids].astype(np.float32) @ f
         k = int(np.argmax(sims))
         return ids[k], float(sims[k])
-
-    def best_reverse(self, u: int, v: int, feat: np.ndarray) -> tuple[int, float, np.ndarray | None, int]:
-        """For a hop u -> v planned backwards along a walk v -> u: the recorded walk whose ARRIVAL view at u
-        is most like ``feat``. Returns (id, cosine, the way back as a mean axis vector, decisions)."""
-        ids = [j for j in self.by_edge.get((int(v), int(u)), []) if self._alive(j)]
-        if not ids:
-            return -1, 0.0, None, 0
-        f = np.asarray(feat, dtype=np.float32)
-        sims = self.end[ids].astype(np.float32) @ f
-        k = int(np.argmax(sims))
-        rid = ids[k]
-        acts = self.actions[rid]
-        way = -self.vec[acts[:, self.axis].astype(np.int64)].mean(0)
-        return rid, float(sims[k]), way, int(len(acts))
 
     def report(self, rid: int, success: bool) -> None:
         if rid < 0 or rid >= self.n or self.actions[rid] is None:
