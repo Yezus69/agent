@@ -526,6 +526,15 @@ class Arbiter:
                 torch.from_numpy(prev_oh).to(self.device), self.h, temperature=cfg.temperature,
                 n_samples=cfg.n_policy_samples if cfg.rerank else 1)
             heading = self.actor.head_direction(self.h[0]) if getattr(self.actor, "use_heading", False) else None
+            has_goal = torch.from_numpy(np.array([st.goal_feats is not None for st in self.inst])).to(self.device)
+            if heading is not None and cfg.use_heading:
+                # The heading is a proposal, subject to the same outcome check as every other
+                # chunk. Changing its axis AFTER scoring used to execute a different intervention
+                # from the one the model evaluated, discarding its chosen direction.
+                headed = chunks[:, 0].clone()
+                ax = self.space.axis
+                headed[:, :, ax] = torch.where(has_goal[:, None], heading[:, None], headed[:, :, ax])
+                chunks = torch.cat([headed[:, None], chunks], dim=1)
             if cfg.rerank:
                 # candidates = policy proposals + primitives; pick what the forward model says brings the first
                 # goal view closest (instances without a goal keep the first proposal)
@@ -534,7 +543,6 @@ class Arbiter:
                 score = self.actor.score_chunks(feats_t, prev_t, cands, goals_t[:, 0],
                                                 pending_onehot=pending)                            # (N,M)
                 best = score.argmax(1)
-                has_goal = torch.from_numpy(np.array([st.goal_feats is not None for st in self.inst])).to(self.device)
                 # the policy's first proposal stands unless the model is clearly surer about another candidate
                 gain = score.gather(1, best[:, None])[:, 0] - score[:, 0]
                 use = has_goal & (gain > cfg.rerank_margin)
@@ -545,13 +553,6 @@ class Arbiter:
                 self.stats["rerank_n"] = self.stats.get("rerank_n", 0) + int(has_goal.sum())
             else:
                 chunk = chunks[:, 0]
-            if heading is not None and cfg.use_heading:
-                # on a leg the movement axis follows the heading head for the whole chunk; buttons (jumps,
-                # strokes) stay with the imitated chunk
-                has_goal = torch.from_numpy(np.array([st.goal_feats is not None for st in self.inst])).to(self.device)
-                ax = self.space.axis
-                chunk = chunk.clone()
-                chunk[:, :, ax] = torch.where(has_goal[:, None], heading[:, None].expand(-1, chunk.shape[1]), chunk[:, :, ax])
         chunk = chunk.cpu().numpy()
         self.stats["pilot_ms"] = 0.98 * self.stats.get("pilot_ms", 0.0) + 0.02 * 1000.0 * (time.perf_counter() - t_pilot)
         babble_acts = self.babble.draw()
