@@ -491,6 +491,10 @@ class Life:
             "cortex_weights": self.arbiter.cortex_weights, "step": self.step, "milestones": self.milestones,
             "status": self.status()}, indent=1, default=str))
         self.scoreboard.save_rows(self.out)
+        if self.arbiter.reckon_log:
+            with open(self.out / "reckon_log.jsonl", "w", encoding="utf-8") as f:
+                for rec in self.arbiter.reckon_log:
+                    f.write(json.dumps(rec) + "\n")
 
     def _watchdog(self, stall_s: float = 45.0) -> None:
         """If the loop makes no progress for ``stall_s``, dump every thread's stack to stderr (and a file)

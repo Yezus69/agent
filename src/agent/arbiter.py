@@ -166,6 +166,7 @@ class Arbiter:
         self.frontier_visits: dict[int, int] = {}
         self.on_frontier_visit = None          # callable(node, new_nodes) set by the life loop (cortex pick scoring)
         self.on_leg_arrived = None             # callable(i, node): a leg arrived (the life loop pins the window)
+        self.reckon_log: list | None = []      # every dead-reckoned plan (the sealed probes read it; the agent never does)
         self._prims = self._primitives()       # (P,C,n) held-stick chunks, with and without the first button
         self.stats = {"babble": 0, "pilot": 0, "route": 0, "leg_nochange": 0, "leg_budget": 0, "leg_noplan": 0,
                       "leg_death": 0, "leg_hops": 0, "hop_routes": 0, "hop_reverse": 0, "hop_pilot": 0, "far_legs": 0,
@@ -298,6 +299,16 @@ class Arbiter:
                 st.reckon_frame, st.reckon_dist0, st.hop_route, st.hop_mode = frame, dist, rid, 3
                 self.stats["hop_reckon"] += 1
                 self.stats["reckon_hops"] = self.stats.get("reckon_hops", 0) + hops
+                if self.reckon_log is not None:
+                    rs = self.route_store
+                    sim = float(rs.start[rid].astype(np.float32) @ np.asarray(feat, dtype=np.float32))
+                    self.reckon_log.append({"step": self.step, "inst": i, "node": node, "target": target, "rid": int(rid),
+                                            "edge": [int(rs.edge[rid, 0]), int(rs.edge[rid, 1])], "born": int(rs.born[rid]),
+                                            "len": int(len(rs.actions[rid])), "hops": hops, "start_sim": round(sim, 3),
+                                            "r": round(r_now, 3), "f": round(f_now, 3), "dist": round(dist, 3),
+                                            "frame": frame, "x": round(x, 3), "z": round(z, 3), "psi": round(psi, 4),
+                                            "disp": [round(float(rs.disp[rid, 0]), 3), round(float(rs.disp[rid, 1]), 3)],
+                                            "psi_dep": round(float(rs.psi[rid, 0]), 4), "psi_arr": round(float(rs.psi[rid, 1]), 4)})
                 return
         rid, cos, way, k = self.route_store.best_reverse(node, target, feat)
         if rid >= 0 and cos >= self.cfg.route_min_cos and way is not None:
