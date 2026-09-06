@@ -154,6 +154,7 @@ class Arbiter:
         self.legs_failed = 0
         self.frontier_visits: dict[int, int] = {}
         self.on_frontier_visit = None          # callable(node, new_nodes) set by the life loop (cortex pick scoring)
+        self.on_leg_arrived = None             # callable(i, node): a leg arrived (the life loop pins the window)
         self._prims = self._primitives()       # (P,C,n) held-stick chunks, with and without the first button
         self.stats = {"babble": 0, "pilot": 0, "route": 0, "leg_nochange": 0, "leg_budget": 0, "leg_noplan": 0,
                       "leg_death": 0, "leg_hops": 0, "hop_routes": 0, "hop_reverse": 0, "hop_pilot": 0, "far_legs": 0}
@@ -307,6 +308,8 @@ class Arbiter:
             self.legs_arrived += 1
             st.futile = 0
             st.failed_run = 0
+            if self.on_leg_arrived is not None:
+                self.on_leg_arrived(i, node)
         else:
             self.legs_failed += 1
             if node >= 0 and leg.expected >= 0 and node != leg.expected:

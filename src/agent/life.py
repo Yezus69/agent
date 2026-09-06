@@ -44,6 +44,7 @@ class LifeConfig:
     status_every_s: float = 30.0
     hud_provisional_valence: float = 0.25    # a HUD counter changing is provisionally mild progress
     new_scene_valence: float = 0.5           # a cut into a never-seen place is provisionally progress
+    arrival_valence: float = 0.25            # a leg that arrived: a mild, permanent demonstration for the pilot
     death_lookback: int = 60
     reset_watch: int = 10                    # decisions after a cut in which landing on a start node = death
     reset_refractory: int = 40               # one respawn's black flicker is one death, not five (live: 5 resets in 4 s)
@@ -177,6 +178,7 @@ class Life:
         self.loc_broken = [False] * self.N     # a cut/black/restart since then: the walk is not a route
         if cortex is not None:
             self.arbiter.on_frontier_visit = lambda node, new_nodes: cortex.report_pick(node, new_nodes)
+        self.arbiter.on_leg_arrived = self._pin_arrival
         self.events = EventDetector(self.N)
         self.trackers = [self.atlas.new_tracker() for _ in range(self.N)]
         self.scoreboard = Scoreboard(fleet, self.out, log)
@@ -253,6 +255,16 @@ class Life:
         if len(self.recent_pins[i]) > 16:
             self.recent_pins[i].pop(0)
         self._clip(f"event_{key.replace(':', '_').replace('>', '-')}_{self.step}", frames_before + [frame_after])
+
+    def _pin_arrival(self, i: int, node: int) -> None:
+        """A leg arrived: its last window is a demonstration of navigation that worked. It joins the valued store
+        under one key (sampled by 1/sqrt(count), so arrivals never crowd out rarer events) with a mild valence:
+        the pilot imitates its own successes, not only babble."""
+        rp = self.replay
+        slot = rp.pin_valued(i, "arrive")
+        if slot is not None:
+            rp.mark_valence(i, self.cfg.arrival_valence, 24)
+            self.stats["arrivals_pinned"] = self.stats.get("arrivals_pinned", 0) + 1
 
     def _retract_before_death(self, i: int) -> None:
         """Valence by consequence: an event followed by a reset within death_lookback decisions was not
