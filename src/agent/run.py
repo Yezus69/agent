@@ -74,17 +74,18 @@ def cmd_live(args: argparse.Namespace) -> int:
     cfg = LifeConfig(**(json.loads(Path(args.config).read_text()) if args.config else {}))
     visible_mind = None
     if args.visible:
-        from agent.intent import VisibleMind
+        from agent.navigator import Mind
         from agent.llm import LLM
         llm = LLM(args.llm_url, log=_log, timeout=30.0)
         if not llm.health():
             fleet.close()
-            raise RuntimeError('visible goals need the local vision-language model')
-        visible_mind = VisibleMind(llm, out / 'visible' / 'mind', log=_log)
+            raise RuntimeError('navigation by sight needs the local vision-language model')
+        visible_mind = Mind(llm, out / 'visible' / 'mind', log=_log)
         cfg.lag = 0
-        cfg.visible.setdefault('embodiment', True)
     if args.discovery_steps is not None:
         cfg.arbiter["discovery_steps"] = int(args.discovery_steps)
+    if args.hz:
+        cfg.max_hz = float(args.hz)
     try:
         life = Life(fleet, eyes, out, device, cortex=cortex, cfg=cfg, log=_log, seed=args.seed, visible_mind=visible_mind)
         rep = life.run(args.minutes)
@@ -181,11 +182,12 @@ def main(argv: list[str] | None = None) -> int:
     lv.add_argument("--minutes", type=float, default=60.0)
     lv.add_argument("--mock", action="store_true", help="the CPU mock gym instead of SM64")
     lv.add_argument("--cortex", action="store_true", help="use the local VLM (llama-server) as the cortex")
-    lv.add_argument("--visible", action="store_true", help="learn controller effects to approach presently visible goals")
+    lv.add_argument("--visible", action="store_true", help="navigate by sight: the VLM picks destinations on the screen, the servo walks there")
     lv.add_argument("--llm-url", default="http://127.0.0.1:8090")
     lv.add_argument("--max-tokens", type=int, default=2000)
     lv.add_argument("--config", default=None, help="LifeConfig JSON overrides")
     lv.add_argument("--discovery-steps", type=int, default=None, help="fleet steps of all-instance babble at the start")
+    lv.add_argument("--hz", type=float, default=0.0, help="cap the decision rate per instance (a TV runs in real time)")
     lv.add_argument("--seed", type=int, default=0)
     lv.add_argument("--show-window", action="store_true")
     lv.set_defaults(fn=cmd_live)

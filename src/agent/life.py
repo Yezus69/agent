@@ -60,6 +60,7 @@ class LifeConfig:
     atlas_view_min_cent: float = 0.99        # views added to a node must be this close to its centroid: 0.5 let nodes
                                              # swallow the whole field (sealed probe: 1,040 units walked per stuck node)
     lag: int = 1                             # act one decision late so the eyes and pilot overlap the emulators
+    max_hz: float = 0.0                      # cap the decision rate per instance (a TV runs in real time; 0 = free-running)
     arbiter: dict = field(default_factory=dict)
     gcsl: dict = field(default_factory=dict)
     experiments: dict = field(default_factory=dict)
@@ -174,11 +175,11 @@ class Life:
         self.space = fleet.spec.actions
         self.visible = None
         if visible_mind is not None:
-            from agent.visuomotor import VisibleControl
+            from agent.navigator import Navigator
             if self.cfg.lag:
-                raise ValueError('visible intervention learning requires synchronous control (lag=0)')
-            self.visible = VisibleControl(self.space, self.N, visible_mind, self.out / 'visible',
-                                          seed=seed, device=device, **self.cfg.visible)
+                raise ValueError('navigation by sight needs synchronous control (lag=0)')
+            self.visible = Navigator(self.space, self.N, visible_mind, self.out / 'visible', log=log, seed=seed,
+                                     **self.cfg.visible)
         D = int(eyes.dim)
         self.D = D
         self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas")
@@ -337,22 +338,6 @@ class Life:
         """A walk from one place to another just ended for some instances: store how it was walked (the presses
         executed from the frame last seen at the start place up to this frame), with its start and end views."""
         rp = self.replay
-        if self.visible is not None:
-            for i, field in enumerate(self.visible.fields):
-                while field.completed:
-                    start, end = field.completed.popleft()
-                    if end != self.step or not 2 <= end - start <= min(self.routes.max_len, rp.blocks):
-                        continue
-                    # Frame t owns the actual input executed from t to t+1.
-                    # The certified endpoint is current; its input is not part of this episode.
-                    steps = np.arange(start, end)
-                    rows = (steps % rp.blocks) * rp.N + i
-                    if not np.all(rp.step[rows] == steps) or np.any(rp.flags[rows] & (FLAG_CUT | FLAG_BLACK)):
-                        continue
-                    u, node = int(rp.node[rows[0]]), int(nodes[i])
-                    if u >= 0 and node >= 0 and node != u and not self.atlas.same_place(u, node):
-                        self.routes.add(u, node, rp.feat[rows[0]], feats[i], rp.action[rows], end)
-            return
         for i in range(self.N):
             if flags[i] & (FLAG_CUT | FLAG_BLACK):
                 self.loc_broken[i] = True
@@ -629,7 +614,7 @@ class Life:
             visual_frames = frames
         feats = self.eyes(frames)
         if self.visible is not None:
-            self.visible.observe(visual_frames, feats)
+            self.visible.observe(visual_frames, feats, hud=self.events.hud_mask)
         prev_feats = feats.copy()
         th = thumbs_of(frames)
         prev_thumbs = th.copy()
@@ -646,9 +631,16 @@ class Life:
         axis = next((k for k, h in enumerate(self.space.heads) if h.kind == "axis"), 0)
         still = np.zeros(N, dtype=np.int64)                                 # decisions in a row with a neutral axis
         deadline = time.time() + max_minutes * 60.0
+        period = 1.0 / cfg.max_hz if cfg.max_hz > 0 else 0.0
+        next_tick = time.perf_counter()
         while time.time() < deadline and not self._stop and not (self.out / "STOP").exists():
             if max_steps is not None and self.step >= max_steps:
                 break
+            if period:
+                wait = next_tick - time.perf_counter()
+                if wait > 0:
+                    time.sleep(wait)
+                next_tick = max(next_tick + period, time.perf_counter() - period)
             if lag:
                 fleet.step_async(executing)             # the emulators work on t+1 while we think about t
             thumbs2 = np.concatenate([prev_thumbs, th], axis=-1)
@@ -658,7 +650,7 @@ class Life:
                 decided, intents, goal_nodes = self.arbiter.act(feats, thumbs2, nodes, changed, minted, prev_feats)
                 decided_trials = self.arbiter.trial_ids.copy()
             else:
-                decided = self.visible.act(visual_frames, feats)
+                decided = self.visible.act(visual_frames, feats, hud=self.events.hud_mask, nodes=nodes)
                 intents = np.full(N, 4, np.int64)
                 goal_nodes = np.full(N, -1, np.int64)
                 decided_trials = np.full(N, -1, np.int64)
@@ -709,7 +701,7 @@ class Life:
             if self.experiments is not None:
                 self.experiments.observe(prev_feats, acted, feats, acted_trials, flags)
             if self.visible is not None:
-                self.visible.observe(visual_frames, feats, acted, flags)
+                self.visible.observe(visual_frames, feats, acted, flags, hud=self.events.hud_mask, nodes=nodes)
             prev_nodes = nodes.copy()
             still = np.where(acted[:, axis] == 0, still + 1, 0)
             nodes, changed, minted = self.atlas.observe_all(self.trackers, feats, frames, (flags & FLAG_CUT) > 0,

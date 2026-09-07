@@ -1,6 +1,6 @@
 # AGENT — architecture v5: a TV, a controller, and a mind that learns from its own play
 
-**Status: v5 (2026-09-05) is the live design and the only code in `src/agent/`.** The v4 coach path
+**Status: v5 (2026-09-05) is the live design and the only code in `src/agent/`; since 2026-09-06 evening the live navigation is by sight (section 3.3, `run.py live --visible --hz 12`).** The v4 coach path
 (Go-Explore archive, coach-written reward programs, savestate curricula, per-skill PPO bodies) was removed on
 2026-09-05 because its advantages came from information a commercial game does not provide; what it
 established is summarised in `docs/RETROSPECTIVE.md`. Run v5 with `run.py live`.
@@ -33,6 +33,7 @@ scale. Each part maps to a small, measurable module:
 | optic lobe (fixed) | **Eyes** `place.PlaceEmbedder` | frozen DINOv2-small grid features of every frame (4608-d), shared by everything downstream | nothing (frozen) |
 | central complex (map) | **Atlas** `atlas.py` | a topological map: nodes = bags of views, edges = transitions taken (walk/cut/death/drop) with counts, durations and success; a forward-filtered **belief** localises each instance; Dijkstra plans; frontier scores say where to go next | its own visits and leg results (no gradients) |
 | descending command + nerve cord | **Pilot** `pilot.py` | ONE goal-conditioned policy for the whole game: eye feature, motion, three breadcrumb goal views, previous action, a tiny CNN on two 45x80 thumbnails → GRU → a 4-decision **action chunk** for every pad head, a temporal-distance head and an inverse-dynamics head | hindsight goal-conditioned supervised learning (GCSL) on its own replay, weighted by reachability advantage (WGCSL) and by event valence |
+| eyes on the screen, hand on the stick | **Navigation by sight** `navigator.py`, `ground.py` (live since 2026-09-06, `--visible`) | the slow mind (one VLM look, ~1.7 s) names ONE ground point on the screen to walk to, a lasting objective and the body's box; the fast loop keeps the destination as a screen-space belief carried by each decision's background homography, re-measured by its own template, and chooses the stick by a learned 2x2 map from stick to the body's motion against the ground; a collapsed pace tries the buttons and keeps the one that helps; outcomes go back to the mind | its own motion (recursive least squares), the mind's feedback |
 | mushroom body | **Replay valued store** + node valence | windows that ended in an event with positive valence are kept forever and sampled at a fixed share; the nodes that led there are credited; a valued window's actions can be replayed open-loop from its start node | events |
 | mushroom body (every hop) | **Route memory** `routes.py` | every walked hop stores the view it set off from, the presses, and the view it arrived with; a leg replays the route whose start view matches the current view (same camera frame), steers a hop planned BACKWARDS by the opposed stick sum of the recorded walk when the arrival view matches, and hands the rest to the pilot; routes that keep failing are retired | its own walks (no gradients) |
 | retina/periphery of the game | **Events** `events.py` | from pixels only: scene CUTs, BLACK loading, HUD changes (low temporal variance while the world moves AND edges in the average picture), FREEZEs (dialog/cutscene); reset = a cut that lands on a known start place (death or level exit) | nothing (thresholds) |
@@ -274,6 +275,80 @@ and its use must come from the route's own start (or arrival) view, not from an 
 The historical live check compared odometry with the sealed track: per step the
 odometric direction changes match the true ones (median error 12 degrees; turns > 20 degrees read 29 vs 33), speed
 reads 0.58 of the truth on average - but nothing corrected the heading between a route's recording and its use.
+
+## 3.3 Navigation by sight (2026-09-06, evening): the slow mind says where, the fast loop walks there
+
+Everything above learned steering from pairs of views and arrived one time in ten. A person on the couch does not:
+they look at the screen, decide where to walk, push the stick toward it, and keep the destination in mind while
+the camera swings and the character runs over it. The day's other attempt at that (a "visible" controller that
+pressed one input for three decisions, released it, waited for the camera to settle, measured a tracked pixel
+against a segmented body and stored the effect in a per-context memory) measured 87% of its time standing still
+and 153 of 251 trials lost to the pixel trackers; its protocol, not the idea, was the flaw, and it was removed
+(`visuomotor`, `transport`, `embodiment`, `segmentation`, `objective`, `landmarks`, `intent`). What replaced it:
+
+* **`ground.GroundMotion`** fits, every decision, ONE homography that carries the previous picture's background
+  onto the current one (KLT corners per cell, forward-backward checked, RANSAC; 5-9 ms on the CPU at 320 px) and
+  reports how well it fits. Sealed study on 12,000 real frames: with an inlier ratio >= 0.8 the residual on fresh
+  corners is 0.3 px (median over the whole recording 0.9 px, p90 21 px); a point carried through 10 decisions of
+  babble lands a median 7-15 px (2-5% of the width) from where KLT tracked it. The frames it cannot fit are SM64's
+  camera CUTS (the camera jumps to a new angle near walls and corners) and walls of one colour: those widen the
+  belief, they do not end it; only the event detector's cut does.
+* **`navigator.Navigator`** keeps a destination as a BELIEF in screen coordinates: carried by the homographies
+  (so it survives the body walking over it, the camera swinging it out of the frame, untextured grass), and
+  measured again whenever its own 21x21 template is found near the carried point (or anywhere in the picture
+  once the belief has grown vague). A destination ends arrived (at or just past the feet), blocked, cut, lost
+  (carried far outside the picture) or timed out, and the outcome goes back to the mind.
+* **`ground.ServoModel`** learns the 2x2 map from the stick to the body's velocity against the ground (pixels
+  at the feet), by recursive least squares on every moving decision - the servo is ready after ~40 moving
+  decisions and keeps adapting - and picks the stick direction whose predicted motion best aligns with the
+  screen-space error. The map is anisotropic under a follow camera (sideways ~11 px per decision, forward ~3), so
+  only its directions are used. Handedness and foreshortening are never told.
+* **`navigator.Mind`**: one VLM call per look (~1.5-1.8 s: the screen and the same screen with numbered rings on
+  one textured point per cell of a 4x8 grid) returns the ring to walk to, a lasting objective, the step's purpose
+  and the controlled body's box (Gemma answers coordinates on a 0-1000 grid; both conventions are read). The body
+  between looks: `ground.BodyTrack` carries the box by the flow inside it. The next look is requested before the
+  current destination ends, so the body keeps walking through the mind's latency.
+* **Pace, not "blocked".** Each destination's closing pace is compared with the pace destinations usually close
+  at; when it collapses the loop tries the pad's two-valued buttons one at a time (10-decision taps) and keeps
+  the one that restores the pace for the rest of the way, else reports blocked. In the moat this discovered the
+  A button (swim strokes) 52 times in one run, with no name for water anywhere in the code. When nothing moves
+  the body for 80 decisions an escape reflex pushes one way with a button tapped for 60 decisions.
+* **Refuted on the way (sealed, `runs/agent/walks1`)**: discovering the body from motion statistics. "The region
+  the background homography does not explain" is the HUD, the parallax of near trees and walls, and whichever
+  plane RANSAC missed; "the region whose residual obeys the stick" is the same set again (any plane the fit missed
+  moves with the stick), and under a follow camera the body is as screen-fixed as the animated camera icon. The
+  mind that chooses destinations can see which thing it controls; the loop only has to keep it.
+* **Screen-fixed things** (counters, the air meter that appears while swimming, the animated camera icon) are
+  learned as the cells whose corners do not move while the background does (`GroundMotion.fixed_mask`) and are
+  never offered as destinations; the variance-based HUD mask alone missed the animated ones and the mind walked
+  toward "the blue star icon" until this was added.
+
+Sealed probe (`scripts/probe_nav.py`: each destination joined with the owner's telemetry; one instance, the mind
+on the second GPU):
+
+| run | minutes | destinations | arrived | median decisions per arrival | net units per arrival | farthest from start | notes |
+|---|---|---|---|---|---|---|---|
+| GPT-6 visible 618 (for scale) | 20 | 251 trials | 74 settled | - | - | 3,596 | 87% of the time stationary |
+| nav2 | 5 | 40 | 10 | 8 | 175 | 7,104 | fell in the moat at minute 2 and stayed; the servo re-fitted itself to swimming |
+| nav3 | 5 | 49 | 8 | 39 | 314 | 10,800 | pace/button trials: 73 trials, 16 helpers (A in water) |
+| nav4 | 8 | 121 | 50 (41%) | 24 | 291 | 14,118 | look-ahead requests; 244 trials, 52 helpers; 30 timeouts, 25 lost |
+| nav5 (12 Hz real time, screen-fixed mask, escape reflex) | 8 | 54 | 21 (39%) | 15 | 180 | 9,454 | at real time a look spans ~20 decisions instead of ~45; look-ahead picks carried through a walk landed at the picture's edge (now rejected at birth); in the moat from minute 2 |
+| nav6 (+ hazard memory by place, walkable-ground appearance from under the feet) | 10 | NAV6 |
+
+What the film shows: on land the body walks to the ring and over it, the destination re-measured dozens of times
+on the way (a textured ring) or carried blind (grass) and still reached; a third of "arrivals" are trivial (a ring
+the mind chose a body-length away, or one that slid under the feet as the camera dipped) and the sealed net
+displacement says so (32% under 60 units). The remaining sink is the moat: the mind is drawn to edges ("the edge
+of the visible ground", "the base of the castle wall"), falls in, and underwater cannot even find the body; the
+prompt now names edges, drops and water as unreachable and the context reports when the body has been crawling.
+The mind's objectives are still weak ("explore the environment"); the castle door has been approached but not
+entered by intent.
+
+**What next compute buys.** (1) Stay out of the water: valence by consequence at the level of destinations (a step
+after which the body crawled is a step the mind is told never to repeat from that view) and the atlas's danger
+along the edge. (2) An objective that lasts: the mind keeps "the doorway" across looks and the loop reports which
+direction the objective went when it leaves the picture (the belief already knows). (3) Then the door, the lobby,
+the painting - each a cut event the atlas and the valued store already credit.
 
 ## 4. Running v5
 
