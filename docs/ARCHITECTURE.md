@@ -511,6 +511,59 @@ test passed in the initial full run, failed in a repeated full run and in isolat
 assertion, and passed on a clean export of HEAD. Its assertion was not weakened. That unresolved integration
 variability and the zero-star live result remain visible alongside the measured tracking improvement.
 
+## 3.6 The mind's word, not the loop's guess (2026-09-07, night): the castle entered by intent at 75 s
+
+Three critics (control, the mind, transfer) reviewed the plan against the sealed outputs of nav7-nav16 and
+verified, on those outputs, defects that no run had shown on its own:
+
+* **The mind copied the example ring id from the prompt's return template.** `"candidate":12` in the template
+  was the ring chosen in 40-70% of looks in four runs (nav10 56/139, nav12 76/177, nav14 87/186, nav16 83/120);
+  ring 12 sits in the horizon row on the right, and the goal text said "the castle is out of the picture to the
+  left" while the ring was at the far right edge. Much of the walking of section 3.3-3.5 was a prompt artifact.
+  Fixed: the template holds placeholders only; the reply must give `candidate_at` [x,y], which must lie within
+  one grid cell of the chosen ring (else the ring at that position, else a failed look); rings are numbered by
+  distance from the feet and never placed within 5% of the left/right border or 8% of the top. nav19 after the
+  fix: picked ids 13, 11, 14, 1, 5 ... with no dominant id.
+* **The helper carry-over made "sunk" self-fulfilling.** In nav16 the pace trial adopted the crouch button, the
+  carry-over re-attached it to every new goal and every escape push while sunk, the body crouch-crawled for
+  2,200 decisions, and the medium ratio stayed low by construction. Removed: a helper is re-earned by a
+  ten-decision trial per goal; escapes cycle the buttons.
+* **The screen-space feet speed is not a medium sensor.** An owner instrument (every medium reading joined with
+  the sealed track, `probe_medium.py`, nav17) measured on land: the feet's pixel speed correlates with the true
+  speed at 0.37; while running the ratio read 2.3 because the reference was copied at a bad moment (4 px
+  predicted, 13 achieved); 12% of running readings read "slow"; in water a swim with strokes reads as fast as a
+  run. Sinking is now the MIND's verdict: every look names `body_state` (ground / slow / air / hidden, judged
+  from the picture); two looks of "slow" sink, one of "ground" with a usual pace recovers; ground labels follow
+  the state. nav19-nav21: every sinking verdict true against the sealed track, 0 false negatives on land.
+* **The prompt hijacked the objective** ("the only worthwhile step is the nearest firm ground" made the mind
+  rewrite its lasting purpose), and the purpose text was dropped with its screen point, after which the mind
+  invented "explore the world" (nav19: 69 of 71 looks). Now recovery is a step and the purpose is copied
+  unchanged; the purpose outlives its point; the context says which side the objective went and, per atlas
+  place, where it was seen from; a walk "along the obstacle toward the side a way around is likelier" is asked
+  for explicitly; after three blind looks with nothing to walk to the camera head is tapped and the mind looks
+  again; after an entry the purpose moves on ("further in from ...").
+* A button is tried at a blockage only into known ground, including when nothing is known yet; the appearance
+  memory learns from every confirmed step on solid ground; "entered" requires a load (a black frame).
+
+| run | minutes | change | dry before the moat | sinkings true / false | castle |
+|---|---|---|---|---|---|
+| nav17 | 5 | the medium instrument | 30 s | 7 / 1 | no |
+| nav18 | 3.5 | body_state by the mind | 50 s (fence jump through an unguarded trial) | 1 / 0 | no |
+| nav19 | 2.4 | prompt template, no helper carry-over, jump guard when nothing is known | all dry | 0 / 0 | no (the purpose was lost: "explore the world") |
+| nav20 | 10 | the purpose persists | 5 min (the longest) | 3 / 0 | no: the castle out of sight, the body wandered west |
+| nav22 (seed 1) | 2 (stopped) | the purpose moves on after an entry | 1.5 min | 1 true | no: an ENTER goal at the fence tried the buttons and jumped the fence into the moat (enter goals now never try buttons and start only when the way looks walkable) |
+| nav23 (seed 1) | 3 (stopped) | no buttons while entering | all dry | 0 | no: walked along the hill wall with the castle out of sight; the look-around never fired (it was checked after the look request had gone out; moved ahead of it) |
+| nav24 (seed 1) | 3 (stopped) | look-around before the look | all dry | 0 | **entered at step 775 (65 s)** after a scan; then EIGHT entries and eight exits within a hundred decisions each: from inside the mind names the way in as "the doorway" and walks into it |
+| nav25 (seed 2) | 3 (stopped) | no entering from the entry place; the mind told the nearest doorway leads back out | all dry | 1 false (a dialog) | stuck 1 min in the game's own cutscene dialog (a text box; a button tap from an escape push got past it by luck), **entered at step 1891 (2.6 min)**, bounced out once through a WALK goal aimed at the door, then the mind said "explore away from the entrance toward other openings, stairs or rooms" |
+| nav21 | 4 (stopped) | side memory, look-around scan | 3 min | 1 true, 1 false (a stall read as "slow": the definition now excludes pushing against things) | **entered at step 900 (75 s)** by walking along the fence to the bridge and into the door, then twice more (steps 1025, 1250), walking back out through the same door each time within 75 decisions (the purpose move-on came after); then the moat |
+
+Three seeds in a row entered the castle within 65-160 s (nav21, nav24, nav25). What remains between the lobby and
+the painting, in the order it was met: the door bounce (a walk or an entry aimed at the way in from the entry place
+is now refused, and the mind is told), the game's own text boxes and menus (the mind now reports an `overlay`
+and the loop taps a button until it is gone), then the lobby's doors and the picture on the wall (the enter
+program) and the star-select screen (an overlay). The moat exit remains unsolved and matters less now that the
+door comes before the moat.
+
 ## 4. Running v5
 
 ```bash

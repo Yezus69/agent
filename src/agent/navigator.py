@@ -86,13 +86,16 @@ Choose the ONE candidate the character should walk to next. Rules:
   pushing against a wall, a fence or a tree), "slow" (in water or another medium that slows every movement:
   swimming, wading, sinking), "air" (jumping or falling), or "hidden" (not visible, a menu, a dialog). Judge it
   from the picture, not from the context.
+- Also say whether an interface element covers part of the screen, overlay: "dialog" (a text box, a message, a
+  speech bubble, a sign being read), "menu" (a selection screen, a list of choices, a title), or "none". The
+  learner presses buttons to get past dialogs and menus; the world does not respond until they are gone.
 
 Available IDs: {ids} (ring 1 is the nearest to the character's feet, higher numbers are farther)
 Context (your previous choices and what happened): {context}
 Return exactly this shape; fill every <...> from the picture (no number in this template is a suggestion):
 {{"tool":"go","args":{{"candidate":<ring id>,"candidate_at":[<x>,<y>],"objective_candidate":<ring id or null>,
 "objective":"<lasting purpose>","goal":"<this step's purpose>","evidence":"<what the chosen ring lies on>",
-"around":"<none|left|right>","body_status":"<confirmed|corrected|occluded|first_person>","body_state":"<ground|slow|air|hidden>",
+"around":"<none|left|right>","overlay":"<none|dialog|menu>","body_status":"<confirmed|corrected|occluded|first_person>","body_state":"<ground|slow|air|hidden>",
 "avatar":[<left>,<top>,<right>,<bottom>],"avatar_point":[<x>,<y>]}}}}"""
 
 
@@ -269,6 +272,7 @@ class Mind:
                                   avatar_point=None if feet is None else feet.tolist(),
                                   body_status=body_status, no_body=body_status == "first_person",
                                   around=next((k for k in ("left", "right") if k in str(args.get("around", "")).lower()), "none"),
+                                  overlay=next((k for k in ("dialog", "menu") if k in str(args.get("overlay", "")).lower()), "none"),
                                   body_state=next((k for k in ("slow", "air", "hidden", "ground")
                                                    if k in str(args.get("body_state", "")).lower()), "unknown"))
                 if choice is None and not error:
@@ -346,6 +350,11 @@ class _Inst:
         self.objective = None           # dict(point, text, born, sigma): the mind's lasting purpose, carried
         self.purpose = ""               # the purpose's words, kept after its point is gone
         self.purpose_step = -1
+        self.overlay = "none"           # the mind's word for an interface element covering the screen
+        self.overlay_looks = 0          # looks in a row that saw one
+        self.overlay_left = 0           # decisions of the button program to get past it
+        self.entry_node = -1            # the atlas place the body stood at right after its last entry: the way back out
+        self.entry_step = -10**9
         self.objective_side = ""        # where the objective went when its point was last carried
         self.objective_side_step = -1
         self.looks_blind = 0            # looks in a row that saw no ring on the objective
@@ -608,6 +617,13 @@ class Navigator:
         controls = {step: u for step, u, _ in it.pending_motion if step > at}
         self._verify_evidence(it, at, agree)
         self._body_state(i, res.get("body_state", "unknown"))
+        it.overlay = res.get("overlay", "none")
+        it.overlay_looks = it.overlay_looks + 1 if it.overlay != "none" else 0
+        if it.overlay != "none" and it.overlay_left == 0:
+            it.overlay_left = 12                               # tap a button, then look again
+            self.stats["overlays"] = self.stats.get("overlays", 0) + 1
+            if it.overlay_looks <= 2 or it.overlay_looks % 3 == 0:
+                self.log(f"nav {i}: the mind sees a {it.overlay}: pressing a button to get past it ({it.overlay_looks} looks)")
         key = "track_confirmed" if agree else "track_wrong" if source.known else "track_acquired"
         self.stats[key] = self.stats.get(key, 0) + 1
         it.look_step = at
@@ -713,6 +729,8 @@ class Navigator:
             for name in ("pending_motion", "pending_labels", "pending_ground"):
                 setattr(it, name, [sample for sample in getattr(it, name) if it.history.get(sample[0]) is not None])
             it.still_for = it.still_for + 1 if (m.still and not m.cut) else 0
+            if 0 < self.step - it.entry_step <= 30 and it.node >= 0:
+                it.entry_node = it.node                         # where the body stands just after coming in
             u = self._u(acted[i]) if acted is not None else np.zeros(2)
             it.last_stick = int(acted[i][self.axis]) if acted is not None else 0
             camera = acted is not None and any(int(acted[i][k]) != 0 for k, h in enumerate(self.space.heads)
@@ -810,8 +828,9 @@ class Navigator:
                     near_obj = (o is not None and it.body.feet is not None and
                                 np.linalg.norm((o["point"] - it.body.feet) * [it.gm.w, it.gm.h]) < self.ENTER_PX)
                     loaded = self.step - it.last_black <= 12          # a camera cut near a wall is not an entry
-                    if loaded and (g.kind == "enter" or (g.kind == "walk" and near_obj)):
-                        text = g.look["objective"] if g.kind == "enter" else (o or {}).get("text", "")
+                    if loaded and g.kind in ("enter", "walk"):
+                        # a load while walking is an entry of something, whether or not the objective's ring was near
+                        text = g.look["objective"] if g.kind == "enter" else ((o or {}).get("text") or it.purpose or g.look["objective"])
                         self._close(i, "entered", note=f"the objective '{text}' was entered: the scene changed")
                         it.objective = None
                         # the way in has been used: the purpose is now whatever lies further in
@@ -819,6 +838,7 @@ class Navigator:
                             it.purpose = ("further in from " + it.purpose)[:120]
                         it.objective_side = ""
                         self.seen_from.clear()
+                        it.entry_node, it.entry_step = it.node, self.step
                     elif g.kind == "enter":
                         self._close(i, "not_entered", note="the camera cut but the scene did not change")
                     else:
@@ -858,6 +878,9 @@ class Navigator:
         elif it.crawling >= 40:
             notes.append(f"for the last {it.crawling} decisions the body has moved at a small fraction of its usual "
                          "pace whatever the controller does (water? a pit? a corner?): choose the nearest way out onto firm ground")
+        if 0 <= self.step - it.entry_step < 900 and it.node == it.entry_node:
+            notes.append("the character came in through a doorway here " + str(self.step - it.entry_step) +
+                         " decisions ago: the nearest doorway leads back out; explore away from it, toward other openings, stairs or rooms")
         objective = None
         o = it.objective
         if o is not None:
@@ -924,6 +947,14 @@ class Navigator:
                     tmpl = self._template(gray_seen, res["point"])
                     found = self._find(it.gm.prev, tmpl, near=p if -0.5 < p[0] < 1.5 and -0.5 < p[1] < 1.5 else None)
                     inside = -0.15 < p[0] < 1.15 and -0.15 < p[1] < 1.05
+                    # at the place the body came in, a destination on the thing the mind names as the objective is
+                    # the way back out (nav24: eight entries, eight exits within a hundred decisions each)
+                    at_entry = it.node == it.entry_node and self.step - it.entry_step < 900
+                    obj_pt = res.get("objective_point")
+                    if at_entry and obj_pt is not None and np.linalg.norm((p - np.asarray(obj_pt)) * [it.gm.w, it.gm.h]) < 70:
+                        found, inside = None, False
+                        self.stats["way_in_vetoed"] = self.stats.get("way_in_vetoed", 0) + 1
+                        self.log(f"nav {i}: a step onto the way back out was refused")
                     if found is not None:
                         it.goal = _Goal(found, res, self.step, tmpl)
                         it.goal.measured = 1
@@ -982,11 +1013,20 @@ class Navigator:
                     g.node = it.node
                     self.stats["objective_walks"] += 1
                     self.stats["goals"] += 1
+            # the purpose is out of sight and the last looks found no way toward it: turn the view before the next look
+            if (g is None and it.pending is None and it.next is None and it.purpose and it.objective is None
+                    and it.looks_blind >= 3 and it.scan_left == 0 and self.camera_head is not None
+                    and self.step - it.scan_step >= 40 and it.escape_left == 0 and it.reflex_left == 0):
+                it.scan_left, it.scan_step = 6, self.step
+                it.scans += 1
+                it.looks_blind = 0
+                self.stats["scans"] = self.stats.get("scans", 0) + 1
+                self.log(f"nav {i}: looking around for '{it.purpose[:40]}' (scan {it.scans})")
             # 4. ask the mind when there is nothing to walk to, or the destination is nearly reached
             near = g is not None and g.kind == "walk" and it.body.known and \
                 np.linalg.norm((g.point - it.body.feet) * [it.gm.w, it.gm.h]) < self.NEAR_PX
             body_due = self.step - it.last_request >= self.BODY_LOOK_STEPS
-            if (it.pending is None and (it.next is None or body_due)
+            if (it.pending is None and (it.next is None or body_due) and it.scan_left == 0
                     and self.step - it.last_request >= self.REQUEST_GAP * (1 + it.fail_streak)
                     and (g is None or near or not it.body.known or body_due)):
                 frame = np.ascontiguousarray(frames[i]).copy()
@@ -1027,24 +1067,22 @@ class Navigator:
             # 5. walk
             a = actions[i]
             g = it.goal
-            # the purpose is out of sight and the last looks found no way toward it: turn the view and look again
-            if (g is None and it.pending is None and it.next is None and it.purpose and it.objective is None
-                    and it.looks_blind >= 3 and it.scan_left == 0 and self.camera_head is not None
-                    and self.step - it.scan_step >= 40 and it.escape_left == 0 and it.reflex_left == 0):
-                it.scan_left, it.scan_step = 6, self.step
-                it.scans += 1
-                it.looks_blind = 0
-                self.stats["scans"] = self.stats.get("scans", 0) + 1
+            if g is not None and self.step - g.born > g.budget and not (it.body.known and self.servo.ready):
+                self._close(i, "timeout" if g.kind == "walk" else ("return_failed" if g.kind == "return" else "not_entered"),
+                            note="ran out of time with the body unknown")
+                g = None
+            if it.overlay_left > 0 and self.buttons:
+                it.overlay_left -= 1
+                b = self.buttons[((it.overlay_looks - 1) // 3) % len(self.buttons)]
+                a[b] = 1 if self.step % 3 == 0 else 0
+                it.last_request = min(it.last_request, self.step - self.REQUEST_GAP)
+                continue
             if it.scan_left > 0:
                 it.scan_left -= 1
                 if it.scan_left == 5:
                     a[self.camera_head] = 1                       # the same tap each time: the view sweeps one way round
                 it.last_request = self.step - self.REQUEST_GAP        # a look right after the swing settles
                 continue
-            if g is not None and self.step - g.born > g.budget and not (it.body.known and self.servo.ready):
-                self._close(i, "timeout" if g.kind == "walk" else ("return_failed" if g.kind == "return" else "not_entered"),
-                            note="ran out of time with the body unknown")
-                g = None
             frozen = it.still_for >= (self.FREEZE_AFTER if it.last_stick != 0 else 3 * self.FREEZE_AFTER)
             if it.reflex_left == 0 and frozen and (it.last_stick != 0 or not it.body.known) and self.buttons and it.escape_left == 0:
                 # the picture has not moved although the stick was pushed (or nothing is known to push): a menu,
@@ -1096,7 +1134,10 @@ class Navigator:
                     o = it.objective
                     if o is not None and 0.0 <= o["point"][0] <= 1.0 and 0.0 <= o["point"][1] <= 1.0:
                         od = float(np.linalg.norm((o["point"] - feet) * [it.gm.w, it.gm.h]))
-                        if od < self.ENTER_PX and not self._known_bad(it, o["point"]):
+                        way_ok = (not self.ground.ready or it.small is None or
+                                  self.ground.connected(it.small, feet, o["point"], it.body.box) >= 0.6)
+                        at_entry = it.node == it.entry_node and self.step - it.entry_step < 900
+                        if od < self.ENTER_PX and not self._known_bad(it, o["point"]) and way_ok and not at_entry:
                             it.goal = _Goal(o["point"], self._synthetic_look("into " + o["text"][:60], o["text"]), self.step,
                                             self._template(it.gm.prev, o["point"]), kind="enter")
                             it.goal.budget = self.ENTER_STEPS
@@ -1146,6 +1187,9 @@ class Navigator:
                             if g.blocked_events >= 2 and g.kind != "return":
                                 self._close(i, "blocked" if g.kind == "walk" else "not_entered")
                                 continue
+                elif g.slow >= self.BLOCKED_AFTER and self.buttons and g.kind == "enter" and not it.sunk:
+                    self._close(i, "not_entered", note="walking into the objective was blocked (no jump while entering)")
+                    continue
                 elif g.slow >= self.BLOCKED_AFTER and self.buttons:
                     beyond_known = not (g.kind == "walk" and not it.sunk)     # a walk on firm ground: only into known ground
                     if g.kind == "walk" and it.tmap is not None and not it.sunk and not self._known_bad(it, feet + [0.0, 0.03]):
