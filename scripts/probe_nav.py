@@ -1,9 +1,9 @@
 """Sealed probe for a navigation-by-sight run: what the body actually did during each destination.
 
 Joins <run>/visible/goals.jsonl (the agent's own account: outcome, decisions, the destination's screen path) with
-<run>/score_rows.npy (owner telemetry the agent never reads: step, inst, node, level, x, y, z every 5 steps).
-Per outcome: how many, how long, how far the body walked (path) and got (net), and how often an "arrived" goal
-came with no real motion at all (a false arrival). Nothing here feeds back into the agent.
+<run>/score_rows.npy (owner telemetry the agent never reads: step, inst, level, x, y, z, arm every 5 steps).
+Per outcome and per arm (servo or pilot): how many, how long, how far the body walked (path) and got (net), and
+how often an "arrived" goal came with no real motion at all (a false arrival). Nothing here feeds back into the agent.
 
 Usage: python scripts/probe_nav.py runs/agent/<run>
 """
@@ -33,26 +33,27 @@ def main(run: Path) -> int:
             continue
         s0, s1 = g["step"] - g["decisions"], g["step"]
         seg = r[(r[:, 0] >= s0) & (r[:, 0] <= s1)]
+        key = (g["outcome"], g.get("arm", "servo"))
         if len(seg) < 2:
-            per[g["outcome"]].append((g["decisions"], 0.0, 0.0, int(seg[0, 3]) if len(seg) else -1))
+            per[key].append((g["decisions"], 0.0, 0.0))
             continue
-        xz = seg[:, [4, 6]]
+        xz = seg[:, [3, 5]]
         path = float(np.linalg.norm(np.diff(xz, axis=0), axis=1).sum())
         net = float(np.linalg.norm(xz[-1] - xz[0]))
-        per[g["outcome"]].append((g["decisions"], path, net, int(seg[-1, 3])))
-    print(f"{'outcome':10s} {'n':>4s} {'decisions':>10s} {'path units':>11s} {'net units':>10s} {'no motion':>10s}")
-    for k, v in sorted(per.items(), key=lambda kv: -len(kv[1])):
-        a = np.array([x[:3] for x in v], dtype=float)
-        print(f"{k:10s} {len(v):4d} {np.median(a[:, 0]):10.0f} {np.median(a[:, 1]):11.0f} {np.median(a[:, 2]):10.0f} "
+        per[key].append((g["decisions"], path, net))
+    print(f"{'outcome':10s} {'arm':6s} {'n':>4s} {'decisions':>10s} {'path units':>11s} {'net units':>10s} {'no motion':>10s}")
+    for (k, arm), v in sorted(per.items(), key=lambda kv: -len(kv[1])):
+        a = np.array(v, dtype=float)
+        print(f"{k:10s} {arm:6s} {len(v):4d} {np.median(a[:, 0]):10.0f} {np.median(a[:, 1]):11.0f} {np.median(a[:, 2]):10.0f} "
               f"{np.mean(a[:, 2] < 60):10.2f}")
     # the whole life: where the body went
     for i, r in by_inst.items():
-        xz = r[:, [4, 6]]
+        xz = r[:, [3, 5]]
         path = float(np.linalg.norm(np.diff(xz, axis=0), axis=1).sum())
         far = float(np.linalg.norm(xz - xz[0], axis=1).max())
-        scenes = [int(x) for x in np.unique(r[:, 3])]
+        scenes = [int(x) for x in np.unique(r[:, 2])]
         print(f"instance {i}: path {path:.0f} units, farthest from start {far:.0f}, scenes {scenes}, "
-              f"y range {r[:, 5].min():.0f}..{r[:, 5].max():.0f}")
+              f"y range {r[:, 4].min():.0f}..{r[:, 4].max():.0f}")
     return 0
 
 

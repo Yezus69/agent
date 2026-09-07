@@ -118,12 +118,15 @@ class MeasureSchema:
 
 @dataclass(frozen=True)
 class GameSpec:
+    """What an adapter tells the agent: the pad, and one or two sentences about the game for the mind.
+
+    ``brief`` is the only game knowledge the agent is handed. It names the game and what progress means
+    ("collect stars", "win the match") so the slow mind can bring its general knowledge to bear; it never
+    contains routes, scene-specific instructions or controls."""
     name: str
     actions: ActionSpace
     measure: MeasureSchema
-    frames_per_decision: int = 3
-    policy_hw: tuple[int, int] = (90, 160)
-    notes: str = ""
+    brief: str = ""
 
 
 __all__ = ["ActionHead", "ActionSpace", "MeasureSchema", "GameSpec", "StepResult"]

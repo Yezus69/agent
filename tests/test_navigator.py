@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agent.gamespec import ActionHead, ActionSpace  # noqa: E402
 from agent.ground import Motion  # noqa: E402
-from agent.navigator import Mind, Navigator, _Goal  # noqa: E402
+from agent.mind import Mind  # noqa: E402
+from agent.navigator import Navigator, _Goal  # noqa: E402
 from agent.perception import VisualHistory  # noqa: E402
 
 

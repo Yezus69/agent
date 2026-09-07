@@ -1,4 +1,4 @@
-"""A tiny CPU gym with the fleet interface, for tests and dry runs.
+"""A tiny CPU gym with the fleet interface, and a scripted mind for it, for tests and dry runs.
 
 Two scenes. Scene 16 ("grounds") is a field with a moat running north to
 south, crossed by one bridge; a door on the far side leads to scene 6
@@ -18,6 +18,7 @@ import numpy as np
 
 from agent.gamespec import ActionHead, ActionSpace, GameSpec, MeasureSchema, StepResult
 from agent.measure import invalid_measure
+from agent.mind import Mind, Notebook
 
 POLICY_HW = (90, 160)
 
@@ -72,7 +73,8 @@ class MockFleet:
         self.log = log
         self.rng = np.random.default_rng(seed)
         self.spec = GameSpec("mock", MOCK_ACTIONS, MOCK_MEASURE,
-                             frames_per_decision=self.fpd, policy_hw=POLICY_HW)
+                             brief="A top-down test world: a field with a moat, a bridge and a door to an inner room "
+                                   "that holds a star.")
         self.states = [_State() for _ in range(self.n)]
         self.steps = 0
         self.blind_steps = 0
@@ -221,4 +223,93 @@ class MockFleet:
         return img
 
 
-__all__ = ["MockFleet", "MOCK_ACTIONS", "MOCK_MEASURE", "GROUNDS", "INSIDE", "DOOR", "STAR"]
+
+class MockMind:
+    """A scripted stand-in for the VLM on the mock world: it sees the red body and the yellow door or star, picks
+    the ring nearest the target that does not cross blue water, judges a grey room as progress and a return to the
+    green field as a setback. It exercises every path of the body and the life without a model server."""
+
+    def __init__(self, out_dir=None, *, log=print) -> None:
+        self.log = log
+        self.calls = 0
+        self.seconds = 0.0
+        self.failures = 0
+        self.plans = 0
+        self.judgements: dict = {}
+        self.notebook = Notebook(None)
+        self.experience = self.ground = self.eyes = self.depth = None
+
+    @staticmethod
+    def _blob(frame, pick):
+        ys, xs = np.nonzero(pick)
+        if len(xs) < 3:
+            return None
+        h, w = frame.shape[:2]
+        return np.array([xs.min() / w, ys.min() / h, (xs.max() + 1) / w, (ys.max() + 1) / h])
+
+    def look(self, frame, context, body_box=None, hud=None, veto=(), connected=None, objective=None, bad=None,
+             patches=None, body_track=None):
+        self.calls += 1
+        f = frame.astype(int)
+        r, g, b = f[..., 0], f[..., 1], f[..., 2]
+        box = self._blob(frame, (r > 200) & (g < 170) & (b < 170))
+        target = self._blob(frame, (r > 200) & (g > 200) & (b < 120))
+        feet = None if box is None else [(box[0] + box[2]) / 2, box[3]]
+        choices = Mind.candidates(frame, box, hud, veto, None, bad)
+        water = (b > 150) & (r < 80)
+        h, w = frame.shape[:2]
+
+        def wet(point):
+            if feet is None:
+                return 0
+            n = 24
+            xs = np.clip((feet[0] + (point[0] - feet[0]) * np.linspace(0, 1, n)) * w, 0, w - 1).astype(int)
+            ys = np.clip((feet[1] + (point[1] - feet[1]) * np.linspace(0, 1, n)) * h, 0, h - 1).astype(int)
+            return int(water[ys, xs].sum())
+        aim = np.array([(target[0] + target[2]) / 2, (target[1] + target[3]) / 2]) if target is not None else np.array([1.2, 0.5])
+        dry = [c for c in choices if wet(c["point"]) == 0] or choices
+        choice = min(dry, key=lambda c: np.linalg.norm(np.asarray(c["point"]) - aim), default=None)
+        result = dict(id=0 if choice is None else choice["id"], point=None if choice is None else choice["point"],
+                      cell=(-1, -1) if choice is None else tuple(choice["cell"]),
+                      objective_point=None if target is None else aim.tolist(), target_evidence=None,
+                      recalled_crossing=None, change_vantage=False, landmark_proposal=None, backtracks=[],
+                      objective="the yellow thing" if target is not None else "the way to the right",
+                      intent="test" if target is not None else "walk", message="",
+                      goal="walk to the ring nearest the yellow target on dry ground", evidence="",
+                      avatar=None if box is None else box.tolist(), avatar_point=feet,
+                      body_status="corrected" if box is not None else "occluded", no_body=False,
+                      body_reply="", body_error=None,
+                      independent_body=dict(avatar=None if box is None else box.tolist(), avatar_point=feet),
+                      body_tracking=body_track, around="none", overlay="none", body_state="ground", replan=False,
+                      feet_clipped=False)
+        self.failures += int(choice is None)
+        return result
+
+    def plan(self, frame, context, sheet=None, reason=""):
+        self.plans += 1
+        self.notebook.update(dict(goal="collect the star in the inner room",
+                                  plan=["cross the bridge", "enter the door", "reach the star"],
+                                  now="the yellow door across the bridge", lessons=["blue water kills"],
+                                  controls="unknown", places="a field, a moat, a room"))
+        return dict(self.notebook.data)
+
+    def judge(self, key, before, after, context, crop=None):
+        self.calls += 1
+        f = np.asarray(after).astype(int)
+        grey = float(np.abs(f[..., 0] - f[..., 1]).mean()) < 12 and float(f[..., 2].mean()) > 60
+        if key.startswith("hud:"):
+            out = dict(name="a counter went up", kind="progress", valence=1.0, respawn=False, evidence="a new mark top-left")
+            self.judgements[key] = out
+            return out
+        if grey:
+            return dict(name="entered the inner room", kind="progress", valence=1.0, respawn=False, evidence="grey floor")
+        return dict(name="back on the field", kind="setback", valence=-0.5, respawn=True, evidence="green field again")
+
+    def summary(self):
+        return dict(calls=self.calls, plans=self.plans, failures=self.failures, notebook=self.notebook.brief())
+
+    def close(self):
+        pass
+
+
+__all__ = ["MockFleet", "MockMind", "MOCK_ACTIONS", "MOCK_MEASURE", "GROUNDS", "INSIDE", "DOOR", "STAR"]

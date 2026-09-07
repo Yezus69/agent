@@ -1,11 +1,12 @@
-"""Frame-only navigation with a learned controller and memory of its own consequences.
+"""The body: frames in, pad out, the mind consulted between destinations.
 
-A slow planner chooses concrete visual targets; a separate observer measures the body.
-The fast loop carries both through visual motion and learns steering from confirmed tracks.
-Controller experiments retain measured, camera-compensated effects across situations.
-Executed approaches retain before/after images; a scene transition is a consequence to
-inspect, never automatically a success. The planner retrieves those episodes and visible
-instructions when deciding what to try next.
+A destination is a point on the screen chosen by the mind. The fast loop carries it through the background
+motion, keeps the body's identity between looks, and walks: by the SERVO (a learned linear stick-to-motion map,
+the teacher) or by the PILOT (the learned goal-conditioned policy) once the pilot's arrival rate has earned it
+goals. Controller experiments retain measured, camera-compensated effects across situations. Executed approaches
+retain before/after images; a scene change is a consequence the mind judges, never automatically a success.
+Every decision exports the feet, the homography, the objective and which arm acted, so the replay can turn the
+body's own motion into hindsight goals for the pilot.
 """
 
 from __future__ import annotations
@@ -20,63 +21,16 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from agent.ground import BodyTrack, DepthGround, GroundAppearance, GroundMotion, Motion, ServoModel, Traversability, VideoBodyTrack
 from agent.experience import Experience
+from agent.ground import BodyTrack, DepthGround, GroundAppearance, GroundMotion, Motion, ServoModel, Traversability, VideoBodyTrack
 from agent.motor_memory import MotorMemory
-from agent.llm import extract_tool_call
-from agent.perception import BodyObserver, TargetObserver, VisualHistory
-from agent.replay import FLAG_BLACK, FLAG_CUT
-
-_SYSTEM = """You are the eyes and intentions of a learner in an unfamiliar interactive 3D world. You see only the
-screen: no manual, no map, no memory of other games. You choose WHERE the controlled character should walk next;
-another part of the learner works the controller. Reply with one JSON object and nothing else."""
-
-_PROMPT = """Image 1 is the current screen. Image 2 marks candidate destinations on the SAME screen.
-Any later image is remembered experience, NOT the current screen.
-Numbered rings and colored crosses are your own annotations, never game objects.
-
-Explore this unfamiliar world, discover useful interactions and accomplish the challenges it presents.
-Prefer accessible openings and connected paths into new spaces over scenery, roofs or distant decorations.
-Choose one numbered ring on connected ground to approach a SPECIFIC visible thing worth investigating.
-Give that thing's ring as objective_candidate (it can be on any surface), or null if hidden.
-Name that concrete thing in objective: distinguish its appearance and location. A vague phrase like
-"explore further" is not a target. Keep pursuing it across views while making progress. After repeated
-failures, inspect a different approach or try another untested thing. Use your remembered consequences.
-If memory contains exploration_goal, it is your continuing larger goal. Choose steps that find and use
-that remembered crossing, rather than replacing it with nearby scenery. If it is hidden and no useful
-approach is visible, set intent="look" and candidate=null to turn the view and search for it.
-Do not repeatedly approach the same thing and call that progress. Reaching ground is only an approach;
-testing an object may require contact or a controller experiment. Set intent="test" to investigate an
-object at close range, or "walk" for ordinary travel. The body learns which buttons help through trials.
-Read visible messages for clues. Do not assume game rules, routes, controls, or hidden destinations from
-recognizing the game. An unfamiliar object is worth investigating even if it is not an obvious doorway.
-A scene change is NOT necessarily progress: compare the remembered before/after images to distinguish
-a new place, a return to an old place, and a setback. Choose an untried alternative when in a loop.
-
-The chosen ground must connect to the body: go around walls, water, gaps and cliffs. Choose a point along
-the accessible path, not beyond an obstacle. Set around="left" or "right" when going around one.
-If the body is swimming or trapped, first find a visible way to firm ground while retaining the target.
-If a target is out of view, choose a step that reveals it; do not claim to see it.
-
-Judge body_state: "ground", "slow" (swimming/sinking), "air", or "hidden".
-body_status is "visible", "occluded", or "first_person" ONLY for a view through its eyes.
-overlay is "dialog", "menu", or "none". The body will experiment with buttons to dismiss an overlay.
-If there is a message, copy its readable content into message; otherwise use an empty string. These
-observed instructions will be remembered. Never invent missing or unreadable text.
-
-Available ring IDs: {ids}
-Your observed experience and current intention: {context}
-Return one JSON object:
-{{"tool":"go","args":{{"candidate":<ring>,"objective_candidate":<ring or null>,
-"objective":"<specific target>","goal":"<next approach and why>","evidence":"<visible ground at ring>",
-"intent":"<walk|test|look>","around":"<none|left|right>","overlay":"<none|dialog|menu>","message":"<visible text>",
-"body_status":"<visible|occluded|first_person>","body_state":"<ground|slow|air|hidden>"}}}}"""
-
-
+from agent.perception import VisualHistory
+from agent.replay import (ARM_BABBLE, ARM_IDLE, ARM_PILOT, ARM_REFLEX, ARM_SERVO, ARM_TRIAL, FLAG_BLACK, FLAG_CUT,
+                          KIND_ENTER, KIND_REACH)
 
 
 def _num(v, n):
-    """Fractions of the image; a model that answers on a 0-1000 grid (a common convention) is read the same way."""
+    """Fractions of the image; a model that answers on a 0-1000 grid is read the same way."""
     try:
         a = np.asarray(v, dtype=float)
     except (TypeError, ValueError):
@@ -90,431 +44,16 @@ def _num(v, n):
     return np.clip(a, 0.0, 1.0)
 
 
-class Mind:
-    """One look: candidates on the screen, one VLM call, one destination and the body's place."""
-
-    GRID = (4, 8)
-
-    def __init__(self, llm, out_dir: Path | None, *, log=print) -> None:
-        self.llm, self.log = llm, log
-        self.out = Path(out_dir) if out_dir is not None else None
-        if self.out is not None:
-            self.out.mkdir(parents=True, exist_ok=True)
-        self.calls = 0
-        self.seconds = 0.0
-        self.failures = 0
-        self.search = {}
-        self._lock = threading.Lock()
-        self.body_observer = BodyObserver(llm)
-        self.target_observer = TargetObserver(llm)
-        self.body_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="body-observer")
-
-    @classmethod
-    def candidates(cls, frame: np.ndarray, body_box=None, hud=None, veto=(), connected=None, bad=None) -> list[dict]:
-        """`connected(point) -> fraction` optionally scores the screen path from the feet; below 0.6 is not offered.
-        `bad(point) -> bool` says the ground at the point is known to sink or stop the body: never offered."""
-        h, w = frame.shape[:2]
-        gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
-        allowed = np.full((h, w), 255, np.uint8)
-        if hud is not None:
-            hm = cv2.resize(hud.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST)
-            allowed[cv2.dilate(hm, np.ones((9, 9), np.uint8)) > 0] = 0
-        if body_box is not None:
-            x0, y0, x1, y1 = (np.asarray(body_box) * [w, h, w, h]).astype(int)
-            allowed[max(0, y0 - 6):y1 + 6, max(0, x0 - 6):x1 + 6] = 0
-            # nor right at the feet: a destination must cover some ground
-            cv2.circle(allowed, (int((x0 + x1) / 2), y1), int(0.14 * w), 0, -1)
-        rows, cols = cls.GRID
-        out = []
-        for r in range(rows):
-            for c in range(cols):
-                ys, ye, xs, xe = r * h // rows, (r + 1) * h // rows, c * w // cols, (c + 1) * w // cols
-                cell = allowed[ys:ye, xs:xe]
-                if cell.mean() < 128 or (r, c) in veto:
-                    continue
-                # the central part of the cell, so neighbours stay distinct on the picture
-                my, mx = (ye - ys) // 5, (xe - xs) // 5
-                sub = gray[ys + my:ye - my, xs + mx:xe - mx]
-                p = cv2.goodFeaturesToTrack(sub, 1, 0.02, 4, mask=cell[my:-my, mx:-mx], blockSize=5)
-                if p is not None:
-                    x, y = p[0, 0] + [xs + mx, ys + my]
-                else:
-                    x, y = (xs + xe) / 2, (ys + ye) / 2
-                point = [float(x) / w, float(y) / h]
-                out.append(dict(id=0, point=point, cell=[r, c],
-                                connected=connected is None or connected(point) >= 0.6,
-                                bad=bad is not None and bad(point)))
-        # rings at the picture's borders end 'lost' as soon as the body moves: never offered
-        out = [c for c in out if 0.05 <= c["point"][0] <= 0.95 and c["point"][1] >= 0.08]
-        kept = [c for c in out if c["connected"] and not c["bad"]]
-        if len(kept) < 4:
-            kept = [c for c in out if not c["bad"]]  # unfamiliar ground is allowed; learned hazards stay excluded
-        if body_box is not None:
-            fx, fy = (body_box[0] + body_box[2]) / 2, body_box[3]
-            kept.sort(key=lambda c: (c["point"][0] - fx) ** 2 + (c["point"][1] - fy) ** 2)
-        for k, c in enumerate(kept):
-            c["id"] = k + 1
-            del c["connected"], c["bad"]
-        return kept
-
-    @staticmethod
-    def annotate(frame: np.ndarray, choices: list[dict], objective=None, body_box=None) -> np.ndarray:
-        image = frame.copy()
-        h, w = image.shape[:2]
-        if body_box is not None:
-            x0, y0, x1, y1 = np.rint(np.asarray(body_box) * [w, h, w, h]).astype(int)
-            cv2.rectangle(image, (x0, y0), (x1, y1), (0, 255, 0), 2)
-            cv2.drawMarker(image, ((x0 + x1) // 2, y1), (0, 255, 0), cv2.MARKER_CROSS, 12, 2)
-        if objective is not None and 0 <= objective[0] <= 1 and 0 <= objective[1] <= 1:
-            ox, oy = np.rint(np.asarray(objective) * [w, h]).astype(int)
-            cv2.drawMarker(image, (ox, oy), (255, 0, 255), cv2.MARKER_TILTED_CROSS, 22, 3)
-        for ch in choices:
-            x, y = np.rint(np.asarray(ch["point"]) * [w, h]).astype(int)
-            cv2.circle(image, (x, y), 5, (0, 0, 0), 3)
-            cv2.circle(image, (x, y), 5, (255, 255, 0), 1)
-            pos = (max(1, min(w - 26, x + 6)), max(14, y - 6))
-            cv2.putText(image, str(ch["id"]), pos, cv2.FONT_HERSHEY_SIMPLEX, 0.52, (0, 0, 0), 3)
-            cv2.putText(image, str(ch["id"]), pos, cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
-        return image
-
-    def look(self, frame: np.ndarray, context: dict, body_box=None, hud=None, veto=(), connected=None,
-             objective=None, bad=None, patches=None, body_track=None) -> dict | None:
-        """Blocking; run it on a worker. Returns dict(point, cell, id, objective, goal, evidence, avatar, avatar_point)."""
-        t0 = time.monotonic()
-        with self._lock:
-            self.calls += 1
-            call = self.calls
-        body_future = self.body_pool.submit(self.body_observer.look, frame)
-        remembered, evidence = {}, []
-        if getattr(self, "experience", None) is not None:
-            remembered, evidence = self.experience.recall(frame, limit=2, actor=context.get("actor", 0))
-            context = dict(context, memory=remembered)
-        independent_body = body_future.result()
-        body_reading = independent_body
-        if body_track is not None:
-            # Persistent video identity supplies this frame's geometry. The independent
-            # observer remains separate evidence for confirming learning, not a reseed.
-            body_reading = dict(independent_body, avatar=body_track["box"], avatar_point=body_track["feet"],
-                                feet_clipped=body_track["clipped"],
-                                body_status="corrected" if body_track["feet"] is not None else "occluded")
-            body_box = body_track["box"]
-        observed_box = _num(body_reading.get("avatar"), 4)
-        feet_clipped = bool(body_reading.get("feet_clipped", False))
-        observed_feet = None
-        geometry = None
-        if observed_box is not None and np.all(observed_box[2:] > observed_box[:2]):
-            body_box = observed_box
-            observed_feet = None if feet_clipped else np.array([(body_box[0] + body_box[2]) / 2, body_box[3]])
-            if getattr(self, "depth", None) is not None and observed_feet is not None:
-                geometry = self.depth.snapshot(frame, observed_feet, body_box)
-            ground = getattr(self, "ground", None)
-            if ground is not None and ground.ready and observed_feet is not None:
-                def connected(point):
-                    return ground.connected(frame, observed_feet, point, body_box)
-        if geometry is not None:
-            obstacles = geometry["blocked"]
-            def bad(point, _prior=bad):
-                x, y = point
-                obstacle = (0 <= x < 1 and 0 <= y < 1
-                            and obstacles[int(y * obstacles.shape[0]), int(x * obstacles.shape[1])])
-                return bool(obstacle or (_prior is not None and _prior(point)))
-        path_rows = max(8, round(40 * frame.shape[0] / frame.shape[1]))
-        blocked_path = None if bad is None else np.array([
-            [bad(((x + 0.5) / 40, (y + 0.5) / path_rows)) for x in range(40)] for y in range(path_rows)])
-        choices = self.candidates(frame, body_box, hud, veto, connected, bad)
-        backtracks = [p for rec in remembered.get("backtracks", [])
-                      for p in (rec.get("target_now"), rec.get("objective_now")) if p is not None]
-        exhausted = [r["point"] for r in remembered.get("exhausted_targets", [])]
-        veto_targets = backtracks + exhausted
-        def returning(point, targets=None):
-            scale = np.array([1.0, frame.shape[0] / frame.shape[1]])
-            return any(np.linalg.norm((np.asarray(point) - p) * scale) < 0.16
-                       for p in (backtracks + exhausted if targets is None else targets))
-        alternatives = [c for c in choices if not returning(c["point"])]
-        if len(alternatives) >= 3:
-            choices = alternatives
-        else:
-            backtracks = []  # an explored route remains available when this view offers no alternative
-        if objective is not None and returning(objective):
-            objective = None
-        # the objective's own ring is offered even where the ground path is not walkable: it is an identity
-        objective_choice = None
-        if objective is not None and 0.02 < objective[0] < 0.98 and 0.02 < objective[1] < 0.98:
-            objective_choice = dict(id=max((c["id"] for c in choices), default=0) + 1,
-                                    point=[float(objective[0]), float(objective[1])], cell=[-1, -1])
-            choices = choices + [objective_choice]
-        parent_goal = remembered.get("exploration_goal")
-        actor = context.get("actor", 0)
-        search_key = parent_goal["episode"] if parent_goal is not None else ("region", remembered.get("region", {}).get("id", 0))
-        previous, attempts = self.search.get(actor, (None, 0))
-        attempts = attempts if previous == search_key else 0
-        change_vantage = attempts >= 7
-        if change_vantage:
-            def open_ground(candidate):
-                if observed_feet is None or candidate["cell"] == [-1, -1] or returning(candidate["point"], veto_targets):
-                    return False
-                point = np.asarray(candidate["point"])
-                distance = np.linalg.norm((point - observed_feet) * [1.0, frame.shape[0] / frame.shape[1]])
-                if not 0.12 <= distance <= 0.35:
-                    return False
-                line = np.linspace(observed_feet, point, 24)
-                line = line[~((line[:, 0] >= body_box[0]) & (line[:, 0] <= body_box[2])
-                              & (line[:, 1] >= body_box[1]) & (line[:, 1] <= body_box[3]))]
-                if len(line) < 4 or (bad is not None and any(bad(p) for p in line)):
-                    return False
-                supported = connected is not None and connected(point) >= 0.6
-                if geometry is not None:
-                    h, w = geometry["ground"].shape
-                    xy = np.clip((line * [w, h]).astype(int), [0, 0], [w - 1, h - 1])
-                    supported |= float(geometry["ground"][xy[:, 1], xy[:, 0]].mean()) >= 0.8
-                return supported
-            choices = [c for c in choices if open_ground(c)]
-        landmark = None
-        if parent_goal is not None and not change_vantage and patches is not None and getattr(self, "eyes", None) is not None:
-            landmark = self.experience.landmark(parent_goal["episode"], patches, self.eyes,
-                                                body_box=body_box, hud=hud)
-            if landmark is not None:
-                landmark = dict(landmark, candidate=max((c["id"] for c in choices), default=0) + 1)
-                choices = choices + [dict(id=landmark["candidate"], point=landmark["point"], cell=[-1, -1])]
-                context = dict(context, landmark_proposal=landmark)
-        annotated = self.annotate(frame, choices)
-        images = [frame, annotated]
-        images.extend(evidence)
-        prompt = _PROMPT.format(ids=[c["id"] for c in choices],
-                                context=json.dumps(context, ensure_ascii=False, default=str))
-        if change_vantage:
-            prompt += ("\nRecent searches or rejected targets have not found a useful next interaction. This turn's "
-                       "rings are nearby connected ground away from remembered veto targets. Choose one with intent=walk "
-                       "to change the body's vantage point and inspect another view. Leave objective_candidate=null; "
-                       "this step does not claim the remembered object is visible. If there are no rings, use intent=look.")
-        if landmark is not None:
-            prompt += ("\nThe landmark_proposal ring resembles the image patch at your previously used crossing. "
-                       "It may show the enclosing structure while the small target itself is too far away to see. "
-                       "Inspect that part of the current screen and choose a ground ring along a connected approach "
-                       "to investigate it. The resemblance does not prove object identity or that the ring is walkable. "
-                       "If an obstacle intervenes, choose a path around it. Keep the remembered crossing as the larger goal.")
-        reply, result, error = "", None, None
-        try:
-            reply = self.llm.chat([{"role": "system", "content": _SYSTEM}, {"role": "user", "content": prompt}],
-                                  images, max_tokens=480, temperature=0.2,
-                                  extra={"chat_template_kwargs": {"enable_thinking": False}})
-            tool = extract_tool_call(reply)
-            args = tool.get("args", {}) if isinstance(tool, dict) and tool.get("tool") == "go" else None
-            if isinstance(args, dict):
-                try:
-                    cid = int(str(args.get("candidate")).lstrip("#"))
-                except (TypeError, ValueError):
-                    cid = -1
-                choice = next((c for c in choices if c["id"] == cid and c["cell"] != [-1, -1]), None)
-                try:
-                    oid = int(str(args.get("objective_candidate")).lstrip("#"))
-                except (TypeError, ValueError):
-                    oid = -1
-                obj_choice = next((c for c in choices if c["id"] == oid), None)
-                reused = next((r for r in remembered.get("forward_crossings", [])
-                               if r.get("target_now") is not None and not r.get("destination_active")
-                               and r.get("confidence", 0) >= 0.5), None)
-                if reused is not None and args.get("body_state") == "ground" and args.get("overlay", "none") == "none":
-                    # Reuse an executed approach that revealed a deeper region, whenever its source
-                    # geometry is recognized. This is a learned destination, never a recorded route.
-                    choice = dict(point=reused["target_now"], cell=[-1, -1])
-                    obj_choice = dict(point=reused.get("objective_now") or reused["target_now"])
-                    args = dict(args, objective=reused["objective"], goal=reused["goal"], intent="test")
-                    cid = 0
-                else:
-                    reused = None
-                seeking = False
-                parent = remembered.get("exploration_goal")
-                if parent is not None and reused is None and args.get("body_state") == "ground" and args.get("overlay", "none") == "none":
-                    if not change_vantage:
-                        seeking = True
-                        args = dict(args, objective=parent["next_crossing"], intent="test",
-                                    goal="find and approach the previously used crossing: " + parent["next_crossing"])
-                target_reading = None
-                context_reading = None
-                if (args.get("objective") and args.get("overlay", "none") == "none"
-                        and (not change_vantage or reused is not None)
-                        and (not feet_clipped or args.get("body_status") == "first_person")):
-                    reference_id = reused["episode"] if reused is not None else parent["episode"] if seeking else None
-                    reference = None if reference_id is None else self.experience.departure_image(reference_id)
-                    target_reading = self.target_observer.look(
-                        frame, str(args["objective"]), reference=reference,
-                        proposal=None if obj_choice is None else obj_choice["point"])
-                if (parent is not None and reused is None and not feet_clipped and observed_feet is not None
-                        and args.get("body_state") == "ground" and args.get("overlay", "none") == "none"
-                        and (target_reading is None or target_reading["visibility"] != "visible")):
-                    reference = self.experience.departure_image(parent["episode"])
-                    if reference is not None:
-                        context_reading = self.target_observer.context(frame, parent["next_crossing"], reference)
-                body_status = str(args.get("body_status", "")).lower()
-                if args.get("message") and getattr(self, "experience", None) is not None:
-                    self.experience.remember_message(frame, str(args["message"]))
-                box, feet = _num(body_reading.get("avatar"), 4), _num(body_reading.get("avatar_point"), 2)
-                body_status = "first_person" if body_status == "first_person" and (box is None or feet_clipped) else body_reading["body_status"]
-                # Coordinates are independent visual evidence. Some models say "confirmed" while
-                # returning a different box; never overwrite that correction with our own estimate.
-                if body_status == "confirmed" and body_box is not None and box is None and feet is None:
-                    box = np.asarray(body_box, dtype=np.float64).copy()
-                if body_status in ("occluded", "first_person"):
-                    box = feet = None
-                if box is not None and (box[2] - box[0] < 0.01 or box[3] - box[1] < 0.01):
-                    box = None
-                if box is not None:
-                    # the feet are the bottom of the body, whatever point the model named
-                    feet = np.array([(box[0] + box[2]) / 2, box[3]])
-                elif feet is not None:
-                    box = np.array([feet[0] - 0.04, feet[1] - 0.15, feet[0] + 0.04, feet[1]])
-                if box is not None:
-                    body_status = "confirmed" if body_status == "confirmed" and body_box is not None else "corrected"
-                elif body_status != "first_person":
-                    body_status = "occluded"
-                # A useful body observation must survive an invalid/unavailable destination.
-                result = dict(id=cid if choice is not None else 0,
-                                  point=None if choice is None else choice["point"],
-                                  cell=(-1, -1) if choice is None else tuple(choice["cell"]),
-                                  objective_point=None if obj_choice is None else list(obj_choice["point"]),
-                                  target_evidence=target_reading,
-                                  recalled_crossing=None if reused is None else reused["episode"],
-                                  change_vantage=change_vantage and reused is None,
-                                  landmark_proposal=landmark,
-                                  backtracks=backtracks,
-                                  objective=str(args.get("objective", ""))[:200],
-                                  intent=args["intent"] if args.get("intent") in ("test", "look") else "walk",
-                                  message=str(args.get("message", ""))[:1200],
-                                  goal=str(args.get("goal", ""))[:200], evidence=str(args.get("evidence", ""))[:300],
-                                  avatar=None if box is None else box.tolist(),
-                                  avatar_point=None if feet is None else feet.tolist(),
-                                  body_status=body_status, no_body=body_status == "first_person",
-                                  body_reply=body_reading.get("body_reply"), body_error=body_reading.get("body_error"),
-                                  independent_body=independent_body, body_tracking=body_track,
-                                  around=next((k for k in ("left", "right") if k in str(args.get("around", "")).lower()), "none"),
-                                  overlay=next((k for k in ("dialog", "menu") if k in str(args.get("overlay", "")).lower()), "none"),
-                                  body_state=next((k for k in ("slow", "air", "hidden", "ground")
-                                                   if k in str(args.get("body_state", "")).lower()), "unknown"))
-                if choice is None and not error and result["intent"] != "look":
-                    error = f"candidate {args.get('candidate')!r} not offered"
-                if target_reading is not None:
-                    result["objective_point"] = target_reading.get("point")
-                    result["target_box"] = target_reading.get("box")
-                    if result["target_box"] is not None:
-                        extents = np.asarray(result["target_box"])
-                        if np.prod(extents[2:] - extents[:2]) < 0.2 and result["intent"] != "look":
-                            # A bounded, visible object that has been approached is an interaction
-                            # opportunity. Its controls are discovered by the body, not named by the VLM.
-                            result["intent"] = "test"
-                    if result["target_box"] is not None and hud is not None:
-                        hh, ww = hud.shape
-                        x0, y0, x1, y1 = np.rint(np.asarray(result["target_box"]) * [ww, hh, ww, hh]).astype(int)
-                        patch = hud[max(0,y0):min(hh,y1+1), max(0,x0):min(ww,x1+1)]
-                        if patch.size and patch.mean() > 0.3:
-                            target_reading["visibility"] = "interface"
-                            result["objective_point"] = result["point"] = None
-                            result["target_rejected"] = "the target stays fixed on the screen while the world moves"
-                    if result.get("target_box") is not None and box is not None:
-                        target_box = np.asarray(result["target_box"])
-                        overlap = np.maximum(0, np.minimum(target_box[2:], box[2:]) - np.maximum(target_box[:2], box[:2])).prod()
-                        target_area = (target_box[2:] - target_box[:2]).prod()
-                        if overlap / max(1e-8, target_area) > 0.5:
-                            result["objective_point"] = result["point"] = None
-                            result["target_rejected"] = "the proposed target is mostly covered by the controlled body; inspect another view"
-                    if seeking:
-                        if target_reading["visibility"] != "visible" or result.get("target_rejected"):
-                            result["point"] = result["objective_point"] = result["target_box"] = None
-                            result["intent"] = "look"
-                            result["goal"] = "search the view for the remembered crossing"
-                if result["point"] is not None and box is not None:
-                    p = result["point"]
-                    if box[0] <= p[0] <= box[2] and box[1] <= p[1] <= box[3]:
-                        result["point"] = None
-                        error = "the chosen destination lies on the freshly observed body"
-                ground = getattr(self, "ground", None)
-                if (ground is not None and ground.ready and box is not None and result.get("target_box") is not None
-                        and not result.get("target_rejected") and result["body_state"] == "ground"):
-                    path = ground.waypoint(frame, feet, result["target_box"], box, blocked_path)
-                    if path is not None:
-                        result["point"], result["cell"] = path["point"], (-1, -1)
-                        result["ground_path"] = path
-                        error = None
-                if any(p is not None and returning(p, veto_targets) for p in (result["objective_point"], result["point"])):
-                    result["target_rejected"] = "the grounded target or approach matches a remembered return or exhausted attempt"
-                if result.get("target_rejected"):
-                    result["point"] = result["objective_point"] = result["target_box"] = None
-                    result["intent"], result["change_vantage"] = "look", False
-                    result["goal"] = "search for another visible object or a connected approach from a different view"
-                    result.pop("ground_path", None)
-                    error = None
-                if change_vantage and reused is None and result["body_state"] == "ground" and result["overlay"] == "none":
-                    choice = next((c for c in choices if c["id"] == cid), choices[0] if choices else None) if box is not None else None
-                    result.update(id=0 if choice is None else choice["id"],
-                                  point=None if choice is None else choice["point"],
-                                  cell=(-1, -1) if choice is None else tuple(choice["cell"]),
-                                  objective_point=None, target_box=None, change_vantage=choice is not None,
-                                  intent="look" if choice is None else "walk",
-                                  objective=parent["next_crossing"] if parent is not None else "",
-                                  goal="search for connected open ground" if choice is None else
-                                  "change vantage along observed connected ground to inspect other objects")
-                    result.pop("target_rejected", None)
-                    error = None
-                if context_reading is not None:
-                    result["context_evidence"] = context_reading
-                    if (context_reading.get("visibility") == "visible" and context_reading.get("box") is not None
-                            and ground is not None and ground.ready and feet is not None and box is not None):
-                        path = ground.waypoint(frame, feet, context_reading["box"], box, blocked_path)
-                        if (path is not None and not returning(path["point"], backtracks)
-                                and np.linalg.norm((np.asarray(path["point"]) - feet)
-                                                   * [frame.shape[1], frame.shape[0]]) >= 0.1 * frame.shape[1]):
-                            # A matching surrounding surface supports a short investigation, not
-                            # target identity or an interaction. Exact-object grounding is retried after travel.
-                            result.update(id=0, point=path["point"], cell=(-1, -1), ground_path=path,
-                                          objective=parent["next_crossing"], objective_point=None, target_box=None,
-                                          intent="walk", change_vantage=True, context_approach=True,
-                                          goal="approach the observed surroundings of the remembered target: "
-                                               + context_reading["description"])
-                            result.pop("target_rejected", None)
-                            error = None
-                if feet_clipped and body_status != "first_person" and result["overlay"] == "none":
-                    result.update(point=None, objective_point=None, target_box=None, intent="look", change_vantage=False,
-                                  goal="adjust the view until the body's feet and nearby ground can be observed")
-                    error = None
-                result["feet_clipped"] = feet_clipped
-                if result["body_state"] == "ground" and result["overlay"] == "none":
-                    searching = result["point"] is None or result["intent"] == "look" or result.get("change_vantage", False)
-                    self.search[actor] = (search_key, attempts + 1 if searching and not result.get("change_vantage") else 0)
-            else:
-                error = "no go call"
-        except Exception as exc:  # noqa: BLE001
-            error = repr(exc)
-        dt = time.monotonic() - t0
-        with self._lock:
-            self.seconds += dt
-            self.failures += result is None or (result["point"] is None and result["intent"] != "look")
-        if self.out is not None:
-            from PIL import Image
-            stem = f"look_{call:05d}"
-            Image.fromarray(annotated).save(self.out / f"{stem}.png")
-            if geometry is not None:
-                inspected = frame.copy()
-                mask = geometry["blocked"]
-                inspected[mask] = (0.45 * inspected[mask] + 0.55 * np.array([255, 30, 30])).astype(np.uint8)
-                Image.fromarray(inspected).save(self.out / f"{stem}_geometry.png")
-            with (self.out / "looks.jsonl").open("a", encoding="utf-8") as f:
-                f.write(json.dumps(dict(call=call, time=time.time(), seconds=round(dt, 2), context=context,
-                                        result=result, error=error, reply=reply[:1500], image=f"{stem}.png"),
-                                   ensure_ascii=False, default=str) + "\n")
-        self.log(f"mind {call}: {dt:.1f}s " + (f"-> {result['id']} '{result['goal']}' (objective: {result['objective']})"
-                                             if result else f"no destination ({error})"))
-        return result
-
-
 class _Goal:
-    def __init__(self, point, look: dict, step: int, template, kind: str = "walk") -> None:
+    def __init__(self, point, look: dict, step: int, template, kind: str = "walk", arm: str = "servo") -> None:
         self.point = np.asarray(point, dtype=np.float64)      # normalised, in the CURRENT frame
         self.origin = self.point.copy()
         self.look = look
         self.kind = kind               # walk | return (back to firm ground) | enter (into the objective)
+        self.arm = arm                 # servo | pilot: who steers this destination
         self.born = step
-        self.sigma = 0.01                                      # how far the carried point may be off (normalised)
-        self.template = template                               # small gray patch at the working width, or None
+        self.sigma = 0.01              # how far the carried point may be off (normalised)
+        self.template = template       # small gray patch at the working width, or None
         self.measured = 0
         self.since_meas = 0
         self.blocked_events = 0
@@ -523,9 +62,8 @@ class _Goal:
         self.last_dist: float | None = None
         self.pace = 0.0                # EMA of the distance closed per pushing decision (px)
         self.slow = 0                  # consecutive pushing decisions well below the normal pace
-        self.trial: int | None = None  # button head under trial (index into the 2-valued heads), or None
         self.helper: int | None = None # a button that restored the pace: kept for the rest of the way
-        self.node = -1                 # the atlas place the mind was looking from when it chose this
+        self.feat = None               # the eye feature of the place the mind was looking from
         self.reached = -1              # return goals: the step the point was reached without recovery
         self.budget = 160
         self.experience_token = None
@@ -540,6 +78,9 @@ class _Goal:
         self.executed = 0
         self.baseline = deque(maxlen=18)
         self.control_history = []
+        self.chunk = None              # the pilot's current chunk and cursor
+        self.chunk_i = 0
+        self.handed_off = False        # the pilot stalled and the servo took over
 
 
 class _Inst:
@@ -551,12 +92,12 @@ class _Inst:
         self.video_result = None
         self.frame = None
         self.hist: deque[Motion] = deque(maxlen=400)
-        # An action after one look's source cannot be confirmed until the following
-        # look returns. Retain both observer intervals, not just one result's latency.
+        # An action after one look's source cannot be confirmed until the following look returns.
         self.history = VisualHistory(capacity=192)
         self.goal: _Goal | None = None
         self.pending = None                 # (future, step, frame, patches)
         self.next = None                    # a look that came back while a destination was still active
+        self.judging = None                 # (future, key, token): a scene change awaiting the mind's judgement
         self.last_request = -10**9
         self.outcomes: deque[dict] = deque(maxlen=4)
         self.dir: int | None = None
@@ -568,60 +109,54 @@ class _Inst:
         self.escape_left = 0
         self.escape_dir = 0
         self.escapes = 0
-        self.node = -1
         self.small = None
-        self.gray_seen = None
-        self.objective = None           # dict(point, text, born, sigma): the mind's lasting purpose, carried
+        self.objective = None           # dict(point, text, born, sigma, intent): the mind's lasting purpose, carried
         self.purpose = ""               # the purpose's words, kept after its point is gone
         self.purpose_step = -1
         self.overlay = "none"           # the mind's word for an interface element covering the screen
-        self.overlay_looks = 0          # looks in a row that saw one
-        self.overlay_left = 0           # decisions of the button program to get past it
+        self.overlay_looks = 0
+        self.overlay_left = 0
         self.objective_side = ""        # where the objective went when its point was last carried
         self.objective_side_step = -1
         self.looks_blind = 0            # looks in a row that saw no ring on the objective
-        self.scan_left = 0              # decisions of turning the view to look for the objective
+        self.scan_left = 0
         self.scans = 0
         self.scan_step = -10**9
         self.scan_value = 1
         self.scan_views = deque(maxlen=12)
-        self.recent: deque = deque(maxlen=3)   # (node, cell) of the last destinations, for consequences
+        self.recent: deque = deque(maxlen=3)   # (place feature, cell) of the last destinations, for consequences
         self.hazard_marked = False
-        # the body's medium
         self.medium = 1.0               # EMA of the medium ratio (1: walking as usual)
-        self.slow_for = 0               # consecutive readings of a collapsed medium while the body still moves
-        self.good_for = 0               # consecutive readings of a usual medium
+        self.slow_for = 0
+        self.good_for = 0
         self.sunk = False
         self.sunk_step = -1
-        self.returned = False           # the way back was tried for this sinking
-        self.last_helper = None         # the button that last restored the pace
+        self.returned = False
         self.last_escape = -10**9
         self.pending_labels: list = []  # (step, patch, walkable), verified against the SAME frame the mind saw
         self.pending_motion: list = []  # (step, stick, velocity): the servo also waits for identity confirmation
         self.pending_motor: list = []   # completed effects wait for a look confirming the tracked body
         self.pending_ground: list = []  # (step, feet), frames retained by the bounded visual history
-        self.terrain_contacts = deque(maxlen=96)  # actual clean foot contacts: (source step, patch, speed ratio)
+        self.terrain_contacts = deque(maxlen=96)
         self.terrain_ground = -1
-        self.terrain_pending = None              # first slow source step and distinct, still-uncredited contacts
-        # Consequence attribution spans an earlier source, its delayed reply and
-        # the next approach/observation; keep the cheap ownership trace longer than images.
-        self.action_owners = deque(maxlen=384)    # observed step -> executed goal token, 0 neutral, None unowned
-        self.action_owner = None                 # previous proposed goal token and exact controller command
-        self.consequence_ground = None           # last identity-confirmed ground source and its picture
-        self.consequence_pending = None          # first slow observation waits for a second confirmation
-        self.look_step = -1             # step of the last look that named the body
-        self.body_state = "unknown"     # the mind's word for what the body is doing: ground / slow / air / hidden
-        self.slow_looks = 0             # consecutive looks that saw the body in a slow medium
-        self.ground_looks = 0           # consecutive looks that saw it on solid ground
+        self.terrain_pending = None
+        self.action_owners = deque(maxlen=384)
+        self.action_owner = None
+        self.consequence_ground = None
+        self.consequence_pending = None
+        self.look_step = -1
+        self.body_state = "unknown"     # the mind's word for what the body is doing
+        self.slow_looks = 0
+        self.ground_looks = 0
         self.last_black = -10**9        # step of the last black frame (a load)
-        self.fail_streak = 0            # looks in a row that gave no destination
-        self.firm = None                # dict(point, sigma, step): where the feet last stood on usual ground, carried
+        self.fail_streak = 0
+        self.firm = None                # dict(point, sigma, step): where the feet last stood on usual ground
         self.still_for = 0
         self.reflex_left = 0
         self.reflex_button = 0
         self.reflexes = 0
         self.last_stick = 0
-        self.tmap = None                # (score, known) of the current frame's patches, when the memory is ready
+        self.tmap = None
         self.feature = None
         self.transition = None          # pending episode; completed only against a visible post-load frame
         self.last_visible = None
@@ -631,32 +166,36 @@ class _Inst:
         self.backtracks = []
         self.backtrack_age = 0
         self.unseen_looks = 0
+        self.arm = ARM_IDLE             # who produced this decision's action (exported to the replay)
+        self.prev_action = None
 
 
 class Navigator:
-    """Replaces the arbiter in visible mode: frames in, pad out, the mind consulted between destinations."""
+    """Frames in, pad out; the mind consulted between destinations; the pilot given goals as it earns them."""
 
     ARRIVE_PX = 10.0           # at the working width
     NEAR_PX = 45.0             # ask for the next destination when this close, so the body keeps walking
     ENTER_PX = 80.0            # an objective this close to the feet after an arrival is walked into
-    GOAL_STEPS = 160           # decisions a destination may take
-    RETURN_STEPS = 150         # decisions the way back to firm ground may take
-    ENTER_STEPS = 160          # decisions of walking into an objective before giving up
+    GOAL_STEPS = 160
+    RETURN_STEPS = 150
+    ENTER_STEPS = 160
     REQUEST_GAP = 8            # decisions between two looks for one instance
-    BODY_LOOK_STEPS = 24       # refresh identity during long walks, without waiting for their destination
+    BODY_LOOK_STEPS = 24       # refresh identity during long walks
     BLOCKED_AFTER = 8          # pushing decisions at a collapsed pace before the buttons are tried
-    ESCAPE_AFTER = 80          # crawling decisions before the escape reflex
+    ESCAPE_AFTER = 80
     ESCAPE_STEPS = 60
-    SUNK_ESCAPE_AFTER = 120    # decisions sunk (the way back tried, the mind's picks not helping) before a straight push
-    SUNK_ESCAPE_STEPS = 80     # decisions of the push: a body that cannot see the exit goes straight until it finds one
-    SUNK_RATIO = 0.55          # medium ratio below which the body is in a slow medium
-    SUNK_AFTER = 12            # consecutive slow readings that make it sunk
-    RECOVERED_AFTER = 10       # consecutive usual readings (of the smoothed medium) that make it recovered
-    FREEZE_AFTER = 15          # still decisions (stick held, or no body) before the buttons are tapped
+    SUNK_ESCAPE_AFTER = 120
+    SUNK_ESCAPE_STEPS = 80
+    SUNK_RATIO = 0.55
+    FREEZE_AFTER = 15
     REFLEX_STEPS = 12
+    PLACE_COS = 0.94           # eye features this alike are one place (hazards, where an objective was seen from)
+    COMMIT = 2                 # decisions executed from a pilot chunk before re-querying
+    PLAN_EVERY_LOOKS = 40      # the notebook is reviewed at least this often
+    PILOT_SHARE = (0.15, 0.85) # bounds of the pilot's share of walks once it is ready
 
-    def __init__(self, space, n: int, mind: Mind, out: Path, *, log=print, seed: int = 0, width: int = 320,
-                 workers: int = 2, eyes=None, device=None) -> None:
+    def __init__(self, space, n: int, mind, out: Path, *, log=print, seed: int = 0, width: int = 320,
+                 workers: int = 2, eyes=None, device=None, pilot=None) -> None:
         self.space, self.N, self.mind, self.log = space, int(n), mind, log
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
@@ -667,15 +206,16 @@ class Navigator:
         self.vectors /= max(1e-6, np.linalg.norm(self.vectors, axis=1).max())
         self.buttons = [k for k, h in enumerate(space.heads) if k != self.axis and h.size == 2]
         self.servo = ServoModel()                              # one body, one map: shared by every instance
+        self.pilot = pilot                                     # PilotActor or None
         self.experience = Experience(self.out / "experience")
         self.mind.experience = self.experience
         self.motor = MotorMemory(space, path=self.out / "motor_memory.npz", seed=seed)
-        self.normal_pace = 0.0                                 # EMA of the pace at which destinations usually close
-        self.hazards: dict[int, set] = {}                      # atlas place -> grid cells whose destinations ended in crawling
-        self.failures: dict[tuple, int] = {}                   # (place, cell) -> destinations from here that did not work
-        self.ground = GroundAppearance(self.width)             # what walkable ground looks like, from under the feet
+        self.normal_pace = 0.0
+        self.hazards: list[dict] = []                          # dict(feat, cell, fails): destinations that failed from a place
+        self.seen_from: list[dict] = []                        # dict(feat, where, step): where the objective was seen from
+        self.ground = GroundAppearance(self.width)
         self.mind.ground = self.ground
-        self.eyes = eyes                                       # the frozen eyes: .patches(frames) -> (N, gh, gw, D)
+        self.eyes = eyes
         self.mind.eyes = eyes
         self.mind.depth = None
         if eyes is not None:
@@ -685,9 +225,7 @@ class Navigator:
             except (OSError, ImportError) as exc:
                 self.log(f"navigator: visual floor geometry unavailable: {exc}")
         self.trav = Traversability(int(eyes.patch_dim), device, seed) if eyes is not None else None
-        self._patches = None                                   # (N, gh, gw, D) of the current frames
-        self._medium_rows: list = []                           # the owner's instrument: medium readings per decision
-        self.seen_from: dict[int, tuple] = {}                  # atlas place -> (where the objective was seen from it, step)
+        self._patches = None
         self.camera_head = next((k for k, h in enumerate(space.heads) if k != space.axis and h.size > 2), None)
         self.inst = [_Inst(self.width) for _ in range(self.N)]
         if eyes is not None:
@@ -703,6 +241,11 @@ class Navigator:
         self.stats = dict(looks=0, goals=0, arrived=0, blocked=0, cut=0, lost=0, timeout=0, sunk=0, recovered=0,
                           return_failed=0, entered=0, not_entered=0, trials=0, helpers=0, no_body=0, halts=0,
                           reflexes=0, labels_pos=0, labels_neg=0, objective_walks=0)
+        self.arms = {"servo": dict(goals=0, arrived=0), "pilot": dict(goals=0, arrived=0, handed_off=0)}
+        self.recent_outcomes: deque = deque(maxlen=12)
+        self.plan_future = None
+        self.looks_since_plan = 0
+        self.on_judged = None                                  # callable(i, key, judgement, previous) set by the life
         self.film = None
         self.film_path = self.out / "play.mp4"
         self.log_path = self.out / "goals.jsonl"
@@ -717,8 +260,14 @@ class Navigator:
                 self.ground.hist[:] = np.asarray(s["ground"]["hist"], dtype=np.float32)
                 self.ground.samples = int(s["ground"]["samples"])
             self.stats.update(s.get("stats", {}))
-            self.hazards = {int(k): set(tuple(c) for c in v) for k, v in s.get("hazards", {}).items()}
+            for k, v in s.get("arms", {}).items():
+                self.arms.setdefault(k, {}).update(v)
             self.log(f"navigator: resumed servo ({self.servo.n} samples)")
+        hz = self.out / "hazards.npz"
+        if hz.exists():
+            z = np.load(hz)
+            self.hazards = [dict(feat=f, cell=tuple(int(c) for c in cell), fails=int(n))
+                            for f, cell, n in zip(z["feat"], z["cell"], z["fails"])]
         tp = self.out / "traversability.npz"
         if self.trav is not None and tp.exists():
             self.trav.load(dict(np.load(tp)))
@@ -746,13 +295,30 @@ class Navigator:
         t = gray[y - r:y + r + 1, x - r:x + r + 1]
         return t.copy() if t.std() >= 6 else None
 
+    def _same_place(self, feat, entries: list[dict]) -> list[dict]:
+        if feat is None or not entries:
+            return []
+        f = np.asarray(feat, dtype=np.float32)
+        sims = np.stack([e["feat"] for e in entries]) @ f
+        return [e for e, s in zip(entries, sims) if s >= self.PLACE_COS]
+
+    def _add_hazard(self, feat, cell, fails: int = 1) -> None:
+        if feat is None or cell is None or tuple(cell) == (-1, -1):
+            return
+        for e in self._same_place(feat, self.hazards):
+            if e["cell"] == tuple(cell):
+                e["fails"] += fails
+                return
+        self.hazards.append(dict(feat=np.asarray(feat, dtype=np.float32).copy(), cell=tuple(cell), fails=int(fails)))
+        if len(self.hazards) > 256:
+            self.hazards.pop(0)
+
+    def _hazard_cells(self, feat) -> set:
+        return {e["cell"] for e in self._same_place(feat, self.hazards) if e["fails"] >= 2}
+
     @staticmethod
     def _transport(point, sigma: float, motion: Motion, size):
-        """Carry a visual measurement with a motion-quality error estimate, not an age penalty.
-
-        This radius is a tracking-quality heuristic, not a calibrated probability. Strong
-        background fits can still miss a different depth plane; direct remeasurements reset it.
-        """
+        """Carry a visual measurement with a motion-quality error estimate, not an age penalty."""
         p, scale = np.asarray(point, dtype=float), np.asarray(size, dtype=float)
         if motion.cut or not np.isfinite(p).all():
             return p, float("inf")
@@ -834,8 +400,6 @@ class Navigator:
 
     # -- the traversability memory ----------------------------------------------------------------------------
     def _patch_at(self, grid: np.ndarray, point, below: float = 0.0):
-        """The patch feature of `grid` (gh, gw, D) under a normalised point (`below`: a fraction of the height
-        further down, for the ground under the feet), or None outside the picture."""
         if grid is None:
             return None
         gh, gw = grid.shape[:2]
@@ -847,9 +411,7 @@ class Navigator:
     def _known_bad(self, it: _Inst, point) -> bool:
         """A surface with adverse consequences witnessed by the learner."""
         x, y = float(point[0]), float(point[1])
-        if not (0.0 <= x < 1.0 and 0.0 <= y < 1.0):
-            return False
-        if it.tmap is None:
+        if not (0.0 <= x < 1.0 and 0.0 <= y < 1.0) or it.tmap is None:
             return False
         score, known = it.tmap
         gh, gw = score.shape
@@ -866,11 +428,7 @@ class Navigator:
         return bad / n
 
     def _credit_terrain_transition(self, it: _Inst, at: int, state: str, agree: bool) -> None:
-        """Two confirmed slow observations can credit the surface observed at the first.
-
-        Delayed observations confirm only contacts at or before their source frame. Slow motion alone,
-        a proposed destination, and unconfirmed future contacts never generate a negative lesson here.
-        """
+        """Two confirmed slow observations can credit the surface observed at the first."""
         if not agree:
             it.terrain_contacts.clear()
             it.terrain_pending = None
@@ -890,7 +448,6 @@ class Navigator:
                             self.trav.add_negative(patch)
                             committed += 1
                     self.stats["labels_neg"] += committed
-                    self.stats["contact_hazards"] = self.stats.get("contact_hazards", 0) + committed
                     if committed:
                         self.log(f"nav: learned {committed} unfamiliar contacted ground patches from two confirmed slow observations")
                 it.terrain_pending, it.terrain_ground = None, -1
@@ -922,7 +479,7 @@ class Navigator:
         if state == "air":
             if it.consequence_pending is not None:
                 it.consequence_ground = it.consequence_pending = None
-            return                            # a witnessed jump can precede the first slow observation
+            return
         pending = it.consequence_pending
         start = pending[1] if pending is not None else it.consequence_ground[0] if it.consequence_ground else None
         if start is None or at <= start:
@@ -959,8 +516,6 @@ class Navigator:
         for step, u, v in it.pending_motion:
             if step <= at and agree and it.history.get(step) is not None:
                 self.servo.update(u, v)
-                # The support judgement belongs to this exact picture. It cannot
-                # relabel the earlier trajectory across a jump, landing or medium change.
                 if step == at and state == "ground" and not it.sunk:
                     self.servo.update_reference(u, v)
                 self.stats["motion_confirmed"] = self.stats.get("motion_confirmed", 0) + 1
@@ -977,8 +532,6 @@ class Navigator:
             obs = it.history.get(step)
             if step <= at and agree and obs is not None and state is None:
                 self.ground.update(obs.rgb, feet)
-        # A contradicted identity invalidates its unverified continuation too. Neither missing nor
-        # contradicted evidence is evidence of recovery: the medium and recovery program survive.
         it.pending_motion = [s for s in it.pending_motion if s[0] > at] if agree else []
         it.pending_motor = [s for s in it.pending_motor if s[0] > at] if agree else []
         it.pending_labels = [s for s in it.pending_labels if s[0] > at] if agree else []
@@ -988,9 +541,7 @@ class Navigator:
             it.goal.baseline.clear()
 
     def _body_state(self, i: int, state: str) -> None:
-        """The mind saw what the body is doing. Sinking is its verdict (two looks, or one look with a collapsed
-        pace), recovery likewise: the screen-space speed alone cannot tell water from land (sealed: on dry ground
-        the feet's speed correlates with the true speed at 0.37, and a swim with strokes reads as fast as a run)."""
+        """Sinking is the mind's verdict (two looks), recovery likewise: screen speed cannot tell water from land."""
         it = self.inst[i]
         it.body_state = state
         if state == "slow":
@@ -1021,11 +572,7 @@ class Navigator:
         it.body.prev = it.gm.prev.copy()
 
     def _accept_body(self, i: int, res: dict, at: int, grid=None) -> bool:
-        """Apply a semantic measurement immediately, then replay the body's own motion to the present.
-
-        Background homographies carry ground points, not independently moving characters. Comparing a
-        past box with a current box also confuses camera motion with a wrong identity.
-        """
+        """Apply a semantic measurement immediately, then replay the body's own motion to the present."""
         it = self.inst[i]
         source = it.history.get(at)
         later = it.history.since(at, self.step)
@@ -1052,8 +599,6 @@ class Navigator:
         self._associate_consequence(i, at, res.get("body_state", "unknown"), agree, source.rgb)
         self._verify_evidence(it, at, agree, res.get("body_state", "unknown"))
         if agree and res.get("body_state") == "ground" and feet is not None:
-            # Support belongs to the observed source frame, including when standing.
-            # A later landing cannot make the preceding airborne trajectory ground.
             self.ground.update(source.rgb, source.feet if video_source and source.known else feet)
         if agree or not video_source:
             self._body_state(i, res.get("body_state", "unknown"))
@@ -1076,8 +621,6 @@ class Navigator:
         self.stats[key] = self.stats.get(key, 0) + 1
         it.look_step = at
         if video_source and not first_person:
-            # This track already observed every intervening frame. Replaying the slow
-            # observer's box would replace its identity and duplicate corrected evidence.
             self.stats["video_confirmed" if agree else "video_disagreed"] = self.stats.get(
                 "video_confirmed" if agree else "video_disagreed", 0) + 1
             return True
@@ -1090,13 +633,10 @@ class Navigator:
             it.body.look(box, feet, source.rgb)
             it.body.since_measured = 0      # the semantic measurement belongs exactly to this source frame
         else:
-            # An occluded body/menu is unknown, never a made-up first-person body.
-            it.body.lose()
+            it.body.lose()                  # an occluded body/menu is unknown, never a made-up first-person body
             return True
         it.body.prev = source.gray.copy()
         it.history.retrack(at, it.body)
-        # Replaying corrects the trajectory, so future lessons must use those corrected endpoints too.
-        # The original actions remain causal facts; patches labelled under the old feet are discarded.
         it.pending_motion.clear()
         it.pending_labels.clear()
         it.pending_ground.clear()
@@ -1107,16 +647,12 @@ class Navigator:
             v = obs.motion.relative_velocity(previous, it.body.feet) if it.body.known and it.body.fresh else None
             if obs.step in controls and v is not None:
                 it.pending_motion.append((obs.step, controls[obs.step], v * [it.gm.w, it.gm.h]))
-                # Delayed looks often run back-to-back. Rebuilding only steering here would erase
-                # every ground lesson before the next look can confirm its body identity.
                 if (it.body_state == "ground" and not it.sunk and obs.motion.ratio >= 0.5
                         and np.linalg.norm(v * [it.gm.w, it.gm.h]) > 1.0):
                     it.pending_ground.append((obs.step, it.body.feet.copy()))
         self.stats["body_updates"] = self.stats.get("body_updates", 0) + 1
         self.stats["body_replayed_frames"] = self.stats.get("body_replayed_frames", 0) + len(later)
         if it.video is not None and it.video.session is None and it.body.known and not it.body.fixed and it.frame is not None:
-            # The independent observation has just been carried through the actual
-            # intervening images. Seed at the present frame, then keep temporal identity.
             try:
                 reading = it.video.seed(it.frame, it.body.box, self.step)
                 it.video_started = self.step
@@ -1144,44 +680,109 @@ class Navigator:
             elif it.small is not None:
                 self.experience.finish(g.experience_token, it.small, outcome, self.step - g.born)
             it.last_attempt = (g.experience_token, self.step, self.step - g.born)
-        if g.helper is not None:
-            it.last_helper = g.helper
         self.stats[outcome] = self.stats.get(outcome, 0) + 1
-        rec = dict(step=self.step, inst=i, outcome=outcome, kind=g.kind, decisions=self.step - g.born, id=g.look["id"],
-                   objective=g.look["objective"], goal=g.look["goal"], origin=np.round(g.origin, 3).tolist(),
-                   final=np.round(g.point, 3).tolist(), min_dist_px=round(float(g.min_dist), 1),
-                   measured=g.measured, blocked_events=g.blocked_events, helper=g.helper, sigma=round(g.sigma, 3),
-                   medium=round(it.medium, 2), note=note)
+        arm = self.arms["pilot" if g.arm == "pilot" or g.handed_off else "servo"]
+        arm["goals"] += 1
+        arm["arrived"] += int(outcome in ("arrived", "transition"))
+        rec = dict(step=self.step, inst=i, outcome=outcome, kind=g.kind, arm=g.arm, handed_off=g.handed_off,
+                   decisions=self.step - g.born, id=g.look["id"], objective=g.look["objective"], goal=g.look["goal"],
+                   origin=np.round(g.origin, 3).tolist(), final=np.round(g.point, 3).tolist(),
+                   min_dist_px=round(float(g.min_dist), 1), measured=g.measured, blocked_events=g.blocked_events,
+                   helper=g.helper, sigma=round(g.sigma, 3), medium=round(it.medium, 2), note=note)
         if not note and it.crawling >= 20:
             note = "after it the body could barely move"
-        it.outcomes.append(dict(objective=g.look["objective"][:80], goal=g.look["goal"][:80], outcome=outcome,
-                                decisions=self.step - g.born,
-                                **({"around": g.look["around"]} if g.look.get("around", "none") != "none" else {}),
-                                **({"note": note} if note else {})))
+        summary = dict(objective=g.look["objective"][:80], goal=g.look["goal"][:80], outcome=outcome,
+                       decisions=self.step - g.born,
+                       **({"around": g.look["around"]} if g.look.get("around", "none") != "none" else {}),
+                       **({"note": note} if note else {}))
+        it.outcomes.append(summary)
+        self.recent_outcomes.append(dict(summary, actor=i, step=self.step))
         if g.kind == "walk":
-            it.recent.append((g.node, tuple(g.look.get("cell", (-1, -1)))))
-            if outcome in ("timeout", "blocked", "lost", "sunk") and g.node >= 0 and g.look.get("cell", (-1, -1)) != (-1, -1):
-                key = (g.node, tuple(g.look["cell"]))
-                self.failures[key] = self.failures.get(key, 0) + 1
-                if self.failures[key] >= 2 or outcome == "sunk":
-                    self.hazards.setdefault(g.node, set()).add(key[1])
+            cell = tuple(g.look.get("cell", (-1, -1)))
+            it.recent.append((g.feat, cell))
+            if outcome in ("timeout", "blocked", "lost", "sunk") and cell != (-1, -1):
+                self._add_hazard(g.feat, cell, 2 if outcome == "sunk" else 1)
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
-        self.log(f"nav {i}: {outcome} after {self.step - g.born} decisions [{g.kind}]: '{g.look['goal']}' "
+        self.log(f"nav {i}: {outcome} after {self.step - g.born} decisions [{g.kind}/{g.arm}]: '{g.look['goal']}' "
                  f"(min {g.min_dist:.0f}px, measured {g.measured}x, blocked {g.blocked_events}, medium {it.medium:.2f})"
                  + (f" - {note}" if note else ""))
         it.goal = None
         it.dir = None
+        if self.pilot is not None:
+            self.pilot.reset(i)
         if g.kind == "enter" and outcome in ("not_entered", "blocked"):
-            # An unsuccessful interaction ends the intention too. Otherwise the next short walk
-            # immediately reconstructs the same test forever, ignoring its observed failure.
+            # An unsuccessful interaction ends the intention too, else the next short walk reconstructs the same test.
             it.objective, it.purpose, it.next = None, "", None
             if self.camera_head is not None:
                 it.scan_left, it.scan_step = 6, self.step
                 it.scans += 1
 
+    # -- the mind's slow jobs -------------------------------------------------------------------------------
+    def _plan_context(self) -> dict:
+        crossings = [dict(objective=r.get("objective", "")[:80], goal=r.get("goal", "")[:80], decisions=r.get("decisions"),
+                          returned=("returned_to" in r), judgement=r.get("judgement"))
+                     for r in self.experience.records if r["outcome"] == "transition"][-6:]
+        return dict(outcomes=list(self.recent_outcomes),
+                    experience=dict(self.experience.summary(), crossings=crossings),
+                    controls=self.motor.report(),
+                    messages=[m["text"][:200] for m in self.experience.messages[-4:]],
+                    arms=self.arms)
+
+    def _maybe_plan(self, frame: np.ndarray, reason: str, sheet=None, force: bool = False) -> None:
+        """Ask the mind to review its notebook, at most one review in flight."""
+        plan = getattr(self.mind, "plan", None)
+        if plan is None or (self.plan_future is not None and not self.plan_future.done()):
+            return
+        # a forced review still waits for a few looks of new evidence, except the very first
+        if self.looks_since_plan < (3 if force else self.PLAN_EVERY_LOOKS) and self.mind.notebook.updated > 0:
+            return
+        self.looks_since_plan = 0
+        self.plan_future = self.pool.submit(plan, np.ascontiguousarray(frame).copy(), self._plan_context(), sheet, reason)
+
+    def _judge_transition(self, i: int, token: int) -> None:
+        """A scene change completed: the mind decides whether it was progress, off the fast loop."""
+        it = self.inst[i]
+        judge = getattr(self.mind, "judge", None)
+        if judge is None or it.judging is not None or it.small is None:
+            return
+        before = [it.history.get(s).rgb for s in range(it.last_black - 9, it.last_black, 3) if it.history.get(s) is not None]
+        if not before and it.last_visible is not None:
+            before = [it.last_visible]
+        if not before:
+            return
+        record = next((r for r in self.experience.records if r["id"] == token), None)
+        context = "" if record is None else f"walking toward '{record.get('objective', '')}' ({record.get('goal', '')})"
+        key = f"cut:{self.step}:{i}"
+        fut = self.pool.submit(judge, key, [b.copy() for b in before], it.small.copy(), context)
+        it.judging = (fut, key, token, before[-1].copy(), it.small.copy())
+
+    def _poll_judgement(self, i: int) -> None:
+        it = self.inst[i]
+        if it.judging is None or not it.judging[0].done():
+            return
+        fut, key, token, before, after = it.judging
+        it.judging = None
+        try:
+            res = fut.result()
+        except Exception as exc:  # noqa: BLE001
+            res = None
+            self.log(f"nav {i}: judgement failed: {exc!r}")
+        if res is None:
+            return
+        self.experience.annotate_judgement(token, res)
+        self.stats[f"judged_{res['kind']}"] = self.stats.get(f"judged_{res['kind']}", 0) + 1
+        if self.on_judged is not None:
+            self.on_judged(i, key, res, True)
+        if res["kind"] == "setback" or res.get("respawn"):
+            # the destinations that led here are a consequence to remember from their places
+            for feat, cell in list(it.recent)[-2:]:
+                self._add_hazard(feat, cell, 2)
+        sheet = np.concatenate([before, after], axis=1) if before.shape == after.shape else None
+        self._maybe_plan(after, f"the scene changed and it was judged {res['kind']}: {res.get('name', '')}", sheet, force=True)
+
     # -- the loop ------------------------------------------------------------------------------------------
-    def observe(self, frames: np.ndarray, feats=None, acted=None, flags=None, hud=None, nodes=None) -> None:
+    def observe(self, frames: np.ndarray, feats=None, acted=None, flags=None, hud=None) -> None:
         """After every fleet step: carry every belief through the motion the executed action produced; read the
         body's medium; label the ground under its feet."""
         if self.eyes is not None:
@@ -1208,13 +809,10 @@ class Navigator:
                     g.baseline.clear()
             if g is not None:
                 g.motor_end_valid = False
-            if nodes is not None:
-                it.node = int(nodes[i])
             cut = flags is not None and bool(flags[i] & (FLAG_CUT | FLAG_BLACK))
-            if flags is not None and flags[i] & FLAG_BLACK:
-                it.last_black = self.step                     # a load: the only cut that is a scene change
             black = flags is not None and bool(flags[i] & FLAG_BLACK)
             if black:
+                it.last_black = self.step                     # a load: the only cut that is a scene change
                 it.stable_after_black = 0
                 if not it.was_black and it.goal is None and it.last_attempt is not None:
                     token, ended, duration = it.last_attempt
@@ -1255,6 +853,7 @@ class Navigator:
                     it.next = None
                     it.purpose = ""
                     it.last_request = self.step - self.REQUEST_GAP
+                    self._judge_transition(i, token)
             if not black and not cut:
                 it.last_visible = it.small.copy()
             it.failed = it.failed + 1 if m.failed else 0
@@ -1283,7 +882,6 @@ class Navigator:
                     elif it.action_owner is not None and np.array_equal(acted[i], it.action_owner[1]):
                         owner = it.action_owner[0]
                 it.action_owners.append((self.step, owner))
-            # A slow/failed observer must retain the newest evidence, not fill the buffer with expired data.
             for name in ("pending_motion", "pending_motor", "pending_labels", "pending_ground"):
                 setattr(it, name, [sample for sample in getattr(it, name) if it.history.get(sample[0]) is not None])
             it.still_for = it.still_for + 1 if (m.still and not m.cut) else 0
@@ -1292,10 +890,7 @@ class Navigator:
             camera = acted is not None and any(int(acted[i][k]) != 0 for k, h in enumerate(self.space.heads)
                                                if k != self.axis and h.size > 2)
             grid = self._patches[i] if self._patches is not None else None
-            if self.trav is not None and grid is not None and self.trav.ready:
-                it.tmap = self.trav.score(grid)
-            else:
-                it.tmap = None
+            it.tmap = self.trav.score(grid) if (self.trav is not None and grid is not None and self.trav.ready) else None
             ratio = None
             velocity = m.relative_velocity(previous_feet, it.body.feet) if it.body.known and it.body.fresh else None
             g = it.goal
@@ -1321,16 +916,8 @@ class Navigator:
                     contact = self._patch_at(grid, feet, below=0.03)
                     if contact is not None:
                         it.terrain_contacts.append((self.step, contact.copy(), float(ratio)))
-                # the owner's instrument (never read by the agent): every medium reading, to be joined with the
-                # sealed track by a probe; saved at close as visible/medium_rows.npy
-                pred_ref = float(np.linalg.norm(u @ self.servo.M_ref)) if self.servo.M_ref is not None else float("nan")
-                self._medium_rows.append((self.step, i, float(u[0]), float(u[1]), float(v[0]), float(v[1]), pred_ref,
-                                          float("nan") if ratio is None else float(ratio), float(it.medium), float(it.sunk),
-                                          float(m.ratio), float(m.shift), float(feet[0]), float(feet[1]),
-                                          float(getattr(it.body, "by_colour", 0)), float(getattr(it.body, "by_template", 0))))
-                if clean:
-                    if len(it.pending_motion) < it.history.capacity:
-                        it.pending_motion.append((self.step, u.copy(), v.copy()))
+                if clean and len(it.pending_motion) < it.history.capacity:
+                    it.pending_motion.append((self.step, u.copy(), v.copy()))
                 if clean and speed > 1.0 and not it.sunk and it.body_state in ("ground", "unknown") \
                         and not (it.goal is not None and it.goal.helper is not None):
                     if len(it.pending_ground) < it.history.capacity:
@@ -1342,9 +929,7 @@ class Navigator:
                     it.good_for = it.good_for + 1 if 0.8 <= it.medium <= 1.5 else 0
                     it.crawling = it.crawling + 1 if ratio < 0.2 else 0
                     helper = it.goal is not None and it.goal.helper is not None
-                    # what usual ground looks like, from under the feet, only while moving as usual with no button
                     usual = it.body_state == "ground" and 0.5 <= ratio <= 2.5 and not helper and not it.sunk
-                    # the body labels the ground under its feet
                     if self.trav is not None and grid is not None:
                         p = self._patch_at(grid, feet, below=0.03)
                         if p is not None and len(it.pending_labels) < 400:
@@ -1353,25 +938,22 @@ class Navigator:
                             elif it.body_state == "slow" and it.sunk and moving:
                                 it.pending_labels.append((self.step, p, False))
                     if it.crawling >= 30 and not it.hazard_marked:
-                        # the destinations that led here are a consequence to remember from their places
                         it.hazard_marked = True
-                        marked = [(n, c) for n, c in list(it.recent)[-2:] if n >= 0 and c != (-1, -1)]
-                        for n, c in marked:
-                            self.hazards.setdefault(n, set()).add(c)
+                        marked = [(f, c) for f, c in list(it.recent)[-2:] if f is not None and c != (-1, -1)]
+                        for f, c in marked:
+                            self._add_hazard(f, c, 2)
                         if marked:
                             self.stats["hazards"] = self.stats.get("hazards", 0) + len(marked)
-                            self.log(f"nav {i}: crawling; marked {marked} as hazards")
+                            self.log(f"nav {i}: crawling; marked {[c for _, c in marked]} as hazards")
                     elif it.crawling == 0:
                         it.hazard_marked = False
-            # the last firm ground: where the feet stood while the medium was usual, carried since
             if ratio is not None and 0.8 <= ratio <= 1.5 and it.body.fresh and not it.sunk:
                 it.firm = dict(point=it.body.feet.copy(), sigma=0.01, step=self.step)
             elif it.firm is not None:
                 if m.cut:
                     it.firm = None
                 else:
-                    it.firm["point"], it.firm["sigma"] = self._transport(
-                        it.firm["point"], it.firm["sigma"], m, (it.gm.w, it.gm.h))
+                    it.firm["point"], it.firm["sigma"] = self._transport(it.firm["point"], it.firm["sigma"], m, (it.gm.w, it.gm.h))
                     if it.firm["sigma"] > 0.6 or self.step - it.firm["step"] > 600:
                         it.firm = None
             o = it.objective
@@ -1384,8 +966,14 @@ class Navigator:
                     where = ("in view" if 0 <= x <= 1 and 0 <= y <= 1 else
                              "out of the picture to the " + ("left" if x < 0 else "right" if x > 1 else "far side"))
                     it.objective_side, it.objective_side_step = where, self.step
-                    if it.node >= 0:
-                        self.seen_from[it.node] = (where, self.step)
+                    if it.feature is not None:
+                        same = self._same_place(it.feature, self.seen_from)
+                        if same:
+                            same[0].update(where=where, step=self.step)
+                        else:
+                            self.seen_from.append(dict(feat=it.feature.copy(), where=where, step=self.step))
+                            if len(self.seen_from) > 64:
+                                self.seen_from.pop(0)
                     if o["sigma"] > 3.0 or self.step - o["born"] > 1800:
                         it.objective = None
             g = it.goal
@@ -1415,6 +1003,23 @@ class Navigator:
                     self._close(i, "return_failed" if g.kind == "return" else "not_entered",
                                 note="the way was lost from the picture")
 
+    def replay_rows(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """What the replay stores for the current frames: feet (N,2), homography (N,3,3), objective (N,2), arm (N,)."""
+        feet = np.full((self.N, 2), np.nan, dtype=np.float32)
+        H = np.full((self.N, 3, 3), np.nan, dtype=np.float32)
+        objective = np.full((self.N, 2), np.nan, dtype=np.float32)
+        arm = np.zeros(self.N, dtype=np.int8)
+        for i, it in enumerate(self.inst):
+            if it.body.known and it.body.feet is not None:
+                feet[i] = it.body.feet
+            m = it.gm.last
+            if m.ok and not m.failed and m.ratio >= GroundMotion.MIN_RATIO:
+                H[i] = m.H
+            if it.objective is not None:
+                objective[i] = it.objective["point"]
+            arm[i] = it.arm
+        return feet, H, objective, arm
+
     def _context(self, i: int) -> dict:
         it = self.inst[i]
         notes = []
@@ -1439,13 +1044,12 @@ class Navigator:
                 where = "out of the picture to the " + " and ".join(w for w in (side, vert) if w)
             objective = dict(text=o["text"], where=where, kept_for_decisions=self.step - o["born"])
         elif it.purpose:
-            # the purpose outlives its screen point: the mind is handed its own last purpose, not a blank
             where = "not in the picture now"
             if it.objective_side and self.step - it.objective_side_step < 3000:
                 where += f"; it went {it.objective_side} {self.step - it.objective_side_step} decisions ago"
-            mem = self.seen_from.get(it.node)
-            if mem is not None and it.node >= 0:
-                where += f"; from this very place it was once seen {mem[0]}"
+            mem = self._same_place(it.feature, self.seen_from)
+            if mem:
+                where += f"; from this very place it was once seen {mem[0]['where']}"
             if it.scans and it.scan_left == 0 and self.step - it.scan_step < 30:
                 where += "; the view was just turned to look for it"
             objective = dict(text=it.purpose, where=where)
@@ -1459,20 +1063,45 @@ class Navigator:
     def _synthetic_look(self, goal: str, objective: str) -> dict:
         return dict(id=0, cell=(-1, -1), goal=goal, objective=objective, evidence="", avatar=None, avatar_point=None)
 
-    def act(self, frames: np.ndarray, feats=None, hud=None, nodes=None) -> np.ndarray:
+    def _pick_arm(self) -> str:
+        """Who walks the next destination: the pilot's share follows its arrival rate against the servo's."""
+        if self.pilot is None or not self.pilot.ready:
+            return "servo"
+        s, p = self.arms["servo"], self.arms["pilot"]
+        rate_s = (s["arrived"] + 1.0) / (s["goals"] + 2.0)
+        rate_p = (p["arrived"] + 1.0) / (p["goals"] + 2.0)
+        share = float(np.clip(rate_p / max(1e-6, rate_p + rate_s), *self.PILOT_SHARE))
+        self.stats["pilot_share"] = round(share, 3)
+        return "pilot" if self.rng.random() < share else "servo"
+
+    def _new_goal(self, it: _Inst, point, look: dict, template, kind: str = "walk") -> _Goal:
+        g = _Goal(point, look, self.step, template, kind=kind, arm=self._pick_arm() if kind == "walk" else "servo")
+        g.feat = None if it.feature is None else it.feature.copy()
+        return g
+
+    def act(self, frames: np.ndarray, feats=None, thumbs=None, hud=None) -> np.ndarray:
         """One action per instance from the current frames (the mind consulted asynchronously)."""
         N = self.N
         actions = np.zeros((N, self.space.n_heads), dtype=np.int64)
+        if self.step == 0 and getattr(self.mind, "plan", None) is not None:
+            self._maybe_plan(frames[0], "the life begins: form a first goal and plan from the screen", force=True)
+        if self.plan_future is not None and self.plan_future.done():
+            try:
+                self.plan_future.result()
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"nav: plan failed: {exc!r}")
+            self.plan_future = None
         for i in range(N):
             it = self.inst[i]
             it.action_owner = None
-            if nodes is not None:
-                it.node = int(nodes[i])
+            it.arm = ARM_IDLE
+            self._poll_judgement(i)
             # A fresh visual plan may replace a stalled walk; it need not wait for the old timeout.
             if it.pending is not None and it.pending[0].done():
                 fut, at, seen, seen_grid = it.pending
                 it.pending = None
                 self.stats["looks"] += 1
+                self.looks_since_plan += 1
                 try:
                     res = fut.result()
                 except Exception as exc:  # noqa: BLE001
@@ -1481,6 +1110,10 @@ class Navigator:
                 valid_goal = res is not None and res.get("point") is not None
                 it.fail_streak = 0 if valid_goal else min(it.fail_streak + 1, 6)
                 accepted = res is not None and self._accept_body(i, res, at, seen_grid)
+                if res is not None and res.get("replan"):
+                    self._maybe_plan(frames[i], "the look found the current step done, impossible or unfitting", force=True)
+                elif self.looks_since_plan >= self.PLAN_EVERY_LOOKS:
+                    self._maybe_plan(frames[i], "a periodic review of the notebook")
                 g = it.goal
                 exploring_vantage = (g is not None and g.kind == "walk" and g.look.get("change_vantage")
                                      and g.slow < self.BLOCKED_AFTER and not self._uncertain(it, g))
@@ -1529,12 +1162,8 @@ class Navigator:
                     point, sigma = np.asarray(res["point"], dtype=float), 0.01
                     for obs in later:
                         point, sigma = self._transport(point, sigma, obs.motion, (it.gm.w, it.gm.h))
-                    # The look-ahead distance is not localization tolerance: a shorter
-                    # approach on this side of a boundary can be close to the old point.
                     separation = np.linalg.norm((point - g.point) * [it.gm.w, it.gm.h])
                     different = separation > max(self.ARRIVE_PX, (sigma + g.sigma) * it.gm.w)
-                    # Starting/completing trials resets slow. Remember that an experiment
-                    # was needed so a fresh approach can replace this one between trials.
                     if ((self._uncertain(it, g) and sigma < g.sigma)
                             or (different and (g.slow >= self.BLOCKED_AFTER or g.motor_tried))):
                         self._close(i, "interrupted", note="a fresh visual approach replaces the stalled or uncertain waypoint")
@@ -1555,10 +1184,10 @@ class Navigator:
                     found = self._find(it.gm.prev, tmpl, near=p if -0.5 < p[0] < 1.5 and -0.5 < p[1] < 1.5 else None)
                     inside = 0.0 <= p[0] <= 1.0 and 0.0 <= p[1] <= 1.0
                     if found is not None:
-                        it.goal = _Goal(found, res, self.step, tmpl)
+                        it.goal = self._new_goal(it, found, res, tmpl)
                         it.goal.measured = 1
                     elif inside and sigma * it.gm.w <= self.NEAR_PX:
-                        it.goal = _Goal(p, res, self.step, tmpl)
+                        it.goal = self._new_goal(it, p, res, tmpl)
                         it.goal.sigma = sigma
                     else:
                         self.stats["stale"] = self.stats.get("stale", 0) + 1
@@ -1579,7 +1208,6 @@ class Navigator:
                                             born=self.step, sigma=sigma)
                         self.stats["objectives"] = self.stats.get("objectives", 0) + 1
                     if it.goal is not None:
-                        it.goal.node = it.node
                         self.stats["goals"] += 1
                 else:
                     self.log(f"nav {i}: look discarded (a cut since the frame it saw, {self.step - at} decisions ago)")
@@ -1602,13 +1230,12 @@ class Navigator:
             # 2. the body sank on the way: the ground it was walking to is the lesson; walk back to firm ground
             if it.sunk:
                 if g is not None and g.kind == "walk" and g.born <= it.sunk_step:
-                    # Only witnessed ground under the body is labelled, after identity confirmation.
                     self._close(i, "sunk", note="the body sank into a medium where it can barely move")
                     g = None
                 if g is None and not it.returned and it.firm is not None and it.body.known and self.servo.ready \
                         and -0.3 < it.firm["point"][0] < 1.3 and -0.3 < it.firm["point"][1] < 1.3:
-                    it.goal = g = _Goal(it.firm["point"], self._synthetic_look("back to the firm ground the body came from", ""),
-                                        self.step, None, kind="return")
+                    it.goal = g = self._new_goal(it, it.firm["point"],
+                                                 self._synthetic_look("back to the firm ground the body came from", ""), None, kind="return")
                     g.sigma = it.firm["sigma"]
                     g.budget = self.RETURN_STEPS
                     it.firm = None
@@ -1629,10 +1256,9 @@ class Navigator:
                 if inside and dist > self.NEAR_PX and it.objective["sigma"] * it.gm.w <= 0.5 * dist \
                         and (on_bad or (not self._known_bad(it, q) and self._path_bad(it, feet, q) == 0.0)) \
                         and (not self.ground.ready or self.ground.connected(it.small, feet, q, it.body.box) >= 0.6):
-                    it.goal = g = _Goal(q, self._synthetic_look("toward the objective " + it.objective["text"][:60], it.objective["text"]),
-                                        self.step, self._template(it.gm.prev, q))
+                    it.goal = g = self._new_goal(it, q, self._synthetic_look("toward the objective " + it.objective["text"][:60],
+                                                                             it.objective["text"]), self._template(it.gm.prev, q))
                     g.sigma = it.objective["sigma"]
-                    g.node = it.node
                     self.stats["objective_walks"] += 1
                     self.stats["goals"] += 1
             # the purpose is out of sight and the last looks found no way toward it: turn the view before the next look
@@ -1645,17 +1271,13 @@ class Navigator:
                 it.looks_blind = 0
                 self.stats["scans"] = self.stats.get("scans", 0) + 1
                 self.log(f"nav {i}: looking around for '{it.purpose[:40]}' (scan {it.scans})")
-            # 4. Observe after a tracked short movement. A slow reply can start a
-            # goal long after last_request; immediately prefetching then photographs
-            # its departure frame again, which the new movement makes stale.
+            # 4. observe after a tracked short movement
             near = g is not None and g.kind == "walk" and it.body.known and \
                 np.linalg.norm((g.point - it.body.feet) * [it.gm.w, it.gm.h]) < self.NEAR_PX
             body_due = self.step - it.last_request >= self.BODY_LOOK_STEPS
             tracked_walk = (g is not None and g.kind == "walk" and it.body.known
                             and it.video_result is not None and it.video_result.get("step") == self.step)
             if tracked_walk:
-                # Persistent frame-by-frame identity keeps the controller grounded.
-                # Still obtain independent observations during long or stalled walks.
                 observe = g.slow >= self.BLOCKED_AFTER or self.step - g.born >= 64
             else:
                 observe = g is None or near or not it.body.known or body_due
@@ -1672,7 +1294,7 @@ class Navigator:
                         hm |= cv2.resize(hud.astype(np.uint8), (hm.shape[1], hm.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
                 else:
                     hm = hud
-                veto = set(self.hazards.get(it.node, set()))
+                veto = self._hazard_cells(it.feature)
                 connected = None
                 bad = None
                 if it.body.known and it.small is not None:
@@ -1701,8 +1323,7 @@ class Navigator:
             a = actions[i]
             g = it.goal
             if g is not None and g.experience_token is None:
-                choice = dict(g.look, point=g.point.tolist(),
-                              actor=i,
+                choice = dict(g.look, point=g.point.tolist(), actor=i,
                               objective_point=None if it.objective is None else it.objective["point"].tolist())
                 g.experience_token = self.experience.start(frames[i], choice)
             if g is not None and self.step - g.born > g.budget and not (it.body.known and self.servo.ready):
@@ -1713,18 +1334,18 @@ class Navigator:
                 it.overlay_left -= 1
                 b = self.buttons[((it.overlay_looks - 1) // 3) % len(self.buttons)]
                 a[b] = 1 if self.step % 3 == 0 else 0
+                it.arm = ARM_REFLEX
                 it.last_request = min(it.last_request, self.step - self.REQUEST_GAP)
                 continue
             if it.scan_left > 0:
                 it.scan_left -= 1
                 if it.scan_left == 5:
-                    # Keep a view control while it reveals new views. If it stalls or returns to
-                    # a searched view, try another available control rather than repeating it forever.
                     if it.feature is not None:
                         if any(float(it.feature @ view) > 0.98 for view in it.scan_views):
                             it.scan_value = it.scan_value % (self.space.heads[self.camera_head].size - 1) + 1
                         it.scan_views.append(it.feature.copy())
                     a[self.camera_head] = it.scan_value
+                it.arm = ARM_REFLEX
                 it.last_request = self.step - self.REQUEST_GAP        # a look right after the swing settles
                 continue
             frozen = it.still_for >= (self.FREEZE_AFTER if it.last_stick != 0 else 3 * self.FREEZE_AFTER)
@@ -1741,13 +1362,11 @@ class Navigator:
                     it.reflex_left = 0
                 else:
                     a[self.buttons[it.reflex_button]] = 1 if self.step % 3 == 0 else 0
+                    it.arm = ARM_REFLEX
                     continue
             sunk_long = (it.sunk and (it.returned or it.firm is None) and self.step - it.sunk_step >= self.SUNK_ESCAPE_AFTER
                          and self.step - it.last_escape >= self.SUNK_ESCAPE_AFTER and (g is None or g.kind == "walk"))
             if it.escape_left == 0 and (it.crawling >= self.ESCAPE_AFTER or sunk_long):
-                # nothing the servo does moves the body (water, a pit, a corner), or the sinking persists whatever
-                # the mind picks: push one way with a button tapped for a while, a new direction every time; a
-                # body that cannot see the exit goes straight until it finds one, then the mind looks again
                 it.escape_left = self.SUNK_ESCAPE_STEPS if sunk_long else self.ESCAPE_STEPS
                 it.escape_dir = 2 if it.escapes == 0 else (it.escape_dir + 3) % 8      # away from the camera first
                 it.escapes += 1
@@ -1762,6 +1381,7 @@ class Navigator:
                 a[self.axis] = self._stick_index(it.escape_dir)
                 if self.buttons:
                     a[self.buttons[(it.escapes - 1) % len(self.buttons)]] = 1 if self.step % 3 == 0 else 0
+                it.arm = ARM_REFLEX
                 if not it.sunk and it.crawling == 0 and self.step - it.last_escape > 10:
                     it.escape_left = 0                                # the medium is usual again: the push worked
                 if it.escape_left == 0:
@@ -1775,18 +1395,14 @@ class Navigator:
                             and dist + g.sigma * it.gm.w < self.ARRIVE_PX)
                 if g.kind == "walk" and at_point and g.motor is None:
                     self._close(i, "arrived")
-                    # an objective right here is walked into until the scene changes
-                    o = it.objective
+                    o = it.objective          # an objective right here is walked into until the scene changes
                     if o is not None and 0.0 <= o["point"][0] <= 1.0 and 0.0 <= o["point"][1] <= 1.0:
                         od = float(np.linalg.norm((o["point"] - feet) * [it.gm.w, it.gm.h]))
-                        # A surface need not look like floor to be tested. Its connected approach was just walked.
-                        if (od + o["sigma"] * it.gm.w < self.ENTER_PX
-                                and o.get("intent") == "test" and not it.sunk):
-                            it.goal = _Goal(o["point"], self._synthetic_look("into " + o["text"][:60], o["text"]), self.step,
-                                            self._template(it.gm.prev, o["point"]), kind="enter")
+                        if od + o["sigma"] * it.gm.w < self.ENTER_PX and o.get("intent") == "test" and not it.sunk:
+                            it.goal = self._new_goal(it, o["point"], self._synthetic_look("into " + o["text"][:60], o["text"]),
+                                                     self._template(it.gm.prev, o["point"]), kind="enter")
                             it.goal.sigma = o["sigma"]
                             it.goal.budget = self.ENTER_STEPS
-                            it.goal.node = it.node
                             self.stats["enters"] = self.stats.get("enters", 0) + 1
                             self.log(f"nav {i}: walking into the objective '{o['text'][:60]}'")
                     continue
@@ -1813,6 +1429,30 @@ class Navigator:
                 g.last_dist = dist
                 slow = self.step - g.born > 6 and g.pace < 0.25 * max(self.normal_pace, 1.0)
                 g.slow = g.slow + 1 if slow else 0
+                if g.arm == "pilot" and g.slow >= self.BLOCKED_AFTER:
+                    # the pilot stalled: the servo and its controller experiments finish this destination
+                    g.arm, g.handed_off, g.slow, g.chunk = "servo", True, 0, None
+                    self.arms["pilot"]["handed_off"] += 1
+                    self.pilot.reset(i)
+                if g.arm == "pilot" and self.pilot is not None and feats is not None and thumbs is not None:
+                    if g.chunk is None or g.chunk_i >= self.COMMIT:
+                        kind = KIND_ENTER if g.kind == "enter" else KIND_REACH
+                        prev = it.prev_action if it.prev_action is not None else self.space.neutral()
+                        g.chunk, _ = self.pilot.decide(i, feats[i], thumbs[i], g.point, feet, kind, prev)
+                        g.chunk_i = 0
+                    a[:] = g.chunk[g.chunk_i]
+                    g.chunk_i += 1
+                    it.arm = ARM_PILOT
+                    pred = self.servo.predict(self._u(a))
+                    if (g.kind == "walk" and not it.sunk and it.tmap is not None and dist > 2 * self.ARRIVE_PX
+                            and np.linalg.norm(pred) > 0.5 and not self._known_bad(it, feet + [0.0, 0.03])
+                            and any(self._known_bad(it, feet + pred / np.linalg.norm(pred) * length / [it.gm.w, it.gm.h])
+                                    for length in (14.0, 28.0))):
+                        self.stats["halts"] += 1
+                        self._close(i, "interrupted", note="the next movement approaches a previously learned hazard; inspect another path")
+                        continue
+                    it.action_owner = (g.experience_token, a.copy())
+                    continue
                 if g.motor is not None:
                     if g.motor_phase >= g.motor.steps:
                         if (not g.motor.stationary and g.motor_valid >= 0.9 * g.motor.steps
@@ -1823,7 +1463,6 @@ class Navigator:
                         g.motor, g.slow, g.pace = None, 0, 0.0
                 elif self.buttons and (g.slow >= self.BLOCKED_AFTER or (g.kind == "enter" and self.step - g.born >= 6)):
                     # An approach that stalled is an opportunity to discover a control's effect.
-                    # Unknown ground is not automatically forbidden; actual learned hazards still veto it.
                     stationary = len(g.motor_tried) % 2 == 0 if g.kind == "enter" else False
                     program = self.motor.select(it.feature, exclude=g.motor_tried, stationary=stationary)
                     if program is None and g.kind == "enter":
@@ -1843,8 +1482,7 @@ class Navigator:
                                                   stationary=program.stationary, executed=0))
                     g.slow = 0
                     self.stats["trials"] += 1
-                d = g.motor_dir if g.motor is not None else self.servo.choose(
-                    e, current=it.dir if it.hold > 0 else None, margin=0.10)
+                d = g.motor_dir if g.motor is not None else self.servo.choose(e, current=it.dir if it.hold > 0 else None, margin=0.10)
                 # the ground one step ahead is known to sink the body: do not take the step
                 if g.kind == "walk" and not it.sunk and it.tmap is not None and dist > 2 * self.ARRIVE_PX \
                         and (g.motor is None or g.motor_phase == 0) \
@@ -1855,8 +1493,8 @@ class Navigator:
                         direction = pred / pn
                         distances = [14.0, 28.0]
                         if it.body.box is not None:
-                            # Near probes can lie entirely behind the visible avatar. Inspect
-                            # the first visible part of the same travel ray beyond its silhouette.
+                            # Near probes can lie entirely behind the visible avatar: inspect the first visible part
+                            # of the same travel ray beyond its silhouette.
                             bounds = np.asarray(it.body.box) * [it.gm.w, it.gm.h, it.gm.w, it.gm.h]
                             origin = feet * [it.gm.w, it.gm.h]
                             exits = [(bounds[k + 2 if direction[k] > 0 else k] - origin[k]) / direction[k]
@@ -1872,11 +1510,12 @@ class Navigator:
                     it.dir, it.hold = d, 3
                 it.hold -= 1
                 a[self.axis] = self._stick_index(d)
+                it.arm = ARM_SERVO
                 if g.motor is not None:
-                    # Keep the intervention's movement command fixed so its effect is interpretable.
-                    a[self.axis] = self._stick_index(g.motor_dir)
+                    a[self.axis] = self._stick_index(g.motor_dir)   # a fixed movement command keeps the effect interpretable
                     g.motor.apply(a, g.motor_phase)
                     g.motor_phase += 1
+                    it.arm = ARM_TRIAL
                 it.action_owner = (g.experience_token, a.copy())
             elif g is not None and not it.body.known:
                 self.stats["no_body"] += 1
@@ -1891,9 +1530,12 @@ class Navigator:
                 it.babble_left -= 1
                 if it.babble_dir >= 0:
                     a[self.axis] = self._stick_index(it.babble_dir)
+                    it.arm = ARM_BABBLE
             # else: nothing to walk to while the mind looks: stand, so its pick is not carried across our own motion
             if it.goal is not None and it.body.known and self.servo.ready and np.any(a):
                 it.goal.executed += 1
+        for i in range(N):
+            self.inst[i].prev_action = actions[i].copy()
         self.step += 1
         self._film(frames[0], actions[0])
         return actions
@@ -1938,22 +1580,25 @@ class Navigator:
                 if it.body.known:
                     fx, fy = (it.body.feet * [w, h]).astype(int)
                     cv2.line(im, (fx, fy), (gx, gy), colour, 1)
-            cv2.putText(im, f"[{g.kind}] " + g.look["goal"][:56], (4, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
-        st = f"step {self.step} servo {'ready' if self.servo.ready else 'learning'} n={self.servo.n} medium {it.medium:.2f}" \
-             f"{' SUNK' if it.sunk else ''} arrived {self.stats['arrived']} sunk {self.stats['sunk']} rec {self.stats['recovered']} " \
-             f"entered {self.stats['entered']} halts {self.stats['halts']}"
+            cv2.putText(im, f"[{g.kind}/{g.arm}] " + g.look["goal"][:52], (4, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+        p = self.arms["pilot"]
+        st = (f"step {self.step} servo {'ready' if self.servo.ready else 'learning'} n={self.servo.n} medium {it.medium:.2f}"
+              f"{' SUNK' if it.sunk else ''} arrived {self.stats['arrived']} pilot {p['arrived']}/{p['goals']} "
+              f"share {self.stats.get('pilot_share', 0.0):.2f}")
         cv2.putText(im, st, (4, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (255, 255, 0), 1)
         self.film.write(im)
 
     # -- bookkeeping ------------------------------------------------------------------------------------------
     def summary(self) -> dict:
-        return dict(**self.stats, servo=self.servo.summary(), normal_pace=round(self.normal_pace, 2),
+        return dict(**self.stats, arms=self.arms, servo=self.servo.summary(), normal_pace=round(self.normal_pace, 2),
                     motor=self.motor.summary(), experience=self.experience.summary(),
-                    hazard_places=len(self.hazards), ground_samples=self.ground.samples,
+                    hazards_known=len(self.hazards), ground_samples=self.ground.samples,
                     traversability=None if self.trav is None else self.trav.summary(),
                     medium=[round(it.medium, 2) for it in self.inst], sunk_now=[it.sunk for it in self.inst],
-                    mind_calls=self.mind.calls, mind_seconds=round(self.mind.seconds / max(1, self.mind.calls), 2),
-                    mind_failures=self.mind.failures, body=[it.body.summary() for it in self.inst])
+                    mind=self.mind.summary() if hasattr(self.mind, "summary") else
+                    dict(calls=self.mind.calls, seconds_per_call=round(self.mind.seconds / max(1, self.mind.calls), 2),
+                         failures=self.mind.failures),
+                    body=[it.body.summary() for it in self.inst])
 
     def save(self) -> None:
         self.motor.save()
@@ -1961,20 +1606,22 @@ class Navigator:
         (self.out / "navigator.json").write_text(
             json.dumps(dict(servo=self.servo.state(), normal_pace=self.normal_pace,
                             ground=dict(hist=self.ground.hist.tolist(), samples=self.ground.samples), stats=self.stats,
-                            hazards={str(k): sorted(v) for k, v in self.hazards.items()}), indent=1), encoding="utf-8")
+                            arms=self.arms), indent=1), encoding="utf-8")
+        if self.hazards:
+            np.savez(self.out / "hazards.npz", feat=np.stack([e["feat"] for e in self.hazards]),
+                     cell=np.array([e["cell"] for e in self.hazards], dtype=np.int64),
+                     fails=np.array([e["fails"] for e in self.hazards], dtype=np.int64))
         if self.trav is not None:
             np.savez(self.out / "traversability.npz", **self.trav.state())
-        if self._medium_rows:
-            np.save(self.out / "medium_rows.npy", np.array(self._medium_rows, dtype=np.float64))
 
     def close(self) -> None:
         self.pool.shutdown(wait=False, cancel_futures=True)
-        if hasattr(self.mind, "body_pool"):
-            self.mind.body_pool.shutdown(wait=False, cancel_futures=True)
+        if hasattr(self.mind, "close"):
+            self.mind.close()
         if self.film is not None:
             self.film.release()
             self.film = None
         self.save()
 
 
-__all__ = ["Mind", "Navigator"]
+__all__ = ["Navigator"]

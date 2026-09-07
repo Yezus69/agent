@@ -53,41 +53,27 @@ def cmd_live(args: argparse.Namespace) -> int:
         torch.cuda.set_device(device)
     _log(f"live: device {device}")
     if args.mock:
-        from agent.mock_env import MockFleet
+        from agent.mock_env import MockFleet, MockMind
         fleet = MockFleet(args.envs, out, seed=args.seed, log=_log)
+        mind = MockMind(log=_log)
     else:
+        from agent.llm import LLM
+        from agent.mind import Mind
         from agent.sm64_env import Sm64Fleet
-        fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=args.show_window, log=_log,
-                          **({'capture': (640, 360)} if args.visible else {})).start()
-    eyes = PlaceEmbedder(device=device)
-    cortex = None
-    if args.cortex:
-        from agent.cortex import Cortex
-        from agent.llm import LLM
-        llm = LLM(args.llm_url, log=_log, max_tokens=args.max_tokens)
-        if not llm.health():
-            print(f"cortex model server at {args.llm_url} is not healthy; run without --cortex or launch it:\n  {LLAMA_SERVER_HINT}",
-                  file=sys.stderr)
-            fleet.close()
-            return 2
-        cortex = Cortex(llm, out / "cortex", log=_log, heads=tuple(h.name for h in fleet.spec.actions.heads))
-    cfg = LifeConfig(**(json.loads(Path(args.config).read_text()) if args.config else {}))
-    visible_mind = None
-    if args.visible:
-        from agent.navigator import Mind
-        from agent.llm import LLM
         llm = LLM(args.llm_url, log=_log, timeout=30.0)
         if not llm.health():
-            fleet.close()
-            raise RuntimeError('navigation by sight needs the local vision-language model')
-        visible_mind = Mind(llm, out / 'visible' / 'mind', log=_log)
-        cfg.lag = 0
-    if args.discovery_steps is not None:
-        cfg.arbiter["discovery_steps"] = int(args.discovery_steps)
+            print(f"the vision-language model server at {args.llm_url} is not healthy; launch it:\n  {LLAMA_SERVER_HINT}",
+                  file=sys.stderr)
+            return 2
+        fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=args.show_window, log=_log,
+                          capture=(640, 360)).start()
+        mind = Mind(llm, out / "visible" / "mind", brief=fleet.spec.brief, log=_log)
+    eyes = PlaceEmbedder(device=device)
+    cfg = LifeConfig(**(json.loads(Path(args.config).read_text()) if args.config else {}))
     if args.hz:
         cfg.max_hz = float(args.hz)
     try:
-        life = Life(fleet, eyes, out, device, cortex=cortex, cfg=cfg, log=_log, seed=args.seed, visible_mind=visible_mind)
+        life = Life(fleet, eyes, out, device, mind=mind, cfg=cfg, log=_log, seed=args.seed)
         rep = life.run(args.minutes)
         if not args.mock:
             rep['native_commands'] = {str(i): inst.proc.command_counts for i, inst in enumerate(fleet.inst)}
@@ -145,30 +131,27 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    """The owner's window into a run: the curve, the scoreboard, the cortex's labels, the last events."""
+    """The owner's window into a run: the curve, the scoreboard, the mind's notebook, the last destinations."""
     out = Path(args.out)
     lj = out / "life.jsonl"
     if lj.exists():
         rows = [json.loads(line) for line in lj.read_text(encoding="utf-8").splitlines() if line.strip()]
         print(f"LIFE: {len(rows)} status rows")
         for r in rows[-args.rows:]:
-            a, ln, at = r["arbiter"], r["learner"], r["atlas"]
-            print(f"  {r['minutes']:6.1f} min  {r['dec_per_s']:4} dec/s  nodes {at['nodes']:6}  legs {a['legs']}  hops {a.get('leg_hops', 0)}  "
+            nv, ln = r["navigator"], r["learner"]
+            print(f"  {r['minutes']:6.1f} min  {r['dec_per_s']:4} dec/s  goals {nv['goals']:4} arrived {nv['arrived']:4}  "
+                  f"pilot {nv['arms']['pilot']['arrived']}/{nv['arms']['pilot']['goals']} share {nv.get('pilot_share', 0)}  "
                   f"upd {ln.get('updates', 0)}  stick {ln.get('acc_stick', 0):.2f}/{ln.get('acc_stick_shuffled_goal', 0):.2f}  "
-                  f"dcos {ln.get('fwd_dcos', 0):.2f}  valued {r['replay']['valued_windows']}  events {r['events']}")
+                  f"valued {r['replay']['valued_windows']}  events {r['events']}")
         print(f"SCOREBOARD (sealed): {rows[-1].get('scoreboard')}")
-    st = out / "state.json"
-    if st.exists():
-        s = json.loads(st.read_text(encoding="utf-8"))
-        print(f"OBJECTIVES: {s.get('objectives')}")
-        print(f"EVENT KEYS: {s.get('event_counts')}")
-        for k, v in list(s.get("labels", {}).items())[:20]:
-            print(f"  LABEL {k}: {v.get('name')} ({v.get('kind')}, valence {v.get('valence')})")
-    nb = out / "cortex" / "notebook.md"
-    if nb.exists() and args.notebook:
-        print("NOTEBOOK:\n" + nb.read_text(encoding="utf-8"))
-    clips = sorted((out / "clips").glob("leg_*ok*.png")) if (out / "clips").exists() else []
-    print(f"FILMS: {len(list((out / 'clips').glob('*.png')) if (out / 'clips').exists() else [])} clips, {len(clips)} arrived legs")
+    nb = out / "visible" / "mind" / "notebook.json"
+    if nb.exists():
+        print("NOTEBOOK: " + nb.read_text(encoding="utf-8"))
+    goals = out / "visible" / "goals.jsonl"
+    if goals.exists():
+        for line in goals.read_text(encoding="utf-8").splitlines()[-args.rows:]:
+            g = json.loads(line)
+            print(f"  GOAL {g['step']:6} {g['outcome']:12} {g['kind']}/{g['arm']} {g['decisions']:4}d  {g['objective'][:60]}")
     return 0
 
 
@@ -176,18 +159,14 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="agent")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    lv = sub.add_parser("live", help="one continuous TV-mode life (eyes, atlas, pilot, arbiter, optional cortex)")
+    lv = sub.add_parser("live", help="one continuous TV-mode life (eyes, mind, body, pilot)")
     lv.add_argument("--out", required=True)
-    lv.add_argument("--envs", type=int, default=8)
+    lv.add_argument("--envs", type=int, default=1)
     lv.add_argument("--minutes", type=float, default=60.0)
-    lv.add_argument("--mock", action="store_true", help="the CPU mock gym instead of SM64")
-    lv.add_argument("--cortex", action="store_true", help="use the local VLM (llama-server) as the cortex")
-    lv.add_argument("--visible", action="store_true", help="navigate by sight: the VLM picks destinations on the screen, the servo walks there")
+    lv.add_argument("--mock", action="store_true", help="the CPU mock gym and its scripted mind instead of SM64 and the VLM")
     lv.add_argument("--llm-url", default="http://127.0.0.1:8090")
-    lv.add_argument("--max-tokens", type=int, default=2000)
     lv.add_argument("--config", default=None, help="LifeConfig JSON overrides")
-    lv.add_argument("--discovery-steps", type=int, default=None, help="fleet steps of all-instance babble at the start")
-    lv.add_argument("--hz", type=float, default=0.0, help="cap the decision rate per instance (a TV runs in real time)")
+    lv.add_argument("--hz", type=float, default=10.0, help="cap the decision rate per instance (a TV runs in real time)")
     lv.add_argument("--seed", type=int, default=0)
     lv.add_argument("--show-window", action="store_true")
     lv.set_defaults(fn=cmd_live)
@@ -202,10 +181,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--out", default=str(REPO / "runs" / "agent" / "bench"))
     b.set_defaults(fn=cmd_bench)
 
-    s = sub.add_parser("status", help="print a run's curve, scoreboard, labels and films")
+    s = sub.add_parser("status", help="print a run's curve, scoreboard, notebook and last destinations")
     s.add_argument("--out", required=True)
     s.add_argument("--rows", type=int, default=6)
-    s.add_argument("--notebook", action="store_true")
     s.set_defaults(fn=cmd_status)
 
     args = p.parse_args(argv)

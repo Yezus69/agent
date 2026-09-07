@@ -1,7 +1,7 @@
-"""AGENT — a coach, a body, and a gym.
+"""AGENT: a learner that plays 3D games from the screen with a controller.
 
-The body is a small recurrent pixel policy trained by PPO in a gym of
-emulator instances with savestates. The coach is a local LLM/VLM that
-watches, explores, defines practices as code, reads the learning curves,
-and composes skills. See docs/ARCHITECTURE.md.
+Eyes (a frozen visual embedding), a body (the navigator: carried screen targets, a servo, reflexes, controller
+experiments), a pilot (a goal-conditioned policy trained by hindsight from the body's own motion) and a mind
+(a vision-language model that keeps a notebook of goal, plan and lessons, picks visible targets and judges
+consequences). One code path for every game; the adapter supplies frames, a pad and a one-sentence brief.
 """

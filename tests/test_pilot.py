@@ -1,4 +1,10 @@
-"""Does the pilot learn to reach hindsight goals from its own babble? (mock gym, pixels only)"""
+"""Does the pilot learn to steer toward screen goals by hindsight from the body's own walks? (mock, pixels only)
+
+The mock is egocentric: the body stays at the centre of the picture and the world slides under it, so the frame-to-
+frame homography is a translation by the body's displacement and a place the feet reach k decisions later appears,
+in the current frame, at the centre plus that displacement. A scripted walker (the servo's role) makes the data;
+the pilot is judged by whether its stick closes the distance to fresh goals it never saw.
+"""
 
 from __future__ import annotations
 
@@ -14,11 +20,9 @@ import torch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from agent.babble import Babble  # noqa: E402
-from agent.events import EventDetector  # noqa: E402
-from agent.mock_env import MockFleet  # noqa: E402
-from agent.pilot import GCSL, GCSLConfig, Pilot  # noqa: E402
-from agent.replay import FLAG_CUT, Replay  # noqa: E402
+from agent.mock_env import MOAT_X, VIEW, MockFleet  # noqa: E402
+from agent.pilot import Hindsight, HindsightConfig, Pilot, PilotActor  # noqa: E402
+from agent.replay import ARM_SERVO, Replay  # noqa: E402
 
 
 def _device():
@@ -33,10 +37,12 @@ def _device():
 DEV = _device()
 GH, GW = 18, 32
 EMB_DIM = GH * GW * 3
+FEET = np.array([0.5, 0.5], np.float32)
+DIRS = np.array([(0, 0), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)], float)
+DIRS[1:] /= np.linalg.norm(DIRS[1:], axis=1, keepdims=True)
 
 
 def pixel_embed(frames: np.ndarray) -> np.ndarray:
-    """A stand-in for the frozen eyes: a colour thumbnail, centred and unit-norm."""
     N, H, W, _ = frames.shape
     fh, fw = H // GH, W // GW
     g = frames[:, :GH * fh, :GW * fw].astype(np.float32).reshape(N, GH, fh, GW, fw, 3).mean(axis=(2, 4)).reshape(N, -1)
@@ -48,139 +54,108 @@ def thumbs(frames: np.ndarray) -> np.ndarray:
     return np.stack([cv2.resize(f, (80, 45), interpolation=cv2.INTER_AREA) for f in frames])
 
 
-rp_state_lookup: dict = {}
+def to_screen(offset_xz: np.ndarray, hw) -> np.ndarray:
+    """A world displacement -> a normalised screen displacement in the mock's egocentric picture."""
+    h, w = hw
+    return offset_xz / (2 * VIEW) * [1.0, w / h]
 
 
-@torch.no_grad()
-def _primitives(space, chunk: int, device):
-    axis = next((k for k, h in enumerate(space.heads) if h.kind == "axis"), 0)
-    button = next((k for k, h in enumerate(space.heads) if h.kind != "axis" and h.size == 2), None)
-    prims = []
-    for v in range(1, space.heads[axis].size):
-        for press in ((False, True) if button is not None else (False,)):
-            c = np.zeros((chunk, space.n_heads), dtype=np.int64)
-            c[:, axis] = v
-            if press:
-                c[0, button] = 1
-            prims.append(c)
-    return torch.from_numpy(np.stack(prims)).to(device)
+def homography(delta_xz: np.ndarray, hw) -> np.ndarray:
+    """The background moves opposite to the body: a pure translation in normalised coordinates."""
+    t = -to_screen(delta_xz, hw)
+    return np.array([[1, 0, t[0]], [0, 1, t[1]], [0, 0, 1]], np.float32)
 
 
-def reach_rate(fleet, pilot, rp, rng, trials: int = 48, k: int = 12, horizon: int = 24, random_policy: bool = False,
-               commit: int = 2, rerank: bool = False):
-    """Start where a replay row was (the test, not the agent, uses the mock's savestates for that), take as
-    goals the breadcrumbs a recorded babble trajectory reached k steps later, and let the pilot (or babble)
-    act for ``horizon`` decisions with receding-horizon chunks. Success: ended within 150 units of the
-    last goal's true position after starting more than 150 away."""
-    N = fleet.n
-    space = fleet.spec.actions
-    bab = Babble(N, rng, space)
-    prims = _primitives(space, pilot.chunk, DEV)
-    succ, total = 0, 0
-    d0s, d1s = [], []
-    for _ in range(trials // N):
-        s = rp.sample(N, 1, k_min=k, k_max=k, mix=(1.0, 0.0, 0.0), jitter=0)
-        if s is None or len(s.rows) < N:
-            continue
-        start_rows = s.rows[:, 0]
-        blobs = [rp_state_lookup[int(r)] for r in start_rows]
-        gp = [pickle.loads(rp_state_lookup[int(r)]) for r in s.goal_rows[:, 2]]
-        goal_xy = np.array([[g.x, g.z] for g in gp])
-        fleet.states = [pickle.loads(blob) for blob in blobs]  # controlled evaluation starts, outside the learner
-        res = fleet.observe()
-        start_xy = np.array([[fleet.states[i].x, fleet.states[i].z] for i in range(N)])
-        goals = torch.from_numpy(rp.feat[s.goal_rows].astype(np.float32)).to(DEV)      # (N,3,D)
-        h = pilot.initial_state(N, DEV)
-        prev_a = np.zeros((N, space.n_heads), dtype=np.int64)
-        prev_feat = pixel_embed(res.frames)
-        prev_th = thumbs(res.frames)
-        chunk = None
-        for t in range(horizon):
-            feat = pixel_embed(res.frames)
-            th = thumbs(res.frames)
-            if random_policy:
-                acts = bab.draw()
-            else:
-                ft, pt = torch.from_numpy(feat).to(DEV), torch.from_numpy(prev_feat).to(DEV)
-                ch, _, h = pilot.act(ft, pt, goals, torch.from_numpy(np.concatenate([prev_th, th], -1)).to(DEV),
-                                     torch.from_numpy(space.onehot(prev_a)).to(DEV), h, temperature=0.7,
-                                     n_samples=16 if rerank else 1)
-                if t % commit == 0:
-                    if rerank:
-                        cands = torch.cat([ch, prims[None].expand(N, -1, -1, -1)], 1)
-                        sc = pilot.score_chunks(ft, pt, cands, goals[:, 0])
-                        best = sc.argmax(1)
-                        gain = sc.gather(1, best[:, None])[:, 0] - sc[:, 0]
-                        best = torch.where(gain > 0.15, best, torch.zeros_like(best))
-                        chunk = cands[torch.arange(N, device=DEV), best].cpu().numpy()
-                    else:
-                        chunk = ch[:, 0].cpu().numpy()
-                acts = chunk[:, t % commit]
-            prev_feat, prev_th = feat, th
-            res = fleet.step(acts)
-            prev_a = acts
-        end_xy = np.array([[fleet.states[i].x, fleet.states[i].z] for i in range(N)])
-        d0 = np.linalg.norm(start_xy - goal_xy, axis=1)
-        d1 = np.linalg.norm(end_xy - goal_xy, axis=1)
-        far = d0 > 150.0
-        succ += int(((d1 < 150.0) & far).sum())
-        total += int(far.sum())
-        d0s.append(d0.mean())
-        d1s.append(d1.mean())
-    who = 'babble' if random_policy else ('rerank' if rerank else 'pilot ')
-    print(f"  {who}: start->goal {np.mean(d0s):.0f} units, end->goal {np.mean(d1s):.0f}, arrived {succ}/{total}")
-    return succ / max(1, total)
-
-
-def test_gcsl_learns_goal_reaching_on_mock():
+def test_pilot_learns_screen_goal_steering_from_its_own_walks():
     N = 8
     fleet = MockFleet(N, seed=0)
     space = fleet.spec.actions
-    rp = Replay(N, EMB_DIM, space.n_heads, ring_steps=2000, window_len=48, reservoir_windows=200, valued_windows=20)
     rng = np.random.default_rng(0)
-    bab = Babble(N, rng, space, hold_mean=4.0, long_hold_mean=12.0)
-    events = EventDetector(N)
+    rp = Replay(N, EMB_DIM, space.n_heads, ring_steps=2000, window_len=48, reservoir_windows=100, valued_windows=10)
     res = fleet.observe()
-    for s in range(1500):
-        acts = bab.draw()
-        flags, _ = events.update(res.frames)
+    hw = res.frames.shape[1:3]
+    for s in fleet.states:                              # start on the safe side of the moat
+        s.x, s.z = rng.uniform(-1200, 400), rng.uniform(-1200, 1200)
+    res = fleet.observe()
+    pos = np.array([[s.x, s.z] for s in fleet.states])
+    waypoint = pos + rng.uniform(-500, 500, size=(N, 2))
+    states = {}
+    for step in range(1500):
+        # the walker: toward the waypoint, quantised to the pad's eight directions, with wandering and pauses
+        d = waypoint - pos
+        acts = np.zeros((N, space.n_heads), np.int64)
         for i in range(N):
-            if flags[i] & FLAG_CUT:
-                rp.new_segment(i)
-        rows = rp.add(pixel_embed(res.frames), thumbs(res.frames), acts, np.zeros(N), np.zeros(N, np.uint8),
-                      np.full(N, -1), np.zeros(N))
+            if np.linalg.norm(d[i]) < 60 or rng.random() < 0.02:
+                waypoint[i] = np.clip(pos[i] + rng.uniform(-500, 500, size=2), [-1500, -1500], [500, 1500])
+            u = rng.random()
+            acts[i, 0] = int(rng.integers(1, 9)) if u < 0.15 else 0 if u < 0.25 else int(1 + np.argmax(DIRS[1:] @ (d[i] / (np.linalg.norm(d[i]) + 1e-6))))
+            acts[i, 1] = int(rng.random() < 0.05)
+        rows = rp.add(pixel_embed(res.frames), thumbs(res.frames), acts, np.tile(FEET, (N, 1)),
+                      np.stack([homography(np.zeros(2), hw)] * N) if step == 0 else H, np.full((N, 2), np.nan),
+                      np.full(N, ARM_SERVO))
         for i in range(N):
-            rp_state_lookup[int(rows[i])] = pickle.dumps(fleet.states[i])  # evaluation only
-        if (s + 1) % rp.L == 0:
+            states[int(rows[i])] = pickle.dumps(fleet.states[i])           # evaluation only, never the learner's
+        res = fleet.step(acts)
+        new = np.array([[s.x, s.z] for s in fleet.states])
+        H = np.stack([homography(new[i] - pos[i], hw) for i in range(N)])
+        pos = new
+        if (step + 1) % rp.L == 0:
             for i in range(N):
                 rp.offer_reservoir(i)
-        res = fleet.step(acts)     # replay stores the frame BEFORE its outgoing action executes
     pilot = Pilot(space, feat_dim=EMB_DIM).to(DEV)
-    print(f"pilot params {pilot.n_params() / 1e6:.2f} M; replay {rp.summary()}")
-    cfg = GCSLConfig(batch=32, T=8, k_min=4, k_max=24, mix=(0.7, 0.3, 0.0))
-    learner = GCSL(pilot, rp, DEV, cfg)
+    learner = Hindsight(pilot, rp, DEV, HindsightConfig(batch=32, T=8, k_min=3, k_max=16, mix=(0.7, 0.3, 0.0)))
     t0 = time.time()
     first = None
-    for u in range(600):
+    for _ in range(900):
         st = learner.update()
-        if st is None:
-            continue
-        if first is None:
-            first = st
+        first = first or st
     last = learner.last
-    print(f"gcsl: {learner.updates} updates in {time.time() - t0:.1f}s ({(time.time() - t0) / learner.updates * 1000:.0f} ms each); "
-          f"chunk {first['chunk']:.2f} -> {last['chunk']:.2f}; stick acc {first['acc_stick']:.2f} -> {last['acc_stick']:.2f} "
-          f"(shuffled goals {last['acc_stick_shuffled_goal']:.2f}); idm acc {first['acc_idm']:.2f} -> {last['acc_idm']:.2f}; "
-          f"dist acc {first['acc_dist']:.2f} -> {last['acc_dist']:.2f}; w_adv {last['w_mean_adv']:.2f}")
+    print(f"hindsight: {learner.updates} updates in {time.time() - t0:.1f}s; chunk {first['chunk']:.2f} -> {last['chunk']:.2f}; "
+          f"stick acc {first['acc_stick']:.2f} -> {last['acc_stick']:.2f} (shuffled goals {last['acc_stick_shuffled_goal']:.2f}); "
+          f"goal rows {last['goal_rows']:.2f}")
     assert last["chunk"] < first["chunk"] - 0.3, (first, last)
-    # Inverse accuracy and shuffled-goal accuracy remain diagnostics. Aliased pictures can have
-    # different causes, and recognizing held actions is not a navigation success; judge arrivals below.
-    pilot.eval()
-    r_rand = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=True)
-    r_pilot = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=False)
-    r_rerank = reach_rate(fleet, pilot, rp, np.random.default_rng(1), trials=96, random_policy=False, rerank=True)
-    print(f"reach rate: babble {r_rand:.2f} vs pilot {r_pilot:.2f} vs model re-ranked {r_rerank:.2f}; "
-          f"forward model delta-cos {last.get('fwd_dcos', 0):.3f}; cos {last.get('fwd_cos', 0):.3f} (stay {last.get('fwd_cos_stay', 0):.3f})")
-    # the mock is a nearly featureless field (most goal views are aliased), so the gate is relative:
-    # the pilot must arrive several times as often as babble. Absolute skill is judged on SM64.
-    assert max(r_pilot, r_rerank) >= max(0.06, 2.0 * r_rand), (r_rand, r_pilot, r_rerank)
+    assert last["acc_stick"] > last["acc_stick_shuffled_goal"] + 0.15            # the goal, not momentum, decides the stick
+    assert learner.ready
+
+    # fresh goals: a place 300 units away in a random direction, given to the pilot as a screen point
+    actor = PilotActor(learner, N, DEV, temperature=0.5)
+    keys = [k for k in states if 100 < rp.step[k] < 1400]
+
+    def rollout(policy: str, trials: int = 48, horizon: int = 14) -> float:
+        closed = []
+        for _ in range(trials // N):
+            picked = rng.choice(keys, size=N, replace=False)
+            fleet.states = [pickle.loads(states[int(k)]) for k in picked]
+            for s in fleet.states:
+                s.dead, s.black, s.air = 0, 0, 0
+                s.x = min(s.x, MOAT_X[0] - 400)
+            start = np.array([[s.x, s.z] for s in fleet.states])
+            ang = rng.uniform(0, 2 * np.pi, size=N)
+            target = start + 300 * np.stack([np.cos(ang), np.sin(ang)], 1)
+            target[:, 0] = np.minimum(target[:, 0], MOAT_X[0] - 60)
+            r = fleet.observe()
+            prev_th, prev_a = thumbs(r.frames), np.zeros((N, space.n_heads), np.int64)
+            chunks = [None] * N
+            for i in range(N):
+                actor.reset(i)
+            for t in range(horizon):
+                feat, th = pixel_embed(r.frames), thumbs(r.frames)
+                here = np.array([[s.x, s.z] for s in fleet.states])
+                acts = np.zeros((N, space.n_heads), np.int64)
+                for i in range(N):
+                    if policy == "random":
+                        acts[i, 0] = int(rng.integers(0, 9))
+                        continue
+                    if t % 2 == 0:
+                        goal = FEET + to_screen(target[i] - here[i], hw)
+                        chunks[i], _ = actor.decide(i, feat[i], np.concatenate([prev_th[i], th[i]], -1), goal, FEET, 0, prev_a[i])
+                    acts[i] = chunks[i][t % 2]
+                prev_th, prev_a = th, acts
+                r = fleet.step(acts)
+            end = np.array([[s.x, s.z] for s in fleet.states])
+            closed.extend(1.0 - np.linalg.norm(end - target, axis=1) / np.linalg.norm(start - target, axis=1))
+        return float(np.mean(closed))
+
+    c_rand, c_pilot = rollout("random"), rollout("pilot")
+    print(f"distance closed to fresh screen goals: random {c_rand:.2f}, pilot {c_pilot:.2f}")
+    assert c_pilot > 0.5 and c_pilot > c_rand + 0.3, (c_rand, c_pilot)

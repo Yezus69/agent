@@ -220,6 +220,16 @@ class Experience:
                 self.save()
             return True
 
+    def annotate_judgement(self, token, judgement):
+        """Attach the mind's verdict on a scene change (progress, setback, neutral) to its committed record."""
+        with self.lock:
+            record = next((r for r in self.records if r["id"] == int(token)), None)
+            if record is None:
+                return False
+            record["judgement"] = {k: judgement.get(k) for k in ("kind", "valence", "respawn", "name") if k in judgement}
+            self.save()
+            return True
+
     def remember_message(self, frame, text):
         """Retain text read from an actual screen and that source picture, independently of motor goals."""
         text = " ".join(str(text or "").split())[:1200]
@@ -476,7 +486,8 @@ class Experience:
                               source_depth=self.depths[r["before_region"]], destination_depth=self.depths[r["after_region"]],
                               consequence="returned to a previously witnessed view" if "returned_to" in r
                               else "scene changed; destination has no verified earlier visual match",
-                              **({"returned_to": r["returned_to"]} if "returned_to" in r else {}))
+                              **({"returned_to": r["returned_to"]} if "returned_to" in r else {}),
+                              **({"judgement": r["judgement"]} if "judgement" in r else {}))
                          for r in self.records if r["outcome"] == "transition"][-6:]
             backward = {r["id"] for r in self.records if r["outcome"] == "transition"
                         and self.depths[r["after_region"]] < self.depths[r["before_region"]]}

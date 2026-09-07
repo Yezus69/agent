@@ -52,6 +52,7 @@ class MotorMemory:
         self.path = Path(path) if path is not None else None
         self.capacity = int(capacity)
         self.rng = np.random.default_rng(seed)
+        self.names = [h.name for h in space.heads]
         self.programs: list[MotorProgram] = []
         for head, spec in enumerate(space.heads):
             if head != space.axis and spec.kind != "axis" and spec.size == 2:
@@ -206,6 +207,17 @@ class MotorMemory:
                                          for a in (weight, total, square))
             self.contexts, self.weight, self.total, self.square = contexts, weight, total, square
             self.updates = int(data["updates"])
+
+    def report(self) -> list[dict]:
+        """Per program, the evidence-weighted mean effect over every context: what the mind reads about controls."""
+        out = []
+        for p in self.programs:
+            n = float(self.weight[:, p.id].sum()) if len(self.weight) else 0.0
+            if n <= 0:
+                continue
+            out.append(dict(control=self.names[p.head], mode=p.mode, while_moving=not p.stationary,
+                            effect=round(float(self.total[:, p.id].sum()) / n, 2), trials=round(n, 1)))
+        return out
 
     def summary(self) -> dict:
         return {"contexts": len(self.contexts), "programs": len(self.programs), "updates": self.updates,
