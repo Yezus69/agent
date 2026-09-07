@@ -1,8 +1,9 @@
 """The pilot: the learned controller, one goal-conditioned policy for the whole game.
 
 Its goal is a point on the screen (the mind's ring, carried by the background homographies) and where the
-body's feet are; its inputs are the last two thumbnails, the frozen eye feature, that geometry and the previous
-action; its output is a CHUNK of the next few decisions for every pad head and a temporal-distance head.
+body's feet are; its inputs are the last two thumbnails, the frozen eye feature and that geometry (not the
+previous action: live, an idle previous action taught it to stay idle); its output is a CHUNK of the next few
+decisions for every pad head and a temporal-distance head. A GRU carries context within a destination.
 
 It learns from the agent's own replay, off-policy, with no reward: hindsight goal-conditioned supervised
 learning. A window of T decisions is a demonstration of how to reach the place the feet stood k decisions later,
@@ -82,7 +83,7 @@ class Pilot(nn.Module):
         self.eye = nn.Sequential(nn.Linear(self.D, eye_proj), nn.LayerNorm(eye_proj), nn.ReLU())
         self.geo = nn.Sequential(nn.Linear(GEO_DIM, geo_proj), nn.ReLU(), nn.Linear(geo_proj, geo_proj), nn.ReLU())
         self.thumb = _ThumbCNN(thumb_proj) if self.use_thumb else None
-        zin = eye_proj + geo_proj + (thumb_proj if self.use_thumb else 0) + space.onehot_dim
+        zin = eye_proj + geo_proj + (thumb_proj if self.use_thumb else 0)
         self.gru = nn.GRU(zin, gru, batch_first=False)
         sizes = list(space.sizes) * self.chunk
         self.head_sizes = sizes
@@ -106,13 +107,12 @@ class Pilot(nn.Module):
     def initial_state(self, batch: int, device) -> torch.Tensor:
         return torch.zeros(1, batch, self.gru_dim, device=device)
 
-    def _inputs(self, feat, thumbs, goal, feet, known, kind, prev_onehot) -> tuple[torch.Tensor, torch.Tensor]:
+    def _inputs(self, feat, thumbs, goal, feet, known, kind) -> tuple[torch.Tensor, torch.Tensor]:
         """All (B,...). Returns z (B,zin) and the geometry projection (B,G)."""
         g = self.geo(geometry(goal.float(), feet.float(), known.float(), kind))
         parts = [self.eye(feat.float()), g]
         if self.use_thumb:
             parts.append(self.thumb(thumbs))
-        parts.append(prev_onehot.float())
         return torch.cat(parts, dim=-1), g
 
     def _padded_logits(self, out: torch.Tensor) -> torch.Tensor:
@@ -130,10 +130,9 @@ class Pilot(nn.Module):
         return (p * self.dist_centers).sum(-1)
 
     @torch.no_grad()
-    def act(self, feat, thumbs, goal, feet, known, kind, prev_onehot, h, *, deterministic: bool = False,
-            temperature: float = 1.0):
+    def act(self, feat, thumbs, goal, feet, known, kind, h, *, deterministic: bool = False, temperature: float = 1.0):
         """One decision for B instances: chunks (B,C,n_heads) int64, expected distance (B,), h."""
-        z, g = self._inputs(feat, thumbs, goal, feet, known, kind, prev_onehot)
+        z, g = self._inputs(feat, thumbs, goal, feet, known, kind)
         out, h = self.gru(z[None], h)
         out = out[0]
         lg = self._padded_logits(out) / max(1e-3, temperature)
@@ -146,12 +145,12 @@ class Pilot(nn.Module):
             a = (lsm - torch.log(-torch.log(u))).argmax(-1)
         return a.reshape(feat.shape[0], self.chunk, self.n_heads), self.expected_distance(out, g), h
 
-    def forward_seq(self, feat, thumbs, goal, feet, known, kind, prev_onehot, first, h0):
+    def forward_seq(self, feat, thumbs, goal, feet, known, kind, first, h0):
         """Sequences (T,B,...). Returns gru out (T,B,G) and the geometry projection (T,B,geo)."""
         T, B = feat.shape[:2]
         flat = lambda x: x.reshape(T * B, *x.shape[2:])  # noqa: E731
         z, g = self._inputs(flat(feat), flat(thumbs) if thumbs is not None else None, flat(goal), flat(feet),
-                            flat(known), flat(kind), flat(prev_onehot))
+                            flat(known), flat(kind))
         z = z.reshape(T, B, -1)
         outs, h = [], h0
         for t in range(T):
@@ -175,12 +174,12 @@ class HindsightConfig:
     geometric: float = 0.2     # k ~ geometric (mean ~5), clipped: short hops, where the action is determined by
                                # (here, goal) rather than by a plan
     mix: tuple = (0.6, 0.2, 0.2)   # ring / reservoir / valued
-    prev_drop: float = 0.5     # zero the previous-action input on this share of windows (against pure momentum)
+    idle_weight: float = 0.5   # rows whose target stick is neutral (standing while the mind looks) count this much
     dist_coef: float = 0.5
     wgcsl: bool = True         # reachability-advantage weights
     w_clip: tuple = (0.25, 4.0)
     max_grad_norm: float = 1.0
-    updates_per_s: float = 8.0     # throttle so the loop keeps its share of the interpreter and the GPUs
+    updates_per_s: float = 5.0     # the learner shares the interpreter with the loop: each update/s costs ~3% of its rate
     ready_updates: int = 300       # the navigator may hand the pilot goals after this many updates ...
     ready_margin: float = 0.10     # ... once its stick accuracy on MOVING rows beats shuffled goals by this much
 
@@ -203,6 +202,10 @@ class Hindsight:
         self.acc_shuffled = -1.0
         self._stop = False
         self._thread: threading.Thread | None = None
+        # zero-copy views of the replay's stores: torch gathers run without the interpreter lock, so the batch
+        # producer thread does not stall the fast loop the way numpy's fancy indexing did
+        self._feat = torch.from_numpy(replay.feat)
+        self._thumb = torch.from_numpy(replay.thumb)
 
     @property
     def ready(self) -> bool:
@@ -222,21 +225,22 @@ class Hindsight:
         dev = self.device
         B, T = s.rows.shape
         to = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(dev, non_blocking=True)  # noqa: E731
-        feat = to(rp.feat[s.rows].astype(np.float32)).permute(1, 0, 2)                        # (T,B,D)
+        rows = torch.from_numpy(s.rows.reshape(-1))
+        feat = self._feat.index_select(0, rows).to(dev, non_blocking=True).float().reshape(B, T, -1).permute(1, 0, 2)
         thumbs = None
         if self.pilot.use_thumb:
-            thumbs = to(np.concatenate([rp.thumb[s.prev], rp.thumb[s.rows]], axis=-1)).permute(1, 0, 2, 3, 4)
+            th = torch.cat([self._thumb.index_select(0, torch.from_numpy(s.prev.reshape(-1))),
+                            self._thumb.index_select(0, rows)], dim=-1)
+            thumbs = th.to(dev, non_blocking=True).reshape(B, T, *th.shape[1:]).permute(1, 0, 2, 3, 4)
         feet = rp.feet[s.rows].astype(np.float32)
         known = np.isfinite(feet).all(axis=2).astype(np.float32)
         feet = np.where(known[..., None] > 0, feet, np.array(FIRST_PERSON_FEET, np.float32))
         acts = to(rp.action[s.act_rows].astype(np.int64)).permute(1, 0, 2, 3)                 # (T,B,C,n)
         amask = to(s.act_mask).permute(1, 0, 2) * to(s.goal_ok.astype(np.float32)).permute(1, 0)[:, :, None]
-        prev_a = rp.action[s.prev].astype(np.int64)
-        prev_oh = to(self.space.onehot(prev_a.reshape(B * T, -1)).reshape(B, T, -1)).permute(1, 0, 2)
         first = torch.zeros(T, B, device=dev)
         first[0] = 1.0
         return dict(feat=feat, thumbs=thumbs, goal=to(s.goal).permute(1, 0, 2), feet=to(feet).permute(1, 0, 2),
-                    known=to(known).permute(1, 0), kind=to(np.repeat(s.kind[None], T, 0)), prev_oh=prev_oh,
+                    known=to(known).permute(1, 0), kind=to(np.repeat(s.kind[None], T, 0)),
                     first=first, acts=acts, amask=amask, k_rem=to(s.k_rem).permute(1, 0), weight=to(s.weight),
                     source=s.source)
 
@@ -250,13 +254,8 @@ class Hindsight:
         pilot = self.pilot
         pilot.train()
         T, B = b["feat"].shape[:2]
-        prev_oh = b["prev_oh"]
-        if cfg.prev_drop > 0:
-            keep = (torch.rand(B, device=self.device) >= cfg.prev_drop).float()
-            prev_oh = prev_oh * keep[None, :, None]
         h0 = pilot.initial_state(B, self.device)
-        out, g = pilot.forward_seq(b["feat"], b["thumbs"], b["goal"], b["feet"], b["known"], b["kind"], prev_oh,
-                                   b["first"], h0)
+        out, g = pilot.forward_seq(b["feat"], b["thumbs"], b["goal"], b["feet"], b["known"], b["kind"], b["first"], h0)
         row_ok = (b["amask"].sum(-1) > 0).float()                                          # (T,B) rows with a goal
         # distance head (and the reachability weights it yields)
         d_logits = pilot.dist(torch.cat([out, g], -1))                                       # (T,B,K)
@@ -266,7 +265,8 @@ class Hindsight:
         with torch.no_grad():
             d_pred = (F.softmax(d_logits, -1) * pilot.dist_centers).sum(-1)
             w_adv = torch.exp((d_pred - b["k_rem"].float()) / 8.0).clamp(*cfg.w_clip) if cfg.wgcsl else torch.ones_like(d_pred)
-            w = w_adv * b["weight"][None, :]
+            idle = (b["acts"][:, :, 0, pilot.axis] == 0).float()
+            w = w_adv * b["weight"][None, :] * (1.0 - (1.0 - cfg.idle_weight) * idle)
             w = w / w.mean().clamp_min(1e-6)
         # chunk imitation
         logits = pilot.chunk_logits(out)
@@ -294,7 +294,7 @@ class Hindsight:
             with torch.no_grad():
                 perm = torch.randperm(B, device=self.device)
                 out_s, _ = pilot.forward_seq(b["feat"], b["thumbs"], b["goal"][:, perm], b["feet"], b["known"],
-                                             b["kind"], prev_oh, b["first"], h0)
+                                             b["kind"], b["first"], h0)
                 hit = (pilot.chunk_logits(out_s)[pilot.axis].argmax(-1) == stick0).float()
                 self.acc_shuffled = float((hit * m0).sum() / m0.sum().clamp_min(1))
                 self.acc_move_shuffled = float((hit * moving).sum() / moving.sum().clamp_min(1))
@@ -389,7 +389,7 @@ class Hindsight:
 class PilotActor:
     """The pilot as the navigator sees it: one decision at a time, a recurrent state per instance."""
 
-    def __init__(self, learner: Hindsight, n: int, device, *, temperature: float = 0.7) -> None:
+    def __init__(self, learner: Hindsight, n: int, device, *, temperature: float = 0.5) -> None:
         self.learner = learner
         self.device = device
         self.temperature = float(temperature)
@@ -404,7 +404,7 @@ class PilotActor:
         self.h[:, i].zero_()
 
     @torch.no_grad()
-    def decide(self, i: int, feat, thumbs2, goal, feet, kind: int, prev_action) -> tuple[np.ndarray, float]:
+    def decide(self, i: int, feat, thumbs2, goal, feet, kind: int) -> tuple[np.ndarray, float]:
         """One chunk (C,n_heads) for instance i from its current frame, and the pilot's expected decisions to go."""
         actor = self.learner.actor
         dev = self.device
@@ -413,8 +413,7 @@ class PilotActor:
         with self.learner.lock:
             chunk, dist, h = actor.act(t(feat), t(thumbs2, torch.uint8), t(goal), t(feet if known else FIRST_PERSON_FEET),
                                        torch.tensor([1.0 if known else 0.0], device=dev),
-                                       torch.tensor([int(kind)], device=dev), t(self.space.onehot(np.asarray(prev_action))[0]),
-                                       self.h[:, i:i + 1], temperature=self.temperature)
+                                       torch.tensor([int(kind)], device=dev), self.h[:, i:i + 1], temperature=self.temperature)
         self.h[:, i:i + 1] = h
         return chunk[0].cpu().numpy(), float(dist[0])
 

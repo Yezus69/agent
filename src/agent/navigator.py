@@ -81,6 +81,8 @@ class _Goal:
         self.chunk = None              # the pilot's current chunk and cursor
         self.chunk_i = 0
         self.handed_off = False        # the pilot stalled and the servo took over
+        self.pilot_steps = 0           # decisions the pilot drove, and how many of them held the stick neutral
+        self.pilot_idle = 0
 
 
 class _Inst:
@@ -167,7 +169,6 @@ class _Inst:
         self.backtrack_age = 0
         self.unseen_looks = 0
         self.arm = ARM_IDLE             # who produced this decision's action (exported to the replay)
-        self.prev_action = None
 
 
 class Navigator:
@@ -685,6 +686,7 @@ class Navigator:
         arm["goals"] += 1
         arm["arrived"] += int(outcome in ("arrived", "transition"))
         rec = dict(step=self.step, inst=i, outcome=outcome, kind=g.kind, arm=g.arm, handed_off=g.handed_off,
+                   pilot_steps=g.pilot_steps, pilot_idle=g.pilot_idle,
                    decisions=self.step - g.born, id=g.look["id"], objective=g.look["objective"], goal=g.look["goal"],
                    origin=np.round(g.origin, 3).tolist(), final=np.round(g.point, 3).tolist(),
                    min_dist_px=round(float(g.min_dist), 1), measured=g.measured, blocked_events=g.blocked_events,
@@ -1170,7 +1172,7 @@ class Navigator:
             if it.next is not None and it.goal is not None and not it.body.known:
                 self._close(i, "lost" if it.goal.kind == "walk" else ("return_failed" if it.goal.kind == "return" else "not_entered"),
                             note="the body was lost from sight")
-            if it.next is not None and it.goal is None and it.escape_left == 0 and it.overlay_left == 0:
+            if it.next is not None and it.goal is None and it.escape_left == 0 and it.overlay_left == 0 and it.body.known:
                 res, at, seen, seen_grid = it.next
                 it.next = None
                 later = list(it.hist)[len(it.hist) - (self.step - at):] if self.step - at > 0 else []
@@ -1437,11 +1439,12 @@ class Navigator:
                 if g.arm == "pilot" and self.pilot is not None and feats is not None and thumbs is not None:
                     if g.chunk is None or g.chunk_i >= self.COMMIT:
                         kind = KIND_ENTER if g.kind == "enter" else KIND_REACH
-                        prev = it.prev_action if it.prev_action is not None else self.space.neutral()
-                        g.chunk, _ = self.pilot.decide(i, feats[i], thumbs[i], g.point, feet, kind, prev)
+                        g.chunk, _ = self.pilot.decide(i, feats[i], thumbs[i], g.point, feet, kind)
                         g.chunk_i = 0
                     a[:] = g.chunk[g.chunk_i]
                     g.chunk_i += 1
+                    g.pilot_steps += 1
+                    g.pilot_idle += int(a[self.axis] == 0)
                     it.arm = ARM_PILOT
                     pred = self.servo.predict(self._u(a))
                     if (g.kind == "walk" and not it.sunk and it.tmap is not None and dist > 2 * self.ARRIVE_PX
@@ -1534,8 +1537,6 @@ class Navigator:
             # else: nothing to walk to while the mind looks: stand, so its pick is not carried across our own motion
             if it.goal is not None and it.body.known and self.servo.ready and np.any(a):
                 it.goal.executed += 1
-        for i in range(N):
-            self.inst[i].prev_action = actions[i].copy()
         self.step += 1
         self._film(frames[0], actions[0])
         return actions

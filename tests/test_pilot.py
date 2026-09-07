@@ -134,7 +134,7 @@ def test_pilot_learns_screen_goal_steering_from_its_own_walks():
             target = start + 300 * np.stack([np.cos(ang), np.sin(ang)], 1)
             target[:, 0] = np.minimum(target[:, 0], MOAT_X[0] - 60)
             r = fleet.observe()
-            prev_th, prev_a = thumbs(r.frames), np.zeros((N, space.n_heads), np.int64)
+            prev_th = thumbs(r.frames)
             chunks = [None] * N
             for i in range(N):
                 actor.reset(i)
@@ -148,9 +148,9 @@ def test_pilot_learns_screen_goal_steering_from_its_own_walks():
                         continue
                     if t % 2 == 0:
                         goal = FEET + to_screen(target[i] - here[i], hw)
-                        chunks[i], _ = actor.decide(i, feat[i], np.concatenate([prev_th[i], th[i]], -1), goal, FEET, 0, prev_a[i])
+                        chunks[i], _ = actor.decide(i, feat[i], np.concatenate([prev_th[i], th[i]], -1), goal, FEET, 0)
                     acts[i] = chunks[i][t % 2]
-                prev_th, prev_a = th, acts
+                prev_th = th
                 r = fleet.step(acts)
             end = np.array([[s.x, s.z] for s in fleet.states])
             closed.extend(1.0 - np.linalg.norm(end - target, axis=1) / np.linalg.norm(start - target, axis=1))
