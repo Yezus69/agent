@@ -333,7 +333,8 @@ on the second GPU):
 | nav3 | 5 | 49 | 8 | 39 | 314 | 10,800 | pace/button trials: 73 trials, 16 helpers (A in water) |
 | nav4 | 8 | 121 | 50 (41%) | 24 | 291 | 14,118 | look-ahead requests; 244 trials, 52 helpers; 30 timeouts, 25 lost |
 | nav5 (12 Hz real time, screen-fixed mask, escape reflex) | 8 | 54 | 21 (39%) | 15 | 180 | 9,454 | at real time a look spans ~20 decisions instead of ~45; look-ahead picks carried through a walk landed at the picture's edge (now rejected at birth); in the moat from minute 2 |
-| nav6 (+ hazard memory by place, walkable-ground appearance from under the feet) | 10 | NAV6 |
+| nav6 (+ walkable-ground appearance from under the feet, hazard memory by place) | 10 | 64 | 36 (56%) | 32 | 513 | 10,644 | first run that stayed out of the moat for 3.5 min; 17% of arrivals trivial (was 32-40%); in the water the appearance filter left no candidates (59 looks answered to an empty picture: now falls back to the unfiltered set) and the servo's re-fit to swimming hid the crawling, so no hazard was marked |
+| nav7 (+ objective belief carried across looks, failures by place and cell) | 10 | 84 | 39 (46%) | 15 | 120 | 9,265 | the objective 'entrance to the castle' was kept for 144 decisions and off the picture (the mind chose ground toward where it went); at minute 1.5 the mind chose 'the blue platform to continue exploration' - the moat seen from the hill - and swam for the rest of the run |
 
 What the film shows: on land the body walks to the ring and over it, the destination re-measured dozens of times
 on the way (a textured ring) or carried blind (grass) and still reached; a third of "arrivals" are trivial (a ring
@@ -344,11 +345,17 @@ prompt now names edges, drops and water as unreachable and the context reports w
 The mind's objectives are still weak ("explore the environment"); the castle door has been approached but not
 entered by intent.
 
-**What next compute buys.** (1) Stay out of the water: valence by consequence at the level of destinations (a step
-after which the body crawled is a step the mind is told never to repeat from that view) and the atlas's danger
-along the edge. (2) An objective that lasts: the mind keeps "the doorway" across looks and the loop reports which
-direction the objective went when it leaves the picture (the belief already knows). (3) Then the door, the lobby,
-the painting - each a cut event the atlas and the valued store already credit.
+**What next compute buys.** (1) The moat, still: every run of the evening ended swimming. The mind chooses the water
+as a destination when it does not look like water (a flat blue "platform" seen from the hill), the walkable-ground
+filter cannot veto it while the body stands on the hill (the path to it is grass), and once in, the servo re-fits
+itself to swimming within a few hundred decisions so nothing reads as crawling and no hazard is written. The
+honest fix is at the level of the body's own history: the servo's gain over the last minute against its gain on
+the first land it walked (a body that moves at a third of its former speed for a minute is in the wrong medium),
+which should mark the destination that led there as a hazard from its place and tell the mind so; and a way out
+that does not depend on the mind's eyes: the bank the body entered by (the belief carried backwards). (2) The
+objective belief works; give it a template so it is re-measured like a destination, and let the loop walk toward
+an objective that is in the picture without a look. (3) Then the door, the lobby, the painting - each a cut event
+the atlas and the valued store already credit.
 
 ## 4. Running v5
 

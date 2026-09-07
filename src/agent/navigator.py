@@ -41,22 +41,27 @@ Choose the ONE candidate the character should walk to next. Rules:
 - It must lie on walkable GROUND that is visibly connected to where the character stands: not sky, water, a wall,
   a roof, a tree top, an interface icon, or the character itself. A doorway or opening counts only by the ground
   in front of it.
-- Choose it along the way to a worthwhile OBJECTIVE: an opening or doorway, a path, a bridge, a ramp, an area not
-  yet seen, something worth investigating. Prefer a point a good distance ahead over one right beside the
-  character, so each step covers ground, but never past the edge of visible ground.
+- Choose it along the way to a worthwhile OBJECTIVE. Worth most: a way INTO something or somewhere new - a
+  doorway, an entrance, a bridge, a path or ramp that leads somewhere, stairs. Worth least: wandering toward
+  hills, trees, edges and horizons for their own sake. If an entrance or a bridge is visible, that is the
+  objective; walk the connected ground toward it step by step. Prefer a point a good distance ahead over one
+  right beside the character, so each step covers ground, but never past the edge of visible ground.
 - Water, pits, drops, cliffs and the far side of a gap are not walkable ground: a point beyond them cannot be
   reached and a step toward such an edge can end in the water or a fall. Stay on the near side of any edge.
 - Keep pursuing the same objective across steps until it is reached or clearly impossible; when it is out of
   view, choose ground that would bring it back into view. If the last steps toward it were blocked, go around or
   pick another objective. If the context says the body has become nearly unable to move (water, a pit, a corner),
   the only worthwhile step is the nearest firm ground that is visibly connected: a bank, a ramp, a way out.
+- Also name the ring ON the objective itself (any surface: a door, a bridge, a wall of the building), or null
+  when it is not in the picture. The learner carries that identity across steps and camera swings; when the
+  context says where the objective went, walk toward it by connected ground even if you cannot see it now.
 - Also locate the controlled character: its bounding box and the point on the ground between its feet, as
   fractions 0..1 of the image width and height.
 
 Available IDs: {ids}
 Context (your previous choices and what happened): {context}
 Return exactly:
-{{"tool":"go","args":{{"candidate":12,"objective":"lasting purpose","goal":"this step's purpose",
+{{"tool":"go","args":{{"candidate":12,"objective_candidate":3,"objective":"lasting purpose","goal":"this step's purpose",
 "evidence":"what the chosen ring lies on","avatar":[left,top,right,bottom],"avatar_point":[x,y]}}}}"""
 
 
@@ -121,15 +126,22 @@ class Mind:
                 else:
                     x, y = (xs + xe) / 2, (ys + ye) / 2
                 point = [float(x) / w, float(y) / h]
-                if connected is not None and connected(point) < 0.6:
-                    continue
-                out.append(dict(id=len(out) + 1, point=point, cell=[r, c]))
-        return out
+                out.append(dict(id=0, point=point, cell=[r, c], ok=connected is None or connected(point) >= 0.6))
+        kept = [c for c in out if c["ok"]]
+        if len(kept) < 4:                      # nothing around looks walkable (water, a pit): let the mind judge
+            kept = out
+        for k, c in enumerate(kept):
+            c["id"] = k + 1
+            del c["ok"]
+        return kept
 
     @staticmethod
-    def annotate(frame: np.ndarray, choices: list[dict]) -> np.ndarray:
+    def annotate(frame: np.ndarray, choices: list[dict], objective=None) -> np.ndarray:
         image = frame.copy()
         h, w = image.shape[:2]
+        if objective is not None and 0 <= objective[0] <= 1 and 0 <= objective[1] <= 1:
+            ox, oy = np.rint(np.asarray(objective) * [w, h]).astype(int)
+            cv2.drawMarker(image, (ox, oy), (255, 0, 255), cv2.MARKER_TILTED_CROSS, 22, 3)
         for ch in choices:
             x, y = np.rint(np.asarray(ch["point"]) * [w, h]).astype(int)
             cv2.circle(image, (x, y), 5, (0, 0, 0), 3)
@@ -139,14 +151,20 @@ class Mind:
             cv2.putText(image, str(ch["id"]), pos, cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1)
         return image
 
-    def look(self, frame: np.ndarray, context: dict, body_box=None, hud=None, veto=(), connected=None) -> dict | None:
+    def look(self, frame: np.ndarray, context: dict, body_box=None, hud=None, veto=(), connected=None,
+             objective=None) -> dict | None:
         """Blocking; run it on a worker. Returns dict(point, cell, id, objective, goal, evidence, avatar, avatar_point)."""
         t0 = time.monotonic()
         with self._lock:
             self.calls += 1
             call = self.calls
         choices = self.candidates(frame, body_box, hud, veto, connected)
-        annotated = self.annotate(frame, choices)
+        # the objective's own ring is offered even where the ground path is not walkable: it is an identity
+        objective_choice = None
+        if objective is not None and 0.02 < objective[0] < 0.98 and 0.02 < objective[1] < 0.98:
+            objective_choice = dict(id=len(choices) + 1, point=[float(objective[0]), float(objective[1])], cell=[-1, -1])
+            choices = choices + [objective_choice]
+        annotated = self.annotate(frame, choices, objective)
         prompt = _PROMPT.format(ids=[c["id"] for c in choices],
                                 context=json.dumps(context, ensure_ascii=False, default=str)[:3000])
         reply, result, error = "", None, None
@@ -161,7 +179,12 @@ class Mind:
                     cid = int(str(args.get("candidate")).lstrip("#"))
                 except (TypeError, ValueError):
                     cid = -1
-                choice = next((c for c in choices if c["id"] == cid), None)
+                choice = next((c for c in choices if c["id"] == cid and c["cell"] != [-1, -1]), None)
+                try:
+                    oid = int(str(args.get("objective_candidate")).lstrip("#"))
+                except (TypeError, ValueError):
+                    oid = -1
+                obj_choice = next((c for c in choices if c["id"] == oid), None)
                 box, feet = _num(args.get("avatar"), 4), _num(args.get("avatar_point"), 2)
                 if box is not None and (box[2] - box[0] < 0.01 or box[3] - box[1] < 0.01):
                     box = None
@@ -171,7 +194,9 @@ class Mind:
                 elif feet is not None:
                     box = np.array([feet[0] - 0.04, feet[1] - 0.15, feet[0] + 0.04, feet[1]])
                 if choice is not None:
-                    result = dict(id=cid, point=choice["point"], cell=tuple(choice["cell"]), objective=str(args.get("objective", ""))[:200],
+                    result = dict(id=cid, point=choice["point"], cell=tuple(choice["cell"]),
+                                  objective_point=None if obj_choice is None else list(obj_choice["point"]),
+                                  objective=str(args.get("objective", ""))[:200],
                                   goal=str(args.get("goal", ""))[:200], evidence=str(args.get("evidence", ""))[:300],
                                   avatar=None if box is None else box.tolist(),
                                   avatar_point=None if feet is None else feet.tolist())
@@ -242,6 +267,7 @@ class _Inst:
         self.escapes = 0
         self.node = -1
         self.small = None
+        self.objective = None           # dict(point, text, born, sigma): the mind's lasting purpose, carried
         self.speeds: deque = deque(maxlen=2000)   # |v| of moving decisions: the body's usual speed
         self.recent: deque = deque(maxlen=3)   # (node, cell) of the last destinations, for consequences
         self.hazard_marked = False
@@ -273,6 +299,7 @@ class Navigator:
         self.servo = ServoModel()                              # one body, one map: shared by every instance
         self.normal_pace = 0.0                                 # EMA of the pace at which destinations usually close
         self.hazards: dict[int, set] = {}                      # atlas place -> grid cells whose destinations ended in crawling
+        self.failures: dict[tuple, int] = {}                   # (place, cell) -> destinations from here that did not work
         self.ground = GroundAppearance(self.width)             # what walkable ground looks like, from under the feet
         self.inst = [_Inst(self.width) for _ in range(self.N)]
         self.pool = ThreadPoolExecutor(max_workers=max(1, int(workers)), thread_name_prefix="mind")
@@ -354,6 +381,8 @@ class Navigator:
         g = it.goal
         if g is None:
             return
+        if outcome in ("lost", "timeout") and g.min_dist < 2 * self.ARRIVE_PX:
+            outcome = "arrived"                 # it was reached, then hidden by the body or swung out of the picture
         g.outcome = outcome
         self.stats[outcome] = self.stats.get(outcome, 0) + 1
         rec = dict(step=self.step, inst=i, outcome=outcome, decisions=self.step - g.born, id=g.look["id"],
@@ -364,6 +393,11 @@ class Navigator:
         it.outcomes.append(dict(objective=g.look["objective"][:80], goal=g.look["goal"][:80], outcome=outcome,
                                 decisions=self.step - g.born, **({"note": note} if note else {})))
         it.recent.append((g.node, tuple(g.look.get("cell", (-1, -1)))))
+        if outcome in ("timeout", "blocked", "lost") and g.node >= 0:
+            key = (g.node, tuple(g.look.get("cell", (-1, -1))))
+            self.failures[key] = self.failures.get(key, 0) + 1
+            if self.failures[key] >= 2:
+                self.hazards.setdefault(g.node, set()).add(key[1])
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
         self.log(f"nav {i}: {outcome} after {self.step - g.born} decisions: '{g.look['goal']}' "
@@ -419,6 +453,17 @@ class Navigator:
                             self.log(f"nav {i}: crawling; marked {marked} as hazards")
                     elif it.crawling == 0:
                         it.hazard_marked = False
+            o = it.objective
+            if o is not None:
+                if m.cut:
+                    it.objective = None
+                else:
+                    carried = m.carry(o["point"])
+                    if np.linalg.norm(carried - o["point"]) <= 0.3:
+                        o["point"] = carried
+                    o["sigma"] += 0.003 + (0.03 if m.failed else 0.0)
+                    if o["sigma"] > 1.0 or self.step - o["born"] > 900:
+                        it.objective = None
             g = it.goal
             if g is not None:
                 if m.cut:
@@ -437,7 +482,7 @@ class Navigator:
                     found = self._find(it.gm.prev, g.template, near=g.point, radius=0.5)
                     if found is not None:
                         g.point, g.sigma, g.measured, g.since_meas = found, 0.01, g.measured + 1, 0
-                if g.point[1] > 1.05 and it.body.known and abs(g.point[0] - it.body.feet[0]) * it.gm.w < 2 * self.PASS_PX:
+                if g.point[1] > 1.05 and it.body.known and abs(g.point[0] - it.body.feet[0]) * it.gm.w < self.PASS_PX:
                     self._close(i, "arrived")            # it went out under the bottom edge, right behind the feet
                 elif g.point[0] < -0.6 or g.point[0] > 1.6 or g.point[1] > 1.4 or g.point[1] < -0.6:
                     self._close(i, "lost")
@@ -450,7 +495,18 @@ class Navigator:
         if it.crawling >= 40:
             notes.append(f"for the last {it.crawling} decisions the body has moved at a small fraction of its usual "
                          "pace whatever the controller does (water? a pit? a corner?): choose the nearest way out onto firm ground")
-        return dict(step=self.step, previous=list(it.outcomes),
+        objective = None
+        o = it.objective
+        if o is not None:
+            x, y = o["point"]
+            if 0 <= x <= 1 and 0 <= y <= 1:
+                where = "in the picture, marked by the magenta cross"
+            else:
+                side = "left" if x < 0 else "right" if x > 1 else ""
+                vert = "above the top" if y < 0 else "below the bottom" if y > 1 else ""
+                where = "out of the picture to the " + " and ".join(w for w in (side, vert) if w)
+            objective = dict(text=o["text"], where=where, kept_for_decisions=self.step - o["born"])
+        return dict(step=self.step, previous=list(it.outcomes), objective=objective,
                     controller=("learned" if self.servo.ready else "still being learned"), note="; ".join(notes))
 
     def act(self, frames: np.ndarray, feats=None, hud=None, nodes=None) -> np.ndarray:
@@ -487,7 +543,7 @@ class Navigator:
                         p = m.carry(p)
                     tmpl = self._template(it.gm.gray(seen), res["point"])
                     found = self._find(it.gm.prev, tmpl, near=p if -0.5 < p[0] < 1.5 and -0.5 < p[1] < 1.5 else None)
-                    inside = 0.03 < p[0] < 0.97 and 0.05 < p[1] < 0.98
+                    inside = -0.15 < p[0] < 1.15 and -0.15 < p[1] < 1.05
                     if found is not None:
                         it.goal = _Goal(found, res, self.step, tmpl)
                         it.goal.measured = 1
@@ -497,6 +553,12 @@ class Navigator:
                     else:
                         self.stats["stale"] = self.stats.get("stale", 0) + 1
                         self.log(f"nav {i}: look discarded (carried out of the picture during {len(later)} decisions)")
+                    if res.get("objective_point") is not None:
+                        q = np.asarray(res["objective_point"], dtype=np.float64)
+                        for m in later:
+                            q = m.carry(q)
+                        it.objective = dict(point=q, text=res["objective"], born=self.step, sigma=0.01 + 0.004 * len(later))
+                        self.stats["objectives"] = self.stats.get("objectives", 0) + 1
                     if it.goal is not None:
                         it.goal.node = it.node
                         self.stats["goals"] += 1
@@ -522,7 +584,8 @@ class Navigator:
                 if self.ground.ready and it.body.known and it.small is not None:
                     small, feet, box = it.small, it.body.feet.copy(), it.body.box.copy()
                     connected = lambda point, _s=small, _f=feet, _b=box: self.ground.connected(_s, _f, point, _b)
-                fut = self.pool.submit(self.mind.look, frame, self._context(i), body, hm, veto, connected)
+                obj = None if it.objective is None else it.objective["point"].copy()
+                fut = self.pool.submit(self.mind.look, frame, self._context(i), body, hm, veto, connected, obj)
                 it.pending = (fut, self.step, frame)
                 it.last_request = self.step
             # 3. walk
@@ -630,6 +693,10 @@ class Navigator:
             if np.linalg.norm(u) > 0.1 and self.servo.ready:
                 v = self.servo.predict(u) * (w / self.width)
                 cv2.arrowedLine(im, (fx, fy), (int(fx + 3 * v[0]), int(fy + 3 * v[1])), (0, 255, 255), 2)
+        if it.objective is not None:
+            ox, oy = (it.objective["point"] * [w, h]).astype(int)
+            if -50 < ox < w + 50 and -50 < oy < h + 50:
+                cv2.drawMarker(im, (ox, oy), (255, 0, 255), cv2.MARKER_TILTED_CROSS, 18, 2)
         g = it.goal
         if g is not None:
             gx, gy = (g.point * [w, h]).astype(int)
