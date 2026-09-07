@@ -34,9 +34,13 @@ SM64_SPEC = GameSpec(
     name="sm64",
     actions=A.N64_ACTIONS,
     measure=SM64_MEASURE,
-    brief="Super Mario 64 on a Nintendo 64 with a standard controller. Progress means collecting Power Stars, which "
-          "are found inside the worlds behind the castle's paintings and by solving challenges around the castle; "
-          "stars open doors deeper into the castle and eventually to Bowser.",
+    brief="Super Mario 64 on a Nintendo 64. Progress means collecting Power Stars: they are won inside the worlds "
+          "behind the castle's paintings and by solving challenges around the castle, and stars open doors deeper "
+          "into the castle and eventually to Bowser. Doors are entered by walking into them, paintings by jumping "
+          "into them. Controls: the stick moves Mario relative to the camera; A jumps (pressed again in the air or "
+          "while running it does higher and longer jumps); B punches, dives and picks things up; Z crouches; the C "
+          "buttons turn and zoom the camera; talking to characters and reading signs happens by standing close and "
+          "pressing A or B.",
 )
 
 

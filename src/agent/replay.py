@@ -296,6 +296,22 @@ class Replay:
         return out, valid
 
     # -- hindsight goals -------------------------------------------------------------------------------------
+    @staticmethod
+    def _inv3(H: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Closed-form inverses of (B,3,3) matrices and a mask of the singular ones (numpy's batched inverse is a
+        LAPACK call per matrix: it was most of a training batch's cost)."""
+        a, b, c = H[:, 0, 0], H[:, 0, 1], H[:, 0, 2]
+        d, e, f = H[:, 1, 0], H[:, 1, 1], H[:, 1, 2]
+        g, h, i = H[:, 2, 0], H[:, 2, 1], H[:, 2, 2]
+        A, B, C = e * i - f * h, -(d * i - f * g), d * h - e * g
+        det = a * A + b * B + c * C
+        bad = ~np.isfinite(det) | (np.abs(det) < 1e-9)
+        det = np.where(bad, 1.0, det)
+        adj = np.stack([np.stack([A, -(b * i - c * h), b * f - c * e], -1),
+                        np.stack([B, a * i - c * g, -(a * f - c * d)], -1),
+                        np.stack([C, -(a * h - b * g), a * e - b * d], -1)], -2)
+        return adj / det[:, None, None], bad
+
     def backproject(self, r0: np.ndarray, T: int, ks: np.ndarray, max_fails: int = 2) -> tuple[np.ndarray, np.ndarray]:
         """Carry the feet at the goal row (offset T-1+k from r0) back into every window frame.
 
@@ -318,12 +334,11 @@ class Replay:
             rm, okm = self.advance(r0, m)
             Hm = self.H[rm].astype(np.float64)
             bad = ~np.isfinite(Hm).all(axis=(1, 2)) | ~okm
-            Hm = np.where(bad[:, None, None], eye, Hm)
-            det = np.linalg.det(Hm)
-            bad |= ~np.isfinite(det) | (np.abs(det) < 1e-9)
-            Hm = np.where(bad[:, None, None], eye, Hm)
+            inv, singular = self._inv3(np.where(bad[:, None, None], eye, Hm))
+            bad |= singular
+            inv = np.where(bad[:, None, None], eye, inv)
             fails += (bad & active).astype(np.int64)
-            Q = np.einsum("bij,bj->bi", np.linalg.inv(Hm), P)
+            Q = np.einsum("bij,bj->bi", inv, P)
             P = np.where(active[:, None], Q, P)
             t = m - 1
             if t < T:

@@ -118,11 +118,12 @@ class MeasureSchema:
 
 @dataclass(frozen=True)
 class GameSpec:
-    """What an adapter tells the agent: the pad, and one or two sentences about the game for the mind.
+    """What an adapter tells the agent: the pad, and a short brief about the game for the mind.
 
-    ``brief`` is the only game knowledge the agent is handed. It names the game and what progress means
-    ("collect stars", "win the match") so the slow mind can bring its general knowledge to bear; it never
-    contains routes, scene-specific instructions or controls."""
+    ``brief`` is the only game knowledge the agent is handed. It may say anything true of the whole game: its
+    name, what progress means ("collect stars", "win the match"), how its controls work and how things are
+    entered or used. It never contains routes or scene-specific instructions ("in this room go left"): those the
+    agent must find out for itself, and they would have to be rewritten for every scene."""
     name: str
     actions: ActionSpace
     measure: MeasureSchema

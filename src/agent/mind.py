@@ -67,6 +67,8 @@ body_status is "visible", "occluded", or "first_person" ONLY for a view through 
 overlay is "dialog", "menu", or "none". The body will experiment with buttons to dismiss an overlay.
 If there is a message, copy its readable content into message; otherwise use an empty string. These observed
 instructions will be remembered. Never invent missing or unreadable text.
+candidate is required: the ring to walk to NOW, always one of the available ring IDs; it may be null only with
+intent="look". If the thing you want is far, choose the ring on connected ground that leads toward it.
 Set replan=true when the current step of the plan is done, impossible from here, or no longer fits what you see.
 
 Available ring IDs: {ids}
@@ -82,7 +84,7 @@ The game: {brief}
 Your notebook so far: {notebook}
 What happened recently (newest last): {outcomes}
 Places and crossings the learner has witnessed: {experience}
-Controls tried when an approach stalled, with their measured effect on progress (positive helps): {controls}
+Controls tried by the body when an approach stalled, with their measured effect on progress (positive helps): {controls}
 Messages read on screen: {messages}
 Why you are planning now: {reason}
 
@@ -91,7 +93,7 @@ goal: the long-term objective in this game, in one sentence.
 plan: three to six concrete steps from HERE toward it, in order, each something visible to find, approach or test.
 now: the single next step to accomplish, stated as a visible thing to approach or test.
 lessons: short facts learned from consequences that still hold (what failed, what hurt, what helped).
-controls: what each control was seen to do, from the measurements only.
+controls: what each control does, from the game brief and from the body's measurements (say which is which).
 places: what areas are known and how they connect.
 Keep every field short; the whole notebook under 900 characters. Return:
 {{"tool":"plan","args":{{"goal":"...","plan":["..."],"now":"...","lessons":["..."],"controls":"...","places":"..."}}}}"""
@@ -521,6 +523,12 @@ class Mind:
                 except (TypeError, ValueError):
                     oid = -1
                 obj_choice = next((c for c in choices if c["id"] == oid), None)
+                if choice is None and obj_choice is not None and str(args.get("intent", "")).lower() != "look":
+                    # the model named the thing but no ring to walk to: the nearest walkable ring toward it
+                    walkable = [c for c in choices if c["cell"] != [-1, -1]]
+                    if walkable:
+                        choice = min(walkable, key=lambda c: np.linalg.norm(np.asarray(c["point"]) - np.asarray(obj_choice["point"])))
+                        cid = choice["id"]
                 reused = next((r for r in remembered.get("forward_crossings", [])
                                if r.get("target_now") is not None and not r.get("destination_active")
                                and r.get("confidence", 0) >= 0.5), None)

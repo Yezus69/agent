@@ -67,7 +67,7 @@ def cmd_live(args: argparse.Namespace) -> int:
             return 2
         fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=args.show_window, log=_log,
                           capture=(640, 360)).start()
-        mind = Mind(llm, out / "visible" / "mind", brief=fleet.spec.brief, log=_log)
+        mind = Mind(llm, out / "visible" / "mind", brief=args.brief or fleet.spec.brief, log=_log)
     eyes = PlaceEmbedder(device=device)
     cfg = LifeConfig(**(json.loads(Path(args.config).read_text()) if args.config else {}))
     if args.hz:
@@ -165,6 +165,7 @@ def main(argv: list[str] | None = None) -> int:
     lv.add_argument("--minutes", type=float, default=60.0)
     lv.add_argument("--mock", action="store_true", help="the CPU mock gym and its scripted mind instead of SM64 and the VLM")
     lv.add_argument("--llm-url", default="http://127.0.0.1:8090")
+    lv.add_argument("--brief", default=None, help="game-level knowledge for the mind, overriding the adapter's brief")
     lv.add_argument("--config", default=None, help="LifeConfig JSON overrides")
     lv.add_argument("--hz", type=float, default=10.0, help="cap the decision rate per instance (a TV runs in real time)")
     lv.add_argument("--seed", type=int, default=0)

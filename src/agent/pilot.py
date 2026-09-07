@@ -180,9 +180,9 @@ class HindsightConfig:
     wgcsl: bool = True         # reachability-advantage weights
     w_clip: tuple = (0.25, 4.0)
     max_grad_norm: float = 1.0
-    updates_per_s: float = 12.0    # throttle so the eyes keep their GPU share
+    updates_per_s: float = 8.0     # throttle so the loop keeps its share of the interpreter and the GPUs
     ready_updates: int = 300       # the navigator may hand the pilot goals after this many updates ...
-    ready_margin: float = 0.05     # ... once its stick accuracy beats shuffled goals by this much
+    ready_margin: float = 0.10     # ... once its stick accuracy on MOVING rows beats shuffled goals by this much
 
 
 class Hindsight:
@@ -206,10 +206,11 @@ class Hindsight:
 
     @property
     def ready(self) -> bool:
-        """The pilot has learned something goal-directed: accuracy on true goals beats shuffled goals."""
+        """The pilot has learned something goal-directed: on rows where the stick moved, accuracy on true goals
+        beats accuracy on shuffled goals (idle rows are predictable without any goal)."""
         cfg = self.cfg
         return (self.updates >= cfg.ready_updates
-                and self.last.get("acc_stick", 0.0) - self.last.get("acc_stick_shuffled_goal", 1.0) >= cfg.ready_margin)
+                and self.last.get("acc_move", 0.0) - self.last.get("acc_move_shuffled_goal", 1.0) >= cfg.ready_margin)
 
     def batch(self):
         cfg = self.cfg
@@ -271,7 +272,10 @@ class Hindsight:
         logits = pilot.chunk_logits(out)
         n = pilot.n_heads
         ce = torch.zeros(T, B, device=self.device)
-        acc_first = 0.0
+        acc_first = acc_move = 0.0
+        stick0 = b["acts"][:, :, 0, pilot.axis]
+        m0 = b["amask"][:, :, 0]
+        moving = m0 * (stick0 != 0).float()
         for m in range(pilot.chunk):
             for i in range(n):
                 lg = logits[m * n + i]
@@ -280,8 +284,9 @@ class Hindsight:
                 ce = ce + ce_h * b["amask"][:, :, m]
                 if m == 0 and i == pilot.axis:
                     with torch.no_grad():
-                        acc_first = float(((lg.argmax(-1) == tgt).float() * b["amask"][:, :, 0]).sum()
-                                          / b["amask"][:, :, 0].sum().clamp_min(1))
+                        hit = (lg.argmax(-1) == tgt).float()
+                        acc_first = float((hit * m0).sum() / m0.sum().clamp_min(1))
+                        acc_move = float((hit * moving).sum() / moving.sum().clamp_min(1))
         ce = ce / b["amask"].sum(-1).clamp_min(1.0)
         chunk_loss = (ce * w * row_ok).sum() / row_ok.sum().clamp_min(1.0)
         loss = chunk_loss + cfg.dist_coef * d_loss
@@ -290,9 +295,9 @@ class Hindsight:
                 perm = torch.randperm(B, device=self.device)
                 out_s, _ = pilot.forward_seq(b["feat"], b["thumbs"], b["goal"][:, perm], b["feet"], b["known"],
                                              b["kind"], prev_oh, b["first"], h0)
-                lg0 = pilot.chunk_logits(out_s)[pilot.axis]
-                self.acc_shuffled = float(((lg0.argmax(-1) == b["acts"][:, :, 0, pilot.axis]).float()
-                                           * b["amask"][:, :, 0]).sum() / b["amask"][:, :, 0].sum().clamp_min(1))
+                hit = (pilot.chunk_logits(out_s)[pilot.axis].argmax(-1) == stick0).float()
+                self.acc_shuffled = float((hit * m0).sum() / m0.sum().clamp_min(1))
+                self.acc_move_shuffled = float((hit * moving).sum() / moving.sum().clamp_min(1))
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(pilot.parameters(), cfg.max_grad_norm)
@@ -301,6 +306,7 @@ class Hindsight:
         with torch.no_grad():
             stats = {"loss": float(loss.detach()), "chunk": float(chunk_loss.detach()), "dist": float(d_loss.detach()),
                      "acc_stick": acc_first, "acc_stick_shuffled_goal": self.acc_shuffled,
+                     "acc_move": acc_move, "acc_move_shuffled_goal": getattr(self, "acc_move_shuffled", -1.0),
                      "acc_dist": float(((d_logits.argmax(-1).reshape(-1) == d_target).float() * row_ok.reshape(-1)).sum()
                                        / row_ok.sum().clamp_min(1)),
                      "goal_rows": float(row_ok.mean()), "w_mean_adv": float(w_adv.mean()),
