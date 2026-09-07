@@ -226,11 +226,14 @@ def test_confirmed_word_never_overwrites_explicit_visual_coordinates(coordinates
         args["avatar_point"] = [0.65, 0.8]
     llm = SimpleNamespace(chat=lambda *a, **k: json.dumps(dict(tool="go", args=args)))
     mind = Mind(llm, None, log=lambda *a: None)
+    # Localization now comes from a separate observation of the same frame.
+    mind.body_observer = SimpleNamespace(look=lambda frame: dict(
+        avatar=args["avatar"], avatar_point=args["avatar_point"],
+        body_status="confirmed" if coordinates != "none" else "occluded"))
     chosen = mind.look(np.zeros((180, 320, 3), np.uint8), {}, body_box=tracker_box)
     assert chosen is not None and not chosen["no_body"]
     if coordinates == "none":
-        np.testing.assert_allclose(chosen["avatar"], tracker_box)
-        np.testing.assert_allclose(chosen["avatar_point"], [0.15, 0.4])
+        assert chosen["avatar"] is None and chosen["avatar_point"] is None
     else:
         np.testing.assert_allclose(chosen["avatar_point"], [0.65, 0.8])
         if coordinates == "box":
@@ -268,7 +271,7 @@ def test_classifier_halt_is_not_new_negative_training_evidence(nav):
     negative = []
     nav.trav = SimpleNamespace(add_negative=lambda p: negative.append(p.copy()))
     actions = nav.act(np.array([it.small]))
-    assert nav.stats["halts"] == 1 and nav.stats["blocked"] == 1
+    assert nav.stats["halts"] == 1 and nav.stats["interrupted"] == 1 and nav.stats["blocked"] == 0
     assert it.goal is None and int(actions[0, nav.axis]) == 0
     assert negative == [] and it.pending_labels == [] and nav.stats["labels_neg"] == 0
 

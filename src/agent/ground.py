@@ -21,6 +21,7 @@ Three instruments, all cheap (CPU, a few ms at 320 px) and game-agnostic:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import heapq
 
 import cv2
 import numpy as np
@@ -191,6 +192,115 @@ class GroundMotion:
         self.prev_corners = self._corners(g, mask)
         self.last = motion
         return motion
+
+
+class VideoBodyTrack:
+    """Keep a visually seeded object's identity through a forward-only video stream.
+
+    The lowest visible mask edge is an image anchor, not evidence of ground support.
+    An empty mask leaves the session alive so an occluded body can reappear.
+    """
+
+    MODEL = "facebook/sam2.1-hiera-tiny"
+    REVISION = "de431c4043854a71d8101e17995dfe596bf101a5"
+
+    def __init__(self, device="cpu", shared=None) -> None:
+        import threading
+        import torch
+
+        self.torch = torch
+        if shared is None:
+            from transformers import Sam2VideoModel, Sam2VideoProcessor
+
+            self.device = torch.device(device)
+            self.dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+            self.model = Sam2VideoModel.from_pretrained(
+                self.MODEL, revision=self.REVISION, local_files_only=True, dtype=self.dtype,
+            ).to(self.device).eval()
+            self.processor = Sam2VideoProcessor.from_pretrained(
+                self.MODEL, revision=self.REVISION, local_files_only=True,
+            )
+            self._lock = threading.RLock()
+        else:
+            self.device, self.dtype = shared.device, shared.dtype
+            self.model, self.processor, self._lock = shared.model, shared.processor, shared._lock
+        self.reset()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.session, self.last, self._step, self._index = None, None, None, 0
+
+    def seed(self, rgb, box, step: int) -> dict:
+        """Start from a current-frame box observed independently of this tracker."""
+        box = np.asarray(box, dtype=float)
+        if box.shape != (4,) or not np.isfinite(box).all():
+            raise ValueError("video body seed needs finite normalized xyxy extents")
+        box = np.clip(box, 0, 1)
+        if np.any(box[2:] <= box[:2]):
+            raise ValueError("video body seed has no visible area")
+        with self._lock:
+            self.reset()
+            self.session = self.processor.init_video_session(
+                inference_device=self.device, inference_state_device=self.device,
+                video_storage_device=self.device, dtype=self.dtype,
+            )
+            return self._run(rgb, int(step), box)
+
+    def track(self, rgb, step: int) -> dict:
+        with self._lock:
+            if self.session is None:
+                return dict(box=None, feet=None, clipped=False, mask=None, score=None, step=int(step))
+            if self._step is not None and int(step) <= self._step:
+                if int(step) == self._step:
+                    return self.last
+                raise ValueError("video body frames must arrive in increasing decision order")
+            return self._run(rgb, int(step))
+
+    def _run(self, rgb, step, box=None) -> dict:
+        rgb = np.array(rgb, dtype=np.uint8, order="C", copy=True)
+        if rgb.ndim != 3 or rgb.shape[2] != 3:
+            raise ValueError("video body tracking needs an RGB frame")
+        h, w = rgb.shape[:2]
+        inputs = self.processor(images=rgb, device=self.device, return_tensors="pt").to(self.device, dtype=self.dtype)
+        if box is not None:
+            self.processor.add_inputs_to_inference_session(
+                self.session, frame_idx=0, obj_ids=1,
+                input_boxes=[[(box * [w, h, w, h]).tolist()]], original_size=inputs.original_sizes[0],
+            )
+        with self.torch.inference_mode():
+            output = self.model(inference_session=self.session, frame_idx=self._index, frame=inputs.pixel_values[0])
+            mask = self.processor.post_process_masks(
+                [output.pred_masks], original_sizes=inputs.original_sizes, binarize=True,
+            )[0].squeeze().cpu().numpy().astype(bool)
+            score = float(output.object_score_logits.squeeze().float().cpu())
+        if not np.isfinite(score) or score <= 0:
+            mask.fill(False)
+        ys, xs = np.nonzero(mask)
+        extents, feet, clipped = None, None, False
+        if len(xs):
+            extents = np.array([xs.min(), ys.min(), xs.max() + 1, ys.max() + 1]) / [w, h, w, h]
+            clipped = bool(ys.max() == h - 1)
+            if not clipped:
+                feet = [(extents[0] + extents[2]) / 2, extents[3]]
+            extents = extents.tolist()
+        # The installed streaming API retains all frames by default. Future forward inference
+        # uses the conditioning output plus only these recent mask memories/object pointers.
+        keep = max(self.model.config.num_maskmem, self.model.config.max_object_pointers_in_encoder)
+        for key in list(self.session.processed_frames):
+            if key not in (0, self._index):
+                del self.session.processed_frames[key]
+        for bank in self.session.output_dict_per_obj.values():
+            for key in list(bank["non_cond_frame_outputs"]):
+                if key < self._index - keep + 1:
+                    del bank["non_cond_frame_outputs"][key]
+        for bank in self.session.frames_tracked_per_obj.values():
+            for key in list(bank):
+                if key != 0 and key < self._index - keep + 1:
+                    del bank[key]
+        self._index += 1
+        self._step = step
+        self.last = dict(box=extents, feet=feet, clipped=clipped, mask=mask, score=score, step=step)
+        return self.last
 
 
 class BodyTrack:
@@ -457,12 +567,10 @@ class BodyTrack:
 class ServoModel:
     """v = M u: the body's velocity relative to the ground (px at the working width, at the feet) per unit stick.
 
-    Two maps. The FAST map adapts to whatever the body is doing now (forget 0.995: a few hundred decisions) so the
-    stick can be chosen in any medium. The REFERENCE map is the fast map copied only while the body behaves as it
-    usually does; the MEDIUM ratio, achieved speed over the speed the reference map predicts, says whether the body
-    is in its usual medium (about 1), a slow one (water: ~0.3), or against something (~0). Live, one adapting map
-    re-fitted itself to swimming within two hundred decisions and the collapse became invisible; the reference
-    map is the body's memory of what walking felt like."""
+    The FAST map adapts to current motion. The REFERENCE map bootstraps from that map, then changes only through
+    explicitly confirmed ordinary locomotion supplied to ``update_reference``. Its own predicted speed is not
+    evidence that a surface is ordinary: using that prediction to admit corrections locks in a bad calibration.
+    The MEDIUM ratio compares achieved motion with this independently maintained reference."""
 
     DIRS = np.array([(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)], dtype=np.float64)
     DIRS /= np.linalg.norm(DIRS, axis=1, keepdims=True)
@@ -486,11 +594,15 @@ class ServoModel:
         if np.linalg.norm(u) < 0.3 or not np.isfinite(v).all():
             return None
         ratio = self.medium(u, v)
-        Pu = self.P @ u
-        k = Pu / (self.forget + u @ Pu)
+        prior = self.P / self.forget
+        Pu = prior @ u
+        k = Pu / (1.0 + u @ Pu)
         err = v - u @ self.M
         self.M += np.outer(k, err)
-        self.P = (self.P - np.outer(k, Pu)) / self.forget
+        # Joseph form preserves covariance positivity; subtraction alone amplifies tiny
+        # asymmetries across thousands of retained samples until the gains become invalid.
+        remainder = np.eye(2) - np.outer(k, u)
+        self.P = self._covariance(remainder @ prior @ remainder.T + np.outer(k, k))
         self.n += 1
         pred = u @ self.M
         self.residual = 0.95 * self.residual + 0.05 * float(np.linalg.norm(v - pred))
@@ -499,11 +611,28 @@ class ServoModel:
             if self.ready:
                 self.M_ref = self.M.copy()
                 self.ref_n = 1
-        elif ratio is not None and 0.6 <= ratio <= 1.6 and self.residual < 0.8 * max(self.gain, 1e-6):
-            # the body moves as the reference says it should: the reference may follow the fast map slowly
-            self.M_ref += 0.02 * (self.M - self.M_ref)
-            self.ref_n += 1
         return ratio
+
+    def update_reference(self, u, v, rate: float = 0.04) -> bool:
+        """Correct the observed direction using independently confirmed ordinary motion.
+
+        The caller must verify body identity and grounded, button-free locomotion
+        in the sample's own source frame. A medium ratio or predicted movement
+        must never authorize this update. Orthogonal input directions remain unchanged.
+        """
+        u, v = np.asarray(u, dtype=np.float64), np.asarray(v, dtype=np.float64)
+        if (u.shape != (2,) or v.shape != (2,) or not np.isfinite(u).all() or not np.isfinite(v).all()
+                or not np.isfinite(rate) or not 0 < rate <= 1):
+            return False
+        energy = float(u @ u)
+        if energy < 0.09 or np.linalg.norm(v) < 1e-6:
+            return False
+        if self.M_ref is None:
+            self.M_ref = np.zeros((2, 2), dtype=np.float64)
+        error = v - u @ self.M_ref
+        self.M_ref += float(rate) * np.outer(u, error) / energy
+        self.ref_n += 1
+        return True
 
     def medium(self, u, v) -> float | None:
         """Achieved speed over the speed the reference map predicts for this stick (None without a reference)."""
@@ -567,12 +696,126 @@ class ServoModel:
         return dict(M=self.M.tolist(), P=self.P.tolist(), n=self.n, residual=self.residual, gain=self.gain,
                     M_ref=None if self.M_ref is None else self.M_ref.tolist(), ref_n=self.ref_n)
 
+    @staticmethod
+    def _covariance(value) -> np.ndarray:
+        p = np.asarray(value, dtype=np.float64)
+        if (p.shape != (2, 2) or not np.isfinite(p).all()
+                or not np.allclose(p, p.T, rtol=1e-6, atol=1e-8)):
+            return np.eye(2) * 100.0
+        eigenvalues, vectors = np.linalg.eigh((p + p.T) * 0.5)
+        if eigenvalues.min() <= 0:
+            return np.eye(2) * 100.0
+        # An unobserved input remains as uncertain as at bootstrap, without exponential
+        # covariance growth eventually destroying the observed direction's precision.
+        return (vectors * np.clip(eigenvalues, 1e-6, 100.0)) @ vectors.T
+
     def load(self, s: dict) -> None:
         self.M = np.asarray(s["M"], dtype=np.float64)
-        self.P = np.asarray(s["P"], dtype=np.float64)
+        self.P = self._covariance(s["P"])
         self.n, self.residual, self.gain = int(s["n"]), float(s["residual"]), float(s["gain"])
         self.M_ref = None if s.get("M_ref") is None else np.asarray(s["M_ref"], dtype=np.float64)
         self.ref_n = int(s.get("ref_n", 0))
+
+
+class DepthGround:
+    """Temporary floor geometry from an RGB frame and independently grounded feet.
+
+    Relative inverse depth of a plane is affine in image coordinates. Fit that
+    relation just below the body; excess inverse depth indicates a surface in
+    front of the predicted floor. Missing or inconsistent geometry stays unknown.
+    These predictions are never observations for the persistent ground learner.
+    """
+
+    MODEL = "depth-anything/Depth-Anything-V2-Small-hf"
+    REVISION = "5426e4f0f36572d16453bbda7a8389317b1bef99"
+
+    def __init__(self, device, *, local_files_only: bool = True):
+        import threading
+        import torch
+        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+
+        self.device = torch.device(device)
+        self.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
+        options = dict(revision=self.REVISION, local_files_only=local_files_only)
+        self.processor = AutoImageProcessor.from_pretrained(self.MODEL, **options)
+        self.model = AutoModelForDepthEstimation.from_pretrained(self.MODEL, dtype=self.dtype, **options).to(self.device).eval()
+        self.lock = threading.Lock()
+
+    def snapshot(self, rgb, feet, body_box):
+        """Return same-frame ``blocked/ground/known`` masks, or None without a supported floor fit."""
+        import torch
+
+        image = np.asarray(rgb, dtype=np.uint8)
+        if self._seed(image.shape[:2], feet, body_box) is None:
+            return None
+        with self.lock, torch.inference_mode():
+            inputs = self.processor(images=image, return_tensors="pt").to(self.device, dtype=self.dtype)
+            prediction = self.model(**inputs).predicted_depth
+            depth = torch.nn.functional.interpolate(prediction[:, None].float(), size=image.shape[:2],
+                                                    mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
+        return self.fit(depth, feet, body_box)
+
+    @staticmethod
+    def _seed(shape, feet, body_box):
+        feet, box = np.asarray(feet, float), np.asarray(body_box, float)
+        if (feet.shape != (2,) or box.shape != (4,) or not np.isfinite(np.r_[feet, box]).all()
+                or (feet < 0).any() or (feet > 1).any() or (box[2:] <= box[:2]).any()):
+            return None
+        h, w = shape
+        half_width = np.clip((box[2] - box[0]) * 1.25, 0.035, 0.12)
+        x0, x1 = max(0.01, feet[0] - half_width), min(0.99, feet[0] + half_width)
+        y0, y1 = feet[1] + 0.02, min(0.98, feet[1] + max(0.08, 0.6 * (box[3] - box[1])))
+        if x1 - x0 < 0.04 or y1 - y0 < 0.035:
+            return None
+        seed = np.zeros((h, w), bool)
+        seed[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)] = True
+        bx0, by0, bx1, by1 = np.clip(box, 0, 1) * [w, h, w, h]
+        seed[int(by0):int(np.ceil(by1)), int(bx0):int(np.ceil(bx1))] = False
+        return seed
+
+    @classmethod
+    def fit(cls, depth, feet, body_box):
+        """Fit geometry without retaining it; exposed separately for inspecting recorded observations."""
+        depth = np.asarray(depth, dtype=np.float64)
+        if depth.ndim != 2 or not np.isfinite(depth).all():
+            return None
+        seed = cls._seed(depth.shape, feet, body_box)
+        if seed is None or seed.sum() < 64:
+            return None
+        h, w = depth.shape
+        yy, xx = np.indices(depth.shape, dtype=np.float64)
+        x, y = xx / w - feet[0], yy / h - feet[1]
+        design = np.stack([x[seed], y[seed], np.ones(seed.sum())], axis=1)
+        values = depth[seed]
+        span = float(np.percentile(depth, 98) - np.percentile(depth, 2))
+        if span < 1e-6 or np.linalg.cond(design) > 500:
+            return None
+        keep = np.ones(len(values), bool)
+        for _ in range(3):
+            plane = np.linalg.lstsq(design[keep], values[keep], rcond=None)[0]
+            residual = values - design @ plane
+            spread = max(1.4826 * float(np.median(abs(residual[keep]))), 0.005 * span)
+            keep = abs(residual) <= 3 * spread
+            if keep.mean() < 0.65:
+                return None
+        error = float(np.sqrt(np.mean(residual[keep] ** 2)))
+        if error > 0.04 * span:
+            return None
+        # Very flat seed predictions contain too little perspective evidence to extrapolate.
+        if float(np.ptp(design[keep] @ plane)) < max(4 * error, 0.025 * span):
+            return None
+        expected = plane[0] * x + plane[1] * y + plane[2]
+        tolerance = max(4 * error, 0.04 * span)
+        difference = depth - expected
+        ground = abs(difference) <= tolerance
+        # A surface well behind the extrapolated supporting plane is a drop/gap,
+        # not evidence that the intervening ground exists.
+        blocked = (difference > tolerance) | (difference < -2 * tolerance)
+        bx0, by0, bx1, by1 = np.clip(body_box, 0, 1) * [w, h, w, h]
+        for mask in (ground, blocked):
+            mask[int(by0):int(np.ceil(by1)), int(bx0):int(np.ceil(bx1))] = False
+        return dict(blocked=blocked, ground=ground, known=ground | blocked, seed=seed,
+                    plane=plane, error=error / span, tolerance=tolerance / span)
 
 
 class GroundAppearance:
@@ -639,6 +882,100 @@ class GroundAppearance:
             return 1.0
         return float(np.mean(vals[keep] > 0.3))
 
+    def waypoint(self, rgb: np.ndarray, feet, target, body_box=None, bad=None):
+        """Follow learned ground around obstacles toward a normalized point or the base of an object box.
+
+        Returns ``{point, path, frontier}``, or None when no useful approach is visible. ``bad`` is an
+        optional image/grid mask of witnessed bad ground. Unknown appearance is expensive, not forbidden;
+        the returned path stops after a short probe into it. This cannot distinguish two surfaces that
+        share appearance or infer a route hidden behind an obstacle.
+        """
+        if not self.ready:
+            return None
+        h, w = rgb.shape[:2]
+        cols, rows = 40, max(8, round(40 * h / w))
+        shape = np.array([cols, rows])
+        pixel = np.array([w / cols, h / rows])
+        feet, target = np.asarray(feet, float), np.asarray(target, float)
+        if feet.shape != (2,) or target.shape not in ((2,), (4,)) or not np.isfinite(np.r_[feet, target]).all():
+            return None
+        goal = target if len(target) == 2 else np.array([(target[0] + target[2]) / 2, target[3]])
+        start = np.minimum(np.maximum((feet * shape).astype(int), 0), shape - 1)
+        goal_cell = np.minimum(np.maximum((goal * shape).astype(int), 0), shape - 1)
+        known = cv2.resize(self.walkable(rgb).astype(np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
+        blocked = np.zeros((rows, cols), bool) if bad is None else \
+            cv2.resize(np.asarray(bad, np.uint8), (cols, rows), interpolation=cv2.INTER_NEAREST).astype(bool)
+        if body_box is not None:
+            box = np.asarray(body_box, float)
+            lo = np.maximum(np.floor(box[:2] * shape).astype(int), 0)
+            hi = np.minimum(np.ceil(box[2:] * shape).astype(int) + 1, shape)
+            known[lo[1]:hi[1], lo[0]:hi[0]] = 1.0  # the avatar hides the ground immediately behind it
+            blocked[lo[1]:hi[1], lo[0]:hi[0]] = False
+        sx, sy = start
+        blocked[sy, sx], known[sy, sx] = False, 1.0
+        cost = 1.0 + 18.0 * (1.0 - known) ** 2
+        distance = np.full((rows, cols), np.inf)
+        distance[sy, sx] = 0.0
+        parent = np.full((rows, cols, 2), -1, np.int32)
+        queue = [(0.0, int(sx), int(sy))]
+        moves = [(dx, dy, float(np.hypot(pixel[0] * dx, pixel[1] * dy)))
+                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))]
+        while queue:
+            d, x, y = heapq.heappop(queue)
+            if d > distance[y, x]:
+                continue
+            for dx, dy, step_length in moves:
+                nx, ny = x + dx, y + dy
+                if not (0 <= nx < cols and 0 <= ny < rows) or blocked[ny, nx]:
+                    continue
+                if dx and dy and (blocked[y, nx] or blocked[ny, x]):
+                    continue
+                nd = d + step_length * (cost[y, x] + cost[ny, nx]) * 0.5
+                if nd < distance[ny, nx]:
+                    distance[ny, nx], parent[ny, nx] = nd, [x, y]
+                    heapq.heappush(queue, (float(nd), nx, ny))
+        yy, xx = np.indices((rows, cols))
+        separation = np.hypot((xx - goal_cell[0]) * pixel[0], (yy - goal_cell[1]) * pixel[1])
+        terminal = separation <= 2 * pixel.max()
+        if len(target) == 4:
+            terminal &= (yy >= goal_cell[1]) & (xx >= target[0] * cols - 1) & (xx <= target[2] * cols + 1)
+        candidates = terminal & np.isfinite(distance) & ~blocked
+        if not candidates.any():
+            candidates = np.isfinite(distance) & (known > 0.3) & ~blocked
+        if not candidates.any():
+            return None
+        total = distance + 12.0 * separation
+        ey, ex = np.unravel_index(np.argmin(np.where(candidates, total, np.inf)), total.shape)
+        path = [(int(ex), int(ey))]
+        while path[-1] != (sx, sy):
+            px, py = parent[path[-1][1], path[-1][0]]
+            if px < 0:
+                return None
+            path.append((int(px), int(py)))
+        path.reverse()
+        unknown, frontier = 0, not bool(terminal[ey, ex])
+        for k, (x, y) in enumerate(path):
+            unknown = unknown + 1 if known[y, x] < 0.3 else 0
+            if unknown >= 3:
+                path, frontier = path[:k + 1], True
+                break
+        # A waypoint across a bend would make a straight servo cut through the obstacle. Select only a
+        # direct segment whose cost is comparable to the actual connected path, with no known bad cells.
+        chosen = None
+        for x, y in path[1:]:
+            point = (np.array([x, y], float) + 0.5) / shape
+            length = float(np.linalg.norm((point - feet) * [w, h]))
+            n = max(2, int(length / pixel.min()) + 1)
+            line = np.clip((feet + (point - feet) * np.linspace(0, 1, n)[:, None]) * shape, 0, shape - 1).astype(int)
+            if blocked[line[:, 1], line[:, 0]].any() or length * cost[line[:, 1], line[:, 0]].mean() > distance[y, x] * 1.2 + pixel.max():
+                break
+            chosen = point
+            if length >= 0.20 * w:
+                break
+        if chosen is None or np.linalg.norm((chosen - feet) * [w, h]) < 0.025 * w:
+            return None
+        return dict(point=chosen.tolist(), path=((np.asarray(path) + 0.5) / shape).tolist(), frontier=frontier)
+
 
 class Traversability:
     """What ground the body can walk on, learned from its own motion: a two-class memory over patch features.
@@ -690,7 +1027,7 @@ class Traversability:
 
     @property
     def ready(self) -> bool:
-        return self.n_pos >= 32
+        return self.n_pos + self.n_neg > 0
 
     def score(self, patches):
         """patches: (..., dim) array/tensor of unit patch features -> (score in [0,1], known) as numpy arrays of
