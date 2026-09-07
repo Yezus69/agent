@@ -1014,7 +1014,8 @@ class Navigator:
                     self.stats["objective_walks"] += 1
                     self.stats["goals"] += 1
             # the purpose is out of sight and the last looks found no way toward it: turn the view before the next look
-            if (g is None and it.pending is None and it.next is None and it.purpose and it.objective is None
+            obj_visible = it.objective is not None and 0.0 <= it.objective["point"][0] <= 1.0 and 0.0 <= it.objective["point"][1] <= 1.0
+            if (g is None and it.pending is None and it.next is None and it.purpose and not obj_visible
                     and it.looks_blind >= 3 and it.scan_left == 0 and self.camera_head is not None
                     and self.step - it.scan_step >= 40 and it.escape_left == 0 and it.reflex_left == 0):
                 it.scan_left, it.scan_step = 6, self.step
