@@ -166,24 +166,27 @@ class GroundMotion:
 class BodyTrack:
     """Where the controlled body is on the screen, between the slow mind's looks.
 
-    The mind names the body (a box and the point between its feet) each time it picks a destination. Between looks
-    the box is carried by the flow inside it (a prior: a fixed camera sees the body cross the picture, a following
-    one sees it stay) and then MEASURED by the body's own appearance: a grey template cut when the mind named it,
-    matched near the carried box every decision. The flow alone drifted onto anything that moved inside the box
-    (live: the moat's scrolling texture carried the box off the swimmer within a second, and the servo learned
-    from the water); the template does not follow the water because the water does not look like the body.
-    Trust is by measurement: a body not found for `lost_after` decisions is unknown until the next look.
+    The mind names the body (a box and the point between its feet) each time it picks a destination. From those
+    boxes the loop LEARNS what the body looks like: a colour histogram of the pixels inside the mind's boxes
+    against the pixels outside them (the background changes from look to look, the body does not), read as a
+    per-pixel likelihood ratio by back-projection. Every decision the body is measured as the densest blob of
+    body-coloured pixels near where it was (the flow inside the box carries it in between; a fixed camera sees
+    the body cross the picture, a following one sees it stay). Sealed on this game's recording: a template of the
+    body ages within five decisions (land hit rate 42-52%), while its colours find it in 97% of frames.
 
     A first-person view has no visible body: `look(None, None)` places the feet at a fixed point near the bottom
     of the picture and the servo learns how the stick moves the world past that point instead."""
 
-    SEARCH = 24            # px around the carried box in which the template is looked for
-    SEARCH_LOST = 48       # ... when it was not found last time
-    PEAK = 0.50            # normalised cross-correlation needed to accept a match
+    BINS = (18, 4, 4)
+    SEARCH = 30            # px around the carried box in which the body is looked for
+    SEARCH_LOST = 60       # ... when it was not found for a while
+    LOOKS_READY = 2        # mind's boxes needed before the colour model is trusted
+    PEAK = 0.30            # template match that moves the box (sealed: land hit 0.42 -> 0.52 vs 0.50)
+    LEARN = 0.50           # template match the servo may learn from (wrong-fresh 4% on land)
     REFRESH = 0.80         # a match this good renews the template (the body animates)
     FIRST_PERSON_FEET = (0.5, 0.9)
 
-    def __init__(self, width: int = 320, hold: int = 400, lost_after: int = 24) -> None:
+    def __init__(self, width: int = 320, hold: int = 400, lost_after: int = 8) -> None:
         self.width = int(width)
         self.hold = int(hold)
         self.lost_after = int(lost_after)
@@ -192,33 +195,105 @@ class BodyTrack:
         self.feet: np.ndarray | None = None      # normalised (x, y)
         self.age = 0                             # decisions since the mind's last look
         self.prev: np.ndarray | None = None
-        self.template: np.ndarray | None = None  # grey crop of the body at the working width
-        self.since_measured = 0                  # decisions since the template was last found
+        self.since_measured = 0                  # decisions since the body was last found
         self.measured = 0
         self.fixed = False                       # no visible body: the feet are a fixed screen point
+        self.body_hist = np.zeros(self.BINS, dtype=np.float32)
+        self.bg_hist = np.zeros(self.BINS, dtype=np.float32)
+        self.looks = 0
+        self.ratio: np.ndarray | None = None     # back-projection table, uint8 scaled log likelihood ratio
+        self.template: np.ndarray | None = None  # RGB crop of the body, the fallback when its colours do not find it
+        self.template_peak = 0.0                 # the last template match
+        self.by_colour = 0                       # measurements by colour / by template, for the record
+        self.by_template = 0
+        self.body_hw = np.array([24.0, 32.0])    # EMA of the body's size on the screen (px): the mind's box, dilated
+        self.feet_below = 14.0                   # EMA of how far the mind's feet lie below the body window's centre (px)
 
+    # -- the colour model ------------------------------------------------------------------------------------
+    @staticmethod
+    def _hsv(rgb: np.ndarray) -> np.ndarray:
+        return cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2HSV)
+
+    def _learn(self, rgb: np.ndarray) -> None:
+        """The mind's box: its pixels are the body, the rest of the picture is not."""
+        h, w = rgb.shape[:2]
+        x0, y0, x1, y1 = np.clip((self.box * [w, h, w, h]).astype(int), 0, [w, h, w, h])
+        if x1 - x0 < 4 or y1 - y0 < 4:
+            return
+        hsv = self._hsv(rgb)
+        hb, sb, vb = self.BINS
+        body = cv2.calcHist([hsv[y0:y1, x0:x1]], [0, 1, 2], None, [hb, sb, vb], [0, 180, 0, 256, 0, 256])
+        mask = np.full((h, w), 255, np.uint8)
+        mask[max(0, y0 - 6):y1 + 6, max(0, x0 - 6):x1 + 6] = 0
+        bg = cv2.calcHist([hsv], [0, 1, 2], mask, [hb, sb, vb], [0, 180, 0, 256, 0, 256])
+        self.body_hist = 0.8 * self.body_hist + body / max(1.0, body.sum())
+        self.bg_hist = 0.8 * self.bg_hist + bg / max(1.0, bg.sum())
+        self.looks += 1
+        pb = self.body_hist / max(1e-9, self.body_hist.sum())
+        pg = self.bg_hist / max(1e-9, self.bg_hist.sum())
+        lr = np.log((pb + 1e-5) / (pg + 1e-5))
+        lr[pb < 0.01] = 0.0                       # a colour the box hardly holds is not the body's
+        # colours at least five times likelier inside the body than outside count; scaled to 0..255
+        self.ratio = np.clip((lr - np.log(5.0)) / (np.log(60.0) - np.log(5.0)), 0.0, 1.0).astype(np.float32) * 255.0
+
+    @property
+    def model_ready(self) -> bool:
+        return self.ratio is not None and self.looks >= self.LOOKS_READY and float(self.ratio.max()) > 100.0
+
+    def _find_body(self, rgb: np.ndarray, radius: int) -> tuple | None:
+        """The densest body-sized window of body-coloured pixels within `radius` px of the current box:
+        (cx, cy, bw, bh, density) in px, or None when no window is a quarter body-coloured."""
+        h, w = rgb.shape[:2]
+        bw, bh = (int(v) for v in np.clip(self.body_hw, 10, 90))
+        cx, cy = (self.box[:2] + self.box[2:]) / 2 * [w, h]
+        xs, ys = int(max(0, cx - radius - bw)), int(max(0, cy - radius - bh))
+        xe, ye = int(min(w, cx + radius + bw)), int(min(h, cy + radius + bh))
+        if xe - xs < bw + 2 or ye - ys < bh + 2:
+            return None
+        hsv = self._hsv(rgb[ys:ye, xs:xe])
+        bp = cv2.calcBackProject([hsv], [0, 1, 2], self.ratio, [0, 180, 0, 256, 0, 256], 1).astype(np.float32) / 255.0
+        dens = cv2.boxFilter(bp, -1, (bw, bh), normalize=True)
+        yy, xx = np.mgrid[0:dens.shape[0], 0:dens.shape[1]]
+        dist = np.hypot(xx + xs - cx, yy + ys - cy)
+        score = dens * np.clip(1.0 - 0.25 * dist / max(1.0, radius + max(bw, bh)), 0.7, 1.0)
+        # windows must lie inside the region: the filter is undefined near its border
+        score[:bh // 2] = 0; score[-(bh // 2) or None:] = 0
+        score[:, :bw // 2] = 0; score[:, -(bw // 2) or None:] = 0
+        k = int(np.argmax(score))
+        py, px = divmod(k, dens.shape[1])
+        if dens[py, px] < 0.12:                   # a body is only part body-coloured (a third, on this game)
+            return None
+        return (xs + px, ys + py, bw, bh, float(dens[py, px]))
+
+    # -- the interface ---------------------------------------------------------------------------------------
     def look(self, box, feet, seen: np.ndarray | None = None, now: np.ndarray | None = None) -> None:
         """The mind saw the body at `box` (normalised) in the picture `seen` (RGB at the working width); `now` is
-        the current picture, in which the body's template is looked for (a fixed camera moved it since).
-        `box` None = no visible body (a first-person view)."""
+        the current picture. `box` None = no visible body (a first-person view)."""
         self.age = 0
         if box is None:
             self.fixed = True
             self.feet = np.array(self.FIRST_PERSON_FEET, dtype=np.float64)
             fx, fy = self.feet
             self.box = np.array([fx - 0.05, fy - 0.08, fx + 0.05, fy])
-            self.template = None
             self.since_measured = 0
             return
         self.fixed = False
         self.box = np.asarray(box, dtype=np.float64).copy()
         self.feet = np.asarray(feet, dtype=np.float64).copy()
+        self.since_measured = 3                   # the mind's frame is old: not yet measured in the current one
         self.template = None
-        self.since_measured = 3                   # not yet measured in the current picture
         if seen is not None:
+            h, w = seen.shape[:2]
+            size = (self.box[2:] - self.box[:2]) * [w, h] * 1.6
+            self.body_hw = 0.7 * self.body_hw + 0.3 * np.clip(size, 10, 90)
+            self._learn(seen)
             self._cut_template(seen)
-        if self.template is not None and now is not None:
-            self._match(now, self.SEARCH_LOST)
+            if self.model_ready:
+                found = self._find_body(seen, self.SEARCH)
+                if found is not None:
+                    self.feet_below = 0.7 * self.feet_below + 0.3 * float(self.feet[1] * h - found[1])
+        if now is not None:
+            self._measure(now, self.SEARCH_LOST)
 
     def _cut_template(self, rgb: np.ndarray) -> None:
         h, w = rgb.shape[:2]
@@ -226,12 +301,13 @@ class BodyTrack:
         if x1 - x0 < 6 or y1 - y0 < 8:
             return
         t = rgb[y0:y1, x0:x1]
-        if t.std() < 8:
-            return
-        self.template = np.ascontiguousarray(t)
+        if t.std() >= 8:
+            self.template = np.ascontiguousarray(t)
 
-    def _match(self, rgb: np.ndarray, s: int) -> float:
-        """Find the template within `s` px of the box; snap the box to it. Returns the peak (0 when not looked)."""
+    def _match_template(self, rgb: np.ndarray, s: int) -> float:
+        """The template within `s` px of the box; a match >= PEAK moves the box. Returns the peak."""
+        if self.template is None:
+            return 0.0
         h, w = rgb.shape[:2]
         th, tw_ = self.template.shape[:2]
         x0, y0 = self.box[:2] * [w, h]
@@ -245,14 +321,36 @@ class BodyTrack:
             d = np.array([(xs + loc[0]) / w, (ys + loc[1]) / h]) - self.box[:2]
             self.box = self.box + np.r_[d, d]
             self.feet = self.feet + d
+            if peak >= self.REFRESH:
+                self._cut_template(rgb)
+        return float(peak)
+
+    def _measure(self, rgb: np.ndarray, radius: int) -> bool:
+        """The body's colours first; its template when the colours do not find it (under water the colours fade,
+        the template cut there still matches)."""
+        h, w = rgb.shape[:2]
+        found = self._find_body(rgb, radius) if self.model_ready else None
+        if found is not None:
+            cx, cy, bw, bh, _ = found
+            fy = min(h - 1.0, max(0.0, cy + self.feet_below))
+            self.box = np.array([(cx - bw / 2) / w, (cy - bh / 2) / h, (cx + bw / 2) / w, fy / h])
+            self.feet = np.array([cx / w, fy / h])
             self.since_measured = 0
             self.measured += 1
-        return float(peak)
+            self.by_colour += 1
+            self.template_peak = 0.0
+            return True
+        self.template_peak = self._match_template(rgb, radius)
+        if self.template_peak >= self.LEARN:
+            self.since_measured = 0
+            self.measured += 1
+            self.by_template += 1
+            return True
+        return False
 
     def lose(self) -> None:
         self.box = self.feet = None
         self.prev = None
-        self.template = None
         self.fixed = False
 
     def step(self, rgb: np.ndarray, gray: np.ndarray, motion: Motion) -> None:
@@ -282,17 +380,14 @@ class BodyTrack:
                     d = np.array([(f[..., 0] * tw).sum(), (f[..., 1] * tw).sum()]) / tw.sum() / [w, h]
                     self.box = self.box + np.r_[d, d]
                     self.feet = self.feet + d
-        # 2. measurement: the body's own appearance near the carried box
-        if self.template is not None:
-            peak = self._match(rgb, self.SEARCH if self.since_measured <= 3 else self.SEARCH_LOST)
-            if peak >= self.REFRESH:
-                self._cut_template(rgb)
+        # 2. measurement: the body's own colours, else its template, near the carried box
+        self._measure(rgb, self.SEARCH if self.since_measured <= 3 else self.SEARCH_LOST)
 
     @property
     def known(self) -> bool:
         if self.box is None or self.age > self.hold:
             return False
-        if self.fixed or self.template is None:
+        if self.fixed:
             return True
         return self.since_measured <= self.lost_after
 
@@ -303,7 +398,8 @@ class BodyTrack:
 
     def summary(self) -> dict:
         return dict(box=None if self.box is None else np.round(self.box, 3).tolist(), age=self.age,
-                    measured=self.measured, since_measured=self.since_measured, fixed=self.fixed)
+                    measured=self.measured, since_measured=self.since_measured, fixed=self.fixed,
+                    looks=self.looks, model_ready=self.model_ready, by_colour=self.by_colour, by_template=self.by_template)
 
 
 class ServoModel:

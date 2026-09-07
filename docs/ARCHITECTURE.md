@@ -357,6 +357,79 @@ objective belief works; give it a template so it is re-measured like a destinati
 an objective that is in the picture without a look. (3) Then the door, the lobby, the painting - each a cut event
 the atlas and the valued store already credit.
 
+## 3.4 The body judges the ground (2026-09-06, night)
+
+Every run of section 3.3 ended in the moat, and the film showed why in two parts. The entry: the mind picked a ring
+on the castle wall beyond the fence, the pace collapsed at the fence, the button trial adopted A, the jump cleared
+the fence into the water. The stay: in the water the flow-carried body box slid onto the scrolling texture within a
+second, the servo re-fitted itself to that garbage, its predicted-motion arrow pointed at the camera while the mind
+correctly asked for the grassy shore, and the body swam in circles facing the viewer for four thousand decisions.
+The sealed recording (`runs/agent/walks1`, 12,000 frames) says the water's own scroll is under a pixel per decision
+mid-screen and the water surface tracks the stick like ground (R^2 0.51), so water stays in the background fit;
+what fails in a slow medium is the body, not the plane. The owner's brief for this session adds that the same
+architecture must play online games full of other agents: nothing may assume a static world or a visible avatar.
+
+What was built (commit 713cbe8 and after; all in `ground.py` and `navigator.py`):
+
+* **The body by its own appearance** (`ground.BodyTrack`). The mind names the body every look; from those boxes
+  the loop learns a colour likelihood ratio (the pixels inside the mind's boxes against the pixels outside them),
+  and every decision the body is the densest body-sized window of body-coloured pixels near where it was, with a
+  colour template cut from the frame the mind saw as the fallback (under water the colours fade, the template cut
+  there still matches). The flow inside the box is only a prior. Trust is by measurement (unknown after 8
+  unmeasured decisions). A first-person view has a fixed feet point instead of a body. Sealed on the recording
+  (red-cap ground truth, a jittered 19 px box every 25 decisions as the mind's look): a template alone hits the
+  feet within 12 px on 42-52% of land decisions and ages within five decisions; the hybrid gives fresh readings
+  on 79% of land and 71% of water decisions, a quarter to a third of them more than 20 px off.
+* **The mind confirms the body.** The mind's own boxes jump a median 28 px between consecutive looks (34% over
+  38 px), so the track is judged against each new look at 18% of the width: what was learned since the previous
+  look (ground labels, a sinking verdict) is committed only when the look agrees, dropped otherwise. Live, a box
+  glued to the sand had read a running body as sunk and taught 332 false negatives (nav9).
+* **A reference servo map and the MEDIUM ratio** (`ground.ServoModel`). The fast map keeps adapting; the reference
+  follows it only while the body behaves as usual; the medium ratio (achieved speed over the reference's
+  prediction, read only in directions that move the picture by 2 px or more) is about 1 walking, 0.3 swimming,
+  0 against a wall. In a slow medium the fast map is noise, so steering uses the reference: under camera-relative
+  control the stick's directions do not change with the medium, only its gain.
+* **Traversability from the body's own motion** (`ground.Traversability`, patch features from the frozen eyes at
+  13x23 over the 320 px picture, `PlaceEmbedder.patches`, 10 ms). The patch under the feet is labelled walkable
+  or not by the medium ratio; a destination that ended in a sinking labels the ground the mind chose, its
+  immediate approach and the obstacle in front of an adopted helper button. In this patch space same-class
+  nearest neighbours sit at cosine 0.82-0.93 and cross-class ones at 0.67-0.78 (measured), so a patch is known
+  only above 0.8 and vetoed only when the close neighbours vote against it; unknown ground is never vetoed.
+  A veto at look time and a halt one step ahead apply only from ground that is not itself known bad: once the
+  body is in the bad medium every ring is bad and the way out crosses them (nav8 spun on this).
+* **Sunk, return, escape.** Twelve slow readings while still moving declare the body sunk; the walk that led there
+  is closed as "sunk" and labels its ground; the loop first walks back to the last firm ground it stood on (a
+  point carried by the homographies), then, if the sinking persists, pushes straight in a new direction each time
+  for 80 decisions with the helper button that moved the body in this medium (a person who cannot see the exit
+  swims straight until a shore stops them), alternating with the mind's looks.
+* **No leap into the unknown.** A button is tried at a blockage only when the ground beyond the obstacle is known
+  walkable; otherwise the walk is blocked and the obstacle is labelled.
+* **Entering.** After arriving next to the objective the loop walks INTO it until the scene changes ("entered"),
+  and walks toward an objective in the picture without a look. A still picture with the stick pushed (or with no
+  body known, for longer) gets the buttons tapped in turn: menus and dialogs.
+
+Sealed results (`analyze_nav.py` in the session scratchpad joins goals.jsonl with the owner's rows: outcomes by
+kind, water share by minute, each sunk/recovered verdict against the sealed y):
+
+| run | minutes | what changed | water share | sunk verdicts true / false | entries | notes |
+|---|---|---|---|---|---|---|
+| nav8 | 5 | body template, medium ratio, traversability, sunk/return, enter, reflex | 0.91 | 5 / 0 | 0 | fell in at 20 s (fence jump); recovered readings were false (a forward swim reads as usual: the reference gain along the camera axis is small); the memory collapsed to all-bad (149 neg vs 33 pos at a 0.62 known threshold) |
+| nav9 | 3.5 | colour template, stillness 1 px, ratios above 1.5 are slides, looks supersede lost bodies | 0.00 | 0 / 1 | 0 | never in water; a box glued to the sand read a running body against a slope as sunk; 332 false negatives |
+| nav10 | 10 | conservative vote, reference steering, helper carry-over, jump guard, straight-push escapes, mind confirms the body | 0.69 | 9 / 3 | **castle door entered at minute 9** (level 16 -> 6), then walked back out through it | got out of the moat several times; track disagreed with the mind's box in 101 of 121 looks; 67 reflexes fired on lost bodies (now longer) |
+| nav11 | 10 | learned-colour body finder with the template as fallback; entered needs a load (black frame) | 0.68 | 5 / 3 | a camera cut near the wall was counted as an entry (now needs a black frame) | on land 100 s before the moat, the box on the body in the film; still 116 of 146 looks "wrong" - a bug in the agreement test: the mind's feet were carried through the look's latency by the background homographies, but under a following camera the body stays put while the world moves; the gate then cleared every sinking and dropped most labels (32 positives in 10 min) |
+| nav12 | 10 | the agreement test compares the mind's feet uncarried | 0.57 | 2 / 3 | none | 3.3 minutes dry (the longest: 20 s, 33 s, 100 s before), the jump guard refused 9 leaps into the unknown, escapes fired 10 times but the sinking still flaps at looks and the body swam at the surface for the last 4.5 minutes; 62 of 165 looks agreed with the track (17% before); 317 negatives vs 53 positives again, and the halt fired 58 times, mostly from the water |
+
+**Where it stands and what next compute buys.** The door has been entered by intent once (nav10). Every run still
+ends in the moat, later each time. Three things gate the rest, in order: (1) the body: the mind's boxes and the
+learned-colour finder agree in 38% of looks; until a track is trusted most of the time, the medium ratio, the ground
+labels and the sinking verdicts flap and the memory fills with false negatives (317 vs 53 in nav12) - the next lever
+is a body model the mind and the loop share (the mind could be asked to confirm or correct the loop's box on its
+annotated picture, which costs nothing extra), and readings should be discounted, not dropped, when the two
+disagree; (2) the moat exit: with a stable track the straight pushes must be allowed to run their 80 decisions
+(a sinking cleared by a wrong-track verdict ends them early) and the mind's rings while sunk should be far ones;
+(3) then the lobby, the painting, and the star-select freeze (the button reflex), which the enter program and the
+scene-change credit already cover in code but have never been exercised past the door.
+
 ## 4. Running v5
 
 ```bash

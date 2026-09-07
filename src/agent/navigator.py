@@ -66,7 +66,9 @@ Choose the ONE candidate the character should walk to next. Rules:
   when it is not in the picture. The learner carries that identity across steps and camera swings; when the
   context says where the objective went, walk toward it by connected ground even if you cannot see it now. An
   objective one can go INTO (a doorway, an opening, a picture on a wall) is entered by walking into it; the
-  learner does that by itself once the character is close, and the context says when the scene changed.
+  learner does that by itself once the character is close, and the context says when the scene changed. When the
+  context says the scene just changed because an objective was entered, the character now stands at the way it
+  came in: do not name that as the objective again; look for ways further in (other doors, stairs, openings).
 - Also locate the controlled character: its bounding box and the point on the ground between its feet, as
   fractions 0..1 of the image width and height; null for both if no character is visible (a first-person view).
 
@@ -303,6 +305,7 @@ class _Inst:
         self.pending_labels: list = []  # (patch, walkable) learned since the last look, committed when the next look
                                         # agrees with where the track says the body is (the mind is the body's judge)
         self.look_step = -1             # step of the last look that named the body
+        self.last_black = -10**9        # step of the last black frame (a load)
         self.fail_streak = 0            # looks in a row that gave no destination
         self.firm = None                # dict(point, sigma, step): where the feet last stood on usual ground, carried
         self.still_for = 0
@@ -543,6 +546,8 @@ class Navigator:
             if nodes is not None:
                 it.node = int(nodes[i])
             cut = flags is not None and bool(flags[i] & (FLAG_CUT | FLAG_BLACK))
+            if flags is not None and flags[i] & FLAG_BLACK:
+                it.last_black = self.step                     # a load: the only cut that is a scene change
             if cut:
                 it.gm.reset()
                 it.body.lose()
@@ -648,10 +653,13 @@ class Navigator:
                 if m.cut:
                     near_obj = (o is not None and it.body.feet is not None and
                                 np.linalg.norm((o["point"] - it.body.feet) * [it.gm.w, it.gm.h]) < self.ENTER_PX)
-                    if g.kind == "enter" or (g.kind == "walk" and near_obj):
+                    loaded = self.step - it.last_black <= 12          # a camera cut near a wall is not an entry
+                    if loaded and (g.kind == "enter" or (g.kind == "walk" and near_obj)):
                         text = g.look["objective"] if g.kind == "enter" else (o or {}).get("text", "")
                         self._close(i, "entered", note=f"the objective '{text}' was entered: the scene changed")
                         it.objective = None
+                    elif g.kind == "enter":
+                        self._close(i, "not_entered", note="the camera cut but the scene did not change")
                     else:
                         self._close(i, "cut")
                     continue
@@ -729,8 +737,9 @@ class Navigator:
                 it.fail_streak = 0 if res is not None else min(it.fail_streak + 1, 6)
                 if res is not None:
                     it.next = (res, at, seen, seen_grid)
-            if it.next is not None and it.goal is not None and it.goal.kind == "walk" and not it.body.known:
-                self._close(i, "lost", note="the body was lost from sight")
+            if it.next is not None and it.goal is not None and not it.body.known:
+                self._close(i, "lost" if it.goal.kind == "walk" else ("return_failed" if it.goal.kind == "return" else "not_entered"),
+                            note="the body was lost from sight")
             if it.next is not None and it.goal is None:
                 res, at, seen, seen_grid = it.next
                 it.next = None
@@ -749,7 +758,7 @@ class Navigator:
                         for m in later:
                             feet_new = m.carry(feet_new)
                         agree = it.body.feet is not None and it.body.known and \
-                            np.linalg.norm((feet_new - it.body.feet) * [it.gm.w, it.gm.h]) < 0.12 * it.gm.w
+                            np.linalg.norm((feet_new - it.body.feet) * [it.gm.w, it.gm.h]) < 0.18 * it.gm.w
                         if agree or it.look_step < 0:
                             self._commit_labels(it)
                             self.stats["track_confirmed"] = self.stats.get("track_confirmed", 0) + 1
@@ -883,8 +892,12 @@ class Navigator:
             # 5. walk
             a = actions[i]
             g = it.goal
-            if it.reflex_left == 0 and it.still_for >= self.FREEZE_AFTER and (it.last_stick != 0 or not it.body.known) \
-                    and self.buttons and it.escape_left == 0:
+            if g is not None and self.step - g.born > g.budget and not (it.body.known and self.servo.ready):
+                self._close(i, "timeout" if g.kind == "walk" else ("return_failed" if g.kind == "return" else "not_entered"),
+                            note="ran out of time with the body unknown")
+                g = None
+            frozen = it.still_for >= (self.FREEZE_AFTER if it.last_stick != 0 else 3 * self.FREEZE_AFTER)
+            if it.reflex_left == 0 and frozen and (it.last_stick != 0 or not it.body.known) and self.buttons and it.escape_left == 0:
                 # the picture has not moved although the stick was pushed (or nothing is known to push): a menu,
                 # a dialog, a wall; tap a button, a different one each time, until the picture moves again
                 it.reflex_left = self.REFLEX_STEPS
