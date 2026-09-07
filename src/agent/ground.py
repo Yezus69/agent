@@ -50,6 +50,36 @@ class Motion:
             return np.asarray(p, dtype=np.float64)
         return q[:2] / q[2]
 
+    def relative_velocity(self, previous, current, *, min_ratio: float = 0.35) -> np.ndarray | None:
+        """Body displacement against the background, in normalised coordinates per decision.
+
+        The homography maps a point in the PREVIOUS picture onto the current background. Subtracting that
+        carried previous body position from its current measurement separates locomotion from camera motion.
+        This works when the camera follows the body, stays fixed, or moves independently; a still background
+        is valid evidence. The caller must provide consecutive reliable observations of the same body, without
+        a localisation correction between them, and multiply by the image dimensions to obtain pixels.
+
+        Unlike ``carry``, a missing or unreliable transform is not treated as an identity: an absent camera
+        measurement must not become a fabricated movement lesson.
+        """
+        if not self.ok or self.failed or not np.isfinite(self.ratio) or self.ratio < min_ratio:
+            return None
+        try:
+            before = np.asarray(previous, dtype=np.float64)
+            after = np.asarray(current, dtype=np.float64)
+            H = np.asarray(self.H, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        if before.shape != (2,) or after.shape != (2,) or H.shape != (3, 3):
+            return None
+        if not np.isfinite(before).all() or not np.isfinite(after).all() or not np.isfinite(H).all():
+            return None
+        carried = H @ np.r_[before, 1.0]
+        if not np.isfinite(carried).all() or abs(carried[2]) < 1e-9:
+            return None
+        velocity = after - carried[:2] / carried[2]
+        return velocity if np.isfinite(velocity).all() else None
+
 
 class GroundMotion:
     """One instance's frame-to-frame background homography."""
@@ -206,8 +236,9 @@ class BodyTrack:
         self.template_peak = 0.0                 # the last template match
         self.by_colour = 0                       # measurements by colour / by template, for the record
         self.by_template = 0
-        self.body_hw = np.array([24.0, 32.0])    # EMA of the body's size on the screen (px): the mind's box, dilated
-        self.feet_below = 14.0                   # EMA of how far the mind's feet lie below the body window's centre (px)
+        self.body_hw = np.array([24.0, 32.0])    # the mind's actual box size, never a dilated search window
+        self.feet_offset = np.array([0.0, 0.5]) # feet relative to box centre, in units of box width/height
+        self.measured_centre: np.ndarray | None = None  # last appearance/semantic measurement, before flow drift
 
     # -- the colour model ------------------------------------------------------------------------------------
     @staticmethod
@@ -244,21 +275,26 @@ class BodyTrack:
         """The densest body-sized window of body-coloured pixels within `radius` px of the current box:
         (cx, cy, bw, bh, density) in px, or None when no window is a quarter body-coloured."""
         h, w = rgb.shape[:2]
-        bw, bh = (int(v) for v in np.clip(self.body_hw, 10, 90))
+        bw, bh = (int(round(v)) for v in np.clip(self.body_hw, 4, [w, h]))
         cx, cy = (self.box[:2] + self.box[2:]) / 2 * [w, h]
         xs, ys = int(max(0, cx - radius - bw)), int(max(0, cy - radius - bh))
         xe, ye = int(min(w, cx + radius + bw)), int(min(h, cy + radius + bh))
         if xe - xs < bw + 2 or ye - ys < bh + 2:
             return None
         hsv = self._hsv(rgb[ys:ye, xs:xe])
-        bp = cv2.calcBackProject([hsv], [0, 1, 2], self.ratio, [0, 180, 0, 256, 0, 256], 1).astype(np.float32) / 255.0
+        # Explicit bin lookup avoids OpenCV interpreting the last histogram axis as image channels. With
+        # the 18x4x4 histogram, some builds return zero even for colours whose learned likelihood is 255.
+        bins = hsv.astype(np.uint16) * np.asarray(self.BINS, dtype=np.uint16) // [180, 256, 256]
+        bp = self.ratio[bins[..., 0], bins[..., 1], bins[..., 2]] / 255.0
         dens = cv2.boxFilter(bp, -1, (bw, bh), normalize=True)
         yy, xx = np.mgrid[0:dens.shape[0], 0:dens.shape[1]]
         dist = np.hypot(xx + xs - cx, yy + ys - cy)
         score = dens * np.clip(1.0 - 0.25 * dist / max(1.0, radius + max(bw, bh)), 0.7, 1.0)
         # windows must lie inside the region: the filter is undefined near its border
-        score[:bh // 2] = 0; score[-(bh // 2) or None:] = 0
-        score[:, :bw // 2] = 0; score[:, -(bw // 2) or None:] = 0
+        score[:bh // 2] = 0
+        score[-(bh // 2) or None:] = 0
+        score[:, :bw // 2] = 0
+        score[:, -(bw // 2) or None:] = 0
         k = int(np.argmax(score))
         py, px = divmod(k, dens.shape[1])
         if dens[py, px] < 0.12:                   # a body is only part body-coloured (a third, on this game)
@@ -280,18 +316,16 @@ class BodyTrack:
         self.fixed = False
         self.box = np.asarray(box, dtype=np.float64).copy()
         self.feet = np.asarray(feet, dtype=np.float64).copy()
+        self.measured_centre = (self.box[:2] + self.box[2:]) / 2
         self.since_measured = 3                   # the mind's frame is old: not yet measured in the current one
         self.template = None
         if seen is not None:
             h, w = seen.shape[:2]
-            size = (self.box[2:] - self.box[:2]) * [w, h] * 1.6
-            self.body_hw = 0.7 * self.body_hw + 0.3 * np.clip(size, 10, 90)
+            size = self.box[2:] - self.box[:2]
+            self.body_hw = np.clip(size * [w, h], 4, [w, h])
+            self.feet_offset = (self.feet - (self.box[:2] + self.box[2:]) / 2) / np.maximum(size, 1e-6)
             self._learn(seen)
             self._cut_template(seen)
-            if self.model_ready:
-                found = self._find_body(seen, self.SEARCH)
-                if found is not None:
-                    self.feet_below = 0.7 * self.feet_below + 0.3 * float(self.feet[1] * h - found[1])
         if now is not None:
             self._measure(now, self.SEARCH_LOST)
 
@@ -304,44 +338,60 @@ class BodyTrack:
         if t.std() >= 8:
             self.template = np.ascontiguousarray(t)
 
-    def _match_template(self, rgb: np.ndarray, s: int) -> float:
-        """The template within `s` px of the box; a match >= PEAK moves the box. Returns the peak."""
+    def _template_match(self, rgb: np.ndarray, s: int) -> tuple[np.ndarray | None, float]:
+        """Template displacement and score, without changing identity before colour/template arbitration."""
         if self.template is None:
-            return 0.0
+            return None, 0.0
         h, w = rgb.shape[:2]
         th, tw_ = self.template.shape[:2]
         x0, y0 = self.box[:2] * [w, h]
         xs, ys = int(max(0, x0 - s)), int(max(0, y0 - s))
         xe, ye = int(min(w, x0 + tw_ + s)), int(min(h, y0 + th + s))
         if xe - xs <= tw_ + 2 or ye - ys <= th + 2:
-            return 0.0
+            return None, 0.0
         res = cv2.matchTemplate(rgb[ys:ye, xs:xe], self.template, cv2.TM_CCOEFF_NORMED)
         _, peak, _, loc = cv2.minMaxLoc(res)
-        if peak >= self.PEAK:
-            d = np.array([(xs + loc[0]) / w, (ys + loc[1]) / h]) - self.box[:2]
-            self.box = self.box + np.r_[d, d]
-            self.feet = self.feet + d
-            if peak >= self.REFRESH:
-                self._cut_template(rgb)
-        return float(peak)
+        d = np.array([(xs + loc[0]) / w, (ys + loc[1]) / h]) - self.box[:2]
+        return d, float(peak)
 
     def _measure(self, rgb: np.ndarray, radius: int) -> bool:
-        """The body's colours first; its template when the colours do not find it (under water the colours fade,
-        the template cut there still matches)."""
+        """Find the body by colour, using a reliable nearby template to distinguish competing appearances.
+
+        The flow prior can drift onto moving scenery. Colour must be allowed to recover the body elsewhere
+        in the search window without agreement from that failed prior. A strong competing template near the
+        last measured body can resolve an ambiguity; a distant background match cannot veto recovery. Neither
+        detector may enlarge the identity box or move its feet independently of measured body geometry.
+        """
         h, w = rgb.shape[:2]
         found = self._find_body(rgb, radius) if self.model_ready else None
+        delta, peak = self._template_match(rgb, radius)
+        self.template_peak = peak
+        prior = (self.box[:2] + self.box[2:]) / 2 * [w, h]
+        stable = prior if self.measured_centre is None else self.measured_centre * [w, h]
+        tolerance = max(6.0, 0.6 * float(max(self.body_hw)))
+        if found is not None:
+            colour_centre = np.array(found[:2])
+            conflicts = delta is not None and peak >= self.REFRESH and \
+                np.linalg.norm(prior + delta * [w, h] - stable) <= tolerance and \
+                np.linalg.norm(colour_centre - (prior + delta * [w, h])) > tolerance / 2
+            if conflicts:
+                found = None
         if found is not None:
             cx, cy, bw, bh, _ = found
-            fy = min(h - 1.0, max(0.0, cy + self.feet_below))
-            self.box = np.array([(cx - bw / 2) / w, (cy - bh / 2) / h, (cx + bw / 2) / w, fy / h])
-            self.feet = np.array([cx / w, fy / h])
+            self.box = np.array([(cx - bw / 2) / w, (cy - bh / 2) / h,
+                                 (cx + bw / 2) / w, (cy + bh / 2) / h])
+            self.feet = (np.array([cx, cy]) + self.feet_offset * [bw, bh]) / [w, h]
+            self.measured_centre = np.array([cx / w, cy / h])
             self.since_measured = 0
             self.measured += 1
             self.by_colour += 1
-            self.template_peak = 0.0
             return True
-        self.template_peak = self._match_template(rgb, radius)
-        if self.template_peak >= self.LEARN:
+        if delta is not None and peak >= self.LEARN:
+            self.box = self.box + np.r_[delta, delta]
+            self.feet = self.feet + delta
+            self.measured_centre = (self.box[:2] + self.box[2:]) / 2
+            if peak >= self.REFRESH:
+                self._cut_template(rgb)
             self.since_measured = 0
             self.measured += 1
             self.by_template += 1
@@ -350,6 +400,7 @@ class BodyTrack:
 
     def lose(self) -> None:
         self.box = self.feet = None
+        self.measured_centre = None
         self.prev = None
         self.fixed = False
 
@@ -367,7 +418,8 @@ class BodyTrack:
         self.since_measured += 1
         h, w = gray.shape
         # 1. prior: the flow inside the box (texture-weighted)
-        if prev is not None and not motion.still:
+        # Background stillness does not imply body stillness: a fixed camera sees the avatar move across it.
+        if prev is not None:
             x0, y0, x1, y1 = np.clip((self.box * [w, h, w, h]).astype(int), 0, [w, h, w, h])
             if x1 - x0 >= 4 and y1 - y0 >= 4:
                 flow = self.flow.calc(prev, gray, None)
@@ -464,7 +516,19 @@ class ServoModel:
 
     @property
     def ready(self) -> bool:
-        return self.n >= self.min_samples and self.gain > 1.0
+        """Calibration survives a slow medium: weak recent motion does not erase a learned controller.
+
+        Bootstrap still requires enough samples and real motion. Once a usable reference was learned, it is
+        also sufficient for readiness, matching ``M_use`` which steers with that reference when the fast map
+        collapses against an obstacle or in a different medium.
+        """
+        if self.n < self.min_samples:
+            return False
+        if self.gain > 1.0:
+            return True
+        if self.M_ref is None or not np.isfinite(self.M_ref).all():
+            return False
+        return float(np.linalg.norm(self.DIRS @ self.M_ref, axis=1).mean()) > 1.0
 
     @property
     def M_use(self) -> np.ndarray:

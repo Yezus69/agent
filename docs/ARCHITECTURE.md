@@ -430,6 +430,87 @@ disagree; (2) the moat exit: with a stable track the straight pushes must be all
 (3) then the lobby, the painting, and the star-select freeze (the button reflex), which the enter program and the
 scene-change credit already cover in code but have never been exercised past the door.
 
+## 3.5 Causal visual observations across cameras (2026-09-06, late night)
+
+The next contribution repairs the observation/learning contract shared by navigation in any game. Inspection
+found that the live source still background-carried the mind's avatar coordinates, despite the nav12 note
+above saying otherwise. It also waited for a destination to end before accepting a body correction. More
+fundamentally, `feet - H(feet)` measured only background motion: an avatar walking across a fixed-camera
+picture produced no movement lesson. These are architecture errors, not missing SM64 routes.
+
+* `perception.VisualHistory` retains 96 working-resolution RGB/gray frames, motion fits and body observations
+  by exact decision number. Snapshots are immutable; missing frames, expired observations and intervening
+  cuts reject a delayed result. At 320x180 this is about 22 MB per instance and does not grow with play time.
+* A body result is consumed immediately, independently of the destination. Agreement compares the mind's
+  box with the track in the **same original frame**. The corrected body is seeded there and its own tracker
+  replays the intervening images to the present; background homographies still carry world destinations.
+  Long walks and recovery programs request a fresh body observation every 24 decisions. The VLM sees the
+  track annotated on its picture, but explicit returned coordinates take precedence over a "confirmed" word.
+* `Motion.relative_velocity` measures `feet_now - H(feet_previous)`, using two consecutive reliable body
+  observations. It works with fixed, following and independently moving cameras. Missing/poor transforms
+  supply no lesson; a still background is valid. The servo's lessons wait for identity confirmation, and
+  lessons after a corrected frame are recomputed from the replayed endpoints and the actions actually taken.
+* The body tracker preserves the size and feet offset of its observed box. Repeated confirmations no longer
+  enlarge it by 1.6x. Explicit HSV-bin lookup replaces OpenCV's ambiguous interpretation of the 3D histogram
+  as an image with channels, which returned zero for some strongly recognised body colours on this runtime.
+  Colour can correct a drifted flow prior; a competing template wins only near a recent body measurement.
+  A temporarily hidden character or menu is unknown. Only an explicit first-person observation establishes
+  fixed screen-relative feet.
+* Ground appearance and traversability learn from timestamped, physically observed patches under confirmed
+  feet. A predicted halt, an unknown landing, or a destination the body has not reached cannot create negative
+  appearance examples. In nav12, 58 predictive halts plus 9 jump refusals had reinforced that very belief;
+  clearing pending foot labels could not retract those immediate target/path negatives. A contradicted body
+  observation discards uncertain learning but cannot claim recovery from sinking. Timed escape also works
+  when no remembered firm-ground point is available.
+* A calibrated servo stays ready when its fast gain collapses, provided its learned reference still predicts
+  usable motion. The old readiness check disabled the controller precisely when `M_use` was meant to fall
+  back to that reference. Cold startup still requires actual movement and enough samples.
+
+Regression gates cover identical controller learning under three camera regimes, moving avatars and
+same-colour distractors, occlusion, delayed corrections during active goals, cut rejection, immutable history,
+temporal learning boundaries, and preventing a classifier's own veto from becoming its training label.
+This improves the common visual/control foundation; combat, aiming, interaction sequencing and a first SM64
+star remain separate empirical milestones. No game coordinates, named terrain colours, routes, savestates,
+or owner-scoreboard values were added to the controller or its learning targets.
+
+Live validation uses fresh, continuous lives, not restored game states. `nav13_causal` was stopped after
+50 seconds when the model returned "confirmed" together with different body coordinates: trusting the word
+had overwritten its coordinates with the track itself. `nav14_causal` ran six minutes at 12 decisions/s:
+21 arrivals, 69 lost destinations, 36 confirmed positive ground labels and 4 negative labels, zero stars,
+and no castle entry. The sealed arrival probe measured median net displacement 137 units; 48% were below
+60 units. This run exposed a stricter colour/template arbitration regression, so its results are diagnostic,
+not evidence of improved navigation. The body still drifts, and visible target choices remain a bottleneck.
+
+The tracker ablation (`runs/agent/nav14_causal/tracker_ablation.*`, evaluation only) compared the old and final
+trackers on the same first 400 recorded frames with identical periodic visual body seeds. Against the same
+visual proxy, known-body coverage rose from 79.2% to 98.5%, median feet error fell from 18.7 to 7.2 pixels,
+and the share within 20 pixels rose from 52.8% to 83.5%. This is a small paired tracking diagnostic, not a star
+or cross-game gameplay result. The proxy is confined to the evaluation script; body colours in the agent are
+learned from its own mind's boxes. The colour-fix live run is `nav15_causal`.
+
+`nav15_causal` (six minutes, 12 decisions/s, corrected colour lookup) confirmed 143 body observations and
+contradicted 26, recorded only 7 no-body decisions, and committed 2,680 motion lessons. It still earned no
+star and did not enter the castle: 13 arrivals, with 62% below 60 sealed units, and prolonged recovery in the
+moat. The fast gain fell below one between minutes 2.5 and 4, disabling steering despite a usable reference;
+this exposed the readiness bug above. `nav16_causal` validates that final fix in a fresh life. Reliable tracking
+is a measured improvement; reliable objective completion has not yet been established.
+
+`nav16_causal` (final code, four minutes, 12 decisions/s) kept steering ready at fast gains of 0.57, 0.60 and
+0.18, confirmed 96 body observations versus 21 contradictions, and committed 2,171 motion lessons. It had
+9 arrivals (median sealed net displacement 98 units), no death, no castle entry and no star. Sealed height
+stayed 260..1007 and the pictures show dry ground, yet the medium estimator repeatedly declared sinking and
+committed 94 negative patches with zero positives. **The next blocker is confidence/calibration of the medium
+estimate**, not another body-tracking threshold: a single early reference gain is being treated as evidence
+of bad terrain despite camera, animation and contact changes. A verified body identity does not by itself
+verify that interpretation of its movement. Recovery then takes over the lasting objective. Do not use these
+traversability weights as evidence that the ground is truly bad, or call this a first-star success.
+
+Validation: 62 focused perception/navigation/controller regressions pass; all 120 tests outside
+`test_life_mock.py` pass, as do targeted Ruff and whitespace checks. The unchanged stochastic mock exploration
+test passed in the initial full run, failed in a repeated full run and in isolation on its castle-entry
+assertion, and passed on a clean export of HEAD. Its assertion was not weakened. That unresolved integration
+variability and the zero-star live result remain visible alongside the measured tracking improvement.
+
 ## 4. Running v5
 
 ```bash
