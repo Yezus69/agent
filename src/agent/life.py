@@ -179,7 +179,7 @@ class Life:
             if self.cfg.lag:
                 raise ValueError('navigation by sight needs synchronous control (lag=0)')
             self.visible = Navigator(self.space, self.N, visible_mind, self.out / 'visible', log=log, seed=seed,
-                                     **self.cfg.visible)
+                                     eyes=eyes, device=device, **self.cfg.visible)
         D = int(eyes.dim)
         self.D = D
         self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas")

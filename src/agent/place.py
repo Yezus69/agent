@@ -49,6 +49,29 @@ class PlaceEmbedder:
         t = self.torch.from_numpy(np.ascontiguousarray(x)).to(self.device)
         return self.embed_tensor(t).float().cpu().numpy()
 
+    def patches(self, frames: np.ndarray, input_hw: tuple[int, int] = (182, 322)) -> np.ndarray:
+        """frames: (N,H,W,3) uint8 -> (N, gh, gw, hidden) float32 unit patch features at a finer input than the
+        place embedding (13x23 patches at 182x322: ~14 px of a 320-wide picture each, ~10 ms on a 4090). The
+        navigator's traversability memory reads these; nothing else does."""
+        torch = self.torch
+        x = np.asarray(frames)
+        if x.ndim == 3:
+            x = x[None]
+        patch = int(getattr(self.model.config, "patch_size", 14))
+        gh, gw = input_hw[0] // patch, input_hw[1] // patch
+        with torch.no_grad():
+            t = torch.from_numpy(np.ascontiguousarray(x)).to(self.device).permute(0, 3, 1, 2).float() / 255.0
+            t = torch.nn.functional.interpolate(t, size=input_hw, mode="bilinear", align_corners=False)
+            t = (t - self.mean) / self.std
+            out = self.model(pixel_values=t).last_hidden_state
+            p = out[:, self.n_special:self.n_special + gh * gw]
+            p = torch.nn.functional.normalize(p, dim=-1)
+        return p.reshape(x.shape[0], gh, gw, -1).float().cpu().numpy()
+
+    @property
+    def patch_dim(self) -> int:
+        return int(self.model.config.hidden_size)
+
     def embed_tensor(self, frames_u8):
         """frames_u8: (N,H,W,3) uint8 tensor on any device -> (N,dim) float32 on this device."""
         torch = self.torch

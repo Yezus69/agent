@@ -58,7 +58,7 @@ class GroundMotion:
     PER_CELL = 25
     MIN_TRACKED = 12
     MIN_RATIO = 0.35
-    STILL_PX = 0.5
+    STILL_PX = 1.0         # the moat's scrolling texture reads ~0.5 px with a still camera (sealed)
 
     def __init__(self, width: int = 320) -> None:
         self.width = int(width)
@@ -166,30 +166,97 @@ class GroundMotion:
 class BodyTrack:
     """Where the controlled body is on the screen, between the slow mind's looks.
 
-    The mind names the body (a box and the point between its feet) each time it picks a destination; in between,
-    the box is carried by the flow inside it, so a fixed camera sees it walk across the picture and a following
-    camera sees it stay. Trust decays until the next look; a camera cut ends it."""
+    The mind names the body (a box and the point between its feet) each time it picks a destination. Between looks
+    the box is carried by the flow inside it (a prior: a fixed camera sees the body cross the picture, a following
+    one sees it stay) and then MEASURED by the body's own appearance: a grey template cut when the mind named it,
+    matched near the carried box every decision. The flow alone drifted onto anything that moved inside the box
+    (live: the moat's scrolling texture carried the box off the swimmer within a second, and the servo learned
+    from the water); the template does not follow the water because the water does not look like the body.
+    Trust is by measurement: a body not found for `lost_after` decisions is unknown until the next look.
 
-    def __init__(self, width: int = 320, hold: int = 400) -> None:
+    A first-person view has no visible body: `look(None, None)` places the feet at a fixed point near the bottom
+    of the picture and the servo learns how the stick moves the world past that point instead."""
+
+    SEARCH = 24            # px around the carried box in which the template is looked for
+    SEARCH_LOST = 48       # ... when it was not found last time
+    PEAK = 0.50            # normalised cross-correlation needed to accept a match
+    REFRESH = 0.80         # a match this good renews the template (the body animates)
+    FIRST_PERSON_FEET = (0.5, 0.9)
+
+    def __init__(self, width: int = 320, hold: int = 400, lost_after: int = 24) -> None:
         self.width = int(width)
         self.hold = int(hold)
+        self.lost_after = int(lost_after)
         self.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
         self.box: np.ndarray | None = None       # normalised xyxy
         self.feet: np.ndarray | None = None      # normalised (x, y)
         self.age = 0                             # decisions since the mind's last look
         self.prev: np.ndarray | None = None
+        self.template: np.ndarray | None = None  # grey crop of the body at the working width
+        self.since_measured = 0                  # decisions since the template was last found
+        self.measured = 0
+        self.fixed = False                       # no visible body: the feet are a fixed screen point
 
-    def look(self, box, feet) -> None:
-        """The mind saw the body here (normalised coordinates of the frame it looked at)."""
+    def look(self, box, feet, seen: np.ndarray | None = None, now: np.ndarray | None = None) -> None:
+        """The mind saw the body at `box` (normalised) in the picture `seen` (RGB at the working width); `now` is
+        the current picture, in which the body's template is looked for (a fixed camera moved it since).
+        `box` None = no visible body (a first-person view)."""
+        self.age = 0
+        if box is None:
+            self.fixed = True
+            self.feet = np.array(self.FIRST_PERSON_FEET, dtype=np.float64)
+            fx, fy = self.feet
+            self.box = np.array([fx - 0.05, fy - 0.08, fx + 0.05, fy])
+            self.template = None
+            self.since_measured = 0
+            return
+        self.fixed = False
         self.box = np.asarray(box, dtype=np.float64).copy()
         self.feet = np.asarray(feet, dtype=np.float64).copy()
-        self.age = 0
+        self.template = None
+        self.since_measured = 3                   # not yet measured in the current picture
+        if seen is not None:
+            self._cut_template(seen)
+        if self.template is not None and now is not None:
+            self._match(now, self.SEARCH_LOST)
+
+    def _cut_template(self, rgb: np.ndarray) -> None:
+        h, w = rgb.shape[:2]
+        x0, y0, x1, y1 = np.clip((self.box * [w, h, w, h]).astype(int), 0, [w, h, w, h])
+        if x1 - x0 < 6 or y1 - y0 < 8:
+            return
+        t = rgb[y0:y1, x0:x1]
+        if t.std() < 8:
+            return
+        self.template = np.ascontiguousarray(t)
+
+    def _match(self, rgb: np.ndarray, s: int) -> float:
+        """Find the template within `s` px of the box; snap the box to it. Returns the peak (0 when not looked)."""
+        h, w = rgb.shape[:2]
+        th, tw_ = self.template.shape[:2]
+        x0, y0 = self.box[:2] * [w, h]
+        xs, ys = int(max(0, x0 - s)), int(max(0, y0 - s))
+        xe, ye = int(min(w, x0 + tw_ + s)), int(min(h, y0 + th + s))
+        if xe - xs <= tw_ + 2 or ye - ys <= th + 2:
+            return 0.0
+        res = cv2.matchTemplate(rgb[ys:ye, xs:xe], self.template, cv2.TM_CCOEFF_NORMED)
+        _, peak, _, loc = cv2.minMaxLoc(res)
+        if peak >= self.PEAK:
+            d = np.array([(xs + loc[0]) / w, (ys + loc[1]) / h]) - self.box[:2]
+            self.box = self.box + np.r_[d, d]
+            self.feet = self.feet + d
+            self.since_measured = 0
+            self.measured += 1
+        return float(peak)
 
     def lose(self) -> None:
         self.box = self.feet = None
         self.prev = None
+        self.template = None
+        self.fixed = False
 
-    def step(self, gray: np.ndarray, motion: Motion) -> None:
+    def step(self, rgb: np.ndarray, gray: np.ndarray, motion: Motion) -> None:
+        """`rgb` and `gray`: the current picture at the working width."""
         prev, self.prev = self.prev, gray
         if self.box is None:
             return
@@ -197,35 +264,57 @@ class BodyTrack:
         if motion.cut:
             self.lose()
             return
-        if prev is None or motion.still:
+        if self.fixed:
             return
+        self.since_measured += 1
         h, w = gray.shape
-        x0, y0, x1, y1 = np.clip((self.box * [w, h, w, h]).astype(int), 0, [w, h, w, h])
-        if x1 - x0 < 4 or y1 - y0 < 4:
-            return
-        # the flow inside the box, weighted by texture (the body's own pixels, not the flat ground between them)
-        flow = self.flow.calc(prev, gray, None)
-        g = gray[y0:y1, x0:x1]
-        gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
-        gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
-        tw = np.minimum(np.hypot(gx, gy) / 60.0, 1.0)
-        if tw.sum() < 4:
-            return
-        f = flow[y0:y1, x0:x1]
-        d = np.array([(f[..., 0] * tw).sum(), (f[..., 1] * tw).sum()]) / tw.sum() / [w, h]
-        self.box = self.box + np.r_[d, d]
-        self.feet = self.feet + d
+        # 1. prior: the flow inside the box (texture-weighted)
+        if prev is not None and not motion.still:
+            x0, y0, x1, y1 = np.clip((self.box * [w, h, w, h]).astype(int), 0, [w, h, w, h])
+            if x1 - x0 >= 4 and y1 - y0 >= 4:
+                flow = self.flow.calc(prev, gray, None)
+                g = gray[y0:y1, x0:x1]
+                gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+                gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+                tw = np.minimum(np.hypot(gx, gy) / 60.0, 1.0)
+                if tw.sum() >= 4:
+                    f = flow[y0:y1, x0:x1]
+                    d = np.array([(f[..., 0] * tw).sum(), (f[..., 1] * tw).sum()]) / tw.sum() / [w, h]
+                    self.box = self.box + np.r_[d, d]
+                    self.feet = self.feet + d
+        # 2. measurement: the body's own appearance near the carried box
+        if self.template is not None:
+            peak = self._match(rgb, self.SEARCH if self.since_measured <= 3 else self.SEARCH_LOST)
+            if peak >= self.REFRESH:
+                self._cut_template(rgb)
 
     @property
     def known(self) -> bool:
-        return self.box is not None and self.age <= self.hold
+        if self.box is None or self.age > self.hold:
+            return False
+        if self.fixed or self.template is None:
+            return True
+        return self.since_measured <= self.lost_after
+
+    @property
+    def fresh(self) -> bool:
+        """Measured within the last two decisions (or a fixed first-person body): evidence the servo may learn from."""
+        return self.box is not None and (self.fixed or self.since_measured <= 2)
 
     def summary(self) -> dict:
-        return dict(box=None if self.box is None else np.round(self.box, 3).tolist(), age=self.age)
+        return dict(box=None if self.box is None else np.round(self.box, 3).tolist(), age=self.age,
+                    measured=self.measured, since_measured=self.since_measured, fixed=self.fixed)
 
 
 class ServoModel:
-    """v = M u: the body's velocity relative to the ground (px at the working width, at the feet) per unit stick."""
+    """v = M u: the body's velocity relative to the ground (px at the working width, at the feet) per unit stick.
+
+    Two maps. The FAST map adapts to whatever the body is doing now (forget 0.995: a few hundred decisions) so the
+    stick can be chosen in any medium. The REFERENCE map is the fast map copied only while the body behaves as it
+    usually does; the MEDIUM ratio, achieved speed over the speed the reference map predicts, says whether the body
+    is in its usual medium (about 1), a slow one (water: ~0.3), or against something (~0). Live, one adapting map
+    re-fitted itself to swimming within two hundred decisions and the collapse became invisible; the reference
+    map is the body's memory of what walking felt like."""
 
     DIRS = np.array([(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)], dtype=np.float64)
     DIRS /= np.linalg.norm(DIRS, axis=1, keepdims=True)
@@ -238,13 +327,17 @@ class ServoModel:
         self.n = 0
         self.residual = 0.0                   # EMA of |v - M u| on moving samples
         self.gain = 0.0                       # EMA of predicted speed on moving samples
+        self.M_ref: np.ndarray | None = None  # the map of the usual medium
+        self.ref_n = 0
 
-    def update(self, u: np.ndarray, v: np.ndarray) -> None:
-        """One moving decision: stick vector `u` (unit-ish) produced body velocity `v` (px)."""
+    def update(self, u: np.ndarray, v: np.ndarray) -> float | None:
+        """One moving decision: stick vector `u` (unit-ish) produced body velocity `v` (px). Returns the medium
+        ratio of this sample against the reference map (None before there is one)."""
         u = np.asarray(u, dtype=np.float64)
         v = np.asarray(v, dtype=np.float64)
         if np.linalg.norm(u) < 0.3 or not np.isfinite(v).all():
-            return
+            return None
+        ratio = self.medium(u, v)
         Pu = self.P @ u
         k = Pu / (self.forget + u @ Pu)
         err = v - u @ self.M
@@ -254,13 +347,41 @@ class ServoModel:
         pred = u @ self.M
         self.residual = 0.95 * self.residual + 0.05 * float(np.linalg.norm(v - pred))
         self.gain = 0.95 * self.gain + 0.05 * float(np.linalg.norm(pred))
+        if self.M_ref is None:
+            if self.ready:
+                self.M_ref = self.M.copy()
+                self.ref_n = 1
+        elif ratio is not None and 0.6 <= ratio <= 1.6 and self.residual < 0.8 * max(self.gain, 1e-6):
+            # the body moves as the reference says it should: the reference may follow the fast map slowly
+            self.M_ref += 0.02 * (self.M - self.M_ref)
+            self.ref_n += 1
+        return ratio
+
+    def medium(self, u, v) -> float | None:
+        """Achieved speed over the speed the reference map predicts for this stick (None without a reference)."""
+        if self.M_ref is None:
+            return None
+        pred = np.linalg.norm(np.asarray(u, dtype=np.float64) @ self.M_ref)
+        if pred < 2.0:                            # a direction that barely moves the picture cannot be read
+            return None
+        return float(np.linalg.norm(v) / pred)
 
     @property
     def ready(self) -> bool:
         return self.n >= self.min_samples and self.gain > 1.0
 
+    @property
+    def M_use(self) -> np.ndarray:
+        """The map to steer by: the fast map while it is strong, else the reference (in a slow medium the fast map
+        fits noise, but the stick's DIRECTIONS do not change with the medium under a camera-relative control)."""
+        if self.M_ref is None:
+            return self.M
+        ref_gain = float(np.linalg.norm(self.DIRS @ self.M_ref, axis=1).mean())
+        fast_gain = float(np.linalg.norm(self.DIRS @ self.M, axis=1).mean())
+        return self.M if fast_gain >= 0.5 * ref_gain and self.residual < 1.5 * max(fast_gain, 1e-6) else self.M_ref
+
     def predict(self, u) -> np.ndarray:
-        return np.asarray(u, dtype=np.float64) @ self.M
+        return np.asarray(u, dtype=np.float64) @ self.M_use
 
     def choose(self, error_px: np.ndarray, current: int | None = None, margin: float = 0.08) -> int:
         """Direction index (0-7, ServoModel.DIRS order) whose predicted motion best aligns with `error_px`;
@@ -269,7 +390,7 @@ class ServoModel:
         en = np.linalg.norm(e)
         if en < 1e-6:
             return 0 if current is None else current
-        pred = self.DIRS @ self.M                                   # (8, 2)
+        pred = self.DIRS @ self.M_use                               # (8, 2)
         pn = np.linalg.norm(pred, axis=1) + 1e-6
         score = (pred @ e) / (pn * en) + 0.02 * pn / pn.max()       # alignment, speed as a tie-break
         best = int(np.argmax(score))
@@ -279,15 +400,19 @@ class ServoModel:
 
     def summary(self) -> dict:
         return dict(samples=self.n, M=np.round(self.M, 2).tolist(), residual=round(self.residual, 2),
-                    gain=round(self.gain, 2), ready=self.ready)
+                    gain=round(self.gain, 2), ready=self.ready,
+                    M_ref=None if self.M_ref is None else np.round(self.M_ref, 2).tolist(), ref_n=self.ref_n)
 
     def state(self) -> dict:
-        return dict(M=self.M.tolist(), P=self.P.tolist(), n=self.n, residual=self.residual, gain=self.gain)
+        return dict(M=self.M.tolist(), P=self.P.tolist(), n=self.n, residual=self.residual, gain=self.gain,
+                    M_ref=None if self.M_ref is None else self.M_ref.tolist(), ref_n=self.ref_n)
 
     def load(self, s: dict) -> None:
         self.M = np.asarray(s["M"], dtype=np.float64)
         self.P = np.asarray(s["P"], dtype=np.float64)
         self.n, self.residual, self.gain = int(s["n"]), float(s["residual"]), float(s["gain"])
+        self.M_ref = None if s.get("M_ref") is None else np.asarray(s["M_ref"], dtype=np.float64)
+        self.ref_n = int(s.get("ref_n", 0))
 
 
 class GroundAppearance:
@@ -328,7 +453,7 @@ class GroundAppearance:
 
     @property
     def ready(self) -> bool:
-        return self.samples >= 150
+        return self.samples >= 60
 
     def walkable(self, rgb: np.ndarray) -> np.ndarray:
         """Per-pixel score in [0, 1]: how much this looks like ground that was walked on."""
@@ -355,4 +480,97 @@ class GroundAppearance:
         return float(np.mean(vals[keep] > 0.3))
 
 
-__all__ = ["Motion", "GroundMotion", "BodyTrack", "ServoModel", "GroundAppearance"]
+class Traversability:
+    """What ground the body can walk on, learned from its own motion: a two-class memory over patch features.
+
+    Every decision the patch under the feet is labelled by the body's medium ratio (achieved speed over what the
+    reference servo map predicts): walking as usual is a POSITIVE, moving at a fraction of it (water, mud, a ledge
+    the body slid down) a NEGATIVE. When a destination ends with the body sunk into a slow medium, the patch the
+    mind chose and the last part of the screen path to it are negatives too: the consequence is attributed to
+    the appearance that led there, so the next look vetoes it wherever it appears (from the hill the moat looked
+    like a blue platform; after one sinking every blue-platform ring is known). Nothing here is told what water
+    is. Two reservoirs of unit patch vectors; a patch is scored by its nearest positives against its nearest
+    negatives, and is UNKNOWN when it resembles neither (never walked: the mind may still choose it)."""
+
+    CAP = 512
+    K = 7
+    KNOWN = 0.80           # a patch is known only if an example this alike exists (sealed on this game's frames:
+                           # same-class nearest neighbours sit at 0.82-0.93, cross-class ones at 0.67-0.78)
+    BAD = 0.3              # vote share of walkable among the close neighbours below which known ground is vetoed
+
+    def __init__(self, dim: int, device=None, seed: int = 0) -> None:
+        import torch
+        self.torch = torch
+        self.device = device if device is not None else torch.device("cpu")
+        self.dim = int(dim)
+        self.pos = torch.zeros((self.CAP, self.dim), device=self.device)
+        self.neg = torch.zeros((self.CAP, self.dim), device=self.device)
+        self.n_pos = self.n_neg = 0         # slots filled
+        self.seen_pos = self.seen_neg = 0   # samples ever offered (reservoir)
+        self.rng = np.random.default_rng(seed)
+
+    def _offer(self, bank, n, seen, x) -> tuple[int, int]:
+        x = self.torch.as_tensor(np.asarray(x, dtype=np.float32), device=self.device)
+        x = x / (x.norm() + 1e-6)
+        seen += 1
+        if n < self.CAP:
+            bank[n] = x
+            n += 1
+        else:
+            j = int(self.rng.integers(0, seen))
+            if j < self.CAP:
+                bank[j] = x
+        return n, seen
+
+    def add_positive(self, x) -> None:
+        self.n_pos, self.seen_pos = self._offer(self.pos, self.n_pos, self.seen_pos, x)
+
+    def add_negative(self, x) -> None:
+        self.n_neg, self.seen_neg = self._offer(self.neg, self.n_neg, self.seen_neg, x)
+
+    @property
+    def ready(self) -> bool:
+        return self.n_pos >= 32
+
+    def score(self, patches):
+        """patches: (..., dim) array/tensor of unit patch features -> (score in [0,1], known) as numpy arrays of
+        shape (...). Among the K nearest examples of both classes, the share that is walkable, weighted by how
+        alike they are; KNOWN when the nearest example is at least KNOWN alike. A patch that resembles nothing
+        walked or sunk in is unknown, and unknown ground is never vetoed."""
+        torch = self.torch
+        X = torch.as_tensor(patches, device=self.device, dtype=torch.float32)
+        shape = X.shape[:-1]
+        X = X.reshape(-1, self.dim)
+        X = X / (X.norm(dim=1, keepdim=True) + 1e-6)
+        with torch.no_grad():
+            bank = torch.cat([self.pos[:self.n_pos], self.neg[:self.n_neg]], 0)
+            label = torch.cat([torch.ones(self.n_pos, device=self.device), torch.zeros(self.n_neg, device=self.device)])
+            if bank.shape[0] == 0:
+                return np.ones(shape, dtype=np.float32), np.zeros(shape, dtype=bool)
+            sims = X @ bank.T
+            k = min(self.K, bank.shape[0])
+            top, idx = sims.topk(k, dim=1)
+            w = torch.clamp(top - (self.KNOWN - 0.1), min=0.0)          # examples far below KNOWN do not vote
+            votes = (w * label[idx]).sum(1) / (w.sum(1) + 1e-6)
+            known = top[:, 0] >= self.KNOWN
+            score = torch.where(w.sum(1) > 0, votes, torch.ones_like(votes))
+        return score.reshape(shape).cpu().numpy(), known.reshape(shape).cpu().numpy()
+
+    def summary(self) -> dict:
+        return dict(pos=self.n_pos, neg=self.n_neg, seen_pos=self.seen_pos, seen_neg=self.seen_neg)
+
+    def state(self) -> dict:
+        return dict(pos=self.pos[:self.n_pos].cpu().numpy(), neg=self.neg[:self.n_neg].cpu().numpy(),
+                    seen=np.array([self.seen_pos, self.seen_neg]))
+
+    def load(self, st: dict) -> None:
+        pos, neg = np.asarray(st["pos"]), np.asarray(st["neg"])
+        self.n_pos, self.n_neg = int(len(pos)), int(len(neg))
+        if self.n_pos:
+            self.pos[:self.n_pos] = self.torch.as_tensor(pos, device=self.device)
+        if self.n_neg:
+            self.neg[:self.n_neg] = self.torch.as_tensor(neg, device=self.device)
+        self.seen_pos, self.seen_neg = (int(v) for v in st.get("seen", [self.n_pos, self.n_neg]))
+
+
+__all__ = ["Motion", "GroundMotion", "BodyTrack", "ServoModel", "GroundAppearance", "Traversability"]
