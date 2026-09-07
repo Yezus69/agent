@@ -2,8 +2,8 @@
 
 DINOv2-small (frozen, on disk) embeds a frame as grid-pooled patch features:
 layout, not just semantics, so two frames embed alike when the same things
-are in the same parts of the view. The atlas localises on it, the pilot
-reads it and its goals in it, the forward model predicts its change.
+are in the same parts of the view. The pilot reads it, the replay keys its
+places by it, the body remembers hazards and controller effects against it.
 The eyes are the fixed sensory periphery: nothing downstream re-runs vision.
 """
 

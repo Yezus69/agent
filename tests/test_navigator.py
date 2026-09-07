@@ -409,3 +409,40 @@ def test_prolonged_sinking_can_escape_without_a_remembered_return_point(nav):
         assert int(actions[0, nav.axis]) == direction
     assert it.sunk and it.escape_left == nav.SUNK_ESCAPE_STEPS - 10
     assert nav.stats["escapes"] == 1
+
+
+def test_pilot_walks_are_accounted_to_the_arm_that_started_them(nav):
+    it = nav.inst[0]
+    nav.step, it.last_request = 10, 10
+    nav.servo.n, nav.servo.gain, nav.servo.M = 40, 10.0, np.eye(2) * 10
+
+    class StillPilot:
+        ready = True
+
+        def decide(self, i, feat, thumbs, goal, feet, kind):
+            return np.zeros((4, 2), np.int64), 3.0
+
+        def reset(self, i):
+            pass
+
+    nav.pilot = StillPilot()
+    it.goal = _Goal((0.9, 0.7), result(), 5, None, arm="pilot")
+    it.feature = np.ones(4, np.float32)
+    frames = np.array([it.small])
+    for _ in range(nav.BLOCKED_AFTER + 8):
+        nav.act(frames, feats=np.ones((1, 4), np.float32), thumbs=np.zeros((1, 45, 80, 6), np.uint8))
+        if it.goal is None or it.goal.handed_off:
+            break
+    assert it.goal is not None and it.goal.handed_off and it.goal.arm == "servo"
+    assert it.goal.pilot_idle == it.goal.pilot_steps > 0 and len(it.goal.pilot_actions) == it.goal.pilot_steps
+    nav._close(0, "arrived")
+    assert nav.arms["pilot"] == dict(goals=1, arrived=0, handed_off=1) and nav.arms["servo"]["goals"] == 0
+    rec = json.loads(nav.log_path.read_text().splitlines()[-1])
+    assert rec["arm"] == "pilot" and rec["handed_off"] and rec["pilot_idle"] == rec["pilot_steps"]
+    it.goal = _Goal((0.9, 0.7), result(), 5, None, arm="servo")
+    nav._close(0, "arrived")
+    assert nav.arms["servo"] == dict(goals=1, arrived=1)
+    nav.arms["pilot"].update(goals=40, arrived=0)
+    nav.arms["servo"].update(goals=40, arrived=30)
+    picks = [nav._pick_arm() for _ in range(300)]
+    assert 0.05 < picks.count("pilot") / 300 < 0.3           # a losing pilot keeps only its exploration floor

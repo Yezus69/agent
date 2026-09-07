@@ -83,6 +83,7 @@ class _Goal:
         self.handed_off = False        # the pilot stalled and the servo took over
         self.pilot_steps = 0           # decisions the pilot drove, and how many of them held the stick neutral
         self.pilot_idle = 0
+        self.pilot_actions: list = []  # what the pilot pressed (the first 60 decisions), for the owner's diagnosis
 
 
 class _Inst:
@@ -193,7 +194,7 @@ class Navigator:
     PLACE_COS = 0.94           # eye features this alike are one place (hazards, where an objective was seen from)
     COMMIT = 2                 # decisions executed from a pilot chunk before re-querying
     PLAN_EVERY_LOOKS = 40      # the notebook is reviewed at least this often
-    PILOT_SHARE = (0.15, 0.85) # bounds of the pilot's share of walks once it is ready
+    PILOT_FLOOR = 0.1          # the pilot's minimum share of walks once it is ready
 
     def __init__(self, space, n: int, mind, out: Path, *, log=print, seed: int = 0, width: int = 320,
                  workers: int = 2, eyes=None, device=None, pilot=None) -> None:
@@ -682,11 +683,12 @@ class Navigator:
                 self.experience.finish(g.experience_token, it.small, outcome, self.step - g.born)
             it.last_attempt = (g.experience_token, self.step, self.step - g.born)
         self.stats[outcome] = self.stats.get(outcome, 0) + 1
-        arm = self.arms["pilot" if g.arm == "pilot" or g.handed_off else "servo"]
-        arm["goals"] += 1
-        arm["arrived"] += int(outcome in ("arrived", "transition"))
-        rec = dict(step=self.step, inst=i, outcome=outcome, kind=g.kind, arm=g.arm, handed_off=g.handed_off,
-                   pilot_steps=g.pilot_steps, pilot_idle=g.pilot_idle,
+        # a destination is accounted to the arm that started it; one the pilot handed to the servo is a pilot failure
+        started = "pilot" if g.arm == "pilot" or g.handed_off else "servo"
+        self.arms[started]["goals"] += 1
+        self.arms[started]["arrived"] += int(outcome in ("arrived", "transition") and not g.handed_off)
+        rec = dict(step=self.step, inst=i, outcome=outcome, kind=g.kind, arm=started, handed_off=g.handed_off,
+                   pilot_steps=g.pilot_steps, pilot_idle=g.pilot_idle, pilot_actions=g.pilot_actions,
                    decisions=self.step - g.born, id=g.look["id"], objective=g.look["objective"], goal=g.look["goal"],
                    origin=np.round(g.origin, 3).tolist(), final=np.round(g.point, 3).tolist(),
                    min_dist_px=round(float(g.min_dist), 1), measured=g.measured, blocked_events=g.blocked_events,
@@ -1066,15 +1068,18 @@ class Navigator:
         return dict(id=0, cell=(-1, -1), goal=goal, objective=objective, evidence="", avatar=None, avatar_point=None)
 
     def _pick_arm(self) -> str:
-        """Who walks the next destination: the pilot's share follows its arrival rate against the servo's."""
+        """Who walks the next destination: Thompson sampling over each arm's arrivals, with a floor of exploration
+        for the pilot so it keeps getting the walks it learns from."""
         if self.pilot is None or not self.pilot.ready:
             return "servo"
         s, p = self.arms["servo"], self.arms["pilot"]
-        rate_s = (s["arrived"] + 1.0) / (s["goals"] + 2.0)
-        rate_p = (p["arrived"] + 1.0) / (p["goals"] + 2.0)
-        share = float(np.clip(rate_p / max(1e-6, rate_p + rate_s), *self.PILOT_SHARE))
-        self.stats["pilot_share"] = round(share, 3)
-        return "pilot" if self.rng.random() < share else "servo"
+        draw_s = self.rng.beta(s["arrived"] + 1.0, s["goals"] - s["arrived"] + 1.0)
+        draw_p = self.rng.beta(p["arrived"] + 1.0, p["goals"] - p["arrived"] + 1.0)
+        pilot = draw_p > draw_s or self.rng.random() < self.PILOT_FLOOR
+        n = self.stats.get("arm_draws", 0)
+        self.stats["arm_draws"] = n + 1
+        self.stats["pilot_share"] = round((self.stats.get("pilot_share", 0.0) * n + float(pilot)) / (n + 1), 3)
+        return "pilot" if pilot else "servo"
 
     def _new_goal(self, it: _Inst, point, look: dict, template, kind: str = "walk") -> _Goal:
         g = _Goal(point, look, self.step, template, kind=kind, arm=self._pick_arm() if kind == "walk" else "servo")
@@ -1445,6 +1450,8 @@ class Navigator:
                     g.chunk_i += 1
                     g.pilot_steps += 1
                     g.pilot_idle += int(a[self.axis] == 0)
+                    if len(g.pilot_actions) < 60:
+                        g.pilot_actions.append([int(v) for v in a])
                     it.arm = ARM_PILOT
                     pred = self.servo.predict(self._u(a))
                     if (g.kind == "walk" and not it.sunk and it.tmap is not None and dist > 2 * self.ARRIVE_PX

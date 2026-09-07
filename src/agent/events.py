@@ -11,10 +11,11 @@ Three universal signals, none of them game-specific:
   like HUD) AND edges in the time-averaged picture (a flat sky or lawn is
   constant too, but it has no structure; digits, icons and bars do); when
   such a pixel region changes, a counter, a bar or a message changed. What it means (a star collected, a coin, health lost)
-  is for the cortex to read once from the before/after crops; from then
+  is for the mind to judge once from the before/after crops; from then
   on the same region changing the same way is the same event.
-- a FREEZE: the picture stops changing for a while although the pad is
-  busy: a dialog box, a cutscene, a menu. Flagged once at onset.
+- a FREEZE: the picture stops changing for a while: a dialog box, a
+  cutscene, a menu, or a body pushed against a wall. Flagged once at onset;
+  the body's reflexes decide what to do about it.
 
 The detector works on a small grey copy of every frame (45x80), per
 instance, and is cheap enough to run every decision.

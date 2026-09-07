@@ -47,7 +47,11 @@ is scene-specific, because scene knowledge would have to be rewritten for every 
 5. HUD changes and completed scene changes go to the mind's `judge` (asynchronously, cached per HUD region);
    a verdict marks valence on the rows that led to it and pins a valued window (kind *enter* for a crossing).
 
-The learner thread starts after `learner_warmup_steps` and trains the pilot at ~12 updates/s from the replay.
+The learner thread starts after `learner_warmup_steps` and trains the pilot at 5 updates/s from the replay. It
+shares the interpreter with the loop: measured on this box, each update per second costs the loop about 3% of
+its decision rate (10 Hz alone, 7 Hz at 8 updates/s). With the native protocol the game is frozen between
+decisions, so this is wall-clock only; for a real-time game the learner belongs in its own process over a
+shared-memory replay, which is the next engineering step.
 
 ## 3. Why the goal is a screen point
 
@@ -59,11 +63,13 @@ motion is the ground the player reached. Nothing in the pilot's goal depends on 
 
 ## 4. How the pilot earns control
 
-`Hindsight.ready` becomes true after `ready_updates` once stick accuracy on true goals beats accuracy on
-shuffled goals by `ready_margin` (goal use, not momentum). `Navigator._pick_arm` then gives the pilot a share of
-walks equal to its Laplace-smoothed arrival rate against the servo's, bounded to [0.15, 0.85]. A pilot walk that
-stalls for `BLOCKED_AFTER` decisions is handed to the servo and its controller experiments, and counts against
-the pilot. The film, `goals.jsonl` and `scripts/probe_nav.py` report both arms separately.
+`Hindsight.ready` becomes true after `ready_updates` once stick accuracy on rows where the stick moved beats
+accuracy on shuffled goals by `ready_margin` (goal use, not momentum). `Navigator._pick_arm` then chooses the arm
+for each new walk by Thompson sampling over both arms' arrivals, with a 10% floor for the pilot so it keeps
+getting the walks it learns from. A pilot walk that stalls for `BLOCKED_AFTER` decisions is handed to the servo
+and its controller experiments and counts as a pilot failure. Every row of `goals.jsonl` records the arm that
+started the walk, how many decisions the pilot drove, how many held the stick neutral and what it pressed;
+`scripts/probe_nav.py` joins that with the sealed track per arm.
 
 ## 5. The mind's context
 
