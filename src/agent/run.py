@@ -46,6 +46,11 @@ def cmd_live(args: argparse.Namespace) -> int:
 
     out = Life.prepare_output(args.out)
     device = training_device()
+    if device.type == 'cuda':
+        import torch
+        # Keep the acting GPU current across many small visual operators.
+        # On multi-GPU Windows, per-operator device guards doubled latency.
+        torch.cuda.set_device(device)
     _log(f"live: device {device}")
     if args.mock:
         from agent.mock_env import MockFleet
@@ -77,6 +82,7 @@ def cmd_live(args: argparse.Namespace) -> int:
             raise RuntimeError('visible goals need the local vision-language model')
         visible_mind = VisibleMind(llm, out / 'visible' / 'mind', log=_log)
         cfg.lag = 0
+        cfg.visible.setdefault('embodiment', True)
     if args.discovery_steps is not None:
         cfg.arbiter["discovery_steps"] = int(args.discovery_steps)
     try:

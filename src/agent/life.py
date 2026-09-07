@@ -178,7 +178,7 @@ class Life:
             if self.cfg.lag:
                 raise ValueError('visible intervention learning requires synchronous control (lag=0)')
             self.visible = VisibleControl(self.space, self.N, visible_mind, self.out / 'visible',
-                                          seed=seed, **self.cfg.visible)
+                                          seed=seed, device=device, **self.cfg.visible)
         D = int(eyes.dim)
         self.D = D
         self.atlas = Atlas(D, device, threshold=self.cfg.atlas_threshold, path=self.out / "atlas")
@@ -337,6 +337,22 @@ class Life:
         """A walk from one place to another just ended for some instances: store how it was walked (the presses
         executed from the frame last seen at the start place up to this frame), with its start and end views."""
         rp = self.replay
+        if self.visible is not None:
+            for i, field in enumerate(self.visible.fields):
+                while field.completed:
+                    start, end = field.completed.popleft()
+                    if end != self.step or not 2 <= end - start <= min(self.routes.max_len, rp.blocks):
+                        continue
+                    # Frame t owns the actual input executed from t to t+1.
+                    # The certified endpoint is current; its input is not part of this episode.
+                    steps = np.arange(start, end)
+                    rows = (steps % rp.blocks) * rp.N + i
+                    if not np.all(rp.step[rows] == steps) or np.any(rp.flags[rows] & (FLAG_CUT | FLAG_BLACK)):
+                        continue
+                    u, node = int(rp.node[rows[0]]), int(nodes[i])
+                    if u >= 0 and node >= 0 and node != u and not self.atlas.same_place(u, node):
+                        self.routes.add(u, node, rp.feat[rows[0]], feats[i], rp.action[rows], end)
+            return
         for i in range(self.N):
             if flags[i] & (FLAG_CUT | FLAG_BLACK):
                 self.loc_broken[i] = True

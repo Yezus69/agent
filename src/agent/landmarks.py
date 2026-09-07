@@ -226,8 +226,51 @@ class _Patch:
         return True
 
     def _recover(self, gray):
-        if not self._template(gray):
+        if not self._dense(gray) and not self._template(gray):
             self.fail()
+
+    def _dense(self, gray):
+        """Recover a surface using distributed transport, including foreshortening.
+
+        Tiny ground patches often contain too few corners for sparse tracking.
+        Dense forward/backward correspondence supplies spatial support, while
+        the original appearance anchor still prevents gradual identity drift.
+        """
+        if not hasattr(self, '_transport'):
+            self._transport = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        forward = self._transport.calc(self.prev, gray, None)
+        backward = self._transport.calc(gray, self.prev, None)
+        corners = cv2.transform(self.corners[None], self.transform[:2])[0]
+        low, high = corners.min(axis=0), corners.max(axis=0)
+        xx, yy = np.meshgrid(np.linspace(low[0], high[0], 9), np.linspace(low[1], high[1], 9))
+        p = np.c_[xx.ravel(), yy.ravel()].astype(np.float32)
+        q = p + cv2.remap(forward, p[:, 0:1], p[:, 1:2], cv2.INTER_LINEAR)[:, 0]
+        back = q + cv2.remap(backward, q[:, 0:1], q[:, 1:2], cv2.INTER_LINEAR)[:, 0]
+        valid = ((p >= 2) & (p < [self.w-2, self.h-2]) &
+                 (q >= 2) & (q < [self.w-2, self.h-2])).all(axis=1)
+        valid &= np.linalg.norm(back-p, axis=1) < 1.
+        if valid.sum() < 20:
+            return False
+        affine, inliers = cv2.estimateAffine2D(p[valid], q[valid], method=cv2.RANSAC,
+                                               ransacReprojThreshold=1., maxIters=100)
+        if affine is None or inliers.mean() < .7 or np.linalg.det(affine[:, :2]) <= 0:
+            return False
+        singular = np.linalg.svd(affine[:, :2], compute_uv=False)
+        if singular.min() < .6 or singular.max() > 1.7:
+            return False
+        candidate = np.vstack([affine, [0, 0, 1]]) @ self.transform
+        anchor = candidate[:2] @ np.r_[self.anchor, 1]
+        if (anchor < 0).any() or (anchor >= [self.w, self.h]).any():
+            return False
+        patch = self._sample(gray, candidate)
+        original = self._correlation(self.reference, patch)
+        recent = self._correlation(self.previous_patch, patch)
+        if original < .42 or recent < .55 or patch.std() < 4:
+            return False
+        self.transform, self.previous_patch, self.prev = candidate, patch, gray
+        self.points = self._features(gray)
+        self.confidence = float(min(original, recent, valid.mean()))
+        return True
 
     def update(self, gray):
         self.age += 1
@@ -259,7 +302,7 @@ class _Patch:
             self._recover(gray)
             return
         p, q = p[valid], q[valid]
-        affine, inliers = cv2.estimateAffinePartial2D(p, q, method=cv2.RANSAC,
+        affine, inliers = cv2.estimateAffine2D(p, q, method=cv2.RANSAC,
                                                      ransacReprojThreshold=1.8, maxIters=120,
                                                      confidence=0.98, refineIters=5)
         if affine is None or inliers is None:
@@ -274,9 +317,9 @@ class _Patch:
         if spread < 8:
             delta = np.median(q[inliers] - p[inliers], axis=0)
             affine = np.array([[1, 0, delta[0]], [0, 1, delta[1]]], dtype=np.float64)
-        scale = np.hypot(affine[0, 0], affine[1, 0])
+        scales = np.linalg.svd(affine[:, :2], compute_uv=False)
         angle = abs(np.arctan2(affine[1, 0], affine[0, 0]))
-        if not 0.70 <= scale <= 1.45 or angle > 0.45:
+        if scales.min() < .70 or scales.max() > 1.45 or np.linalg.det(affine[:, :2]) <= 0 or angle > 0.45:
             self._recover(gray)
             return
         candidate = np.vstack([affine, [0, 0, 1]]) @ self.transform
