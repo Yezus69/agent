@@ -36,7 +36,8 @@ class Motion:
     shift: float = 0.0            # median displacement of the tracked corners, px at the working width
     failed: bool = False          # no fit this decision (a wall of one colour, a swing too fast, a cut): carry as is
     cut: bool = False             # the owner of this motion knows the picture was cut (a scene change, a load)
-    still: bool = False           # the picture did not move
+    still: bool = False           # the picture did not move: by the fit, or by the pixels when there is no fit
+                                  # (a featureless lawn under a standing body fits nothing and changes nothing)
 
     @property
     def ok(self) -> bool:
@@ -187,7 +188,8 @@ class GroundMotion:
                         S = np.diag([1.0 / self.w, 1.0 / self.h, 1.0])
                         motion.H = S @ Hpx @ np.linalg.inv(S)
         motion.failed = motion.H is None
-        motion.still = motion.H is not None and motion.shift < self.STILL_PX
+        motion.still = (motion.shift < self.STILL_PX if motion.H is not None
+                        else float(cv2.absdiff(g, self.prev).mean()) < self.STILL_PX)
         self.prev = g
         self.prev_corners = self._corners(g, mask)
         self.last = motion

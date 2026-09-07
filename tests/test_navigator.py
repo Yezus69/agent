@@ -446,3 +446,101 @@ def test_pilot_walks_are_accounted_to_the_arm_that_started_them(nav):
     nav.arms["servo"].update(goals=40, arrived=30)
     picks = [nav._pick_arm() for _ in range(300)]
     assert 0.05 < picks.count("pilot") / 300 < 0.3           # a losing pilot keeps only its exploration floor
+
+
+def test_arrival_tolerates_the_carried_uncertainty_of_an_untextured_destination(nav):
+    it = nav.inst[0]
+    nav.step, it.last_request = 10, 10
+    nav.servo.n, nav.servo.gain, nav.servo.M = 40, 10.0, np.eye(2) * 10
+    it.feature = np.ones(4, np.float32)
+    frames, feats, thumbs = np.array([it.small]), np.ones((1, 4), np.float32), np.zeros((1, 45, 80, 6), np.uint8)
+    # 15 px from a destination on plain ground: no template ever re-measured it, its carried error is 19 px
+    it.goal = _Goal((0.5 + 15 / 320, 0.7), result(point=(0.5 + 15 / 320, 0.7)), 5, None)
+    it.goal.sigma = 0.06
+    assert not nav._uncertain(it, it.goal)
+    nav.act(frames, feats=feats, thumbs=thumbs)
+    assert it.goal is None and nav.stats["arrived"] == 1 and nav.stats["blocked"] == 0 and nav.stats["trials"] == 0
+    # a point lost to within 64 px while the body stands 20 px from it is not a destination any more
+    it.goal = _Goal((0.5 + 20 / 320, 0.7), result(), 5, None)
+    it.goal.sigma = 0.2
+    nav.act(frames, feats=feats, thumbs=thumbs)
+    assert it.goal is None and nav.stats["interrupted"] == 1
+
+
+def test_a_still_picture_without_a_fit_carries_a_point_unchanged():
+    p, sigma = np.array([0.6, 0.4]), 0.01
+    for _ in range(60):
+        p, sigma = Navigator._transport(p, sigma, Motion(None, failed=True, still=True), (320, 180))
+    assert sigma == 0.01
+    _, sigma = Navigator._transport(p, sigma, Motion(None, failed=True, shift=8.0), (320, 180))
+    assert sigma > 0.02
+    from agent.ground import GroundMotion
+    gm = GroundMotion(320)
+    lawn = np.full((180, 320, 3), 80, np.uint8)
+    gm.step(lawn)
+    motion = gm.step(lawn)
+    assert motion.failed and motion.still                       # nothing to fit, nothing moved
+
+
+def test_the_critic_names_destinations_while_the_mind_looks_and_the_mind_can_take_over(nav):
+    it = nav.inst[0]
+    nav.step, it.last_request = 10, 10
+    nav.servo.n, nav.servo.gain, nav.servo.M = 40, 10.0, np.eye(2) * 10
+    it.feature = np.ones(4, np.float32)
+
+    class RightIsBest:
+        ready = True
+
+        def score(self, feat, thumb, points, feet):
+            return np.ones(len(points)), np.asarray(points)[:, 0]
+
+    nav.critic, nav.CRITIC_EXPLORE = RightIsBest(), 0.0
+    frame = np.random.default_rng(1).integers(0, 255, (180, 320, 3), np.uint8)   # textured: rings everywhere
+    it.small = frame
+    feats, thumbs = np.ones((1, 4), np.float32), np.zeros((1, 45, 80, 6), np.uint8)
+    nav.act(np.array([frame]), feats=feats, thumbs=thumbs)
+    assert it.goal is not None and it.goal.chooser == "critic" and it.goal.point[0] > 0.7
+    assert it.goal.experience_token is not None and it.goal.look["chooser"] == "critic"
+    critic_goal = it.goal
+    nav.credit(np.array([1.0]))                 # this frame was made under no walk: nobody is credited
+    assert critic_goal.novel == 0
+    nav.act(np.array([frame]), feats=feats, thumbs=thumbs)
+    nav.credit(np.array([1.0]))
+    nav.credit(np.array([0.5]))
+    assert critic_goal.novel == 1 and critic_goal.novelty == 1.5
+    # the mind's pick arrives and the mind wins the draw: it takes the walk over at once; a walk cut short is
+    # not held against its chooser
+    nav._pick_chooser = lambda: "mind"
+    remember(nav, 12)
+    pending(nav, result(point=(0.2, 0.3)), 12)
+    nav.act(np.array([it.small]), feats=feats, thumbs=thumbs)
+    nav.credit(np.array([1.0]))
+    assert critic_goal.novel == 2 and it.goal is not None and it.goal.chooser == "mind" and it.next_arm == "mind"
+    assert nav.choosers == {"mind": dict(goals=0, novel=0), "critic": dict(goals=0, novel=0)}
+    rec = json.loads(nav.log_path.read_text().splitlines()[-1])
+    assert rec["chooser"] == "critic" and rec["outcome"] == "superseded"
+    # a walk that ends is tallied once the frame it ended on has paid its novelty
+    nav.act(np.array([it.small]), feats=feats, thumbs=thumbs)
+    nav._close(0, "arrived")
+    nav.credit(np.array([1.0]))
+    assert nav.choosers == {"mind": dict(goals=1, novel=1), "critic": dict(goals=0, novel=0)}
+    # when the critic wins the draw the mind's pick is only its opinion: the critic walks instead
+    nav._pick_chooser = lambda: "critic"
+    remember(nav, 13)
+    pending(nav, result(point=(0.2, 0.3)), 13)
+    nav.act(np.array([it.small]), feats=feats, thumbs=thumbs)
+    assert it.goal is not None and it.goal.chooser == "critic" and nav.stats["picks_to_critic"] == 1
+    # ... unless the critic is barred (sunk, escaping, an overlay): then the mind's pick is walked
+    nav._close(0, "arrived")
+    it.sunk, it.unseen_looks = True, 0
+    remember(nav, 14)
+    pending(nav, result(point=(0.2, 0.3)), 14)
+    nav.act(np.array([it.small]), feats=feats, thumbs=thumbs)
+    assert it.goal is not None and it.goal.chooser == "mind" and it.next_arm == "mind"
+    it.sunk = False
+    # Thompson sampling over the new places each chooser's walks found, with a floor for each
+    del nav._pick_chooser
+    nav.choosers["critic"].update(goals=40, novel=30)
+    nav.choosers["mind"].update(goals=40, novel=5)
+    picks = [nav._pick_chooser() for _ in range(300)]
+    assert 0.7 < picks.count("critic") / 300 < 0.95

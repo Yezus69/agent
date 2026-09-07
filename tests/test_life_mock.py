@@ -52,7 +52,8 @@ def test_life_on_mock_enters_the_room_finds_the_star_and_learns(tmp_path):
     fleet = MockFleet(N, seed=0)
     cfg = LifeConfig(ring_steps=4000, window_len=32, reservoir_windows=100, valued_windows=20,
                      learner_warmup_steps=300, status_every_s=10.0, checkpoint_every_s=1e9,
-                     hindsight={"batch": 16, "T": 8, "updates_per_s": 40.0})
+                     hindsight={"batch": 16, "T": 8, "updates_per_s": 40.0}, critic={"updates_per_s": 10.0},
+                     events={"warmup": 60})           # the interface is known after a minute of a short life
     logs = []
     mind = MockMind(log=lambda m: logs.append(m))
     life = Life(fleet, PixelEyes(), tmp_path / "life", DEV, mind=mind, cfg=cfg, log=lambda m: logs.append(m), seed=0)
@@ -67,9 +68,15 @@ def test_life_on_mock_enters_the_room_finds_the_star_and_learns(tmp_path):
     sb = rep["scoreboard"]                                                     # privileged, test-only
     assert any(v["name"] == "castle_inside" for v in sb["levels"].values()), sb
     assert sb["stars"] >= 1, sb
-    # the crossing was judged and became valued training data; deaths were judged setbacks
+    # the crossing was judged and became valued training data; deaths were judged setbacks; the star's mark on the
+    # interface was judged once it lasted, credited as a gain (never pinned) and written where it happened
     assert rep["events"]["progress"] >= 1 and rep["replay"]["valued_windows"] >= 1, rep["events"]
     assert rep["events"]["setbacks"] >= 1
+    assert rep["events"]["hud"] >= 1 and rep["events"]["gains"] >= 1, rep["events"]
+    assert any(k.startswith("hud:") for k in mind.judgements) and not any("counter" in k for k in rep["replay"]["valued_keys"])
+    gains = life.replay.event[(life.replay.event > 0) & (life.replay.event < 1.0)]
+    assert len(gains) >= 1 and gains.max() <= 0.25 and life.replay.event.max() == 1.0   # a gain, and the crossing
+    assert rep["critic"].get("updates", 0) > 20, rep["critic"]
     assert mind.plans >= 1 and mind.notebook.brief()["goal"]
     out = tmp_path / "life"
     assert (out / "pilot.pt").exists() and (out / "visible" / "navigator.json").exists()

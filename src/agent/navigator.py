@@ -12,8 +12,6 @@ body's own motion into hindsight goals for the pilot.
 from __future__ import annotations
 
 import json
-import threading
-import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -23,6 +21,7 @@ import numpy as np
 
 from agent.experience import Experience
 from agent.ground import BodyTrack, DepthGround, GroundAppearance, GroundMotion, Motion, ServoModel, Traversability, VideoBodyTrack
+from agent.mind import Mind
 from agent.motor_memory import MotorMemory
 from agent.perception import VisualHistory
 from agent.replay import (ARM_BABBLE, ARM_IDLE, ARM_PILOT, ARM_REFLEX, ARM_SERVO, ARM_TRIAL, FLAG_BLACK, FLAG_CUT,
@@ -45,12 +44,16 @@ def _num(v, n):
 
 
 class _Goal:
-    def __init__(self, point, look: dict, step: int, template, kind: str = "walk", arm: str = "servo") -> None:
+    def __init__(self, point, look: dict, step: int, template, kind: str = "walk", arm: str = "servo",
+                 chooser: str = "mind") -> None:
         self.point = np.asarray(point, dtype=np.float64)      # normalised, in the CURRENT frame
         self.origin = self.point.copy()
         self.look = look
         self.kind = kind               # walk | return (back to firm ground) | enter (into the objective)
         self.arm = arm                 # servo | pilot: who steers this destination
+        self.chooser = chooser         # mind | critic: who named it
+        self.novelty = 0.0             # intrinsic reward gathered on the way (the replay's per-row novelty)
+        self.novel = 0                 # places founded on the way: the chooser's success
         self.born = step
         self.sigma = 0.01              # how far the carried point may be off (normalised)
         self.template = template       # small gray patch at the working width, or None
@@ -170,6 +173,10 @@ class _Inst:
         self.backtrack_age = 0
         self.unseen_looks = 0
         self.arm = ARM_IDLE             # who produced this decision's action (exported to the replay)
+        self.last_arm = ARM_IDLE        # ... and the previous decision's: what produced the current frame
+        self.credit_goal = None         # the destination the current frame was walked under (closed or not)
+        self.closed: list = []          # walks closed this decision, tallied once the frame's novelty is in
+        self.next_arm = "mind"          # the chooser drawn when the waiting look arrived
 
 
 class Navigator:
@@ -195,9 +202,13 @@ class Navigator:
     COMMIT = 2                 # decisions executed from a pilot chunk before re-querying
     PLAN_EVERY_LOOKS = 40      # the notebook is reviewed at least this often
     PILOT_FLOOR = 0.1          # the pilot's minimum share of walks once it is ready
+    CHOOSER_FLOOR = 0.1        # each chooser's minimum share of the mind's picks once the critic is ready
+    CRITIC_TEMPERATURE = 0.05  # Boltzmann over the critic's expected returns (in units of "reward 1 forever")
+    CRITIC_EXPLORE = 0.15      # the critic's share of uniformly drawn rings: its reach labels are only where it went
+    ARRIVAL_WORTH = 0.05       # arriving anywhere is worth this much return: reach counts even where nothing is new
 
     def __init__(self, space, n: int, mind, out: Path, *, log=print, seed: int = 0, width: int = 320,
-                 workers: int = 2, eyes=None, device=None, pilot=None) -> None:
+                 workers: int = 2, eyes=None, device=None, pilot=None, critic=None) -> None:
         self.space, self.N, self.mind, self.log = space, int(n), mind, log
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
@@ -209,6 +220,7 @@ class Navigator:
         self.buttons = [k for k, h in enumerate(space.heads) if k != self.axis and h.size == 2]
         self.servo = ServoModel()                              # one body, one map: shared by every instance
         self.pilot = pilot                                     # PilotActor or None
+        self.critic = critic                                   # CriticActor or None
         self.experience = Experience(self.out / "experience")
         self.mind.experience = self.experience
         self.motor = MotorMemory(space, path=self.out / "motor_memory.npz", seed=seed)
@@ -244,6 +256,7 @@ class Navigator:
                           return_failed=0, entered=0, not_entered=0, trials=0, helpers=0, no_body=0, halts=0,
                           reflexes=0, labels_pos=0, labels_neg=0, objective_walks=0)
         self.arms = {"servo": dict(goals=0, arrived=0), "pilot": dict(goals=0, arrived=0, handed_off=0)}
+        self.choosers = {"mind": dict(goals=0, novel=0), "critic": dict(goals=0, novel=0)}
         self.recent_outcomes: deque = deque(maxlen=12)
         self.plan_future = None
         self.looks_since_plan = 0
@@ -264,6 +277,8 @@ class Navigator:
             self.stats.update(s.get("stats", {}))
             for k, v in s.get("arms", {}).items():
                 self.arms.setdefault(k, {}).update(v)
+            for k, v in s.get("choosers", {}).items():
+                self.choosers.setdefault(k, {}).update(v)
             self.log(f"navigator: resumed servo ({self.servo.n} samples)")
         hz = self.out / "hazards.npz"
         if hz.exists():
@@ -324,6 +339,8 @@ class Navigator:
         p, scale = np.asarray(point, dtype=float), np.asarray(size, dtype=float)
         if motion.cut or not np.isfinite(p).all():
             return p, float("inf")
+        if motion.still and motion.H is None:
+            return p, sigma                # the picture did not change: nothing to carry, nothing to doubt
         if not motion.ok or motion.failed or not np.isfinite(motion.ratio) or motion.ratio < 0.35:
             return p, float(np.hypot(sigma, max(4.0, motion.shift) / scale[0]))
         q = motion.carry(p)
@@ -344,9 +361,13 @@ class Navigator:
     def _uncertain(self, it: _Inst, g: _Goal) -> bool:
         if not np.isfinite(g.point).all() or (g.point < 0).any() or (g.point > 1).any():
             return True
-        dist = np.linalg.norm((g.point - it.body.feet) * [it.gm.w, it.gm.h]) if it.body.known else np.inf
-        allowance = max(0.5 * self.ARRIVE_PX, min(self.NEAR_PX, 0.5 * dist))
-        return not np.isfinite(g.sigma) or g.sigma * it.gm.w > allowance
+        if not it.body.known:
+            return not np.isfinite(g.sigma) or g.sigma * it.gm.w > self.NEAR_PX
+        dist = np.linalg.norm((g.point - it.body.feet) * [it.gm.w, it.gm.h])
+        # half the remaining distance, never less than the arrival tolerance allows: a point carried with that
+        # error still steers the right way and is arrived at, and the hazard and traversability guards hold at
+        # every step (live: a cap shrinking with the distance closed 21 of 25 walks within reach of their point)
+        return not np.isfinite(g.sigma) or g.sigma * it.gm.w > max(self.NEAR_PX, 0.5 * dist)
 
     def _measure(self, gray: np.ndarray, g: _Goal) -> None:
         """Look for the destination's own template near where it was carried to."""
@@ -554,6 +575,11 @@ class Navigator:
             it.sunk, it.sunk_step = True, self.step
             self.stats["sunk_events"] = self.stats.get("sunk_events", 0) + 1
             self.log(f"nav {i}: SUNK (the mind sees the body in a slow medium, {it.slow_looks} looks; medium {it.medium:.2f})")
+            if self.on_judged is not None:
+                # the body's own locomotion collapsed: a setback measured by the body, whatever the mind makes of
+                # the pictures (live, a moat with coins in it read as a reward)
+                self.on_judged(i, "body:sunk", dict(name="the body sank into a slow medium", kind="setback", valence=-0.5,
+                                                     respawn=False), False)
         elif it.sunk and it.ground_looks >= 2 and it.medium >= 0.6:
             it.sunk, it.slow_for, it.returned = False, 0, False
             self.log(f"nav {i}: recovered (the mind sees the body on solid ground) after {self.step - it.sunk_step} decisions")
@@ -687,7 +713,10 @@ class Navigator:
         started = "pilot" if g.arm == "pilot" or g.handed_off else "servo"
         self.arms[started]["goals"] += 1
         self.arms[started]["arrived"] += int(outcome in ("arrived", "transition") and not g.handed_off)
+        if g.kind == "walk" and outcome != "superseded":       # a walk cut short by the mind's pick proves nothing
+            it.closed.append(g)                                 # tallied in credit(), with this frame's novelty in
         rec = dict(step=self.step, inst=i, outcome=outcome, kind=g.kind, arm=started, handed_off=g.handed_off,
+                   chooser=g.chooser, novelty=round(g.novelty, 2), novel=g.novel,
                    pilot_steps=g.pilot_steps, pilot_idle=g.pilot_idle, pilot_actions=g.pilot_actions,
                    decisions=self.step - g.born, id=g.look["id"], objective=g.look["objective"], goal=g.look["goal"],
                    origin=np.round(g.origin, 3).tolist(), final=np.round(g.point, 3).tolist(),
@@ -708,9 +737,9 @@ class Navigator:
                 self._add_hazard(g.feat, cell, 2 if outcome == "sunk" else 1)
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
-        self.log(f"nav {i}: {outcome} after {self.step - g.born} decisions [{g.kind}/{g.arm}]: '{g.look['goal']}' "
-                 f"(min {g.min_dist:.0f}px, measured {g.measured}x, blocked {g.blocked_events}, medium {it.medium:.2f})"
-                 + (f" - {note}" if note else ""))
+        self.log(f"nav {i}: {outcome} after {self.step - g.born} decisions [{g.kind}/{g.chooser}/{g.arm}]: '{g.look['goal']}' "
+                 f"(min {g.min_dist:.0f}px, measured {g.measured}x, blocked {g.blocked_events}, medium {it.medium:.2f}, "
+                 f"novelty {g.novelty:.1f}/{g.novel})" + (f" - {note}" if note else ""))
         it.goal = None
         it.dir = None
         if self.pilot is not None:
@@ -757,15 +786,18 @@ class Navigator:
             return
         record = next((r for r in self.experience.records if r["id"] == token), None)
         context = "" if record is None else f"walking toward '{record.get('objective', '')}' ({record.get('goal', '')})"
+        back = None if record is None else record.get("returned_to")
+        if back is not None:
+            context += f"; the new view matches a view this learner saw before (confidence {back['confidence']})"
         key = f"cut:{self.step}:{i}"
         fut = self.pool.submit(judge, key, [b.copy() for b in before], it.small.copy(), context)
-        it.judging = (fut, key, token, before[-1].copy(), it.small.copy())
+        it.judging = (fut, key, token, before[-1].copy(), it.small.copy(), back)
 
     def _poll_judgement(self, i: int) -> None:
         it = self.inst[i]
         if it.judging is None or not it.judging[0].done():
             return
-        fut, key, token, before, after = it.judging
+        fut, key, token, before, after, back = it.judging
         it.judging = None
         try:
             res = fut.result()
@@ -774,6 +806,10 @@ class Navigator:
             self.log(f"nav {i}: judgement failed: {exc!r}")
         if res is None:
             return
+        if res["kind"] == "progress" and (res.get("respawn") or (back is not None and back.get("confidence", 0) >= 0.5)):
+            # a place seen before is not a new place, whatever the model made of the pictures (live: a death's
+            # respawn at the start was judged "transition to the courtyard")
+            res = dict(res, kind="neutral", valence=0.0, name=res["name"] + " (a view seen before)")
         self.experience.annotate_judgement(token, res)
         self.stats[f"judged_{res['kind']}"] = self.stats.get(f"judged_{res['kind']}", 0) + 1
         if self.on_judged is not None:
@@ -1081,10 +1117,103 @@ class Navigator:
         self.stats["pilot_share"] = round((self.stats.get("pilot_share", 0.0) * n + float(pilot)) / (n + 1), 3)
         return "pilot" if pilot else "servo"
 
-    def _new_goal(self, it: _Inst, point, look: dict, template, kind: str = "walk") -> _Goal:
-        g = _Goal(point, look, self.step, template, kind=kind, arm=self._pick_arm() if kind == "walk" else "servo")
+    def _pick_chooser(self) -> str:
+        """Who names the destination when a look arrives: Thompson sampling over the share of each chooser's walks
+        that founded a new place, with a floor for each so both stay measured."""
+        if self.critic is None or not self.critic.ready:
+            return "mind"
+        draws = {k: self.rng.beta(v["novel"] + 1.0, v["goals"] - v["novel"] + 1.0) for k, v in self.choosers.items()}
+        pick = max(draws, key=draws.get)
+        u = self.rng.random()
+        if u < self.CHOOSER_FLOOR:
+            pick = "critic"
+        elif u < 2 * self.CHOOSER_FLOOR:
+            pick = "mind"
+        n = self.stats.get("chooser_draws", 0)
+        self.stats["chooser_draws"] = n + 1
+        self.stats["critic_share"] = round((self.stats.get("critic_share", 0.0) * n + float(pick == "critic")) / (n + 1), 3)
+        return pick
+
+    def _new_goal(self, it: _Inst, point, look: dict, template, kind: str = "walk", chooser: str = "mind") -> _Goal:
+        g = _Goal(point, look, self.step, template, kind=kind, arm=self._pick_arm() if kind == "walk" else "servo",
+                  chooser=chooser)
         g.feat = None if it.feature is None else it.feature.copy()
         return g
+
+    def credit(self, novelty: np.ndarray) -> None:
+        """The replay's intrinsic reward of the rows just written, credited to the walk each frame was made under
+        (not to one that took over during this decision), unless a camera reflex made the frame; then the walks
+        closed this decision are tallied for their chooser: a success founded a place never seen before."""
+        for i, it in enumerate(self.inst):
+            g = it.credit_goal
+            if g is not None and it.last_arm != ARM_REFLEX:
+                g.novelty += float(novelty[i])
+                g.novel += int(novelty[i] >= 0.999)
+            for g in it.closed:
+                self.choosers[g.chooser]["goals"] += 1
+                self.choosers[g.chooser]["novel"] += int(g.novel >= 1)
+            it.closed = []
+
+    def _candidate_filters(self, it: _Inst, hud):
+        """What the ring generator must keep off for this instance: the interface and screen-fixed cells, hazard
+        cells known from this place, and the learned walkable-ground and traversability tests."""
+        fixed = it.gm.fixed_mask
+        if fixed.any():
+            hm = cv2.resize(fixed.astype(np.uint8), (fixed.shape[1] * 4, fixed.shape[0] * 4),
+                            interpolation=cv2.INTER_NEAREST) > 0
+            if hud is not None:
+                hm |= cv2.resize(hud.astype(np.uint8), (hm.shape[1], hm.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+        else:
+            hm = hud
+        connected = bad = None
+        if it.body.known and it.small is not None:
+            small, feet, box = it.small, it.body.feet.copy(), it.body.box.copy()
+            tmap = it.tmap
+            if self.ground.ready:
+                def connected(point, _s=small, _f=feet, _b=box):
+                    return self.ground.connected(_s, _f, point, _b)
+            if tmap is not None and not self._known_bad(it, feet + [0.0, 0.03]) and not it.sunk:
+                score, known = tmap
+                gh, gw = score.shape
+
+                def bad(point, _sc=score, _kn=known, _gh=gh, _gw=gw):
+                    x, y = point
+                    if 0.0 <= x < 1.0 and 0.0 <= y < 1.0:
+                        r, c = min(_gh - 1, int(y * _gh)), min(_gw - 1, int(x * _gw))
+                        return bool(_kn[r, c] and _sc[r, c] < Traversability.BAD)
+                    return False
+        return hm, self._hazard_cells(it.feature), connected, bad
+
+    def _critic_free(self, it: _Inst) -> bool:
+        """Nothing bars the critic from naming this instance's next walk: no reflex, escape, scan or overlay under
+        way, the body known and on usual ground, the servo calibrated, the critic ready."""
+        return (self.critic is not None and self.critic.ready and it.body.known and self.servo.ready and not it.sunk
+                and it.scan_left == 0 and it.escape_left == 0 and it.overlay_left == 0 and it.reflex_left == 0
+                and it.overlay == "none" and it.small is not None and it.feature is not None)
+
+    def _choose(self, i: int, frame: np.ndarray, thumb: np.ndarray, hud) -> bool:
+        """The critic names this instance's next destination among the candidate rings of the current frame, now."""
+        it = self.inst[i]
+        hm, veto, connected, bad = self._candidate_filters(it, hud)
+        body = it.body.box.copy() if not it.body.fixed else None
+        scale = np.array([it.gm.w, it.gm.h])
+        choices = [c for c in Mind.candidates(frame, body, hm, veto, connected, bad)
+                   if not any(np.linalg.norm((np.asarray(c["point"]) - p) * scale) < 0.16 * it.gm.w for p in it.backtracks)]
+        if not choices:
+            return False
+        points = np.array([c["point"] for c in choices], dtype=np.float64)
+        reach, value = self.critic.score(it.feature, thumb, points, it.body.feet)
+        score = reach * (value + self.ARRIVAL_WORTH)
+        if self.rng.random() < self.CRITIC_EXPLORE:
+            j = int(self.rng.integers(0, len(choices)))          # the critic only knows where it has been
+        else:
+            p = np.exp((score - score.max()) / self.CRITIC_TEMPERATURE)
+            j = int(self.rng.choice(len(choices), p=p / p.sum()))
+        c = choices[j]
+        look = self._synthetic_look(f"the critic's pick: return {score[j]:.2f} (reach {reach[j]:.2f}, value {value[j]:.2f})", it.purpose)
+        look.update(id=c["id"], cell=tuple(c["cell"]), chooser="critic")
+        it.goal = self._new_goal(it, c["point"], look, self._template(it.gm.prev, c["point"]), chooser="critic")
+        return True
 
     def act(self, frames: np.ndarray, feats=None, thumbs=None, hud=None) -> np.ndarray:
         """One action per instance from the current frames (the mind consulted asynchronously)."""
@@ -1101,7 +1230,8 @@ class Navigator:
         for i in range(N):
             it = self.inst[i]
             it.action_owner = None
-            it.arm = ARM_IDLE
+            it.last_arm, it.arm = it.arm, ARM_IDLE
+            it.credit_goal = it.goal
             self._poll_judgement(i)
             # A fresh visual plan may replace a stalled walk; it need not wait for the old timeout.
             if it.pending is not None and it.pending[0].done():
@@ -1129,7 +1259,7 @@ class Navigator:
                     it.fail_streak = 0
                     if (self.camera_head is not None and not it.sunk and not exploring_vantage
                             and (it.goal is None or it.goal.kind == "walk")):
-                        if it.goal is not None:
+                        if it.goal is not None and it.goal.chooser == "mind":
                             self._close(i, "interrupted", note="turning the view to find the continuing exploration target")
                         it.next = None
                         it.scan_left, it.scan_step = 6, self.step
@@ -1145,7 +1275,7 @@ class Navigator:
                     rejected_current = res.get("target_rejected") and res.get("objective", "")[:120] == it.purpose
                     testing = it.goal is not None and it.goal.kind == "enter"
                     if (rejected_current or it.unseen_looks >= 3) and not testing and not exploring_vantage and not incoming_vantage:
-                        if it.goal is not None:
+                        if it.goal is not None and it.goal.chooser == "mind":
                             self._close(i, "interrupted", note=res["target_rejected"] if rejected_current else
                                         "the intended object is no longer visually grounded")
                         it.objective, it.purpose, it.next = None, "", None
@@ -1160,6 +1290,11 @@ class Navigator:
                     for motion in (list(it.hist)[-(self.step - at):] if self.step > at else []):
                         it.backtracks = [motion.carry(p) for p in it.backtracks]
                     it.backtrack_age = self.step - at
+                    # one draw per pick, when the critic could walk instead: the mind's pick either takes the next
+                    # walk (at once, from the critic) or is only the mind's opinion this time
+                    it.next_arm = self._pick_chooser() if self._critic_free(it) else "mind"
+                    if it.next_arm == "mind" and it.goal is not None and it.goal.kind == "walk" and it.goal.chooser == "critic":
+                        self._close(i, "superseded", note="the mind's pick takes the walk over from the critic")
             if it.next is not None and it.goal is not None and it.body.known:
                 g = it.goal
                 res, at, _, _ = it.next
@@ -1190,7 +1325,10 @@ class Navigator:
                     tmpl = self._template(gray_seen, res["point"])
                     found = self._find(it.gm.prev, tmpl, near=p if -0.5 < p[0] < 1.5 and -0.5 < p[1] < 1.5 else None)
                     inside = 0.0 <= p[0] <= 1.0 and 0.0 <= p[1] <= 1.0
-                    if found is not None:
+                    if (it.next_arm == "critic" and thumbs is not None and self._critic_free(it)
+                            and self._choose(i, frames[i], thumbs[i][..., 3:], hud)):
+                        self.stats["picks_to_critic"] = self.stats.get("picks_to_critic", 0) + 1   # the critic walks instead
+                    elif found is not None:
                         it.goal = self._new_goal(it, found, res, tmpl)
                         it.goal.measured = 1
                     elif inside and sigma * it.gm.w <= self.NEAR_PX:
@@ -1221,7 +1359,8 @@ class Navigator:
             g = it.goal
             if g is not None and g.kind == "walk" and self._uncertain(it, g):
                 self._close(i, "interrupted", note="the waypoint's location needs a fresh visual measurement")
-                it.objective = None  # discard coordinates, retain the semantic purpose and exploration parent
+                if g.chooser == "mind":
+                    it.objective = None  # discard coordinates, retain the semantic purpose and exploration parent
                 it.last_request = min(it.last_request, self.step - self.REQUEST_GAP)
                 g = None
             if g is not None and it.backtracks and any(
@@ -1278,6 +1417,12 @@ class Navigator:
                 it.looks_blind = 0
                 self.stats["scans"] = self.stats.get("scans", 0) + 1
                 self.log(f"nav {i}: looking around for '{it.purpose[:40]}' (scan {it.scans})")
+            # the critic names the next destination when nothing else claims the body: the walk starts now, while
+            # the mind is still looking
+            if (g is None and it.next is None and thumbs is not None and self._critic_free(it)
+                    and self._choose(i, frames[i], thumbs[i][..., 3:], hud)):
+                g = it.goal
+                self.stats["goals"] += 1
             # 4. observe after a tracked short movement
             near = g is not None and g.kind == "walk" and it.body.known and \
                 np.linalg.norm((g.point - it.body.feet) * [it.gm.w, it.gm.h]) < self.NEAR_PX
@@ -1285,7 +1430,7 @@ class Navigator:
             tracked_walk = (g is not None and g.kind == "walk" and it.body.known
                             and it.video_result is not None and it.video_result.get("step") == self.step)
             if tracked_walk:
-                observe = g.slow >= self.BLOCKED_AFTER or self.step - g.born >= 64
+                observe = g.slow >= self.BLOCKED_AFTER or self.step - g.born >= 64 or body_due
             else:
                 observe = g is None or near or not it.body.known or body_due
             if (it.pending is None and (it.next is None or body_due) and it.scan_left == 0
@@ -1398,8 +1543,9 @@ class Navigator:
                 e = (g.point - feet) * [it.gm.w, it.gm.h]
                 dist = float(np.linalg.norm(e))
                 g.min_dist = min(g.min_dist, dist)
-                at_point = (it.body.fresh and g.sigma * it.gm.w <= 0.5 * self.ARRIVE_PX
-                            and dist + g.sigma * it.gm.w < self.ARRIVE_PX)
+                # arrival tolerates the carried uncertainty: on untextured ground no template ever renews sigma,
+                # and a body standing on the point must not push, stall and try buttons there
+                at_point = it.body.fresh and dist < self.ARRIVE_PX + min(g.sigma * it.gm.w, 0.5 * self.NEAR_PX)
                 if g.kind == "walk" and at_point and g.motor is None:
                     self._close(i, "arrived")
                     o = it.objective          # an objective right here is walked into until the scene changes
@@ -1588,7 +1734,7 @@ class Navigator:
                 if it.body.known:
                     fx, fy = (it.body.feet * [w, h]).astype(int)
                     cv2.line(im, (fx, fy), (gx, gy), colour, 1)
-            cv2.putText(im, f"[{g.kind}/{g.arm}] " + g.look["goal"][:52], (4, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+            cv2.putText(im, f"[{g.kind}/{g.chooser}/{g.arm}] " + g.look["goal"][:48], (4, h - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
         p = self.arms["pilot"]
         st = (f"step {self.step} servo {'ready' if self.servo.ready else 'learning'} n={self.servo.n} medium {it.medium:.2f}"
               f"{' SUNK' if it.sunk else ''} arrived {self.stats['arrived']} pilot {p['arrived']}/{p['goals']} "
@@ -1598,7 +1744,7 @@ class Navigator:
 
     # -- bookkeeping ------------------------------------------------------------------------------------------
     def summary(self) -> dict:
-        return dict(**self.stats, arms=self.arms, servo=self.servo.summary(), normal_pace=round(self.normal_pace, 2),
+        return dict(**self.stats, arms=self.arms, choosers=self.choosers, servo=self.servo.summary(), normal_pace=round(self.normal_pace, 2),
                     motor=self.motor.summary(), experience=self.experience.summary(),
                     hazards_known=len(self.hazards), ground_samples=self.ground.samples,
                     traversability=None if self.trav is None else self.trav.summary(),
@@ -1614,7 +1760,7 @@ class Navigator:
         (self.out / "navigator.json").write_text(
             json.dumps(dict(servo=self.servo.state(), normal_pace=self.normal_pace,
                             ground=dict(hist=self.ground.hist.tolist(), samples=self.ground.samples), stats=self.stats,
-                            arms=self.arms), indent=1), encoding="utf-8")
+                            arms=self.arms, choosers=self.choosers), indent=1), encoding="utf-8")
         if self.hazards:
             np.savez(self.out / "hazards.npz", feat=np.stack([e["feat"] for e in self.hazards]),
                      cell=np.array([e["cell"] for e in self.hazards], dtype=np.int64),

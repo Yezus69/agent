@@ -174,9 +174,9 @@ class MockFleet:
             return img                          # loading: the screen is black
         img[:] = (40, 120, 40) if s.level == GROUNDS else (90, 90, 100)
         scale = w / (2 * VIEW)
-        # a faint ground texture (pebbles on a fixed world lattice): real ground has texture, and a flat
-        # colour is the one world where self-motion cannot be seen at all
-        pitch = 150.0
+        # a ground texture (pebbles on a fixed world lattice): real ground has texture, a flat colour is the one
+        # world where self-motion cannot be seen at all, and the event detector must see the world move
+        pitch = 90.0
         gx0 = int(np.floor((s.x - VIEW) / pitch)) * pitch
         gz0 = int(np.floor((s.z - VIEW) / pitch)) * pitch
         for lx in np.arange(gx0, s.x + VIEW + pitch, pitch):
@@ -184,8 +184,8 @@ class MockFleet:
                 jx = 37.0 * np.sin(0.013 * lx + 0.007 * lz)            # a fixed pseudo-random offset per cell
                 jz = 37.0 * np.cos(0.011 * lx - 0.009 * lz)
                 px_, py_ = int((lx + jx - s.x) * scale + w / 2), int((lz + jz - s.z) * scale + h / 2)
-                if 0 <= px_ < w - 1 and 0 <= py_ < h - 1:
-                    img[py_:py_ + 2, px_:px_ + 2] = (70, 150, 70) if s.level == GROUNDS else (120, 120, 130)
+                if 0 <= px_ < w - 2 and 0 <= py_ < h - 2:
+                    img[py_:py_ + 3, px_:px_ + 3] = (90, 170, 90) if s.level == GROUNDS else (140, 140, 150)
 
         def to_px(x: float, z: float) -> tuple[int, int]:
             return int((x - s.x) * scale + w / 2), int((z - s.z) * scale + h / 2)
@@ -209,8 +209,9 @@ class MockFleet:
             # a few landmarks so frames differ across the field (a game world is not featureless)
             for lx, lz in ((-1200, -1200), (-400, 900), (300, -700), (-1500, 300), (1200, 1200), (1100, -1300)):
                 rect(lx - 40, lx + 40, lz - 40, lz + 40, (200, 200, 200))
-        elif not s.star_taken:
-            rect(STAR[0] - STAR_R, STAR[0] + STAR_R, STAR[1] - STAR_R, STAR[1] + STAR_R, (255, 240, 60))
+        else:                                   # the star, and the pedestal that stays once it is taken
+            rect(STAR[0] - STAR_R, STAR[0] + STAR_R, STAR[1] - STAR_R, STAR[1] + STAR_R,
+                 (230, 220, 120) if s.star_taken else (255, 240, 60))
         if s.level == INSIDE:
             for lx, lz in ((-900, -900), (900, 900), (-900, 900), (900, -900)):
                 rect(lx - 50, lx + 50, lz - 50, lz + 50, (60, 40, 30))
@@ -218,8 +219,11 @@ class MockFleet:
         if s.air > 0:
             col = (255, 140, 140)
         rect(s.x - 30, s.x + 30, s.z - 30, s.z + 30, col)
-        for k in range(s.stars):
-            img[2:6, 2 + 6 * k:6 + 6 * k] = 255
+        for k in range(3):                      # an interface: three outlined slots that never move ...
+            img[1:9, 1 + 8 * k:8 + 8 * k] = 200
+            img[2:8, 2 + 8 * k:7 + 8 * k] = 30
+        for k in range(s.stars):                # ... filled in when a star is taken
+            img[2:8, 2 + 8 * k:7 + 8 * k] = 255
         return img
 
 

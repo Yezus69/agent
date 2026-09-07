@@ -164,6 +164,63 @@ class Pilot(nn.Module):
 
 
 # ------------------------------------------------------------------------------------------- learning
+class Background:
+    """Trains a learner (``batch()``, ``update(b)``, ``last``) in the background: a producer thread assembles
+    batches (gathers from the replay and host-to-device copies are most of an update's time) and a loop thread
+    applies them at ``updates_per_s``. Errors land in the learner's own ``last``."""
+
+    def __init__(self, learner, updates_per_s: float, name: str) -> None:
+        self.learner = learner
+        self.period = 1.0 / max(0.1, float(updates_per_s))
+        self.name = name
+        self._stop = False
+        self.q: queue.Queue = queue.Queue(maxsize=2)
+
+    def _produce(self) -> None:
+        while not self._stop:
+            try:
+                b = self.learner.batch()
+            except Exception as e:  # noqa: BLE001
+                self.learner.last = {"error": repr(e)}
+                b = None
+            if b is None:
+                time.sleep(0.5)
+                continue
+            while not self._stop:
+                try:
+                    self.q.put(b, timeout=0.5)
+                    break
+                except queue.Full:
+                    continue
+
+    def _loop(self) -> None:
+        while not self._stop:
+            t0 = time.time()
+            try:
+                b = self.q.get(timeout=0.5)
+            except queue.Empty:
+                continue
+            try:
+                st = self.learner.update(b)
+            except Exception as e:  # noqa: BLE001
+                self.learner.last = {"error": repr(e)}
+                st = None
+            dt = time.time() - t0
+            if st is not None and dt < self.period:
+                time.sleep(self.period - dt)
+
+    def start(self) -> "Background":
+        self._stop = False
+        threading.Thread(target=self._produce, name=f"{self.name}-batch", daemon=True).start()
+        self._thread = threading.Thread(target=self._loop, name=self.name, daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self) -> None:
+        self._stop = True
+        self._thread.join(timeout=10.0)
+
+
 @dataclass
 class HindsightConfig:
     lr: float = 3e-4
@@ -319,55 +376,12 @@ class Hindsight:
 
     # -- background training ---------------------------------------------------------------------------------
     def start(self) -> None:
-        if self._thread is not None:
-            return
-        self._stop = False
-        q: queue.Queue = queue.Queue(maxsize=2)
-
-        def produce():
-            # batch assembly (gathers from the replay, host-to-device copies) is most of an update's time
-            while not self._stop:
-                try:
-                    b = self.batch()
-                except Exception as e:  # noqa: BLE001
-                    self.last = {"error": repr(e)}
-                    b = None
-                if b is None:
-                    time.sleep(0.5)
-                    continue
-                while not self._stop:
-                    try:
-                        q.put(b, timeout=0.5)
-                        break
-                    except queue.Full:
-                        continue
-
-        def loop():
-            period = 1.0 / max(0.1, self.cfg.updates_per_s)
-            while not self._stop:
-                t0 = time.time()
-                try:
-                    b = q.get(timeout=0.5)
-                except queue.Empty:
-                    continue
-                try:
-                    st = self.update(b)
-                except Exception as e:  # noqa: BLE001
-                    self.last = {"error": repr(e)}
-                    st = None
-                dt = time.time() - t0
-                if st is not None and dt < period:
-                    time.sleep(period - dt)
-
-        self._producer = threading.Thread(target=produce, name="hindsight-batch", daemon=True)
-        self._producer.start()
-        self._thread = threading.Thread(target=loop, name="hindsight", daemon=True)
-        self._thread.start()
+        if self._thread is None:
+            self._thread = Background(self, self.cfg.updates_per_s, "hindsight").start()
 
     def stop(self) -> None:
-        self._stop = True
         if self._thread is not None:
-            self._thread.join(timeout=10.0)
+            self._thread.stop()
             self._thread = None
 
     def state(self) -> dict:

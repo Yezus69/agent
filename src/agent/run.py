@@ -139,10 +139,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(f"LIFE: {len(rows)} status rows")
         for r in rows[-args.rows:]:
             nv, ln = r["navigator"], r["learner"]
+            cr, ch = r.get("critic", {}), nv.get("choosers", {})
             print(f"  {r['minutes']:6.1f} min  {r['dec_per_s']:4} dec/s  goals {nv['goals']:4} arrived {nv['arrived']:4}  "
                   f"pilot {nv['arms']['pilot']['arrived']}/{nv['arms']['pilot']['goals']} share {nv.get('pilot_share', 0)}  "
-                  f"upd {ln.get('updates', 0)}  stick {ln.get('acc_stick', 0):.2f}/{ln.get('acc_stick_shuffled_goal', 0):.2f}  "
-                  f"valued {r['replay']['valued_windows']}  events {r['events']}")
+                  f"critic {ch.get('critic', {}).get('novel', 0)}/{ch.get('critic', {}).get('goals', 0)} vs mind "
+                  f"{ch.get('mind', {}).get('novel', 0)}/{ch.get('mind', {}).get('goals', 0)}  "
+                  f"upd {ln.get('updates', 0)}/{cr.get('updates', 0)}  stick {ln.get('acc_stick', 0):.2f}/{ln.get('acc_stick_shuffled_goal', 0):.2f}  "
+                  f"corr {cr.get('value_corr_ema', 0):.2f}  places {r['replay'].get('places', 0)}  valued {r['replay']['valued_windows']}  events {r['events']}")
         print(f"SCOREBOARD (sealed): {rows[-1].get('scoreboard')}")
     nb = out / "visible" / "mind" / "notebook.json"
     if nb.exists():

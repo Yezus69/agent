@@ -133,7 +133,7 @@ class EventDetector:
                         area = (box[1] - box[0]) * (box[3] - box[2])
                         if area <= self.hud_max_area * self.hw[0] * self.hw[1]:     # a counter, not the whole screen
                             d["hud"] = box
-                            d["hud_delta"] = float(diff[i][changed].mean())
+                            d["hud_delta"] = float((g[i] - self.prev[i])[changed].mean())   # signed: lit or dimmed
                             flags[i] |= FLAG_HUD
                             self.last_hud_box[i] = d["hud"]
             details.append(d)

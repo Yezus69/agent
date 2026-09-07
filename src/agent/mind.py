@@ -16,6 +16,7 @@ it knows about games of this kind, and to trust the screen over that knowledge.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 import time
@@ -108,9 +109,11 @@ Judge this change for progress in the game. kind is "progress" (something the ga
 by the learner's own action), "setback" (a life lost, put back to an earlier position, a resource lost, the
 same old place again) or "neutral" (a camera cut, a fade, a menu, nothing decided). respawn is true when the
 character was put back to an earlier position or lost a life. valence is one of -1, -0.5, 0, 0.5, 1 and needs
-concrete visual evidence; when unsure choose neutral and 0. Return:
+concrete visual evidence; when unsure choose neutral and 0.{crop_ask} Return:
 {{"tool":"judge","args":{{"name":"<a few words naming what changed>","kind":"<progress|setback|neutral>",
-"valence":<-1|-0.5|0|0.5|1>,"respawn":<true|false>,"evidence":"<one sentence pointing at the pixels>"}}}}"""
+"valence":<-1|-0.5|0|0.5|1>,"respawn":<true|false>,"evidence":"<one sentence pointing at the pixels>",
+"before":"<what the changed region read or showed before>","after":"<the same, after>"}}}}"""
+JUDGE_HASH = hashlib.sha1(JUDGE_PROMPT.encode("utf-8")).hexdigest()[:12]
 
 VALENCES = (-1.0, -0.5, 0.0, 0.5, 1.0)
 NOTEBOOK_KEYS = ("goal", "plan", "now", "lessons", "controls", "places")
@@ -222,8 +225,10 @@ class Mind:
         self.depth = None
         if self.out is not None and (self.out / "judgements.json").exists():
             try:
-                self.judgements = json.loads((self.out / "judgements.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                saved = json.loads((self.out / "judgements.json").read_text(encoding="utf-8"))
+                if saved.get("prompt") == JUDGE_HASH:          # verdicts of another prompt are not this one's
+                    self.judgements = dict(saved["judgements"])
+            except (OSError, ValueError, TypeError):
                 pass
 
     # -- shared plumbing -------------------------------------------------------------------------------------
@@ -281,14 +286,18 @@ class Mind:
             return cached
         t0 = time.monotonic()
         images = [filmstrip(before, after), np.asarray(after, dtype=np.uint8)]
-        crop_note = ""
+        crop_note = crop_ask = ""
         if crop is not None and np.asarray(crop).size:
             c = np.asarray(crop, dtype=np.uint8)
             images.append(cv2.resize(c, (c.shape[1] * 4, c.shape[0] * 4), interpolation=cv2.INTER_NEAREST))
-            crop_note = " Image 3 is a magnified crop of the interface region that changed."
-        prompt = JUDGE_PROMPT.format(crop_note=crop_note, brief=self.brief, notebook=json.dumps(self.notebook.brief()),
-                                     context=str(context)[:600])
-        args, reply, error = self._ask("judge", prompt, images, max_tokens=200)
+            crop_note = (" Image 3 is the interface region that changed, magnified: BEFORE on the left of the white bar,"
+                         " AFTER on the right.")
+            crop_ask = (" Read what the region shows before and after (a number, an icon, a bar); if it reads the same,"
+                        " the kind is neutral. A gauge or meter that fills, drains or merely appears is the character's"
+                        " condition, not something gained: neutral.")
+        prompt = JUDGE_PROMPT.format(crop_note=crop_note, crop_ask=crop_ask, brief=self.brief,
+                                     notebook=json.dumps(self.notebook.brief()), context=str(context)[:600])
+        args, reply, error = self._ask("judge", prompt, images, max_tokens=260)
         out = None
         if args is not None:
             kind = str(args.get("kind", "neutral")).strip().lower()
@@ -299,8 +308,13 @@ class Mind:
                 v = 0.0
             valence = min(VALENCES, key=lambda x: abs(x - v))
             evidence = str(args.get("evidence", "")).strip()
+            reading = ["" if args.get(k) in (None, "null", "none") else " ".join(str(args[k]).split()).lower()
+                       for k in ("before", "after")]
+            unchanged = bool(crop_ask) and kind != "neutral" and bool(reading[0]) and reading[0] == reading[1]
             if kind != "neutral" and not evidence:
                 kind, valence = "neutral", 0.0   # a verdict without evidence is a guess the replay must not act on
+            elif unchanged:
+                kind, valence = "neutral", 0.0   # the region reads the same: nothing was gained or lost
             elif kind == "neutral":
                 valence = 0.0
             elif (kind == "progress") != (valence > 0):
@@ -308,12 +322,13 @@ class Mind:
             respawn = args.get("respawn", False)
             respawn = respawn if isinstance(respawn, bool) else str(respawn).lower() in ("true", "yes", "1")
             out = dict(name=str(args.get("name", ""))[:80], kind=kind, valence=valence, respawn=bool(respawn),
-                       evidence=evidence[:300])
-            if key.startswith("hud:"):
+                       evidence=evidence[:300], reading=" -> ".join(r[:60] for r in reading))
+            if key.startswith("hud:") and not unchanged:        # a misread counter must not be neutral for good
                 self.judgements[key] = out
                 if self.out is not None:
-                    (self.out / "judgements.json").write_text(json.dumps(self.judgements, ensure_ascii=False, indent=1),
-                                                             encoding="utf-8")
+                    (self.out / "judgements.json").write_text(
+                        json.dumps({"prompt": JUDGE_HASH, "judgements": self.judgements}, ensure_ascii=False, indent=1),
+                        encoding="utf-8")
         dt = time.monotonic() - t0
         with self._lock:
             self.calls += 1

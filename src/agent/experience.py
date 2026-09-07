@@ -200,6 +200,7 @@ class Experience:
                 "point": _point(choice.get("point")),
                 "objective_point": _point(choice.get("objective_point")),
                 "evidence": str(choice.get("evidence", ""))[:160],
+                "chooser": str(choice.get("chooser", "mind")),
             })
             return self.serial
 
@@ -462,6 +463,8 @@ class Experience:
             recalled, selected = [], []
             for _, key, found in matched:
                 record, source = records[key[0]], self.views[key]
+                if record.get("chooser", "mind") != "mind" and record["outcome"] != "transition":
+                    continue                # the critic's short hops are not the mind's attempts at a thing
                 target = self._mapped(record["point"], source, current, found)
                 objective = self._mapped(record["objective_point"], source, current, found)
                 entry = dict(episode=key[0], objective=record["objective"], goal=record["goal"],
@@ -501,8 +504,8 @@ class Experience:
                                            source_depth=self.depths[r["before_region"]],
                                            destination_depth=self.depths[r["after_region"]],
                                            evidence="this executed crossing led back to a previously explored outer region"))
-            failed = {r["id"] for r in self.records
-                      if r["outcome"] in ("not_entered", "blocked") and r.get("decisions", 0) > 0}
+            failed = {r["id"] for r in self.records if r["outcome"] in ("not_entered", "blocked")
+                      and r.get("decisions", 0) > 0 and r.get("chooser", "mind") == "mind"}
             exhausted = []
             aspect = np.array([1.0, current.gray.shape[0] / current.gray.shape[1]])
             # Retrieve failures independently: recent ordinary arrivals must not hide repeated failed trials.
