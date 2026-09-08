@@ -21,7 +21,7 @@ from sm64rl.backend2 import NativeProcessBatchLease, Sm64Process
 from sm64rl.env.telemetry import parse_telem_v1
 
 from agent import actions as A
-from agent.gamespec import GameSpec, StepResult
+from agent.gamespec import GameSpec, Program, StepResult
 from agent.measure import SM64_MEASURE, invalid_measure, measure_from_telem
 
 REPO = Path(__file__).resolve().parents[2]
@@ -34,13 +34,31 @@ SM64_SPEC = GameSpec(
     name="sm64",
     actions=A.N64_ACTIONS,
     measure=SM64_MEASURE,
-    brief="Super Mario 64 on a Nintendo 64. Progress means collecting Power Stars: they are won inside the worlds "
-          "behind the castle's paintings and by solving challenges around the castle, and stars open doors deeper "
-          "into the castle and eventually to Bowser. Doors are entered by walking into them, paintings by jumping "
-          "into them. Controls: the stick moves Mario relative to the camera; A jumps (pressed again in the air or "
-          "while running it does higher and longer jumps); B punches, dives and picks things up; Z crouches; the C "
-          "buttons turn and zoom the camera; talking to characters and reading signs happens by standing close and "
-          "pressing A or B.",
+    brief="Super Mario 64 on a Nintendo 64. The controlled character is Mario, seen from behind by a camera that "
+          "follows him. Progress means collecting Power Stars, won inside the worlds behind the castle's paintings. "
+          "Controls: the stick moves Mario relative to the camera; A jumps (again in the air for a higher jump); B "
+          "punches, dives, picks things up and throws them; Z crouches; the C buttons turn the camera; a dialog, a "
+          "sign or a menu advances with A. Doors open when Mario walks into them; a painting is entered by jumping "
+          "into it; water is swum in slowly and left by climbing onto a bank.",
+    mission=(
+        "Walk across the grounds, over the bridge, and into the castle's big front door.",
+        "In the lobby, walk into the door on the left side, at ground level, nearest the entrance.",
+        "In that room, run at the painting of a battlefield on the wall and jump into it.",
+        "On the star-select screen press A to choose the first star.",
+        "On the battlefield, follow the path that winds up the mountain to its summit.",
+        "At the summit, walk up behind the giant Bob-omb king, press B to pick him up and B to throw him; three times.",
+        "Touch the Power Star that appears.",
+    ),
+    programs=(
+        Program("walk_into"),                       # a door, an opening: keep pushing until the scene changes
+        Program("jump_into", "A", 12, hold=2),      # a painting: a running jump at it, again every 1.2 s
+        Program("climb", "A", 30, hold=2),          # a slope, stairs: push, a jump now and then for a ledge
+        Program("grab_throw", "B", 10, slow=True, approach="behind", judged=True),   # from its back: walk up (a run
+                                                    # and B is a dive), pick up on contact, then throw; each throw is judged
+        Program("press_button", "A", 3, push=False),
+    ),
+    reflexes={"dialog": Program("press_button", "A", 3, push=False), "menu": Program("press_button", "A", 3, push=False),
+              "swimming": Program("swim", "A", 8)},
 )
 
 

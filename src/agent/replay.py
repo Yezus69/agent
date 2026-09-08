@@ -41,8 +41,10 @@ FLAG_BLACK = 4        # the frame is (nearly) black: loading
 FLAG_EVENT = 16       # an event was recorded at this row
 FLAG_FREEZE = 32      # the picture froze for a while (dialog, cutscene)
 
-ARM_IDLE, ARM_SERVO, ARM_PILOT, ARM_REFLEX, ARM_BABBLE, ARM_TRIAL = range(6)
-KIND_REACH, KIND_ENTER = 0, 1
+ARM_IDLE, ARM_SERVO, ARM_PILOT, ARM_REFLEX, ARM_PROGRAM = range(5)
+DEMONSTRATION_ARMS = (ARM_IDLE, ARM_SERVO, ARM_PILOT)   # decisions the pilot may imitate as ways of reaching a point
+KIND_REACH = 0            # a hindsight foothold; kinds 1.. are the adapter's programs, in order (a judged entry)
+N_KINDS = 8
 
 
 class PlaceIndex:
@@ -97,6 +99,9 @@ class GoalSample:
     matched: np.ndarray       # (B,) the negative lies at the positive's distance from the feet: telling them apart
                               #      takes the picture, not the distance
     ret: np.ndarray           # (B,) sum_{j=1..k} gamma^(j-1) (novelty + event / (1 - gamma)) along the path
+    teacher: np.ndarray       # (B,2) where the teacher pointed in the row's frame
+    teacher_ok: np.ndarray    # (B,) the teacher pointed somewhere in this frame
+    teacher_neg: np.ndarray   # (B,2) a point in the frame far from where the teacher pointed
 
 
 @dataclass
@@ -108,7 +113,7 @@ class Sample:
     act_mask: np.ndarray      # (B,T,C) 1 where the chunk row exists and is not past the goal
     goal: np.ndarray          # (B,T,2) the hindsight goal point in each row's frame (normalised)
     goal_ok: np.ndarray       # (B,T) the goal could be carried into this frame
-    kind: np.ndarray          # (B,) KIND_REACH or KIND_ENTER
+    kind: np.ndarray          # (B,) KIND_REACH, or 1 + the index of the program that made the entry
     k_rem: np.ndarray         # (B,T) decisions from t to the goal frame
     weight: np.ndarray        # (B,) valence weight for the imitation loss
     source: np.ndarray        # (B,) 0 ring, 1 reservoir, 2 valued
@@ -116,11 +121,11 @@ class Sample:
 
 class Replay:
     COLUMNS = ("feat", "thumb", "action", "feet", "H", "objective", "arm", "segment", "flags", "valence",
-               "place", "novelty", "event", "step", "inst")
+               "place", "novelty", "event", "teacher", "step", "inst")
 
     def __init__(self, n_inst: int, feat_dim: int, n_heads: int, *, ring_steps: int = 50_000, window_len: int = 48,
                  reservoir_windows: int = 3000, valued_windows: int = 1000, per_place_cap: int = 6,
-                 place_cos: float = 0.92, places: int = 4096, thumb_hw: tuple[int, int] = (45, 80), seed: int = 0) -> None:
+                 place_cos: float = 0.88, places: int = 4096, thumb_hw: tuple[int, int] = (45, 80), seed: int = 0) -> None:
         self.N = int(n_inst)
         self.D = int(feat_dim)
         self.L = int(window_len)
@@ -146,6 +151,7 @@ class Replay:
         self.place = np.full((n_rows,), -1, dtype=np.int32)
         self.novelty = np.zeros((n_rows,), dtype=np.float32)
         self.event = np.zeros((n_rows,), dtype=np.float32)
+        self.teacher = np.full((n_rows, 2), np.nan, dtype=np.float32)   # where the teacher pointed in this frame
         self.step = np.full((n_rows,), -1, dtype=np.int64)
         self.inst = np.zeros((n_rows,), dtype=np.int8)
         self.index = PlaceIndex(self.D, cos=place_cos, cap=places)
@@ -169,6 +175,7 @@ class Replay:
         self.val_free: list[int] = list(range(self.n_res, self.n_res + self.n_val))
         self.val_key: dict[int, str] = {}
         self.val_kind: dict[int, int] = {}
+        self.val_len: dict[int, int] = {}          # rows a valued window holds (a short segment fills only the tail)
         self.val_count: dict[str, int] = {}
         self.stats = {"reservoir_offers": 0, "reservoir_kept": 0, "valued_pinned": 0}
 
@@ -180,7 +187,7 @@ class Replay:
         meta = {"shape": [self.N, self.D, self.L, self.blocks, self.n_res, self.n_val],
                 "written": self.written, "next_segment": self._next_segment,
                 "res_used": self.res_used, "res_by_place": self.res_by_place, "res_seen": self.res_seen,
-                "val_used": self.val_used, "val_key": self.val_key, "val_kind": self.val_kind,
+                "val_used": self.val_used, "val_key": self.val_key, "val_kind": self.val_kind, "val_len": self.val_len,
                 "val_count": self.val_count, "stats": self.stats, "rng": self.rng.bit_generator.state}
         path = Path(path)
         tmp = path.with_suffix(path.suffix + ".tmp")
@@ -211,8 +218,8 @@ class Replay:
             self.places = list(data["places"])
             for name in ("res_used", "val_used", "val_count", "stats"):
                 setattr(self, name, meta[name])
-            for name in ("res_by_place", "res_seen", "val_key", "val_kind"):
-                setattr(self, name, {int(k): v for k, v in meta[name].items()})
+            for name in ("res_by_place", "res_seen", "val_key", "val_kind", "val_len"):
+                setattr(self, name, {int(k): v for k, v in meta.get(name, {}).items()})
             self.res_free = sorted(set(range(self.n_res)) - set(self.res_used))
             self.val_free = sorted(set(range(self.n_res, self.n_res + self.n_val)) - set(self.val_used))
             self.rng.bit_generator.state = meta["rng"]
@@ -256,6 +263,7 @@ class Replay:
         self.place[rows], self.novelty[rows] = self.index.assign(feat, self.last_place)
         self.last_place[:] = self.place[rows]
         self.event[rows] = 0.0
+        self.teacher[rows] = np.nan
         self.step[rows] = self.written
         self.inst[rows] = np.arange(self.N)
         self.seg_len += 1
@@ -313,6 +321,16 @@ class Replay:
         self.valence[affected] = np.clip(self.valence[affected] + float(value) * decay ** age[affected], -1.0, 1.0)
         return int(affected[:self.R].sum())
 
+    def mark_teacher(self, i: int, at: int, point) -> bool:
+        """The teacher named a thing at ``point`` in the frame of fleet step ``at``: a label for the critic's
+        teacher head, on that row and every copy of it."""
+        r = self.row_at(i, at)
+        if r is None:
+            return False
+        copies = (self.inst == i) & (self.step == self.step[r])
+        self.teacher[copies] = np.asarray(point, dtype=np.float32)
+        return True
+
     def mark_event(self, i: int, value: float, *, at=None, previous: bool = False) -> bool:
         """Write a judged change's valence once, on the row where it happened. The critic's reward."""
         r = self._event_row(i, at, previous)
@@ -328,22 +346,31 @@ class Replay:
         s = self.R + slot * self.L
         return slice(s, s + self.L)
 
-    def _last_window_rows(self, i: int, previous: bool = False, at: int | None = None) -> np.ndarray | None:
+    def _last_window_rows(self, i: int, previous: bool = False, at: int | None = None, min_rows: int | None = None) -> np.ndarray | None:
+        """The last L rows of the wanted segment ending at ``at`` (or its end); with ``min_rows`` a shorter tail of
+        the segment is accepted (a crossing made soon after the previous cut is still a crossing)."""
         end = self._segment_end_step(i, previous) if at is None else at
-        if end is None or end + 1 < self.L:
+        if end is None or end >= self.written or self.written - end > self.blocks:
             return None
-        steps = np.arange(end + 1 - self.L, end + 1)
+        steps = np.arange(max(0, end + 1 - self.L), end + 1)
         rows = (steps % self.blocks) * self.N + int(i)
-        if (end >= self.written or self.written - steps[0] > self.blocks
-                or not np.all(self.segment[rows] == self.segment[rows[-1]])):
+        same = self.segment[rows] == self.segment[rows[-1]]
+        if not same.all():
+            rows = rows[len(rows) - int(np.argmin(same[::-1])):]
+        if self.written - steps[0] > self.blocks or len(rows) < (self.L if min_rows is None else int(min_rows)):
             return None
         return rows
 
     def _copy(self, src_rows: np.ndarray, slot: int) -> None:
-        dst = self._slot_rows(slot)
+        """Copy rows into the slot's tail; a shorter window leaves invalid rows (segment -1) at its head."""
+        s = self.R + slot * self.L
+        dst = slice(s + self.L - len(src_rows), s + self.L)
         for name in self.COLUMNS:
             arr = getattr(self, name)
             arr[dst] = arr[src_rows]
+        self.segment[s:dst.start] = -1
+        self.step[s:dst.start] = -1
+        self.feet[s:dst.start] = np.nan
 
     def _place_of(self, rows: np.ndarray) -> int:
         """The visual place of a window: the nearest remembered centroid of its mean feature, or a new one."""
@@ -389,13 +416,15 @@ class Replay:
     def pin_valued(self, i: int, key: str, kind: int = KIND_REACH, previous: bool = False,
                    at: int | None = None) -> int | None:
         """Copy instance i's last window (which ends at the event) into the permanent store."""
-        rows = self._last_window_rows(i, previous, at)
+        rows = self._last_window_rows(i, previous, at, min_rows=12)
         if rows is None or not self.val_free:
+            self.stats["valued_rejected"] = self.stats.get("valued_rejected", 0) + 1
             return None
         slot = self.val_free.pop()
         self.val_used.append(slot)
         self.val_key[slot] = str(key)
         self.val_kind[slot] = int(kind)
+        self.val_len[slot] = int(len(rows))
         self.val_count[key] = self.val_count.get(key, 0) + 1
         self._copy(rows, slot)
         self.stats["valued_pinned"] += 1
@@ -409,6 +438,7 @@ class Replay:
         self.val_free.append(slot)
         key = self.val_key.pop(slot, None)
         self.val_kind.pop(slot, None)
+        self.val_len.pop(slot, None)
         if key is not None:
             self.val_count[key] = max(0, self.val_count.get(key, 1) - 1)
         self.valence[self._slot_rows(slot)] = 0.0
@@ -436,6 +466,8 @@ class Replay:
             start = self.R + ((r - self.R) // self.L) * self.L
             nr = r + mm
             ok = (nr >= start) & (nr < start + self.L)
+            nr = np.where(ok, nr, r)
+            ok &= self.segment[nr] == self.segment[r]
             out[win] = np.where(ok, nr, r)
             valid[win] = ok
         return out, valid
@@ -530,45 +562,54 @@ class Replay:
     def _draw_k(self, k_min: int, k_max: int, geometric: float, rng=None) -> int:
         return int(min(k_max, max(k_min, (self.rng if rng is None else rng).geometric(geometric))))
 
-    def _ring_start(self, T: int, k: int, rng) -> int | None:
+    def _ring_starts(self, T: int, k: int, rng, n: int = 8) -> list[int]:
+        """Up to n ring rows whose next T-1+k rows exist, end on a known body and were all walked, from one
+        vectorised draw of 64 candidates (a Python loop here starved the whole process of the interpreter lock)."""
         if self.ring_size < (T + k + 20) * self.N:
-            return None
+            return []
         oldest = max(0, self.written - self.blocks + 16)     # keep clear of the blocks about to be overwritten
-        for _ in range(16):
-            step = int(rng.integers(oldest, self.written))
-            r = (step % self.blocks) * self.N + int(rng.integers(0, self.N))
-            end, ok = self.advance(np.array([r]), T - 1 + k)
-            if ok[0] and np.isfinite(self.feet[end[0]]).all():
-                return r
-        return None
+        steps = rng.integers(oldest, self.written, size=64)
+        r = (steps % self.blocks) * self.N + rng.integers(0, self.N, size=64)
+        end, ok = self.advance(r, T - 1 + k)
+        good = ok & np.isfinite(self.feet[end]).all(axis=1) & self._demonstration(r, T - 1 + k)
+        return [int(v) for v in r[good][:n]]
+
+    def _demonstration(self, r, n: int) -> np.ndarray:
+        """Whether rows r..r+n were all made by a walking arm, per start row: a reflex, a camera turn or an entry
+        program pushing into a wall is not a way of reaching a point (imitated, it taught the pilot to press the
+        camera and to stand)."""
+        r = np.atleast_1d(np.asarray(r, dtype=np.int64))
+        rows, _ = self.advance(np.repeat(r, n + 1), np.tile(np.arange(n + 1), len(r)))
+        return np.isin(self.arm[rows], DEMONSTRATION_ARMS).reshape(len(r), n + 1).all(axis=1)
 
     def _window_start(self, slot: int, T: int, k: int, at_end: bool, rng) -> tuple[int, int] | None:
         s = self.R + slot * self.L
-        if T + k + 1 > self.L:
-            k = self.L - T - 1
+        L = self.val_len.get(slot, self.L)
+        if T + k + 1 > L:
+            k = L - T - 1
             if k < 1:
                 return None
-        t0 = s + self.L - T - k if at_end else s + int(rng.integers(1, self.L - T - k + 1))
+        t0 = s + self.L - T - k if at_end else s + self.L - L + int(rng.integers(1, L - T - k + 1))
         return t0, k
 
-    def _draw_start(self, T: int, k: int, mix: tuple[float, float, float], rng=None):
-        """One window start by the tier mix: (row, k, source, kind), or None when the drawn tier has nothing."""
+    def _draw_starts(self, T: int, k: int, mix: tuple[float, float, float], rng=None) -> list[tuple]:
+        """Window starts by the tier mix, as (row, k, source, kind) tuples: several from one ring draw, one from a
+        reservoir or valued slot; empty when the drawn tier has nothing."""
         rng = self.rng if rng is None else rng
         u = rng.random()
         if u < mix[0] or (not self.res_used and not self.val_used):
-            r = self._ring_start(T, k, rng)
-            return None if r is None else (r, k, 0, KIND_REACH)
+            return [(r, k, 0, KIND_REACH) for r in self._ring_starts(T, k, rng)]
         if u < mix[0] + mix[1] and self.res_used:
             slot = self.res_used[int(rng.integers(0, len(self.res_used)))]
             ws = self._window_start(slot, T, k, False, rng)
-            return None if ws is None else (*ws, 1, KIND_REACH)
+            return [] if ws is None or not self._demonstration(ws[0], T - 1 + ws[1])[0] else [(*ws, 1, KIND_REACH)]
         if self.val_used:
             keys = [self.val_key[s] for s in self.val_used]
             wts = np.array([1.0 / np.sqrt(self.val_count.get(kk, 1)) for kk in keys])
             slot = self.val_used[int(rng.choice(len(self.val_used), p=wts / wts.sum()))]
             ws = self._window_start(slot, T, k, True, rng)
-            return None if ws is None else (*ws, 2, self.val_kind.get(slot, KIND_REACH))
-        return None
+            return [] if ws is None else [(*ws, 2, self.val_kind.get(slot, KIND_REACH))]
+        return []
 
     def sample(self, B: int, T: int, *, k_min: int = 2, k_max: int = 24, geometric: float = 0.2, chunk: int = 4,
                mix: tuple[float, float, float] = (0.6, 0.2, 0.2), rng=None,
@@ -582,23 +623,21 @@ class Replay:
         rng = self.rng if rng is None else rng
         rows_l, k_l, src_l, kind_l = [], [], [], []
         tries = 0
-        while len(rows_l) < B and tries < B * 8:
+        while len(rows_l) < B and tries < B * 2:
             tries += 1
-            d = self._draw_start(T, self._draw_k(k_min, k_max, geometric, rng), mix, rng)
-            if d is None:
-                continue
-            r, k, src, kind = d
-            if holdout is not None:
-                step = int(self.step[r])
-                block = step // 128
-                if (step - 1) // 128 != block or (step + T - 1 + k) // 128 != block:
-                    continue
-                if ((block + int(self.inst[r])) % 5 == 0) != holdout:
-                    continue
-            rows_l.append(r)
-            k_l.append(k)
-            src_l.append(src)
-            kind_l.append(kind)
+            for r, k, src, kind in self._draw_starts(T, self._draw_k(k_min, k_max, geometric, rng), mix, rng):
+                if holdout is not None:
+                    step = int(self.step[r])
+                    block = step // 128
+                    if (step - 1) // 128 != block or (step + T - 1 + k) // 128 != block:
+                        continue
+                    if ((block + int(self.inst[r])) % 5 == 0) != holdout:
+                        continue
+                if len(rows_l) < B:
+                    rows_l.append(r)
+                    k_l.append(k)
+                    src_l.append(src)
+                    kind_l.append(kind)
         if not rows_l:
             return None
         B = len(rows_l)
@@ -617,9 +656,9 @@ class Replay:
                 ar, ok = self.advance(rows[:, t], m)
                 act_rows[:, t, m] = ar
                 # A foothold's final action moves away from it; a crossing's final action caused the entry.
-                act_mask[:, t, m] = ok & (t + m < (T - 1) + ks + (kind == KIND_ENTER))
+                act_mask[:, t, m] = ok & (t + m < (T - 1) + ks + (kind != KIND_REACH))
         goal, goal_ok = self.backproject(r0, T, ks)
-        enter = kind == KIND_ENTER
+        enter = kind != KIND_REACH
         if enter.any():
             # the thing being walked into is the goal, wherever the feet ended (the scene changed)
             obj = self.objective[rows[enter]].astype(np.float32)
@@ -627,8 +666,9 @@ class Replay:
             goal[enter] = np.where(has[..., None], obj, goal[enter])
             goal_ok[enter] = goal_ok[enter] | has
         k_rem = (T - 1 - np.arange(T))[None, :] + ks[:, None]
-        val = self.valence[rows].mean(axis=1)
-        weight = np.clip(np.exp(val), 0.25, 4.0).astype(np.float32)
+        val = self.valence[rows]
+        # progress judged ahead weights the way there up; a setback or a respawn ahead weights it out entirely
+        weight = np.where(val.min(axis=1) < -0.25, 0.0, np.clip(np.exp(3.0 * val.mean(axis=1)), 0.25, 4.0)).astype(np.float32)
         return Sample(rows, prev_rows, act_rows, act_mask, goal, goal_ok, kind, k_rem.astype(np.int64), weight,
                       np.array(src_l, dtype=np.int64))
 
@@ -661,7 +701,9 @@ class Replay:
         prev, ok = self.advance(rows, -1)
         entered = ~ok | (self.place[rows] != self.place[prev])
         nov = entered / np.sqrt(np.maximum(self.index.entries[np.maximum(self.place[rows], 0)], 1))
-        nov = np.where(ok & (self.arm[prev] == ARM_REFLEX), 0.0, nov)      # the frame a camera press produced
+        for m in range(1, 7):                                    # the frames a camera turn produced are not new places
+            back, okm = self.advance(rows, -m)
+            nov = np.where(okm & (self.arm[back] == ARM_REFLEX), 0.0, nov)
         return (nov + self.event[rows] / (1.0 - gamma)).astype(np.float32)
 
     def sample_goals(self, B: int, *, gamma: float = 0.95, k_min: int = 2, k_max: int = 48, geometric: float = 0.15,
@@ -674,13 +716,11 @@ class Replay:
         K = min(self.L - 1, int(k_max))
         starts = []
         tries = 0
-        while len(starts) < B and tries < B * 8:
+        while len(starts) < B and tries < B * 2:
             tries += 1
             horizon = (int(rng.integers(min(k_min, K), K + 1)) if len(starts) % 2 else
                        min(self._draw_k(k_min, k_max, geometric, rng), K))
-            d = self._draw_start(1, horizon, mix, rng)
-            if d is not None:
-                starts.append(d[:2])
+            starts.extend(d[:2] for d in self._draw_starts(1, horizon, mix, rng)[:max(1, B - len(starts))])
         if not starts:
             return None
         r0 = np.array([s[0] for s in starts])
@@ -691,6 +731,10 @@ class Replay:
         kk = np.maximum(k, 1) - 1
         pos = pts[idx, kk]
         pos_ok = ok[idx, kk] & (k >= 1)
+        # an entry loses the body in the door: the thing being walked into is where the path reached
+        obj = self.objective[r0].astype(np.float32)
+        entered = ~pos_ok & (k >= 1) & (self.event[rows[idx, kk]] != 0) & np.isfinite(obj).all(axis=1)
+        pos, pos_ok = np.where(entered[:, None], obj, pos), pos_ok | entered
         reward = self.rewards(rows.reshape(-1), gamma).reshape(rows.shape) * exists
         ret = np.cumsum(reward * gamma ** np.arange(K)[None, :], axis=1)[idx, kk] * pos_ok
         feet0 = self.feet[r0].astype(np.float32)
@@ -703,7 +747,12 @@ class Replay:
         matched &= ok_m
         neg = np.where(matched[:, None], neg_m, neg_u)
         neg_ok = np.where(matched, ok_m, ok_u) & pos_ok       # no footholds seen, no point called unreached
-        return GoalSample(r0, k, pos, pos_ok, neg, neg_ok, matched, ret.astype(np.float32))
+        teacher = self.teacher[r0].astype(np.float32)
+        teacher_ok = np.isfinite(teacher).all(axis=1)
+        teacher_neg, neg_found = self._unreached(rng, np.where(teacher_ok[:, None], teacher, 0.5)[:, None, :],
+                                                 teacher_ok[:, None], far)
+        return GoalSample(r0, k, pos, pos_ok, neg, neg_ok, matched, ret.astype(np.float32),
+                          np.where(teacher_ok[:, None], teacher, 0.5).astype(np.float32), teacher_ok & neg_found, teacher_neg)
 
     def summary(self) -> dict:
         return {"ring_rows": self.ring_size, "written_steps": self.written, "reservoir_windows": len(self.res_used),
@@ -712,4 +761,5 @@ class Replay:
 
 
 __all__ = ["Replay", "Sample", "GoalSample", "PlaceIndex", "FLAG_CUT", "FLAG_HUD", "FLAG_BLACK", "FLAG_EVENT", "FLAG_FREEZE",
-           "ARM_IDLE", "ARM_SERVO", "ARM_PILOT", "ARM_REFLEX", "ARM_BABBLE", "ARM_TRIAL", "KIND_REACH", "KIND_ENTER"]
+           "ARM_IDLE", "ARM_SERVO", "ARM_PILOT", "ARM_REFLEX", "ARM_PROGRAM", "DEMONSTRATION_ARMS",
+           "KIND_REACH", "N_KINDS"]

@@ -117,17 +117,40 @@ class MeasureSchema:
 
 
 @dataclass(frozen=True)
-class GameSpec:
-    """What an adapter tells the agent: the pad, and a short brief about the game for the mind.
+class Program:
+    """What the body does on reaching a thing of this kind, or in a situation: the stick keeps pushing toward the
+    point (``push``; ``slow``: at walking magnitude) and a button head (by name) is held ``hold`` decisions every
+    ``period`` decisions (0: no button)."""
+    name: str
+    button: str | None = None
+    period: int = 0
+    push: bool = True
+    hold: int = 1
+    slow: bool = False
+    approach: str = "direct"   # "behind": a thing that faces the body is gone round first, then taken from its back
+    judged: bool = False       # the mind judges the last seconds every so often while it runs (a fight has no cut)
 
-    ``brief`` is the only game knowledge the agent is handed. It may say anything true of the whole game: its
-    name, what progress means ("collect stars", "win the match"), how its controls work and how things are
-    entered or used. It never contains routes or scene-specific instructions ("in this room go left"): those the
-    agent must find out for itself, and they would have to be rewritten for every scene."""
+
+@dataclass(frozen=True)
+class GameSpec:
+    """What an adapter tells the agent: the pad, a short brief about the game and the mission, for the mind.
+
+    ``brief`` says what is true of the whole game: its name, what progress means ("collect stars", "win the
+    match"), how its controls work and how things are entered or used. ``mission`` is the walkthrough a player
+    would know before sitting down: the steps, in order, toward the first goal, each naming the visible thing to
+    reach and what to do with it. The mind reads both; nothing else in the agent knows the game, so a new game is
+    a new adapter and a new brief."""
     name: str
     actions: ActionSpace
     measure: MeasureSchema
     brief: str = ""
+    mission: tuple[str, ...] = ()
+    programs: tuple[Program, ...] = ()          # the mind's ``how`` vocabulary: what to do on reaching a thing
+    reflexes: dict = field(default_factory=dict)  # situation -> Program the body runs on its own
+    body: str = "visible"                        # "none": a view through the body's own eyes (no body to track)
+
+    def program(self, name: str) -> Program | None:
+        return next((p for p in self.programs if p.name == name), None)
 
 
-__all__ = ["ActionHead", "ActionSpace", "MeasureSchema", "GameSpec", "StepResult"]
+__all__ = ["ActionHead", "ActionSpace", "MeasureSchema", "Program", "GameSpec", "StepResult"]

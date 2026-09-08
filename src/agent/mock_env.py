@@ -16,9 +16,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from agent.gamespec import ActionHead, ActionSpace, GameSpec, MeasureSchema, StepResult
+from agent.gamespec import ActionHead, ActionSpace, GameSpec, MeasureSchema, Program, StepResult
 from agent.measure import invalid_measure
-from agent.mind import Mind, Notebook
 
 POLICY_HW = (90, 160)
 
@@ -36,10 +35,11 @@ DEATH_STEPS = 3
 BOUND = 1800.0
 VIEW = 900.0          # egocentric window half-span (units)
 
-# direction index (1..8) -> unit (x, z); 0 = stand still
+# direction index (1..8) -> unit (x, z); 0 = stand still (the pad reports unit vectors: a diagonal is no faster)
 _MOVE_DIRS = ((0, 0), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1))
+_MOVE_VECTORS = tuple((x / max(1.0, (x * x + z * z) ** 0.5), z / max(1.0, (x * x + z * z) ** 0.5)) for x, z in _MOVE_DIRS)
 MOCK_ACTIONS = ActionSpace((
-    ActionHead("move", 9, ("stay", "E", "NE", "N", "NW", "W", "SW", "S", "SE"), kind="axis", vectors=_MOVE_DIRS),
+    ActionHead("move", 9, ("stay", "E", "NE", "N", "NW", "W", "SW", "S", "SE"), kind="axis", vectors=_MOVE_VECTORS),
     ActionHead("jump", 2, ("", "jump")),
 ))
 MOCK_SCENES = {GROUNDS: "castle_grounds", INSIDE: "castle_inside"}
@@ -74,7 +74,10 @@ class MockFleet:
         self.rng = np.random.default_rng(seed)
         self.spec = GameSpec("mock", MOCK_ACTIONS, MOCK_MEASURE,
                              brief="A top-down test world: a field with a moat, a bridge and a door to an inner room "
-                                   "that holds a star.")
+                                   "that holds a star.",
+                             mission=("Cross the bridge over the moat and walk into the yellow door.",
+                                      "In the inner room, walk into the star."),
+                             programs=(Program("walk_into"),))
         self.states = [_State() for _ in range(self.n)]
         self.steps = 0
         self.blind_steps = 0
@@ -229,19 +232,18 @@ class MockFleet:
 
 
 class MockMind:
-    """A scripted stand-in for the VLM on the mock world: it sees the red body and the yellow door or star, picks
-    the ring nearest the target that does not cross blue water, judges a grey room as progress and a return to the
-    green field as a setback. It exercises every path of the body and the life without a model server."""
+    """A scripted stand-in for the VLM on the mock world: it sees the red body and the yellow door or star, names the
+    bridge when blue water lies on the straight way, judges a grey room as progress and a return to the green field as
+    a setback. It exercises every path of the body and the life without a model server."""
 
     def __init__(self, out_dir=None, *, log=print) -> None:
         self.log = log
         self.calls = 0
         self.seconds = 0.0
         self.failures = 0
-        self.plans = 0
+        self.rtt = 0.0
+        self.mission = ("the door", "the star")
         self.judgements: dict = {}
-        self.notebook = Notebook(None)
-        self.experience = self.ground = self.eyes = self.depth = None
 
     @staticmethod
     def _blob(frame, pick):
@@ -251,53 +253,34 @@ class MockMind:
         h, w = frame.shape[:2]
         return np.array([xs.min() / w, ys.min() / h, (xs.max() + 1) / w, (ys.max() + 1) / h])
 
-    def look(self, frame, context, body_box=None, hud=None, veto=(), connected=None, objective=None, bad=None,
-             patches=None, body_track=None):
+    def see(self, frame, memory):
         self.calls += 1
         f = frame.astype(int)
         r, g, b = f[..., 0], f[..., 1], f[..., 2]
-        box = self._blob(frame, (r > 200) & (g < 170) & (b < 170))
-        target = self._blob(frame, (r > 200) & (g > 200) & (b < 120))
-        feet = None if box is None else [(box[0] + box[2]) / 2, box[3]]
-        choices = Mind.candidates(frame, box, hud, veto, None, bad)
+        body = self._blob(frame, (r > 200) & (g < 170) & (b < 170))
+        thing = self._blob(frame, (r > 200) & (g > 200) & (b < 120))
+        bridge = self._blob(frame, (r > 120) & (r < 160) & (g > 70) & (g < 110) & (b < 60))
+        inside = float(np.abs(r - g).mean()) < 12 and float(b.mean()) > 60
         water = (b > 150) & (r < 80)
         h, w = frame.shape[:2]
+        if thing is not None:
+            aim = np.array([(thing[0] + thing[2]) / 2, (thing[1] + thing[3]) / 2])
+            # the box's bottom is the ground point the body walks to: the thing's middle, in a top-down view
+            target, box, how = ("the star" if inside else "the yellow door"), np.r_[thing[:2], thing[2], aim[1]], "walk_into"
+        else:
+            target, box, how = "the way to the right", np.array([0.86, 0.42, 0.96, 0.50]), "none"
+            aim = np.array([0.91, 0.50])
+        wet = 0
+        if body is not None:
+            feet = np.array([(body[0] + body[2]) / 2, (body[1] + body[3]) / 2])
+            line = feet + (aim - feet) * np.linspace(0, 1, 24)[:, None]
+            wet = int(water[np.clip((line[:, 1] * h).astype(int), 0, h - 1), np.clip((line[:, 0] * w).astype(int), 0, w - 1)].sum())
+        if wet and bridge is not None:                        # never a point beyond water: the bridge is on the way
+            target, box, how = "the bridge", np.r_[bridge[:2], bridge[2], (bridge[1] + bridge[3]) / 2], "none"
+        return dict(stage=2 if inside else 1, target=target, box=None if box is None else box.tolist(), how=how,
+                    body=None if body is None else body.tolist(), situation="ground", message="")
 
-        def wet(point):
-            if feet is None:
-                return 0
-            n = 24
-            xs = np.clip((feet[0] + (point[0] - feet[0]) * np.linspace(0, 1, n)) * w, 0, w - 1).astype(int)
-            ys = np.clip((feet[1] + (point[1] - feet[1]) * np.linspace(0, 1, n)) * h, 0, h - 1).astype(int)
-            return int(water[ys, xs].sum())
-        aim = np.array([(target[0] + target[2]) / 2, (target[1] + target[3]) / 2]) if target is not None else np.array([1.2, 0.5])
-        dry = [c for c in choices if wet(c["point"]) == 0] or choices
-        choice = min(dry, key=lambda c: np.linalg.norm(np.asarray(c["point"]) - aim), default=None)
-        result = dict(id=0 if choice is None else choice["id"], point=None if choice is None else choice["point"],
-                      cell=(-1, -1) if choice is None else tuple(choice["cell"]),
-                      objective_point=None if target is None else aim.tolist(), target_evidence=None,
-                      recalled_crossing=None, change_vantage=False, landmark_proposal=None, backtracks=[],
-                      objective="the yellow thing" if target is not None else "the way to the right",
-                      intent="test" if target is not None else "walk", message="",
-                      goal="walk to the ring nearest the yellow target on dry ground", evidence="",
-                      avatar=None if box is None else box.tolist(), avatar_point=feet,
-                      body_status="corrected" if box is not None else "occluded", no_body=False,
-                      body_reply="", body_error=None,
-                      independent_body=dict(avatar=None if box is None else box.tolist(), avatar_point=feet),
-                      body_tracking=body_track, around="none", overlay="none", body_state="ground", replan=False,
-                      feet_clipped=False)
-        self.failures += int(choice is None)
-        return result
-
-    def plan(self, frame, context, sheet=None, reason=""):
-        self.plans += 1
-        self.notebook.update(dict(goal="collect the star in the inner room",
-                                  plan=["cross the bridge", "enter the door", "reach the star"],
-                                  now="the yellow door across the bridge", lessons=["blue water kills"],
-                                  controls="unknown", places="a field, a moat, a room"))
-        return dict(self.notebook.data)
-
-    def judge(self, key, before, after, context, crop=None):
+    def judge(self, key, before, after, context, crop=None, memory=None):
         self.calls += 1
         f = np.asarray(after).astype(int)
         grey = float(np.abs(f[..., 0] - f[..., 1]).mean()) < 12 and float(f[..., 2].mean()) > 60
@@ -310,10 +293,7 @@ class MockMind:
         return dict(name="back on the field", kind="setback", valence=-0.5, respawn=True, evidence="green field again")
 
     def summary(self):
-        return dict(calls=self.calls, plans=self.plans, failures=self.failures, notebook=self.notebook.brief())
-
-    def close(self):
-        pass
+        return dict(calls=self.calls, failures=self.failures, see_rtt=0.0)
 
 
 __all__ = ["MockFleet", "MockMind", "MOCK_ACTIONS", "MOCK_MEASURE", "GROUNDS", "INSIDE", "DOOR", "STAR"]

@@ -12,6 +12,9 @@ reads) it predicts two things about a candidate destination:
   place pays 1, its n-th entry 1/sqrt(n)) and the mind's judged events (a crossing judged progress is worth
   reward 1 for the rest of the horizon, a setback the opposite), a Monte-Carlo estimate under the agent's own
   behaviour with no bootstrap: a scene cut ends the path and its worth arrives through the judged event.
+* teacher: whether the mind would name this point as the thing to go to, learned from every answer it gave in
+  this frame (the point it named against a point far from it). With hours of play this head proposes the
+  teacher's pick from the picture alone, so the body needs the teacher less.
 
 Live, exploitation samples candidate rings with weight P(reach) * exp(value / temperature), alongside explicit
 uniform exploration. The body keeps walking while the VLM thinks; the mind's picks and the critic's compete as
@@ -48,13 +51,13 @@ class Critic(nn.Module):
         self.fc = nn.Linear(32 * ((h + 7) // 8) * ((w + 7) // 8), thumb_proj)
         self.trunk = nn.Sequential(nn.Linear(eye_proj + thumb_proj + geo_proj, hidden), nn.ReLU(),
                                    nn.Linear(hidden, hidden), nn.ReLU())
-        self.heads = nn.Linear(hidden, 2)
+        self.heads = nn.Linear(hidden, 3)
         yy, xx = torch.meshgrid(torch.arange(h, dtype=torch.float32), torch.arange(w, dtype=torch.float32), indexing="ij")
         self.register_buffer("yy", yy.contiguous())
         self.register_buffer("xx", xx.contiguous())
 
     def forward(self, feat, thumb_u8, point, feet, known):
-        """(B,D), (B,h,w,3) uint8, (B,2), (B,2), (B,) -> reach logit (B,), value (B,)."""
+        """(B,D), (B,h,w,3) uint8, (B,2), (B,2), (B,) -> reach logit (B,), value (B,), teacher logit (B,)."""
         h, w = self.yy.shape
         px, py = point[:, 0, None, None] * w - 0.5, point[:, 1, None, None] * h - 0.5
         blob = torch.exp(-((self.xx - px) ** 2 + (self.yy - py) ** 2) / (2 * BLOB_PX ** 2))
@@ -65,7 +68,7 @@ class Critic(nn.Module):
         kind = torch.zeros(feat.shape[0], device=feat.device)
         z = torch.cat([self.eye(feat.float()), x, self.geo(geometry(point.float(), feet.float(), known.float(), kind))], -1)
         out = self.heads(self.trunk(z))
-        return out[:, 0], out[:, 1]
+        return out[:, 0], out[:, 1], out[:, 2]
 
     def n_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -85,6 +88,8 @@ class CriticConfig:
     ready_updates: int = 300
     ready_reach: float = 0.75      # reach accuracy (EMA): it knows how far the body gets within the horizon
     ready_corr: float = 0.10       # correlation of predicted and realised returns (EMA): its values follow the point
+    ready_teacher: float = 0.75    # teacher accuracy (EMA) before its picks are proposed instead of the mind's
+    teacher_rows: int = 200        # labelled rows seen before the teacher head is trusted at all
 
 
 class Valuation:
@@ -105,6 +110,7 @@ class Valuation:
         self.updates = 0
         self.last: dict = {}
         self.ema: dict = {}
+        self.teacher_rows = 0
         self._thread = None
         self._feat = torch.from_numpy(replay.feat)
         self._thumb = torch.from_numpy(replay.thumb)
@@ -117,6 +123,12 @@ class Valuation:
         return (self.updates >= self.cfg.ready_updates
                 and self.ema.get("acc_reach", 0.0) >= self.cfg.ready_reach
                 and self.ema.get("value_corr", 0.0) >= self.cfg.ready_corr)
+
+    @property
+    def teacher_ready(self) -> bool:
+        """Its guess of where the teacher would point is right three times in four, on enough labelled frames."""
+        return (self.updates >= self.cfg.ready_updates and self.teacher_rows >= self.cfg.teacher_rows
+                and self.ema.get("acc_teacher", 0.0) >= self.cfg.ready_teacher)
 
     def _rows(self, rows: np.ndarray) -> dict:
         r = torch.from_numpy(np.ascontiguousarray(rows))
@@ -136,7 +148,8 @@ class Valuation:
             return None
         to = lambda a: torch.from_numpy(np.ascontiguousarray(a)).to(self.device)  # noqa: E731
         return dict(rows=self._rows(s.rows), pos=to(s.pos), pos_ok=to(s.pos_ok.astype(np.float32)), neg=to(s.neg),
-                    neg_ok=to(s.neg_ok.astype(np.float32)), matched=to(s.matched.astype(np.float32)), ret=to(s.ret))
+                    neg_ok=to(s.neg_ok.astype(np.float32)), matched=to(s.matched.astype(np.float32)), ret=to(s.ret),
+                    teacher=to(s.teacher), teacher_ok=to(s.teacher_ok.astype(np.float32)), teacher_neg=to(s.teacher_neg))
 
     def _run(self, rows: dict, point):
         return self.critic(rows["feat"], rows["thumb"], point, rows["feet"], rows["known"])
@@ -148,14 +161,20 @@ class Valuation:
             return None
         cfg = self.cfg
         self.critic.train()
-        rl_p, v_p = self._run(b["rows"], b["pos"])
-        rl_n, _ = self._run(b["rows"], b["neg"])
+        rl_p, v_p, _ = self._run(b["rows"], b["pos"])
+        rl_n, _, _ = self._run(b["rows"], b["neg"])
         n_reach = (b["pos_ok"].sum() + b["neg_ok"].sum()).clamp_min(1.0)
         reach = ((F.binary_cross_entropy_with_logits(rl_p, torch.ones_like(rl_p), reduction="none") * b["pos_ok"]).sum()
                  + (F.binary_cross_entropy_with_logits(rl_n, torch.zeros_like(rl_n), reduction="none") * b["neg_ok"]).sum()) / n_reach
         y = b["ret"] / self.scale
         value = (F.smooth_l1_loss(v_p, y, reduction="none") * b["pos_ok"]).sum() / b["pos_ok"].sum().clamp_min(1.0)
-        loss = reach + value
+        # the teacher head: the point the mind named in this frame against a point far from it
+        _, _, tl_p = self._run(b["rows"], b["teacher"])
+        _, _, tl_n = self._run(b["rows"], b["teacher_neg"])
+        n_teacher = b["teacher_ok"].sum()
+        teacher = ((F.binary_cross_entropy_with_logits(tl_p, torch.ones_like(tl_p), reduction="none")
+                    + F.binary_cross_entropy_with_logits(tl_n, torch.zeros_like(tl_n), reduction="none")) * b["teacher_ok"]).sum() / n_teacher.clamp_min(1.0)
+        loss = reach + value + teacher
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.max_grad_norm)
@@ -170,13 +189,17 @@ class Valuation:
             if int(ok.sum()) >= 8:
                 vp, yy = v_p[ok] - v_p[ok].mean(), y[ok] - y[ok].mean()
                 corr = float((vp * yy).sum() / (vp.norm() * yy.norm() + 1e-6))
-            stats = {"loss": float(loss), "reach": float(reach), "value": float(value),
+            self.teacher_rows += int(n_teacher)
+            stats = {"loss": float(loss), "reach": float(reach), "value": float(value), "teacher": float(teacher),
                      "acc_reach": float((hit_p.sum() + hit_n.sum()) / n_reach), "acc_matched": acc_matched,
+                     "acc_teacher": float(((tl_p > tl_n).float() * b["teacher_ok"]).sum() / n_teacher.clamp_min(1.0)),
+                     "teacher_rows": self.teacher_rows,
                      "value_corr": corr, "y_mean": float(y[ok].mean()) if ok.any() else 0.0,
                      "v_mean": float(v_p[ok].mean()) if ok.any() else 0.0, "updates": self.updates}
-            for k in ("acc_reach", "acc_matched", "value_corr"):
-                self.ema[k] = 0.95 * self.ema.get(k, stats[k]) + 0.05 * stats[k]
-                stats[k + "_ema"] = self.ema[k]
+            for k in ("acc_reach", "acc_matched", "value_corr", "acc_teacher"):
+                if k != "acc_teacher" or n_teacher > 0:
+                    self.ema[k] = 0.95 * self.ema.get(k, stats[k]) + 0.05 * stats[k]
+                stats[k + "_ema"] = self.ema.get(k, 0.0)
         with self.lock:
             self.actor.load_state_dict({k: v.to(self.actor_device, non_blocking=True) for k, v in self.critic.state_dict().items()})
         self.last = stats
@@ -193,7 +216,7 @@ class Valuation:
 
     def state(self) -> dict:
         return {"critic": self.critic.state_dict(), "opt": self.opt.state_dict(), "updates": self.updates,
-                "ema": dict(self.ema), "cfg": self.cfg.__dict__}
+                "ema": dict(self.ema), "teacher_rows": self.teacher_rows, "cfg": self.cfg.__dict__}
 
     def load(self, st: dict) -> None:
         self.critic.load_state_dict(st["critic"])
@@ -203,6 +226,7 @@ class Valuation:
             pass
         self.updates = int(st.get("updates", 0))
         self.ema = dict(st.get("ema", {}))
+        self.teacher_rows = int(st.get("teacher_rows", 0))
         with self.lock:
             self.actor.load_state_dict(self.critic.state_dict())
 
@@ -218,18 +242,22 @@ class CriticActor:
     def ready(self) -> bool:
         return self.learner.ready
 
+    @property
+    def teacher_ready(self) -> bool:
+        return self.learner.teacher_ready
+
     @torch.no_grad()
-    def score(self, feat, thumb, points, feet) -> tuple[np.ndarray, np.ndarray]:
-        """One frame, n candidate points -> P(reach), value, each (n,)."""
+    def score(self, feat, thumb, points, feet) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """One frame, n candidate points -> P(reach), value, P(the teacher would name it), each (n,)."""
         n = len(points)
         dev = self.device
         known = feet is not None and np.isfinite(np.asarray(feet, dtype=np.float64)).all()
         t = lambda a, dt=torch.float32: torch.as_tensor(np.asarray(a), dtype=dt, device=dev)  # noqa: E731
         with self.learner.lock:
-            rl, v = self.learner.actor(t(feat)[None].expand(n, -1), t(thumb, torch.uint8)[None].expand(n, -1, -1, -1),
-                                       t(points), t(feet if known else FIRST_PERSON_FEET)[None].expand(n, -1),
-                                       torch.full((n,), 1.0 if known else 0.0, device=dev))
-        return torch.sigmoid(rl).cpu().numpy(), v.cpu().numpy()
+            rl, v, tl = self.learner.actor(t(feat)[None].expand(n, -1), t(thumb, torch.uint8)[None].expand(n, -1, -1, -1),
+                                           t(points), t(feet if known else FIRST_PERSON_FEET)[None].expand(n, -1),
+                                           torch.full((n,), 1.0 if known else 0.0, device=dev))
+        return torch.sigmoid(rl).cpu().numpy(), v.cpu().numpy(), torch.sigmoid(tl).cpu().numpy()
 
 
 __all__ = ["Critic", "CriticConfig", "Valuation", "CriticActor"]

@@ -10,7 +10,9 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "src"))
 
-from agent.replay import KIND_ENTER, KIND_REACH, Replay  # noqa: E402
+from agent.replay import KIND_REACH, Replay  # noqa: E402
+
+KIND_ENTER = 1   # the first program of an adapter: a door walked into
 
 
 def _fill(rp: Replay, steps: int, *, cut_at: dict | None = None, pan: float = 0.0, walk: float = 0.0,
@@ -108,7 +110,6 @@ def test_reservoir_keeps_every_place_and_valued_windows_end_at_the_event():
     s = rp.sample(16, 4, k_min=4, k_max=8, mix=(0.0, 0.0, 1.0))
     assert s is not None and np.all(s.source == 2) and np.all(s.kind == KIND_ENTER)
     # an enter window's goal is the objective walked into, at the rows that carried one
-    last = s.rows[:, -1] == rows.stop - 1 - s.k_rem[:, -1] + 0
     assert np.all(s.goal_ok[:, -1])
     s2 = rp.sample(16, 4, k_min=4, k_max=8, mix=(0.0, 1.0, 0.0))
     assert s2 is not None and np.all(s2.source == 1)
@@ -127,5 +128,5 @@ def test_valence_weights_both_ways():
     s = rp.sample(64, 4, k_min=1, k_max=2, mix=(1.0, 0.0, 0.0))
     assert s is not None
     inst = rp.inst[s.rows[:, 0]]
-    assert s.weight.min() >= 0.25 and s.weight.max() <= 4.0
-    assert (s.weight[inst == 1] <= 1.0).all() and (s.weight[inst == 1] < 1.0).any()   # a setback lowers the weight
+    assert s.weight.max() <= 4.0 and (s.weight[inst == 0] >= 0.25).all()
+    assert (s.weight[inst == 1] == 0.0).any()                    # the decisions before a setback are not imitated

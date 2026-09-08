@@ -80,6 +80,7 @@ def test_pilot_learns_screen_goal_steering_from_its_own_walks():
     pos = np.array([[s.x, s.z] for s in fleet.states])
     waypoint = pos + rng.uniform(-500, 500, size=(N, 2))
     states = {}
+    H = np.stack([homography(np.zeros(2), hw)] * N)
     for step in range(1500):
         # the walker: toward the waypoint, quantised to the pad's eight directions, with wandering and pauses
         d = waypoint - pos
@@ -91,7 +92,7 @@ def test_pilot_learns_screen_goal_steering_from_its_own_walks():
             acts[i, 0] = int(rng.integers(1, 9)) if u < 0.15 else 0 if u < 0.25 else int(1 + np.argmax(DIRS[1:] @ (d[i] / (np.linalg.norm(d[i]) + 1e-6))))
             acts[i, 1] = int(rng.random() < 0.05)
         rows = rp.add(pixel_embed(res.frames), thumbs(res.frames), acts, np.tile(FEET, (N, 1)),
-                      np.stack([homography(np.zeros(2), hw)] * N) if step == 0 else H, np.full((N, 2), np.nan),
+                      H, np.full((N, 2), np.nan),
                       np.full(N, ARM_SERVO))
         for i in range(N):
             states[int(rows[i])] = pickle.dumps(fleet.states[i])           # evaluation only, never the learner's
@@ -111,10 +112,10 @@ def test_pilot_learns_screen_goal_steering_from_its_own_walks():
         first = first or st
     last = learner.last
     print(f"hindsight: {learner.updates} updates in {time.time() - t0:.1f}s; chunk {first['chunk']:.2f} -> {last['chunk']:.2f}; "
-          f"stick acc {first['acc_stick']:.2f} -> {last['acc_stick']:.2f} (shuffled goals {last['acc_stick_shuffled_goal']:.2f}); "
+          f"held-out stick acc {last['eval_acc_move']:.2f} (shuffled goals {last['eval_acc_move_shuffled_goal']:.2f}); "
           f"goal rows {last['goal_rows']:.2f}")
     assert last["chunk"] < first["chunk"] - 0.3, (first, last)
-    assert last["acc_stick"] > last["acc_stick_shuffled_goal"] + 0.15            # the goal, not momentum, decides the stick
+    assert last["eval_acc_move"] > last["eval_acc_move_shuffled_goal"] + 0.15   # the goal, not momentum, decides the stick
     assert learner.ready
 
     # fresh goals: a place 300 units away in a random direction, given to the pilot as a screen point

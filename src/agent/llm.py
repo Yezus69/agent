@@ -60,17 +60,21 @@ class LLM:
             return False
 
     def chat(self, messages: list[dict], images: list | None = None, *, max_tokens: int | None = None,
-             temperature: float | None = None, extra: dict | None = None) -> str:
-        """messages: [{"role","content"}]; images attach to the last user message. ``extra`` is merged into
-        the request (e.g. {"chat_template_kwargs": {"enable_thinking": False}} for a model that thinks by
-        default and can spend its whole token budget doing so)."""
+             temperature: float | None = None, extra: dict | None = None, suffix: str | None = None,
+             attempts: int = 3, timeout: float | None = None) -> str:
+        """messages: [{"role","content"}]; images attach to the last user message, after its text and before
+        ``suffix`` (text that changes every call goes last, so the server's prompt cache keeps the prefix).
+        ``extra`` is merged into the request (e.g. {"chat_template_kwargs": {"enable_thinking": False}} for a
+        model that thinks by default and can spend its whole token budget doing so)."""
         msgs = [dict(m) for m in messages]
-        if images:
+        if images or suffix:
             last = msgs[-1]
             assert last["role"] == "user"
             parts = [{"type": "text", "text": last["content"]}]
-            for im in images:
+            for im in images or ():
                 parts.append({"type": "image_url", "image_url": {"url": _png_data_uri(im)}})
+            if suffix:
+                parts.append({"type": "text", "text": suffix})
             last["content"] = parts
         payload = {
             "model": self.model, "messages": msgs,
@@ -84,9 +88,9 @@ class LLM:
                                      headers={"Content-Type": "application/json"})
         t0 = time.time()
         last_err: Exception | None = None
-        for attempt in range(3):
+        for attempt in range(max(1, int(attempts))):
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                with urllib.request.urlopen(req, timeout=self.timeout if timeout is None else float(timeout)) as r:
                     body = json.loads(r.read().decode("utf-8"))
                 break
             except urllib.error.HTTPError as e:
@@ -96,7 +100,8 @@ class LLM:
                     raise last_err from e
             except Exception as e:  # noqa: BLE001
                 last_err = e
-            time.sleep(2.0 * (attempt + 1))
+            if attempt + 1 < attempts:
+                time.sleep(2.0 * (attempt + 1))
         else:
             raise LLMError(f"chat failed after retries: {last_err}")
         dt = time.time() - t0

@@ -21,7 +21,6 @@ Three instruments, all cheap (CPU, a few ms at 320 px) and game-agnostic:
 from __future__ import annotations
 
 from dataclasses import dataclass
-import heapq
 
 import cv2
 import numpy as np
@@ -603,12 +602,15 @@ class ServoModel:
 
     DIRS = np.array([(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)], dtype=np.float64)
     DIRS /= np.linalg.norm(DIRS, axis=1, keepdims=True)
+    # the prior of a camera that looks the way the body faces: stick right moves it right on the screen, stick up
+    # (away from the camera) moves it up; the first moving decisions overwrite it (the covariance is wide)
+    PRIOR = np.array([[4.0, 0.0], [0.0, -4.0]])
 
     def __init__(self, forget: float = 0.995, min_samples: int = 30) -> None:
         self.forget = float(forget)
         self.min_samples = int(min_samples)
         self.P = np.eye(2) * 100.0            # RLS covariance over the stick (2)
-        self.M = np.zeros((2, 2))             # rows: stick component -> px velocity; used as v = u @ M
+        self.M = self.PRIOR.copy()            # rows: stick component -> px velocity; used as v = u @ M
         self.n = 0
         self.residual = 0.0                   # EMA of |v - M u| on moving samples
         self.gain = 0.0                       # EMA of predicted speed on moving samples
@@ -636,10 +638,9 @@ class ServoModel:
         pred = u @ self.M
         self.residual = 0.95 * self.residual + 0.05 * float(np.linalg.norm(v - pred))
         self.gain = 0.95 * self.gain + 0.05 * float(np.linalg.norm(pred))
-        if self.M_ref is None:
-            if self.ready:
-                self.M_ref = self.M.copy()
-                self.ref_n = 1
+        if self.M_ref is None and self.n >= self.min_samples and self.gain > 1.0:
+            self.M_ref = self.M.copy()          # the map of the usual medium, once enough real motion was seen
+            self.ref_n = 1
         return ratio
 
     def update_reference(self, u, v, rate: float = 0.04) -> bool:
@@ -674,19 +675,13 @@ class ServoModel:
 
     @property
     def ready(self) -> bool:
-        """Calibration survives a slow medium: weak recent motion does not erase a learned controller.
+        """The servo steers from its first decision: the prior is a direction, and every moving decision corrects
+        it. ``calibrated`` says whether a reference map of the usual medium exists yet."""
+        return True
 
-        Bootstrap still requires enough samples and real motion. Once a usable reference was learned, it is
-        also sufficient for readiness, matching ``M_use`` which steers with that reference when the fast map
-        collapses against an obstacle or in a different medium.
-        """
-        if self.n < self.min_samples:
-            return False
-        if self.gain > 1.0:
-            return True
-        if self.M_ref is None or not np.isfinite(self.M_ref).all():
-            return False
-        return float(np.linalg.norm(self.DIRS @ self.M_ref, axis=1).mean()) > 1.0
+    @property
+    def calibrated(self) -> bool:
+        return self.M_ref is not None and bool(np.isfinite(self.M_ref).all())
 
     @property
     def M_use(self) -> np.ndarray:
@@ -746,357 +741,4 @@ class ServoModel:
         self.ref_n = int(s.get("ref_n", 0))
 
 
-class DepthGround:
-    """Temporary floor geometry from an RGB frame and independently grounded feet.
-
-    Relative inverse depth of a plane is affine in image coordinates. Fit that
-    relation just below the body; excess inverse depth indicates a surface in
-    front of the predicted floor. Missing or inconsistent geometry stays unknown.
-    These predictions are never observations for the persistent ground learner.
-    """
-
-    MODEL = "depth-anything/Depth-Anything-V2-Small-hf"
-    REVISION = "5426e4f0f36572d16453bbda7a8389317b1bef99"
-
-    def __init__(self, device, *, local_files_only: bool = True):
-        import threading
-        import torch
-        from transformers import AutoImageProcessor, AutoModelForDepthEstimation
-
-        self.device = torch.device(device)
-        self.dtype = torch.float16 if self.device.type == "cuda" else torch.float32
-        options = dict(revision=self.REVISION, local_files_only=local_files_only)
-        self.processor = AutoImageProcessor.from_pretrained(self.MODEL, **options)
-        self.model = AutoModelForDepthEstimation.from_pretrained(self.MODEL, dtype=self.dtype, **options).to(self.device).eval()
-        self.lock = threading.Lock()
-
-    def snapshot(self, rgb, feet, body_box):
-        """Return same-frame ``blocked/ground/known`` masks, or None without a supported floor fit."""
-        import torch
-
-        image = np.asarray(rgb, dtype=np.uint8)
-        if self._seed(image.shape[:2], feet, body_box) is None:
-            return None
-        with self.lock, torch.inference_mode():
-            inputs = self.processor(images=image, return_tensors="pt").to(self.device, dtype=self.dtype)
-            prediction = self.model(**inputs).predicted_depth
-            depth = torch.nn.functional.interpolate(prediction[:, None].float(), size=image.shape[:2],
-                                                    mode="bilinear", align_corners=False)[0, 0].cpu().numpy()
-        return self.fit(depth, feet, body_box)
-
-    @staticmethod
-    def _seed(shape, feet, body_box):
-        feet, box = np.asarray(feet, float), np.asarray(body_box, float)
-        if (feet.shape != (2,) or box.shape != (4,) or not np.isfinite(np.r_[feet, box]).all()
-                or (feet < 0).any() or (feet > 1).any() or (box[2:] <= box[:2]).any()):
-            return None
-        h, w = shape
-        half_width = np.clip((box[2] - box[0]) * 1.25, 0.035, 0.12)
-        x0, x1 = max(0.01, feet[0] - half_width), min(0.99, feet[0] + half_width)
-        y0, y1 = feet[1] + 0.02, min(0.98, feet[1] + max(0.08, 0.6 * (box[3] - box[1])))
-        if x1 - x0 < 0.04 or y1 - y0 < 0.035:
-            return None
-        seed = np.zeros((h, w), bool)
-        seed[int(y0 * h):int(y1 * h), int(x0 * w):int(x1 * w)] = True
-        bx0, by0, bx1, by1 = np.clip(box, 0, 1) * [w, h, w, h]
-        seed[int(by0):int(np.ceil(by1)), int(bx0):int(np.ceil(bx1))] = False
-        return seed
-
-    @classmethod
-    def fit(cls, depth, feet, body_box):
-        """Fit geometry without retaining it; exposed separately for inspecting recorded observations."""
-        depth = np.asarray(depth, dtype=np.float64)
-        if depth.ndim != 2 or not np.isfinite(depth).all():
-            return None
-        seed = cls._seed(depth.shape, feet, body_box)
-        if seed is None or seed.sum() < 64:
-            return None
-        h, w = depth.shape
-        yy, xx = np.indices(depth.shape, dtype=np.float64)
-        x, y = xx / w - feet[0], yy / h - feet[1]
-        design = np.stack([x[seed], y[seed], np.ones(seed.sum())], axis=1)
-        values = depth[seed]
-        span = float(np.percentile(depth, 98) - np.percentile(depth, 2))
-        if span < 1e-6 or np.linalg.cond(design) > 500:
-            return None
-        keep = np.ones(len(values), bool)
-        for _ in range(3):
-            plane = np.linalg.lstsq(design[keep], values[keep], rcond=None)[0]
-            residual = values - design @ plane
-            spread = max(1.4826 * float(np.median(abs(residual[keep]))), 0.005 * span)
-            keep = abs(residual) <= 3 * spread
-            if keep.mean() < 0.65:
-                return None
-        error = float(np.sqrt(np.mean(residual[keep] ** 2)))
-        if error > 0.04 * span:
-            return None
-        # Very flat seed predictions contain too little perspective evidence to extrapolate.
-        if float(np.ptp(design[keep] @ plane)) < max(4 * error, 0.025 * span):
-            return None
-        expected = plane[0] * x + plane[1] * y + plane[2]
-        tolerance = max(4 * error, 0.04 * span)
-        difference = depth - expected
-        ground = abs(difference) <= tolerance
-        # A surface well behind the extrapolated supporting plane is a drop/gap,
-        # not evidence that the intervening ground exists.
-        blocked = (difference > tolerance) | (difference < -2 * tolerance)
-        bx0, by0, bx1, by1 = np.clip(body_box, 0, 1) * [w, h, w, h]
-        for mask in (ground, blocked):
-            mask[int(by0):int(np.ceil(by1)), int(bx0):int(np.ceil(bx1))] = False
-        return dict(blocked=blocked, ground=ground, known=ground | blocked, seed=seed,
-                    plane=plane, error=error / span, tolerance=tolerance / span)
-
-
-class GroundAppearance:
-    """What walkable ground looks like, learned from the ground under the body's own feet.
-
-    A coarse HSV histogram of the patch just below the feet, accumulated only while the body moves at its normal
-    pace (so water, where it crawls, is never learned), tells for any pixel how much it looks like ground that was
-    walked on. A destination is offered only if the straight screen path from the feet to it stays on such ground:
-    the far side of a moat or a pit looks like ground too, but the way there does not.
-    """
-
-    BINS = (18, 4, 4)
-
-    def __init__(self, width: int = 320, decay: float = 0.999) -> None:
-        self.width = int(width)
-        self.hist = np.zeros(self.BINS, dtype=np.float64)
-        self.decay = float(decay)
-        self.samples = 0
-
-    def _bins(self, rgb: np.ndarray) -> tuple:
-        hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-        h = np.minimum(hsv[..., 0].astype(int) * self.BINS[0] // 180, self.BINS[0] - 1)
-        s = np.minimum(hsv[..., 1].astype(int) * self.BINS[1] // 256, self.BINS[1] - 1)
-        v = np.minimum(hsv[..., 2].astype(int) * self.BINS[2] // 256, self.BINS[2] - 1)
-        return h, s, v
-
-    def update(self, rgb: np.ndarray, feet) -> None:
-        """`rgb` at the working width; `feet` normalised. Call only while walking at normal pace."""
-        h, w = rgb.shape[:2]
-        x, y = int(feet[0] * w), int(feet[1] * h)
-        patch = rgb[min(h - 1, y + 2):min(h, y + 12), max(0, x - 14):min(w, x + 14)]
-        if patch.size < 30:
-            return
-        hb, sb, vb = self._bins(patch)
-        self.hist *= self.decay
-        np.add.at(self.hist, (hb.ravel(), sb.ravel(), vb.ravel()), 1.0)
-        self.samples += 1
-
-    @property
-    def ready(self) -> bool:
-        return self.samples >= 60
-
-    def walkable(self, rgb: np.ndarray) -> np.ndarray:
-        """Per-pixel score in [0, 1]: how much this looks like ground that was walked on."""
-        hb, sb, vb = self._bins(rgb)
-        peak = self.hist.max() + 1e-9
-        # a ground walked on a hundredth as often as the commonest one is still ground (a path beside a lawn)
-        return np.minimum(self.hist[hb, sb, vb] / (0.01 * peak), 1.0)
-
-    def connected(self, rgb: np.ndarray, feet, point, body_box=None) -> float:
-        """Fraction of the straight screen path from the feet to `point` that lies on walkable-looking ground."""
-        h, w = rgb.shape[:2]
-        score = self.walkable(rgb)
-        n = 40
-        xs = np.clip((feet[0] + (point[0] - feet[0]) * np.linspace(0, 1, n)) * w, 0, w - 1).astype(int)
-        ys = np.clip((feet[1] + (point[1] - feet[1]) * np.linspace(0, 1, n)) * h, 0, h - 1).astype(int)
-        vals = score[ys, xs]
-        keep = np.ones(n, bool)
-        if body_box is not None:
-            x0, y0, x1, y1 = np.asarray(body_box) * [w, h, w, h]
-            keep &= ~((xs >= x0 - 3) & (xs <= x1 + 3) & (ys >= y0 - 3) & (ys <= y1 + 3))
-        keep[-3:] = False                      # the destination's own pixels may be a post, a sign, a door
-        if keep.sum() < 5:
-            return 1.0
-        return float(np.mean(vals[keep] > 0.3))
-
-    def waypoint(self, rgb: np.ndarray, feet, target, body_box=None, bad=None):
-        """Follow learned ground around obstacles toward a normalized point or the base of an object box.
-
-        Returns ``{point, path, frontier}``, or None when no useful approach is visible. ``bad`` is an
-        optional image/grid mask of witnessed bad ground. Unknown appearance is expensive, not forbidden;
-        the returned path stops after a short probe into it. This cannot distinguish two surfaces that
-        share appearance or infer a route hidden behind an obstacle.
-        """
-        if not self.ready:
-            return None
-        h, w = rgb.shape[:2]
-        cols, rows = 40, max(8, round(40 * h / w))
-        shape = np.array([cols, rows])
-        pixel = np.array([w / cols, h / rows])
-        feet, target = np.asarray(feet, float), np.asarray(target, float)
-        if feet.shape != (2,) or target.shape not in ((2,), (4,)) or not np.isfinite(np.r_[feet, target]).all():
-            return None
-        goal = target if len(target) == 2 else np.array([(target[0] + target[2]) / 2, target[3]])
-        start = np.minimum(np.maximum((feet * shape).astype(int), 0), shape - 1)
-        goal_cell = np.minimum(np.maximum((goal * shape).astype(int), 0), shape - 1)
-        known = cv2.resize(self.walkable(rgb).astype(np.float32), (cols, rows), interpolation=cv2.INTER_AREA)
-        blocked = np.zeros((rows, cols), bool) if bad is None else \
-            cv2.resize(np.asarray(bad, np.uint8), (cols, rows), interpolation=cv2.INTER_NEAREST).astype(bool)
-        if body_box is not None:
-            box = np.asarray(body_box, float)
-            lo = np.maximum(np.floor(box[:2] * shape).astype(int), 0)
-            hi = np.minimum(np.ceil(box[2:] * shape).astype(int) + 1, shape)
-            known[lo[1]:hi[1], lo[0]:hi[0]] = 1.0  # the avatar hides the ground immediately behind it
-            blocked[lo[1]:hi[1], lo[0]:hi[0]] = False
-        sx, sy = start
-        blocked[sy, sx], known[sy, sx] = False, 1.0
-        cost = 1.0 + 18.0 * (1.0 - known) ** 2
-        distance = np.full((rows, cols), np.inf)
-        distance[sy, sx] = 0.0
-        parent = np.full((rows, cols, 2), -1, np.int32)
-        queue = [(0.0, int(sx), int(sy))]
-        moves = [(dx, dy, float(np.hypot(pixel[0] * dx, pixel[1] * dy)))
-                 for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (1, -1), (-1, 1), (-1, -1))]
-        while queue:
-            d, x, y = heapq.heappop(queue)
-            if d > distance[y, x]:
-                continue
-            for dx, dy, step_length in moves:
-                nx, ny = x + dx, y + dy
-                if not (0 <= nx < cols and 0 <= ny < rows) or blocked[ny, nx]:
-                    continue
-                if dx and dy and (blocked[y, nx] or blocked[ny, x]):
-                    continue
-                nd = d + step_length * (cost[y, x] + cost[ny, nx]) * 0.5
-                if nd < distance[ny, nx]:
-                    distance[ny, nx], parent[ny, nx] = nd, [x, y]
-                    heapq.heappush(queue, (float(nd), nx, ny))
-        yy, xx = np.indices((rows, cols))
-        separation = np.hypot((xx - goal_cell[0]) * pixel[0], (yy - goal_cell[1]) * pixel[1])
-        terminal = separation <= 2 * pixel.max()
-        if len(target) == 4:
-            terminal &= (yy >= goal_cell[1]) & (xx >= target[0] * cols - 1) & (xx <= target[2] * cols + 1)
-        candidates = terminal & np.isfinite(distance) & ~blocked
-        if not candidates.any():
-            candidates = np.isfinite(distance) & (known > 0.3) & ~blocked
-        if not candidates.any():
-            return None
-        total = distance + 12.0 * separation
-        ey, ex = np.unravel_index(np.argmin(np.where(candidates, total, np.inf)), total.shape)
-        path = [(int(ex), int(ey))]
-        while path[-1] != (sx, sy):
-            px, py = parent[path[-1][1], path[-1][0]]
-            if px < 0:
-                return None
-            path.append((int(px), int(py)))
-        path.reverse()
-        unknown, frontier = 0, not bool(terminal[ey, ex])
-        for k, (x, y) in enumerate(path):
-            unknown = unknown + 1 if known[y, x] < 0.3 else 0
-            if unknown >= 3:
-                path, frontier = path[:k + 1], True
-                break
-        # A waypoint across a bend would make a straight servo cut through the obstacle. Select only a
-        # direct segment whose cost is comparable to the actual connected path, with no known bad cells.
-        chosen = None
-        for x, y in path[1:]:
-            point = (np.array([x, y], float) + 0.5) / shape
-            length = float(np.linalg.norm((point - feet) * [w, h]))
-            n = max(2, int(length / pixel.min()) + 1)
-            line = np.clip((feet + (point - feet) * np.linspace(0, 1, n)[:, None]) * shape, 0, shape - 1).astype(int)
-            if blocked[line[:, 1], line[:, 0]].any() or length * cost[line[:, 1], line[:, 0]].mean() > distance[y, x] * 1.2 + pixel.max():
-                break
-            chosen = point
-            if length >= 0.20 * w:
-                break
-        if chosen is None or np.linalg.norm((chosen - feet) * [w, h]) < 0.025 * w:
-            return None
-        return dict(point=chosen.tolist(), path=((np.asarray(path) + 0.5) / shape).tolist(), frontier=frontier)
-
-
-class Traversability:
-    """What ground the body can walk on, learned from its own motion: a two-class memory over patch features.
-
-    Every decision the patch under the feet is labelled by the body's medium ratio (achieved speed over what the
-    reference servo map predicts): walking as usual is a POSITIVE, moving at a fraction of it (water, mud, a ledge
-    the body slid down) a NEGATIVE. When a destination ends with the body sunk into a slow medium, the patch the
-    mind chose and the last part of the screen path to it are negatives too: the consequence is attributed to
-    the appearance that led there, so the next look vetoes it wherever it appears (from the hill the moat looked
-    like a blue platform; after one sinking every blue-platform ring is known). Nothing here is told what water
-    is. Two reservoirs of unit patch vectors; a patch is scored by its nearest positives against its nearest
-    negatives, and is UNKNOWN when it resembles neither (never walked: the mind may still choose it)."""
-
-    CAP = 512
-    K = 7
-    KNOWN = 0.80           # a patch is known only if an example this alike exists (sealed on this game's frames:
-                           # same-class nearest neighbours sit at 0.82-0.93, cross-class ones at 0.67-0.78)
-    BAD = 0.3              # vote share of walkable among the close neighbours below which known ground is vetoed
-
-    def __init__(self, dim: int, device=None, seed: int = 0) -> None:
-        import torch
-        self.torch = torch
-        self.device = device if device is not None else torch.device("cpu")
-        self.dim = int(dim)
-        self.pos = torch.zeros((self.CAP, self.dim), device=self.device)
-        self.neg = torch.zeros((self.CAP, self.dim), device=self.device)
-        self.n_pos = self.n_neg = 0         # slots filled
-        self.seen_pos = self.seen_neg = 0   # samples ever offered (reservoir)
-        self.rng = np.random.default_rng(seed)
-
-    def _offer(self, bank, n, seen, x) -> tuple[int, int]:
-        x = self.torch.as_tensor(np.asarray(x, dtype=np.float32), device=self.device)
-        x = x / (x.norm() + 1e-6)
-        seen += 1
-        if n < self.CAP:
-            bank[n] = x
-            n += 1
-        else:
-            j = int(self.rng.integers(0, seen))
-            if j < self.CAP:
-                bank[j] = x
-        return n, seen
-
-    def add_positive(self, x) -> None:
-        self.n_pos, self.seen_pos = self._offer(self.pos, self.n_pos, self.seen_pos, x)
-
-    def add_negative(self, x) -> None:
-        self.n_neg, self.seen_neg = self._offer(self.neg, self.n_neg, self.seen_neg, x)
-
-    @property
-    def ready(self) -> bool:
-        return self.n_pos + self.n_neg > 0
-
-    def score(self, patches):
-        """patches: (..., dim) array/tensor of unit patch features -> (score in [0,1], known) as numpy arrays of
-        shape (...). Among the K nearest examples of both classes, the share that is walkable, weighted by how
-        alike they are; KNOWN when the nearest example is at least KNOWN alike. A patch that resembles nothing
-        walked or sunk in is unknown, and unknown ground is never vetoed."""
-        torch = self.torch
-        X = torch.as_tensor(patches, device=self.device, dtype=torch.float32)
-        shape = X.shape[:-1]
-        X = X.reshape(-1, self.dim)
-        X = X / (X.norm(dim=1, keepdim=True) + 1e-6)
-        with torch.no_grad():
-            bank = torch.cat([self.pos[:self.n_pos], self.neg[:self.n_neg]], 0)
-            label = torch.cat([torch.ones(self.n_pos, device=self.device), torch.zeros(self.n_neg, device=self.device)])
-            if bank.shape[0] == 0:
-                return np.ones(shape, dtype=np.float32), np.zeros(shape, dtype=bool)
-            sims = X @ bank.T
-            k = min(self.K, bank.shape[0])
-            top, idx = sims.topk(k, dim=1)
-            w = torch.clamp(top - (self.KNOWN - 0.1), min=0.0)          # examples far below KNOWN do not vote
-            votes = (w * label[idx]).sum(1) / (w.sum(1) + 1e-6)
-            known = top[:, 0] >= self.KNOWN
-            score = torch.where(w.sum(1) > 0, votes, torch.ones_like(votes))
-        return score.reshape(shape).cpu().numpy(), known.reshape(shape).cpu().numpy()
-
-    def summary(self) -> dict:
-        return dict(pos=self.n_pos, neg=self.n_neg, seen_pos=self.seen_pos, seen_neg=self.seen_neg)
-
-    def state(self) -> dict:
-        return dict(pos=self.pos[:self.n_pos].cpu().numpy(), neg=self.neg[:self.n_neg].cpu().numpy(),
-                    seen=np.array([self.seen_pos, self.seen_neg]))
-
-    def load(self, st: dict) -> None:
-        pos, neg = np.asarray(st["pos"]), np.asarray(st["neg"])
-        self.n_pos, self.n_neg = int(len(pos)), int(len(neg))
-        if self.n_pos:
-            self.pos[:self.n_pos] = self.torch.as_tensor(pos, device=self.device)
-        if self.n_neg:
-            self.neg[:self.n_neg] = self.torch.as_tensor(neg, device=self.device)
-        self.seen_pos, self.seen_neg = (int(v) for v in st.get("seen", [self.n_pos, self.n_neg]))
-
-
-__all__ = ["Motion", "GroundMotion", "BodyTrack", "ServoModel", "GroundAppearance", "Traversability"]
+__all__ = ["Motion", "GroundMotion", "VideoBodyTrack", "BodyTrack", "ServoModel"]

@@ -26,10 +26,10 @@ from agent.critic import Critic, CriticActor, CriticConfig, Valuation
 from agent.events import EventDetector
 from agent.navigator import Navigator
 from agent.pilot import Hindsight, HindsightConfig, Pilot, PilotActor
-from agent.replay import FLAG_BLACK, FLAG_CUT, FLAG_EVENT, FLAG_HUD, KIND_ENTER, Replay
+from agent.replay import FLAG_BLACK, FLAG_CUT, FLAG_EVENT, FLAG_HUD, KIND_REACH, Replay
 
 THUMB_HW = (45, 80)
-RUN_PROVENANCE = {"observation_contract": "pixels-and-controller", "version": 1}
+RUN_PROVENANCE = {"observation_contract": "pixels-and-controller", "version": 2}
 
 
 @dataclass
@@ -181,16 +181,19 @@ class Life:
             self.valuation.load(torch.load(ck, map_location=self.learner_device))
             log(f"life: resumed critic from {ck} ({self.valuation.updates} updates)")
         nav_eyes = eyes if hasattr(eyes, "patches") else None
-        self.navigator = Navigator(self.space, self.N, mind, self.out / "visible", log=log, seed=seed, eyes=nav_eyes,
+        self.navigator = Navigator(fleet.spec, self.N, mind, self.out / "visible", log=log, seed=seed, eyes=nav_eyes,
                                    device=device, pilot=self.actor, critic=CriticActor(self.valuation, device),
                                    **self.cfg.navigator)
         self.navigator.on_judged = self._judged
         self.navigator.on_relocalized = self._relocalized
+        self.navigator.on_teacher = self.replay.mark_teacher
+        self.navigator.seen_before = self._seen_before
         self.events = EventDetector(self.N, **self.cfg.events)
         self.scoreboard = Scoreboard(fleet, self.out, log)
         self.judging: dict[str, tuple] = {}      # HUD event key -> (future, instance, event step) awaiting the mind
         self.hud_pending: dict[str, tuple] = {}  # HUD event key -> (step, instance, frames before, box) awaiting persistence
         self.event_counts: dict[str, int] = {}
+        self.neutral_keys: dict[str, int] = {}   # HUD regions whose changes the mind judged as nothing, per region
         self.recent_frames: list[list] = [[] for _ in range(self.N)]   # short frame history for judgements and clips
         self.step = self.replay.written
         self.start_step = self.step
@@ -217,12 +220,24 @@ class Life:
         rp.new_segment(i)
         rp.prev_segment[i], rp.last_place[i] = previous, place
 
-    def _judged(self, i: int, key: str, res: dict, previous: bool, at: int | None = None) -> None:
+    def _seen_before(self, i: int, step: int, before: int) -> bool:
+        """Instance i stood in the visual place of its frame at ``step`` at some frame before ``before`` (the crossing)."""
+        rp = self.replay
+        row = rp.row_at(i, step)
+        if row is None:
+            return False
+        ring = slice(0, rp.R)
+        return bool(((rp.inst[ring] == i) & (rp.place[ring] == rp.place[row]) & (rp.step[ring] >= 0) & (rp.step[ring] < before)).any())
+
+    def _judged(self, i: int, key: str, res: dict, previous: bool, at: int | None = None, kind: int = KIND_REACH,
+                pin: str | None = None, after: int | None = None) -> None:
         """A scene change (``previous``: the segment before the cut earned it) or an interface change seen at fleet
         step ``at`` was judged. The event's valence is written once where it happened (the critic's reward) and
-        smeared over the decisions before it (the pilot's weight). Only a crossing judged progress is pinned: an
-        interface counter is a resource, worth a quarter of a crossing and 1/sqrt(n) of that the n-th time it
-        recurs (live, coins in the moat were read as stars and outweighed everything else)."""
+        smeared over the decisions before it (the pilot's weight). Only a crossing judged progress is pinned, under
+        ``pin`` (the mission step and program, so repeats of one crossing share a count) with the program's ``kind``:
+        an interface counter is a resource, worth a quarter of a crossing and 1/sqrt(n) of that the n-th time it
+        recurs (live, coins in the moat were read as stars and outweighed everything else). A crossing into a view
+        seen before (the place of the first frame ``after`` it was entered already) is a return, never progress."""
         cfg = self.cfg
         v = float(res.get("valence", 0.0))
         n = self.event_counts[key] = self.event_counts.get(key, 0) + 1
@@ -230,6 +245,9 @@ class Life:
             v = float(np.clip(v, -0.25, 0.25)) / np.sqrt(n)
         if res.get("respawn"):
             v = min(v, -0.5)
+        if key.startswith("cut:") and v > 0 and after is not None and at is not None and self._seen_before(i, after, at):
+            self.stats["returns"] = self.stats.get("returns", 0) + 1   # a place this instance stood in before: a return
+            res["kind"], v = "neutral", 0.0
         if v == 0.0 or not self.replay.mark_event(i, v, at=at, previous=previous):
             return
         self.replay.mark_valence(i, v, cfg.event_span if v > 0 else cfg.setback_span, at=at, previous=previous)
@@ -238,7 +256,7 @@ class Life:
             row = self.replay.row_at(i, at) if at is not None else self.replay.row_of(i, 0, previous)
             if row is not None:
                 self.replay.flags[row] |= FLAG_EVENT
-            slot = self.replay.pin_valued(i, res.get("name") or key.split(":")[0], KIND_ENTER, previous, at)
+            slot = self.replay.pin_valued(i, pin or res.get("name") or key.split(":")[0], kind, previous, at)
             self.stats["pinned"] += int(slot is not None)
         else:
             self.stats["gains" if v > 0 else "setbacks"] += 1
@@ -248,8 +266,8 @@ class Life:
         y0, y1, x0, x1 = detail["hud"]
         key = f"hud:{y0 // 4}:{x0 // 8}:{'+' if detail.get('hud_delta', 0) > 0 else '-'}"
         self.stats["hud"] += 1
-        if key in self.judging or key in self.hud_pending:
-            return
+        if key in self.judging or key in self.hud_pending or self.neutral_keys.get(key, 0) >= 3:
+            return                                             # a region judged empty three times (a meter) is left alone
         if getattr(self.mind, "judge", None) is not None and len(self.judging) + len(self.hud_pending) < 4:
             self.hud_pending[key] = (self.step, i, [f.copy() for f in self.recent_frames[i][-4:]], detail["hud"])
 
@@ -268,7 +286,8 @@ class Life:
                     continue
                 pair = np.concatenate([was, np.full((was.shape[0], 4, 3), 255, np.uint8), now], axis=1)
                 context = "a part of the screen that stays fixed while the world moves (an interface element) changed"
-                fut = self.navigator.pool.submit(self.mind.judge, key, before, frames[i].copy(), context, pair)
+                fut = self.navigator.pool.submit(self.mind.judge, key, before, frames[i].copy(), context, pair,
+                                                 self.navigator.memory(i))
                 self.judging[key] = (fut, i, step0)
                 if self.event_counts.get(key, 0) == 0:
                     self._clip(f"hud_{key.replace(':', '_')}_{step0}", before + [frames[i]])
@@ -284,6 +303,8 @@ class Life:
                 res = None
                 self.log(f"life: judgement of {key} failed: {exc!r}")
             if res is not None:
+                if res.get("kind") == "neutral":
+                    self.neutral_keys[key] = self.neutral_keys.get(key, 0) + 1
                 self._judged(i, key, res, False, at=step0)
 
     def _clip(self, name: str, frames: list) -> None:
@@ -486,12 +507,13 @@ class Life:
                     f.write(json.dumps(st, default=str) + "\n")
                 ln, cr, nv = st["learner"], st["critic"], st["navigator"]
                 self.log(f"life: {st['minutes']} min, {st['dec_per_s']} dec/s {st['timers_ms']}, goals {nv['goals']} arrived {nv['arrived']} "
-                         f"arms {nv['arms']} share {nv.get('pilot_share', 0)}, choosers {nv['choosers']} critic share "
-                         f"{nv.get('critic_share', 0)}, servo {'ready' if nv['servo']['ready'] else 'learning'}, "
+                         f"entered {nv.get('transition', 0)} arms {nv['arms']} share {nv.get('pilot_share', 0)}, "
+                         f"stage {nv['stage']} {nv['situation']} target {nv['target']}, servo n={nv['servo']['samples']}, "
                          f"pilot upd {ln.get('updates', 0)} heldout {ln.get('eval_acc_move', 0)}/{ln.get('eval_acc_move_shuffled_goal', 0)} "
                          f"effect skill/cos {ln.get('eval_effect_skill', 0)}/{ln.get('eval_effect_cos', 0)} "
-                         f"goal_rows {ln.get('goal_rows', 0)}, critic upd {cr.get('updates', 0)} reach {cr.get('acc_reach_ema', 0)} "
-                         f"matched {cr.get('acc_matched_ema', 0)} corr {cr.get('value_corr_ema', 0)} {'ready' if self.valuation.ready else ''}, "
+                         f"src_valued {ln.get('src_valued', 0)}, critic upd {cr.get('updates', 0)} reach {cr.get('acc_reach_ema', 0)} "
+                         f"corr {cr.get('value_corr_ema', 0)} teacher {cr.get('acc_teacher_ema', 0)}/{cr.get('teacher_rows', 0)} "
+                         f"{'ready' if self.valuation.ready else ''}{' teacher' if self.valuation.teacher_ready else ''}, "
                          f"places {st['replay']['places']}, mind {nv['mind']}, events {st['events']} | score {st['scoreboard']}")
             if now - self._last_ckpt > cfg.checkpoint_every_s:
                 self._last_ckpt = now

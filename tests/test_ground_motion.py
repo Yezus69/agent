@@ -120,19 +120,20 @@ def test_calibrated_servo_keeps_reference_steering_when_recent_motion_collapses(
     np.testing.assert_allclose(restored.M_use, reference)
 
 
-def test_servo_bootstrap_requires_enough_samples_and_actual_motion():
+def test_servo_steers_from_its_prior_and_calibrates_only_on_actual_motion():
     servo = ServoModel()
+    assert servo.ready and not servo.calibrated
+    assert servo.choose(np.array([0.0, -10.0])) == 2           # up the screen: the stick away from the camera
     for step in range(120):
         servo.update(ServoModel.DIRS[step % 8], np.zeros(2))
-    assert not servo.ready and servo.M_ref is None
-    servo.M_ref = np.zeros((2, 2))
-    assert not servo.ready                 # an empty reference is not a calibration
+    assert servo.M_ref is None and not servo.calibrated        # no motion, no reference map
     servo = ServoModel(min_samples=30)
     for step in range(29):
         u = ServoModel.DIRS[step % 8]
         servo.update(u, 8 * u)
-    assert servo.gain > 1.0
-    assert not servo.ready and servo.M_ref is None
+    assert servo.gain > 1.0 and servo.M_ref is None
+    servo.update(ServoModel.DIRS[5], 8 * ServoModel.DIRS[5])
+    assert servo.calibrated
 
 
 def body_scene(x=110, y=95, *, scroll=0, distractor=False, visible=True):

@@ -33,14 +33,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from agent.gamespec import ActionSpace
-from agent.replay import KIND_REACH
+from agent.replay import ARM_PROGRAM, ARM_REFLEX, KIND_REACH, N_KINDS
 
 CHUNK = 4
 DIST_EDGES = (2, 4, 8, 16, 32, 64)     # buckets: <=2, <=4, ..., <=64, >64
 DIST_CENTERS = (1.5, 3.0, 6.0, 12.0, 24.0, 48.0, 96.0)
 UNIMIX = 0.01
 FIRST_PERSON_FEET = (0.5, 0.9)         # where an unknown body is assumed, so geometry stays finite
-GEO_DIM = 12
+GEO_DIM = 10 + N_KINDS
 
 
 def dist_bucket(k: np.ndarray) -> np.ndarray:
@@ -52,7 +52,7 @@ def geometry(goal: torch.Tensor, feet: torch.Tensor, known: torch.Tensor, kind: 
     feet = torch.where(known[:, None] > 0.5, feet, torch.tensor(FIRST_PERSON_FEET, device=feet.device))
     err = goal - feet
     n = err.norm(dim=-1, keepdim=True)
-    kind_oh = F.one_hot(kind.long().clamp(0, 1), 2).float()
+    kind_oh = F.one_hot(kind.long().clamp(0, N_KINDS - 1), N_KINDS).float()
     return torch.cat([goal, feet, err, n, err / (n + 1e-3), known[:, None].float(), kind_oh], dim=-1)
 
 
@@ -365,7 +365,10 @@ class Hindsight:
         horizon = 1 + held.astype(np.int64)
         idx = np.arange(B * T)
         delta = (points[idx, horizon - 1] - feet.reshape(-1, 2)) * [1.0, rp.aspect]
-        motion_ok = usable[idx, horizon - 1] & (known.reshape(-1) > 0) & (np.linalg.norm(delta, axis=-1) < 0.12)
+        # only free movement teaches what the pad does: not a reflex or a program, and not a stick held against a wall
+        stick = rp.action[s.rows.reshape(-1), self.pilot.axis]
+        free = ~np.isin(rp.arm[s.rows.reshape(-1)], (ARM_REFLEX, ARM_PROGRAM)) & ~((stick != 0) & (np.linalg.norm(delta, axis=-1) < 1e-3))
+        motion_ok = usable[idx, horizon - 1] & (known.reshape(-1) > 0) & (np.linalg.norm(delta, axis=-1) < 0.12) & free
         motion = np.where(motion_ok[:, None], delta * 100.0 / horizon[:, None], 0.0).astype(np.float32)
         acts = to(rp.action[s.act_rows].astype(np.int64)).permute(1, 0, 2, 3)                 # (T,B,C,n)
         amask = to(s.act_mask).permute(1, 0, 2) * to(s.goal_ok.astype(np.float32)).permute(1, 0)[:, :, None]

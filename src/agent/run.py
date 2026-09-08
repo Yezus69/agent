@@ -67,7 +67,8 @@ def cmd_live(args: argparse.Namespace) -> int:
             return 2
         fleet = Sm64Fleet(args.envs, out / "fleet", seed=args.seed, show_window=args.show_window, log=_log,
                           capture=(640, 360)).start()
-        mind = Mind(llm, out / "visible" / "mind", brief=args.brief or fleet.spec.brief, log=_log)
+        mind = Mind(llm, out / "visible" / "mind", brief=args.brief or fleet.spec.brief, mission=fleet.spec.mission,
+                    hows=[p.name for p in fleet.spec.programs], log=_log)
     eyes = PlaceEmbedder(device=device)
     cfg = LifeConfig(**(json.loads(Path(args.config).read_text()) if args.config else {}))
     if args.hz:
