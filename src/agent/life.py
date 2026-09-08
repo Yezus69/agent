@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from concurrent.futures import wait
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,7 +26,7 @@ from agent.critic import Critic, CriticActor, CriticConfig, Valuation
 from agent.events import EventDetector
 from agent.navigator import Navigator
 from agent.pilot import Hindsight, HindsightConfig, Pilot, PilotActor
-from agent.replay import FLAG_CUT, FLAG_EVENT, FLAG_HUD, KIND_ENTER, Replay
+from agent.replay import FLAG_BLACK, FLAG_CUT, FLAG_EVENT, FLAG_HUD, KIND_ENTER, Replay
 
 THUMB_HW = (45, 80)
 RUN_PROVENANCE = {"observation_contract": "pixels-and-controller", "version": 1}
@@ -130,7 +131,7 @@ class Life:
             if provenance != RUN_PROVENANCE:
                 raise RuntimeError(error)
             return out
-        learned = [out / name for name in ("pilot.pt", "critic.pt", "state.json", "visible", "atlas", "routes", "cortex")]
+        learned = [out / name for name in ("pilot.pt", "critic.pt", "replay.npz", "state.json", "visible", "atlas", "routes", "cortex")]
         if any(path.exists() for path in learned) or any(out.glob("experiments*.npz")):
             raise RuntimeError(error)
         out.mkdir(parents=True, exist_ok=True)
@@ -157,6 +158,9 @@ class Life:
         D = int(eyes.dim)
         self.replay = Replay(self.N, D, self.space.n_heads, ring_steps=self.cfg.ring_steps, window_len=self.cfg.window_len,
                              reservoir_windows=self.cfg.reservoir_windows, valued_windows=self.cfg.valued_windows, seed=seed)
+        if (self.out / "replay.npz").exists():
+            self.replay.load(self.out / "replay.npz")
+            log(f"life: resumed replay ({self.replay.written} steps, {len(self.replay.val_used)} valued windows)")
         # the learner trains on a second GPU when there is one (next to the VLM, which leaves a few GB), so the
         # eyes and the body's trackers on the first GPU never queue behind training kernels
         self.learner_device = self._learner_device(device)
@@ -181,13 +185,16 @@ class Life:
                                    device=device, pilot=self.actor, critic=CriticActor(self.valuation, device),
                                    **self.cfg.navigator)
         self.navigator.on_judged = self._judged
+        self.navigator.on_relocalized = self._relocalized
         self.events = EventDetector(self.N, **self.cfg.events)
         self.scoreboard = Scoreboard(fleet, self.out, log)
         self.judging: dict[str, tuple] = {}      # HUD event key -> (future, instance, event step) awaiting the mind
         self.hud_pending: dict[str, tuple] = {}  # HUD event key -> (step, instance, frames before, box) awaiting persistence
         self.event_counts: dict[str, int] = {}
         self.recent_frames: list[list] = [[] for _ in range(self.N)]   # short frame history for judgements and clips
-        self.step = 0
+        self.step = self.replay.written
+        self.start_step = self.step
+        self.navigator.step = self.step
         self.t0 = time.time()
         self.stats = {"hud": 0, "cuts": 0, "progress": 0, "gains": 0, "setbacks": 0, "pinned": 0}
         self.timers: dict[str, float] = {}       # EMA seconds per loop stage (where the step time goes)
@@ -195,8 +202,21 @@ class Life:
         self._last_ckpt = self.t0
         self._stop = False
         self.learner_started = False
+        if (self.out / "state.json").exists():
+            state = json.loads((self.out / "state.json").read_text(encoding="utf-8"))
+            self.event_counts.update(state.get("event_counts", {}))
+            self.stats.update(state.get("events", {}))
 
     # -- what the mind's judgements do to the replay ----------------------------------------------------------
+    def _relocalized(self, i: int, at: int) -> None:
+        """A corrected body identity is not movement; remove its disputed hindsight labels in every tier."""
+        rp = self.replay
+        disputed = (rp.inst == i) & (rp.step >= at) & (rp.step < rp.written)
+        rp.feet[disputed] = np.nan
+        previous, place = rp.prev_segment[i], rp.last_place[i]
+        rp.new_segment(i)
+        rp.prev_segment[i], rp.last_place[i] = previous, place
+
     def _judged(self, i: int, key: str, res: dict, previous: bool, at: int | None = None) -> None:
         """A scene change (``previous``: the segment before the cut earned it) or an interface change seen at fleet
         step ``at`` was judged. The event's valence is written once where it happened (the critic's reward) and
@@ -215,26 +235,22 @@ class Life:
         self.replay.mark_valence(i, v, cfg.event_span if v > 0 else cfg.setback_span, at=at, previous=previous)
         if key.startswith("cut:") and v > 0:
             self.stats["progress"] += 1
-            row = self.replay.row_of(i, 0, previous)
+            row = self.replay.row_at(i, at) if at is not None else self.replay.row_of(i, 0, previous)
             if row is not None:
                 self.replay.flags[row] |= FLAG_EVENT
-            slot = self.replay.pin_valued(i, res.get("name") or key.split(":")[0], KIND_ENTER, previous)
+            slot = self.replay.pin_valued(i, res.get("name") or key.split(":")[0], KIND_ENTER, previous, at)
             self.stats["pinned"] += int(slot is not None)
         else:
             self.stats["gains" if v > 0 else "setbacks"] += 1
 
     def _hud_event(self, i: int, detail: dict, frames: np.ndarray) -> None:
-        """A HUD region changed: judged once per region and direction, once the change has lasted; credited on
-        every recurrence."""
+        """Queue a HUD region change; every recurrence must persist and supply its own pixel evidence."""
         y0, y1, x0, x1 = detail["hud"]
         key = f"hud:{y0 // 4}:{x0 // 8}:{'+' if detail.get('hud_delta', 0) > 0 else '-'}"
         self.stats["hud"] += 1
         if key in self.judging or key in self.hud_pending:
             return
-        cached = getattr(self.mind, "judgements", {}).get(key)
-        if cached is not None:
-            self._judged(i, key, cached, False, at=self.step)
-        elif getattr(self.mind, "judge", None) is not None and len(self.judging) + len(self.hud_pending) < 4:
+        if getattr(self.mind, "judge", None) is not None and len(self.judging) + len(self.hud_pending) < 4:
             self.hud_pending[key] = (self.step, i, [f.copy() for f in self.recent_frames[i][-4:]], detail["hud"])
 
     def _poll_hud(self, frames: np.ndarray, flags: np.ndarray) -> None:
@@ -280,7 +296,8 @@ class Life:
     # -- bookkeeping ---------------------------------------------------------------------------------------------
     def status(self) -> dict:
         el = time.time() - self.t0
-        return {"step": self.step, "minutes": round(el / 60, 1), "dec_per_s": round(self.step * self.N / max(1e-6, el)),
+        return {"step": self.step, "minutes": round(el / 60, 1),
+                "dec_per_s": round((self.step - self.start_step) * self.N / max(1e-6, el)),
                 "replay": self.replay.summary(), "navigator": self.navigator.summary(),
                 "learner": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self.learner.last.items()},
                 "critic": {k: (round(v, 3) if isinstance(v, float) else v) for k, v in self.valuation.last.items()},
@@ -291,8 +308,20 @@ class Life:
     def checkpoint(self) -> None:
         self.prepare_output(self.out)
         self.navigator.save()
-        torch.save(self.learner.state(), self.out / "pilot.pt")
-        torch.save(self.valuation.state(), self.out / "critic.pt")
+        resume = self.learner_started and not self._stop
+        if resume:
+            self.learner.stop()
+            self.valuation.stop()
+        try:
+            for name, learner in (("pilot", self.learner), ("critic", self.valuation)):
+                tmp = self.out / f"{name}.pt.tmp"
+                torch.save(learner.state(), tmp)
+                tmp.replace(self.out / f"{name}.pt")
+        finally:
+            if resume:
+                self.learner.start()
+                self.valuation.start()
+        self.replay.save(self.out / "replay.npz")
         try:
             ev = self.events
             if ev.seen >= ev.warmup:
@@ -361,6 +390,15 @@ class Life:
             self._stop = True
             self.learner.stop()
             self.valuation.stop()
+            pending = [future for future, _, _ in self.judging.values()]
+            pending += [it.judging[0] for it in self.navigator.inst if it.judging is not None]
+            if pending:
+                _, unfinished = wait(pending, timeout=30.0)
+                self._poll_judgements()
+                for i in range(self.N):
+                    self.navigator._poll_judgement(i)
+                if unfinished:
+                    self.log(f"life: {len(unfinished)} judgements were still unfinished at shutdown")
             self.navigator.close()
             self.checkpoint()
         return self.status()
@@ -378,13 +416,14 @@ class Life:
         th = thumbs_of(frames)
         prev_thumbs = th.copy()
         self.events.update(frames)
+        was_black = np.zeros(N, dtype=bool)
         (self.out / "life.jsonl").touch()
         self._watchdog()
         deadline = time.time() + max_minutes * 60.0
         period = 1.0 / cfg.max_hz if cfg.max_hz > 0 else 0.0
         next_tick = time.perf_counter()
         while time.time() < deadline and not self._stop and not (self.out / "STOP").exists():
-            if max_steps is not None and self.step >= max_steps:
+            if max_steps is not None and self.step - self.start_step >= max_steps:
                 break
             if period:
                 wait = next_tick - time.perf_counter()
@@ -403,8 +442,8 @@ class Life:
                     self.replay.offer_reservoir(i)
             for i in range(N):
                 rf = self.recent_frames[i]
-                rf.append(frames[i])
-                if len(rf) > 8:
+                rf.append(visual_frames[i].copy())
+                if len(rf) > 4:
                     rf.pop(0)
             t0 = self._tick("replay", t0)
             res = fleet.step(decided)
@@ -417,19 +456,20 @@ class Life:
             th = thumbs_of(frames)
             flags, details = self.events.update(frames, (feats * prev_feats).sum(axis=1))
             for i in range(N):
-                if flags[i] & FLAG_CUT and self.replay.seg_len[i] >= 8:
+                if flags[i] & FLAG_CUT and not was_black[i]:
                     # a load is cut -> black -> cut; the black stub is not a segment of its own, else the
                     # "previous segment" a door event credits would be the stub
                     self.replay.new_segment(i)
                     self.stats["cuts"] += 1
+            was_black = (flags & FLAG_BLACK) != 0
             t0 = self._tick("events", t0)
             nav.observe(visual_frames, feats, decided, flags, hud=self.events.hud_mask)
             t0 = self._tick("observe", t0)
             self.replay.flags[self.replay._block_rows(self.step - 1)] |= flags     # the transition into this frame
             for i in range(N):
                 if flags[i] & FLAG_HUD and details[i].get("hud") is not None and not (flags[i] & FLAG_CUT):
-                    self._hud_event(i, details[i], frames)
-            self._poll_hud(frames, flags)
+                    self._hud_event(i, details[i], visual_frames)
+            self._poll_hud(visual_frames, flags)
             self._poll_judgements()
             self.scoreboard.update(self.step, arm)
             self._tick("score", t0)
@@ -448,7 +488,8 @@ class Life:
                 self.log(f"life: {st['minutes']} min, {st['dec_per_s']} dec/s {st['timers_ms']}, goals {nv['goals']} arrived {nv['arrived']} "
                          f"arms {nv['arms']} share {nv.get('pilot_share', 0)}, choosers {nv['choosers']} critic share "
                          f"{nv.get('critic_share', 0)}, servo {'ready' if nv['servo']['ready'] else 'learning'}, "
-                         f"pilot upd {ln.get('updates', 0)} stick {ln.get('acc_stick', 0)}/{ln.get('acc_stick_shuffled_goal', 0)} "
+                         f"pilot upd {ln.get('updates', 0)} heldout {ln.get('eval_acc_move', 0)}/{ln.get('eval_acc_move_shuffled_goal', 0)} "
+                         f"effect skill/cos {ln.get('eval_effect_skill', 0)}/{ln.get('eval_effect_cos', 0)} "
                          f"goal_rows {ln.get('goal_rows', 0)}, critic upd {cr.get('updates', 0)} reach {cr.get('acc_reach_ema', 0)} "
                          f"matched {cr.get('acc_matched_ema', 0)} corr {cr.get('value_corr_ema', 0)} {'ready' if self.valuation.ready else ''}, "
                          f"places {st['replay']['places']}, mind {nv['mind']}, events {st['events']} | score {st['scoreboard']}")

@@ -13,9 +13,9 @@ reads) it predicts two things about a candidate destination:
   reward 1 for the rest of the horizon, a setback the opposite), a Monte-Carlo estimate under the agent's own
   behaviour with no bootstrap: a scene cut ends the path and its worth arrives through the judged event.
 
-Live, the navigator scores the candidate rings of the current frame with the expected return P(reach) * value
-and creates a destination at once, so the body keeps walking while the VLM thinks; the mind's picks and the
-critic's compete as arms by the new places their walks found.
+Live, exploitation samples candidate rings with weight P(reach) * exp(value / temperature), alongside explicit
+uniform exploration. The body keeps walking while the VLM thinks; the mind's picks and the critic's compete as
+arms by the new places their walks found.
 """
 
 from __future__ import annotations

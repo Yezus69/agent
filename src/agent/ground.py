@@ -231,6 +231,28 @@ class VideoBodyTrack:
     def reset(self) -> None:
         with self._lock:
             self.session, self.last, self._step, self._index = None, None, None, 0
+            self._prepared = None
+
+    @staticmethod
+    def prepare_batch(trackers, frames, step: int) -> None:
+        """Encode current frames together; each tracker retains its own mask history and decoder."""
+        if len(trackers) < 2:
+            return
+        leader = trackers[0]
+        if len(trackers) != len(frames) or any(
+                t.model is not leader.model or t.session is None or (t._step is not None and step <= t._step)
+                for t in trackers):
+            raise ValueError("batched video frames need active shared-model sessions and increasing steps")
+        with leader._lock, leader.torch.inference_mode():
+            inputs = leader.processor(images=list(frames), device=leader.device, return_tensors="pt").to(
+                leader.device, dtype=leader.dtype)
+            features = leader.model.get_image_features(inputs.pixel_values, return_dict=True)
+            for j, tracker in enumerate(trackers):
+                tracker.session.cache.cache_vision_features(tracker._index, {
+                    "vision_feats": [f[:, j:j + 1].contiguous() for f in features.fpn_hidden_states],
+                    "vision_pos_embeds": [p[:, j:j + 1].contiguous() for p in features.fpn_position_encoding],
+                })
+                tracker._prepared = (step, inputs.pixel_values[j:j + 1], inputs.original_sizes[j:j + 1])
 
     def seed(self, rgb, box, step: int) -> dict:
         """Start from a current-frame box observed independently of this tracker."""
@@ -263,16 +285,21 @@ class VideoBodyTrack:
         if rgb.ndim != 3 or rgb.shape[2] != 3:
             raise ValueError("video body tracking needs an RGB frame")
         h, w = rgb.shape[:2]
-        inputs = self.processor(images=rgb, device=self.device, return_tensors="pt").to(self.device, dtype=self.dtype)
+        prepared, self._prepared = self._prepared, None
+        if prepared is not None and prepared[0] == step:
+            pixels, original_sizes = prepared[1:]
+        else:
+            inputs = self.processor(images=rgb, device=self.device, return_tensors="pt").to(self.device, dtype=self.dtype)
+            pixels, original_sizes = inputs.pixel_values, inputs.original_sizes
         if box is not None:
             self.processor.add_inputs_to_inference_session(
                 self.session, frame_idx=0, obj_ids=1,
-                input_boxes=[[(box * [w, h, w, h]).tolist()]], original_size=inputs.original_sizes[0],
+                input_boxes=[[(box * [w, h, w, h]).tolist()]], original_size=original_sizes[0],
             )
         with self.torch.inference_mode():
-            output = self.model(inference_session=self.session, frame_idx=self._index, frame=inputs.pixel_values[0])
+            output = self.model(inference_session=self.session, frame_idx=self._index, frame=pixels[0])
             mask = self.processor.post_process_masks(
-                [output.pred_masks], original_sizes=inputs.original_sizes, binarize=True,
+                [output.pred_masks], original_sizes=original_sizes, binarize=True,
             )[0].squeeze().cpu().numpy().astype(bool)
             score = float(output.object_score_logits.squeeze().float().cpu())
         if not np.isfinite(score) or score <= 0:

@@ -22,7 +22,7 @@ inside the agent: a live game has none. Two RTX 4090s, 10-20 Hz play, learning f
 | **Eyes** | `place.py` | frozen DINOv2-small grid features of every frame (4608-d) and a finer patch grid | nothing (frozen) |
 | **Ground** | `ground.py` | per decision: the background homography (KLT + RANSAC), the body's screen position (SAM2 video identity, colour and template fallback), a 2×2 stick→motion **servo** by recursive least squares, walkable-ground appearance, traversability of patch features, floor geometry from monocular depth | its own motion |
 | **Body** | `navigator.py` | carries the mind's screen target through the homographies, re-measures it by template, steers it with the servo **or the pilot**, runs reflexes (overlays, freezes, escapes), controller experiments when an approach stalls, hazards per visual place, sinking/return, and exports feet, homography, objective and acting arm for the replay | outcomes of its own destinations |
-| **Pilot** | `pilot.py` | the learned controller: two thumbnails + eye feature + (goal point, feet, error, goal kind) + previous action → GRU → a 4-decision action chunk for every pad head and a temporal-distance head | **hindsight**: where the feet stood k decisions later, back-projected through the stored homographies into each frame, is the goal; the actions executed are the targets; weighted by reachability advantage and by the mind's judgements |
+| **Pilot** | `pilot.py` | two thumbnails + eye feature + goal geometry → GRU and a direct goal path → pad chunks; a separate action-effect model predicts movement without seeing the goal and selects the stick that reduces target error | **backpropagation** from hindsight actions and observed one/two-decision camera-compensated movement; a learned global control term plus a regularized visual residual discourages image memorization |
 | **Critic** | `critic.py` | the learned chooser: the thumbnail with a candidate point drawn in + eye feature + the pilot's goal geometry → P(reach) and the return of the way there; scores the candidate rings of the current frame and names a destination at once, so the body walks while the VLM thinks | **hindsight**: a future foothold carried back into the frame was reached, a point at the same distance was not; the return is the discounted novelty (the first sight of a visual place pays 1, its n-th entry 1/√n) plus the mind's judged events along the way, Monte Carlo, no bootstrap |
 | **Replay** | `replay.py` | rows of feature, thumbnail, action, feet, homography, objective, arm, flags, visual place, novelty (on entering the place), judged event (once, where it happened) and valence (the same verdict smeared over the decisions before it); segments cut at scene changes; a ring, a per-place reservoir and a valued store of crossings judged progress | — |
 | **Mind** | `mind.py` | the VLM with three jobs: `plan` keeps a notebook (goal, plan, step now, lessons, controls, places); `look` picks the next visible target given the notebook and remembered experience; `judge` says whether a scene change or a HUD change was progress, a setback or nothing, reading the interface region before and after | the adapter's one-sentence brief, the notebook, the body's outcomes and measurements |
@@ -52,13 +52,20 @@ is scene-specific, because scene knowledge would have to be rewritten for every 
    as uncertain only when its error exceeds half the remaining distance (at least 45 px), and arrival tolerates
    the carried error (10 px plus it, up to 22 px): on plain ground no template ever renews it.
 5. HUD changes that have lasted a second and completed scene changes go to the mind's `judge` (asynchronously,
-   cached per HUD region; the judge reads the magnified region before and after, and a cut back to a view seen
+   cached only for identical crop pixels; independent reads of the full-resolution before/after crops must
+   verify changed printed integers before any HUD reward, and a cut back to a view seen
    before or a respawn is never progress). A verdict writes the event once on the row where the change happened
    (the critic's reward; the row is addressed by its fleet step, so a verdict that arrives after the next cut,
    the star counter before the star's fade, still lands), smears valence over the decisions before it (the
    pilot's weight) and, for a crossing judged progress, pins a valued window (kind *enter*). An interface counter
    is a resource: worth at most a quarter of a crossing, and 1/√n of that the n-th time the same counter changes
    the same way. The body's own measurement counts too: sinking into a slow medium is a setback of −0.5.
+
+SAM's image encoder batches active instances; every instance still receives a mask for every frame with its own
+tracking history. Two successive independent disagreements can correct a persistent bad body identity. The
+disputed feet are invalidated in every replay tier and learning starts a new segment, without a scene reward.
+Crossing verdicts retain their last pre-cut decision through loading and VLM latency. Event and valence updates
+reach reservoir copies too; valued crossing windows include the final controller action that caused entry.
 
 Two learner threads start after `learner_warmup_steps`: the pilot at 5 updates/s and the critic at 2, each with
 its own batch producer and random generator. They share the interpreter with the loop: measured on this box, each
@@ -78,8 +85,16 @@ motion is the ground the player reached. Nothing in the pilot's goal depends on 
 
 ## 4. How the pilot earns control
 
-`Hindsight.ready` becomes true after `ready_updates` once stick accuracy on rows where the stick moved beats
-accuracy on shuffled goals by `ready_margin` (goal use, not momentum). `Navigator._pick_arm` then chooses the arm
+One fifth of 128-decision blocks is held out from pilot backpropagation, including the previous thumbnail and
+complete future path. Original decision identities keep this split intact in reservoir and valued copies.
+`Hindsight.ready` requires either accurate first-decision actions that beat equal-distance shuffled goal
+directions, or an action-effect model that predicts held-out movement better than both zero movement and
+shuffled actions, with directional cosine at least 0.5. Both routes require `ready_updates` and repeated
+evaluations. Action-effect steering optimizes the actual screen goal; the model itself never sees that goal.
+The visual residual is used only when its held-out error beats the global model by 5%; both keep learning.
+The controller mode is fixed for each walk, so an evaluation fluctuation cannot switch it mid-walk.
+The recurrent state advances every decision, including the second action of a committed chunk.
+`Navigator._pick_arm` then chooses the arm
 for each new walk by Thompson sampling over both arms' arrivals, with a 10% floor for the pilot so it keeps
 getting the walks it learns from. A pilot walk that stalls for `BLOCKED_AFTER` decisions is handed to the servo
 and its controller experiments and counts as a pilot failure. Every row of `goals.jsonl` records the arm that
@@ -95,13 +110,20 @@ its predicted values correlate at least 0.1 with the realised returns (EMAs; `ac
 unreached at the same distance, is reported beside them: it says how far the picture alone foretells the walk).
 From then on an instance with no destination and no reflex claiming it gets one from the critic: the candidate
 rings of the current frame (the same generator the mind is offered, with the same hazard, ground and interface
-filters, and never a remembered backtrack), scored by P(reach) × value, drawn by Boltzmann at temperature 0.05,
-one ring in seven uniformly (the critic knows only where it has been). Every pick of the mind draws once between
+filters), with one ring in seven chosen uniformly (the critic knows only where it has been). Exploitation weights rings by
+P(reach) × exp(value / temperature), so a zero-reach ring does not get unit mass from exponentiation.
+Training mixes short and full-range horizons to cover the distances of live candidate rings.
+Every pick of the mind draws once between
 the two choosers by Thompson sampling over the share of each chooser's walks that founded a place never seen
 before, with a 10% floor each: when the mind wins, its pick supersedes a running critic walk at once; when the
 critic wins, the mind's pick is only its opinion this time and the critic walks instead. The mind's lasting
 objective, its enter goals and its scans are untouched by critic walks. `goals.jsonl` records `chooser`, the
 novelty a walk gathered and the places it founded; `navigator.choosers` and `critic_share` are the arms' record.
+
+While sunk, the critic can choose recovery walks and revisit known routes across unfamiliar medium. Endpoint
+hazards still apply. Return anchors require independent ground confirmation; speed alone cannot label swimming
+as firm ground. Two ground observations clear sinking even while stopped, and periodic escapes do not interrupt
+a progressing recovery or an active controller experiment.
 
 ## 5. The mind's context
 
@@ -111,6 +133,8 @@ messages) with a memory sheet of pictures. `plan` runs at the start, after every
 look sets `replan`, and every 40 looks; it receives the outcomes, the experience summary, the motor memory's
 measured control effects and the messages read. Prompts are general; the model is asked to use what it knows
 about games of this kind and to trust the screen over that knowledge.
+An independently absent target overrides a planner's claim that it is visible and triggers another view.
+Each resumed game replans from its actual opening frame, while retaining learned controls and experience.
 
 ## 6. Commands
 
@@ -128,14 +152,21 @@ CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2 llama-server.exe -m <gemma.g
   --host 127.0.0.1 --port 8090 -np 2 -c 32768 -ngl 99 -fa on --jinja --image-max-tokens 1120 -b 4096 -ub 4096
 ```
 
-Outputs under `<out>/`: `life.jsonl` (status every 30 s), `result.json`, `pilot.pt`, `critic.pt`, `visible/goals.jsonl`
+Outputs under `<out>/`: `life.jsonl` (status every 30 s), `result.json`, `pilot.pt`, `critic.pt`, `replay.npz`, `visible/goals.jsonl`
 (one row per destination with outcome, arm and chooser), `visible/navigator.json`, `visible/hazards.npz`,
 `visible/experience/`, `visible/mind/notebook.json`, `visible/mind/{looks,plans,judgements}.jsonl` with every
 annotated frame the model saw, `visible/play.mp4`, and the owner-only `score.jsonl` / `score_rows.npy`.
 
+Reusing the output directory retains model/optimizer weights and all occupied replay tiers, visual-place counts,
+and event counts. It starts a new continuous game, with fresh replay segments and no state restore. Use the same
+fleet/replay dimensions. Model checkpoints pause updates while writing, then replace files atomically; shutdown
+allows pending judgements up to 30 seconds before saving their rewards and examples.
+
 ## 7. What is measured
 
-- `learner.acc_stick` vs `acc_stick_shuffled_goal`: the gap is the pilot's use of the goal.
+- `learner.eval_acc_move` vs `eval_acc_move_shuffled_goal`: paired first-action accuracy on held-out blocks.
+- `learner.eval_effect_mse`, `eval_effect_zero_mse`, `eval_effect_shuffled_mse`, and `eval_effect_cos`: movement
+  prediction on held-out blocks and whether the actual control explains it. Training loss alone is insufficient.
 - `critic.acc_reach` / `acc_matched` / `value_corr` (EMAs): the critic's calibration, how far the picture alone
   foretells the walk, and whether its values follow the point; `replay.places`: the visual places seen so far.
 - `navigator.arms`: goals and arrivals per steering arm, hand-offs, and `pilot_share`; `navigator.choosers`:
@@ -145,9 +176,14 @@ annotated frame the model saw, `visible/play.mp4`, and the owner-only `score.jso
   losses) and what the replay kept; `valued_keys` should hold crossings, never interface counters.
 - The sealed scoreboard (scenes entered, stars) is the owner's, never the agent's.
 
-On the mock (`tests/test_pilot.py`): after 900 hindsight updates on a scripted walker's data the pilot closes
-~85% of the distance to fresh screen goals it never saw (an oracle closes 93%, random none). On the same data
-(`tests/test_critic.py`) 400 updates give the critic a reach accuracy of ~0.9 and values that correlate ~0.5
-with the realised returns; on that featureless field the picture does not foretell the walk's direction, so
-its matched accuracy stays at chance, as it should. On the mock life (`tests/test_life_mock.py`) two instances
-cross the bridge, enter the room and take the star inside 1500 decisions while the learners train beside them.
+Live validation on 2026-09-08 used fresh native SM64 lives and their retained replay, without state restore or
+mock environments. On 1,116 held-out movement labels, the learned global control term reduced error by 28%
+relative to zero movement, with directional cosine 0.673. In the subsequent four-minute two-instance life,
+the pilot completed 18 of 61 walks without servo handoff. Of the 15 arrivals with at least two sealed position
+samples, none were motionless; median net movement was 360 game units. The runs had not entered the castle or
+earned a star. The final 2.5-minute run with global/visual model selection completed another 5 of 12 pilot walks
+without a handoff; all four arrivals with sufficient sealed samples showed real movement. Its final held-out
+movement MSE was 2.935, versus 4.437 for zero movement and 4.646 with shuffled actions, cosine 0.566.
+These establish learned control and live movement, not reliable mission completion or a guarantee
+that more compute alone will beat the game. The critic's calibration and long-horizon progress remain unproven.
+Artifacts are under `runs/agent/live_improvement_20260908/` (ignored run data, not source or tests).

@@ -30,6 +30,8 @@ an event judged progress, never evicted, sampled by 1/sqrt(count per event key))
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+from pathlib import Path
 
 import numpy as np
 
@@ -113,6 +115,9 @@ class Sample:
 
 
 class Replay:
+    COLUMNS = ("feat", "thumb", "action", "feet", "H", "objective", "arm", "segment", "flags", "valence",
+               "place", "novelty", "event", "step", "inst")
+
     def __init__(self, n_inst: int, feat_dim: int, n_heads: int, *, ring_steps: int = 50_000, window_len: int = 48,
                  reservoir_windows: int = 3000, valued_windows: int = 1000, per_place_cap: int = 6,
                  place_cos: float = 0.92, places: int = 4096, thumb_hw: tuple[int, int] = (45, 80), seed: int = 0) -> None:
@@ -166,6 +171,54 @@ class Replay:
         self.val_kind: dict[int, int] = {}
         self.val_count: dict[str, int] = {}
         self.stats = {"reservoir_offers": 0, "reservoir_kept": 0, "valued_pinned": 0}
+
+    def save(self, path: str | Path) -> None:
+        """Keep the actual demonstrations across compute budgets, including rare successful crossings."""
+        rows = np.concatenate([np.arange(self.ring_size)] +
+                              [np.arange(self._slot_rows(s).start, self._slot_rows(s).stop)
+                               for s in self.res_used + self.val_used])
+        meta = {"shape": [self.N, self.D, self.L, self.blocks, self.n_res, self.n_val],
+                "written": self.written, "next_segment": self._next_segment,
+                "res_used": self.res_used, "res_by_place": self.res_by_place, "res_seen": self.res_seen,
+                "val_used": self.val_used, "val_key": self.val_key, "val_kind": self.val_kind,
+                "val_count": self.val_count, "stats": self.stats, "rng": self.rng.bit_generator.state}
+        path = Path(path)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        with tmp.open("wb") as f:
+            np.savez(f, rows=rows, meta=np.array(json.dumps(meta)), centroids=self.index.C[:self.index.n],
+                     entries=self.index.entries[:self.index.n], places=np.asarray(self.places, dtype=np.float32),
+                     **{name: getattr(self, name)[rows] for name in self.COLUMNS})
+        tmp.replace(path)
+
+    def load(self, path: str | Path) -> None:
+        """Resume learning from pixels and actions; the new game's first frame starts a new segment."""
+        with np.load(path, allow_pickle=False) as data:
+            meta = json.loads(str(data["meta"]))
+            shape = [self.N, self.D, self.L, self.blocks, self.n_res, self.n_val]
+            if meta["shape"] != shape or len(data["centroids"]) > len(self.index.C):
+                raise ValueError("Replay dimensions differ from the checkpoint; use the original run configuration.")
+            rows = data["rows"]
+            for name in self.COLUMNS:
+                if data[name].shape != (len(rows), *getattr(self, name).shape[1:]):
+                    raise ValueError(f"Replay checkpoint column {name} has incompatible dimensions.")
+            for name in self.COLUMNS:
+                getattr(self, name)[rows] = data[name]
+            self.written = int(meta["written"])
+            self._next_segment = int(meta["next_segment"])
+            self.index.n = len(data["centroids"])
+            self.index.C[:self.index.n] = data["centroids"]
+            self.index.entries[:self.index.n] = data["entries"]
+            self.places = list(data["places"])
+            for name in ("res_used", "val_used", "val_count", "stats"):
+                setattr(self, name, meta[name])
+            for name in ("res_by_place", "res_seen", "val_key", "val_kind"):
+                setattr(self, name, {int(k): v for k, v in meta[name].items()})
+            self.res_free = sorted(set(range(self.n_res)) - set(self.res_used))
+            self.val_free = sorted(set(range(self.n_res, self.n_res + self.n_val)) - set(self.val_used))
+            self.rng.bit_generator.state = meta["rng"]
+        for i in range(self.N):
+            self.new_segment(i)
+        self.prev_segment[:] = -1
 
     # -- segments and ring writes ---------------------------------------------------------------------
     def new_segment(self, i: int) -> int:
@@ -253,21 +306,21 @@ class Replay:
         """Credit the ``span`` rows up to and before the event with a decaying share of value, inside its segment:
         the pilot's weight on imitating them. Recurring verdicts cannot push a row past one event's worth."""
         r = self._event_row(i, at, previous)
-        n, v = 0, float(value)
-        while r is not None and n < int(span):
-            self.valence[r] = float(np.clip(self.valence[r] + v, -1.0, 1.0))
-            v *= decay
-            n += 1
-            back, ok = self.advance(np.array([r]), -1)
-            r = int(back[0]) if ok[0] else None
-        return n
+        if r is None:
+            return 0
+        age = self.step[r] - self.step
+        affected = (self.inst == i) & (self.segment == self.segment[r]) & (age >= 0) & (age < int(span))
+        self.valence[affected] = np.clip(self.valence[affected] + float(value) * decay ** age[affected], -1.0, 1.0)
+        return int(affected[:self.R].sum())
 
     def mark_event(self, i: int, value: float, *, at=None, previous: bool = False) -> bool:
         """Write a judged change's valence once, on the row where it happened. The critic's reward."""
         r = self._event_row(i, at, previous)
         if r is None:
             return False
-        self.event[r] = float(np.clip(self.event[r] + value, -1.0, 1.0))
+        # A verdict often arrives after the reservoir copied this row. Every copy is the same experience.
+        copies = (self.inst == i) & (self.step == self.step[r])
+        self.event[copies] = np.clip(self.event[copies] + value, -1.0, 1.0)
         return True
 
     # -- windows: copying out of the ring ----------------------------------------------------------------
@@ -275,20 +328,20 @@ class Replay:
         s = self.R + slot * self.L
         return slice(s, s + self.L)
 
-    def _last_window_rows(self, i: int, previous: bool = False) -> np.ndarray | None:
-        end = self._segment_end_step(i, previous)
+    def _last_window_rows(self, i: int, previous: bool = False, at: int | None = None) -> np.ndarray | None:
+        end = self._segment_end_step(i, previous) if at is None else at
         if end is None or end + 1 < self.L:
             return None
         steps = np.arange(end + 1 - self.L, end + 1)
         rows = (steps % self.blocks) * self.N + int(i)
-        if self.written - steps[0] > self.blocks or not np.all(self.segment[rows] == self._seg(i, previous)):
+        if (end >= self.written or self.written - steps[0] > self.blocks
+                or not np.all(self.segment[rows] == self.segment[rows[-1]])):
             return None
         return rows
 
     def _copy(self, src_rows: np.ndarray, slot: int) -> None:
         dst = self._slot_rows(slot)
-        for name in ("feat", "thumb", "action", "feet", "H", "objective", "arm", "segment", "flags", "valence",
-                     "place", "novelty", "event", "step", "inst"):
+        for name in self.COLUMNS:
             arr = getattr(self, name)
             arr[dst] = arr[src_rows]
 
@@ -333,9 +386,10 @@ class Replay:
         self.stats["reservoir_kept"] += 1
         return True
 
-    def pin_valued(self, i: int, key: str, kind: int = KIND_REACH, previous: bool = False) -> int | None:
+    def pin_valued(self, i: int, key: str, kind: int = KIND_REACH, previous: bool = False,
+                   at: int | None = None) -> int | None:
         """Copy instance i's last window (which ends at the event) into the permanent store."""
-        rows = self._last_window_rows(i, previous)
+        rows = self._last_window_rows(i, previous, at)
         if rows is None or not self.val_free:
             return None
         slot = self.val_free.pop()
@@ -517,15 +571,30 @@ class Replay:
         return None
 
     def sample(self, B: int, T: int, *, k_min: int = 2, k_max: int = 24, geometric: float = 0.2, chunk: int = 4,
-               mix: tuple[float, float, float] = (0.6, 0.2, 0.2)) -> Sample | None:
+               mix: tuple[float, float, float] = (0.6, 0.2, 0.2), rng=None,
+               holdout: bool | None = None) -> Sample | None:
+        """Sample independent learner streams; reserve one in five 128-decision blocks for validation.
+
+        The previous thumbnail and complete hindsight path must stay in the same block. Original step and
+        instance identities survive reservoir copies, so an evaluation window cannot leak through another tier.
+        ``holdout=None`` retains unrestricted sampling for consumers that do not train the pilot.
+        """
+        rng = self.rng if rng is None else rng
         rows_l, k_l, src_l, kind_l = [], [], [], []
         tries = 0
         while len(rows_l) < B and tries < B * 8:
             tries += 1
-            d = self._draw_start(T, self._draw_k(k_min, k_max, geometric), mix)
+            d = self._draw_start(T, self._draw_k(k_min, k_max, geometric, rng), mix, rng)
             if d is None:
                 continue
             r, k, src, kind = d
+            if holdout is not None:
+                step = int(self.step[r])
+                block = step // 128
+                if (step - 1) // 128 != block or (step + T - 1 + k) // 128 != block:
+                    continue
+                if ((block + int(self.inst[r])) % 5 == 0) != holdout:
+                    continue
             rows_l.append(r)
             k_l.append(k)
             src_l.append(src)
@@ -547,9 +616,8 @@ class Replay:
             for m in range(chunk):
                 ar, ok = self.advance(rows[:, t], m)
                 act_rows[:, t, m] = ar
-                # the action at the goal frame moves AWAY from it: only actions whose outcome is at or
-                # before that frame demonstrated reaching the goal
-                act_mask[:, t, m] = ok & (t + m < (T - 1) + ks)
+                # A foothold's final action moves away from it; a crossing's final action caused the entry.
+                act_mask[:, t, m] = ok & (t + m < (T - 1) + ks + (kind == KIND_ENTER))
         goal, goal_ok = self.backproject(r0, T, ks)
         enter = kind == KIND_ENTER
         if enter.any():
@@ -599,15 +667,18 @@ class Replay:
     def sample_goals(self, B: int, *, gamma: float = 0.95, k_min: int = 2, k_max: int = 48, geometric: float = 0.15,
                      mix: tuple[float, float, float] = (0.6, 0.2, 0.2), far: float = 0.12, rng=None) -> GoalSample | None:
         """The critic's batch (see GoalSample). ``far`` separates a point that was not reached from every foothold
-        of the next K decisions, in widths. Half the unreached points lie at the reached point's distance from the
-        feet. ``rng``: the caller's generator (a learner in its own thread must not share the replay's)."""
+        of the next K decisions, in widths. Half the horizons span the available range so distant achieved goals
+        are learned too; the rest retain short control outcomes. Half the unreached points attempt to match the
+        reached point's distance. ``rng`` belongs to the caller's learner thread."""
         rng = self.rng if rng is None else rng
         K = min(self.L - 1, int(k_max))
         starts = []
         tries = 0
         while len(starts) < B and tries < B * 8:
             tries += 1
-            d = self._draw_start(1, min(self._draw_k(k_min, k_max, geometric, rng), K), mix, rng)
+            horizon = (int(rng.integers(min(k_min, K), K + 1)) if len(starts) % 2 else
+                       min(self._draw_k(k_min, k_max, geometric, rng), K))
+            d = self._draw_start(1, horizon, mix, rng)
             if d is not None:
                 starts.append(d[:2])
         if not starts:
@@ -626,7 +697,7 @@ class Replay:
         anchors = np.concatenate([feet0[:, None, :], pts], axis=1)
         anchors_ok = np.concatenate([np.isfinite(feet0).all(axis=1)[:, None], ok], axis=1)
         radius = np.linalg.norm((pos - feet0) * [1.0, self.aspect], axis=1)
-        matched = (idx % 2 == 0) & anchors_ok[:, 0] & pos_ok
+        matched = (idx % 4 < 2) & anchors_ok[:, 0] & pos_ok
         neg_m, ok_m = self._unreached(rng, anchors, anchors_ok, far, np.where(matched, radius, 0.2))
         neg_u, ok_u = self._unreached(rng, anchors, anchors_ok, far)
         matched &= ok_m

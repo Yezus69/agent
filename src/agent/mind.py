@@ -113,7 +113,12 @@ concrete visual evidence; when unsure choose neutral and 0.{crop_ask} Return:
 {{"tool":"judge","args":{{"name":"<a few words naming what changed>","kind":"<progress|setback|neutral>",
 "valence":<-1|-0.5|0|0.5|1>,"respawn":<true|false>,"evidence":"<one sentence pointing at the pixels>",
 "before":"<what the changed region read or showed before>","after":"<the same, after>"}}}}"""
-JUDGE_HASH = hashlib.sha1(JUDGE_PROMPT.encode("utf-8")).hexdigest()[:12]
+COUNTER_PROMPT = """Read this interface crop by itself. Classify it as counter, gauge, other, or unreadable.
+A counter has an explicitly PRINTED integer. Copy only its visible digits; never infer zero from absence,
+count icons, or translate a filled circle/bar into a number. A segmented meter is a gauge even if it resembles
+a digit. If no complete integer is readable, or several different counters are present, digits must be null.
+Return {"tool":"read_counter","args":{"type":"counter|gauge|other|unreadable","digits":"<printed digits or null>"}}."""
+JUDGE_HASH = hashlib.sha1((JUDGE_PROMPT + COUNTER_PROMPT).encode("utf-8")).hexdigest()[:12]
 
 VALENCES = (-1.0, -0.5, 0.0, 0.5, 1.0)
 NOTEBOOK_KEYS = ("goal", "plan", "now", "lessons", "controls", "places")
@@ -213,7 +218,7 @@ class Mind:
         self.seconds = 0.0
         self.failures = 0
         self.plans = 0
-        self.judgements: dict[str, dict] = {}     # event key -> judgement (an interface counter is judged once)
+        self.judgements: dict[str, dict] = {}     # region -> latest judgement, valid only for identical crop pixels
         self.search = {}
         self._lock = threading.Lock()
         self.body_observer = BodyObserver(llm)
@@ -278,11 +283,20 @@ class Mind:
         return dict(nb) if ok else None
 
     # -- job: judge --------------------------------------------------------------------------------------------
+    def _read_counter(self, crop: np.ndarray) -> dict:
+        """Transcribe one crop without the game, change direction, or judge's proposed reading."""
+        args, reply, error = self._ask("read_counter", COUNTER_PROMPT, [crop], max_tokens=100, temperature=0.0)
+        args = args or {}
+        digits = args.get("digits")
+        valid = (args.get("type") == "counter" and isinstance(digits, str) and 0 < len(digits) <= 9
+                 and digits.isascii() and digits.isdecimal())
+        return dict(value=int(digits) if valid else None, type=args.get("type"), reply=reply[:300], error=error)
+
     def judge(self, key: str, before: list, after: np.ndarray, context: str, crop: np.ndarray | None = None) -> dict | None:
-        """Was this change progress? Cached per ``key`` (an interface counter changing the same way is one event;
-        scene changes use a fresh key each time). Blocking."""
+        """Judge a change; a HUD reward needs independently read printed digits on both sides. Blocking."""
+        pixels = hashlib.sha1(np.ascontiguousarray(crop).tobytes()).hexdigest() if crop is not None else None
         cached = self.judgements.get(key)
-        if cached is not None:
+        if cached is not None and pixels is not None and cached.get("pixels") == pixels:
             return cached
         t0 = time.monotonic()
         images = [filmstrip(before, after), np.asarray(after, dtype=np.uint8)]
@@ -298,7 +312,7 @@ class Mind:
         prompt = JUDGE_PROMPT.format(crop_note=crop_note, crop_ask=crop_ask, brief=self.brief,
                                      notebook=json.dumps(self.notebook.brief()), context=str(context)[:600])
         args, reply, error = self._ask("judge", prompt, images, max_tokens=260)
-        out = None
+        out, counters = None, []
         if args is not None:
             kind = str(args.get("kind", "neutral")).strip().lower()
             kind = kind if kind in ("progress", "setback", "neutral") else "neutral"
@@ -319,11 +333,21 @@ class Mind:
                 valence = 0.0
             elif (kind == "progress") != (valence > 0):
                 valence = 0.5 if kind == "progress" else -0.5
+            if key.startswith("hud:") and kind != "neutral":
+                if crop_ask and c.shape[1] > 4:
+                    half = (c.shape[1] - 4) // 2  # Life's pair has a four-pixel separator.
+                    counters = [self._read_counter(part) for part in (c[:, :half], c[:, half + 4:])]
+                values = [counter["value"] for counter in counters]
+                if (len(values) != 2 or any(value is None for value in values) or values[0] == values[1]
+                        or (values[1] > values[0]) != (kind == "progress")):
+                    kind, valence = "neutral", 0.0
             respawn = args.get("respawn", False)
             respawn = respawn if isinstance(respawn, bool) else str(respawn).lower() in ("true", "yes", "1")
-            out = dict(name=str(args.get("name", ""))[:80], kind=kind, valence=valence, respawn=bool(respawn),
+            out = dict(name=str(args.get("name", ""))[:80], kind=kind, valence=valence,
+                       respawn=bool(respawn) and not key.startswith("hud:"),
                        evidence=evidence[:300], reading=" -> ".join(r[:60] for r in reading))
-            if key.startswith("hud:") and not unchanged:        # a misread counter must not be neutral for good
+            if key.startswith("hud:") and pixels is not None:
+                out.update(pixels=pixels, counter_values=[counter["value"] for counter in counters])
                 self.judgements[key] = out
                 if self.out is not None:
                     (self.out / "judgements.json").write_text(
@@ -331,11 +355,11 @@ class Mind:
                         encoding="utf-8")
         dt = time.monotonic() - t0
         with self._lock:
-            self.calls += 1
+            self.calls += 1 + len(counters)
             self.seconds += dt
             self.failures += int(out is None)
         self._record("judgements", dict(time=time.time(), seconds=round(dt, 2), key=key, context=context, result=out,
-                                        error=error, reply=reply[:800]))
+                                        error=error, reply=reply[:800], counter_reads=counters))
         self.log(f"mind judge {key} ({dt:.1f}s): " + (f"{out['kind']} {out['valence']:+.1f} '{out['name']}'" if out else f"failed ({error})"))
         return out
 
@@ -625,6 +649,8 @@ class Mind:
                 if target_reading is not None:
                     result["objective_point"] = target_reading.get("point")
                     result["target_box"] = target_reading.get("box")
+                    if target_reading["visibility"] == "absent" and obj_choice is not None:
+                        result["target_rejected"] = "the claimed visible target was absent in the independent inspection"
                     if result["target_box"] is not None:
                         extents = np.asarray(result["target_box"])
                         if np.prod(extents[2:] - extents[:2]) < 0.2 and result["intent"] != "look":

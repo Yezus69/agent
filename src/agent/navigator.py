@@ -96,6 +96,7 @@ class _Inst:
         self.video = None
         self.video_started = None
         self.video_result = None
+        self.video_disagreement = None  # (first source step, consecutive independent corrections)
         self.frame = None
         self.hist: deque[Motion] = deque(maxlen=400)
         # An action after one look's source cannot be confirmed until the following look returns.
@@ -205,7 +206,6 @@ class Navigator:
     CHOOSER_FLOOR = 0.1        # each chooser's minimum share of the mind's picks once the critic is ready
     CRITIC_TEMPERATURE = 0.05  # Boltzmann over the critic's expected returns (in units of "reward 1 forever")
     CRITIC_EXPLORE = 0.15      # the critic's share of uniformly drawn rings: its reach labels are only where it went
-    ARRIVAL_WORTH = 0.05       # arriving anywhere is worth this much return: reach counts even where nothing is new
 
     def __init__(self, space, n: int, mind, out: Path, *, log=print, seed: int = 0, width: int = 320,
                  workers: int = 2, eyes=None, device=None, pilot=None, critic=None) -> None:
@@ -252,6 +252,7 @@ class Navigator:
                 self.log(f"navigator: video body tracking unavailable: {exc}")
         self.pool = ThreadPoolExecutor(max_workers=max(1, int(workers)), thread_name_prefix="mind")
         self.step = 0
+        self._started = False
         self.stats = dict(looks=0, goals=0, arrived=0, blocked=0, cut=0, lost=0, timeout=0, sunk=0, recovered=0,
                           return_failed=0, entered=0, not_entered=0, trials=0, helpers=0, no_body=0, halts=0,
                           reflexes=0, labels_pos=0, labels_neg=0, objective_walks=0)
@@ -260,7 +261,8 @@ class Navigator:
         self.recent_outcomes: deque = deque(maxlen=12)
         self.plan_future = None
         self.looks_since_plan = 0
-        self.on_judged = None                                  # callable(i, key, judgement, previous) set by the life
+        self.on_judged = None                                  # callable(i, key, judgement, previous, at=None)
+        self.on_relocalized = None                             # callable(i, first_disputed_step): retire wrong replay geometry
         self.film = None
         self.film_path = self.out / "play.mp4"
         self.log_path = self.out / "goals.jsonl"
@@ -571,6 +573,8 @@ class Navigator:
             it.slow_looks, it.ground_looks = it.slow_looks + 1, 0
         elif state == "ground":
             it.ground_looks, it.slow_looks = it.ground_looks + 1, 0
+        else:
+            it.slow_looks = it.ground_looks = 0
         if not it.sunk and it.slow_looks >= 2:
             it.sunk, it.sunk_step = True, self.step
             self.stats["sunk_events"] = self.stats.get("sunk_events", 0) + 1
@@ -580,8 +584,9 @@ class Navigator:
                 # the pictures (live, a moat with coins in it read as a reward)
                 self.on_judged(i, "body:sunk", dict(name="the body sank into a slow medium", kind="setback", valence=-0.5,
                                                      respawn=False), False)
-        elif it.sunk and it.ground_looks >= 2 and it.medium >= 0.6:
+        elif it.sunk and it.ground_looks >= 2:
             it.sunk, it.slow_for, it.returned = False, 0, False
+            self.stats["recovery_events"] = self.stats.get("recovery_events", 0) + 1
             self.log(f"nav {i}: recovered (the mind sees the body on solid ground) after {self.step - it.sunk_step} decisions")
 
     @staticmethod
@@ -628,6 +633,10 @@ class Navigator:
         self._verify_evidence(it, at, agree, res.get("body_state", "unknown"))
         if agree and res.get("body_state") == "ground" and feet is not None:
             self.ground.update(source.rgb, source.feet if video_source and source.known else feet)
+            point, sigma = source.feet.copy(), 0.01
+            for obs in later:
+                point, sigma = self._transport(point, sigma, obs.motion, (it.gm.w, it.gm.h))
+            it.firm = dict(point=point, sigma=sigma, step=at)
         if agree or not video_source:
             self._body_state(i, res.get("body_state", "unknown"))
         if traversed and grid is not None and self.trav is not None and feet is not None:
@@ -651,11 +660,26 @@ class Navigator:
         if video_source and not first_person:
             self.stats["video_confirmed" if agree else "video_disagreed"] = self.stats.get(
                 "video_confirmed" if agree else "video_disagreed", 0) + 1
-            return True
+            if agree or box is None or feet is None:
+                it.video_disagreement = None
+                return True
+            first, count = it.video_disagreement or (at, 0)
+            it.video_disagreement = (first, count + 1)
+            if count < 1:
+                return True
+            it.video.reset()
+            it.video_started = it.video_result = it.video_disagreement = None
+            controls = {}  # a corrected identity is not a locomotion sample
+            if self.on_relocalized is not None:
+                self.on_relocalized(i, first)
+            if it.goal is not None:
+                it.goal.last_dist, it.goal.pace, it.goal.slow, it.goal.chunk = None, 0.0, 0, None
+            self.stats["video_relocalizations"] = self.stats.get("video_relocalizations", 0) + 1
+            self.log(f"nav {i}: video identity rejected twice; replaying independent body observation from decision {at}")
         if first_person:
             if it.video is not None:
                 it.video.reset()
-                it.video_started = it.video_result = None
+                it.video_started = it.video_result = it.video_disagreement = None
             it.body.look(None, None)
         elif box is not None and feet is not None:
             it.body.look(box, feet, source.rgb)
@@ -680,16 +704,18 @@ class Navigator:
                     it.pending_ground.append((obs.step, it.body.feet.copy()))
         self.stats["body_updates"] = self.stats.get("body_updates", 0) + 1
         self.stats["body_replayed_frames"] = self.stats.get("body_replayed_frames", 0) + len(later)
-        if it.video is not None and it.video.session is None and it.body.known and not it.body.fixed and it.frame is not None:
+        if (it.video is not None and it.video.session is None and it.body.known and it.body.fresh
+                and not it.body.fixed and it.frame is not None):
             try:
                 reading = it.video.seed(it.frame, it.body.box, self.step)
                 it.video_started = self.step
+                it.video_disagreement = None
                 self._video_measurement(it, reading)
                 it.history.retrack(self.step, it.body)
                 it.pending_motion = [sample for sample in it.pending_motion if sample[0] != self.step]
             except Exception as exc:  # noqa: BLE001
                 it.video.reset()
-                it.video_started = it.video_result = None
+                it.video_started = it.video_result = it.video_disagreement = None
                 self.log(f"nav {i}: video identity initialization failed: {exc}")
         return True
 
@@ -704,7 +730,7 @@ class Navigator:
         elif g.experience_token is not None:
             self.experience.annotate(g.experience_token, [c for c in g.control_history if c["executed"] > 0])
             if outcome == "transition":
-                it.transition = (g.experience_token, self.step - g.born)
+                it.transition = (g.experience_token, self.step - g.born, self.step - 1)
             elif it.small is not None:
                 self.experience.finish(g.experience_token, it.small, outcome, self.step - g.born)
             it.last_attempt = (g.experience_token, self.step, self.step - g.born)
@@ -768,12 +794,13 @@ class Navigator:
         if plan is None or (self.plan_future is not None and not self.plan_future.done()):
             return
         # a forced review still waits for a few looks of new evidence, except the very first
-        if self.looks_since_plan < (3 if force else self.PLAN_EVERY_LOOKS) and self.mind.notebook.updated > 0:
+        if (self._started and self.looks_since_plan < (3 if force else self.PLAN_EVERY_LOOKS)
+                and self.mind.notebook.updated > 0):
             return
         self.looks_since_plan = 0
         self.plan_future = self.pool.submit(plan, np.ascontiguousarray(frame).copy(), self._plan_context(), sheet, reason)
 
-    def _judge_transition(self, i: int, token: int) -> None:
+    def _judge_transition(self, i: int, token: int, event_step: int) -> None:
         """A scene change completed: the mind decides whether it was progress, off the fast loop."""
         it = self.inst[i]
         judge = getattr(self.mind, "judge", None)
@@ -791,13 +818,13 @@ class Navigator:
             context += f"; the new view matches a view this learner saw before (confidence {back['confidence']})"
         key = f"cut:{self.step}:{i}"
         fut = self.pool.submit(judge, key, [b.copy() for b in before], it.small.copy(), context)
-        it.judging = (fut, key, token, before[-1].copy(), it.small.copy(), back)
+        it.judging = (fut, key, token, before[-1].copy(), it.small.copy(), back, event_step)
 
     def _poll_judgement(self, i: int) -> None:
         it = self.inst[i]
         if it.judging is None or not it.judging[0].done():
             return
-        fut, key, token, before, after, back = it.judging
+        fut, key, token, before, after, back, event_step = it.judging
         it.judging = None
         try:
             res = fut.result()
@@ -813,7 +840,7 @@ class Navigator:
         self.experience.annotate_judgement(token, res)
         self.stats[f"judged_{res['kind']}"] = self.stats.get(f"judged_{res['kind']}", 0) + 1
         if self.on_judged is not None:
-            self.on_judged(i, key, res, True)
+            self.on_judged(i, key, res, True, at=event_step)
         if res["kind"] == "setback" or res.get("respawn"):
             # the destinations that led here are a consequence to remember from their places
             for feat, cell in list(it.recent)[-2:]:
@@ -831,6 +858,16 @@ class Navigator:
             except Exception as exc:  # noqa: BLE001
                 self._patches = None
                 self.log(f"navigator: patches failed: {exc!r}")
+        video_instances = [i for i, it in enumerate(self.inst) if it.video is not None and it.video.session is not None
+                           and not (flags is not None and flags[i] & (FLAG_CUT | FLAG_BLACK))]
+        if len(video_instances) > 1:
+            try:
+                VideoBodyTrack.prepare_batch([self.inst[i].video for i in video_instances],
+                                             [frames[i] for i in video_instances], self.step)
+                self.stats["video_encoder_batches"] = self.stats.get("video_encoder_batches", 0) + 1
+                self.stats["video_encoder_frames"] = self.stats.get("video_encoder_frames", 0) + len(video_instances)
+            except Exception as exc:  # noqa: BLE001
+                self.log(f"navigator: batched video encoder unavailable; using individual frames: {exc!r}")
         for i in range(self.N):
             it = self.inst[i]
             if feats is not None:
@@ -857,7 +894,7 @@ class Navigator:
                 if not it.was_black and it.goal is None and it.last_attempt is not None:
                     token, ended, duration = it.last_attempt
                     if self.step - ended < 20:
-                        it.transition = (token, duration)
+                        it.transition = (token, duration, self.step - 1)
             elif not cut:
                 it.stable_after_black += 1
             it.was_black = black
@@ -866,7 +903,7 @@ class Navigator:
                 it.body.lose()
                 if it.video is not None:
                     it.video.reset()
-                    it.video_started = it.video_result = None
+                    it.video_started = it.video_result = it.video_disagreement = None
                 it.firm = None
                 it.terrain_contacts.clear()
                 it.terrain_pending, it.terrain_ground = None, -1
@@ -887,13 +924,13 @@ class Navigator:
             it.small = cv2.resize(frames[i], (it.gm.w, it.gm.h), interpolation=cv2.INTER_AREA)
             it.frame = np.ascontiguousarray(frames[i]).copy()
             if it.transition is not None and not black and not cut and it.stable_after_black >= 5:
-                token, duration = it.transition
+                token, duration, event_step = it.transition
                 if self.experience.finish(token, it.small, "transition", duration) is not None:
                     it.transition = None
                     it.next = None
                     it.purpose = ""
                     it.last_request = self.step - self.REQUEST_GAP
-                    self._judge_transition(i, token)
+                    self._judge_transition(i, token, event_step)
             if not black and not cut:
                 it.last_visible = it.small.copy()
             it.failed = it.failed + 1 if m.failed else 0
@@ -904,7 +941,7 @@ class Navigator:
                     self._video_measurement(it, it.video.track(it.frame, self.step))
                 except Exception as exc:  # noqa: BLE001
                     it.video.reset()
-                    it.video_started = it.video_result = None
+                    it.video_started = it.video_result = it.video_disagreement = None
                     it.body.lose()
                     self.log(f"nav {i}: video identity lost after inference failure: {exc}")
             else:
@@ -987,9 +1024,7 @@ class Navigator:
                             self.log(f"nav {i}: crawling; marked {[c for _, c in marked]} as hazards")
                     elif it.crawling == 0:
                         it.hazard_marked = False
-            if ratio is not None and 0.8 <= ratio <= 1.5 and it.body.fresh and not it.sunk:
-                it.firm = dict(point=it.body.feet.copy(), sigma=0.01, step=self.step)
-            elif it.firm is not None:
+            if it.firm is not None:
                 if m.cut:
                     it.firm = None
                 else:
@@ -1169,10 +1204,10 @@ class Navigator:
         if it.body.known and it.small is not None:
             small, feet, box = it.small, it.body.feet.copy(), it.body.box.copy()
             tmap = it.tmap
-            if self.ground.ready:
+            if self.ground.ready and not it.sunk:
                 def connected(point, _s=small, _f=feet, _b=box):
                     return self.ground.connected(_s, _f, point, _b)
-            if tmap is not None and not self._known_bad(it, feet + [0.0, 0.03]) and not it.sunk:
+            if tmap is not None and (it.sunk or not self._known_bad(it, feet + [0.0, 0.03])):
                 score, known = tmap
                 gh, gw = score.shape
 
@@ -1186,8 +1221,8 @@ class Navigator:
 
     def _critic_free(self, it: _Inst) -> bool:
         """Nothing bars the critic from naming this instance's next walk: no reflex, escape, scan or overlay under
-        way, the body known and on usual ground, the servo calibrated, the critic ready."""
-        return (self.critic is not None and self.critic.ready and it.body.known and self.servo.ready and not it.sunk
+        way, the body known, the servo calibrated, the critic ready. Recovery is a learned walk too."""
+        return (self.critic is not None and self.critic.ready and it.body.known and self.servo.ready
                 and it.scan_left == 0 and it.escape_left == 0 and it.overlay_left == 0 and it.reflex_left == 0
                 and it.overlay == "none" and it.small is not None and it.feature is not None)
 
@@ -1198,16 +1233,17 @@ class Navigator:
         body = it.body.box.copy() if not it.body.fixed else None
         scale = np.array([it.gm.w, it.gm.h])
         choices = [c for c in Mind.candidates(frame, body, hm, veto, connected, bad)
-                   if not any(np.linalg.norm((np.asarray(c["point"]) - p) * scale) < 0.16 * it.gm.w for p in it.backtracks)]
+                   if it.sunk or not any(np.linalg.norm((np.asarray(c["point"]) - p) * scale) < 0.16 * it.gm.w for p in it.backtracks)]
         if not choices:
             return False
         points = np.array([c["point"] for c in choices], dtype=np.float64)
         reach, value = self.critic.score(it.feature, thumb, points, it.body.feet)
-        score = reach * (value + self.ARRIVAL_WORTH)
+        score = reach * value
         if self.rng.random() < self.CRITIC_EXPLORE:
             j = int(self.rng.integers(0, len(choices)))          # the critic only knows where it has been
         else:
-            p = np.exp((score - score.max()) / self.CRITIC_TEMPERATURE)
+            logits = np.log(np.maximum(reach, 1e-8)) + value / self.CRITIC_TEMPERATURE
+            p = np.exp(logits - logits.max())  # unreachable rings get no exploitation mass merely by scoring zero
             j = int(self.rng.choice(len(choices), p=p / p.sum()))
         c = choices[j]
         look = self._synthetic_look(f"the critic's pick: return {score[j]:.2f} (reach {reach[j]:.2f}, value {value[j]:.2f})", it.purpose)
@@ -1219,8 +1255,9 @@ class Navigator:
         """One action per instance from the current frames (the mind consulted asynchronously)."""
         N = self.N
         actions = np.zeros((N, self.space.n_heads), dtype=np.int64)
-        if self.step == 0 and getattr(self.mind, "plan", None) is not None:
-            self._maybe_plan(frames[0], "the life begins: form a first goal and plan from the screen", force=True)
+        if not self._started:
+            self._maybe_plan(frames[0], "a new live session: reconcile the plan with the current screen", force=True)
+            self._started = True
         if self.plan_future is not None and self.plan_future.done():
             try:
                 self.plan_future.result()
@@ -1363,7 +1400,7 @@ class Navigator:
                     it.objective = None  # discard coordinates, retain the semantic purpose and exploration parent
                 it.last_request = min(it.last_request, self.step - self.REQUEST_GAP)
                 g = None
-            if g is not None and it.backtracks and any(
+            if g is not None and not it.sunk and it.backtracks and any(
                     np.linalg.norm((g.point - p) * [it.gm.w, it.gm.h]) < 0.16 * it.gm.w for p in it.backtracks):
                 self._close(i, "interrupted", note="this crossing is learned to return to the explored parent region")
                 it.objective = None
@@ -1375,7 +1412,7 @@ class Navigator:
                 g = None
             # 2. the body sank on the way: the ground it was walking to is the lesson; walk back to firm ground
             if it.sunk:
-                if g is not None and g.kind == "walk" and g.born <= it.sunk_step:
+                if g is not None and g.kind == "walk" and g.born < it.sunk_step:
                     self._close(i, "sunk", note="the body sank into a medium where it can barely move")
                     g = None
                 if g is None and not it.returned and it.firm is not None and it.body.known and self.servo.ready \
@@ -1516,9 +1553,10 @@ class Navigator:
                     a[self.buttons[it.reflex_button]] = 1 if self.step % 3 == 0 else 0
                     it.arm = ARM_REFLEX
                     continue
+            stalled = g is None or (g.slow >= self.BLOCKED_AFTER and g.motor is None)
             sunk_long = (it.sunk and (it.returned or it.firm is None) and self.step - it.sunk_step >= self.SUNK_ESCAPE_AFTER
                          and self.step - it.last_escape >= self.SUNK_ESCAPE_AFTER and (g is None or g.kind == "walk"))
-            if it.escape_left == 0 and (it.crawling >= self.ESCAPE_AFTER or sunk_long):
+            if it.escape_left == 0 and stalled and (it.crawling >= self.ESCAPE_AFTER or sunk_long):
                 it.escape_left = self.SUNK_ESCAPE_STEPS if sunk_long else self.ESCAPE_STEPS
                 it.escape_dir = 2 if it.escapes == 0 else (it.escape_dir + 3) % 8      # away from the camera first
                 it.escapes += 1
@@ -1588,9 +1626,10 @@ class Navigator:
                     self.arms["pilot"]["handed_off"] += 1
                     self.pilot.reset(i)
                 if g.arm == "pilot" and self.pilot is not None and feats is not None and thumbs is not None:
+                    kind = KIND_ENTER if g.kind == "enter" else KIND_REACH
+                    chunk, _ = self.pilot.decide(i, feats[i], thumbs[i], g.point, feet, kind)
                     if g.chunk is None or g.chunk_i >= self.COMMIT:
-                        kind = KIND_ENTER if g.kind == "enter" else KIND_REACH
-                        g.chunk, _ = self.pilot.decide(i, feats[i], thumbs[i], g.point, feet, kind)
+                        g.chunk = chunk
                         g.chunk_i = 0
                     a[:] = g.chunk[g.chunk_i]
                     g.chunk_i += 1

@@ -144,7 +144,8 @@ def cmd_status(args: argparse.Namespace) -> int:
                   f"pilot {nv['arms']['pilot']['arrived']}/{nv['arms']['pilot']['goals']} share {nv.get('pilot_share', 0)}  "
                   f"critic {ch.get('critic', {}).get('novel', 0)}/{ch.get('critic', {}).get('goals', 0)} vs mind "
                   f"{ch.get('mind', {}).get('novel', 0)}/{ch.get('mind', {}).get('goals', 0)}  "
-                  f"upd {ln.get('updates', 0)}/{cr.get('updates', 0)}  stick {ln.get('acc_stick', 0):.2f}/{ln.get('acc_stick_shuffled_goal', 0):.2f}  "
+                  f"upd {ln.get('updates', 0)}/{cr.get('updates', 0)}  heldout {ln.get('eval_acc_move', 0):.2f}/{ln.get('eval_acc_move_shuffled_goal', 0):.2f}  "
+                  f"effect skill/cos {ln.get('eval_effect_skill', 0):.2f}/{ln.get('eval_effect_cos', 0):.2f}  "
                   f"corr {cr.get('value_corr_ema', 0):.2f}  places {r['replay'].get('places', 0)}  valued {r['replay']['valued_windows']}  events {r['events']}")
         print(f"SCOREBOARD (sealed): {rows[-1].get('scoreboard')}")
     nb = out / "visible" / "mind" / "notebook.json"
