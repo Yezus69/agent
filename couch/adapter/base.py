@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -5,6 +6,31 @@ import numpy as np
 
 Factor = tuple[str, str, int]
 GAMEPAD: list[Factor] = [("stick_l", "grid", 25), ("stick_r", "grid", 25), ("btn", "tap_hold", 16), ("trig", "tri", 2)]
+STICK = {
+    "center": 12,
+    "forward": 22,
+    "back": 2,
+    "left": 10,
+    "right": 14,
+    "forward_left": 20,
+    "forward_right": 24,
+    "back_left": 0,
+    "back_right": 4,
+    "half_forward": 17,
+    "half_back": 7,
+    "half_left": 11,
+    "half_right": 13,
+    "half_forward_left": 16,
+    "half_forward_right": 18,
+    "half_back_left": 6,
+    "half_back_right": 8,
+}
+
+
+def stick_dir(cell: int) -> tuple[float, float, int]:
+    i, j = cell % 5 - 2, cell // 5 - 2
+    n = math.hypot(i, j) or 1.0
+    return i / n, j / n, max(abs(i), abs(j))
 
 
 @dataclass(frozen=True)

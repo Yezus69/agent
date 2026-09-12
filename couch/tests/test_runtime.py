@@ -1,0 +1,236 @@
+import json
+import time
+
+import cv2
+import numpy as np
+import pytest
+import torch
+from torch import nn
+
+from couch.adapter.base import Ack, Frame
+from couch.adapter.sm64 import SPEC, frame_ns
+from couch.adapter.sm64_process import STRICT_EXE
+from couch.configs import load
+from couch.memory.replay import Replay
+from couch.perception.encoder import PCA, Encoder, prep
+from couch.runtime import learner
+from couch.runtime.actor import LAG, NEUTRAL, Actor
+from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs, write_blob
+from couch.student.model import Student, sample
+
+P, R, C = 300, 15, 20
+SIZES = [25] + [3] * 14
+cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
+
+
+def build(seed, dev):
+    torch.manual_seed(seed)
+    return Student(P, R, C, SPEC.factors, load("sm64")["student"]).to(dev).eval()
+
+
+def random_x(dev, rng):
+    x = inputs(P, dev)
+    for k in ("F", "c", "goal_inputs", "flags", "node_desc", "desc_cur", "desc_goal"):
+        x[k].normal_()
+    x["nmask"][:, :16] = 1
+    x["a_prev"][0] = torch.tensor((rng.random(15) * SIZES).astype(np.int16))
+    return x
+
+
+def set_x(x, src):
+    for k, v in x.items():
+        v.copy_(src[k])
+
+
+class FakeAdapter:
+    action_spec, native_fps, realtime, brief = SPEC, 30, False, ""
+
+    def __init__(self, rng):
+        self.frames = rng.integers(0, 256, (32, 240, 320, 3), np.uint8)
+        self.frame_id, self.cmd, self.pending, self._acks = 0, 0, False, []
+
+    def get_frame(self):
+        if self.pending:
+            self.frame_id, self.pending = self.frame_id + 3, False
+        return Frame(self.frame_id, frame_ns(self.frame_id), self.frames[self.frame_id // 3 % 32])
+
+    def set_pad(self, a, tap_frames=2):
+        self.get_frame()
+        self.cmd, self.pending, ns = self.cmd + 1, True, frame_ns(self.frame_id)
+        self._acks.append(
+            Ack(self.cmd, ns, ns + tap_frames * 100_000_000 // 3 if (np.asarray(a)[1:] == 1).any() else None)
+        )
+        return self.cmd
+
+    def acks(self):
+        out, self._acks = self._acks, []
+        return out
+
+
+class FakeTrainer:
+    def __init__(self, stop_file, n_stop):
+        self.stop_file, self.n_stop, self.n = stop_file, n_stop, 0
+        self.net = nn.Linear(8, 4)
+
+    def update(self):
+        self.n += 1
+        if self.n == self.n_stop:
+            self.stop_file.write_text("")
+        return {"loss": 1.0 / self.n}
+
+    def publish_blob(self):
+        return self.net.state_dict(), {"S": 1.0}
+
+
+def test_write_blob_versions(tmp_path):
+    net = nn.Sequential(nn.Linear(8, 4), nn.Linear(4, 2))
+    ref = torch.cat([p.detach().reshape(-1) for p in net.parameters()])
+    flat = flatten_params(net)
+    assert torch.equal(flat, ref) and all(p.data.data_ptr() >= flat.data_ptr() for p in net.parameters())
+    flat.mul_(2)
+    assert torch.equal(net[0].weight.detach().reshape(-1), 2 * ref[: net[0].weight.numel()])
+    assert write_blob(flat, {"S": 0.5}, tmp_path) == 1
+    assert write_blob({"student": net.state_dict(), "assessor": {}}, {"S": 0.7}, tmp_path) == 2
+    assert (tmp_path / "version").read_text() == "2"
+    assert json.loads((tmp_path / "sidecar.json").read_text()) == {"S": 0.7, "version": 2}
+    blob = torch.frombuffer(bytearray((tmp_path / "blob.bin").read_bytes()), dtype=torch.bfloat16)
+    assert torch.equal(blob, flat.to(torch.bfloat16)) and not (tmp_path / "blob.tmp").exists()
+
+
+def test_learner_loop(tmp_path):
+    trainer = FakeTrainer(tmp_path / "STOP", 10)
+    t0 = time.perf_counter()
+    n = learner.run(trainer, tmp_path, first_update_s=0.2, rate_caps=(20, 20), publish_every_s=0.1)
+    dt = time.perf_counter() - t0
+    assert n == 10 and 0.2 + 9 / 20 <= dt < 3.0
+    sc = json.loads((tmp_path / "sidecar.json").read_text())
+    assert sc["S"] == 1.0 and sc["version"] >= 2 and sc["updates"] <= 10
+    assert torch.frombuffer(bytearray((tmp_path / "blob.bin").read_bytes()), dtype=torch.bfloat16).numel() == 36
+
+
+@cuda
+def test_publish_state_rebuild(tmp_path):
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    rng = np.random.default_rng(0)
+    torch.manual_seed(0)
+    ticks = [random_x(dev, rng) for _ in range(133)]
+    live, other = build(0, dev), build(1, dev)
+    x, state, flat = inputs(P, dev), live.init_state(1, dev), flatten_params(live)
+    gen = torch.Generator(dev)
+    gen.manual_seed(3)
+    graph, out = capture(live, x, state, gen)
+    ring = Ring(x, 128)
+    for xt in ticks[:130]:
+        set_x(x, xt)
+        graph.replay()
+        ring.push(x)
+    assert ring.n == 130 and state["t"].item() == 130
+    write_blob(other.state_dict(), {"S": 1.0}, tmp_path)
+    stg = Staging(live, P)
+    assert stg.poll(tmp_path) and not stg.poll(tmp_path) and stg.sidecar == {"S": 1.0, "version": 1}
+    stg.gen.manual_seed(7)
+    t0 = time.perf_counter()
+    stg.rebuild(ring)
+    stg.stream.synchronize()
+    print(f"\nrebuild of 128 ticks: {(time.perf_counter() - t0) * 1e3:.0f} ms")
+    assert stg.n == 130
+    for xt in ticks[130:132]:
+        set_x(x, xt)
+        graph.replay()
+        ring.push(x)
+    stg.catch_up(ring)
+    assert stg.n == 132
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    ms = stg.swap(flat, state, gen)
+    torch.cuda.synchronize()
+    print(f"swap: {ms:.3f} ms on the tick thread, {(time.perf_counter() - t0) * 1e3:.2f} ms to completion")
+    assert torch.equal(flat, stg.flat) and state["t"].item() == 130 and state["ring"][3].sum().item() == 128
+    set_x(x, ticks[132])
+    graph.replay()
+    got = {k: out[k].clone() for k in ("h", "z", "logits", "a", "V1", "loc")}
+    rf = flatten_params(other)
+    rf.copy_(rf.to(torch.bfloat16))
+    assert torch.equal(flat, rf)
+    rs, rg = other.init_state(1, dev), torch.Generator(dev)
+    rg.manual_seed(7)
+    with torch.autocast("cuda", torch.bfloat16, cache_enabled=False):
+        for xt in ticks[2:133]:
+            o, rs = other.step(xt, rs, rg)
+            a = sample(o["pi_logits"], other.unimix, rg)
+    assert torch.equal(got["a"], a) and torch.equal(got["logits"], torch.cat(o["pi_logits"], -1).half())
+    for k in ("h", "z", "V1", "loc"):
+        assert torch.equal(got[k], o[k]), k
+    assert state["t"].item() == rs["t"].item() == 131
+
+
+@pytest.fixture(scope="module")
+def enc():
+    return Encoder("cuda:0") if torch.cuda.is_available() else None
+
+
+def fit_pca(enc, rng):
+    frames = rng.integers(0, 256, (8, 240, 320, 3), np.uint8)
+    return PCA().fit(*enc(prep(frames, enc.device)))
+
+
+def check_replay(replay, n):
+    m = replay.m
+    assert len(replay) == n and (m["ambiguous"][:n] == 0).all()
+    assert (m["a_exposure"][1:n] == m["a"][: n - 1]).all() and (m["a_exposure"][0] == NEUTRAL).all()
+    assert (np.diff(m["cmd_id"][:n]) == 1).all() and m["cmd_id"][0] == 1 and (m["t"][:n] == np.arange(n)).all()
+    assert (np.diff(m["capture_ns"][:n]) == 100_000_000).all() and (m["pre_pca"][:n] == 0).all()
+    assert replay.hz_valid[: (n - 1) // 16 + 1].all() and np.isfinite(replay.hz[: (n - 1) // 16 + 1]).all()
+    assert np.isfinite(m["logits"][:n].astype(np.float32)).all() and (m["mu_logprob"][:n] <= 0).all()
+    assert (m["flags"][:n, LAG] == m["lag"][:n]).all() and (np.delete(m["flags"][:n], LAG, 1) == 0).all()
+    assert cv2.imdecode(np.frombuffer(replay.jpeg(n - 1), np.uint8), cv2.IMREAD_COLOR).shape == (240, 320, 3)
+
+
+@cuda
+def test_actor_latency_budget(tmp_path, enc):
+    torch.cuda.set_device(enc.device)
+    rng = np.random.default_rng(0)
+    replay = Replay(tmp_path / "replay", P, 15, 67, 512)
+    student, pca, pub = build(0, enc.device), fit_pca(enc, rng), tmp_path / "pub"
+    actor = Actor(load("sm64"), FakeAdapter(rng), enc, pca, student, replay, enc.device, "student", pub)
+    stats = actor.run(300, pace=False)
+    print(f"\nactor fake adapter, student policy, 300 unpaced ticks: {stats}")
+    write_blob(actor.flat, {"S": 1.0}, tmp_path / "pub")
+    stats2 = actor.run(40)
+    actor.close()
+    print(f"after publish, 40 ticks paced at 10 Hz: swaps {stats2['swaps']} ms, {stats2}")
+    check_replay(replay, len(replay))
+    assert stats["p99"] < 40 and len(stats2["swaps"]) == 1 and actor.staging.version == 1 and stats2["lag"] == 0
+    assert (replay.m["mu_logprob"][:300] > np.log(0.01 / 25)).all()
+
+
+@cuda
+def test_actor_uniform_policy(tmp_path, enc):
+    rng = np.random.default_rng(1)
+    replay = Replay(tmp_path / "replay", P, 15, 67, 128)
+    actor = Actor(load("sm64"), FakeAdapter(rng), enc, fit_pca(enc, rng), build(0, enc.device), replay, enc.device)
+    stats = actor.run(100, pace=False)
+    print(f"\nuniform policy 100 ticks: {stats}")
+    check_replay(replay, 100)
+    a = replay.m["a"][:100]
+    assert (a[:, 0] < 25).all() and (a[:, 1:] < 3).all() and len(np.unique(a[:, 0])) > 10
+    assert np.allclose(replay.m["mu_logprob"][:100], np.log(1 / np.array(SIZES)))
+
+
+@cuda
+@pytest.mark.skipif(not STRICT_EXE.exists(), reason="no SM64 build")
+def test_actor_sm64_smoke(tmp_path, enc):
+    from couch.adapter.sm64 import Sm64
+
+    rng = np.random.default_rng(0)
+    replay = Replay(tmp_path / "replay", P, 15, 67, 512)
+    game = Sm64(tmp_path / "game", seed=1)
+    try:
+        actor = Actor(load("sm64"), game, enc, fit_pca(enc, rng), build(0, enc.device), replay, enc.device, "student")
+        stats = actor.run(300, pace=False)
+    finally:
+        game.close()
+    print(f"\nactor real SM64, student policy, 300 ticks: {stats}")
+    check_replay(replay, 300)
+    assert stats["p99"] < 40

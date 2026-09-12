@@ -2,6 +2,7 @@ import json
 import socket
 import struct
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -9,14 +10,18 @@ import pytest
 import yaml
 
 from couch.adapter import sm64_process as m
+from couch.adapter.base import STICK, stick_dir
+from couch.adapter.sm64 import BOOT, MASKS, Sm64, frame_ns, stick_xy
 
 HELLO = b'{"type":"hello","protocol":2,"telem":"TELEMv1","telem_bytes":24,"seed_required":true}\n{"type":"ready"}\n'
+BOOT_FRAMES = sum(s["action"]["chunk_len"] * s["repeat"] for s in BOOT) + 3 * 33 + 30
 
 
 class FakeGame:
     def __init__(self, port):
         self.server = socket.create_server(("127.0.0.1", port))
         self.lines = []
+        self.seed = None
         self.returncode = None
         threading.Thread(target=self.serve, daemon=True).start()
 
@@ -24,8 +29,8 @@ class FakeGame:
         conn, _ = self.server.accept()
         rd = conn.makefile("rb")
         conn.sendall(HELLO)
-        seed = int(rd.readline().split()[1])
-        conn.sendall(json.dumps({"type": "seeded", "seed": seed}).encode() + b"\n")
+        self.seed = int(rd.readline().split()[1])
+        conn.sendall(json.dumps({"type": "seeded", "seed": self.seed}).encode() + b"\n")
         tick = 0
         while True:
             line = rd.readline()
@@ -52,7 +57,7 @@ class FakeGame:
 
 
 @pytest.fixture
-def game(monkeypatch, tmp_path):
+def games(monkeypatch):
     games = []
     monkeypatch.setattr(m, "_verify", lambda exe: None)
     monkeypatch.setattr(
@@ -60,10 +65,34 @@ def game(monkeypatch, tmp_path):
         "Popen",
         lambda cmd, cwd, env, stdout, stderr: games.append(FakeGame(int(env["SM64_RL_PORT"]))) or games[-1],
     )
+    return games
+
+
+@pytest.fixture
+def game(games, tmp_path):
     proc = m.Sm64Process(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict.exe", connect_timeout=5.0)
     proc.start()
     yield proc, games[0]
     proc.close()
+
+
+@pytest.fixture
+def adapter(games, tmp_path):
+    ad = Sm64(tmp_path, seed=7, executable=tmp_path / "sm64.us.strict.exe")
+    yield ad, games
+    ad.close()
+
+
+def acts(fake):
+    return [tuple(int(x) for x in ln.split()[1:]) for ln in fake.lines if ln.startswith(b"ACTFRAME")]
+
+
+def pad(cell=12, **btn):
+    a = np.zeros(15, np.int16)
+    a[0] = cell
+    for k, v in btn.items():
+        a[1 + Sm64.action_spec.names["btn"].index(k)] = v
+    return a
 
 
 def test_lockstep_frames_and_tail(game):
@@ -92,3 +121,123 @@ def test_boot_record_is_controller_only():
         assert set(step) == {"phase", "action", "repeat"}
         assert set(step["action"]) == {"stick", "buttons", "chunk_len"}
         assert step["action"]["stick"] == [0.0, 0.0]
+
+
+def test_stick_cells():
+    assert stick_xy(STICK["center"]) == (0, 0) and stick_dir(12)[2] == 0
+    assert stick_xy(STICK["forward"]) == (0, 127) and stick_xy(STICK["back"]) == (0, -127)
+    assert stick_xy(STICK["left"]) == (-127, 0) and stick_xy(STICK["right"]) == (127, 0)
+    assert stick_xy(STICK["forward_left"]) == (-90, 90) and stick_xy(STICK["back_right"]) == (90, -90)
+    assert stick_xy(STICK["half_forward"]) == (0, 40) and stick_xy(STICK["half_left"]) == (-40, 0)
+    assert stick_xy(STICK["half_back_right"]) == (28, -28) and stick_xy(STICK["half_forward_left"]) == (-28, 28)
+    assert stick_xy(23) == (57, 114) and stick_dir(23)[2] == 2
+    assert len(set(STICK.values())) == 17 and all(0 <= c < 25 for c in STICK.values())
+
+
+def test_action_spec():
+    spec = Sm64.action_spec
+    assert spec.factors == [("stick_l", "grid", 25), ("btn", "tap_hold", 14)] and len(spec.names["btn"]) == 14
+    assert len(set(MASKS.tolist())) == 14 and int(MASKS.sum()) == 0xFF3F
+    assert Sm64.native_fps == 30 and Sm64.realtime is False and "Power Stars" in Sm64.brief
+
+
+def test_boot_replays_record_then_post_boot(adapter):
+    ad, games = adapter
+    lines = acts(games[0])
+    want = [(0, 0, s["action"]["buttons"], s["action"]["chunk_len"]) for s in BOOT for _ in range(s["repeat"])]
+    want += [(0, 0, 0x8000, 3), (0, 0, 0, 30)] * 3 + [(0, 0, 0, 30)]
+    assert lines == want and games[0].seed == 7
+    f = ad.get_frame()
+    assert f.frame_id == BOOT_FRAMES and f.capture_ns == frame_ns(BOOT_FRAMES) and f.rgb.shape == (4, 6, 3)
+    assert ad.get_frame() is f and ad.acks() == []
+
+
+def test_set_pad_hold_one_burst(adapter):
+    ad, games = adapter
+    before = ad.get_frame()
+    cmd = ad.set_pad(pad(STICK["forward"], A=2, C_UP=2))
+    assert cmd == 1 and acts(games[0])[-1] == (0, 127, 0x8008, 3)
+    f = ad.get_frame()
+    assert f.frame_id == before.frame_id + 3 and int(f.rgb[0, 0, 0]) == 8
+    (ack,) = ad.acks()
+    assert (ack.command_id, ack.apply_ns, ack.release_ns) == (1, before.capture_ns, None)
+    assert ad.acks() == []
+
+
+def test_set_pad_tap_splits_two_bursts(adapter):
+    ad, games = adapter
+    before = ad.get_frame()
+    ad.set_pad(pad(STICK["half_right"], B=1, Z=2))
+    assert acts(games[0])[-2:] == [(40, 0, 0x6000, 2), (40, 0, 0x2000, 1)]
+    assert ad.get_frame().frame_id == before.frame_id + 3
+    (ack,) = ad.acks()
+    assert ack.release_ns == ack.apply_ns + 2 * 100_000_000 // 3 and ack.apply_ns == before.capture_ns
+    ad.set_pad(pad(START=1), tap_frames=3)
+    assert acts(games[0])[-1] == (0, 0, 0x1000, 3) and ad.acks()[0].release_ns == ad.get_frame().capture_ns
+
+
+def test_pipelined_commands_get_lockstep_timestamps(adapter):
+    ad, games = adapter
+    t0 = ad.get_frame().capture_ns
+    ids = [ad.set_pad(pad(A=1)), ad.set_pad(pad()), ad.set_pad(pad(B=2))]
+    assert ids == [1, 2, 3] and ad.pending == 1
+    acks = ad.acks()
+    assert [a.apply_ns for a in acks] == [t0 + k * 100_000_000 for k in range(3)]
+    assert [a.release_ns for a in acks] == [t0 + 200_000_000 // 3, None, None]
+    assert ad.get_frame().capture_ns == t0 + 300_000_000 and ad.pending == 0
+
+
+def test_telem_passthrough(adapter):
+    ad, _ = adapter
+    assert struct.unpack("<IhhBBhfff", ad.telem)[1:3] == (16, 1) and len(ad.telem) == 24
+
+
+def test_reset_relaunches_with_next_seed(adapter):
+    ad, games = adapter
+    ad.set_pad(pad(A=1))
+    ad.reset()
+    assert games[0].lines[-1].startswith(b"QUIT") and len(games) == 2 and games[1].seed == 8
+    assert acts(games[1]) == acts(games[0])[: len(acts(games[1]))] and len(acts(games[1])) == len(acts(games[0])) - 2
+    assert ad.get_frame().frame_id == BOOT_FRAMES and ad.acks() == [] and ad.pending == 0
+    assert ad.set_pad(pad()) == 2 and ad.get_frame().frame_id == BOOT_FRAMES + 3
+
+
+def test_close_quits_and_releases_lease(adapter):
+    ad, games = adapter
+    ad.close()
+    assert games[0].lines[-1].startswith(b"QUIT") and ad.proc.proc is None
+    m._lease()()
+
+
+@pytest.mark.skipif(not m.STRICT_EXE.exists(), reason="no strict SM64 build")
+def test_live_smoke(tmp_path):
+    t = time.perf_counter()
+    ad = Sm64(tmp_path, seed=1)
+    boot_s = time.perf_counter() - t
+    try:
+        rng = np.random.default_rng(0)
+        f0 = ad.get_frame()
+        assert f0.rgb.shape == (240, 320, 3) and f0.rgb.dtype == np.uint8
+        ids, t = [f0.frame_id], time.perf_counter()
+        for k in range(30):
+            a = np.concatenate([[rng.integers(25)], rng.integers(3, size=14)]).astype(np.int16)
+            if k == 0:
+                a[1:] = 0
+                a[1] = 1
+            ad.set_pad(a)
+            f = ad.get_frame()
+            ids.append(f.frame_id)
+            assert f.rgb.shape == (240, 320, 3)
+        ms = (time.perf_counter() - t) * 1000 / 30
+        assert np.all(np.diff(ids) == 3)
+        acks = ad.acks()
+        assert len(acks) == 30 and acks[0].release_ns == acks[0].apply_ns + 2 * 100_000_000 // 3
+        assert [a.apply_ns for a in acks] == [frame_ns(i) for i in ids[:-1]]
+        assert len(ad.telem) == 24
+        t = time.perf_counter()
+        ad.reset()
+        reset_s = time.perf_counter() - t
+        assert ad.get_frame().frame_id == ids[0] and ad.get_frame().rgb.shape == (240, 320, 3)
+        print(f"boot {boot_s:.2f}s tick {ms:.2f}ms reset {reset_s:.2f}s")
+    finally:
+        ad.close()

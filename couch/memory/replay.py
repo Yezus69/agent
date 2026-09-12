@@ -1,0 +1,138 @@
+import json
+from pathlib import Path
+
+import numpy as np
+
+GOAL = np.dtype(
+    [
+        ("encoder_inputs", "f2", (936,)),
+        ("issued_t", "i8"),
+        ("ttl_s", "f4"),
+        ("source", "u1"),
+        ("family", "u1"),
+        ("type", "u1"),
+        ("target_node", "i4"),
+        ("hops_at_start", "i2"),
+        ("valid", "u1"),
+    ]
+)
+
+
+def fields(P, S, L):
+    return {
+        "t": ("i8", ()),
+        "capture_ns": ("i8", ()),
+        "F": ("f2", (P, 128)),
+        "c": ("f2", (192,)),
+        "desc": ("f2", (256,)),
+        "hud_feat": ("f2", (8, 128)),
+        "hud_mask": ("u1", (8,)),
+        "hud_vals": ("f4", (8,)),
+        "hud_val_mask": ("u1", (8,)),
+        "hud_source": ("u1", (8,)),
+        "tgt_feat": ("f2", (6, 128)),
+        "tgt_mask": ("u1", (6,)),
+        "tfeats": ("f4", (6, 8)),
+        "a": ("i2", (S,)),
+        "a_exposure": ("i2", (S,)),
+        "ambiguous": ("u1", ()),
+        "mu_logprob": ("f4", (S,)),
+        "logits": ("f2", (L,)),
+        "flags": ("f2", (32,)),
+        "macro": ("u1", ()),
+        "lag": ("u1", ()),
+        "nocontrol": ("u1", ()),
+        "pre_pca": ("u1", ()),
+        "goal_instance_id": ("i4", ()),
+        "node_id": ("i4", ()),
+        "view_idx": ("i1", ()),
+        "new_node": ("u1", ()),
+        "visits": ("i4", ()),
+        "planner_ids": ("i4", (32,)),
+        "planner_feats": ("f2", (32, 6)),
+        "planner_adj": ("u1", (32, 32)),
+        "target_source": ("u1", ()),
+        "cmd_id": ("i4", ()),
+    }
+
+
+class Replay:
+    def __init__(self, root, P, S, L, capacity, mode="w"):
+        self.root, self.mode, self.capacity = Path(root), mode, capacity
+        hdr = {"P": P, "S": S, "L": L, "capacity": capacity}
+        if mode == "w":
+            self.root.mkdir(parents=True, exist_ok=True)
+            (self.root / "header.json").write_text(json.dumps(hdr))
+            (self.root / "n.bin").write_bytes(np.zeros(1, np.int64).tobytes())
+            self.nf = open(self.root / "n.bin", "r+b")
+            self.jf = open(self.root / "jpeg.bin", "wb")
+            self.n = 0
+        else:
+            assert json.loads((self.root / "header.json").read_text()) == hdr
+        mm = "w+" if mode == "w" else "r"
+        self.m = {}
+        for k, (d, s) in fields(P, S, L).items():
+            self.m[k] = np.memmap(self.root / f"{k}.bin", d, mm, shape=(capacity, *s))
+        self.hz = np.memmap(self.root / "hz.bin", "f2", mm, shape=(capacity // 16, 5120))
+        self.hz_valid = np.memmap(self.root / "hz_valid.bin", "u1", mm, shape=(capacity // 16,))
+        self.offsets = np.memmap(self.root / "offsets.bin", "i8", mm, shape=(capacity + 1,))
+        self.goals = np.memmap(self.root / "goals.bin", GOAL, mm, shape=(capacity // 8 + 1,))
+
+    def __len__(self):
+        return self.n if self.mode == "w" else int(np.fromfile(self.root / "n.bin", np.int64)[0])
+
+    def append(self, **step):
+        assert step.keys() == self.m.keys(), set(self.m) ^ set(step)
+        i = self.n
+        assert i < self.capacity
+        for k, v in step.items():
+            self.m[k][i] = v
+        self.n = i + 1
+        self.nf.seek(0)
+        self.nf.write(np.int64(self.n).tobytes())
+        self.nf.flush()
+        return i
+
+    def append_hz(self, i, h, z):
+        assert i % 16 == 0
+        self.hz[i // 16, :3072] = h
+        self.hz[i // 16, 3072:] = z
+        self.hz_valid[i // 16] = 1
+
+    def append_jpeg(self, i, data):
+        o = self.jf.tell()
+        self.jf.write(data)
+        self.jf.flush()
+        self.offsets[i], self.offsets[i + 1] = o, o + len(data)
+
+    def jpeg(self, i):
+        with open(self.root / "jpeg.bin", "rb") as f:
+            f.seek(self.offsets[i])
+            return f.read(int(self.offsets[i + 1] - self.offsets[i]))
+
+    def sample_windows(self, B, T, burnin, rng, recent_frac=0.5, recent_s=1800, holdout_s=120, tick_hz=10):
+        W, n = burnin + T, len(self)
+        hi = n - holdout_s * tick_hz - W
+        assert hi >= 0, (n, holdout_s * tick_hz, W)
+        cs = np.concatenate([[0], np.cumsum(self.m["pre_pca"][:n], dtype=np.int64)])
+        ok = np.flatnonzero(cs[W : hi + W + 1] == cs[: hi + 1])
+        assert len(ok), "every window touches a pre_pca step"
+        rec = ok[ok >= hi + W - recent_s * tick_hz]
+        nr = int(B * recent_frac) if len(rec) else 0
+        starts = np.concatenate([rng.choice(rec, nr), rng.choice(ok, B - nr)]).astype(np.int64)
+        idx = starts[:, None] + np.arange(W)
+        out = {k: v[idx] for k, v in self.m.items()}
+        a = starts // 16
+        out["start"], out["hz0"], out["hz0_valid"] = starts, self.hz[a], self.hz_valid[a].astype(bool)
+        out["hz0"][~out["hz0_valid"]] = 0
+        return out
+
+    def add_goal(self, instance_id, encoder_inputs, issued_t, ttl_s, source, family, type, target_node, hops_at_start):
+        self.goals[instance_id] = (encoder_inputs, issued_t, ttl_s, source, family, type, target_node, hops_at_start, 1)
+
+    def goal_inputs(self, instance_ids):
+        return self.goals["encoder_inputs"][np.asarray(instance_ids)]
+
+    def goal_row(self, instance_id):
+        r = self.goals[instance_id]
+        return {k: r[k].copy() for k in GOAL.names}
