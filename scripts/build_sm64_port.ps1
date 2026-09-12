@@ -15,10 +15,6 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PortRoot = Join-Path $RepoRoot "extern\sm64-port"
 $OutputRoot = Join-Path $RepoRoot "binaries"
 $Bash = "C:\msys64\usr\bin\bash.exe"
-$NativeSafetyPatch = Join-Path $PSScriptRoot "patches\rl_bridge_boot_controller.patch"
-$RtFifoPatch = Join-Path $PSScriptRoot "patches\rl_rt_action_fifo.patch"
-$RtTaskSignalPatch = Join-Path $PSScriptRoot "patches\rl_rt_task_signal.patch"
-$NoAttractDemoPatch = Join-Path $PSScriptRoot "patches\rl_no_attract_demo.patch"
 $TelemV1Patch = Join-Path $PSScriptRoot "patches\rl_telem_v1.patch"
 $Frame640Patch = Join-Path $PSScriptRoot "patches\rl_frame_640x360.patch"
 $BuildModeMarker = Join-Path $OutputRoot ".last-native-build-mode"
@@ -100,18 +96,6 @@ $MissingNativeSources = @(
 if ($MissingNativeSources.Count -ne 0) {
     throw "Native safety source is missing: $($MissingNativeSources -join ', ')"
 }
-if (!(Test-Path -LiteralPath $NativeSafetyPatch -PathType Leaf)) {
-    throw "Tracked native safety patch is missing: $NativeSafetyPatch"
-}
-if (!(Test-Path -LiteralPath $RtFifoPatch -PathType Leaf)) {
-    throw "Tracked real-time FIFO patch is missing: $RtFifoPatch"
-}
-if (!(Test-Path -LiteralPath $RtTaskSignalPatch -PathType Leaf)) {
-    throw "Tracked real-time task-signal patch is missing: $RtTaskSignalPatch"
-}
-if (!(Test-Path -LiteralPath $NoAttractDemoPatch -PathType Leaf)) {
-    throw "Tracked no-attract-demo patch is missing: $NoAttractDemoPatch"
-}
 if (!(Test-Path -LiteralPath $TelemV1Patch -PathType Leaf)) {
     throw "Tracked TELEMv1 patch is missing: $TelemV1Patch"
 }
@@ -132,79 +116,11 @@ if (!(Test-Path -LiteralPath $ControllerHeader -PathType Leaf)) {
 $NativeSourceRevision = Get-CleanGitRevision $PortRoot "Native"
 $BuilderSourceRevision = Get-CleanGitRevision $RepoRoot "Builder repository"
 
-$NativeSafetyAppliedByBuild = $false
-$RtFifoAppliedByBuild = $false
-$RtTaskSignalAppliedByBuild = $false
-$NoAttractDemoAppliedByBuild = $false
 $TelemV1AppliedByBuild = $false
 $Frame640AppliedByBuild = $false
 try {
 
-& git -C $PortRoot apply --reverse --check $NativeSafetyPatch 2>$null
-$NativeSafetyPatchApplied = $LASTEXITCODE -eq 0
-if (!$NativeSafetyPatchApplied) {
-    & git -C $PortRoot apply --check $NativeSafetyPatch 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Native safety patch is neither fully applied nor cleanly applicable; refusing a partial/diverged source tree."
-    }
-    & git -C $PortRoot apply $NativeSafetyPatch
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to apply native safety patch."
-    }
-    $NativeSafetyAppliedByBuild = $true
-}
-
-# Protocol v3 replaces the lossy latest-action slot with an exact bounded FIFO.
-# Protocol v4 then extends only the server frame header with sealed sparse task
-# state. Since the latter changes v3 constants in place, recognize the final
-# patch first; otherwise build the ordered v1 -> v3 -> v4 stack.
-& git -C $PortRoot apply --reverse --check $RtTaskSignalPatch 2>$null
-$RtTaskSignalPatchApplied = $LASTEXITCODE -eq 0
-if (!$RtTaskSignalPatchApplied) {
-    & git -C $PortRoot apply --reverse --check $RtFifoPatch 2>$null
-    $RtFifoPatchApplied = $LASTEXITCODE -eq 0
-    if (!$RtFifoPatchApplied) {
-        & git -C $PortRoot apply --check $RtFifoPatch 2>$null
-        if ($LASTEXITCODE -ne 0) {
-            throw "Real-time FIFO patch is neither fully applied nor cleanly applicable."
-        }
-        & git -C $PortRoot apply $RtFifoPatch
-        if ($LASTEXITCODE -ne 0) {
-            throw "Failed to apply real-time FIFO patch."
-        }
-        $RtFifoAppliedByBuild = $true
-    }
-    & git -C $PortRoot apply --check $RtTaskSignalPatch 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        throw "Real-time task-signal patch is neither fully applied nor cleanly applicable."
-    }
-    & git -C $PortRoot apply $RtTaskSignalPatch
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to apply real-time task-signal patch."
-    }
-    $RtTaskSignalAppliedByBuild = $true
-}
-
-# A pixel learner may not absorb SM64's prerecorded title-screen controller
-# demo as if it were its own experience. The bridge build freezes only that
-# idle timer and exposes demo/credits state solely to post-hoc verification.
-& git -C $PortRoot apply --reverse --check $NoAttractDemoPatch 2>$null
-$NoAttractDemoPatchApplied = $LASTEXITCODE -eq 0
-if (!$NoAttractDemoPatchApplied) {
-    & git -C $PortRoot apply --check $NoAttractDemoPatch 2>$null
-    if ($LASTEXITCODE -ne 0) {
-        throw "No-attract-demo patch is neither fully applied nor cleanly applicable."
-    }
-    & git -C $PortRoot apply $NoAttractDemoPatch
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to apply no-attract-demo patch."
-    }
-    $NoAttractDemoAppliedByBuild = $true
-}
-
-# TELEMv1 is applied last because its bridge hunks build on the complete
-# controller/RT patch stack. It adds the fixed 24-byte little-endian tail and
-# the one-shot native seed handshake without exposing either to actor JSON.
+# TELEMv1 adds the fixed 24-byte tail and the one-shot native seed handshake.
 $TelemV1PatchApplied = Test-GitPatch $PortRoot $TelemV1Patch -Reverse
 if (!$TelemV1PatchApplied) {
     if (!(Test-GitPatch $PortRoot $TelemV1Patch)) {
@@ -523,11 +439,7 @@ Write-Host "Build complete: $OutputRoot"
 } finally {
     $CleanupPatches = @(
         @($Frame640AppliedByBuild, $Frame640Patch),
-        @($TelemV1AppliedByBuild, $TelemV1Patch),
-        @($NoAttractDemoAppliedByBuild, $NoAttractDemoPatch),
-        @($RtTaskSignalAppliedByBuild, $RtTaskSignalPatch),
-        @($RtFifoAppliedByBuild, $RtFifoPatch),
-        @($NativeSafetyAppliedByBuild, $NativeSafetyPatch)
+        @($TelemV1AppliedByBuild, $TelemV1Patch)
     )
     foreach ($Cleanup in $CleanupPatches) {
         if (!$Cleanup[0]) {

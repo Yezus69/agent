@@ -16,7 +16,7 @@ couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller on
 couch/configs/default.yaml       Appendix A
 couch/configs/sm64.yaml          the SM64 brief (B.1) and adapter settings
 couch/tests/                     every test of 13.3 goes here
-scripts/build_sm64_port.*        rebuilds binaries/ (gitignored) from extern/sm64-port + scripts/patches
+scripts/build_sm64_port.ps1      rebuilds binaries/ (gitignored) from extern/sm64-port + the two live patches
 ```
 
 Nothing else of 13.1 exists. Everything before this commit (seven retired designs) is gone from the tree;
@@ -49,7 +49,7 @@ Request facts: `--jinja` is required for `chat_template_kwargs: {enable_thinking
 
 ## Box
 
-Windows 10. Python `"C:/Program Files/Python310/python.exe"` (torch 2.13 cu126, transformers 5.13). GPUs by PCI order: 0 = RTX 2080 Ti (monitor), 1 and 2 = RTX 4090. Torch's default order puts the 4090s at cuda:0 and cuda:1; pick devices by name or set `CUDA_DEVICE_ORDER=PCI_BUS_ID`. Appendix A's cuda:0/cuda:1 are the two 4090s, never the 2080 Ti. Call `torch.cuda.set_device` once per process and `torch.set_num_threads(1)` in the actor. Use bash, not PowerShell, for tooling here.
+Windows 10. Python `"C:/Program Files/Python310/python.exe"` (torch 2.13 cu126, transformers 5.13). GPUs by PCI order: 0 = RTX 2080 Ti (monitor), 1 and 2 = RTX 4090. Torch's default order puts the 4090s at cuda:0 and cuda:1; pick devices by name or set `CUDA_DEVICE_ORDER=PCI_BUS_ID`. Appendix A's cuda:0/cuda:1 are the two 4090s, never the 2080 Ti. Call `torch.cuda.set_device` once per process and `torch.set_num_threads(1)` in the actor. Use bash, not PowerShell, for tooling here; the build is `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_sm64_port.ps1 -Mode strict` (MSYS2 at C:/msys64).
 
 ## Style
 
