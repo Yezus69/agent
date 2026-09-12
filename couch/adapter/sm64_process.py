@@ -1,9 +1,3 @@
-"""Launch isolated SM64 processes and speak the pipelined bridge protocol.
-
-A shared lease protects the native runtime while split send/receive operations
-let the environment pool advance multiple processes concurrently.
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sm64rl.artifacts import TELEMETRY_WIRE_TELEMV1, TELEMV1_BYTES
+from couch.adapter.sm64_artifacts import TELEMETRY_WIRE_TELEMV1, TELEMV1_BYTES
 
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_FRAMEBUFFER_SIZE = (320, 240)
@@ -33,14 +27,6 @@ class Sm64BridgeError(RuntimeError):
 
 
 class _SocketReader:
-    """Small lock-free reader over ``socket.recv``.
-
-    ``socket.makefile()`` readers can remain blocked on Windows when another
-    thread shuts down the socket, and closing their buffered wrapper can then
-    deadlock on its read lock. This reader keeps only protocol lookahead and
-    lets socket shutdown interrupt the actual recv call.
-    """
-
     def __init__(self, sock: socket.socket) -> None:
         self._sock = sock
         self._buffer = bytearray()
@@ -76,8 +62,6 @@ class _SocketReader:
 
 @dataclass(frozen=True, slots=True)
 class NativeFrameReply:
-    """One ACTFRAME reply with its sealed native telemetry tail."""
-
     frame: Any
     game_tick: int
     action_sequence: int
@@ -87,14 +71,10 @@ class NativeFrameReply:
         if not isinstance(self.telemetry, bytes):
             raise TypeError("native telemetry must remain opaque bytes")
         if len(self.telemetry) != TELEMV1_BYTES:
-            raise ValueError(
-                f"native telemetry must contain exactly {TELEMV1_BYTES} bytes"
-            )
+            raise ValueError(f"native telemetry must contain exactly {TELEMV1_BYTES} bytes")
 
 
 class _NativeProcessLease:
-    """Cross-process lease that disappears automatically with its owner."""
-
     WINDOWS_NAME = "Local\\sm64rl-single-native-process"
     POSIX_PATH = Path(tempfile.gettempdir()) / "sm64rl-single-native-process.lock"
 
@@ -103,7 +83,7 @@ class _NativeProcessLease:
         self.windows = bool(windows)
 
     @classmethod
-    def acquire(cls) -> "_NativeProcessLease":
+    def acquire(cls) -> _NativeProcessLease:
         if sys.platform.startswith("win"):
             import ctypes
 
@@ -121,7 +101,7 @@ class _NativeProcessLease:
             last_error = ctypes.get_last_error()
             if not handle:
                 raise Sm64BridgeError("failed to create the SM64 singleton lease")
-            if last_error == 183:  # ERROR_ALREADY_EXISTS
+            if last_error == 183:
                 kernel32.CloseHandle(handle)
                 raise Sm64BridgeError("another SM64 process is already active")
             return cls(handle, windows=True)
@@ -155,16 +135,6 @@ class _NativeProcessLease:
 
 
 class NativeProcessBatchLease:
-    """Reserve native-process ownership for a managed concurrent batch.
-
-    The owner holds the same cross-process lease used by ordinary exclusive
-    :class:`Sm64Process` instances.  Processes created inside the batch must
-    use ``exclusive=False`` and remain the responsibility of the batch owner.
-    This prevents an unrelated default/exclusive session from starting while
-    the managed workers are active without pretending the batch itself is a
-    single-native-process run.
-    """
-
     def __init__(self) -> None:
         self._lease: _NativeProcessLease | None = None
 
@@ -172,7 +142,7 @@ class NativeProcessBatchLease:
     def active(self) -> bool:
         return self._lease is not None
 
-    def acquire(self) -> "NativeProcessBatchLease":
+    def acquire(self) -> NativeProcessBatchLease:
         if self._lease is not None:
             raise RuntimeError("native process batch lease is already active")
         self._lease = _NativeProcessLease.acquire()
@@ -183,19 +153,16 @@ class NativeProcessBatchLease:
         if lease is not None:
             lease.close()
 
-    def __enter__(self) -> "NativeProcessBatchLease":
+    def __enter__(self) -> NativeProcessBatchLease:
         return self.acquire()
 
     def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
         self.close()
 
 
-def default_executable(
-    repo_root: Path = DEFAULT_REPO_ROOT, version: str = "us", headless: bool = True
-) -> Path:
+def default_executable(repo_root: Path = DEFAULT_REPO_ROOT, version: str = "us", headless: bool = True) -> Path:
     suffix = ".exe" if sys.platform.startswith("win") else ""
     kind = "rl" if headless else "human"
-    # staged binaries survive `make clean` of the port build tree
     staged = repo_root / "binaries" / f"sm64.{version}.{kind}{suffix}"
     if staged.exists():
         return staged
@@ -218,8 +185,6 @@ def find_free_port() -> int:
 
 
 class Sm64Process:
-    """One SM64 process + bridge connection with a pipelined wire API."""
-
     def __init__(
         self,
         instance_dir: Path,
@@ -240,19 +205,13 @@ class Sm64Process:
         framebuffer_size: tuple[int, int] = DEFAULT_FRAMEBUFFER_SIZE,
     ) -> None:
         self.instance_dir = Path(instance_dir)
-        self.executable = (
-            Path(executable) if executable else default_executable(headless=headless)
-        )
+        self.executable = Path(executable) if executable else default_executable(headless=headless)
         self.launcher = Path(launcher) if launcher is not None else None
         self.headless = headless
         self.visible = bool(visible)
         self.fast = fast
         self.connect_timeout = connect_timeout
         self.keep_dir = keep_dir
-        # None keeps the research/debug bridge fully capable.  A restricted
-        # command set is used by the strict pixel-only interface so accidental
-        # SAVE/LOAD/WARP/OBS calls fail at the wire boundary rather than merely
-        # relying on caller discipline.
         self.allowed_commands = allowed_commands
         self.strict_pixels = strict_pixels
         self.pixels = bool(pixels or strict_pixels)
@@ -263,23 +222,17 @@ class Sm64Process:
             raise TypeError("framebuffer_size width and height must be exact integers")
         min_width, min_height = MIN_FRAMEBUFFER_SIZE
         if width < min_width or height < min_height:
-            raise ValueError(
-                "framebuffer_size is below the native 64x48 capture minimum"
-            )
+            raise ValueError("framebuffer_size is below the native 64x48 capture minimum")
         max_width, max_height = MAX_FRAMEBUFFER_SIZE
         if width > max_width or height > max_height:
-            raise ValueError(
-                "framebuffer_size exceeds the native 640x360 capture limit"
-            )
+            raise ValueError("framebuffer_size exceeds the native 640x360 capture limit")
         self.framebuffer_size = (width, height)
         if self.pixels and self.headless and not self.visible and not self.fast:
             raise ValueError(
                 "hidden pixel sessions cannot use compositor vsync; "
                 "use fast native Present with RTSTART for fixed 30 Hz"
             )
-        self.extra_env = {
-            str(name): str(value) for name, value in (extra_env or {}).items()
-        }
+        self.extra_env = {str(name): str(value) for name, value in (extra_env or {}).items()}
         self.exclusive = bool(exclusive)
         if not isinstance(telemetry, bool):
             raise TypeError("telemetry must be a bool")
@@ -300,13 +253,12 @@ class Sm64Process:
         self._log_handle = None
         self._lease: _NativeProcessLease | None = None
         self.port: int | None = None
-        self._pending = 0  # commands sent but replies not yet read
+        self._pending = 0
         self._pending_commands: deque[str] = deque()
         self._native_telem_bytes = 0
         self._seed_handshake_complete = False
         self.bridge_hello: dict[str, Any] | None = None
 
-    # -- lifecycle ---------------------------------------------------------
     def _launch_command(self) -> list[str]:
         command = [str(self.executable)]
         if self.launcher is not None:
@@ -314,7 +266,6 @@ class Sm64Process:
         return command
 
     def _launch_environment(self, port: int) -> dict[str, str]:
-        """Build the authoritative native-process environment."""
 
         env = os.environ.copy()
         env.update(self.extra_env)
@@ -323,10 +274,6 @@ class Sm64Process:
                 "SM64_RL": "1",
                 "SM64_RL_PORT": str(port),
                 "SM64_RL_HEADLESS": "1" if self.headless else "0",
-                # Pixel builds still create a real native render surface.
-                # HEADLESS selects the non-interactive executable; HIDDEN is
-                # the separate native contract that prevents that surface from
-                # becoming a desktop window.
                 "SM64_RL_HIDDEN": "0" if self.visible else "1",
                 "SM64_RL_FAST": "1" if self.fast else "0",
                 "SM64_RL_PIXELS": "1" if self.pixels else "0",
@@ -334,9 +281,6 @@ class Sm64Process:
             }
         )
         if self.pixels:
-            # Do not inherit a developer's ambient window override.  Native
-            # pixel capture, bridge limits, timing, and checkpoint evidence all
-            # use this explicit validated render surface.
             width, height = self.framebuffer_size
             env["SM64_RL_WINDOW"] = f"{width}x{height}"
         return env
@@ -346,9 +290,7 @@ class Sm64Process:
         capability_present = any(field in hello for field in capability_fields)
         if not capability_present:
             if self.telemetry:
-                raise Sm64BridgeError(
-                    "native bridge does not expose the required TELEMv1 capability"
-                )
+                raise Sm64BridgeError("native bridge does not expose the required TELEMv1 capability")
             return
         if (
             hello.get("telem") != TELEMETRY_WIRE_TELEMV1
@@ -356,22 +298,16 @@ class Sm64Process:
             or hello.get("telem_bytes") != TELEMV1_BYTES
             or hello.get("seed_required") is not True
         ):
-            raise Sm64BridgeError(
-                "native bridge advertised an invalid TELEMv1 capability"
-            )
+            raise Sm64BridgeError("native bridge advertised an invalid TELEMv1 capability")
         self._native_telem_bytes = TELEMV1_BYTES
 
     def _perform_seed_handshake(self) -> None:
         if self._native_telem_bytes != TELEMV1_BYTES:
-            raise Sm64BridgeError(
-                "seed handshake requires the negotiated TELEMv1 capability"
-            )
+            raise Sm64BridgeError("seed handshake requires the negotiated TELEMv1 capability")
         if self._seed_handshake_complete:
             raise Sm64BridgeError("native seed handshake was already performed")
         if self.sock is None:
             raise Sm64BridgeError("bridge not connected")
-        # Pixels-only sessions default to seed zero. Telemetry sessions require
-        # an explicit per-instance seed.
         seed = 0 if self.environment_seed is None else self.environment_seed
         self.sock.sendall(f"SEED {seed}\n".encode("ascii"))
         self._command_counts["SEED"] = self._command_counts.get("SEED", 0) + 1
@@ -380,20 +316,11 @@ class Sm64Process:
         if set(reply) != {"type", "seed"} or reply.get("type") != "seeded":
             raise Sm64BridgeError(f"unexpected native seed acknowledgment: {reply}")
         acknowledged = reply.get("seed")
-        if (
-            isinstance(acknowledged, bool)
-            or not isinstance(acknowledged, int)
-            or acknowledged != seed
-        ):
+        if isinstance(acknowledged, bool) or not isinstance(acknowledged, int) or acknowledged != seed:
             raise Sm64BridgeError(f"native seed acknowledgment mismatch: {reply}")
 
     def start(self) -> dict[str, Any]:
-        if (
-            self.proc is not None
-            or self.sock is not None
-            or self._log_handle is not None
-            or self._lease is not None
-        ):
+        if self.proc is not None or self.sock is not None or self._log_handle is not None or self._lease is not None:
             raise RuntimeError("SM64 process is already started")
         self._pending = 0
         self._pending_commands.clear()
@@ -406,9 +333,7 @@ class Sm64Process:
             self.instance_dir.mkdir(parents=True, exist_ok=True)
             self.port = find_free_port()
             env = self._launch_environment(self.port)
-            self._log_handle = open(
-                self.instance_dir / "sm64.log", "w", encoding="utf-8"
-            )
+            self._log_handle = open(self.instance_dir / "sm64.log", "w", encoding="utf-8")
             self.proc = subprocess.Popen(
                 self._launch_command(),
                 cwd=str(self.instance_dir),
@@ -422,34 +347,25 @@ class Sm64Process:
             while time.monotonic() < deadline:
                 if self.proc.poll() is not None:
                     raise Sm64BridgeError(
-                        "SM64 exited during startup "
-                        f"(rc={self.proc.returncode}); see "
-                        f"{self.instance_dir / 'sm64.log'}"
+                        f"SM64 exited during startup (rc={self.proc.returncode}); see {self.instance_dir / 'sm64.log'}"
                     )
                 try:
-                    self.sock = socket.create_connection(
-                        ("127.0.0.1", self.port), timeout=2.0
-                    )
+                    self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=2.0)
                     break
                 except OSError as exc:
                     last_error = exc
                     time.sleep(0.05)
             else:
-                raise Sm64BridgeError(
-                    f"timed out connecting to SM64 bridge: {last_error}"
-                )
+                raise Sm64BridgeError(f"timed out connecting to SM64 bridge: {last_error}")
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise Sm64BridgeError(
-                    "timed out before the SM64 bridge handshake completed"
-                )
+                raise Sm64BridgeError("timed out before the SM64 bridge handshake completed")
             self.sock.settimeout(remaining)
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             if isinstance(self.sock, socket.socket):
                 self._reader = _SocketReader(self.sock)
             else:
-                # Keep lightweight socket doubles usable in lifecycle tests.
                 self._reader = self.sock.makefile("rb")
             try:
                 hello = self._read_json()
@@ -460,11 +376,9 @@ class Sm64Process:
                 initial = self._read_json()
                 if self._native_telem_bytes:
                     self._perform_seed_handshake()
-            except socket.timeout as error:
-                raise Sm64BridgeError(
-                    "timed out during the SM64 bridge handshake"
-                ) from error
-            self.sock.settimeout(None)  # blocking reads after bounded startup
+            except TimeoutError as error:
+                raise Sm64BridgeError("timed out during the SM64 bridge handshake") from error
+            self.sock.settimeout(None)
             return initial
         except BaseException:
             self.close()
@@ -536,8 +450,6 @@ class Sm64Process:
                 try:
                     lease.close()
                 except BaseException:
-                    # The exact lease object remains reachable for a later
-                    # retry even when its release operation itself fails.
                     self._lease = lease
                     raise
                 else:
@@ -546,8 +458,7 @@ class Sm64Process:
             shutil.rmtree(self.instance_dir, ignore_errors=True)
         if process_survived:
             raise Sm64BridgeError(
-                "native SM64 process survived terminate and kill; "
-                "exact process ownership was retained for retry"
+                "native SM64 process survived terminate and kill; exact process ownership was retained for retry"
             )
 
     @property
@@ -564,7 +475,6 @@ class Sm64Process:
             return True
 
     def abort_transport(self) -> None:
-        """Force blocked socket I/O to wake without waiting for process exit."""
 
         sock = self.sock
         self.sock = None
@@ -580,27 +490,14 @@ class Sm64Process:
                 sock.close()
             except OSError:
                 pass
-        # Do not close the buffered reader here. On Windows, close() waits for
-        # its internal lock and deadlocks when another thread is blocked in
-        # readline()/read(). The socket shutdown above wakes that operation;
-        # after its stack releases the last reader reference, normal finalizing
-        # closes the makefile wrapper without blocking the aborting thread.
 
     @property
     def command_counts(self) -> dict[str, int]:
-        """Copy of bridge commands issued in this process.
-
-        Only command names are recorded, never payloads or controller
-        trajectories.
-        """
         return dict(self._command_counts)
 
-    # -- pipelined wire API --------------------------------------------------
     def send_step(self, stick_x: int, stick_y: int, buttons: int, repeat: int) -> None:
         if self.telemetry:
-            raise Sm64BridgeError(
-                "sealed telemetry mode permits ACTFRAME transitions only"
-            )
+            raise Sm64BridgeError("sealed telemetry mode permits ACTFRAME transitions only")
         self._send(f"STEP {stick_x} {stick_y} {buttons} {repeat}")
 
     def send_save(self, slot: int) -> None:
@@ -629,10 +526,7 @@ class Sm64Process:
         self._raise_bridge_reply_error(reply)
         return reply
 
-    # -- convenience synchronous ops -----------------------------------------
-    def step(
-        self, stick_x: int, stick_y: int, buttons: int, repeat: int = 1
-    ) -> dict[str, Any]:
+    def step(self, stick_x: int, stick_y: int, buttons: int, repeat: int = 1) -> dict[str, Any]:
         self.send_step(stick_x, stick_y, buttons, repeat)
         return self.recv()
 
@@ -653,7 +547,6 @@ class Sm64Process:
         return self.recv()
 
     def save_blob(self) -> bytes:
-        """SAVEB: fetch the full savestate as bytes over the socket."""
         self._send("SAVEB")
         self._take_pending(expected="SAVEB", path="save_blob()")
         msg = self._read_json()
@@ -663,7 +556,6 @@ class Sm64Process:
         return self._read_exact(size, path="SAVEB payload")
 
     def load_blob(self, data: bytes) -> dict[str, Any]:
-        """LOADB: restore a savestate from bytes over the socket."""
         self._authorize("LOADB")
         if self.sock is None:
             raise Sm64BridgeError("bridge not connected")
@@ -677,49 +569,28 @@ class Sm64Process:
         return self.recv()
 
     def set_render(self, on: bool) -> dict[str, Any]:
-        """RENDER 0/1 (pixels builds): suppress rasterization during
-        restore-dense phases like archive materialization."""
         self._send(f"RENDER {1 if on else 0}")
         return self.recv()
 
     def begin_realtime(self) -> dict[str, Any]:
-        """Negotiate the terminal binary ``RTSTART`` protocol.
-
-        After a successful reply the caller must stop using the line-oriented
-        methods on this object.  :mod:`sm64rl.rt` owns the binary stream and
-        performs its clean shutdown handshake.
-        """
         self._send("RTSTART")
         return self.recv()
 
     def act_frame(
         self, stick_x: int, stick_y: int, buttons: int, repeat: int = 1
     ) -> tuple[Any, int, int] | NativeFrameReply:
-        """Atomic raw action -> RGB frame transition with no state observation.
-
-        Pixels-only mode returns ``(frame, game_tick, action_sequence)``.
-        Telemetry mode returns :class:`NativeFrameReply` with the opaque
-        24-byte native telemetry tail.
-        """
         self.send_act_frame(stick_x, stick_y, buttons, repeat)
         return self.recv_frame()
 
-    def send_act_frame(
-        self, stick_x: int, stick_y: int, buttons: int, repeat: int = 1
-    ) -> None:
-        """Pipeline one pixels-only ACTFRAME request."""
+    def send_act_frame(self, stick_x: int, stick_y: int, buttons: int, repeat: int = 1) -> None:
 
         self._send(f"ACTFRAME {stick_x} {stick_y} {buttons} {repeat}")
 
     def recv_frame(self) -> tuple[Any, int, int] | NativeFrameReply:
-        """Receive one frame requested by :meth:`send_act_frame`."""
 
         return self._recv_frame(expected_opcode="ACTFRAME")
 
     def get_frame(self):
-        """FRAME: fetch the last rendered frame as an (h, w, 3) uint8 RGB
-        array (top-down). Requires a pixels-enabled process (SM64_RL_PIXELS=1
-        with the GL backend); returns None when no frame is available yet."""
         self._send("FRAME")
         try:
             frame, _tick, _action_seq = self._recv_frame(expected_opcode="FRAME")
@@ -771,7 +642,6 @@ class Sm64Process:
             raise Sm64BridgeError("TELEMv1 ACTFRAME tail was not negotiated")
         return frame, tick, action_sequence
 
-    # -- internals -------------------------------------------------------------
     def _take_pending(
         self,
         *,
@@ -782,9 +652,7 @@ class Sm64Process:
             raise Sm64BridgeError(f"{path} with no pending command")
         opcode = self._pending_commands[0]
         if expected is not None and opcode != expected:
-            raise Sm64BridgeError(
-                f"{path} expected {expected}, pending command is {opcode}"
-            )
+            raise Sm64BridgeError(f"{path} expected {expected}, pending command is {opcode}")
         self._pending -= 1
         self._pending_commands.popleft()
         return opcode
@@ -799,9 +667,7 @@ class Sm64Process:
             chunk = reader.read(remaining)
             if not chunk:
                 received = size - remaining
-                raise Sm64BridgeError(
-                    f"short {path}: received {received} of {size} bytes"
-                )
+                raise Sm64BridgeError(f"short {path}: received {received} of {size} bytes")
             chunks.append(chunk)
             remaining -= len(chunk)
         return b"".join(chunks)
@@ -809,9 +675,7 @@ class Sm64Process:
     def _authorize(self, opcode: str) -> None:
         opcode = opcode.upper()
         if self.allowed_commands is not None and opcode not in self.allowed_commands:
-            raise Sm64BridgeError(
-                f"bridge command {opcode!r} is disabled by this session's capability policy"
-            )
+            raise Sm64BridgeError(f"bridge command {opcode!r} is disabled by this session's capability policy")
 
     def _send(self, line: str) -> None:
         opcode = line.partition(" ")[0].upper()

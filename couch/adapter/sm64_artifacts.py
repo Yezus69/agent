@@ -1,5 +1,3 @@
-"""Load and verify native SM64 binaries from the build manifest."""
-
 from __future__ import annotations
 
 import hashlib
@@ -32,22 +30,19 @@ class NativeArtifact:
     telem_bytes: int = 0
     seed_handshake: bool = False
 
-    def verify(self) -> "NativeArtifact":
+    def verify(self) -> NativeArtifact:
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
         digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
         if digest != self.sha256:
             raise RuntimeError(
-                f"native artifact hash mismatch for {self.path.name}: "
-                f"manifest={self.sha256}, actual={digest}"
+                f"native artifact hash mismatch for {self.path.name}: manifest={self.sha256}, actual={digest}"
             )
         if self.protocol != 2:
             raise RuntimeError(f"unsupported bridge protocol {self.protocol}")
         if self.telemetry is None:
             if self.telem_bytes != 0 or self.seed_handshake:
-                raise RuntimeError(
-                    "native artifact has inconsistent telemetry capabilities"
-                )
+                raise RuntimeError("native artifact has inconsistent telemetry capabilities")
         elif (
             self.telemetry != TELEMETRY_WIRE_TELEMV1
             or isinstance(self.telem_bytes, bool)
@@ -55,28 +50,23 @@ class NativeArtifact:
             or self.telem_bytes != TELEMV1_BYTES
             or self.seed_handshake is not True
         ):
-            raise RuntimeError(
-                "native artifact does not expose the required TELEMv1 wire"
-            )
+            raise RuntimeError("native artifact does not expose the required TELEMv1 wire")
         return self
 
 
 @dataclass(frozen=True, slots=True)
 class NativeLauncher:
-    """A manifest-attested platform launcher for a native artifact."""
-
     platform: str
     path: Path
     sha256: str
 
-    def verify(self) -> "NativeLauncher":
+    def verify(self) -> NativeLauncher:
         if not self.path.is_file():
             raise FileNotFoundError(self.path)
         digest = hashlib.sha256(self.path.read_bytes()).hexdigest()
         if digest != self.sha256:
             raise RuntimeError(
-                f"native launcher hash mismatch for {self.path.name}: "
-                f"manifest={self.sha256}, actual={digest}"
+                f"native launcher hash mismatch for {self.path.name}: manifest={self.sha256}, actual={digest}"
             )
         return self
 
@@ -95,9 +85,6 @@ class NativeArtifacts:
     ) -> None:
         self.artifacts = dict(artifacts)
         self.manifest = Path(manifest)
-        # Preserve the identity of the manifest bytes, not a re-serialized
-        # approximation.  A checkpoint can therefore be tied to the exact
-        # native build catalogue that produced its experience.
         self.manifest_sha256 = str(manifest_sha256)
         self.source_revision = str(source_revision)
         self.builder_source_revision = str(builder_source_revision)
@@ -106,12 +93,11 @@ class NativeArtifacts:
 
     @property
     def artifact_sha256s(self) -> dict[str, str]:
-        """A stable copy of every artifact digest declared by the build."""
 
         return {tag: self.artifacts[tag].sha256 for tag in sorted(self.artifacts)}
 
     @classmethod
-    def load(cls, root: str | Path) -> "NativeArtifacts":
+    def load(cls, root: str | Path) -> NativeArtifacts:
         root = Path(root)
         manifest = root / "manifest.json"
         if not manifest.is_file():
@@ -126,17 +112,11 @@ class NativeArtifacts:
         if manifest_version not in (2, 3, 4):
             raise ValueError("unsupported native build manifest")
         source_revision = str(value.get("source_revision", "unknown"))
-        builder_source_revision = str(
-            value.get("builder_source_revision", "unknown")
-        )
+        builder_source_revision = str(value.get("builder_source_revision", "unknown"))
         builder_script_sha256 = str(value.get("builder_script_sha256", ""))
-        if value.get("source_clean") is not True or not _is_hex(
-            source_revision, (40, 64)
-        ):
+        if value.get("source_clean") is not True or not _is_hex(source_revision, (40, 64)):
             raise ValueError("native manifest does not attest a clean source revision")
-        if value.get("builder_source_clean") is not True or not _is_hex(
-            builder_source_revision, (40, 64)
-        ):
+        if value.get("builder_source_clean") is not True or not _is_hex(builder_source_revision, (40, 64)):
             raise ValueError("native manifest does not attest a clean builder revision")
         if not _is_hex(builder_script_sha256, (64,)):
             raise ValueError("native manifest has no valid builder script digest")
@@ -151,18 +131,13 @@ class NativeArtifacts:
                 "sha256",
             } - launcher_value.keys()
             if missing_launcher_fields:
-                raise ValueError(
-                    "native manifest launcher is missing fields: "
-                    f"{sorted(missing_launcher_fields)}"
-                )
+                raise ValueError(f"native manifest launcher is missing fields: {sorted(missing_launcher_fields)}")
             launcher_path = (root / str(launcher_value["file"])).resolve()
             if launcher_path.parent != root.resolve():
                 raise ValueError("native launcher path escapes binaries directory")
             launcher_platform = str(launcher_value["platform"])
             if launcher_platform != "darwin":
-                raise ValueError(
-                    f"unsupported native launcher platform {launcher_platform!r}"
-                )
+                raise ValueError(f"unsupported native launcher platform {launcher_platform!r}")
             launcher_sha256 = str(launcher_value["sha256"])
             if not _is_hex(launcher_sha256, (64,)):
                 raise ValueError("native launcher has no valid SHA-256 digest")
@@ -191,31 +166,16 @@ class NativeArtifacts:
                 }
                 missing_capabilities = sorted(required_capabilities - row.keys())
                 if missing_capabilities:
-                    raise ValueError(
-                        f"artifact {tag!r} is missing capabilities: "
-                        f"{missing_capabilities}"
-                    )
+                    raise ValueError(f"artifact {tag!r} is missing capabilities: {missing_capabilities}")
                 telemetry = row["telemetry"]
                 telem_bytes = row["telem_bytes"]
                 seed_handshake = row["seed_handshake"]
                 if telemetry != TELEMETRY_WIRE_TELEMV1:
-                    raise ValueError(
-                        f"artifact {tag!r} has unsupported telemetry "
-                        f"{telemetry!r}"
-                    )
-                if (
-                    isinstance(telem_bytes, bool)
-                    or not isinstance(telem_bytes, int)
-                    or telem_bytes != TELEMV1_BYTES
-                ):
-                    raise ValueError(
-                        f"artifact {tag!r} must declare "
-                        f"telem_bytes={TELEMV1_BYTES}"
-                    )
+                    raise ValueError(f"artifact {tag!r} has unsupported telemetry {telemetry!r}")
+                if isinstance(telem_bytes, bool) or not isinstance(telem_bytes, int) or telem_bytes != TELEMV1_BYTES:
+                    raise ValueError(f"artifact {tag!r} must declare telem_bytes={TELEMV1_BYTES}")
                 if seed_handshake is not True:
-                    raise ValueError(
-                        f"artifact {tag!r} must require the seed handshake"
-                    )
+                    raise ValueError(f"artifact {tag!r} must require the seed handshake")
             else:
                 telemetry = None
                 telem_bytes = 0
@@ -230,7 +190,6 @@ class NativeArtifacts:
                 strict_build=bool(row["strict_build"]),
                 savestate=bool(row["savestate"]),
                 realtime=realtime,
-                # Missing metadata maps real-time artifacts to protocol 1.
                 rt_protocol=int(row.get("rt_protocol", 1 if realtime else 0)),
                 telemetry=telemetry,
                 telem_bytes=telem_bytes,
@@ -249,19 +208,13 @@ class NativeArtifacts:
         )
 
     def require_launcher(self, platform: str) -> NativeLauncher:
-        """Return the verified launcher required by ``platform``."""
 
         if not isinstance(platform, str) or not platform:
             raise ValueError("native launcher platform must be explicit")
         if self.launcher is None:
-            raise RuntimeError(
-                f"native manifest has no launcher for platform {platform!r}"
-            )
+            raise RuntimeError(f"native manifest has no launcher for platform {platform!r}")
         if self.launcher.platform != platform:
-            raise RuntimeError(
-                f"native launcher targets {self.launcher.platform!r}, "
-                f"required {platform!r}"
-            )
+            raise RuntimeError(f"native launcher targets {self.launcher.platform!r}, required {platform!r}")
         return self.launcher.verify()
 
     def require(
@@ -280,9 +233,7 @@ class NativeArtifacts:
         try:
             artifact = self.artifacts[tag]
         except KeyError as exc:
-            raise KeyError(
-                f"native artifact {tag!r} is absent from {self.manifest}"
-            ) from exc
+            raise KeyError(f"native artifact {tag!r} is absent from {self.manifest}") from exc
         expected = {
             "pixels": pixels,
             "strict_build": strict,
@@ -291,33 +242,16 @@ class NativeArtifacts:
         }
         for field, wanted in expected.items():
             if wanted is not None and bool(getattr(artifact, field)) != wanted:
-                raise RuntimeError(
-                    f"artifact {tag!r} has {field}={getattr(artifact, field)}, "
-                    f"required {wanted}"
-                )
+                raise RuntimeError(f"artifact {tag!r} has {field}={getattr(artifact, field)}, required {wanted}")
         if rt_protocol is not None and artifact.rt_protocol != rt_protocol:
-            raise RuntimeError(
-                f"artifact {tag!r} has rt_protocol={artifact.rt_protocol}, "
-                f"required {rt_protocol}"
-            )
+            raise RuntimeError(f"artifact {tag!r} has rt_protocol={artifact.rt_protocol}, required {rt_protocol}")
         if telemetry is not None and artifact.telemetry != telemetry:
-            raise RuntimeError(
-                f"artifact {tag!r} has telemetry={artifact.telemetry!r}, "
-                f"required {telemetry!r}"
-            )
+            raise RuntimeError(f"artifact {tag!r} has telemetry={artifact.telemetry!r}, required {telemetry!r}")
         if telem_bytes is not None and artifact.telem_bytes != telem_bytes:
+            raise RuntimeError(f"artifact {tag!r} has telem_bytes={artifact.telem_bytes}, required {telem_bytes}")
+        if seed_handshake is not None and artifact.seed_handshake is not seed_handshake:
             raise RuntimeError(
-                f"artifact {tag!r} has telem_bytes={artifact.telem_bytes}, "
-                f"required {telem_bytes}"
-            )
-        if (
-            seed_handshake is not None
-            and artifact.seed_handshake is not seed_handshake
-        ):
-            raise RuntimeError(
-                f"artifact {tag!r} has "
-                f"seed_handshake={artifact.seed_handshake}, "
-                f"required {seed_handshake}"
+                f"artifact {tag!r} has seed_handshake={artifact.seed_handshake}, required {seed_handshake}"
             )
         return artifact.verify()
 

@@ -3,26 +3,39 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sm64rl"
-version = "0.6.0"
-description = "Self-learning visual game agent with a native SM64 environment."
-readme = "docs/ARCHITECTURE.md"
+name = "couch"
+version = "0.1.0"
+description = "An agent that learns unfamiliar 3D games from pixels at 10 Hz, with a slow VLM cortex."
+readme = "docs/COUCH_agent_architecture.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
     "opencv-python-headless>=4.10,<6",
-    "Pillow>=12.2",
+    "Pillow>=10",
     "PyYAML>=6,<7",
     "torch>=2.6",
     "transformers>=5.13,<6",
+    "huggingface_hub>=0.34",
+    "safetensors>=0.4",
 ]
 
 [project.optional-dependencies]
-dev = ["ruff>=0.5"]
+dev = ["ruff>=0.5", "pytest>=8"]
 
 [tool.setuptools.packages.find]
-where = ["src"]
-include = ["agent*", "sm64rl*"]
+include = ["couch*"]
+exclude = ["couch.tests*"]
 
-[tool.setuptools.data-files]
-"configs/boot" = ["configs/boot/sm64_menu_v1.yaml"]
+[tool.setuptools.package-data]
+couch = ["configs/*.yaml", "adapter/*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["couch/tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

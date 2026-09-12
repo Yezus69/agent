@@ -1,0 +1,12 @@
+adapter:
+  module: couch.adapter.sm64
+  artifact: strict
+  framebuffer: [320, 240]
+  boot: couch/adapter/sm64_boot.yaml
+  native_fps: 30
+  realtime: false
+brief: >-
+  Super Mario 64 (N64). Third-person platformer. Objective: collect Power Stars. Start outside Peach's castle;
+  enter through the front door, then enter paintings inside to reach courses; each course has stars. The camera
+  is controlled by the C buttons. Coins restore health; falling in water is safe but wastes time; losing all
+  health loses a life. Menus/dialogs advance with A.

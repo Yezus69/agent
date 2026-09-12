@@ -1,25 +1,21 @@
-# Python
 __pycache__/
 *.py[cod]
 .venv/
 .DS_Store
-
 .ruff_cache/
+.pytest_cache/
 *.egg-info/
 build/
-
-# Logs
 *.log
-
-# Experiment outputs, corpora, checkpoints, and run data are LOCAL.
-# They are NEVER committed. No exceptions, no evidence carve-outs.
 /runs/
-
-# Native source/build dependencies, legal ROMs, generated binaries, and the
-# runtime capability manifest are local. The sm64-port gitlink remains tracked.
+/checkpoints/
+/weights/
 extern/*
 binaries/
 *.z64
-
-# Claude Code local state
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.gguf
 .claude/

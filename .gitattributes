@@ -1,9 +1,8 @@
-# Normalize text line endings; binary fixtures stay untouched.
 * text=auto
 *.npy -text
 *.npz -text
 *.bin -text
 *.pt -text
-# Unified diffs encode their own one-character context/deletion markers, so
-# blank context lines and source whitespace must be preserved verbatim.
+*.safetensors -text
+*.gguf -text
 *.patch -whitespace
