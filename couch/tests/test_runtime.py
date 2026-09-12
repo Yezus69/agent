@@ -122,7 +122,7 @@ def test_publish_state_rebuild(tmp_path):
     rng = np.random.default_rng(0)
     torch.manual_seed(0)
     ticks = [random_x(dev, rng) for _ in range(133)]
-    live, other = build(0, dev), build(1, dev)
+    live, other = build(0, dev).to(torch.bfloat16), build(1, dev).to(torch.bfloat16)
     x, state, flat = inputs(P, dev), live.init_state(1, dev), flatten_params(live)
     gen = torch.Generator(dev)
     gen.manual_seed(3)
@@ -157,9 +157,7 @@ def test_publish_state_rebuild(tmp_path):
     set_x(x, ticks[132])
     graph.replay()
     got = {k: out[k].clone() for k in ("h", "z", "logits", "a", "V1", "loc")}
-    rf = flatten_params(other)
-    rf.copy_(rf.to(torch.bfloat16))
-    assert torch.equal(flat, rf)
+    assert torch.equal(flat, flatten_params(other))
     rs, rg = other.init_state(1, dev), torch.Generator(dev)
     rg.manual_seed(7)
     with torch.autocast("cuda", torch.bfloat16, cache_enabled=False):

@@ -45,7 +45,7 @@ class Actor:
         self.uniform_lp = np.log(1 / self.sizes).astype(np.float32)
         self.x = inputs(encoder.P, self.device)
         self.state = student.init_state(1, self.device)
-        self.flat = flatten_params(student)
+        self.flat = flatten_params(student.to(torch.bfloat16))
         self.gen = torch.Generator(self.device)
         self.gen.manual_seed(0)
         self.graph, self.out = capture(student, self.x, self.state, self.gen)
