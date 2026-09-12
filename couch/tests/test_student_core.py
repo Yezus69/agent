@@ -1,3 +1,5 @@
+import copy
+
 import pytest
 import torch
 
@@ -34,9 +36,8 @@ def n_params(m):
     return sum(p.numel() for p in m.parameters())
 
 
-def test_compressor_shapes():
-    m = Compressor(P, R, C)
-    E, E_pool = m(
+def compressor_inputs():
+    return (
         torch.randn(B, P, 128),
         torch.randn(B, 192),
         torch.randn(B, 8, 128),
@@ -45,8 +46,20 @@ def test_compressor_shapes():
         torch.randn(B, 6, 8),
         torch.zeros(B, 6, dtype=torch.uint8),
     )
+
+
+def test_compressor_shapes():
+    E, E_pool = Compressor(P, R, C)(*compressor_inputs())
     assert E.shape == (B, 16, 512) and E_pool.shape == (B, 1024)
     assert torch.isfinite(E).all() and torch.isfinite(E_pool).all()
+
+
+def test_bf16_streams():
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        E, E_pool = Compressor(P, R, C)(*compressor_inputs())
+        F_hat, c_hat = Decoder(P, R, C)(torch.randn(B, 1024))
+    assert E.dtype == E_pool.dtype == F_hat.dtype == c_hat.dtype == torch.bfloat16
+    assert torch.isfinite(E_pool.float()).all() and torch.isfinite(F_hat.float()).all()
 
 
 def test_rssm_shapes_st(rssm):
@@ -72,15 +85,20 @@ def test_rssm_imagine(rssm):
     assert h_next.shape == (B, 3072) and z.shape == (B, 2048) and h_next.dtype == torch.float32
 
 
-def test_gru_state_fp32_under_autocast(rssm):
+def test_gru_dtypes(rssm):
     h, E_pool = torch.randn(B, 3072), torch.randn(B, 1024)
     a = torch.stack([torch.randint(0, s, (B,)) for s in SIZES], -1)
+    z = rssm.sample(rssm.posterior(h, E_pool)).detach()
+    ref = rssm.gru(h, z, rssm.action_emb(a))
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        z = rssm.sample(rssm.posterior(h, E_pool))
         a_emb = rssm.action_emb(a)
         h_next = rssm.gru(h, z, a_emb)
-    assert a_emb.dtype == torch.bfloat16
-    assert h_next.dtype == torch.float32 and torch.isfinite(h_next).all()
+    assert a_emb.dtype == torch.bfloat16 and h_next.dtype == torch.float32
+    assert torch.allclose(h_next, ref, atol=2e-2)
+    half = copy.deepcopy(rssm).bfloat16()
+    hs, zs, q, p, h_last = half.scan(h, E_pool[:, None].expand(-1, 2, -1), a[:, None].expand(-1, 2, -1))
+    assert hs.dtype == h_last.dtype == zs.dtype == torch.float32 and torch.isfinite(h_last).all()
+    assert torch.allclose(half.gru(h, z, half.action_emb(a)), ref, atol=2e-2)
 
 
 def test_action_init_neutral():

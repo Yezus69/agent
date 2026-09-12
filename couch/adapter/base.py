@@ -4,8 +4,6 @@ from typing import Protocol
 
 import numpy as np
 
-Factor = tuple[str, str, int]
-GAMEPAD: list[Factor] = [("stick_l", "grid", 25), ("stick_r", "grid", 25), ("btn", "tap_hold", 16), ("trig", "tri", 2)]
 STICK = {
     "center": 12,
     "forward": 22,
@@ -35,7 +33,7 @@ def stick_dir(cell: int) -> tuple[float, float, int]:
 
 @dataclass(frozen=True)
 class ActionSpec:
-    factors: list[Factor]
+    factors: list[tuple[str, str, int]]
     names: dict[str, list[str]]
 
 

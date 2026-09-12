@@ -2,15 +2,11 @@ import torch
 import torch.nn.functional as F_
 
 from couch.student.heads import symlog, twohot_ce
-
-
-def unimix_logp(logits, unimix):
-    p = F_.softmax(logits.float(), -1)
-    return ((1 - unimix) * p + unimix / logits.shape[-1]).log()
+from couch.student.rssm import probs
 
 
 def kl_balanced(q_logits, p_logits, free_bits=1.0, unimix=0.01):
-    lq, lp = unimix_logp(q_logits, unimix), unimix_logp(p_logits, unimix)
+    lq, lp = probs(q_logits, unimix).log(), probs(p_logits, unimix).log()
 
     def kl(a, b):
         return (a.exp() * (a - b)).sum((-1, -2))

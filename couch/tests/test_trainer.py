@@ -153,8 +153,9 @@ def test_kvring_receives_gradient(trainer):
 
 def test_state_and_publish(trainer):
     blob, side = trainer.publish_blob()
-    assert set(blob) == {"student", "assessor", "psi_version"}
-    assert all(v.dtype == torch.bfloat16 for v in blob["student"].values() if v.is_floating_point())
+    ref = torch.cat([p.detach().reshape(-1) for p in trainer.student.parameters()]).to(torch.bfloat16)
+    assert blob.dtype == torch.bfloat16 and blob.device.type == "cpu" and torch.equal(blob, ref.cpu())
+    assert side["params"] == blob.numel()
     assert set(side) >= {
         "tau_K",
         "kappa_validated",

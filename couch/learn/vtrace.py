@@ -1,5 +1,6 @@
 import torch
 
+from couch.learn.losses import masked_mean
 from couch.student.heads import twohot_ce
 
 
@@ -28,9 +29,9 @@ def critic_loss(v1_logits, v2_logits, targets, v1_ema, v2_ema, valid):
         + twohot_ce(v2_logits, targets)
         + twohot_ce(v2_logits, v2_ema)
     )
-    return (ce * valid).sum() / valid.sum().clamp(min=1)
+    return masked_mean(ce, valid)
 
 
 def actor_loss(logprob, entropy, adv, scale, valid, eta=3e-4):
     w = (adv / max(1.0, scale)).detach()
-    return -((w * logprob.sum(-1) + eta * entropy) * valid).sum() / valid.sum().clamp(min=1)
+    return -masked_mean(w * logprob.sum(-1) + eta * entropy, valid)

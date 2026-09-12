@@ -90,7 +90,7 @@ def test_dinov3_graphed():
         enc(x64)
     torch.cuda.synchronize()
     fps64 = 640 / (time.perf_counter() - t0)
-    print(f"one() graphed {ms:.2f} ms, eager {ms_eager:.2f} ms, B=64 {fps64:.0f} frames/s (compiled={enc.compiled})")
+    print(f"one() graphed {ms:.2f} ms, eager {ms_eager:.2f} ms, B=64 {fps64:.0f} frames/s")
     pca = PCA().fit(Xb, cb)
     F, c, desc = pca(X, cls)
     assert F.shape == (1, 300, 128) and torch.isfinite(F.float()).all()

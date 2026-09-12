@@ -59,7 +59,7 @@ def planner_inputs(B, K):
 def test_planner_anytime():
     torch.manual_seed(0)
     B, K = 2, 8
-    planner = Planner(d=64, K=K)
+    planner = Planner(d=64)
     node_desc, node_feats, adj, nmask, desc_cur, desc_goal, gctx = planner_inputs(B, K)
     u = torch.randn(B, 5632)
     place = torch.tensor([True, False])
@@ -111,6 +111,17 @@ def test_goal_encoder_distinguishes_targets():
         and f[27] == 1
         and (f[29:] == 0).all()
     )
+
+
+def test_bf16_streams():
+    torch.manual_seed(0)
+    B, K = 2, 8
+    planner, g = Planner(d=64), Grounder(P=12, R=3, C=4, d=64)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        p, nxt, dist = planner(*planner_inputs(B, K), torch.tensor([True, False]), torch.randn(B, 5632), 2)
+        logits, vis = g(torch.randn(B, 12, 128), torch.randn(B, 256), torch.eye(8)[:B])
+    assert p.dtype == nxt.dtype == dist.dtype == logits.dtype == vis.dtype == torch.bfloat16
+    assert torch.isfinite(p).all() and torch.isfinite(logits).all()
 
 
 def test_grounder_shapes():

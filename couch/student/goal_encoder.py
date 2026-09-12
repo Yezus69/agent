@@ -54,6 +54,10 @@ def encode_inputs(
     return np.concatenate([np.asarray(p, np.float32) for p in parts])
 
 
+TAIL = "self_generated age_over_ttl attempts tracked hazards nocontrol macro lag target_source".split()
+FLAG = {k: 20 + i for i, k in enumerate(TAIL)}
+
+
 def pack_flags(
     goal_type,
     tfeats0,

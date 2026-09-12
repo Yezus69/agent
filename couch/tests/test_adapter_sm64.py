@@ -156,8 +156,8 @@ def test_set_pad_hold_one_burst(adapter):
     ad, games = adapter
     before = ad.get_frame()
     cmd = ad.set_pad(pad(STICK["forward"], A=2, C_UP=2))
-    assert cmd == 1 and acts(games[0])[-1] == (0, 127, 0x8008, 3)
     f = ad.get_frame()
+    assert cmd == 1 and acts(games[0])[-1] == (0, 127, 0x8008, 3)
     assert f.frame_id == before.frame_id + 3 and int(f.rgb[0, 0, 0]) == 8
     (ack,) = ad.acks()
     assert (ack.command_id, ack.apply_ns, ack.release_ns) == (1, before.capture_ns, None)
@@ -168,12 +168,13 @@ def test_set_pad_tap_splits_two_bursts(adapter):
     ad, games = adapter
     before = ad.get_frame()
     ad.set_pad(pad(STICK["half_right"], B=1, Z=2))
-    assert acts(games[0])[-2:] == [(40, 0, 0x6000, 2), (40, 0, 0x2000, 1)]
     assert ad.get_frame().frame_id == before.frame_id + 3
+    assert acts(games[0])[-2:] == [(40, 0, 0x6000, 2), (40, 0, 0x2000, 1)]
     (ack,) = ad.acks()
     assert ack.release_ns == ack.apply_ns + 2 * 100_000_000 // 3 and ack.apply_ns == before.capture_ns
     ad.set_pad(pad(START=1), tap_frames=3)
-    assert acts(games[0])[-1] == (0, 0, 0x1000, 3) and ad.acks()[0].release_ns == ad.get_frame().capture_ns
+    f = ad.get_frame()
+    assert acts(games[0])[-1] == (0, 0, 0x1000, 3) and ad.acks()[0].release_ns == f.capture_ns
 
 
 def test_pipelined_commands_get_lockstep_timestamps(adapter):

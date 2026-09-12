@@ -89,8 +89,6 @@ def write_blob(flat, sidecar, d):
     d = Path(d)
     d.mkdir(parents=True, exist_ok=True)
     v = int((d / "version").read_text()) + 1 if (d / "version").exists() else 1
-    if not torch.is_tensor(flat):
-        flat = torch.cat([p.reshape(-1) for p in flat.get("student", flat).values()])
     blob = flat.detach().to(torch.bfloat16).contiguous().cpu().view(torch.int16).numpy()
     (d / "blob.tmp").write_bytes(blob.tobytes())
     replace(d / "blob.tmp", d / "blob.bin")
@@ -145,9 +143,11 @@ class Staging:
                 return False
             self.sidecar = json.loads((d / "sidecar.json").read_text())
             with open(d / "blob.bin", "rb") as f:
-                assert f.readinto(self.host.numpy()) == self.host.numel() * 2
+                n = f.readinto(self.host.numpy())
         except (OSError, ValueError):
             return False
+        if n != self.host.numel() * 2:
+            raise RuntimeError(f"blob.bin holds {n} bytes, the live model needs {self.host.numel() * 2}")
         with torch.cuda.stream(self.stream):
             self.flat.copy_(self.host.view(torch.bfloat16), non_blocking=True)
         self.stream.synchronize()

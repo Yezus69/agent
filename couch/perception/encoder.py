@@ -21,31 +21,22 @@ def prep(rgb, device=None, long_side=320):
 
 
 class Encoder:
-    def __init__(self, device, hw=(240, 320), name="facebook/dinov3-vitb16-pretrain-lvd1689m", compile=True):
+    def __init__(self, device, hw=(240, 320), name="facebook/dinov3-vitb16-pretrain-lvd1689m"):
         self.device = torch.device(device)
         self.hw = tuple(hw)
         self.R, self.C = hw[0] // 16, hw[1] // 16
         self.P = self.R * self.C
         self.model = AutoModel.from_pretrained(name, dtype=torch.bfloat16).to(self.device).eval().requires_grad_(False)
-        self.fwd = self.model
-        self.compiled = False
         self.static_in = torch.zeros(1, 3, *self.hw, device=self.device, dtype=torch.bfloat16)
-        if compile:
-            try:
-                fwd = torch.compile(self.model)
-                fwd(pixel_values=self.static_in)
-                self.fwd, self.compiled = fwd, True
-            except Exception:
-                torch._dynamo.reset()
         s = torch.cuda.Stream(self.device)
         s.wait_stream(torch.cuda.current_stream(self.device))
         with torch.cuda.stream(s):
             for _ in range(3):
-                self.fwd(pixel_values=self.static_in)
+                self.model(pixel_values=self.static_in)
         torch.cuda.current_stream(self.device).wait_stream(s)
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph, stream=s):
-            self.static_out = self.fwd(pixel_values=self.static_in).last_hidden_state
+            self.static_out = self.model(pixel_values=self.static_in).last_hidden_state
 
     @torch.no_grad()
     def __call__(self, x):

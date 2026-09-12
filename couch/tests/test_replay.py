@@ -71,9 +71,8 @@ def test_hz0_alignment(tmp_path):
     with pytest.raises(AssertionError):
         r.append_hz(5, np.zeros(3072), np.zeros(2048))
     w = r.sample_windows(32, 8, 8, rng, recent_s=10, holdout_s=1)
-    a = w["start"] // 16 * 16
-    v = w["hz0_valid"]
-    assert (v == (a % 32 == 0)).all() and v.any() and not v.all()
+    a, v = w["start"], w["hz0_valid"]
+    assert (a % 16 == 0).all() and (v == (a % 32 == 0)).all() and v.any() and not v.all()
     assert (w["hz0"][v, :3072] == a[v, None]).all() and (w["hz0"][v, 3072:] == -a[v, None]).all()
     assert not w["hz0"][~v].any()
 

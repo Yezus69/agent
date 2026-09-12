@@ -29,6 +29,10 @@ PAIR_KEYS = {
 }
 
 
+def n_params(m):
+    return sum(p.numel() for p in m.parameters())
+
+
 def clips_batch(b=8, n_pairs=6, seed=0):
     g = torch.Generator().manual_seed(seed)
     n_valid = torch.full((b,), T, dtype=torch.long)
@@ -77,9 +81,9 @@ def test_shapes_and_param_counts():
     p = a.psi(f, g)
     assert p.shape == (4,) and ((p > 0) & (p < 1)).all()
     assert a.kappa(f, torch.randn(4, 8, 340), g, torch.tensor([10.0, 50, 100, 400])).shape == (4, 3)
-    n = lambda m: sum(q.numel() for q in m.parameters())  # noqa: E731
-    psi_params = n(a.inp) + a.temb.numel() + n(a.blocks) + n(a.gc) + n(a.psi_mlp)
-    print(f"assessor params: psi {psi_params / 1e6:.2f}M, kappa mlp {n(a.kappa_mlp) / 1e6:.2f}M, all {n(a) / 1e6:.2f}M")
+    psi_params = n_params(a.inp) + a.temb.numel() + n_params(a.blocks) + n_params(a.gc) + n_params(a.psi_mlp)
+    kappa, total = n_params(a.kappa_mlp), n_params(a)
+    print(f"assessor params: psi {psi_params / 1e6:.2f}M, kappa mlp {kappa / 1e6:.2f}M, all {total / 1e6:.2f}M")
     assert 1.5e6 < psi_params < 3e6
 
 

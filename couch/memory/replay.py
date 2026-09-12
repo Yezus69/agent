@@ -116,6 +116,7 @@ class Replay:
         assert hi >= 0, (n, holdout_s * tick_hz, W)
         cs = np.concatenate([[0], np.cumsum(self.m["pre_pca"][:n], dtype=np.int64)])
         ok = np.flatnonzero(cs[W : hi + W + 1] == cs[: hi + 1])
+        ok = ok[ok % 16 == 0]
         assert len(ok), "every window touches a pre_pca step"
         rec = ok[ok >= hi + W - recent_s * tick_hz]
         nr = int(B * recent_frac) if len(rec) else 0

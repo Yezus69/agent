@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F_
 from torch import nn
 
-from couch.student.compressor import CrossAttn
+from couch.student.blocks import CrossAttn
 from couch.student.rssm import subfactors
 
 
@@ -88,7 +88,7 @@ class Decoder(nn.Module):
 
     def forward(self, A):
         tok = self.tok(A).view(A.shape[0], -1, self.d)
-        Q = (self.row[:, None] + self.col[None]).view(1, -1, self.d).expand(A.shape[0], -1, -1)
+        Q = (self.row[:, None] + self.col[None]).view(1, -1, self.d).expand(A.shape[0], -1, -1).to(tok.dtype)
         for blk in self.blocks:
             Q = blk(Q, tok)
         return self.out_f(Q), self.out_c(A)

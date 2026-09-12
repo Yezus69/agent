@@ -127,6 +127,7 @@ def providers(replay, cfg, P, device, rng):
         clips.update(
             pair_idx=torch.randint(0, Bl, (n_pairs, 2), device=device),
             preferred=torch.randint(0, 2, (n_pairs,), device=device),
+            pair_holdout=torch.rand(n_pairs, device=device) < 0.2,
         )
         pairs = dict(f_before=rn(16, 8, 340), f_after=rn(16, 8, 340), goal_inputs=rn(16, 936))
         pairs.update(

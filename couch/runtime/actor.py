@@ -7,10 +7,10 @@ import torch
 
 from couch.perception.exposure import resolve
 from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs
-from couch.student.goal_encoder import pack_flags
+from couch.student.goal_encoder import FLAG
 
 NEUTRAL = np.array([12] + [0] * 14, np.int16)
-LAG = int(np.flatnonzero(pack_flags(0, np.zeros(8), *[0] * 9, 1, 0) - pack_flags(0, np.zeros(8), *[0] * 11))[0])
+LAG = FLAG["lag"]
 ZEROS = dict(
     hud_feat=np.zeros((8, 128), np.float16),
     hud_mask=np.zeros(8, np.uint8),
@@ -53,7 +53,7 @@ class Actor:
         self.rng = np.random.default_rng(0)
         self.applies, self.actions, self.prev_ns, self.prev_id = [], {}, None, -1
         self.a, self.ms, self.t, self.n_lag, self.swaps = NEUTRAL, 0.0, 0, 0, []
-        self.pending, self.running = False, publish_dir is not None
+        self.lag_prev, self.error, self.pending, self.running = 0, None, False, publish_dir is not None
         if self.running:
             self.staging = Staging(student, encoder.P)
             self.thread = threading.Thread(target=self.publisher, daemon=True)
@@ -61,17 +61,20 @@ class Actor:
 
     def publisher(self):
         torch.cuda.set_device(self.device)
-        while self.running:
-            if not self.staging.poll(self.publish_dir):
-                time.sleep(0.05)
-                continue
-            self.staging.rebuild(self.ring)
-            self.pending = True
-            while self.pending and self.running:
-                if self.staging.n < self.ring.n:
-                    self.staging.catch_up(self.ring)
-                else:
-                    time.sleep(0.001)
+        try:
+            while self.running:
+                if not self.staging.poll(self.publish_dir):
+                    time.sleep(0.05)
+                    continue
+                self.staging.rebuild(self.ring)
+                self.pending = True
+                while self.pending and self.running:
+                    if self.staging.n < self.ring.n:
+                        self.staging.catch_up(self.ring)
+                    else:
+                        time.sleep(0.001)
+        except BaseException as e:
+            self.error, self.running = e, False
 
     def close(self):
         self.running = False
@@ -79,6 +82,8 @@ class Actor:
             self.thread.join()
 
     def tick(self):
+        if self.error is not None:
+            raise self.error
         t0 = time.perf_counter()
         frame = self.adapter.get_frame()
         if self.prev_ns is None:
@@ -86,11 +91,13 @@ class Actor:
             self.applies, self.actions = [(0, self.prev_ns)], {0: NEUTRAL}
         self.applies += [(k.command_id, k.apply_ns) for k in self.adapter.acks()]
         expo, amb = resolve(self.applies, self.prev_ns, frame.capture_ns, self.dominant)
+        a_exp = self.actions.get(expo, NEUTRAL)
         keep = max(k for k, (_, ns) in enumerate(self.applies) if ns <= frame.capture_ns)
         for cid, _ in self.applies[:keep]:
             self.actions.pop(cid, None)
         self.applies = self.applies[keep:]
-        lag = int(self.ms > self.lag_budget or frame.frame_id == self.prev_id)
+        stale = frame.frame_id == self.prev_id
+        repeat = int(stale or self.lag_prev)
         if self.pca is None:
             F, c, desc = (self.x["F"].zero_(), self.x["c"].zero_(), torch.zeros(1, 256, dtype=torch.float16))
         else:
@@ -98,11 +105,11 @@ class Actor:
             self.x["F"].copy_(F)
             self.x["c"].copy_(c)
         flags = np.zeros(32, np.float16)
-        flags[LAG] = lag
+        flags[LAG] = repeat
         self.x["flags"][0].copy_(torch.from_numpy(flags))
         self.x["a_prev"][0].copy_(torch.from_numpy(self.a))
         self.graph.replay()
-        if lag:
+        if repeat:
             a, mu = self.a, np.zeros(15, np.float32)
         elif self.policy == "uniform":
             a, mu = (self.rng.random(15) * self.sizes).astype(np.int16), self.uniform_lp
@@ -110,6 +117,7 @@ class Actor:
             a, mu = self.out["a"][0].to(torch.int16).cpu().numpy(), self.out["mu_logprob"][0].cpu().numpy()
         cmd = self.adapter.set_pad(a, self.tap_frames)
         self.actions[cmd] = a
+        lag = int(stale or (time.perf_counter() - t0) * 1e3 > self.lag_budget)
         i = len(self.replay)
         if i % 16 == 0:
             self.replay.append_hz(i, self.out["h"][0].cpu().numpy(), self.out["z"][0].cpu().numpy())
@@ -122,7 +130,7 @@ class Actor:
             c=c[0].cpu().numpy(),
             desc=desc[0].cpu().numpy(),
             a=a,
-            a_exposure=self.actions.get(expo, NEUTRAL),
+            a_exposure=a_exp,
             ambiguous=amb,
             mu_logprob=mu,
             logits=self.out["logits"][0].cpu().numpy(),
@@ -133,7 +141,7 @@ class Actor:
             **ZEROS,
         )
         self.ring.push(self.x)
-        self.a, self.prev_ns, self.prev_id = a, frame.capture_ns, frame.frame_id
+        self.a, self.prev_ns, self.prev_id, self.lag_prev = a, frame.capture_ns, frame.frame_id, lag
         self.t, self.n_lag = self.t + 1, self.n_lag + lag
         self.ms = (time.perf_counter() - t0) * 1e3
         return dict(ms=self.ms, lag=lag)

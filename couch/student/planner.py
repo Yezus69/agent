@@ -1,48 +1,7 @@
 import torch
-import torch.nn.functional as F_
 from torch import nn
 
-
-class Attn(nn.Module):
-    def __init__(self, d, heads):
-        super().__init__()
-        self.heads = heads
-        self.q = nn.Linear(d, d, bias=False)
-        self.kv = nn.Linear(d, 2 * d, bias=False)
-        self.o = nn.Linear(d, d, bias=False)
-        nn.init.zeros_(self.o.weight)
-
-    def forward(self, x, kv, bias=None):
-        B, N, d = x.shape
-        H = self.heads
-        q = self.q(x).view(B, N, H, d // H).transpose(1, 2)
-        k, v = self.kv(kv).view(B, kv.shape[1], 2, H, d // H).permute(2, 0, 3, 1, 4)
-        y = F_.scaled_dot_product_attention(q, k, v, attn_mask=bias)
-        return self.o(y.transpose(1, 2).reshape(B, N, d))
-
-
-class SwiGLU(nn.Module):
-    def __init__(self, d):
-        super().__init__()
-        self.w = nn.Linear(d, 6 * d, bias=False)
-        self.o = nn.Linear(3 * d, d, bias=False)
-        nn.init.zeros_(self.o.weight)
-
-    def forward(self, x):
-        a, b = self.w(x).chunk(2, -1)
-        return self.o(F_.silu(a) * b)
-
-
-class Block(nn.Module):
-    def __init__(self, d, heads):
-        super().__init__()
-        self.n1, self.n2 = nn.RMSNorm(d), nn.RMSNorm(d)
-        self.attn, self.mlp = Attn(d, heads), SwiGLU(d)
-
-    def forward(self, x, bias):
-        h = self.n1(x)
-        x = x + self.attn(h, h, bias)
-        return x + self.mlp(self.n2(x))
+from couch.student.blocks import Block
 
 
 def attn_bias(adj, nmask, heads, biased_heads):
@@ -62,16 +21,17 @@ class Planner(nn.Module):
         self.text = nn.Linear(256, d)
         self.node = nn.Linear(262, d)
         self.temb = nn.Parameter(torch.randn(4, d) * 0.02)
-        self.blocks = nn.ModuleList(Block(d, heads) for _ in range(layers))
+        self.blocks = nn.ModuleList(Block(d, heads, bias=False) for _ in range(layers))
         self.next = nn.Linear(d, 1)
         self.dist = nn.Linear(d, 1)
 
     def forward(self, node_desc, node_feats, adj, nmask, desc_cur, desc_goal, gctx_sg, goal_is_place, u_sg, n_loop):
         n_goal = torch.where(goal_is_place[:, None], self.desc(desc_goal), self.text(gctx_sg))
-        specials = torch.stack([self.u(u_sg), self.desc(desc_cur), n_goal], 1) + self.temb[:3]
-        nodes = self.node(torch.cat([node_desc, node_feats], -1)) + self.temb[3]
-        x0 = torch.cat([specials, nodes], 1)
-        bias = attn_bias(adj, nmask, self.heads, self.biased_heads).to(x0.dtype)
+        specials = torch.stack([self.u(u_sg), self.desc(desc_cur), n_goal], 1)
+        nodes = self.node(torch.cat([node_desc, node_feats], -1))
+        temb = self.temb.to(nodes.dtype)
+        x0 = torch.cat([specials + temb[:3], nodes + temb[3]], 1)
+        bias = attn_bias(adj, nmask, self.heads, self.biased_heads)
         x = torch.zeros_like(x0)
         for _ in range(n_loop):
             x = x + x0

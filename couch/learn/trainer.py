@@ -1,5 +1,4 @@
 import copy
-import time
 
 import numpy as np
 import torch
@@ -113,7 +112,7 @@ class Trainer:
         self.S, self.S_H, self.step = 1.0, float(cfg["manager"]["S_H_init"]), 0
         self.version, self.version_id = Version(assessor, cfg["potential"]["w_schedule"]["start"]), 0
         self.pair_hits = self.pair_n = 0
-        self.t0, self.rng, self.graphs, self.pending = time.time(), np.random.default_rng(0), {}, {}
+        self.rng, self.graphs, self.pending = np.random.default_rng(0), {}, {}
         if self.device.type == "cuda" if graph is None else graph:
             student.rssm.scan = lambda h0, E, a: self.graphed("scan", student.rssm, type(student.rssm).scan, h0, E, a)
             student.ring.forward = lambda hz, t, st: self.graphed(
@@ -193,7 +192,7 @@ class Trainer:
         F_hat = st.open_loop(
             hz[:, ts, : st.d_h].flatten(0, 1), hz[:, ts, st.d_h :].flatten(0, 1), a[:, idx[:, :K]].flatten(0, 1)
         )
-        ok = (amb[:, idx[:, :K]] == 0).cumprod(-1).bool() & (seg_id[:, idx[:, 1:]] == seg_id[:, idx[:, :1]])
+        ok = (amb[:, idx[:, 1:]] == 0).cumprod(-1).bool() & (seg_id[:, idx[:, 1:]] == seg_id[:, idx[:, :1]])
         L["open"] = losses.open_loop_loss(
             F_hat, x["F"][:, idx[:, 1:]].flatten(0, 1), ok.flatten(0, 1), lc["open_loop"]["decay"]
         )
@@ -202,7 +201,7 @@ class Trainer:
         L["D"] = bce(gc["D_goal"][:, :T], comp)
         L["cont"] = bce(wm["cont_logit"][:, :T], 1 - torch.maximum(life, reset))
         L["loc"] = losses.cos_loss(wm["loc"][:, :T], lab["loc_target"][:, :T], lab["loc_valid"][:, :T])
-        L["idm"] = losses.idm_loss(wm["idm_logits"], a[:, :T], amb[:, :T] == 0)
+        L["idm"] = losses.idm_loss(wm["idm_logits"], a[:, :T], amb[:, 1 : T + 1] == 0)
         nl = gc["next_logits"].clamp(min=-1e4).flatten(0, 1)
         pv = (lab["plan_valid"].bool() & lab["nmask"].bool().any(-1)).flatten()
         dn, dd, ds = lab["dijkstra_next"].long().flatten(), lab["dijkstra_dist"].flatten(), gc["dist_symlog"].flatten()
@@ -216,7 +215,7 @@ class Trainer:
             if n == 0:
                 continue
             sk, span = seg[kb], np.rint(np.log(db) / np.log(self.gamma)).astype(np.int64)
-            row = dict(keep=kb, nxt=kb + span, r=rb, disc=db, cont=kind[kb] == 0, valid=np.ones(n, bool))
+            row = dict(keep=kb, nxt=kb + span, r=rb, disc=db, cont=kind[kb + span - 1] == 0, valid=np.ones(n, bool))
             row["seg_end"] = np.append(sk[1:] != sk[:-1], True)
             for k, v in row.items():
                 cols[k][b, :n] = torch.as_tensor(v, device=self.device)
@@ -225,10 +224,13 @@ class Trainer:
         ak = a[ar, keep]
         lp = st.logprob(pi, ak)
         log_ratio = (lp - p["mu_logprob"][ar, keep].float()).sum(-1).detach()
+        u, fl = torch.cat([hz, gc["s_prime"]], -1), p["flags"].float()
         with torch.no_grad():
-            u = torch.cat([hz, gc["s_prime"]], -1)
-            xk = torch.cat([u[ar, keep], gc["p"][ar, keep], gc["gctx"][ar, keep], p["flags"][ar, keep].float()], -1)
-            xb = torch.cat([u[ar, nxt], gc["p"][ar, nxt], gc["gctx"][ar, keep], p["flags"][ar, nxt].float()], -1)
+            inst_t = torch.as_tensor(inst, device=self.device)
+            same = (inst_t[ar, nxt] == inst_t[ar, keep])[..., None]
+            pb = torch.where(same, gc["p"][ar, nxt], gc["p"][ar, keep])
+            xk = torch.cat([u[ar, keep], gc["p"][ar, keep], gc["gctx"][ar, keep], fl[ar, keep]], -1)
+            xb = torch.cat([u[ar, nxt], pb, gc["gctx"][ar, keep], torch.where(same, fl[ar, nxt], fl[ar, keep])], -1)
             v1e, v2e = twohot_decode(self.v1_ema(xk)), twohot_decode(self.v2_ema(xk))
             vb = torch.minimum(twohot_decode(self.v1_ema(xb)), twohot_decode(self.v2_ema(xb)))
             v = (twohot_decode(gc["V1"][ar, keep]) + twohot_decode(gc["V2"][ar, keep])) / 2
@@ -240,7 +242,8 @@ class Trainer:
         rise = ((lab["phi"][:, 1:] - lab["phi"][:, :1]).max(1).values > bc["phi_rise"]) | comp.bool().any(1)
         m = valid & p["macro"][ar, keep].bool() & rise[:, None]
         wb = (bc["beta"] * adv / max(1.0, self.S)).exp().clamp(max=bc["clip"])
-        L["bc"] = -((wb * lp.sum(-1)) * m).sum() / m.sum().clamp(min=1)
+        xd = torch.cat([u[ar, keep].detach(), gc["p"][ar, keep].detach(), gc["gctx"][ar, keep], fl[ar, keep]], -1)
+        L["bc"] = -((wb * st.logprob(st.actor(xd), ak).sum(-1)) * m).sum() / m.sum().clamp(min=1)
         return L
 
     def sem(self, p, lab):
@@ -265,7 +268,10 @@ class Trainer:
 
     def skill(self, win, lab):
         p = self.path(win, self.to(lab), self.lc["skill_batch"]["burnin"], self.student.n_loop)
-        return {"cons": -self.student.logprob(p["gc"]["pi_logits"], p["a"]).sum(-1).mean()}
+        st, gc = self.student, p["gc"]
+        u = torch.cat([p["wm"]["hz"], gc["s_prime"]], -1).detach()
+        xd = torch.cat([u, gc["p"].detach(), gc["gctx"], p["flags"].float()], -1)
+        return {"cons": -st.logprob(st.actor(xd), p["a"]).sum(-1).mean()}
 
     def attempts(self, at):
         st, s, e = self.student, self.to(at["start"]), self.to(at["end"])
@@ -293,7 +299,7 @@ class Trainer:
     def labeled(self, clips, pairs):
         w, ac, clips, pairs = self.w, self.cfg["assessor"], self.to(clips), self.to(pairs)
         bp = ac["bootstrap_prior"]
-        bw = bp["w"] * (not bp["first_hour_only"] or time.time() - self.t0 < 3600)
+        bw = bp["w"] * (not bp["first_hour_only"] or len(self.replay) < 3600 * self.cfg["runtime"]["tick_hz"])
         wts = {
             "end": w["psi_ordinal"],
             "pair": w["psi_pair"],
@@ -301,13 +307,16 @@ class Trainer:
             "camera": w["psi_camera"],
             "bootstrap": bw,
         }
+        pi, pref = clips["pair_idx"], clips["preferred"]
+        ho = clips.get("pair_holdout", torch.zeros(len(pi), dtype=torch.bool, device=pi.device)).bool()
         with torch.no_grad():
             f, n, k = clips["f"], clips["valid"].sum(1).long(), self.assessor.temb.shape[0]
             idx = (n[:, None] - k + torch.arange(k, device=f.device))[:, :, None].expand(-1, k, f.shape[2])
             p_end = self.assessor.psi(f.gather(1, idx), clips["goal_inputs"])
-            a, b = clips["pair_idx"].unbind(1)
-            self.pair_hits = self.pair_hits + ((p_end[a] > p_end[b]) == clips["preferred"].bool()).sum()
-            self.pair_n += len(a)
+            a, b = pi[ho].unbind(1)
+            self.pair_hits = self.pair_hits + ((p_end[a] > p_end[b]) == pref[ho].bool()).sum()
+            self.pair_n += int(ho.sum())
+        clips = dict(clips, pair_idx=pi[~ho], preferred=pref[~ho])
         return dict(psi=psi_loss(self.assessor, clips, wts)[0], kappa=kappa_loss(self.assessor, pairs))
 
     def parts(self):
@@ -410,12 +419,8 @@ class Trainer:
         self.pair_hits, self.pair_n = sd["pairs"]
 
     def publish_blob(self):
-        def bf(sd):
-            return {k: (v.to(torch.bfloat16) if v.is_floating_point() else v).detach().cpu() for k, v in sd.items()}
-
-        blob = dict(student=bf(self.student.state_dict()), assessor=bf(self.assessor.state_dict()))
-        blob["psi_version"] = bf(self.version.state_dict())
-        side = dict(tau_K=None, kappa_validated=False, S=self.S, S_H=self.S_H, w_v=self.version.w)
+        flat = torch.cat([p.detach().reshape(-1) for p in self.student.parameters()]).to(torch.bfloat16).cpu()
+        side = dict(tau_K=None, kappa_validated=False, S=self.S, S_H=self.S_H, w_v=self.version.w, params=flat.numel())
         side.update(lambda_prior=self.cfg["manager"]["lambda_prior"]["start"], w_im=0.0, H_eff=0, step=self.step)
         side["assessor_version"] = self.version_id
-        return blob, side
+        return flat, side

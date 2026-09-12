@@ -16,6 +16,7 @@ from couch.perception.encoder import PCA, Encoder, prep
 from couch.runtime import learner
 from couch.runtime.actor import LAG, NEUTRAL, Actor
 from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs, write_blob
+from couch.student.goal_encoder import FLAG, pack_flags
 from couch.student.model import Student, sample
 
 P, R, C = 300, 15, 20
@@ -79,7 +80,13 @@ class FakeTrainer:
         return {"loss": 1.0 / self.n}
 
     def publish_blob(self):
-        return self.net.state_dict(), {"S": 1.0}
+        return torch.cat([p.detach().reshape(-1) for p in self.net.parameters()]), {"S": 1.0}
+
+
+def test_flag_layout():
+    assert LAG == 27
+    assert pack_flags(0, np.zeros(8), *[0] * 9, 1, 0)[LAG] == 1 and pack_flags(0, np.zeros(8), *[0] * 11)[LAG] == 0
+    assert pack_flags(0, np.zeros(8), *[0] * 7, 1, 0, 0, 0)[FLAG["nocontrol"]] == 1
 
 
 def test_write_blob_versions(tmp_path):
@@ -90,7 +97,7 @@ def test_write_blob_versions(tmp_path):
     flat.mul_(2)
     assert torch.equal(net[0].weight.detach().reshape(-1), 2 * ref[: net[0].weight.numel()])
     assert write_blob(flat, {"S": 0.5}, tmp_path) == 1
-    assert write_blob({"student": net.state_dict(), "assessor": {}}, {"S": 0.7}, tmp_path) == 2
+    assert write_blob(flat, {"S": 0.7}, tmp_path) == 2
     assert (tmp_path / "version").read_text() == "2"
     assert json.loads((tmp_path / "sidecar.json").read_text()) == {"S": 0.7, "version": 2}
     blob = torch.frombuffer(bytearray((tmp_path / "blob.bin").read_bytes()), dtype=torch.bfloat16)
@@ -126,7 +133,7 @@ def test_publish_state_rebuild(tmp_path):
         graph.replay()
         ring.push(x)
     assert ring.n == 130 and state["t"].item() == 130
-    write_blob(other.state_dict(), {"S": 1.0}, tmp_path)
+    write_blob(torch.cat([p.detach().reshape(-1) for p in other.parameters()]), {"S": 1.0}, tmp_path)
     stg = Staging(live, P)
     assert stg.poll(tmp_path) and not stg.poll(tmp_path) and stg.sidecar == {"S": 1.0, "version": 1}
     stg.gen.manual_seed(7)
@@ -183,7 +190,7 @@ def check_replay(replay, n):
     assert (np.diff(m["capture_ns"][:n]) == 100_000_000).all() and (m["pre_pca"][:n] == 0).all()
     assert replay.hz_valid[: (n - 1) // 16 + 1].all() and np.isfinite(replay.hz[: (n - 1) // 16 + 1]).all()
     assert np.isfinite(m["logits"][:n].astype(np.float32)).all() and (m["mu_logprob"][:n] <= 0).all()
-    assert (m["flags"][:n, LAG] == m["lag"][:n]).all() and (np.delete(m["flags"][:n], LAG, 1) == 0).all()
+    assert (m["lag"][:n] == 0).all() and (m["flags"][:n] == 0).all()
     assert cv2.imdecode(np.frombuffer(replay.jpeg(n - 1), np.uint8), cv2.IMREAD_COLOR).shape == (240, 320, 3)
 
 
