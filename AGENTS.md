@@ -11,8 +11,7 @@ deviation (a third GPU, 20 Hz, a different emulator) is reported as a deviation.
 
 ```
 couch/adapter/base.py            section 3 types: ActionSpec, Frame, Ack, GameAdapter
-couch/adapter/sm64_process.py    the native SM64 game over a TCP bridge (Sm64Process)
-couch/adapter/sm64_artifacts.py  binaries/manifest.json loader, sha256-checked
+couch/adapter/sm64_process.py    the native SM64 game over a TCP bridge (Sm64Process), hash-checked against binaries/manifest.json
 couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller only, ~2500 frames
 couch/configs/default.yaml       Appendix A
 couch/configs/sm64.yaml          the SM64 brief (B.1) and adapter settings
@@ -28,13 +27,13 @@ Nothing else of 13.1 exists. Everything before this commit (seven retired design
 13.1 names `adapter/sm64_mupen.py`; this box has a patched sm64-port native build instead, which satisfies
 section 3 in lockstep exactly. Write `couch/adapter/sm64.py` over `Sm64Process`:
 
-- `Sm64Process(instance_dir, executable=<binaries/sm64.us.strict.exe>, allowed_commands=frozenset({"ACTFRAME","QUIT"}), strict_pixels=True, exclusive=True, environment_seed=<int>, telemetry=False, framebuffer_size=(320, 240), connect_timeout=90)`. The strict artifact refuses SAVEB/LOADB/OBS/STEP/RENDER/WARP at the wire: no savestates inside the agent, by construction.
-- `send_act_frame(sx, sy, buttons, repeat)` then `recv_frame()` -> `(rgb uint8 [h,w,3], tick, action_seq)`. One tick = one ACTFRAME with `repeat=3` at native 30 fps; `realtime=False`, exposure exact, `ambiguous` always 0. A tap (`tap_frames=2`) is two calls (2 frames pressed, 1 released). Pipeline the send before the student forward.
-- Buttons: A 0x8000, B 0x4000, Z 0x2000, START 0x1000, C-up 0x0008, C-down 0x0004, C-left 0x0002, C-right 0x0001. Stick axes are ints in [-127, 127], north = +y. Grid cells map to {-127, -64, 0, 64, 127}. The N64 has no right stick: `stick_r` drives the C buttons (the camera) or stays dead; decide at M1's CONTROLS query. Name every button slot: macros and CONTROLS address controls by name.
+- `Sm64Process(instance_dir, seed, executable=binaries/sm64.us.strict.exe, framebuffer=(320, 240), visible=False)`; `start()` verifies the exe's sha256 against `binaries/manifest.json`, launches it hidden, fast, strict-pixels, takes the single-process mutex and does the hello + SEED handshake. The client speaks only ACTFRAME and QUIT; the strict build refuses every state command at the wire anyway. No savestates inside the agent, by construction.
+- `send_act_frame(sx, sy, buttons, repeat=3)` then `recv_frame()` -> `(rgb uint8 [h,w,3], tick, action_seq)`; `act_frame` does both. One tick = one ACTFRAME with `repeat=3` at native 30 fps; `realtime=False`, exposure exact, `ambiguous` always 0. A tap (`tap_frames=2`) is two calls (2 frames pressed, 1 released). Pipeline the send before the student forward.
+- Buttons: A 0x8000, B 0x4000, Z 0x2000, START 0x1000, C-up 0x0008, C-down 0x0004, C-left 0x0002, C-right 0x0001. Also valid on the wire: D-pad 0x0800/0x0400/0x0200/0x0100, L 0x0020, R 0x0010. Stick axes are ints in [-127, 127], north = +y. The game applies an 8-unit deadzone, subtracts 6 and caps the magnitude at 64, so every raw magnitude >= ~70 is the same full run and ~40 is a walk: map grid cells to {-127, -40, 0, 40, 127} (diagonals ~28 and ~90 per axis), not to evenly spaced levels. The N64 has no right stick: `stick_r` drives the C buttons (the camera) or stays dead; decide at M1's CONTROLS query. Name every button slot: macros and CONTROLS address controls by name.
 - Framebuffer 64x48..640x360; the hidden Windows surface may widen a narrow request (160x90 came back 232x90): read the reply's shape. 320x240 is 4:3, P=300 (4.1). `reset()` = QUIT, relaunch with a new seed, replay `sm64_boot.yaml` then A x3 frames + 30 idle, three times, plus 30 idle. Never branch on game state.
 - Measured 2026-09-12 through `couch/adapter/sm64_process.py`: start 1.2 s, the boot record 0.4 s (fast mode, no vsync), 1.1 ms per 3-frame tick, so the game costs ~1% of the 100 ms tick.
 - A bridge error is fatal for the run (never auto-restart; 10.4 restarts from checkpoint). One native process per box (`exclusive=True` takes a named mutex).
-- Every ACTFRAME reply carries a 24-byte TELEMv1 tail (`struct '<IhhBBhfff'`: frame idx, level, area, flags, reserved, stars, x, y, z). It is privileged state. The agent never reads it; an owner-side scorer for M3/M5/M6/M7 may (level 6 castle inside, 9 Bob-omb Battlefield, 16 grounds, 26 courtyard).
+- Every ACTFRAME reply carries a 24-byte TELEMv1 tail, kept raw in `Sm64Process.telem` (`struct '<IhhBBhfff'`: frame idx, level, area, flags {1 paused, 2 death, 4 holds King Bob-omb, 8 game complete}, reserved, stars, x, y, z). It is privileged state. The agent never unpacks it; an owner-side scorer for M3/M5/M6/M7 may (level 6 castle inside, 9 Bob-omb Battlefield, 16 grounds, 26 courtyard).
 
 ## Weights (HF cache `C:/Users/Asav/.cache/huggingface/hub`, token saved, all verified 2026-09-12)
 

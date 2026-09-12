@@ -1,6 +1,6 @@
 adapter:
   module: couch.adapter.sm64
-  artifact: strict
+  executable: binaries/sm64.us.strict.exe
   framebuffer: [320, 240]
   boot: couch/adapter/sm64_boot.yaml
   native_fps: 30
