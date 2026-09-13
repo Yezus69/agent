@@ -256,7 +256,7 @@ class FakeClient:
             return ABORTED
         if kind == "HUD_FOLLOWUP":
             assert [p["type"] for p in content] == ["text", "image_url", "text"] and width(content[1]) == WIDTH[
-                IMG["current"]
+                IMG["schema"]
             ]
             assert "stars" in content[2]["text"] and str(STARS) in content[2]["text"]
         if kind == "HUD_CHANGE":

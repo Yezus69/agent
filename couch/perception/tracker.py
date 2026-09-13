@@ -11,7 +11,7 @@ class Tracker:
             cfg["area_thresh"],
             cfg["lost_thresh"],
         )
-        self.lost_ticks, self.changed_ticks = cfg["lost_ticks"], cfg["changed_ticks"]
+        self.lost_ticks, self.changed_ticks, self.ring = cfg["lost_ticks"], cfg["changed_ticks"], cfg["F_ring"]
         self.n, self.R, self.C = cfg["max_targets"] + cfg["max_hazards"], R, C
         self.rows, self.cols = np.repeat(np.arange(R), C), np.tile(np.arange(C), R)
         self.tpl, self.unit = np.zeros((self.n, 128), np.float32), np.zeros((self.n, 128), np.float32)
@@ -49,7 +49,7 @@ class Tracker:
         self.clear(j)
         self.tpl[j], self.active[j] = template, True
         self.unit[j] = self.tpl[j] / max(float(np.linalg.norm(self.tpl[j])), 1e-6)
-        for t in range(t_sent + 1, self.t + 1):
+        for t in range(max(t_sent + 1, self.t - self.ring + 1), self.t + 1):
             self._step(j, self._norm(F_at(t)))
 
     def _norm(self, F):

@@ -89,7 +89,7 @@ def hud_change(ctx):
 
 def hud_followup(ctx):
     line = P["hud_followup"].format(name=ctx["name"], type=ctx["type"], box=list(ctx["box"]))
-    return labelled("current frame", [ctx["current"]], T["current"]) + [text(line)]
+    return labelled("current frame", [ctx["current"]], T["schema"]) + [text(line)]
 
 
 def controls(ctx):

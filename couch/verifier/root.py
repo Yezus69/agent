@@ -7,13 +7,12 @@ class Root:
         self.n_reads, self.expire, self.hud, self.ledger = cfg_root["persist_reads"], EXPIRE_S * hz, hud, ledger
         self.pending, self.seen = [], set()
 
-    def register(self, t, slot, name, before, after, node):
-        key = (int(slot), float(after), int(self.hud.epoch[slot]))
+    def register(self, t, slot, name, before, after, node, down=False):
+        key = (int(slot), float(after), int(self.hud.epoch[slot]), down)
         if key in self.seen or any(p["key"] == key for p in self.pending):
             return
-        self.pending.append(
-            dict(key=key, t=t, slot=int(slot), name=name, before=before, after=after, node=node, reads={})
-        )
+        p = dict(key=key, t=t, slot=int(slot), name=name, before=before, after=after, node=node, reads={}, down=down)
+        self.pending.append(p)
 
     def followups(self, rows, now, confirmation):
         for r in rows:
@@ -23,13 +22,18 @@ class Root:
                     p["reads"][t] = float(r["vals"][p["slot"]])
         out, keep = [], []
         for p in self.pending:
-            if any(v < p["after"] for v in p["reads"].values()) or now - p["t"] > self.expire:
+            bad = any((v > p["after"]) if p["down"] else (v < p["after"]) for v in p["reads"].values())
+            if bad or now - p["t"] > self.expire:
                 continue
             ok = sorted(t for t in p["reads"] if t >= p["t"] + self.d1)
             if len(ok) < self.n_reads or ok[-1] < p["t"] + self.d2:
                 keep.append(p)
                 continue
             self.seen.add(p["key"])
+            if p["down"]:
+                self.ledger.life_lost(p["t"], p["node"], 0)
+                out.append(dict(kind="life_lost", t=p["t"], node=p["node"], provisional=0, elem=p["slot"]))
+                continue
             row = self.ledger.root_event(p["t"], p["slot"], p["name"], p["before"], p["after"], confirmation, p["node"])
             out.append(
                 dict(

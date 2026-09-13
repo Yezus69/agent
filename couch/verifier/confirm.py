@@ -173,11 +173,14 @@ class Verifier:
     def root(self, t, slot, elem_name, before, after, node):
         self.root_.register(t, slot, elem_name, before, after, node)
 
+    def lives_drop(self, t, slot, elem_name, before, after, node):
+        self.root_.register(t, slot, elem_name, before, after, node, True)
+
     def root_followups(self, rows):
         return self.root_.followups(rows, self.t, 1 if self.teacher_on else 0)
 
-    def life_lost(self, t, cur, lives_delta, bar_zero_ctrl_drop, teleport_after_nocontrol, menu_active):
-        if lives_delta < 0 or bar_zero_ctrl_drop:
+    def life_lost(self, t, cur, bar_zero_ctrl_drop, teleport_after_nocontrol, menu_active):
+        if bar_zero_ctrl_drop:
             self.ledger.life_lost(t, cur, 0)
             return dict(kind="life_lost", t=t, node=cur, provisional=0)
         if teleport_after_nocontrol and not menu_active and not self.place_near(t):

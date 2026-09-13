@@ -832,8 +832,9 @@ class TeacherLoop:
     def label(self, t, slot, v, query_t, row=True):
         self.hud.label(t, slot, v)
         prev, self.hud_last[slot] = self.hud_last.get(slot), v
-        if prev is not None and v > prev and (slot in self.root["slots"] or self.elements[slot].get("lives")):
-            if slot in self.root["slots"]:
+        lives = slot < len(self.elements) and self.elements[slot].get("lives")
+        if prev is not None and v != prev and ((v > prev and slot in self.root["slots"]) or lives):
+            if slot in self.root["slots"] and v > prev:
                 self.n["root_increments"] += 1
             if not any(s == slot for _, s in self.followups):
                 self.followups += [

@@ -303,22 +303,28 @@ def test_root_event_time_is_increment_tick(tmp_path):
 
 def test_life_lost_sources(tmp_path):
     v, led, hud, tracker, req, lw = make(tmp_path)
-    assert v.life_lost(100, 2, -1, False, False, False) == dict(kind="life_lost", t=100, node=2, provisional=0)
-    assert v.life_lost(200, 2, 0, True, True, True) == dict(kind="life_lost", t=200, node=2, provisional=0)
-    assert v.life_lost(300, 2, 0, False, True, True) is None
-    assert v.life_lost(300, 2, 0, False, False, False) is None
-    assert v.life_lost(300, 2, 0, False, True, False) == dict(kind="life_lost", t=300, node=2, provisional=1)
-    assert [(r["t"], r["provisional"]) for r in led.of("life_lost")] == [(100, 0), (200, 0), (300, 1)]
+    v.lives_drop(100, 0, "lives", 4, 3, 2)
+    assert v.root_followups([dict(t=110, vals=[3] + [0] * 7, mask=[1] + [0] * 7)]) == []
+    assert v.root_followups([dict(t=125, vals=[4] + [0] * 7, mask=[1] + [0] * 7)]) == []
+    assert v.root_followups([dict(t=170, vals=[3] + [0] * 7, mask=[1] + [0] * 7)]) == []
+    v.lives_drop(105, 0, "lives", 4, 3, 2)
+    rows = [dict(t=t, vals=[3] + [0] * 7, mask=[1] + [0] * 7) for t in (126, 166)]
+    assert v.root_followups(rows) == [dict(kind="life_lost", t=105, node=2, provisional=0, elem=0)]
+    assert v.life_lost(200, 2, True, True, True) == dict(kind="life_lost", t=200, node=2, provisional=0)
+    assert v.life_lost(300, 2, False, True, True) is None
+    assert v.life_lost(300, 2, False, False, False) is None
+    assert v.life_lost(300, 2, False, True, False) == dict(kind="life_lost", t=300, node=2, provisional=1)
+    assert [(r["t"], r["provisional"]) for r in led.of("life_lost")] == [(105, 0), (200, 0), (300, 1)]
     assert v.provisional_due(350) == [] and v.provisional_due(399) == []
     assert v.provisional_due(400) == [dict(kind="life_lost", t=300, node=2, provisional=1, final=1)]
     assert v.provisional_due(500) == [] and led.of("life_lost_cleared") == []
-    assert v.life_lost(600, 3, 0, False, True, False)["provisional"] == 1
+    assert v.life_lost(600, 3, False, True, False)["provisional"] == 1
     i = inst(1, PLACE)
     v.start(i, 500, 2, None)
     tracker.area_hist[0, -1] = 0.5
     (ev,) = run(v, i, [630], 4, lambda a, b: -1, new_node=1, teacher_on=False)
     assert ev["soft"] == 1 and v.provisional_due(640) == [dict(kind="life_lost_cleared", t=600, node=3)]
     assert led.of("life_lost_cleared") == [dict(kind="life_lost_cleared", t=600)] and v.provisional_due(800) == []
-    assert v.life_lost(634, 4, 0, False, True, False) is None
-    assert v.life_lost(681, 4, 0, False, True, False)["provisional"] == 1
+    assert v.life_lost(634, 4, False, True, False) is None
+    assert v.life_lost(681, 4, False, True, False)["provisional"] == 1
     assert v.provisional_due(781) == [dict(kind="life_lost", t=681, node=4, provisional=1, final=1)]

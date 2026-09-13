@@ -112,7 +112,7 @@ class Actor:
         self.tracker = Tracker(cfg["perception"]["tracker"], encoder.R, encoder.C)
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], hz)
         self.elements, self.boxes, self.root_slots, self.lives_slot, self.bars = [], [], [], -1, []
-        self.mtimes, self.confirm, self.label_last, self.lives_prev, self.bar0_t = {}, None, {}, None, -(10**9)
+        self.mtimes, self.confirm, self.label_last, self.bar0_t = {}, None, {}, -(10**9)
         self.buttons = button_slots(adapter.action_spec)
         self.verifier = Verifier(
             cfg,
@@ -222,10 +222,16 @@ class Actor:
                     prev = self.label_last.get(s)
                     self.hud.label(int(r["t"]), s, v)
                     self.label_last[s] = v
-                    if prev is not None and v > prev and s in self.root_slots and s < len(self.elements):
-                        self.verifier.root(int(r["t"]), s, self.elements[s]["name"], prev, v, node)
-            if self.verifier.root_followups(rows):
-                self.long_t = t
+                    if prev is not None and s < len(self.elements):
+                        if v > prev and s in self.root_slots:
+                            self.verifier.root(int(r["t"]), s, self.elements[s]["name"], prev, v, node)
+                        if v < prev and s == self.lives_slot:
+                            self.verifier.lives_drop(int(r["t"]), s, self.elements[s]["name"], prev, v, node)
+            for ev in self.verifier.root_followups(rows):
+                if ev["kind"] == "root_event":
+                    self.long_t = t
+                else:
+                    self.death(ev, t, node)
         self.forced |= self.manager.proposals(self.rd["contracts"].rows)
 
     def perceive(self, frame, t, moving):
@@ -286,7 +292,7 @@ class Actor:
         return mask
 
     def hud_reads(self, t):
-        if not self.elements:
+        if not self.elements or t % self.hz != 6:
             return
         lg = self.out["hud"][0].float()
         p = torch.softmax(lg[:, :-1], -1)
@@ -335,7 +341,7 @@ class Actor:
         li, lm = self.ledger.tokens(t)
         self.x["ledger_in"][0].copy_(torch.from_numpy(li))
         self.x["ledger_mask"][0].copy_(torch.from_numpy(lm))
-        if t % self.hz == 0:
+        if t % self.hz == 3:
             st = self.manager.stats(t)
             args = (t, node, self.map, st, int(self.teacher), 0, nc, st["shelved"], self.births_per_min)
             self.lf = np.asarray(self.ledger.flags(*args), np.float32)
@@ -487,24 +493,21 @@ class Actor:
             self.long_t = t
             self.request("STRATEGY", 0, t)
 
-    def life(self, t, node, prev_node, hud_vals, hud_mask, nc):
-        ls, delta = self.lives_slot, 0.0
-        if 0 <= ls < 8 and hud_mask[ls]:
-            if self.lives_prev is not None:
-                delta = float(hud_vals[ls]) - self.lives_prev
-            self.lives_prev = float(hud_vals[ls])
+    def death(self, ev, t, node):
+        g = self.manager.active
+        self.map.event(1)
+        self.request("LIVE", LIVE_REASON.index("life_lost"), t, g.instance_id if g else 0)
+        return self.boundary(ev, t, node)
+
+    def life(self, t, node, prev_node, hud_vals, hud_mask):
         if any(hud_mask[b] and hud_vals[b] <= 0 for b in self.bars):
             self.bar0_t = t
         bar = t - self.bar0_t <= 5 * self.hz and self.ctrl < self.ctl["nocontrol_thresh"]
         edge = self.map.edges.get((prev_node, node)) if node != prev_node and prev_node >= 0 else None
         tele = edge is not None and not edge[4] and self.nc_t >= 0 and t - self.nc_t >= 3 * self.hz
         g = self.manager.active
-        menu = g is not None and g.type == TYPE.index("menu")
-        ev = self.verifier.life_lost(t, node, delta, bar, tele, menu)
-        if ev is not None and not ev.get("provisional"):
-            self.map.event(1)
-            self.request("LIVE", LIVE_REASON.index("life_lost"), t, g.instance_id if g else 0)
-        return ev
+        ev = self.verifier.life_lost(t, node, bar, tele, g is not None and g.type == TYPE.index("menu"))
+        return self.death(ev, t, node) if ev is not None and not ev.get("provisional") else False
 
     def write_stats(self, t):
         g = self.manager.active
@@ -593,10 +596,9 @@ class Actor:
         cmd = self.adapter.set_pad(a, self.tap_frames)
         self.actions[cmd] = a
         g = self.manager.active
-        ev = self.life(t, node, prev_node, hud_vals, hud_mask, nc)
-        at_boundary = self.boundary(ev, t, node) if ev is not None and not ev.get("provisional") else False
+        at_boundary = self.life(t, node, prev_node, hud_vals, hud_mask)
         for ev in self.verifier.provisional_due(t):
-            at_boundary |= self.boundary(ev, t, node)
+            at_boundary |= self.death(ev, t, node) if ev["kind"] == "life_lost" else self.boundary(ev, t, node)
         at_boundary |= self.boundary(self.verifier.resolve(), t, node)
         if g is not None and self.manager.active is g:
             args = (g, t, node, new, nc, self.ctrl, self.psi, self.map.hops, self.teacher, self.f_window())

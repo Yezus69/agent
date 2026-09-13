@@ -372,7 +372,7 @@ def test_actor_live_fake(tmp_path, enc, cfg):
     at = Table.open(tmp_path / "replay", "attempts", "r").rows
     assert at["outcome"][0] == 0 and at["t_end"][0] == 88 and (m["goal_instance_id"][89:110] != 1).all()
     assert json.loads((tmp_path / "actor_stats.json").read_text())["t"] >= 100
-    assert (m["ledger_flags"][91:110, 0] > 0).all() and (m["ledger_flags"][61:88, 0] == 0).all()
+    assert (m["ledger_flags"][94:110, 0] > 0).all() and (m["ledger_flags"][61:88, 0] == 0).all()
 
 
 @cuda
