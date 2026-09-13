@@ -319,9 +319,14 @@ class Manager:
             self.close(SUCCESS, t, cur, ledger_flags)
             return "completion"
         if k == "life_lost":
-            if a is None or int(event.get("t", t)) < a.t_start:
+            td = int(event.get("t", t))
+            if a is not None and td >= a.t_start:
+                self.close(DEATH, td, cur, ledger_flags)
                 return "death"
-            self.close(DEATH, int(event.get("t", t)), cur, ledger_flags)
+            r = self.table.rows
+            hit = np.flatnonzero((r["t_start"] <= td) & (td <= r["t_end"]) & (r["outcome"] != SUCCESS))
+            if len(hit):
+                r["outcome"][hit[-1]], r["t_end"][hit[-1]] = DEATH, td
             return "death"
         if k == "reset":
             self.close(RESET, t, cur, ledger_flags)

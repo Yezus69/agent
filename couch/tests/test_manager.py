@@ -298,6 +298,8 @@ def test_teacher_replacement_is_boundary(tmp_path):
     mgr.on_event(dict(kind="life_lost", t=T0 + 60), T0 + 62, 0, FLAGS)
     assert r["outcome"][h.row] == DEATH and r["t_end"][h.row] == T0 + 60 and mgr.active is None
     assert mgr.on_event(dict(kind="completion", instance=9), T0 + 63, 0, FLAGS) is None
+    assert mgr.on_event(dict(kind="life_lost", t=T0 + 53), T0 + 70, 0, FLAGS) == "death"
+    assert r["outcome"][g.row] == DEATH and r["t_end"][g.row] == T0 + 53 and r["outcome"][h.row] == DEATH
 
 
 def test_precondition_sequencing(tmp_path):
