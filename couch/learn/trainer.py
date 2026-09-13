@@ -483,7 +483,7 @@ class Trainer:
         return out
 
     @torch.no_grad()
-    def holdout_eval(self, n_windows=2):
+    def holdout_eval(self, n_windows=8):
         st, lc, T, bi = self.student, self.lc, self.lc["T"], self.lc["burnin"]
         win = self.replay.sample_windows(n_windows, T + lc["T_extra"], bi, self.rng, **self.sw, holdout=True)
         lab = self.providers["labels"](win, self.version)

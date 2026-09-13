@@ -7,11 +7,11 @@ The spec is `docs/COUCH_agent_architecture.md`. It is the only source of truth. 
 tests that must exist, Appendix D the gradient-ownership oracle. Build from it; do not reinterpret it. A
 deviation (a third GPU, 20 Hz, a different emulator) is reported as a deviation.
 
-## Tree (2026-09-12, M0 built)
+## Tree (2026-09-12, M1 built)
 
 ```
 couch/adapter/base.py            section 3 types; STICK (named grid cells), stick_dir
-couch/adapter/sm64.py            Sm64: the GameAdapter over Sm64Process (lockstep timestamps, acks, boot, reset)
+couch/adapter/sm64.py            Sm64: the GameAdapter over Sm64Process (lockstep timestamps, acks, boot, reset, native-fps capture)
 couch/adapter/sm64_process.py    the native SM64 game over a TCP bridge, hash-checked against binaries/manifest.json
 couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller only, 2352 frames
 couch/perception/encoder.py      DINOv3 (bf16, CUDA graph, 2.2 ms/frame), PCA fit/apply, desc
@@ -20,20 +20,24 @@ couch/student/blocks.py          the one attention / SwiGLU / RMSNorm implementa
 couch/student/{compressor,rssm,kvring,planner,goal_encoder,grounder,hudcnn,heads}.py   5.1-5.6; rssm.py holds the deferred-weight-grad scan
 couch/student/model.py           Student: groups(), step (actor, one CUDA graph), wm_forward, goal_path, plan, policy, sem_forward, mgr_forward
 couch/assessor/{psi_kappa,versions,thresholds}.py   8.1, 8.2, tau_K from FPR
-couch/learn/{losses,vtrace,rewards}.py   9.3, 9.4 real-data V-trace, 1.1/8.4 segments, shaping, carry-forward
-couch/learn/trainer.py           one update (10.2, C.3) minus HER/imagination/anchors/plasticity (M4); 8 AdamW groups; CUDA graphs
-couch/memory/replay.py           6.6 memmap store, hz every 16, jpeg, goals table, window sampler
-couch/runtime/{actor,publish,learner}.py   10.1 tick, 9.7 publish with state rebuild, 10.2 loop
+couch/learn/{losses,vtrace,rewards}.py   9.3, 9.4 real-data V-trace, 1.1/8.4 segments, shaping, carry-forward; rewards.labels = sample-time labels from replay + map snapshot
+couch/learn/trainer.py           one update (10.2, C.3) minus HER/imagination/anchors/plasticity (M4); 8 AdamW groups; CUDA graphs; holdout_eval (IDM acc per sub-factor, loc cos, f*, arming)
+couch/memory/replay.py           6.6 memmap store, hz every 16, jpeg, goals table, window sampler (+ holdout windows), Replay.open
+couch/memory/topomap.py          6.1 directed map: localize, births, teleport verdicts, BFS, 5.5 neighbourhood, frontier/return, cap, Snapshot
+couch/runtime/{actor,publish,learner}.py   10.1 tick (cold-start PCA at 60 s, map calibration at 150 s, localisation, 4.5 ctrl/nocontrol), 9.7 publish with state rebuild (chunked H2D), 10.2 loop + main on a run dir
+couch/runtime/probe.py           11.3 probe schedule (30 SM64 controls x 8/4 ticks + 25 random pairs = 660 ticks) and coldstart (0 s and 75 s)
+couch/runtime/calib.py           4.2 PCA fit from 1800 native frames; 6.1 cos(desc_t, desc_{t-10}) samples over 60-150 s
 couch/configs/default.yaml       Appendix A (byte-identical); configs/__init__.py: load(game)
-couch/tests/                     79 tests; the 13.3 names that apply to M0 exist
+couch/tests/                     97 tests; the 13.3 names that apply to M0 and M1 exist
 scripts/m0_actor.py              the actor gate: real game + student, 3000 paced ticks, one publish
 scripts/m0_learner.py            the learner gate: random replay, synthetic providers, `B T [starts|all]`
+scripts/m1.py                    the M1 gate: real game + learner subprocess, probe, scripted loop/drop/wander, owner-side telemetry scorer, tau sweep, film
 scripts/build_sm64_port.ps1      rebuilds binaries/ (gitignored) from extern/sm64-port + the two live patches
 ```
 
-Not built yet (13.1): perception/hud.py, tracker.py; memory/topomap.py, ledger.py, schemas.py, skills.py; verifier/; teacher/;
-manager/; learn/her.py, imagination.py, qh.py, plasticity.py, anchors.py; runtime/teacher_loop.py, probe.py, calib.py, checkpoint.py.
-The actor feeds zeros and masks for HUD, tracker, map, ledger and manager inputs (goal instance 0) until M1-M3 exist.
+Not built yet (13.1): perception/hud.py, tracker.py; memory/ledger.py, schemas.py, skills.py; verifier/; teacher/;
+manager/; learn/her.py, imagination.py, qh.py, plasticity.py, anchors.py; runtime/teacher_loop.py, checkpoint.py.
+The actor feeds zeros and masks for HUD, tracker, ledger and manager inputs (goal instance 0) until M2-M3 exist; the map inputs are real.
 `git log` before `9a1de86` is history, not reference.
 
 ## M0 (13.2), measured 2026-09-12 on this box
@@ -51,6 +55,44 @@ The actor feeds zeros and masks for HUD, tracker, map, ledger and manager inputs
   `capture_ns = frame_id * 1e9/30`, one command id per set_pad, a tap is two ACTFRAMEs under one id. The teacher shares
   torch cuda:0 = PCI index 1 (bus 0x42). Window starts are multiples of 16 so the stored (h,z) initialises the burn-in exactly.
   A 10 Hz paced loop on an idle GPU downclocks it (tick 9 -> 40-50 ms); measure with the teacher running.
+
+## M1 (13.2), measured 2026-09-13 on this box
+
+`PYTHONPATH=. python scripts/m1.py runs/m1_1 1`: 540 s paced at 10 Hz on the real game, the learner as a subprocess on cuda:1 at
+the 1/s cold-start cap (325 updates, 55 publishes), no teacher load. Sequence: probe 0-66 s and 75-141 s (START zeroed: the real
+probe holds START, which pauses SM64 for 960 of 1500 ticks and puts the pause menu into the PCA; an owner-side deviation),
+PCA at 60 s from 1800 native frames, map calibration at 150 s, reset, a hand-checked circle twice (held `right`, 45 ticks per lap,
+laps retrace within ~30 units), a fence jump into the moat, reset, 4 min of seeded wander. Telemetry is read only by the scorer.
+
+- One-way drop: met. Land node -> water node has a traversable forward edge, no reverse edge, hops(water, land) = -1; the later
+  reset adds a non-traversable teleport edge back.
+- Revisit consistency: degenerate at the spec's calibration. tau_loc = P25 of cos(desc_t, desc_{t-10}) over the 248 moving
+  probe ticks = 0.28, clipped to the 0.5 floor (tau_merge = P90 = 0.73), so both laps are one node and 45/45 says nothing.
+  Offline replay of the same descriptors at a fixed tau_loc (`sweep` in m1.json): 0.65 -> 38/45 with 2 lap nodes, 0.70 -> 39/45
+  with 3, 0.80 -> 28/45 with 6, 0.85 -> 24/45 with 7.
+- Births per moving minute (wander): 1.0 at the spec's tau ([3, 0, 1, 0]); the controller moved tau_loc 0.50 -> 0.51 in five
+  moving minutes. Sweep: 0.60 -> 2.5, 0.65 -> 4.75, 0.70 -> 8.3, 0.80 -> 39, 0.85 -> 61.
+- Place coherence of the nodes (telemetry): mean radius of a node's ticks 1338 units at tau 0.50, 823 at 0.65, 198 at 0.80;
+  P(same node | two ticks within 1500 units) = 0.25 at 0.50; P(within 600 units | same node) = 0.12 at 0.50, 0.25 at 0.70,
+  0.87 at 0.85. On the castle lawn the nodes are view clusters, not places, at every tau that meets the birth target; the
+  descriptor (PCA-192 CLS + PCA-64 mean patch) and the P25/+-0.005 calibration are the spec's, left as specified. This is a spec
+  decision (descriptor, calibration percentile, controller step), reported here; the castle interior (M3) is the case the map
+  was designed for and has not been measured.
+- IDM: held-out accuracy on non-neutral ticks of each sub-factor (see decisions). f* = A: 0.81 at 5 min (73 updates, a handful
+  of holdout taps), 0.23 at 9 min (325 updates); the stick 0.017 at 9 min (chance 0.04): after 325 updates at the cold-start cap
+  the IDM predicts the majority class. Gate (> 70% on f* after 5 min) not met in substance; the 5-min mark is 73 updates under
+  9.1's own cap. `idm_armed` fired on A at 5 min; ctrl 0.34 at the end, 0 nocontrol ticks. loc head held-out cosine 0.30 (enable
+  threshold 0.7), so the loc term never entered localisation.
+- Tick: wander p50 18.8 / p99 82 ms with 55 publishes (swap 0.2-0.4 ms, 7 lag ticks in 5400; the M0 publish path stalled one tick
+  per publish, 52 in the first run: a 320 MB host-to-device DMA blocked the tick thread's small copies; now chunked 8 MB with 2 ms
+  yields). Phases 1-2 p50 46-48 ms are the idle-GPU downclock (no teacher). The PCA fit tick is 1.7 s once (lockstep loses no frame).
+- Decisions at M1: the teleport rule's "directed-hop distance > 5" is applied on the undirected graph over all edges (the literal
+  directed reading marks every first loop closure a teleport) and a later normal traversal heals a provisional teleport edge;
+  IDM held-out accuracy is measured on ticks where the sub-factor is non-neutral (the literal argmax over raw accuracy picked Z,
+  never pressed after the probe, at 1.0 by predicting release); the birth controller counts births per 600 moving ticks;
+  scripted ticks (probe, routes) are stored with `macro = 1` and behaviour log-prob 0; the loc target of an appended view is
+  the appended view; `Snapshot.known` masks merged ids too (no effect before the 4096 cap); the learner's first update waits for
+  the first 16-aligned pre_pca-free window (t = 193.7 s, not 180 s).
 
 ## Substrate (the SM64 game the adapter wraps)
 
