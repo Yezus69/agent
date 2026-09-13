@@ -5,6 +5,7 @@ adapter:
   boot: couch/adapter/sm64_boot.yaml
   native_fps: 30
   realtime: false
+  probe_fixup: {confirm: A, after: [START, C_UP]}
 brief: >-
   Super Mario 64 (N64). Third-person platformer. Objective: collect Power Stars. Start outside Peach's castle;
   enter through the front door, then enter paintings inside to reach courses; each course has stars. The camera

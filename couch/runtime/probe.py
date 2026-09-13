@@ -39,7 +39,21 @@ def schedule(action_spec, cfg_probe, tick_hz, rng):
     return np.stack(rows)
 
 
-def coldstart(action_spec, cfg_probe, tick_hz, rng):
+def confirm_taps(rows, action_spec, after, confirm, rel):
+    names = {
+        n: i + 1 for f, kind, _ in action_spec.factors if kind != "grid" for i, n in enumerate(action_spec.names[f])
+    }
+    held = (rows[:, [names[n] for n in after]] == 2).any(1)
+    rows[np.flatnonzero(held[:-1] & ~held[1:]) + rel, names[confirm]] = 1
+    return rows
+
+
+def coldstart(action_spec, cfg_probe, tick_hz, rng, fixup=None):
     s = schedule(action_spec, cfg_probe, tick_hz, rng)
     gap = np.tile(neutral(action_spec), (cfg_probe["repeat_at_s"] * tick_hz - len(s), 1))
-    return np.concatenate([s, gap, s])
+    out = np.concatenate([s, gap, s])
+    if fixup:
+        out = confirm_taps(
+            out, action_spec, fixup["after"], fixup["confirm"], cfg_probe["release_ms"] * tick_hz // 1000
+        )
+    return out

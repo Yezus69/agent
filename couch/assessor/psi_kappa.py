@@ -1,3 +1,4 @@
+import numpy as np
 import torch
 import torch.nn.functional as F_
 from torch import nn
@@ -5,6 +6,16 @@ from torch import nn
 from couch.learn.losses import masked_mean
 from couch.student.blocks import Block
 from couch.student.heads import symlog
+
+F_DIM = 340
+
+
+def f_inputs(c, tgt_feat0, tfeats0, hud_vals, hud_mask, hops_goal, new_recent, since_entry):
+    hv = np.sign(hud_vals) * np.log1p(np.abs(hud_vals)) * hud_mask
+    tail = np.stack(
+        [np.where(hops_goal >= 0, hops_goal / 10, -1.0), new_recent, since_entry / 100, 0 * since_entry], -1
+    )
+    return np.concatenate([c, tgt_feat0, tfeats0, hv, tail], -1).astype(np.float32)
 
 
 class Assessor(nn.Module):
