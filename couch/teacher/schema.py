@@ -101,7 +101,7 @@ SCHEMA = {
                 "name box_2d type polarity progress lives value",
                 name=string(40),
                 box_2d=BOX,
-                type={"enum": ["counter", "bar", "timer", "text"]},
+                type={"enum": ["counter", "bar", "timer", "text", "icon"]},
                 polarity={"enum": ["+", "-"]},
                 progress={"type": "boolean"},
                 lives={"type": "boolean"},

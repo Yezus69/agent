@@ -20,7 +20,8 @@ perception:
   pca: {patch_dim: 128, cls_dim: 192, desc_cls_dim: 192, desc_mean_dim: 64, fit_at_s: 60, whiten_patches: true, whiten_floor: 0.01, whiten_cls: false, whiten_desc: false, calib_native_fps: true}
   hud: {max_elements: 8, crop_px: 64, feat_dim: 128, store_crops_labeled_only: true,
         source: {label_stale_s: 30, head_entropy_max: 2.0, head_stable_reads: 2, debounce_s: 2, epoch_drop_frac: 0.5}}
-  tracker: {softmax_temp: 20, window: 7, area_thresh: 0.6, lost_thresh: 0.5, lost_ticks: 20, changed_ticks: 20, max_targets: 3, max_hazards: 3, F_ring: 100}
+  tracker: {softmax_temp: 20, window: 7, area_thresh: 0.6, lost_thresh: 0.5, lost_ticks: 20, changed_ticks: 20, max_targets: 3, max_hazards: 3, F_ring: 100, reject_overlay_frac: 0.5,
+            confidence: local_window_max, area: connected_component_of_local_argmax, edge_patches: 2, reacquire: {min_sim: 0.6, margin: 0.1, neighbourhood: 5}, changed_global_max_below: 0.6}
   life_lost: {sources: [lives_decrement, vital_zero_then_ctrl_drop_5s, teleport_after_nocontrol_3s], provisional_confirm_s: 10, label_correction: true}
 
 student:

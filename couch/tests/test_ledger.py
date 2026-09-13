@@ -112,6 +112,8 @@ def test_ledger_undone_predicate(tmp_path):
         embed=lambda texts: np.stack([e(sum(map(ord, s)) % 256) for s in texts]),
         schemas=st,
         hud=["lives", "stars"],
+        hud_boxes=[],
+        reject_overlay_frac=CFG["perception"]["tracker"]["reject_overlay_frac"],
         shelved={},
         active=None,
         hops=lambda n: 3,

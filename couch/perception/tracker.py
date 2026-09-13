@@ -1,95 +1,93 @@
+import cv2
 import numpy as np
 
-HIST, MOVE = 50, 0.5
+HIST = 50
 
 
 class Tracker:
     def __init__(self, cfg, R, C):
-        self.temp, self.win, self.area_thr, self.lost_thr = (
-            cfg["softmax_temp"],
-            cfg["window"] // 2,
-            cfg["area_thresh"],
-            cfg["lost_thresh"],
+        self.cfg, self.R, self.C, self.t = cfg, R, C, -1
+        n = cfg["max_targets"] + cfg["max_hazards"]
+        self.rows, self.cols = np.indices((R, C)).reshape(2, -1)
+        self.tpl, self.unit = np.zeros((2, n, 128), np.float32)
+        self.values, self.streaks, self.status = (
+            np.zeros((4, n), np.float32),
+            np.zeros((2, n), np.int64),
+            np.zeros((4, n), bool),
         )
-        self.lost_ticks, self.changed_ticks, self.ring = cfg["lost_ticks"], cfg["changed_ticks"], cfg["F_ring"]
-        self.n, self.R, self.C = cfg["max_targets"] + cfg["max_hazards"], R, C
-        self.rows, self.cols = np.repeat(np.arange(R), C), np.tile(np.arange(C), R)
-        self.tpl, self.unit = np.zeros((self.n, 128), np.float32), np.zeros((self.n, 128), np.float32)
-        self.active, self.exited = np.zeros(self.n, bool), np.zeros(self.n, bool)
-        self.loc = np.full((self.n, 2), -1, np.int64)
-        self.cx, self.cy, self.area = (np.zeros(self.n, np.float32) for _ in range(3))
-        self.low = np.zeros(self.n, np.int64)
-        self.lost, self.changed = np.zeros(self.n, np.uint8), np.zeros(self.n, np.uint8)
-        self.last_dir = np.zeros((self.n, 4), np.float32)
-        self.area_hist = np.zeros((self.n, HIST), np.float32)
-        self.t = -1
+        self.cx, self.cy, self.area, self.conf = self.values
+        self.low, self.absent = self.streaks
+        self.active, self.lost, self.changed, self.reacquired = self.status
+        self.last_dir, self.area_hist = np.zeros((n, 4), np.float32), np.zeros((n, HIST), np.float32)
+        self.counts = np.zeros(4, np.int64)
 
     def clear(self, j):
-        for a in (self.tpl, self.unit, self.cx, self.cy, self.area, self.low, self.lost, self.changed, self.last_dir):
+        for a in (self.tpl, self.unit, self.last_dir, self.area_hist):
             a[j] = 0
-        self.active[j], self.exited[j], self.loc[j], self.area_hist[j] = False, False, -1, 0
+        for a in (self.values, self.streaks, self.status):
+            a[:, j] = 0
 
     def clear_all(self):
-        for j in range(self.n):
-            self.clear(j)
+        self.clear(slice(None))
 
-    def _mean(self, F, m):
-        return np.asarray(F, np.float32)[m].mean(0) if m.any() else np.zeros(128, np.float32)
-
-    def template_from_box(self, F, box):
-        y1, x1, y2, x2 = box
-        ry, rx = (self.rows + 0.5) * 1000 / self.R, (self.cols + 0.5) * 1000 / self.C
-        return self._mean(F, (ry >= y1) & (ry < y2) & (rx >= x1) & (rx < x2))
-
-    def template_from_argmax(self, F, p):
-        r, c = divmod(int(p), self.C)
-        return self._mean(F, (np.abs(self.rows - r) <= 1) & (np.abs(self.cols - c) <= 1))
-
-    def set(self, j, template, t_sent, F_at):
+    def set(self, j, template, center, t_sent, F_at):
         self.clear(j)
         self.tpl[j], self.active[j] = template, True
         self.unit[j] = self.tpl[j] / max(float(np.linalg.norm(self.tpl[j])), 1e-6)
-        for t in range(max(t_sent + 1, self.t - self.ring + 1), self.t + 1):
+        self.cx[j], self.cy[j] = center
+        self._edge(j)
+        self.lost[j] = t_sent < self.t - self.cfg["F_ring"]
+        for t in range(max(t_sent + 1, self.t - self.cfg["F_ring"] + 1), self.t + 1):
             self._step(j, self._norm(F_at(t)))
 
     def _norm(self, F):
         F = np.asarray(F, np.float32)
         return F / np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-6)
 
+    def _window(self, r, c, width):
+        return (np.abs(self.rows - r) <= width // 2) & (np.abs(self.cols - c) <= width // 2)
+
+    def _edge(self, j):
+        edges = [self.cy[j] * self.R, (1 - self.cy[j]) * self.R, self.cx[j] * self.C, (1 - self.cx[j]) * self.C]
+        self.last_dir[j] = 0
+        self.last_dir[j, np.argmin(edges)] = min(edges) <= self.cfg["edge_patches"]
+
     def _step(self, j, Fn):
-        sim = Fn @ self.unit[j]
-        r0, c0 = self.loc[j]
-        w = (
-            slice(None)
-            if r0 < 0
-            else np.flatnonzero((np.abs(self.rows - r0) <= self.win) & (np.abs(self.cols - c0) <= self.win))
+        cfg, sim = self.cfg, Fn @ self.unit[j]
+        r, c = min(int(self.cy[j] * self.R), self.R - 1), min(int(self.cx[j] * self.C), self.C - 1)
+        w = self._window(r, c, cfg["window"])
+        self.conf[j] = sim[w].max()
+        self.low[j] = self.low[j] + 1 if self.conf[j] < cfg["lost_thresh"] else 0
+        self.lost[j] |= self.low[j] >= cfg["lost_ticks"]
+        self.reacquired[j] = False
+        if self.lost[j]:
+            g, rc = int(sim.argmax()), cfg["reacquire"]
+            outside = ~self._window(*divmod(g, self.C), rc["neighbourhood"])
+            if sim[g] >= rc["min_sim"] and sim[outside].max(initial=-1) < sim[g] - rc["margin"]:
+                w = self._window(*divmod(g, self.C), cfg["window"])
+                self.lost[j], self.low[j], self.reacquired[j], self.conf[j] = False, 0, True, sim[g]
+        p = np.flatnonzero(w)[sim[w].argmax()]
+        if self.reacquired[j]:
+            self.cx[j], self.cy[j] = (g % self.C + 0.5) / self.C, (g // self.C + 0.5) / self.R
+        elif not self.lost[j]:
+            heat = np.exp(cfg["softmax_temp"] * (sim[w] - self.conf[j]))
+            heat /= heat.sum()
+            self.cx[j], self.cy[j] = heat @ (self.cols[w] + 0.5) / self.C, heat @ (self.rows[w] + 0.5) / self.R
+        if not self.lost[j] and self.conf[j] >= cfg["lost_thresh"]:
+            self._edge(j)
+        missing = self.conf[j] < cfg["lost_thresh"] and not self.last_dir[j].any()
+        self.absent[j] = self.absent[j] + 1 if missing and sim.max() < cfg["changed_global_max_below"] else 0
+        self.changed[j] = self.absent[j] >= cfg["changed_ticks"]
+        _, labels = cv2.connectedComponents(
+            (sim > cfg["area_thresh"]).reshape(self.R, self.C).astype(np.uint8), connectivity=4
         )
-        s = sim[w]
-        h = np.exp(self.temp * (s - s.max()))
-        h /= h.sum()
-        cx, cy = float(h @ (self.cols[w] + 0.5)) / self.C, float(h @ (self.rows[w] + 0.5)) / self.R
-        low = sim.max() < self.lost_thr
-        if r0 >= 0 and not low:
-            dx, dy = (cx - self.cx[j]) * self.C, (cy - self.cy[j]) * self.R
-            if max(abs(dx), abs(dy)) >= MOVE:
-                self.last_dir[j] = 0
-                self.last_dir[j, int(np.argmax([-dy, dy, -dx, dx]))] = 1
-        r0, c0 = min(int(cy * self.R), self.R - 1), min(int(cx * self.C), self.C - 1)
-        self.loc[j], self.cx[j], self.cy[j] = (r0, c0), cx, cy
-        edge = r0 in (0, self.R - 1) or c0 in (0, self.C - 1)
-        if low:
-            self.low[j] += 1
-            self.exited[j] |= edge
-        else:
-            self.low[j], self.exited[j] = 0, edge
-        self.lost[j] = self.low[j] >= self.lost_ticks
-        self.changed[j] = self.low[j] >= self.changed_ticks and not self.exited[j]
-        self.area[j] = (sim > self.area_thr).mean()
+        component = labels.ravel()[p]
+        self.area[j] = (labels == component).mean() if component else 0
         self.area_hist[j, :-1], self.area_hist[j, -1] = self.area_hist[j, 1:], self.area[j]
+        self.counts += [1, self.lost[j], self.changed[j], self.reacquired[j]]
 
     def update(self, F, t):
-        self.t = t
-        Fn = self._norm(F)
+        self.t, Fn = t, self._norm(F)
         for j in np.flatnonzero(self.active):
             self._step(j, Fn)
         tf = np.concatenate([np.stack([self.cx, self.cy, self.area, self.lost], 1), self.last_dir], 1)

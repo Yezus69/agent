@@ -468,7 +468,7 @@ class Actor:
         slots = list(inst.targets)[:3] + [None] * (3 - min(3, len(inst.targets))) + list(inst.hazards)[:3]
         for j, tg in enumerate(slots):
             if tg is not None and tg.get("valid"):
-                self.tracker.set(j, np.asarray(tg["tgt_feat"], np.float32), sent, self.F_at)
+                self.tracker.set(j, tg["tgt_feat"], (tg["cx"], tg["cy"]), sent, self.F_at)
         self.macro_i = 0
         self.macro = decode_macro(inst.macro, self.adapter.action_spec, self.hz) if inst.macro_run else self.macro[:0]
         self.verifier.start(inst, t, node, self.f_window())
@@ -506,7 +506,8 @@ class Actor:
                 if self.psi_hist[-2] < self.cfg["teacher"]["guards"]["phi_trigger"]:
                     self.psi_x = True
                     self.request("LIVE", LIVE_REASON.index("psi_cross"), t, g.instance_id, g.text)
-            if not self.lost_x and g.type == TYPE.index("navigate") and tmask[0] and tfeats[0, 3] > 0:
+            self.lost_x &= bool(tmask[0] and tfeats[0, 3])
+            if not self.lost_x and tmask[0] and tfeats[0, 3] > 0:
                 self.lost_x = True
                 self.request("LIVE", LIVE_REASON.index("target_lost"), t, g.instance_id, g.text)
         gd = self.cfg["teacher"]["guards"]
@@ -553,6 +554,7 @@ class Actor:
             births_per_min=self.births_per_min,
             nodes=int(self.map.n_alive),
             active_instance=0 if g is None else int(g.instance_id),
+            tracker=dict(zip(("ticks", "lost", "changed", "reacquired"), map(int, self.tracker.counts), strict=True)),
         )
         p = self.run_dir / "actor_stats.json"
         Path(f"{p}.tmp").write_text(json.dumps(d))
@@ -644,9 +646,9 @@ class Actor:
         at_boundary |= self.manager.tick(t, node, nc, self.lf) is not None
         if self.manager.active is None and self.verifier.inst is not None:
             self.verifier.start(None, t, node, None)
+        self.triggers(t, node, new, nc, tfeats, tmask)
         if not scripted:
             self.decide(t, node, hud_vals, hud_mask, at_boundary)
-        self.triggers(t, node, new, nc, tfeats, tmask)
         lag = int(stale or (time.perf_counter() - t0) * 1e3 > self.lag_budget)
         i = len(self.replay)
         if i % 16 == 0:

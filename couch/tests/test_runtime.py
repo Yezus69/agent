@@ -12,7 +12,7 @@ from couch.adapter.sm64 import SPEC, frame_ns
 from couch.adapter.sm64_process import STRICT_EXE
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
-from couch.memory.replay import LEDGER_KIND, Replay, Table
+from couch.memory.replay import LEDGER_KIND, LIVE_REASON, Replay, Table
 from couch.perception.encoder import Encoder
 from couch.runtime import calib, learner
 from couch.runtime.actor import LAG, NEUTRAL, Actor
@@ -356,6 +356,14 @@ def test_actor_live_fake(tmp_path, enc, cfg):
         assert (m["flags"][61:66, FLAG["macro"]] == 1).all() and not m["macro"][66:80].any()
     else:
         assert not m["macro"][61:80].any()
+    tf, requests = np.zeros((6, 8), np.float32), actor.tab["requests"]
+    actor.lost_x, before = False, len(requests)
+    for lost in (1, 1, 0, 1):
+        tf[0, 3] = lost
+        actor.triggers(actor.t, actor.map.cur, False, False, tf, valid)
+    rows = requests.rows[before:]
+    lost_rows = rows[rows["reason"] == LIVE_REASON.index("target_lost")]
+    assert len(lost_rows) == 2 and (lost_rows["instance"] == g.instance_id).all()
     hl.append(
         t=88,
         vals=np.array([1, 4] + [0] * 6, np.float32),
@@ -372,7 +380,8 @@ def test_actor_live_fake(tmp_path, enc, cfg):
     assert comp["confirmation"][0] == 0 and comp["elem_name"][0] == b"stars" and comp["k"][0] == 1
     at = Table.open(tmp_path / "replay", "attempts", "r").rows
     assert at["outcome"][0] == 0 and at["t_end"][0] == 88 and (m["goal_instance_id"][89:110] != 1).all()
-    assert json.loads((tmp_path / "actor_stats.json").read_text())["t"] >= 100
+    stats = json.loads((tmp_path / "actor_stats.json").read_text())
+    assert stats["t"] >= 100 and stats["tracker"]["ticks"] > 0
     assert (m["ledger_flags"][94:110, 0] > 0).all() and (m["ledger_flags"][61:88, 0] == 0).all()
 
 

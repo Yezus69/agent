@@ -45,6 +45,14 @@ class Contract:
     args: tuple
 
 
+def overlay(box, boxes, frac):
+    y1, x1, y2, x2 = box
+    area = max(0, y2 - y1) * max(0, x2 - x1)
+    return area > 0 and any(
+        max(0, min(y2, b[2]) - max(y1, b[0])) * max(0, min(x2, b[3]) - max(x1, b[1])) >= frac * area for b in boxes
+    )
+
+
 def target(o, F, sent_t, R, C):
     y1, x1, y2, x2 = (int(v) for v in o["box_2d"])
     feat, valid = np.zeros(128, np.float32), 0
@@ -67,6 +75,11 @@ def target(o, F, sent_t, R, C):
 
 
 def apply(js, ctx):
+    boxes = [o["box_2d"] for k in ("targets", "hazards") for o in js.get(k) or [] if "box_2d" in o]
+    if any(len(b) != 4 or not (0 <= b[0] < b[2] <= 1000 and 0 <= b[1] < b[3] <= 1000) for b in boxes):
+        return None, "box: point to a nonempty box within the 0-1000 image grid"
+    if any(overlay(b, ctx["hud_boxes"], ctx["reject_overlay_frac"]) for b in boxes):
+        return None, "overlay: point to a world object, not a screen overlay"
     c = js["contract"]
     if c["action"] == "keep":
         return None, "keep"

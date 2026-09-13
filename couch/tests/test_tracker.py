@@ -5,76 +5,73 @@ from couch.perception.tracker import Tracker
 
 CFG = load("sm64")["perception"]["tracker"]
 R, C, P = 15, 20, 300
-RNG = np.random.default_rng(0)
-BG = RNG.standard_normal((P, 128)).astype(np.float32)
-V, U = RNG.standard_normal(128).astype(np.float32), RNG.standard_normal(128).astype(np.float32)
+V = np.eye(1, 128, dtype=np.float32)[0]
 
 
-def frame(r, c, v=V):
-    F = BG.copy()
-    for dr in (-1, 0, 1):
-        for dc in (-1, 0, 1):
-            if 0 <= r + dr < R and 0 <= c + dc < C:
-                F[(r + dr) * C + c + dc] = v
-    return F.astype(np.float16)
+def frame(*regions):
+    F = np.zeros((R, C, 128), np.float32)
+    F[..., 1] = 1
+    for rows, cols in regions:
+        F[rows, cols] = V
+    return F.reshape(P, 128)
 
 
-def test_tracker_follows_area_dir_lost_changed():
+def tracker(r=7, c=4):
     tr = Tracker(CFG, R, C)
-    F0 = frame(7, 4)
-    tpl = tr.template_from_box(F0, [6 * 1000 / R, 3 * 1000 / C, 9 * 1000 / R, 6 * 1000 / C])
-    assert np.allclose(tpl, V, atol=1e-2) and np.allclose(tr.template_from_argmax(F0, 7 * C + 4), V, atol=1e-2)
-    assert not tr.template_from_box(F0, [0, 0, 1, 1]).any()
-    tr.set(0, tpl, -1, None)
-    tf = tr.update(F0, 0)[1]
-    assert abs(tf[0, 0] - 4.5 / C) < 0.02 and abs(tf[0, 1] - 7.5 / R) < 0.02 and abs(tf[0, 2] - 9 / P) < 1e-6
-    assert not tf[0, 3] and not tf[0, 4:].any() and not tf[1:].any()
-    for t in range(1, 30):
-        tgt, tf, m = tr.update(frame(7, 4 + t), t)
-        assert list(m) == [1, 0, 0, 0, 0, 0] and np.allclose(tgt[0], tpl, atol=1e-2)
-        if 5 + t <= C - 1:
-            assert (
-                abs(tf[0, 0] - (4.5 + t) / C) < 0.02
-                and abs(tf[0, 2] - 9 / P) < 1e-6
-                and list(tf[0, 4:]) == [0, 0, 0, 1]
-            )
-            assert not tr.lost[0] and not tr.changed[0]
-    assert tf[0, 2] == 0 and tr.low[0] == t - (C - 4)
-    for t in range(30, 60):
-        tgt, tf, m = tr.update(frame(7, 40), t)
-    assert tr.lost[0] and tf[0, 3] == 1 and not tr.changed[0] and tr.area_hist[0, -1] == 0 and tr.area_hist[0].max() > 0
-    assert tf[0, 2] == 0 and list(tf[0, 4:]) == [0, 0, 0, 1]
-    tr.set(1, V, tr.t, None)
-    for t in range(60, 70):
-        tr.update(frame(7, 10), t)
-    assert not tr.lost[1] and abs(tr.cx[1] - 10.5 / C) < 0.02 and list(tr.last_dir[1]) == [0, 0, 0, 0]
-    for t in range(70, 70 + CFG["changed_ticks"]):
-        assert not tr.changed[1] and not tr.lost[1]
-        tgt, tf, m = tr.update(frame(7, 10, U), t)
-    assert tr.changed[1] and tr.lost[1] and tf[1, 3] == 1 and abs(tf[1, 0] - 10.5 / C) < 0.15
-    assert list(m) == [1, 1, 0, 0, 0, 0]
-    tr.update(frame(7, 10), 90)
-    assert not tr.changed[1] and not tr.lost[1] and tr.low[1] == 0
-    tr.clear(1)
-    tgt, tf, m = tr.update(frame(7, 10), 91)
-    assert list(m) == [1, 0, 0, 0, 0, 0] and not tf[1].any() and not tgt[1].any() and not tr.area_hist[1].any()
+    tr.set(0, V, ((c + 0.5) / C, (r + 0.5) / R), -1, None)
+    return tr
+
+
+def test_tracker_local_confidence():
+    tr = tracker()
+    tr.update(frame((7, 4)), 0)
+    for t in range(1, 21):
+        tr.update(frame((7, 15), (2, 15)), t)
+        assert tr.conf[0] == 0 and tr.area[0] == 0 and not tr.changed[0]
+        assert tr.lost[0] == (t == 20)
+    assert abs(tr.cx[0] - 4.5 / C) < 1e-6
+    for t in range(21, 41):
+        tr.update(frame(), t)
+    assert tr.changed[0] and not tr.last_dir[0].any()
+
+
+def test_tracker_reacquisition_unique_only():
+    tr = tracker(7, 18)
+    for t in range(1, 21):
+        tr.update(frame(), t)
+    assert tr.lost[0] and not tr.changed[0] and list(tr.last_dir[0]) == [0, 0, 0, 1]
+    lost_cx = tr.cx[0]
+    for t in range(21, 24):
+        tr.update(frame((7, 4), (2, 4)), t)
+        assert tr.lost[0] and not tr.reacquired[0] and tr.cx[0] == lost_cx
+    tr.update(frame((slice(6, 9), slice(3, 6))), 24)
+    assert not tr.lost[0] and tr.reacquired[0] and tr.conf[0] == 1 and not tr.last_dir[0].any()
+    assert abs(tr.cx[0] - 3.5 / C) < 1e-6 and tr.area[0] == np.float32(9 / P)
+    tr.update(frame((7, 4)), 25)
+    assert not tr.reacquired[0] and tr.counts[-1] == 1
     tr.clear_all()
-    assert not tr.update(frame(7, 10), 92)[2].any()
+    assert not any(x.any() for x in tr.update(frame(), 26)) and not tr.area_hist.any()
+
+
+def test_tracker_area_is_component():
+    tr = tracker()
+    tr.update(frame((slice(6, 9), slice(3, 6)), (slice(2, 5), slice(12, 15)), (9, 6)), 0)
+    assert tr.area[0] == np.float32(9 / P) and tr.conf[0] == 1
+    assert abs(tr.cx[0] - 4.5 / C) < 0.02
+    assert not tr.update(frame(), 1)[1][1:].any()
 
 
 def test_tracker_set_replays_from_sent_frame():
-    frames = [frame(3 + t // 2, 2 + t) for t in range(12)]
-    live, late = Tracker(CFG, R, C), Tracker(CFG, R, C)
-    live.set(0, V, -1, None)
-    for t in range(4, 12):
-        live.update(frames[t], t)
-    for t in range(12):
-        late.update(frames[t], t)
-    assert late.t == 11 and not late.active.any()
-    late.set(0, V, 3, lambda t: frames[t])
-    for k in ("cx", "cy", "area", "low", "lost", "changed", "last_dir", "area_hist", "loc"):
-        assert np.array_equal(getattr(live, k), getattr(late, k)), k
-    assert np.allclose(late.area_hist[0, -8:], 9 / P) and not late.area_hist[0, :-8].any()
-    assert abs(late.cx[0] - 13.5 / C) < 0.02 and abs(late.cy[0] - 8.5 / R) < 0.02
-    a, b = live.update(frames[11], 12), late.update(frames[11], 12)
-    assert all(np.array_equal(x, y) for x, y in zip(a, b, strict=True))
+    frames = [frame((7, 4 + t), (2, 2)) for t in range(12)]
+    live, late = tracker(), Tracker(CFG, R, C)
+    for t, F in enumerate(frames):
+        live.update(F, t)
+        late.update(F, t)
+    late.set(0, V, (4.5 / C, 7.5 / R), -1, frames.__getitem__)
+    for name in ("cx", "cy", "conf", "area", "low", "lost", "changed", "last_dir", "area_hist"):
+        assert np.array_equal(getattr(live, name), getattr(late, name)), name
+    assert abs(late.cx[0] - 15.5 / C) < 1e-6
+    seen = []
+    late.t = 1000
+    late.set(0, V, (4.5 / C, 7.5 / R), 0, lambda t: seen.append(t) or frames[0])
+    assert seen == list(range(901, 1001)) and late.lost[0]

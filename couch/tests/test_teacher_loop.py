@@ -503,6 +503,24 @@ def test_requests_and_shelves(tmp_path):
     )
 
 
+def test_overlay_box_fails_pointing_and_requeries_once(tmp_path):
+    source, loop = build(tmp_path)
+    icon = dict(ELEMENTS[0], name="camera", box_2d=DOOR, type="icon", lives=False, value=None)
+    schema = dict(elements=[icon], hud_changed=False)
+    assert valid("HUD_SCHEMA", schema)
+    job = dict(kind="LIVE", payload=dict(t=0), tag=dict(instance=0, epoch=0, t=0))
+    loop.handle("HUD_SCHEMA", schema, job)
+    assert tl.coherence(source.F(0), DOOR, *source.grid)["passed"]
+    loop.handle("POINT", REPLY["POINT"], job)
+    assert loop.points[-1]["overlay"] and not loop.points[-1]["passed"]
+    loop.live(DOOR_JS, job, 0)
+    assert len(loop.tables["contracts"]) == 0 and loop.n["requeried"] == 1
+    retry = loop.admission.queue[-1]
+    assert retry["payload"]["requery"] and "not a screen overlay" in retry["payload"]["reason"]
+    loop.live(DOOR_JS, {**job, "payload": retry["payload"]}, 0)
+    assert len(loop.tables["contracts"]) == 0 and loop.n["requeried"] == 1
+
+
 def test_narrative_trim_and_clip_spacing(tmp_path):
     n = tl.Narrative()
     n.patch({"places_add": [{"node": i, "name": f"place {i}", "notes": "x" * 60} for i in range(60)], "beliefs": "b"})

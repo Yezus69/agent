@@ -657,9 +657,10 @@ class TeacherLoop:
         elif kind == "POINT":
             box = js["box_2d"] if js.get("box_2d") else som_box(js["cell"])
             R, C = self.source.grid
-            self.points.append(
-                dict(t=p["t"], label=js.get("label"), box=box, **coherence(self.source.F(p["t"]), box, R, C))
-            )
+            point = dict(t=p["t"], label=js.get("label"), box=box, **coherence(self.source.F(p["t"]), box, R, C))
+            point["overlay"] = guards.overlay(box, self.boxes, self.cfg["perception"]["tracker"]["reject_overlay_frac"])
+            point["passed"] &= not point["overlay"]
+            self.points.append(point)
             self.point_mode()
 
     def write_hud_schema(self):
@@ -708,6 +709,8 @@ class TeacherLoop:
             embed=self.embed,
             schemas=self.schemas,
             hud=[e["name"] for e in self.elements],
+            hud_boxes=self.boxes,
+            reject_overlay_frac=self.cfg["perception"]["tracker"]["reject_overlay_frac"],
             hud_vals={e["name"]: float(vals[i]) for i, e in enumerate(self.elements) if mask[i]},
             done=self.done(cur),
             shelved=self.shelved_now(t),

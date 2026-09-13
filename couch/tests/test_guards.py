@@ -32,6 +32,8 @@ def ctx(**over):
         embed=embed,
         schemas=SchemaTable(CFG["schemas"]),
         hud=["lives", "stars"],
+        hud_boxes=[],
+        reject_overlay_frac=CFG["perception"]["tracker"]["reject_overlay_frac"],
         done=[],
         shelved={},
         active=None,
@@ -207,6 +209,19 @@ def test_targets_from_box():
     assert t["valid"] == 0 and not t["tgt_feat"].any() and t["sent_frame_t"] == 5 and c.sent_frame_t == 5
     assert not c.encoder_inputs[275:403].any() and np.allclose(c.encoder_inputs[403:407], [0.2, 0.2, 0.04, 1.0])
     assert apply(js(targets=[dict(label="x")]), x)[0].targets == []
+
+
+def test_teacher_boxes_reject_screen_overlays():
+    x = ctx(hud_boxes=[[800, 800, 1000, 1000]])
+    for key in ("targets", "hazards"):
+        for box in ([-1000, -1000, 100, 100], [800, 900, 900, 800], [0, 0, 1001, 1000], [0, 0, 0, 100], []):
+            c, reason = apply(js(**{key: [dict(label="object", box_2d=box)]}), x)
+            assert c is None and reason.startswith("box:")
+        for box in ([800, 800, 900, 900], [700, 800, 900, 1000]):
+            c, reason = apply(js(**{key: [dict(label="object", box_2d=box)]}), x)
+            assert c is None and reason == "overlay: point to a world object, not a screen overlay"
+        assert apply(js(**{key: [dict(label="object", box_2d=[699, 800, 900, 1000])]}), x)[1] == "new"
+    assert x["schemas"].next_id == 2
 
 
 def test_preconditions_encoded():
