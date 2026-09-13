@@ -624,7 +624,8 @@ class TeacherLoop:
                 self.label(p["t"], p["slot"], float(js["value"]), t)
         elif kind == "HUD_FOLLOWUP":
             b, a = js.get("before"), js.get("after")
-            v = a if js.get("changed") else (max if p["down"] else min)(x for x in (b, a) if x is not None)
+            seen = [x for x in (b, a) if x is not None]
+            v = a if js.get("changed") else (max if p["down"] else min)(seen) if seen else None
             if v is not None:
                 self.label(p["t"], p["slot"], float(v), t, True)
         elif kind == "HUD_SCHEMA":

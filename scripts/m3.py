@@ -69,7 +69,12 @@ def score(run):
         film(run, replay, int(inside[0]) - 300, int(inside[0]) + 150)
     log = run / "teacher.log"
     if log.exists():
-        rows = [json.loads(x) for x in log.read_text().splitlines() if x.strip()]
+        rows = []
+        for x in log.read_text(errors="replace").splitlines():
+            try:
+                rows.append(json.loads(x))
+            except ValueError:
+                pass
         out["teacher"] = {k: sum(r["kind"] == k for r in rows) for k in sorted({r["kind"] for r in rows})}
         out["json_validity"] = sum(r["ok"] for r in rows) / max(1, sum(not r["aborted"] for r in rows))
     (run / "m3_start.json").write_text(json.dumps(out, indent=1, default=float))

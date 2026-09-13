@@ -28,7 +28,7 @@ def coldstart(cfg, rng):
 
 
 def spawn(run, name, args):
-    log = open(run / f"{name}.log", "w")
+    log = open(run / f"{name}.out", "w")
     return subprocess.Popen([sys.executable, *args], cwd=REPO, stdout=log, stderr=subprocess.STDOUT), log
 
 
