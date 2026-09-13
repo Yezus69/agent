@@ -98,7 +98,7 @@ def test_wm_forward_st(student):
     assert student.rssm.post[0].weight.grad.abs().sum() > 0
     assert student.compressor.out[0].weight.grad.abs().sum() > 0
     assert student.compressor.patch.weight.grad.abs().sum() == 0
-    assert student.rssm.prior_[0].weight.grad is None
+    assert student.rssm.prior_[0].weight.grad.abs().sum() == 0
     student.zero_grad()
     (wm["F_hat"] * torch.randn_like(wm["F_hat"])).sum().backward()
     assert student.decoder.blocks[0].o.weight.grad.abs().sum() > 0 and student.rssm.post[0].weight.grad.abs().sum() == 0
@@ -122,7 +122,12 @@ def test_goal_path_ownership(student):
     t = torch.arange(T)[None].repeat(B, 1)
     ring = student.ring.init_state(B, "cpu")
     gi, fl, li, lm = goal["goal_inputs"], goal["flags"], goal["ledger_in"], goal["ledger_mask"]
-    out, ring = student.goal_path(hz, t, gi, fl, planner, li, lm, ring, 2)
+    out, ring = student.goal_path(hz, t, gi, li, lm, ring)
+    u = torch.cat([hz.detach(), out["s_prime"]], -1)
+    pl = {k: v.flatten(0, 1) for k, v in planner.items()}
+    p, nl, dist = student.plan(pl, out["gctx"].detach().flatten(0, 1), u.detach().flatten(0, 1), 2)
+    out.update(p=p.view(B, T, -1), next_logits=nl.view(B, T, -1), dist_symlog=dist.view(B, T))
+    out["pi_logits"], out["V1"], out["V2"] = student.policy(u, out["p"], out["gctx"], fl)
     assert out["gctx"].shape == (B, T, 256) and out["s_prime"].shape == (B, T, 512) and out["p"].shape == (B, T, 512)
     assert [p.shape for p in out["pi_logits"]] == [(B, T, s) for s in SIZES]
     assert out["V1"].shape == out["V2"].shape == out["R_L"].shape == (B, T, 255)
@@ -150,7 +155,8 @@ def test_sem_mgr_hud(student):
     B = 2
     hz = torch.randn(B, 5120, requires_grad=True)
     e_g, lt, lf = torch.randn(B, 256), torch.randn(B, 256), torch.randn(B, 16)
-    sem = student.sem_forward(hz, torch.randn(B, P, 128), e_g, torch.eye(8)[:B], lt, lf, torch.randn(B, 256))
+    force = torch.tensor([[True], [False]])
+    sem = student.sem_forward(hz, torch.randn(B, P, 128), e_g, torch.eye(8)[:B], lt, lf, force)
     assert sem["ground_logits"].shape == (B, P) and sem["visible"].shape == (B,)
     assert sem["tnode"].shape == sem["intent"].shape == (B, 256)
     assert sem["type"].shape == (B, 8) and sem["success"].shape == (B, 6)

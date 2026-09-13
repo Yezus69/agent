@@ -1,7 +1,7 @@
 import torch
-import torch.nn.functional as F_
 from torch import nn
 
+from couch.student.blocks import ckpt
 from couch.student.compressor import Compressor
 from couch.student.goal_encoder import GoalEncoder
 from couch.student.grounder import Grounder
@@ -22,8 +22,9 @@ from couch.student.heads import (
 from couch.student.hudcnn import HUDCNN
 from couch.student.kvring import KVRing
 from couch.student.planner import Planner
-from couch.student.rssm import RSSM, subfactors
+from couch.student.rssm import RSSM, probs, subfactors
 
+PERCEPTION = ("F", "c", "hud_feat", "hud_mask", "tgt_feat", "tfeats", "tgt_mask")
 GROUPS = {
     "WM": ["compressor", "rssm", "aux", "decoder", "r_l", "d_goal", "c_phys", "loc", "idm"],
     "MEM": ["ring"],
@@ -50,10 +51,6 @@ SIZES_57 = [
 
 def split_logits(flat_logits, sizes):
     return list(flat_logits.split(sizes, -1))
-
-
-def probs(logits, unimix):
-    return F_.softmax(logits.float(), -1) * (1 - unimix) + unimix / logits.shape[-1]
 
 
 def sample(logits, unimix=0.01, generator=None):
@@ -108,7 +105,7 @@ class Student(nn.Module):
         self.c_phys, self.loc = Bern(width), Loc(width, 256)
         self.idm = IDM(factors, 4 * d, width)
         self.ring = KVRing(d_hz, d, c["kv_ring"]["len"], c["kv_ring"]["heads"])
-        self.planner = Planner(d, c["planner"]["layers_per_loop"], heads, c["planner"]["max_nodes"])
+        self.planner = Planner(d, c["planner"]["layers_per_loop"], heads)
         self.goal = GoalEncoder(c["goal_encoder"]["in_dim"], d_g)
         self.actor = ActorHead(factors, d_pi, width, depth, tuple(ai["button_bias"]), ai["stick_center_bias"])
         self.v1, self.v2 = Critic(d_pi, width, depth, bins), Critic(d_pi, width, depth, bins)
@@ -140,7 +137,7 @@ class Student(nn.Module):
         )
 
     def compress(self, x):
-        return self.compressor(x["F"], x["c"], x["hud_feat"], x["hud_mask"], x["tgt_feat"], x["tfeats"], x["tgt_mask"])
+        return ckpt(self.compressor, *(x[k] for k in PERCEPTION))
 
     def plan(self, p, gctx_sg, u_sg, n_loop):
         return self.planner(
@@ -159,7 +156,7 @@ class Student(nn.Module):
     @torch.no_grad()
     def step(self, x, state, generator=None):
         h = self.rssm.gru(state["h"], state["z"], self.rssm.action_emb(x["a_prev"].long()))
-        E, E_pool = self.compress(x)
+        E_pool = self.compress(x)
         z = self.rssm.sample(self.rssm.posterior(h, E_pool), generator)
         hz = torch.cat([h, z], -1)
         A = self.aux(hz)
@@ -170,9 +167,8 @@ class Student(nn.Module):
         xa = torch.cat([u, p, gctx, x["flags"].float()], -1)
         ag = torch.cat([A, gctx], -1)
         lt = self.ledger(x["ledger_in"], x["ledger_mask"])
-        e_g, lf = x["goal_inputs"][:, :256].float(), x["ledger_flags"].float()
-        intent = self.sem(e_g, A, lt, lf, e_g)[1]
-        tnode, intent, ty, su, el, k = self.sem(e_g, A, lt, lf, intent)
+        intent = self.sem.intent_next(A, lt, x["ledger_flags"].float())
+        tnode, ty, su, el, k = self.sem(x["goal_inputs"][:, :256].float(), A, lt, intent)
         out = dict(
             pi_logits=self.actor(xa),
             V1=self.v1(xa),
@@ -198,14 +194,17 @@ class Student(nn.Module):
         state["t"].add_(1)
         return out, state
 
+    def wm_core(self, x, a, h):
+        B = a.shape[0]
+        E_pool = unflat(self.compress({k: flat(v) for k, v in x.items()}), B)
+        h, z, q_logits, p_logits, h_last = self.rssm.scan(h, E_pool, a.long())
+        return torch.cat([h, z], -1), E_pool, q_logits, p_logits, h_last
+
     def wm_forward(self, x, a, state):
         B = a.shape[0]
-        E, E_pool = self.compress({k: flat(v) for k, v in x.items()})
-        E_pool = unflat(E_pool, B)
-        h, z, q_logits, p_logits, h_last = self.rssm.scan(state["h"], E_pool, a.long())
-        hz = torch.cat([h, z], -1)
+        hz, E_pool, q_logits, p_logits, h_last = self.wm_core(x, a, state["h"])
         A = self.aux(hz)
-        F_hat, c_hat = self.decoder(flat(A))
+        F_hat, c_hat = ckpt(self.decoder, flat(A))
         wm = dict(
             hz=hz,
             E_pool=E_pool,
@@ -219,46 +218,32 @@ class Student(nn.Module):
         )
         return wm, dict(state, h=h_last)
 
-    def open_loop(self, h0, z0, a):
-        h, out = self.rssm.gru(h0, z0, self.rssm.action_emb(a[:, 0].long())), []
+    def open_loop(self, h, z, a):
+        out = []
         for k in range(a.shape[1]):
-            z = self.rssm.sample(self.rssm.prior(h))
-            out.append(self.decoder(self.aux(torch.cat([h, z], -1)))[0])
-            if k + 1 < a.shape[1]:
-                h = self.rssm.gru(h, z, self.rssm.action_emb(a[:, k + 1].long()))
+            h, z = self.rssm.imagine(h, z, a[:, k].long())
+            out.append(ckpt(self.decoder, self.aux(torch.cat([h, z], -1)))[0])
         return torch.stack(out, 1)
 
-    def goal_path(self, hz, t, goal_inputs, flags, planner, ledger_in, ledger_mask, ring_state, n_loop):
+    def goal_path(self, hz, t, goal_inputs, ledger_in, ledger_mask, ring_state):
         B = hz.shape[0]
         gctx = self.goal(goal_inputs.float())
-        hz_sg = hz.detach()
-        s_prime, ring_state = self.ring(hz_sg, t, ring_state)
-        u = torch.cat([hz_sg, s_prime], -1)
-        planner = {k: flat(v) for k, v in planner.items()}
-        p, next_logits, dist = self.plan(planner, flat(gctx.detach()), flat(u.detach()), n_loop)
-        p, next_logits, dist = unflat(p, B), unflat(next_logits, B), dist.view(B, -1)
+        s_prime, ring_state = self.ring(hz.detach(), t, ring_state)
+        ag = torch.cat([self.aux(hz), gctx.detach()], -1)
+        lt = unflat(self.ledger(flat(ledger_in), flat(ledger_mask)), B)
+        return dict(gctx=gctx, s_prime=s_prime, R_L=self.r_l(ag), D_goal=self.d_goal(ag)[..., 0], lt=lt), ring_state
+
+    def policy(self, u, p, gctx, flags):
         xa = torch.cat([u, p, gctx, flags.float()], -1)
         xc = torch.cat([u, p.detach(), gctx.detach(), flags.float()], -1)
-        ag = torch.cat([self.aux(hz), gctx.detach()], -1)
-        out = dict(
-            gctx=gctx,
-            s_prime=s_prime,
-            p=p,
-            pi_logits=self.actor(xa),
-            V1=self.v1(xc),
-            V2=self.v2(xc),
-            R_L=self.r_l(ag),
-            D_goal=self.d_goal(ag)[..., 0],
-            next_logits=next_logits,
-            dist_symlog=dist,
-            lt=unflat(self.ledger(flat(ledger_in), flat(ledger_mask)), B),
-        )
-        return out, ring_state
+        return self.actor(xa), self.v1(xc), self.v2(xc)
 
-    def sem_forward(self, hz_sg, F, e_g, type_onehot, lt_sg, ledger_flags, e_g_in):
-        ground_logits, visible = self.grounder(F.float(), e_g.float(), type_onehot.float())
+    def sem_forward(self, hz_sg, F, e_g, type_onehot, lt_sg, ledger_flags, force):
+        ground_logits, visible = ckpt(self.grounder, F, e_g.float(), type_onehot.float())
         A_sg = self.aux(hz_sg).detach()
-        tnode, intent, ty, su, el, k = self.sem(e_g.float(), A_sg, lt_sg, ledger_flags.float(), e_g_in)
+        intent = self.sem.intent_next(A_sg, lt_sg, ledger_flags.float())
+        e_g_in = torch.where(force, intent.detach(), e_g.float())
+        tnode, ty, su, el, k = self.sem(e_g.float(), A_sg, lt_sg, e_g_in)
         sem = dict(ground_logits=ground_logits, visible=visible, tnode=tnode, intent=intent)
         return dict(sem, type=ty, success=su, elem=el, k=k)
 

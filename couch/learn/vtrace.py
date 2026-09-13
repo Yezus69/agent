@@ -33,5 +33,5 @@ def critic_loss(v1_logits, v2_logits, targets, v1_ema, v2_ema, valid):
 
 
 def actor_loss(logprob, entropy, adv, scale, valid, eta=3e-4):
-    w = (adv / max(1.0, scale)).detach()
+    w = (adv / scale).detach()
     return -masked_mean(w * logprob.sum(-1) + eta * entropy, valid)

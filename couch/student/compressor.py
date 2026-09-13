@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F_
 from torch import nn
 
-from couch.student.blocks import Block, CrossAttn, RMSNorm
+from couch.student.blocks import Block, CrossAttn, RMSNorm, cast, rms
 
 
 class Compressor(nn.Module):
@@ -29,8 +29,7 @@ class Compressor(nn.Module):
         )
 
     def forward(self, F, c, hud_feat, hud_mask, tgt_feat, tfeats, tgt_mask):
-        w = self.patch.weight
-        F, c, hud_feat, tgt_feat, tfeats = (x.to(w.dtype) for x in (F, c, hud_feat, tgt_feat, tfeats))
+        F, c, hud_feat, tgt_feat, tfeats = cast(self.patch.weight, F, c, hud_feat, tgt_feat, tfeats)
         B = F.shape[0]
         tp = self.patch(F)
         dt = tp.dtype
@@ -39,11 +38,11 @@ class Compressor(nn.Module):
         tc = self.cls(c)[:, None] + typ[0]
         th = self.hud(hud_feat) + typ[1] + elem
         tt = self.tgt(torch.cat([tgt_feat, tfeats], -1)) + typ[self.tgt_type] + slot
-        tokens = torch.cat([tp + pos, tc, th, tt], 1)
+        tokens = rms(torch.cat([tp + pos, tc, th, tt], 1), (self.d,))
         ones = torch.ones(B, tp.shape[1] + 1, dtype=torch.bool, device=F.device)
         mask = torch.cat([ones, hud_mask.bool(), tgt_mask.bool()], 1)
         Q = self.queries.expand(B, -1, -1).to(dt)
         for ca, blk in self.blocks:
-            Q = blk(ca(Q, tokens, mask))
+            Q = blk(ca(Q, tokens, mask, normed=True))
         wts = F_.softmax(self.pool_n(Q) @ self.pool_q / math.sqrt(self.d), 1)
-        return Q, self.out((wts[..., None] * Q).sum(1))
+        return self.out((wts[..., None] * Q).sum(1))

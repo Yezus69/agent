@@ -75,7 +75,7 @@ def trainer(tmp_path_factory):
     replay = m0.fill(tmp_path_factory.mktemp("replay"), P, 400, rng, capacity=2000)
     student = Student(P, R, C, m0.FACTORS, cfg["student"])
     assessor = Assessor(d=32, blocks=1, heads=4)
-    return Trainer(student, assessor, replay, cfg, "cpu", m0.providers(replay, cfg, P, "cpu", rng))
+    return Trainer(student, assessor, replay, cfg, "cpu", m0.providers(replay, cfg, P, rng))
 
 
 def gsum(ps):
@@ -178,3 +178,37 @@ def test_state_and_publish(trainer):
     assert all(torch.equal(a, b) for a, b in zip(trainer.v1_ema.state_dict().values(), v1.values(), strict=True))
     trainer.refresh()
     assert trainer.version_id == 1 and trainer.version.w == 1.0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
+def test_graphed_update_matches_eager(tmp_path):
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    cfg = cfg_small()
+    replay = m0.fill(tmp_path / "replay", P, 400, np.random.default_rng(0), capacity=2000)
+
+    def build(graph):
+        torch.manual_seed(0)
+        st, a = Student(P, R, C, m0.FACTORS, cfg["student"]).to(dev), Assessor(d=32, blocks=1, heads=4).to(dev)
+        return Trainer(st, a, replay, cfg, dev, None, graph=graph)
+
+    def parts(tr):
+        torch.manual_seed(1)
+        tr.rng, tr.providers = np.random.default_rng(1), m0.providers(replay, cfg, P, np.random.default_rng(1))
+        with torch.autocast("cuda", torch.bfloat16):
+            L = tr.parts()
+        sum(tr.w[k] * v for k, v in L.items()).backward()
+        out = {k: v.item() for k, v in L.items()}
+        out.update({f"gnorm_{g}": torch.nn.utils.get_total_norm(ps).item() for g, ps in tr.groups.items()})
+        tr.student.zero_grad()
+        tr.assessor.zero_grad()
+        return out
+
+    eager, graphed = build(False), build(True)
+    parts(graphed)
+    assert {k[0] for k in graphed.graphs} == {"core", "wm", "ac"}
+    assert "scan" not in vars(graphed.student.rssm) and "forward" not in vars(graphed.student.ring)
+    a, b = parts(eager), parts(graphed)
+    assert a.keys() == b.keys()
+    for k in a:
+        assert abs(a[k] - b[k]) <= 3e-2 * max(1.0, abs(a[k])), (k, a[k], b[k])

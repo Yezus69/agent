@@ -1,10 +1,27 @@
+import torch
 import torch.nn.functional as F_
 from torch import nn
+from torch.utils.checkpoint import checkpoint
+
+
+def ckpt(fn, *args):
+    return checkpoint(fn, *args, use_reentrant=False) if torch.is_grad_enabled() else fn(*args)
+
+
+def cast(w, *xs):
+    dev = w.device.type
+    dt = torch.get_autocast_dtype(dev) if torch.is_autocast_enabled(dev) else w.dtype
+    return [x.to(dt) for x in xs]
+
+
+def rms(x, shape, weight=None, eps=None):
+    with torch.autocast(x.device.type, enabled=False):
+        return F_.rms_norm(x, shape, None if weight is None else weight.to(x.dtype), eps)
 
 
 class RMSNorm(nn.RMSNorm):
     def forward(self, x):
-        return F_.rms_norm(x.float(), self.normalized_shape, self.weight.float(), self.eps).to(x.dtype)
+        return rms(x, self.normalized_shape, self.weight, self.eps)
 
 
 def attn(q, k, v, heads, mask=None):
@@ -32,8 +49,9 @@ class CrossAttn(nn.Module):
         self.nq, self.nkv = RMSNorm(d), RMSNorm(d)
         self.q, self.kv, self.o = qkvo(d, bias)
 
-    def forward(self, x, ctx, mask=None):
-        k, v = self.kv(self.nkv(ctx)).chunk(2, -1)
+    def forward(self, x, ctx, mask=None, normed=False):
+        kv = F_.linear(ctx, self.kv.weight * self.nkv.weight, self.kv.bias) if normed else self.kv(self.nkv(ctx))
+        k, v = kv.chunk(2, -1)
         return x + self.o(attn(self.q(self.nq(x)), k, v, self.heads, mask))
 
 

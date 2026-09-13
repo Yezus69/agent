@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from couch.student.blocks import Block
+from couch.student.blocks import Block, ckpt
 
 
 def attn_bias(adj, nmask, heads, biased_heads):
@@ -13,7 +13,7 @@ def attn_bias(adj, nmask, heads, biased_heads):
 
 
 class Planner(nn.Module):
-    def __init__(self, d=512, layers=2, heads=8, K=32, biased_heads=4):
+    def __init__(self, d=512, layers=2, heads=8, biased_heads=4):
         super().__init__()
         self.heads, self.biased_heads = heads, biased_heads
         self.u = nn.Linear(5632, d)
@@ -36,7 +36,7 @@ class Planner(nn.Module):
         for _ in range(n_loop):
             x = x + x0
             for blk in self.blocks:
-                x = blk(x, bias)
+                x = ckpt(blk, x, bias)
         p = x[:, 0]
         next_logits = self.next(x[:, 3:]).squeeze(-1).masked_fill(~nmask.bool(), float("-inf"))
         return p, next_logits, self.dist(p).squeeze(-1)

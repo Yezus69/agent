@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from couch.student.blocks import CrossAttn, SwiGLU
+from couch.student.blocks import CrossAttn, SwiGLU, cast, rms
 
 
 class Grounder(nn.Module):
@@ -17,10 +17,11 @@ class Grounder(nn.Module):
         self.vis = nn.Linear(d, 1)
 
     def forward(self, F, e_g, type_onehot):
-        keys = self.key(F)
+        keys = self.key(*cast(self.key.weight, F))
         keys = keys + (self.row + self.col).flatten(0, 1).to(keys.dtype)
+        nk = rms(keys, keys.shape[-1:])
         q = self.query(torch.cat([e_g, type_onehot], -1))[:, None]
         for ca, ff in self.blocks:
-            q = ff(ca(q, keys))
+            q = ff(ca(q, nk, normed=True))
         q = q[:, 0]
         return (keys * q[:, None]).sum(-1), self.vis(q).squeeze(-1)

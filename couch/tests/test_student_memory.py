@@ -29,23 +29,42 @@ def test_kvring_rope_mask():
     kc[:, :3], vc[:, :3], tkc[:, :3], validc[:, :3] = k[:, :3], v[:, :3], tk[:, :3], True
     s4, _ = run_ring(ring, hz[:, 3:4], t[:, 3:4], (kc, vc, tkc, validc, torch.full((B,), 3)))
     assert torch.allclose(s3, s4, atol=1e-6)
-    s0, _ = run_ring(ring, hz[:, :1], t[:, :1])
-    assert torch.isfinite(s0).all()
-    _, state = run_ring(ring, torch.randn(B, 11, 64), torch.arange(11)[None].repeat(B, 1))
+    s0, st0 = run_ring(ring, hz[:, :1], t[:, :1])
+    assert torch.isfinite(s0).all() and st0[3][:, 0].all() and (st0[4] == 1).all()
+    s0b, _ = run_ring(ring, hz[:, :1], t[:, :1], st0)
+    assert torch.allclose(s0, s0b, atol=1e-6)
+    hz11, t11 = torch.randn(B, 11, 64), torch.arange(11)[None].repeat(B, 1)
+    s11, state = run_ring(ring, hz11, t11)
     k, v, tk, valid, pos = state
     assert (pos == 3).all() and valid.all()
     assert tk[0].tolist() == [8, 9, 10, 3, 4, 5, 6, 7]
+    st, out = ring.init_state(B, hz.device), []
+    for i in range(11):
+        s_i, st = ring.step(hz11[:, i], t11[:, i], st)
+        out.append(s_i)
+    assert torch.allclose(torch.stack(out, 1), s11, atol=1e-5)
+    assert all(torch.allclose(a.float(), b.float(), atol=1e-5) for a, b in zip(st, state, strict=True))
 
 
 def test_kvring_receives_gradient():
     torch.manual_seed(0)
     ring = KVRing(d_in=64, d=32, L=8, heads=4)
-    hz = torch.randn(2, 5, 64, requires_grad=True)
-    s, _ = run_ring(ring, hz.detach(), torch.arange(5)[None].repeat(2, 1))
+    hz = torch.randn(2, 11, 64, requires_grad=True)
+    t = torch.arange(11)[None].repeat(2, 1)
+    s, _ = run_ring(ring, hz.detach(), t)
     (s**2).sum().backward()
+    ref = {n: p.grad.clone() for n, p in ring.named_parameters()}
     for name, p in ring.named_parameters():
         assert p.grad is not None and p.grad.norm() > 0, name
     assert hz.grad is None
+    ring.zero_grad()
+    st, out = ring.init_state(2, hz.device), []
+    for i in range(11):
+        s_i, st = ring.step(hz[:, i].detach(), t[:, i], st)
+        out.append(s_i)
+    (torch.stack(out, 1) ** 2).sum().backward()
+    for name, p in ring.named_parameters():
+        assert torch.allclose(p.grad, ref[name], atol=1e-4, rtol=1e-4), name
 
 
 def planner_inputs(B, K):

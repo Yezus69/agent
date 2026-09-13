@@ -49,16 +49,15 @@ def compressor_inputs():
 
 
 def test_compressor_shapes():
-    E, E_pool = Compressor(P, R, C)(*compressor_inputs())
-    assert E.shape == (B, 16, 512) and E_pool.shape == (B, 1024)
-    assert torch.isfinite(E).all() and torch.isfinite(E_pool).all()
+    E_pool = Compressor(P, R, C)(*compressor_inputs())
+    assert E_pool.shape == (B, 1024) and torch.isfinite(E_pool).all()
 
 
 def test_bf16_streams():
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        E, E_pool = Compressor(P, R, C)(*compressor_inputs())
+        E_pool = Compressor(P, R, C)(*compressor_inputs())
         F_hat, c_hat = Decoder(P, R, C)(torch.randn(B, 1024))
-    assert E.dtype == E_pool.dtype == F_hat.dtype == c_hat.dtype == torch.bfloat16
+    assert E_pool.dtype == F_hat.dtype == c_hat.dtype == torch.bfloat16
     assert torch.isfinite(E_pool.float()).all() and torch.isfinite(F_hat.float()).all()
 
 
@@ -74,15 +73,51 @@ def test_rssm_shapes_st(rssm):
     assert ((zg == 0) | (zg == 1)).all() and (zg.sum(-1) == 1).all()
     (z * torch.randn_like(z)).sum().backward()
     assert rssm.post[0].weight.grad.abs().sum() > 0
-    assert rssm.prior_[0].weight.grad is None
+    assert rssm.prior_[0].weight.grad.abs().sum() == 0
     rssm.zero_grad()
 
 
 def test_rssm_imagine(rssm):
-    h = torch.randn(B, 3072)
+    h, z0 = torch.randn(B, 3072), torch.zeros(B, 2048)
     a = torch.stack([torch.randint(0, s, (B,)) for s in SIZES], -1)
-    h_next, z = rssm.imagine(h, a)
+    h_next, z = rssm.imagine(h, z0, a)
     assert h_next.shape == (B, 3072) and z.shape == (B, 2048) and h_next.dtype == torch.float32
+    assert torch.allclose(h_next, rssm.gru(h, z0, rssm.action_emb(a)))
+
+
+def ref_scan(rssm, h0, E, a):
+    hs, zs, qs, ps, h = [], [], [], [], h0
+    for t in range(E.shape[1]):
+        q, p = rssm.posterior(h, E[:, t]), rssm.prior(h)
+        z = rssm.sample(q)
+        hs.append(h)
+        zs.append(z)
+        qs.append(q)
+        ps.append(p)
+        h = rssm.gru(h, z, rssm.action_emb(a[:, t]))
+    return torch.stack(hs, 1), torch.stack(zs, 1), torch.stack(qs, 1), torch.stack(ps, 1), h
+
+
+@pytest.mark.parametrize("device", ["cpu"] + ["cuda"] * torch.cuda.is_available())
+def test_deferred_scan_grads_match_autograd(device):
+    torch.manual_seed(0)
+    m = RSSM(FACTORS, d_h=48, groups=4, classes=8, emb=4, a_dim=16, e_pool=24).to(device)
+    T = 5
+    h0 = torch.randn(B, 48, device=device, requires_grad=True)
+    E = torch.randn(B, T, 24, device=device, requires_grad=True)
+    a = torch.stack([torch.randint(0, s, (B, T), device=device) for s in SIZES], -1)
+    w = [torch.randn(B, T, *n, device=device) for n in ((48,), (32,), (4, 8), (4, 8))]
+    grads = []
+    for scan in (ref_scan, type(m).scan):
+        torch.manual_seed(1)
+        outs = scan(m, h0, E, a)
+        (sum((o * wi).sum() for o, wi in zip(outs[:4], w, strict=True)) + outs[4].sum()).backward()
+        grads.append({n: p.grad.clone() for n, p in m.named_parameters()} | {"h0": h0.grad, "E": E.grad})
+        m.zero_grad()
+        h0.grad = E.grad = None
+    assert len(grads[1]) == len(list(m.parameters())) + 2
+    for n, g in grads[0].items():
+        assert torch.allclose(g, grads[1][n], atol=1e-4, rtol=1e-4), (n, (g - grads[1][n]).abs().max())
 
 
 def test_gru_dtypes(rssm):
@@ -142,7 +177,9 @@ def test_heads_shapes():
     flags = torch.randn(B, 16)
     q1, q2, ps, ld = MgrHeads()(torch.randn(B, 5120), torch.randn(B, 256), out, flags, torch.randn(B, 3, 256))
     assert q1.shape == (B, 3, 255) and q2.shape == (B, 3, 255) and ps.shape == (B, 3, 5) and ld.shape == (B, 3)
-    tn, it, ty, su, el, k = SemHeads()(torch.randn(B, 256), A, out, flags, torch.randn(B, 256))
+    sem = SemHeads()
+    tn, ty, su, el, k = sem(torch.randn(B, 256), A, out, torch.randn(B, 256))
+    it = sem.intent_next(A, out, flags)
     assert tn.shape == (B, 256) and it.shape == (B, 256) and torch.allclose(tn.norm(dim=-1), torch.ones(B), atol=1e-5)
     assert ty.shape == (B, 8) and su.shape == (B, 6) and el.shape == (B, 9) and k.shape == (B,)
 

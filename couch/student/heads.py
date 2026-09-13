@@ -166,8 +166,10 @@ class SemHeads(nn.Module):
         self.intent = head(d_a + d_lt + d_flags, hidden, d_e)
         self.contract = head(d_e + d_a + d_lt, hidden_c, 24)
 
-    def forward(self, e_g, a_sg, lt_sg, ledger_flags, e_g_in):
+    def intent_next(self, a_sg, lt_sg, ledger_flags):
+        return F_.normalize(self.intent(torch.cat([a_sg, lt_sg, ledger_flags], -1)), dim=-1)
+
+    def forward(self, e_g, a_sg, lt_sg, e_g_in):
         tn = F_.normalize(self.tnode(torch.cat([e_g, a_sg, lt_sg], -1)), dim=-1)
-        it = F_.normalize(self.intent(torch.cat([a_sg, lt_sg, ledger_flags], -1)), dim=-1)
         c = self.contract(torch.cat([e_g_in, a_sg, lt_sg], -1))
-        return tn, it, c[..., :8], c[..., 8:14], c[..., 14:23], c[..., 23]
+        return tn, c[..., :8], c[..., 8:14], c[..., 14:23], c[..., 23]

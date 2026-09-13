@@ -1,4 +1,3 @@
-import gc
 import sys
 import tempfile
 import time
@@ -6,7 +5,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-import torch.nn.functional as F_
 
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
@@ -39,52 +37,54 @@ def fill(root, P, n, rng, capacity=None):
     return r
 
 
-def providers(replay, cfg, P, device, rng):
+def providers(replay, cfg, P, rng):
     lc, hz = cfg["learn"], cfg["runtime"]["tick_hz"]
     rec, hold = int(lc["mixture_recent_min"] * 60), int(lc["holdout_recent_min"] * 60)
 
+    pool = {}
+
     def rn(*s):
-        return torch.randn(*s, device=device)
+        if s not in pool:
+            pool[s] = rng.standard_normal(s, dtype=np.float32)
+        return pool[s]
 
     def coin(*s, p=0.5):
-        return torch.rand(*s, device=device) < p
+        return rng.random(s) < p
 
     def unit(*s):
-        return F_.normalize(rn(*s), dim=-1)
+        x = rn(*s)
+        return x / np.linalg.norm(x, axis=-1, keepdims=True)
+
+    def ri(lo, hi, *s):
+        return rng.integers(lo, hi, s)
 
     def labels(win, version, burnin=None):
         burnin = lc["burnin"] if burnin is None else burnin
         B, n = win["F"].shape[0], win["F"].shape[1] - burnin
-        lab = dict(completion=coin(B, n, p=0.03), life_lost=coin(B, n, p=0.02), reset=coin(B, n, p=0.01))
-        lab.update(r_root=coin(B, n, p=0.02).float(), phi=torch.rand(B, n, device=device))
-        lab["mask"] = torch.as_tensor(np.maximum(win["lag"], win["nocontrol"])[:, burnin:], device=device)
-        lab.update(node_desc=rn(B, n, 32, 256).half(), desc_goal=rn(B, n, 256), goal_is_place=coin(B, n))
-        lab["nmask"] = torch.as_tensor(win["planner_ids"][:, burnin:] >= 0, device=device).to(torch.uint8)
-        lab.update(
-            ledger_in=rn(B, n, 8, 520).half(), ledger_mask=coin(B, n, 8).to(torch.uint8), ledger_flags=rn(B, n, 16)
-        )
-        lab.update(loc_target=unit(B, n, 256), loc_valid=coin(B, n, p=0.9))
-        lab.update(dijkstra_next=torch.randint(0, 32, (B, n), device=device), plan_valid=coin(B, n, p=0.8))
-        lab["dijkstra_dist"] = torch.randint(0, 10, (B, n), device=device).float()
-        lab.update(
-            patch_target=torch.softmax(rn(B, n, P), -1), visible=coin(B, n).float(), ground_valid=coin(B, n, p=0.7)
-        )
-        lab.update(tnode_target=unit(B, n, 256), tnode_valid=coin(B, n, p=0.7), e_g_next=unit(B, n, 256))
-        lab.update(intent_valid=coin(B, n, p=0.7), k=torch.rand(B, n, device=device) * 10, k_valid=coin(B, n, p=0.7))
-        lab.update(type=torch.randint(0, 8, (B, n), device=device), succ=torch.randint(0, 6, (B, n), device=device))
-        lab.update(elem=torch.randint(0, 9, (B, n), device=device), contract_valid=coin(B, n, p=0.7))
+        lab = {k: coin(B, n, p=p) for k, p in (("completion", 0.03), ("life_lost", 0.02), ("reset", 0.01))}
+        lab.update(r_root=coin(B, n, p=0.02).astype(np.float32), phi=rng.random((B, n), dtype=np.float32))
+        lab["mask"] = np.maximum(win["lag"], win["nocontrol"])[:, burnin:]
+        lab.update(node_desc=rn(B, n, 32, 256).astype(np.float16), desc_goal=rn(B, n, 256), goal_is_place=coin(B, n))
+        lab["nmask"] = (win["planner_ids"][:, burnin:] >= 0).astype(np.uint8)
+        lab.update(ledger_in=rn(B, n, 8, 520).astype(np.float16), ledger_mask=coin(B, n, 8).astype(np.uint8))
+        lab.update(ledger_flags=rn(B, n, 16), loc_target=unit(B, n, 256), loc_valid=coin(B, n, p=0.9))
+        lab.update(dijkstra_next=ri(0, 32, B, n), plan_valid=coin(B, n, p=0.8))
+        lab["dijkstra_dist"] = ri(0, 10, B, n).astype(np.float32)
+        pt = np.exp(rn(B, n, P))
+        lab.update(patch_target=pt / pt.sum(-1, keepdims=True), visible=coin(B, n).astype(np.float32))
+        lab.update(ground_valid=coin(B, n, p=0.7), tnode_target=unit(B, n, 256), tnode_valid=coin(B, n, p=0.7))
+        lab.update(e_g_next=unit(B, n, 256), intent_valid=coin(B, n, p=0.7))
+        lab["k"] = rng.random((B, n), dtype=np.float32) * 10
+        lab.update(k_valid=coin(B, n, p=0.7), type=ri(0, 8, B, n), succ=ri(0, 6, B, n), elem=ri(0, 9, B, n))
+        lab["contract_valid"] = coin(B, n, p=0.7)
         return lab
 
     def hud():
         Bh = lc["hud_stream"]["B"]
         bar = coin(Bh, 8)
-        crops = torch.randint(0, 256, (Bh, 8, 3, 64, 64), dtype=torch.uint8, device=device)
-        return dict(
-            crops=crops,
-            vals=torch.rand(Bh, 8, device=device) * torch.where(bar, 1.0, 100.0),
-            val_mask=coin(Bh, 8, p=0.8),
-            is_bar=bar,
-        )
+        crops = (rn(Bh, 8, 3, 64, 64) * 40 + 128).clip(0, 255).astype(np.uint8)
+        vals = (rng.random((Bh, 8)) * np.where(bar, 1.0, 100.0)).astype(np.float32)
+        return dict(crops=crops, vals=vals, val_mask=coin(Bh, 8, p=0.8), is_bar=bar)
 
     def skill():
         sb = lc["skill_batch"]
@@ -98,41 +98,27 @@ def providers(replay, cfg, P, device, rng):
             for k in ("start", "end")
         }
         for k in ("start", "end"):
-            at[f"ledger_in_{k}"], at[f"ledger_mask_{k}"] = rn(Ba, 8, 520).half(), coin(Ba, 8).to(torch.uint8)
+            at[f"ledger_in_{k}"], at[f"ledger_mask_{k}"] = rn(Ba, 8, 520).astype(np.float16), coin(Ba, 8)
             at[f"ledger_flags_{k}"], at[f"desc_node_{k}"] = rn(Ba, 16), rn(Ba, 256)
-        at.update(goal=rn(Ba, 936), cands=rn(Ba, N, 936), cand_mask=coin(Ba, N, p=0.7).to(torch.uint8))
-        at.update(
-            R_root=torch.rand(Ba, device=device),
-            tau=torch.rand(Ba, device=device) * 600 + 10,
-            c=coin(Ba, p=0.95).float(),
-        )
-        at["outcome"] = torch.randint(0, 5, (Ba,), device=device)
+        at.update(goal=rn(Ba, 936), cands=rn(Ba, N, 936), cand_mask=coin(Ba, N, p=0.7).astype(np.uint8))
+        at.update(R_root=rng.random(Ba, dtype=np.float32), tau=rng.random(Ba, dtype=np.float32) * 600 + 10)
+        at.update(c=coin(Ba, p=0.95).astype(np.float32), outcome=ri(0, 5, Ba))
         at["outcome"][0] = 0
         return at
 
     def labeled():
         ls = lc["labeled_stream"]
         Bl, T, n_pairs = ls["B"], ls["pre_ticks"] + ls["clip_steps"], 6
-        n_valid = torch.full((Bl,), T, device=device)
+        n_valid = np.full(Bl, T)
         n_valid[::2] = ls["pre_ticks"] + 60
-        valid = (torch.arange(T, device=device)[None] < n_valid[:, None]).to(torch.uint8)
+        valid = (np.arange(T)[None] < n_valid[:, None]).astype(np.uint8)
         clips = dict(f=rn(Bl, T, 340) * valid[:, :, None], valid=valid, goal_inputs=rn(Bl, 936))
-        clips.update(
-            end_state=torch.randint(0, 4, (Bl,), device=device), end_w=torch.rand(Bl, device=device).round() / 2 + 0.5
-        )
-        clips.update(within=torch.randint(-1, 2, (Bl,), device=device), camera_only=coin(Bl, p=0.3).to(torch.uint8))
-        clips.update(
-            phi_target=torch.rand(Bl, T, device=device), bootstrap_mask=coin(Bl, T, p=0.7).to(torch.uint8) * valid
-        )
-        clips.update(
-            pair_idx=torch.randint(0, Bl, (n_pairs, 2), device=device),
-            preferred=torch.randint(0, 2, (n_pairs,), device=device),
-            pair_holdout=torch.rand(n_pairs, device=device) < 0.2,
-        )
+        clips.update(end_state=ri(0, 4, Bl), end_w=(np.round(rng.random(Bl)) / 2 + 0.5).astype(np.float32))
+        clips.update(within=ri(-1, 2, Bl), camera_only=coin(Bl, p=0.3).astype(np.uint8))
+        clips.update(phi_target=rng.random((Bl, T), dtype=np.float32), bootstrap_mask=coin(Bl, T, p=0.7) * valid)
+        clips.update(pair_idx=ri(0, Bl, n_pairs, 2), preferred=ri(0, 2, n_pairs), pair_holdout=coin(n_pairs, p=0.2))
         pairs = dict(f_before=rn(16, 8, 340), f_after=rn(16, 8, 340), goal_inputs=rn(16, 936))
-        pairs.update(
-            dt=torch.randint(20, 800, (16,), device=device).float(), answer=torch.randint(0, 3, (16,), device=device)
-        )
+        pairs.update(dt=ri(20, 800, 16).astype(np.float32), answer=ri(0, 3, 16))
         return clips, pairs
 
     return dict(labels=labels, hud=hud, skill=skill, attempts=attempts, labeled=labeled)
@@ -147,35 +133,27 @@ def main():
     print(f"replay: {len(replay)} random steps in {time.perf_counter() - t0:.1f} s")
     torch.manual_seed(0)
     student, assessor = Student(P, 15, 20, FACTORS, cfg["student"]).to(dev), Assessor().to(dev)
-    rungs = ((16, 64, True), (16, 48, True), (12, 48, True), (16, 64, False))
-    if len(sys.argv) > 2:
-        rungs = ((int(sys.argv[1]), int(sys.argv[2]), len(sys.argv) < 4),)
-    for B, T, skill in rungs:
-        cfg["learn"]["B"], cfg["learn"]["T"] = B, T
-        pv = providers(replay, cfg, P, dev, rng)
-        if not skill:
-            pv["skill"] = lambda: None
-        gc.collect()
-        torch.cuda.empty_cache()
+    B, T = (int(sys.argv[1]), int(sys.argv[2])) if len(sys.argv) > 2 else (16, 64)
+    starts = None if len(sys.argv) < 4 or sys.argv[3] == "all" else int(sys.argv[3])
+    cfg["learn"]["B"], cfg["learn"]["T"] = B, T
+    tag = f"rung B={B} T={T}+1 burnin={cfg['learn']['burnin']} open_starts={starts or 'all'}"
+    tr = Trainer(student, assessor, replay, cfg, dev, providers(replay, cfg, P, rng))
+    tr.open_starts = starts
+    try:
+        for _ in range(3):
+            tr.update()
+        torch.cuda.synchronize()
         torch.cuda.reset_peak_memory_stats()
-        tag = f"rung B={B} T={T}+1 burnin={cfg['learn']['burnin']} skill_stream={skill}"
-        print(f"{tag}: {torch.cuda.memory_allocated() / 1e9:.1f} GB allocated before the rung")
-        tr = Trainer(student, assessor, replay, cfg, dev, pv)
-        try:
-            for _ in range(3):
-                tr.update()
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-            t0 = time.perf_counter()
-            for _ in range(30):
-                out = tr.update()
-            torch.cuda.synchronize()
-            rate = 30 / (time.perf_counter() - t0)
-            print(f"{tag}: {rate:.2f} updates/s, peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
-            print(" ".join(f"{k}={v:.3g}" for k, v in out.items()))
-        except torch.OutOfMemoryError:
-            print(f"{tag}: OOM, peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
-        del tr, pv
+        t0 = time.perf_counter()
+        for _ in range(30):
+            out = tr.update()
+        torch.cuda.synchronize()
+        rate = 30 / (time.perf_counter() - t0)
+        peak, res = torch.cuda.max_memory_allocated() / 1e9, torch.cuda.memory_reserved() / 1e9
+        print(f"{tag}: {rate:.2f} updates/s, peak {peak:.1f} GB allocated, {res:.1f} GB reserved")
+        print(" ".join(f"{k}={v:.3g}" for k, v in out.items()))
+    except torch.OutOfMemoryError:
+        print(f"{tag}: OOM, peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB allocated")
 
 
 if __name__ == "__main__":
