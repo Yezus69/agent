@@ -123,7 +123,7 @@ class Ring:
 
 
 class Staging:
-    def __init__(self, live, P):
+    def __init__(self, live, P, assessor=None):
         self.student = copy.deepcopy(live)
         self.flat = flatten_params(self.student)
         self.device = self.flat.device
@@ -133,7 +133,9 @@ class Staging:
         self.gen = torch.Generator(self.device)
         self.gen.manual_seed(0)
         self.graph, self.out = capture(self.student, self.x, self.state, self.gen)
-        self.host = torch.empty(self.flat.numel(), dtype=torch.int16).pin_memory()
+        self.aflat = None if assessor is None else flatten_params(copy.deepcopy(assessor))
+        n = self.flat.numel() + (0 if self.aflat is None else self.aflat.numel())
+        self.host = torch.empty(n, dtype=torch.int16).pin_memory()
         self.version, self.sidecar, self.n = 0, {}, 0
 
     def poll(self, d):
@@ -147,14 +149,17 @@ class Staging:
                 n = f.readinto(self.host.numpy())
         except (OSError, ValueError):
             return False
-        if n != self.host.numel() * 2:
-            raise RuntimeError(f"blob.bin holds {n} bytes, the live model needs {self.host.numel() * 2}")
+        ns = self.flat.numel()
+        if n not in (ns * 2, self.host.numel() * 2):
+            raise RuntimeError(f"blob.bin holds {n} bytes, the live model needs {ns * 2} or {self.host.numel() * 2}")
         src = self.host.view(torch.bfloat16)
+        parts = [(self.flat, src[:ns])] + ([(self.aflat, src[ns:])] if n > ns * 2 else [])
         with torch.cuda.stream(self.stream):
-            for a in range(0, src.numel(), CHUNK):
-                self.flat[a : a + CHUNK].copy_(src[a : a + CHUNK], non_blocking=True)
-                self.stream.synchronize()
-                time.sleep(0.002)
+            for dst, s in parts:
+                for a in range(0, s.numel(), CHUNK):
+                    dst[a : a + CHUNK].copy_(s[a : a + CHUNK], non_blocking=True)
+                    self.stream.synchronize()
+                    time.sleep(0.002)
         self.version = v
         return True
 
@@ -178,10 +183,12 @@ class Staging:
         self.catch_up(snap)
         return self.state
 
-    def swap(self, live_flat, live_state, live_gen):
+    def swap(self, live_flat, live_state, live_gen, live_aflat=None):
         t0 = time.perf_counter()
         torch.cuda.default_stream(self.device).wait_stream(self.stream)
         live_flat.copy_(self.flat)
+        if live_aflat is not None:
+            live_aflat.copy_(self.aflat)
         for dst, src in zip(state_tensors(live_state), state_tensors(self.state), strict=True):
             dst.copy_(src)
         live_gen.set_state(self.gen.get_state())

@@ -1,15 +1,19 @@
+import json
 import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from couch.adapter.sm64 import SPEC
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
-from couch.learn.rewards import labels
+from couch.learn.rewards import attempt_batch, hud_batch, labels
 from couch.learn.trainer import Trainer
-from couch.memory.replay import Replay
+from couch.memory.ledger import Ledger
+from couch.memory.replay import Replay, Table
+from couch.memory.topomap import Snapshot
 from couch.runtime.publish import write_blob
 from couch.student.model import Student
 
@@ -34,21 +38,62 @@ def run(trainer, publish_dir, first_update_s=180, rate_caps=(1, 3), publish_ever
     return n
 
 
-def snapshots(path):
-    from couch.memory.topomap import Snapshot
-
-    snap = [None, 0]
+def poll(path, load):
+    cur = [None, 0]
 
     def latest():
         try:
             m = path.stat().st_mtime_ns
         except OSError:
             return None
-        if m != snap[1]:
-            snap[:] = Snapshot.load(path), m
-        return snap[0]
+        if m != cur[1]:
+            cur[:] = load(path), m
+        return cur[0]
 
     return latest
+
+
+def tables(root):
+    open_ = {}
+
+    def rows(name):
+        if name not in open_:
+            if not (root / f"{name}.bin").exists():
+                return None
+            open_[name] = Table.open(root, name, "r")
+        return open_[name].rows
+
+    return rows
+
+
+def providers(rd, cfg, replay, rng):
+    hz, lc = cfg["runtime"]["tick_hz"], cfg["learn"]
+    snap = poll(rd / "map" / "snapshot.npz", Snapshot.load)
+    schema = poll(rd / "hud_schema.json", lambda p: json.loads(p.read_text()))
+    rows = tables(rd / "replay")
+
+    def desc(i):
+        s = snap()
+        return s.desc(i, 0).astype(np.float32) if s is not None and s.known(i) else None
+
+    ledger = Ledger(Table.open(rd / "replay", "ledger", "r"), hz, desc)
+
+    def lab(win, version, burnin=None):
+        ledger.sync()
+        return labels(win, snap(), cfg, burnin, ledger, replay.goals, rows("attempts"), rows("contracts"), version)
+
+    def hud():
+        e = (schema() or {}).get("elements", [])
+        n = len(replay)
+        return hud_batch(
+            rows("hud_crops"), rows("hud_labels"), e, lc["hud_stream"]["B"], rng, n, 60 * hz * lc["mixture_recent_min"]
+        )
+
+    def attempts():
+        ledger.sync()
+        return attempt_batch(rows("attempts"), replay, ledger, snap(), cfg, rng, len(replay))
+
+    return dict(labels=lab, hud=hud, attempts=attempts, skill=lambda: None, labeled=lambda: None)
 
 
 def main(run_dir):
@@ -64,10 +109,7 @@ def main(run_dir):
     w, h = cfg["adapter"]["framebuffer"]
     R, C = h // 16, w // 16
     student, assessor = Student(R * C, R, C, SPEC.factors, cfg["student"]).to(dev), Assessor().to(dev)
-    snap = snapshots(rd / "map" / "snapshot.npz")
-    pv = dict(labels=lambda win, version, burnin=None: labels(win, snap(), cfg, burnin))
-    pv.update(hud=lambda: None, skill=lambda: None, attempts=lambda: None, labeled=lambda: None)
-    trainer = Trainer(student, assessor, replay, cfg, dev, pv)
+    trainer = Trainer(student, assessor, replay, cfg, dev, providers(rd, cfg, replay, np.random.default_rng(0)))
     caps = (lc["rate_cap_per_s"]["first10min"], lc["rate_cap_per_s"]["after"])
     run(trainer, rd / "pub", first_update_s=0, rate_caps=caps, publish_every_s=rc["publish"]["interval_s"], t0=t0)
 

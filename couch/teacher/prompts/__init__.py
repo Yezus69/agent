@@ -87,6 +87,11 @@ def hud_change(ctx):
     return [image_part(ctx["crop"], T["thumb"]), text(P["hud_change"].format(name=ctx["name"], type=ctx["type"]))]
 
 
+def hud_followup(ctx):
+    line = P["hud_followup"].format(name=ctx["name"], type=ctx["type"], box=list(ctx["box"]))
+    return labelled("current frame", [ctx["current"]], T["current"]) + [text(line)]
+
+
 def controls(ctx):
     ref = ctx.get("reference") or []
     parts = labelled("no input (reference)", ref, T["clip"]) if ref else []
@@ -114,6 +119,7 @@ BUILD = {
     "STRATEGY_ROOT": strategy_root,
     "HUD_SCHEMA": hud_schema,
     "HUD_CHANGE": hud_change,
+    "HUD_FOLLOWUP": hud_followup,
     "CONTROLS": controls,
     "POINT": point,
     "POINT_SOM": lambda ctx: point(ctx | {"som": True}),

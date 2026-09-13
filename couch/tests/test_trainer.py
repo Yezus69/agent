@@ -22,6 +22,7 @@ P, R, C = 12, 3, 4
 GROUPS = ["WM", "MEM", "PLAN", "ACTOR", "CRITIC", "SEM", "MGR", "ASSESSOR"]
 LABEL_KEYS = {
     "completion": "[B,T+1] u8/bool",
+    "completion_paid": "[B,T+1] u8/bool completion with paid == 1 (the +1)",
     "life_lost": "[B,T+1]",
     "reset": "[B,T+1]",
     "r_root": "[B,T+1] f32 root events at t",
@@ -155,9 +156,11 @@ def test_kvring_receives_gradient(trainer):
 
 def test_state_and_publish(trainer):
     blob, side = trainer.publish_blob()
-    ref = torch.cat([p.detach().reshape(-1) for p in trainer.student.parameters()]).to(torch.bfloat16)
-    assert blob.dtype == torch.bfloat16 and blob.device.type == "cpu" and torch.equal(blob, ref.cpu())
-    assert side["params"] == blob.numel()
+    st, asr = (torch.cat([p.detach().reshape(-1) for p in m.parameters()]) for m in (trainer.student, trainer.assessor))
+    assert blob.dtype == torch.bfloat16 and blob.device.type == "cpu"
+    assert torch.equal(blob, torch.cat([st, asr]).to(torch.bfloat16).cpu())
+    assert side["params"] == st.numel() and side["assessor_params"] == asr.numel()
+    assert side["params"] + side["assessor_params"] == blob.numel()
     assert set(side) >= {
         "tau_K",
         "kappa_validated",

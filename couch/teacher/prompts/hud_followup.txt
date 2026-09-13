@@ -1,0 +1,1 @@
+Read the value of the HUD element {name} (type {type}) inside the box {box} ([y1,x1,y2,x2] on the 0-1000 grid of this frame). Answer with the number shown exactly as displayed (a bar's filled fraction from 0 to 1), null if unreadable.

@@ -10,8 +10,9 @@ from torch import nn
 from couch.adapter.base import Ack, Frame
 from couch.adapter.sm64 import SPEC, frame_ns
 from couch.adapter.sm64_process import STRICT_EXE
+from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
-from couch.memory.replay import Replay
+from couch.memory.replay import LEDGER_KIND, Replay, Table
 from couch.perception.encoder import Encoder
 from couch.runtime import calib, learner
 from couch.runtime.actor import LAG, NEUTRAL, Actor
@@ -194,7 +195,8 @@ def check_replay(replay, n, fit=20):
     assert (np.diff(m["capture_ns"][:n]) == 100_000_000).all() and (m["pre_pca"][:n] == (t < fit)).all()
     assert replay.hz_valid[: (n - 1) // 16 + 1].all() and np.isfinite(replay.hz[: (n - 1) // 16 + 1]).all()
     assert np.isfinite(m["logits"][:n].astype(np.float32)).all() and (m["mu_logprob"][:n] <= 0).all()
-    assert (m["lag"][:n][t != fit] == 0).all() and (m["flags"][:n][t != fit + 1] == 0).all()
+    idle = (t != fit + 1) & (m["goal_instance_id"][:n] == 0)
+    assert (m["lag"][:n][t != fit] == 0).all() and (m["flags"][:n][idle] == 0).all()
     assert (m["node_id"][:n] >= 0).sum() == n - fit - 30 and (m["node_id"][:n][t < fit + 30] == -1).all()
     assert cv2.imdecode(np.frombuffer(replay.jpeg(n - 1), np.uint8), cv2.IMREAD_COLOR).shape == (240, 320, 3)
 
@@ -265,6 +267,112 @@ def test_actor_m1_fake(tmp_path, enc, cfg):
     assert (m["a_exposure"][90] == NEUTRAL).all() and (m["a_exposure"][91:130] == script[90:129]).all()
     assert (m["a"][90:130, 0] == 22).all() and (m["node_id"][90:130] >= 0).all() and len(actor.sidecars) == 1
     assert (m["a_exposure"][1:90] == script[:89]).all() and (np.diff(m["cmd_id"][:130]) == 1).all()
+
+
+def box_feat(F, box, R=R, C=C):
+    ry, rx = (np.arange(R) + 0.5) * 1000 / R, (np.arange(C) + 0.5) * 1000 / C
+    inside = ((ry >= box[0]) & (ry < box[2]))[:, None] & ((rx >= box[1]) & (rx < box[3]))[None]
+    return np.asarray(F, np.float32)[inside.ravel()].mean(0)
+
+
+@cuda
+def test_actor_live_fake(tmp_path, enc, cfg):
+    torch.cuda.set_device(enc.device)
+    rng = np.random.default_rng(4)
+    replay = Replay(tmp_path / "replay", P, 15, 67, 400)
+    script = np.tile(NEUTRAL, (55, 1))
+    script[:, 0] = rng.integers(0, 25, 55)
+    student = build(0, enc.device)
+    actor = Actor(
+        cfg, FakeAdapter(rng), enc, student, replay, enc.device, tmp_path, "student", None, script, Assessor(), True
+    )
+    stars, lives = [58, 748, 133, 893], [68, 118, 133, 178]
+    els = [
+        dict(name="stars", box_2d=stars, type="counter", polarity="+", progress=True, lives=False, value=0),
+        dict(name="lives", box_2d=lives, type="counter", polarity="+", progress=False, lives=True, value=4),
+    ]
+    (tmp_path / "hud_schema.json").write_text(
+        json.dumps(dict(t=0, elements=els, root_elems=["stars"], root_slots=[0], root_verify_text=None))
+    )
+    (tmp_path / "controls.json").write_text(json.dumps(dict(confirm="A", pause="START", camera=[], controls=[])))
+    hl = Table.open(tmp_path / "replay", "hud_labels", "w")
+    hl.append(
+        t=10,
+        vals=np.array([0, 4] + [0] * 6, np.float32),
+        mask=np.array([1, 1] + [0] * 6, np.uint8),
+        hud_changed=0,
+        query_t=12,
+    )
+    actor.run(60, pace=False)
+    m = replay.m
+    assert actor.elements[0]["name"] == "stars" and actor.confirm == 1 and (m["hud_mask"][30:60, :2] == 1).all()
+    assert m["hud_feat"][59].astype(np.float32).any() and m["hud_vals"][59, 1] == 4 and m["hud_val_mask"][59, 1] == 1
+    ct = Table.open(tmp_path / "replay", "contracts", "w")
+    boxes, feats, valid = np.full((6, 4), -1, np.int16), np.zeros((6, 128), np.float16), np.zeros(6, np.uint8)
+    boxes[0], feats[0], valid[0] = [300, 300, 700, 700], box_feat(m["F"][55], [300, 300, 700, 700]), 1
+    enc_in = np.zeros(936, np.float16)
+    enc_in[:256] = 1 / 16
+    ct.append(
+        proposal_id=0,
+        schema_id=1,
+        issued_t=58,
+        sent_frame_t=55,
+        tag_instance=0,
+        ttl_s=60,
+        source=0,
+        family=0,
+        type=2,
+        success=0,
+        elem=0,
+        elem_name=b"stars",
+        k=1,
+        node=-1,
+        target_node=-1,
+        hops_at_start=-1,
+        parent=-1,
+        pre_at_node=-1,
+        pre_elem=-1,
+        pre_min=0,
+        stale=0,
+        justification=b"",
+        text=b"collect a star",
+        evidence=b"star +1",
+        macro=json.dumps([dict(control="forward", value="hold", ms=500)]).encode(),
+        e_g=enc_in[:256].astype(np.float32),
+        encoder_inputs=enc_in,
+        boxes=boxes,
+        tgt_feats=feats,
+        tgt_valid=valid,
+    )
+    actor.run(20, pace=False)
+    g = actor.manager.active
+    assert g is not None and g.text == "collect a star" and g.instance_id == 1 and g.t_start == 60
+    at = Table.open(tmp_path / "replay", "attempts", "r").rows
+    assert len(at) == 1 and at["instance"][0] == 1 and at["proposal_id"][0] == 0 and at["outcome"][0] == -1
+    assert (m["goal_instance_id"][61:80] == 1).all() and (m["tgt_mask"][61:80, 0] == 1).all()
+    assert (m["flags"][61:80, 0:8].argmax(1) == 2).all() and np.isfinite(m["psi"][61:80]).all()
+    if g.macro_run:
+        assert (m["a"][61:66, 0] == 22).all() and (m["macro"][61:66] == 1).all() and not m["mu_logprob"][61:66].any()
+        assert (m["flags"][61:66, FLAG["macro"]] == 1).all() and not m["macro"][66:80].any()
+    else:
+        assert not m["macro"][61:80].any()
+    hl.append(
+        t=88,
+        vals=np.array([1, 4] + [0] * 6, np.float32),
+        mask=np.array([1, 1] + [0] * 6, np.uint8),
+        hud_changed=0,
+        query_t=89,
+    )
+    actor.run(30, pace=False)
+    actor.close()
+    led = Table.open(tmp_path / "replay", "ledger", "r").rows
+    comp = led[led["kind"] == LEDGER_KIND.index("completion")]
+    assert len(comp) == 1 and comp["instance"][0] == 1 and comp["t"][0] == 88 and comp["paid"][0] == 1
+    assert comp["confirmation"][0] == 0 and comp["elem_name"][0] == b"stars" and comp["k"][0] == 1
+    at = Table.open(tmp_path / "replay", "attempts", "r").rows
+    assert at["outcome"][0] == 0 and at["t_end"][0] == 88 and (m["goal_instance_id"][89:110] != 1).all()
+    assert json.loads((tmp_path / "actor_stats.json").read_text())["t"] >= 100
+    assert (m["ledger_flags"][91:110, 0] > 0).all() and (m["ledger_flags"][61:88, 0] == 0).all()
 
 
 @cuda

@@ -1,16 +1,85 @@
 import numpy as np
+import torch
+
+from couch.assessor.psi_kappa import f_inputs
+from couch.assessor.versions import phi_target
+from couch.student.model import PERCEPTION
+from couch.teacher.guards import FAMILY, OUTCOME, SOURCE
+
+PLACE, TEXT, TEACHER, RESET = (
+    FAMILY.index("place"),
+    FAMILY.index("text"),
+    SOURCE.index("teacher"),
+    OUTCOME.index("reset"),
+)
+INTENT_TICKS, GROUND_TICKS, HUD_RECENT_FRAC, R_ROOT_S = 30, 30, 0.6, 1800
 
 
-def labels(win, snap, cfg, burnin=None):
+def hits(t, ts):
+    u, c = np.unique(ts, return_counts=True)
+    i = np.minimum(np.searchsorted(u, t), max(len(u) - 1, 0))
+    return np.where(u[i] == t, c[i], 0) if len(u) else np.zeros(np.shape(t), np.int64)
+
+
+def grid(P, cfg):
+    w, h = cfg["adapter"]["framebuffer"]
+    R = int(round((P * h / w) ** 0.5))
+    return R, P // R
+
+
+def box_target(box, R, C):
+    y1, x1, y2, x2 = (int(v) for v in box)
+    ry, rx = (np.arange(R) + 0.5) * 1000 / R, (np.arange(C) + 0.5) * 1000 / C
+    return (((ry >= y1) & (ry < y2))[:, None] & ((rx >= x1) & (rx < x2))[None]).ravel().astype(np.float32)
+
+
+def patch_target(cx, cy, R, C):
+    r, c = int(np.clip(cy * R, 0, R - 1)), int(np.clip(cx * C, 0, C - 1))
+    m = np.zeros((R, C), np.float32)
+    m[max(0, r - 1) : r + 2, max(0, c - 1) : c + 2] = 1
+    return m.ravel()
+
+
+def since_entry(node):
+    i = np.arange(node.shape[-1])
+    chg = np.concatenate([np.ones((*node.shape[:-1], 1), bool), node[..., 1:] != node[..., :-1]], -1)
+    return i - np.maximum.accumulate(np.where(chg, i, 0), -1)
+
+
+def psi_windows(win, g, hops, burnin, version, sel):
+    B, W = win["t"].shape
+    node, new = win["node_id"], win["new_node"].astype(np.float32)
+    recent = np.stack([new[:, max(0, j - 9) : j + 1].max(1) for j in range(W)], 1)
+    f = f_inputs(
+        win["c"].astype(np.float32),
+        win["tgt_feat"][:, :, 0].astype(np.float32),
+        win["tfeats"][:, :, 0],
+        win["hud_vals"],
+        win["hud_val_mask"],
+        hops,
+        recent,
+        since_entry(node).astype(np.float32),
+    )
+    idx = np.clip(np.arange(W - burnin)[:, None] + burnin - 7 + np.arange(8), 0, None)
+    fw, gi = f[:, idx][sel], g["encoder_inputs"][sel].astype(np.float32)
+    dev, out = next(version.net.parameters()).device, []
+    for i in range(0, len(fw), 512):
+        x, y = torch.as_tensor(fw[i : i + 512]).to(dev), torch.as_tensor(gi[i : i + 512]).to(dev)
+        out.append(version.net.psi(x, y).float().cpu().numpy())
+    return np.concatenate(out) if out else np.zeros(0, np.float32)
+
+
+def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=None, contracts_rows=None, version=None):
     burnin = cfg["learn"]["burnin"] if burnin is None else burnin
-    B, n, P = win["F"].shape[0], win["F"].shape[1] - burnin, win["F"].shape[2]
+    hz, B, W, P = cfg["runtime"]["tick_hz"], *win["F"].shape[:3]
+    n = W - burnin
     ids, node, view = (win[k][:, burnin:] for k in ("planner_ids", "node_id", "view_idx"))
 
     def z(*s, d=np.float32):
         return np.zeros((B, n, *s), d)
 
     known = snap.known if snap else (lambda i: np.zeros(np.shape(i), bool))
-    lab = {k: z(d=np.uint8) for k in ("completion", "life_lost", "reset")}
+    lab = {k: z(d=np.uint8) for k in ("completion", "completion_paid", "life_lost", "reset")}
     lab.update(r_root=z(), phi=z(), mask=np.maximum(win["lag"], win["nocontrol"])[:, burnin:])
     lab["node_desc"] = snap.desc(ids, 0) if snap else z(32, 256, d=np.float16)
     lab["nmask"] = ((ids >= 0) & known(ids)).astype(np.uint8)
@@ -25,7 +94,160 @@ def labels(win, snap, cfg, burnin=None):
     lab.update(patch_target=z(P), visible=z(), ground_valid=z(d=bool), tnode_target=z(256), tnode_valid=z(d=bool))
     lab.update(e_g_next=z(256), intent_valid=z(d=bool), type=z(d=np.int64), succ=z(d=np.int64), elem=z(d=np.int64))
     lab.update(k=z(), k_valid=z(d=bool), contract_valid=z(d=bool))
+    if ledger is None and goals is None:
+        return lab
+    tt, inst = (win[k][:, burnin:].astype(np.int64) for k in ("t", "goal_instance_id"))
+    lab["ledger_flags"] = win["ledger_flags"][:, burnin:].astype(np.float32)
+    if ledger is not None:
+        comp = ledger.events("completion")
+        ct = np.array([(r["t"] << 32) + r["instance"] for r in comp], np.int64)
+        paid = np.array([r["paid"] for r in comp], bool)
+        key = (tt << 32) + inst
+        lab["completion"], lab["completion_paid"] = np.isin(key, ct), np.isin(key, ct[paid])
+        ll, now = ledger.events("life_lost"), max(tt.max(), max((r["t"] for r in ledger.rows), default=0))
+        mature = cfg["perception"]["life_lost"]["provisional_confirm_s"] * hz
+        lab["life_lost"] = np.isin(tt, [r["t"] for r in ll if not r["provisional"] or now - r["t"] >= mature])
+        lab["reset"] = np.isin(tt, [r["t"] for r in ledger.events("reset")])
+        lab["r_root"] = hits(tt, [r["t"] for r in ledger.events("root_event")]).astype(np.float32)
+        li, lm = ledger.tokens_batch(tt.ravel())
+        lab["ledger_in"], lab["ledger_mask"] = li.reshape(B, n, 8, 520), lm.reshape(B, n, 8)
+    if goals is None or snap is None:
+        return lab
+    g = goals[win["goal_instance_id"]]
+    valid = (g["valid"] > 0) & (win["goal_instance_id"] > 0)
+    tnode = np.where(valid & known(g["target_node"]), g["target_node"], -1)
+    hops = np.full((B, W), -1, np.int64)
+    dist = {int(i): snap.dist_to(int(i)) for i in np.unique(tnode[tnode >= 0])}
+    for i, d in dist.items():
+        m = (tnode == i) & known(win["node_id"])
+        hops[m] = d[win["node_id"][m]]
+    g, valid, tnode, hops = g[:, burnin:], valid[:, burnin:], tnode[:, burnin:], hops[:, burnin:]
+    is_place, is_text = valid & (g["family"] == PLACE), valid & (g["family"] == TEXT)
+    lab["goal_is_place"], lab["desc_goal"] = is_place, snap.desc(tnode, 0).astype(np.float32)
+    lab["tnode_target"], lab["tnode_valid"] = lab["desc_goal"], tnode >= 0
+    phi = np.where(is_place & (hops >= 0), np.exp(-hops / cfg["potential"]["hop_scale"]), 0.0)
+    for b in range(B):
+        seg, _ = segments(inst[b], *(lab[k][b] for k in ("completion", "life_lost", "reset")))
+        bad = np.unique(seg[is_place[b] & (hops[b] < 0)])
+        phi[b][np.isin(seg, bad)] = 0
+    tf, tracked = win["tfeats"][:, burnin:, 0], win["tgt_mask"][:, burnin:, 0].astype(np.float32)
+    pt = phi_target(tracked, tf[:, :, 0], tf[:, :, 1], tf[:, :, 2])
+    w = 1.0 if version is None else version.w
+    phi[is_text] = w * pt[is_text]
+    if w < 1.0 and is_text.any():
+        hops_full = np.full((B, W), -1, np.int64)
+        hops_full[:, burnin:] = hops
+        phi[is_text] += (1 - w) * psi_windows(win, g, hops_full, burnin, version, is_text)
+    lab["phi"] = phi.astype(np.float32)
+    lab["dijkstra_dist"] = np.where(hops >= 0, hops, 0).astype(np.float32)
+    for b, t in zip(*np.nonzero(is_place & (hops > 0)), strict=True):
+        d, s = dist[int(tnode[b, t])], int(node[b, t])
+        nxt = min(x for x in snap.fwd[s] if d[x] == d[s] - 1)
+        pos = np.flatnonzero(ids[b, t] == nxt)
+        if len(pos):
+            lab["dijkstra_next"][b, t], lab["plan_valid"][b, t] = pos[0], True
+    lo, hi = int(tt.min()), int(tt.max())
+    ar = attempts_rows[attempts_rows["source"] == TEACHER] if attempts_rows is not None else ()
+    if len(ar):
+        order = np.argsort(ar["instance"], kind="stable")
+        pos = order[np.minimum(np.searchsorted(ar["instance"][order], inst), len(ar) - 1)]
+        m = (ar["instance"][pos] == inst) & (inst > 0)
+        r = ar[pos[m]]
+        lab["type"][m], lab["succ"][m], lab["elem"][m] = r["type"], r["success"], np.where(r["elem"] < 0, 8, r["elem"])
+        lab["k"][m], lab["k_valid"][m], lab["contract_valid"][m] = r["k"], r["k"] > 0, True
+        for r in ar[(ar["t_start"] > lo) & (ar["t_start"] - INTENT_TICKS <= hi)]:
+            m = (tt >= r["t_start"] - INTENT_TICKS) & (tt < r["t_start"])
+            lab["e_g_next"][m], lab["intent_valid"][m] = r["e_g"], True
+    if contracts_rows is not None and len(contracts_rows):
+        R, C = grid(P, cfg)
+        cr = contracts_rows[(contracts_rows["tgt_valid"][:, 0] > 0) & (contracts_rows["sent_frame_t"] <= hi)]
+        for r in cr[cr["sent_frame_t"] + GROUND_TICKS >= lo]:
+            ts = int(r["sent_frame_t"])
+            box = box_target(r["boxes"][0], R, C)
+            if box.sum():
+                m = tt == ts
+                lab["patch_target"][m], lab["visible"][m], lab["ground_valid"][m] = box / box.sum(), 1, True
+            m = (tt > ts) & (tt <= ts + GROUND_TICKS) & (tracked > 0)
+            for b, t in zip(*np.nonzero(m), strict=True):
+                p = patch_target(tf[b, t, 0], tf[b, t, 1], R, C)
+                lab["patch_target"][b, t], lab["visible"][b, t] = p / p.sum(), 1 - tf[b, t, 3]
+                lab["ground_valid"][b, t] = True
     return lab
+
+
+def hud_batch(crops_rows, labels_rows, elements, B, rng, now, recent_ticks):
+    if crops_rows is None or labels_rows is None or not len(crops_rows) or not len(labels_rows):
+        return None
+    ts, ci = np.unique(crops_rows["t"], return_index=True)
+    V, M = np.zeros((len(ts), 8), np.float32), np.zeros((len(ts), 8), bool)
+    pos = np.searchsorted(ts, labels_rows["t"])
+    pos = np.minimum(pos, len(ts) - 1)
+    hit = ts[pos] == labels_rows["t"]
+    for s in range(8):
+        m = hit & (labels_rows["mask"][:, s] > 0)
+        p, v = pos[m][::-1], labels_rows["vals"][m, s][::-1]
+        u, first = np.unique(p, return_index=True)
+        V[u, s], M[u, s] = v[first], True
+    M &= crops_rows["mask"][ci] > 0
+    ok = np.flatnonzero(M.any(1))
+    if not len(ok):
+        return None
+    rec = ok[ts[ok] >= now - recent_ticks]
+    nr = int(round(B * HUD_RECENT_FRAC)) if len(rec) else 0
+    j = np.concatenate([rng.choice(rec, nr), rng.choice(ok, B - nr)])
+    bar = np.zeros(8, bool)
+    bar[: len(elements)] = [e.get("type") == "bar" for e in elements[:8]]
+    crops = crops_rows["crops"][ci[j]].transpose(0, 1, 4, 2, 3)
+    return dict(crops=np.ascontiguousarray(crops), vals=V[j], val_mask=M[j], is_bar=np.tile(bar, (B, 1)))
+
+
+def clean(replay, t_end, burnin):
+    return t_end >= burnin - 1 and t_end < len(replay) and not replay.m["pre_pca"][t_end - burnin + 1 : t_end + 1].any()
+
+
+def window(replay, t_end, burnin):
+    idx = np.arange(t_end - burnin + 1, t_end + 1)
+    d = {k: replay.m[k][idx] for k in PERCEPTION + ("a", "t")}
+    a = idx[0] // 16
+    d["hz0"] = replay.hz[a] * replay.hz_valid[a]
+    return d
+
+
+def attempt_batch(rows, replay, ledger, snap, cfg, rng, now):
+    if rows is None or snap is None or not len(rows):
+        return None
+    lc, hz, burnin = cfg["learn"]["attempt_batch"], cfg["runtime"]["tick_hz"], cfg["learn"]["burnin"]
+    by_inst = {int(r["instance"]): i for i, r in enumerate(rows)}
+    succ = np.array([by_inst.get(int(s), -1) for s in rows["successor"]])
+    ok = np.flatnonzero((rows["t_end"] >= 0) & (succ >= 0) & (rows["t_end"][np.maximum(succ, 0)] >= 0))
+    ok = np.array(
+        [i for i in ok if all(clean(replay, int(rows[k][i]), burnin) for k in ("t_start", "t_end"))], np.int64
+    )
+    if not len(ok):
+        return None
+    B = lc["B"]
+    rec = ok[rows["t_end"][ok] >= now - 3600 * hz]
+    nr = int(round(B * lc["recent_frac"])) if len(rec) else 0
+    j = np.concatenate([rng.choice(rec, nr), rng.choice(ok, B - nr)])
+    r, s = rows[j], rows[succ[j]]
+    ws = [window(replay, int(t), burnin) for t in r["t_start"]]
+    we = [window(replay, int(t), burnin) for t in r["t_end"]]
+    at = dict(
+        start={k: np.stack([w[k] for w in ws]) for k in ws[0]}, end={k: np.stack([w[k] for w in we]) for k in we[0]}
+    )
+    for k, t in (("start", r["t_start"]), ("end", r["t_end"])):
+        at[f"ledger_in_{k}"], at[f"ledger_mask_{k}"] = ledger.tokens_batch(t)
+        at[f"ledger_flags_{k}"] = r[f"ledger_flags_{k}"]
+        at[f"desc_node_{k}"] = snap.desc(r[f"node_{k}"], 0).astype(np.float32)
+    keep = np.isclose(s["cands"].astype(np.float32), r["encoder_inputs"].astype(np.float32)[:, None]).all(-1)
+    at.update(goal=r["encoder_inputs"], cands=s["cands"], cand_mask=(s["cand_mask"] > 0) & ~keep)
+    rt = np.array([e["t"] for e in ledger.events("root_event")], np.int64)
+    dt = (rt[None] - r["t_start"][:, None]) / (hz * R_ROOT_S)
+    inside = (rt[None] >= r["t_start"][:, None]) & (rt[None] <= r["t_end"][:, None])
+    at["R_root"] = (np.exp(-dt) * inside).sum(1).astype(np.float32)
+    at["tau"] = ((r["t_end"] - r["t_start"]) / hz).astype(np.float32)
+    at.update(c=(r["outcome"] != RESET).astype(np.float32), outcome=r["outcome"].astype(np.int64))
+    return at
 
 
 def segments(instance_id, completion, life_lost, reset):

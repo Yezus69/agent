@@ -8,15 +8,16 @@ import numpy as np
 
 from couch.adapter.base import STICK
 from couch.configs import load
-from couch.memory.replay import TABLES, Replay, Table
+from couch.memory.replay import LIVE_REASON, REQUEST_KIND, TABLES, Replay, Table
 from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import Snapshot
 from couch.perception import hud
 from couch.runtime import probe
+from couch.runtime.publish import replace
 from couch.teacher import guards, prompts
 from couch.teacher.admission import Admission
 from couch.teacher.client import som_box
-from couch.teacher.guards import OUTCOME, SUCCESS, TYPE
+from couch.teacher.guards import OUTCOME, SOURCE, SUCCESS, TYPE
 from couch.teacher.schema import enum_schema
 
 PATCH, CONTROLS_CHUNK = 16, 1
@@ -29,11 +30,34 @@ WITHIN = {"closer": 1, "same": 0, "farther": -1}
 DAMAGE = {"none": 0, "damage": 1, "death": 2}
 ANSWER = {"no": 0, "yes": 1, "unknown": 2}
 PREFERRED = {"A": 0, "B": 1, "equal": 2}
-VERIFY_IDX = SUCCESS.index("teacher_verify")
+VERIFY_IDX, TEACHER = SUCCESS.index("teacher_verify"), SOURCE.index("teacher")
+TEACHER_TABLES = ("contracts", "verify_labels", "hud_labels", "hud_crops", "clip_labels", "pair_labels")
+REASON_LINE = {
+    "boot": "the run has just started; propose the first goal",
+    "stuck": "the policy is stuck: no new place and no progress for 90 s",
+    "timeout": "the previous goal '{text}' timed out (attempt {n} of {max})",
+    "life_lost": "a life was lost during '{text}'",
+    "nocontrol": "the agent has had no control for over 3 s (a menu or a cutscene)",
+    "psi_cross": "progress on '{text}' looks high (Psi crossed 0.8)",
+    "target_lost": "the tracked target of '{text}' was lost",
+    "proposal": "the manager requests a proposal",
+    "precondition": "a precondition of '{text}' failed; propose a goal that establishes it or a different goal",
+}
+SHELVED_LINE = "; that schema is now shelved: the next goal must be a different schema"
 
 
 def jpeg_bytes(rgb):
     return cv2.imencode(".jpg", np.ascontiguousarray(rgb[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 85])[1].tobytes()
+
+
+def write_json(path, obj):
+    tmp = Path(path).with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, default=float))
+    replace(tmp, path)
+
+
+def args_of(r):
+    return (r["elem_name"].decode() or None, int(r["k"]) or None, int(r["node"]) if r["node"] >= 0 else None)
 
 
 def coherence(F, box, R, C):
@@ -55,6 +79,7 @@ class Source:
         self.run_dir, self.hz, self.playback, self.clock = Path(run_dir), hz, playback, clock
         self.replay = Replay.open(self.run_dir / "replay", "r")
         self.t0, self.snap, self.snap_mtime, self.R, self.C = clock(), None, None, None, None
+        self.tables, self.led, self.request_cursor = {}, None, 0
 
     def start(self):
         self.t0 = self.clock()
@@ -83,6 +108,43 @@ class Source:
 
     def node(self, i):
         return int(self.replay.m["node_id"][i])
+
+    def rows(self, name):
+        if name not in self.tables:
+            if not (self.run_dir / "replay" / f"{name}.bin").exists():
+                return np.zeros(0, np.dtype(TABLES[name]))
+            self.tables[name] = Table.open(self.run_dir / "replay", name, "r")
+        return self.tables[name].rows
+
+    def ledger(self):
+        if self.led is None and (self.run_dir / "replay" / "ledger.bin").exists():
+            from couch.memory.ledger import Ledger
+
+            self.led = Ledger(Table.open(self.run_dir / "replay", "ledger", "r"), self.hz)
+        if self.led is not None:
+            self.led.sync()
+        return self.led
+
+    def stats(self):
+        try:
+            return json.loads((self.run_dir / "actor_stats.json").read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def active(self, t):
+        a = self.rows("attempts")
+        ok = np.flatnonzero((a["t_end"] == -1) & (a["t_start"] <= t))
+        return None if not len(ok) else a[ok[-1]]
+
+    def instance_at(self, t):
+        a = self.rows("attempts")
+        ok = np.flatnonzero((a["t_start"] <= t) & ((t <= a["t_end"]) | (a["t_end"] == -1)))
+        return 0 if not len(ok) else int(a["instance"][ok[-1]])
+
+    def requests(self):
+        r = self.rows("requests")
+        new, self.request_cursor = r[self.request_cursor :], len(r)
+        return new
 
     def snapshot(self):
         p = self.run_dir / "map" / "snapshot.npz"
@@ -139,7 +201,7 @@ class Narrative:
         return s
 
     def save(self, path):
-        Path(path).write_text(json.dumps(self.d))
+        write_json(path, self.d)
 
     def load(self, path):
         self.d.update(json.loads(Path(path).read_text()))
@@ -153,7 +215,7 @@ class TeacherLoop:
         self.source, self.client, self.embed, self.admission, self.sleep = source, client, embedder, admission, sleep
         self.brief, self.spec, self.run_dir = brief, action_spec, Path(run_dir)
         self.retro_pairs = list(retro_pairs or [])
-        self.tables = {k: Table.open(self.run_dir / "replay", k, "w") for k in TABLES}
+        self.tables = {k: Table.open(self.run_dir / "replay", k, "w") for k in TEACHER_TABLES}
         self.narrative, self.schemas = Narrative(), SchemaTable(cfg["schemas"])
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
         self.elements, self.boxes, self.hud_t, self.hud_last, self.labelled = [], [], -1, {}, set()
@@ -161,15 +223,14 @@ class TeacherLoop:
         self.hud_schema_t, self.hud_push_t = None, None
         self.root = {"elems": [], "slots": [], "verify_text": None, "done": False}
         self.controls, self.controls_done, self.restart = None, 0, []
-        self.active, self.active_row, self.issued_t, self.sent_t = None, -1, 0, 0
-        self.attempts, self.shelved, self.ended, self.done = {}, {}, {}, []
-        self.instance, self.epoch, self.prev_e_g, self.agree, self.verdicts = 0, 0, None, [], []
+        self.proposals, self.shelved = {}, {}
+        self.prev_e_g, self.agree, self.verdicts = None, [], []
         self.mode, self.points = "box", []
         self.log = open(self.run_dir / "teacher.log", "w")
-        self.counts, self.n = {}, dict(committed=0, stale=0, rejected=0, requeried=0, root_increments=0)
+        self.counts, self.n = {}, dict(proposed=0, stale=0, rejected=0, requeried=0, root_increments=0)
         self.queued, self.pending, self.followups, self.in_flight, self.preempted = set(), [], [], None, False
         self.lock = threading.Lock()
-        self.booted, self.map_t, self.last_event, self.stuck_t = set(), -1, -1, -1
+        self.booted = set()
         self.rng = np.random.default_rng(0)
         pp = self.tc["pointing_probe"]
         self.point_ts, self.point_k = (np.linspace(*POINT_SPAN_S, pp["frames"]) * self.hz).round().astype(int), 0
@@ -208,21 +269,22 @@ class TeacherLoop:
                     self.client.abort()
         return ok
 
-    def next_instance(self):
-        self.instance += 1
-        return self.instance
-
-    def pair(self, c):
-        return (c.schema_id, c.args)
-
     def slot(self, name):
         return next((i for i, e in enumerate(self.elements) if e["name"] == name), -1)
 
-    def contract_at(self, t):
-        r = self.tables["contracts"].rows
-        end = np.where(r["outcome"] < 0, self.source.t, r["t_end"])
-        ok = np.flatnonzero((r["stale"] == 0) & (r["issued_t"] <= t) & (t <= end))
-        return None if not len(ok) else r[ok[-1]]
+    def request(self, r):
+        kind, text = REQUEST_KIND[r["kind"]], r["text"].decode(errors="replace")
+        if kind == "LIVE":
+            reason = LIVE_REASON[r["reason"]]
+            line = REASON_LINE[reason].format(text=text, n=int(r["n_attempts"]), max=self.tc["guards"]["max_attempts"])
+            line += SHELVED_LINE if r["shelved"] else ""
+            self.push(dict(kind="LIVE", forced=True, payload=dict(reason=line, stuck=reason == "stuck")))
+        elif kind == "VERIFY":
+            ev = r["evidence"].decode(errors="replace") or text
+            pl = dict(instance=int(r["instance"]), before_t=int(r["before_t"]), after_t=int(r["after_t"]))
+            self.push(dict(kind="VERIFY", payload=dict(pl, goal=text, evidence=ev)))
+        else:
+            self.push(dict(kind="STRATEGY", forced=True, payload=dict(stuck=True)))
 
     def triggers(self):
         t = self.source.t
@@ -233,9 +295,11 @@ class TeacherLoop:
         held, self.pending = self.pending, []
         for j in held:
             self.push(j)
+        for r in self.source.requests():
+            self.request(r)
         if "LIVE" not in self.booted and s >= LIVE0_S:
             self.booted.add("LIVE")
-            self.push(dict(kind="LIVE", forced=True))
+            self.push(dict(kind="LIVE", forced=True, payload=dict(reason=REASON_LINE["boot"])))
         if "HUD_SCHEMA" not in self.queued and s >= HUD0_S:
             if self.hud_push_t is None or t - self.hud_push_t >= HUD_EVERY_S * hz:
                 self.hud_push_t = t
@@ -256,8 +320,6 @@ class TeacherLoop:
         for td, slot in due:
             self.push(dict(kind="HUD_FOLLOWUP", forced=True, payload=dict(t=td, slot=slot)))
         self.hud_check(t)
-        self.ttl_check(t)
-        self.stuck_check(t)
         if self.root["done"] and "LIVE" not in self.queued:
             self.push(dict(kind="LIVE"))
         if "STRATEGY" not in self.queued:
@@ -273,32 +335,6 @@ class TeacherLoop:
             self.push(dict(kind="HUD_CHANGE", payload=dict(t=t, slot=int(s))))
         self.hud_t = t
 
-    def ttl_check(self, t):
-        c, g = self.active, self.tc["guards"]
-        if c is None or t - self.issued_t < c.ttl_s * self.hz:
-            return
-        pair = self.pair(c)
-        n = self.attempts[pair] = self.attempts.get(pair, 0) + 1
-        self.close(OUTCOME.index("timeout"), t)
-        reason = f"the previous goal '{c.text}' timed out (attempt {n} of {g['max_attempts']})"
-        if n >= g["max_attempts"]:
-            self.shelved[pair] = t + g["shelve_min"] * 60 * self.hz
-            reason += "; that schema is now shelved: the next goal must be a different schema"
-        self.push(dict(kind="LIVE", forced=True, payload=dict(reason=reason)))
-
-    def stuck_check(self, t):
-        if self.map_t < 0:
-            if self.source.node(t) >= 0:
-                self.map_t = t
-            return
-        w = self.tc["guards"]["stuck_s"] * self.hz
-        if t - max(self.map_t, self.last_event, self.stuck_t) < w:
-            return
-        if np.asarray(self.source.replay.m["new_node"][t - w : t + 1]).any():
-            return
-        self.stuck_t = t
-        self.push(dict(kind="LIVE", forced=True, payload=dict(stuck=True, reason="the policy is stuck")))
-
     def retro_pair(self, t, take):
         L = self.tc["retro"]["clip_s"] * self.hz
         if self.retro_pairs:
@@ -308,19 +344,18 @@ class TeacherLoop:
             if take:
                 self.retro_pairs.pop(0)
             return a, b, goal, p
-        rows = self.tables["contracts"].rows
-        end = np.where(rows["outcome"] < 0, t, rows["t_end"])
-        ok = np.flatnonzero((rows["stale"] == 0) & (end - rows["issued_t"] >= 2 * L))
+        rows = self.source.rows("attempts")
+        ok = np.flatnonzero((rows["t_end"] >= 0) & (rows["t_end"] - rows["t_start"] >= 2 * L))
         if not len(ok):
             return None
-        recent = ok[rows["issued_t"][ok] >= t - RETRO_RECENT_S * self.hz]
+        recent = ok[rows["t_start"][ok] >= t - RETRO_RECENT_S * self.hz]
         pool = recent if len(recent) and self.rng.random() < self.tc["retro"]["recent_frac"] else ok
         i = int(self.rng.choice(pool))
-        a = int(self.rng.integers(rows["issued_t"][i], end[i] - 2 * L + 1))
-        b = int(self.rng.integers(a + L, end[i] - L + 1))
+        a = int(self.rng.integers(rows["t_start"][i], rows["t_end"][i] - 2 * L + 1))
+        b = int(self.rng.integers(a + L, rows["t_end"][i] - L + 1))
         spans = [(a, a + L), (b, b + L)]
         self.rng.shuffle(spans)
-        return spans[0], spans[1], rows["text"][i].decode(), None
+        return spans[0], spans[1], rows["text"][i].decode(errors="replace"), None
 
     def hud_str(self, t, values=True):
         if not self.elements:
@@ -334,11 +369,14 @@ class TeacherLoop:
             out.append(f"{e['name']} ({', '.join(tags)}){v if values else ''}")
         return "; ".join(out)
 
-    def done_str(self):
-        return [
-            f"{self.schemas.text[d['schema_id']]}: completed at t={d['t'] / self.hz:.0f} s, node {d['node']}"
-            for d in self.done
-        ]
+    def done_str(self, done):
+        out = []
+        for d in done:
+            text = d.get("text") or self.schemas.text.get(d["schema_id"], f"schema {d['schema_id']}")
+            text = text.decode(errors="replace") if isinstance(text, bytes) else text
+            line = f"{text}: completed at t={d['t'] / self.hz:.0f} s, node {d['node']}"
+            out.append(line + ("; undone" if d.get("undone") else ""))
+        return out
 
     def controls_str(self):
         names = [n for n, _ in self.control_frames]
@@ -349,38 +387,50 @@ class TeacherLoop:
         return f"{s}. confirm: {c['confirm']}; pause: {c['pause']}; camera: {', '.join(c['camera'])}"
 
     def active_str(self, t, p):
-        c = self.active
-        if c is None:
+        a = self.source.active(t)
+        if a is None:
             s = "none"
         else:
-            su = c.success
-            parts = [SUCCESS[su["type"]]] + [f"{k}={su[k]}" for k in ("elem", "k", "node") if su.get(k) is not None]
-            age, n = (t - self.issued_t) / self.hz, self.attempts.get(self.pair(c), 0)
-            s = f"goal #{c.instance_id}: '{c.text}' ({TYPE[c.type]}; success {' '.join(parts)}); "
-            s += f"age {age:.0f} s of {c.ttl_s:.0f} s; attempts {n}"
+            parts = [SUCCESS[a["success"]]]
+            parts += [f"elem={a['elem_name'].decode()}"] if a["elem_name"] else []
+            parts += [f"k={a['k']}"] if a["k"] > 0 else []
+            parts += [f"node={a['node']}"] if a["node"] >= 0 else []
+            s = f"goal #{a['instance']}: '{a['text'].decode(errors='replace')}' ({TYPE[a['type']]}; "
+            s += f"success {' '.join(parts)}; source {SOURCE[a['source']]}); "
+            s += f"age {(t - a['t_start']) / self.hz:.0f} s of {a['ttl_s']:.0f} s; attempts {a['n_attempts']}"
         return s + (f"\n{p['reason']}" if p.get("reason") else "")
 
     def stats_str(self, t):
-        snap, cur = self.source.snapshot(), self.source.node(t)
+        snap, cur, st = self.source.snapshot(), self.source.node(t), self.source.stats()
         nodes = 0 if snap is None else int(((snap.merged_into == -1) & (snap.created_t <= t)).sum())
         a = "n/a" if not self.agree else f"{float(np.mean(self.agree[-10:])):.2f}"
-        macro = bool(self.active is not None and self.active.macro)
-        q, n, to = self.counts.get("LIVE", {}).get("attempted", 0), self.n["committed"], sum(self.attempts.values())
-        return (
-            f"t={t / self.hz:.0f} s; map nodes {nodes}, current node {cur}; LIVE queries {q}; agreement {a}; "
-            f"contracts committed {n}, timeouts {to}; macro in active goal: {macro}"
-        )
+        q = self.counts.get("LIVE", {}).get("attempted", 0)
+        parts = [
+            f"t={t / self.hz:.0f} s",
+            f"map nodes {st.get('nodes', nodes)}, current node {cur}, births/min {st.get('births_per_min', 0.0):.1f}",
+            f"LIVE queries {q}",
+            f"agreement {a}",
+            self.ledger_str(),
+        ]
+        for k, name in (("ctrl", "ctrl"), ("psi", "Psi"), ("v_disagree", "critic disagreement"), ("p_succ", "P_succ")):
+            parts += [f"{name} {st[k]:.2f}"] if k in st else []
+        parts += [f"macro executed: {bool(st['macro_active'])}"] if "macro_active" in st else []
+        parts += ["no control"] if st.get("nocontrol") else []
+        return "; ".join(parts)
 
     def ledger_str(self):
-        o = self.tables["contracts"].rows["outcome"]
-        by = ", ".join(f"{k} {int((o == i).sum())}" for i, k in enumerate(OUTCOME))
-        return (
-            f"contracts issued {len(o)}: {by}, open {int((o < 0).sum())}; root increments {self.n['root_increments']}"
-        )
+        a = self.source.rows("attempts")
+        by = ", ".join(f"{k} {int((a['outcome'] == i).sum())}" for i, k in enumerate(OUTCOME))
+        s = f"contracts committed {len(a)}: {by}, open {int((a['outcome'] < 0).sum())}"
+        led = self.source.ledger()
+        if led is not None:
+            kinds = ("completion", "crossing", "root_event", "life_lost")
+            s += "; ledger: " + ", ".join(f"{k} {len(led.events(k))}" for k in kinds)
+        return s + f"; root increments seen {self.n['root_increments']}"
 
     def failure_clips(self):
-        r, lv = self.tables["contracts"].rows, self.tc["live"]
-        ends = r["t_end"][r["outcome"] == OUTCOME.index("timeout")][-3:]
+        a, lv = self.source.rows("attempts"), self.tc["live"]
+        ends = a["t_end"][a["outcome"] == OUTCOME.index("timeout")][-3:]
         return [self.source.clip(int(e), lv["clip_frames"], lv["clip_span_s"]) for e in ends]
 
     def named(self):
@@ -388,8 +438,9 @@ class TeacherLoop:
 
     def ctx(self, job):
         k, p, t = job["kind"], job["payload"], self.source.t
-        job["tag"] = dict(instance=self.active.instance_id if self.active else 0, epoch=self.epoch, t=p.get("t", t))
-        job["t_query"] = t
+        a = self.source.active(t)
+        job["tag"] = dict(instance=0 if a is None else int(a["instance"]), epoch=len(self.source.rows("attempts")))
+        job["tag"]["t"], job["t_query"] = p.get("t", t), t
         if k == "LIVE":
             cur, lv, n = self.source.node(t), self.tc["live"], self.cfg["map"]["landmarks"]["live"]
             snap = self.source.snapshot()
@@ -400,7 +451,7 @@ class TeacherLoop:
                 brief=self.brief,
                 controls=self.controls_str(),
                 hud=self.hud_str(t),
-                done=self.done_str(),
+                done=self.done_str(self.done(cur)),
                 active=self.active_str(t, p),
                 stats=self.stats_str(t),
                 thumbs=self.source.thumbs(ids),
@@ -418,8 +469,7 @@ class TeacherLoop:
             clips = [self.source.clip(int(x[1]), rt["frames"], rt["clip_s"]) for x in (a, b)]
             return dict(goal=goal, A=clips[0], B=clips[1])
         if k == "VERIFY":
-            r = self.contract_at(p["after_t"])
-            p.setdefault("instance", 0 if r is None else int(r["instance_id"]))
+            p.setdefault("instance", self.source.instance_at(p["after_t"]))
             before, after = self.source.jpeg(p["before_t"]), self.source.jpeg(p["after_t"])
             return dict(goal=p["goal"], evidence=p["evidence"], before=before, after=after)
         if k == "STRATEGY":
@@ -438,8 +488,10 @@ class TeacherLoop:
         if k in ("HUD_CHANGE", "HUD_FOLLOWUP"):
             if p["slot"] >= len(self.elements):
                 return None
-            crops, _ = self.source.crops(p["t"], self.boxes)
             e = self.elements[p["slot"]]
+            if k == "HUD_FOLLOWUP":
+                return dict(current=self.source.jpeg(p["t"]), name=e["name"], type=e["type"], box=e["box_2d"])
+            crops, _ = self.source.crops(p["t"], self.boxes)
             return dict(crop=jpeg_bytes(crops[p["slot"]]), name=e["name"], type=e["type"])
         if k == "CONTROLS":
             if p.get("summary"):
@@ -454,8 +506,6 @@ class TeacherLoop:
         raise ValueError(k)
 
     def query_kind(self, kind):
-        if kind == "HUD_FOLLOWUP":
-            return "HUD_CHANGE"
         return "POINT_SOM" if kind == "POINT" and self.mode == "som" else kind
 
     def step(self):
@@ -555,26 +605,24 @@ class TeacherLoop:
                 clip_a=ids[0], clip_b=ids[1], preferred=PREFERRED[js["preferred"]], query_t=t
             )
         elif kind == "VERIFY":
-            ans = ANSWER[js["achieved"]]
             self.tables["verify_labels"].append(
-                instance=p["instance"], before_t=p["before_t"], after_t=p["after_t"], answer=ans, query_t=t
+                instance=p["instance"],
+                before_t=p["before_t"],
+                after_t=p["after_t"],
+                answer=ANSWER[js["achieved"]],
+                query_t=t,
             )
-            c = self.active
-            if ans == 1 and c is not None and c.instance_id == p["instance"]:
-                self.done.append(
-                    dict(schema_id=c.schema_id, args=c.args, t=t, node=self.source.node(t), soft=1, undone=0)
-                )
-                self.last_event = t
-                self.close(OUTCOME.index("success"), t)
         elif kind in ("HUD_CHANGE", "HUD_FOLLOWUP"):
             if js.get("value") is not None:
                 self.label(p["t"], p["slot"], float(js["value"]), t)
         elif kind == "HUD_SCHEMA":
             self.hud_schema(js, tag["t"], t)
+            self.write_hud_schema()
         elif kind == "STRATEGY_ROOT":
             self.root.update(elems=list(js.get("root_elems") or []), verify_text=js.get("root_verify_text"), done=True)
             self.root["slots"] = [i for i, e in enumerate(self.elements) if e["name"] in self.root["elems"]]
             self.narrative.d["root_schema"] = f"root elements: {self.root['elems']}; verify: {self.root['verify_text']}"
+            self.write_hud_schema()
         elif kind == "STRATEGY":
             until = t + self.tc["guards"]["shelve_min"] * 60 * self.hz
             self.narrative.replace(js, until)
@@ -583,6 +631,7 @@ class TeacherLoop:
                 if near and near[0][1] > self.cfg["schemas"]["merge_cos"]:
                     self.shelved[(near[0][0], self.schemas.row(near[0][0])["last_args"])] = until
             self.restart.append((t, bool(js.get("restart"))))
+            self.narrative.save(self.run_dir / "narrative.json")
         elif kind == "CONTROLS":
             c = self.controls or dict(controls=[], confirm=None, pause=None, camera=[])
             if p.get("summary"):
@@ -591,6 +640,8 @@ class TeacherLoop:
                 c["controls"] += js["controls"]
             self.controls = c
             self.narrative.d["controls"] = self.controls_str()
+            if p.get("summary"):
+                write_json(self.run_dir / "controls.json", c)
         elif kind == "POINT":
             box = js["box_2d"] if js.get("box_2d") else som_box(js["cell"])
             R, C = self.source.grid
@@ -599,15 +650,36 @@ class TeacherLoop:
             )
             self.point_mode()
 
+    def write_hud_schema(self):
+        d = dict(t=self.hud_schema_t, elements=self.elements, root_elems=self.root["elems"])
+        d.update(root_slots=self.root["slots"], root_verify_text=self.root["verify_text"])
+        write_json(self.run_dir / "hud_schema.json", d)
+
     def point_mode(self):
         pp = self.tc["pointing_probe"]
         if len(self.points) == pp["frames"]:
             self.mode = "box" if np.mean([x["passed"] for x in self.points]) >= pp["pass_rate"] else "som"
 
+    def done(self, cur):
+        led, snap = self.source.ledger(), self.source.snapshot()
+
+        def hops(a, b):
+            return -1 if snap is None or not (snap.known([a])[0] and snap.known([b])[0]) else snap.hops(a, b)
+
+        return [] if led is None else led.done_for_guards(cur, hops)
+
+    def shelved_now(self, t):
+        a = self.source.rows("attempts")
+        for r in a[a["shelved_until"] > t]:
+            self.shelved[(int(r["schema_id"]), args_of(r))] = int(r["shelved_until"])
+        return self.shelved
+
     def guard_ctx(self, job, t):
         snap, cur = self.source.snapshot(), self.source.node(job["tag"]["t"])
         R, C = self.source.grid
         vals, mask, _ = self.hud.current(t)
+        a = self.source.active(t)
+        active = self.proposals.get(int(a["proposal_id"])) if a is not None and a["source"] == TEACHER else None
 
         def known(node):
             return snap is not None and snap.known([node])[0] and snap.created_t[node] <= t
@@ -625,13 +697,13 @@ class TeacherLoop:
             schemas=self.schemas,
             hud=[e["name"] for e in self.elements],
             hud_vals={e["name"]: float(vals[i]) for i, e in enumerate(self.elements) if mask[i]},
-            done=self.done,
-            shelved=self.shelved,
-            active=self.active,
+            done=self.done(cur),
+            shelved=self.shelved_now(t),
+            active=active,
             hops=hops,
             desc=lambda node: np.asarray(snap.views[node, 0], np.float32) if known(node) else None,
             cur_node=cur,
-            next_instance_id=self.next_instance,
+            next_instance_id=lambda: len(self.tables["contracts"]),
             replay_F=lambda i: self.source.F(i) if 0 <= i <= self.source.t else None,
             R=R,
             C=C,
@@ -660,11 +732,12 @@ class TeacherLoop:
             self.hud_push_t = t
             self.push(dict(kind="HUD_SCHEMA", forced=True))
         self.narrative.patch(js.get("narrative_delta") or {})
-        c = self.active
-        if js["progress"] == "achieved" and c is not None and c.instance_id == tag["instance"]:
-            if c.success["type"] == VERIFY_IDX and t - self.sent_t >= self.tc["verify"]["min_gap_s"] * self.hz:
-                ev = c.success["evidence"] or c.text
-                pl = dict(instance=c.instance_id, before_t=self.sent_t, after_t=t, goal=c.text, evidence=ev)
+        a = self.source.active(t)
+        if js["progress"] == "achieved" and a is not None and a["instance"] == tag["instance"]:
+            if a["success"] == VERIFY_IDX and t - a["t_start"] >= self.tc["verify"]["min_gap_s"] * self.hz:
+                text = a["text"].decode(errors="replace")
+                ev = a["evidence"].decode(errors="replace") or text
+                pl = dict(instance=int(a["instance"]), before_t=int(a["t_start"]), after_t=t, goal=text, evidence=ev)
                 self.push(dict(kind="VERIFY", payload=pl))
         c, reason = guards.apply(js, self.guard_ctx(job, t))
         job["verdict"] = reason
@@ -682,52 +755,58 @@ class TeacherLoop:
                 }
                 c, reason = guards.apply({**js, "contract": soft}, self.guard_ctx(job, t))
         if c is not None:
-            self.commit(c, job, t)
+            self.propose(c, job, t)
 
-    def commit(self, c, job, t):
-        tag, w = job["tag"], self.tc["live"]["stale_commit_window_s"]
-        src = tag["instance"]
-        live = src == 0 or (self.active is not None and self.active.instance_id == src)
-        ended = None if live else self.ended.get(src, t)
-        stale = guards.stale(None if ended is None else ended / self.hz, t / self.hz, w)
-        tg = c.targets[0] if c.targets else None
-        row = dict(
-            instance_id=c.instance_id,
+    def propose(self, c, job, t):
+        tag, a = job["tag"], self.source.rows("attempts")
+        src = a[a["instance"] == tag["instance"]] if tag["instance"] > 0 else a[:0]
+        ended = int(src["t_end"][-1]) / self.hz if len(src) and src["t_end"][-1] >= 0 else None
+        stale = guards.stale(ended, t / self.hz, self.tc["live"]["stale_commit_window_s"])
+        boxes, feats, valid = np.full((6, 4), -1, np.int16), np.zeros((6, 128), np.float16), np.zeros(6, np.uint8)
+        for i, tg in list(enumerate(c.targets[:3])) + [(3 + j, h) for j, h in enumerate(c.hazards[:3])]:
+            boxes[i], feats[i], valid[i] = tg["box"], tg["tgt_feat"], tg["valid"]
+        pre = c.preconditions
+        at = next((int(q["at_node"]) for q in pre if q.get("at_node") is not None), -1)
+        ce = next((q["counter_elem"] for q in pre if self.slot(q.get("counter_elem")) >= 0), None)
+        cm = next((q.get("counter_min") or 0 for q in pre if q.get("counter_elem") == ce), 0) if ce else 0
+        macro = list(c.macro or [])
+        while len(mj := json.dumps(macro, separators=(",", ":")) if macro else "") > 320:
+            macro.pop()
+        pid = len(self.tables["contracts"])
+        self.tables["contracts"].append(
+            proposal_id=pid,
             schema_id=c.schema_id,
             issued_t=t,
             sent_frame_t=tag["t"],
+            tag_instance=tag["instance"],
             ttl_s=c.ttl_s,
             source=c.source,
             family=c.family,
             type=c.type,
             success=c.success["type"],
             elem=self.slot(c.success.get("elem")),
+            elem_name=(c.success.get("elem") or "").encode()[:40],
             k=c.success.get("k") or 0,
+            node=-1 if c.success.get("node") is None else int(c.success["node"]),
             target_node=c.target_node,
+            hops_at_start=c.hops_at_start,
+            parent=c.parent_instance_id,
+            pre_at_node=at,
+            pre_elem=self.slot(ce),
+            pre_min=cm,
             stale=int(stale),
-            outcome=OUTCOME.index("superseded") if stale else -1,
-            t_end=t if stale else -1,
-            attempts=self.attempts.get(self.pair(c), 0),
-            macro_ms=sum(m["ms"] for m in c.macro or []),
+            justification=c.justification.encode()[:80],
             text=c.text.encode()[:120],
             evidence=c.success["evidence"].encode()[:160],
+            macro=mj.encode(),
             e_g=c.e_g,
             encoder_inputs=c.encoder_inputs,
-            box=[-1] * 4 if tg is None else tg["box"],
-            tgt_feat=np.zeros(128, np.float16) if tg is None else tg["tgt_feat"],
-            cx=0.0 if tg is None else tg["cx"],
-            cy=0.0 if tg is None else tg["cy"],
-            area=0.0 if tg is None else tg["area"],
+            boxes=boxes,
+            tgt_feats=feats,
+            tgt_valid=valid,
         )
-        if stale:
-            self.tables["contracts"].append(**row)
-            self.n["stale"] += 1
-            return
-        if self.active is not None:
-            self.close(OUTCOME.index("superseded"), t)
-        self.active_row = self.tables["contracts"].append(**row)
-        self.active, self.issued_t, self.sent_t = c, t, tag["t"]
-        self.n["committed"], self.epoch = self.n["committed"] + 1, self.epoch + 1
+        self.proposals[pid] = c
+        self.n["proposed"], self.n["stale"] = self.n["proposed"] + 1, self.n["stale"] + int(stale)
         e = np.asarray(c.e_g, np.float32)
         if self.prev_e_g is not None:
             cos = float(self.prev_e_g @ e)
@@ -735,18 +814,11 @@ class TeacherLoop:
             self.admission.agreement(cos)
         self.prev_e_g = e
 
-    def close(self, outcome, t):
-        r = self.tables["contracts"].rows
-        r["outcome"][self.active_row], r["t_end"][self.active_row] = outcome, t
-        self.ended[self.active.instance_id] = t
-        self.active, self.active_row = None, -1
-
     def clip_row(self, c, span, t):
-        r = self.contract_at(span[1])
         return self.tables["clip_labels"].append(
             t_start=span[0],
             t_end=span[1],
-            instance=0 if r is None else int(r["instance_id"]),
+            instance=self.source.instance_at(span[1]),
             end_state=int(c["end_state"]),
             within=WITHIN[c["within"]],
             camera_only=int(bool(c["camera_only"])),
@@ -762,7 +834,7 @@ class TeacherLoop:
         prev, self.hud_last[slot] = self.hud_last.get(slot), v
         if prev is not None and v > prev and (slot in self.root["slots"] or self.elements[slot].get("lives")):
             if slot in self.root["slots"]:
-                self.last_event, self.n["root_increments"] = t, self.n["root_increments"] + 1
+                self.n["root_increments"] += 1
             if not any(s == slot for _, s in self.followups):
                 self.followups += [
                     (t + round(d * self.hz), slot) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
@@ -784,7 +856,7 @@ class TeacherLoop:
         els = list(js["elements"])[: self.cfg["perception"]["hud"]["max_elements"]]
         self.elements, self.boxes = els, [e["box_2d"] for e in els]
         self.hud.schema(els)
-        self.hud_change, self.hud_last, self.hud_schema_t = hud.Change(), {}, t
+        self.hud_change, self.hud_last, self.hud_schema_t = hud.Change(), {}, tq
         self.root["slots"] = [i for i, e in enumerate(els) if e["name"] in self.root["elems"]]
         vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
         for i, e in enumerate(els):
@@ -823,7 +895,6 @@ class TeacherLoop:
             admission_counts=st["counts"],
             contracts=self.n,
             verdicts=self.verdicts,
-            attempts=sum(self.attempts.values()),
             pointing=dict(
                 pass_rate=float(np.mean([x["passed"] for x in self.points])) if self.points else None,
                 mode=self.mode,

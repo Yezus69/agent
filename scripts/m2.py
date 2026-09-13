@@ -437,7 +437,7 @@ def score(run):
             rep["contracts"],
             rows=len(ct),
             first=[r["text"].decode(errors="replace") for r in ct[:3]],
-            with_macro=int((ct["macro_ms"] > 0).sum()) if len(ct) else 0,
+            with_macro=int((ct["macro"] != b"").sum()) if len(ct) else 0,
         ),
         agreement=rep["agreement"],
         restart=rep["restart"],

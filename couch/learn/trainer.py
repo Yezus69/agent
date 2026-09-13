@@ -13,7 +13,7 @@ from couch.learn import losses, rewards, vtrace
 from couch.student.heads import twohot_ce, twohot_decode
 from couch.student.model import PERCEPTION, flat, unflat
 
-REWARD_KEYS = ("completion", "life_lost", "reset", "r_root", "phi", "mask")
+REWARD_KEYS = ("completion", "completion_paid", "life_lost", "reset", "r_root", "phi", "mask")
 COLS = ("keep", "nxt", "r", "disc", "cont", "valid", "seg_end")
 WIN = PERCEPTION + ("a", "t", "flags", "ambiguous", "mu_logprob", "macro", "goal_instance_id")
 WM_LAB = ("ledger_in", "ledger_mask", "ledger_flags", "completion", "life_lost", "reset", "loc_target", "loc_valid")
@@ -208,7 +208,8 @@ class Trainer:
         for b in range(B):
             seg, kind = rewards.segments(inst[b], *(lab[k][b] for k in ("completion", "life_lost", "reset")))
             Fb = rewards.shaping(lab["phi"][b][: T + 1], g, kind[:T])
-            args = (lab["completion"][b][:T], Fb, lab["r_root"][b][:T], lab["life_lost"][b][:T])
+            paid = lab.get("completion_paid", lab["completion"])
+            args = (paid[b][:T], Fb, lab["r_root"][b][:T], lab["life_lost"][b][:T])
             r_l = rewards.compose(*args, 1.0, rw["root_in_local"], rw["death"])
             c["seg_id"][b], c["r_rl"][b] = seg, rewards.compose(*args, 0.0, rw["root_in_local"], rw["death"])
             rb, db, kb = rewards.carry_forward(r_l, lab["mask"][b][:T], seg[:T], g)
@@ -227,7 +228,7 @@ class Trainer:
         self.n_sampled += 1
         win = self.replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
         lab = pv["labels"](win, self.version)
-        b = dict(d=win, lab=lab, rows=self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS}))
+        b = dict(d=win, lab=lab, rows=self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS if k in lab}))
         b["g"] = self.replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
         at, cl, hb, kb = pv["attempts"](), pv["labeled"](), pv["hud"](), pv["skill"]()
         b.update(at=at, hb=hb, kb=kb and dict(d=kb[0], lab=kb[1]), cl=None)
@@ -557,8 +558,10 @@ class Trainer:
         self.pair_hits, self.pair_n = sd["pairs"]
 
     def publish_blob(self):
-        flat = torch.cat([p.detach().reshape(-1) for p in self.student.parameters()]).to(torch.bfloat16).cpu()
-        side = dict(tau_K=None, kappa_validated=False, S=self.S, S_H=self.S_H, w_v=self.version.w, params=flat.numel())
+        ps = [torch.cat([p.detach().reshape(-1) for p in m.parameters()]) for m in (self.student, self.assessor)]
+        flat = torch.cat(ps).to(torch.bfloat16).cpu()
+        side = dict(tau_K=None, kappa_validated=False, S=self.S, S_H=self.S_H, w_v=self.version.w, params=ps[0].numel())
+        side["assessor_params"] = ps[1].numel()
         side.update(lambda_prior=self.cfg["manager"]["lambda_prior"]["start"], w_im=0.0, H_eff=0, step=self.step)
         side["assessor_version"] = self.version_id
         rc, f = self.cfg["runtime"]["controllability"], self.f_star

@@ -1,0 +1,48 @@
+EXPIRE_S = 60
+
+
+class Root:
+    def __init__(self, cfg_root, hz, hud, ledger):
+        self.d1, self.d2 = (round(s * hz) for s in cfg_root["followup_reads_s"])
+        self.n_reads, self.expire, self.hud, self.ledger = cfg_root["persist_reads"], EXPIRE_S * hz, hud, ledger
+        self.pending, self.seen = [], set()
+
+    def register(self, t, slot, name, before, after, node):
+        key = (int(slot), float(after), int(self.hud.epoch[slot]))
+        if key in self.seen or any(p["key"] == key for p in self.pending):
+            return
+        self.pending.append(
+            dict(key=key, t=t, slot=int(slot), name=name, before=before, after=after, node=node, reads={})
+        )
+
+    def followups(self, rows, now, confirmation):
+        for r in rows:
+            t = int(r["t"])
+            for p in self.pending:
+                if r["mask"][p["slot"]] and t > p["t"]:
+                    p["reads"][t] = float(r["vals"][p["slot"]])
+        out, keep = [], []
+        for p in self.pending:
+            if any(v < p["after"] for v in p["reads"].values()) or now - p["t"] > self.expire:
+                continue
+            ok = sorted(t for t in p["reads"] if t >= p["t"] + self.d1)
+            if len(ok) < self.n_reads or ok[-1] < p["t"] + self.d2:
+                keep.append(p)
+                continue
+            self.seen.add(p["key"])
+            row = self.ledger.root_event(p["t"], p["slot"], p["name"], p["before"], p["after"], confirmation, p["node"])
+            out.append(
+                dict(
+                    kind="root_event",
+                    t=p["t"],
+                    elem=p["slot"],
+                    elem_name=p["name"],
+                    value_before=p["before"],
+                    value_after=p["after"],
+                    confirmation=confirmation,
+                    node=p["node"],
+                    row=row,
+                )
+            )
+        self.pending = keep
+        return out

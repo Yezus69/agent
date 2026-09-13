@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from couch.configs import load
-from couch.memory.replay import Replay
 from couch.teacher import prompts, schema
 from couch.teacher.client import WIDTH, Client, decode, encode, image_part, resize, som, som_box
 
@@ -19,7 +18,15 @@ cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="no cuda")
 
 @pytest.fixture(scope="module")
 def J():
-    return Replay.open("runs/m1_1/replay", "r").jpeg
+    root = "runs/m1_1/replay"
+    off = np.memmap(f"{root}/offsets.bin", "i8", "r")
+
+    def jpeg(i):
+        with open(f"{root}/jpeg.bin", "rb") as f:
+            f.seek(off[i])
+            return f.read(int(off[i + 1] - off[i]))
+
+    return jpeg
 
 
 @pytest.fixture(scope="module")
