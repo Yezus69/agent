@@ -191,7 +191,12 @@ gate bullets below.
   presses the control CONTROLS named as `pause` (masked at sampling, behaviour log-prob 0 on that factor): the neutral-biased init
   paused SM64 27% of the time and the teacher spent its LIVEs on the pause menu; the mask starts when `controls.json` arrives
   (~200 s). A teacher `keep` that carries a macro is written to a `macros` table and executed with probability eps_macro when it
-  names the active instance (B.3 rule 4: a nudge on a kept goal). The probe carries the adapter's
+  names the active instance (B.3 rule 4: a nudge on a kept goal). The HUD change detector counts changes only on pixels
+  that stayed near the reference for 300 ticks (the glyphs; the scene under the transparent HUD never does): the plain
+  stable-pixel rule fired 108-128 times per minute per element on the lawn and the crop reads plus their follow-ups took 62%
+  of the teacher's time, starving LIVE to one query per 27-73 s; the masked rule fires ~1/min and a synthetic digit change
+  fires 2 ticks after it. A follow-up that says "not changed" writes the pre-change value (the model read the lives digit when
+  asked for stars, and 4 >= 1 had confirmed a spurious star). The probe carries the adapter's
   `probe_fixup` (a confirm tap after each hold of a pausing control, `sm64.yaml`): game knowledge in the adapter layer, as M2's
   recording did. The embedder runs on CPU (fp32) to keep GPU0 memory for llama-server + actor; the actor empties the CUDA cache
   after the PCA fit. The tracker replays a template at most 100 ticks back (the F ring). Ledger tokens are events strictly before

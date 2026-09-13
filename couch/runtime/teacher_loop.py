@@ -317,8 +317,9 @@ class TeacherLoop:
             self.push(dict(kind="POINT", forced=True, payload=dict(t=int(self.point_ts[self.point_k]))))
             self.point_k += 1
         due, self.followups = [f for f in self.followups if f[0] <= t], [f for f in self.followups if f[0] > t]
-        for td, slot, t_inc, down in due:
-            self.push(dict(kind="HUD_FOLLOWUP", forced=True, payload=dict(t=td, slot=slot, t_inc=t_inc, down=down)))
+        for td, slot, t_inc, down, prev in due:
+            pl = dict(t=td, slot=slot, t_inc=t_inc, down=down, prev=prev)
+            self.push(dict(kind="HUD_FOLLOWUP", forced=True, payload=pl))
         self.hud_check(t)
         if self.root["done"] and "LIVE" not in self.queued:
             self.push(dict(kind="LIVE"))
@@ -331,7 +332,7 @@ class TeacherLoop:
         if not self.elements or t == self.hud_t:
             return
         cur, mask = self.source.crops(t, self.boxes)
-        for s in np.flatnonzero(self.hud_change(cur, mask)):
+        for s in np.flatnonzero(self.hud_change(cur, mask, t)):
             self.push(dict(kind="HUD_CHANGE", payload=dict(t=t, slot=int(s))))
         self.hud_t = t
 
@@ -623,9 +624,7 @@ class TeacherLoop:
             if js.get("value") is not None:
                 self.label(p["t"], p["slot"], float(js["value"]), t)
         elif kind == "HUD_FOLLOWUP":
-            b, a = js.get("before"), js.get("after")
-            seen = [x for x in (b, a) if x is not None]
-            v = a if js.get("changed") else (max if p["down"] else min)(seen) if seen else None
+            v = js.get("after") if js.get("changed") else p["prev"]
             if v is not None:
                 self.label(p["t"], p["slot"], float(v), t, True)
         elif kind == "HUD_SCHEMA":
@@ -854,7 +853,8 @@ class TeacherLoop:
                 self.n["root_increments"] += 1
             if not any(f[1] == slot for f in self.followups):
                 self.followups += [
-                    (t + round(d * self.hz), slot, t, v < prev) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
+                    (t + round(d * self.hz), slot, t, v < prev, prev)
+                    for d in self.cfg["ledger"]["root"]["followup_reads_s"]
                 ]
         vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
         vals[slot], mask[slot] = v, 1

@@ -1,7 +1,7 @@
 import numpy as np
 
 from couch.configs import load
-from couch.perception.hud import Change, HudSource, crops
+from couch.perception.hud import GLYPH_AGE, Change, HudSource, crops
 
 CFG = load()["perception"]["hud"]["source"]
 COLOR = (200, 90, 200)
@@ -32,8 +32,9 @@ def test_change_fires_on_stable_pixels_only():
     rng = np.random.default_rng(0)
     mask = np.array([1, 1, 0, 1, 1, 1, 1, 1], np.uint8)
     still = np.zeros((8, 64, 64, 3), np.uint8)
+    still[:, 10:50, 10:50] = 200
     ch = Change()
-    assert not ch(still, mask).any() and not ch(still, mask).any() and not ch(still, mask).any()
+    assert not any(ch(still, mask).any() for _ in range(GLYPH_AGE + 5))
     digit, transient = still.copy(), still.copy()
     digit[0, 20:40, 20:40] = 255
     digit[2, 20:40, 20:40] = 255
@@ -46,9 +47,13 @@ def test_change_fires_on_stable_pixels_only():
     ch2 = Change()
     assert not any(ch2(x, mask).any() for x in noise + [noise[0]])
     ch3 = Change()
-    for _ in range(3):
+    for _ in range(GLYPH_AGE + 5):
         ch3(still, mask)
-    assert not ch3(noise[0], mask).any() and not ch3(noise[1], mask).any()
+    assert not any(ch3(x, mask).any() for x in noise[:2] + noise[:2])
+    moving = still.copy()
+    for k in range(40):
+        moving[0, 55:64, 10:50] = (k * 37) % 256
+        assert not ch3(moving, mask).any()
     for _ in range(3):
         c = ch3(digit, mask)
     assert c.tolist() == [True] + [False] * 7
