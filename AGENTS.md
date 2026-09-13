@@ -7,29 +7,59 @@ The spec is `docs/COUCH_agent_architecture.md`. It is the only source of truth. 
 tests that must exist, Appendix D the gradient-ownership oracle. Build from it; do not reinterpret it. A
 deviation (a third GPU, 20 Hz, a different emulator) is reported as a deviation.
 
-## Tree (2026-09-12, after the pivot)
+## Tree (2026-09-12, M0 built)
 
 ```
-couch/adapter/base.py            section 3 types: ActionSpec, Frame, Ack, GameAdapter
-couch/adapter/sm64_process.py    the native SM64 game over a TCP bridge (Sm64Process), hash-checked against binaries/manifest.json
-couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller only, ~2500 frames
-couch/configs/default.yaml       Appendix A
-couch/configs/sm64.yaml          the SM64 brief (B.1) and adapter settings
-couch/tests/                     every test of 13.3 goes here
+couch/adapter/base.py            section 3 types; STICK (named grid cells), stick_dir
+couch/adapter/sm64.py            Sm64: the GameAdapter over Sm64Process (lockstep timestamps, acks, boot, reset)
+couch/adapter/sm64_process.py    the native SM64 game over a TCP bridge, hash-checked against binaries/manifest.json
+couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller only, 2352 frames
+couch/perception/encoder.py      DINOv3 (bf16, CUDA graph, 2.2 ms/frame), PCA fit/apply, desc
+couch/perception/exposure.py     causal exposure from acks (3)
+couch/student/blocks.py          the one attention / SwiGLU / RMSNorm implementation (bf16 streams)
+couch/student/{compressor,rssm,kvring,planner,goal_encoder,grounder,hudcnn,heads}.py   5.1-5.6; rssm.py holds the deferred-weight-grad scan
+couch/student/model.py           Student: groups(), step (actor, one CUDA graph), wm_forward, goal_path, plan, policy, sem_forward, mgr_forward
+couch/assessor/{psi_kappa,versions,thresholds}.py   8.1, 8.2, tau_K from FPR
+couch/learn/{losses,vtrace,rewards}.py   9.3, 9.4 real-data V-trace, 1.1/8.4 segments, shaping, carry-forward
+couch/learn/trainer.py           one update (10.2, C.3) minus HER/imagination/anchors/plasticity (M4); 8 AdamW groups; CUDA graphs
+couch/memory/replay.py           6.6 memmap store, hz every 16, jpeg, goals table, window sampler
+couch/runtime/{actor,publish,learner}.py   10.1 tick, 9.7 publish with state rebuild, 10.2 loop
+couch/configs/default.yaml       Appendix A (byte-identical); configs/__init__.py: load(game)
+couch/tests/                     79 tests; the 13.3 names that apply to M0 exist
+scripts/m0_actor.py              the actor gate: real game + student, 3000 paced ticks, one publish
+scripts/m0_learner.py            the learner gate: random replay, synthetic providers, `B T [starts|all]`
 scripts/build_sm64_port.ps1      rebuilds binaries/ (gitignored) from extern/sm64-port + the two live patches
 ```
 
-Nothing else of 13.1 exists. Everything before this commit (seven retired designs) is gone from the tree;
+Not built yet (13.1): perception/hud.py, tracker.py; memory/topomap.py, ledger.py, schemas.py, skills.py; verifier/; teacher/;
+manager/; learn/her.py, imagination.py, qh.py, plasticity.py, anchors.py; runtime/teacher_loop.py, probe.py, calib.py, checkpoint.py.
+The actor feeds zeros and masks for HUD, tracker, map, ledger and manager inputs (goal instance 0) until M1-M3 exist.
 `git log` before `9a1de86` is history, not reference.
+
+## M0 (13.2), measured 2026-09-12 on this box
+
+- p99 tick with the teacher's 12-image prefill on the same GPU and the learner ladder on the other: 28.0 ms (p50 9.7, max 34)
+  over 3000 paced ticks on the real game (`scripts/m0_actor.py`), 0 lag ticks, 80 LIVE-shaped requests of ~1485 prompt tokens
+  at 4-6 s each. Gate < 40 ms: met. Exposure exact on every tick.
+- Publish swap on the tick thread: 0.18-0.39 ms (bf16 live student, one flat buffer, raw copy_); rebuild of 128 ticks ~300 ms on
+  a side stream. Gate < 1 ms: met. `test_publish_state_rebuild` is bit-exact.
+- Learner on random replay, every stream: 3.16 updates/s at B=12, T=48+1, burn-in 64 (13.7 GB); the spec rung B=16, T=64+1 gives
+  2.32/s (17.6 GB, GEMM-bound: ~412 ms of SM work per update against 333 ms). The rung is the bottom of 9.1's own ladder.
+  Deviation to report: L_open rolls out from 4 starts per window (`Trainer.open_starts`; every start costs 2.31/s at B=12).
+- Decisions made at M0: SM64 declares `[("stick_l","grid",25), ("btn","tap_hold",14)]` (no stick_r/trig: the N64 has neither;
+  the C buttons are the camera), so S=15 sub-factors and 67 logits, not the default gamepad's 20/104. Lockstep time is game time:
+  `capture_ns = frame_id * 1e9/30`, one command id per set_pad, a tap is two ACTFRAMEs under one id. The teacher shares
+  torch cuda:0 = PCI index 1 (bus 0x42). Window starts are multiples of 16 so the stored (h,z) initialises the burn-in exactly.
+  A 10 Hz paced loop on an idle GPU downclocks it (tick 9 -> 40-50 ms); measure with the teacher running.
 
 ## Substrate (the SM64 game the adapter wraps)
 
 13.1 names `adapter/sm64_mupen.py`; this box has a patched sm64-port native build instead, which satisfies
-section 3 in lockstep exactly. Write `couch/adapter/sm64.py` over `Sm64Process`:
+section 3 in lockstep exactly. `couch/adapter/sm64.py` wraps `Sm64Process`; the bridge facts:
 
 - `Sm64Process(instance_dir, seed, executable=binaries/sm64.us.strict.exe, framebuffer=(320, 240), visible=False)`; `start()` verifies the exe's sha256 against `binaries/manifest.json`, launches it hidden, fast, strict-pixels, takes the single-process mutex and does the hello + SEED handshake. The client speaks only ACTFRAME and QUIT; the strict build refuses every state command at the wire anyway. No savestates inside the agent, by construction.
 - `send_act_frame(sx, sy, buttons, repeat=3)` then `recv_frame()` -> `(rgb uint8 [h,w,3], tick, action_seq)`; `act_frame` does both. One tick = one ACTFRAME with `repeat=3` at native 30 fps; `realtime=False`, exposure exact, `ambiguous` always 0. A tap (`tap_frames=2`) is two calls (2 frames pressed, 1 released). Pipeline the send before the student forward.
-- Buttons: A 0x8000, B 0x4000, Z 0x2000, START 0x1000, C-up 0x0008, C-down 0x0004, C-left 0x0002, C-right 0x0001. Also valid on the wire: D-pad 0x0800/0x0400/0x0200/0x0100, L 0x0020, R 0x0010. Stick axes are ints in [-127, 127], north = +y. The game applies an 8-unit deadzone, subtracts 6 and caps the magnitude at 64, so every raw magnitude >= ~70 is the same full run and ~40 is a walk: map grid cells to {-127, -40, 0, 40, 127} (diagonals ~28 and ~90 per axis), not to evenly spaced levels. The N64 has no right stick: `stick_r` drives the C buttons (the camera) or stays dead; decide at M1's CONTROLS query. Name every button slot: macros and CONTROLS address controls by name.
+- Buttons: A 0x8000, B 0x4000, Z 0x2000, START 0x1000, C-up 0x0008, C-down 0x0004, C-left 0x0002, C-right 0x0001. Also valid on the wire: D-pad 0x0800/0x0400/0x0200/0x0100, L 0x0020, R 0x0010. Stick axes are ints in [-127, 127], north = +y. The game applies an 8-unit deadzone, subtracts 6 and caps the magnitude at 64, so every raw magnitude >= ~70 is the same full run and ~40 is a walk: map grid cells to {-127, -40, 0, 40, 127} (diagonals ~28 and ~90 per axis), not to evenly spaced levels. The N64 has no right stick: SM64 declares no `stick_r` factor, the C buttons are the camera. Every button slot is named (`BUTTONS` in sm64.py): macros and CONTROLS address controls by name; stick directions by the `STICK` names in base.py.
 - Framebuffer 64x48..640x360; the hidden Windows surface may widen a narrow request (160x90 came back 232x90): read the reply's shape. 320x240 is 4:3, P=300 (4.1). `reset()` = QUIT, relaunch with a new seed, replay `sm64_boot.yaml` then A x3 frames + 30 idle, three times, plus 30 idle. Never branch on game state.
 - Measured 2026-09-12 through `couch/adapter/sm64_process.py`: start 1.2 s, the boot record 0.4 s (fast mode, no vsync), 1.1 ms per 3-frame tick, so the game costs ~1% of the 100 ms tick.
 - A bridge error is fatal for the run (never auto-restart; 10.4 restarts from checkpoint). One native process per box (`exclusive=True` takes a named mutex).
