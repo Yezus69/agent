@@ -170,8 +170,32 @@ resets so they stay on the lawn, then seeded wander with a 6 s forward run every
 ## M3 (13.2), measured 2026-09-13 on this box
 
 `PYTHONPATH=. python scripts/m3.py runs/m3 5` (llama-server up on PCI GPU 1; each start = `runtime.main`: game + actor + learner
-subprocess + teacher subprocess, 10 Hz paced; stop 15 min after the first verified `crossing` or at 30 min). Numbers: see the
-gate bullets below.
+subprocess + teacher subprocess, 10 Hz paced; stop 15 min after the first verified `crossing` or at 30 min). The gate was run
+three times while the live loop was being fixed from what each start showed; the last two starts on the final teacher code
+(`runs/m3_pre/start0c` with the old HUD trigger, `start1c` with the glyph-masked one) are the measurement. Starts 3-5 were not
+run: with two misses the 4/5 gate was already unreachable and each start costs 30-45 min of the box.
+
+- Castle entry: **not met, 0/2** (no telemetry entry either; level stayed 16). Per start (30 min): 33 instances (26/25 teacher,
+  2/6 self, 2 frontier, 3/0 recover), outcomes 6/1 success (5 menu_cleared + 1 node_reached / 1 node_reached), 3/5 timeout,
+  23/26 superseded (the teacher rephrases the goal: 8 schemas for 18 teacher instances at merge cos 0.9), macros run 6/4 plus
+  13/51 keep-nudges; VERIFY answered 0/8 times (every `place_transition` necessary condition that fired was refuted, correctly:
+  Mario was outside); no false root event; the re-proposal rule could not be exercised. Telemetry: start0c 2 deaths (both
+  registered by the lives follow-ups), 5802 ticks in the moat (32%), 390 paused; start1c 0 deaths, 0 water, 1333 paused (the
+  teacher's START-tap "clear the pause menu" macros, now masked). Mario's stick is forward-ish 33%/9% of policy ticks; he
+  never returns toward the bridge once off it (min distance to the start position per 3 min: 1.4-3.8k units).
+- Why: the teacher's macro is always "forward 2-3 s" whatever the doorway box's position (a steering hint in the prompt changes
+  nothing: cx 0.82 -> forward), so approach depends on the actor learning to centre the tracked box from `Phi_target` within
+  the cold start (~2100 updates); that is M4b's measurement, not M3's. Gemma also hallucinates "the pause menu is active" from
+  its own narrative beliefs for minutes after a real pause and "jumped into the door / achieved" while Mario drowned; the
+  verifier never confirmed any of it.
+- Teacher: JSON validity 1.0; LIVE p50 6.8-7.0 s (~3100 prompt tokens), RETRO 6-6.6 s, VERIFY 2.4 s, comparative follow-up
+  2.0 s; LIVE cadence p50 21.6 s / p90 59.5 s with the pixel-change HUD trigger (571 HUD_CHANGE + 296 follow-ups in 30 min)
+  and 14.5 / 21.1 s with the glyph-masked trigger (12 + 8); RETRO 28 -> 108.
+- Tick: p50 22 ms, p99 157-193 ms, lag 478-768 of 18000 (2.7-4.3%; the spec's p99 < 40 ms is not met in the full loop: the
+  eager HUDCNN/assessor/tracker ops and ~8 host syncs per tick queue behind llama-server prefill on the shared GPU; isolated
+  tick p50 20 / p99 33 ms). Swaps 0.2-0.6 ms, 265 publishes, learner at the 1/s then 3/s caps (2100 updates in 30 min).
+  nocontrol 3400/638 ticks once the IDM armed (ctrl fell to ~0.1 in the moat and in dialogs); the confirm reflex cleared the
+  respawn dialog every time.
 
 - Decisions at M3: the teacher proposes and labels only; the manager (actor process) owns instances, TTLs, attempts, shelving,
   stuck/psi/target-lost/nocontrol triggers and the ledger; IPC = the append-only tables in `run/replay/` plus
