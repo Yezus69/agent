@@ -31,7 +31,7 @@ DAMAGE = {"none": 0, "damage": 1, "death": 2}
 ANSWER = {"no": 0, "yes": 1, "unknown": 2}
 PREFERRED = {"A": 0, "B": 1, "equal": 2}
 VERIFY_IDX, TEACHER = SUCCESS.index("teacher_verify"), SOURCE.index("teacher")
-TEACHER_TABLES = ("contracts", "verify_labels", "hud_labels", "hud_crops", "clip_labels", "pair_labels")
+TEACHER_TABLES = ("contracts", "verify_labels", "hud_labels", "hud_crops", "clip_labels", "pair_labels", "macros")
 REASON_LINE = {
     "boot": "the run has just started; propose the first goal",
     "stuck": "the policy is stuck: no new place and no progress for 90 s",
@@ -741,6 +741,9 @@ class TeacherLoop:
                 pl = dict(instance=int(a["instance"]), before_t=int(a["t_start"]), after_t=t, goal=text, evidence=ev)
                 self.push(dict(kind="VERIFY", payload=pl))
         c, reason = guards.apply(js, self.guard_ctx(job, t))
+        if reason == "keep" and js.get("macro") and tag["instance"] > 0:
+            macro = json.dumps(js["macro"], separators=(",", ":")).encode()[:320]
+            self.tables["macros"].append(t=t, instance=tag["instance"], macro=macro)
         job["verdict"] = reason
         self.verdicts.append((t, reason))
         if c is None and reason != "keep":

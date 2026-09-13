@@ -261,6 +261,7 @@ TABLES = {
         ("e_g", "f4", (256,)),
         ("pre_region", "i4", (32,)),
     ],
+    "macros": [("t", "i8"), ("instance", "i4"), ("macro", "S320")],
     "requests": [
         ("t", "i8"),
         ("kind", "u1"),

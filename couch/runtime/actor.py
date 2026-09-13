@@ -107,12 +107,12 @@ class Actor:
         self.births0, self.n_moving, self.minutes, self.snaps, self.sidecar = 0, 0, [], 0, {}
         (self.run_dir / "map").mkdir(parents=True, exist_ok=True)
         self.tab = {k: Table.open(self.run_dir / "replay", k, "w") for k in ("ledger", "attempts", "requests")}
-        self.rd = {k: Rows(self.run_dir / "replay", k) for k in ("hud_labels", "contracts", "verify_labels")}
+        self.rd = {k: Rows(self.run_dir / "replay", k) for k in ("hud_labels", "contracts", "verify_labels", "macros")}
         self.ledger = Ledger(self.tab["ledger"], hz, self.node_desc)
         self.tracker = Tracker(cfg["perception"]["tracker"], encoder.R, encoder.C)
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], hz)
         self.elements, self.boxes, self.root_slots, self.lives_slot, self.bars = [], [], [], -1, []
-        self.mtimes, self.confirm, self.label_last, self.bar0_t = {}, None, {}, -(10**9)
+        self.mtimes, self.confirm, self.pause, self.label_last, self.bar0_t = {}, None, None, {}, -(10**9)
         self.buttons = button_slots(adapter.action_spec)
         self.verifier = Verifier(
             cfg,
@@ -213,8 +213,15 @@ class Actor:
             self.lives_slot = next((i for i, e in enumerate(self.elements) if e.get("lives")), -1)
             self.bars = [i for i, e in enumerate(self.elements) if e["type"] == "bar"]
         js = self.json_file("controls.json")
-        if js is not None and js.get("confirm") in self.buttons:
-            self.confirm = self.buttons[js["confirm"]]
+        if js is not None:
+            self.confirm = self.buttons.get(js.get("confirm"), self.confirm)
+            self.pause = self.buttons.get(js.get("pause"), self.pause)
+        g = self.manager.active
+        for r in self.rd["macros"].new():
+            if g is not None and int(r["instance"]) == g.instance_id and self.macro_i >= len(self.macro):
+                if not g.stale and self.rng.random() < self.eps_macro(t):
+                    macro = json.loads(r["macro"].decode(errors="replace"))
+                    self.macro_i, self.macro = 0, decode_macro(macro, self.adapter.action_spec, self.hz)
         rows = self.rd["hud_labels"].new()
         if len(rows):
             for r in rows:
@@ -614,6 +621,9 @@ class Actor:
             a, mu = (self.rng.random(15) * self.sizes).astype(np.int16), self.uniform_lp
         else:
             a, mu = self.out["a"][0].to(torch.int16).cpu().numpy(), self.out["mu_logprob"][0].cpu().numpy()
+            if self.pause is not None and a[self.pause]:
+                a, mu = a.copy(), mu.copy()
+                a[self.pause], mu[self.pause] = 0, 0.0
         if nc and self.confirm is not None and t - self.tap_t >= self.ctl["confirm_tap_period_s"] * self.hz:
             a, mu, self.tap_t = a.copy(), mu.copy(), t
             a[self.confirm], mu[self.confirm] = 1, 0.0
