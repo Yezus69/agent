@@ -1,0 +1,1 @@
+Rewrite the narrative (<= 600 tokens) keeping every named place, merging duplicates, dropping stale beliefs. Then: the next 3 goals in order (with success types); goals to shelve with reasons; whether the agent has made no real progress for 30+ minutes and a different approach; whether a full restart is warranted (only if hopelessly stuck for an hour).

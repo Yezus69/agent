@@ -1,0 +1,1 @@
+From the brief and this frame's HUD elements, state the root schema: which HUD element(s), if any, increase exactly when the objective progresses (e.g. the star counter), and whether progress can instead only be seen as an event (describe the evidence text). Output `{"root_elems": [...], "root_verify_text": "..." | null}`.

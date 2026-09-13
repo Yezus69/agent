@@ -145,3 +145,95 @@ class Replay:
     def goal_row(self, instance_id):
         r = self.goals[instance_id]
         return {k: r[k].copy() for k in GOAL.names}
+
+
+TABLES = {
+    "clip_labels": [
+        ("t_start", "i8"),
+        ("t_end", "i8"),
+        ("instance", "i4"),
+        ("end_state", "i1"),
+        ("within", "i1"),
+        ("camera_only", "i1"),
+        ("damage", "i1"),
+        ("weight", "f4"),
+        ("kind", "u1"),
+        ("query_t", "i8"),
+        ("caption", "S160"),
+    ],
+    "pair_labels": [("clip_a", "i4"), ("clip_b", "i4"), ("preferred", "i1"), ("query_t", "i8")],
+    "verify_labels": [("instance", "i4"), ("before_t", "i8"), ("after_t", "i8"), ("answer", "i1"), ("query_t", "i8")],
+    "hud_labels": [("t", "i8"), ("vals", "f4", (8,)), ("mask", "u1", (8,)), ("hud_changed", "u1"), ("query_t", "i8")],
+    "hud_crops": [("t", "i8"), ("crops", "u1", (8, 64, 64, 3)), ("mask", "u1", (8,))],
+    "contracts": [
+        ("instance_id", "i4"),
+        ("schema_id", "i4"),
+        ("issued_t", "i8"),
+        ("sent_frame_t", "i8"),
+        ("ttl_s", "f4"),
+        ("source", "u1"),
+        ("family", "u1"),
+        ("type", "u1"),
+        ("success", "u1"),
+        ("elem", "i1"),
+        ("k", "i4"),
+        ("target_node", "i4"),
+        ("stale", "u1"),
+        ("outcome", "i1"),
+        ("t_end", "i8"),
+        ("attempts", "u1"),
+        ("macro_ms", "i4"),
+        ("text", "S120"),
+        ("evidence", "S160"),
+        ("e_g", "f4", (256,)),
+        ("encoder_inputs", "f2", (936,)),
+        ("box", "i2", (4,)),
+        ("tgt_feat", "f2", (128,)),
+        ("cx", "f4"),
+        ("cy", "f4"),
+        ("area", "f4"),
+    ],
+}
+CHUNK = 4096
+
+
+class Table:
+    def __init__(self, root, name, dtype, mode="r"):
+        self.root, self.name, self.dtype, self.mode = Path(root), name, np.dtype(dtype), mode
+        self.path, self.npath = self.root / f"{name}.bin", self.root / f"{name}_n.bin"
+        if mode == "w":
+            self.root.mkdir(parents=True, exist_ok=True)
+            self.npath.write_bytes(np.zeros(1, np.int64).tobytes())
+            self.nf = open(self.npath, "r+b")
+            self.n = 0
+            self.m = np.memmap(self.path, self.dtype, "w+", shape=(CHUNK,))
+        else:
+            self.m = np.memmap(self.path, self.dtype, "r", shape=(self.path.stat().st_size // self.dtype.itemsize,))
+
+    @classmethod
+    def open(cls, root, name, mode="r"):
+        return cls(root, name, TABLES[name], mode)
+
+    def __len__(self):
+        return self.n if self.mode == "w" else int(np.fromfile(self.npath, np.int64)[0])
+
+    def append(self, **row):
+        assert not row.keys() - set(self.dtype.names), row.keys() - set(self.dtype.names)
+        i = self.n
+        if i == len(self.m):
+            self.m = None
+            self.m = np.memmap(self.path, self.dtype, "r+", shape=(i + CHUNK,))
+        for k, v in row.items():
+            self.m[k][i] = v
+        self.n = i + 1
+        self.nf.seek(0)
+        self.nf.write(np.int64(self.n).tobytes())
+        self.nf.flush()
+        return i
+
+    @property
+    def rows(self):
+        n = len(self)
+        if n > len(self.m):
+            self.m = np.memmap(self.path, self.dtype, "r", shape=(self.path.stat().st_size // self.dtype.itemsize,))
+        return self.m[:n]

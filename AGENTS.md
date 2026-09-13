@@ -7,7 +7,7 @@ The spec is `docs/COUCH_agent_architecture.md`. It is the only source of truth. 
 tests that must exist, Appendix D the gradient-ownership oracle. Build from it; do not reinterpret it. A
 deviation (a third GPU, 20 Hz, a different emulator) is reported as a deviation.
 
-## Tree (2026-09-12, M1 built)
+## Tree (2026-09-13, M2 built)
 
 ```
 couch/adapter/base.py            section 3 types; STICK (named grid cells), stick_dir
@@ -16,28 +16,38 @@ couch/adapter/sm64_process.py    the native SM64 game over a TCP bridge, hash-ch
 couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller only, 2352 frames
 couch/perception/encoder.py      DINOv3 (bf16, CUDA graph, 2.2 ms/frame), PCA fit/apply, desc
 couch/perception/exposure.py     causal exposure from acks (3)
+couch/perception/hud.py          4.3 crops (letterboxed 64x64), Change (a change of the crop's temporally stable pixels), HudSource (labels/head, debounce, epochs, deltas)
 couch/student/blocks.py          the one attention / SwiGLU / RMSNorm implementation (bf16 streams)
 couch/student/{compressor,rssm,kvring,planner,goal_encoder,grounder,hudcnn,heads}.py   5.1-5.6; rssm.py holds the deferred-weight-grad scan
 couch/student/model.py           Student: groups(), step (actor, one CUDA graph), wm_forward, goal_path, plan, policy, sem_forward, mgr_forward
 couch/assessor/{psi_kappa,versions,thresholds}.py   8.1, 8.2, tau_K from FPR
 couch/learn/{losses,vtrace,rewards}.py   9.3, 9.4 real-data V-trace, 1.1/8.4 segments, shaping, carry-forward; rewards.labels = sample-time labels from replay + map snapshot
 couch/learn/trainer.py           one update (10.2, C.3) minus HER/imagination/anchors/plasticity (M4); 8 AdamW groups; CUDA graphs; holdout_eval (IDM acc per sub-factor, loc cos, f*, arming)
-couch/memory/replay.py           6.6 memmap store, hz every 16, jpeg, goals table, window sampler (+ holdout windows), Replay.open
+couch/memory/replay.py           6.6 memmap store, hz every 16, jpeg, goals table, window sampler (+ holdout windows), Replay.open; Table/TABLES: the label tables (clip_labels, pair_labels, verify_labels, hud_labels, hud_crops, contracts)
 couch/memory/topomap.py          6.1 directed map: localize, births, teleport verdicts, BFS, 5.5 neighbourhood, frontier/return, cap, Snapshot
+couch/memory/schemas.py          6.3 schema table: e_g centroids merged at cos > 0.9, stats, LRU
 couch/runtime/{actor,publish,learner}.py   10.1 tick (cold-start PCA at 60 s, map calibration at 150 s, localisation, 4.5 ctrl/nocontrol), 9.7 publish with state rebuild (chunked H2D), 10.2 loop + main on a run dir
 couch/runtime/probe.py           11.3 probe schedule (30 SM64 controls x 8/4 ticks + 25 random pairs = 660 ticks) and coldstart (0 s and 75 s)
+couch/runtime/teacher_loop.py    the teacher process (2.1, C.4): Source (a replay dir, live or playback), Narrative (6.4), TeacherLoop (bootstrap, triggers, admission, prompts, guards, the label writer into the tables, pointing probe/SoM, JSONL log), main
 couch/runtime/calib.py           4.2 PCA fit from 1800 native frames; 6.1 cos(desc_t, desc_{t-10}) samples over 60-150 s
+couch/teacher/client.py          llama-server chat with the JSON-schema grammar, image parts by budget (resize widths 320/600/880/1280), SoM grid, abort by socket close
+couch/teacher/schema.py          the reply schemas per query kind (LIVE = B.2 verbatim), MAX_TOKENS, enum_schema (HUD names / control names), valid
+couch/teacher/prompts/           B.3-B.7 verbatim + live/controls/hud_schema/hud_change/point texts; __init__.messages(kind, ctx) builds the message list (narrative first)
+couch/teacher/embed.py           embeddinggemma-300m (unsloth mirror) -> mean pool -> 2 Dense -> L2 -> fixed orthogonal 768->256 -> L2 = e_g
+couch/teacher/admission.py       10.3 priority queue, Delta_live from agreement and p90, STRATEGY windows, HUD/VERIFY rate rules, utilization and the 25% raise
+couch/teacher/guards.py          7.4 Contract + enums, 7.5 guards (consistency, elem, dedup/undone, completion cap, shelving, TTL, macro), decode_macro, stale
 couch/configs/default.yaml       Appendix A (byte-identical); configs/__init__.py: load(game)
-couch/tests/                     97 tests; the 13.3 names that apply to M0 and M1 exist
+couch/tests/                     129 tests; the 13.3 names that apply to M0-M2 exist
 scripts/m0_actor.py              the actor gate: real game + student, 3000 paced ticks, one publish
 scripts/m0_learner.py            the learner gate: random replay, synthetic providers, `B T [starts|all]`
 scripts/m1.py                    the M1 gate: real game + learner subprocess, probe, scripted loop/drop/wander, owner-side telemetry scorer, tau sweep, film
+scripts/m2.py                    the M2 gate: record (30 min: probe, two castle entries, camera/walking clips, wander), teach (the teacher loop in playback on the real server), score
 scripts/build_sm64_port.ps1      rebuilds binaries/ (gitignored) from extern/sm64-port + the two live patches
 ```
 
-Not built yet (13.1): perception/hud.py, tracker.py; memory/ledger.py, schemas.py, skills.py; verifier/; teacher/;
-manager/; learn/her.py, imagination.py, qh.py, plasticity.py, anchors.py; runtime/teacher_loop.py, checkpoint.py.
-The actor feeds zeros and masks for HUD, tracker, ledger and manager inputs (goal instance 0) until M2-M3 exist; the map inputs are real.
+Not built yet (13.1): perception/tracker.py; memory/ledger.py, skills.py; verifier/; manager/; learn/her.py, imagination.py,
+qh.py, plasticity.py, anchors.py; runtime/checkpoint.py. The actor feeds zeros and masks for HUD, tracker, ledger and manager
+inputs (goal instance 0) until M3 wires the teacher process, the verifier and the manager into the live loop; the map inputs are real.
 `git log` before `9a1de86` is history, not reference.
 
 ## M0 (13.2), measured 2026-09-12 on this box
@@ -93,6 +103,64 @@ laps retrace within ~30 units), a fence jump into the moat, reset, 4 min of seed
   scripted ticks (probe, routes) are stored with `macro = 1` and behaviour log-prob 0; the loc target of an appended view is
   the appended view; `Snapshot.known` masks merged ids too (no effect before the 4096 cap); the learner's first update waits for
   the first 16-aligned pre_pca-free window (t = 193.7 s, not 180 s).
+
+## M2 (13.2), measured 2026-09-13 on this box
+
+`PYTHONPATH=. python scripts/m2.py record runs/m2_3 1` (30 min of the real game, unpaced lockstep, ~10 min wall), `teach`
+(the teacher process in playback at 1x wall time against llama-server on cuda:0), `score`. The recording: the cold-start probe
+with an A tap after every START/C_UP hold block (START pauses and the pause persists, C_UP freezes Mario until A; the runtime's
+4.5 confirm reflex is the live counterpart; this replaces M1's START zeroing), two open-loop castle entries (5 neutral ticks, 59
+stick cells to the terrace, 28 A taps through the Lakitu dialog, forward: level 16 -> 6 at ticks 1808 and 6237), 20 hand-made
+camera-only clips (stick centred, C_LEFT/C_RIGHT alternating or C_DOWN taps) interleaved with 20 walking clips, grouped behind
+resets so they stay on the lawn, then seeded wander with a 6 s forward run every 2 min. 18 map nodes at the spec's tau.
+
+- JSON validity: met. 1587/1587 valid over 1633 queries (46 aborted = in-flight RETRO/STRATEGY preempted by forced LIVEs, excluded
+  by definition): LIVE 109, HUD_CHANGE 1000, HUD_FOLLOWUP 357, RETRO 58, CONTROLS 31, POINT 20, HUD_SCHEMA 6, VERIFY 3, STRATEGY 2,
+  STRATEGY_ROOT 1.
+- CONTROLS: partly met. One query per control (4 frames spread over the hold and its release plus 4 no-input reference frames
+  from the gap between the probe passes, at 140 image tokens: at the spec's 70 the model saw no camera effect in any form, and a
+  15-control query at 70 answered "no effect" for every button), then a text-only summary that names confirm/pause/camera. Rubric
+  21/30; hand-judged: A jump, START pause, C_LEFT/C_RIGHT "turns" (the rotation), D_UP/D_DOWN/L no effect, 14/16 stick directions;
+  B (punch), Z (crouch), C_UP (look), C_DOWN (zoom), R (camera mode) not seen at 320 px; D_LEFT/D_RIGHT hallucinated as turns.
+  confirm = A and pause = START correct; the camera list named stick cells whose effect text mentioned the camera, not the C
+  buttons.
+- Pointing: 14/20 pass the coherence rule (>= 2 patches inside; mean cos(F_p, template) inside exceeds outside by >= 0.15; the
+  absolute floor was dropped because the castle and the ground sit at 0.35-0.65), so box mode stays. Not a real pass: 12 of the
+  20 boxes are the bottom-right Lakitu camera icon labelled "Goomba"/"small enemy" although the prompt excludes screen overlays;
+  the world objects boxed were the castle (2), the ground (2), a tree, a signpost (2).
+- RETRO self-agreement: not met. 19 pairs queried twice with A/B swapped and one fixed goal text: preferred consistent 5/19 =
+  0.26 (within 0.82, end_state 0.08); the model answered B in 50 of 58 pairs (A 5, equal 3): a position bias.
+- camera_only: not met. 0/20 on the zoom clips (the frames show the camera swinging around a standing Mario; the captions say
+  "stands ... facing the castle", within = same), 0/20 false positives on the walking clips.
+- Service p50/p90 (s): LIVE 4.95/5.34 (~2100 prompt tokens: 5 thumbs, 6 clip frames, current), RETRO 4.47/4.62, VERIFY 1.41/1.63,
+  HUD_CHANGE 0.49/0.69, HUD_SCHEMA 2.12/2.80, STRATEGY 8.85/9.92 (no thinking, see decisions), STRATEGY_ROOT 0.92, CONTROLS
+  2.44/2.56, POINT 1.00/1.17.
+- Admission: met. Utilization mean 0.755 (max 0.96, 35% of the 1 s samples above 0.8, 4 raise events: Delta_live 3 s -> 18.4 s
+  at the end; agreement EMA 0.61); the STRATEGY window opened twice, STRATEGY ran twice, 1 scheduled LIVE skipped; 7 STRATEGY
+  and 39 RETRO in-flight requests aborted by forced LIVEs and re-queued.
+- STRATEGY-ROOT: met. root_elems = ["stars"] from the HUD schema {lives [55,78,138,216], stars [61,748,138,886] progress} read at
+  1280 px.
+- Also measured: VERIFY on the two castle entries (before = lawn, after = interior) yes, yes; the lawn negative no. 17 contracts
+  committed, 33 rejected (requery 14: no text or argument; unreachable 5; dedup 5; consistency 5; elem 2; shelved 2), 23
+  re-queried; the first three: "Clear the pause menu", "Enter the castle", "Walk towards the castle entrance"; 0 macros. HUD: 1269
+  labels; the star counter crop (46x18 px, letterboxed to 64x64, sent at 70 tokens) reads 1 for the glyph "0" in 87% of 592 reads
+  (the full frame at 280 and the schema read at 560 read 0), which fired 89 spurious root increments and their follow-up reads:
+  the crop budget is the spec's, reported here; M3's root confirmation cannot rely on the crop path as it stands. HUD_CHANGE
+  triggers ~4/s (7247 pushed, 6244 dropped at the 1/s cap): the stable-pixel detector still trips on the HUD's transparent
+  background.
+- Decisions at M2: image-token budgets realised by resizing the stored 320x240 jpeg to widths 320/600/880/1280 (70/140/280/560;
+  measured 50/119/254/542 tokens); STRATEGY runs without thinking (llama-server b10194 has no per-request thinking budget and
+  Gemma 4 under the JSON grammar thinks for the whole max_tokens without answering); CONTROLS per control with a reference at 140
+  (above); the HUD-CHANGE trigger is a change of the crop's temporally stable pixels (2 ticks) rather than any pixel change; the
+  pointing rule is the margin form; a `target_node` on a non-place contract is a planner hint (kept when known, rejected with a
+  reason when the id is not a remembered place; `node_reached` goals need hops >= 2); preconditions are recorded and encoded
+  (desc of the at_node) and their sequencing is the manager's (M3): rejecting them re-queried 58 of 136 LIVEs in the previous
+  run; rejected proposals do not enter the schema table; VERIFY over 1 per 5 s is deferred, not dropped; a skipped LIVE stays
+  queued through the STRATEGY window; the completion cap (3/h, shelve 1 h) is a module constant; late-LIVE tagging is
+  `stale(tag_ended_t, now, 5 s)`; embeddinggemma-300m from the unsloth mirror (Google's repo is license-gated on this account)
+  with mean pooling, the two Dense layers, L2, a seed-0 orthogonal 768->256, L2; agreement uses cos(previous e_g, new e_g) until
+  intent_next exists (M4); stuck uses Psi := 0; the forced triggers that need the actor (life lost, nocontrol, Psi crossing,
+  target lost) are M3; the debounce removes a reverting blip retroactively; the CONTROLS frames come from the second probe pass.
 
 ## Substrate (the SM64 game the adapter wraps)
 

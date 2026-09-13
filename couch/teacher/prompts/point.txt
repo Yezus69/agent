@@ -1,0 +1,1 @@
+Pick one clearly visible object in the 3D game world of this frame that the character could walk to or interact with (a thing in the scene: not the character, not any icon, counter or overlay drawn on the screen). label: what it is, in a few words. box_2d: [y1,x1,y2,x2] on the 0-1000 grid, tight around the object.

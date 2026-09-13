@@ -1,0 +1,162 @@
+import numpy as np
+
+PRIORITY = [
+    "HUD_FOLLOWUP",
+    "LIVE_FORCED",
+    "HUD_SCHEMA",
+    "STRATEGY_ROOT",
+    "CONTROLS",
+    "POINT",
+    "HUD_CHANGE",
+    "VERIFY",
+    "STRATEGY",
+    "LIVE",
+    "RETRO",
+]
+HUD = ("HUD_CHANGE", "HUD_FOLLOWUP", "HUD_SCHEMA")
+
+
+def rank(job):
+    return PRIORITY.index("LIVE_FORCED" if job.get("forced", False) and job["kind"] == "LIVE" else job["kind"])
+
+
+class Admission:
+    def __init__(self, cfg_teacher, now):
+        c, a = cfg_teacher, cfg_teacher["admission"]
+        self.now = now
+        self.live_min, self.live_max = c["live"]["interval_min_s"], c["live"]["interval_max_s"]
+        self.factor, self.util_target, self.window = a["live_service_factor"], a["util_target"], a["util_window_s"]
+        self.raise_frac, self.drop_depth = a["raise_frac"], a["hud_queue_drop_depth"]
+        self.strategy_every, self.strategy_window = c["strategy"]["every_s"], c["strategy"]["window_s"]
+        self.hud_gap, self.verify_gap = 1 / c["hud_change_max_hz"], 1 / c["verify"]["max_per_s"]
+        self.ema = c["self_mode"]["agreement_ema"]
+        self.queue, self.samples, self.log, self.counts = [], {}, [], {}
+        self.delta_live, self.raised, self.agree = float(self.live_min), 0.0, 0.0
+        self.last_live = self.last_hud = self.last_verify = -np.inf
+        self.root_done, self.over_since, self.last_trace, self.strategy_win, self.skip_win = (
+            False,
+            None,
+            -np.inf,
+            -1,
+            -1,
+        )
+        self.events, self.util_trace, self.delta_trace, self.skipped, self.windows = [], [], [], 0, set()
+
+    def count(self, kind, what):
+        d = self.counts.setdefault(kind, {})
+        d[what] = d.get(what, 0) + 1
+
+    def in_window(self, now):
+        return now >= self.strategy_every and now % self.strategy_every < self.strategy_window
+
+    def push(self, job):
+        k, now = job["kind"], self.now()
+        self.count(k, "pushed")
+        if k == "HUD_CHANGE":
+            depth = sum(j["kind"] == "HUD_CHANGE" for j in self.queue)
+            if now - self.last_hud < self.hud_gap or depth > self.drop_depth:
+                self.count(k, "dropped")
+                return False
+            self.last_hud = now
+        self.queue.append(job)
+        return True
+
+    def pop(self):
+        now = self.now()
+        win = self.in_window(now)
+        if win:
+            self.windows.add(int(now // self.strategy_every))
+        for job in sorted(self.queue, key=rank):
+            k, forced = job["kind"], job.get("forced", False)
+            if k == "STRATEGY" and not forced:
+                if not win or (int(now // self.strategy_every) == self.strategy_win and not job.get("preempted")):
+                    continue
+                self.strategy_win = int(now // self.strategy_every)
+            if k == "LIVE" and not forced:
+                if not self.root_done or now < self.last_live + self.delta_live:
+                    continue
+                if win:
+                    w = int(now // self.strategy_every)
+                    if w != self.skip_win:
+                        self.skip_win, self.skipped = w, self.skipped + 1
+                        self.count(k, "skipped")
+                    self.last_live = now
+                    continue
+            if k == "VERIFY" and now < self.last_verify + self.verify_gap:
+                continue
+            self.queue.remove(job)
+            self.count(k, "popped")
+            if k == "LIVE":
+                self.last_live = now
+            if k == "VERIFY":
+                self.last_verify = now
+            if k == "STRATEGY_ROOT":
+                self.root_done = True
+            return job
+        return None
+
+    def preempts(self, new_job, in_flight):
+        if in_flight is None or in_flight["kind"] not in ("RETRO", "STRATEGY"):
+            return False
+        if rank(new_job) > PRIORITY.index("LIVE_FORCED"):
+            return False
+        if not any(j is in_flight for j in self.queue):
+            in_flight["preempted"] = True
+            self.queue.append(in_flight)
+        self.count(in_flight["kind"], "preempted")
+        return True
+
+    def record(self, kind, seconds):
+        now = self.now()
+        self.samples.setdefault(kind, []).append(float(seconds))
+        self.log = [x for x in self.log if now - x[0] < self.window] + [(now, kind, float(seconds))]
+        if kind == "LIVE":
+            self._delta()
+
+    def _p(self, kind, q):
+        return float(np.percentile(self.samples[kind], q)) if self.samples.get(kind) else 0.0
+
+    def _delta(self):
+        a = self.live_min + (self.live_max - self.live_min) * self.agree**2
+        self.delta_live = max(min(a, self.live_max), self.factor * self._p("LIVE", 90), self.raised)
+        self.delta_trace.append((self.now(), self.delta_live))
+
+    def agreement(self, cos):
+        self.agree = self.ema * self.agree + (1 - self.ema) * float(cos)
+        self._delta()
+
+    def utilization(self):
+        now = self.now()
+        w = [(k, s) for t, k, s in self.log if now - t < self.window]
+        hud = sum(s for k, s in w if k in HUD) / self.window
+        ver = sum(s for k, s in w if k == "VERIFY") / self.window
+        return self._p("LIVE", 50) / self.delta_live + hud + ver + self._p("STRATEGY", 50) / self.strategy_every
+
+    def tick(self):
+        now, u = self.now(), self.utilization()
+        if now - self.last_trace >= 1:
+            self.util_trace.append((now, u))
+            self.last_trace = now
+        if u <= self.util_target:
+            self.over_since = None
+            return
+        if self.over_since is None:
+            self.over_since = now
+        elif now - self.over_since >= self.window:
+            self.raised = self.delta_live * (1 + self.raise_frac)
+            self._delta()
+            self.events.append(("raise", now))
+            self.over_since = now
+
+    def stats(self):
+        return dict(
+            service={k: dict(n=len(v), p50=self._p(k, 50), p90=self._p(k, 90)) for k, v in self.samples.items()},
+            delta_live=self.delta_live,
+            delta_trace=list(self.delta_trace),
+            utilization=list(self.util_trace),
+            events=list(self.events),
+            counts={k: dict(v) for k, v in self.counts.items()},
+            skipped_live=self.skipped,
+            strategy_windows=sorted(self.windows),
+            agreement=self.agree,
+        )

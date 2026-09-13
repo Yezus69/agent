@@ -3,7 +3,7 @@ import time
 import numpy as np
 import pytest
 
-from couch.memory.replay import Replay, fields
+from couch.memory.replay import CHUNK, TABLES, Replay, Table, fields
 
 P, S, L = 30, 15, 67
 
@@ -126,3 +126,39 @@ def test_replay_holdout_windows(tmp_path):
     assert (w["start"] >= 150).all() and (w["start"] % 16 == 0).all() and not w["pre_pca"].any()
     with pytest.raises(AssertionError):
         r.sample_windows(8, 8, 8, rng, holdout_s=10)
+
+
+def test_table_append_reopen_grow(tmp_path):
+    w = Table.open(tmp_path, "pair_labels", "w")
+    r = Table.open(tmp_path, "pair_labels", "r")
+    assert len(w) == len(r) == 0 and len(r.rows) == 0 and len(w.m) == CHUNK
+    assert w.append(clip_a=1, clip_b=2, preferred=1, query_t=5) == 0
+    assert len(r) == 1 and r.rows[0]["clip_b"] == 2 and r.rows["preferred"][0] == 1 and w.rows["query_t"][0] == 5
+    t0 = time.perf_counter()
+    for i in range(1, CHUNK + 10):
+        assert w.append(clip_a=i, clip_b=-i, preferred=i % 3, query_t=i) == i
+    print(f"table append {(time.perf_counter() - t0) / (CHUNK + 9) * 1e6:.0f} us")
+    assert len(w) == CHUNK + 10 and len(w.m) == 2 * CHUNK
+    rows = r.rows
+    assert len(rows) == CHUNK + 10 and rows["clip_a"][CHUNK + 5] == CHUNK + 5
+    assert (rows["clip_b"][1:] == -rows["clip_a"][1:]).all()
+    assert (rows["preferred"][1:] == np.arange(1, CHUNK + 10) % 3).all()
+    with pytest.raises(AssertionError):
+        w.append(nope=1)
+    with pytest.raises(ValueError):
+        rows["clip_a"][0] = 1
+    assert len(Table.open(tmp_path, "pair_labels").rows) == CHUNK + 10
+    assert w.append(clip_a=7) == CHUNK + 10 and r.rows[CHUNK + 10]["clip_b"] == 0 and r.rows[CHUNK + 10]["clip_a"] == 7
+
+
+def test_table_dtypes_roundtrip(tmp_path):
+    rng = np.random.default_rng(0)
+    for name, spec in TABLES.items():
+        d = np.dtype(spec)
+        row = {k: b"x" * 3 if d[k].kind == "S" else rng.integers(0, 100, d[k].shape).astype(d[k].base) for k in d.names}
+        w = Table.open(tmp_path, name, "w")
+        w.append(**row)
+        got = Table.open(tmp_path, name).rows[0]
+        assert got.dtype == d and w.rows.dtype == d
+        for k, v in row.items():
+            assert np.array_equal(got[k], v), (name, k)

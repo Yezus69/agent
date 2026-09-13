@@ -18,6 +18,7 @@ from couch.runtime.actor import LAG, NEUTRAL, Actor
 from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs, write_blob
 from couch.student.goal_encoder import FLAG, pack_flags
 from couch.student.model import Student, sample
+from couch.teacher.guards import decode_macro
 
 P, R, C = 300, 15, 20
 SIZES = [25] + [3] * 14
@@ -227,7 +228,9 @@ def test_actor_uniform_policy(tmp_path, enc, cfg):
     check_replay(replay, 100)
     a = replay.m["a"][:100]
     assert (a[:, 0] < 25).all() and (a[:, 1:] < 3).all() and len(np.unique(a[:, 0])) > 10
-    assert np.allclose(replay.m["mu_logprob"][:100], np.log(1 / np.array(SIZES)))
+    rep = np.concatenate([[0], replay.m["lag"][:99]]) > 0
+    mu = replay.m["mu_logprob"][:100]
+    assert np.allclose(mu[~rep], np.log(1 / np.array(SIZES))) and (mu[rep] == 0).all()
 
 
 @cuda
@@ -279,3 +282,24 @@ def test_actor_sm64_smoke(tmp_path, enc, cfg):
     print(f"\nactor real SM64, student policy, 300 ticks: {stats}")
     check_replay(replay, 300)
     assert stats["p99"] < 40 and actor.stats()["nodes"] >= 1
+
+
+@cuda
+def test_macro_behavior_logprob_zero(tmp_path, enc, cfg):
+    torch.cuda.set_device(enc.device)
+    macro = [
+        dict(control="forward", value="hold", ms=1000),
+        dict(control="A", value="tap", ms=300),
+        dict(control="C_LEFT", value="hold", ms=500),
+    ]
+    script = decode_macro(macro, SPEC, cfg["runtime"]["tick_hz"])
+    assert script.shape == (18, 15) and script[0, 0] == 22 and script[10, 1] == 1 and (script[13:, 7] == 2).all()
+    replay = Replay(tmp_path / "replay", P, 15, 67, 64)
+    adapter, student = FakeAdapter(np.random.default_rng(3)), build(0, enc.device)
+    actor = Actor(cfg, adapter, enc, student, replay, enc.device, tmp_path, "student", None, script)
+    actor.run(30, pace=False)
+    m = replay.m
+    assert (m["a"][:18] == script).all() and (m["macro"][:18] == 1).all() and not m["mu_logprob"][:18].any()
+    assert (m["flags"][:18, FLAG["macro"]] == 1).all() and not m["flags"][18:30, FLAG["macro"]].any()
+    ok = m["flags"][18:30, LAG] == 0
+    assert not m["macro"][18:30].any() and ok.sum() >= 8 and (m["mu_logprob"][18:30][ok] < 0).all()
