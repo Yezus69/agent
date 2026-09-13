@@ -9,6 +9,7 @@ import torch
 
 from couch.student.model import logprob, sample
 
+CHUNK = 4 << 20
 X_SPEC = {
     "F": ((300, 128), torch.float16),
     "c": ((192,), torch.float16),
@@ -148,9 +149,12 @@ class Staging:
             return False
         if n != self.host.numel() * 2:
             raise RuntimeError(f"blob.bin holds {n} bytes, the live model needs {self.host.numel() * 2}")
+        src = self.host.view(torch.bfloat16)
         with torch.cuda.stream(self.stream):
-            self.flat.copy_(self.host.view(torch.bfloat16), non_blocking=True)
-        self.stream.synchronize()
+            for a in range(0, src.numel(), CHUNK):
+                self.flat[a : a + CHUNK].copy_(src[a : a + CHUNK], non_blocking=True)
+                self.stream.synchronize()
+                time.sleep(0.002)
         self.version = v
         return True
 

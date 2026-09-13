@@ -38,6 +38,7 @@ class Sm64:
         self.pending = 0
         self.cmd = 0
         self._acks = []
+        self.native = None
         self._boot()
 
     def _boot(self):
@@ -52,13 +53,17 @@ class Sm64:
         self.get_frame()
 
     def _send(self, sx, sy, buttons, repeat):
-        self.proc.send_act_frame(sx, sy, buttons, repeat)
-        self.pending += 1
+        bursts = [1] * repeat if self.native is not None else [repeat]
+        for n in bursts:
+            self.proc.send_act_frame(sx, sy, buttons, n)
+        self.pending += len(bursts)
 
     def get_frame(self) -> Frame:
         while self.pending:
             rgb, tick, _ = self.proc.recv_frame()
             self.pending -= 1
+            if self.native is not None:
+                self.native.append(rgb.copy())
             self.frame = Frame(tick, frame_ns(tick), rgb)
         return self.frame
 

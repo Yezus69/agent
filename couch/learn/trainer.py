@@ -1,4 +1,5 @@
 import copy
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -133,6 +134,10 @@ class Trainer:
         if self.stream is not None:
             self.done, self.copied = torch.cuda.Event(), (torch.cuda.Event(), torch.cuda.Event())
         self.graph = self.device.type == "cuda" if graph is None else graph
+        self.sw = dict(recent_s=int(lc["mixture_recent_min"] * 60), holdout_s=int(lc["holdout_recent_min"] * 60))
+        self.sw["tick_hz"] = cfg["runtime"]["tick_hz"]
+        self.idm_acc, self.loc_cos, self.f_star, self.f_star_t = None, None, -1, 0.0
+        self.idm_chance = 1 / np.array(student.sizes)
         self.mempool = torch.cuda.graph_pool_handle() if self.graph else None
         self.params = list(student.parameters())
 
@@ -220,9 +225,7 @@ class Trainer:
     def sample(self):
         lc, cfg, pv, n = self.lc, self.cfg, self.providers, self.n_sampled % 2
         self.n_sampled += 1
-        sw = dict(recent_s=int(lc["mixture_recent_min"] * 60), holdout_s=int(lc["holdout_recent_min"] * 60))
-        sw["tick_hz"] = cfg["runtime"]["tick_hz"]
-        win = self.replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **sw)
+        win = self.replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
         lab = pv["labels"](win, self.version)
         b = dict(d=win, lab=lab, rows=self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS}))
         b["g"] = self.replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
@@ -444,7 +447,7 @@ class Trainer:
         o, out = self.lc["opt"], {}
         scale = min(1.0, (self.step + 1) / o["warmup"])
         for k, opt in self.opt.items():
-            out[f"gnorm_{k}"] = nn.utils.clip_grad_norm_(self.groups[k], self.clip[k])
+            out[f"gnorm_{k}"] = nn.utils.clip_grad_norm_(self.groups[k], self.clip[k]).to(self.device)
             for g in opt.param_groups:
                 g["lr"] = g["base_lr"] * scale
             opt.step()
@@ -469,6 +472,8 @@ class Trainer:
         total.backward()
         out = dict(L, total=total, **self.step_groups(), **self.pending)
         self.batch = self.h2d(fut.result())
+        if self.step % self.cfg["anchors"]["check_every_updates"] == 0:
+            self.evaluate()
         out = dict(zip(out, torch.stack([v.detach().float() for v in out.values()]).tolist(), strict=True))
         ema = self.lc["return_norm"]["ema"]
         for k in ("S", "S_H"):
@@ -476,6 +481,41 @@ class Trainer:
                 setattr(self, k, ema * getattr(self, k) + (1 - ema) * out[k])
         out.update(S=self.S, S_H=self.S_H)
         return out
+
+    @torch.no_grad()
+    def holdout_eval(self, n_windows=2):
+        st, lc, T, bi = self.student, self.lc, self.lc["T"], self.lc["burnin"]
+        win = self.replay.sample_windows(n_windows, T + lc["T_extra"], bi, self.rng, **self.sw, holdout=True)
+        lab = self.providers["labels"](win, self.version)
+        d = {k: torch.as_tensor(win[k]).to(self.device) for k in PERCEPTION + ("a", "ambiguous", "hz0")}
+        tgt, valid = (torch.as_tensor(lab[k][:, :T]).to(self.device) for k in ("loc_target", "loc_valid"))
+        x = {k: d[k] for k in PERCEPTION}
+        with torch.autocast("cuda", torch.bfloat16, enabled=self.device.type == "cuda"):
+            h = st.wm_core({k: v[:, :bi] for k, v in x.items()}, d["a"][:, :bi], d["hz0"][:, : st.d_h].float())[-1]
+            wm, _ = st.wm_forward({k: v[:, bi:] for k, v in x.items()}, d["a"][:, bi:], dict(h=h))
+        a, ok = d["a"][:, bi : bi + T].long(), d["ambiguous"][:, bi + 1 : bi + T + 1] == 0
+        nz = ok[..., None] & (a != torch.tensor(st.neutral, device=a.device))
+        hit = [
+            ((lg.argmax(-1) == a[..., f]) & nz[..., f]).sum() / nz[..., f].sum()
+            for f, lg in enumerate(wm["idm_logits"])
+        ]
+        acc = torch.stack(hit).float().cpu().numpy()
+        cos, v = F_.cosine_similarity(wm["loc"][:, :T].float(), tgt.float(), -1), valid.bool()
+        return acc, cos[v].mean().item() if v.any() else float("nan")
+
+    def evaluate(self):
+        rc = self.cfg["runtime"]["controllability"]
+        acc, lc = self.holdout_eval()
+        if self.idm_acc is None:
+            self.idm_acc = acc
+        else:
+            f, old = np.isfinite(acc), self.idm_acc
+            self.idm_acc[f] = np.where(np.isfinite(old[f]), rc["ema"] * old[f] + (1 - rc["ema"]) * acc[f], acc[f])
+        if np.isfinite(lc):
+            self.loc_cos = lc if self.loc_cos is None else rc["ema"] * self.loc_cos + (1 - rc["ema"]) * lc
+        due = self.f_star < 0 or time.time() - self.f_star_t >= rc["factor_reselect_min"] * 60
+        if due and np.isfinite(self.idm_acc).any():
+            self.f_star, self.f_star_t = int(np.nanargmax(self.idm_acc)), time.time()
 
     def refresh(self):
         acc = float(self.pair_hits) / max(1, self.pair_n)
@@ -521,4 +561,8 @@ class Trainer:
         side = dict(tau_K=None, kappa_validated=False, S=self.S, S_H=self.S_H, w_v=self.version.w, params=flat.numel())
         side.update(lambda_prior=self.cfg["manager"]["lambda_prior"]["start"], w_im=0.0, H_eff=0, step=self.step)
         side["assessor_version"] = self.version_id
+        rc, f = self.cfg["runtime"]["controllability"], self.f_star
+        acc = [] if self.idm_acc is None else [float(x) if np.isfinite(x) else None for x in self.idm_acc]
+        armed = f >= 0 and acc[f] is not None and acc[f] >= rc["arm_at_idm_acc_x_chance"] * self.idm_chance[f]
+        side.update(f_star=f, idm_acc=acc, idm_armed=bool(armed), loc_cos=self.loc_cos)
         return flat, side

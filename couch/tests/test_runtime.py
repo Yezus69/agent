@@ -12,8 +12,8 @@ from couch.adapter.sm64 import SPEC, frame_ns
 from couch.adapter.sm64_process import STRICT_EXE
 from couch.configs import load
 from couch.memory.replay import Replay
-from couch.perception.encoder import PCA, Encoder, prep
-from couch.runtime import learner
+from couch.perception.encoder import Encoder
+from couch.runtime import calib, learner
 from couch.runtime.actor import LAG, NEUTRAL, Actor
 from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs, write_blob
 from couch.student.goal_encoder import FLAG, pack_flags
@@ -48,11 +48,13 @@ class FakeAdapter:
 
     def __init__(self, rng):
         self.frames = rng.integers(0, 256, (32, 240, 320, 3), np.uint8)
-        self.frame_id, self.cmd, self.pending, self._acks = 0, 0, False, []
+        self.frame_id, self.cmd, self.pending, self._acks, self.native = 0, 0, False, [], None
 
     def get_frame(self):
         if self.pending:
             self.frame_id, self.pending = self.frame_id + 3, False
+            if self.native is not None:
+                self.native += [self.frames[(self.frame_id - k) // 3 % 32] for k in (2, 1, 0)]
         return Frame(self.frame_id, frame_ns(self.frame_id), self.frames[self.frame_id // 3 % 32])
 
     def set_pad(self, a, tap_frames=2):
@@ -175,30 +177,34 @@ def enc():
     return Encoder("cuda:0") if torch.cuda.is_available() else None
 
 
-def fit_pca(enc, rng):
-    frames = rng.integers(0, 256, (8, 240, 320, 3), np.uint8)
-    return PCA().fit(*enc(prep(frames, enc.device)))
+@pytest.fixture
+def cfg(monkeypatch):
+    cfg = load("sm64")
+    cfg["perception"]["pca"]["fit_at_s"] = 2
+    monkeypatch.setattr(calib, "MAP_CALIB_S", 3)
+    return cfg
 
 
-def check_replay(replay, n):
-    m = replay.m
+def check_replay(replay, n, fit=20):
+    m, t = replay.m, np.arange(n)
     assert len(replay) == n and (m["ambiguous"][:n] == 0).all()
     assert (m["a_exposure"][1:n] == m["a"][: n - 1]).all() and (m["a_exposure"][0] == NEUTRAL).all()
-    assert (np.diff(m["cmd_id"][:n]) == 1).all() and m["cmd_id"][0] == 1 and (m["t"][:n] == np.arange(n)).all()
-    assert (np.diff(m["capture_ns"][:n]) == 100_000_000).all() and (m["pre_pca"][:n] == 0).all()
+    assert (np.diff(m["cmd_id"][:n]) == 1).all() and m["cmd_id"][0] == 1 and (m["t"][:n] == t).all()
+    assert (np.diff(m["capture_ns"][:n]) == 100_000_000).all() and (m["pre_pca"][:n] == (t < fit)).all()
     assert replay.hz_valid[: (n - 1) // 16 + 1].all() and np.isfinite(replay.hz[: (n - 1) // 16 + 1]).all()
     assert np.isfinite(m["logits"][:n].astype(np.float32)).all() and (m["mu_logprob"][:n] <= 0).all()
-    assert (m["lag"][:n] == 0).all() and (m["flags"][:n] == 0).all()
+    assert (m["lag"][:n][t != fit] == 0).all() and (m["flags"][:n][t != fit + 1] == 0).all()
+    assert (m["node_id"][:n] >= 0).sum() == n - fit - 30 and (m["node_id"][:n][t < fit + 30] == -1).all()
     assert cv2.imdecode(np.frombuffer(replay.jpeg(n - 1), np.uint8), cv2.IMREAD_COLOR).shape == (240, 320, 3)
 
 
 @cuda
-def test_actor_latency_budget(tmp_path, enc):
+def test_actor_latency_budget(tmp_path, enc, cfg):
     torch.cuda.set_device(enc.device)
     rng = np.random.default_rng(0)
     replay = Replay(tmp_path / "replay", P, 15, 67, 512)
-    student, pca, pub = build(0, enc.device), fit_pca(enc, rng), tmp_path / "pub"
-    actor = Actor(load("sm64"), FakeAdapter(rng), enc, pca, student, replay, enc.device, "student", pub)
+    student, pub = build(0, enc.device), tmp_path / "pub"
+    actor = Actor(cfg, FakeAdapter(rng), enc, student, replay, enc.device, tmp_path, "student", pub)
     stats = actor.run(300, pace=False)
     print(f"\nactor fake adapter, student policy, 300 unpaced ticks: {stats}")
     write_blob(actor.flat, {"S": 1.0}, tmp_path / "pub")
@@ -206,15 +212,16 @@ def test_actor_latency_budget(tmp_path, enc):
     actor.close()
     print(f"after publish, 40 ticks paced at 10 Hz: swaps {stats2['swaps']} ms, {stats2}")
     check_replay(replay, len(replay))
-    assert stats["p99"] < 40 and len(stats2["swaps"]) == 1 and actor.staging.version == 1 and stats2["lag"] == 0
+    assert stats["p99"] < 40 and len(stats2["swaps"]) == 1 and actor.staging.version == 1
+    assert stats["lag"] <= 1 and stats2["lag"] == stats["lag"]
     assert (replay.m["mu_logprob"][:300] > np.log(0.01 / 25)).all()
 
 
 @cuda
-def test_actor_uniform_policy(tmp_path, enc):
+def test_actor_uniform_policy(tmp_path, enc, cfg):
     rng = np.random.default_rng(1)
     replay = Replay(tmp_path / "replay", P, 15, 67, 128)
-    actor = Actor(load("sm64"), FakeAdapter(rng), enc, fit_pca(enc, rng), build(0, enc.device), replay, enc.device)
+    actor = Actor(cfg, FakeAdapter(rng), enc, build(0, enc.device), replay, enc.device, tmp_path)
     stats = actor.run(100, pace=False)
     print(f"\nuniform policy 100 ticks: {stats}")
     check_replay(replay, 100)
@@ -224,18 +231,51 @@ def test_actor_uniform_policy(tmp_path, enc):
 
 
 @cuda
+def test_actor_m1_fake(tmp_path, enc, cfg):
+    torch.cuda.set_device(enc.device)
+    rng = np.random.default_rng(2)
+    script = np.zeros((200, 15), np.int16)
+    script[:90, 0] = rng.integers(0, 25, 90)
+    script[:90, 1:] = rng.integers(0, 3, (90, 14)) * (rng.random((90, 14)) < 0.2)
+    script[90:, 0] = 22
+    replay, pub = Replay(tmp_path / "replay", P, 15, 67, 256), tmp_path / "pub"
+    student = build(0, enc.device)
+    actor = Actor(cfg, FakeAdapter(rng), enc, student, replay, enc.device, tmp_path, "student", pub, script)
+    stats = actor.run(90, pace=False)
+    m, t = replay.m, np.arange(90)
+    assert actor.fit_t == 20 and actor.cal_t == 50 and actor.pca is not None and (tmp_path / "pca.pt").exists()
+    assert (m["pre_pca"][:90] == (t < 20)).all() and (m["a"][:90] == script[:90]).all()
+    assert (m["macro"][:90] == 1).all() and (m["mu_logprob"][:90] == 0).all()
+    assert (m["flags"][:90, FLAG["macro"]] == 1).all()
+    assert (m["node_id"][:50] == -1).all() and (m["node_id"][50:90] >= 0).all()
+    assert (m["planner_ids"][50:90, 0] >= 0).all()
+    assert m["new_node"][50] == 1 and m["view_idx"][50] == 0 and (m["visits"][50:90] >= 1).all()
+    assert (m["planner_feats"][50:90, 0, 0] > 0).all() and actor.snaps == 1
+    assert (tmp_path / "map" / "snapshot.npz").exists()
+    assert actor.ctrl == 1.0 and not actor.armed and stats["lag"] <= 1
+    actor.reset_event()
+    assert actor.map.events == 4
+    write_blob(actor.flat, {"S": 1.0, "idm_armed": True, "f_star": 0, "loc_cos": 0.9}, pub)
+    stats2 = actor.run(40)
+    actor.close()
+    assert len(stats2["swaps"]) == 1 and actor.armed and actor.f_star == 0 and actor.loc_on and actor.ctrl != 1.0
+    assert (m["a_exposure"][90] == NEUTRAL).all() and (m["a_exposure"][91:130] == script[90:129]).all()
+    assert (m["a"][90:130, 0] == 22).all() and (m["node_id"][90:130] >= 0).all() and len(actor.sidecars) == 1
+    assert (m["a_exposure"][1:90] == script[:89]).all() and (np.diff(m["cmd_id"][:130]) == 1).all()
+
+
+@cuda
 @pytest.mark.skipif(not STRICT_EXE.exists(), reason="no SM64 build")
-def test_actor_sm64_smoke(tmp_path, enc):
+def test_actor_sm64_smoke(tmp_path, enc, cfg):
     from couch.adapter.sm64 import Sm64
 
-    rng = np.random.default_rng(0)
     replay = Replay(tmp_path / "replay", P, 15, 67, 512)
     game = Sm64(tmp_path / "game", seed=1)
     try:
-        actor = Actor(load("sm64"), game, enc, fit_pca(enc, rng), build(0, enc.device), replay, enc.device, "student")
+        actor = Actor(cfg, game, enc, build(0, enc.device), replay, enc.device, tmp_path, "student")
         stats = actor.run(300, pace=False)
     finally:
         game.close()
     print(f"\nactor real SM64, student policy, 300 ticks: {stats}")
     check_replay(replay, 300)
-    assert stats["p99"] < 40
+    assert stats["p99"] < 40 and actor.stats()["nodes"] >= 1

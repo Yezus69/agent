@@ -11,6 +11,10 @@ def subfactors(factors):
     return [s for _, kind, n in factors for s in SUB[kind](n)]
 
 
+def neutral(factors):
+    return [n // 2 if kind == "grid" else 0 for _, kind, n in factors for _ in SUB[kind](n)]
+
+
 def probs(logits, unimix):
     return F_.softmax(logits.float(), -1) * (1 - unimix) + unimix / logits.shape[-1]
 

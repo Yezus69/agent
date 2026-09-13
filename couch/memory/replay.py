@@ -78,6 +78,11 @@ class Replay:
         self.offsets = np.memmap(self.root / "offsets.bin", "i8", mm, shape=(capacity + 1,))
         self.goals = np.memmap(self.root / "goals.bin", GOAL, mm, shape=(capacity // 8 + 1,))
 
+    @classmethod
+    def open(cls, root, mode="r"):
+        h = json.loads((Path(root) / "header.json").read_text())
+        return cls(root, h["P"], h["S"], h["L"], h["capacity"], mode)
+
     def __len__(self):
         return self.n if self.mode == "w" else int(np.fromfile(self.root / "n.bin", np.int64)[0])
 
@@ -110,15 +115,18 @@ class Replay:
             f.seek(self.offsets[i])
             return f.read(int(self.offsets[i + 1] - self.offsets[i]))
 
-    def sample_windows(self, B, T, burnin, rng, recent_frac=0.5, recent_s=1800, holdout_s=120, tick_hz=10):
+    def sample_windows(
+        self, B, T, burnin, rng, recent_frac=0.5, recent_s=1800, holdout_s=120, tick_hz=10, holdout=False
+    ):
         W, n = burnin + T, len(self)
-        hi = n - holdout_s * tick_hz - W
-        assert hi >= 0, (n, holdout_s * tick_hz, W)
+        h = n - holdout_s * tick_hz
+        lo, hi = (max(0, h - burnin), n - W) if holdout else (0, h - W)
+        assert lo <= hi, (n, holdout_s * tick_hz, W)
         cs = np.concatenate([[0], np.cumsum(self.m["pre_pca"][:n], dtype=np.int64)])
         ok = np.flatnonzero(cs[W : hi + W + 1] == cs[: hi + 1])
-        ok = ok[ok % 16 == 0]
+        ok = ok[(ok % 16 == 0) & (ok >= lo)]
         assert len(ok), "every window touches a pre_pca step"
-        rec = ok[ok >= hi + W - recent_s * tick_hz]
+        rec = ok[:0] if holdout else ok[ok >= h - recent_s * tick_hz]
         nr = int(B * recent_frac) if len(rec) else 0
         starts = np.concatenate([rng.choice(rec, nr), rng.choice(ok, B - nr)]).astype(np.int64)
         idx = starts[:, None] + np.arange(W)

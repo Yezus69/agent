@@ -1,5 +1,6 @@
 import copy
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
@@ -9,6 +10,7 @@ from torch import nn
 
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
+from couch.learn import rewards
 from couch.learn.trainer import Trainer
 from couch.student.model import Student
 
@@ -212,3 +214,88 @@ def test_graphed_update_matches_eager(tmp_path):
     assert a.keys() == b.keys()
     for k in a:
         assert abs(a[k] - b[k]) <= 3e-2 * max(1.0, abs(a[k])), (k, a[k], b[k])
+
+
+class FakeSnap:
+    def __init__(self, rng, n=6):
+        self.views = rng.standard_normal((n, 8, 256)).astype(np.float16)
+        self.view_count, self.merged_into, self.next_id = np.full(n, 8), np.full(n, -1), n
+        self.merged_into[2], self.view_count[0] = 0, 7
+
+    def known(self, ids):
+        ids = np.asarray(ids)
+        ok = (ids >= 0) & (ids < self.next_id)
+        return ok & (self.merged_into[np.where(ok, ids, 0)] == -1)
+
+    def desc(self, ids, view):
+        ids, view = np.broadcast_arrays(np.asarray(ids), np.asarray(view))
+        ok = self.known(ids) & (view < self.view_count[np.where(ids >= 0, ids, 0) % self.next_id])
+        v = self.views[np.where(ok, ids, 0), view]
+        return np.where(ok[..., None], v, np.float16(0))
+
+
+def shape(doc, B, n, P):
+    return tuple(int(d) if d.isdigit() else {"B": B, "T+1": n, "P": P}[d] for d in doc[1 : doc.index("]")].split(","))
+
+
+def test_labels_m1():
+    rng, cfg = np.random.default_rng(0), cfg_small()
+    B, W, bi = 2, 9, cfg["learn"]["burnin"]
+    n = W - bi
+    win = dict(F=np.zeros((B, W, P, 128), np.float16), lag=rng.integers(0, 2, (B, W)).astype(np.uint8))
+    win.update(nocontrol=rng.integers(0, 2, (B, W)).astype(np.uint8), planner_ids=rng.integers(-1, 9, (B, W, 32)))
+    win["node_id"] = np.array([[-1, 0, 1, 2, 3, 6, 5, 4, 1], [3, 3, 2, 2, 2, 1, 0, 0, -1]], np.int32)
+    win["view_idx"] = np.array([[-1, 0, 1, 2, 3, 4, 5, -1, 7], [0, 1, 2, 3, 4, 5, 6, 7, -1]], np.int8)
+    snap = FakeSnap(rng)
+    lab = rewards.labels(win, snap, cfg)
+    assert set(lab) == set(LABEL_KEYS)
+    for k, doc in LABEL_KEYS.items():
+        assert lab[k].shape == shape(doc, B, n, P), (k, lab[k].shape, doc)
+    ids, node, view = (win[k][:, bi:] for k in ("planner_ids", "node_id", "view_idx"))
+    assert (lab["mask"] == np.maximum(win["lag"], win["nocontrol"])[:, bi:]).all()
+    known = (node >= 0) & (node < 6) & (node != 2)
+    fresh = view < snap.view_count[np.where(known, node, 0)]
+    assert known.sum() == 7 and (lab["loc_valid"] == (known & (view >= 0) & fresh)).all()
+    assert lab["loc_valid"].sum() == 5
+    for b, t in zip(*np.nonzero(lab["loc_valid"]), strict=True):
+        assert (lab["loc_target"][b, t] == snap.views[node[b, t], view[b, t]]).all()
+    assert lab["loc_target"].dtype == np.float16 and not lab["loc_target"][~known].any()
+    kn = (ids >= 0) & (ids < 6) & (ids != 2)
+    assert lab["nmask"].dtype == np.uint8 and (lab["nmask"] == kn).all() and 0 < kn.sum() < kn.size
+    assert (lab["node_desc"][kn] == snap.views[ids[kn], 0]).all() and not lab["node_desc"][~kn].any()
+    for k in set(LABEL_KEYS) - {"mask", "loc_target", "loc_valid", "node_desc", "nmask"}:
+        assert not lab[k].any(), k
+    assert lab["dijkstra_next"].dtype == np.int64 and lab["type"].dtype == np.int64 and lab["k"].dtype == np.float32
+    lab0 = rewards.labels(win, None, cfg, bi)
+    assert {k: v.shape for k, v in lab0.items()} == {k: v.shape for k, v in lab.items()}
+    assert not lab0["loc_valid"].any() and not lab0["nmask"].any() and not lab0["node_desc"].any()
+    assert not lab0["loc_target"].any() and (lab0["mask"] == lab["mask"]).all()
+
+
+def test_holdout_eval_and_fstar(trainer):
+    sizes = np.array(trainer.student.sizes)
+    S, rc = len(sizes), trainer.cfg["runtime"]["controllability"]
+    acc, lc = trainer.holdout_eval()
+    assert acc.shape == (S,) and acc.dtype == np.float32 and (acc >= 0).all() and (acc <= 1).all()
+    assert np.isnan(lc) or -1 <= lc <= 1
+    assert np.allclose(trainer.idm_chance, 1 / sizes) and list(sizes) == [25] + [3] * 14
+    assert trainer.f_star == -1 and trainer.idm_acc is None
+    _, side = trainer.publish_blob()
+    assert side["f_star"] == -1 and side["idm_acc"] == [] and side["idm_armed"] is False and side["loc_cos"] is None
+    every = trainer.cfg["anchors"]["check_every_updates"]
+    trainer.step = every - 1
+    trainer.update()
+    f = trainer.f_star
+    assert trainer.step == every and trainer.idm_acc.shape == (S,) and f == int(np.nanargmax(trainer.idm_acc))
+    _, side = trainer.publish_blob()
+    json.dumps(side)
+    assert side["f_star"] == f and side["idm_acc"] == trainer.idm_acc.tolist()
+    assert side["idm_armed"] == bool(trainer.idm_acc[f] >= rc["arm_at_idm_acc_x_chance"] / sizes[f])
+    assert side["loc_cos"] is None or -1 <= side["loc_cos"] <= 1
+    trainer.idm_acc, t_sel = np.eye(S, dtype=np.float32)[5], trainer.f_star_t
+    trainer.evaluate()
+    assert trainer.f_star == f and trainer.f_star_t == t_sel and trainer.idm_acc.argmax() == 5
+    trainer.f_star_t -= rc["factor_reselect_min"] * 60
+    trainer.evaluate()
+    assert trainer.f_star == 5 and trainer.f_star_t > t_sel and trainer.idm_acc[5] >= 0.8
+    assert trainer.publish_blob()[1]["idm_armed"] is True

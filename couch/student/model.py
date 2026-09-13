@@ -22,7 +22,7 @@ from couch.student.heads import (
 from couch.student.hudcnn import HUDCNN
 from couch.student.kvring import KVRing
 from couch.student.planner import Planner
-from couch.student.rssm import RSSM, probs, subfactors
+from couch.student.rssm import RSSM, neutral, probs, subfactors
 
 PERCEPTION = ("F", "c", "hud_feat", "hud_mask", "tgt_feat", "tfeats", "tgt_mask")
 GROUPS = {
@@ -87,6 +87,7 @@ class Student(nn.Module):
         d_pi = d_hz + d + d + d_g + c["flags_dim"]
         ai = c["action_init"]
         self.sizes, self.unimix, self.n_loop = subfactors(factors), c["z"]["unimix"], c["planner"]["loops_infer"]
+        self.neutral = neutral(factors)
         self.d_h, self.d_z = c["h"], d_z
         self.compressor = Compressor(P, R, C, d, c["n_queries"], c["compressor_blocks"], heads)
         self.rssm = RSSM(

@@ -99,3 +99,30 @@ def test_goals_roundtrip(tmp_path):
     gi = ro.goal_inputs(np.array([[3, 0], [0, 3]]))
     assert gi.shape == (2, 2, 936) and gi.dtype == np.float16
     assert (gi[0, 0] == e).all() and not gi[0, 1].any() and not ro.goal_row(0)["valid"]
+
+
+def test_replay_open(tmp_path):
+    r, _ = fill(tmp_path, 40)
+    ro = Replay.open(tmp_path)
+    assert ro.mode == "r" and len(ro) == 40 and ro.capacity == 2000
+    assert ro.m.keys() == r.m.keys() == fields(P, S, L).keys()
+    assert all(ro.m[k].shape == r.m[k].shape and ro.m[k].dtype == r.m[k].dtype for k in r.m)
+    assert (ro.m["F"][39] == 39).all() and (ro.m["a"][:40] == r.m["a"][:40]).all()
+    with pytest.raises(ValueError):
+        ro.m["t"][0] = 1
+
+
+def test_replay_holdout_windows(tmp_path):
+    r, rng = fill(tmp_path, 1500, pre=300)
+    ro = Replay.open(tmp_path)
+    w = ro.sample_windows(16, 8, 8, rng, recent_frac=1.0, recent_s=20, holdout_s=10, holdout=True)
+    s = w["start"]
+    assert s.shape == (16,) and (s % 16 == 0).all() and (s + 8 >= 1500 - 100).all() and (s + 16 <= 1500).all()
+    assert (w["t"] == s[:, None] + np.arange(16)).all() and not w["pre_pca"].any() and len(np.unique(s)) > 1
+    with pytest.raises(AssertionError):
+        ro.sample_windows(4, 200, 8, rng, holdout_s=10, holdout=True)
+    r, rng = fill(tmp_path / "b", 200, pre=150)
+    w = r.sample_windows(8, 8, 8, rng, holdout_s=10, holdout=True)
+    assert (w["start"] >= 150).all() and (w["start"] % 16 == 0).all() and not w["pre_pca"].any()
+    with pytest.raises(AssertionError):
+        r.sample_windows(8, 8, 8, rng, holdout_s=10)
