@@ -183,7 +183,15 @@ gate bullets below.
   reads (+2/+6 s) use the full frame at the schema budget 560: the star "0" glyph reads as 1 about half the time at 70 (crop) and
   280 (frame); HUD_CHANGE keeps the crop at 70. Lives decrements are confirmed like root increments (two follow-up reads must
   agree, death credited at the decrement tick): a single misread lives crop under the pause menu was a final death. Follow-up rows
-  carry `hud_changed = 2` and are the only confirming reads; LIVE `hud_reads` are rows too. The probe carries the adapter's
+  carry `hud_changed = 2` and are the only confirming reads; LIVE `hud_reads` are rows too. Follow-up reads are comparative (the
+  frame 2 s before the increment and the follow-up frame, both at 560; the label is the after-value only if the model says the
+  number changed): single reads of SM64's red "0" glyph came back as 1 on 2-4 of 10 frames at every budget, the comparative form
+  read 10/10. The increment/decrement detection keeps its last value per (slot, source): while labels were stale behind 11-16 s
+  LIVEs the HUD head's later-tick reads made a late label row look out of order and a real death was missed. The policy never
+  presses the control CONTROLS named as `pause` (masked at sampling, behaviour log-prob 0 on that factor): the neutral-biased init
+  paused SM64 27% of the time and the teacher spent its LIVEs on the pause menu; the mask starts when `controls.json` arrives
+  (~200 s). A teacher `keep` that carries a macro is written to a `macros` table and executed with probability eps_macro when it
+  names the active instance (B.3 rule 4: a nudge on a kept goal). The probe carries the adapter's
   `probe_fixup` (a confirm tap after each hold of a pausing control, `sm64.yaml`): game knowledge in the adapter layer, as M2's
   recording did. The embedder runs on CPU (fp32) to keep GPU0 memory for llama-server + actor; the actor empties the CUDA cache
   after the PCA fit. The tracker replays a template at most 100 ticks back (the F ring). Ledger tokens are events strictly before

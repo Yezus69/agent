@@ -290,11 +290,11 @@ class Actor:
         self.x["hud_mask"][0].copy_(torch.from_numpy(mask))
         return mask
 
-    def change(self, t, s, v, node):
-        prev, prev_t = self.label_last.get(s, (None, -1))
+    def change(self, t, s, v, node, src=0):
+        prev, prev_t = self.label_last.get((s, src), (None, -1))
         if t < prev_t:
             return
-        self.label_last[s] = (v, t)
+        self.label_last[(s, src)] = (v, t)
         if prev is None or s >= len(self.elements):
             return
         if v > prev and s in self.root_slots:
@@ -325,7 +325,7 @@ class Actor:
             self.hud.head(t, i, v, float(ent[i]))
             if len(self.hud.chain[i][1]) > n and self.hud.source(i, t) == 1:
                 row["vals"][i], row["mask"][i] = v, 1
-                self.change(t, i, v, node)
+                self.change(t, i, v, node, 1)
         if row["mask"].any():
             self.followups([row], t, node)
 
