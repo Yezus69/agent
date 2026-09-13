@@ -317,8 +317,8 @@ class TeacherLoop:
             self.push(dict(kind="POINT", forced=True, payload=dict(t=int(self.point_ts[self.point_k]))))
             self.point_k += 1
         due, self.followups = [f for f in self.followups if f[0] <= t], [f for f in self.followups if f[0] > t]
-        for td, slot in due:
-            self.push(dict(kind="HUD_FOLLOWUP", forced=True, payload=dict(t=td, slot=slot)))
+        for td, slot, t_inc, down in due:
+            self.push(dict(kind="HUD_FOLLOWUP", forced=True, payload=dict(t=td, slot=slot, t_inc=t_inc, down=down)))
         self.hud_check(t)
         if self.root["done"] and "LIVE" not in self.queued:
             self.push(dict(kind="LIVE"))
@@ -490,7 +490,13 @@ class TeacherLoop:
                 return None
             e = self.elements[p["slot"]]
             if k == "HUD_FOLLOWUP":
-                return dict(current=self.source.jpeg(p["t"]), name=e["name"], type=e["type"], box=e["box_2d"])
+                gap = self.cfg["ledger"]["root"]["followup_reads_s"][0]
+                t0 = max(0, p["t_inc"] - gap * self.hz)
+                before, hl = self.source.jpeg(t0), self.hud_str(p["t"], values=False)
+                cur = self.source.jpeg(p["t"])
+                return dict(
+                    before=before, current=cur, name=e["name"], type=e["type"], hud=hl, gap=(p["t"] - t0) / self.hz
+                )
             crops, _ = self.source.crops(p["t"], self.boxes)
             return dict(crop=jpeg_bytes(crops[p["slot"]]), name=e["name"], type=e["type"])
         if k == "CONTROLS":
@@ -613,9 +619,14 @@ class TeacherLoop:
                 answer=ANSWER[js["achieved"]],
                 query_t=t,
             )
-        elif kind in ("HUD_CHANGE", "HUD_FOLLOWUP"):
+        elif kind == "HUD_CHANGE":
             if js.get("value") is not None:
-                self.label(p["t"], p["slot"], float(js["value"]), t, kind == "HUD_FOLLOWUP")
+                self.label(p["t"], p["slot"], float(js["value"]), t)
+        elif kind == "HUD_FOLLOWUP":
+            b, a = js.get("before"), js.get("after")
+            v = a if js.get("changed") else (max if p["down"] else min)(x for x in (b, a) if x is not None)
+            if v is not None:
+                self.label(p["t"], p["slot"], float(v), t, True)
         elif kind == "HUD_SCHEMA":
             self.hud_schema(js, tag["t"], t)
             self.write_hud_schema()
@@ -840,9 +851,9 @@ class TeacherLoop:
         if not followup and prev is not None and v != prev and ((v > prev and slot in self.root["slots"]) or lives):
             if slot in self.root["slots"] and v > prev:
                 self.n["root_increments"] += 1
-            if not any(s == slot for _, s in self.followups):
+            if not any(f[1] == slot for f in self.followups):
                 self.followups += [
-                    (t + round(d * self.hz), slot) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
+                    (t + round(d * self.hz), slot, t, v < prev) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
                 ]
         vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
         vals[slot], mask[slot] = v, 1

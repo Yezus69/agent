@@ -135,7 +135,7 @@ REPLY = {
     },
     "POINT": {"label": "door", "box_2d": DOOR},
     "HUD_CHANGE": {"value": 1},
-    "HUD_FOLLOWUP": {"value": 1},
+    "HUD_FOLLOWUP": {"before": 0, "after": 1, "changed": True},
     "VERIFY": {"achieved": "yes", "evidence": "inside"},
     "RETRO": {"A": clip(2, "closer", False, "walks"), "B": clip(1, "same", True, "pans"), "preferred": "A"},
     "STRATEGY": {
@@ -258,10 +258,9 @@ class FakeClient:
             assert self.aborts == 1
             return ABORTED
         if kind == "HUD_FOLLOWUP":
-            assert [p["type"] for p in content] == ["text", "image_url", "text"] and width(content[1]) == WIDTH[
-                IMG["schema"]
-            ]
-            assert "stars" in content[2]["text"] and str(STARS) in content[2]["text"]
+            assert [p["type"] for p in content] == ["text", "image_url", "text", "image_url", "text"]
+            assert width(content[1]) == width(content[3]) == WIDTH[IMG["schema"]]
+            assert "stars" in content[4]["text"] and "image 1" in content[4]["text"]
         if kind == "HUD_CHANGE":
             assert content[0]["type"] == "image_url" and width(content[0]) == WIDTH[IMG["thumb"]]
         self.clk[0] += SERVICE[kind]

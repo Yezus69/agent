@@ -124,7 +124,12 @@ SCHEMA = {
         "label cell", label=string(40), cell={"type": "string", "pattern": f"^[A-{chr(64 + COLS)}][1-{ROWS}]$"}
     ),
 }
-SCHEMA["HUD_FOLLOWUP"] = SCHEMA["HUD_CHANGE"]
+SCHEMA["HUD_FOLLOWUP"] = obj(
+    "before after changed",
+    before={"type": ["number", "null"]},
+    after={"type": ["number", "null"]},
+    changed={"type": "boolean"},
+)
 THINKING = set()
 MAX_TOKENS = {
     "LIVE": 1024,
@@ -134,7 +139,7 @@ MAX_TOKENS = {
     "STRATEGY_ROOT": 128,
     "HUD_SCHEMA": 1024,
     "HUD_CHANGE": 32,
-    "HUD_FOLLOWUP": 32,
+    "HUD_FOLLOWUP": 48,
     "CONTROLS": 1024,
     "POINT": 64,
     "POINT_SOM": 48,
