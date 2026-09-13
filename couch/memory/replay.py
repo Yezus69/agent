@@ -55,6 +55,7 @@ def fields(P, S, L):
         "cmd_id": ("i4", ()),
         "ledger_flags": ("f4", (16,)),
         "psi": ("f4", ()),
+        "ms": ("f4", ()),
     }
 
 

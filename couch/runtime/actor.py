@@ -133,6 +133,7 @@ class Actor:
         self.f_win, self.psi, self.psi_hist = deque(maxlen=8), 0.0, deque(maxlen=PSI_HIST_S * hz)
         self.macro, self.macro_i = np.zeros((0, len(NEUTRAL)), np.int16), 0
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
+        self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
         self.p_succ, self.v_dis, self.lf, self.Fnp, self.forced = 0.0, 0.0, np.zeros(16, np.float32), None, False
         if hasattr(adapter, "native"):
@@ -217,21 +218,11 @@ class Actor:
         rows = self.rd["hud_labels"].new()
         if len(rows):
             for r in rows:
-                for s in np.flatnonzero(r["mask"]):
-                    s, v = int(s), float(r["vals"][s])
-                    prev = self.label_last.get(s)
-                    self.hud.label(int(r["t"]), s, v)
-                    self.label_last[s] = v
-                    if prev is not None and s < len(self.elements):
-                        if v > prev and s in self.root_slots:
-                            self.verifier.root(int(r["t"]), s, self.elements[s]["name"], prev, v, node)
-                        if v < prev and s == self.lives_slot:
-                            self.verifier.lives_drop(int(r["t"]), s, self.elements[s]["name"], prev, v, node)
-            for ev in self.verifier.root_followups(rows):
-                if ev["kind"] == "root_event":
-                    self.long_t = t
-                else:
-                    self.death(ev, t, node)
+                for s in np.flatnonzero(r["mask"][: len(self.elements)]):
+                    self.hud.label(int(r["t"]), int(s), float(r["vals"][s]))
+                    if r["hud_changed"] != 2:
+                        self.change(int(r["t"]), int(s), float(r["vals"][s]), node)
+            self.followups(rows, t, node)
         self.forced |= self.manager.proposals(self.rd["contracts"].rows)
 
     def perceive(self, frame, t, moving):
@@ -241,6 +232,7 @@ class Actor:
                 return None, -1, -1, 0
             self.pca = self.calib.fit(self.enc, self.device)
             self.pca.save(self.run_dir / "pca.pt")
+            torch.cuda.empty_cache()
             self.adapter.native = None
         F, c, desc = self.pca(*self.enc.one(frame.rgb))
         self.x["F"].copy_(F)
@@ -291,16 +283,44 @@ class Actor:
         self.x["hud_mask"][0].copy_(torch.from_numpy(mask))
         return mask
 
-    def hud_reads(self, t):
+    def change(self, t, s, v, node):
+        prev, prev_t = self.label_last.get(s, (None, -1))
+        if t < prev_t:
+            return
+        self.label_last[s] = (v, t)
+        if prev is None or s >= len(self.elements):
+            return
+        if v > prev and s in self.root_slots:
+            self.verifier.root(t, s, self.elements[s]["name"], prev, v, node)
+        if v < prev and s == self.lives_slot:
+            self.verifier.lives_drop(t, s, self.elements[s]["name"], prev, v, node)
+
+    def followups(self, rows, t, node):
+        for ev in self.verifier.root_followups(rows):
+            if ev["kind"] == "root_event":
+                self.long_t = t
+                if ev["node"] >= 0:
+                    self.map.root_events_here[ev["node"]] += 1
+            else:
+                self.forced |= self.death(ev, t, node)
+
+    def hud_reads(self, t, node):
         if not self.elements or t % self.hz != 6:
             return
         lg = self.out["hud"][0].float()
         p = torch.softmax(lg[:, :-1], -1)
         ent = -(p * p.clamp_min(1e-9).log()).sum(-1).cpu().numpy()
         val, bar = twohot_decode(lg[:, :-1]).cpu().numpy(), torch.sigmoid(lg[:, -1]).cpu().numpy()
+        row = dict(t=t, vals=np.zeros(8, np.float32), mask=np.zeros(8, np.uint8), hud_changed=2)
         for i, e in enumerate(self.elements):
             v = float(bar[i]) if e["type"] == "bar" else float(np.rint(val[i]))
+            n = len(self.hud.chain[i][1])
             self.hud.head(t, i, v, float(ent[i]))
+            if len(self.hud.chain[i][1]) > n and self.hud.source(i, t) == 1:
+                row["vals"][i], row["mask"][i] = v, 1
+                self.change(t, i, v, node)
+        if row["mask"].any():
+            self.followups([row], t, node)
 
     def goal_inputs(self, t, node, tfeats, tmask, lag, scripted):
         g, nc = self.manager.active, self.nocontrol
@@ -325,7 +345,7 @@ class Actor:
                 int(target >= 0),
                 int(g.family),
                 int(g.source == SOURCE.index("self")),
-                min(2.0, (t - g.t_start) / max(1.0, g.ttl_s * self.hz)),
+                min(2.0, g.age_ticks / max(1.0, g.ttl_s * self.hz)),
                 int(g.n_attempts),
                 tracked,
                 hazards,
@@ -459,6 +479,8 @@ class Actor:
         out = self.manager.on_event(ev, t, node, self.lf)
         if ev.get("kind") == "completion" and not ev.get("soft") and ev.get("success") != 1:
             self.long_t = t
+            if node >= 0:
+                self.map.mark_goal_use(node, "refresh", t)
         return out is not None
 
     def triggers(self, t, node, new, nc, tfeats, tmask):
@@ -468,7 +490,7 @@ class Actor:
             self.ledger.nocontrol(t, node, True)
         if not nc and self.nc_t >= 0:
             self.ledger.nocontrol(t, node, False)
-            self.nc_t, self.nc_live = -1, False
+            self.nc_len, self.nc_end, self.nc_t, self.nc_live = t - self.nc_t, t, -1, False
         if nc and not self.nc_live and t - self.nc_t >= 3 * hz:
             self.nc_live = True
             self.request("LIVE", LIVE_REASON.index("nocontrol"), t, g.instance_id if g else 0)
@@ -504,7 +526,9 @@ class Actor:
             self.bar0_t = t
         bar = t - self.bar0_t <= 5 * self.hz and self.ctrl < self.ctl["nocontrol_thresh"]
         edge = self.map.edges.get((prev_node, node)) if node != prev_node and prev_node >= 0 else None
-        tele = edge is not None and not edge[4] and self.nc_t >= 0 and t - self.nc_t >= 3 * self.hz
+        nc_len = t - self.nc_t if self.nc_t >= 0 else self.nc_len
+        recent = self.nc_t >= 0 or t - self.nc_end <= self.cfg["map"]["teleport"]["jump_max_ticks"]
+        tele = edge is not None and not edge[4] and nc_len >= 3 * self.hz and recent
         g = self.manager.active
         ev = self.verifier.life_lost(t, node, bar, tele, g is not None and g.type == TYPE.index("menu"))
         return self.death(ev, t, node) if ev is not None and not ev.get("provisional") else False
@@ -576,7 +600,7 @@ class Actor:
         self.x["a_prev"][0].copy_(torch.from_numpy(self.a))
         self.graph.replay()
         self.controllability()
-        self.hud_reads(t)
+        self.hud_reads(t, node)
         self.loc = self.out["loc"][0].float().cpu().numpy()
         self.assess(cnp, tgt_feat, tfeats, hud_vals, hud_mask, node, target, new, t)
         macro_on = self.macro_i < len(self.macro)
@@ -603,12 +627,15 @@ class Actor:
         if g is not None and self.manager.active is g:
             args = (g, t, node, new, nc, self.ctrl, self.psi, self.map.hops, self.teacher, self.f_window())
             at_boundary |= self.boundary(self.verifier.check(*args), t, node)
+        else:
+            self.verifier.hist.append(int(node))
         at_boundary |= self.manager.tick(t, node, nc, self.lf) is not None
+        if self.manager.active is None and self.verifier.inst is not None:
+            self.verifier.start(None, t, node, None)
         if not scripted:
             self.decide(t, node, hud_vals, hud_mask, at_boundary)
         self.triggers(t, node, new, nc, tfeats, tmask)
         lag = int(stale or (time.perf_counter() - t0) * 1e3 > self.lag_budget)
-        g = self.manager.active
         i = len(self.replay)
         if i % 16 == 0:
             self.replay.append_hz(i, self.out["h"][0].cpu().numpy(), self.out["z"][0].cpu().numpy())
@@ -650,6 +677,7 @@ class Actor:
             cmd_id=cmd,
             ledger_flags=self.lf,
             psi=self.psi,
+            ms=self.ms,
         )
         self.ring.push(self.x)
         if t >= self.cal_t and t % self.snap_every == 0:

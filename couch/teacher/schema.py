@@ -36,7 +36,13 @@ LIVE = json.loads(
      "hazards_add":{"type":"array","items":{"type":"object","properties":{"node":{"type":["integer","null"]},"text":{"type":"string"}}}},
      "beliefs":{"type":"string","maxLength":600}}}}}"""
 )
-SUCCESS = LIVE["properties"]["contract"]["properties"]["success"]["properties"]["type"]["enum"]
+NEW = LIVE["properties"]["contract"]
+NEW["required"], NEW["properties"]["action"] = ["action", "text", "type", "success"], {"enum": ["new"]}
+NEW["properties"]["success"]["required"] = ["type", "completion_evidence"]
+KEEP = {"type": "object", "required": ["action"], "properties": {"action": {"enum": ["keep"]}}}
+LIVE["properties"]["contract"] = {"anyOf": [KEEP, NEW]}
+LIVE["required"] = ["situation", "progress", "contract", "targets", "macro", "narrative_delta"]
+SUCCESS = NEW["properties"]["success"]["properties"]["type"]["enum"]
 DAMAGE = LIVE["properties"]["damage"]["enum"]
 BOX = {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}
 COLS, ROWS = CFG["pointing_probe"]["som_grid"]

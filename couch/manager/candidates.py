@@ -92,7 +92,7 @@ def slot(b, f, v):
 
 
 def from_row(r):
-    name = r["elem_name"].decode() or None
+    name = r["elem_name"].decode(errors="replace") or None
     elem, k = (int(r["elem"]) if r["elem"] >= 0 else None), (int(r["k"]) or None)
     node = int(r["node"]) if r["node"] >= 0 else None
     slots = [slot(b, f, v) for b, f, v in zip(r["boxes"], r["tgt_feats"], r["tgt_valid"], strict=True)]
@@ -104,11 +104,11 @@ def from_row(r):
         int(r["source"]),
         int(r["schema_id"]),
         (name, k, node),
-        r["text"].decode(),
+        r["text"].decode(errors="replace"),
         np.asarray(r["e_g"], np.float32),
         int(r["family"]),
         int(r["type"]),
-        success(int(r["success"]), elem, name, k, node, r["evidence"].decode()),
+        success(int(r["success"]), elem, name, k, node, r["evidence"].decode(errors="replace")),
         np.asarray(r["encoder_inputs"], np.float32),
         [s for s in slots[:3] if s],
         [s for s in slots[3:] if s],
@@ -117,7 +117,7 @@ def from_row(r):
         pre,
         json.loads(r["macro"].decode()) if r["macro"] else None,
         float(r["ttl_s"]),
-        r["justification"].decode(),
+        r["justification"].decode(errors="replace"),
         int(r["stale"]),
         0.0,
         int(r["proposal_id"]),
@@ -200,7 +200,7 @@ def student_cands(st, topomap, cur, schemas, teacher_on, done, cfg_self, cfg_ttl
         el, k = (hud.index(r["elem"]) if r["elem"] in hud else None), r["k"] or 1
         args = (e_g, r["type"], r["success"], el, k, tgt, node, desc, hud, r["text"], sid, ttl(r), teacher_on)
         out.append(decode(*args))
-    dedup = {(d["schema_id"], tuple(d["args"])) for d in done if not d["undone"] and not d["soft"]}
+    dedup = {(d["schema_id"], tuple(d["args"])) for d in done if not d["undone"]}
     out = [c for c in out if c is not None and (c.success["type"] == COUNTER or (c.schema_id, c.args) not in dedup)]
     for c in out:
         c.hops = h

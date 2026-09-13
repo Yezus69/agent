@@ -48,10 +48,14 @@ def ctx(**over):
     return base
 
 
-def js(targets=(), hazards=(), macro=None, **c):
+def js(targets=None, hazards=(), macro=None, **c):
     contract = dict(action="new", text="collect a star", type="collect", timeout_s=60)
     contract["success"] = dict(type="counter", elem="stars", k=1)
     contract.update(c)
+    if targets is None:
+        st = (contract.get("success") or {}).get("type")
+        box = [dict(label="door", box_2d=[300, 300, 700, 700])]
+        targets = box if st in ("place_transition", "state_change") else []
     return dict(contract=contract, targets=list(targets), hazards=list(hazards), macro=macro)
 
 
@@ -115,7 +119,8 @@ def test_place_goal_requires_hops_ge_2():
     assert token(apply(js(success=dict(type="node_reached", node=7), **nav), x)[1]) == "unreachable"
     c, reason = apply(js(success=dict(type="place_transition"), target_node=5, **nav), x)
     assert reason == "new" and c.target_node == 5 and c.hops_at_start == 1
-    assert token(apply(js(success=dict(type="place_transition"), target_node=7, **nav), x)[1]) == "unreachable"
+    c, reason = apply(js(success=dict(type="place_transition"), target_node=7, **nav), x)
+    assert reason == "new" and c.target_node == -1 and c.hops_at_start == -1
     c, reason = apply(js(success=dict(type="place_transition"), target_node=7, **nav), ctx(hops=lambda n: None))
     assert reason == "new" and c.target_node == -1 and c.hops_at_start == -1
     pre = [dict(at_node=4, counter_elem="lives", counter_min=1)]

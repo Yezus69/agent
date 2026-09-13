@@ -81,7 +81,7 @@ class HudSource:
         chain.append((t, value, int(self.epoch[slot]), bump))
 
     def label(self, t, slot, value):
-        if value is None:
+        if value is None or t < self.label_t[slot]:
             return
         self.label_t[slot] = t
         self._read(t, slot, float(value), 0)

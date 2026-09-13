@@ -368,6 +368,7 @@ def test_actor_live_fake(tmp_path, enc, cfg):
     led = Table.open(tmp_path / "replay", "ledger", "r").rows
     comp = led[led["kind"] == LEDGER_KIND.index("completion")]
     assert len(comp) == 1 and comp["instance"][0] == 1 and comp["t"][0] == 88 and comp["paid"][0] == 1
+    assert m["goal_instance_id"][88] == 1 and m["goal_instance_id"][60] == 0
     assert comp["confirmation"][0] == 0 and comp["elem_name"][0] == b"stars" and comp["k"][0] == 1
     at = Table.open(tmp_path / "replay", "attempts", "r").rows
     assert at["outcome"][0] == 0 and at["t_end"][0] == 88 and (m["goal_instance_id"][89:110] != 1).all()

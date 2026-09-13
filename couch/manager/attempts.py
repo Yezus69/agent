@@ -116,6 +116,8 @@ class Manager:
     def decide(self, t, cur, cands, score, at_boundary):
         if self.queued is not None and self.active is None:
             q, self.queued = self.queued, None
+            if self.is_shelved(q, t) or (q.family == cd.PLACE and self.map.hops(cur, q.target_node) < 2):
+                return self.reject(q, cur, "precondition")
             return q
         if not cands:
             return None
@@ -317,6 +319,8 @@ class Manager:
             self.close(SUCCESS, t, cur, ledger_flags)
             return "completion"
         if k == "life_lost":
+            if a is None or int(event.get("t", t)) < a.t_start:
+                return "death"
             self.close(DEATH, int(event.get("t", t)), cur, ledger_flags)
             return "death"
         if k == "reset":

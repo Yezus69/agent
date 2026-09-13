@@ -124,6 +124,7 @@ def test_ledger_undone_predicate(tmp_path):
         C=20,
     )
     door = dict(contract=dict(action="new", text="open the door", type="interact", success=dict(type="state_change")))
+    door["targets"] = [dict(label="door", box_2d=[300, 300, 700, 700])]
     G = ledger(tmp_path / "g")
     c, reason = apply(door, dict(x, done=G.done_for_guards(2, hops)))
     assert reason == "new"
@@ -133,7 +134,8 @@ def test_ledger_undone_predicate(tmp_path):
         == "dedup: completed at t=190 s, node 2; you are still there"
     )
     castle = dict(
-        contract=dict(action="new", text="enter the castle", type="navigate", success=dict(type="place_transition"))
+        contract=dict(action="new", text="enter the castle", type="navigate", success=dict(type="place_transition")),
+        targets=[dict(label="door", box_2d=[300, 300, 700, 700])],
     )
     c, reason = apply(castle, dict(x, done=G.done_for_guards(2, hops)))
     assert reason == "new"
@@ -180,14 +182,15 @@ def test_ledger_tokens_and_flags(tmp_path):
     assert not x[:, 260].any() and not x[:, 261].any()
     x2, m2 = L.tokens(299)
     assert m2.tolist() == [1, 0, 0, 0, 0, 0, 0, 0] and x2[0, 258] == 1
-    x3, m3 = L.tokens(300)
-    assert m3.tolist() == [1, 1, 1, 0, 0, 0, 0, 0] and x3[0, 257] == 1 and x3[1, 256] == 1 and x3[0, 518] == 0
+    assert L.tokens(300)[1].tolist() == m2.tolist()
+    x3, m3 = L.tokens(301)
+    assert m3.tolist() == [1, 1, 1, 0, 0, 0, 0, 0] and x3[0, 257] == 1 and x3[1, 256] == 1 and x3[0, 518] < 1e-4
     assert not L.tokens(99)[1].any()
     x4, _ = L.tokens(36200)
     assert x4[3, 518] == 2 and 1.99 < x4[2, 518] < 2 and 1.98 < x4[0, 518] < 1.99
     assert (L.tokens(100 + 3 * HZ * MIN30)[0][:4, 518] == 2).all()
     L.completion(800, 3, 5, (None, None, None), PT, -1, 1, 1, 400, "enter", e(10), pre_region=[3])
-    x5, _ = L.tokens(800)
+    x5, _ = L.tokens(801)
     assert x5[0, 519] == 0 and not x5[0, 262:518].any() and x5[0, 256] == 1 and np.array_equal(x5[0, :256], e(10))
     for i in range(10):
         L.root_event(1000 + i, 0, "stars", i, i + 1, 1, i + 20)

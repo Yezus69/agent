@@ -578,7 +578,8 @@ class TeacherLoop:
         return True
 
     def write_log(self, job, reply):
-        summary = (json.dumps(reply.obj) if reply.obj is not None else (reply.text or ""))[:200]
+        summary = json.dumps(reply.obj) if reply.obj is not None else (reply.text or "")
+        summary = summary[: 2000 if job["kind"] == "LIVE" else 200]
         rec = dict(
             kind=job["kind"],
             tag=job["tag"],
@@ -614,7 +615,7 @@ class TeacherLoop:
             )
         elif kind in ("HUD_CHANGE", "HUD_FOLLOWUP"):
             if js.get("value") is not None:
-                self.label(p["t"], p["slot"], float(js["value"]), t)
+                self.label(p["t"], p["slot"], float(js["value"]), t, kind == "HUD_FOLLOWUP")
         elif kind == "HUD_SCHEMA":
             self.hud_schema(js, tag["t"], t)
             self.write_hud_schema()
@@ -727,7 +728,7 @@ class TeacherLoop:
             )
         for name, v in (js.get("hud_reads") or {}).items():
             if v is not None and self.slot(name) >= 0:
-                self.label(tag["t"], self.slot(name), float(v), t, row=False)
+                self.label(tag["t"], self.slot(name), float(v), t)
         if js.get("hud_changed") and "HUD_SCHEMA" not in self.queued:
             self.hud_push_t = t
             self.push(dict(kind="HUD_SCHEMA", forced=True))
@@ -829,22 +830,21 @@ class TeacherLoop:
             caption=c["caption"].encode()[:160],
         )
 
-    def label(self, t, slot, v, query_t, row=True):
+    def label(self, t, slot, v, query_t, followup=False):
         self.hud.label(t, slot, v)
         prev, self.hud_last[slot] = self.hud_last.get(slot), v
         lives = slot < len(self.elements) and self.elements[slot].get("lives")
-        if prev is not None and v != prev and ((v > prev and slot in self.root["slots"]) or lives):
+        if not followup and prev is not None and v != prev and ((v > prev and slot in self.root["slots"]) or lives):
             if slot in self.root["slots"] and v > prev:
                 self.n["root_increments"] += 1
             if not any(s == slot for _, s in self.followups):
                 self.followups += [
                     (t + round(d * self.hz), slot) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
                 ]
-        if row:
-            vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
-            vals[slot], mask[slot] = v, 1
-            self.tables["hud_labels"].append(t=t, vals=vals, mask=mask, hud_changed=0, query_t=query_t)
-            self.crops_row(t)
+        vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
+        vals[slot], mask[slot] = v, 1
+        self.tables["hud_labels"].append(t=t, vals=vals, mask=mask, hud_changed=2 * followup, query_t=query_t)
+        self.crops_row(t)
 
     def crops_row(self, t):
         if t in self.labelled:
@@ -916,7 +916,7 @@ def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None,
     from couch.teacher.embed import Embedder
 
     cfg, run_dir = load("sm64"), Path(run_dir)
-    embedder, t0 = Embedder(cfg["runtime"]["actor_device"]), time.monotonic()
+    embedder, t0 = Embedder(), time.monotonic()
     source = Source(run_dir, cfg["runtime"]["tick_hz"], playback)
     admission = Admission(cfg["teacher"], lambda: time.monotonic() - t0)
     loop = TeacherLoop(cfg, source, Client(url), embedder, admission, cfg["brief"], SPEC, run_dir, retro_pairs)

@@ -7,7 +7,7 @@ The spec is `docs/COUCH_agent_architecture.md`. It is the only source of truth. 
 tests that must exist, Appendix D the gradient-ownership oracle. Build from it; do not reinterpret it. A
 deviation (a third GPU, 20 Hz, a different emulator) is reported as a deviation.
 
-## Tree (2026-09-13, M2 built)
+## Tree (2026-09-13, M3 built)
 
 ```
 couch/adapter/base.py            section 3 types; STICK (named grid cells), stick_dir
@@ -17,18 +17,23 @@ couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller on
 couch/perception/encoder.py      DINOv3 (bf16, CUDA graph, 2.2 ms/frame), PCA fit/apply, desc
 couch/perception/exposure.py     causal exposure from acks (3)
 couch/perception/hud.py          4.3 crops (letterboxed 64x64), Change (a change of the crop's temporally stable pixels), HudSource (labels/head, debounce, epochs, deltas)
+couch/perception/tracker.py      4.4 template tracker over stored F (6 slots, 7x7 window, area/lost/changed/last_dir, replay from the sent frame within the 100-tick ring)
 couch/student/blocks.py          the one attention / SwiGLU / RMSNorm implementation (bf16 streams)
 couch/student/{compressor,rssm,kvring,planner,goal_encoder,grounder,hudcnn,heads}.py   5.1-5.6; rssm.py holds the deferred-weight-grad scan
 couch/student/model.py           Student: groups(), step (actor, one CUDA graph), wm_forward, goal_path, plan, policy, sem_forward, mgr_forward
-couch/assessor/{psi_kappa,versions,thresholds}.py   8.1, 8.2, tau_K from FPR
-couch/learn/{losses,vtrace,rewards}.py   9.3, 9.4 real-data V-trace, 1.1/8.4 segments, shaping, carry-forward; rewards.labels = sample-time labels from replay + map snapshot
+couch/assessor/{psi_kappa,versions,thresholds}.py   8.1 (f_inputs = the 340-d assessor input layout), 8.2, tau_K from FPR
+couch/verifier/{typed,confirm,root}.py   8.3 necessary conditions per success type, Verifier (VERIFY requests/answers, Kappa when validated, soft completions, crossing, the 3/h cap, 4.6 life_lost a/b/c), Root (root increments and lives decrements confirmed by the +2/+6 s follow-up reads)
+couch/manager/{candidates,scoring,attempts}.py   11.1 candidates (teacher/student/frontier/return/recover/keep), the score formula and boundary/1 Hz decisions, Instance + attempts rows, TTL/shelving/preconditions/recover arming
+couch/learn/{losses,vtrace,rewards}.py   9.3, 9.4 real-data V-trace, 1.1/8.4 segments, shaping, carry-forward; rewards.labels = sample-time labels from the replay, the snapshot, the ledger, the goals/attempts/contracts tables (completion paid/terminal, root, death, Phi, ledger tokens, SEM labels); hud_batch, attempt_batch providers
 couch/learn/trainer.py           one update (10.2, C.3) minus HER/imagination/anchors/plasticity (M4); 8 AdamW groups; CUDA graphs; holdout_eval (IDM acc per sub-factor, loc cos, f*, arming)
-couch/memory/replay.py           6.6 memmap store, hz every 16, jpeg, goals table, window sampler (+ holdout windows), Replay.open; Table/TABLES: the label tables (clip_labels, pair_labels, verify_labels, hud_labels, hud_crops, contracts)
+couch/memory/replay.py           6.6 memmap store (+ ledger_flags, psi per step), hz every 16, jpeg, goals table, window sampler (+ holdout windows), Replay.open; Table/TABLES: the IPC tables (teacher: contracts = proposals, verify_labels, hud_labels, hud_crops, clip_labels, pair_labels; actor: ledger, attempts, requests) and the enums LEDGER_KIND/REQUEST_KIND/LIVE_REASON/VERIFY_REASON
+couch/memory/ledger.py           6.2 immutable typed events over the ledger table (writer/reader with sync), done/undone predicate, completion cap counts, 5.6 ledger tokens [8,520] and the 16 ledger flags
 couch/memory/topomap.py          6.1 directed map: localize, births, teleport verdicts, BFS, 5.5 neighbourhood, frontier/return, cap, Snapshot
 couch/memory/schemas.py          6.3 schema table: e_g centroids merged at cos > 0.9, stats, LRU
-couch/runtime/{actor,publish,learner}.py   10.1 tick (cold-start PCA at 60 s, map calibration at 150 s, localisation, 4.5 ctrl/nocontrol), 9.7 publish with state rebuild (chunked H2D), 10.2 loop + main on a run dir
-couch/runtime/probe.py           11.3 probe schedule (30 SM64 controls x 8/4 ticks + 25 random pairs = 660 ticks) and coldstart (0 s and 75 s)
-couch/runtime/teacher_loop.py    the teacher process (2.1, C.4): Source (a replay dir, live or playback), Narrative (6.4), TeacherLoop (bootstrap, triggers, admission, prompts, guards, the label writer into the tables, pointing probe/SoM, JSONL log), main
+couch/runtime/{actor,publish,learner}.py   10.1 the full tick (C.1: HUD crops + HUDCNN, hud_source, tracker, manager goal inputs, ledger tokens/flags, one CUDA graph, Psi, macro/script/confirm-tap action, verifier, 1 Hz manager decisions, forced-trigger requests, replay append, actor_stats.json), 9.7 publish of [student; assessor] with state rebuild, 10.2 loop + the real providers (ledger reader, hud/attempt batches) on a run dir
+couch/runtime/main.py            one run: game + actor (cuda:0) + learner subprocess (cuda:1) + teacher subprocess (cuda:0, llama-server must be up); the cold-start script from probe.coldstart with the adapter's probe_fixup; STOP files stop the subprocesses
+couch/runtime/probe.py           11.3 probe schedule (30 SM64 controls x 8/4 ticks + 25 random pairs = 660 ticks), coldstart (0 s and 75 s) + confirm_taps (the adapter's probe_fixup: a confirm tap after each hold of a pausing control)
+couch/runtime/teacher_loop.py    the teacher process (2.1, C.4) as proposer and labeler: Source (replay dir + attempts/requests/ledger readers + actor_stats.json), Narrative (6.4), TeacherLoop (bootstrap, request consumer, triggers, admission, prompts, guards, contracts rows, label tables, hud_schema.json/controls.json, pointing probe/SoM, JSONL log), main
 couch/runtime/calib.py           4.2 PCA fit from 1800 native frames; 6.1 cos(desc_t, desc_{t-10}) samples over 60-150 s
 couch/teacher/client.py          llama-server chat with the JSON-schema grammar, image parts by budget (resize widths 320/600/880/1280), SoM grid, abort by socket close
 couch/teacher/schema.py          the reply schemas per query kind (LIVE = B.2 verbatim), MAX_TOKENS, enum_schema (HUD names / control names), valid
@@ -42,13 +47,13 @@ scripts/m0_actor.py              the actor gate: real game + student, 3000 paced
 scripts/m0_learner.py            the learner gate: random replay, synthetic providers, `B T [starts|all]`
 scripts/m1.py                    the M1 gate: real game + learner subprocess, probe, scripted loop/drop/wander, owner-side telemetry scorer, tau sweep, film
 scripts/m2.py                    the M2 gate: record (30 min: probe, two castle entries, camera/walking clips, wander), teach (the teacher loop in playback on the real server), score
+scripts/m3.py                    the M3 gate: n cold starts of runtime.main (stop 15 min after the first verified crossing or at 30 min), owner-side telemetry scorer (level 6 = inside), re-proposal check, film
 scripts/build_sm64_port.ps1      rebuilds binaries/ (gitignored) from extern/sm64-port + the two live patches
 ```
 
-Not built yet (13.1): perception/tracker.py; memory/ledger.py, skills.py; verifier/; manager/; learn/her.py, imagination.py,
-qh.py, plasticity.py, anchors.py; runtime/checkpoint.py. The actor feeds zeros and masks for HUD, tracker, ledger and manager
-inputs (goal instance 0) until M3 wires the teacher process, the verifier and the manager into the live loop; the map inputs are real.
-`git log` before `9a1de86` is history, not reference.
+Not built yet (13.1): memory/skills.py; learn/her.py, imagination.py, qh.py (the MGR losses live in trainer.attempts), plasticity.py,
+anchors.py; runtime/checkpoint.py; the labeled-clip stream (9.1 stream 2) and self mode (lambda_self = 0). `git log` before `9a1de86`
+is history, not reference.
 
 ## M0 (13.2), measured 2026-09-12 on this box
 
@@ -161,6 +166,29 @@ resets so they stay on the lawn, then seeded wander with a 6 s forward run every
   with mean pooling, the two Dense layers, L2, a seed-0 orthogonal 768->256, L2; agreement uses cos(previous e_g, new e_g) until
   intent_next exists (M4); stuck uses Psi := 0; the forced triggers that need the actor (life lost, nocontrol, Psi crossing,
   target lost) are M3; the debounce removes a reverting blip retroactively; the CONTROLS frames come from the second probe pass.
+
+## M3 (13.2), measured 2026-09-13 on this box
+
+`PYTHONPATH=. python scripts/m3.py runs/m3 5` (llama-server up on PCI GPU 1; each start = `runtime.main`: game + actor + learner
+subprocess + teacher subprocess, 10 Hz paced; stop 15 min after the first verified `crossing` or at 30 min). Numbers: see the
+gate bullets below.
+
+- Decisions at M3: the teacher proposes and labels only; the manager (actor process) owns instances, TTLs, attempts, shelving,
+  stuck/psi/target-lost/nocontrol triggers and the ledger; IPC = the append-only tables in `run/replay/` plus
+  `hud_schema.json`/`controls.json`/`actor_stats.json` (contract in the M3 build notes). The LIVE schema is B.2 with the contract
+  as `anyOf(keep, new)` where `new` requires text/type/success (+ completion_evidence) and the reply requires `targets` and
+  `macro`: without the grammar Gemma answered "menu"/menu_cleared for every goal with no text, no box and no macro; with it every
+  test frame gave navigate/place_transition with the doorway box and a forward macro. A place_transition/state_change proposal
+  without a target box is re-queried (not checkable). An unknown `target_node` hint is dropped (M2 rejected it). HUD follow-up
+  reads (+2/+6 s) use the full frame at the schema budget 560: the star "0" glyph reads as 1 about half the time at 70 (crop) and
+  280 (frame); HUD_CHANGE keeps the crop at 70. Lives decrements are confirmed like root increments (two follow-up reads must
+  agree, death credited at the decrement tick): a single misread lives crop under the pause menu was a final death. Follow-up rows
+  carry `hud_changed = 2` and are the only confirming reads; LIVE `hud_reads` are rows too. The probe carries the adapter's
+  `probe_fixup` (a confirm tap after each hold of a pausing control, `sm64.yaml`): game knowledge in the adapter layer, as M2's
+  recording did. The embedder runs on CPU (fp32) to keep GPU0 memory for llama-server + actor; the actor empties the CUDA cache
+  after the PCA fit. The tracker replays a template at most 100 ticks back (the F ring). Ledger tokens are events strictly before
+  t in both the actor and the learner. `ms` (previous tick's wall time) is a replay field. Not built: the labeled-clip stream and
+  self mode (M4), STRATEGY's "plan[0] differs from the last 3 schemas" and `restart` (12.3 #3/#4), `root_verify` (8.3).
 
 ## Substrate (the SM64 game the adapter wraps)
 

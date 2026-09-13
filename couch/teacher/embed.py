@@ -10,15 +10,13 @@ REPO = "unsloth/embeddinggemma-300m"
 
 
 class Embedder:
-    def __init__(self, device="cuda:0"):
+    def __init__(self, device="cpu"):
         snap = Path(snapshot_download(REPO))
-        self.device = device
+        self.device, dt = device, torch.float32 if device == "cpu" else torch.bfloat16
         self.tok = AutoTokenizer.from_pretrained(snap)
-        self.model = AutoModel.from_pretrained(snap, dtype=torch.bfloat16).to(device).eval()
-        self.dense = [
-            load_file(snap / d / "model.safetensors")["linear.weight"].to(device, torch.bfloat16)
-            for d in ("2_Dense", "3_Dense")
-        ]
+        self.model = AutoModel.from_pretrained(snap, dtype=dt).to(device).eval()
+        dense = ("2_Dense", "3_Dense")
+        self.dense = [load_file(snap / d / "model.safetensors")["linear.weight"].to(device, dt) for d in dense]
         q, _ = torch.linalg.qr(torch.randn(768, 256, generator=torch.Generator().manual_seed(0)))
         self.proj = q.to(device)
 

@@ -260,7 +260,7 @@ def rows(*tv):
     for t, val in tv:
         vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
         vals[0], mask[0] = val, 1
-        out.append(dict(t=t, vals=vals, mask=mask))
+        out.append(dict(t=t, vals=vals, mask=mask, hud_changed=2))
     return out
 
 
@@ -304,11 +304,11 @@ def test_root_event_time_is_increment_tick(tmp_path):
 def test_life_lost_sources(tmp_path):
     v, led, hud, tracker, req, lw = make(tmp_path)
     v.lives_drop(100, 0, "lives", 4, 3, 2)
-    assert v.root_followups([dict(t=110, vals=[3] + [0] * 7, mask=[1] + [0] * 7)]) == []
-    assert v.root_followups([dict(t=125, vals=[4] + [0] * 7, mask=[1] + [0] * 7)]) == []
-    assert v.root_followups([dict(t=170, vals=[3] + [0] * 7, mask=[1] + [0] * 7)]) == []
+    assert v.root_followups([dict(t=110, vals=[3] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2)]) == []
+    assert v.root_followups([dict(t=125, vals=[4] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2)]) == []
+    assert v.root_followups([dict(t=170, vals=[3] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2)]) == []
     v.lives_drop(105, 0, "lives", 4, 3, 2)
-    rows = [dict(t=t, vals=[3] + [0] * 7, mask=[1] + [0] * 7) for t in (126, 166)]
+    rows = [dict(t=t, vals=[3] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2) for t in (126, 166)]
     assert v.root_followups(rows) == [dict(kind="life_lost", t=105, node=2, provisional=0, elem=0)]
     assert v.life_lost(200, 2, True, True, True) == dict(kind="life_lost", t=200, node=2, provisional=0)
     assert v.life_lost(300, 2, False, True, True) is None

@@ -104,10 +104,13 @@ KEEP = {
     "progress": "partial",
     "damage": "none",
     "contract": {"action": "keep"},
+    "targets": [],
+    "macro": None,
     "narrative_delta": {},
 }
 DOOR_JS = contract("walk to the castle door", "navigate", {"type": "place_transition", "completion_evidence": "in"}, 20)
-STAR_JS = contract("collect a star", "collect", {"type": "counter", "elem": "stars", "k": 1}, 60)
+STAR = {"type": "counter", "elem": "stars", "k": 1, "completion_evidence": "+1"}
+STAR_JS = contract("collect a star", "collect", STAR, 60)
 SIGN_JS = contract("read the sign", "other", {"type": "teacher_verify", "completion_evidence": "text shown"}, 30)
 ELEMENTS = [
     dict(name="lives", box_2d=LIVES, type="counter", polarity="+", progress=False, lives=True, value=4),

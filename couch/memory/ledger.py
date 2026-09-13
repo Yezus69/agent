@@ -39,7 +39,7 @@ def todict(r):
     d = {}
     for k in NAMES:
         v = r[k]
-        d[k] = v.decode() if isinstance(v, bytes) else v.copy() if v.ndim else v.item()
+        d[k] = v.decode(errors="replace") if isinstance(v, bytes) else v.copy() if v.ndim else v.item()
     return d
 
 
@@ -192,7 +192,7 @@ class Ledger:
     def tokens_batch(self, ts):
         et, tok = self._cache()
         ts = np.asarray(ts, np.int64)
-        idx = np.searchsorted(et[1:], ts, "right")[:, None] - np.arange(8)
+        idx = np.searchsorted(et[1:], ts, "left")[:, None] - np.arange(8)
         mask = idx >= 1
         idx = np.where(mask, idx, 0)
         out = tok[idx]

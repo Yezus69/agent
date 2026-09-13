@@ -44,7 +44,7 @@ class Verifier:
             cfg["perception"]["life_lost"]["provisional_confirm_s"] * hz,
         )
         self.hist = deque(maxlen=cfg["ledger"]["crossing"]["pre_region_min"] * 60 * hz)
-        self.cursor, self.pending, self.provisional, self.place_t = 0, [], [], []
+        self.cursor, self.pending, self.provisional, self.place_t, self.bar_fired = 0, [], [], [], False
         self.t, self.cur, self.teacher_on = -1, -1, False
         self.start(None, 0, -1, None)
 
@@ -180,7 +180,8 @@ class Verifier:
         return self.root_.followups(rows, self.t, 1 if self.teacher_on else 0)
 
     def life_lost(self, t, cur, bar_zero_ctrl_drop, teleport_after_nocontrol, menu_active):
-        if bar_zero_ctrl_drop:
+        fired, self.bar_fired = self.bar_fired, bar_zero_ctrl_drop
+        if bar_zero_ctrl_drop and not fired:
             self.ledger.life_lost(t, cur, 0)
             return dict(kind="life_lost", t=t, node=cur, provisional=0)
         if teleport_after_nocontrol and not menu_active and not self.place_near(t):

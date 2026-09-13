@@ -90,9 +90,7 @@ def apply(js, ctx):
         return None, f"unreachable: node {place} is {hops} hops away"
     if place < 0 and tnode is not None:
         h = ctx["hops"](int(tnode))
-        if h is not None and h < 0:
-            return None, f"unreachable: target_node {tnode} is not a remembered place; use a shown node id or null"
-        if h is not None:
+        if h is not None and h >= 0:
             place, hops = int(tnode), h
     pre = c.get("preconditions") or []
     at = next((int(p["at_node"]) for p in pre if p.get("at_node") is not None), None)
@@ -129,6 +127,8 @@ def apply(js, ctx):
     F, R, C = ctx["replay_F"](sent_t), ctx["R"], ctx["C"]
     targets = [target(o, F, sent_t, R, C) for o in (js.get("targets") or [])[:3] if o.get("box_2d")]
     hazards = [target(o, F, sent_t, R, C) for o in (js.get("hazards") or [])[:3] if o.get("box_2d")]
+    if st in ("place_transition", "state_change") and not targets:
+        return None, f"requery: success {st} needs the target's box in targets[0]"
     fam = FAMILY.index("place" if st == "node_reached" else "text")
     tg = targets[0] if targets else None
     enc = encode_inputs(

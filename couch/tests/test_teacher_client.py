@@ -138,6 +138,7 @@ def test_valid_rejects_wrong_enum():
     assert not schema.valid("RETRO", {"A": clip, "B": clip, "preferred": "C"})
     assert not schema.valid("RETRO", {"A": clip | {"within": "nearer"}, "B": clip, "preferred": "A"})
     live = {"situation": "s", "progress": "none", "contract": {"action": "keep"}, "narrative_delta": {}}
+    live.update(targets=[], macro=None)
     assert schema.valid("LIVE", live) and not schema.valid("LIVE", live | {"progress": "done"})
     assert not schema.valid("LIVE", live | {"contract": {"action": "new", "type": "walk"}})
     assert schema.valid("POINT_SOM", {"label": "x", "cell": "H5"}) and not schema.valid(

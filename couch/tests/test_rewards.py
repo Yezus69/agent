@@ -195,8 +195,8 @@ def test_attempt_batch_provider(tmp_path):
     assert np.allclose(b["R_root"], np.exp(-(T_ROOT0 - 75) / (HZ * 1800)))
     assert (b["goal"] == enc(1)).all() and (b["cands"][:, 1] == enc(2)).all()
     assert (b["cand_mask"] == [[False, True, True, True] + [False] * 8] * 3).all()
-    assert not b["ledger_mask_start"].any() and (b["ledger_mask_end"] == [[1, 1, 0, 0, 0, 0, 0, 0]] * 3).all()
-    assert np.allclose(b["ledger_in_end"][:, 0, :256], egs(11), atol=1e-3)
+    assert not b["ledger_mask_start"].any() and (b["ledger_mask_end"] == [[1, 0, 0, 0, 0, 0, 0, 0]] * 3).all()
+    assert (b["ledger_in_end"][:, 0, 256 + 2] == 1).all()
     assert (b["desc_node_start"] == snap.views[0, 0]).all() and (b["desc_node_end"] == snap.views[1, 0]).all()
     assert (b["ledger_flags_start"] == 75 / 400).all() and (b["ledger_flags_end"] == T_PAID / 400).all()
     assert rewards.attempt_batch(at.rows[:0], replay, lg, snap, cfg, rng, N) is None

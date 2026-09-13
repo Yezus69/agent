@@ -17,6 +17,8 @@ class Root:
     def followups(self, rows, now, confirmation):
         for r in rows:
             t = int(r["t"])
+            if r["hud_changed"] != 2:
+                continue
             for p in self.pending:
                 if r["mask"][p["slot"]] and t > p["t"]:
                     p["reads"][t] = float(r["vals"][p["slot"]])
