@@ -614,7 +614,9 @@ class Actor:
         if scripted:
             a, mu = self.script[t], np.zeros(15, np.float32)
         elif macro_on:
-            a, mu, self.macro_i = self.macro[self.macro_i], np.zeros(15, np.float32), self.macro_i + 1
+            a, mu, self.macro_i = self.macro[self.macro_i].copy(), np.zeros(15, np.float32), self.macro_i + 1
+            if self.pause is not None:
+                a[self.pause] = 0
         elif repeat:
             a, mu = self.a, np.zeros(15, np.float32)
         elif self.policy == "uniform":
