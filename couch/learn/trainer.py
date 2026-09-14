@@ -9,8 +9,9 @@ from torch import nn
 from couch.assessor.psi_kappa import endpoints, kappa_loss, psi_loss
 from couch.assessor.thresholds import tau_from_fpr
 from couch.assessor.versions import Version, next_w
-from couch.learn import losses, rewards, vtrace
+from couch.learn import gate, losses, rewards, vtrace
 from couch.learn.anchors import Approved, host_copy
+from couch.learn.imagine import imagine
 from couch.learn.streams import idm_pairs
 from couch.memory.skills import windows
 from couch.student.heads import twohot_ce, twohot_decode
@@ -151,7 +152,7 @@ class Trainer:
         self.device, self.providers = torch.device(device), providers
         self.lc = lc = cfg["learn"]
         o, w = lc["opt"], lc["loss_w"]
-        self.w = dict(w, actor=w["real_ac"], critic=w["real_ac"], psi=1.0)
+        self.w = dict(w, actor=w["real_ac"], critic=w["real_ac"], psi=1.0, actor_im=1.0, critic_im=1.0)
         self.gamma, self.lam = cfg["rewards"]["gamma_L"], lc["lambda"]
         self.groups = dict(student.groups(), ASSESSOR=list(assessor.parameters()))
         decay = decay_ids(student) | decay_ids(assessor)
@@ -198,7 +199,7 @@ class Trainer:
             (
                 "labeled_batches full_updates idm_only_updates labeled_live_clips labeled_retro_clips "
                 "consistent_pair_batches kappa_batches hud_batches idm_batches skill_batches carried_rewards "
-                "blocked_publishes anchor_checks"
+                "blocked_publishes anchor_checks imagined_updates imagined_starts"
             ).split()
             + HER_COUNTERS,
             0,
@@ -442,11 +443,17 @@ class Trainer:
         )
         L["actor"] = vtrace.actor_loss(lp, st.entropy(pi, pm).sum(-1), adv, S, valid, lc["entropy"])
         bc = lc["bc"]
-        gain = (d["phi"][:, 1:] - d["phi"][:, :1]).masked_fill(~d["local_valid"][:, 1:], -torch.inf)
-        rise = gain.max(1).values > bc["phi_rise"]
-        rise = rise | d["completion"][:, :T].bool().any(1)
+        start = torch.zeros_like(inst, dtype=torch.bool).scatter(1, nxt, valid & seg_end & ~cont.bool())
+        start[:, 1:] |= inst[:, 1:] != inst[:, :-1]
+        start[:, 0] = True
+        segment = start.cumsum(1)
+        first = torch.where(start, torch.arange(inst.shape[1], device=self.device), 0).cummax(1).values
+        good = d["phi"] - d["phi"].gather(1, first) > bc["phi_rise"]
+        good[:, :T] |= d["completion"][:, :T].bool()
+        good &= d["local_valid"]
+        rise = ((segment[ar, keep, None] == segment[:, None]) & good[:, None]).any(-1)
         override = d["override_mask"][ar, keep].bool() & ~pm
-        m = valid & override.any(-1) & rise[:, None]
+        m = valid & override.any(-1) & rise
         wb = (bc["beta"] * adv / S).exp().clamp(max=bc["clip"])
         xd = torch.cat([u[ar, keep].detach(), p[ar, keep].detach(), gctx[ar, keep], fl[ar, keep]], -1)
         L["bc"] = -((wb.detach() * (st.logprob(st.actor(xd), ak, pm) * override).sum(-1)) * m).sum() / m.sum().clamp(
@@ -484,6 +491,12 @@ class Trainer:
         ad.update({k: c[k] for k in COLS}, **{k: lab[k] for k in AC_LAB})
         o2 = self.graphed("ac", self.ac, self.params, ad)
         self.pending["S"] = o2.pop("S")
+        if self.w_im > 0:
+            terminal = lab["completion"].bool() | lab["life_lost"].bool() | lab["reset"].bool()
+            valid = b["local_valid"].bool() & ~lab["mask"].bool() & ~terminal
+            o2.update(imagine(self, dict(ad, goal=b["g"], valid=valid)))
+            self.counters["imagined_updates"] += 1
+            self.counters["imagined_starts"] += int(valid[:, : lc["T"]].sum())
         return dict(o, **o2)
 
     def skill(self, k):
@@ -643,6 +656,9 @@ class Trainer:
         self.evaluate_idm()
         if len(self.replay) / self.cfg["runtime"]["tick_hz"] - self.skill_probe_t >= 3600:
             self.skill_probe()
+        if self.lc["imagination"]["enabled"] == "gate" and self.step % self.lc["imagination"]["every"] == 0:
+            self.metrics.update(gate.measure(self))
+            self.H_eff, self.w_im = self.metrics["H_eff"], self.metrics["w_im"]
         if self.step % self.cfg["anchors"]["check_every_updates"] == 0:
             self.evaluate()
             self.anchor_check()
@@ -651,24 +667,7 @@ class Trainer:
 
     @torch.no_grad()
     def holdout_eval(self, n_windows=8):
-        st, lc, T, bi = self.student, self.lc, self.lc["T"], self.lc["burnin"]
-        win = self.replay.sample_windows(n_windows, T + lc["T_extra"], bi, self.rng, **self.sw, holdout=True)
-        lab = self.providers["labels"](win, self.version)
-        d = {k: torch.as_tensor(win[k]).to(self.device) for k in PERCEPTION + ("a", "ambiguous", "hz0")}
-        tgt, valid = (torch.as_tensor(lab[k][:, :T]).to(self.device) for k in ("loc_target", "loc_valid"))
-        x = {k: d[k] for k in PERCEPTION}
-        with torch.autocast("cuda", torch.bfloat16, enabled=self.device.type == "cuda"):
-            h = st.wm_core({k: v[:, :bi] for k, v in x.items()}, d["a"][:, :bi], d["hz0"][:, : st.d_h].float())[-1]
-            wm, _ = st.wm_forward({k: v[:, bi:] for k, v in x.items()}, d["a"][:, bi:], dict(h=h))
-        a, ok = d["a"][:, bi : bi + T].long(), d["ambiguous"][:, bi + 1 : bi + T + 1] == 0
-        nz = ok[..., None] & (a != torch.tensor(st.neutral, device=a.device))
-        hit = [
-            ((lg.argmax(-1) == a[..., f]) & nz[..., f]).sum() / nz[..., f].sum()
-            for f, lg in enumerate(wm["idm_logits"])
-        ]
-        acc = torch.stack(hit).float().cpu().numpy()
-        cos, v = F_.cosine_similarity(wm["loc"][:, :T].float(), tgt.float(), -1), valid.bool()
-        return acc, cos[v].mean().item() if v.any() else float("nan")
+        return gate.holdout(self, n_windows)
 
     @torch.no_grad()
     def evaluate_idm(self, force=False):
