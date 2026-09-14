@@ -27,7 +27,7 @@ The teacher sees six sampled recent frames, the current frame and remembered thu
 
 Castle-entry schema 2 had its third timeout at tick 10610 and was shelved until 19610. A renewed visible opportunity did not override that 15-minute cooldown. Removing it alone would still leave bad targets and largely unconditioned forward advice. No counterfactual execution was tested.
 
-The failure is the gap between recognizing a castle in language and obtaining effective control: unreliable target grounding, delayed advice, rejection of renewed opportunities, and no demonstrated independent approach skill. See [the exact trace](../runs/painting_20260914/owner_review/long_gemma/castle_visible.md) and [four source frames with reconstructed selected cells](../runs/painting_20260914/owner_review/long_gemma/castle_visible_trace.png). The frames are not a complete archive of each original multimodal request.
+The failure is the gap between recognizing a castle in language and obtaining effective control: unreliable target grounding, delayed advice, rejection of renewed opportunities, and no demonstrated independent approach skill. See [the exact trace](../../../runs/painting_20260914/owner_review/long_gemma/castle_visible.md) and [four source frames with reconstructed selected cells](../../../runs/painting_20260914/owner_review/long_gemma/castle_visible_trace.png). The frames are not a complete archive of each original multimodal request.
 
 ## Major issues, ordered by their connection to learning
 
