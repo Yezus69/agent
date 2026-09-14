@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from couch.configs import load
-from couch.memory.replay import LEDGER_KIND
+from couch.memory.replay import LEDGER_KIND, TABLES
 from couch.runtime.actor import Actor
 from scripts import m5
 
@@ -132,7 +132,7 @@ def test_m5_requires_verified_course_transition_and_exact_wall_limit(tmp_path, m
     data = [m5.TELEM.pack(t, level, 1, 0, 0, 0, 0, 0, 0) for t, level in enumerate(levels)]
     (tmp_path / "telem.bin").write_bytes(b"".join(data))
     walls.tofile(tmp_path / "wall.bin")
-    rows = np.zeros(2, [("kind", "i4"), ("t", "i8")])
+    rows = np.zeros(2, TABLES["ledger"])
     rows["kind"], rows["t"] = LEDGER_KIND.index("crossing"), [1, 3]
     jpeg = cv2.imencode(".jpg", np.zeros((240, 320, 3), np.uint8))[1].tobytes()
 
@@ -143,7 +143,7 @@ def test_m5_requires_verified_course_transition_and_exact_wall_limit(tmp_path, m
         def jpeg(self, tick):
             return jpeg
 
-    monkeypatch.setattr(m5.Replay, "open", lambda path: Replay())
+    monkeypatch.setattr(m5.Replay, "open", lambda *args: Replay())
     monkeypatch.setattr(m5.Table, "open", lambda *args: SimpleNamespace(rows=rows))
     monkeypatch.setattr(
         m5.cv2, "VideoWriter", lambda *args: SimpleNamespace(write=lambda image: None, release=lambda: None)
@@ -174,7 +174,9 @@ def test_scored_telemetry_matches_current_frame_after_previous_action_receives(m
 
 
 @pytest.mark.parametrize("level", [6, 9])
-def test_m5_stops_after_delayed_painting_verification_only(tmp_path, monkeypatch, level):
+def test_m5_keeps_playing_after_painting_until_wall_limit(tmp_path, monkeypatch, level):
+    now = [0.0]
+
     def game(run, seed):
         raw = (run / "telem.bin").open("wb", buffering=0)
         raw.write(b"".join(m5.TELEM.pack(t, level, 1, 0, 0, 0, 0, 0, 0) for t in range(21)))
@@ -187,12 +189,16 @@ def test_m5_stops_after_delayed_painting_verification_only(tmp_path, monkeypatch
         actor.t = 249
         assert not stop(actor)
         actor.t = 250
-        assert stop(actor) is (level == 9)
+        assert not stop(actor)
+        now[0] = minutes * 60 - 0.001
+        assert not stop(actor)
+        now[0] = minutes * 60
+        assert stop(actor)
         return {}
 
     monkeypatch.setattr(m5, "Scored", game)
     monkeypatch.setattr(m5, "main", main)
-    monkeypatch.setattr(m5.time, "monotonic", lambda: 0)
+    monkeypatch.setattr(m5.time, "monotonic", lambda: now[0])
     m5.start(tmp_path, url="http://127.0.0.1:8091")
 
 

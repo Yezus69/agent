@@ -158,6 +158,7 @@ class Actor:
         self.f_win, self.psi, self.psi_hist = deque(maxlen=8), 0.0, deque(maxlen=PSI_HIST_S * hz)
         self.macro, self.macro_i = np.zeros((0, len(self.neutral)), np.int16), 0
         self.motor = cfg["teacher"].get("motor", {}).get("enabled", False)
+        self.motor_wait_until = 0
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
         self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
@@ -237,6 +238,7 @@ class Actor:
             self.rgb_frames.clear()
             self.rgb_pending = None
         self.macro, self.prev_ns, self.prev_id, self.a, self.lag_prev = self.macro[:0], None, -1, self.neutral, 0
+        self.motor_wait_until = 0
         self.restart_t, self.long_t, self.restart_pending = self.t, self.t, False
         self.bootstrap_until = self.t + self.hz * self.cfg["runtime"].get("bootstrap_wait_s", 0)
 
@@ -979,6 +981,9 @@ class Actor:
         elif t < self.bootstrap_until:
             a, override[:] = self.neutral.copy(), True
             sources.add("injected")
+        elif self.motor and not macro_on and t < self.motor_wait_until:
+            a, override[:] = self.neutral.copy(), True
+            sources.add("injected")
         else:
             cameras = np.array([self.control_class(a)[2] for a in self.servo.actions])
             steer = None if macro_on and self.motor else self.servo.act(
@@ -1005,6 +1010,8 @@ class Actor:
                 a[mask], override[mask] = self.macro[self.macro_i, mask], True
                 self.macro_i += 1
                 sources.add("macro")
+                if self.motor:
+                    self.motor_wait_until = t + round(self.cfg["teacher"]["motor"].get("settle_wait_s", 20) * self.hz)
             c = self.cfg["perception"]["nocontrol"]
             if (
                 self.ctrl < c["ctrl_thresh"]

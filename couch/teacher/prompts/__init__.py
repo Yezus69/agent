@@ -80,8 +80,8 @@ def live(ctx):
             "choose the next short control experiment from the current frame and observed action effects.",
         )
         line += (
-            " You control locomotion as well as buttons. Give a macro of 1-3 sequential stages, "
-            "total at most 2000 ms. Each stage releases every unnamed control. "
+            " You control locomotion as well as buttons. Give exactly one macro stage of at most 2000 ms. "
+            "The stage releases every unnamed control. "
             "To press buttons simultaneously with a stick stage, "
             "add with: [{control: button_name, value: tap or hold}]. "
             "Use the visible character, reachable ground, and target to choose a direction and duration. "
@@ -89,6 +89,7 @@ def live(ctx):
             "The two experiment frames are historical; the last frame is current and determines the next action. "
             "Use camera controls when needed to see the path. The goal can be a reachable intermediate waypoint "
             "when the final target is obstructed. Never invent a map node."
+            " Allow time for multiple control experiments and their reviews when setting the goal timeout."
         )
     if ctx.get("som"):
         line = line.replace("boxes [y1,x1,y2,x2] on the 0-1000 grid", "cell labels")

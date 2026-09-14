@@ -636,7 +636,8 @@ class TeacherLoop:
                 "label", "cell" if job.get("som", False) else "box_2d"
             ]
         if qk == "LIVE" and ctx.get("motor"):
-            schema["properties"]["macro"]["maxItems"] = 3
+            schema["properties"]["macro"]["maxItems"] = 1
+            schema["properties"]["macro"]["items"]["properties"]["ms"]["maximum"] = 2000
             schema["properties"]["macro"]["items"]["properties"]["with"] = {
                 "type": "array", "maxItems": 3,
                 "items": {"type": "object", "required": ["control", "value"], "properties": {
