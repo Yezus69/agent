@@ -392,20 +392,17 @@ class Actor:
         positive = [v for pressed, v in self.motion if pressed]
         neutral = [v for pressed, v in self.motion if not pressed]
         self.feature_ratio = np.mean(positive) / max(np.mean(neutral), 1e-9) if positive and neutral else float("inf")
-        if not self.armed:
-            self.nocontrol = self.n_low = 0
-            return
-        if not ambiguous and exposure[f] != self.neutral[f]:
+        if not ambiguous and 0 <= f < len(exposure) and exposure[f] != self.neutral[f]:
             logits = np.split(self.result["idm"][0], np.cumsum(self.sizes)[:-1])[f]
             p = np.exp(logits - logits.max())
             p = p[int(exposure[f])] / p.sum()
             self.ctrl = self.ctl["ema"] * self.ctrl + (1 - self.ctl["ema"]) * p
-            low = self.ctrl < cfg["ctrl_thresh"] and self.feature_ratio < cfg["feature_ratio_max"]
+            low = self.armed and self.ctrl < cfg["ctrl_thresh"] and self.feature_ratio < cfg["feature_ratio_max"]
             self.n_low = self.n_low + 1 if low else 0
             if self.n_low >= cfg["ticks"] and not self.nocontrol:
                 self.nocontrol = 1
                 self.map.event(2)
-        if self.ctrl > cfg["clear_ctrl"] or self.feature_ratio > cfg["feature_ratio_clear"]:
+        if not self.armed or self.ctrl > cfg["clear_ctrl"] or self.feature_ratio > cfg["feature_ratio_clear"]:
             self.nocontrol = self.n_low = 0
 
     def change(self, t, s, v, node, src=0):

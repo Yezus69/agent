@@ -64,13 +64,12 @@ def args_of(r):
 
 def coherence(F, box, R, C):
     y, x = (np.arange(R) + 0.5) / R * 1000, (np.arange(C) + 0.5) / C * 1000
-    yy, xx = np.meshgrid(y, x, indexing="ij")
-    inside = ((yy >= box[0]) & (xx >= box[1]) & (yy <= box[2]) & (xx <= box[3])).ravel()
+    inside = (((y >= box[0]) & (y < box[2]))[:, None] & ((x >= box[1]) & (x < box[3]))).ravel()
     n_in = int(inside.sum())
     if n_in < POINT_MIN or n_in == len(inside):
         return dict(n_in=n_in, cos_in=0.0, cos_out=0.0, passed=False)
     Fn = F / (np.linalg.norm(F, axis=1, keepdims=True) + 1e-6)
-    m = Fn[inside].mean(0)
+    m = np.asarray(F, np.float32)[inside].mean(0)
     m /= np.linalg.norm(m) + 1e-6
     cin, cout = float((Fn[inside] @ m).mean()), float((Fn[~inside] @ m).mean())
     return dict(n_in=n_in, cos_in=cin, cos_out=cout, passed=bool(cin - cout >= POINT_MARGIN))

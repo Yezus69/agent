@@ -17,7 +17,7 @@ from couch.memory.ledger import Ledger
 from couch.memory.replay import Replay, Table
 from couch.memory.skills import anchor_steps, sample, segments, windows
 from couch.memory.topomap import Snapshot
-from couch.runtime.publish import write_blob
+from couch.runtime.publish import replace, write_blob
 from couch.student.model import Student
 from couch.teacher.guards import SOURCE
 
@@ -68,10 +68,9 @@ def run(trainer, publish_dir, first_update_s=0, rate_caps=(1, 3), publish_every_
                 publish_blocked=trainer.approved.blocked,
                 anchor_restores=trainer.approved.restores,
             )
-            path = Path(publish_dir).parent / "learner_stats.json"
-            tmp = path.with_suffix(".tmp")
+            tmp = Path(publish_dir).parent / "learner_stats.tmp"
             tmp.write_text(json.dumps(out))
-            tmp.replace(path)
+            replace(tmp, tmp.with_suffix(".json"))
             print(json.dumps(out), flush=True)
             log_due = now + 5
         time.sleep(0.005)
