@@ -238,6 +238,9 @@ class TeacherLoop:
         self.memory_t = -1
         self.track_counts = {}
         self.motor_reviewed_end, self.motor_history = -1, []
+        self.motor_reviewed_source = dict(macro=-1, student=-1)
+        self.motor_review_next = "macro"
+        self.menu_history = []
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
         self.elements, self.boxes, self.hud_t, self.stale_read = [], [], -1, {}
         self.hud_change = hud.Change()
@@ -312,7 +315,9 @@ class TeacherLoop:
             reason = VERIFY_REASON[r["reason"]]
             if reason == "goal_switch":
                 pl["transition"] = True
-            urgent = reason in ("achieved", "scene_change", "goal_switch")
+            urgent = reason in ("achieved", "scene_change", "goal_switch") or (
+                reason != "sample" and self.tc["verify"].get("transition_review_s", 0) > 0
+            )
             self.push(dict(kind="VERIFY", forced=urgent, payload=dict(pl, goal=text, evidence=ev)))
         else:
             self.push(dict(kind="STRATEGY", forced=True, payload=dict(stuck=True)))
@@ -418,10 +423,47 @@ class TeacherLoop:
 
     def done_str(self, done):
         out = []
+        if not done:
+            return out
+        attempts, labels, events = (self.source.rows(name) for name in ("attempts", "verify_labels", "ledger"))
         for d in done:
             text = d.get("text") or self.schemas.text.get(d["schema_id"], f"schema {d['schema_id']}")
             text = text.decode(errors="replace") if isinstance(text, bytes) else text
-            line = f"{text}: completed at t={d['t'] / self.hz:.0f} s, node {d['node']}"
+            state = "tentative completion" if d.get("soft") else "completion recorded"
+            line = f"{text}: {state} at t={d['t'] / self.hz:g} s, node {d['node']}"
+            instance = d.get("instance", -1)
+            verified = events[
+                (events["kind"] == LEDGER_KIND.index("completion"))
+                & (events["instance"] == instance)
+                & (events["t"] == d["t"])
+                & (events["schema_id"] == d["schema_id"])
+                & (events["confirmation"] == 1)
+                & (events["soft"] == 0)
+            ]
+            source = attempts[
+                (attempts["instance"] == instance)
+                & (attempts["t_end"] == d["t"])
+                & (attempts["schema_id"] == d["schema_id"])
+                & (attempts["outcome"] == OUTCOME.index("success"))
+            ]
+            if not d.get("soft") and len(verified) and len(source):
+                a = source[-1]
+                evidence = a["evidence"].decode(errors="replace")
+                matches = labels[
+                    (labels["instance"] == instance)
+                    & (labels["before_t"] == a["t_start"])
+                    & (labels["after_t"] > a["t_start"])
+                    & (labels["after_t"] <= d["t"])
+                    & (labels["query_t"] >= labels["after_t"])
+                    & (labels["query_t"] <= d["t"])
+                    & (labels["answer"] == ANSWER["yes"])
+                ]
+                if evidence and len(matches):
+                    r = matches[-1]
+                    line += (
+                        f"; independent VERIFY confirmed this historical criterion in frames "
+                        f"t={r['before_t'] / self.hz:g} and t={r['after_t'] / self.hz:g} s: " + json.dumps(evidence)
+                    )
             out.append(line + ("; undone" if d.get("undone") else ""))
         return out
 
@@ -498,7 +540,14 @@ class TeacherLoop:
             if self.tc.get("motor", {}).get("enabled", False):
                 from couch.teacher.motor import action_text, episode
 
-                experiment = episode(self.source, t, self.hz, self.motor_reviewed_end)
+                balanced = self.tc.get("motor", {}).get("student_repeat_s", 0) > 0
+                experiment = episode(
+                    self.source,
+                    t,
+                    self.hz,
+                    self.motor_reviewed_source if balanced else self.motor_reviewed_end,
+                    self.motor_review_next if balanced else None,
+                )
                 if experiment is not None:
                     experiment["actions"] = action_text(
                         self.source.replay.m["a"][experiment["start"] : experiment["end"]], self.spec, self.hz
@@ -531,6 +580,7 @@ class TeacherLoop:
                 failure_clips=self.failure_clips() if p.get("stuck") else [],
                 motor=self.tc.get("motor", {}).get("enabled", False),
                 motor_history=self.motor_history[-6:],
+                dialogue_history=self.menu_history,
                 experiment=experiment,
                 experiment_frames=[]
                 if experiment is None
@@ -730,6 +780,10 @@ class TeacherLoop:
                 self.admission.record("CONTROL_REVIEW", sum(r["seconds"] for r in result["reviews"]))
                 job["motor_review"] = result
                 self.motor_reviewed_end = result["end"]
+                if "motor_source" in result:
+                    selected = result["motor_source"]
+                    self.motor_reviewed_source[selected] = result["end"]
+                    self.motor_review_next = "student" if selected == "macro" else "macro"
                 self.motor_history.append(
                     dict(
                         goal=result["goal"],
@@ -1068,6 +1122,13 @@ class TeacherLoop:
                     )
                     self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=line)))
                     return
+                if grounding.get("remember_dialogue"):
+                    for check in checks:
+                        if check["accepted"]:
+                            text = check["reply"]["obj"]["text"][:240]
+                            self.menu_history = [r for r in self.menu_history if r["text"] != text]
+                            self.menu_history.append(dict(t_s=tag["t"] / self.hz, text=text))
+                            self.menu_history = self.menu_history[-4:]
         self.ground_labels(js, job, t)
         if job.get("som"):
             js = js | {

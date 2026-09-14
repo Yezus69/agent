@@ -4,7 +4,7 @@ from couch.memory.replay import LEDGER_KIND, SCRIPTED_SOURCE
 from couch.memory.skills import windows
 
 
-def episodes(replay, clips, ledger, cfg, holdout=False):
+def episodes(replay, clips, ledger, cfg, holdout=False, within=1):
     if clips is None:
         return []
     m, n = replay.m, len(replay)
@@ -22,7 +22,7 @@ def episodes(replay, clips, ledger, cfg, holdout=False):
         seen.add(identity)
         if ((ordinal + 1) % period == 0) != holdout:
             continue
-        if row["within"] != 1 or row["damage"] != 0 or row["weight"] <= 0:
+        if row["within"] != within or row["damage"] != 0 or row["weight"] <= 0:
             continue
         if not (0 <= lo < hi < n and 0 < inst < len(replay.goals) and replay.goals[inst]["valid"]):
             continue

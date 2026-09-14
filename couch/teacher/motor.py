@@ -25,9 +25,9 @@ REVIEW_QUESTION = (
 )
 
 
-def episode(source, t, hz, reviewed_end):
+def episode(source, t, hz, reviewed_end, preferred_source=None):
     m = source.replay.m
-    lo = max(0, t - 30 * hz, reviewed_end)
+    lo = max(0, t - (60 if preferred_source else 30) * hz, 0 if preferred_source else reviewed_end)
     if lo >= t:
         return None
     source_kind = np.asarray(m["scripted_source"][lo : t + 1])
@@ -40,6 +40,18 @@ def episode(source, t, hz, reviewed_end):
     ends = np.flatnonzero((kind[:-1] > 0) & (kind[:-1] != kind[1:])) + lo + 1
     if not len(ends):
         return None
+    if preferred_source:
+        order = (preferred_source, "student" if preferred_source == "macro" else "macro")
+        for name in order:
+            cursor = reviewed_end.get(name, -1)
+            for end in ends[::-1]:
+                if end <= cursor or kind[end - lo - 1] != (1 if name == "macro" else 2):
+                    continue
+                sample = episode(source, int(end), hz, cursor)
+                if sample is not None and sample["start"] >= lo and sample["end"] == end:
+                    return dict(sample, motor_source=name)
+        return None
+
     end = int(ends[-1])
     start = end - 1
     while start > lo and kind[start - lo - 1] == kind[end - lo - 1]:

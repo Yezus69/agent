@@ -41,6 +41,13 @@ def live(ctx):
         parts.insert(0, text("Narrative: " + (ctx["narrative"] or "none yet")))
         parts += [text("Stats: " + ctx["stats"])] + thumbs(ctx, ctx["thumbs"]) + clip(ctx, ctx["clip"], T["clip"])
     if ctx.get("motor"):
+        if ctx.get("dialogue_history"):
+            parts.append(
+                text(
+                    "Historical in-game panel text, not evidence that a panel is currently open: "
+                    + json.dumps(ctx["dialogue_history"])
+                )
+            )
         parts += [text("Recent observed control experiments: " + json.dumps(ctx.get("motor_history", [])))]
         if ctx.get("experiment"):
             ex = ctx["experiment"]

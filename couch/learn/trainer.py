@@ -118,7 +118,12 @@ def capture(fn, params, xs, pool):
                 out = fn(*ins)
             if req:
                 go = [torch.empty_like(o) for o in out]
-                torch.autograd.grad([o for o in out if o.requires_grad], req, go, allow_unused=True)
+                torch.autograd.grad(
+                    [o for o in out if o.requires_grad],
+                    req,
+                    [g for o, g in zip(out, go, strict=True) if o.requires_grad],
+                    allow_unused=True,
+                )
     torch.cuda.current_stream().wait_stream(s)
     fwd, bwd, gin = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph(), ()
     with torch.cuda.graph(fwd, pool=pool, capture_error_mode="thread_local"), ac:
@@ -126,7 +131,12 @@ def capture(fn, params, xs, pool):
     gout = [torch.empty_like(o) for o in out]
     if req:
         with torch.cuda.graph(bwd, pool=fwd.pool(), capture_error_mode="thread_local"):
-            gin = torch.autograd.grad([o for o in out if o.requires_grad], req, gout, allow_unused=True)
+            gin = torch.autograd.grad(
+                [o for o in out if o.requires_grad],
+                req,
+                [g for o, g in zip(out, gout, strict=True) if o.requires_grad],
+                allow_unused=True,
+            )
     it = iter(gin)
     ret = tuple(next(it) if x.requires_grad else None for x in ins) + tuple(it)
 
@@ -468,6 +478,11 @@ class Trainer:
             motor = d["motor_positive"][ar, keep].bool() & (inst[ar, keep] > 0) & d["local_valid"][ar, keep]
             rise |= motor
             rise &= ~d["motor_holdout"][ar, keep].bool()
+        negative = torch.zeros_like(valid)
+        if bc.get("motor_feedback") and bc.get("motor_negative_weight", 0) > 0:
+            negative = d["motor_negative"][ar, keep].bool() & (inst[ar, keep] > 0) & d["local_valid"][ar, keep]
+            negative &= ~d["motor_holdout"][ar, keep].bool()
+            rise &= ~negative
         student_motor = motor & (d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("none"))
         override |= student_motor[..., None] & ~pm
         injected = d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("injected")
@@ -475,15 +490,26 @@ class Trainer:
         wb = (bc["beta"] * adv / S).exp().clamp(max=bc["clip"])
         wb = torch.where(motor, torch.ones_like(wb), wb)
         xd = torch.cat([u[ar, keep].detach(), p[ar, keep].detach(), gctx[ar, keep], fl[ar, keep]], -1)
-        L["bc"] = -((wb.detach() * (st.logprob(st.actor(xd), ak, pm) * override).sum(-1)) * m).sum() / m.sum().clamp(
-            min=1
-        )
+        bc_lp = st.logprob(st.actor(xd), ak, pm)
+        L["bc"] = -((wb.detach() * (bc_lp * override).sum(-1)) * m).sum() / m.sum().clamp(min=1)
+        source = d["scripted_source"][ar, keep]
+        student_negative = (source == SCRIPTED_SOURCE.index("none")) & ~d["override_mask"][ar, keep].bool().any(-1)
+        scripted_negative = (source == SCRIPTED_SOURCE.index("macro")) | (source == SCRIPTED_SOURCE.index("mixed"))
+        scripted_negative &= d["override_mask"][ar, keep].bool().any(-1)
+        nm = valid & negative & ~motor & (student_negative | scripted_negative) & (~pm).any(-1)
+        rho = (bc_lp.detach() - d["mu_logprob"][ar, keep].float()).sum(-1).clamp(max=0).exp()
+        penalty = (rho * bc_lp.sum(-1) * nm).sum() / nm.sum().clamp(min=1)
+        L["bc"] += bc.get("motor_negative_weight", 0) * penalty
         return dict(
             L,
             S=prange(targets, valid),
             bc_ticks=m.sum(),
             bc_factors=(override & m[..., None]).sum(),
             motor_bc_ticks=(m & motor).sum(),
+            motor_negative_ticks=nm.sum(),
+            motor_negative_student_ticks=(nm & student_negative).sum(),
+            motor_negative_scripted_ticks=(nm & scripted_negative).sum(),
+            motor_negative_rho=(rho * nm).sum() / nm.sum().clamp(min=1),
         )
 
     def main(self, b, state):
@@ -516,9 +542,19 @@ class Trainer:
         ad.update(seg_id=c["seg_id"], **{k: c[k] for k in COLS}, **{k: lab[k] for k in AC_LAB})
         if lc["bc"].get("motor_feedback"):
             ad.update({k: lab[k] for k in ("motor_positive", "motor_holdout")})
+            if lc["bc"].get("motor_negative_weight", 0) > 0:
+                ad["motor_negative"] = lab["motor_negative"]
         o2 = self.graphed("ac", self.ac, self.params, ad)
         self.pending["S"] = o2.pop("S")
-        for key in ("bc_ticks", "bc_factors", "motor_bc_ticks"):
+        for key in (
+            "bc_ticks",
+            "bc_factors",
+            "motor_bc_ticks",
+            "motor_negative_ticks",
+            "motor_negative_student_ticks",
+            "motor_negative_scripted_ticks",
+            "motor_negative_rho",
+        ):
             self.pending[key] = o2.pop(key)
         if self.w_im > 0:
             terminal = lab["completion"].bool() | lab["life_lost"].bool() | lab["reset"].bool()

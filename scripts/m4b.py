@@ -29,6 +29,8 @@ def install(actor, weights, sidecar):
     actor.cfg["teacher"]["eps_macro"].update(start=0.0, end=0.0)
     actor.cfg["teacher"].setdefault("motor", {})["student_practice"] = False
     actor.policy_trial_start, actor.policy_trial_until, actor.policy_trial_instance = 0, 0, 0
+    actor.practice_until = 0
+    actor.pending_macro = None
     actor.cfg["perception"]["servo"]["goal_types"] = []
 
 

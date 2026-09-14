@@ -166,26 +166,74 @@ def test_review_rejects_failed_reverse_request(monkeypatch):
 def test_short_controller_episode_retains_exposure_and_boundary_guards(length):
     src = source()
     m = src.replay.m
-    m['scripted_source'][:] = 0
-    m['scripted_source'][5:5+length] = SCRIPTED_SOURCE.index('macro')
-    m['a'][:] = neutral(SPEC)
-    kinds = [kind for _,kind,size in SPEC.factors for _ in range(1 if kind=='grid' else size)]
-    control = next(i for i,kind in enumerate(kinds) if kind != 'grid')
-    m['a'][5,control] = 1
-    m['a_exposure'][:] = np.concatenate([m['a'][:1],m['a'][:-1]])
-    assert motor.episode(src,20,10,-1)['end'] == 5+length
-    m['a_exposure'][6,control] = 0
-    assert motor.episode(src,20,10,-1) is None
-    m['a_exposure'][6,control] = 1
-    m['lag'][5] = 1
-    assert motor.episode(src,20,10,-1) is None
-    m['lag'][5] = 0
-    m['goal_instance_id'][5+length] = 2
-    assert motor.episode(src,20,10,-1) is None
-    m['goal_instance_id'][5+length] = 1
+    m["scripted_source"][:] = 0
+    m["scripted_source"][5 : 5 + length] = SCRIPTED_SOURCE.index("macro")
+    m["a"][:] = neutral(SPEC)
+    kinds = [kind for _, kind, size in SPEC.factors for _ in range(1 if kind == "grid" else size)]
+    control = next(i for i, kind in enumerate(kinds) if kind != "grid")
+    m["a"][5, control] = 1
+    m["a_exposure"][:] = np.concatenate([m["a"][:1], m["a"][:-1]])
+    assert motor.episode(src, 20, 10, -1)["end"] == 5 + length
+    m["a_exposure"][6, control] = 0
+    assert motor.episode(src, 20, 10, -1) is None
+    m["a_exposure"][6, control] = 1
+    m["lag"][5] = 1
+    assert motor.episode(src, 20, 10, -1) is None
+    m["lag"][5] = 0
+    m["goal_instance_id"][5 + length] = 2
+    assert motor.episode(src, 20, 10, -1) is None
+    m["goal_instance_id"][5 + length] = 1
     rows = src.rows
-    ledger = np.zeros(1,np.dtype(TABLES['ledger']))
+    ledger = np.zeros(1, np.dtype(TABLES["ledger"]))
     from couch.memory.replay import LEDGER_KIND
-    ledger['kind'],ledger['t'] = LEDGER_KIND.index('reset'),5+length
-    src.rows = lambda name: ledger if name=='ledger' else rows(name)
-    assert motor.episode(src,20,10,-1) is None
+
+    ledger["kind"], ledger["t"] = LEDGER_KIND.index("reset"), 5 + length
+    src.rows = lambda name: ledger if name == "ledger" else rows(name)
+    assert motor.episode(src, 20, 10, -1) is None
+
+
+def mixed_motor_source():
+    src = source()
+    m = src.replay.m
+    m["motor_trial"] = np.zeros(30, np.uint8)
+    m["override_mask"] = np.zeros((30, 15), np.uint8)
+    m["motor_trial"][20:25] = 1
+    m["scripted_source"][25] = SCRIPTED_SOURCE.index("injected")
+    return src
+
+
+def test_balanced_review_retains_teacher_across_newer_student_and_tracks_separate_cursors():
+    src, cursors = mixed_motor_source(), dict(macro=-1, student=-1)
+    teacher = motor.episode(src, 29, 10, cursors, "macro")
+    assert (teacher["start"], teacher["end"], teacher["motor_source"]) == (5, 15, "macro")
+    cursors["macro"] = teacher["end"]
+    student = motor.episode(src, 29, 10, cursors, "student")
+    assert (student["start"], student["end"], student["motor_source"]) == (20, 25, "student")
+    cursors["student"] = student["end"]
+    assert motor.episode(src, 29, 10, cursors, "macro") is None
+    assert motor.episode(src, 29, 10, cursors, "student") is None
+
+
+def test_balanced_review_falls_back_to_available_source_and_historical_default_stays_latest():
+    src = mixed_motor_source()
+    sample = motor.episode(src, 29, 10, dict(macro=15, student=-1), "macro")
+    assert (sample["start"], sample["end"], sample["motor_source"]) == (20, 25, "student")
+    assert (motor.episode(src, 29, 10, -1)["start"], motor.episode(src, 29, 10, -1)["end"]) == (20, 25)
+
+
+def test_balanced_review_skips_invalid_latest_of_same_source():
+    src = mixed_motor_source()
+    src.replay.m["motor_trial"][:] = 0
+    src.replay.m["scripted_source"][20:25] = SCRIPTED_SOURCE.index("macro")
+    src.replay.m["ambiguous"][22] = 1
+    assert motor.episode(src, 29, 10, -1) is None
+    sample = motor.episode(src, 29, 10, dict(macro=-1, student=-1), "macro")
+    assert (sample["start"], sample["end"]) == (5, 15)
+
+
+def test_balanced_review_enforces_sixty_second_age_bound():
+    src = mixed_motor_source()
+    for key, val in list(src.replay.m.items()):
+        src.replay.m[key] = np.concatenate([val, np.zeros((700, *val.shape[1:]), val.dtype)])
+    assert motor.episode(src, 605, 10, dict(macro=-1, student=-1), "macro")["start"] == 5
+    assert motor.episode(src, 606, 10, dict(macro=-1, student=25), "macro") is None

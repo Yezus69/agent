@@ -267,3 +267,99 @@ def test_explicit_probe_keeps_precedence_over_pending_review(tmp_path, monkeypat
     assert m["scripted_source"][1] == SCRIPTED_SOURCE.index("probe")
     assert m["flags"][1, LAG] == 1 and m["override_mask"][1].all() and not m["mu_logprob"][1].any()
     assert actor.macro_i == 1
+
+
+def practice_setup(tmp_path, monkeypatch, repeat_s=0.4, epoch_s=1.3, ttl_s=30):
+    actor, game = setup(tmp_path, monkeypatch, costs=(0.02,) * 32)
+    actor.replay = Replay(tmp_path / "practice", 1, 15, 67, 64)
+    actor.replay.goals[1]["valid"] = 1
+    actor.cfg["teacher"]["motor"].update(
+        student_practice=True, student_repeat_s=repeat_s, student_epoch_s=epoch_s, settle_wait_s=0.2
+    )
+    actor.eps_macro, actor.forced = lambda _: 0.5, False
+    goal = actor.manager.active
+    goal.source, goal.stale, goal.ttl_s, goal.age_ticks = runtime.SOURCE.index("teacher"), False, ttl_s, 0
+    actor.control_trial([dict(control="forward", value="hold", ms=200)], 0, 1, True)
+    return actor, game
+
+
+def test_recurring_student_trials_keep_real_mu_exposure_and_stop_at_epoch(tmp_path, monkeypatch):
+    actor, game = practice_setup(tmp_path, monkeypatch)
+    actor.servo.act = lambda *_: (_ for _ in ()).throw(AssertionError("servo entered bounded trial"))
+    actor.run(16, pace=False)
+    m = actor.replay.m
+    assert np.flatnonzero(m["motor_trial"][:16]).tolist() == list(range(3, 7)) + list(range(9, 13))
+    trial = m["motor_trial"][:16].astype(bool)
+    assert (m["scripted_source"][:16][trial] == SCRIPTED_SOURCE.index("none")).all()
+    assert not m["override_mask"][:16][trial].any() and (m["mu_logprob"][:16][trial] == -1).all()
+    assert (m["a"][:16][trial, 0] == 14).all() and (m["a"][:2, 0] == 22).all()
+    hold = [2, 7, 8, 13, 14, 15]
+    assert (m["a"][hold] == actor.neutral).all() and m["override_mask"][hold].all()
+    assert (m["scripted_source"][hold] == SCRIPTED_SOURCE.index("injected")).all()
+    np.testing.assert_array_equal(m["a"][:15], m["a_exposure"][1:16])
+    assert not m["lag"][:16].any() and not m["ambiguous"][:16].any() and game.proc.tick == 48
+    from couch.teacher.motor import episode
+
+    attempts = np.zeros(1, TABLES["attempts"])
+    attempts["instance"], attempts["text"] = 1, b"Enter the visible door"
+    source = SimpleNamespace(
+        replay=actor.replay,
+        rows=lambda name: attempts if name == "attempts" else np.zeros(0, TABLES["ledger"]),
+    )
+    assert [(episode(source, t, 10, 0)["start"], episode(source, t, 10, 0)["end"]) for t in (7, 13)] == [
+        (3, 7),
+        (9, 13),
+    ]
+
+
+def test_recurring_student_epoch_cannot_outlive_goal_ttl(tmp_path, monkeypatch):
+    actor, _ = practice_setup(tmp_path, monkeypatch, epoch_s=30, ttl_s=0.9)
+    actor.run(16, pace=False)
+    assert np.flatnonzero(actor.replay.m["motor_trial"][:16]).tolist() == list(range(3, 7))
+    assert (actor.replay.m["a"][7:16] == actor.neutral).all()
+
+
+@pytest.mark.parametrize("boundary", ["pending", "forced", "stale", "goal", "ttl"])
+def test_recurring_student_stops_until_new_authorization_after_boundary(tmp_path, monkeypatch, boundary):
+    actor, _ = practice_setup(tmp_path, monkeypatch)
+    actor.run(4, pace=False)
+    if boundary == "pending":
+        actor.verifier.waiting = lambda _: True
+    elif boundary == "forced":
+        actor.forced = True
+    elif boundary == "stale":
+        actor.manager.active.stale = True
+    elif boundary == "goal":
+        actor.manager.active = SimpleNamespace(
+            instance_id=2,
+            type=0,
+            target_source=0,
+            source=runtime.SOURCE.index("teacher"),
+            stale=False,
+            ttl_s=30,
+            age_ticks=0,
+        )
+    else:
+        actor.manager.active.age_ticks = 300
+    actor.tick()
+    actor.verifier.waiting = lambda _: False
+    actor.forced, actor.manager.active.stale, actor.manager.active.age_ticks = False, False, 0
+    actor.run(11, pace=False)
+    assert np.flatnonzero(actor.replay.m["motor_trial"][:16]).tolist() == [3]
+    assert (actor.replay.m["a"][4:16] == actor.neutral).all()
+    assert actor.replay.m["override_mask"][4:16].all()
+
+
+def test_recurring_student_default_off_preserves_proposal_only_execution(tmp_path, monkeypatch):
+    actor, _ = practice_setup(tmp_path, monkeypatch, repeat_s=0)
+    actor.run(16, pace=False)
+    assert not actor.replay.m["motor_trial"][:16].any() and actor.practice_until == 0
+
+
+def test_new_accepted_proposal_renews_bounded_student_practice(tmp_path, monkeypatch):
+    actor, _ = practice_setup(tmp_path, monkeypatch)
+    actor.run(16, pace=False)
+    actor.control_trial([dict(control="forward", value="hold", ms=200)], 16, 1, False)
+    actor.run(2, pace=False)
+    assert actor.replay.m["motor_trial"][16:18].all()
+    assert not actor.replay.m["override_mask"][16:18].any() and actor.practice_until == 29

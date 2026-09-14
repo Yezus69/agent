@@ -166,6 +166,8 @@ def test_actor_filters_label_epochs_and_clears_pending_counter_evidence(cache):
         root_=SimpleNamespace(pending=["old counter"], seen={"old counter"}),
         root_verify=lambda *args: [],
         damage_labels=lambda *args: [],
+        claims=lambda *args: None,
+        waiting=lambda t: False,
     )
     current = [dict(ELEMENTS[0], name="health", type="bar", polarity="+")]
     actor.json_file = lambda name: dict(t=10, schema_t=10, elements=current) if name == "hud_schema.json" else None

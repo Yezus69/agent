@@ -178,6 +178,9 @@ def providers(rd, cfg, replay, rng):
         if lc["bc"].get("motor_feedback"):
             out["motor_positive"] = motor.labels(win, motor_episodes(), bi)
             out["motor_holdout"] = motor.labels(win, motor_episodes(True), bi)
+            if lc["bc"].get("motor_negative_weight", 0) > 0:
+                out["motor_negative"] = motor.labels(win, motor_episodes(within=-1), bi)
+                out["motor_holdout"] |= motor.labels(win, motor_episodes(True, -1), bi)
         if train:
             out["contract_valid"] &= win["goal_instance_id"][:, bi:] % 5 != 0
             ar, tt = rows("attempts"), win["t"][:, bi:]
@@ -199,21 +202,30 @@ def providers(rd, cfg, replay, rng):
             60 * hz * lc["mixture_recent_min"],
         )
 
-    def motor_episodes(holdout=False):
-        return motor.episodes(replay, rows("clip_labels"), rows("ledger"), cfg, holdout)
+    def motor_episodes(holdout=False, within=1):
+        return motor.episodes(replay, rows("clip_labels"), rows("ledger"), cfg, holdout, within)
 
     def motor_mix(win, draw):
-        return motor.mix(win, replay, motor_episodes(), cfg, draw)
+        episodes = motor_episodes()
+        if lc["bc"].get("motor_negative_weight", 0) > 0:
+            episodes += motor_episodes(within=-1)
+        return motor.mix(win, replay, episodes, cfg, draw)
 
     def motor_holdout():
         return sorted({t for lo, hi, _ in motor_episodes(True) for t in range(lo, hi)})
 
     def motor_counts():
         train, held = motor_episodes(), motor_episodes(True)
+        negative = motor_episodes(within=-1) if lc["bc"].get("motor_negative_weight", 0) > 0 else []
+        negative_held = motor_episodes(True, -1) if lc["bc"].get("motor_negative_weight", 0) > 0 else []
         return dict(
             motor_train_episodes=len(train),
             motor_train_ticks=len({t for lo, hi, _ in train for t in range(lo, hi)}),
             motor_holdout_episodes=len(held),
+            motor_negative_train_episodes=len(negative),
+            motor_negative_train_ticks=len({t for lo, hi, _ in negative for t in range(lo, hi)}),
+            motor_negative_holdout_episodes=len(negative_held),
+            motor_negative_holdout_ticks=len({t for lo, hi, _ in negative_held for t in range(lo, hi)}),
         )
 
     def attempts():

@@ -32,12 +32,18 @@ def accepted(reply):
     )
 
 
-def menu_messages(current, budget=560, image_model=None):
+def menu_messages(current, budget=560, image_model=None, full_text=False):
+    transcription = (
+        "Transcribe the readable panel text exactly, up to 240 characters, including visible numerical "
+        "requirements and controller instructions. Do not complete unreadable words from game knowledge. "
+        if full_text
+        else "Transcribe one short line exactly as it appears inside that panel. "
+    )
     prompt = (
         "Inspect this image for a visible menu or dialogue panel containing readable "
         "choices, instructions or conversation. "
-        "Transcribe one short line exactly as it appears inside that panel. "
-        "Ignore HUD counters, HUD icons, world objects and decorative writing. "
+        + transcription
+        + "Ignore HUD counters, HUD icons, world objects and decorative writing. "
         "Use only this image. Do not infer a panel from knowledge of the game. "
         "If no readable menu or dialogue panel is visible, return visible false and text null."
     )
@@ -52,9 +58,21 @@ def semantic_label(label):
     if not isinstance(label, str) or not any(c.isalpha() for c in label):
         return False
     words = re.findall(r"\w+", label.casefold())
-    coordinate = "".join(w for w in words if w not in {
-        "grid", "cell", "cells", "point", "points", "coordinate", "coordinates", "and",
-    })
+    coordinate = "".join(
+        w
+        for w in words
+        if w
+        not in {
+            "grid",
+            "cell",
+            "cells",
+            "point",
+            "points",
+            "coordinate",
+            "coordinates",
+            "and",
+        }
+    )
     return re.fullmatch(r"(?:[a-z]{1,3}[0-9]{1,3})+", coordinate) is None
 
 
@@ -63,16 +81,24 @@ def refine(client, js, current, config, image_model=None, active=None):
     contract = out.get("contract") or {}
     menu = menu_contract(contract) or contract.get("action") == "keep" and menu_contract(active or {})
     if config.get("menu_check", False) and menu:
-        request = menu_messages(current, config.get("image_tokens", 560), image_model)
+        request = menu_messages(
+            current, config.get("image_tokens", 560), image_model, config.get("remember_dialogue", False)
+        )
         reply = client.chat(request, "MENU_VISIBLE")
         ok = reply.ok and not reply.aborted
         obj = reply.obj or {}
         valid = ok and obj.get("visible") is True and isinstance(obj.get("text"), str) and bool(obj["text"].strip())
         absent = ok and obj.get("visible") is False and obj.get("text") is None
-        records.append(dict(
-            kind="MENU_VISIBLE", source_sha256=hashlib.sha256(current).hexdigest(),
-            messages=request, reply=asdict(reply), accepted=valid, explicit_absence=absent,
-        ))
+        records.append(
+            dict(
+                kind="MENU_VISIBLE",
+                source_sha256=hashlib.sha256(current).hexdigest(),
+                messages=request,
+                reply=asdict(reply),
+                accepted=valid,
+                explicit_absence=absent,
+            )
+        )
         if absent:
             out["macro"] = None
             return out, records
@@ -84,11 +110,17 @@ def refine(client, js, current, config, image_model=None, active=None):
     out["targets"] = []
     if not semantic_label(label):
         out["macro"] = None
-        records.append(dict(
-            kind="GROUND_LABEL", label=label, source_sha256=hashlib.sha256(current).hexdigest(),
-            messages=[], reply=asdict(Reply("", None, False, "not_requested", 0, 0, 0.0, False)), accepted=False,
-            reason="unusable target label; name the object in label and put coordinates in cell or box_2d",
-        ))
+        records.append(
+            dict(
+                kind="GROUND_LABEL",
+                label=label,
+                source_sha256=hashlib.sha256(current).hexdigest(),
+                messages=[],
+                reply=asdict(Reply("", None, False, "not_requested", 0, 0, 0.0, False)),
+                accepted=False,
+                reason="unusable target label; name the object in label and put coordinates in cell or box_2d",
+            )
+        )
         return out, records
     request = messages(current, label, config.get("image_tokens", 560), image_model)
     reply = client.chat(request, "GROUND")

@@ -50,9 +50,11 @@ def test_install_approved_parameters_gates_and_override_ablation():
     a, (weights, sc) = actor(), publication()
     confirm, control = a.confirm, a.ctl.copy()
     a.cfg["teacher"]["motor"] = dict(student_practice=True)
-    a.policy_trial_until = 20
+    a.policy_trial_until, a.practice_until = 20, 300
+    a.pending_macro = (1, 300, [])
     m4b.install(a, weights, sc)
-    assert not a.cfg["teacher"]["motor"]["student_practice"] and a.policy_trial_until == 0
+    assert not a.cfg["teacher"]["motor"]["student_practice"] and a.policy_trial_until == a.practice_until == 0
+    assert a.pending_macro is None
     assert torch.equal(a.flat, weights[:3]) and torch.equal(a.aflat, weights[3:])
     assert a.sidecar == sc and a.f_star == 1 and a.armed and a.loc_on
     assert (a.manager.lambda_prior, a.manager.S_H, a.manager.validation["grounder_iou"]) == (0.5, 23, 0.45)

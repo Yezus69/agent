@@ -40,16 +40,19 @@ def test_actor_rebox_presence_does_not_replace_observed_macro_tracking(tmp_path,
     actor.motor = False
     actor.forced, actor.v_dis, actor.result = False, 0, dict(tgt_mask=np.ones(6), tfeats=np.zeros((6, 8)))
     actor.result["tfeats"][0, 3] = not tracked
-    active = SimpleNamespace(instance_id=1, stale=False, targets=[], hazards=[])
+    active = SimpleNamespace(instance_id=1, stale=False, targets=[], hazards=[], age_ticks=0, ttl_s=60)
     actor.manager = SimpleNamespace(
         active=active, kept=None, proposals=lambda *args: False, autonomy=lambda *args: None
     )
-    actor.verifier = SimpleNamespace(root_verify=lambda *args: [], damage_labels=lambda *args: [])
+    actor.verifier = SimpleNamespace(
+        root_verify=lambda *args: [], damage_labels=lambda *args: [], claims=lambda *args: None, waiting=lambda t: False
+    )
     actor.json_file = lambda name: None
     actor.rebox = lambda *args: reboxed.append(args)
     actor.adapter, actor.hz = SimpleNamespace(action_spec=SPEC), 10
     actor.buttons = button_slots(SPEC)
     actor.macro, actor.macro_i, actor.eps_macro = [], 0, lambda t: 1.0
+    actor.policy_trial_until, actor.motor_wait_until = 0, 0
     actor.rng = np.random.default_rng(0)
     table = Table.open(tmp_path, "macros", "w")
     table.append(

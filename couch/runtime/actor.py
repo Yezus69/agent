@@ -161,6 +161,8 @@ class Actor:
         self.motor = cfg["teacher"].get("motor", {}).get("enabled", False)
         self.motor_wait_until = 0
         self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = 0, 0, 0
+        self.practice_until = 0
+        self.pending_macro = None
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
         self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
@@ -242,6 +244,8 @@ class Actor:
         self.macro, self.prev_ns, self.prev_id, self.a, self.lag_prev = self.macro[:0], None, -1, self.neutral, 0
         self.motor_wait_until = 0
         self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = 0, 0, 0
+        self.practice_until = 0
+        self.pending_macro = None
         self.restart_t, self.long_t, self.restart_pending = self.t, self.t, False
         self.bootstrap_until = self.t + self.hz * self.cfg["runtime"].get("bootstrap_wait_s", 0)
 
@@ -334,10 +338,9 @@ class Actor:
                             targets[j] = target
                         else:
                             targets.append(target)
-            if not g.stale and self.macro_i >= len(self.macro) and t >= self.policy_trial_until:
-                tracked = self.tracked_box() is not None
-                macro = guarded_macro(json.loads(r["macro"].decode(errors="replace") or "[]"), tracked, self.motor)
-                self.control_trial(macro, t, g.instance_id)
+            macro = json.loads(r["macro"].decode(errors="replace") or "[]")
+            expiry = int(r["t"]) + self.cfg["teacher"]["live"]["stale_commit_window_s"] * self.hz
+            self.pending_macro = (g.instance_id, expiry, macro) if macro and not g.stale else None
         rows = self.rd["hud_labels"].new()
         if len(rows):
             self.raw_hud.labels(rows)
@@ -349,6 +352,7 @@ class Actor:
                         self.change(int(r["t"]), int(s), float(r["vals"][s]), node)
             self.followups(rows, t, node)
         if self.verifier.waiting(t):
+            self.pending_macro = None
             return
         self.forced |= self.manager.proposals(self.rd["contracts"].rows, self.tracked_box())
         kept, self.manager.kept = self.manager.kept, None
@@ -368,9 +372,26 @@ class Actor:
                         self.queue_rgb(target.get("box"), sent)
             if kept.targets:
                 g.targets = kept.targets
-            if kept.macro and self.macro_i >= len(self.macro) and t >= self.policy_trial_until:
-                tracked = self.tracked_box() is not None
-                macro = guarded_macro(kept.macro, tracked, self.motor) or []
+            issued = int(self.rd["contracts"].rows[kept.proposal_id]["issued_t"])
+            expiry = issued + self.cfg["teacher"]["live"]["stale_commit_window_s"] * self.hz
+            self.pending_macro = (g.instance_id, expiry, kept.macro) if kept.macro and not kept.stale else None
+        pending = getattr(self, "pending_macro", None)
+        if pending is not None:
+            if (
+                g is None
+                or g.instance_id != pending[0]
+                or g.stale
+                or g.age_ticks >= g.ttl_s * self.hz
+                or self.forced
+                or t >= pending[1]
+            ):
+                self.pending_macro = None
+            elif (
+                self.macro_i >= len(self.macro)
+                and self.policy_trial_until <= 0
+                and (self.cfg["teacher"].get("motor", {}).get("student_repeat_s", 0) <= 0 or t >= self.motor_wait_until)
+            ):
+                macro = guarded_macro(pending[2], self.tracked_box() is not None, self.motor) or []
                 self.control_trial(macro, t, g.instance_id)
 
     def rebox(self, boxes, templates, valid, sent, t):
@@ -606,31 +627,83 @@ class Actor:
         actions, mask = decode_macro(macro or [], self.adapter.action_spec, self.hz, self.motor)
         teacher_macro = self.rng.random() < self.eps_macro(t) if teacher_macro is None else teacher_macro
         self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = 0, 0, 0
+        self.practice_until = 0
+        self.pending_macro = None
         self.macro, self.macro_mask, self.macro_i = (actions, mask, 0) if teacher_macro else (actions[:0], mask[:0], 0)
-        if not teacher_macro and (
+        practice = (
             self.motor
             and self.cfg["teacher"].get("motor", {}).get("student_practice", False)
             and self.eps_macro(t) > 0
             and self.policy == "student"
             and instance > 0
             and 0 < len(actions) <= 5 * self.hz
-        ):
+        )
+        if not teacher_macro and practice:
             self.macro, self.macro_mask, self.macro_i = actions[:0], mask[:0], 0
             self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = t, t + len(actions), instance
             self.motor_wait_until = 0
+        motor = self.cfg["teacher"].get("motor", {})
+        goal = self.manager.active if practice and motor.get("student_repeat_s", 0) > 0 else None
+        if (
+            practice
+            and motor.get("student_repeat_s", 0) > 0
+            and goal is not None
+            and goal.instance_id == instance
+            and goal.source == SOURCE.index("teacher")
+            and not goal.stale
+        ):
+            left = max(0, int(goal.ttl_s * self.hz - goal.age_ticks))
+            self.practice_until = t + min(left, round(motor.get("student_epoch_s", 30) * self.hz))
+            self.policy_trial_instance = instance
 
     def policy_trial(self, t, goal):
-        if self.policy_trial_until <= 0 or t < self.policy_trial_start:
+        motor = self.cfg["teacher"].get("motor", {})
+        epoch = getattr(self, "practice_until", 0)
+        if epoch:
+            left = 0 if goal is None else max(0, int(goal.ttl_s * self.hz - goal.age_ticks))
+            if (
+                goal is None
+                or goal.instance_id != self.policy_trial_instance
+                or goal.stale
+                or left <= 0
+                or self.forced
+                or self.verifier.waiting(t)
+                or t >= epoch
+            ):
+                self.policy_trial_until = 0
+                self.practice_until = min(epoch, t + 1)
+                self.motor_wait_until = max(self.motor_wait_until, t + 1)
+                return False
+            self.policy_trial_until = min(self.policy_trial_until, t + left, epoch)
+        if self.policy_trial_until > 0:
+            if t < self.policy_trial_start:
+                return False
+            if (
+                t < self.policy_trial_until
+                and goal is not None
+                and not getattr(goal, "stale", False)
+                and goal.instance_id == self.policy_trial_instance
+            ):
+                return True
+            self.policy_trial_until = 0
+            self.motor_wait_until = t + round(motor.get("settle_wait_s", 20) * self.hz)
             return False
+        if getattr(self, "pending_macro", None) is not None:
+            self.motor_wait_until = max(self.motor_wait_until, t + 1)
+            return False
+        repeat = min(5 * self.hz, round(motor.get("student_repeat_s", 0) * self.hz))
         if (
-            t < self.policy_trial_until
-            and goal is not None
-            and not getattr(goal, "stale", False)
-            and goal.instance_id == self.policy_trial_instance
+            epoch
+            and repeat > 0
+            and self.policy == "student"
+            and self.eps_macro(t) > 0
+            and not self.nocontrol
+            and self.macro_i >= len(self.macro)
+            and t >= max(self.motor_wait_until, self.policy_trial_start)
         ):
+            self.policy_trial_start = t
+            self.policy_trial_until = min(t + repeat, epoch, t + left)
             return True
-        self.policy_trial_until = 0
-        self.motor_wait_until = t + round(self.cfg["teacher"]["motor"].get("settle_wait_s", 20) * self.hz)
         return False
 
     def macro_active(self):

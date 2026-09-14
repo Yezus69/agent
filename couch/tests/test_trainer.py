@@ -309,7 +309,13 @@ def test_trainer_bc_learns_only_stable_held_approaches(trainer, monkeypatch):
     d["tfeats"][..., 0, :2] = 0.5
     goal = torch.randn(*shape, 945)
     for case in (
-        "approach", "zero_area", "changed_target", "motor_review", "student_review", "student_unknown", "student_held"
+        "approach",
+        "zero_area",
+        "changed_target",
+        "motor_review",
+        "student_review",
+        "student_unknown",
+        "student_held",
     ):
         st.zero_grad(set_to_none=True)
         d["gctx"] = st.goal(goal)
@@ -466,6 +472,30 @@ def test_graph_cache_separates_autocast_precision():
                 actual = Trainer.graphed(tr, "precision", forward, [], inputs)["y"]
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     assert len(tr.graphs) == 2
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
+def test_graph_backward_aligns_gradients_with_differentiable_outputs():
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    weight = nn.Parameter(torch.tensor(3.0, device=dev))
+    tr = SimpleNamespace(device=dev, graph=True, graphs={}, open_starts=4, mempool=None)
+
+    def forward(d):
+        x = d["x"]
+        return dict(
+            metric=x.detach().sum(), square=x.square().sum(), constant=x.new_ones(()), product=(x * weight).sum()
+        )
+
+    for values in ([2.0, 4.0], [1.0, 5.0]):
+        inputs = dict(x=torch.tensor(values, device=dev, requires_grad=True))
+        expected = forward(inputs)
+        eager = torch.autograd.grad(expected["square"] + 2 * expected["product"], [inputs["x"], weight])
+        actual = Trainer.graphed(tr, "mixed_grad", forward, [weight], inputs)
+        got = torch.autograd.grad(actual["square"] + 2 * actual["product"], [inputs["x"], weight])
+        for a, b in zip(got, eager, strict=True):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+    assert len(tr.graphs) == 1
 
 
 class FakeSnap:

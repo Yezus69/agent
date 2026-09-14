@@ -30,6 +30,7 @@ learn:
     min_gain: 0.002
     area_ratio: 0.95
     motor_feedback: true
+    motor_negative_weight: 0.25
     motor_sample_fraction: 0.5
 rewards:
   her:
@@ -49,10 +50,14 @@ teacher:
   motor:
     enabled: true
     student_practice: true
+    student_repeat_s: 2
+    student_epoch_s: 30
+    settle_wait_s: 1
   eps_macro:
     start: 0.5
     end: 0.5
   grounding:
     enabled: true
     menu_check: true
+    remember_dialogue: true
     image_tokens: 560
