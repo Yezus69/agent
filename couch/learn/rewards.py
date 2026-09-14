@@ -399,8 +399,7 @@ def clean(replay, t_end, burnin):
 def window(replay, t_end, burnin):
     idx = np.arange(t_end - burnin + 1, t_end + 1)
     d = {k: replay.m[k][idx] for k in PERCEPTION + ("a", "t")}
-    a = idx[0] // 16
-    d["hz0"] = replay.hz[a] * replay.hz_valid[a]
+    d["hz0"] = np.zeros_like(replay.hz[0])
     return d
 
 

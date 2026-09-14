@@ -365,6 +365,8 @@ def test_loop_on_synthetic_replay(tmp_path):
     assert len(follows) == 2 and follows["t"][1] - follows["t"][0] == 4 * HZ
     assert (follows["vals"][:, 1] == 1).all() and (follows["mask"][:, 1] == 1).all()
     changed = labels[(labels["hud_changed"] == 0) & (labels["vals"][:, 1] == 1)]
+    assert CHANGE_T <= changed["t"][0] <= CHANGE_T + 5 * HZ
+    assert loop.admission.stats()["counts"]["HUD_CHANGE"]["popped"] == 1
     assert len(changed) == 1 and changed["t"][0] + 2 * HZ == follows["t"][0]
     assert any((labels["t"] == changed["t"][0] - 2 * HZ) & (labels["mask"][:, 1] > 0))
     assert labels["vals"][0, 0] == 4 and labels["mask"][0].tolist() == [1] + [0] * 7
@@ -475,7 +477,8 @@ def test_hud_values_only_from_comparative_reads(tmp_path):
     assert labels.rows[-1]["vals"][1] == 7 and 320 not in labels.rows["t"]
     assert not (labels.rows["vals"] == 99).any()
     loop.handle("HUD_READ", dict(before=7, after=99, changed=False), dict(job, payload=dict(t=400, slot=1)))
-    assert labels.rows[-1]["t"] == 380 and labels.rows[-1]["vals"][1] == 7
+    assert labels.rows["t"][-2:].tolist() == [380, 400] and (labels.rows["vals"][-2:, 1] == 7).all()
+    assert not (labels.rows["vals"] == 99).any() and loop.hud.label_t[1] == 400
 
 
 def test_comparative_followups_do_not_confirm_other_increments(tmp_path):

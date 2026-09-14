@@ -165,8 +165,8 @@ def test_ttl_invariants(tmp_path):
     assert rc.kind == "recover" and rc.ttl_s == 60 and rc.family == FAMILY.index("recover")
     assert tables["attempts"].rows["outcome"][f.row] == SUPERSEDED and tables["attempts"].rows["successor"][f.row] == 5
     for k in range(200):
-        assert mgr.tick(t + 32 + k, 0, 1, FLAGS) is None
-    assert rc.age_ticks >= 0 and mgr.active is rc
+        assert mgr.tick(t + 32 + k, 0, 1, FLAGS, wall_time=rc.wall_start + (k + 1) / HZ) is None
+    assert abs(rc.age_ticks - 200) < 1e-6 and mgr.active is rc
     for a in (f, rc, b):
         assert lo <= a.ttl_s <= hi
     assert mgr.stats(t + 232) == dict(recent=5, success_rate_last10=0.0, shelved=1)

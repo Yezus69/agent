@@ -7,7 +7,7 @@ from couch.assessor.thresholds import tau_from_fpr
 from couch.assessor.versions import Version, next_w, phi_target
 
 T = 8 + 80
-WEIGHTS = {"end": 0.5, "pair": 1.0, "within": 0.5, "camera": 0.5, "bootstrap": 0.2}
+WEIGHTS = {"end": 0.5, "pair": 1.0, "within": 0.5, "bootstrap": 0.2}
 
 CLIP_KEYS = {
     "f": ("float", (T, 340)),

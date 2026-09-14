@@ -76,8 +76,6 @@ def psi_loss(assessor, clips, weights):
     s = clips["within"].float()
     within = F_.binary_cross_entropy_with_logits(diff, (s.clamp(-1, 1) + 1) / 2, reduction="none")
     parts["within"] = masked_mean(within, (s >= -1).float() * train * clips.get("weight", torch.ones_like(s)))
-    if "camera" in weights:
-        parts["camera"] = diff.sum() * 0
     w = assessor.temb.shape[0]
     if weights["bootstrap"]:
         win = f.unfold(1, w, 1).permute(0, 1, 3, 2)[:, 1:].reshape(-1, w, f.shape[2])

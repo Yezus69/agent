@@ -99,7 +99,8 @@ def test_admission_control_with_strategy_window():
     assert 0.6 < np.mean([u for t, u in trace if 100 < t < 1500]) < 0.8
     ev = [t for kind, t in st["events"] if kind == "raise"]
     assert len(ev) == 2 and 1560 <= ev[0] <= 1575 and 60 <= ev[1] - ev[0] <= 61 and ev[1] <= 1635
-    assert abs(st["delta_live"] - 6 * 1.25**2) < 1e-9
+    raised = [d for t, d in st["delta_trace"] if 1630 <= t <= 1690]
+    assert raised and all(abs(d - 6 * 1.25**2) < 1e-9 for d in raised) and abs(st["delta_live"] - 6) < 1e-9
     assert st["service"]["LIVE"]["p50"] == 4.0 and st["service"]["STRATEGY"]["p90"] == 20.0
     assert st["service"]["HUD_FOLLOWUP"]["n"] == 327 and st["delta_trace"][-1][1] == st["delta_live"]
 
@@ -163,7 +164,7 @@ def test_hud_read_coalescing_and_followup_priority():
     adm = Admission(CFG, lambda: clock[0])
     for t in (1, 2, 3):
         assert adm.push(job("HUD_READ", t, payload=dict(t=t, slot=0)))
-    assert len(adm.queue) == 1 and adm.pop()["payload"]["t"] == 3
+    assert len(adm.queue) == 1 and adm.pop()["payload"]["t"] == 1
     adm.push(job("HUD_READ", 4, payload=dict(t=4, slot=1)))
     assert adm.pop() is None
     adm.push(job("HUD_FOLLOWUP", 4, payload=dict(t=4, slot=0)))

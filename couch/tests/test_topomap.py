@@ -101,7 +101,7 @@ def test_topomap_teleport_rule():
     m.event(1)
     assert m.flags[1] & 1 and m.events == 1
     walk(m, 1, 1)
-    assert m.events == 0
+    assert m.events == 1
     m.event(2)
     assert walk(m, 2) == (2, 0, 1) and not m.edges[(1, 2)][4] and m.flags[2] & 2 and m.hops(1, 2) == -1
     assert m.events == 0 and walk(m, 3) == (3, 0, 1) and m.edges[(2, 3)][4] and not m.flags[3] & 2

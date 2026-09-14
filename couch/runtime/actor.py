@@ -13,6 +13,7 @@ from couch.manager.attempts import Manager
 from couch.manager.candidates import PLACE, eligible
 from couch.memory.ledger import KIND, Ledger
 from couch.memory.replay import LIVE_REASON, REQUEST_KIND, SCRIPTED_SOURCE, TABLES, Table
+from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import TopoMap, save_snapshot
 from couch.perception import hud
 from couch.perception.exposure import resolve
@@ -114,7 +115,7 @@ class Actor:
         (self.run_dir / "map").mkdir(parents=True, exist_ok=True)
         self.tab = {k: Table.open(self.run_dir / "replay", k, "w") for k in ("ledger", "attempts", "requests")}
         self.rd = {k: Rows(self.run_dir / "replay", k) for k in ("hud_labels", "contracts", "verify_labels", "macros")}
-        self.ledger = Ledger(self.tab["ledger"], hz, self.node_desc)
+        self.ledger, self.schemas = Ledger(self.tab["ledger"], hz, self.node_desc), SchemaTable(cfg["schemas"])
         self.tracker = GPUTracker(cfg["perception"]["tracker"], encoder.R, encoder.C, self.device)
         self.effects = Effects(cfg["perception"]["servo"], adapter.action_spec, self.device)
         self.servo = Servo(cfg["perception"]["servo"], adapter.action_spec, hz, self.rng)
@@ -145,6 +146,7 @@ class Actor:
             self.tab["requests"],
             self.rng,
             recover_embedding(self.run_dir),
+            self.schemas,
         )
         self.manager.teacher_on = teacher
         self.f_win, self.psi, self.psi_hist = deque(maxlen=8), 0.0, deque(maxlen=PSI_HIST_S * hz)
@@ -152,7 +154,7 @@ class Actor:
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
         self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
-        self.p_succ, self.v_dis, self.lf, self.Fnp, self.forced = 0.0, 0.0, np.zeros(16, np.float32), None, False
+        self.p_succ, self.v_dis, self.lf, self.reacq, self.forced = 0.0, 0.0, np.zeros(16, np.float32), False, False
         if hasattr(adapter, "native"):
             adapter.native = []
         hints = getattr(adapter, "control_hints", ControlHints())
@@ -250,6 +252,20 @@ class Actor:
             self.pause_names.update([js["pause"]] if js.get("pause") else [])
             self.camera_names.update(js.get("camera", []))
             self.back = js.get("back", self.back)
+        js = self.json_file("narrative.json")
+        if js is not None:
+            for key, bit in (("hazards", 4), ("places", 0)):
+                for x in js.get(key) or []:
+                    n = x.get("node")
+                    if n is not None and 0 <= int(n) < self.map.next_id:
+                        self.map.flags[int(n)] |= bit
+                        if x.get("name"):
+                            self.map.names[int(n)] = x["name"]
+        if self.json_file("schemas.json") is not None:
+            try:
+                self.schemas.load(self.run_dir / "schemas")
+            except Exception:
+                pass
         g = self.manager.active
         for r in self.rd["macros"].new():
             if g is None or int(r["instance"]) != g.instance_id:
@@ -303,8 +319,12 @@ class Actor:
                     self.tracker.set(j, target["tgt_feat"], (target["cx"], target["cy"]), sent)
             if kept.targets:
                 g.targets = kept.targets
-            if self.rng.random() < self.eps_macro(t):
-                self.macro, self.macro_mask = decode_macro(kept.macro or [], self.adapter.action_spec, self.hz)
+            if kept.macro and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
+                tracked = bool(
+                    self.result is not None and self.result["tgt_mask"][0] and not self.result["tfeats"][0, 3]
+                )
+                macro = guarded_macro(kept.macro, tracked) or []
+                self.macro, self.macro_mask = decode_macro(macro, self.adapter.action_spec, self.hz)
                 self.macro_i = 0
 
     def rebox(self, boxes, templates, valid, sent, t):
@@ -498,7 +518,7 @@ class Actor:
         ids = [
             i
             for i, c in enumerate(self.current_candidates)
-            if not self.manager.is_shelved(c, t)
+            if (c.kind == "recover" or not self.manager.is_shelved(c, t))
             and (c.kind != "keep" or self.manager.active is not None)
             and (c.kind == "keep" or c.family != PLACE or self.map.hops(node, c.target_node) >= 2)
         ]
@@ -562,6 +582,9 @@ class Actor:
             self.long_t = t
             if node >= 0:
                 self.map.mark_goal_use(node, "refresh", t)
+                self.map.flags[node] |= 8
+            if ev.get("crossing") and ev["node"] >= 0:
+                self.map.verified(ev["node"])
         return out is not None
 
     def triggers(self, t, node, new, nc, tfeats, tmask):
@@ -763,13 +786,13 @@ class Actor:
         kg.h["loc_enabled"].fill_(self.loc_on)
         o = self.result = kg.replay()
         self.tracker.sync(o["tracker"], o["tracker_hist"], o["tracker_counts"], t)
+        self.reacq |= bool(o["tracker"][0, 11])
         Fnp, cnp, desc = o["F"][0], o["c"][0], o["desc"][0]
-        self.Fnp = Fnp
         self.measured_camera = {
             (int(np.flatnonzero(a != self.neutral)[0]), int(a[a != self.neutral][0]))
             for a in self.servo.actions[o["camera"].astype(bool)]
         }
-        translation, camera, camera_only = self.control_class(a_exp)
+        translation, camera, camera_only = tr, cam, only
         node, view, new = prev_node, self.map.view_idx, 0
         if self.pca is not None:
             if t < self.cal_t:
@@ -827,12 +850,13 @@ class Actor:
                 "" if g is None else TYPE[g.type],
                 tfeats[0],
                 tmask[0],
-                bool(o["tracker"][0, 11]),
+                self.reacq,
                 o["effects"],
                 o["effect_count"],
                 o["trusted"].astype(bool),
                 cameras,
             )
+            self.reacq = False
             if steer is not None:
                 mask = steer != self.neutral
                 a[mask], override[mask] = steer[mask], True
@@ -946,9 +970,11 @@ class Actor:
         self.v_dis = abs(float(o["V"][0, 0] - o["V"][1, 0])) / max(1, float(self.sidecar.get("S", 1)))
         if t % self.hz == 0:
             self.write_stats(t)
+        self.ms = (time.perf_counter() - t0) * 1e3
+        if not lag and self.ms > self.lag_budget:
+            lag = self.replay.m["lag"][i] = 1
         self.a, self.prev_ns, self.prev_id, self.lag_prev = a, frame.capture_ns, frame.frame_id, lag
         self.t, self.n_lag, self.n_nocontrol = t + 1, self.n_lag + lag, self.n_nocontrol + nc
-        self.ms = (time.perf_counter() - t0) * 1e3
         return dict(ms=self.ms, lag=lag)
 
     def swap(self):

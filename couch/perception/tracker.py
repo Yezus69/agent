@@ -84,11 +84,11 @@ class Tracker:
         component = labels.ravel()[p]
         self.area[j] = (labels == component).mean() if component else 0
         self.area_hist[j, :-1], self.area_hist[j, -1] = self.area_hist[j, 1:], self.area[j]
-        self.counts += [1, self.lost[j], self.changed[j], self.reacquired[j]]
 
     def update(self, F, t):
         self.t, Fn = t, self._norm(F)
         for j in np.flatnonzero(self.active):
             self._step(j, Fn)
+            self.counts += [1, self.lost[j], self.changed[j], self.reacquired[j]]
         tf = np.concatenate([np.stack([self.cx, self.cy, self.area, self.lost], 1), self.last_dir], 1)
         return self.tpl.astype(np.float16), tf.astype(np.float32), self.active.astype(np.uint8)

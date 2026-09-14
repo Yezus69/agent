@@ -23,6 +23,7 @@ from couch.teacher.schema import enum_schema
 PATCH, CONTROLS_CHUNK = 16, 1
 LIVE0_S, HUD0_S, HUD_EVERY_S, CONTROLS_S, POINT_SPAN_S, RETRO_RECENT_S = 5, 20, 600, 150, (60, 150), 600
 NARRATIVE_CHARS = 2400
+STALE_READ_S = 60
 POINT_MARGIN, POINT_MIN = 0.15, 2
 STICK_NAME = {v: k for k, v in STICK.items()}
 END_STATE = {"regressed": 0, "none": 1, "partial": 2, "achieved": 3}
@@ -220,7 +221,7 @@ class TeacherLoop:
         self.narrative, self.schemas = Narrative(), SchemaTable(cfg["schemas"])
         self.track_counts = {}
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
-        self.elements, self.boxes, self.hud_t, self.labelled = [], [], -1, set()
+        self.elements, self.boxes, self.hud_t, self.labelled, self.stale_read = [], [], -1, set(), {}
         self.hud_change = hud.Change()
         self.hud_reads = 0
         self.hud_schema_t, self.hud_push_t = None, None
@@ -337,6 +338,11 @@ class TeacherLoop:
         cur, mask = self.source.crops(t, self.boxes)
         for s in np.flatnonzero(self.hud_change(cur, mask, t)):
             self.push(dict(kind="HUD_CHANGE", payload=dict(t=t, slot=int(s))))
+        for s in {*self.root["slots"], *(i for i, e in enumerate(self.elements) if e.get("lives"))}:
+            lt = int(self.hud.label_t[s])
+            if lt >= 0 and t - max(lt, self.stale_read.get(s, -1)) >= STALE_READ_S * self.hz:
+                self.stale_read[s] = t
+                self.push(dict(kind="HUD_READ", payload=dict(t=t, slot=int(s), before_t=lt)))
         self.hud_t = t
 
     def retro_pair(self, t, take):
@@ -498,7 +504,7 @@ class TeacherLoop:
             e = self.elements[p["slot"]]
             if k != "HUD_CHANGE":
                 gap = self.cfg["perception"]["hud"]["read_before_s"]
-                t0 = p["before_t"] = max(0, p.get("t_inc", p["t"]) - round(gap * self.hz))
+                t0 = p.setdefault("before_t", max(0, p.get("t_inc", p["t"]) - round(gap * self.hz)))
                 before, hl = self.source.jpeg(t0), self.hud_str(p["t"], values=False)
                 cur = self.source.jpeg(p["t"])
                 return dict(
@@ -644,11 +650,10 @@ class TeacherLoop:
                 query_t=t,
             )
         elif kind == "HUD_CHANGE":
+            cur, _ = self.source.crops(p["t"], self.boxes)
+            self.hud_change.rereference(cur, [p["slot"]])
             if js["changed"]:
                 self.push(dict(kind="HUD_READ", payload=p.copy()))
-            else:
-                cur, _ = self.source.crops(p["t"], self.boxes)
-                self.hud_change.rereference(cur, [p["slot"]])
         elif kind in ("HUD_READ", "HUD_FOLLOWUP"):
             self.comparative(js, p, t, kind == "HUD_FOLLOWUP")
         elif kind == "HUD_SCHEMA":
@@ -906,17 +911,23 @@ class TeacherLoop:
             "before_t", max(0, p.get("t_inc", t) - round(self.cfg["perception"]["hud"]["read_before_s"] * self.hz))
         )
         before, after = js["before"], js["after"] if js["changed"] else None
+        chain, last_t = self.hud.chain[slot][0], int(self.hud.label_t[slot])
+        last = chain[-1][1] if chain and before_t >= last_t else None
         if before is not None:
             self.label(before_t, slot, float(before), query_t)
+            if not js["changed"] and not followup:
+                self.label(t, slot, float(before), query_t)
         if after is not None:
             self.label(t, slot, float(after), query_t, followup)
-        if not followup and before is not None and after is not None:
-            root_inc = slot in self.root["slots"] and after > before
-            life_dec = self.elements[slot].get("lives") and after < before
-            if (root_inc or life_dec) and not any(f[1:3] == (slot, t) for f in self.followups):
+        for t_inc, old, new in ((before_t, last, before), (t, before, after)):
+            if followup or old is None or new is None or new == old:
+                continue
+            root_inc = slot in self.root["slots"] and new > old
+            life_dec = self.elements[slot].get("lives") and new < old
+            if (root_inc or life_dec) and not any(f[1:3] == (slot, t_inc) for f in self.followups):
                 self.n["root_increments"] += int(root_inc)
                 self.followups += [
-                    (t + round(d * self.hz), slot, t) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
+                    (t_inc + round(d * self.hz), slot, t_inc) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
                 ]
         if before is not None or after is not None:
             cur, _ = self.source.crops(t, self.boxes)

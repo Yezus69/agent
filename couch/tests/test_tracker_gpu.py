@@ -27,17 +27,17 @@ def device():
     return torch.device("cuda", ids[-1])
 
 
-def compare(cpu, gpu, t, live_counts=True):
+def compare(cpu, gpu, t):
     gpu.sync(gpu.s.cpu().numpy(), gpu.hist.cpu().numpy(), gpu.counters.cpu().numpy(), t)
     for key in ("cx", "cy", "area", "conf", "low", "lost", "changed", "last_dir", "area_hist"):
         assert np.allclose(getattr(cpu, key), getattr(gpu, key), atol=2e-6), key
     assert np.array_equal(cpu.reacquired, gpu.reacquired)
-    if live_counts:
-        assert np.array_equal(cpu.counts, gpu.counts)
+    assert np.array_equal(cpu.counts, gpu.counts)
 
 
 def test_gpu_tracker_local_component_and_reacquisition(device):
     cpu, gpu = Tracker(CFG, R, C), GPUTracker(CFG, R, C, device)
+    assert gpu.n == len(gpu.conf) == len(gpu.last_dir) and not (gpu.active.any() or gpu.changed.any())
     center = (4.5 / C, 7.5 / R)
     cpu.set(0, TEMPLATE, center, -1, None)
     gpu.set(0, TEMPLATE, center, -1)
@@ -81,7 +81,7 @@ def test_gpu_tracker_delayed_replay_and_capture(device):
     tick.fill_(120)
     graph.replay()
     cpu.update(frames[120], 120)
-    compare(cpu, gpu, 120, False)
+    compare(cpu, gpu, 120)
     assert gpu.lost[0] and gpu.counts[0] == 1
     gpu.clear_all()
     cpu.clear_all()
@@ -93,14 +93,14 @@ def test_gpu_tracker_delayed_replay_and_capture(device):
         cpu.update(frame(), t)
         tick.fill_(t)
         graph.replay()
-        compare(cpu, gpu, t, False)
+        compare(cpu, gpu, t)
     assert gpu.lost[0] and gpu.changed[0] and gpu.counts[0] == 21
     gpu.clear_all()
     cpu.clear_all()
     tick.fill_(141)
     graph.replay()
     cpu.update(frame(), 141)
-    compare(cpu, gpu, 141, False)
+    compare(cpu, gpu, 141)
     assert not gpu.active.any() and not gpu.tpl.cpu().numpy().any()
 
 
@@ -128,7 +128,7 @@ def test_gpu_tracker_multiple_pending_boxes_replay_oldest_ring_frame(device):
         graph.replay()
         cpu.update(frames[t], t)
     gpu.sync(gpu.s.cpu().numpy(), gpu.hist.cpu().numpy(), gpu.counters.cpu().numpy(), 100)
-    for j in range(6):
+    for j in range(gpu.n):
         center = (4.5 / C, 7.5 / R) if j % 2 == 0 else (15.5 / C, 2.5 / R)
         cpu.set(j, TEMPLATE, center, 0, frames.__getitem__)
         gpu.set(j, TEMPLATE, center, 0)
@@ -136,10 +136,10 @@ def test_gpu_tracker_multiple_pending_boxes_replay_oldest_ring_frame(device):
     tick.fill_(101)
     graph.replay()
     cpu.update(frames[101], 101)
-    compare(cpu, gpu, 101, False)
+    compare(cpu, gpu, 101)
     before = gpu.counts.copy()
     tick.fill_(102)
     graph.replay()
     cpu.update(frames[101], 102)
-    compare(cpu, gpu, 102, False)
-    assert gpu.counts[0] - before[0] == 6
+    compare(cpu, gpu, 102)
+    assert gpu.counts[0] - before[0] == gpu.n

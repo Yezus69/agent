@@ -58,9 +58,9 @@ def array(items, n=None):
 
 
 CLIP = obj(
-    "end_state within camera_only damage caption",
-    end_state={"type": "integer", "minimum": 0, "maximum": 3},
+    "within end_state camera_only damage caption",
     within={"enum": ["closer", "same", "farther"]},
+    end_state={"type": "integer", "minimum": 0, "maximum": 3},
     camera_only={"type": "boolean"},
     damage={"enum": DAMAGE},
     caption=string(120),

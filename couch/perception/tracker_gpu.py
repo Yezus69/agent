@@ -7,20 +7,26 @@ import numpy as np
 import torch
 
 
-def kernel():
+def kernel(device):
     src = Path(__file__).with_name("tracker.cu")
-    out = src.parents[2] / "binaries" / ("tracker_" + hashlib.sha256(src.read_bytes()).hexdigest()[:16] + ".dll")
+    arch = "sm_{}{}".format(*torch.cuda.get_device_capability(device))
+    tag = hashlib.sha256(src.read_bytes()).hexdigest()[:16]
+    out = src.parents[2] / "binaries" / f"tracker_{tag}_{arch}.dll"
     if not out.exists():
         out.parent.mkdir(exist_ok=True)
         vc = Path("C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Auxiliary/Build/vcvars64.bat")
         nv = Path("C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6/bin/nvcc.exe")
         cmd = out.with_suffix(".bat")
-        cmd.write_text(f'@call "{vc}" >nul\n"{nv}" -shared -O3 -arch=sm_89 "{src}" -o "{out}"\n')
-        subprocess.run(["cmd", "/c", str(cmd)], check=True, capture_output=True)
+        cmd.write_text(f'@call "{vc}" >nul\n"{nv}" -shared -O3 -arch={arch} "{src}" -o "{out}"\n')
+        r = subprocess.run(["cmd", "/c", str(cmd)], capture_output=True)
+        if r.returncode:
+            raise RuntimeError(
+                f"nvcc failed ({r.returncode}):\n{r.stderr.decode(errors='replace')}{r.stdout.decode(errors='replace')}"
+            )
     lib = ctypes.CDLL(str(out))
     fn = lib.track
     fn.argtypes = (
-        [ctypes.c_void_p] * 5 + [ctypes.c_int] * 2 + [ctypes.c_void_p] * 2 + [ctypes.c_int] + [ctypes.c_void_p] * 6
+        [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p] * 2 + [ctypes.c_int] + [ctypes.c_void_p] * 6
     )
     fn.restype = None
     return fn
@@ -30,10 +36,11 @@ class GPUTracker:
     def __init__(self, cfg, R, C, device):
         if R * C > 1024:
             raise ValueError("Tracker patch grid exceeds 1024")
-        self.cfg, self.R, self.C, self.t, self.fn = cfg, R, C, -1, kernel()
-        self.tpl = torch.zeros(6, 128, device=device)
-        self.s = torch.zeros(6, 16, device=device)
-        self.hist = torch.zeros(6, 50, device=device)
+        self.cfg, self.R, self.C, self.t, self.fn = cfg, R, C, -1, kernel(device)
+        self.n = n = cfg["max_targets"] + cfg["max_hazards"]
+        self.tpl = torch.zeros(n, 128, device=device)
+        self.s = torch.zeros(n, 16, device=device)
+        self.hist = torch.zeros(n, 50, device=device)
         self.counters = torch.zeros(4, device=device)
         self.ring = torch.zeros(cfg["F_ring"], R * C, 128, device=device)
         a = cfg["reacquire"]
@@ -53,13 +60,14 @@ class GPUTracker:
             ],
             device=device,
         )
-        self.host = np.zeros((6, 16), np.float32)
-        self.area_hist, self.counts = np.zeros((6, 50), np.float32), np.zeros(4)
-        self.commands = torch.zeros(6, 3, dtype=torch.int64, pin_memory=True)
-        self.templates = torch.zeros(6, 128, pin_memory=True)
-        self.centers = torch.zeros(6, 2, pin_memory=True)
+        self.host = np.zeros((n, 16), np.float32)
+        self.area_hist, self.counts = np.zeros((n, 50), np.float32), np.zeros(4)
+        self.commands = torch.zeros(n, 3, dtype=torch.int64, pin_memory=True)
+        self.templates = torch.zeros(n, 128, pin_memory=True)
+        self.centers = torch.zeros(n, 2, pin_memory=True)
         self.queued = [torch.zeros_like(x, device=device) for x in (self.commands, self.templates, self.centers)]
-        self.applied = torch.zeros(6, dtype=torch.int64, device=device)
+        self.applied = torch.zeros(n, dtype=torch.int64, device=device)
+        self.sync(self.host, self.area_hist, self.counts, self.t)
 
     def update(self, F, tick):
         if F.device != self.tpl.device or tick.device != F.device or torch.cuda.current_device() != F.device.index:
@@ -74,6 +82,7 @@ class GPUTracker:
             self.counters.data_ptr(),
             self.R,
             self.C,
+            self.n,
             self.params.data_ptr(),
             self.ring.data_ptr(),
             len(self.ring),

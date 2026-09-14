@@ -156,8 +156,7 @@ class TopoMap:
             if i != self.cur:
                 self.visits[i] += 1
                 self._edge(i, t, True)
-                self.cur = i
-            self.events = 0
+                self.cur, self.events = i, 0
             self.ticks_here[i] += 1
             self.last_t[i] = t
             self.view_idx = int(vi)
@@ -218,6 +217,11 @@ class TopoMap:
         self.events |= kind
         if kind & 1 and self.cur >= 0:
             self.flags[self.cur] |= 1
+
+    def verified(self, b):
+        a = max(self.inn.get(b, ()), key=lambda x: self.edges[(x, b)][3], default=None)
+        if a is not None:
+            self.edges[(a, b)][4] = True
 
     def _tout(self, a):
         return [b for b in self.out.get(a, ()) if self.edges[(a, b)][4]]

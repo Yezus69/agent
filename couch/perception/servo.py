@@ -131,7 +131,7 @@ class Servo:
         self.instance, self.handoffs, self.eps = None, 0, 0.0
         self.gain_mean, self.gain_var = 0.0, cfg["std_gains_init"] ** 2
         self.elapsed, self.progress, self.stalled = np.zeros((3, 2))
-        self.actor_yielded = self.servo_yielded = False
+        self.yields, self.yielded = [False, False], None
         self.reset(0)
 
     def reset(self, t):
@@ -147,30 +147,45 @@ class Servo:
             self.elapsed.fill(0)
             self.progress.fill(0)
             self.stalled.fill(0)
-            self.actor_yielded = self.servo_yielded = False
+            self.yields, self.yielded = [False, False], None
             self.reset(t)
             self.instance = instance
         if not active or goal_type not in self.cfg["goal_types"]:
             self.last_t = t
             return None
         c, tracked = self.cfg, not bool(target[3])
+        if self.first is None:
+            self.first = t
+        self.eps = c["eps_start"] + (c["eps_end"] - c["eps_start"]) * min(
+            1, (t - self.first) / (60 * self.hz * c["anneal_min"])
+        )
+        if len(self.history) == self.history.maxlen:
+            progress = np.stack([x[0] for x in self.history]).sum(0)
+            elapsed = np.stack([x[1] for x in self.history]).sum(0)
+            rates = progress / np.maximum(elapsed, 1)
+            if elapsed.min() > 0 and rates[0] >= c["handoff_rate_ratio"] * rates[1]:
+                self.eps = 0
+        if self.yielded is not None:
+            self.eps = 1 - self.yielded
         if reacquired:
             self.lost_since, self.lost_off, self.hold_until = None, False, t
         if not tracked:
             self.hold_until, self.last_t = t, t
             if self.lost_since is None:
-                self.lost_since = t
+                self.lost_since, self.owner = t, int(self.rng.random() < self.eps)
             if self.lost_off:
                 return None
             dirs = target[4:8]
             sign = dirs[2] - dirs[3]
-            candidates = camera & trusted & (sign * mean[:, 1] > 0)
-            if not sign or not candidates.any() or t - self.lost_since >= c["lost_camera_s"] * self.hz:
+            pool = camera & trusted
+            if not sign or not pool.any() or t - self.lost_since >= c["lost_camera_s"] * self.hz:
                 self.lost_off = True
                 self.handoffs += 1
                 return None
-            self.choice = int(np.where(candidates, sign * mean[:, 1], -np.inf).argmax())
-            return self.actions[self.choice]
+            gain, idx = np.where(pool, sign * mean[:, 1], -np.inf), np.flatnonzero(pool)
+            sweep = idx[(t - self.lost_since) // (2 * self.hz) % len(idx)]
+            self.choice = int(gain.argmax() if gain.max() > 0 else sweep)
+            return self.actions[self.choice] if self.owner else None
         if self.lost_off:
             return None
         self.lost_since = None
@@ -184,28 +199,11 @@ class Servo:
             self.progress[self.owner] += p - self.best
             self.best, self.stalled[self.owner] = p, 0
         if self.stalled[self.owner] >= c["no_progress_s"] * self.hz:
-            if self.owner and not self.servo_yielded:
-                self.servo_yielded, self.hold_until = True, t
+            if not self.yields[self.owner]:
+                self.yields[self.owner], self.yielded, self.hold_until = True, self.owner, t
                 self.handoffs += 1
-            elif not self.owner and not self.actor_yielded:
-                self.actor_yielded, self.hold_until = True, t
-                self.handoffs += 1
+                self.eps = 1 - self.owner
             self.stalled.fill(0)
-        if self.first is None:
-            self.first = t
-        self.eps = c["eps_start"] + (c["eps_end"] - c["eps_start"]) * min(
-            1, (t - self.first) / (60 * self.hz * c["anneal_min"])
-        )
-        if len(self.history) == self.history.maxlen:
-            progress = np.stack([x[0] for x in self.history]).sum(0)
-            elapsed = np.stack([x[1] for x in self.history]).sum(0)
-            rates = progress / np.maximum(elapsed, 1)
-            if elapsed.min() > 0 and rates[0] >= c["handoff_rate_ratio"] * rates[1]:
-                self.eps = 0
-        if self.actor_yielded:
-            self.eps = 1
-        if self.servo_yielded:
-            self.eps = 0
         if t >= self.hold_until or (self.owner and self.choice >= 0 and not trusted[self.choice]):
             gain = p - self.hold_phi
             d = c["ema"]

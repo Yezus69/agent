@@ -127,7 +127,10 @@ def test_calibration_excludes_camera_ticks():
     desc = rng.standard_normal((80, 256)).astype(np.float32)
     desc /= np.linalg.norm(desc, axis=1, keepdims=True)
     translation, camera = np.arange(80) % 2 == 0, np.arange(80) % 3 == 0
+    buf = np.zeros(256, np.float32)
     for t in range(80):
-        cal.push_cos(desc[t], translation[t], camera[t])
+        buf[:] = desc[t]
+        cal.push_cos(buf, translation[t], camera[t])
     expected = [desc[t] @ desc[t - HZ] for t in range(HZ, 80) if translation[t] and not camera[t]]
     assert len(expected) > 0 and np.allclose(cal.samples, expected)
+    assert np.percentile(cal.samples, 90) < 1.0

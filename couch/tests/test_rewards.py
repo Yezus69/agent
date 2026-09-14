@@ -186,11 +186,7 @@ def test_attempt_batch_provider(tmp_path):
     b = rewards.attempt_batch(at.rows, replay, lg, snap, cfg, rng, N)
     assert b["start"]["t"].shape == (3, 64) and (b["start"]["t"] == np.arange(75 - 63, 76)).all()
     assert (b["end"]["t"] == np.arange(T_PAID - 63, T_PAID + 1)).all() and b["start"]["F"].shape == (3, 64, P, 128)
-    assert (
-        (b["start"]["hz0"][:, 0] == 0).all()
-        and (b["end"]["hz0"][:, 0] == 80).all()
-        and b["end"]["hz0"].shape == (3, 5120)
-    )
+    assert not b["start"]["hz0"].any() and not b["end"]["hz0"].any() and b["end"]["hz0"].shape == (3, 5120)
     assert (b["outcome"] == 0).all() and (b["c"] == 1).all() and np.allclose(b["tau"], (T_PAID - 75) / HZ)
     assert np.allclose(b["R_root"], np.exp(-(T_ROOT0 - 75) / (HZ * 1800)))
     assert (b["goal"] == enc(1)).all() and (b["cands"][:, 1] == enc(2)).all()

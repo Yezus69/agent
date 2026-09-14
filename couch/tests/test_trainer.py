@@ -11,8 +11,9 @@ from torch import nn
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
 from couch.learn import rewards
-from couch.learn.trainer import Trainer
+from couch.learn.trainer import Trainer, ema_
 from couch.memory.replay import Table
+from couch.student.heads import twohot_decode
 from couch.student.model import Student
 
 spec = importlib.util.spec_from_file_location("m0_learner", Path(__file__).parents[2] / "scripts" / "m0_learner.py")
@@ -397,3 +398,52 @@ def test_anchor_gate_restores_all_groups(trainer):
     assert trainer.skill_scale[1] == 2 and trainer.metrics["skill_likelihood_ratio"][1] < 0.5
     trainer.load_state_dict(accepted)
     trainer.providers.pop("anchors")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
+def test_qh_backup_propagates_star(tmp_path):
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    cfg, rng = cfg_small(), np.random.default_rng(0)
+    replay = m0.fill(tmp_path / "replay", P, 400, rng, capacity=2000)
+    torch.manual_seed(0)
+    st, assessor = Student(P, R, C, m0.FACTORS, cfg["student"]).to(dev), Assessor(d=32, blocks=1, heads=4).to(dev)
+    tr = Trainer(st, assessor, replay, cfg, dev, None, graph=False)
+    n, tau = 8, 120.0
+
+    def rn(*shape):
+        return torch.as_tensor(rng.standard_normal(shape, dtype=np.float32), device=dev)
+
+    hz, desc = rn(n + 3, st.mgr.a_h[0].in_features), rn(n + 3, 256)
+    lin, lflags = rn(n + 3, 8, 520), rn(n + 3, 16)
+    lmask, goals = torch.ones(n + 3, 8, device=dev), rn(n + 1, 945)
+    s, e = np.r_[np.arange(n), n + 1], np.r_[np.arange(1, n + 1), n + 2]
+    cands, cand_mask = torch.zeros(n + 1, 2, 945, device=dev), torch.zeros(n + 1, 2, device=dev)
+    cands[: n - 1, 0], cand_mask[: n - 1, 0] = goals[1:n], 1
+    R_root = torch.zeros(n + 1, device=dev)
+    R_root[n - 1] = 1
+    at = dict(goal=goals[: n + 1], cands=cands, cand_mask=cand_mask, R_root=R_root)
+    at.update(tau=torch.full((n + 1,), tau, device=dev), c=torch.ones(n + 1, device=dev))
+    at["outcome"] = torch.zeros(n + 1, dtype=torch.long, device=dev)
+    for k, i in (("start", s), ("end", e)):
+        at.update({f"ledger_in_{k}": lin[i], f"ledger_mask_{k}": lmask[i]})
+        at.update({f"ledger_flags_{k}": lflags[i], f"desc_node_{k}": desc[i]})
+
+    @torch.no_grad()
+    def q():
+        m = st.mgr_forward(hz[s], desc[s], st.ledger(lin[s], lmask[s]), lflags[s], st.goal(goals[: n + 1])[:, None])
+        return torch.minimum(twohot_decode(m["Q_H1"][:, 0]), twohot_decode(m["Q_H2"][:, 0])).cpu().numpy()
+
+    before, opt = q(), tr.opt["MGR"]
+    for g in opt.param_groups:
+        g["lr"] = 1e-3
+    for _ in range(600):
+        tr.attempts(at, hz[s], hz[e])["qh"].backward()
+        nn.utils.clip_grad_norm_(tr.groups["MGR"], tr.clip["MGR"])
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        ema_(tr.mgr_ema, st.mgr, cfg["learn"]["opt"]["qh_ema"])
+    after, disc = q(), np.exp(-tau / cfg["manager"]["gamma_H_seconds"])
+    print("\nQ_H before", before.round(3), "\nQ_H after", after.round(3), "\nchain", disc ** np.arange(n)[::-1])
+    assert after[n - 1] > 0.8 and after[0] > before[0] + 0.2 and (np.diff(after[:n]) > 0).all()
+    assert abs(after[0] - disc ** (n - 1)) < 0.15 and abs(after[n]) < 0.1

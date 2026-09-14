@@ -73,7 +73,7 @@ def child(parent, node, desc, hops):
 def recover(e_g):
     typ, src = TYPE.index("menu"), SOURCE.index("recover")
     enc = encode_inputs(e_g, RECOVER, typ, MENU_CLEARED, None, None, 0, 0, 0, None, None, None, 0, src)
-    c = Cand("recover", src, -1, (None, None, None), "recover", e_g, RECOVER, typ, success(MENU_CLEARED), enc)
+    c = Cand("recover", src, -2, ("recover", None, None), "recover", e_g, RECOVER, typ, success(MENU_CLEARED), enc)
     c.ttl_s = RECOVER_TTL_S
     return c
 

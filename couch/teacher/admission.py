@@ -14,7 +14,8 @@ PRIORITY = [
     "LIVE",
     "RETRO",
 ]
-HUD = ("HUD_CHANGE", "HUD_READ", "HUD_FOLLOWUP", "HUD_SCHEMA")
+HUD = ("HUD_CHANGE", "HUD_READ", "HUD_FOLLOWUP")
+HELD = ("HUD_CHANGE", "HUD_READ", "VERIFY")
 
 
 def rank(job):
@@ -34,15 +35,10 @@ class Admission:
         self.read_times, self.last_read = {}, -np.inf
         self.ema = c["self_mode"]["agreement_ema"]
         self.queue, self.samples, self.log, self.counts = [], {}, [], {}
-        self.delta_live, self.raised, self.agree = float(self.live_min), 0.0, 0.0
+        self.delta_live, self.raised, self.agree = float(self.live_min), 1.0, 0.0
         self.last_live = self.last_hud = self.last_verify = -np.inf
-        self.root_done, self.over_since, self.last_trace, self.strategy_win, self.skip_win = (
-            False,
-            None,
-            -np.inf,
-            -1,
-            -1,
-        )
+        self.root_done, self.over_since, self.under_since, self.last_trace = False, None, None, -np.inf
+        self.strategy_win = self.skip_win = -1
         self.events, self.util_trace, self.delta_trace, self.skipped, self.windows = [], [], [], 0, set()
 
     def count(self, kind, what):
@@ -64,7 +60,6 @@ class Admission:
         if k == "HUD_READ":
             for old in self.queue:
                 if old["kind"] == k and old["payload"]["slot"] == job["payload"]["slot"]:
-                    old.update(job)
                     self.count(k, "coalesced")
                     return True
         self.queue.append(job)
@@ -75,8 +70,12 @@ class Admission:
         win = self.in_window(now)
         if win:
             self.windows.add(int(now // self.strategy_every))
+        queued = any(j["kind"] == "STRATEGY" for j in self.queue)
+        hold = win and queued and int(now // self.strategy_every) != self.strategy_win
         for job in sorted(self.queue, key=rank):
             k, forced = job["kind"], job.get("forced", False)
+            if hold and k in HELD:
+                continue
             if k == "STRATEGY" and not forced:
                 if not win or (int(now // self.strategy_every) == self.strategy_win and not job.get("preempted")):
                     continue
@@ -132,7 +131,8 @@ class Admission:
 
     def _delta(self):
         a = self.live_min + (self.live_max - self.live_min) * self.agree**2
-        self.delta_live = max(min(a, self.live_max), self.factor * self._p("LIVE", 90), self.raised)
+        base = max(min(a, self.live_max), self.factor * self._p("LIVE", 90))
+        self.delta_live = min(base * self.raised, max(self.live_max, base))
         self.delta_trace.append((self.now(), self.delta_live))
 
     def agreement(self, cos):
@@ -153,11 +153,18 @@ class Admission:
             self.last_trace = now
         if u <= self.util_target:
             self.over_since = None
+            if self.under_since is None:
+                self.under_since = now
+            elif now - self.under_since >= self.window and self.raised > 1:
+                self.raised = max(1.0, self.raised / (1 + self.raise_frac))
+                self._delta()
+                self.under_since = now
             return
+        self.under_since = None
         if self.over_since is None:
             self.over_since = now
         elif now - self.over_since >= self.window:
-            self.raised = self.delta_live * (1 + self.raise_frac)
+            self.raised *= 1 + self.raise_frac
             self._delta()
             self.events.append(("raise", now))
             self.over_since = now

@@ -28,7 +28,7 @@ class Calibration:
         return PCA().fit(torch.cat(X), torch.cat(cls), *self.dims)
 
     def push_cos(self, desc, moving, camera=False):
-        desc = np.asarray(desc, np.float32)
+        desc = np.array(desc, np.float32)
         if moving and not camera and len(self.descs) == self.descs.maxlen:
             self.cos.append(float(desc @ self.descs[0]))
         self.descs.append(desc)

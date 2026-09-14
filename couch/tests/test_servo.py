@@ -15,7 +15,7 @@ def setup():
 
 
 def run(servo, effects, t, target, **kw):
-    args = dict(instance=1, goal_type="navigate", active=True, reacquired=False)
+    args = dict(instance=1, goal_type="navigate", active=True, reacquired=False, camera=effects.camera().numpy())
     args.update(kw)
     return servo.act(
         t,
@@ -24,7 +24,6 @@ def run(servo, effects, t, target, **kw):
         mean=effects.estimate().numpy(),
         count=effects.count.numpy(),
         trusted=effects.trusted.numpy(),
-        camera=effects.camera().numpy(),
     )
 
 
@@ -135,15 +134,23 @@ def test_servo_lost_camera_handoff_and_reacquisition():
     assert run(servo, effects, 202, target) is None
     assert run(servo, effects, 203, target, reacquired=True) is not None and not servo.lost_off
     assert not servo.elapsed.any()
+    effects, servo = setup()
+    target[3], known = 1, np.zeros(len(effects.names), bool)
+    known[cam - 1 : cam + 1] = True
+    assert not effects.camera().any()
+    first = run(servo, effects, 0, target, camera=known)
+    assert first is not None and not servo.lost_off and (first == effects.actions[known]).all(1).any()
+    later = run(servo, effects, 25, target, camera=known)
+    assert later is not None and not np.array_equal(first, later)
 
 
 def test_servo_decay_and_progress_handoffs():
     effects, servo = setup()
     target = [0.2, 0.5, 0.1, 0, 0, 0, 0, 0]
     assert run(servo, effects, 0, target) is not None and servo.eps == 1
-    assert run(servo, effects, 200, target) is None and servo.servo_yielded
-    run(servo, effects, 400, target)
-    assert servo.actor_yielded and servo.eps == 0 and servo.handoffs == 2
+    assert run(servo, effects, 200, target) is None and servo.yields[1] and servo.eps == 0
+    assert run(servo, effects, 400, target) is not None and servo.yields[0]
+    assert servo.eps == 1 and servo.handoffs == 2
     run(servo, effects, 36000, target, instance=2)
     assert np.isclose(servo.eps, CFG["eps_end"])
     servo.history.clear()
@@ -175,7 +182,7 @@ def test_servo_rebox_preserves_instance_history():
     servo.reset(107)
     run(servo, effects, 107, target, instance=2)
     assert np.array_equal(servo.stalled, stalled)
-    assert run(servo, effects, 207, target, instance=2) is None and servo.servo_yielded
+    assert run(servo, effects, 207, target, instance=2) is None and servo.yields[1]
 
 
 def test_actor_rebox_resets_only_changed_primary_target():

@@ -88,11 +88,11 @@ class Manager:
         if not len(new):
             return False
         c, a = cd.from_row(new[-1]), self.active
-        if c.type == MENU and self.menu_blocked:
-            return False
         s = c.success
         if same_goal(s["type"], c.target_node, s["elem_name"], s["k"], [x["box"] for x in c.targets], a):
             self.kept = c
+            return False
+        if c.type == MENU and self.menu_blocked:
             return False
         if self.queued is not None and self.pair(self.queued) == self.pair(c):
             return False
@@ -133,7 +133,7 @@ class Manager:
         out = [
             c
             for c in out
-            if not self.is_shelved(c, t)
+            if (c.kind == "recover" or not self.is_shelved(c, t))
             and not (c.type == MENU and self.menu_blocked and c.kind != "recover")
             and (c.family != cd.PLACE or c.hops >= 2)
         ]

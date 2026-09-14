@@ -92,8 +92,8 @@ __global__ void track_kernel(const float *f,float *tpl,float *s,float *hist,floa
 }
 
 extern "C" __declspec(dllexport) void track(const float *f,float *tpl,float *s,float *hist,float *counts,int r,int c,
-                                           const float *cfg,const float *ring,int ring_n,const long long *tick,
+                                           int n,const float *cfg,const float *ring,int ring_n,const long long *tick,
                                            const long long *command,const float *templates,const float *centers,
                                            long long *applied,cudaStream_t stream) {
-  track_kernel<<<6,1024,0,stream>>>(f,tpl,s,hist,counts,r,c,cfg,ring,ring_n,tick,command,templates,centers,applied);
+  track_kernel<<<n,1024,0,stream>>>(f,tpl,s,hist,counts,r,c,cfg,ring,ring_n,tick,command,templates,centers,applied);
 }

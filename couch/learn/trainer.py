@@ -278,7 +278,7 @@ class Trainer:
             )
             paid = lab.get("completion_paid", lab["completion"])
             args = (paid[b][:T], Fb, lab["r_root"][b][:T], lab["life_lost"][b][:T])
-            r_l = rewards.compose(*args, 1.0, rw["root_in_local"], rw["death"])
+            r_l = rewards.compose(*args, rw["completion"], rw["root_in_local"], rw["death"])
             c["seg_id"][b], c["r_rl"][b] = seg, rewards.compose(*args, 0.0, rw["root_in_local"], rw["death"])
             rb, db, kb = rewards.carry_forward(r_l, lab["mask"][b][:T], seg[:T], g)
             n = len(kb)

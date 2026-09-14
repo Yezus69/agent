@@ -13,7 +13,7 @@ from couch.adapter.sm64 import SPEC, frame_ns
 from couch.adapter.sm64_process import STRICT_EXE
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
-from couch.memory.replay import LEDGER_KIND, LIVE_REASON, Replay, Table
+from couch.memory.replay import LEDGER_KIND, LIVE_REASON, SCRIPTED_SOURCE, Replay, Table
 from couch.memory.topomap import TopoMap
 from couch.perception.encoder import Encoder
 from couch.runtime import calib
@@ -21,7 +21,7 @@ from couch.runtime.actor import LAG, Actor
 from couch.runtime.probe import neutral
 from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs, write_blob
 from couch.student.goal_encoder import FLAG, pack_flags
-from couch.student.model import Student, sample
+from couch.student.model import Student, logprob, sample
 from couch.teacher.guards import decode_macro
 
 NEUTRAL = neutral(SPEC)
@@ -457,3 +457,28 @@ def test_macro_behavior_logprob_zero(tmp_path, enc, cfg):
     assert not m["mu_logprob"][:30][rows][override].any()
     assert (m["mu_logprob"][:30][rows][~override] < 0).all()
     assert not m["flags"][:30, 28:].any()
+
+
+@cuda
+def test_behavior_logprob_override_mask(tmp_path, enc, cfg):
+    torch.cuda.set_device(enc.device)
+    replay = Replay(tmp_path / "replay", P, 15, 67, 64)
+    student = build(0, enc.device)
+    actor = Actor(cfg, FakeAdapter(np.random.default_rng(5)), enc, student, replay, enc.device, tmp_path, "student")
+    steer = NEUTRAL.copy()
+    steer[0] = 22
+    actor.servo.act = lambda *a, **k: steer
+    actor.run(30, pace=False)
+    m = replay.m
+    rows = np.flatnonzero(m["scripted_source"][:30] == SCRIPTED_SOURCE.index("servo"))
+    override = m["override_mask"][rows].astype(bool)
+    assert len(rows) >= 25 and override[:, 0].all() and not override[:, 1:].any()
+    assert (m["scripted"][rows] == 1).all() and (m["a"][rows, 0] == steer[0]).all()
+    assert (m["mu_logprob"][rows, 0] == 0).all()
+    lg = torch.from_numpy(m["logits"][rows].astype(np.float32)).split(student.sizes, -1)
+    a = torch.from_numpy(m["a"][rows].astype(np.int64))
+    lp = logprob(list(lg), a, student.unimix, torch.from_numpy(m["pause_mask"][rows])).numpy()
+    pressed = m["a"][rows, 1:] != NEUTRAL[1:]
+    assert pressed.any()
+    assert (m["mu_logprob"][rows][:, 1:][pressed] < 0).all()
+    np.testing.assert_allclose(m["mu_logprob"][rows][:, 1:], lp[:, 1:], atol=1e-3)
