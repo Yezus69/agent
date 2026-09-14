@@ -7,7 +7,17 @@ The spec is `docs/COUCH_agent_architecture.md`. It is the only source of truth. 
 tests that must exist, Appendix D the gradient-ownership oracle. Build from it; do not reinterpret it. A
 deviation (a third GPU, 20 Hz, a different emulator) is reported as a deviation.
 
-## Current build (2026-09-13 evening, HEAD cea21ad)
+## Current handoff (2026-09-14)
+
+Read `docs/COUCH_next_session.md` before resuming. The user ended this session's live work and requested a fresh assessment of
+the learning problem. All session-owned processes are stopped. The latest fixed run reached approved step 1640 in 38 minutes,
+with no castle or painting entry; the planned three-hour test was not completed. The handoff separates measured design risks
+from confirmed remaining wiring gaps, explains the visible-castle video moment, and locates preserved weights and evidence.
+Runtime is committed at 4162fee, the evaluation-only follow-up at 979caaa, and the native D3D11 adapter selector at 9b76826c.
+The spec is unchanged. Unwhitened tracker matching is an explicitly approved experiment. The historical inventory below is
+not the current open-issue list; some entries were fixed and some claimed connections were found incomplete in the new audit.
+
+## Historical build (2026-09-13 evening, HEAD cea21ad)
 
 d6bf31f revised the spec (servo 4.7, control hints, camera-only map rule, comparative HUD reads, approved-snapshot publish,
 the 13.1 completeness list). GPT-6 astra implemented that list in f588099..8a19d86: `perception/tracker.cu` + `tracker_gpu.py`
