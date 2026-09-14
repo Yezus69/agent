@@ -2,9 +2,8 @@ import numpy as np
 
 from couch.assessor.psi_kappa import f_inputs
 from couch.assessor.versions import phi_target
+from couch.learn.evidence import completion_pairs
 from couch.learn.rewards import since_entry
-from couch.memory.ledger import KIND
-from couch.teacher.guards import OUTCOME, SUCCESS
 
 
 def choose(ids, B, rng, recent=None, frac=0.6):
@@ -66,19 +65,18 @@ def labeled(replay, rows, snap, cfg, rng, holdout=False):
             and not m["pre_pca"][lo - w + 1 : hi + 1].any()
         )
 
-    canonical, paired = [], set()
+    canonical = []
     if pr is not None:
         for p in pr:
             if p["order"] == 0 and max(p["clip_a"], p["clip_b"]) < len(cr):
                 a, b = int(p["clip_a"]), int(p["clip_b"])
                 if all(valid(int(cr[i]["t_start"]), int(cr[i]["t_end"]), int(cr[i]["instance"])) for i in (a, b)):
                     canonical.append(p)
-                    paired.update((a, b))
     single = [
         i for i, r in enumerate(cr) if r["kind"] == 1 and valid(int(r["t_start"]), int(r["t_end"]), int(r["instance"]))
     ]
     units = [(int(p["clip_a"]), int(p["clip_b"]), p) for p in canonical] + [(i, -1, None) for i in single]
-    units = [u for u in units if ((int(cr[u[0]]["query_t"]) // hz % hold_period == 0) == holdout)]
+    units = [u for u in units if all(((int(cr[i]["instance"]) % hold_period == 0) == holdout) for i in u[:2] if i >= 0)]
     picked, pair_idx, preferred, pair_valid = [], [], [], []
     if units:
         end = np.array([cr[u[0]]["t_end"] for u in units])
@@ -129,33 +127,7 @@ def labeled(replay, rows, snap, cfg, rng, holdout=False):
             pair_valid=np.array(pair_valid, bool),
             ids=np.array(picked),
         )
-    kp, ledger, attempts = [], rows("ledger"), rows("attempts")
-    vr = rows("verify_labels")
-    if vr is not None:
-        kp += [(int(r["before_t"]), int(r["after_t"]), int(r["instance"]), int(r["answer"]), 0) for r in vr]
-    if ledger is not None:
-        for r in ledger:
-            inst, t = int(r["instance"]), int(r["t"])
-            if r["kind"] != KIND["completion"] or r["soft"] or not (0 < inst < len(replay.goals)):
-                continue
-            start = int(replay.goals[inst]["issued_t"])
-            if r["success"] in (SUCCESS.index("counter"), SUCCESS.index("node_reached")):
-                kp.append((start, t, inst, 1, 1))
-            kp.append((start, t - 2 * hz, inst, 0, 2))
-    if attempts is not None:
-        for r in attempts:
-            end = int(r["t_end"])
-            if r["outcome"] == OUTCOME.index("timeout") and 0 <= end < n and m["psi"][end] > 0.7:
-                kp.append((int(r["t_start"]), end, int(r["instance"]), 0, 3))
-    for i in paired:
-        r = cr[i]
-        inst = int(r["instance"])
-        if r["within"] == 0 and replay.goals[inst]["type"] == 0:
-            kp.append((int(r["t_start"]), int(r["t_end"]), inst, 0, 4))
-    instances = np.flatnonzero(replay.goals["valid"])
-    for a, b in zip(instances[:-1], instances[1:], strict=True):
-        kp.append((int(replay.goals[a]["issued_t"]), int(replay.goals[b]["issued_t"]), int(a), 0, 5))
-    kp = list(dict.fromkeys(x for x in kp if valid(x[0], x[1], x[2]) and ((x[2] % hold_period == 0) == holdout)))
+    kp = [x for x in completion_pairs(replay, rows, hz, w, hold_period, holdout) if valid(*x[:3])]
     pairs = None
     if kp:
         take = np.arange(len(kp)) if holdout else rng.choice(len(kp), ls["kappa_pairs"])

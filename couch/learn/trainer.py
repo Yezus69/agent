@@ -443,10 +443,9 @@ class Trainer:
         )
         L["actor"] = vtrace.actor_loss(lp, st.entropy(pi, pm).sum(-1), adv, S, valid, lc["entropy"])
         bc = lc["bc"]
-        start = torch.zeros_like(inst, dtype=torch.bool).scatter(1, nxt, valid & seg_end & ~cont.bool())
-        start[:, 1:] |= inst[:, 1:] != inst[:, :-1]
-        start[:, 0] = True
-        segment = start.cumsum(1)
+        segment = d["seg_id"]
+        start = torch.ones_like(segment, dtype=torch.bool)
+        start[:, 1:] = segment[:, 1:] != segment[:, :-1]
         first = torch.where(start, torch.arange(inst.shape[1], device=self.device), 0).cummax(1).values
         good = d["phi"] - d["phi"].gather(1, first) > bc["phi_rise"]
         good[:, :T] |= d["completion"][:, :T].bool()
@@ -488,7 +487,7 @@ class Trainer:
                 bp = {k: flat(v) for k, v in b["bootstrap"].items() if k != "flags"}
                 pb, _, _ = self.student.plan(bp, flat(gctx[ar, c["keep"]]), flat(u), self.student.n_loop)
                 ad.update(bootstrap_p=unflat(pb, hz.shape[0]), bootstrap_flags=b["bootstrap"]["flags"])
-        ad.update({k: c[k] for k in COLS}, **{k: lab[k] for k in AC_LAB})
+        ad.update(seg_id=c["seg_id"], **{k: c[k] for k in COLS}, **{k: lab[k] for k in AC_LAB})
         o2 = self.graphed("ac", self.ac, self.params, ad)
         self.pending["S"] = o2.pop("S")
         if self.w_im > 0:

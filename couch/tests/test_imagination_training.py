@@ -33,7 +33,10 @@ def test_imagination_seeds_use_resolved_goals_and_exclude_terminal_masked_suffix
     b = dict(
         d=win,
         lab=lab,
-        rows={k: torch.zeros(B, T) for k in COLS + ("r_rl",)},
+        rows=dict(
+            {k: torch.zeros(B, T) for k in COLS + ("r_rl",)},
+            seg_id=torch.tensor([[0, 0, 0, 1, 2, 3, 3], [0, 0, 0, 1, 1, 1, 1]]),
+        ),
         wm_seg_id=torch.zeros(B, T + 1),
         local_valid=valid,
         critic_weight=torch.ones(B, T + 1),

@@ -62,7 +62,7 @@ def test_idm_stream_uses_exposure_and_frozen_features(recording):
 def test_labeled_runtime_pairs_equal_same_and_hard_negatives(recording):
     r, t, rows, cfg, rng = recording
     for lo, hi, inst, within, end, weight, kind, query in [
-        (200, 280, 1, 0, 1, 1, 0, 291),
+        (200, 250, 1, 0, 1, 1, 0, 291),
         (300, 380, 2, 1, 3, 1, 0, 291),
         (400, 460, 3, -2, 2, 0.5, 1, 471),
     ]:

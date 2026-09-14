@@ -94,3 +94,9 @@ def test_bc_terminal_masked_run_and_authority():
     assert bc_gradients([1] * 6, [0.1] * 6, (2,), masked=(1, 2)) == [0]
     assert bc_gradients([1] * 5, [0.1, 0.1, 0.9, 0.9, 0.9], deaths=(1,)) == []
     assert bc_gradients([1] * 5, [0.1, 0.1, 0.2, 0.4, 0.4], override=[1, 0, 1, 1, 1], pause=[0, 0, 1, 0, 0]) == [0, 3]
+
+
+def test_bc_fully_masked_terminal_segment_cannot_qualify_successor():
+    assert bc_gradients([1] * 6, [0.1] * 6, (2,), masked=(0, 1, 2)) == []
+    assert bc_gradients([1] * 6, [0.1, 0.9, 0.9, 0.1, 0.1, 0.1], masked=(0, 1, 2), deaths=(2,)) == []
+    assert bc_gradients([1] * 6, [0.1, 0.9, 0.9, 0.1, 0.2, 0.5], masked=(0, 1, 2), deaths=(2,)) == [3, 4]
