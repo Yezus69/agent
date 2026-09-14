@@ -157,6 +157,7 @@ class Actor:
         self.manager.teacher_on = teacher
         self.f_win, self.psi, self.psi_hist = deque(maxlen=8), 0.0, deque(maxlen=PSI_HIST_S * hz)
         self.macro, self.macro_i = np.zeros((0, len(self.neutral)), np.int16), 0
+        self.motor = cfg["teacher"].get("motor", {}).get("enabled", False)
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
         self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
@@ -328,8 +329,8 @@ class Actor:
                             targets.append(target)
             if not g.stale and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
                 tracked = self.tracked_box() is not None
-                macro = guarded_macro(json.loads(r["macro"].decode(errors="replace") or "[]"), tracked)
-                self.macro, self.macro_mask = decode_macro(macro or [], self.adapter.action_spec, self.hz)
+                macro = guarded_macro(json.loads(r["macro"].decode(errors="replace") or "[]"), tracked, self.motor)
+                self.macro, self.macro_mask = decode_macro(macro or [], self.adapter.action_spec, self.hz, self.motor)
                 self.macro_i = 0
         rows = self.rd["hud_labels"].new()
         if len(rows):
@@ -361,8 +362,8 @@ class Actor:
                 g.targets = kept.targets
             if kept.macro and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
                 tracked = self.tracked_box() is not None
-                macro = guarded_macro(kept.macro, tracked) or []
-                self.macro, self.macro_mask = decode_macro(macro, self.adapter.action_spec, self.hz)
+                macro = guarded_macro(kept.macro, tracked, self.motor) or []
+                self.macro, self.macro_mask = decode_macro(macro, self.adapter.action_spec, self.hz, self.motor)
                 self.macro_i = 0
 
     def rebox(self, boxes, templates, valid, sent, t):
@@ -596,7 +597,8 @@ class Actor:
 
     def macro_active(self):
         if (
-            self.tracked_box() is not None
+            not getattr(self, "motor", False)
+            and self.tracked_box() is not None
             and not self.macro_mask[:, list(self.buttons.values())].any()
         ):
             self.macro_i = len(self.macro)
@@ -665,7 +667,7 @@ class Actor:
             else []
         )
         self.macro, self.macro_mask = decode_macro(
-            macro or (inst.macro if inst.macro_run else []), self.adapter.action_spec, self.hz
+            macro or (inst.macro if inst.macro_run else []), self.adapter.action_spec, self.hz, self.motor
         )
         self.servo.reset(t)
         self.verifier.start(inst, t, node, self.f_window())
@@ -979,7 +981,7 @@ class Actor:
             sources.add("injected")
         else:
             cameras = np.array([self.control_class(a)[2] for a in self.servo.actions])
-            steer = self.servo.act(
+            steer = None if macro_on and self.motor else self.servo.act(
                 t,
                 0 if g is None else g.instance_id,
                 "" if g is None else TYPE[g.type],

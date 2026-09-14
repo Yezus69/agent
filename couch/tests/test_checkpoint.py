@@ -220,3 +220,29 @@ def test_frozen_publish_snapshots_cannot_claim_the_actors_rate(tmp_path):
         assert [s["eligible"] for s in snapshots] == [False, False, True]
     finally:
         cp.close()
+
+
+def test_graceful_final_checkpoint_preserves_latest_optimizer_and_prior_approval(tmp_path):
+    trainer, cp = Training(), Checkpoints(tmp_path, CFG, now=0)
+    approved = copy.deepcopy(trainer.approved.state)
+    trainer.opt.zero_grad()
+    (trainer.student(torch.ones(1, 2)).sum() + trainer.assessor(torch.ones(1, 2)).sum()).backward()
+    trainer.opt.step()
+    trainer.step = 21
+    trainer.counters["full_updates"] = 21
+    expected = copy.deepcopy(trainer.state_dict())
+    try:
+        meta = cp.finalize(trainer, 301, 3010)
+        assert meta["step"] == 21 and meta["approved_step"] == 20 and meta["final"]
+        assert read(cp.root / "checkpoint.json") == read(cp.root / "final.json") == meta
+        fresh = Training()
+        assert cp.restore(fresh) == meta and fresh.step == 21
+        assert fresh.counters["full_updates"] == 21
+        assert torch.equal(fresh.student.weight, expected["student"]["weight"])
+        assert torch.equal(fresh.approved.state["student"]["weight"], approved["student"]["weight"])
+        assert fresh.approved.sidecar["step"] == 20
+        for key, values in fresh.opt.state_dict()["state"].items():
+            for name, value in values.items():
+                assert torch.equal(value, expected["opt"]["state"][key][name])
+    finally:
+        cp.close()

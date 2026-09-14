@@ -54,6 +54,7 @@ class Effects:
         self.trusted = torch.ones(n, dtype=torch.bool, device=device)
         self.prev = torch.zeros(3, device=device)
         self.prev_valid = torch.zeros((), dtype=torch.bool, device=device)
+        self.streak = torch.zeros(n, device=device)
         self.reset_pending = 0
 
     def reset(self):
@@ -63,6 +64,7 @@ class Effects:
             self.mean.zero_()
             self.count.zero_()
             self.prev_valid.zero_()
+            self.streak.zero_()
 
     def rebase(self):
         if self.mean.is_cuda:
@@ -70,6 +72,7 @@ class Effects:
                 self.reset_pending = 2
         else:
             self.prev_valid.zero_()
+            self.streak.zero_()
 
     def estimate(self):
         c = self.cfg["persistent_prior_count"]
@@ -98,6 +101,8 @@ class Effects:
         sample = (self.actions == exposure).all(-1) & valid & self.prev_valid & ~ambiguous.bool()
         if reacquired is not None:
             sample &= ~reacquired.bool()
+        self.streak.copy_(torch.where(sample, self.streak + 1, 0))
+        sample &= self.streak >= c.get("settle_ticks", 0)
         delta = y - self.prev
         error = (delta - self.estimate()).abs().mean(-1)
         fast = torch.where(
@@ -165,7 +170,7 @@ class Servo:
         self.reset(0)
 
     def reset(self, t):
-        self.best, self.hold_until, self.choice = None, t, -1
+        self.best, self.hold_start, self.hold_until, self.choice = None, t, t, -1
         self.lost_off = False
         self.lost_since, self.hold_phi, self.last_t = None, 0.0, t
         self.hold_edge, self.hold_area, self.probe_cursor = 0.0, 0.0, 0
@@ -251,6 +256,7 @@ class Servo:
             and (
                 (
                     c.get("interrupt_phi_drop", 0) > 0
+                    and t - self.hold_start >= c.get("settle_ticks", 0)
                     and p < self.hold_phi - c["interrupt_phi_drop"]
                     and (
                         c.get("interrupt_area_ratio") is None
@@ -271,6 +277,12 @@ class Servo:
             holds = np.where(
                 count < c.get("measured_samples", 0), c.get("unmeasured_hold_ticks", c["hold_ticks"]), c["hold_ticks"]
             )
+            if c.get("settle_ticks", 0):
+                holds = np.maximum(
+                    holds,
+                    c["settle_ticks"]
+                    + np.where(count < c.get("measured_samples", 0), c.get("measured_samples", 0) - 1, 0),
+                )
             y = np.array([np.log(target[2] + c["area_eps"]), target[0], target[1]]) + holds[:, None] * mean
             pred = phi(
                 np.clip(np.exp(y[:, 0]) - c["area_eps"], 0, 1),
@@ -293,5 +305,6 @@ class Servo:
             else:
                 score = np.where(allowed, score, -np.inf)[self.order]
                 self.choice = int(self.order[score.argmax()]) if allowed.any() else -1
+            self.hold_start = t
             self.hold_until = t + (holds[self.choice] if self.choice >= 0 else c["hold_ticks"])
         return self.actions[self.choice] if self.owner and self.choice >= 0 else None

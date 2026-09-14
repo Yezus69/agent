@@ -314,6 +314,8 @@ class Trainer:
         lc, cfg, pv, n = self.lc, self.cfg, self.providers, self.n_sampled % 2
         self.n_sampled += 1
         win = self.replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
+        if lc["bc"].get("motor_feedback") and "motor_mix" in pv:
+            win = pv["motor_mix"](win, self.rng)
         version = self.version
         lab = pv["labels"](win, version)
         g = self.replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
@@ -459,13 +461,25 @@ class Trainer:
             verified = ((segment[ar, keep, None] == segment[:, None]) & completed[:, None]).any(-1)
             rise = local[ar, keep] | verified
         override = d["override_mask"][ar, keep].bool() & ~pm
+        motor = torch.zeros_like(valid)
+        if bc.get("motor_feedback"):
+            motor = d["motor_positive"][ar, keep].bool() & (inst[ar, keep] > 0) & d["local_valid"][ar, keep]
+            rise |= motor
+            rise &= ~d["motor_holdout"][ar, keep].bool()
         m = valid & override.any(-1) & rise
         wb = (bc["beta"] * adv / S).exp().clamp(max=bc["clip"])
+        wb = torch.where(motor, torch.ones_like(wb), wb)
         xd = torch.cat([u[ar, keep].detach(), p[ar, keep].detach(), gctx[ar, keep], fl[ar, keep]], -1)
         L["bc"] = -((wb.detach() * (st.logprob(st.actor(xd), ak, pm) * override).sum(-1)) * m).sum() / m.sum().clamp(
             min=1
         )
-        return dict(L, S=prange(targets, valid))
+        return dict(
+            L,
+            S=prange(targets, valid),
+            bc_ticks=m.sum(),
+            bc_factors=(override & m[..., None]).sum(),
+            motor_bc_ticks=(m & motor).sum(),
+        )
 
     def main(self, b, state):
         lc, d, lab, c = self.lc, b["d"], b["lab"], b["rows"]
@@ -495,8 +509,12 @@ class Trainer:
                 pb, _, _ = self.student.plan(bp, flat(gctx[ar, c["keep"]]), flat(u), self.student.n_loop)
                 ad.update(bootstrap_p=unflat(pb, hz.shape[0]), bootstrap_flags=b["bootstrap"]["flags"])
         ad.update(seg_id=c["seg_id"], **{k: c[k] for k in COLS}, **{k: lab[k] for k in AC_LAB})
+        if lc["bc"].get("motor_feedback"):
+            ad.update({k: lab[k] for k in ("motor_positive", "motor_holdout")})
         o2 = self.graphed("ac", self.ac, self.params, ad)
         self.pending["S"] = o2.pop("S")
+        for key in ("bc_ticks", "bc_factors", "motor_bc_ticks"):
+            self.pending[key] = o2.pop(key)
         if self.w_im > 0:
             terminal = lab["completion"].bool() | lab["life_lost"].bool() | lab["reset"].bool()
             valid = b["local_valid"].bool() & ~lab["mask"].bool() & ~terminal
@@ -707,6 +725,37 @@ class Trainer:
         self.semantic_eval()
         self.ground_eval()
         self.assessor_eval()
+        self.motor_eval()
+
+    @torch.no_grad()
+    def motor_eval(self):
+        if not self.lc["bc"].get("motor_feedback"):
+            return
+        self.metrics.update(self.providers.get("motor_counts", lambda: {})())
+        ticks = self.providers.get("motor_holdout", lambda: [])()
+        ticks = [t for t in ticks if t >= 64 and t // 16 * 16 + 16 < len(self.replay)]
+        self.metrics["motor_holdout_ticks"] = len(ticks)
+        if not ticks:
+            return
+        ticks = np.asarray(ticks)[np.linspace(0, len(ticks) - 1, min(128, len(ticks))).round().astype(int)].tolist()
+        prediction = self.policy_at(self.anchor_inputs(ticks))
+        logits = torch.stack([x for x, _ in prediction]).split(self.student.sizes, -1)
+        action = torch.as_tensor(self.replay.m["a"][ticks]).long()
+        pause = torch.as_tensor(self.replay.m["pause_mask"][ticks]).bool()
+        override = torch.as_tensor(self.replay.m["override_mask"][ticks]).bool() & ~pause
+        lp = self.student.logprob(logits, action, pause)
+        correct = torch.stack([x.argmax(-1) == action[:, j] for j, x in enumerate(logits)], -1)
+        active = override & (action != torch.as_tensor(self.student.neutral)[None])
+        self.metrics.update(
+            motor_holdout_sampled_ticks=len(ticks),
+            motor_holdout_factors=int(override.sum()),
+            motor_holdout_nll=float(-lp[override].mean()),
+            motor_holdout_accuracy=float(correct[override].float().mean()),
+            motor_holdout_action_accuracy=float((correct | ~override).all(-1).float().mean()),
+            motor_holdout_active_factors=int(active.sum()),
+            motor_holdout_active_accuracy=float(correct[active].float().mean()) if active.any() else None,
+            motor_holdout_active_nll=float(-lp[active].mean()) if active.any() else None,
+        )
 
     def refresh(self):
         acc = float(self.pair_hits) / max(1, self.pair_n)
@@ -990,7 +1039,8 @@ class Trainer:
         if "visible" in d:
             predicted = visible.sigmoid() >= 0.5
             self.metrics.update(
-                grounder_presence_n=int(present.sum()), grounder_absence_n=int((~present).sum()),
+                grounder_presence_n=int(present.sum()),
+                grounder_absence_n=int((~present).sum()),
                 grounder_visibility_acc=float((predicted == present).float().mean()),
                 grounder_presence_recall=float(predicted[present].float().mean()) if present.any() else None,
                 grounder_absence_recall=float((~predicted[~present]).float().mean()) if (~present).any() else None,

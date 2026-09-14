@@ -237,6 +237,7 @@ class TeacherLoop:
         self.narrative, self.schemas = Narrative(), SchemaTable(cfg["schemas"])
         self.memory_t = -1
         self.track_counts = {}
+        self.motor_reviewed_end, self.motor_history = -1, []
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
         self.elements, self.boxes, self.hud_t, self.stale_read = [], [], -1, {}
         self.hud_change = hud.Change()
@@ -488,6 +489,16 @@ class TeacherLoop:
         if k in (*HUD, "LIVE"):
             job["tag"]["schema_t"] = p.get("schema_t", self.hud_schema_t)
         if k == "LIVE":
+            experiment = None
+            if self.tc.get("motor", {}).get("enabled", False):
+                from couch.teacher.motor import action_text, episode
+
+                experiment = episode(self.source, t, self.hz, self.motor_reviewed_end)
+                if experiment is not None:
+                    experiment["actions"] = action_text(
+                        self.source.replay.m["a"][experiment["start"]:experiment["end"]], self.spec, self.hz
+                    )
+                    job["motor_episode"] = experiment
             job["som"] = self.mode == "som"
             job["tag"]["intent"] = self.source.stats().get("intent_next")
             job["active_contract"] = (
@@ -513,6 +524,12 @@ class TeacherLoop:
                 som=job["som"],
                 stuck=bool(p.get("stuck")),
                 failure_clips=self.failure_clips() if p.get("stuck") else [],
+                motor=self.tc.get("motor", {}).get("enabled", False),
+                motor_history=self.motor_history[-6:],
+                experiment=experiment,
+                experiment_frames=[] if experiment is None else [
+                    self.source.jpeg(experiment[key]) for key in ("start", "end")
+                ],
             )
         if k == "RETRO":
             if "a" not in p:
@@ -618,6 +635,14 @@ class TeacherLoop:
             schema["properties"]["targets"]["items"]["required"] = [
                 "label", "cell" if job.get("som", False) else "box_2d"
             ]
+        if qk == "LIVE" and ctx.get("motor"):
+            schema["properties"]["macro"]["maxItems"] = 3
+            schema["properties"]["macro"]["items"]["properties"]["with"] = {
+                "type": "array", "maxItems": 3,
+                "items": {"type": "object", "required": ["control", "value"], "properties": {
+                    "control": {"enum": names}, "value": {"enum": ["tap", "hold", "release"]},
+                }, "additionalProperties": False},
+            }
 
         def work():
             r = self.client.chat(msgs, qk, schema)
@@ -661,6 +686,24 @@ class TeacherLoop:
                 self.push(dict(kind="CONTROLS", forced=True, payload=dict(summary=True)))
         if reply.ok:
             self.handle(kind, reply.obj, job)
+            if kind == "LIVE" and job.get("motor_episode") is not None:
+                from couch.teacher.motor import review
+
+                result = review(self.client, self.source, job["motor_episode"])
+                self.admission.record("CONTROL_REVIEW", sum(r["seconds"] for r in result["reviews"]))
+                job["motor_review"] = result
+                self.motor_reviewed_end = result["end"]
+                self.motor_history.append(dict(
+                    goal=result["goal"], actions=result["actions"],
+                    result={-2: "unknown", -1: "farther", 0: "same", 1: "closer"}[result["within"]],
+                ))
+                self.tables["clip_labels"].append(
+                    t_start=result["start"], t_end=result["end"], instance=result["instance"],
+                    end_state=-1, within=result["within"], camera_only=-1, damage=result["damage"],
+                    weight=1.0, kind=2, query_t=self.source.t,
+                    caption=result["reviews"][0]["answer"].get("evidence", "").encode()[:160]
+                    if result["reviews"][0]["answer"] else b"",
+                )
         elif kind in ("LIVE", "STRATEGY_ROOT", "RETRO", "HUD_READ", "HUD_FOLLOWUP") and not job["payload"].get("retry"):
             self.push(dict(kind=kind, forced=True, payload={**job["payload"], "retry": True}))
         elif kind == "STRATEGY_ROOT":
@@ -690,6 +733,7 @@ class TeacherLoop:
             verdict=job.get("verdict", ""),
             result=summary,
             raw_result=reply.text or "",
+            motor_review=job.get("motor_review"),
         )
         if "grounding" in job:
             rec["grounding"] = job["grounding"]
@@ -857,6 +901,7 @@ class TeacherLoop:
             active=active,
             active_instance=0 if a is None else int(a["instance"]),
             macro_controls=self.macro_controls,
+            motor=self.tc.get("motor", {}).get("enabled", False),
             target_rows=self.tables["contracts"].rows,
             track_counts=self.track_counts,
             idm_armed=stats.get("idm_armed", False),
@@ -915,6 +960,11 @@ class TeacherLoop:
 
     def live(self, js, job, t):
         tag, p, lv = job["tag"], job["payload"], self.tc["live"]
+        if self.tc.get("motor", {}).get("enabled", False):
+            try:
+                guards.decode_macro(js.get("macro") or [], self.spec, self.hz, True)
+            except (ValueError, KeyError):
+                js = {**js, "macro": None}
         ledger = self.source.rows("ledger")
         resets = ledger[(ledger["kind"] == LEDGER_KIND.index("reset")) & (ledger["t"] <= t)]
         if len(resets) and tag["t"] < int(resets["t"].max()):
@@ -1018,7 +1068,7 @@ class TeacherLoop:
                 self.push(dict(kind="VERIFY", payload=pl))
         ctx = self.guard_ctx(job, t)
         c, reason = guards.apply(js, ctx)
-        macro = guards.guarded_macro(js.get("macro"), ctx["tracked"])
+        macro = guards.guarded_macro(js.get("macro"), ctx["tracked"], ctx.get("motor", False))
         if reason == "keep" and (macro or js.get("targets")) and tag["instance"] > 0:
             encoded = json.dumps(macro or [], separators=(",", ":")).encode()
             if len(encoded) <= 320:

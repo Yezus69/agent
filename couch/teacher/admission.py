@@ -150,7 +150,8 @@ class Admission:
         w = [(k, s) for t, k, s in self.log if now - t < self.window]
         hud = sum(s for k, s in w if k in HUD) / self.window
         ver = sum(s for k, s in w if k == "VERIFY") / self.window
-        return self._p("LIVE", 50) / self.delta_live + hud + ver + self._p("STRATEGY", 50) / self.strategy_every
+        motor = sum(s for k, s in w if k == "CONTROL_REVIEW") / self.window
+        return self._p("LIVE", 50) / self.delta_live + hud + ver + motor + self._p("STRATEGY", 50) / self.strategy_every
 
     def tick(self):
         now, u = self.now(), self.utilization()

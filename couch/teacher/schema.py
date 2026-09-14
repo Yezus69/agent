@@ -94,6 +94,12 @@ CLIP = obj(
 )
 SCHEMA = {
     "LIVE": LIVE,
+    "CONTROL_REVIEW": obj(
+        "progress damage evidence",
+        progress={"enum": ["closer", "same", "farther", "unknown"]},
+        damage={"enum": ["none", "damage", "death", "unknown"]},
+        evidence=string(160),
+    ) | {"additionalProperties": False},
     "RETRO": obj("A B preferred", A=CLIP, B=CLIP, preferred={"enum": ["A", "B", "equal"]}),
     "VERIFY": obj("achieved evidence", achieved={"enum": ["yes", "no", "unknown"]}, evidence=string(160)),
     "STRATEGY": obj(
@@ -178,6 +184,7 @@ MAX_TOKENS = {
     "POINT_SOM": 48,
     "GROUND": 192,
     "MENU_VISIBLE": 160,
+    "CONTROL_REVIEW": 192,
 }
 
 

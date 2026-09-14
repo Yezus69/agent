@@ -210,6 +210,7 @@ class TickGraph:
             motion=motion,
             effects=a.effects.estimate(),
             effect_count=a.effects.count,
+            effect_streak=a.effects.streak,
             trusted=a.effects.trusted,
             camera=a.effects.camera(),
             trust_resets=a.effects.resets,

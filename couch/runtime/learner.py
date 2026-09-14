@@ -10,6 +10,7 @@ import torch
 from couch.adapter.sm64 import SPEC
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
+from couch.learn import motor
 from couch.learn.grounding import box_target, explicit_labels, explicit_sources, source_ids, sources
 from couch.learn.her import resolve
 from couch.learn.rewards import attempt_batch, bootstrap_inputs, hud_batch, labels
@@ -174,6 +175,9 @@ def providers(rd, cfg, replay, rng):
         )
         if visibility_labels:
             explicit_labels(out, win, direct(), cfg, bi)
+        if lc["bc"].get("motor_feedback"):
+            out["motor_positive"] = motor.labels(win, motor_episodes(), bi)
+            out["motor_holdout"] = motor.labels(win, motor_episodes(True), bi)
         if train:
             out["contract_valid"] &= win["goal_instance_id"][:, bi:] % 5 != 0
             ar, tt = rows("attempts"), win["t"][:, bi:]
@@ -193,6 +197,23 @@ def providers(rd, cfg, replay, rng):
             rng,
             len(replay),
             60 * hz * lc["mixture_recent_min"],
+        )
+
+    def motor_episodes(holdout=False):
+        return motor.episodes(replay, rows("clip_labels"), rows("ledger"), cfg, holdout)
+
+    def motor_mix(win, draw):
+        return motor.mix(win, replay, motor_episodes(), cfg, draw)
+
+    def motor_holdout():
+        return sorted({t for lo, hi, _ in motor_episodes(True) for t in range(lo, hi)})
+
+    def motor_counts():
+        train, held = motor_episodes(), motor_episodes(True)
+        return dict(
+            motor_train_episodes=len(train),
+            motor_train_ticks=len({t for lo, hi, _ in train for t in range(lo, hi)}),
+            motor_holdout_episodes=len(held),
         )
 
     def attempts():
@@ -254,14 +275,20 @@ def providers(rd, cfg, replay, rng):
                 [box_target(r["box"], height // 16, width // 16) if r["visible"] else np.zeros(P) for r in gr]
             ).reshape(-1, P)
             extra = dict(
-                F=replay.m["F"][gr["sent_frame_t"]], e_g=gr["e_g"], type=gr["type"],
-                target=target, visible=gr["visible"].astype(np.float32),
+                F=replay.m["F"][gr["sent_frame_t"]],
+                e_g=gr["e_g"],
+                type=gr["type"],
+                target=target,
+                visible=gr["visible"].astype(np.float32),
             )
             out = {k: np.concatenate([v, extra[k]]) for k, v in out.items()}
         return out if len(out["F"]) else None
 
     return dict(
         labels=lab,
+        motor_mix=motor_mix,
+        motor_holdout=motor_holdout,
+        motor_counts=motor_counts,
         her=lambda win, lab, version, draw: resolve(
             win, lab, replay, batch.snapshot, cfg, draw, rows("clip_labels"), embed, version
         ),
@@ -302,7 +329,9 @@ def main(run_dir, seed=1):
     checkpoints = Checkpoints(rd, cfg)
     try:
         if checkpoints.restore(trainer) is not None or initial.learner(trainer, rd):
-            write_blob(*trainer.approved.publish(), rd / "pub")
+            approved = trainer.approved.publish()
+            if approved is not None:
+                write_blob(*approved, rd / "pub")
         run(
             trainer,
             rd / "pub",
@@ -310,6 +339,8 @@ def main(run_dir, seed=1):
             publish_every_s=rc["publish"]["interval_s"],
             checkpoints=checkpoints,
         )
+        final = checkpoints.finalize(trainer, time.time(), len(replay))
+        print(json.dumps(dict(final_checkpoint=final)), flush=True)
     finally:
         checkpoints.close()
 

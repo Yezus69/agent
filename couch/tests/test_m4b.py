@@ -19,6 +19,7 @@ from scripts import m4b
 def actor():
     a = Actor.__new__(Actor)
     a.cfg, a.hz, a.lochead_cos = load("sm64"), 10, 0.7
+    a.motor = False
     a.flat, a.aflat = torch.zeros(3, dtype=torch.bfloat16), torch.zeros(2, dtype=torch.bfloat16)
     a.manager = Manager.__new__(Manager)
     a.manager.lambda_prior, a.manager.S_H, a.manager.validation, a.manager.recover_step = 1.0, 1.0, {}, 1
@@ -178,3 +179,52 @@ def test_evaluation_rejects_truncated_blob_before_creating_run(tmp_path):
     with pytest.raises(ValueError, match="byte length"):
         m4b.start(run, blob, sidecar, "missing pca")
     assert not run.exists()
+
+
+@pytest.mark.parametrize("change,matched", [(None, True), ("pca", False), ("duration", False), ("weights", False)])
+def test_comparison_requires_frozen_weights_matching_conditions_and_complete_runs(tmp_path, change, matched):
+    roots = [tmp_path / name for name in ("early", "late")]
+    for i, root in enumerate(roots):
+        root.mkdir()
+        manifest = dict(
+            files={"runtime.py": "abc"},
+            native_manifest={},
+            dxgi_adapter="2",
+            seed=7,
+            minutes=15,
+            teacher_url="http://127.0.0.1:8090",
+            effective_config_sha256="cfg",
+            tracker_matching="unwhitened",
+            learner=False,
+            teacher_guidance=True,
+            teacher_macros=False,
+            servo=False,
+            confirm_reflex=True,
+            recover=True,
+            fresh_working_memory=True,
+            standard_probe=True,
+            clock="wall",
+            pca=dict(sha256="basis"),
+            weights=dict(step=20 + i * 100, sha256=f"model{i}"),
+        )
+        result = dict(
+            wall_s=901,
+            weights_unchanged=True,
+            weights_sha256=f"model{i}",
+            castle=dict(wall_s=400 if i else None),
+            painting=dict(wall_s=None),
+            verified_nonplace_completions=1 + i,
+        )
+        if i and change == "pca":
+            manifest["pca"]["sha256"] = "other"
+        if i and change == "duration":
+            result["wall_s"] = 400
+        if i and change == "weights":
+            result["weights_unchanged"] = False
+        (root / "evaluation.json").write_text(json.dumps(manifest))
+        (root / "m4b.json").write_text(json.dumps(result))
+    output = tmp_path / "comparison.json"
+    report = m4b.compare(*roots, output)
+    assert report["matched"] == report["meets_1_5x_completions"] == matched
+    assert report["paired_starts"] == 1 and bool(report["mismatches"]) != matched
+    assert json.loads(output.read_text()) == report

@@ -211,6 +211,66 @@ def test_rgb_geometry_is_canonical_in_graph_flags_assessor_and_replay(tmp_path, 
 
 
 @cuda
+def test_settled_servo_eight_tick_hold_uses_causal_graph_exposures(tmp_path, enc, cfg):
+    torch.cuda.set_device(enc.device)
+    cfg["perception"]["tracker"]["rgb"] = dict(enabled=True)
+    cfg["perception"]["servo"].update(
+        settle_ticks=4, measured_samples=5, unmeasured_hold_ticks=2, isolated_actions=True,
+        balanced_bootstrap=True, balanced_axes_only=True, require_positive_area=True,
+    )
+    adapter = FakeAdapter(np.random.default_rng(12))
+    adapter.frames[:] = adapter.frames[0]
+    replay = Replay(tmp_path / "replay", P, 15, 67, 64)
+    actor = Actor(cfg, adapter, enc, build(0, enc.device), replay, enc.device, tmp_path, "student")
+    original = actor.servo.act
+    actor.servo.act = lambda t, instance, goal_type, *args: original(t, 1, "navigate", *args)
+    try:
+        actor.queue_rgb([300, 300, 600, 600], 0)
+        actor.run(1, pace=False)
+        choice = actor.servo.choice
+        assert actor.servo.hold_until == 8
+        for t in range(1, 9):
+            actor.run(1, pace=False)
+            assert actor.result["effect_count"][choice] == max(0, t - 3)
+            assert actor.result["effect_streak"][choice] == t
+        assert (replay.m["a"][:8] == actor.servo.actions[choice]).all()
+        assert (replay.m["a_exposure"][1:9] == replay.m["a"][:8]).all()
+        assert (replay.m["scripted_source"][:8] == SCRIPTED_SOURCE.index("servo")).all()
+        assert replay.m["override_mask"][:8].all() and not replay.m["mu_logprob"][:8].any()
+        assert not replay.m["ambiguous"][:9].any() and actor.kernel.syncs == 9
+        assert not np.array_equal(replay.m["a"][8], replay.m["a"][0])
+    finally:
+        actor.close()
+
+
+@cuda
+def test_motor_macro_bypasses_servo_and_records_complete_causal_action(tmp_path, enc, cfg):
+    torch.cuda.set_device(enc.device)
+    cfg["teacher"]["motor"] = dict(enabled=True)
+    cfg["perception"]["tracker"]["rgb"] = dict(enabled=True)
+    adapter = FakeAdapter(np.random.default_rng(13))
+    adapter.frames[:] = adapter.frames[0]
+    replay = Replay(tmp_path / "replay", P, 15, 67, 64)
+    actor = Actor(cfg, adapter, enc, build(0, enc.device), replay, enc.device, tmp_path, "student")
+    macro = [dict(control="forward", value="hold", ms=800, **{"with": [dict(control="A", value="hold")]})]
+    script, masks = decode_macro(macro, SPEC, cfg["runtime"]["tick_hz"], isolated=True)
+    actor.macro, actor.macro_mask = script, masks
+    calls = []
+    actor.servo.act = lambda *args: calls.append(args[0])
+    try:
+        actor.queue_rgb([300, 300, 600, 600], 0)
+        actor.run(9, pace=False)
+        assert calls == [8] and actor.macro_i == 8
+        assert (replay.m["a"][:8] == script).all()
+        assert (replay.m["a_exposure"][1:9] == script).all()
+        assert (replay.m["scripted_source"][:8] == SCRIPTED_SOURCE.index("macro")).all()
+        assert replay.m["override_mask"][:8].all() and not replay.m["mu_logprob"][:8].any()
+        assert not replay.m["ambiguous"][:9].any() and actor.kernel.syncs == 9
+    finally:
+        actor.close()
+
+
+@cuda
 def test_actor_latency_budget(tmp_path, enc, cfg):
     torch.cuda.set_device(enc.device)
     rng = np.random.default_rng(0)

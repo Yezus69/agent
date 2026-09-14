@@ -9,7 +9,9 @@ from couch.learn.trainer import Trainer
 from couch.student.model import entropy, logprob
 
 
-def bc_gradients(instance, phi, completion=(), invalid=(), masked=(), deaths=(), override=None, pause=None):
+def bc_gradients(
+    instance, phi, completion=(), invalid=(), masked=(), deaths=(), override=None, pause=None, motor=None, motor_held=()
+):
     n, cfg = len(instance), load("sm64")
     cfg["learn"].update(T=n - 1, burnin=0)
     tr = Trainer.__new__(Trainer)
@@ -60,6 +62,12 @@ def bc_gradients(instance, phi, completion=(), invalid=(), masked=(), deaths=(),
         local_valid=torch.ones(1, n, dtype=torch.bool),
     )
     d["local_valid"][0, list(invalid)] = False
+    if motor is not None:
+        tr.lc["bc"]["motor_feedback"] = True
+        d["motor_positive"] = torch.zeros(1, n, dtype=torch.bool)
+        d["motor_positive"][0, list(motor)] = True
+        d["motor_holdout"] = torch.zeros(1, n, dtype=torch.bool)
+        d["motor_holdout"][0, list(motor_held)] = True
     if override is not None:
         d["override_mask"][0, :, 0] = torch.tensor(override)
     if pause is not None:
@@ -100,3 +108,14 @@ def test_bc_fully_masked_terminal_segment_cannot_qualify_successor():
     assert bc_gradients([1] * 6, [0.1] * 6, (2,), masked=(0, 1, 2)) == []
     assert bc_gradients([1] * 6, [0.1, 0.9, 0.9, 0.1, 0.1, 0.1], masked=(0, 1, 2), deaths=(2,)) == []
     assert bc_gradients([1] * 6, [0.1, 0.9, 0.9, 0.1, 0.2, 0.5], masked=(0, 1, 2), deaths=(2,)) == [3, 4]
+
+
+def test_motor_feedback_credits_only_reviewed_actions_without_area_rise():
+    assert bc_gradients([1] * 8, [0.1] * 8, motor=(2, 3, 4)) == [2, 3, 4]
+    assert bc_gradients([1] * 8, [0.1] * 8, motor=(2, 3, 4), masked=(3,)) == [2, 4]
+    assert bc_gradients([1] * 8, [0.1] * 8, motor=(2, 3, 4), motor_held=(2, 3, 4)) == []
+    assert bc_gradients([-1] * 8, [0.1] * 8, motor=(2, 3, 4)) == []
+
+
+def test_motor_holdout_excludes_area_qualified_bc():
+    assert bc_gradients([1] * 5, [0.1, 0.1, 0.2, 0.4, 0.4], motor=(), motor_held=(1, 2)) == [0, 3]

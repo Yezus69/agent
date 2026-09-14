@@ -1,0 +1,88 @@
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from couch.adapter.base import STICK
+from couch.adapter.sm64 import SPEC
+from couch.memory.replay import SCRIPTED_SOURCE, TABLES
+from couch.runtime.actor import Actor
+from couch.runtime.probe import neutral
+from couch.teacher import motor, prompts
+from couch.teacher.guards import decode_macro, guarded_macro
+
+
+def source():
+    actions = np.tile(neutral(SPEC), (30, 1))
+    actions[5:15, 0] = STICK["forward"]
+    m = {k: np.zeros(30, np.uint8) for k in ("scripted_source", "ambiguous", "lag", "nocontrol", "pre_pca")}
+    m.update(a=actions, a_exposure=np.concatenate([actions[:1], actions[:-1]]), goal_instance_id=np.ones(30, int))
+    m["scripted_source"][5:15] = SCRIPTED_SOURCE.index("macro")
+    attempts = np.zeros(1, np.dtype(TABLES["attempts"]))
+    attempts[0]["instance"], attempts[0]["text"] = 1, b"reach the opening"
+    tables = dict(attempts=attempts, ledger=np.zeros(0, np.dtype(TABLES["ledger"])))
+    return SimpleNamespace(replay=SimpleNamespace(m=m), rows=lambda name: tables[name])
+
+
+def test_motor_episode_uses_observation_to_exposed_action_alignment():
+    src = source()
+    sample = motor.episode(src, 20, 10, -1)
+    assert (sample["start"], sample["end"], sample["instance"]) == (5, 15, 1)
+    src.replay.m["a_exposure"][15, 0] = STICK["back"]
+    assert motor.episode(src, 20, 10, -1) is None
+
+
+@pytest.mark.parametrize("key", ["ambiguous", "lag", "nocontrol", "pre_pca", "goal_instance_id"])
+def test_motor_episode_rejects_invalid_intervals(key):
+    src = source()
+    src.replay.m[key][10] = 2
+    assert motor.episode(src, 20, 10, -1) is None
+
+
+def test_motor_episode_requires_ended_macro_and_deduplicates():
+    src = source()
+    assert motor.episode(src, 14, 10, -1) is None
+    assert motor.episode(src, 20, 10, 15) is None
+
+
+def test_motor_full_action_releases_other_factors_and_supports_simultaneous_button():
+    macro = [
+        dict(control="stick_l", value="forward", ms=800, **{"with": [dict(control="A", value="tap")]}),
+        dict(control="stick_l", value="left", ms=800),
+    ]
+    actions, mask = decode_macro(macro, SPEC, 10, isolated=True)
+    base = neutral(SPEC)
+    assert len(actions) == 16 and mask.all()
+    assert np.all(actions[:8, 0] == STICK["forward"]) and np.all(actions[8:, 0] == STICK["left"])
+    assert actions[0, 1] == 1 and np.all(actions[1:, 1:] == base[1:])
+    assert guarded_macro(macro, True, True) == macro
+    actor = Actor.__new__(Actor)
+    actor.motor, actor.macro, actor.macro_i = True, actions, 0
+    assert actor.macro_active()
+
+
+def test_motor_rejects_duplicate_factor():
+    with pytest.raises(ValueError, match="same factor"):
+        decode_macro([dict(control="A", value="hold", ms=500, **{"with": [dict(control="A", value="tap")]})], SPEC, 10)
+
+
+@pytest.mark.parametrize(
+    "answers,within", [(("closer", "farther"), 1), (("closer", "closer"), -2), (("unknown", "same"), -2)]
+)
+def test_review_requires_opposite_order_agreement(monkeypatch, answers, within):
+    monkeypatch.setattr(motor, "image_part", lambda *args: {})
+    pending = iter(answers)
+    client = SimpleNamespace(image_model="gemma")
+    client.chat = lambda *args: SimpleNamespace(
+        ok=True, seconds=1, obj=dict(progress=next(pending), damage="none", evidence="relative position")
+    )
+    sample = dict(start=5, end=15, instance=1, goal="reach the opening")
+    result = motor.review(client, SimpleNamespace(jpeg=lambda t: bytes([t])), sample)
+    assert result["within"] == within and result["damage"] == 0
+
+
+def test_motor_prompt_removes_contradictory_steering_ban(monkeypatch):
+    monkeypatch.setitem(prompts.BUILD, "LIVE", lambda ctx: [])
+    messages = prompts.messages("LIVE", dict(current_only=True, motor=True))
+    assert "Do not give steering advice" not in messages[0]["content"]
+    assert "Macros are full actions" in messages[0]["content"]

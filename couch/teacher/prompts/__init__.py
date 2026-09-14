@@ -40,6 +40,15 @@ def live(ctx):
     if not ctx.get("current_only"):
         parts.insert(0, text("Narrative: " + (ctx["narrative"] or "none yet")))
         parts += [text("Stats: " + ctx["stats"])] + thumbs(ctx, ctx["thumbs"]) + clip(ctx, ctx["clip"], T["clip"])
+    if ctx.get("motor"):
+        parts += [text("Recent observed control experiments: " + json.dumps(ctx.get("motor_history", [])))]
+        if ctx.get("experiment"):
+            ex = ctx["experiment"]
+            parts += [text("Previous executed experiment for goal " + ex["goal"] + ": " + ex["actions"])]
+            for label, frame in zip(
+                ("before previous experiment", "after previous experiment"), ctx["experiment_frames"], strict=True
+            ):
+                parts += labelled(ctx, label, [frame], T["current"])
     current = som(ctx["current"]) if ctx.get("som") else ctx["current"]
     parts += labelled(ctx, "current frame", [current], ctx.get("current_image_tokens", T["current"]))
     if ctx.get("stuck") and not ctx.get("current_only"):
@@ -54,7 +63,7 @@ def live(ctx):
             "Repeat the full active goal when still appropriate; the manager decides whether to continue or change. "
             "When the visible opportunity differs from the active goal, describe its own goal and success type.",
         )
-    if ctx.get("current_only"):
+    if ctx.get("current_only") and not ctx.get("motor"):
         line = (
             "Only the current frame is shown. The active contract and brief describe intentions, not what is visible. "
             "Describe the actual current scene before choosing a goal. A menu or dialog must be visibly present "
@@ -65,6 +74,22 @@ def live(ctx):
         )
     if ctx.get("macro_controls"):
         line += " Allowed macro control names: " + ", ".join(ctx["macro_controls"]) + "."
+    if ctx.get("motor"):
+        line = line.replace(
+            "use button macros to jump, confirm, or attack when useful; the agent steers toward the target box itself.",
+            "choose the next short control experiment from the current frame and observed action effects.",
+        )
+        line += (
+            " You control locomotion as well as buttons. Give a macro of 1-3 sequential stages, "
+            "total at most 2000 ms. Each stage releases every unnamed control. "
+            "To press buttons simultaneously with a stick stage, "
+            "add with: [{control: button_name, value: tap or hold}]. "
+            "Use the visible character, reachable ground, and target to choose a direction and duration. "
+            "Correct a failed direction using the observed outcomes; do not repeat an ineffective experiment forever. "
+            "The two experiment frames are historical; the last frame is current and determines the next action. "
+            "Use camera controls when needed to see the path. The goal can be a reachable intermediate waypoint "
+            "when the final target is obstructed. Never invent a map node."
+        )
     if ctx.get("som"):
         line = line.replace("boxes [y1,x1,y2,x2] on the 0-1000 grid", "cell labels")
         line = (
@@ -199,5 +224,17 @@ def messages(kind, ctx):
         )
         system = system.replace("Never box HUD", "Never select HUD").replace(
             "toward the box you give", "toward the cell you give"
+        )
+    if kind == "LIVE" and ctx.get("motor"):
+        system = system.replace(
+            "Do not give steering advice: the agent steers itself toward the box you give. "
+            "A macro is for button presses (jump, confirm, attack) in control names, open-loop, max 5 s; "
+            "use one when the policy is stuck.",
+            "Propose short controller experiments, including steering, from current visual evidence and observed "
+            "action outcomes. Macros are full actions: all unnamed controls are released. "
+            "Useful experiments train a fast policy. Describe uncertainty honestly.",
+        ).replace(
+            "You see one current frame,",
+            "You see a current frame and, when available, before/after control experiments,"
         )
     return [{"role": "system", "content": system}, {"role": "user", "content": BUILD[kind](ctx)}]

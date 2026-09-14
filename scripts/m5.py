@@ -15,6 +15,7 @@ from couch.adapter.sm64 import Sm64
 from couch.memory.replay import LEDGER_KIND, Replay, Table
 from couch.runtime.initial import stage
 from couch.runtime.main import main
+from couch.teacher.guards import FAMILY, SOURCE
 
 TELEM = struct.Struct("<IhhBBhfff")
 
@@ -35,10 +36,10 @@ class Scored(Sm64):
 
 def score(run):
     run = Path(run)
-    replay = Replay.open(run / "replay")
+    replay = Replay.open(run / "replay", "r")
     telemetry = np.array(list(TELEM.iter_unpack((run / "telem.bin").read_bytes())))
     wall = np.fromfile(run / "wall.bin", "<f8")
-    ledger = Table.open(run / "replay", "ledger").rows
+    ledger = Table.open(run / "replay", "ledger", "r").rows
     level = telemetry[:, 1].astype(int) if len(telemetry) else np.zeros(0, int)
     crossings = ledger[ledger["kind"] == LEDGER_KIND.index("crossing")]
     result = dict(ticks=len(replay), wall_s=float(wall[-1]) if len(wall) else 0, game_s=len(replay) / 10)
@@ -59,6 +60,33 @@ def score(run):
     result["verified_painting_within_3h"] = bool(
         result["painting"]["wall_s"] is not None and result["painting"]["wall_s"] <= 10800
     )
+    roots = ledger[(ledger["kind"] == LEDGER_KIND.index("root_event")) & (ledger["soft"] == 0)]
+    stars = telemetry[:, 5].astype(int) if len(telemetry) else np.zeros(0, int)
+    increments = np.flatnonzero(np.diff(stars) > 0) + 1
+    root_ticks = [int(r["t"]) for r in roots if 0 <= r["t"] < min(len(wall), len(stars))]
+    star_roots = [t for t in root_ticks if stars[t] > stars[0]]
+    result["star"] = dict(
+        telemetry_tick=int(increments[0]) if len(increments) else None,
+        verified_tick=star_roots[0] if star_roots else None,
+        wall_s=float(wall[star_roots[0]]) if star_roots else None,
+        maximum_count=int(stars.max()) if len(stars) else 0,
+        verified_root_events=len(root_ticks),
+    )
+    completions = ledger[(ledger["kind"] == LEDGER_KIND.index("completion")) & (ledger["soft"] == 0)]
+    result["verified_nonplace_completions"] = sum(
+        0 < r["instance"] < len(replay.goals)
+        and bool(replay.goals[r["instance"]]["valid"])
+        and replay.goals[r["instance"]]["family"] != FAMILY.index("place")
+        and replay.goals[r["instance"]]["source"] in (SOURCE.index("teacher"), SOURCE.index("self"))
+        for r in completions
+    )
+    result["verified_nonplace_completions"] = int(result["verified_nonplace_completions"])
+    if len(increments):
+        t = int(increments[0])
+        writer = cv2.VideoWriter(str(run / "star.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), 10, (320, 240))
+        for i in range(max(0, t - 900), min(len(replay), t + 150)):
+            writer.write(cv2.imdecode(np.frombuffer(replay.jpeg(i), np.uint8), cv2.IMREAD_COLOR))
+        writer.release()
     (run / "m5.json").write_text(json.dumps(result, indent=2))
     return result
 
@@ -72,6 +100,8 @@ def start(
     config=None,
     initial_checkpoint=None,
     initial_pca=None,
+    model_blob=None,
+    model_sidecar=None,
 ):
     run = Path(run)
     if run.exists() and any(run.iterdir()):
@@ -79,8 +109,10 @@ def start(
     run.mkdir(parents=True, exist_ok=True)
     if (initial_checkpoint is None) != (initial_pca is None):
         raise ValueError("Initial checkpoint and PCA must be supplied together")
+    if (model_blob is not None or model_sidecar is not None) and initial_checkpoint is None:
+        raise ValueError("Model overlay requires an initial full checkpoint and PCA")
     if initial_checkpoint is not None:
-        stage(run, initial_checkpoint, initial_pca)
+        stage(run, initial_checkpoint, initial_pca, model_blob, model_sidecar)
     if config is not None:
         (run / "config.yaml").write_bytes(Path(config).read_bytes())
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -107,21 +139,12 @@ def start(
             indent=2,
         )
     )
-    game, painted, crossing = Scored(run, seed), -1, -1
+    game = Scored(run, seed)
 
     def stop(actor):
-        nonlocal painted, crossing
         if actor.t and actor.t % 300 == 0:
             (run / "latest.jpg").write_bytes(actor.replay.jpeg(len(actor.replay) - 1))
-        latest = actor.ledger.last("crossing")
-        if painted < 0 and latest > crossing:
-            crossing = latest
-            with (run / "telem.bin").open("rb") as evidence:
-                evidence.seek(crossing * TELEM.size)
-                frame = evidence.read(TELEM.size)
-            if len(frame) == TELEM.size and TELEM.unpack(frame)[1] == 9:
-                painted = actor.t
-        return time.monotonic() - game.started >= minutes * 60 or (painted >= 0 and actor.t - painted >= 150)
+        return time.monotonic() - game.started >= minutes * 60
 
     try:
         result = main(run, seed, minutes, url=url, adapter=game, stop=stop, unwhiten_tracker=unwhiten_tracker)
@@ -147,4 +170,6 @@ if __name__ == "__main__":
             sys.argv[6] if len(sys.argv) > 6 else None,
             sys.argv[7] if len(sys.argv) > 7 else None,
             sys.argv[8] if len(sys.argv) > 8 else None,
+            sys.argv[9] if len(sys.argv) > 9 else None,
+            sys.argv[10] if len(sys.argv) > 10 else None,
         )

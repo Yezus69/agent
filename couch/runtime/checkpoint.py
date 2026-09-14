@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from couch.learn.anchors import host_copy
 from couch.memory.replay import LEDGER_KIND
 from couch.runtime.publish import replace
 from couch.teacher.guards import FAMILY, SOURCE
@@ -111,12 +112,13 @@ class Checkpoints:
             raise ValueError("Checkpoint must be inside the run checkpoint directory")
         saved = torch.load(self.root / meta["file"], map_location="cpu", weights_only=False)
         trainer.load_state_dict(saved["state"])
+        approved = saved.get("approved", saved)
         trainer.approved.state, trainer.approved.sidecar, trainer.approved.blob = (
-            saved["state"],
-            saved["sidecar"],
-            saved["blob"],
+            approved["state"],
+            approved["sidecar"],
+            approved["blob"],
         )
-        trainer.approved.blocked = False
+        trainer.approved.blocked = approved.get("blocked", False)
         trainer.batch = None
         trainer.counters.update(saved["counters"])
         self.saved, self.marked = meta["time"], meta["time"]
@@ -178,6 +180,32 @@ class Checkpoints:
 
     def publish_allowed(self, now):
         return now >= self.freeze_until
+
+    def finalize(self, trainer, now, tick):
+        if self.pending is not None:
+            self.pending.result()
+            self.pending = None
+        approved = trainer.approved
+        state = host_copy(trainer.state_dict())
+        meta = dict(
+            time=now,
+            tick=int(tick),
+            step=int(state["step"]),
+            approved_step=None if approved.sidecar is None else int(approved.sidecar["step"]),
+            eligible=False,
+            final=True,
+        )
+        meta["file"] = f"final-{int(now * 1000)}-{meta['step']}.pt"
+        payload = dict(
+            state=state,
+            sidecar=approved.sidecar,
+            blob=approved.blob,
+            counters=copy.deepcopy(trainer.counters),
+            approved=dict(state=approved.state, sidecar=approved.sidecar, blob=approved.blob, blocked=approved.blocked),
+        )
+        self.save(payload, meta, True)
+        write(self.root / "final.json", meta)
+        return meta
 
     def close(self):
         self.pool.shutdown(wait=True)

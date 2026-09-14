@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from couch.configs import load
 from couch.perception.encoder import PCA
 from couch.runtime.main import REPO, main
 from scripts.m5 import Scored, score
@@ -58,6 +59,7 @@ def start(
         minutes=minutes,
         teacher_url=url,
         config=None if config is None else str(Path(config).resolve()),
+        effective_config_sha256=hashlib.sha256(json.dumps(load("sm64", run), sort_keys=True).encode()).hexdigest(),
         weights=dict(
             path=str(blob.resolve()),
             sidecar=str(sidecar.resolve()),
@@ -132,7 +134,75 @@ def start(
     return outcome
 
 
+def compare(baseline, trained, output):
+    baseline, trained, output = map(Path, (baseline, trained, output))
+    manifests = [json.loads((run / "evaluation.json").read_text()) for run in (baseline, trained)]
+    results = [json.loads((run / "m4b.json").read_text()) for run in (baseline, trained)]
+    conditions = (
+        "files native_manifest dxgi_adapter seed minutes teacher_url effective_config_sha256 tracker_matching "
+        "learner teacher_guidance teacher_macros servo confirm_reflex recover fresh_working_memory standard_probe clock"
+    ).split()
+    mismatches = [
+        key for key in conditions if any(key not in m for m in manifests) or manifests[0][key] != manifests[1][key]
+    ]
+    if manifests[0]["pca"]["sha256"] != manifests[1]["pca"]["sha256"]:
+        mismatches.append("pca")
+    if any(not r.get("weights_unchanged") for r in results):
+        mismatches.append("weights_unchanged")
+    if any(r.get("weights_sha256") != m["weights"]["sha256"] for r, m in zip(results, manifests, strict=True)):
+        mismatches.append("weights_sha256")
+    if manifests[0]["weights"]["sha256"] == manifests[1]["weights"]["sha256"]:
+        mismatches.append("identical_weights")
+    for label, result, manifest in zip(("baseline", "trained"), results, manifests, strict=True):
+        if result["wall_s"] < manifest["minutes"] * 60 - 1:
+            mismatches.append(f"{label}_incomplete_duration")
+    rows = []
+    for run, manifest, result in zip((baseline, trained), manifests, results, strict=True):
+        rows.append(
+            dict(
+                run=str(run.resolve()),
+                step=manifest["weights"]["step"],
+                weights_sha256=manifest["weights"]["sha256"],
+                wall_s=result["wall_s"],
+                castle=result["castle"],
+                painting=result["painting"],
+                star=result.get("star"),
+                verified_nonplace_completions=result["verified_nonplace_completions"],
+                completions_per_hour=result["verified_nonplace_completions"] * 3600 / max(result["wall_s"], 1),
+            )
+        )
+    ratio = (
+        rows[1]["completions_per_hour"] / rows[0]["completions_per_hour"]
+        if rows[0]["completions_per_hour"] > 0
+        else None
+    )
+    report = dict(
+        matched=not mismatches,
+        mismatches=mismatches,
+        paired_starts=1,
+        baseline=rows[0],
+        trained=rows[1],
+        completion_rate_ratio=ratio,
+        meets_1_5x_completions=not mismatches and ratio is not None and ratio >= 1.5,
+        evidence=(
+            "One paired fresh start with teacher goal guidance; servo and teacher macros disabled. "
+            "Boss completion requires visual audit."
+        ),
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(json.dumps(report, indent=2))
+    return report
+
+
 if __name__ == "__main__":
+    import sys
+
+    if len(sys.argv) > 1 and sys.argv[1] == "compare":
+        parser = argparse.ArgumentParser()
+        for name in ("baseline", "trained", "output"):
+            parser.add_argument(name, type=Path)
+        print(json.dumps(compare(**vars(parser.parse_args(sys.argv[2:]))), indent=2))
+        raise SystemExit
     parser = argparse.ArgumentParser()
     for name in ("run", "blob", "sidecar", "pca"):
         parser.add_argument(name, type=Path)

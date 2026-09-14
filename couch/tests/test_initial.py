@@ -98,3 +98,51 @@ def test_initial_calibration_keeps_exact_learned_feature_basis(tmp_path, monkeyp
     assert torch.equal(PCA.load(tmp_path / "pca.pt", "cpu").W_p, basis.W_p)
     assert seen[0] is actor.pca and (seen[1] == 1).all()
     assert actor.calib.frames == [] and actor.adapter.native is None
+
+
+def test_initial_model_overlay_preserves_optimizer_and_records_hybrid_provenance(tmp_path):
+    _, checkpoint, pca, saved = staged(tmp_path)
+    blob, sidecar = tmp_path / "model.bin", tmp_path / "model.json"
+    weights = torch.arange(5).bfloat16() + 10
+    blob.write_bytes(weights.view(torch.int16).numpy().tobytes())
+    sidecar.write_text(json.dumps(dict(params=3, assessor_params=2, step=980)))
+    run = tmp_path / "hybrid"
+    run.mkdir()
+    meta = initial.stage(run, checkpoint, pca, blob, sidecar)
+    seen = {}
+    trainer = SimpleNamespace(
+        student=torch.nn.Linear(2, 1),
+        assessor=torch.nn.Linear(1, 1),
+        step=0,
+        state_dict=lambda: dict(fresh_gates=True),
+        load_state_dict=lambda state: seen.update(state),
+        approved=SimpleNamespace(accept=lambda value, kl: seen.update(accepted=True)),
+    )
+    assert initial.learner(trainer, run)
+    assert trainer.step == 980 and seen["accepted"] and seen["fresh_gates"]
+    actual = torch.cat(
+        [p.detach().flatten() for model in (trainer.student, trainer.assessor) for p in model.parameters()]
+    )
+    assert torch.equal(actual, weights.float())
+    assert seen["opt"] == saved["opt"] and seen["v1_ema"] == saved["v1_ema"]
+    assert seen["psi_version"] == saved["psi_version"] and seen["idm_steps"] == 1800
+    assert meta["overlay"]["model_step"] == 980 and meta["overlay"]["optimizer_step"] == 280
+    assert meta["pca_sha256"] == initial.digest(pca)
+
+
+def test_initial_latest_training_state_does_not_promote_unapproved_model(tmp_path):
+    _, checkpoint, pca, saved = staged(tmp_path)
+    payload = torch.load(checkpoint, weights_only=False)
+    payload["approved"] = dict(state=dict(saved, step=260))
+    torch.save(payload, checkpoint)
+    run = tmp_path / "resumed"
+    run.mkdir()
+    initial.stage(run, checkpoint, pca)
+    seen = []
+    trainer = SimpleNamespace(
+        state_dict=lambda: {},
+        load_state_dict=lambda state: seen.append(state["step"]),
+        approved=SimpleNamespace(accept=lambda value, kl: seen.append("approved")),
+    )
+    assert initial.learner(trainer, run)
+    assert seen == [280, 260, "approved", 280]

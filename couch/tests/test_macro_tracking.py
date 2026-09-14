@@ -37,6 +37,7 @@ def test_teacher_macro_guard_uses_observed_tracking_for_new_and_keep(tmp_path, t
 def test_actor_rebox_presence_does_not_replace_observed_macro_tracking(tmp_path, tracked, consumed):
     actor, reboxed = Actor.__new__(Actor), []
     actor.cfg = load("sm64")
+    actor.motor = False
     actor.forced, actor.v_dis, actor.result = False, 0, dict(tgt_mask=np.ones(6), tfeats=np.zeros((6, 8)))
     actor.result["tfeats"][0, 3] = not tracked
     active = SimpleNamespace(instance_id=1, stale=False, targets=[], hazards=[])
@@ -83,6 +84,7 @@ def test_actor_rebox_presence_does_not_replace_observed_macro_tracking(tmp_path,
 def test_new_contract_macro_uses_current_tracking_after_replay(kind, consumed):
     actor = Actor.__new__(Actor)
     actor.cfg = load("sm64")
+    actor.motor = False
     actor.adapter, actor.hz, actor.buttons = SimpleNamespace(action_spec=SPEC), 10, button_slots(SPEC)
     actor.result = dict(tgt_mask=np.ones(6), tfeats=np.zeros((6, 8)))
     actor.result["tfeats"][0, 3] = 1

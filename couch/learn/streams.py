@@ -73,10 +73,17 @@ def labeled(replay, rows, snap, cfg, rng, holdout=False):
                 if all(valid(int(cr[i]["t_start"]), int(cr[i]["t_end"]), int(cr[i]["instance"])) for i in (a, b)):
                     canonical.append(p)
     single = [
-        i for i, r in enumerate(cr) if r["kind"] == 1 and valid(int(r["t_start"]), int(r["t_end"]), int(r["instance"]))
+        i
+        for i, r in enumerate(cr)
+        if r["kind"] in (1, 2) and valid(int(r["t_start"]), int(r["t_end"]), int(r["instance"]))
     ]
     units = [(int(p["clip_a"]), int(p["clip_b"]), p) for p in canonical] + [(i, -1, None) for i in single]
-    units = [u for u in units if all(((int(cr[i]["instance"]) % hold_period == 0) == holdout) for i in u[:2] if i >= 0)]
+    motor_order = {i: j + 1 for j, i in enumerate(i for i, r in enumerate(cr) if r["kind"] == 2)}
+    units = [
+        u
+        for u in units
+        if all(((motor_order.get(i, int(cr[i]["instance"])) % hold_period == 0) == holdout) for i in u[:2] if i >= 0)
+    ]
     picked, pair_idx, preferred, pair_valid = [], [], [], []
     if units:
         end = np.array([cr[u[0]]["t_end"] for u in units])

@@ -109,10 +109,12 @@ def menu_rejected(type_, armed, nocontrol, ctrl, pause_recent):
     )
 
 
-def guarded_macro(macro, tracked):
-    if not macro or sum(m["ms"] for m in macro) > GUARDS["macro_total_ms"]:
+def guarded_macro(macro, tracked, motor=False):
+    if not macro or sum(m["ms"] for m in macro) > (2000 if motor else GUARDS["macro_total_ms"]):
         return None
-    if tracked and all(m["control"].lower() in STICK or m["control"].lower().startswith("stick_") for m in macro):
+    if not motor and tracked and all(
+        m["control"].lower() in STICK or m["control"].lower().startswith("stick_") for m in macro
+    ):
         return None
     return macro
 
@@ -172,7 +174,8 @@ def target(o, F, sent_t, R, C):
 
 
 def apply(js, ctx):
-    for m in js.get("macro") or []:
+    macro = js.get("macro") or []
+    for m in [m for stage in macro for m in [stage, *stage.get("with", [])]]:
         if m["control"] not in ctx["macro_controls"]:
             return None, f"requery: unknown macro control {m['control']!r}; use an adapter control name"
     boxes = [o["box_2d"] for k in ("targets", "hazards") for o in js.get(k) or [] if "box_2d" in o]
@@ -280,7 +283,7 @@ def apply(js, ctx):
         justification = f"{line}; undone"
     lo, hi = g["ttl_s"]
     ttl = float(np.clip(c.get("timeout_s") or hi, lo, hi))
-    macro = guarded_macro(js.get("macro"), ctx.get("tracked", False))
+    macro = guarded_macro(js.get("macro"), ctx.get("tracked", False), ctx.get("motor", False))
     fam = FAMILY.index("place" if st == "node_reached" else "text")
     tg = targets[0] if targets else None
     enc = encode_inputs(
@@ -337,7 +340,7 @@ def apply(js, ctx):
     return contract, "new"
 
 
-def decode_macro(macro, action_spec, tick_hz):
+def decode_macro(macro, action_spec, tick_hz, isolated=False):
     base, slot, grids, i = neutral(action_spec), {}, [], 0
     for name, kind, n in action_spec.factors:
         if kind == "grid":
@@ -363,8 +366,13 @@ def decode_macro(macro, action_spec, tick_hz):
                 a[0, slot[control]] = 1
             else:
                 a[:, slot[control]] = LEVEL.get(value, 0)
+        for extra in m.get("with", []):
+            ea, em = decode_macro([dict(extra, ms=m["ms"])], action_spec, tick_hz)
+            if (mask & em).any():
+                raise ValueError("macro stage sets the same factor twice")
+            a[em], mask[em] = ea[em], True
         rows.append(a)
-        masks.append(mask)
+        masks.append(np.ones_like(mask) if isolated else mask)
     return (
         (np.concatenate(rows).astype(np.int16), np.concatenate(masks))
         if rows

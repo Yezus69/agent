@@ -172,3 +172,25 @@ def test_runtime_providers_and_first_aligned_window(recording):
     r.n = 269
     assert ready(r, cfg)
     r.n = n
+
+
+def test_motor_reviews_use_episode_holdout_and_train_physical_preferences(recording):
+    replay, tables, rows, cfg, rng = recording
+    for i in range(5):
+        tables["clip_labels"].append(
+            t_start=200 + 10 * i,
+            t_end=206 + 10 * i,
+            instance=1,
+            within=1 if i % 2 else 0,
+            end_state=-1,
+            damage=0,
+            weight=1,
+            kind=2,
+            query_t=300,
+        )
+    train, _ = labeled(replay, rows, None, cfg, rng)
+    held, _ = labeled(replay, rows, None, cfg, rng, holdout=True)
+    assert set(train["ids"]) <= {0, 1, 2, 3}
+    assert set(held["ids"]) == {4}
+    assert (train["kind"] == 2).all() and (held["kind"] == 2).all()
+    assert (train["end_w"] == 0).all() and set(train["within"]) <= {0, 1}
