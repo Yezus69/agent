@@ -60,6 +60,7 @@ def anchor_trainer():
         cfg=dict(anchors=dict(holdout=512, sample=256, max_kl_rise=0.02)),
         rng=np.random.default_rng(0),
         anchor_refs={},
+        anchor_fails=0,
         anchor_inputs=lambda ticks: ticks,
         policy_at=lambda ticks: [(student.weight.detach().flatten().clone(), torch.tensor(0.0)) for _ in ticks],
         metrics={},

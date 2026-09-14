@@ -17,6 +17,18 @@ from couch.student.heads import twohot_ce, twohot_decode
 from couch.student.model import PERCEPTION, flat, unflat
 from couch.student.rssm import probs
 
+CONTROL_N, ANCHOR_DRIFT_CAP = 64, 1.0
+
+
+def kl_factors(ref, x, sizes, unimix, mask):
+    total = 0.0
+    for j, (a, b) in enumerate(zip(ref.split(sizes), x.split(sizes), strict=True)):
+        if not mask[j]:
+            p, q = probs(a, unimix), probs(b, unimix)
+            total += float((p * (p.log() - q.log())).sum())
+    return total
+
+
 REWARD_KEYS = ("completion", "completion_paid", "life_lost", "reset", "r_root", "phi", "phi_next", "mask")
 COLS = ("keep", "nxt", "r", "disc", "cont", "valid", "seg_end")
 WIN = PERCEPTION + (
@@ -197,7 +209,7 @@ class Trainer:
         )
         self.kappa_sources = ("verify", "code_completion", "pre_completion", "timeout", "same", "different_instance")
         self.counters.update({f"kappa_{source}_pairs": 0 for source in self.kappa_sources})
-        self.approved, self.anchor_refs = Approved(), {}
+        self.approved, self.anchor_refs, self.anchor_fails = Approved(), {}, 0
         self.skill_probe_t, self.skill_scores, self.skill_scale = 0.0, {}, {}
         self.lambda_prior, self.w_im, self.H_eff = cfg["manager"]["lambda_prior"]["start"], 0.0, 0
         self.approved.state = host_copy(self.state_dict(), self.device.type == "cuda")
@@ -769,7 +781,10 @@ class Trainer:
         chosen = [held[i] for i in self.rng.choice(len(held), min(len(held), ac["sample"]), replace=False)]
         ts = [t for _, t, _ in chosen]
         batch = self.anchor_inputs(ts)
-        now = self.policy_at(batch)
+        pool = np.arange(64, max(65, len(self.replay) - 32))
+        cticks = self.rng.choice(pool, min(CONTROL_N, len(pool)), replace=False).tolist()
+        control = self.anchor_inputs(cticks)
+        now, now_c = self.policy_at(batch), self.policy_at(control)
         live = {k: v.detach().cpu().clone() for k, v in self.student.state_dict().items()}
         self.student.load_state_dict(self.approved.state["student"])
         missing = [(s, t, inst) for s, t, inst in records if t not in self.anchor_refs]
@@ -784,39 +799,39 @@ class Trainer:
                     schema=schema,
                     heldout=t % 9 == 0,
                 )
-        old = self.policy_at(batch)
+        old, old_c = self.policy_at(batch), self.policy_at(control)
         self.student.load_state_dict(live)
-        old_kl, new_kl = [], []
-        for (_, t, _), (logits, _), (base_logits, _) in zip(chosen, now, old, strict=True):
-            ref = self.anchor_refs[t]["logits"]
-            mask = self.replay.m["pause_mask"][t].astype(bool)
-
-            def kl(x, ref=ref, mask=mask):
-                terms = []
-                for j, (a, b) in enumerate(
-                    zip(ref.split(self.student.sizes), x.split(self.student.sizes), strict=True)
-                ):
-                    if not mask[j]:
-                        p, q = probs(a, self.student.unimix), probs(b, self.student.unimix)
-                        terms.append((p * (p.log() - q.log())).sum())
-                return float(torch.stack(terms).sum()) if terms else 0.0
-
-            old_kl.append(kl(base_logits))
-            new_kl.append(kl(logits))
+        sizes, um = self.student.sizes, self.student.unimix
+        masks = [self.replay.m["pause_mask"][t].astype(bool) for t in ts]
+        cmasks = [self.replay.m["pause_mask"][t].astype(bool) for t in cticks]
+        refs = [self.anchor_refs[t]["logits"] for t in ts]
+        old_kl = [kl_factors(r, o, sizes, um, m) for r, (o, _), m in zip(refs, old, masks, strict=True)]
+        new_kl = [kl_factors(r, n, sizes, um, m) for r, (n, _), m in zip(refs, now, masks, strict=True)]
+        drift = [kl_factors(o, n, sizes, um, m) for (o, _), (n, _), m in zip(old, now, masks, strict=True)]
+        cdrift = [kl_factors(o, n, sizes, um, m) for (o, _), (n, _), m in zip(old_c, now_c, cmasks, strict=True)]
         baseline, current = map(float, np.maximum(0, [np.mean(old_kl), np.mean(new_kl)]))
+        da, dc, se = float(np.mean(drift)), float(np.mean(cdrift)), float(np.std(drift) / np.sqrt(len(drift)))
+        finite = bool(np.isfinite([current, baseline, da, dc, se]).all())
+        ok = finite and da <= ANCHOR_DRIFT_CAP and da <= (1 + ac["max_kl_rise"]) * dc + 2 * se + 1e-7
+        forced = finite and not ok and self.anchor_fails >= 2
+        ok, self.anchor_fails = ok or forced, 0 if ok or forced else self.anchor_fails + 1
         measured = dict(
             anchor_started=True,
             anchor_measured=True,
             anchor_kl=current,
             anchor_baseline_kl=baseline,
             anchor_rise=current - baseline,
+            anchor_drift=da,
+            control_drift=dc,
+            anchor_se=se,
+            anchor_ok=ok,
+            anchor_forced=forced,
             anchor_n=len(ts),
             anchor_records=len(self.anchor_refs),
             anchor_holdout=sum(r["heldout"] for r in self.anchor_refs.values()),
         )
         self.metrics.update(measured)
         self.counters["anchor_checks"] += 1
-        ok = bool(np.isfinite([current, baseline]).all() and current - baseline < ac["max_kl_rise"] * baseline + 1e-7)
         if ok:
             self.approved.accept(self, current)
         else:

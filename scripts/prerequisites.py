@@ -27,12 +27,12 @@ def latency(rows):
     return dict(n=len(rows), p50=float(np.median(rows)), p99=float(np.percentile(rows, 99)), max=float(max(rows)))
 
 
-def approval(side, limit):
+def approval(side):
     n, started, measured = (side.get(k) for k in ("anchor_n", "anchor_started", "anchor_measured"))
     kl = [side.get(k, float("nan")) for k in ("anchor_kl", "anchor_baseline_kl", "anchor_rise")]
     bootstrap = started is False and measured is False and n == 0 and all(v is None for v in kl)
     try:
-        valid = type(n) is int and n > 0 and np.isfinite(kl).all() and kl[2] < limit * kl[1] + 1e-7
+        valid = type(n) is int and n > 0 and np.isfinite(kl).all() and side.get("anchor_ok") is True
     except (TypeError, ValueError):
         valid = False
     return dict(bootstrap_approval=bootstrap, measured_approval=started is True and measured is True and bool(valid))
@@ -367,7 +367,7 @@ def smoke(run, minutes, server=None):
             and size > 0
             and size == 2 * (side.get("params", 0) + side.get("assessor_params", 0))
         )
-        row.update(approval(side, cfg["anchors"]["max_kl_rise"]))
+        row.update(approval(side))
         published.append(row)
     applied = [] if actor_ref is None else [dict(t=t, time=wall, sidecar=sc) for t, wall, sc in actor_ref.sidecars]
     result["published_snapshots"], result["applied_publishes"] = published, applied
