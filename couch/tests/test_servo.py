@@ -93,6 +93,21 @@ def test_servo_trust_gate_resets_stale_control():
     assert effects.trusted[0]
 
 
+def test_servo_distrust_interrupts_active_hold():
+    effects, servo = setup()
+    target = [0.2, 0.5, 0.1, 0, 0, 0, 0, 0]
+    effects.persist[2, 1] = 0.02
+    action = run(servo, effects, 0, target)
+    assert np.array_equal(action, effects.actions[2])
+    effects.trusted[2] = False
+    replacement = run(servo, effects, 1, target)
+    assert replacement is not None and not np.array_equal(replacement, action)
+    assert effects.trusted[servo.choice]
+    effects.trusted.zero_()
+    for t in range(2, 2 * CFG["hold_ticks"]):
+        assert run(servo, effects, t, target) is None
+
+
 def test_effects_ignore_mixed_and_ambiguous_exposure():
     effects, _ = setup()
     target, action = [0.2, 0.5, 0.1, 0, 0, 0, 0, 0], effects.actions[0]

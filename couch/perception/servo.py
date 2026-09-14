@@ -37,7 +37,7 @@ def controls(spec):
 class Effects:
     def __init__(self, cfg, spec, device="cpu"):
         self.cfg = cfg
-        a, self.names, self.sticks = controls(spec)
+        a, self.names, _ = controls(spec)
         self.actions = torch.tensor(a, device=device)
         n = len(a)
         self.mean = torch.zeros(n, 3, device=device)
@@ -125,8 +125,7 @@ class Effects:
 class Servo:
     def __init__(self, cfg, spec, hz, rng):
         self.cfg, self.hz, self.rng = cfg, hz, rng
-        self.actions, self.names, self.sticks = controls(spec)
-        self.base = neutral(spec)
+        self.actions, _, self.sticks = controls(spec)
         self.history = deque(maxlen=cfg["handoff_instances"])
         self.first = None
         self.instance, self.handoffs, self.eps = None, 0, 0.0
@@ -143,7 +142,7 @@ class Servo:
 
     def act(self, t, instance, goal_type, target, active, reacquired, mean, count, trusted, camera):
         if instance != self.instance:
-            if self.instance is not None and self.elapsed.sum():
+            if self.elapsed.sum():
                 self.history.append((self.progress.copy(), self.elapsed.copy()))
             self.elapsed.fill(0)
             self.progress.fill(0)
@@ -207,7 +206,7 @@ class Servo:
             self.eps = 1
         if self.servo_yielded:
             self.eps = 0
-        if t >= self.hold_until:
+        if t >= self.hold_until or (self.owner and self.choice >= 0 and not trusted[self.choice]):
             gain = p - self.hold_phi
             d = c["ema"]
             self.gain_var = d * self.gain_var + (1 - d) * (gain - self.gain_mean) ** 2

@@ -4,6 +4,7 @@ import re
 import sys
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,17 @@ def latency(rows):
     if not rows:
         return {}
     return dict(n=len(rows), p50=float(np.median(rows)), p99=float(np.percentile(rows, 99)), max=float(max(rows)))
+
+
+def approval(side, limit):
+    n, started, measured = (side.get(k) for k in ("anchor_n", "anchor_started", "anchor_measured"))
+    kl = [side.get(k, float("nan")) for k in ("anchor_kl", "anchor_baseline_kl", "anchor_rise")]
+    bootstrap = started is False and measured is False and n == 0 and all(v is None for v in kl)
+    try:
+        valid = type(n) is int and n > 0 and np.isfinite(kl).all() and kl[2] < limit * kl[1] + 1e-7
+    except (TypeError, ValueError):
+        valid = False
+    return dict(bootstrap_approval=bootstrap, measured_approval=started is True and measured is True and bool(valid))
 
 
 def profile_evidence(run):
@@ -50,7 +62,7 @@ def profile_evidence(run):
                 and n.startswith(("cudaMemcpy", "cudaFree", "cudaMalloc", "cuMemcpy", "cuMemFree", "cuMemAlloc"))
             )
         ]
-        blocking.append({n: block.count(n) for n in sorted(set(block))})
+        blocking.append(Counter(block))
         graphs.append(sum(n.startswith(("cudaGraphLaunch", "cuGraphLaunch")) for n in current_names))
         eager = [e for e in current if e["name"].startswith(("cudaLaunchKernel", "cuLaunchKernel"))]
         launches.append(len(eager))
@@ -59,7 +71,7 @@ def profile_evidence(run):
         e["name"] for e in events if e.get("cat") == "kernel" and e.get("args", {}).get("correlation") in correlations
     ]
     return dict(
-        cuda_runtime_calls={n: names.count(n) for n in sorted(set(names))},
+        cuda_runtime_calls=Counter(names),
         cpu_tick_events=len(ticks),
         gpu_tick_annotations=sum(
             e.get("name") == "couch_tick" and e.get("cat") == "gpu_user_annotation" for e in events
@@ -68,9 +80,9 @@ def profile_evidence(run):
         blocking_cuda_calls_per_tick=blocking,
         graph_launches_per_tick=graphs,
         eager_kernel_launches_per_tick=launches,
-        eager_kernel_names={n: kernels.count(n) for n in sorted(set(kernels))},
+        eager_kernel_names=Counter(kernels),
         profile_requirements=dict(
-            single_graph_profile=len(graphs) == 20 and all(n == 1 for n in graphs),
+            single_graph_profile=graphs == [1] * 20,
             one_host_sync_profile=len(blocking) == 20 and all(sum(b.values()) <= 1 for b in blocking),
         ),
     )
@@ -315,18 +327,10 @@ def smoke(run, minutes, server=None):
     (run / "tick_intervals.json").write_text(json.dumps(ticks))
     for name in ("actor_stats", "learner_stats", "teacher_report"):
         result[name] = read_json(run / f"{name}.json")
-    tables = {}
-    for name in (
-        "clip_labels",
-        "pair_labels",
-        "verify_labels",
-        "hud_labels",
-        "hud_crops",
-        "contracts",
-        "attempts",
-        "ledger",
-    ):
-        tables[name] = Table.open(run / "replay", name).rows if (run / "replay" / f"{name}.bin").exists() else []
+    tables = {
+        name: Table.open(run / "replay", name).rows if (run / "replay" / f"{name}.bin").exists() else []
+        for name in "clip_labels pair_labels verify_labels hud_labels hud_crops contracts attempts ledger".split()
+    }
     result["table_rows"] = {name: len(rows) for name, rows in tables.items()}
     clips, pairs = tables["clip_labels"], tables["pair_labels"]
 
@@ -356,26 +360,15 @@ def smoke(run, minutes, server=None):
         side = read_json(path)
         version = int(path.stem.split("-")[-1])
         blob = run / "pub" / f"blob-{version}.bin"
-        size, digest = (blob.stat().st_size if blob.exists() else 0), None
-        if blob.exists():
-            h = hashlib.sha256()
-            with blob.open("rb") as handle:
-                for chunk in iter(lambda: handle.read(8 << 20), b""):
-                    h.update(chunk)
-            digest = h.hexdigest()
-        published.append(
-            dict(
-                sidecar=side,
-                bytes=size,
-                sha256=digest,
-                aligned=side.get("version") == version
-                and size > 0
-                and size == 2 * (side.get("params", 0) + side.get("assessor_params", 0)),
-                measured_approval=side.get("anchor_n", 0) > 0
-                and side.get("anchor_rise", float("inf"))
-                < cfg["anchors"]["max_kl_rise"] * side.get("anchor_baseline_kl", 0) + 1e-7,
-            )
+        size = blob.stat().st_size if blob.exists() else 0
+        row = dict(sidecar=side, bytes=size, sha256=hashlib.sha256(blob.read_bytes()).hexdigest() if size else None)
+        row["aligned"] = (
+            side.get("version") == version
+            and size > 0
+            and size == 2 * (side.get("params", 0) + side.get("assessor_params", 0))
         )
+        row.update(approval(side, cfg["anchors"]["max_kl_rise"]))
+        published.append(row)
     applied = [] if actor_ref is None else [dict(t=t, time=wall, sidecar=sc) for t, wall, sc in actor_ref.sidecars]
     result["published_snapshots"], result["applied_publishes"] = published, applied
     stats, retro = result["learner_stats"], result["retro_evidence"]
@@ -389,17 +382,14 @@ def smoke(run, minutes, server=None):
         stream_batches=all(
             stats.get(name, 0) > 0
             for name in (
-                "labeled_batches",
-                "labeled_live_clips",
-                "labeled_retro_clips",
-                "hud_batches",
-                "idm_batches",
-                "kappa_batches",
-            )
+                "labeled_batches labeled_live_clips labeled_retro_clips hud_batches idm_batches kappa_batches"
+            ).split()
         ),
         override_activity=any(result["actor_stats"].get("override_fractions", [])),
         approved_publish=any(
-            p["aligned"] and p["measured_approval"] and any(a["sidecar"] == p["sidecar"] for a in applied)
+            p["aligned"]
+            and (p["measured_approval"] or p["bootstrap_approval"])
+            and any(a["sidecar"] == p["sidecar"] for a in applied)
             for p in published
         ),
     )

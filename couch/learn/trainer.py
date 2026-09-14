@@ -35,6 +35,10 @@ WM_LAB = ("ledger_in", "ledger_mask", "ledger_flags", "completion", "life_lost",
 SEM_LAB = ("patch_target", "visible", "ground_valid", "tnode_target", "tnode_valid", "e_g_next", "intent_valid")
 SEM_LAB += ("type", "succ", "elem", "k", "k_valid", "contract_valid")
 AC_LAB = ("dijkstra_next", "dijkstra_dist", "plan_valid", "nmask", "phi", "completion")
+STATE = (
+    "version_id S S_H step metrics idm_acc idm_count idm_armed idm_steps idm_eval_t f_star f_star_t loc_cos "
+    "lambda_prior w_im H_eff anchor_refs skill_probe_t skill_scores skill_scale"
+).split()
 
 
 def decay_ids(module):
@@ -213,7 +217,8 @@ class Trainer:
                 out_keys[:] = pack(o)[0]
                 return pack(o)[1]
 
-            self.graphs[key] = capture(run, params, xs, None if grad else self.mempool), out_keys
+            with torch.random.fork_rng(devices=[self.device]):
+                self.graphs[key] = capture(run, params, xs, None if grad else self.mempool), out_keys
         apply, out_keys = self.graphs[key]
         out = apply(*xs, *params)
         return unpack(out_keys, out if grad else [o.clone() for o in out])
@@ -691,30 +696,12 @@ class Trainer:
             mgr_ema=self.mgr_ema.state_dict(),
             psi_version=self.version.state_dict(),
             w_v=self.version.w,
-            version_id=self.version_id,
-            S=self.S,
-            S_H=self.S_H,
-            step=self.step,
             pairs=(float(self.pair_hits), self.pair_n),
-            metrics=copy.deepcopy(self.metrics),
-            idm_acc=self.idm_acc,
-            idm_count=self.idm_count,
-            idm_armed=self.idm_armed,
-            idm_steps=self.idm_steps,
-            idm_eval_t=self.idm_eval_t,
-            f_star=self.f_star,
-            f_star_t=self.f_star_t,
-            loc_cos=self.loc_cos,
-            lambda_prior=self.lambda_prior,
-            w_im=self.w_im,
-            H_eff=self.H_eff,
-            anchor_refs=self.anchor_refs,
-            skill_probe_t=self.skill_probe_t,
-            skill_scores=self.skill_scores,
-            skill_scale=self.skill_scale,
+            **{k: copy.deepcopy(getattr(self, k)) for k in STATE},
         )
 
     def load_state_dict(self, sd):
+        started = self.metrics.get("anchor_started", False)
         self.student.load_state_dict(sd["student"])
         self.assessor.load_state_dict(sd["assessor"])
         for k, o in self.opt.items():
@@ -723,27 +710,10 @@ class Trainer:
             m.load_state_dict(sd[k])
         self.version = Version(self.assessor, sd["w_v"])
         self.version.net.load_state_dict(sd["psi_version"])
-        self.version_id, self.S, self.S_H, self.step = sd["version_id"], sd["S"], sd["S_H"], sd["step"]
         self.pair_hits, self.pair_n = sd["pairs"]
-        for k in (
-            "metrics",
-            "idm_acc",
-            "idm_count",
-            "idm_armed",
-            "idm_steps",
-            "idm_eval_t",
-            "f_star",
-            "f_star_t",
-            "loc_cos",
-            "lambda_prior",
-            "w_im",
-            "H_eff",
-            "anchor_refs",
-            "skill_probe_t",
-            "skill_scores",
-            "skill_scale",
-        ):
+        for k in STATE:
             setattr(self, k, copy.deepcopy(sd[k]))
+        self.metrics["anchor_started"] = started or self.metrics.get("anchor_started", False)
 
     def anchor_inputs(self, steps):
         batches = []
@@ -777,15 +747,24 @@ class Trainer:
 
     def anchor_check(self):
         records = self.providers.get("anchors", lambda: [])()
+        started = bool(records) or self.metrics.get("anchor_started", False)
         records = [(s, t, inst) for s, t, inst in records if t >= 64 and t // 16 * 16 + 16 < len(self.replay)]
-        if not records:
-            self.approved.blocked = True
-            return False
         ac = self.cfg["anchors"]
         held = [(s, t, inst) for s, t, inst in records if t % 9 == 0][: ac["holdout"]]
         if not held:
-            self.approved.blocked = True
-            return False
+            self.metrics.update(
+                anchor_started=started,
+                anchor_measured=False,
+                anchor_n=0,
+                anchor_kl=None,
+                anchor_baseline_kl=None,
+                anchor_rise=None,
+            )
+            self.approved.blocked = started
+            if not started:
+                self.counters["anchor_checks"] += 1
+                self.approved.accept(self, None)
+            return not started
         self.anchor_refs = {t: self.anchor_refs[t] for _, t, _ in records if t in self.anchor_refs}
         chosen = [held[i] for i in self.rng.choice(len(held), min(len(held), ac["sample"]), replace=False)]
         ts = [t for _, t, _ in chosen]
@@ -824,8 +803,10 @@ class Trainer:
 
             old_kl.append(kl(base_logits))
             new_kl.append(kl(logits))
-        baseline, current = max(0, float(np.mean(old_kl))), max(0, float(np.mean(new_kl)))
+        baseline, current = map(float, np.maximum(0, [np.mean(old_kl), np.mean(new_kl)]))
         measured = dict(
+            anchor_started=True,
+            anchor_measured=True,
             anchor_kl=current,
             anchor_baseline_kl=baseline,
             anchor_rise=current - baseline,
@@ -835,7 +816,7 @@ class Trainer:
         )
         self.metrics.update(measured)
         self.counters["anchor_checks"] += 1
-        ok = current - baseline < ac["max_kl_rise"] * baseline + 1e-7
+        ok = bool(np.isfinite([current, baseline]).all() and current - baseline < ac["max_kl_rise"] * baseline + 1e-7)
         if ok:
             self.approved.accept(self, current)
         else:

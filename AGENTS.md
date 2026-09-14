@@ -7,53 +7,35 @@ The spec is `docs/COUCH_agent_architecture.md`. It is the only source of truth. 
 tests that must exist, Appendix D the gradient-ownership oracle. Build from it; do not reinterpret it. A
 deviation (a third GPU, 20 Hz, a different emulator) is reported as a deviation.
 
-## Tree (2026-09-13, M3 built)
+## Current build (2026-09-13)
 
-```
-couch/adapter/base.py            section 3 types; STICK (named grid cells), stick_dir
-couch/adapter/sm64.py            Sm64: the GameAdapter over Sm64Process (lockstep timestamps, acks, boot, reset, native-fps capture)
-couch/adapter/sm64_process.py    the native SM64 game over a TCP bridge, hash-checked against binaries/manifest.json
-couch/adapter/sm64_boot.yaml     power-on -> file select -> intro, controller only, 2352 frames
-couch/perception/encoder.py      DINOv3 (bf16, CUDA graph, 2.2 ms/frame), PCA fit/apply, desc
-couch/perception/exposure.py     causal exposure from acks (3)
-couch/perception/hud.py          4.3 crops (letterboxed 64x64), Change (a change of the crop's temporally stable pixels), HudSource (labels/head, debounce, epochs, deltas)
-couch/perception/tracker.py      4.4 template tracker over stored F (6 slots, 7x7 window, area/lost/changed/last_dir, replay from the sent frame within the 100-tick ring)
-couch/student/blocks.py          the one attention / SwiGLU / RMSNorm implementation (bf16 streams)
-couch/student/{compressor,rssm,kvring,planner,goal_encoder,grounder,hudcnn,heads}.py   5.1-5.6; rssm.py holds the deferred-weight-grad scan
-couch/student/model.py           Student: groups(), step (actor, one CUDA graph), wm_forward, goal_path, plan, policy, sem_forward, mgr_forward
-couch/assessor/{psi_kappa,versions,thresholds}.py   8.1 (f_inputs = the 340-d assessor input layout), 8.2, tau_K from FPR
-couch/verifier/{typed,confirm,root}.py   8.3 necessary conditions per success type, Verifier (VERIFY requests/answers, Kappa when validated, soft completions, crossing, the 3/h cap, 4.6 life_lost a/b/c), Root (root increments and lives decrements confirmed by the +2/+6 s follow-up reads)
-couch/manager/{candidates,scoring,attempts}.py   11.1 candidates (teacher/student/frontier/return/recover/keep), the score formula and boundary/1 Hz decisions, Instance + attempts rows, TTL/shelving/preconditions/recover arming
-couch/learn/{losses,vtrace,rewards}.py   9.3, 9.4 real-data V-trace, 1.1/8.4 segments, shaping, carry-forward; rewards.labels = sample-time labels from the replay, the snapshot, the ledger, the goals/attempts/contracts tables (completion paid/terminal, root, death, Phi, ledger tokens, SEM labels); hud_batch, attempt_batch providers
-couch/learn/trainer.py           one update (10.2, C.3) minus HER/imagination/anchors/plasticity (M4); 8 AdamW groups; CUDA graphs; holdout_eval (IDM acc per sub-factor, loc cos, f*, arming)
-couch/memory/replay.py           6.6 memmap store (+ ledger_flags, psi per step), hz every 16, jpeg, goals table, window sampler (+ holdout windows), Replay.open; Table/TABLES: the IPC tables (teacher: contracts = proposals, verify_labels, hud_labels, hud_crops, clip_labels, pair_labels; actor: ledger, attempts, requests) and the enums LEDGER_KIND/REQUEST_KIND/LIVE_REASON/VERIFY_REASON
-couch/memory/ledger.py           6.2 immutable typed events over the ledger table (writer/reader with sync), done/undone predicate, completion cap counts, 5.6 ledger tokens [8,520] and the 16 ledger flags
-couch/memory/topomap.py          6.1 directed map: localize, births, teleport verdicts, BFS, 5.5 neighbourhood, frontier/return, cap, Snapshot
-couch/memory/schemas.py          6.3 schema table: e_g centroids merged at cos > 0.9, stats, LRU
-couch/runtime/{actor,publish,learner}.py   10.1 the full tick (C.1: HUD crops + HUDCNN, hud_source, tracker, manager goal inputs, ledger tokens/flags, one CUDA graph, Psi, macro/script/confirm-tap action, verifier, 1 Hz manager decisions, forced-trigger requests, replay append, actor_stats.json), 9.7 publish of [student; assessor] with state rebuild, 10.2 loop + the real providers (ledger reader, hud/attempt batches) on a run dir
-couch/runtime/main.py            one run: game + actor (cuda:0) + learner subprocess (cuda:1) + teacher subprocess (cuda:0, llama-server must be up); the cold-start script from probe.coldstart with the adapter's probe_fixup; STOP files stop the subprocesses
-couch/runtime/probe.py           11.3 probe schedule (30 SM64 controls x 8/4 ticks + 25 random pairs = 660 ticks), coldstart (0 s and 75 s) + confirm_taps (the adapter's probe_fixup: a confirm tap after each hold of a pausing control)
-couch/runtime/teacher_loop.py    the teacher process (2.1, C.4) as proposer and labeler: Source (replay dir + attempts/requests/ledger readers + actor_stats.json), Narrative (6.4), TeacherLoop (bootstrap, request consumer, triggers, admission, prompts, guards, contracts rows, label tables, hud_schema.json/controls.json, pointing probe/SoM, JSONL log), main
-couch/runtime/calib.py           4.2 PCA fit from 1800 native frames; 6.1 cos(desc_t, desc_{t-10}) samples over 60-150 s
-couch/teacher/client.py          llama-server chat with the JSON-schema grammar, image parts by budget (resize widths 320/600/880/1280), SoM grid, abort by socket close
-couch/teacher/schema.py          the reply schemas per query kind (LIVE = B.2 verbatim), MAX_TOKENS, enum_schema (HUD names / control names), valid
-couch/teacher/prompts/           B.3-B.7 verbatim + live/controls/hud_schema/hud_change/point texts; __init__.messages(kind, ctx) builds the message list (narrative first)
-couch/teacher/embed.py           embeddinggemma-300m (unsloth mirror) -> mean pool -> 2 Dense -> L2 -> fixed orthogonal 768->256 -> L2 = e_g
-couch/teacher/admission.py       10.3 priority queue, Delta_live from agreement and p90, STRATEGY windows, HUD/VERIFY rate rules, utilization and the 25% raise
-couch/teacher/guards.py          7.4 Contract + enums, 7.5 guards (consistency, elem, dedup/undone, completion cap, shelving, TTL, macro), decode_macro, stale
-couch/configs/default.yaml       Appendix A (byte-identical); configs/__init__.py: load(game)
-couch/tests/                     129 tests; the 13.3 names that apply to M0-M2 exist
-scripts/m0_actor.py              the actor gate: real game + student, 3000 paced ticks, one publish
-scripts/m0_learner.py            the learner gate: random replay, synthetic providers, `B T [starts|all]`
-scripts/m1.py                    the M1 gate: real game + learner subprocess, probe, scripted loop/drop/wander, owner-side telemetry scorer, tau sweep, film
-scripts/m2.py                    the M2 gate: record (30 min: probe, two castle entries, camera/walking clips, wander), teach (the teacher loop in playback on the real server), score
-scripts/m3.py                    the M3 gate: n cold starts of runtime.main (stop 15 min after the first verified crossing or at 30 min), owner-side telemetry scorer (level 6 = inside), re-proposal check, film
-scripts/build_sm64_port.ps1      rebuilds binaries/ (gitignored) from extern/sm64-port + the two live patches
-```
+eb8de5e supersedes the old M3 tree: the approach servo, GPU tracker/single-graph tick, control hints,
+camera-only map rule, comparative HUD reads, same-goal/menu guards, student eligibility, labeled/IDM streams,
+skill library, consolidation, and approved snapshots are implemented. scripts/prerequisites.py checks runtime evidence.
 
-Not built yet (13.1): memory/skills.py; learn/her.py, imagination.py, qh.py (the MGR losses live in trainer.attempts), plasticity.py,
-anchors.py; runtime/checkpoint.py; the labeled-clip stream (9.1 stream 2) and self mode (lambda_self = 0). `git log` before `9a1de86`
-is history, not reference.
+The last prerequisite run (runs/prerequisites_live_20260913_180300) had 2421 full updates, 3346 IDM-only updates, no verified completion,
+no skill anchors, and no publishes. Whole-run p99 was 42.37 ms; the 12-image prefill overlap p99 was 37.52 ms.
+These are prerequisite diagnostics, not a passed M3 gate.
+
+Authorized implementation exception to 9.7: before the first skill anchors exist, the normal 20-update boundary
+approves an immutable snapshot with anchor_started=false, anchor_measured=false, anchor_n=0, and null KL
+metrics. Retention is unmeasured, never reported as an anchor pass. Once any skill anchors appear, the measured
+retention gate applies permanently, including after restore; unavailable held-out anchors block publishing.
+No arbitrary replay anchors replace verified skills. Keep the architecture document unchanged; record decisions here.
+
+Anchor evaluations must preserve RNG across first CUDA graph capture; nonfinite KL must reject and restore.
+A servo control that becomes distrusted during a hold must be dropped immediately.
+
+Verified in runs/publish_bootstrap_verified: 21 updates on that real replay; first approval at update 20;
+the published hash stayed unchanged at update 21. The actor installed both networks bit-exact after rebuilding
+128 ticks; swap 0.42 ms. Actor frames in this integration probe were synthetic, so this is no navigation claim.
+66 focused trainer/runtime/stream/approval/servo tests passed; Ruff check and format pass. Baseline: 197 passed,
+4 skipped; the existing AccumulateGrad stream warning remains. Production code is 30 lines shorter.
+Next: repeat prerequisite profiling with actual publishes, then the pinned castle-entry and painting-entry gates.
+
+Still unbuilt: HER, imagination/gate, plasticity, runtime checkpoints/rollback, full self mode, root_verify,
+STRATEGY plan diversity/restart. MGR losses are in learn/trainer.py; no separate qh.py is needed.
+The M0-M3 measurements below are historical; use the current spec for new gates. History before 9a1de86 is not reference.
 
 ## M0 (13.2), measured 2026-09-12 on this box
 

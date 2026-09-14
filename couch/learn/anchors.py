@@ -27,7 +27,7 @@ class Approved:
             for k, m in (("student", trainer.student), ("assessor", trainer.assessor))
         ]
         self.blob = torch.cat(ps).to(torch.bfloat16)
-        self.blocked, self.kl = False, float(kl)
+        self.blocked, self.kl = False, kl
         self.checks += 1
 
     def reject(self, trainer):
