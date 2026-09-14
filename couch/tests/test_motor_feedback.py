@@ -138,3 +138,43 @@ def test_motor_holdout_measurement_uses_executed_factors_and_pause_mask(recordin
     assert trainer.metrics["motor_holdout_factors"] == 2
     assert trainer.metrics["motor_holdout_accuracy"] == 1
     assert trainer.metrics["motor_holdout_nll"] < 0.01
+
+
+def test_student_review_requires_recorded_unoverridden_practice(recording):
+    replay, clips, ledger, cfg = recording
+    replay.m["scripted_source"][:] = SCRIPTED_SOURCE.index("none")
+    replay.m["override_mask"][:] = False
+    assert motor.episodes(replay, clips, ledger, cfg) == []
+    replay.m["motor_trial"] = np.zeros(300, np.uint8)
+    replay.m["motor_trial"][100:106] = 1
+    replay.m["motor_trial"][140:146] = 1
+    assert motor.episodes(replay, clips, ledger, cfg) == [(100, 106, 1)]
+    assert motor.episodes(replay, clips, ledger, cfg, True) == [(140, 146, 1)]
+    replay.m["override_mask"][103, 0] = True
+    assert motor.episodes(replay, clips, ledger, cfg) == []
+
+
+def test_student_holdout_includes_unoverridden_unpaused_factors(recording):
+    import torch
+
+    from couch.learn.trainer import Trainer
+    from couch.student.model import logprob
+
+    replay, _, _, cfg = recording
+    cfg["learn"]["bc"]["motor_feedback"] = True
+    replay.m["pause_mask"] = np.tile([False, True], (300, 1))
+    replay.m["a"][:, 0] = 0
+    replay.m["override_mask"][:] = False
+    replay.m["scripted_source"][:] = SCRIPTED_SOURCE.index("none")
+    logits = torch.tensor([8.0, -8.0, -8.0, 8.0, -8.0])
+    trainer = SimpleNamespace(
+        lc=cfg["learn"], replay=replay, metrics={},
+        providers={"motor_holdout": lambda: [100, 101]},
+        student=SimpleNamespace(sizes=[2, 3], neutral=[1, 0], logprob=lambda x, a, p: logprob(x, a, pause_mask=p)),
+        anchor_inputs=lambda ticks: ticks,
+        policy_at=lambda ticks: [(logits, 0) for _ in ticks],
+    )
+    Trainer.motor_eval(trainer)
+    assert trainer.metrics["motor_holdout_factors"] == 2
+    assert trainer.metrics["motor_holdout_accuracy"] == 1
+    assert trainer.metrics["motor_holdout_nll"] < 0.01

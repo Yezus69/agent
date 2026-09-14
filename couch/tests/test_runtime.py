@@ -215,8 +215,13 @@ def test_settled_servo_eight_tick_hold_uses_causal_graph_exposures(tmp_path, enc
     torch.cuda.set_device(enc.device)
     cfg["perception"]["tracker"]["rgb"] = dict(enabled=True)
     cfg["perception"]["servo"].update(
-        settle_ticks=4, measured_samples=5, unmeasured_hold_ticks=2, isolated_actions=True,
-        balanced_bootstrap=True, balanced_axes_only=True, require_positive_area=True,
+        settle_ticks=4,
+        measured_samples=5,
+        unmeasured_hold_ticks=2,
+        isolated_actions=True,
+        balanced_bootstrap=True,
+        balanced_axes_only=True,
+        require_positive_area=True,
     )
     adapter = FakeAdapter(np.random.default_rng(12))
     adapter.frames[:] = adapter.frames[0]
@@ -278,7 +283,8 @@ def test_motor_macro_bypasses_servo_and_records_complete_causal_action(tmp_path,
 
 
 @cuda
-def test_transition_review_hold_completion_and_next_goal_in_actor(tmp_path, enc, cfg):
+@pytest.mark.parametrize("auto_confirm", [False, True])
+def test_transition_review_hold_completion_and_next_goal_in_actor(tmp_path, enc, cfg, auto_confirm):
     from couch.learn import rewards
     from couch.manager.candidates import Cand, success
     from couch.memory.replay import REQUEST_KIND, VERIFY_REASON
@@ -295,14 +301,30 @@ def test_transition_review_hold_completion_and_next_goal_in_actor(tmp_path, enc,
     feature, embedding = np.eye(1, 128, dtype=np.float32)[0], np.eye(1, 256, dtype=np.float32)[0]
     target = dict(box=[300, 300, 600, 600], tgt_feat=feature, cx=0.45, cy=0.45, area=0.09, valid=1)
     first = Cand(
-        "teacher", 0, 1, (None, None, None), "cross the visible opening", embedding, 0, 0,
+        "teacher",
+        0,
+        1,
+        (None, None, None),
+        "cross the visible opening",
+        embedding,
+        0,
+        0,
         success(2, evidence="the view changes from the source side to the room beyond"),
-        np.zeros(945, np.float32), targets=[target],
+        np.zeros(945, np.float32),
+        targets=[target],
     )
     second = Cand(
-        "teacher", 0, 2, (None, None, None, 2), "interact with the visible object", np.roll(embedding, 1), 0, 1,
+        "teacher",
+        0,
+        2,
+        (None, None, None, 2),
+        "interact with the visible object",
+        np.roll(embedding, 1),
+        0,
+        1,
         success(3, evidence="the object changes after interaction", target_track=2),
-        np.ones(945, np.float32), targets=[target],
+        np.ones(945, np.float32),
+        targets=[target],
     )
     try:
         actor.map.calibrate(np.linspace(0.5, 1, 101), embedding, 0)
@@ -322,6 +344,9 @@ def test_transition_review_hold_completion_and_next_goal_in_actor(tmp_path, enc,
         assert not actor.ledger.events("completion") and actor.manager.active is initial
         actor.manager.teacher, actor.forced = second, True
         age = initial.age_ticks
+        if auto_confirm:
+            actor.nocontrol, actor.confirm, actor.tap_t = 1, 1, -(10**9)
+            actor.controllability = lambda exposure, ambiguous: None
         held_from = int(job["after_t"]) + 1
         actor.run(2, pace=False)
         assert actor.manager.active is initial and initial.age_ticks == age and actor.forced
@@ -332,12 +357,15 @@ def test_transition_review_hold_completion_and_next_goal_in_actor(tmp_path, enc,
         assert (replay.m["scripted_source"][held_from:held_to] == SCRIPTED_SOURCE.index("injected")).all()
         labels = Table.open(tmp_path / "replay", "verify_labels", "w")
         labels.append(
-            instance=initial.instance_id, before_t=job["before_t"], after_t=job["after_t"],
-            answer=1, query_t=actor.t,
+            instance=initial.instance_id,
+            before_t=job["before_t"],
+            after_t=job["after_t"],
+            answer=1,
+            query_t=actor.t,
         )
         actor.run(2, pace=False)
-        completed, = actor.ledger.events("completion")
-        crossing, = actor.ledger.events("crossing")
+        (completed,) = actor.ledger.events("completion")
+        (crossing,) = actor.ledger.events("crossing")
         done_t = int(completed["t"])
         assert completed["instance"] == crossing["instance"] == initial.instance_id
         assert completed["paid"] == 1 and completed["confirmation"] == 1 and not completed["soft"]
@@ -350,8 +378,8 @@ def test_transition_review_hold_completion_and_next_goal_in_actor(tmp_path, enc,
         win = {key: value[: actor.t][None] for key, value in replay.m.items()}
         credit = rewards.labels(win, None, cfg, 0, ledger=actor.ledger)
         assert credit["completion_paid"].sum() == 1 and credit["completion_paid"][0, done_t]
-        assert (replay.m["a_exposure"][1:actor.t] == replay.m["a"][:actor.t - 1]).all()
-        assert actor.kernel.syncs == actor.t and not replay.m["ambiguous"][:actor.t].any()
+        assert (replay.m["a_exposure"][1 : actor.t] == replay.m["a"][: actor.t - 1]).all()
+        assert actor.kernel.syncs == actor.t and not replay.m["ambiguous"][: actor.t].any()
     finally:
         actor.close()
 
@@ -657,3 +685,60 @@ def test_behavior_logprob_override_mask(tmp_path, enc, cfg):
     assert pressed.any()
     assert (m["mu_logprob"][rows][:, 1:][pressed] < 0).all()
     np.testing.assert_allclose(m["mu_logprob"][rows][:, 1:], lp[:, 1:], atol=1e-3)
+
+
+@cuda
+def test_student_practice_runs_published_policy_without_servo_and_keeps_mu(tmp_path, enc, cfg):
+    from couch.manager.candidates import Cand, success
+
+    torch.cuda.set_device(enc.device)
+    cfg["perception"]["pca"]["fit_at_s"] = 1000
+    cfg["teacher"]["motor"] = dict(enabled=True, student_practice=True, settle_wait_s=2)
+    cfg["teacher"]["eps_macro"].update(start=0.5, end=0.5)
+    adapter = FakeAdapter(np.random.default_rng(17))
+    adapter.frames[:] = adapter.frames[0]
+    replay = Replay(tmp_path / "replay", P, 15, 67, 64)
+    student = build(0, enc.device)
+    actor = Actor(cfg, adapter, enc, student, replay, enc.device, tmp_path, "student", teacher=True)
+    feature, embedding = np.eye(1, 128, dtype=np.float32)[0], np.eye(1, 256, dtype=np.float32)[0]
+    target = dict(box=[300, 300, 600, 600], tgt_feat=feature, cx=0.45, cy=0.45, area=0.09, valid=1)
+    candidate = Cand(
+        "teacher",
+        0,
+        1,
+        (None, None, None),
+        "cross the visible opening",
+        embedding,
+        0,
+        0,
+        success(2, evidence="the view changes from the source side to the room beyond"),
+        np.zeros(945, np.float32),
+        targets=[target],
+    )
+    try:
+        actor.map.calibrate(np.linspace(0.5, 1, 101), embedding, 0)
+        actor.run(1, pace=False)
+        inst = actor.manager.commit(candidate, actor.t, 0, actor.lf, [candidate], 0)
+        actor.on_commit(inst, actor.t, 0)
+        start = actor.t
+        actor.control_trial([dict(control="forward", value="hold", ms=200)], start, inst.instance_id, False)
+        calls = []
+        actor.servo.act = lambda *args: calls.append(args[0])
+        actor.run(3, pace=False)
+        m, rows = replay.m, np.arange(start, start + 2)
+        assert calls == []
+        assert m["motor_trial"][rows].all() and not m["motor_trial"][start + 2]
+        assert (m["scripted_source"][rows] == SCRIPTED_SOURCE.index("none")).all()
+        assert not m["override_mask"][rows].any()
+        assert (m["goal_instance_id"][start : start + 3] == inst.instance_id).all()
+        assert m["scripted_source"][start + 2] == SCRIPTED_SOURCE.index("injected")
+        assert (m["a"][start + 2] == NEUTRAL).all()
+        assert (m["a_exposure"][rows + 1] == m["a"][rows]).all()
+        lg = torch.from_numpy(m["logits"][rows].astype(np.float32)).split(student.sizes, -1)
+        a = torch.from_numpy(m["a"][rows].astype(np.int64))
+        pause = torch.from_numpy(m["pause_mask"][rows])
+        expected = logprob(list(lg), a, student.unimix, pause).numpy()
+        np.testing.assert_allclose(m["mu_logprob"][rows], expected, atol=1e-3)
+        assert (m["mu_logprob"][rows][~pause.numpy().astype(bool)] < 0).all()
+    finally:
+        actor.close()

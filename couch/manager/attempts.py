@@ -6,7 +6,7 @@ import numpy as np
 from couch.manager import candidates as cd
 from couch.manager.scoring import p_intent, pick, scores
 from couch.memory.replay import LIVE_REASON, REQUEST_KIND
-from couch.teacher.guards import OUTCOME, TYPE, menu_rejected, repeat_goal, same_goal
+from couch.teacher.guards import OUTCOME, TYPE, menu_rejected, repeat_goal, same_criterion, same_goal
 
 SUCCESS, TIMEOUT, DEATH, SUPERSEDED, RESET, UNCONFIRMED = (OUTCOME.index(o) for o in OUTCOME)
 LIVE, MENU = REQUEST_KIND.index("LIVE"), TYPE.index("menu")
@@ -127,14 +127,25 @@ class Manager:
             return False
         c, a = cd.from_row(new[-1]), self.active
         s = c.success
-        if (
-            self.full_contract and repeat_goal(c.text, c.type, s["type"], c.args, a)
-        ) or same_goal(s["type"], c.target_node, s["elem_name"], s["k"], [x["box"] for x in c.targets], a, tracked):
+        if (self.full_contract and repeat_goal(c.text, c.type, s["type"], c.args, a, s.get("evidence"))) or same_goal(
+            s["type"],
+            c.target_node,
+            s["elem_name"],
+            s["k"],
+            [x["box"] for x in c.targets],
+            a,
+            tracked,
+            s.get("evidence"),
+        ):
             self.kept = c
             return False
         if c.type == MENU and self.menu_blocked:
             return False
-        if self.queued is not None and self.pair(self.queued) == self.pair(c):
+        if (
+            self.queued is not None
+            and self.pair(self.queued) == self.pair(c)
+            and (s["type"] != cd.TEACHER_VERIFY or same_criterion(s.get("evidence"), self.queued))
+        ):
             return False
         self.teacher = c
         return a is not None and a.source == cd.TEACHER

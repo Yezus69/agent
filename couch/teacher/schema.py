@@ -193,12 +193,29 @@ MAX_TOKENS = {
 }
 
 
-def enum_schema(kind, names, role_names=None, som=False, full_contract=False):
+def enum_schema(kind, names, role_names=None, som=False, full_contract=False, node_ids=None):
     s = json.loads(json.dumps(LIVE_SOM if kind == "LIVE" and som else SCHEMA[kind]))
     if kind == "LIVE":
         s["properties"]["macro"]["items"]["properties"]["control"] = {"enum": list(names)}
         if full_contract:
             s["properties"]["contract"] = s["properties"]["contract"]["anyOf"][1]
+        if node_ids is not None:
+            contract = s["properties"]["contract"]
+            p = (contract if full_contract else contract["anyOf"][1])["properties"]
+            branches = p["success"]["anyOf"]
+            node_branch = next(b for b in branches if b["properties"]["type"].get("const") == "node_reached")
+            if node_ids:
+                node_branch["properties"]["node"] = {"enum": list(node_ids)}
+            else:
+                branches.remove(node_branch)
+            p["target_node"] = {"enum": [None, *node_ids]}
+            p["preconditions"]["items"]["properties"]["at_node"] = {"enum": [None, *node_ids]}
+            narrative = s["properties"]["narrative_delta"]["properties"]
+            if node_ids:
+                narrative["places_add"]["items"]["properties"]["node"] = {"enum": list(node_ids)}
+            else:
+                narrative["places_add"]["maxItems"] = 0
+            narrative["hazards_add"]["items"]["properties"]["node"] = {"enum": [None, *node_ids]}
     elif kind == "STRATEGY_ROOT":
         s["properties"]["root_elems"]["items"] = {"enum": list(names)}
     else:

@@ -74,22 +74,9 @@ def live(ctx):
     if ctx.get("macro_controls"):
         line += " Allowed macro control names: " + ", ".join(ctx["macro_controls"]) + "."
     if ctx.get("motor"):
-        line = line.replace(
-            "use button macros to jump, confirm, or attack when useful; the agent steers toward the target box itself.",
-            "choose the next short control experiment from the current frame and observed action effects.",
-        )
-        line += (
-            " You control locomotion as well as buttons. Give exactly one macro stage of at most 2000 ms. "
-            "The stage releases every unnamed control. "
-            "To press buttons simultaneously with a stick stage, "
-            "add with: [{control: button_name, value: tap or hold}]. "
-            "Use the visible character, reachable ground, and target to choose a direction and duration. "
-            "Correct a failed direction using the observed outcomes; do not repeat an ineffective experiment forever. "
-            "The two experiment frames are historical; the last frame is current and determines the next action. "
-            "Use camera controls when needed to see the path. The goal can be a reachable intermediate waypoint "
-            "when the final target is obstructed. Never invent a map node."
-            " Allow time for multiple control experiments and their reviews when setting the goal timeout."
-        )
+        line = P["motor_live"]
+        if not ctx.get("current_only"):
+            line = line.replace(" No remembered map nodes are supplied.", "")
     if ctx.get("som"):
         line = line.replace("boxes [y1,x1,y2,x2] on the 0-1000 grid", "cell labels")
         line = (
@@ -102,10 +89,11 @@ def live(ctx):
             " from top to bottom. For each target or hazard, return cell:"
             " the label of the cell holding most of that object."
         )
-    line += (
-        " For each target or hazard, label is a short object noun phrase describing what to find. "
-        "Put coordinates only in cell or box_2d, never in label."
-    )
+    if not ctx.get("motor"):
+        line += (
+            " For each target or hazard, label is a short object noun phrase describing what to find. "
+            "Put coordinates only in cell or box_2d, never in label."
+        )
     return parts + [text(line)]
 
 
@@ -126,6 +114,13 @@ def verify(ctx):
             " If the criterion was already satisfied in Image 1, answer no."
             " Camera movement or a different view alone is insufficient;"
             " if the transition cannot be established, answer unknown."
+        )
+    elif ctx.get("criterion_change"):
+        line += (
+            " Yes requires the stated criterion to be false in Image 1 and true in Image 2."
+            " If it was already satisfied in Image 1, answer no."
+            " A changed camera view counts only when revealing or inspecting something is itself the stated goal."
+            " For physical movement or interaction goals, a camera change alone is insufficient."
         )
     return (
         labelled(ctx, "Image 1", [ctx["before"]], T["current"])
@@ -235,15 +230,9 @@ def messages(kind, ctx):
             "toward the box you give", "toward the cell you give"
         )
     if kind == "LIVE" and ctx.get("motor"):
-        system = system.replace(
-            "Do not give steering advice: the agent steers itself toward the box you give. "
-            "A macro is for button presses (jump, confirm, attack) in control names, open-loop, max 5 s; "
-            "use one when the policy is stuck.",
-            "Propose short controller experiments, including steering, from current visual evidence and observed "
-            "action outcomes. Macros are full actions: all unnamed controls are released. "
-            "Useful experiments train a fast policy. Describe uncertainty honestly.",
-        ).replace(
-            "You see one current frame,",
-            "You see a current frame and, when available, before/after control experiments,",
+        system = (
+            "You control an unfamiliar video game through a gamepad, using only screenshots, observed control "
+            "effects, and the objective. Choose one observable intermediate goal and one short control experiment. "
+            "Separate current visible facts from hypotheses. Return only the required JSON."
         )
     return [{"role": "system", "content": system}, {"role": "user", "content": BUILD[kind](ctx)}]

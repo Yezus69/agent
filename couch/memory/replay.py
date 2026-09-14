@@ -46,6 +46,7 @@ def fields(P, S, L):
         "flags": ("f2", (32,)),
         "scripted": ("u1", ()),
         "scripted_source": ("u1", ()),
+        "motor_trial": ("u1", ()),
         "override_mask": ("u1", (S,)),
         "pause_mask": ("u1", (S,)),
         "lag": ("u1", ()),
@@ -85,7 +86,7 @@ class Replay:
         self.m = {}
         for k, (d, s) in fields(P, S, L).items():
             path = self.root / f"{k}.bin"
-            if mode != "w" and k in ("rgb_prior", "rgb_prior_active") and not path.exists():
+            if mode != "w" and k in ("rgb_prior", "rgb_prior_active", "motor_trial") and not path.exists():
                 continue
             self.m[k] = np.memmap(path, d, mm, shape=(capacity, *s))
         self.hz = np.memmap(self.root / "hz.bin", "f2", mm, shape=(capacity // 16, 5120))
@@ -102,6 +103,8 @@ class Replay:
         return self.n if self.mode == "w" else int(np.fromfile(self.root / "n.bin", np.int64)[0])
 
     def append(self, **step):
+        if "motor_trial" in self.m:
+            step.setdefault("motor_trial", 0)
         if "rgb_prior" in self.m:
             step.setdefault("rgb_prior", np.zeros(8, np.float32))
             step.setdefault("rgb_prior_active", 0)
@@ -330,7 +333,7 @@ LEDGER_KIND = "completion crossing root_event life_lost reset nocontrol_start no
 LEDGER_KIND = LEDGER_KIND.split() + ["life_lost_cleared"]
 REQUEST_KIND = ["LIVE", "VERIFY", "STRATEGY"]
 LIVE_REASON = "boot stuck timeout life_lost nocontrol psi_cross target_lost proposal precondition".split()
-VERIFY_REASON = ["necessary", "psi_cross", "sample", "achieved", "scene_change"]
+VERIFY_REASON = ["necessary", "psi_cross", "sample", "achieved", "scene_change", "goal_switch"]
 
 
 class Table:

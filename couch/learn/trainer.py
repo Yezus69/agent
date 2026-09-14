@@ -468,6 +468,8 @@ class Trainer:
             motor = d["motor_positive"][ar, keep].bool() & (inst[ar, keep] > 0) & d["local_valid"][ar, keep]
             rise |= motor
             rise &= ~d["motor_holdout"][ar, keep].bool()
+        student_motor = motor & (d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("none"))
+        override |= student_motor[..., None] & ~pm
         injected = d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("injected")
         m = valid & override.any(-1) & rise & ~injected
         wb = (bc["beta"] * adv / S).exp().clamp(max=bc["clip"])
@@ -745,7 +747,9 @@ class Trainer:
         logits = torch.stack([x for x, _ in prediction]).split(self.student.sizes, -1)
         action = torch.as_tensor(self.replay.m["a"][ticks]).long()
         pause = torch.as_tensor(self.replay.m["pause_mask"][ticks]).bool()
-        override = torch.as_tensor(self.replay.m["override_mask"][ticks]).bool() & ~pause
+        override = torch.as_tensor(self.replay.m["override_mask"][ticks]).bool()
+        student_motor = torch.as_tensor(self.replay.m["scripted_source"][ticks]) == SCRIPTED_SOURCE.index("none")
+        override = (override | student_motor[:, None]) & ~pause
         lp = self.student.logprob(logits, action, pause)
         correct = torch.stack([x.argmax(-1) == action[:, j] for j, x in enumerate(logits)], -1)
         active = override & (action != torch.as_tensor(self.student.neutral)[None])

@@ -1,7 +1,7 @@
 from collections import deque
 
 from couch.memory.replay import REQUEST_KIND, VERIFY_REASON
-from couch.teacher.guards import CAP_N, CAP_S
+from couch.teacher.guards import CAP_N, CAP_S, SOURCE
 from couch.verifier.root import Root
 from couch.verifier.typed import COUNTER, MENU, NODE, PLACE, STATE, TEACHER, Necessary, pre_region
 
@@ -63,6 +63,7 @@ class Verifier:
         self.done, self.psi_prev, self.psi_sent, self.last_sent, self.block = False, None, False, -(10**9), (-1, -1)
         self.pending = []
         self.target_seen, self.last_claim, self.review_after = False, -1, t
+        self.switch_sent = False
         self.need.start(None if inst is None else inst.success, t, cur, -1 if inst is None else inst.hops_at_start)
 
     def waiting(self, t):
@@ -73,6 +74,33 @@ class Verifier:
             self.pending = [j for j in self.pending if t - j["requested_t"] < self.review_wait]
             self.review_after = max(self.review_after, t + self.review_gap)
         return self.inst is not None and not self.done and bool(self.pending)
+
+    def before_switch(self, proposal, t, node_at):
+        if self.waiting(t):
+            return True
+        if (
+            not self.review_gap
+            or not self.teacher_on
+            or self.inst is None
+            or self.done
+            or self.switch_sent
+            or self.inst.kind == "recover"
+            or self.inst.success["type"] not in (PLACE, STATE, MENU, TEACHER)
+            or t < self.review_after
+            or t - self.last_sent < self.gap
+        ):
+            return False
+        after = int(proposal["sent_frame_t"])
+        if (
+            int(proposal["tag_instance"]) != self.iid
+            or int(proposal["source"]) != SOURCE.index("teacher")
+            or proposal["stale"]
+            or not self.t0 + self.min_gap <= after <= t
+        ):
+            return False
+        self.switch_sent = True
+        self.request("goal_switch", t, int(node_at(after)), after_t=after)
+        return True
 
     def claims(self, rows, t, node_at):
         if (
@@ -181,7 +209,8 @@ class Verifier:
                 (
                     j
                     for j in self.pending
-                    if j["after_t"] == after and j["reason"] in ("necessary", "achieved", "scene_change", "psi_cross")
+                    if j["after_t"] == after
+                    and j["reason"] in ("necessary", "achieved", "scene_change", "psi_cross", "goal_switch")
                 ),
                 None,
             )

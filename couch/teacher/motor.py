@@ -30,15 +30,26 @@ def episode(source, t, hz, reviewed_end):
     lo = max(0, t - 30 * hz, reviewed_end)
     if lo >= t:
         return None
-    macro = np.asarray(m["scripted_source"][lo : t + 1]) == SCRIPTED_SOURCE.index("macro")
-    ends = np.flatnonzero(macro[:-1] & ~macro[1:]) + lo + 1
+    source_kind = np.asarray(m["scripted_source"][lo : t + 1])
+    macro = source_kind == SCRIPTED_SOURCE.index("macro")
+    policy = np.zeros_like(macro)
+    if "motor_trial" in m:
+        policy = m["motor_trial"][lo : t + 1].astype(bool) & (source_kind == SCRIPTED_SOURCE.index("none"))
+        policy &= ~m["override_mask"][lo : t + 1].astype(bool).any(-1)
+    kind = macro.astype(np.uint8) + 2 * policy.astype(np.uint8)
+    ends = np.flatnonzero((kind[:-1] > 0) & (kind[:-1] != kind[1:])) + lo + 1
     if not len(ends):
         return None
     end = int(ends[-1])
     start = end - 1
-    while start > lo and macro[start - lo - 1]:
+    while start > lo and kind[start - lo - 1] == kind[end - lo - 1]:
         start -= 1
-    if end - start < 3 or end - start > 5 * hz or start == lo and lo > 0:
+    if end - start < 1 or end - start > 5 * hz or start == lo and lo > 0:
+        return None
+    if kind[end - lo - 1] == 2 and source_kind[end - lo] not in (
+        SCRIPTED_SOURCE.index("injected"),
+        SCRIPTED_SOURCE.index("macro"),
+    ):
         return None
     ids = np.asarray(m["goal_instance_id"][start : end + 1])
     if ids[0] <= 0 or not np.all(ids == ids[0]):

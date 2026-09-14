@@ -49,7 +49,10 @@ def publication():
 def test_install_approved_parameters_gates_and_override_ablation():
     a, (weights, sc) = actor(), publication()
     confirm, control = a.confirm, a.ctl.copy()
+    a.cfg["teacher"]["motor"] = dict(student_practice=True)
+    a.policy_trial_until = 20
     m4b.install(a, weights, sc)
+    assert not a.cfg["teacher"]["motor"]["student_practice"] and a.policy_trial_until == 0
     assert torch.equal(a.flat, weights[:3]) and torch.equal(a.aflat, weights[3:])
     assert a.sidecar == sc and a.f_star == 1 and a.armed and a.loc_on
     assert (a.manager.lambda_prior, a.manager.S_H, a.manager.validation["grounder_iou"]) == (0.5, 23, 0.45)
@@ -181,7 +184,10 @@ def test_evaluation_rejects_truncated_blob_before_creating_run(tmp_path):
     assert not run.exists()
 
 
-@pytest.mark.parametrize("change,matched", [(None, True), ("pca", False), ("duration", False), ("weights", False)])
+@pytest.mark.parametrize(
+    "change,matched",
+    [(None, True), ("pca", False), ("duration", False), ("weights", False), ("student_practice", False)],
+)
 def test_comparison_requires_frozen_weights_matching_conditions_and_complete_runs(tmp_path, change, matched):
     roots = [tmp_path / name for name in ("early", "late")]
     for i, root in enumerate(roots):
@@ -198,6 +204,7 @@ def test_comparison_requires_frozen_weights_matching_conditions_and_complete_run
             learner=False,
             teacher_guidance=True,
             teacher_macros=False,
+            student_practice=False,
             servo=False,
             confirm_reflex=True,
             recover=True,
@@ -215,6 +222,8 @@ def test_comparison_requires_frozen_weights_matching_conditions_and_complete_run
             painting=dict(wall_s=None),
             verified_nonplace_completions=1 + i,
         )
+        if i and change == "student_practice":
+            manifest["student_practice"] = True
         if i and change == "pca":
             manifest["pca"]["sha256"] = "other"
         if i and change == "duration":

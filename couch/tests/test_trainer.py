@@ -308,14 +308,23 @@ def test_trainer_bc_learns_only_stable_held_approaches(trainer, monkeypatch):
     d["tgt_mask"][..., 0] = True
     d["tfeats"][..., 0, :2] = 0.5
     goal = torch.randn(*shape, 945)
-    for case in ("approach", "zero_area", "changed_target", "motor_review"):
+    for case in (
+        "approach", "zero_area", "changed_target", "motor_review", "student_review", "student_unknown", "student_held"
+    ):
         st.zero_grad(set_to_none=True)
         d["gctx"] = st.goal(goal)
-        area = torch.linspace(0.04, 0.09, T + 1) if case not in ("zero_area", "motor_review") else torch.zeros(T + 1)
-        if case == "motor_review":
+        student_case = case.startswith("student_")
+        d["override_mask"].fill_(not student_case)
+        d["scripted_source"].fill_(0 if student_case else 2)
+        area = (
+            torch.linspace(0.04, 0.09, T + 1)
+            if case not in ("zero_area", "motor_review") and not student_case
+            else torch.zeros(T + 1)
+        )
+        if case == "motor_review" or student_case:
             monkeypatch.setitem(trainer.lc["bc"], "motor_feedback", True)
-            d["motor_positive"] = torch.ones(shape, dtype=torch.bool)
-            d["motor_holdout"] = torch.zeros(shape, dtype=torch.bool)
+            d["motor_positive"] = torch.full(shape, case != "student_unknown", dtype=torch.bool)
+            d["motor_holdout"] = torch.full(shape, case == "student_held", dtype=torch.bool)
         d["tfeats"][..., 0, 2] = area
         d["phi"] = phi_target(True, 0.5, 0.5, area, True)[None]
         d["tgt_feat"].fill_(1)
@@ -323,7 +332,7 @@ def test_trainer_bc_learns_only_stable_held_approaches(trainer, monkeypatch):
             d["tgt_feat"][..., 0, 0] = torch.arange(T + 1)
         loss = trainer.ac(d)["bc"]
         loss.backward()
-        if case in ("approach", "motor_review"):
+        if case in ("approach", "motor_review", "student_review"):
             assert loss.item() > 0 and gsum(trainer.groups["ACTOR"]) > 0
             assert gsum(st.goal.parameters()) > 0
         else:

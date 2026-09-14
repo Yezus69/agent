@@ -27,6 +27,8 @@ def install(actor, weights, sidecar):
     actor.armed = actor.f_star >= 0 and bool(sidecar.get("idm_armed", False))
     actor.loc_on = sidecar.get("loc_cos") is not None and sidecar["loc_cos"] > actor.lochead_cos
     actor.cfg["teacher"]["eps_macro"].update(start=0.0, end=0.0)
+    actor.cfg["teacher"].setdefault("motor", {})["student_practice"] = False
+    actor.policy_trial_start, actor.policy_trial_until, actor.policy_trial_instance = 0, 0, 0
     actor.cfg["perception"]["servo"]["goal_types"] = []
 
 
@@ -73,6 +75,7 @@ def start(
         learner=False,
         teacher_guidance=True,
         teacher_macros=False,
+        student_practice=False,
         servo=False,
         confirm_reflex=True,
         recover=True,
@@ -140,7 +143,8 @@ def compare(baseline, trained, output):
     results = [json.loads((run / "m4b.json").read_text()) for run in (baseline, trained)]
     conditions = (
         "files native_manifest dxgi_adapter seed minutes teacher_url effective_config_sha256 tracker_matching "
-        "learner teacher_guidance teacher_macros servo confirm_reflex recover fresh_working_memory standard_probe clock"
+        "learner teacher_guidance teacher_macros student_practice servo confirm_reflex recover "
+        "fresh_working_memory standard_probe clock"
     ).split()
     mismatches = [
         key for key in conditions if any(key not in m for m in manifests) or manifests[0][key] != manifests[1][key]

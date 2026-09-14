@@ -103,6 +103,7 @@ class Actor:
         self.rng = np.random.default_rng(0)
         self.applies, self.actions, self.prev_ns, self.prev_id = [], {}, None, -1
         self.a, self.ms, self.t, self.n_lag, self.swaps, self.sidecars = self.neutral, 0.0, 0, 0, [], []
+        self.n_wall_late = 0
         self.lag_prev, self.error, self.pending, self.running = 0, None, False, publish_dir is not None
         self.pca, self.calib, self.map = None, calib.Calibration(cfg["perception"], hz), TopoMap(cfg["map"], hz)
         self.fit_t = cfg["perception"]["pca"]["fit_at_s"] * hz
@@ -159,6 +160,7 @@ class Actor:
         self.macro, self.macro_i = np.zeros((0, len(self.neutral)), np.int16), 0
         self.motor = cfg["teacher"].get("motor", {}).get("enabled", False)
         self.motor_wait_until = 0
+        self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = 0, 0, 0
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
         self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
@@ -239,6 +241,7 @@ class Actor:
             self.rgb_pending = None
         self.macro, self.prev_ns, self.prev_id, self.a, self.lag_prev = self.macro[:0], None, -1, self.neutral, 0
         self.motor_wait_until = 0
+        self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = 0, 0, 0
         self.restart_t, self.long_t, self.restart_pending = self.t, self.t, False
         self.bootstrap_until = self.t + self.hz * self.cfg["runtime"].get("bootstrap_wait_s", 0)
 
@@ -331,11 +334,10 @@ class Actor:
                             targets[j] = target
                         else:
                             targets.append(target)
-            if not g.stale and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
+            if not g.stale and self.macro_i >= len(self.macro) and t >= self.policy_trial_until:
                 tracked = self.tracked_box() is not None
                 macro = guarded_macro(json.loads(r["macro"].decode(errors="replace") or "[]"), tracked, self.motor)
-                self.macro, self.macro_mask = decode_macro(macro or [], self.adapter.action_spec, self.hz, self.motor)
-                self.macro_i = 0
+                self.control_trial(macro, t, g.instance_id)
         rows = self.rd["hud_labels"].new()
         if len(rows):
             self.raw_hud.labels(rows)
@@ -366,11 +368,10 @@ class Actor:
                         self.queue_rgb(target.get("box"), sent)
             if kept.targets:
                 g.targets = kept.targets
-            if kept.macro and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
+            if kept.macro and self.macro_i >= len(self.macro) and t >= self.policy_trial_until:
                 tracked = self.tracked_box() is not None
                 macro = guarded_macro(kept.macro, tracked, self.motor) or []
-                self.macro, self.macro_mask = decode_macro(macro, self.adapter.action_spec, self.hz, self.motor)
-                self.macro_i = 0
+                self.control_trial(macro, t, g.instance_id)
 
     def rebox(self, boxes, templates, valid, sent, t):
         if valid[0]:
@@ -601,6 +602,37 @@ class Actor:
         e = self.cfg["teacher"]["eps_macro"]
         return e["start"] + (e["end"] - e["start"]) * min(1.0, t / self.hz / 60 / e["anneal_min"])
 
+    def control_trial(self, macro, t, instance, teacher_macro=None):
+        actions, mask = decode_macro(macro or [], self.adapter.action_spec, self.hz, self.motor)
+        teacher_macro = self.rng.random() < self.eps_macro(t) if teacher_macro is None else teacher_macro
+        self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = 0, 0, 0
+        self.macro, self.macro_mask, self.macro_i = (actions, mask, 0) if teacher_macro else (actions[:0], mask[:0], 0)
+        if not teacher_macro and (
+            self.motor
+            and self.cfg["teacher"].get("motor", {}).get("student_practice", False)
+            and self.eps_macro(t) > 0
+            and self.policy == "student"
+            and instance > 0
+            and 0 < len(actions) <= 5 * self.hz
+        ):
+            self.macro, self.macro_mask, self.macro_i = actions[:0], mask[:0], 0
+            self.policy_trial_start, self.policy_trial_until, self.policy_trial_instance = t, t + len(actions), instance
+            self.motor_wait_until = 0
+
+    def policy_trial(self, t, goal):
+        if self.policy_trial_until <= 0 or t < self.policy_trial_start:
+            return False
+        if (
+            t < self.policy_trial_until
+            and goal is not None
+            and not getattr(goal, "stale", False)
+            and goal.instance_id == self.policy_trial_instance
+        ):
+            return True
+        self.policy_trial_until = 0
+        self.motor_wait_until = t + round(self.cfg["teacher"]["motor"].get("settle_wait_s", 20) * self.hz)
+        return False
+
     def macro_active(self):
         if (
             not getattr(self, "motor", False)
@@ -647,6 +679,15 @@ class Actor:
             return
         if pick in cands and "p" in qp:
             self.p_succ = float(qp["p"][cands.index(pick)])
+        if (
+            pick.kind == "teacher"
+            and pick.proposal_id >= 0
+            and self.verifier.before_switch(
+                self.rd["contracts"].rows[pick.proposal_id], t, lambda after: self.replay.m["node_id"][after]
+            )
+        ):
+            self.forced = True
+            return
         pick = self.manager.preconditions(pick, node, hud_vals, hud_mask, self.map.hops)
         if pick is None:
             return
@@ -674,8 +715,9 @@ class Actor:
             if inst.kind == "recover"
             else []
         )
-        self.macro, self.macro_mask = decode_macro(
-            macro or (inst.macro if inst.macro_run else []), self.adapter.action_spec, self.hz, self.motor
+        proposal = [] if getattr(inst, "stale", False) else inst.macro
+        self.control_trial(
+            macro or proposal, t + 1, getattr(inst, "instance_id", 0), bool(macro) or bool(inst.macro_run)
         )
         self.servo.reset(t)
         self.verifier.start(inst, t, node, self.f_window())
@@ -802,6 +844,8 @@ class Actor:
                 confidence = float(self.result["cos"][node, view])
         d = dict(
             t=t,
+            lag=self.n_lag,
+            wall_late=self.n_wall_late,
             hud_raw_crops=self.raw_hud.stats(),
             rollback=self.rate_stats,
             rates_window_s=window_s,
@@ -862,7 +906,8 @@ class Actor:
             self.actions.pop(cid, None)
         self.applies = self.applies[keep:]
         stale, prev_node = frame.frame_id == self.prev_id, self.map.cur
-        repeat = int(stale or self.lag_prev)
+        realtime = getattr(self.adapter, "realtime", True)
+        repeat = int(stale or (realtime and self.lag_prev))
         self.calibrate(t)
         self.verifier.t, self.verifier.teacher_on = t, self.teacher
         rgb_prior, rgb_prior_active = np.zeros(8, np.float32), 0
@@ -974,25 +1019,30 @@ class Actor:
         g, nc = self.manager.active, self.nocontrol
         scripted = self.script is not None and t < len(self.script)
         macro_on = self.macro_active()
-        if macro_on or (g is not None and tmask[0] and not tfeats[0, 3] and tfeats[0, 2] > 0):
+        policy_on = self.policy_trial(t, g)
+        if macro_on or policy_on or (g is not None and tmask[0] and not tfeats[0, 3] and tfeats[0, 2] > 0):
             self.bootstrap_until = 0
         a, mu, override, sources = o["a"][0].astype(np.int16), o["mu"][0].copy(), np.zeros(len(self.sizes), bool), set()
         if self.policy == "uniform":
             a, mu = (self.rng.random(len(self.sizes)) * self.sizes).astype(np.int16), self.uniform_lp.copy()
             a[pause], mu[pause] = 0, 0
-        if scripted or repeat:
-            a = self.script[t].copy() if scripted else self.a.copy()
-            override[:] = True
-            sources.add("probe" if scripted else "injected")
+        if scripted:
+            a, override[:] = self.script[t].copy(), True
+            sources.add("probe")
         elif self.verifier.waiting(t):
             a, override[:] = self.neutral.copy(), True
+            sources.add("injected")
+        elif repeat:
+            a, override[:] = self.a.copy(), True
             sources.add("injected")
         elif t < self.bootstrap_until:
             a, override[:] = self.neutral.copy(), True
             sources.add("injected")
-        elif self.motor and not macro_on and t < self.motor_wait_until:
+        elif self.motor and not macro_on and not policy_on and t < self.motor_wait_until:
             a, override[:] = self.neutral.copy(), True
             sources.add("injected")
+        elif policy_on:
+            pass
         else:
             cameras = np.array([self.control_class(a)[2] for a in self.servo.actions])
             steer = (
@@ -1034,9 +1084,17 @@ class Actor:
             ):
                 a, override[:], self.last_inject = self.neutral.copy(), True, t
                 sources.add("injected")
-        if nc and self.confirm is not None and t - self.tap_t >= self.ctl["confirm_tap_period_s"] * self.hz:
+        if (
+            not self.verifier.waiting(t)
+            and nc
+            and self.confirm is not None
+            and t - self.tap_t >= self.ctl["confirm_tap_period_s"] * self.hz
+        ):
             a[self.confirm], override[self.confirm], self.tap_t = 1, True, t
             sources.add("injected")
+        if policy_on and override.any():
+            self.policy_trial_until = 0
+            self.motor_wait_until = t + round(self.cfg["teacher"]["motor"].get("settle_wait_s", 20) * self.hz)
         mu[override] = 0
         if (a[pause] != 0).any():
             self.last_pause_t = t
@@ -1075,7 +1133,8 @@ class Actor:
         self.triggers(t, node, new, nc, tfeats, tmask)
         if not scripted:
             self.decide(t, node, hud_vals, hud_mask, at_boundary)
-        lag, i = int(stale or (time.perf_counter() - t0) * 1e3 > self.lag_budget), len(self.replay)
+        self.ms = (time.perf_counter() - t0) * 1e3
+        lag, i = int(stale or (realtime and self.ms > self.lag_budget)), len(self.replay)
         if i % 16 == 0:
             self.replay.append_hz(i, o["h"][0], o["z"][0])
         jpg = cv2.imencode(".jpg", frame.rgb[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 80])[1]
@@ -1106,6 +1165,7 @@ class Actor:
             lag=lag,
             scripted=int(override.any()),
             scripted_source=SCRIPTED_SOURCE.index(source),
+            motor_trial=int(policy_on and not override.any() and source == "none"),
             override_mask=override,
             pause_mask=pause,
             nocontrol=nc,
@@ -1133,8 +1193,10 @@ class Actor:
         if t % self.hz == 0:
             self.write_stats(t)
         self.ms = (time.perf_counter() - t0) * 1e3
-        if not lag and self.ms > self.lag_budget:
-            lag = self.replay.m["lag"][i] = 1
+        wall_late = int(self.ms > self.lag_budget)
+        lag = self.replay.m["lag"][i] = int(stale or (realtime and wall_late))
+        self.replay.m["ms"][i] = self.ms
+        self.n_wall_late += wall_late
         self.a, self.prev_ns, self.prev_id, self.lag_prev = a, frame.capture_ns, frame.frame_id, lag
         self.t, self.n_lag, self.n_nocontrol = t + 1, self.n_lag + lag, self.n_nocontrol + nc
         return dict(ms=self.ms, lag=lag)
@@ -1160,6 +1222,7 @@ class Actor:
             nodes=self.map.n_alive,
             nocontrol=self.n_nocontrol,
             lag=self.n_lag,
+            wall_late=self.n_wall_late,
             ctrl=self.ctrl,
             tau_loc=self.map.tau_loc,
             minutes=list(self.minutes),
@@ -1186,5 +1249,6 @@ class Actor:
             mean=float(ms.mean()),
             max=float(ms.max()),
             lag=self.n_lag,
+            wall_late=self.n_wall_late,
             swaps=list(self.swaps),
         )

@@ -101,7 +101,7 @@ def test_motor_prompt_removes_contradictory_steering_ban(monkeypatch):
     monkeypatch.setitem(prompts.BUILD, "LIVE", lambda ctx: [])
     messages = prompts.messages("LIVE", dict(current_only=True, motor=True))
     assert "Do not give steering advice" not in messages[0]["content"]
-    assert "Macros are full actions" in messages[0]["content"]
+    assert "one short control experiment" in messages[0]["content"]
 
 
 @pytest.mark.parametrize(
@@ -160,3 +160,32 @@ def test_review_rejects_failed_reverse_request(monkeypatch):
         client, SimpleNamespace(jpeg=lambda t: bytes([t])), dict(start=5, end=15, instance=1, goal="reach opening")
     )
     assert result["within"] == -2 and result["damage"] == -1
+
+
+@pytest.mark.parametrize("length", [1, 2])
+def test_short_controller_episode_retains_exposure_and_boundary_guards(length):
+    src = source()
+    m = src.replay.m
+    m['scripted_source'][:] = 0
+    m['scripted_source'][5:5+length] = SCRIPTED_SOURCE.index('macro')
+    m['a'][:] = neutral(SPEC)
+    kinds = [kind for _,kind,size in SPEC.factors for _ in range(1 if kind=='grid' else size)]
+    control = next(i for i,kind in enumerate(kinds) if kind != 'grid')
+    m['a'][5,control] = 1
+    m['a_exposure'][:] = np.concatenate([m['a'][:1],m['a'][:-1]])
+    assert motor.episode(src,20,10,-1)['end'] == 5+length
+    m['a_exposure'][6,control] = 0
+    assert motor.episode(src,20,10,-1) is None
+    m['a_exposure'][6,control] = 1
+    m['lag'][5] = 1
+    assert motor.episode(src,20,10,-1) is None
+    m['lag'][5] = 0
+    m['goal_instance_id'][5+length] = 2
+    assert motor.episode(src,20,10,-1) is None
+    m['goal_instance_id'][5+length] = 1
+    rows = src.rows
+    ledger = np.zeros(1,np.dtype(TABLES['ledger']))
+    from couch.memory.replay import LEDGER_KIND
+    ledger['kind'],ledger['t'] = LEDGER_KIND.index('reset'),5+length
+    src.rows = lambda name: ledger if name=='ledger' else rows(name)
+    assert motor.episode(src,20,10,-1) is None

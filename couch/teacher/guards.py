@@ -13,7 +13,11 @@ TYPE = ["navigate", "interact", "collect", "avoid", "survive", "menu", "explore"
 SUCCESS = ["counter", "node_reached", "place_transition", "state_change", "menu_cleared", "teacher_verify"]
 SOURCE = ["teacher", "self", "frontier", "return", "recover"]
 OUTCOME = ["success", "timeout", "death", "superseded", "reset", "unconfirmed"]
-CONSISTENT = {"collect": ("counter",), "navigate": ("node_reached", "place_transition"), "menu": ("menu_cleared",)}
+CONSISTENT = {
+    "collect": ("counter",),
+    "navigate": ("node_reached", "place_transition", "teacher_verify"),
+    "menu": ("menu_cleared",),
+}
 GUARDS = load("sm64")["teacher"]["guards"]
 TRACKER = load("sm64")["perception"]["tracker"]
 CAP_N, CAP_S = 3, 3600
@@ -61,12 +65,21 @@ def active_success(active):
     return s["type"] if isinstance(s, dict) else s
 
 
-def same_goal(success, target_node, elem, k, boxes, active, tracked=None):
+def same_criterion(evidence, active):
+    if active is None or not evidence:
+        return False
+    s = active.success
+    return evidence == (s.get("evidence") if isinstance(s, dict) else getattr(active, "evidence", None))
+
+
+def same_goal(success, target_node, elem, k, boxes, active, tracked=None, evidence=None):
     if active is None or active.source != SOURCE.index("teacher"):
         return False
     s = active.success
     st = active_success(active)
     if success != st:
+        return False
+    if success == SUCCESS.index("teacher_verify") and not same_criterion(evidence, active):
         return False
     ae, ak = (
         (s.get("elem_name") or s.get("elem"), s.get("k"))
@@ -90,12 +103,18 @@ def same_goal(success, target_node, elem, k, boxes, active, tracked=None):
     return False
 
 
-def repeat_goal(text, type_, success, args, active):
+def repeat_goal(text, type_, success, args, active, evidence=None):
     return (
-        active is not None and active.source == SOURCE.index("teacher")
-        and type_ == TYPE.index("navigate") and success == SUCCESS.index("place_transition")
-        and active.text == text and active.type == type_
-        and active_success(active) == success and active.args == args
+        active is not None
+        and active.source == SOURCE.index("teacher")
+        and (
+            (type_ == TYPE.index("navigate") and success == SUCCESS.index("place_transition"))
+            or (success == SUCCESS.index("teacher_verify") and same_criterion(evidence, active))
+        )
+        and active.text == text
+        and active.type == type_
+        and active_success(active) == success
+        and active.args == args
     )
 
 
@@ -112,8 +131,10 @@ def menu_rejected(type_, armed, nocontrol, ctrl, pause_recent):
 def guarded_macro(macro, tracked, motor=False):
     if not macro or sum(m["ms"] for m in macro) > (2000 if motor else GUARDS["macro_total_ms"]):
         return None
-    if not motor and tracked and all(
-        m["control"].lower() in STICK or m["control"].lower().startswith("stick_") for m in macro
+    if (
+        not motor
+        and tracked
+        and all(m["control"].lower() in STICK or m["control"].lower().startswith("stick_") for m in macro)
     ):
         return None
     return macro
@@ -229,7 +250,9 @@ def apply(js, ctx):
     near = table.nearest(e_g, 1)
     schema_id = near[0][0] if near and near[0][1] > table.merge_cos else table.next_id
     active = ctx.get("active")
-    if ctx.get("full_contract") and repeat_goal(text, TYPE.index(type_), SUCCESS.index(st), args, active):
+    if ctx.get("full_contract") and repeat_goal(
+        text, TYPE.index(type_), SUCCESS.index(st), args, active, s.get("completion_evidence")
+    ):
         return None, "keep"
     if same_goal(
         SUCCESS.index(st),
@@ -239,6 +262,7 @@ def apply(js, ctx):
         [o["box_2d"] for o in js.get("targets") or [] if "box_2d" in o],
         active,
         ctx.get("tracked_box"),
+        s.get("completion_evidence"),
     ):
         return None, "keep"
     if (
@@ -246,6 +270,7 @@ def apply(js, ctx):
         and active is not None
         and active.source == SOURCE.index("teacher")
         and active_success(active) == SUCCESS.index(st)
+        and (st != "teacher_verify" or same_criterion(s.get("completion_evidence"), active))
         and float(e_g @ active.e_g) > table.merge_cos
     ):
         return None, "keep"

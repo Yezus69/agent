@@ -48,9 +48,10 @@ teacher:
   live_current_image_tokens: 560
   motor:
     enabled: true
+    student_practice: true
   eps_macro:
-    start: 1.0
-    end: 1.0
+    start: 0.5
+    end: 0.5
   grounding:
     enabled: true
     menu_check: true

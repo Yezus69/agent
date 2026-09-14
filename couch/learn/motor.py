@@ -39,9 +39,11 @@ def episodes(replay, clips, ledger, cfg, holdout=False):
         if not np.array_equal(m["a"][lo:hi], m["a_exposure"][lo + 1 : hi + 1]):
             continue
         source = m["scripted_source"][lo:hi]
-        if not np.isin(source, [SCRIPTED_SOURCE.index("macro"), SCRIPTED_SOURCE.index("mixed")]).all():
-            continue
-        if not m["override_mask"][lo:hi].astype(bool).any(-1).all():
+        authority = m["override_mask"][lo:hi].astype(bool)
+        scripted = np.isin(source, [SCRIPTED_SOURCE.index("macro"), SCRIPTED_SOURCE.index("mixed")]).all()
+        student = (source == SCRIPTED_SOURCE.index("none")).all() and not authority.any()
+        student = student and "motor_trial" in m and m["motor_trial"][lo:hi].astype(bool).all()
+        if not ((scripted and authority.any(-1).all()) or student):
             continue
         result.append(identity)
     return result

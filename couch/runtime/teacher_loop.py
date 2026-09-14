@@ -309,7 +309,10 @@ class TeacherLoop:
         elif kind == "VERIFY":
             ev = r["evidence"].decode(errors="replace") or text
             pl = dict(instance=int(r["instance"]), before_t=int(r["before_t"]), after_t=int(r["after_t"]))
-            urgent = VERIFY_REASON[r["reason"]] in ("achieved", "scene_change")
+            reason = VERIFY_REASON[r["reason"]]
+            if reason == "goal_switch":
+                pl["transition"] = True
+            urgent = reason in ("achieved", "scene_change", "goal_switch")
             self.push(dict(kind="VERIFY", forced=urgent, payload=dict(pl, goal=text, evidence=ev)))
         else:
             self.push(dict(kind="STRATEGY", forced=True, payload=dict(stuck=True)))
@@ -441,6 +444,7 @@ class TeacherLoop:
             parts += [f"node={a['node']}"] if a["node"] >= 0 else []
             s = f"goal #{a['instance']}: '{a['text'].decode(errors='replace')}' ({TYPE[a['type']]}; "
             s += f"success {' '.join(parts)}; source {SOURCE[a['source']]}); "
+            s += f"completion evidence: {a['evidence'].decode(errors='replace')}; "
             s += f"age {(t - a['t_start']) / self.hz:.0f} s of {a['ttl_s']:.0f} s; attempts {a['n_attempts']}"
         return s + (f"\n{p['reason']}" if p.get("reason") else "")
 
@@ -552,7 +556,15 @@ class TeacherLoop:
                 and source[-1]["success"]
                 in [SUCCESS.index(kind) for kind in ("place_transition", "state_change", "menu_cleared")]
             )
-            return dict(goal=p["goal"], evidence=p["evidence"], before=before, after=after, transition=transition)
+            criterion_change = bool(p.get("transition") or (len(source) and source[-1]["success"] == VERIFY_IDX))
+            return dict(
+                goal=p["goal"],
+                evidence=p["evidence"],
+                before=before,
+                after=after,
+                transition=transition,
+                criterion_change=criterion_change,
+            )
         if k == "STRATEGY":
             ids = self.source.landmarks(self.cfg["map"]["landmarks"]["strategy"], self.named())
             rows = self.source.rows("attempts")
@@ -636,7 +648,14 @@ class TeacherLoop:
         else:
             names = []
         schema = (
-            enum_schema(qk, names, ctx.get("role_names"), job.get("som", False), ctx["full_contract"])
+            enum_schema(
+                qk,
+                names,
+                ctx.get("role_names"),
+                job.get("som", False),
+                ctx["full_contract"],
+                [] if ctx["current_only"] else [node for node, _ in ctx.get("thumbs", [])],
+            )
             if names or (qk == "LIVE" and ctx["full_contract"])
             else None
         )
