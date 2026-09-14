@@ -182,6 +182,35 @@ def check_replay(replay, n, fit=20):
 
 
 @cuda
+def test_rgb_geometry_is_canonical_in_graph_flags_assessor_and_replay(tmp_path, enc, cfg):
+    torch.cuda.set_device(enc.device)
+    cfg["perception"]["tracker"]["rgb"] = dict(enabled=True)
+    adapter = FakeAdapter(np.random.default_rng(11))
+    adapter.frames[:] = adapter.frames[0]
+    replay = Replay(tmp_path / "replay", P, 15, 67, 64)
+    actor = Actor(cfg, adapter, enc, build(0, enc.device), replay, enc.device, tmp_path)
+    try:
+        actor.queue_rgb([200, 200, 400, 400], 0)
+        actor.run(3, pace=False)
+        prior = actor.rgb_tracker.tf.copy()
+        assert actor.rgb_tracker.active and not prior[3]
+        actor.queue_rgb([400, 500, 800, 900], 1)
+        actor.run(1, pace=False)
+        expected = actor.kernel.h["rgb_state"][:8]
+        torch.testing.assert_close(actor.x["tfeats"][0, 0].cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(actor.x["flags"][0, 8:16].cpu().float(), expected, rtol=0.01, atol=0.001)
+        np.testing.assert_array_equal(actor.result["tracker"][0, :8], expected)
+        np.testing.assert_array_equal(actor.result["f"][320:328], expected)
+        np.testing.assert_array_equal(replay.m["tfeats"][3, 0], expected)
+        np.testing.assert_allclose(replay.m["rgb_prior"][3], prior, atol=1e-4)
+        assert replay.m["rgb_prior_active"][3] == replay.m["tgt_mask"][3, 0] == 1
+        assert not np.allclose(replay.m["rgb_prior"][3, :3], replay.m["tfeats"][3, 0, :3])
+        assert actor.tracker.counts[0] == 4 and actor.kernel.syncs == 4
+    finally:
+        actor.close()
+
+
+@cuda
 def test_actor_latency_budget(tmp_path, enc, cfg):
     torch.cuda.set_device(enc.device)
     rng = np.random.default_rng(0)

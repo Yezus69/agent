@@ -10,6 +10,32 @@ SERVICE = dict(
 )
 
 
+def test_bootstrap_interleave_keeps_live_cadence_and_urgent_priority():
+    cfg = load("sm64")["teacher"]
+    cfg["admission"]["interleave_bootstrap"] = True
+    clock = [100.0]
+    adm = Admission(cfg, lambda: clock[0])
+    adm.root_done = True
+    adm.push(dict(kind="CONTROLS", forced=True))
+    adm.push(dict(kind="LIVE"))
+    adm.push(dict(kind="HUD_FOLLOWUP"))
+    assert adm.pop()["kind"] == "HUD_FOLLOWUP"
+    assert adm.pop()["kind"] == "LIVE"
+    adm.push(dict(kind="LIVE"))
+    assert adm.pop()["kind"] == "CONTROLS"
+    assert adm.pop() is None
+    clock[0] += adm.delta_live
+    assert adm.pop()["kind"] == "LIVE"
+
+
+def test_default_bootstrap_priority_is_unchanged():
+    adm = Admission(CFG, lambda: 100.0)
+    adm.root_done = True
+    adm.push(dict(kind="CONTROLS", forced=True))
+    adm.push(dict(kind="LIVE"))
+    assert adm.pop()["kind"] == "CONTROLS"
+
+
 def job(kind, t, **kw):
     return dict(kind=kind, t=t, **kw)
 

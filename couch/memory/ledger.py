@@ -50,6 +50,7 @@ class Ledger:
     def __init__(self, table, hz, desc=None):
         self.table, self.hz, self.desc = table, hz, desc or (lambda i: None)
         self.rows, self.cleared, self.n, self._ev = [], set(), 0, None
+        self.names, self.hazards = {}, set()
 
     def sync(self):
         rows = self.table.rows
@@ -61,6 +62,10 @@ class Ledger:
         self.rows.append(r)
         if r["kind"] == KIND["life_lost_cleared"]:
             self.cleared.add(r["t"])
+        elif r["kind"] == KIND["place_name"]:
+            self.names[r["node"]] = r["text"]
+        elif r["kind"] == KIND["hazard_tag"]:
+            self.hazards.add((r["node"], r["text"]))
         self._ev = None
         return r
 
@@ -134,6 +139,29 @@ class Ledger:
 
     def place_name(self, t, node, text):
         return self._append("place_name", t=t, node=node, text=text)
+
+    def narrative(self, t, narrative, topomap):
+        for key in ("places", "hazards"):
+            for fact in narrative.get(key) or []:
+                node = fact.get("node")
+                node = -1 if node is None else int(node)
+                if node >= topomap.next_id or node < -1:
+                    continue
+                if key == "places":
+                    name = fact.get("name")
+                    if node < 0 or not name:
+                        continue
+                    if self.names.get(node) != name:
+                        self.place_name(t, node, name)
+                    topomap.names[node] = name
+                else:
+                    text = fact.get("text")
+                    if not text:
+                        continue
+                    if (node, text) not in self.hazards:
+                        self.hazard_tag(t, node, text)
+                    if node >= 0:
+                        topomap.flags[node] |= 4
 
     def events(self, kind=None, t_from=None, t_to=None):
         k = None if kind is None else KIND[kind]

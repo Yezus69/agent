@@ -29,7 +29,9 @@ def install(actor, weights, sidecar):
     actor.cfg["perception"]["servo"]["goal_types"] = []
 
 
-def start(run, blob, sidecar, pca, seed=1, minutes=15, url="http://127.0.0.1:8090", unwhiten_tracker=False):
+def start(
+    run, blob, sidecar, pca, seed=1, minutes=15, url="http://127.0.0.1:8090", unwhiten_tracker=False, config=None
+):
     run, blob, sidecar, pca = map(Path, (run, blob, sidecar, pca))
     if run.exists() and any(run.iterdir()):
         raise FileExistsError(f"Run directory is not empty: {run}")
@@ -42,6 +44,8 @@ def start(run, blob, sidecar, pca, seed=1, minutes=15, url="http://127.0.0.1:809
         raise ValueError("Approved publication byte length does not match its sidecar.")
     weights, basis = torch.from_numpy(raw).view(torch.bfloat16), PCA.load(pca, "cpu")
     run.mkdir(parents=True, exist_ok=True)
+    if config is not None:
+        (run / "config.yaml").write_bytes(Path(config).read_bytes())
     (run / "pca.pt").write_bytes(pca.read_bytes())
     files = sorted(p for p in (REPO / "couch").rglob("*") if p.suffix in (".py", ".cu", ".yaml", ".txt"))
     files += [REPO / name for name in ("scripts/m4b.py", "scripts/m5.py", "docs/COUCH_agent_architecture.md")]
@@ -53,6 +57,7 @@ def start(run, blob, sidecar, pca, seed=1, minutes=15, url="http://127.0.0.1:809
         seed=seed,
         minutes=minutes,
         teacher_url=url,
+        config=None if config is None else str(Path(config).resolve()),
         weights=dict(
             path=str(blob.resolve()),
             sidecar=str(sidecar.resolve()),
@@ -135,4 +140,5 @@ if __name__ == "__main__":
     parser.add_argument("--minutes", type=int, default=15)
     parser.add_argument("--url", default="http://127.0.0.1:8090")
     parser.add_argument("--unwhiten-tracker", action="store_true")
+    parser.add_argument("--config", type=Path)
     print(json.dumps(start(**vars(parser.parse_args())), indent=2))

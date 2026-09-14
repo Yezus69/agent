@@ -36,6 +36,8 @@ def fields(P, S, L):
         "tgt_feat": ("f2", (6, 128)),
         "tgt_mask": ("u1", (6,)),
         "tfeats": ("f4", (6, 8)),
+        "rgb_prior": ("f4", (8,)),
+        "rgb_prior_active": ("u1", ()),
         "a": ("i2", (S,)),
         "a_exposure": ("i2", (S,)),
         "ambiguous": ("u1", ()),
@@ -82,7 +84,10 @@ class Replay:
         mm = "w+" if mode == "w" else "r"
         self.m = {}
         for k, (d, s) in fields(P, S, L).items():
-            self.m[k] = np.memmap(self.root / f"{k}.bin", d, mm, shape=(capacity, *s))
+            path = self.root / f"{k}.bin"
+            if mode != "w" and k in ("rgb_prior", "rgb_prior_active") and not path.exists():
+                continue
+            self.m[k] = np.memmap(path, d, mm, shape=(capacity, *s))
         self.hz = np.memmap(self.root / "hz.bin", "f2", mm, shape=(capacity // 16, 5120))
         self.hz_valid = np.memmap(self.root / "hz_valid.bin", "u1", mm, shape=(capacity // 16,))
         self.offsets = np.memmap(self.root / "offsets.bin", "i8", mm, shape=(capacity + 1,))
@@ -97,6 +102,9 @@ class Replay:
         return self.n if self.mode == "w" else int(np.fromfile(self.root / "n.bin", np.int64)[0])
 
     def append(self, **step):
+        if "rgb_prior" in self.m:
+            step.setdefault("rgb_prior", np.zeros(8, np.float32))
+            step.setdefault("rgb_prior_active", 0)
         assert step.keys() == self.m.keys(), set(self.m) ^ set(step)
         i = self.n
         assert i < self.capacity
@@ -257,6 +265,19 @@ TABLES = {
         ("successor", "i4"),
         ("macro_ms", "i4"),
         ("macro_run", "u1"),
+    ],
+    "ground_labels": [
+        ("query_id", "i8"),
+        ("sent_frame_t", "i8"),
+        ("issued_t", "i8"),
+        ("source_instance", "i4"),
+        ("type", "i2"),
+        ("visible", "u1"),
+        ("e_g", "f4", (256,)),
+        ("box", "i2", (4,)),
+        ("source_sha256", "S64"),
+        ("target_text", "S512"),
+        ("goal_text", "S480"),
     ],
     "ledger": [
         ("t", "i8"),

@@ -29,6 +29,30 @@ def masked_mean(x, valid):
     return (x * valid).sum() / valid.sum().clamp(min=1)
 
 
+def held_gain(d, horizon, gain, area_ratio):
+    phi, inst, a = d["phi"], d["goal_instance_id"], d["a"]
+    tf, tpl = d["tfeats"][:, :, 0], d["tgt_feat"][:, :, 0]
+    tracked = d["tgt_mask"][:, :, 0].bool() & (tf[:, :, 3] == 0) & (tf[:, :, 2] > 0)
+    valid = tracked & d["local_valid"].bool() & ~d["ambiguous"].bool()
+    valid &= (d["flags"][:, :, 25:27] == 0).all(-1)
+    valid &= inst > 0
+    n = phi.shape[1] - horizon
+    out = torch.zeros_like(valid)
+    if n <= 0:
+        return out
+    good = (phi[:, horizon:] - phi[:, :n] > gain)
+    good &= tf[:, horizon:, 2] >= area_ratio * tf[:, :n, 2]
+    for k in range(horizon + 1):
+        good &= valid[:, k : k + n] & (inst[:, k : k + n] == inst[:, :n])
+        good &= (tpl[:, k : k + n] == tpl[:, :n]).all(-1)
+        if k < horizon:
+            good &= (a[:, k : k + n] == a[:, :n]).all(-1)
+            good &= d["override_mask"][:, k : k + n].bool().any(-1)
+    for k in range(horizon):
+        out[:, k : k + n] |= good
+    return out
+
+
 def plan_loss(next_logits, dijkstra_next, dist_symlog, dijkstra_dist, valid):
     ce = F_.cross_entropy(next_logits.float(), dijkstra_next.clamp(min=0), reduction="none")
     return masked_mean(ce + (dist_symlog.float() - symlog(dijkstra_dist.float())) ** 2, valid)

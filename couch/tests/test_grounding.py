@@ -68,6 +68,29 @@ def test_grounding_source_and_propagation_deadline_are_exact(scene):
     assert out["ground_valid"][0, 15] and not out["ground_valid"][0, 16:].any()
 
 
+def test_rgb_grounding_uses_source_boxes_without_dino_propagation(scene, monkeypatch):
+    from couch.learn import grounding
+
+    win, rows, cfg, burnin = scene
+    cache = {}
+    default = labels(win, rows, cfg, 0, cache=cache)
+    assert default["ground_valid"].sum() > 1
+    cfg["perception"]["tracker"]["rgb"] = dict(enabled=True)
+
+    def no_update(*args, **kwargs):
+        pytest.fail("RGB experiment must not propagate DINO grounding labels")
+
+    monkeypatch.setattr(grounding.Tracker, "update", no_update)
+    for trace in (None, cache):
+        out = labels(win, rows, cfg, 0, cache=trace)
+        np.testing.assert_array_equal(np.flatnonzero(out["ground_valid"][0]), [5])
+        expected = box_target(rows["boxes"][0, 0], 8, 12)
+        np.testing.assert_array_equal(out["patch_target"][0, 5], expected / expected.sum())
+        np.testing.assert_array_equal(out["ground_e_g"][0, 5], rows["e_g"][0])
+        assert out["visible"][0, 5] == 1
+        assert not labels(win, rows, cfg, burnin, cache=trace)["ground_valid"].any()
+
+
 @pytest.mark.parametrize("fault", ["missing_source", "source_pre_pca", "pre_pca", "gap", "reset"])
 def test_grounding_never_propagates_across_missing_or_invalid_history(scene, fault):
     win, rows, cfg, burnin = scene

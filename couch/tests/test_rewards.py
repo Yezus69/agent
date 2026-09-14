@@ -2,12 +2,13 @@ import numpy as np
 import torch
 
 from couch.assessor.psi_kappa import Assessor
-from couch.assessor.versions import Version
+from couch.assessor.versions import Version, phi_target
 from couch.configs import load
 from couch.learn import rewards
 from couch.memory.ledger import Ledger
 from couch.memory.replay import Replay, Table, fields
 from couch.memory.topomap import Snapshot, TopoMap
+from couch.perception.servo import phi as servo_phi
 from couch.teacher.guards import FAMILY, OUTCOME, SOURCE, SUCCESS, TYPE
 
 CFG = load("sm64")
@@ -265,6 +266,45 @@ def test_truncation_potential_uses_preceding_contract(tmp_path):
     version = Version(Assessor(d=32, blocks=1, heads=4), 0.5)
     lab = rewards.labels(w, snap, CFG, BURNIN, goals=r.goals, version=version)
     assert 0 < lab["phi_next"][0, 5] < 0.5
+
+
+def test_area_weighted_potential_scalar_batch_and_servo_parity():
+    area = np.array([0, 0.01, 0.25, 1.0], np.float32)
+    cx, cy = np.array([0.5, 0.0, 0.8, 1.0]), np.array([0.5, 0.2, 0.7, 1.0])
+    expected = np.sqrt(area) * (1 - np.hypot(cx - 0.5, cy - 0.5) / 1.42)
+    for weighted in (False, True):
+        vector = phi_target(np.ones(4), cx, cy, area, weighted)
+        tensor = phi_target(torch.ones(4), torch.tensor(cx), torch.tensor(cy), torch.tensor(area), weighted)
+        assert np.allclose(vector, tensor.numpy())
+        assert np.allclose(vector, servo_phi(area, cx, cy, weighted))
+        for i in range(4):
+            assert np.isclose(vector[i], phi_target(True, float(cx[i]), float(cy[i]), float(area[i]), weighted))
+        assert not phi_target(np.zeros(4), cx, cy, area, weighted).any()
+    assert np.allclose(phi_target(np.ones(4), cx, cy, area, True), expected) and expected[0] == 0
+    for terminal in (False, True):
+        endpoint = expected[-1] * (not terminal)
+        potential = np.r_[expected[:-1], endpoint]
+        gamma = CFG["rewards"]["gamma_L"]
+        shaping = rewards.shaping(potential, gamma, np.array([0, 0, terminal]))
+        assert np.isclose((gamma ** np.arange(3) * shaping).sum(), gamma**3 * endpoint - potential[0])
+
+
+def test_area_weighted_potential_at_text_truncation(tmp_path, monkeypatch):
+    replay, snap = fill(tmp_path / "replay"), chain_map()
+    cfg = dict(CFG, potential=dict(CFG["potential"], area_weighted=True))
+    replay.m["tgt_mask"][150:250, 0] = 1
+    replay.m["tfeats"][150:250, 0, 2] = 0.09
+    endpoint, mask = np.zeros((6, 8), np.float32), np.zeros(6, np.uint8)
+    endpoint[0, :3], mask[0] = [0.5, 0.5, 0.36], 1
+    monkeypatch.setattr(rewards, "endpoint_targets", lambda *args: (endpoint, mask))
+    win = window(replay, [170, 240], BURNIN + 20)
+    labels = rewards.labels(win, snap, cfg, BURNIN, goals=replay.goals)
+    assert np.allclose(labels["phi"][0], 0.3)
+    assert np.allclose(labels["phi"][1, :6], 0.3)
+    assert np.isclose(labels["phi_next"][1, 5], 0.6)
+    endpoint[0, 2] = 0
+    labels = rewards.labels(win, snap, cfg, BURNIN, goals=replay.goals)
+    assert labels["phi_next"][1, 5] == 0
 
 
 def test_bootstrap_planner_uses_old_goal_and_causal_edges(tmp_path):

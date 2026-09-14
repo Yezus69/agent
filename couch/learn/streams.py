@@ -108,7 +108,8 @@ def labeled(replay, rows, snap, cfg, rng, holdout=False):
             val.append(np.arange(width) < nf)
             tf = m["tfeats"][ids, 0]
             mask = (m["tgt_mask"][ids, 0] > 0) & (tf[:, 3] == 0)
-            pt.append(np.pad(phi_target(mask, tf[:, 0], tf[:, 1], tf[:, 2]), (0, width - nf)))
+            prior = phi_target(mask, tf[:, 0], tf[:, 1], tf[:, 2], cfg["potential"].get("area_weighted", False))
+            pt.append(np.pad(prior, (0, width - nf)))
             tracked.append(np.pad(mask, (0, width - nf)))
         clips = dict(
             f=np.array(f),

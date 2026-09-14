@@ -28,6 +28,7 @@ class Admission:
         self.now = now
         self.live_min, self.live_max = c["live"]["interval_min_s"], c["live"]["interval_max_s"]
         self.factor, self.util_target, self.window = a["live_service_factor"], a["util_target"], a["util_window_s"]
+        self.interleave_bootstrap = a.get("interleave_bootstrap", False)
         self.raise_frac, self.drop_depth = a["raise_frac"], a["hud_queue_drop_depth"]
         self.strategy_every, self.strategy_window = c["strategy"]["every_s"], c["strategy"]["window_s"]
         self.hud_gap, self.verify_gap = 1 / c["hud_change_max_hz"], 1 / c["verify"]["max_per_s"]
@@ -72,7 +73,12 @@ class Admission:
             self.windows.add(int(now // self.strategy_every))
         queued = any(j["kind"] == "STRATEGY" for j in self.queue)
         hold = win and queued and int(now // self.strategy_every) != self.strategy_win
-        for job in sorted(self.queue, key=rank):
+        def priority(job):
+            if self.interleave_bootstrap and job["kind"] == "LIVE" and not job.get("forced", False):
+                return PRIORITY.index("CONTROLS") - 0.5
+            return rank(job)
+
+        for job in sorted(self.queue, key=priority):
             k, forced = job["kind"], job.get("forced", False)
             if hold and k in HELD:
                 continue

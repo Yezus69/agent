@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from couch.assessor.psi_kappa import Assessor
+from couch.assessor.versions import phi_target
 from couch.configs import load
 from couch.learn import rewards
 from couch.learn.trainer import Trainer, ema_
@@ -260,6 +261,71 @@ def test_kvring_receives_gradient(trainer):
         zero_grads(trainer.groups["WM"]) and zero_grads(trainer.groups["ACTOR"]) and zero_grads(trainer.groups["PLAN"])
     )
     trainer.student.zero_grad()
+
+
+def test_trainer_bc_learns_only_stable_held_approaches(trainer, monkeypatch):
+    st, T = trainer.student, trainer.lc["T"]
+    monkeypatch.setitem(
+        trainer.lc, "bc", dict(trainer.lc["bc"], held_gain=True, hold_ticks=5, min_gain=0.005, area_ratio=1.05)
+    )
+    shape, action_shape = (1, T + 1), (1, T + 1, len(st.sizes))
+    keep = torch.arange(T)[None]
+    d = dict(
+        hz=torch.randn(*shape, 5120),
+        s_prime=torch.randn(*shape, 512, requires_grad=True),
+        p=torch.randn(*shape, 512, requires_grad=True),
+        flags=torch.zeros(*shape, 32),
+        a=torch.tensor(st.neutral).expand(action_shape).clone(),
+        override_mask=torch.ones(action_shape, dtype=torch.bool),
+        pause_mask=torch.zeros(action_shape, dtype=torch.bool),
+        mu_logprob=torch.zeros(action_shape),
+        next_logits=torch.zeros(*shape, 32),
+        nmask=torch.ones(*shape, 32, dtype=torch.bool),
+        plan_valid=torch.ones(shape, dtype=torch.bool),
+        dijkstra_next=torch.zeros(shape, dtype=torch.long),
+        dijkstra_dist=torch.zeros(shape),
+        dist=torch.zeros(shape),
+        goal_instance_id=torch.ones(shape, dtype=torch.long),
+        seg_id=torch.zeros(shape, dtype=torch.long),
+        completion=torch.zeros(shape, dtype=torch.bool),
+        local_valid=torch.ones(shape, dtype=torch.bool),
+        ambiguous=torch.zeros(shape, dtype=torch.bool),
+        critic_weight=torch.ones(shape),
+        tgt_mask=torch.zeros(*shape, 6, dtype=torch.bool),
+        tgt_feat=torch.ones(*shape, 6, 128),
+        tfeats=torch.zeros(*shape, 6, 8),
+        keep=keep,
+        nxt=keep + 1,
+        r=torch.zeros(1, T),
+        disc=torch.full((1, T), trainer.cfg["rewards"]["gamma_L"]),
+        cont=torch.ones(1, T),
+        valid=torch.ones(1, T, dtype=torch.bool),
+        seg_end=keep == T - 1,
+        S=torch.tensor(1.0),
+    )
+    d["a"][..., 0] = 0
+    d["tgt_mask"][..., 0] = True
+    d["tfeats"][..., 0, :2] = 0.5
+    goal = torch.randn(*shape, 945)
+    for case in ("approach", "zero_area", "changed_target"):
+        st.zero_grad(set_to_none=True)
+        d["gctx"] = st.goal(goal)
+        area = torch.linspace(0.04, 0.09, T + 1) if case != "zero_area" else torch.zeros(T + 1)
+        d["tfeats"][..., 0, 2] = area
+        d["phi"] = phi_target(True, 0.5, 0.5, area, True)[None]
+        d["tgt_feat"].fill_(1)
+        if case == "changed_target":
+            d["tgt_feat"][..., 0, 0] = torch.arange(T + 1)
+        loss = trainer.ac(d)["bc"]
+        loss.backward()
+        if case == "approach":
+            assert loss.item() > 0 and gsum(trainer.groups["ACTOR"]) > 0
+            assert gsum(st.goal.parameters()) > 0
+        else:
+            assert loss.item() == 0 and zero_grads(trainer.groups["ACTOR"])
+        assert all(zero_grads(trainer.groups[group]) for group in GROUPS if group != "ACTOR")
+        assert d["s_prime"].grad is None and d["p"].grad is None
+    st.zero_grad(set_to_none=True)
 
 
 def test_hindsight_training_scope(trainer, monkeypatch):

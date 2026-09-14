@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import numpy as np
@@ -6,6 +7,43 @@ from couch.memory.replay import TABLES
 from couch.perception.tracker import Tracker
 
 CACHE_SIZE = 4096
+
+
+def source_ids(ticks):
+    return np.array(
+        [int.from_bytes(hashlib.sha256(str(int(t)).encode()).digest()[:7], "little") for t in ticks], np.int64
+    )
+
+
+def explicit_sources(rows, replay, cache):
+    if rows is None:
+        return np.zeros(0, np.dtype(TABLES["ground_labels"]))
+    valid = []
+    for row in rows:
+        t = int(row["sent_frame_t"])
+        if not (0 <= t <= row["issued_t"] < len(replay)) or replay.m["pre_pca"][t]:
+            continue
+        key = t, bytes(row["source_sha256"])
+        if key not in cache:
+            cache[key] = hashlib.sha256(replay.jpeg(t)).hexdigest().encode() == key[1]
+        if cache[key]:
+            valid.append(row)
+    return np.array(valid, rows.dtype)
+
+
+def explicit_labels(out, win, rows, cfg, burnin):
+    width, height = cfg["adapter"]["framebuffer"]
+    R, C = height // 16, width // 16
+    for row in rows[np.lexsort((rows["query_id"], rows["sent_frame_t"]))]:
+        at = (win["t"][:, burnin:] == row["sent_frame_t"]) & ~win["pre_pca"][:, burnin:].astype(bool)
+        if not at.any():
+            continue
+        target = box_target(row["box"], R, C) if row["visible"] else np.zeros(R * C, np.float32)
+        out["ground_valid"][at], out["visible"][at] = True, row["visible"]
+        out["patch_target"][at] = target / max(target.sum(), 1)
+        out["ground_id"][at], out["ground_e_g"][at] = source_ids([row["sent_frame_t"]])[0], row["e_g"]
+        out["ground_type"][at] = np.eye(8, dtype=np.float32)[row["type"]]
+    return out
 
 
 def box_target(box, R, C):
@@ -38,6 +76,8 @@ def labels(win, rows, cfg, burnin, reset_ticks=(), cache=None):
     width, height = cfg["adapter"]["framebuffer"]
     R = int(round((P * height / width) ** 0.5))
     C, horizon = P // R, int(cfg["student"]["grounder"]["propagate_labels_s"] * cfg["runtime"]["tick_hz"])
+    if cfg["perception"]["tracker"].get("rgb", {}).get("enabled", False):
+        horizon = 0
     tracks = None
     if cache is not None:
         signature = R, C, json.dumps(cfg["perception"]["tracker"], sort_keys=True)

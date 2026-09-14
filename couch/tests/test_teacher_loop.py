@@ -11,6 +11,7 @@ from couch.adapter.sm64 import SPEC
 from couch.configs import load
 from couch.memory.ledger import Ledger
 from couch.memory.replay import LIVE_REASON, REQUEST_KIND, VERIFY_REASON, Replay, Table
+from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import TopoMap
 from couch.runtime import teacher_loop as tl
 from couch.teacher.admission import Admission
@@ -820,3 +821,54 @@ def test_narrative_trim_and_clip_spacing(tmp_path):
     assert src.ledger() is None and len(src.requests()) == 0 and src.stats()["psi"] == 0.3
     src.clock = lambda: 1000.0 + 199.9
     assert src.t == N - 1 and src.landmarks(8, named=(2,))[0] == 2 and len(src.landmarks(8)) == 4
+
+
+def test_live_memory_published_before_strategy_or_shutdown(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 180.0
+    job = dict(kind="LIVE", tag=dict(instance=0, epoch=0, t=1800), payload={})
+    reply = DOOR_JS | dict(
+        narrative_delta=dict(
+            places_add=[dict(node=0, name="lawn", notes="start")],
+            hazards_add=[dict(node=1, text="deep water")],
+        )
+    )
+    loop.live(reply, job, source.t)
+    published = json.loads((tmp_path / "narrative.json").read_text())
+    actor_ledger = loop.client.mgr.ledger
+    topomap = SimpleNamespace(next_id=4, names={}, flags=np.zeros(4, np.uint8))
+    actor_ledger.narrative(source.t, published, topomap)
+    assert topomap.names == {0: "lawn"} and topomap.flags[1] == 4
+    assert actor_ledger.events("place_name")[0]["t"] == source.t
+    assert actor_ledger.events("hazard_tag")[0]["text"] == "deep water"
+    schemas = SchemaTable(CFG["schemas"]).load(tmp_path / "schemas")
+    sid = int(loop.tables["contracts"].rows["schema_id"][0])
+    assert schemas.row(sid)["text"] == DOOR_JS["contract"]["text"]
+    loop.client.mgr.att.append(instance=1, schema_id=sid, t_start=1800, t_end=1820, outcome=0)
+    loop.memory(1820)
+    schemas.load(tmp_path / "schemas")
+    assert schemas.row(sid)["attempts"] == schemas.row(sid)["successes"] == 1
+    assert schemas.row(sid)["mean_duration"] == 2
+    actor_ledger.root_event(1900, 1, "stars", 0, 1, 1, 2)
+    loop.memory(1900)
+    schemas.load(tmp_path / "schemas")
+    assert schemas.row(sid)["mean_r_root"] == 1
+
+
+def test_teacher_log_preserves_full_non_live_response(tmp_path):
+    _, loop = build(tmp_path)
+    obj = dict(narrative="evidence " * 400, plan=[dict(text="a new plan")])
+    reply = SimpleNamespace(
+        obj=obj,
+        text=json.dumps(obj),
+        seconds=1,
+        prompt_tokens=5,
+        completion_tokens=6,
+        ok=True,
+        finish="stop",
+        aborted=False,
+    )
+    job = dict(kind="STRATEGY", tag=dict(t=10), t_query=10, verdict="strategy repeats a recent schema")
+    loop.write_log(job, reply)
+    record = json.loads((tmp_path / "teacher.log").read_text().splitlines()[-1])
+    assert json.loads(record["result"]) == obj and record["verdict"] == job["verdict"]

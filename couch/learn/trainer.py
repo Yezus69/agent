@@ -453,6 +453,11 @@ class Trainer:
         good[:, :T] |= d["completion"][:, :T].bool()
         good &= d["local_valid"]
         rise = ((segment[ar, keep, None] == segment[:, None]) & good[:, None]).any(-1)
+        if bc.get("held_gain"):
+            local = losses.held_gain(d, bc["hold_ticks"], bc["min_gain"], bc["area_ratio"])
+            completed = d["completion"].bool() & (inst > 0) & d["local_valid"]
+            verified = ((segment[ar, keep, None] == segment[:, None]) & completed[:, None]).any(-1)
+            rise = local[ar, keep] | verified
         override = d["override_mask"][ar, keep].bool() & ~pm
         m = valid & override.any(-1) & rise
         wb = (bc["beta"] * adv / S).exp().clamp(max=bc["clip"])
@@ -978,7 +983,18 @@ class Trainer:
         mask = mask.flatten(1) & (visible.sigmoid() >= 0.5)[:, None]
         target = d["target"] > 0
         iou = (mask & target).sum(-1) / (mask | target).sum(-1).clamp_min(1)
-        self.metrics["grounder_iou"] = float(iou.mean())
+        present = d.get("visible", torch.ones_like(iou)).bool()
+        localized = present & target.any(-1)
+        if localized.any():
+            self.metrics["grounder_iou"] = float(iou[localized].mean())
+        if "visible" in d:
+            predicted = visible.sigmoid() >= 0.5
+            self.metrics.update(
+                grounder_presence_n=int(present.sum()), grounder_absence_n=int((~present).sum()),
+                grounder_visibility_acc=float((predicted == present).float().mean()),
+                grounder_presence_recall=float(predicted[present].float().mean()) if present.any() else None,
+                grounder_absence_recall=float((~predicted[~present]).float().mean()) if (~present).any() else None,
+            )
 
     def sidecar(self):
         side = dict(

@@ -154,6 +154,8 @@ def resolve(win, lab, replay, snap, cfg, rng, clips=None, embed=None, version=No
         else:
             if clips is None or embed is None or version is None:
                 continue
+            if hc.get("caption_requires_validated_assessor") and version.w >= 1:
+                continue
             eligible = [
                 r
                 for r in clips

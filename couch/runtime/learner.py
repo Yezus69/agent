@@ -10,7 +10,7 @@ import torch
 from couch.adapter.sm64 import SPEC
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
-from couch.learn.grounding import box_target, sources
+from couch.learn.grounding import box_target, explicit_labels, explicit_sources, source_ids, sources
 from couch.learn.her import resolve
 from couch.learn.rewards import attempt_batch, bootstrap_inputs, hud_batch, labels
 from couch.learn.streams import labeled
@@ -129,6 +129,14 @@ def providers(rd, cfg, replay, rng):
     schema = poll(rd / "hud_schema.json", lambda p: json.loads(p.read_text()))
     rows = tables(rd / "replay")
     batch, captions, embedder = local(), {}, []
+    visibility_labels = cfg["student"]["grounder"].get("explicit_visibility_labels", False)
+
+    def direct():
+        if not visibility_labels:
+            return None
+        if not hasattr(batch, "source_hashes"):
+            batch.source_hashes = {}
+        return explicit_sources(rows("ground_labels"), replay, batch.source_hashes)
 
     def embed(texts):
         missing = list(dict.fromkeys(t for t in texts if t not in captions))
@@ -157,9 +165,14 @@ def providers(rd, cfg, replay, rng):
         if not hasattr(batch, "ground_cache"):
             batch.ground_cache = {}
         boxes = sources(rows("contracts"), rows("macros"), replay.goals)
+        if visibility_labels:
+            boxes = boxes.copy()
+            boxes["proposal_id"] = source_ids(boxes["sent_frame_t"])
         out = labels(
             win, batch.snapshot, cfg, bi, ledger, replay.goals, rows("attempts"), boxes, version, batch.ground_cache
         )
+        if visibility_labels:
+            explicit_labels(out, win, direct(), cfg, bi)
         if train:
             out["contract_valid"] &= win["goal_instance_id"][:, bi:] % 5 != 0
             ar, tt = rows("attempts"), win["t"][:, bi:]
@@ -219,16 +232,32 @@ def providers(rd, cfg, replay, rng):
 
     def ground_holdout():
         cr = sources(rows("contracts"), rows("macros"), replay.goals)
+        gr = direct()
+        if visibility_labels:
+            cr = cr.copy()
+            cr["proposal_id"] = source_ids(cr["sent_frame_t"])
+            cr = cr[~np.isin(cr["sent_frame_t"], gr["sent_frame_t"])]
         cr = cr[(cr["proposal_id"] % 5 == 0) & (cr["tgt_valid"][:, 0] > 0) & (cr["sent_frame_t"] < len(replay))]
         cr = cr[~replay.m["pre_pca"][cr["sent_frame_t"]].astype(bool)]
-        if not len(cr):
-            return None
         cr = cr[rng.choice(len(cr), min(len(cr), 512), replace=False)]
         width, height = cfg["adapter"]["framebuffer"]
-        target = np.stack([box_target(r["boxes"][0], height // 16, width // 16) for r in cr])
+        P = width // 16 * (height // 16)
+        target = np.array([box_target(r["boxes"][0], height // 16, width // 16) for r in cr]).reshape(-1, P)
         cr, target = cr[target.any(-1)], target[target.any(-1)]
-        if len(cr):
-            return dict(F=replay.m["F"][cr["sent_frame_t"]], e_g=cr["e_g"].copy(), type=cr["type"], target=target)
+        out = dict(F=replay.m["F"][cr["sent_frame_t"]], e_g=cr["e_g"].copy(), type=cr["type"], target=target)
+        if visibility_labels:
+            out["visible"] = np.ones(len(cr), np.float32)
+            gr = gr[source_ids(gr["sent_frame_t"]) % 5 == 0]
+            gr = gr[rng.choice(len(gr), min(len(gr), 512), replace=False)]
+            target = np.array(
+                [box_target(r["box"], height // 16, width // 16) if r["visible"] else np.zeros(P) for r in gr]
+            ).reshape(-1, P)
+            extra = dict(
+                F=replay.m["F"][gr["sent_frame_t"]], e_g=gr["e_g"], type=gr["type"],
+                target=target, visible=gr["visible"].astype(np.float32),
+            )
+            out = {k: np.concatenate([v, extra[k]]) for k, v in out.items()}
+        return out if len(out["F"]) else None
 
     return dict(
         labels=lab,
@@ -249,7 +278,7 @@ def providers(rd, cfg, replay, rng):
 
 
 def main(run_dir, seed=1):
-    rd, cfg = Path(run_dir), load("sm64")
+    rd, cfg = Path(run_dir), load("sm64", run_dir)
     experiment = rd / "experiment.json"
     if experiment.exists() and json.loads(experiment.read_text()).get("tracker_matching") == "unwhitened":
         cfg["perception"]["tracker"]["unwhitened_matching"] = True

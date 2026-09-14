@@ -1,3 +1,4 @@
+import hashlib
 import json
 import threading
 import time
@@ -231,7 +232,10 @@ class TeacherLoop:
         self.control_hints = control_hints or {}
         self.retro_pairs = list(retro_pairs or [])
         self.tables = {k: Table.open(self.run_dir / "replay", k, "w") for k in TEACHER_TABLES}
+        if cfg["student"]["grounder"].get("explicit_visibility_labels", False):
+            self.tables["ground_labels"] = Table.open(self.run_dir / "replay", "ground_labels", "w")
         self.narrative, self.schemas = Narrative(), SchemaTable(cfg["schemas"])
+        self.memory_t = -1
         self.track_counts = {}
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
         self.elements, self.boxes, self.hud_t, self.stale_read = [], [], -1, {}
@@ -312,6 +316,7 @@ class TeacherLoop:
         t = self.source.t
         if t < 0:
             return
+        self.memory(t)
         s, hz = t / self.hz, self.hz
         self.admission.tick()
         held, self.pending = self.pending, []
@@ -362,6 +367,15 @@ class TeacherLoop:
                 self.stale_read[s] = t
                 self.push(dict(kind="HUD_READ", payload=dict(t=t, slot=int(s), before_t=lt)))
         self.hud_t = t
+
+    def memory(self, t):
+        if t // self.hz == self.memory_t:
+            return
+        self.memory_t = t // self.hz
+        ledger = self.source.ledger()
+        roots = [] if ledger is None else [e["t"] for e in ledger.events("root_event") if not e["soft"]]
+        if self.schemas.observe(self.source.rows("attempts"), roots, self.hz, t):
+            self.schemas.save(self.run_dir / "schemas")
 
     def retro_pair(self, t, take):
         L = self.tc["retro"]["clip_s"] * self.hz
@@ -476,6 +490,9 @@ class TeacherLoop:
         if k == "LIVE":
             job["som"] = self.mode == "som"
             job["tag"]["intent"] = self.source.stats().get("intent_next")
+            job["active_contract"] = (
+                None if a is None else dict(type=TYPE[int(a["type"])], success=dict(type=SUCCESS[int(a["success"])]))
+            )
             cur, lv, n = self.source.node(t), self.tc["live"], self.cfg["map"]["landmarks"]["live"]
             snap = self.source.snapshot()
             ids = [cur] if snap is not None and 0 <= cur < snap.next_id else []
@@ -488,6 +505,7 @@ class TeacherLoop:
                 hud=self.hud_str(t),
                 done=self.done_str(self.done(cur)),
                 active=self.active_str(t, p),
+                active_contract=job["active_contract"],
                 stats=self.stats_str(t),
                 thumbs=self.source.thumbs(ids),
                 clip=self.source.clip(t, lv["clip_frames"], lv["clip_span_s"]),
@@ -578,6 +596,11 @@ class TeacherLoop:
             return True
         qk, out = self.query_kind(kind), []
         ctx["image_model"] = getattr(self.client, "image_model", None)
+        ctx["current_only"] = self.tc.get("live_current_only", False)
+        ctx["full_contract"] = self.tc.get("live_full_contract", False)
+        ctx["current_image_tokens"] = self.tc.get(
+            "live_current_image_tokens", 560 if ctx["current_only"] else self.tc["image_tokens"]["current"]
+        )
         msgs = prompts.messages(qk, ctx)
         if qk == "LIVE":
             names = ctx["macro_controls"]
@@ -587,10 +610,26 @@ class TeacherLoop:
             names = ctx.get("names") or [n for n, _ in ctx["controls"]]
         else:
             names = []
-        schema = enum_schema(qk, names, ctx.get("role_names"), job.get("som", False)) if names else None
+        schema = (
+            enum_schema(qk, names, ctx.get("role_names"), job.get("som", False), ctx["full_contract"])
+            if names or (qk == "LIVE" and ctx["full_contract"]) else None
+        )
+        if qk == "LIVE" and schema is not None and self.tc.get("grounding", {}).get("enabled", False):
+            schema["properties"]["targets"]["items"]["required"] = [
+                "label", "cell" if job.get("som", False) else "box_2d"
+            ]
 
         def work():
             r = self.client.chat(msgs, qk, schema)
+            if r.ok and qk == "LIVE" and self.tc.get("grounding", {}).get("enabled", False):
+                from couch.teacher.grounding import refine
+
+                r.obj, job["grounding"] = refine(
+                    self.client, r.obj, ctx["current"], self.tc["grounding"], ctx["image_model"], ctx["active_contract"]
+                )
+                r.seconds += sum(record["reply"]["seconds"] for record in job["grounding"])
+                r.prompt_tokens += sum(record["reply"]["prompt_tokens"] for record in job["grounding"])
+                r.completion_tokens += sum(record["reply"]["completion_tokens"] for record in job["grounding"])
             with self.lock:
                 self.in_flight = None
                 out.append(r)
@@ -638,7 +677,6 @@ class TeacherLoop:
 
     def write_log(self, job, reply):
         summary = json.dumps(reply.obj) if reply.obj is not None else (reply.text or "")
-        summary = summary[: 2000 if job["kind"] == "LIVE" else 200]
         rec = dict(
             kind=job["kind"],
             tag=job["tag"],
@@ -651,7 +689,10 @@ class TeacherLoop:
             aborted=bool(reply.aborted),
             verdict=job.get("verdict", ""),
             result=summary,
+            raw_result=reply.text or "",
         )
+        if "grounding" in job:
+            rec["grounding"] = job["grounding"]
         self.log.write(json.dumps(rec) + "\n")
         self.log.flush()
 
@@ -836,12 +877,74 @@ class TeacherLoop:
             C=C,
         )
 
+    def ground_labels(self, js, job, t):
+        if "ground_labels" not in self.tables or not job.get("grounding"):
+            return
+        contract, tag = js.get("contract", {}), job["tag"]
+        if contract.get("action") == "new" and contract.get("text") and contract.get("type") in TYPE:
+            text, type_ = contract["text"], TYPE.index(contract["type"])
+            e_g = self.embed([text])[0]
+        elif contract.get("action") == "keep":
+            attempts = self.source.rows("attempts")
+            source = attempts[(attempts["instance"] == tag["instance"]) & (attempts["t_start"] <= tag["t"])]
+            if not len(source):
+                return
+            row = source[-1]
+            text, type_, e_g = row["text"].decode(errors="replace"), int(row["type"]), row["e_g"]
+        else:
+            return
+        digest = hashlib.sha256(self.source.jpeg(tag["t"])).hexdigest()
+        for record in job["grounding"]:
+            if record.get("kind", "GROUND") != "GROUND":
+                continue
+            reply, label = record["reply"], record["label"]
+            answer = reply.get("obj") or {}
+            absent = answer.get("visible") is False and answer.get("box_2d") is None
+            if not reply["ok"] or reply["aborted"] or not (record["accepted"] or absent):
+                continue
+            if record["source_sha256"] != digest or len(text.encode()) > 480 or len(label.encode()) > 512:
+                continue
+            table = self.tables["ground_labels"]
+            table.append(
+                query_id=len(table), sent_frame_t=tag["t"], issued_t=t, source_instance=tag["instance"],
+                type=type_, visible=int(record["accepted"]), e_g=e_g,
+                box=answer["box_2d"] if record["accepted"] else [-1] * 4,
+                source_sha256=digest.encode(), target_text=label.encode(), goal_text=text.encode(),
+            )
+
     def live(self, js, job, t):
         tag, p, lv = job["tag"], job["payload"], self.tc["live"]
+        grounding = self.tc.get("grounding", {})
+        if grounding.get("enabled") and grounding.get("menu_check"):
+            contract = js.get("contract", {})
+            if contract.get("action") == "keep":
+                contract = job.get("active_contract") or {}
+            if contract.get("type") == "menu" or (contract.get("success") or {}).get("type") == "menu_cleared":
+                digest = hashlib.sha256(self.source.jpeg(tag["t"])).hexdigest()
+                checks = [
+                    r for r in job.get("grounding", [])
+                    if r.get("kind") == "MENU_VISIBLE" and r.get("source_sha256") == digest
+                ]
+                if not any(r["accepted"] for r in checks):
+                    absent = any(r["explicit_absence"] for r in checks)
+                    reason = "menu absent" if absent else "menu unverified"
+                    job["verdict"] = reason
+                    self.verdicts.append((t, reason))
+                    self.n["rejected"] += 1
+                    self.n["requeried"] += 1
+                    line = (
+                        "the current-frame check found no visible menu or dialog; propose a visible world goal"
+                        if absent else "the current-frame check could not verify a menu or dialog; inspect again"
+                    )
+                    self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=line)))
+                    return
+        self.ground_labels(js, job, t)
         if job.get("som"):
             js = js | {
                 key: [
                     {k: v for k, v in target.items() if k != "cell"} | dict(box_2d=som_box(target["cell"]))
+                    if "cell" in target
+                    else target
                     for target in js.get(key) or []
                 ]
                 for key in ("targets", "hazards")
@@ -882,6 +985,7 @@ class TeacherLoop:
             self.hud_push_t = t
             self.push(dict(kind="HUD_SCHEMA", forced=True))
         self.narrative.patch(js.get("narrative_delta") or {})
+        self.narrative.save(self.run_dir / "narrative.json")
         a = self.source.active(t)
         if js["progress"] == "achieved" and a is not None and a["instance"] == tag["instance"]:
             if a["success"] == VERIFY_IDX and t - a["t_start"] >= self.tc["verify"]["min_gap_s"] * self.hz:
@@ -940,6 +1044,7 @@ class TeacherLoop:
         write_json(self.run_dir / "self_mode.json", self.self_status)
 
     def propose(self, c, job, t):
+        self.schemas.save(self.run_dir / "schemas")
         tag, a = job["tag"], self.source.rows("attempts")
         src = a[a["instance"] == tag["instance"]] if tag["instance"] > 0 else a[:0]
         ended = int(src["t_end"][-1]) / self.hz if len(src) and src["t_end"][-1] >= 0 else None
@@ -1078,6 +1183,8 @@ class TeacherLoop:
             self.triggers()
             if not self.step():
                 self.sleep(0.05)
+        self.memory_t = -1
+        self.memory(self.source.t)
         self.narrative.save(self.run_dir / "narrative.json")
         self.schemas.save(self.run_dir / "schemas")
         self.log.close()
@@ -1120,7 +1227,8 @@ def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None,
     from couch.teacher.client import Client
     from couch.teacher.embed import Embedder, recover_embedding
 
-    cfg, run_dir = load("sm64"), Path(run_dir)
+    run_dir = Path(run_dir)
+    cfg = load("sm64", run_dir)
     embedder, t0 = Embedder(), time.monotonic()
     recover_embedding(run_dir, embedder)
     source = Source(run_dir, cfg["runtime"]["tick_hz"], playback)

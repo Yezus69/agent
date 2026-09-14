@@ -62,11 +62,13 @@ def score(run):
     return result
 
 
-def start(run, seed=1, minutes=180, unwhiten_tracker=False, url="http://127.0.0.1:8090"):
+def start(run, seed=1, minutes=180, unwhiten_tracker=False, url="http://127.0.0.1:8090", config=None):
     run = Path(run)
     if run.exists() and any(run.iterdir()):
         raise FileExistsError(f"Run directory is not empty: {run}")
     run.mkdir(parents=True, exist_ok=True)
+    if config is not None:
+        (run / "config.yaml").write_bytes(Path(config).read_bytes())
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     diff = subprocess.check_output(["git", "diff", "HEAD"], text=True)
     (run / "source.diff").write_text(diff)
@@ -83,6 +85,7 @@ def start(run, seed=1, minutes=180, unwhiten_tracker=False, url="http://127.0.0.
                 minutes=minutes,
                 unwhiten_tracker=unwhiten_tracker,
                 teacher_url=url,
+                config=None if config is None else str(Path(config).resolve()),
                 dxgi_adapter=os.environ.get("SM64_DXGI_ADAPTER"),
                 native_manifest=json.loads(Path("binaries/manifest.json").read_text(encoding="utf-8-sig")),
                 files={str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files},
@@ -127,4 +130,5 @@ if __name__ == "__main__":
             int(sys.argv[3]) if len(sys.argv) > 3 else 180,
             len(sys.argv) > 4 and sys.argv[4] == "unwhitened",
             sys.argv[5] if len(sys.argv) > 5 else "http://127.0.0.1:8090",
+            sys.argv[6] if len(sys.argv) > 6 else None,
         )

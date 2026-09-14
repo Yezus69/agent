@@ -3,8 +3,11 @@ import copy
 import torch
 
 
-def phi_target(tracked, cx, cy, area):
-    return tracked * (0.5 * area**0.5 + 0.5 * (1 - ((cx - 0.5) ** 2 + (cy - 0.5) ** 2) ** 0.5 / 0.71))
+def phi_target(tracked, cx, cy, area, area_weighted=False):
+    center = 1 - ((cx - 0.5) ** 2 + (cy - 0.5) ** 2) ** 0.5 / 0.71
+    if area_weighted:
+        return tracked * area**0.5 * (0.5 + 0.5 * center)
+    return tracked * (0.5 * area**0.5 + 0.5 * center)
 
 
 class Version:

@@ -31,25 +31,38 @@ def thumbs(ctx, pairs):
 
 def live(ctx):
     parts = [
-        text("Narrative: " + (ctx["narrative"] or "none yet")),
         text("Brief: " + ctx["brief"]),
         text("Controls: " + (ctx["controls"] or "unknown yet")),
         text("HUD: " + (ctx["hud"] or "no schema yet")),
         text("Completed goals (ledger): " + ("; ".join(ctx["done"]) or "none")),
         text("Active contract: " + (ctx["active"] or "none")),
-        text("Stats: " + ctx["stats"]),
     ]
+    if not ctx.get("current_only"):
+        parts.insert(0, text("Narrative: " + (ctx["narrative"] or "none yet")))
+        parts += [text("Stats: " + ctx["stats"])] + thumbs(ctx, ctx["thumbs"]) + clip(ctx, ctx["clip"], T["clip"])
     current = som(ctx["current"]) if ctx.get("som") else ctx["current"]
-    parts += (
-        thumbs(ctx, ctx["thumbs"])
-        + clip(ctx, ctx["clip"], T["clip"])
-        + labelled(ctx, "current frame", [current], T["current"])
-    )
-    if ctx.get("stuck"):
+    parts += labelled(ctx, "current frame", [current], ctx.get("current_image_tokens", T["current"]))
+    if ctx.get("stuck") and not ctx.get("current_only"):
         parts.append(text("The fast policy is stuck: no new place and no progress for 90 s. Give stuck_diagnosis."))
         for k, c in enumerate(ctx.get("failure_clips") or []):
             parts += labelled(ctx, f"failure clip {k + 1}", c, T["clip"])
     line = P["live"]
+    if ctx.get("full_contract"):
+        line = line.replace(
+            "contract: keep the active one, or new.",
+            "contract: action new with complete text, type, success and timeout_s on every reply. "
+            "Repeat the full active goal when still appropriate; the manager decides whether to continue or change. "
+            "When the visible opportunity differs from the active goal, describe its own goal and success type.",
+        )
+    if ctx.get("current_only"):
+        line = (
+            "Only the current frame is shown. The active contract and brief describe intentions, not what is visible. "
+            "Describe the actual current scene before choosing a goal. A menu or dialog must be visibly present "
+            "in this frame; an earlier menu instruction is not evidence that it remains open. "
+            "No clip is available: report progress none and damage none "
+            "unless the current frame itself establishes them. "
+            + line
+        )
     if ctx.get("macro_controls"):
         line += " Allowed macro control names: " + ", ".join(ctx["macro_controls"]) + "."
     if ctx.get("som"):
@@ -169,6 +182,13 @@ BUILD = {
 
 def messages(kind, ctx):
     system = SYSTEM
+    if kind == "LIVE" and ctx.get("current_only"):
+        system = (
+            "You are the slow planner for an agent playing a video game from the screen with a gamepad. "
+            "You see one current frame, the brief, controls, HUD readings, "
+            "active contract and verified completed goals.\n"
+            "Rules:" + system.split("Rules:", 1)[1]
+        )
     if kind == "LIVE" and ctx.get("som"):
         system = system.replace(
             "a bounding box for the target ([y1,x1,y2,x2], 0-1000)", "the label of the cell holding most of the target"

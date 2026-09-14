@@ -11,6 +11,10 @@ def _merge(a, b):
     return a
 
 
-def load(game=None):
+def load(game=None, run=None):
     cfg = yaml.safe_load((HERE / "default.yaml").read_text())
-    return _merge(cfg, yaml.safe_load((HERE / f"{game}.yaml").read_text())) if game else cfg
+    if game:
+        _merge(cfg, yaml.safe_load((HERE / f"{game}.yaml").read_text()))
+    if run is not None and (Path(run) / "config.yaml").exists():
+        _merge(cfg, yaml.safe_load((Path(run) / "config.yaml").read_text()))
+    return cfg

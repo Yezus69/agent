@@ -84,7 +84,7 @@ def next_potential(win, g, phi, snap, cfg, burnin, version, terminal):
         tpl = win["tgt_feat"][b, end - 1, 0]
         values, masks = endpoint_targets(win, b, end, cfg)
         tf, tracked = values[0], bool(masks[0])
-        prior = phi_target(tracked and not tf[3], tf[0], tf[1], tf[2])
+        prior = phi_target(tracked and not tf[3], tf[0], tf[1], tf[2], cfg["potential"].get("area_weighted", False))
         weight = 1.0 if version is None else version.w
         out[b, j] = weight * prior
         if weight == 1:
@@ -129,8 +129,13 @@ def endpoint_targets(win, b, end, cfg):
 
     tc, (R, C) = cfg["perception"]["tracker"], grid(win["F"].shape[2], cfg)
     values, masks = win["tfeats"][b, end - 1].copy(), win["tgt_mask"][b, end - 1].copy()
+    rgb = tc.get("rgb", {}).get("enabled", False)
+    if rgb:
+        values[0], masks[0] = win["rgb_prior"][b, end], win["rgb_prior_active"][b, end]
     values[masks == 0] = 0
     for j in np.flatnonzero(masks):
+        if rgb and j == 0:
+            continue
         tpl = win["tgt_feat"][b, end - 1, j]
         start = max(0, end - max(tc["lost_ticks"], tc["changed_ticks"]) - 1)
         changed = np.flatnonzero(np.any(win["tgt_feat"][b, start:end, j] != tpl, axis=-1))
@@ -331,7 +336,7 @@ def labels(
         phi[b][np.isin(seg, bad)] = 0
     tf, tracked = win["tfeats"][:, burnin:, 0], win["tgt_mask"][:, burnin:, 0].astype(np.float32)
     tracked *= 1 - tf[:, :, 3]
-    pt = phi_target(tracked, tf[:, :, 0], tf[:, :, 1], tf[:, :, 2])
+    pt = phi_target(tracked, tf[:, :, 0], tf[:, :, 1], tf[:, :, 2], cfg["potential"].get("area_weighted", False))
     w = 1.0 if version is None else version.w
     phi[is_text] = w * pt[is_text]
     if w < 1.0 and is_text.any():

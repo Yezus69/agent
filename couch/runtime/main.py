@@ -45,7 +45,7 @@ def main(
     stop=None,
     unwhiten_tracker=False,
 ):
-    cfg, run = load("sm64"), Path(run_dir)
+    cfg, run = load("sm64", run_dir), Path(run_dir)
     if (run / "replay" / "header.json").exists():
         raise FileExistsError(f"Run replay already exists: {run}; use a fresh run directory.")
     rc, hz = cfg["runtime"], cfg["runtime"]["tick_hz"]
@@ -84,10 +84,10 @@ def main(
         )
         script = coldstart(cfg, np.random.default_rng(seed))
         actor = Actor(cfg, game, enc, student, replay, dev, run, "student", run / "pub", script, Assessor(), teacher)
-        restarts = 0
+        restarts, probe_reset = 0, False
 
         def stopped():
-            nonlocal restarts
+            nonlocal restarts, probe_reset
             if (run / "STOP").exists() or (stop is not None and stop(actor)):
                 return True
             for i, (process, log) in enumerate(procs):
@@ -107,6 +107,10 @@ def main(
             if actor.restart_pending:
                 game.reset()
                 actor.reset_event()
+            if rc.get("reset_after_probe") and not probe_reset and actor.t >= len(script):
+                game.reset()
+                actor.reset_event()
+                probe_reset = True
             return False
 
         stats = actor.run(n, True, stopped)

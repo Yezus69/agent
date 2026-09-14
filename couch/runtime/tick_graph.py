@@ -40,10 +40,13 @@ class TickGraph:
         self.loc_prev = torch.zeros(256, device=dev)
         self.mgr_desc = torch.zeros(1, 256, device=dev)
         self.effect_reset = torch.zeros((), dtype=torch.uint8, device=dev)
+        self.rgb_state = torch.zeros(16, device=dev)
+        self.rgb_hist = torch.zeros(50, device=dev)
+        self.rgb_counts = torch.tensor([8, 3, 12, 11], device=dev)
         names = (
             "rgb crops ready mu_p mu_c mu_m W_p W_c W_m tick views view_mask hud_vals hud_mask tail before dt "
             "exposure ambiguous pause candidates map_prior map_near map_current map_mode map_tau loc_enabled "
-            "mgr_desc effect_reset"
+            "mgr_desc effect_reset rgb_state rgb_hist"
         ).split()
         self.uploads = {
             k: (getattr(self, k), torch.zeros_like(getattr(self, k), device="cpu", pin_memory=True)) for k in names
@@ -107,6 +110,13 @@ class TickGraph:
         x["desc_cur"].copy_(desc)
         x["hud_feat"].copy_(a.student.hudcnn(self.crops))
         template, target, active = a.tracker.update(F[0], self.tick)
+        if a.rgb_tracker is not None:
+            before = a.tracker.s[0].index_select(0, self.rgb_counts)
+            after = self.rgb_state.index_select(0, self.rgb_counts)
+            a.tracker.counters.add_(after * after[0] - before * before[0])
+            a.tracker.s[0].copy_(self.rgb_state)
+            a.tracker.hist[0].copy_(self.rgb_hist)
+            target, active = a.tracker.s[:, :8], a.tracker.s[:, 8].to(torch.uint8)
         x["tgt_feat"][0].copy_(template)
         x["tfeats"][0].copy_(target)
         x["tgt_mask"][0].copy_(active)

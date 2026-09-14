@@ -18,7 +18,8 @@ from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import TopoMap, save_snapshot
 from couch.perception import hud
 from couch.perception.exposure import resolve
-from couch.perception.servo import Effects, Servo
+from couch.perception.rgb_tracker import RGBTracker
+from couch.perception.servo import Effects, Servo, compose
 from couch.perception.tracker_gpu import GPUTracker
 from couch.runtime import calib
 from couch.runtime.checkpoint import Rollback, performance
@@ -118,6 +119,9 @@ class Actor:
         }
         self.ledger, self.schemas = Ledger(self.tab["ledger"], hz, self.node_desc), SchemaTable(cfg["schemas"])
         self.tracker = GPUTracker(cfg["perception"]["tracker"], encoder.R, encoder.C, self.device)
+        rgb = cfg["perception"]["tracker"].get("rgb", {})
+        self.rgb_tracker = RGBTracker(rgb) if rgb.get("enabled") else None
+        self.rgb_frames, self.rgb_pending = deque(maxlen=cfg["perception"]["tracker"]["F_ring"] + 1), None
         self.effects = Effects(cfg["perception"]["servo"], adapter.action_spec, self.device)
         self.servo = Servo(cfg["perception"]["servo"], adapter.action_spec, hz, self.rng)
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], hz)
@@ -170,6 +174,7 @@ class Actor:
         self.current_candidates, self.proposal, self.result = [], None, None
         self.rollback = Rollback(self.run_dir, cfg)
         self.wall_ticks = deque([(time.time(), 0)])
+        self.bootstrap_until = 0
         self.rate_stats, self.rate_t = {}, -self.hz * 60
         self.kernel = TickGraph(self)
         if self.running:
@@ -225,8 +230,13 @@ class Actor:
         self.ledger.reset(self.t, self.map.cur)
         self.manager.on_event(dict(kind="reset"), self.t, self.map.cur, self.lf)
         self.tracker.clear_all()
+        if self.rgb_tracker is not None:
+            self.rgb_tracker.clear()
+            self.rgb_frames.clear()
+            self.rgb_pending = None
         self.macro, self.prev_ns, self.prev_id, self.a, self.lag_prev = self.macro[:0], None, -1, self.neutral, 0
         self.restart_t, self.long_t, self.restart_pending = self.t, self.t, False
+        self.bootstrap_until = self.t + self.hz * self.cfg["runtime"].get("bootstrap_wait_s", 0)
 
     def json_file(self, name):
         p = self.run_dir / name
@@ -287,13 +297,7 @@ class Actor:
             self.back = js.get("back", self.back)
         js = self.json_file("narrative.json")
         if js is not None:
-            for key, bit in (("hazards", 4), ("places", 0)):
-                for x in js.get(key) or []:
-                    n = x.get("node")
-                    if n is not None and 0 <= int(n) < self.map.next_id:
-                        self.map.flags[int(n)] |= bit
-                        if x.get("name"):
-                            self.map.names[int(n)] = x["name"]
+            self.ledger.narrative(t, js, self.map)
         if self.json_file("schemas.json") is not None:
             try:
                 self.schemas.load(self.run_dir / "schemas")
@@ -322,9 +326,7 @@ class Actor:
                         else:
                             targets.append(target)
             if not g.stale and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
-                tracked = (
-                    self.result is not None and bool(self.result["tgt_mask"][0]) and not self.result["tfeats"][0, 3]
-                )
+                tracked = self.tracked_box() is not None
                 macro = guarded_macro(json.loads(r["macro"].decode(errors="replace") or "[]"), tracked)
                 self.macro, self.macro_mask = decode_macro(macro or [], self.adapter.action_spec, self.hz)
                 self.macro_i = 0
@@ -352,12 +354,12 @@ class Actor:
                 if target.get("valid"):
                     target["sent_frame_t"] = sent
                     self.tracker.set(j, target["tgt_feat"], (target["cx"], target["cy"]), sent)
+                    if j == 0:
+                        self.queue_rgb(target.get("box"), sent)
             if kept.targets:
                 g.targets = kept.targets
             if kept.macro and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
-                tracked = bool(
-                    self.result is not None and self.result["tgt_mask"][0] and not self.result["tfeats"][0, 3]
-                )
+                tracked = self.tracked_box() is not None
                 macro = guarded_macro(kept.macro, tracked) or []
                 self.macro, self.macro_mask = decode_macro(macro, self.adapter.action_spec, self.hz)
                 self.macro_i = 0
@@ -372,10 +374,37 @@ class Actor:
         for j in np.flatnonzero(valid):
             y1, x1, y2, x2 = boxes[j]
             self.tracker.set(int(j), templates[j], ((x1 + x2) / 2000, (y1 + y2) / 2000), sent)
+            if j == 0:
+                self.queue_rgb(boxes[j], sent)
         if self.manager.active is not None:
             for j, target in enumerate(self.manager.active.targets):
                 if valid[j]:
                     target["box"] = boxes[j].tolist()
+
+    def queue_rgb(self, box, sent):
+        if getattr(self, "rgb_tracker", None) is not None:
+            self.rgb_pending = (None if box is None else np.asarray(box).copy(), sent)
+
+    def apply_rgb(self):
+        if self.rgb_pending is not None:
+            box, sent = self.rgb_pending
+            self.rgb_pending = None
+            self.rgb_tracker.clear()
+            frames = [(tick, rgb) for tick, rgb in self.rgb_frames if tick >= sent]
+            if (
+                box is not None
+                and frames
+                and frames[0][0] == sent
+                and np.all(np.diff([tick for tick, _ in frames]) == 1)
+            ):
+                self.rgb_tracker.set(frames[0][1], box, sent)
+                for tick, rgb in frames[1:]:
+                    self.rgb_tracker.update(rgb, tick)
+        tr, state = self.rgb_tracker, self.kernel.h["rgb_state"].numpy()
+        state.fill(0)
+        state[:8], state[8] = tr.tf, tr.active
+        state[11:14] = tr.reacquired, tr.changed, tr.confidence
+        self.kernel.h["rgb_hist"].copy_(torch.from_numpy(tr.area_hist))
 
     def calibrate(self, t):
         if self.pca is None:
@@ -416,9 +445,15 @@ class Actor:
         return float(self.minutes[-1][0]) if self.minutes else 0.0
 
     def tracked_box(self):
+        if getattr(self, "rgb_tracker", None) is not None:
+            if not self.rgb_tracker.active or self.rgb_tracker.tf[3]:
+                return None
+            return [int(v) for v in self.rgb_tracker.box]
         if self.result is None or not self.result["tgt_mask"][0] or self.result["tfeats"][0, 3]:
             return None
         cx, cy, area = self.result["tfeats"][0, :3]
+        if self.cfg["perception"]["servo"].get("require_positive_area", False) and area <= 0:
+            return None
         r = np.sqrt(max(float(area), 0.0)) / 2
         return [int(np.clip(v * 1000, 0, 1000)) for v in (cy - r, cx - r, cy + r, cx + r)]
 
@@ -558,8 +593,7 @@ class Actor:
 
     def macro_active(self):
         if (
-            self.result["tgt_mask"][0]
-            and not self.result["tfeats"][0, 3]
+            self.tracked_box() is not None
             and not self.macro_mask[:, list(self.buttons.values())].any()
         ):
             self.macro_i = len(self.macro)
@@ -613,11 +647,14 @@ class Actor:
             else:
                 self.effects.rebase()
         self.tracker.clear_all()
+        self.queue_rgb(None, t)
         sent = int(self.rd["contracts"].rows[inst.proposal_id]["sent_frame_t"]) if inst.proposal_id >= 0 else t
         slots = list(inst.targets)[:3] + [None] * (3 - min(3, len(inst.targets))) + list(inst.hazards)[:3]
         for j, tg in enumerate(slots):
             if tg is not None and tg.get("valid"):
                 self.tracker.set(j, tg["tgt_feat"], (tg["cx"], tg["cy"]), sent)
+                if j == 0:
+                    self.queue_rgb(tg.get("box"), sent)
         self.macro_i = 0
         macro = (
             self.manager.recover_macro(dict(pause_controls=sorted(self.pause_names), back=self.back))
@@ -774,6 +811,7 @@ class Actor:
             tick_host_syncs=self.kernel.syncs,
             servo_eps=self.servo.eps,
             servo_handoffs=self.servo.handoffs,
+            servo_interruptions=self.servo.interruptions,
             trust_resets=0 if self.result is None else int(self.result["trust_resets"].sum()),
             override_fractions=(self.override_total / max(t + 1, 1)).tolist(),
             student_eligible=eligible(self.manager.validation, self.cfg["manager"]["student_eligibility"]),
@@ -814,8 +852,15 @@ class Actor:
         repeat = int(stale or self.lag_prev)
         self.calibrate(t)
         self.verifier.t, self.verifier.teacher_on = t, self.teacher
+        rgb_prior, rgb_prior_active = np.zeros(8, np.float32), 0
+        if self.rgb_tracker is not None:
+            self.rgb_frames.append((t, frame.rgb.copy()))
+            rgb_prior = self.rgb_tracker.update(frame.rgb, t).copy()
+            rgb_prior_active = int(self.rgb_tracker.active)
         if t % self.hz == 0:
             self.ingest(t, prev_node)
+        if self.rgb_tracker is not None:
+            self.apply_rgb()
         hud_vals, hud_mask, hud_src = self.hud.current(t)
         old_tf = np.zeros((6, 8), np.float32) if self.result is None else self.result["tfeats"]
         old_mask = np.zeros(6, np.uint8) if self.result is None else self.result["tgt_mask"]
@@ -916,6 +961,8 @@ class Actor:
         g, nc = self.manager.active, self.nocontrol
         scripted = self.script is not None and t < len(self.script)
         macro_on = self.macro_active()
+        if macro_on or (g is not None and tmask[0] and not tfeats[0, 3] and tfeats[0, 2] > 0):
+            self.bootstrap_until = 0
         a, mu, override, sources = o["a"][0].astype(np.int16), o["mu"][0].copy(), np.zeros(len(self.sizes), bool), set()
         if self.policy == "uniform":
             a, mu = (self.rng.random(len(self.sizes)) * self.sizes).astype(np.int16), self.uniform_lp.copy()
@@ -924,6 +971,9 @@ class Actor:
             a = self.script[t].copy() if scripted else self.a.copy()
             override[:] = True
             sources.add("probe" if scripted else "injected")
+        elif t < self.bootstrap_until:
+            a, override[:] = self.neutral.copy(), True
+            sources.add("injected")
         else:
             cameras = np.array([self.control_class(a)[2] for a in self.servo.actions])
             steer = self.servo.act(
@@ -940,8 +990,10 @@ class Actor:
             )
             self.reacq = False
             if steer is not None:
-                mask = steer != self.neutral
-                a[mask], override[mask] = steer[mask], True
+                a, mask = compose(
+                    a, steer, self.neutral, self.cfg["perception"]["servo"].get("isolated_actions", False)
+                )
+                override |= mask
                 sources.add("servo")
             if macro_on:
                 mask = self.macro_mask[self.macro_i]
@@ -1017,6 +1069,8 @@ class Actor:
             tgt_feat=tgt_feat,
             tgt_mask=tmask,
             tfeats=tfeats,
+            rgb_prior=rgb_prior,
+            rgb_prior_active=rgb_prior_active,
             a=a,
             a_exposure=a_exp,
             ambiguous=amb,

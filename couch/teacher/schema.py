@@ -146,6 +146,15 @@ SCHEMA = {
     ),
     "POINT": obj("label box_2d", label=string(40), box_2d=BOX),
     "POINT_SOM": obj("label cell", label=string(40), cell=CELL),
+    "GROUND": obj(
+        "visible description box_2d",
+        visible={"type": "boolean"},
+        description=string(180),
+        box_2d={"anyOf": [BOX, {"type": "null"}]},
+    ),
+    "MENU_VISIBLE": obj(
+        "visible text", visible={"type": "boolean"}, text={"type": ["string", "null"], "maxLength": 240},
+    ),
 }
 SCHEMA["HUD_READ"] = SCHEMA["HUD_FOLLOWUP"] = obj(
     "before after changed",
@@ -167,13 +176,17 @@ MAX_TOKENS = {
     "CONTROLS": 1024,
     "POINT": 64,
     "POINT_SOM": 48,
+    "GROUND": 192,
+    "MENU_VISIBLE": 160,
 }
 
 
-def enum_schema(kind, names, role_names=None, som=False):
+def enum_schema(kind, names, role_names=None, som=False, full_contract=False):
     s = json.loads(json.dumps(LIVE_SOM if kind == "LIVE" and som else SCHEMA[kind]))
     if kind == "LIVE":
         s["properties"]["macro"]["items"]["properties"]["control"] = {"enum": list(names)}
+        if full_contract:
+            s["properties"]["contract"] = s["properties"]["contract"]["anyOf"][1]
     elif kind == "STRATEGY_ROOT":
         s["properties"]["root_elems"]["items"] = {"enum": list(names)}
     else:

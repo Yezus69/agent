@@ -73,6 +73,26 @@ class SchemaTable:
         s["r_root"][r] += (r_root - s["r_root"][r]) / n
         self._touch(r)
 
+    def observe(self, attempts, root_ticks, hz, t):
+        old, roots = self.stats.copy(), np.sort(np.asarray(root_ticks, np.int64))
+        roots = roots[roots <= t]
+        for r in np.flatnonzero(self.ids >= 0):
+            a = attempts[
+                (attempts["schema_id"] == self.ids[r])
+                & (attempts["t_end"] >= attempts["t_start"])
+                & (attempts["t_end"] <= t)
+                & (attempts["outcome"] >= 0)
+            ]
+            self.stats["attempts"][r] = len(a)
+            self.stats["successes"][r] = np.count_nonzero(a["outcome"] == 0)
+            self.stats["duration"][r] = np.mean((a["t_end"] - a["t_start"]) / hz) if len(a) else 0
+            count = np.searchsorted(roots, a["t_end"] + 300 * hz, "right")
+            count -= np.searchsorted(roots, a["t_start"], "left")
+            self.stats["r_root"][r] = np.mean(count) if len(a) else 0
+            if self.stats[r] != old[r]:
+                self._touch(r)
+        return not np.array_equal(old, self.stats)
+
     def nearest(self, e_g, k):
         alive = np.flatnonzero(self.ids >= 0)
         cos = self.c[alive] @ unit(e_g)
@@ -96,18 +116,25 @@ class SchemaTable:
         )
 
     def save(self, path):
+        from couch.runtime.publish import replace
+
         p = Path(path)
         meta = [self.next_id, self.clock]
-        np.savez(p.with_suffix(".npz"), c=self.c, ids=self.ids, used=self.used, stats=self.stats, meta=meta)
         args = {k: list(v) for k, v in self.args.items()}
-        p.with_suffix(".json").write_text(json.dumps({"text": self.text, "args": args}))
+        payload = json.dumps({"text": self.text, "args": args})
+        tmp = p.with_suffix(".tmp.npz")
+        np.savez(tmp, c=self.c, ids=self.ids, used=self.used, stats=self.stats, meta=meta, payload=payload)
+        replace(tmp, p.with_suffix(".npz"))
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(payload)
+        replace(tmp, p.with_suffix(".json"))
 
     def load(self, path):
         p = Path(path)
-        z = np.load(p.with_suffix(".npz"))
-        self.c, self.ids, self.used, self.stats = z["c"], z["ids"], z["used"], z["stats"]
-        self.next_id, self.clock = (int(v) for v in z["meta"])
-        j = json.loads(p.with_suffix(".json").read_text())
+        with np.load(p.with_suffix(".npz")) as z:
+            self.c, self.ids, self.used, self.stats = z["c"], z["ids"], z["used"], z["stats"]
+            self.next_id, self.clock = (int(v) for v in z["meta"])
+            j = json.loads(str(z["payload"]) if "payload" in z else p.with_suffix(".json").read_text())
         self.text = {int(k): v for k, v in j["text"].items()}
         self.args = {int(k): tuple(v) for k, v in j["args"].items()}
         return self
