@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from couch.configs import load
 from couch.perception.tracker import Tracker
@@ -20,6 +21,43 @@ def tracker(r=7, c=4):
     tr = Tracker(CFG, R, C)
     tr.set(0, V, ((c + 0.5) / C, (r + 0.5) / R), -1, None)
     return tr
+
+
+def test_tracker_matching_scale_keeps_network_features_whitened():
+    scale = np.ones(128, np.float32)
+    scale[1] = 0.01
+    template = np.zeros(128, np.float32)
+    template[:2] = [1, 4]
+    features = np.tile(-template, (P, 1))
+    region = np.arange(P).reshape(R, C)[6:9, 3:6].ravel()
+    features[region, :2] = [1, -4]
+    original = features.copy()
+    weighted, reference = Tracker(CFG | {"matching_scale": scale.tolist()}, R, C), Tracker(CFG, R, C)
+    weighted.set(0, template, (4.5 / C, 7.5 / R), -1, None)
+    reference.set(0, template * scale, (4.5 / C, 7.5 / R), -1, None)
+    raw, values, mask = weighted.update(features, 0)
+    _, expected, expected_mask = reference.update(features * scale, 0)
+    np.testing.assert_array_equal(values, expected)
+    np.testing.assert_array_equal(mask, expected_mask)
+    np.testing.assert_array_equal(raw[0], template.astype(np.float16))
+    np.testing.assert_array_equal(features, original)
+    assert weighted.area[0] == np.float32(9 / P) and weighted.conf[0] > 0.99
+    reference.set(0, template, (4.5 / C, 7.5 / R), 0, None)
+    reference.set_scale(scale)
+    np.testing.assert_array_equal(reference.unit[0], weighted.unit[0])
+
+
+def test_tracker_default_matching_scale_is_identity():
+    tr = Tracker(CFG, R, C)
+    rng = np.random.default_rng(8)
+    features, template = rng.standard_normal((P, 128)).astype(np.float32), rng.standard_normal(128).astype(np.float32)
+    expected = features / np.maximum(np.linalg.norm(features, axis=1, keepdims=True), 1e-6)
+    np.testing.assert_array_equal(tr._norm(features), expected)
+    tr.set(0, template, (0.5, 0.5), -1, None)
+    np.testing.assert_array_equal(tr.unit[0], template / max(float(np.linalg.norm(template)), 1e-6))
+    for invalid in (np.ones(127), np.zeros(128), np.full(128, np.nan), np.full(128, -1)):
+        with pytest.raises(ValueError, match="128 positive finite"):
+            tr.set_scale(invalid)
 
 
 def test_tracker_local_confidence():

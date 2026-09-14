@@ -1,7 +1,11 @@
+import json
+
 import numpy as np
 
 from couch.memory.replay import TABLES
 from couch.perception.tracker import Tracker
+
+CACHE_SIZE = 4096
 
 
 def box_target(box, R, C):
@@ -23,7 +27,7 @@ def sources(contracts, macros, goals):
     return np.concatenate([contracts, kept])
 
 
-def labels(win, rows, cfg, burnin, reset_ticks=()):
+def labels(win, rows, cfg, burnin, reset_ticks=(), cache=None):
     B, W, P = win["F"].shape[:3]
     shape = (B, W - burnin)
     out = dict(patch_target=np.zeros((*shape, P), np.float32), visible=np.zeros(shape, np.float32))
@@ -34,10 +38,17 @@ def labels(win, rows, cfg, burnin, reset_ticks=()):
     width, height = cfg["adapter"]["framebuffer"]
     R = int(round((P * height / width) ** 0.5))
     C, horizon = P // R, int(cfg["student"]["grounder"]["propagate_labels_s"] * cfg["runtime"]["tick_hz"])
+    tracks = None
+    if cache is not None:
+        signature = R, C, json.dumps(cfg["perception"]["tracker"], sort_keys=True)
+        if cache.get("config") != signature:
+            cache.clear()
+            cache.update(config=signature, tracks={})
+        tracks = cache["tracks"]
     rows = rows[rows["tgt_valid"][:, 0] > 0]
     rows = rows[np.lexsort((rows["proposal_id"], rows["sent_frame_t"]))]
     reset_ticks = np.asarray(reset_ticks, np.int64)
-    rr, cc = np.indices((R, C))
+    rr, cc = np.indices((R, C)).reshape(2, -1)
     for b, ticks in enumerate(win["t"]):
         candidates = rows[(rows["sent_frame_t"] <= ticks[-1]) & (rows["sent_frame_t"] + horizon >= ticks[burnin])]
         for row in candidates:
@@ -47,28 +58,46 @@ def labels(win, rows, cfg, burnin, reset_ticks=()):
             box = box_target(row["boxes"][0], R, C)
             if not box.any():
                 continue
-            y1, x1, y2, x2 = row["boxes"][0] / 1000
-            tracker = Tracker(cfg["perception"]["tracker"], R, C)
-            tracker.set(
-                0,
-                win["F"][b, start, box > 0].astype(np.float32).mean(0),
-                ((x1 + x2) / 2, (y1 + y2) / 2),
-                ticks[start],
-                None,
-            )
-            for j in range(start, min(W, start + horizon + 1)):
-                if win["pre_pca"][b, j] or (j > start and (ticks[j] != ticks[j - 1] + 1 or ticks[j] in reset_ticks)):
-                    break
-                target = box
-                if j > start:
+            stop = min(W, start + horizon + 1)
+            bad = win["pre_pca"][b, start:stop].astype(bool)
+            bad[1:] |= (np.diff(ticks[start:stop]) != 1) | np.isin(ticks[start + 1 : stop], reset_ticks)
+            if bad.any():
+                stop = start + int(np.flatnonzero(bad)[0])
+            if stop <= burnin:
+                continue
+            key = int(row["sent_frame_t"]), row["boxes"][0].tobytes()
+            track = None if tracks is None else tracks.get(key)
+            if track is None or len(track) < stop - start:
+                y1, x1, y2, x2 = row["boxes"][0] / 1000
+                tracker = Tracker(cfg["perception"]["tracker"], R, C)
+                tracker.set(
+                    0,
+                    win["F"][b, start, box > 0].astype(np.float32).mean(0),
+                    ((x1 + x2) / 2, (y1 + y2) / 2),
+                    ticks[start],
+                    None,
+                )
+                track = np.zeros((stop - start, 3), np.uint16)
+                for j in range(start + 1, stop):
                     tracker.update(win["F"][b, j], ticks[j])
-                    r, c = min(int(tracker.cy[0] * R), R - 1), min(int(tracker.cx[0] * C), C - 1)
-                    target = ((abs(rr - r) <= 1) & (abs(cc - c) <= 1)).ravel().astype(np.float32)
-                if j < burnin:
-                    continue
-                ix = (b, j - burnin)
-                out["ground_id"][ix], out["ground_e_g"][ix] = row["proposal_id"], row["e_g"]
-                out["ground_type"][ix] = np.eye(8, dtype=np.float32)[row["type"]]
-                out["ground_valid"][ix] = out["visible"][ix] = not tracker.lost[0]
-                out["patch_target"][ix] = target / target.sum() if not tracker.lost[0] else 0
+                    track[j - start] = (
+                        min(int(tracker.cy[0] * R), R - 1),
+                        min(int(tracker.cx[0] * C), C - 1),
+                        tracker.lost[0],
+                    )
+                if tracks is not None:
+                    tracks[key] = track
+                    if len(tracks) > CACHE_SIZE:
+                        tracks.pop(next(iter(tracks)))
+            lo = max(start, burnin)
+            ix = (b, slice(lo - burnin, stop - burnin))
+            state = track[lo - start : stop - start]
+            target = ((abs(rr - state[:, :1]) <= 1) & (abs(cc - state[:, 1:2]) <= 1)).astype(np.float32)
+            if lo == start:
+                target[0] = box
+            valid = state[:, 2] == 0
+            out["ground_id"][ix], out["ground_e_g"][ix] = row["proposal_id"], row["e_g"]
+            out["ground_type"][ix] = np.eye(8, dtype=np.float32)[row["type"]]
+            out["ground_valid"][ix] = out["visible"][ix] = valid
+            out["patch_target"][ix] = np.where(valid[:, None], target / target.sum(1, keepdims=True), 0)
     return out

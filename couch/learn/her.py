@@ -11,7 +11,7 @@ from couch.teacher.guards import FAMILY, SOURCE, SUCCESS, TYPE
 
 
 def historical_edges(replay, snap, ticks):
-    m, total = replay.m, len(replay)
+    m, total = {k: np.asarray(replay.m[k]) for k in ("t", "planner_ids", "planner_adj")}, len(replay)
     seen, events = getattr(replay, "_her_planner_events", (0, np.zeros(0, np.int64)))
     additions = [events] if seen else [np.array([0], np.int64)]
     for start in range(max(1, seen), total, CHUNK):
@@ -21,19 +21,28 @@ def historical_edges(replay, snap, ticks):
         additions.append(start + np.flatnonzero(changed))
     events = np.concatenate(additions)
     replay._her_planner_events = total, events
-    trav, position, j, out = np.zeros(len(snap.edge_ab), bool), np.full(snap.next_id, -1), 0, {}
-    for tick in np.unique(ticks):
-        while j < len(events) and m["t"][events[j]] <= tick:
-            row = events[j]
-            position[:] = -1
-            ids = m["planner_ids"][row]
-            valid = np.flatnonzero(snap.known(ids))
-            position[ids[valid]] = valid
-            a, b = position[snap.edge_ab].T
-            observed = (a >= 0) & (b >= 0)
-            trav[observed] = m["planner_adj"][row, a[observed], b[observed]]
-            j += 1
-        out[int(tick)] = trav.copy()
+    ticks = np.unique(ticks)
+    positions = np.searchsorted(m["t"][events], ticks, side="right") - 1
+    out = {int(t): np.zeros(len(snap.edge_ab), bool) for t in ticks[positions < 0]}
+    count = max(0, int(positions.max(initial=-1)) + 1)
+    step = max(1, (1 << 20) // max(1, snap.next_id + 6 * len(snap.edge_ab)))
+    state = np.zeros(len(snap.edge_ab), bool)
+    for start in range(0, count, step):
+        end = min(count, start + step)
+        ids = m["planner_ids"][events[start:end]]
+        position = np.full((len(ids), snap.next_id), -1)
+        rows, columns = np.nonzero(snap.known(ids))
+        position[rows, ids[rows, columns]] = columns
+        a, b = position[:, snap.edge_ab].transpose(2, 0, 1)
+        observed = (a >= 0) & (b >= 0)
+        values = m["planner_adj"][events[start:end, None], a, b].astype(bool)
+        last = np.maximum.accumulate(np.where(observed, np.arange(len(ids))[:, None], -1), axis=0)
+        states = np.where(last >= 0, values[last, np.arange(len(state))[None]], state[None])
+        selected = (positions >= start) & (positions < end)
+        out.update(
+            (int(t), states[p - start].copy()) for t, p in zip(ticks[selected], positions[selected], strict=True)
+        )
+        state = states[-1]
     return out
 
 

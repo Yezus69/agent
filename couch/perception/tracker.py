@@ -4,6 +4,13 @@ import numpy as np
 HIST = 50
 
 
+def matching_scale(scale):
+    scale = np.asarray(scale, np.float32)
+    if scale.shape != (128,) or not np.isfinite(scale).all() or not (scale > 0).all():
+        raise ValueError("Tracker matching scale must have 128 positive finite coordinates")
+    return scale
+
+
 class Tracker:
     def __init__(self, cfg, R, C):
         self.cfg, self.R, self.C, self.t = cfg, R, C, -1
@@ -20,6 +27,13 @@ class Tracker:
         self.active, self.lost, self.changed, self.reacquired = self.status
         self.last_dir, self.area_hist = np.zeros((n, 4), np.float32), np.zeros((n, HIST), np.float32)
         self.counts = np.zeros(4, np.int64)
+        self.scale = matching_scale(cfg.get("matching_scale", np.ones(128, np.float32)))
+
+    def set_scale(self, scale):
+        self.scale = matching_scale(scale).copy()
+        for j in np.flatnonzero(self.active):
+            scaled = self.tpl[j] * self.scale
+            self.unit[j] = scaled / max(float(np.linalg.norm(scaled)), 1e-6)
 
     def clear(self, j):
         for a in (self.tpl, self.unit, self.last_dir, self.area_hist):
@@ -33,7 +47,8 @@ class Tracker:
     def set(self, j, template, center, t_sent, F_at):
         self.clear(j)
         self.tpl[j], self.active[j] = template, True
-        self.unit[j] = self.tpl[j] / max(float(np.linalg.norm(self.tpl[j])), 1e-6)
+        scaled = self.tpl[j] * self.scale
+        self.unit[j] = scaled / max(float(np.linalg.norm(scaled)), 1e-6)
         self.cx[j], self.cy[j] = center
         self._edge(j)
         self.lost[j] = t_sent < self.t - self.cfg["F_ring"]
@@ -41,7 +56,7 @@ class Tracker:
             self._step(j, self._norm(F_at(t)))
 
     def _norm(self, F):
-        F = np.asarray(F, np.float32)
+        F = np.asarray(F, np.float32) * self.scale
         return F / np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-6)
 
     def _window(self, r, c, width):

@@ -11,6 +11,7 @@ import torch
 from couch.adapter.base import STICK, ControlHints
 from couch.manager.attempts import Manager
 from couch.manager.candidates import PLACE, eligible
+from couch.memory.hud_crops import CropCache
 from couch.memory.ledger import KIND, Ledger
 from couch.memory.replay import LIVE_REASON, REQUEST_KIND, SCRIPTED_SOURCE, TABLES, Table
 from couch.memory.schemas import SchemaTable
@@ -20,6 +21,7 @@ from couch.perception.exposure import resolve
 from couch.perception.servo import Effects, Servo
 from couch.perception.tracker_gpu import GPUTracker
 from couch.runtime import calib
+from couch.runtime.checkpoint import Rollback, performance
 from couch.runtime.probe import neutral
 from couch.runtime.publish import Ring, Staging, flatten_params, inputs, replace
 from couch.runtime.tick_graph import TickGraph
@@ -79,13 +81,8 @@ class Actor:
         if torch.get_num_threads() != 1:
             torch.set_num_threads(1)
         r, hz = cfg["runtime"], cfg["runtime"]["tick_hz"]
-        self.cfg, self.tick_ns, self.tap_frames, self.hz, self.ctl = (
-            cfg,
-            1_000_000_000 // hz,
-            r["tap_frames"],
-            hz,
-            r["controllability"],
-        )
+        self.cfg, self.hz, self.ctl = cfg, hz, r["controllability"]
+        self.tick_ns, self.tap_frames = 1_000_000_000 // hz, r["tap_frames"]
         self.lag_budget, self.dominant = r["lag_budget_ms"], r["exposure"]["dominant_frac"]
         self.adapter, self.enc, self.student, self.replay, self.script = adapter, encoder, student, replay, script
         self.device, self.policy, self.publish_dir, self.teacher = torch.device(device), policy, publish_dir, teacher
@@ -114,7 +111,11 @@ class Actor:
         self.map_write = None
         (self.run_dir / "map").mkdir(parents=True, exist_ok=True)
         self.tab = {k: Table.open(self.run_dir / "replay", k, "w") for k in ("ledger", "attempts", "requests")}
-        self.rd = {k: Rows(self.run_dir / "replay", k) for k in ("hud_labels", "contracts", "verify_labels", "macros")}
+        self.raw_hud = CropCache(Table.open(self.run_dir / "replay", "hud_crops", "w"), hz)
+        self.rd = {
+            k: Rows(self.run_dir / "replay", k)
+            for k in ("hud_labels", "contracts", "verify_labels", "macros", "clip_labels")
+        }
         self.ledger, self.schemas = Ledger(self.tab["ledger"], hz, self.node_desc), SchemaTable(cfg["schemas"])
         self.tracker = GPUTracker(cfg["perception"]["tracker"], encoder.R, encoder.C, self.device)
         self.effects = Effects(cfg["perception"]["servo"], adapter.action_spec, self.device)
@@ -154,6 +155,7 @@ class Actor:
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
         self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
+        self.long_req_t, self.restart_t, self.restart_pending = 0, -(10**9), False
         self.p_succ, self.v_dis, self.lf, self.reacq, self.forced = 0.0, 0.0, np.zeros(16, np.float32), False, False
         if hasattr(adapter, "native"):
             adapter.native = []
@@ -166,6 +168,9 @@ class Actor:
         self.override_total = np.zeros(len(self.sizes), np.int64)
         self.macro_mask = np.zeros_like(self.macro, bool)
         self.current_candidates, self.proposal, self.result = [], None, None
+        self.rollback = Rollback(self.run_dir, cfg)
+        self.wall_ticks = deque([(time.time(), 0)])
+        self.rate_stats, self.rate_t = {}, -self.hz * 60
         self.kernel = TickGraph(self)
         if self.running:
             self.staging = Staging(student, encoder.P, self.assessor)
@@ -221,6 +226,7 @@ class Actor:
         self.manager.on_event(dict(kind="reset"), self.t, self.map.cur, self.lf)
         self.tracker.clear_all()
         self.macro, self.prev_ns, self.prev_id, self.a, self.lag_prev = self.macro[:0], None, -1, self.neutral, 0
+        self.restart_t, self.long_t, self.restart_pending = self.t, self.t, False
 
     def json_file(self, name):
         p = self.run_dir / name
@@ -238,11 +244,38 @@ class Actor:
         return js
 
     def ingest(self, t, node):
+        for ev in self.verifier.damage_labels(self.rd["clip_labels"].new()):
+            self.boundary(ev, t, node)
+        self.manager.autonomy(t, self.v_dis, self.json_file("self_mode.json"))
+        js = self.json_file("strategy.json")
+        if js is not None:
+            self.forced |= self.manager.strategy(js, t, node, self.lf)
+            gd = self.cfg["teacher"]["guards"]
+            self.restart_pending = bool(
+                js.get("restart")
+                and js.get("t", -1) >= self.long_t
+                and t - max(self.long_t, self.cal_t) >= (gd["stuck_long_min"] + gd["restart_after_min"]) * 60 * self.hz
+                and t - self.restart_t >= gd["restart_cooldown_h"] * 3600 * self.hz
+            )
+        for ev in self.verifier.root_verify(
+            self.rd["verify_labels"].new(), lambda tick: int(self.replay.m["node_id"][tick])
+        ):
+            self.long_t, self.restart_pending = t, False
+            if ev["node"] >= 0:
+                self.map.root_events_here[ev["node"]] += 1
         js = self.json_file("hud_schema.json")
         if js is not None:
+            epoch = js.get("schema_t", js["t"])
+            if epoch != self.raw_hud.schema_t:
+                self.hud.schema([])
+                self.verifier.root_.pending.clear()
+                self.verifier.root_.seen.clear()
+                self.label_last.clear()
+                self.bar0_t = -(10**9)
             self.elements = list(js["elements"])[:8]
             self.boxes = [e["box_2d"] for e in self.elements]
             self.hud.schema(self.elements)
+            self.raw_hud.set_schema(self.elements, epoch)
             self.root_slots = [int(s) for s in js.get("root_slots") or []]
             self.lives_slot = next((i for i, e in enumerate(self.elements) if e.get("lives")), -1)
             self.bars = [i for i, e in enumerate(self.elements) if e["type"] == "bar" and e["polarity"] == "+"]
@@ -289,7 +322,7 @@ class Actor:
                         else:
                             targets.append(target)
             if not g.stale and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
-                tracked = bool(r["tgt_valid"][0]) or (
+                tracked = (
                     self.result is not None and bool(self.result["tgt_mask"][0]) and not self.result["tfeats"][0, 3]
                 )
                 macro = guarded_macro(json.loads(r["macro"].decode(errors="replace") or "[]"), tracked)
@@ -297,6 +330,8 @@ class Actor:
                 self.macro_i = 0
         rows = self.rd["hud_labels"].new()
         if len(rows):
+            self.raw_hud.labels(rows)
+            rows = rows[rows["schema_t"] == self.raw_hud.schema_t]
             for r in rows:
                 for s in np.flatnonzero(r["mask"][: len(self.elements)]):
                     self.hud.label(int(r["t"]), int(s), float(r["vals"][s]))
@@ -349,6 +384,8 @@ class Actor:
                 self.pca = self.calib.fit(self.enc, self.device)
                 self.pca.save(self.run_dir / "pca.pt")
                 self.kernel.pca(self.pca)
+                if self.cfg["perception"]["tracker"].get("unwhitened_matching"):
+                    self.tracker.set_scale(self.pca.W_p.float().norm(dim=0).reciprocal().cpu().numpy())
                 torch.cuda.empty_cache()
                 self.adapter.native = None
 
@@ -420,7 +457,7 @@ class Actor:
     def followups(self, rows, t, node, source=0):
         for ev in self.verifier.root_followups(rows, source):
             if ev["kind"] == "root_event":
-                self.long_t = t
+                self.long_t, self.restart_pending = t, False
                 if ev["node"] >= 0:
                     self.map.root_events_here[ev["node"]] += 1
             else:
@@ -485,7 +522,17 @@ class Actor:
         self.cpu["ledger_mask"][0].copy_(torch.from_numpy(lm))
         if t % self.hz == 3:
             st = self.manager.stats(t)
-            args = (t, node, self.map, st, int(self.teacher), 0, nc, st["shelved"], self.births_per_min)
+            args = (
+                t,
+                node,
+                self.map,
+                st,
+                int(self.teacher),
+                int(self.manager.self_mode),
+                nc,
+                st["shelved"],
+                self.births_per_min,
+            )
             self.lf = np.asarray(self.ledger.flags(*args), np.float32)
         self.cpu["ledger_flags"][0].copy_(torch.from_numpy(self.lf.astype(np.float16)))
 
@@ -508,6 +555,15 @@ class Actor:
     def eps_macro(self, t):
         e = self.cfg["teacher"]["eps_macro"]
         return e["start"] + (e["end"] - e["start"]) * min(1.0, t / self.hz / 60 / e["anneal_min"])
+
+    def macro_active(self):
+        if (
+            self.result["tgt_mask"][0]
+            and not self.result["tfeats"][0, 3]
+            and not self.macro_mask[:, list(self.buttons.values())].any()
+        ):
+            self.macro_i = len(self.macro)
+        return self.macro_i < len(self.macro)
 
     def request(self, kind, reason, t, inst=0, text="", **kw):
         row = dict(t=t, kind=REQUEST_KIND.index(kind), reason=reason, instance=inst, before_t=0, after_t=0)
@@ -579,11 +635,14 @@ class Actor:
         return np.stack(self.f_win) if len(self.f_win) == self.f_win.maxlen else None
 
     def boundary(self, ev, t, node):
-        if ev is None:
+        if ev is None or (
+            ev["kind"] == "life_lost_cleared"
+            and any(not r["provisional"] for r in self.ledger.events("life_lost", ev["t"], ev["t"]))
+        ):
             return False
         out = self.manager.on_event(ev, t, node, self.lf)
         if ev.get("kind") == "completion" and not ev.get("soft") and ev.get("success") != 1:
-            self.long_t = t
+            self.long_t, self.restart_pending = t, False
             if node >= 0:
                 self.map.mark_goal_use(node, "refresh", t)
                 self.map.flags[node] |= 8
@@ -620,9 +679,12 @@ class Actor:
             if dpsi < gd["stuck_dphi"] and t - max(self.ledger.last("root_event"), self.ledger.last("crossing")) >= w:
                 self.stuck_t = t
                 self.request("LIVE", LIVE_REASON.index("stuck"), t, g.instance_id if g else 0, g.text if g else "")
-        if self.manager.recover_stuck_long or t - max(self.long_t, self.cal_t) >= gd["stuck_long_min"] * 60 * hz:
+        if (
+            self.manager.recover_stuck_long
+            or t - max(self.long_t, self.cal_t, self.long_req_t) >= gd["stuck_long_min"] * 60 * hz
+        ):
             self.manager.recover_stuck_long = False
-            self.long_t = t
+            self.long_req_t = t
             self.request("STRATEGY", 0, t)
 
     def death(self, ev, t, node):
@@ -650,6 +712,17 @@ class Actor:
         window_s = (end - start) / self.hz
         per_hour = 3600 / max(window_s, 1 / self.hz)
         ledger = self.tab["ledger"].rows
+        now = time.time()
+        self.wall_ticks.append((now, end))
+        window = self.cfg["runtime"]["rollback"]["window_min"] * 60
+        while len(self.wall_ticks) > 1 and self.wall_ticks[1][0] <= now - window:
+            self.wall_ticks.popleft()
+        if t - self.rate_t >= 60 * self.hz:
+            wall, first = self.wall_ticks[0]
+            self.rate_stats = performance(self.replay, ledger, first, end, now - wall, self.sidecar.get("w_im", 0))
+            if now - wall >= window:
+                self.rollback.observe(now, self.rate_stats)
+            self.rate_t = t
         recent = ledger[(ledger["t"] >= start) & (ledger["t"] < end)]
         completions = recent[recent["kind"] == KIND["completion"]]
         confirmed, soft, capped = {}, {}, {}
@@ -679,6 +752,8 @@ class Actor:
                 confidence = float(self.result["cos"][node, view])
         d = dict(
             t=t,
+            hud_raw_crops=self.raw_hud.stats(),
+            rollback=self.rate_stats,
             rates_window_s=window_s,
             completions_per_hour=confirmed,
             soft_completions_per_hour=soft,
@@ -702,6 +777,9 @@ class Actor:
             trust_resets=0 if self.result is None else int(self.result["trust_resets"].sum()),
             override_fractions=(self.override_total / max(t + 1, 1)).tolist(),
             student_eligible=eligible(self.manager.validation, self.cfg["manager"]["student_eligibility"]),
+            self_mode=self.manager.self_mode,
+            self_mode_until=self.manager.self_mode_until,
+            lambda_self=self.manager.lambda_self,
             student_validation=self.manager.validation,
             ctrl=self.ctrl,
             nocontrol=int(self.nocontrol),
@@ -761,6 +839,7 @@ class Actor:
             kg.h["candidates"][0, i].copy_(torch.as_tensor(cand.encoder_inputs))
         kg.h["rgb"][0].copy_(torch.from_numpy(frame.rgb.copy()))
         crops, hmask = hud.crops(frame.rgb, self.boxes)
+        self.raw_hud.push(t, crops, hmask)
         kg.h["crops"][0].copy_(torch.from_numpy(crops).permute(0, 3, 1, 2))
         self.cpu["hud_mask"][0].copy_(torch.from_numpy(hmask))
         kg.h["hud_vals"].copy_(torch.from_numpy(hud_vals))
@@ -836,7 +915,7 @@ class Actor:
         tgt_feat, tfeats, tmask = o["tgt_feat"], o["tfeats"], o["tgt_mask"]
         g, nc = self.manager.active, self.nocontrol
         scripted = self.script is not None and t < len(self.script)
-        macro_on = self.macro_i < len(self.macro)
+        macro_on = self.macro_active()
         a, mu, override, sources = o["a"][0].astype(np.int16), o["mu"][0].copy(), np.zeros(len(self.sizes), bool), set()
         if self.policy == "uniform":
             a, mu = (self.rng.random(len(self.sizes)) * self.sizes).astype(np.int16), self.uniform_lp.copy()
@@ -846,7 +925,7 @@ class Actor:
             override[:] = True
             sources.add("probe" if scripted else "injected")
         else:
-            cameras = o["camera"].astype(bool) | np.array([n in self.camera_names for n in self.effects.names])
+            cameras = np.array([self.control_class(a)[2] for a in self.servo.actions])
             steer = self.servo.act(
                 t,
                 0 if g is None else g.instance_id,

@@ -156,7 +156,7 @@ class TickGraph:
             if a.assessor is not None
             else torch.zeros(1, 3, device=a.device)
         )
-        a.effects.update(target[0], active[0], self.exposure, self.ambiguous, self.effect_reset)
+        a.effects.update(target[0], active[0], self.exposure, self.ambiguous, self.effect_reset, a.tracker.s[0, 11])
         index = (self.tick % a.ring.L).reshape(1)
         for key, dst in a.ring.x.items():
             dst.index_copy_(0, index, x[key])

@@ -57,11 +57,38 @@ def array(items, n=None):
     return {"type": "array", "items": items} | ({"maxItems": n} if n else {})
 
 
+sp = NEW["properties"]["success"]["properties"]
+NEW["properties"]["success"] = {
+    "anyOf": [
+        obj(
+            "type completion_evidence elem k",
+            **(
+                sp
+                | dict(
+                    type={"const": "counter"},
+                    elem={"type": "string", "minLength": 1},
+                    k={"type": "integer", "minimum": 1},
+                )
+            ),
+        ),
+        obj(
+            "type completion_evidence node",
+            **(sp | dict(type={"const": "node_reached"}, node={"type": "integer", "minimum": 0})),
+        ),
+        obj("type completion_evidence", **(sp | dict(type={"enum": SUCCESS[2:]}))),
+    ]
+}
+NEW["properties"]["target_node"]["minimum"] = 0
+CELL = {"type": "string", "pattern": f"^[A-{chr(64 + COLS)}][1-{ROWS}]$"}
+LIVE_SOM = json.loads(json.dumps(LIVE))
+for key in ("targets", "hazards"):
+    LIVE_SOM["properties"][key]["items"] = obj("cell", label=string(40), cell=CELL) | {"additionalProperties": False}
+
+
 CLIP = obj(
-    "within end_state camera_only damage caption",
+    "within end_state damage caption",
     within={"enum": ["closer", "same", "farther"]},
     end_state={"type": "integer", "minimum": 0, "maximum": 3},
-    camera_only={"type": "boolean"},
     damage={"enum": DAMAGE},
     caption=string(120),
 )
@@ -118,9 +145,7 @@ SCHEMA = {
         camera=array(string(24), 8),
     ),
     "POINT": obj("label box_2d", label=string(40), box_2d=BOX),
-    "POINT_SOM": obj(
-        "label cell", label=string(40), cell={"type": "string", "pattern": f"^[A-{chr(64 + COLS)}][1-{ROWS}]$"}
-    ),
+    "POINT_SOM": obj("label cell", label=string(40), cell=CELL),
 }
 SCHEMA["HUD_READ"] = SCHEMA["HUD_FOLLOWUP"] = obj(
     "before after changed",
@@ -145,12 +170,18 @@ MAX_TOKENS = {
 }
 
 
-def enum_schema(kind, names):
-    s = json.loads(json.dumps(SCHEMA[kind]))
-    if kind == "STRATEGY_ROOT":
+def enum_schema(kind, names, role_names=None, som=False):
+    s = json.loads(json.dumps(LIVE_SOM if kind == "LIVE" and som else SCHEMA[kind]))
+    if kind == "LIVE":
+        s["properties"]["macro"]["items"]["properties"]["control"] = {"enum": list(names)}
+    elif kind == "STRATEGY_ROOT":
         s["properties"]["root_elems"]["items"] = {"enum": list(names)}
     else:
         s["properties"]["controls"]["items"]["properties"]["control"] = {"enum": list(names)}
+        roles = list(role_names if role_names is not None else names)
+        for key in ("confirm", "pause", "back"):
+            s["properties"][key] = {"enum": [*roles, None]}
+        s["properties"]["camera"]["items"] = {"enum": roles}
     return s
 
 

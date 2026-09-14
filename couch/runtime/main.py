@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import time
@@ -29,11 +30,21 @@ def coldstart(cfg, rng):
 
 
 def spawn(run, name, args):
-    log = open(run / f"{name}.out", "w")
+    log = open(run / f"{name}.out", "a")
     return subprocess.Popen([sys.executable, *args], cwd=REPO, stdout=log, stderr=subprocess.STDOUT), log
 
 
-def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True, learner=True, adapter=None, stop=None):
+def main(
+    run_dir,
+    seed=1,
+    minutes=30,
+    url="http://127.0.0.1:8090",
+    teacher=True,
+    learner=True,
+    adapter=None,
+    stop=None,
+    unwhiten_tracker=False,
+):
     cfg, run = load("sm64"), Path(run_dir)
     if (run / "replay" / "header.json").exists():
         raise FileExistsError(f"Run replay already exists: {run}; use a fresh run directory.")
@@ -42,6 +53,16 @@ def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True,
     torch.cuda.set_device(dev)
     torch.set_num_threads(1)
     run.mkdir(parents=True, exist_ok=True)
+    if unwhiten_tracker:
+        cfg["perception"]["tracker"]["unwhitened_matching"] = True
+        (run / "experiment.json").write_text(
+            json.dumps(
+                dict(
+                    tracker_matching="unwhitened",
+                    deviation="Spec 4.4: undo PCA whitening only in tracker cosine matching",
+                )
+            )
+        )
     (run / "pub").mkdir(exist_ok=True)
     n = minutes * 60 * hz
     recover_embedding(run)
@@ -49,12 +70,13 @@ def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True,
     replay = Replay(run / "replay", enc.P, len(SIZES), int(SIZES.sum()), n + 16)
     procs = []
     if learner:
-        procs.append(spawn(run, "learner", ["-m", "couch.runtime.learner", str(run)]))
+        procs.append(spawn(run, "learner", ["-m", "couch.runtime.learner", str(run), str(seed)]))
     if teacher:
         procs.append(spawn(run, "teacher", ["-c", TEACHER, str(run), url]))
-    game = adapter or Sm64(run / "game", seed)
-    t0, actor = time.time(), None
+    game, t0, actor = adapter, time.time(), None
     try:
+        game = adapter or Sm64(run / "game", seed)
+        torch.manual_seed(seed)
         student = (
             Student(enc.P, enc.R, enc.C, SPEC.factors, cfg["student"], cfg["perception"]["idm"]["hidden"])
             .to(dev)
@@ -62,12 +84,30 @@ def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True,
         )
         script = coldstart(cfg, np.random.default_rng(seed))
         actor = Actor(cfg, game, enc, student, replay, dev, run, "student", run / "pub", script, Assessor(), teacher)
+        restarts = 0
 
         def stopped():
-            for process, log in procs:
+            nonlocal restarts
+            if (run / "STOP").exists() or (stop is not None and stop(actor)):
+                return True
+            for i, (process, log) in enumerate(procs):
                 if process.poll() is not None:
+                    if (
+                        Path(log.name).stem == "learner"
+                        and (run / "checkpoints" / "snapshots.json").exists()
+                        and restarts < 3
+                    ):
+                        with (run / "runtime_restarts.jsonl").open("a") as events:
+                            events.write(json.dumps(dict(t=actor.t, process="learner", code=process.returncode)) + "\n")
+                        log.close()
+                        procs[i] = spawn(run, "learner", ["-m", "couch.runtime.learner", str(run), str(seed)])
+                        restarts += 1
+                        continue
                     raise RuntimeError(f"{Path(log.name).stem} exited with code {process.returncode}: {log.name}")
-            return (run / "STOP").exists() or (stop is not None and stop(actor))
+            if actor.restart_pending:
+                game.reset()
+                actor.reset_event()
+            return False
 
         stats = actor.run(n, True, stopped)
     finally:
@@ -78,7 +118,8 @@ def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True,
                 actor.close()
         finally:
             try:
-                game.close()
+                if game is not None:
+                    game.close()
             finally:
                 for p, log in procs:
                     try:

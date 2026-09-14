@@ -1,16 +1,20 @@
 import json
 
 import numpy as np
+import pytest
 
 from couch.configs import load
 from couch.manager import candidates as cd
-from couch.manager.attempts import DEATH, SUCCESS, SUPERSEDED, TIMEOUT, Manager
+from couch.manager.attempts import DEATH, SUCCESS, SUPERSEDED, TIMEOUT, UNCONFIRMED, Manager
 from couch.manager.scoring import p_intent, pick, scores
+from couch.memory.ledger import Ledger as EventLedger
 from couch.memory.replay import LIVE_REASON, Replay, Table
 from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import TopoMap
+from couch.runtime.actor import Actor
 from couch.teacher.guards import FAMILY, SOURCE, TYPE
 from couch.teacher.guards import SUCCESS as ST
+from couch.verifier.confirm import Verifier
 
 CFG = load("sm64")
 HZ, T0 = CFG["runtime"]["tick_hz"], 1500
@@ -61,6 +65,45 @@ def make(tmp_path, schemas=None):
     return mgr, m, tables
 
 
+def test_cleared_provisional_death_becomes_unconfirmed_without_reopening_attempt(tmp_path):
+    mgr, _, tables = make(tmp_path)
+    propose(mgr, tables)
+    active = commit(mgr, T0)
+    mgr.on_event(dict(kind="life_lost", t=T0 + 50), T0 + 150, 0, FLAGS)
+    assert tables["attempts"].rows[active.row]["outcome"] == DEATH
+    mgr.on_event(dict(kind="life_lost_cleared", t=T0 + 50), T0 + 300, 0, FLAGS)
+    assert tables["attempts"].rows[active.row]["outcome"] == UNCONFIRMED
+    assert mgr.history[-1]["outcome"] == UNCONFIRMED and mgr.active is None
+
+
+@pytest.mark.parametrize("final_when", ["never", "before", "after"])
+def test_actor_preserves_final_death_when_provisional_evidence_is_cleared(tmp_path, final_when):
+    mgr, _, tables = make(tmp_path)
+    propose(mgr, tables)
+    active = commit(mgr, T0)
+    actor, verifier, td = Actor.__new__(Actor), Verifier.__new__(Verifier), T0 + 50
+    actor.manager, actor.lf = mgr, FLAGS
+    actor.ledger = EventLedger(Table.open(tmp_path, "ledger", "w"), HZ)
+    verifier.ledger, verifier.provisional, verifier.damage_seen = actor.ledger, [(td, 0)], set()
+    actor.ledger.life_lost(td, 0, 1)
+    actor.boundary(dict(kind="life_lost", t=td, provisional=1), td + 100, 0)
+    if final_when == "before":
+        actor.ledger.life_lost(td, 0, 0)
+        actor.boundary(dict(kind="life_lost", t=td, provisional=0), td + 200, 0)
+    corrected = verifier.damage_labels([dict(t_start=td - 1, t_end=td + 1, damage=0)])
+    assert len(corrected) == 1
+    actor.boundary(corrected[0], td + 300, 0)
+    expected = DEATH if final_when == "before" else UNCONFIRMED
+    assert tables["attempts"].rows[active.row]["outcome"] == mgr.history[-1]["outcome"] == expected
+    if final_when == "after":
+        actor.ledger.life_lost(td, 0, 0)
+        actor.boundary(dict(kind="life_lost", t=td, provisional=0), td + 400, 0)
+        assert tables["attempts"].rows[active.row]["outcome"] == mgr.history[-1]["outcome"] == DEATH
+    deaths = actor.ledger.events("life_lost")
+    assert len(deaths) == (final_when != "never") and all(not e["provisional"] for e in deaths)
+    assert mgr.active is None and len(tables["attempts"]) == 1 and not verifier.provisional
+
+
 def row(table, **over):
     r = dict(
         proposal_id=len(table),
@@ -107,6 +150,56 @@ def commit(mgr, t, cur=0, student=None, at_boundary=True, score=None, eps_macro=
     cands = mgr.candidates(t, cur, student, recover_armed)
     c = mgr.decide(t, cur, cands, score or score_const(), at_boundary)
     return None if c is None else mgr.commit(c, t, cur, FLAGS, cands, eps_macro)
+
+
+def test_self_mode_sustained_gate_audits_and_cooldown(tmp_path):
+    mgr, m, _ = make(tmp_path)
+    state = dict(agreement=[0.9] * 9, audits=[])
+    mgr.validation["grounder_iou"] = 0.4
+    mgr.autonomy(T0, 0.1, state)
+    assert not mgr.self_mode and mgr.lambda_self == 0
+    for values, iou, disagree in [
+        ([0.9] * 9 + [0.8], 0.4, 0.1),
+        ([0.9] * 10, 0.3, 0.1),
+        ([0.9] * 10, 0.4, 0.2),
+        ([0.9] * 9 + [float("nan")], 0.4, 0.1),
+    ]:
+        mgr.validation["grounder_iou"] = iou
+        mgr.autonomy(T0, disagree, dict(agreement=values, audits=[]))
+        assert not mgr.self_mode
+    state["agreement"].append(0.9)
+    mgr.autonomy(T0, 0.1, state)
+    assert mgr.self_mode and mgr.lambda_self == 0.7
+    assert not any(c.source == cd.SELF for c in mgr.candidates(T0, 0, student(m)))
+    state["audits"] = [[1, T0, "regressed"]]
+    mgr.autonomy(T0 + 1, 0.1, state)
+    mgr.autonomy(T0 + 2, 0.1, state)
+    assert mgr.self_mode and mgr.self_regressed == 1
+    state["audits"] += [[2, T0 + 3, "partial"]]
+    mgr.autonomy(T0 + 4, 0.1, state)
+    assert mgr.self_mode and mgr.self_regressed == 0
+    state["audits"] = [[3, T0 + 5, "regressed"], [4, T0 + 6, "regressed"], [5, T0 + 7, "partial"]]
+    mgr.autonomy(T0 + 7, 0.1, state)
+    assert not mgr.self_mode and mgr.lambda_self == 0
+    until = T0 + 7 + CFG["teacher"]["self_mode"]["exit_min"] * 60 * HZ
+    assert mgr.self_mode_until == until
+    mgr.autonomy(until - 1, 0.1, state)
+    assert not mgr.self_mode
+    mgr.autonomy(until, 0.1, state)
+    assert mgr.self_mode and mgr.self_regressed == 0
+
+
+def test_strategy_shelving_reaches_active_manager(tmp_path):
+    mgr, _, tables = make(tmp_path)
+    propose(mgr, tables)
+    a = commit(mgr, T0)
+    until = T0 + 9000
+    js = dict(restart=True, shelved=[[a.schema_id, list(a.args), until]])
+    assert mgr.strategy(js, T0 + 1, 0, FLAGS) and mgr.active is None
+    assert mgr.shelved[mgr.pair(a)] == until and tables["attempts"].rows["outcome"][0] == SUPERSEDED
+    assert not mgr.strategy(js, T0 + 2, 0, FLAGS)
+    propose(mgr, tables)
+    assert all(c.kind != "teacher" for c in mgr.candidates(T0 + 2, 0))
 
 
 def test_ttl_invariants(tmp_path):

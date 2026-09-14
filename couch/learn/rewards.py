@@ -183,7 +183,8 @@ def bootstrap_inputs(win, lab, rows, replay, snap, cfg):
         f[FLAG["age_over_ttl"]] = min(2, f[FLAG["age_over_ttl"]] + age)
     if not cuts or snap is None:
         return out
-    m, total = replay.m, len(replay)
+    m = {k: np.asarray(replay.m[k]) for k in ("t", "planner_ids", "planner_adj", "planner_feats", "node_id", "visits")}
+    total = len(replay)
     seen, events = getattr(replay, "_planner_events", (0, np.zeros(0, np.int64)))
     for start in range(max(1, seen), total, CHUNK):
         end = min(total, start + CHUNK)
@@ -200,13 +201,19 @@ def bootstrap_inputs(win, lab, rows, replay, snap, cfg):
     event_pos = 0
     for tick, b, j in cuts:
         end = bi + int(nxt[b, j])
-        while event_pos < len(events) and m["t"][events[event_pos]] <= tick:
-            i = events[event_pos]
-            valid = np.flatnonzero(snap.known(m["planner_ids"][i]))
-            ids = m["planner_ids"][i, valid]
-            adjacency[np.ix_(ids, ids)] = m["planner_adj"][i][np.ix_(valid, valid)]
-            flags[ids] = m["planner_feats"][i, valid, 3:5]
-            event_pos += 1
+        stop = np.searchsorted(m["t"][events], tick, side="right")
+        for off in range(event_pos, stop, 1024):
+            ee = events[off : min(stop, off + 1024)]
+            ids = m["planner_ids"][ee]
+            valid = snap.known(ids)
+            observed = valid[:, :, None] & valid[:, None, :]
+            pairs = (ids[:, :, None] * n + ids[:, None, :])[observed]
+            unique, latest = np.unique(pairs[::-1], return_index=True)
+            adjacency.ravel()[unique] = m["planner_adj"][ee][observed][len(pairs) - 1 - latest]
+            nodes = ids[valid]
+            unique, latest = np.unique(nodes[::-1], return_index=True)
+            flags[unique] = m["planner_feats"][ee, :, 3:5][valid][len(nodes) - 1 - latest]
+        event_pos = stop
         cutoff, cur = int(win["t"][b, end - 1]), int(win["node_id"][b, end - 1])
         iid = int(inst[b, keep[b, j]])
         valid_goal = 0 < iid < len(replay.goals) and replay.goals[iid]["valid"]
@@ -244,7 +251,18 @@ def bootstrap_inputs(win, lab, rows, replay, snap, cfg):
     return out
 
 
-def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=None, contracts_rows=None, version=None):
+def labels(
+    win,
+    snap,
+    cfg,
+    burnin=None,
+    ledger=None,
+    goals=None,
+    attempts_rows=None,
+    contracts_rows=None,
+    version=None,
+    ground_cache=None,
+):
     burnin = cfg["learn"]["burnin"] if burnin is None else burnin
     hz, B, W = cfg["runtime"]["tick_hz"], *win["F"].shape[:2]
     n = W - burnin
@@ -267,7 +285,11 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
     lab["loc_valid"] = ok
     lab.update(dijkstra_next=z(d=np.int64), dijkstra_dist=z(), plan_valid=z(d=bool))
     resets = [r["t"] for r in ledger.events("reset")] if ledger is not None else ()
-    lab.update(ground_labels(win, contracts_rows, cfg, burnin, resets), tnode_target=z(256), tnode_valid=z(d=bool))
+    lab.update(
+        ground_labels(win, contracts_rows, cfg, burnin, resets, ground_cache),
+        tnode_target=z(256),
+        tnode_valid=z(d=bool),
+    )
     lab.update(e_g_next=z(256), intent_valid=z(d=bool), type=z(d=np.int64), succ=z(d=np.int64), elem=z(d=np.int64))
     lab.update(k=z(), k_valid=z(d=bool), contract_valid=z(d=bool))
     if ledger is None and goals is None:
@@ -344,11 +366,16 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
 def hud_batch(crops_rows, labels_rows, elements, B, rng, now, recent_ticks):
     if crops_rows is None or labels_rows is None or not len(crops_rows) or not len(labels_rows):
         return None
-    ts, ci = np.unique(crops_rows["t"], return_index=True)
+    tagged = ["schema_t" in rows.dtype.names for rows in (crops_rows, labels_rows)]
+    if tagged[0] != tagged[1]:
+        return None
+    keys = ("t", "schema_t") if tagged[0] else ("t",)
+    ct, lt = (np.rec.fromarrays([rows[k] for k in keys], names=keys) for rows in (crops_rows, labels_rows))
+    ts, ci = np.unique(ct, return_index=True)
     V, M = np.zeros((len(ts), 8), np.float32), np.zeros((len(ts), 8), bool)
-    pos = np.searchsorted(ts, labels_rows["t"])
+    pos = np.searchsorted(ts, lt)
     pos = np.minimum(pos, len(ts) - 1)
-    hit = ts[pos] == labels_rows["t"]
+    hit = ts[pos] == lt
     for s in range(8):
         m = hit & (labels_rows["mask"][:, s] > 0)
         p, v = pos[m][::-1], labels_rows["vals"][m, s][::-1]
@@ -358,13 +385,16 @@ def hud_batch(crops_rows, labels_rows, elements, B, rng, now, recent_ticks):
     ok = np.flatnonzero(M.any(1))
     if not len(ok):
         return None
-    rec = ok[ts[ok] >= now - recent_ticks]
+    rec = ok[ts["t"][ok] >= now - recent_ticks]
     nr = int(round(B * HUD_RECENT_FRAC)) if len(rec) else 0
     j = np.concatenate([rng.choice(rec, nr), rng.choice(ok, B - nr)])
-    bar = np.zeros(8, bool)
-    bar[: len(elements)] = [e.get("type") == "bar" for e in elements[:8]]
+    bar = np.zeros((B, 8), bool)
+    if tagged[0]:
+        bar = crops_rows["is_bar"][ci[j]].astype(bool)
+    else:
+        bar[:, : len(elements)] = [e.get("type") == "bar" for e in elements[:8]]
     crops = crops_rows["crops"][ci[j]].transpose(0, 1, 4, 2, 3)
-    return dict(crops=np.ascontiguousarray(crops), vals=V[j], val_mask=M[j], is_bar=np.tile(bar, (B, 1)))
+    return dict(crops=np.ascontiguousarray(crops), vals=V[j], val_mask=M[j], is_bar=bar)
 
 
 def clean(replay, t_end, burnin):
@@ -372,10 +402,10 @@ def clean(replay, t_end, burnin):
 
 
 def window(replay, t_end, burnin):
-    idx = np.arange(t_end - burnin + 1, t_end + 1)
+    t_end = np.asarray(t_end)
+    idx = t_end[..., None] + np.arange(1 - burnin, 1)
     d = {k: replay.m[k][idx] for k in PERCEPTION + ("a", "t")}
-    d["hz0"] = np.zeros_like(replay.hz[0])
-    return d
+    return dict(d, hz0=np.zeros(t_end.shape + replay.hz.shape[1:], replay.hz.dtype))
 
 
 def attempt_batch(rows, replay, ledger, snap, cfg, rng, now):
@@ -386,7 +416,12 @@ def attempt_batch(rows, replay, ledger, snap, cfg, rng, now):
     succ = np.array([by_inst.get(int(s), -1) for s in rows["successor"]])
     ok = np.flatnonzero((rows["t_end"] >= 0) & (succ >= 0) & (rows["t_end"][np.maximum(succ, 0)] >= 0))
     ok = np.array(
-        [i for i in ok if all(clean(replay, int(rows[k][i]), burnin) for k in ("t_start", "t_end"))], np.int64
+        [
+            i
+            for i in ok
+            if rows["instance"][i] % 5 and all(clean(replay, int(rows[k][i]), burnin) for k in ("t_start", "t_end"))
+        ],
+        np.int64,
     )
     if not len(ok):
         return None
@@ -395,11 +430,7 @@ def attempt_batch(rows, replay, ledger, snap, cfg, rng, now):
     nr = int(round(B * lc["recent_frac"])) if len(rec) else 0
     j = np.concatenate([rng.choice(rec, nr), rng.choice(ok, B - nr)])
     r, s = rows[j], rows[succ[j]]
-    ws = [window(replay, int(t), burnin) for t in r["t_start"]]
-    we = [window(replay, int(t), burnin) for t in r["t_end"]]
-    at = dict(
-        start={k: np.stack([w[k] for w in ws]) for k in ws[0]}, end={k: np.stack([w[k] for w in we]) for k in we[0]}
-    )
+    at = {k: window(replay, r[f"t_{k}"], burnin) for k in ("start", "end")}
     for k, t in (("start", r["t_start"]), ("end", r["t_end"])):
         at[f"ledger_in_{k}"], at[f"ledger_mask_{k}"] = ledger.tokens_batch(t)
         at[f"ledger_flags_{k}"] = r[f"ledger_flags_{k}"]

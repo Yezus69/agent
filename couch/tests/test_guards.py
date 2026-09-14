@@ -2,13 +2,14 @@ import hashlib
 import itertools
 
 import numpy as np
+import pytest
 
-from couch.adapter.base import STICK
+from couch.adapter.base import STICK, ActionSpec
 from couch.adapter.sm64 import SPEC
 from couch.configs import load
 from couch.memory.replay import Table
 from couch.memory.schemas import SchemaTable
-from couch.teacher.guards import FAMILY, SOURCE, SUCCESS, TYPE, Contract, apply, decode_macro
+from couch.teacher.guards import FAMILY, SOURCE, SUCCESS, TYPE, Contract, apply, decode_macro, macro_controls
 
 CFG = load("sm64")
 R, C = 15, 20
@@ -38,6 +39,8 @@ def ctx(**over):
         done=[],
         shelved={},
         active=None,
+        active_instance=0,
+        macro_controls=macro_controls(SPEC),
         hops=lambda n: 3,
         hud_vals={"lives": 4.0, "stars": 0.0},
         desc=lambda n: None,
@@ -75,7 +78,10 @@ def row(i=None, v=None):
 
 def test_keep_and_new():
     x = ctx()
-    assert apply(dict(contract=dict(action="keep")), x) == (None, "keep")
+    keep = dict(contract=dict(action="keep"))
+    assert apply(keep, x)[1].startswith("requery: no active contract")
+    assert apply(keep, x | dict(active_instance=1)) == (None, "keep")
+    assert apply(keep, x | dict(active_instance=2))[1].startswith("requery: the tagged contract")
     c, reason = apply(js(), x)
     assert reason == "new" and isinstance(c, Contract)
     assert c.instance_id == 1 and c.schema_id == 1 and c.text == "collect a star"
@@ -277,7 +283,8 @@ def test_tracked_steering_macros_and_named_authority():
     jump = [dict(control="A", value="tap", ms=200)]
     assert apply(js(macro=stick), x)[0].macro is None
     new_target = js(type="navigate", success=dict(type="place_transition"), macro=stick)
-    assert apply(new_target, ctx())[0].macro is None
+    assert apply(new_target, ctx(tracked=False))[0].macro == stick
+    assert apply(new_target, ctx(tracked=True))[0].macro is None
     assert apply(js(macro=jump), x)[0].macro == jump
     a, mask = decode_macro(jump, SPEC, 10)
     actor = np.tile(N, (2, 1))
@@ -337,15 +344,14 @@ def test_decode_macro():
         dict(control="B", value="hold", ms=500),
         dict(control="stick_l", value="half_left", ms=200),
         dict(control="Z", value="release", ms=100),
-        dict(control="nothing", value="hold", ms=100),
         dict(control="right", value="release", ms=50),
     ]
     a, mask = decode_macro(macro, SPEC, 10)
-    assert mask[:10, 0].all() and not mask[:10, 1:].any() and mask[10:13, 1].all() and not mask[21].any()
-    assert a.shape == (23, 15) and a.dtype == np.int16
+    assert mask[:10, 0].all() and not mask[:10, 1:].any() and mask[10:13, 1].all() and mask[21, 0]
+    assert a.shape == (22, 15) and a.dtype == np.int16
     assert (a[:10] == row(0, STICK["forward"])).all() and (a[10] == row(1, 1)).all() and (a[11:13] == N).all()
     assert (a[13:18] == row(2, 2)).all() and (a[18:20] == row(0, STICK["half_left"])).all()
-    assert (a[20:23] == N).all()
+    assert (a[20:] == N).all()
     assert decode_macro(None, SPEC, 10)[0].shape == (0, 15) and decode_macro([], SPEC, 10)[0].shape == (0, 15)
     odd = [
         dict(control="stick_l", value="release", ms=100),
@@ -356,6 +362,22 @@ def test_decode_macro():
     b, _ = decode_macro(odd, SPEC, 10)
     assert (b[:2] == N).all() and (b[2] == row(1, 1)).all() and (b[3] == row(0, STICK["forward"])).all()
     assert decode_macro(macro[:1], SPEC, 20)[0].shape == (20, 15)
+
+
+def test_macro_controls_reject_unknown_names_before_keep_or_proposal():
+    for control in ("confirm", "nothing", "stick_r"):
+        macro = [dict(control=control, value="tap", ms=500)]
+        for action in ("new", "keep"):
+            c, reason = apply(js(action=action, macro=macro), ctx(active_instance=1))
+            assert c is None and reason.startswith("requery: unknown macro control")
+        with pytest.raises(ValueError, match="unknown macro control"):
+            decode_macro(macro, SPEC, 10)
+    spec = ActionSpec([("buttons", "tap_hold", 1)], {"buttons": ["Jump"]})
+    assert macro_controls(spec) == ["Jump"]
+    a, mask = decode_macro([dict(control="Jump", value="tap", ms=200)], spec, 10)
+    assert a[:, 0].tolist() == [1, 0] and mask.all()
+    with pytest.raises(ValueError, match="unknown macro control"):
+        decode_macro([dict(control="forward", value="hold", ms=500)], spec, 10)
 
 
 def test_schema_table_merge_and_lru(tmp_path):

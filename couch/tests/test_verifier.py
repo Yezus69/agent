@@ -102,8 +102,49 @@ def run(v, i, ts, cur, hops, new_node=0, nocontrol=0, ctrl=1.0, psi=0.0, teacher
     return [e for e in evs if e is not None]
 
 
+def test_next_valid_damage_label_corrects_only_covered_provisional_deaths(tmp_path):
+    from couch.memory.ledger import Ledger as EventLedger
+
+    v, _, _, _, _, _ = make(tmp_path)
+    v.ledger = ledger = EventLedger(Table.open(tmp_path, "ledger", "w"), HZ)
+    for t in (100, 300, 500):
+        v.life_lost(t, 2, False, True, False)
+    v.life_lost(700, 2, True, False, False)
+
+    def label(t, damage):
+        return dict(t_start=t - 10, t_end=t + 10, damage=damage, query_t=800)
+
+    rows = [label(50, 0), label(100, 0), label(300, 2), label(500, -1), label(700, 0)]
+    assert [e["t"] for e in v.damage_labels(rows)] == [100]
+    assert [e["t"] for e in v.provisional_due(800)] == [300, 500]
+    assert [e["t"] for e in v.damage_labels([label(300, 0), label(500, 1)])] == [500]
+    assert [e["t"] for e in ledger.events("life_lost")] == [300, 700]
+    assert v.damage_labels(rows) == [] and len(ledger.events("life_lost_cleared")) == 2
+
+
 def answer(lw, instance, before_t, after_t, ans, t):
     lw.append(instance=instance, before_t=before_t, after_t=after_t, answer=ans, query_t=t)
+
+
+def test_root_verify_requires_yes_and_rearms_after_no(tmp_path):
+    v, led, _, _, _, lw = make(tmp_path)
+    for iid, before, after, ans in [
+        (1, 0, 20, 1),
+        (-1, 0, 10, 1),
+        (-1, 0, 20, 2),
+        (-1, 0, 30, 1),
+        (-1, 0, 40, 1),
+        (-1, 0, 50, 2),
+        (-1, 0, 60, 1),
+    ]:
+        answer(lw, iid, before, after, ans, after + 10)
+    events = v.root_verify(lw.rows, lambda t: t // 10)
+    assert [(r["t"], r["node"]) for r in events] == [(30, 3)]
+    assert v.root_verify(lw.rows, lambda t: t // 10) == []
+    answer(lw, -1, 0, 70, 0, 80)
+    answer(lw, -1, 70, 90, 1, 100)
+    assert [r["t"] for r in v.root_verify(lw.rows, lambda t: 4)] == [90]
+    assert len(led.of("root_event")) == 2 and all(r["elem"] == -1 for r in led.of("root_event"))
 
 
 def test_verifier_typed_evidence(tmp_path):

@@ -19,6 +19,7 @@ from couch.memory.ledger import Ledger
 from couch.memory.replay import Replay, Table
 from couch.memory.skills import anchor_steps, sample, segments, windows
 from couch.memory.topomap import Snapshot
+from couch.runtime.checkpoint import Checkpoints
 from couch.runtime.publish import replace, write_blob
 from couch.student.model import Student
 from couch.teacher.guards import SOURCE
@@ -33,7 +34,16 @@ def ready(replay, cfg):
     return bool(len(starts) and (cs[starts + W] == cs[starts]).any())
 
 
-def run(trainer, publish_dir, first_update_s=0, rate_caps=(1, 3), publish_every_s=5, stop_file=None, t0=None):
+def run(
+    trainer,
+    publish_dir,
+    first_update_s=0,
+    rate_caps=(1, 3),
+    publish_every_s=5,
+    stop_file=None,
+    t0=None,
+    checkpoints=None,
+):
     stop_file = Path(stop_file or Path(publish_dir) / "STOP")
     t0 = t0 or time.time() - len(trainer.replay) / trainer.cfg["runtime"]["tick_hz"]
     full_due = idm_due = pub_due = log_due = 0.0
@@ -48,8 +58,14 @@ def run(trainer, publish_dir, first_update_s=0, rate_caps=(1, 3), publish_every_
         if elapsed >= first_update_s and now >= full_due and ready(trainer.replay, trainer.cfg):
             started = time.time()
             stats.update(trainer.update())
-            full_due = started + 1 / (rate_caps[0] if elapsed < 600 else rate_caps[1])
-        if now >= pub_due:
+            cap = (rate_caps[0] if elapsed < 600 else rate_caps[1]) * trainer.metrics.get("overfit_rate_factor", 1.0)
+            stats["rate_cap"] = max(trainer.lc["rate_cap_per_s"]["min"], cap)
+            full_due = started + 1 / stats["rate_cap"]
+            if checkpoints is not None:
+                rolled = checkpoints.update(trainer, time.time(), len(trainer.replay))
+                if rolled is not None:
+                    write_blob(*rolled, publish_dir)
+        if now >= pub_due and (checkpoints is None or checkpoints.publish_allowed(now)):
             approved = trainer.publish_blob()
             if approved is not None:
                 blob, sidecar = approved
@@ -132,10 +148,18 @@ def providers(rd, cfg, replay, rng):
 
     def lab(win, version, burnin=None, train=True):
         ledger.sync()
+        tracker = cfg["perception"]["tracker"]
+        if tracker.get("unwhitened_matching") and "matching_scale" not in tracker:
+            basis = torch.load(rd / "pca.pt", map_location="cpu", weights_only=True)["W_p"]
+            tracker["matching_scale"] = basis.float().norm(dim=0).clamp_min(1e-12).reciprocal().tolist()
         bi = lc["burnin"] if burnin is None else burnin
         batch.snapshot = snap()
+        if not hasattr(batch, "ground_cache"):
+            batch.ground_cache = {}
         boxes = sources(rows("contracts"), rows("macros"), replay.goals)
-        out = labels(win, batch.snapshot, cfg, bi, ledger, replay.goals, rows("attempts"), boxes, version)
+        out = labels(
+            win, batch.snapshot, cfg, bi, ledger, replay.goals, rows("attempts"), boxes, version, batch.ground_cache
+        )
         if train:
             out["contract_valid"] &= win["goal_instance_id"][:, bi:] % 5 != 0
             ar, tt = rows("attempts"), win["t"][:, bi:]
@@ -160,6 +184,11 @@ def providers(rd, cfg, replay, rng):
     def attempts():
         ledger.sync()
         return attempt_batch(rows("attempts"), replay, ledger, snap(), cfg, rng, len(replay))
+
+    def qh_calibration():
+        ledger.sync()
+        ar, snapshot = rows("attempts"), snap()
+        return (ar, ledger, snapshot) if ar is not None and snapshot is not None else None
 
     def skills():
         return segments(rows("ledger"), replay, cfg)
@@ -209,6 +238,7 @@ def providers(rd, cfg, replay, rng):
         bootstrap=lambda win, lab, rr: bootstrap_inputs(win, lab, rr, replay, batch.snapshot, cfg),
         hud=hud,
         attempts=attempts,
+        qh_calibration=qh_calibration,
         skill=skill,
         anchors=lambda: anchor_steps(skills(), cfg),
         labeled=lambda: labeled(replay, rows, snap(), cfg, rng),
@@ -218,8 +248,11 @@ def providers(rd, cfg, replay, rng):
     )
 
 
-def main(run_dir):
+def main(run_dir, seed=1):
     rd, cfg = Path(run_dir), load("sm64")
+    experiment = rd / "experiment.json"
+    if experiment.exists() and json.loads(experiment.read_text()).get("tracker_matching") == "unwhitened":
+        cfg["perception"]["tracker"]["unwhitened_matching"] = True
     rc, lc = cfg["runtime"], cfg["learn"]
     dev = torch.device(rc["learner_device"])
     torch.cuda.set_device(dev)
@@ -229,19 +262,27 @@ def main(run_dir):
     if stop.exists():
         return
     w, h = cfg["adapter"]["framebuffer"]
+    torch.manual_seed(seed)
     student = Student(
         w * h // 256, h // 16, w // 16, SPEC.factors, cfg["student"], cfg["perception"]["idm"]["hidden"]
     ).to(dev)
     trainer = Trainer(
         student, Assessor().to(dev), replay, cfg, dev, providers(rd, cfg, replay, np.random.default_rng(0))
     )
-    run(
-        trainer,
-        rd / "pub",
-        rate_caps=(lc["rate_cap_per_s"]["first10min"], lc["rate_cap_per_s"]["after"]),
-        publish_every_s=rc["publish"]["interval_s"],
-    )
+    checkpoints = Checkpoints(rd, cfg)
+    try:
+        if checkpoints.restore(trainer) is not None:
+            write_blob(*trainer.approved.publish(), rd / "pub")
+        run(
+            trainer,
+            rd / "pub",
+            rate_caps=(lc["rate_cap_per_s"]["first10min"], lc["rate_cap_per_s"]["after"]),
+            publish_every_s=rc["publish"]["interval_s"],
+            checkpoints=checkpoints,
+        )
+    finally:
+        checkpoints.close()
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], int(sys.argv[2]) if len(sys.argv) > 2 else 1)

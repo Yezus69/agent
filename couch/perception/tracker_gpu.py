@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from couch.perception.tracker import matching_scale
+
 
 def kernel(device):
     src = Path(__file__).with_name("tracker.cu")
@@ -26,7 +28,7 @@ def kernel(device):
     lib = ctypes.CDLL(str(out))
     fn = lib.track
     fn.argtypes = (
-        [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p] * 2 + [ctypes.c_int] + [ctypes.c_void_p] * 6
+        [ctypes.c_void_p] * 5 + [ctypes.c_int] * 3 + [ctypes.c_void_p] * 3 + [ctypes.c_int] + [ctypes.c_void_p] * 6
     )
     fn.restype = None
     return fn
@@ -39,6 +41,7 @@ class GPUTracker:
         self.cfg, self.R, self.C, self.t, self.fn = cfg, R, C, -1, kernel(device)
         self.n = n = cfg["max_targets"] + cfg["max_hazards"]
         self.tpl = torch.zeros(n, 128, device=device)
+        self.scale = torch.tensor(matching_scale(cfg.get("matching_scale", np.ones(128, np.float32))), device=device)
         self.s = torch.zeros(n, 16, device=device)
         self.hist = torch.zeros(n, 50, device=device)
         self.counters = torch.zeros(4, device=device)
@@ -69,6 +72,9 @@ class GPUTracker:
         self.applied = torch.zeros(n, dtype=torch.int64, device=device)
         self.sync(self.host, self.area_hist, self.counts, self.t)
 
+    def set_scale(self, scale):
+        self.scale.copy_(torch.as_tensor(matching_scale(scale), device=self.scale.device))
+
     def update(self, F, tick):
         if F.device != self.tpl.device or tick.device != F.device or torch.cuda.current_device() != F.device.index:
             raise ValueError("Tracker inputs and current CUDA stream must use the tracker device")
@@ -84,6 +90,7 @@ class GPUTracker:
             self.C,
             self.n,
             self.params.data_ptr(),
+            self.scale.data_ptr(),
             self.ring.data_ptr(),
             len(self.ring),
             tick.data_ptr(),

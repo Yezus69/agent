@@ -108,6 +108,11 @@ def guarded_macro(macro, tracked):
     return macro
 
 
+def macro_controls(spec):
+    names = [n for name, kind, _ in spec.factors for n in ([name] if kind == "grid" else spec.names[name])]
+    return list(dict.fromkeys(names + (list(STICK) if any(kind == "grid" for _, kind, _ in spec.factors) else [])))
+
+
 def bind_target(rows, schema_id, box, F, R, C, new_id):
     seen, uncertain = set(), []
     y, x = np.indices((R, C))
@@ -158,6 +163,9 @@ def target(o, F, sent_t, R, C):
 
 
 def apply(js, ctx):
+    for m in js.get("macro") or []:
+        if m["control"] not in ctx["macro_controls"]:
+            return None, f"requery: unknown macro control {m['control']!r}; use an adapter control name"
     boxes = [o["box_2d"] for k in ("targets", "hazards") for o in js.get(k) or [] if "box_2d" in o]
     if any(len(b) != 4 or not (0 <= b[0] < b[2] <= 1000 and 0 <= b[1] < b[3] <= 1000) for b in boxes):
         return None, "box: point to a nonempty box within the 0-1000 image grid"
@@ -165,6 +173,10 @@ def apply(js, ctx):
         return None, "overlay: point to a world object, not a screen overlay"
     c = js["contract"]
     if c["action"] == "keep":
+        if not ctx["active_instance"]:
+            return None, "requery: no active contract to keep; propose a new goal"
+        if ctx["tag"]["instance"] != ctx["active_instance"]:
+            return None, "requery: the tagged contract is no longer active; propose a new goal"
         return None, "keep"
     s = c.get("success") or {}
     type_, st = c.get("type"), s.get("type")
@@ -257,7 +269,7 @@ def apply(js, ctx):
         justification = f"{line}; undone"
     lo, hi = g["ttl_s"]
     ttl = float(np.clip(c.get("timeout_s") or hi, lo, hi))
-    macro = guarded_macro(js.get("macro"), ctx.get("tracked", False) or bool(targets and targets[0]["valid"]))
+    macro = guarded_macro(js.get("macro"), ctx.get("tracked", False))
     fam = FAMILY.index("place" if st == "node_reached" else "text")
     tg = targets[0] if targets else None
     enc = encode_inputs(
@@ -318,14 +330,16 @@ def decode_macro(macro, action_spec, tick_hz):
     base, slot, grids, i = neutral(action_spec), {}, [], 0
     for name, kind, n in action_spec.factors:
         if kind == "grid":
-            slot[name], grids = i, grids + [i]
+            slot[name.lower()], grids = i, grids + [i]
         else:
-            slot.update({b: i + j for j, b in enumerate(action_spec.names[name])})
+            slot.update({b.lower(): i + j for j, b in enumerate(action_spec.names[name])})
         i += 1 if kind == "grid" else n
     rows, masks = [], []
     for m in macro or []:
         control, value, n = m["control"], m["value"].lower(), max(1, round(m["ms"] * tick_hz / 1000))
-        control = control.upper() if control.upper() in slot else control.lower()
+        control = control.lower()
+        if control not in slot and not (grids and control in STICK):
+            raise ValueError(f"unknown macro control {m['control']!r}")
         a = np.tile(base, (n, 1))
         mask = np.zeros(a.shape, bool)
         if control in STICK or slot.get(control) in grids:

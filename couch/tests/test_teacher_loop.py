@@ -14,7 +14,7 @@ from couch.memory.replay import LIVE_REASON, REQUEST_KIND, VERIFY_REASON, Replay
 from couch.memory.topomap import TopoMap
 from couch.runtime import teacher_loop as tl
 from couch.teacher.admission import Admission
-from couch.teacher.client import WIDTH
+from couch.teacher.client import WIDTH, image_part, som, som_box
 from couch.teacher.guards import OUTCOME, SOURCE
 from couch.teacher.schema import valid
 from couch.tests.test_replay import L, P, S, step
@@ -250,7 +250,7 @@ class FakeClient:
     def chat(self, messages, kind, schema=None):
         content = messages[1]["content"]
         assert messages[0]["role"] == "system" and content
-        assert (schema is not None) == (kind == "STRATEGY_ROOT" or (kind == "CONTROLS" and len(content) > 1))
+        assert (schema is not None) == (kind in ("LIVE", "STRATEGY_ROOT", "CONTROLS"))
         self.kinds.append(kind)
         self.mgr.tick(self.loop.source.t)
         k = self.n[kind] = self.n.get(kind, 0) + 1
@@ -300,7 +300,7 @@ def embed(texts):
     return out / np.linalg.norm(out, axis=1, keepdims=True)
 
 
-def build(root):
+def build(root, control_hints=None):
     make_run(root)
     clk = [0.0]
     now = lambda: clk[0]  # noqa: E731
@@ -317,6 +317,7 @@ def build(root):
         root,
         pairs,
         sleep=lambda s: clk.__setitem__(0, clk[0] + s),
+        control_hints=control_hints,
     )
     loop.client.loop, loop.client.mgr = loop, Manager(root, source)
     return source, loop
@@ -370,7 +371,7 @@ def test_loop_on_synthetic_replay(tmp_path):
     assert len(changed) == 1 and changed["t"][0] + 2 * HZ == follows["t"][0]
     assert any((labels["t"] == changed["t"][0] - 2 * HZ) & (labels["mask"][:, 1] > 0))
     assert labels["vals"][0, 0] == 4 and labels["mask"][0].tolist() == [1] + [0] * 7
-    assert len(loop.tables["hud_crops"]) == len(set(labels["t"].tolist()))
+    assert "hud_crops" not in loop.tables and not (tmp_path / "replay" / "hud_crops.bin").exists()
     assert loop.n["root_increments"] == 1 and loop.report()["comparative_hud_reads"] >= 5
     assert loop.root["elems"] == ["stars"] and loop.root["slots"] == [1]
     hs = json.loads((tmp_path / "hud_schema.json").read_text())
@@ -453,6 +454,118 @@ def test_requests_and_shelves(tmp_path):
     )
 
 
+def test_controls_requests_keep_brief_hints_and_summary_vocabulary(tmp_path):
+    hints = dict(pause_controls=["START"], confirm_control="A", camera_controls=["C_LEFT", "C_RIGHT"])
+    source, loop = build(tmp_path, hints)
+    source.clock = lambda: 190.0
+    loop.triggers = lambda: None
+    sent = []
+
+    def chat(messages, kind, schema=None):
+        sent.append((messages, schema))
+        reply = dict(
+            controls=[dict(control="B", effect="no visible effect")], confirm="A", pause="START", camera=["C_LEFT"]
+        )
+        assert kind == "CONTROLS" and valid(kind, reply, schema)
+        return SimpleNamespace(
+            text=json.dumps(reply),
+            obj=reply,
+            ok=True,
+            finish="stop",
+            prompt_tokens=1,
+            completion_tokens=1,
+            seconds=0,
+            aborted=False,
+        )
+
+    loop.client.chat = chat
+    control = next(c for c in loop.control_frames if c[0] == "B")
+    for payload in (dict(controls=[control]), dict(summary=True)):
+        loop.push(dict(kind="CONTROLS", forced=True, payload=payload))
+        assert loop.step()
+    names = [n for n, _ in loop.control_frames]
+    for i, (messages, schema) in enumerate(sent):
+        parts = messages[1]["content"]
+        assert parts[0] == dict(type="text", text="Brief: " + CFG["brief"])
+        assert json.loads(parts[1]["text"].split(": ", 1)[1]) == hints
+        assert sum(p["type"] == "image_url" for p in parts) == (8 if i == 0 else 0)
+        assert ", ".join(names) in parts[-1]["text"]
+        props = schema["properties"]
+        assert props["controls"]["items"]["properties"]["control"]["enum"] == (["B"] if i == 0 else names)
+        assert props["confirm"]["enum"] == names + [None]
+    assert json.loads((tmp_path / "controls.json").read_text())["confirm"] == "A"
+
+
+def test_self_mode_records_ema_history_and_tagged_self_audits(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    job = dict(
+        kind="LIVE",
+        payload={},
+        tag=dict(instance=0, epoch=0, t=1500, intent=embed([DOOR_JS["contract"]["text"]])[0].tolist()),
+    )
+    for _ in range(30):
+        loop.live(DOOR_JS, job, 1900)
+    state = json.loads((tmp_path / "self_mode.json").read_text())
+    assert len(state["agreement"]) == 10 and min(state["agreement"]) > 0.8 and not state["audits"]
+    assert state["agreement"][-1] == loop.admission.agree and state["agreement"][-1] < 1
+    loop.client.mgr.att.append(instance=1, source=SOURCE.index("self"), t_start=100, t_end=1500)
+    loop.client.mgr.att.append(instance=2, source=SOURCE.index("teacher"), t_start=1501, t_end=-1)
+    job["tag"].update(instance=1, t=1400)
+    loop.live(KEEP | dict(progress="regressed"), job, 1900)
+    job["tag"].update(instance=2, t=1600)
+    loop.live(KEEP | dict(progress="regressed"), job, 1900)
+    state = json.loads((tmp_path / "self_mode.json").read_text())
+    assert state["audits"] == [[1, 1400, "regressed"]]
+    assert state["agreement"] == loop.self_status["agreement"]
+    job["tag"].update(instance=1, t=1450)
+    loop.live(KEEP | dict(progress="regressed"), job, 1900)
+    job["tag"].update(t=1490)
+    loop.live(KEEP | dict(progress="partial"), job, 1900)
+    assert json.loads((tmp_path / "self_mode.json").read_text())["audits"] == [
+        [1, 1400, "regressed"],
+        [2, 1450, "regressed"],
+        [3, 1490, "partial"],
+    ]
+
+
+def test_strategy_rejects_recent_schema_and_publishes_shelving(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    text = PLAN[0]["text"]
+    loop.client.mgr.att.append(instance=1, schema_id=0, text=text.encode(), e_g=embed([text])[0], t_end=-1)
+    job = dict(kind="STRATEGY", forced=True, payload=dict(stuck=True))
+    ctx = loop.ctx(job)
+    assert ctx["avoid"] == text
+    loop.handle("STRATEGY", REPLY["STRATEGY"], job)
+    assert job["verdict"] == "strategy repeats a recent schema"
+    assert not (tmp_path / "strategy.json").exists() and loop.admission.queue[-1]["payload"]["retry"]
+    new = dict(REPLY["STRATEGY"], plan=[dict(text="find another entrance", success_type="place_transition")] + PLAN[1:])
+    sid = loop.schemas.assign(embed(["collect a star"])[0], "collect a star", 2, 0, ("stars", 1, None))
+    loop.handle("STRATEGY", new, job)
+    result = json.loads((tmp_path / "strategy.json").read_text())
+    assert result == dict(t=1900, restart=False, shelved=[[sid, ["stars", 1, None], 10900]])
+    assert loop.narrative.d["plan"][0]["text"] == "find another entrance"
+
+
+def test_root_verify_queues_fresh_frames_without_counter(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    job = dict(kind="LIVE", payload={}, tag=dict(instance=0, epoch=0, t=1500))
+    loop.root.update(verify_text="mission completion screen appears", elems=[])
+    loop.live(KEEP, job, 1900)
+    query = next(j for j in loop.admission.queue if j["kind"] == "VERIFY")
+    assert query["payload"] == dict(
+        instance=-1, before_t=0, after_t=1500, goal="Root objective", evidence=loop.root["verify_text"]
+    )
+    loop.handle("VERIFY", dict(achieved="no"), query | {"tag": job["tag"]})
+    assert loop.root_before == 1500 and loop.tables["verify_labels"].rows[0]["instance"] == -1
+    loop.admission.queue.clear()
+    loop.root["elems"] = ["stars"]
+    loop.live(KEEP, job, 1900)
+    assert not any(j["kind"] == "VERIFY" for j in loop.admission.queue)
+
+
 def test_hud_values_only_from_comparative_reads(tmp_path):
     source, loop = build(tmp_path)
     source.clock = lambda: 190.0
@@ -512,10 +625,48 @@ def test_comparative_followups_do_not_confirm_other_increments(tmp_path):
     assert (events[0]["value_before"], events[0]["value_after"]) == (6, 7)
 
 
+def test_hud_schema_epoch_discards_old_jobs_and_read_chains(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    loop.hud_schema(REPLY["HUD_SCHEMA"], 100)
+    loop.label(100, 1, 0, 100)
+    old = next(j for j in loop.admission.queue if j["kind"] == "HUD_READ" and j["payload"]["slot"] == 1)
+    loop.ctx(old)
+    assert old["payload"]["schema_t"] == old["tag"]["schema_t"] == 100
+    loop.followups = [(220, 1, 200)]
+    loop.stale_read[1] = 90
+    loop.push(dict(kind="HUD_FOLLOWUP", t=3000, payload=dict(t=3000, slot=1, t_inc=200)))
+    loop.hud_schema(REPLY["HUD_SCHEMA"], 200)
+    assert not loop.followups and not loop.stale_read and not loop.pending
+    assert (loop.hud.label_t == -1).all() and all(not any(c) for c in loop.hud.chain)
+    assert loop.ctx(old) is None
+    loop.handle("HUD_READ", dict(before=0, after=99, changed=True), old)
+    assert old["verdict"] == "stale HUD schema" and len(loop.tables["hud_labels"]) == 1
+    reads = [j for j in loop.admission.queue if j["kind"] == "HUD_READ"]
+    assert len(reads) == 2 and all(j["payload"]["schema_t"] == 200 for j in reads)
+    new = next(j for j in reads if j["payload"]["slot"] == 1)
+    loop.ctx(new)
+    loop.handle("HUD_READ", dict(before=3, after=3, changed=False), new)
+    labels = loop.tables["hud_labels"].rows
+    assert labels["schema_t"].tolist() == [100, 200, 200]
+    assert loop.hud.chain[1][0][-1][1] == 3
+    live = dict(kind="LIVE", payload={})
+    loop.ctx(live)
+    assert live["tag"]["schema_t"] == 200
+    loop.handle("LIVE", KEEP | dict(hud_reads={"stars": 99}), live)
+    assert len(loop.tables["hud_labels"]) == 3
+    loop.write_hud_schema()
+    saved = json.loads((tmp_path / "hud_schema.json").read_text())
+    assert saved["t"] == saved["schema_t"] == 200
+
+
 def test_retro_order_swap_consistency(tmp_path):
     source, loop = build(tmp_path)
     source.clock = lambda: 190.0
     first = dict(A=clip(3, "closer", False, "approaches"), B=clip(1, "same", True, "camera turns"), preferred="equal")
+    for c in (first["A"], first["B"]):
+        c.pop("camera_only")
+    assert valid("RETRO", first)
     second = dict(A=first["B"], B=clip(2, "farther", False, "moves away"), preferred="equal")
     job = dict(kind="RETRO", payload=dict(a=(600, 680), b=(800, 880), goal="enter the doorway"), tag=dict(t=880))
     loop.handle("RETRO", first, job)
@@ -527,6 +678,7 @@ def test_retro_order_swap_consistency(tmp_path):
     assert pairs["preferred"].tolist() == [2, 2] and pairs["order"].tolist() == [0, 1]
     assert pairs["consistent"].tolist() == [[1, 0, 1, 0, 1], [1, 1, 0, 1, 0]]
     assert clips["within"].tolist() == [-2, 0, 0, -2] and clips["end_state"].tolist() == [-1, 1, 1, -1]
+    assert clips["camera_only"].tolist() == [-1] * 4
 
 
 def test_overlay_box_fails_pointing_and_requeries_once(tmp_path):
@@ -545,6 +697,101 @@ def test_overlay_box_fails_pointing_and_requeries_once(tmp_path):
     assert retry["payload"]["requery"] and "not a screen overlay" in retry["payload"]["reason"]
     loop.live(DOOR_JS, {**job, "payload": retry["payload"]}, 0)
     assert len(loop.tables["contracts"]) == 0 and loop.n["requeried"] == 1
+
+
+def test_failed_pointing_probe_marks_live_and_converts_cells_before_guards(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    loop.triggers = lambda: None
+    for t in range(CFG["teacher"]["pointing_probe"]["frames"]):
+        loop.handle("POINT", dict(label="object", box_2d=[0, 0, 20, 20]), dict(payload=dict(t=t), tag=dict(t=t)))
+    assert loop.mode == "som" and not any(p["passed"] for p in loop.points)
+    reply = DOOR_JS | dict(targets=[dict(label="passage", cell="D3")], hazards=[dict(label="hazard", cell="E3")])
+
+    def chat(messages, kind, schema=None):
+        assert kind == "LIVE" and valid(kind, reply, schema)
+        parts = messages[1]["content"]
+        images = [p for p in parts if p["type"] == "image_url"]
+        assert images[-1] == image_part(som(source.jpeg(source.t)), IMG["current"])
+        assert images[-2] == image_part(source.jpeg(source.t), IMG["clip"])
+        assert (
+            "bounding box" not in messages[0]["content"] and "cell holding most of the target" in messages[0]["content"]
+        )
+        assert "dialog box" in parts[-1]["text"] and "targets: cell labels" in parts[-1]["text"]
+        assert "columns A to H" in parts[-1]["text"] and "rows 1 to 5" in parts[-1]["text"]
+        assert not valid(kind, reply | dict(targets=[dict(cell="I1")]), schema)
+        assert not valid(kind, reply | dict(hazards=[dict(box_2d=DOOR)]), schema)
+        assert not valid(kind, reply | dict(macro=[dict(control="confirm", value="tap", ms=500)]), schema)
+        loop.mode = "box"
+        return SimpleNamespace(
+            text=json.dumps(reply),
+            obj=reply,
+            ok=True,
+            finish="stop",
+            prompt_tokens=1,
+            completion_tokens=1,
+            seconds=0,
+            aborted=False,
+        )
+
+    loop.client.chat = chat
+    loop.push(dict(kind="LIVE", forced=True))
+    assert loop.step()
+    row = loop.tables["contracts"].rows[0]
+    assert row["boxes"][0].tolist() == som_box("D3") and row["boxes"][3].tolist() == som_box("E3")
+    assert row["tgt_valid"][[0, 3]].tolist() == [1, 1]
+    assert reply["targets"] == [dict(label="passage", cell="D3")]
+    ctx = loop.ctx(dict(kind="LIVE", payload={}))
+    assert not ctx["som"]
+
+
+def test_live_macro_vocabulary_and_keep_require_the_active_tag(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    loop.triggers = lambda: None
+    reply = KEEP | dict(macro=[dict(control="A", value="tap", ms=500)])
+
+    def chat(messages, kind, schema=None):
+        assert kind == "LIVE" and valid(kind, reply, schema)
+        line = messages[1]["content"][-1]["text"]
+        assert "Allowed macro control names: " in line and "stick_l" in line and "C_LEFT" in line
+        assert schema["properties"]["macro"]["items"]["properties"]["control"]["enum"] == loop.macro_controls
+        assert not valid(kind, reply | dict(macro=[dict(control="confirm", value="tap", ms=500)]), schema)
+        return SimpleNamespace(
+            text=json.dumps(reply),
+            obj=reply,
+            ok=True,
+            finish="stop",
+            prompt_tokens=1,
+            completion_tokens=1,
+            seconds=0,
+            aborted=False,
+        )
+
+    loop.client.chat = chat
+    loop.push(dict(kind="LIVE", forced=True))
+    assert loop.step() and loop.n["requeried"] == 1 and not len(loop.tables["macros"])
+    retry = next(j for j in loop.admission.queue if j["kind"] == "LIVE")
+    assert "no active contract" in retry["payload"]["reason"]
+    assert loop.step() and loop.n["requeried"] == 1 and not len(loop.tables["contracts"])
+    att = loop.client.mgr.att
+    att.append(instance=1, source=SOURCE.index("self"), t_start=100, t_end=-1)
+    job = dict(kind="LIVE", payload={})
+    loop.ctx(job)
+    assert loop.guard_ctx(job, source.t)["active"] is None
+    loop.live(reply, job, source.t)
+    assert job["verdict"] == "keep" and len(loop.tables["macros"]) == 1
+    att.rows["t_end"][0] = 1800
+    loop.live(reply, job, source.t)
+    assert job["verdict"].startswith("requery: no active contract") and len(loop.tables["macros"]) == 1
+    att.append(instance=2, source=SOURCE.index("frontier"), t_start=1801, t_end=-1)
+    loop.live(reply, job, source.t)
+    assert job["verdict"].startswith("requery: the tagged contract") and len(loop.tables["macros"]) == 1
+    loop.ctx(job)
+    loop.live(reply, job, source.t)
+    assert job["verdict"] == "keep" and loop.tables["macros"].rows["instance"].tolist() == [1, 2]
+    loop.live(reply | dict(macro=[dict(control="confirm", value="tap", ms=500)]), job, source.t)
+    assert job["verdict"].startswith("requery: unknown macro control") and len(loop.tables["macros"]) == 2
 
 
 def test_narrative_trim_and_clip_spacing(tmp_path):

@@ -65,6 +65,7 @@ def test_gate_decision_is_applied_before_snapshot_approval(monkeypatch):
     tr.lc = tr.cfg["learn"]
     tr.lc["imagination"]["every"] = tr.cfg["anchors"]["check_every_updates"] = 1
     tr.step, tr.w_im, tr.H_eff, tr.skill_probe_t, tr.recovery = 0, 0.0, 0, 0, None
+    tr.lambda_prior = 1.0
     tr.replay, tr.metrics, tr.counters, tr.pending = [], {}, {}, {}
     tr.S, tr.S_H, tr.stream, tr.batch = 1.0, 1.0, None, {"sentinel": True}
     tr.sample, tr.h2d = lambda: {"sentinel": True}, lambda x: x
@@ -78,9 +79,18 @@ def test_gate_decision_is_applied_before_snapshot_approval(monkeypatch):
 
     approved = []
     tr.step_groups, tr.evaluate_idm, tr.evaluate = step, lambda: None, lambda: None
-    tr.anchor_check = lambda: approved.append((tr.step, tr.H_eff, tr.w_im))
+    tr.anchor_check = lambda: approved.append(
+        (tr.step, tr.H_eff, tr.w_im, tr.lambda_prior, tr.metrics["qh_calibrated"])
+    )
     decisions = iter([dict(H_eff=4, w_im=1.0), dict(H_eff=0, w_im=0.0)])
+
+    def calibrate(trainer):
+        trainer.lambda_prior = 0.5 if trainer.step == 1 else 1.0
+        return dict(qh_calibrated=trainer.step == 1)
+
+    monkeypatch.setattr(training.overfit, "measure", lambda _: {})
+    monkeypatch.setattr(training.qh, "measure", calibrate)
     monkeypatch.setattr(training.gate, "measure", lambda _: next(decisions))
     Trainer.update(tr)
     Trainer.update(tr)
-    assert approved == [(1, 4, 1.0), (2, 0, 0.0)]
+    assert approved == [(1, 4, 1.0, 0.5, True), (2, 0, 0.0, 1.0, False)]

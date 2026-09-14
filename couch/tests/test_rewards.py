@@ -172,6 +172,20 @@ def test_rewards_labels_from_tables(tmp_path):
         assert lab2[k].shape == lab[k].shape and lab2[k].dtype == lab[k].dtype, k
 
 
+def test_boundary_windows_keep_order_endpoints_and_zero_state(tmp_path):
+    replay, ends = fill(tmp_path / "replay"), np.array([150, 75, 150])
+    batch = rewards.window(replay, ends, BURNIN)
+    assert batch["hz0"].shape == (3, 5120) and not batch["hz0"].any()
+    for i, t in enumerate(ends):
+        scalar = rewards.window(replay, int(t), BURNIN)
+        assert scalar.keys() == batch.keys()
+        for k, value in scalar.items():
+            expected = np.zeros(5120, replay.hz.dtype) if k == "hz0" else replay.m[k][t - BURNIN + 1 : t + 1]
+            assert value.dtype == batch[k].dtype == expected.dtype
+            np.testing.assert_array_equal(value, expected)
+            np.testing.assert_array_equal(batch[k][i], expected)
+
+
 def test_attempt_batch_provider(tmp_path):
     replay, snap, lg = fill(tmp_path / "replay"), chain_map(), ledger_of(tmp_path / "replay")
     at, rng = attempts_of(tmp_path / "replay"), np.random.default_rng(0)
@@ -197,7 +211,7 @@ def test_hud_stream_provider(tmp_path):
     rng = np.random.default_rng(0)
     img = {t: rng.integers(0, 255, (8, 64, 64, 3), dtype=np.uint8) for t in (10, 20, 30)}
     for t in (10, 20, 30):
-        crops.append(t=t, crops=img[t], mask=[1, 1, 1, 0, 0, 0, 0, 0])
+        crops.append(t=t, crops=img[t], mask=[1, 1, 1, 0, 0, 0, 0, 0], is_bar=[0, 0, 1, 0, 0, 0, 0, 0], schema_t=0)
 
     def label(t, slot, v):
         vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
@@ -300,3 +314,39 @@ def test_bootstrap_planner_uses_old_goal_and_causal_edges(tmp_path):
     for key in ("node_desc", "node_feats", "adj", "nmask", "desc_goal", "goal_is_place"):
         assert not boot[key].any()
     assert np.array_equal(boot["desc_cur"][0, 1], unit(1)) and boot["flags"][0, 1].sum() == 2
+
+
+def test_bootstrap_planner_retains_unseen_edges_and_clears_later_observations(tmp_path):
+    r, snap = fill(tmp_path / "replay"), chain_map()
+    w = window(r, [140, 140], BURNIN + 20)
+    lab = rewards.labels(w, snap, CFG, BURNIN, goals=r.goals)
+    w["t"] += np.array([873, 1898])[:, None]
+    w["node_id"][:] = 0
+    rows = dict(keep=np.full((2, 1), 5), nxt=np.full((2, 1), 6), valid=np.ones((2, 1), bool), cont=np.ones((2, 1)))
+    cfg = dict(CFG, learn=dict(CFG["learn"], burnin=BURNIN))
+    r.n = 2050
+    for key in ("t", "planner_ids", "planner_adj", "planner_feats", "node_id", "visits"):
+        r.m[key] = np.repeat(np.asarray(r.m[key][:1]), r.n, axis=0)
+    r.m["t"][:] = np.arange(r.n)
+    r.m["planner_ids"][:] = -1
+    r.m["planner_ids"][:, :4] = np.arange(4)
+    r.m["planner_ids"][:, 4] = snap.next_id
+    r.m["planner_feats"][:, 0, 3] = np.arange(r.n) % 2
+    for i in range(3):
+        r.m["planner_adj"][:, i, i + 1] = 1
+    r.m["planner_ids"][1024:, 2:4] = -1
+    r.m["planner_adj"][2048:, 0, 1] = 0
+    r.m["planner_feats"][2049, 0, 4] = 1
+    boot = rewards.bootstrap_inputs(w, lab, rows, r, snap, cfg)
+    for b in range(2):
+        ids = boot["node_desc"][b, 0].argmax(-1)
+        pos = {int(ids[j]): j for j in np.flatnonzero(boot["nmask"][b, 0])}
+        assert set(pos) == {0, 1, 2, 3}
+        assert boot["adj"][b, 0, pos[0], pos[1]] == (b == 0)
+        assert boot["adj"][b, 0, pos[1], pos[2]] and boot["adj"][b, 0, pos[2], pos[3]]
+        np.testing.assert_array_equal(boot["node_feats"][b, 0, pos[0], 3:5], [1 - b, 0])
+    r.n = 2049
+    del r._planner_events
+    repeated = rewards.bootstrap_inputs(w, lab, rows, r, snap, cfg)
+    for key in boot:
+        np.testing.assert_array_equal(boot[key], repeated[key])

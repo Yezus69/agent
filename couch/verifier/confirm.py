@@ -46,6 +46,7 @@ class Verifier:
         )
         self.hist = deque(maxlen=cfg["ledger"]["crossing"]["pre_region_min"] * 60 * hz)
         self.cursor, self.pending, self.provisional, self.place_t, self.bar_fired = 0, [], [], [], False
+        self.damage_seen = set()
         self.t, self.cur, self.teacher_on = -1, -1, False
         self.start(None, 0, -1, None)
 
@@ -182,6 +183,9 @@ class Verifier:
     def root_followups(self, rows, source=0):
         return self.root_.followups(rows, self.t, source, self.teacher_on)
 
+    def root_verify(self, rows, node_at):
+        return self.root_.verify(rows, node_at)
+
     def life_lost(self, t, cur, bar_zero_ctrl_drop, teleport_after_nocontrol, menu_active):
         fired, self.bar_fired = self.bar_fired, bar_zero_ctrl_drop
         if bar_zero_ctrl_drop and not fired:
@@ -195,6 +199,22 @@ class Verifier:
 
     def place_near(self, t):
         return any(abs(tp - t) <= DEATH_WINDOW_S * self.hz for tp in self.place_t)
+
+    def damage_labels(self, rows):
+        out = []
+        for r in rows:
+            if r["damage"] < 0:
+                continue
+            for ev in self.ledger.events("life_lost"):
+                t = int(ev["t"])
+                if not ev["provisional"] or t in self.damage_seen or not r["t_start"] <= t <= r["t_end"]:
+                    continue
+                self.damage_seen.add(t)
+                if r["damage"] != 2:
+                    self.ledger.clear_life_lost(t)
+                    self.provisional = [p for p in self.provisional if p[0] != t]
+                    out.append(dict(kind="life_lost_cleared", t=t, node=ev["node"]))
+        return out
 
     def provisional_due(self, t):
         out, keep = [], []

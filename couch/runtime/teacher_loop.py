@@ -1,6 +1,7 @@
 import json
 import threading
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 import cv2
@@ -15,7 +16,7 @@ from couch.perception import hud
 from couch.runtime import probe
 from couch.runtime.publish import replace
 from couch.teacher import guards, prompts
-from couch.teacher.admission import Admission
+from couch.teacher.admission import HUD, Admission
 from couch.teacher.client import som_box
 from couch.teacher.guards import OUTCOME, SOURCE, SUCCESS, TYPE
 from couch.teacher.schema import enum_schema
@@ -32,7 +33,7 @@ DAMAGE = {"none": 0, "damage": 1, "death": 2}
 ANSWER = {"no": 0, "yes": 1, "unknown": 2}
 PREFERRED = {"A": 0, "B": 1, "equal": 2}
 VERIFY_IDX, TEACHER = SUCCESS.index("teacher_verify"), SOURCE.index("teacher")
-TEACHER_TABLES = ("contracts", "verify_labels", "hud_labels", "hud_crops", "clip_labels", "pair_labels", "macros")
+TEACHER_TABLES = ("contracts", "verify_labels", "hud_labels", "clip_labels", "pair_labels", "macros")
 REASON_LINE = {
     "boot": "the run has just started; propose the first goal",
     "stuck": "the policy is stuck: no new place and no progress for 90 s",
@@ -210,24 +211,39 @@ class Narrative:
 
 class TeacherLoop:
     def __init__(
-        self, cfg, source, client, embedder, admission, brief, action_spec, run_dir, retro_pairs=None, sleep=time.sleep
+        self,
+        cfg,
+        source,
+        client,
+        embedder,
+        admission,
+        brief,
+        action_spec,
+        run_dir,
+        retro_pairs=None,
+        sleep=time.sleep,
+        control_hints=None,
     ):
         self.cfg, self.tc, self.hz = cfg, cfg["teacher"], cfg["runtime"]["tick_hz"]
         self.source, self.client, self.embed, self.admission, self.sleep = source, client, embedder, admission, sleep
         self.brief, self.spec, self.run_dir = brief, action_spec, Path(run_dir)
+        self.macro_controls = guards.macro_controls(action_spec)
+        self.control_hints = control_hints or {}
         self.retro_pairs = list(retro_pairs or [])
         self.tables = {k: Table.open(self.run_dir / "replay", k, "w") for k in TEACHER_TABLES}
         self.narrative, self.schemas = Narrative(), SchemaTable(cfg["schemas"])
         self.track_counts = {}
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
-        self.elements, self.boxes, self.hud_t, self.labelled, self.stale_read = [], [], -1, set(), {}
+        self.elements, self.boxes, self.hud_t, self.stale_read = [], [], -1, {}
         self.hud_change = hud.Change()
         self.hud_reads = 0
         self.hud_schema_t, self.hud_push_t = None, None
         self.root = {"elems": [], "slots": [], "verify_text": None, "done": False}
+        self.root_before = 0
         self.controls, self.controls_done, self.restart = None, 0, []
         self.proposals, self.shelved = {}, {}
         self.agree, self.verdicts = [], []
+        self.self_status, self.self_audit = dict(agreement=[], audits=[]), 0
         self.mode, self.points = "box", []
         self.log = open(self.run_dir / "teacher.log", "w")
         self.counts, self.n = {}, dict(proposed=0, stale=0, rejected=0, requeried=0, root_increments=0)
@@ -260,6 +276,8 @@ class TeacherLoop:
 
     def push(self, job):
         job = {"forced": False, "t": self.source.t, "tag": None, "payload": {}, **job}
+        if job["kind"] in HUD:
+            job["payload"].setdefault("schema_t", self.hud_schema_t)
         if job["t"] > self.source.t:
             self.pending.append(job)
             return True
@@ -448,10 +466,15 @@ class TeacherLoop:
 
     def ctx(self, job):
         k, p, t = job["kind"], job["payload"], self.source.t
+        if k in HUD and p.get("schema_t", self.hud_schema_t) != self.hud_schema_t:
+            return None
         a = self.source.active(t)
         job["tag"] = dict(instance=0 if a is None else int(a["instance"]), epoch=len(self.source.rows("attempts")))
         job["tag"]["t"], job["t_query"] = p.get("t", t), t
+        if k in (*HUD, "LIVE"):
+            job["tag"]["schema_t"] = p.get("schema_t", self.hud_schema_t)
         if k == "LIVE":
+            job["som"] = self.mode == "som"
             job["tag"]["intent"] = self.source.stats().get("intent_next")
             cur, lv, n = self.source.node(t), self.tc["live"], self.cfg["map"]["landmarks"]["live"]
             snap = self.source.snapshot()
@@ -461,6 +484,7 @@ class TeacherLoop:
                 narrative=self.narrative.text(),
                 brief=self.brief,
                 controls=self.controls_str(),
+                macro_controls=self.macro_controls,
                 hud=self.hud_str(t),
                 done=self.done_str(self.done(cur)),
                 active=self.active_str(t, p),
@@ -468,6 +492,7 @@ class TeacherLoop:
                 thumbs=self.source.thumbs(ids),
                 clip=self.source.clip(t, lv["clip_frames"], lv["clip_span_s"]),
                 current=self.source.jpeg(t),
+                som=job["som"],
                 stuck=bool(p.get("stuck")),
                 failure_clips=self.failure_clips() if p.get("stuck") else [],
             )
@@ -487,10 +512,20 @@ class TeacherLoop:
             return dict(goal=p["goal"], evidence=p["evidence"], before=before, after=after)
         if k == "STRATEGY":
             ids = self.source.landmarks(self.cfg["map"]["landmarks"]["strategy"], self.named())
+            rows = self.source.rows("attempts")
+            p["avoid"] = (
+                [
+                    dict(text=r["text"].decode(errors="replace"), e_g=r["e_g"].tolist())
+                    for r in rows[rows["schema_id"] >= 0][-3:]
+                ]
+                if p.get("stuck")
+                else []
+            )
             return dict(
                 narrative=self.narrative.text(),
                 brief=self.brief,
                 ledger_summary=self.ledger_str(),
+                avoid="; ".join(r["text"] for r in p["avoid"]),
                 thumbs=self.source.thumbs(ids),
                 failure_clips=self.failure_clips() if p.get("stuck") else [],
             )
@@ -513,12 +548,17 @@ class TeacherLoop:
             crops, _ = self.source.crops(p["t"], self.boxes)
             return dict(crop=jpeg_bytes(crops[p["slot"]]), name=e["name"], type=e["type"])
         if k == "CONTROLS":
+            prior = dict(
+                brief=self.brief, control_hints=self.control_hints, role_names=[n for n, _ in self.control_frames]
+            )
             if p.get("summary"):
                 eff = "; ".join(f"{x['control']}: {x['effect']}" for x in self.controls["controls"])
-                return dict(controls=[], effects=eff, names=[n for n, _ in self.control_frames])
+                return dict(prior, controls=[], effects=eff, names=prior["role_names"])
             ref = [self.source.jpeg(i) for i in self.reference_ticks]
             return dict(
-                controls=[(name, [self.source.jpeg(i) for i in ticks]) for name, ticks in p["controls"]], reference=ref
+                prior,
+                controls=[(name, [self.source.jpeg(i) for i in ticks]) for name, ticks in p["controls"]],
+                reference=ref,
             )
         if k == "POINT":
             return dict(current=self.source.jpeg(p["t"]), som=self.mode == "som")
@@ -537,14 +577,17 @@ class TeacherLoop:
         if ctx is None:
             return True
         qk, out = self.query_kind(kind), []
+        ctx["image_model"] = getattr(self.client, "image_model", None)
         msgs = prompts.messages(qk, ctx)
-        if qk == "STRATEGY_ROOT":
+        if qk == "LIVE":
+            names = ctx["macro_controls"]
+        elif qk == "STRATEGY_ROOT":
             names = [e["name"] for e in self.elements]
         elif qk == "CONTROLS":
-            names = [n for n, _ in ctx["controls"]]
+            names = ctx.get("names") or [n for n, _ in ctx["controls"]]
         else:
             names = []
-        schema = enum_schema(qk, names) if names else None
+        schema = enum_schema(qk, names, ctx.get("role_names"), job.get("som", False)) if names else None
 
         def work():
             r = self.client.chat(msgs, qk, schema)
@@ -614,6 +657,9 @@ class TeacherLoop:
 
     def handle(self, kind, js, job):
         t, p, tag = self.source.t, job["payload"], job["tag"]
+        if kind in HUD and p.get("schema_t", self.hud_schema_t) != self.hud_schema_t:
+            job["verdict"] = "stale HUD schema"
+            return
         if kind == "LIVE":
             self.live(js, job, t)
         elif kind == "RETRO":
@@ -649,6 +695,8 @@ class TeacherLoop:
                 answer=ANSWER[js["achieved"]],
                 query_t=t,
             )
+            if p["instance"] == -1 and js["achieved"] == "no":
+                self.root_before = p["after_t"]
         elif kind == "HUD_CHANGE":
             cur, _ = self.source.crops(p["t"], self.boxes)
             self.hud_change.rereference(cur, [p["slot"]])
@@ -665,6 +713,18 @@ class TeacherLoop:
             self.narrative.d["root_schema"] = f"root elements: {self.root['elems']}; verify: {self.root['verify_text']}"
             self.write_hud_schema()
         elif kind == "STRATEGY":
+            avoid = p.get("avoid", [])
+            if (
+                avoid
+                and np.max(np.asarray([r["e_g"] for r in avoid]) @ self.embed([js["plan"][0]["text"]])[0])
+                > self.schemas.merge_cos
+            ):
+                job["verdict"] = "strategy repeats a recent schema"
+                if not p.get("retry"):
+                    self.push(dict(kind="STRATEGY", forced=True, payload=dict(stuck=True, retry=True)))
+                else:
+                    self.push(dict(kind="LIVE", forced=True, payload=dict(stuck=True, reason=job["verdict"])))
+                return
             until = t + self.tc["guards"]["shelve_min"] * 60 * self.hz
             self.narrative.replace(js, until)
             for s in js.get("shelve") or []:
@@ -672,6 +732,14 @@ class TeacherLoop:
                 if near and near[0][1] > self.cfg["schemas"]["merge_cos"]:
                     self.shelved[(near[0][0], self.schemas.row(near[0][0])["last_args"])] = until
             self.restart.append((t, bool(js.get("restart"))))
+            write_json(
+                self.run_dir / "strategy.json",
+                dict(
+                    t=t,
+                    restart=bool(js.get("restart")),
+                    shelved=[[sid, args, end] for (sid, args), end in self.shelved.items() if end > t],
+                ),
+            )
             self.narrative.save(self.run_dir / "narrative.json")
         elif kind == "CONTROLS":
             c = self.controls or dict(controls=[], confirm=None, pause=None, camera=[])
@@ -695,7 +763,7 @@ class TeacherLoop:
             self.point_mode()
 
     def write_hud_schema(self):
-        d = dict(t=self.hud_schema_t, elements=self.elements, root_elems=self.root["elems"])
+        d = dict(t=self.hud_schema_t, schema_t=self.hud_schema_t, elements=self.elements, root_elems=self.root["elems"])
         d.update(root_slots=self.root["slots"], root_verify_text=self.root["verify_text"])
         write_json(self.run_dir / "hud_schema.json", d)
 
@@ -746,6 +814,8 @@ class TeacherLoop:
             done=self.done(cur),
             shelved=self.shelved_now(t),
             active=active,
+            active_instance=0 if a is None else int(a["instance"]),
+            macro_controls=self.macro_controls,
             target_rows=self.tables["contracts"].rows,
             track_counts=self.track_counts,
             idm_armed=stats.get("idm_armed", False),
@@ -768,6 +838,32 @@ class TeacherLoop:
 
     def live(self, js, job, t):
         tag, p, lv = job["tag"], job["payload"], self.tc["live"]
+        if job.get("som"):
+            js = js | {
+                key: [
+                    {k: v for k, v in target.items() if k != "cell"} | dict(box_2d=som_box(target["cell"]))
+                    for target in js.get(key) or []
+                ]
+                for key in ("targets", "hazards")
+            }
+        if (
+            self.root["verify_text"]
+            and not self.root["elems"]
+            and tag["t"] - self.root_before >= self.tc["verify"]["min_gap_s"] * self.hz
+            and not any(j["kind"] == "VERIFY" and j["payload"].get("instance") == -1 for j in self.admission.queue)
+        ):
+            self.push(
+                dict(
+                    kind="VERIFY",
+                    payload=dict(
+                        instance=-1,
+                        before_t=self.root_before,
+                        after_t=tag["t"],
+                        goal="Root objective",
+                        evidence=self.root["verify_text"],
+                    ),
+                )
+            )
         if tag["instance"] > 0:
             self.tables["clip_labels"].append(
                 t_start=max(0, tag["t"] - lv["clip_span_s"] * self.hz),
@@ -795,7 +891,7 @@ class TeacherLoop:
                 self.push(dict(kind="VERIFY", payload=pl))
         ctx = self.guard_ctx(job, t)
         c, reason = guards.apply(js, ctx)
-        macro = guards.guarded_macro(js.get("macro"), ctx["tracked"] or bool(js.get("targets")))
+        macro = guards.guarded_macro(js.get("macro"), ctx["tracked"])
         if reason == "keep" and (macro or js.get("targets")) and tag["instance"] > 0:
             encoded = json.dumps(macro or [], separators=(",", ":")).encode()
             if len(encoded) <= 320:
@@ -836,6 +932,12 @@ class TeacherLoop:
                 c, reason = guards.apply({**js, "contract": soft}, self.guard_ctx(job, t))
         if c is not None:
             self.propose(c, job, t)
+        attempts = self.source.rows("attempts")
+        source = attempts[attempts["instance"] == tag["instance"]]
+        if len(source) and source[-1]["source"] == SOURCE.index("self"):
+            self.self_audit += 1
+            self.self_status["audits"].append([self.self_audit, tag["t"], js["progress"]])
+        write_json(self.run_dir / "self_mode.json", self.self_status)
 
     def propose(self, c, job, t):
         tag, a = job["tag"], self.source.rows("attempts")
@@ -893,6 +995,9 @@ class TeacherLoop:
             cos = float(np.asarray(intent, np.float32) @ c.e_g)
             self.agree.append(cos)
             self.admission.agreement(cos)
+            self.self_status["agreement"] = (self.self_status["agreement"] + [self.admission.agree])[
+                -self.tc["self_mode"]["n_queries"] :
+            ]
 
     def clip_row(self, c, span, t, within_valid, end_valid, other):
         return self.tables["clip_labels"].append(
@@ -901,7 +1006,7 @@ class TeacherLoop:
             instance=self.source.instance_at(span[1]),
             end_state=int(c["end_state"]) if end_valid else -1,
             within=WITHIN[c["within"]] if within_valid else -2,
-            camera_only=int(bool(c["camera_only"])) if c["camera_only"] == other["camera_only"] else -1,
+            camera_only=-1,
             damage=DAMAGE[c["damage"]] if c["damage"] == other["damage"] else -1,
             weight=1.0,
             kind=0,
@@ -942,21 +1047,26 @@ class TeacherLoop:
         self.hud.label(t, slot, v)
         vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
         vals[slot], mask[slot] = v, 1
-        self.tables["hud_labels"].append(t=t, vals=vals, mask=mask, hud_changed=2 * followup, query_t=query_t)
-        self.crops_row(t)
-
-    def crops_row(self, t):
-        if t in self.labelled:
-            return
-        crops, mask = self.source.crops(t, self.boxes)
-        self.tables["hud_crops"].append(t=t, crops=crops, mask=mask)
-        self.labelled.add(t)
+        self.tables["hud_labels"].append(
+            t=t,
+            vals=vals,
+            mask=mask,
+            hud_changed=2 * followup,
+            query_t=query_t,
+            schema_t=self.hud_schema_t if self.hud_schema_t is not None else -1,
+        )
 
     def hud_schema(self, js, tq):
         els = list(js["elements"])[: self.cfg["perception"]["hud"]["max_elements"]]
         self.elements, self.boxes = els, [e["box_2d"] for e in els]
+        self.hud = hud.HudSource(self.cfg["perception"]["hud"]["source"], self.hz)
         self.hud.schema(els)
         self.hud_change, self.hud_schema_t = hud.Change(), tq
+        self.stale_read.clear()
+        self.followups.clear()
+        self.queued.difference_update(HUD)
+        self.admission.queue = [j for j in self.admission.queue if j["kind"] not in HUD]
+        self.pending = [j for j in self.pending if j["kind"] not in HUD]
         self.root["slots"] = [i for i, e in enumerate(els) if e["name"] in self.root["elems"]]
         for i, e in enumerate(els):
             if e["type"] in ("counter", "timer", "bar"):
@@ -998,6 +1108,7 @@ class TeacherLoop:
             hud_schema=self.elements,
             controls=self.controls,
             agreement=dict(cos=self.agree, ema=st["agreement"]),
+            self_mode=self.self_status,
             restart=self.restart,
             retro_pairs_left=len(self.retro_pairs),
             comparative_hud_reads=self.hud_reads,
@@ -1005,7 +1116,7 @@ class TeacherLoop:
 
 
 def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None, verify_jobs=()):
-    from couch.adapter.sm64 import SPEC
+    from couch.adapter.sm64 import SPEC, Sm64
     from couch.teacher.client import Client
     from couch.teacher.embed import Embedder, recover_embedding
 
@@ -1014,7 +1125,20 @@ def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None,
     recover_embedding(run_dir, embedder)
     source = Source(run_dir, cfg["runtime"]["tick_hz"], playback)
     admission = Admission(cfg["teacher"], lambda: time.monotonic() - t0)
-    loop = TeacherLoop(cfg, source, Client(url), embedder, admission, cfg["brief"], SPEC, run_dir, retro_pairs)
+    client = Client(url)
+    (run_dir / "teacher_model.json").write_text(json.dumps(client.model()))
+    loop = TeacherLoop(
+        cfg,
+        source,
+        client,
+        embedder,
+        admission,
+        cfg["brief"],
+        SPEC,
+        run_dir,
+        retro_pairs,
+        control_hints=asdict(Sm64.control_hints),
+    )
     for before_t, after_t, goal, evidence in verify_jobs:
         loop.push(
             dict(

@@ -157,6 +157,10 @@ class Replay:
         return {k: r[k].copy() for k in GOAL.names}
 
 
+LEGACY_HUD = {
+    "hud_labels": [("t", "i8"), ("vals", "f4", (8,)), ("mask", "u1", (8,)), ("hud_changed", "u1"), ("query_t", "i8")],
+    "hud_crops": [("t", "i8"), ("crops", "u1", (8, 64, 64, 3)), ("mask", "u1", (8,))],
+}
 TABLES = {
     "clip_labels": [
         ("t_start", "i8"),
@@ -180,8 +184,8 @@ TABLES = {
         ("order", "u1"),
     ],
     "verify_labels": [("instance", "i4"), ("before_t", "i8"), ("after_t", "i8"), ("answer", "i1"), ("query_t", "i8")],
-    "hud_labels": [("t", "i8"), ("vals", "f4", (8,)), ("mask", "u1", (8,)), ("hud_changed", "u1"), ("query_t", "i8")],
-    "hud_crops": [("t", "i8"), ("crops", "u1", (8, 64, 64, 3)), ("mask", "u1", (8,))],
+    "hud_labels": LEGACY_HUD["hud_labels"] + [("schema_t", "i8")],
+    "hud_crops": LEGACY_HUD["hud_crops"] + [("schema_t", "i8"), ("is_bar", "u1", (8,))],
     "contracts": [
         ("proposal_id", "i4"),
         ("schema_id", "i4"),
@@ -330,7 +334,11 @@ class Table:
 
     @classmethod
     def open(cls, root, name, mode="r"):
-        return cls(root, name, TABLES[name], mode)
+        dtype, layout = TABLES[name], Path(root) / f"{name}_layout.json"
+        if mode == "r" and name in LEGACY_HUD and layout.exists():
+            if layout.read_text() == json.dumps(np.dtype(LEGACY_HUD[name]).descr):
+                dtype = LEGACY_HUD[name]
+        return cls(root, name, dtype, mode)
 
     def __len__(self):
         return self.n if self.mode == "w" else int(np.fromfile(self.npath, np.int64)[0])

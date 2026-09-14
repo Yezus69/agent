@@ -64,6 +64,8 @@ class Manager:
         self.validation, self.recover_e_g = {}, np.asarray(recover_e_g, np.float32)
         self.recover_step, self.recover_expiries, self.recover_until = 0, [], 0.0
         self.recover_stuck_long = self.menu_blocked = False
+        self.self_cfg, self.agreement, self.self_mode = cfg["teacher"]["self_mode"], [], False
+        self.self_audit, self.self_regressed, self.self_mode_until = 0, 0, 0
 
     def sidecar(self, d):
         self.lambda_prior = float(d.get("lambda_prior", self.lambda_prior))
@@ -75,6 +77,39 @@ class Manager:
                 if k in d
             }
         )
+
+    def strategy(self, js, t, cur, ledger_flags):
+        for sid, args, until in js.get("shelved", []):
+            key = (int(sid), tuple(args))
+            self.shelved[key] = max(self.shelved.get(key, -1), int(until))
+        a = self.active
+        if a is None or a.kind == "recover" or not self.is_shelved(a, t):
+            return False
+        self.close(SUPERSEDED, t, cur, ledger_flags)
+        self.request(t, "proposal", a, 0, True)
+        return True
+
+    def autonomy(self, t, disagreement, state=None):
+        cfg = self.self_cfg
+        if state is not None:
+            self.agreement = state["agreement"][-cfg["n_queries"] :]
+            for seq, _, progress in state["audits"]:
+                if seq <= self.self_audit:
+                    continue
+                self.self_audit = seq
+                if self.self_mode:
+                    self.self_regressed = self.self_regressed + 1 if progress == "regressed" else 0
+                    if self.self_regressed >= cfg["exit_on_regressed"]:
+                        self.self_mode, self.self_regressed = False, 0
+                        self.self_mode_until = t + cfg["exit_min"] * 60 * self.hz
+        if not self.self_mode and t >= self.self_mode_until:
+            self.self_mode = bool(
+                len(self.agreement) == cfg["n_queries"]
+                and all(a > cfg["agreement"] for a in self.agreement)
+                and self.validation.get("grounder_iou", 0) > cfg["grounder_iou_min"]
+                and disagreement < cfg["critic_disagreement"]
+            )
+        self.lambda_self = self.cfg["lambda_self"]["after" if self.self_mode else "before"]
 
     def pair(self, c):
         return (c.schema_id, c.args)
@@ -391,11 +426,22 @@ class Manager:
             hit = np.flatnonzero((r["t_start"] <= td) & (td <= r["t_end"]) & (r["outcome"] != SUCCESS))
             if len(hit):
                 r["outcome"][hit[-1]], r["t_end"][hit[-1]] = DEATH, td
+                for h in self.history:
+                    if h["t"] == r["t_start"][hit[-1]]:
+                        h["outcome"] = DEATH
             return "death"
         if k == "reset":
             self.close(RESET, t, cur, ledger_flags)
             self.queued = None
             return "reset"
+        if k == "life_lost_cleared":
+            rows = self.table.rows
+            hit = (rows["outcome"] == DEATH) & (rows["t_end"] == event["t"])
+            rows["outcome"][hit] = UNCONFIRMED
+            starts = set(rows["t_start"][hit])
+            for h in self.history:
+                if h["t"] in starts and h["outcome"] == DEATH:
+                    h["outcome"] = UNCONFIRMED
         return None
 
     def stats(self, t):

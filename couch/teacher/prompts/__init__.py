@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from couch.teacher.client import image_part, som
@@ -13,17 +14,19 @@ def text(s):
     return {"type": "text", "text": s}
 
 
-def labelled(label, jpegs, budget):
-    return [text(label)] + [image_part(j, budget) for j in jpegs]
+def labelled(ctx, label, jpegs, budget):
+    return [text(label)] + [image_part(j, budget, ctx.get("image_model")) for j in jpegs]
 
 
-def clip(jpegs, budget):
+def clip(ctx, jpegs, budget):
     n = len(jpegs)
-    return [p for i, j in enumerate(jpegs) for p in labelled("now" if i == n - 1 else f"t-{n - 1 - i} s", [j], budget)]
+    return [
+        p for i, j in enumerate(jpegs) for p in labelled(ctx, "now" if i == n - 1 else f"t-{n - 1 - i} s", [j], budget)
+    ]
 
 
-def thumbs(pairs):
-    return [p for nid, j in pairs for p in labelled(f"node {nid}", [j], T["thumb"])]
+def thumbs(ctx, pairs):
+    return [p for nid, j in pairs for p in labelled(ctx, f"node {nid}", [j], T["thumb"])]
 
 
 def live(ctx):
@@ -36,28 +39,46 @@ def live(ctx):
         text("Active contract: " + (ctx["active"] or "none")),
         text("Stats: " + ctx["stats"]),
     ]
+    current = som(ctx["current"]) if ctx.get("som") else ctx["current"]
     parts += (
-        thumbs(ctx["thumbs"]) + clip(ctx["clip"], T["clip"]) + labelled("current frame", [ctx["current"]], T["current"])
+        thumbs(ctx, ctx["thumbs"])
+        + clip(ctx, ctx["clip"], T["clip"])
+        + labelled(ctx, "current frame", [current], T["current"])
     )
     if ctx.get("stuck"):
         parts.append(text("The fast policy is stuck: no new place and no progress for 90 s. Give stuck_diagnosis."))
         for k, c in enumerate(ctx.get("failure_clips") or []):
-            parts += labelled(f"failure clip {k + 1}", c, T["clip"])
-    return parts + [text(P["live"])]
+            parts += labelled(ctx, f"failure clip {k + 1}", c, T["clip"])
+    line = P["live"]
+    if ctx.get("macro_controls"):
+        line += " Allowed macro control names: " + ", ".join(ctx["macro_controls"]) + "."
+    if ctx.get("som"):
+        line = line.replace("boxes [y1,x1,y2,x2] on the 0-1000 grid", "cell labels")
+        line = (
+            line.replace("target box", "target cell")
+            .replace("its box", "its cell")
+            .replace("boxes of dangers", "cells of dangers")
+        )
+        line += (
+            f" The current frame has columns A to {chr(64 + COLS)} from left to right and rows 1 to {ROWS}"
+            " from top to bottom. For each target or hazard, return cell:"
+            " the label of the cell holding most of that object."
+        )
+    return parts + [text(line)]
 
 
 def retro(ctx):
     return (
-        labelled("Clip A", ctx["A"], T["clip"])
-        + labelled("Clip B", ctx["B"], T["clip"])
+        labelled(ctx, "Clip A", ctx["A"], T["clip"])
+        + labelled(ctx, "Clip B", ctx["B"], T["clip"])
         + [text(P["retro"].replace("{G}", ctx["goal"]))]
     )
 
 
 def verify(ctx):
     return (
-        labelled("Image 1", [ctx["before"]], T["current"])
-        + labelled("Image 2", [ctx["after"]], T["current"])
+        labelled(ctx, "Image 1", [ctx["before"]], T["current"])
+        + labelled(ctx, "Image 2", [ctx["after"]], T["current"])
         + [text(P["verify"].replace("{G}", ctx["goal"]).replace("{completion_evidence}", ctx["evidence"]))]
     )
 
@@ -67,52 +88,67 @@ def strategy(ctx):
         text("Narrative: " + (ctx["narrative"] or "none yet")),
         text("Brief: " + ctx["brief"]),
         text("Ledger: " + (ctx["ledger_summary"] or "empty")),
-    ] + thumbs(ctx["thumbs"])
+    ] + thumbs(ctx, ctx["thumbs"])
+    if ctx.get("avoid"):
+        parts.append(
+            text(
+                "No real progress for 30+ minutes. The first plan item must differ from these recent schemas: "
+                + ctx["avoid"]
+            )
+        )
     for k, c in enumerate(ctx.get("failure_clips") or []):
-        parts += labelled(f"failure clip {k + 1}", c, T["clip"])
+        parts += labelled(ctx, f"failure clip {k + 1}", c, T["clip"])
     return parts + [text(P["strategy"])]
 
 
 def strategy_root(ctx):
     head = [text("Brief: " + ctx["brief"]), text("HUD schema: " + ctx["hud"])]
-    return head + labelled("current frame", [ctx["current"]], T["schema"]) + [text(P["root"])]
+    return head + labelled(ctx, "current frame", [ctx["current"]], T["schema"]) + [text(P["root"])]
 
 
 def hud_schema(ctx):
     prev = [text("Previous HUD schema: " + ctx["hud"])] if ctx.get("hud") else []
-    return prev + labelled("current frame", [ctx["current"]], T["schema"]) + [text(P["hud_schema"])]
+    return prev + labelled(ctx, "current frame", [ctx["current"]], T["schema"]) + [text(P["hud_schema"])]
 
 
 def hud_change(ctx):
-    return [image_part(ctx["crop"], T["thumb"]), text(P["hud_change"].format(name=ctx["name"], type=ctx["type"]))]
+    return [
+        image_part(ctx["crop"], T["thumb"], ctx.get("image_model")),
+        text(P["hud_change"].format(name=ctx["name"], type=ctx["type"])),
+    ]
 
 
 def hud_followup(ctx):
     line = P["hud_followup"].format(name=ctx["name"], type=ctx["type"], hud=ctx["hud"], gap=ctx["gap"])
     return (
-        labelled("Image 1", [ctx["before"]], T["hud_read"])
-        + labelled("Image 2", [ctx["current"]], T["hud_read"])
+        labelled(ctx, "Image 1", [ctx["before"]], T["hud_read"])
+        + labelled(ctx, "Image 2", [ctx["current"]], T["hud_read"])
         + [text(line)]
     )
 
 
 def controls(ctx):
     ref = ctx.get("reference") or []
-    parts = labelled("no input (reference)", ref, T["clip"]) if ref else []
-    parts += [p for name, frames in ctx["controls"] for p in labelled(f"control {name}", frames, T["clip"])]
+    parts = [text("Brief: " + ctx["brief"])] if ctx.get("brief") else []
+    if ctx.get("control_hints"):
+        parts += [text("Declared control hints (prior): " + json.dumps(ctx["control_hints"]))]
+    parts += labelled(ctx, "no input (reference)", ref, T["clip"]) if ref else []
+    parts += [p for name, frames in ctx["controls"] for p in labelled(ctx, f"control {name}", frames, T["clip"])]
     names, eff = ctx.get("names") or [name for name, _ in ctx["controls"]], ctx.get("effects")
     head = f"Known effects of every control: {eff}\n" if eff else ""
     if ref:
         head += "The first 4 frames (reference) show the character while no control is held; "
         head += "compare each control's frames with them. "
-    return parts + [text(P["controls"].format(effects=head, names=", ".join(names)))]
+    return parts + [
+        text(P["controls"].format(effects=head, names=", ".join(names), roles=", ".join(ctx.get("role_names", names))))
+    ]
 
 
 def point(ctx):
     if ctx.get("som"):
         grid = P["point_som"].format(cols=f"A to {chr(64 + COLS)}", rows=ROWS)
-        return [image_part(som(ctx["current"]), T["current"]), text(grid)]
-    return [image_part(ctx["current"], T["current"]), text(P["point"])]
+        return [image_part(som(ctx["current"]), T["current"], ctx.get("image_model")), text(grid)]
+    return [image_part(ctx["current"], T["current"], ctx.get("image_model")), text(P["point"])]
 
 
 BUILD = {
@@ -132,4 +168,12 @@ BUILD = {
 
 
 def messages(kind, ctx):
-    return [{"role": "system", "content": SYSTEM}, {"role": "user", "content": BUILD[kind](ctx)}]
+    system = SYSTEM
+    if kind == "LIVE" and ctx.get("som"):
+        system = system.replace(
+            "a bounding box for the target ([y1,x1,y2,x2], 0-1000)", "the label of the cell holding most of the target"
+        )
+        system = system.replace("Never box HUD", "Never select HUD").replace(
+            "toward the box you give", "toward the cell you give"
+        )
+    return [{"role": "system", "content": system}, {"role": "user", "content": BUILD[kind](ctx)}]

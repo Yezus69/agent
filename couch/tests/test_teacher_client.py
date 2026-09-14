@@ -1,6 +1,8 @@
 import base64
+import json
 import threading
 import time
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -70,6 +72,37 @@ def test_image_part_widths(J):
     assert image_part(j, 70)["image_url"]["url"] == "data:image/jpeg;base64," + base64.b64encode(j).decode()
 
 
+@pytest.mark.parametrize("shape", [(240, 320), (176, 320), (320, 176), (64, 64)])
+def test_qwen_image_budgets(shape):
+    jpeg = encode(np.zeros((*shape, 3), np.uint8))
+    for budget in WIDTH:
+        im = part_image(image_part(jpeg, budget, "qwen"))
+        h, w = im.shape[:2]
+        tokens = max(1, int(h / 32 + 0.5)) * max(1, int(w / 32 + 0.5))
+        assert 0 < tokens <= budget
+        assert abs(h / w - shape[0] / shape[1]) <= 1 / w
+        if shape == (240, 320):
+            assert w == {70: 288, 140: 416, 280: 608, 560: 864}[budget]
+
+
+@pytest.mark.parametrize(
+    "name, family", [("Gemma-4-Q4_0.gguf", "gemma"), ("Qwen3.8-27B.gguf", "qwen"), ("other", None)]
+)
+def test_teacher_model_encoding(name, family):
+    client, requests = Client(), []
+    client.conn = SimpleNamespace(
+        request=lambda *args: requests.append(args),
+        getresponse=lambda: SimpleNamespace(read=lambda: json.dumps(dict(data=[dict(id=name)])).encode()),
+    )
+    if family is None:
+        with pytest.raises(ValueError, match="Unknown teacher image encoding"):
+            client.model()
+    else:
+        assert client.model() == dict(name=name, image_model=family)
+        assert client.image_model == family
+    assert requests == [("GET", "/v1/models")]
+
+
 @server
 def test_image_tokens_within_budget(J, client):
     def toks(parts):
@@ -129,6 +162,16 @@ def test_messages_shapes(J):
     assert ctl[-1]["text"].endswith("Control names: A, forward.") and sum(p["type"] == "image_url" for p in ctl) == 8
 
 
+def test_qwen_prompt_image_budgets(J):
+    ctx = live_ctx(J) | dict(image_model="qwen", som=True)
+    parts = prompts.messages("LIVE", ctx)[1]["content"]
+    assert [part_image(p).shape[1] for p in parts if p["type"] == "image_url"] == [288] * 5 + [416] * 6 + [608]
+    hud = prompts.messages("HUD_SCHEMA", ctx)[1]["content"]
+    assert [part_image(p).shape[1] for p in hud if p["type"] == "image_url"] == [864]
+    point = prompts.messages("POINT_SOM", ctx)[1]["content"]
+    assert part_image(point[0]).shape[1] == 608
+
+
 def test_valid_rejects_wrong_enum():
     assert set(schema.SCHEMA) == set(schema.MAX_TOKENS)
     assert schema.valid("VERIFY", {"achieved": "yes", "evidence": "x"})
@@ -144,6 +187,19 @@ def test_valid_rejects_wrong_enum():
     assert schema.valid("POINT_SOM", {"label": "x", "cell": "H5"}) and not schema.valid(
         "POINT_SOM", {"label": "x", "cell": "Z9"}
     )
+
+
+def test_control_role_vocabulary():
+    names = ["jump", "pause", "look"]
+    grammar = schema.enum_schema("CONTROLS", ["jump"], names)
+    reply = dict(
+        controls=[dict(control="jump", effect="jumps")], confirm="jump", pause="pause", back=None, camera=["look"]
+    )
+    assert schema.valid("CONTROLS", reply, grammar)
+    for key in ("confirm", "pause", "back", "camera"):
+        assert not schema.valid("CONTROLS", reply | {key: ["invented"] if key == "camera" else "invented"}, grammar)
+    assert not schema.valid("CONTROLS", reply | dict(controls=[dict(control="pause", effect="pauses")]), grammar)
+    assert schema.valid("CONTROLS", reply | dict(confirm=None, pause=None, camera=[]), grammar)
 
 
 def test_live_schema_rejects_incomplete_contract():
@@ -176,6 +232,34 @@ def test_live_schema_rejects_incomplete_contract():
         assert not schema.valid("LIVE", live | {"contract": new | {"text": text}})
     assert not schema.valid("LIVE", live | {"contract": new | {"success": {"type": "place_transition"}}})
     assert not schema.valid("HUD_CHANGE", {"changed": True, "value": 1})
+    node = new | dict(
+        success=dict(type="node_reached", completion_evidence="The remembered place is reached"), target_node=4
+    )
+    assert not schema.valid("LIVE", live | dict(contract=node))
+    for value in (0, 4):
+        assert schema.valid("LIVE", live | dict(contract=node | dict(success=node["success"] | dict(node=value))))
+    for value in (None, -1, 1.5, True, "4"):
+        assert not schema.valid("LIVE", live | dict(contract=node | dict(success=node["success"] | dict(node=value))))
+    counter = new | dict(
+        type="collect", success=dict(type="counter", completion_evidence="The counter increases", elem="score", k=1)
+    )
+    assert schema.valid("LIVE", live | dict(contract=counter))
+    for key, values in (("elem", (None, "", 4)), ("k", (None, 0, -1, 1.5, True, "1"))):
+        assert not schema.valid(
+            "LIVE",
+            live | dict(contract=counter | dict(success={k: v for k, v in counter["success"].items() if k != key})),
+        )
+        for value in values:
+            assert not schema.valid(
+                "LIVE", live | dict(contract=counter | dict(success=counter["success"] | {key: value}))
+            )
+    for kind in ("place_transition", "state_change", "menu_cleared", "teacher_verify"):
+        assert schema.valid("LIVE", live | dict(contract=new | dict(success=new["success"] | dict(type=kind))))
+    for value in (-1, 1.5, True):
+        assert not schema.valid("LIVE", live | dict(contract=new | dict(target_node=value)))
+    assert "success.node set to the remembered node id" in prompts.P["live"]
+    assert "target_node does not replace success.node" in prompts.P["live"]
+    assert "success.k is the positive integer increase" in prompts.P["live"]
 
 
 @server

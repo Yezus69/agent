@@ -9,7 +9,7 @@ from torch import nn
 from couch.assessor.psi_kappa import endpoints, kappa_loss, psi_loss
 from couch.assessor.thresholds import tau_from_fpr
 from couch.assessor.versions import Version, next_w
-from couch.learn import gate, losses, recovery, rewards, vtrace
+from couch.learn import gate, losses, overfit, qh, recovery, rewards, vtrace
 from couch.learn.anchors import Approved, host_copy
 from couch.learn.imagine import imagine
 from couch.learn.streams import idm_pairs
@@ -149,6 +149,8 @@ def capture(fn, params, xs, pool):
 
 
 class Trainer:
+    attempts = qh.loss
+
     def __init__(self, student, assessor, replay, cfg, device, providers, graph=None):
         self.student, self.assessor, self.replay, self.cfg = student, assessor, replay, cfg
         self.device, self.providers = torch.device(device), providers
@@ -515,26 +517,6 @@ class Trainer:
                 scale = torch.where(d["schema_id"] == schema, weight, scale)
         return {"cons": -(lp * valid * scale).sum() / valid.sum().clamp_min(1)}
 
-    def attempts(self, at, hz_s, hz_e):
-        st = self.student
-        lt_s = st.ledger(at["ledger_in_start"], at["ledger_mask_start"])
-        with torch.no_grad():
-            lt_e = st.ledger(at["ledger_in_end"], at["ledger_mask_end"])
-            q1, q2, _, _ = self.mgr_ema(
-                hz_e, at["desc_node_end"].float(), lt_e, at["ledger_flags_end"].float(), st.goal(at["cands"].float())
-            )
-            q = torch.minimum(twohot_decode(q1), twohot_decode(q2)).masked_fill(~at["cand_mask"].bool(), -torch.inf)
-            q = q.max(1).values.nan_to_num(neginf=0.0)
-            tau = at["tau"].float()
-            y = at["R_root"].float() + (-tau / self.cfg["manager"]["gamma_H_seconds"]).exp() * at["c"].float() * q
-            self.pending["S_H"] = prange(y, torch.ones_like(y, dtype=torch.bool))
-        m = st.mgr_forward(
-            hz_s, at["desc_node_start"], lt_s, at["ledger_flags_start"], st.goal(at["goal"].float()).detach()[:, None]
-        )
-        L = dict(qh=losses.qh_loss(m["Q_H1"][:, 0], m["Q_H2"][:, 0], y))
-        L["succ"] = losses.succ_loss(m["P_succ"][:, 0], m["log_dur"][:, 0], at["outcome"].long(), tau)
-        return L
-
     def labeled(self, clips, pairs):
         w, bp = self.w, self.cfg["assessor"]["bootstrap_prior"]
         bw = bp["w"] * (not bp["first_hour_only"] or len(self.replay) < 3600 * self.cfg["runtime"]["tick_hz"])
@@ -603,7 +585,7 @@ class Trainer:
         L = {}
         if at:
             Ba = at["start"]["a"].shape[0]
-            L.update(self.attempts(at, o["hz"][B : B + Ba, -1], o["hz"][B + Ba :, -1]))
+            L.update(qh.loss(self, at, o["hz"][B : B + Ba, -1], o["hz"][B + Ba :, -1]))
         if b["cl"]:
             L.update(self.labeled(b["cl"]["clips"], b["cl"]["pairs"]))
         if b["hb"]:
@@ -657,6 +639,9 @@ class Trainer:
             if np.isfinite(out.get(k, np.nan)):
                 setattr(self, k, ema * getattr(self, k) + (1 - ema) * out[k])
         self.evaluate_idm()
+        self.metrics.update(overfit.measure(self))
+        if self.step % self.lc["imagination"]["every"] == 0:
+            self.metrics.update(qh.measure(self))
         if len(self.replay) / self.cfg["runtime"]["tick_hz"] - self.skill_probe_t >= 3600:
             self.skill_probe()
         if self.lc["imagination"]["enabled"] == "gate" and self.step % self.lc["imagination"]["every"] == 0:

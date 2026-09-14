@@ -28,9 +28,20 @@ def resize(bgr, w):
     return cv2.resize(bgr, (w, round(h0 * w / w0)), interpolation=cv2.INTER_CUBIC if w > w0 else cv2.INTER_AREA)
 
 
-def image_part(jpeg, budget):
+def image_width(im, budget, model=None):
+    if model != "qwen":
+        return WIDTH[budget]
+    h, w = im.shape[:2]
+    cols = max(1, int((budget * w / h) ** 0.5))
+    while cols > 1 and cols * max(1, int(cols * h / w + 0.5)) > budget:
+        cols -= 1
+    return 32 * cols
+
+
+def image_part(jpeg, budget, model=None):
     im = decode(jpeg)
-    data = jpeg if im.shape[1] == WIDTH[budget] else encode(resize(im, WIDTH[budget]))
+    width = image_width(im, budget, model)
+    data = jpeg if im.shape[1] == width else encode(resize(im, width))
     return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(data).decode()}}
 
 
@@ -72,6 +83,14 @@ class Client:
         self.host, self.port, self.timeout = u.hostname, u.port or 80, timeout
         self.conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
         self.aborts, self.last = 0, 0.0
+
+    def model(self):
+        self.conn.request("GET", "/v1/models")
+        name = json.loads(self.conn.getresponse().read())["data"][0]["id"]
+        self.image_model = next((m for m in ("gemma", "qwen") if m in name.lower()), None)
+        if self.image_model is None:
+            raise ValueError(f"Unknown teacher image encoding: {name}")
+        return dict(name=name, image_model=self.image_model)
 
     def chat(self, messages, kind, schema=None):
         schema = schema or SCHEMA[kind]

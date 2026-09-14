@@ -35,6 +35,37 @@ def compare(cpu, gpu, t):
     assert np.array_equal(cpu.counts, gpu.counts)
 
 
+def test_gpu_tracker_matching_scale_replay_and_capture(device):
+    scale = np.geomspace(0.01, 10, 128).astype(np.float32)
+    rng = np.random.default_rng(18)
+    raw = rng.standard_normal((R * C, 128)).astype(np.float32)
+    template = raw.reshape(R, C, 128)[6:9, 3:6].mean((0, 1))
+    frames = [raw + rng.standard_normal(raw.shape).astype(np.float32) * 0.01 for _ in range(6)]
+    cpu, gpu = Tracker(CFG | {"matching_scale": scale.tolist()}, R, C), GPUTracker(CFG, R, C, device)
+    pointer = gpu.scale.data_ptr()
+    f, tick = torch.zeros_like(gpu.ring[0]), torch.zeros((), dtype=torch.int64, device=device)
+    stream = torch.cuda.Stream(device)
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        gpu.update(f, tick)
+    torch.cuda.current_stream().wait_stream(stream)
+    gpu.set_scale(scale)
+    assert gpu.scale.data_ptr() == pointer
+    for t, features in enumerate(frames):
+        if t == 5:
+            torch.cuda.synchronize(device)
+            cpu.set(0, template, (4.5 / C, 7.5 / R), 0, frames.__getitem__)
+            gpu.set(0, template, (4.5 / C, 7.5 / R), 0)
+        f.copy_(torch.as_tensor(features, device=device))
+        tick.fill_(t)
+        graph.replay()
+        cpu.update(features, t)
+    compare(cpu, gpu, 5)
+    np.testing.assert_array_equal(gpu.tpl.cpu().numpy()[0], template)
+    np.testing.assert_array_equal(gpu.ring[5].cpu().numpy(), frames[5])
+
+
 def test_gpu_tracker_local_component_and_reacquisition(device):
     cpu, gpu = Tracker(CFG, R, C), GPUTracker(CFG, R, C, device)
     assert gpu.n == len(gpu.conf) == len(gpu.last_dir) and not (gpu.active.any() or gpu.changed.any())

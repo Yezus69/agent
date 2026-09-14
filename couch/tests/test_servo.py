@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 
-from couch.adapter.base import ActionSpec
+from couch.adapter.base import STICK, ActionSpec
 from couch.configs import load
 from couch.perception.servo import Effects, Servo, phi
 
@@ -121,6 +121,34 @@ def test_effects_ignore_mixed_and_ambiguous_exposure():
     assert not effects.count.any() and not effects.total.any()
 
 
+def test_effects_ignore_reacquisition_jump_and_resume():
+    from couch.perception.tracker import Tracker
+
+    effects, _ = setup()
+    tracker = Tracker(load("sm64")["perception"]["tracker"], 15, 20)
+    template = np.eye(1, 128, dtype=np.float32)[0]
+    frame = np.zeros((300, 128), np.float32)
+    frame[:, 1], frame[144] = 1, template
+    tracker.set(0, template, (4.5 / 20, 7.5 / 15), -1, None)
+    for t in range(21):
+        if t == 1:
+            frame[144], frame[156] = frame[0], template
+        _, target, active = tracker.update(frame, t)
+        effects.update(
+            torch.tensor(target[0]),
+            torch.tensor(active[0]),
+            effects.actions[0],
+            torch.tensor(False),
+            reacquired=torch.tensor(tracker.reacquired[0]),
+        )
+    assert tracker.reacquired[0] and not tracker.lost[0] and tracker.cx[0] > 0.8
+    assert effects.count[0] == 19 and effects.persist[0, 1].abs() < 1e-6
+    frame[156], frame[157] = frame[0], template
+    _, target, _ = tracker.update(frame, 21)
+    update(effects, target[0], effects.actions[0])
+    assert effects.count[0] == 20 and np.isclose(effects.persist[0, 1], 0.0005)
+
+
 def test_servo_lost_camera_handoff_and_reacquisition():
     effects, servo = setup()
     target = [0.1, 0.5, 0.1, 1, 0, 0, 1, 0]
@@ -142,6 +170,60 @@ def test_servo_lost_camera_handoff_and_reacquisition():
     assert first is not None and not servo.lost_off and (first == effects.actions[known]).all(1).any()
     later = run(servo, effects, 25, target, camera=known)
     assert later is not None and not np.array_equal(first, later)
+
+
+def test_named_camera_cell_matches_map_and_reaches_lost_recovery():
+    from types import SimpleNamespace
+
+    from couch.runtime.actor import Actor
+
+    actor, (effects, servo) = Actor.__new__(Actor), setup()
+    actor.adapter, actor.neutral = SimpleNamespace(action_spec=SPEC), np.array([12, 0, 0])
+    actor.camera_names, actor.measured_camera = {"half_left"}, {(0, STICK["right"])}
+    actions = effects.actions.numpy()
+    cameras = np.array([actor.control_class(a)[2] for a in actions])
+    left = np.flatnonzero(actions[:, 0] == STICK["half_left"])[0]
+    half_right = np.flatnonzero(actions[:, 0] == STICK["half_right"])[0]
+    right = np.flatnonzero(actions[:, 0] == STICK["right"])[0]
+    assert actor.control_class(actions[left]) == (False, True, True)
+    assert actor.control_class(actions[half_right]) == (True, False, False)
+    assert cameras[left] and cameras[right] and not cameras[half_right]
+    target = [0.1, 0.5, 0.1, 1, 0, 0, 1, 0]
+    assert np.array_equal(run(servo, effects, 0, target, camera=cameras), actions[left])
+
+
+def test_servo_lost_direction_uses_signed_effect_along_both_image_axes():
+    for edge, choice in enumerate((-1, -2, -2, -1)):
+        effects, servo = setup()
+        camera = np.zeros(len(effects.names), bool)
+        camera[-2:] = True
+        effects.persist[-2:, 1:] = torch.tensor([[0.06, -0.2], [-0.06, 0.2]])
+        target = np.array([0.5, 0.5, 0.1, 1, 0, 0, 0, 0])
+        target[4 + edge] = 1
+        action = run(servo, effects, 0, target, camera=camera)
+        assert np.array_equal(action, effects.actions[choice]), edge
+        assert not servo.lost_off
+
+
+def test_servo_vertical_unmeasured_camera_sweep_budget_and_reacquisition():
+    for edge in (0, 1):
+        effects, servo = setup()
+        camera = np.zeros(len(effects.names), bool)
+        camera[-2:] = True
+        target = np.array([0.5, 0.5, 0.1, 1, 0, 0, 0, 0])
+        target[4 + edge] = 1
+        for t, choice in ((0, -2), (19, -2), (20, -1), (39, -1), (40, -2)):
+            assert np.array_equal(run(servo, effects, t, target, camera=camera), effects.actions[choice])
+        end = CFG["lost_camera_s"] * 10
+        assert run(servo, effects, end - 1, target, camera=camera) is not None
+        assert run(servo, effects, end, target, camera=camera) is None and servo.lost_off
+        target[3] = 0
+        assert run(servo, effects, end + 1, target, camera=camera, reacquired=True) is not None
+        assert not servo.lost_off
+    effects, servo = setup()
+    target = [0.5, 0.5, 0.1, 1, 0, 0, 0, 0]
+    assert run(servo, effects, 0, target, camera=np.ones(len(effects.names), bool)) is None
+    assert servo.lost_off
 
 
 def test_servo_decay_and_progress_handoffs():

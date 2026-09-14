@@ -69,7 +69,7 @@ class Effects:
             self.trusted[:, None], (self.count[:, None] * self.mean + c * self.persist) / (self.count[:, None] + c), 0
         )
 
-    def update(self, target, active, exposure, ambiguous, reset=None):
+    def update(self, target, active, exposure, ambiguous, reset=None, reacquired=None):
         c, tr = self.cfg, self.cfg["trust"]
         if reset is not None:
             self.mean.masked_fill_(reset == 1, 0)
@@ -78,6 +78,8 @@ class Effects:
         y = torch.stack([(target[2] + c["area_eps"]).log(), target[0], target[1]])
         valid = active.bool() & (target[3] == 0)
         sample = (self.actions == exposure).all(-1) & valid & self.prev_valid & ~ambiguous.bool()
+        if reacquired is not None:
+            sample &= ~reacquired.bool()
         delta = y - self.prev
         error = (delta - self.estimate()).abs().mean(-1)
         fast = torch.where(
@@ -102,11 +104,7 @@ class Effects:
                 torch.where(sample[:, None], c["ema"] * self.mean + (1 - c["ema"]) * delta, self.mean),
             )
         )
-        self.persist.copy_(
-            torch.where(
-                sample[:, None], c["persistent_ema"] * self.persist + (1 - c["persistent_ema"]) * delta, self.persist
-            )
-        )
+        self.persist.lerp_(delta.expand_as(self.persist), sample[:, None] * (1 - c["persistent_ema"]))
         self.count.copy_(torch.where(reset, 0, self.count + sample))
         self.total.add_(sample)
         self.resets.add_(reset)
@@ -176,13 +174,13 @@ class Servo:
             if self.lost_off:
                 return None
             dirs = target[4:8]
-            sign = dirs[2] - dirs[3]
+            direction = np.array([dirs[2] - dirs[3], dirs[0] - dirs[1]])
             pool = camera & trusted
-            if not sign or not pool.any() or t - self.lost_since >= c["lost_camera_s"] * self.hz:
+            if not dirs.any() or not pool.any() or t - self.lost_since >= c["lost_camera_s"] * self.hz:
                 self.lost_off = True
                 self.handoffs += 1
                 return None
-            gain, idx = np.where(pool, sign * mean[:, 1], -np.inf), np.flatnonzero(pool)
+            gain, idx = np.where(pool, mean[:, 1:3] @ direction, -np.inf), np.flatnonzero(pool)
             sweep = idx[(t - self.lost_since) // (2 * self.hz) % len(idx)]
             self.choice = int(gain.argmax() if gain.max() > 0 else sweep)
             return self.actions[self.choice] if self.owner else None

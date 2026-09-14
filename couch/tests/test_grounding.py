@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import numpy as np
 import pytest
 
@@ -193,6 +195,119 @@ def test_runtime_masks_selected_source_and_evaluates_heldout_keep_boxes(scene, t
     out = pv["labels"](win, None)
     assert (out["ground_valid"][out["ground_id"] == 2]).all()
     assert out["ground_id"][0, 115 - 100 - burnin] == 2
+
+
+def cached_equal(win, rows, cfg, bi, cache, resets=()):
+    expected, actual = labels(win, rows, cfg, bi, resets), labels(win, rows, cfg, bi, resets, cache)
+    for key in expected:
+        np.testing.assert_array_equal(expected[key], actual[key])
+    return actual
+
+
+def test_cached_overlapping_windows_extend_prefix_and_use_current_provenance(scene):
+    win, rows, cfg, bi = scene
+    cache = {}
+    for lo, hi, burnin in ((0, 18, 8), (2, 30, 4), (0, 48, 8), (6, 48, 2), (0, 48, 0)):
+        cached_equal({k: v[:, lo:hi] for k, v in win.items()}, rows, cfg, burnin, cache)
+    assert len(cache["tracks"]) == 1
+    revised = np.repeat(rows, 3)
+    revised["proposal_id"], revised["sent_frame_t"] = [10, -6, 12], [105, 109, 109]
+    revised["e_g"][1:], revised["type"][1:] = np.eye(256)[3], 6
+    revised["boxes"][1:, 0] = [125, 750, 250, 834]
+    cached_equal(win, revised, cfg, bi, cache)
+    cached_equal(win, revised[[2, 0, 1, 1]], cfg, bi, cache)
+    revised["e_g"][2], revised["type"][2] = np.eye(256)[4], 7
+    out = cached_equal(win, revised, cfg, bi, cache)
+    hit = out["ground_id"] == 12
+    assert out["ground_e_g"][hit, 4].all() and out["ground_type"][hit, 7].all()
+
+
+@pytest.mark.parametrize("fault", ["reset", "pre_pca", "gap"])
+@pytest.mark.parametrize("boundary", [6, 12])
+def test_cached_trace_obeys_new_history_cuts(scene, fault, boundary):
+    win, rows, cfg, bi = scene
+    cache = {}
+    cached_equal(win, rows, cfg, bi, cache)
+    changed, resets = deepcopy(win), ()
+    if fault == "reset":
+        resets = (int(changed["t"][0, boundary]),)
+    elif fault == "pre_pca":
+        changed["pre_pca"][0, boundary] = 1
+    else:
+        changed["t"][0, boundary:] += 1
+    cached_equal(changed, rows, cfg, bi, cache, resets)
+    empty = {}
+    cached_equal(changed, rows, cfg, bi, empty, resets)
+    cached_equal(win, rows, cfg, bi, empty)
+
+
+def test_cached_trace_configuration_grid_and_eviction_are_exact(scene, monkeypatch):
+    from couch.learn import grounding
+
+    win, rows, cfg, bi = scene
+    cache = {}
+    before = cached_equal(win, rows, cfg, bi, cache)
+    cfg["perception"]["tracker"]["lost_thresh"] = 1.1
+    cfg["perception"]["tracker"]["reacquire"]["min_sim"] = 1.1
+    after = cached_equal(win, rows, cfg, bi, cache)
+    assert not np.array_equal(before["ground_valid"], after["ground_valid"])
+    for seconds in (1, 4, 2):
+        cfg["student"]["grounder"]["propagate_labels_s"] = seconds
+        cached_equal(win, rows, cfg, bi, cache)
+    cfg["perception"]["tracker"]["matching_scale"] = np.linspace(0.5, 2, 128).tolist()
+    cached_equal(win, rows, cfg, bi, cache)
+    cfg["adapter"]["framebuffer"] = cfg["adapter"]["framebuffer"][::-1]
+    cached_equal(win, rows, cfg, bi, cache)
+    cfg["adapter"]["framebuffer"] = cfg["adapter"]["framebuffer"][::-1]
+    monkeypatch.setattr(grounding, "CACHE_SIZE", 3)
+    for sent in (105, 106, 107, 108, 105):
+        rows["sent_frame_t"] = sent
+        cached_equal(win, rows, cfg, bi, cache)
+        assert len(cache["tracks"]) <= 3
+
+
+def test_runtime_ground_cache_isolated_by_replay_owner_and_thread(scene, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import get_ident
+
+    from couch.learn import rewards
+    from couch.memory.replay import Replay, Table
+    from couch.runtime.learner import providers
+
+    win, rows, cfg, bi = scene
+    cfg["learn"]["burnin"] = bi
+    rows["proposal_id"], win["goal_instance_id"][:] = 1, 1
+    calls, results, caches = [], [], []
+
+    def traced(*args):
+        caches.append((get_ident(), args[-1]))
+        return labels(*args)
+
+    monkeypatch.setattr(rewards, "ground_labels", traced)
+    for owner in range(2):
+        part = deepcopy(win)
+        if owner:
+            part["F"][0, 6:] = np.eye(128, dtype=np.float16)[0]
+        root = tmp_path / str(owner)
+        replay = Replay(root / "replay", 96, 15, 67, 160)
+        replay.n, replay.m["t"][:148], replay.m["F"][100:148] = 148, np.arange(148), part["F"][0]
+        replay.add_goal(1, np.zeros(945), 90, 60, 0, 0, 2, -1, 0)
+        Table.open(replay.root, "ledger", "w")
+        table = Table.open(replay.root, "contracts", "w")
+        table.append(**{k: rows[0][k] for k in rows.dtype.names})
+        provide = providers(root, cfg, replay, np.random.default_rng(0))["labels"]
+        results.append(provide(part, None))
+        expected = labels(part, rows, cfg, bi)
+        for key in expected:
+            np.testing.assert_array_equal(results[-1][key], expected[key])
+        calls.append((provide, part))
+    assert caches[0][1] is not caches[1][1]
+    assert not np.array_equal(results[0]["ground_valid"], results[1]["ground_valid"])
+    with ThreadPoolExecutor(1) as pool:
+        other = pool.submit(calls[0][0], calls[0][1], None).result()
+    assert caches[-1][0] != caches[0][0] and caches[-1][1] is not caches[0][1]
+    for key in labels(win, rows, cfg, bi):
+        np.testing.assert_array_equal(other[key], results[0][key])
 
 
 def test_grounder_learns_two_teacher_queries_for_the_same_frame(scene):

@@ -2,12 +2,12 @@
 #include <cmath>
 
 __device__ void track_frame(const float *f, const float *tpl, float *v, float *hist,
-                           int r, int c, const float *cfg, float *sim, int *queue, int *seen) {
+                           int r, int c, const float *cfg, const float *scale, float *sim, int *queue, int *seen) {
   int p=threadIdx.x,n=r*c;
   if(p<n) {
     float dot=0,nf=0,nt=0;
     for(int d=0;d<128;++d) {
-      float a=f[p*128+d],b=tpl[d];dot+=a*b;nf+=a*a;nt+=b*b;
+      float a=f[p*128+d]*scale[d],b=tpl[d]*scale[d];dot+=a*b;nf+=a*a;nt+=b*b;
     }
     sim[p]=dot/(fmaxf(sqrtf(nf),1e-6f)*fmaxf(sqrtf(nt),1e-6f));seen[p]=0;
   }
@@ -60,7 +60,7 @@ __device__ void track_frame(const float *f, const float *tpl, float *v, float *h
 }
 
 __global__ void track_kernel(const float *f,float *tpl,float *s,float *hist,float *counts,int r,int c,
-                             const float *cfg,const float *ring,int ring_n,const long long *tick,
+                             const float *cfg,const float *scale,const float *ring,int ring_n,const long long *tick,
                              const long long *command,const float *templates,const float *centers,long long *applied) {
   int j=blockIdx.x,p=threadIdx.x;
   __shared__ float sim[1024];
@@ -86,14 +86,14 @@ __global__ void track_kernel(const float *f,float *tpl,float *s,float *hist,floa
   }
   __syncthreads();
   if(!v[8])return;
-  for(long long t=begin;t<end;++t)track_frame(ring+(t%ring_n)*r*c*128,tp,v,th,r,c,cfg,sim,queue,seen);
-  track_frame(f,tp,v,th,r,c,cfg,sim,queue,seen);
+  for(long long t=begin;t<end;++t)track_frame(ring+(t%ring_n)*r*c*128,tp,v,th,r,c,cfg,scale,sim,queue,seen);
+  track_frame(f,tp,v,th,r,c,cfg,scale,sim,queue,seen);
   if(!p){atomicAdd(counts,1);atomicAdd(counts+1,v[3]);atomicAdd(counts+2,v[12]);atomicAdd(counts+3,v[11]);}
 }
 
 extern "C" __declspec(dllexport) void track(const float *f,float *tpl,float *s,float *hist,float *counts,int r,int c,
-                                           int n,const float *cfg,const float *ring,int ring_n,const long long *tick,
+                                           int n,const float *cfg,const float *scale,const float *ring,int ring_n,const long long *tick,
                                            const long long *command,const float *templates,const float *centers,
                                            long long *applied,cudaStream_t stream) {
-  track_kernel<<<n,1024,0,stream>>>(f,tpl,s,hist,counts,r,c,cfg,ring,ring_n,tick,command,templates,centers,applied);
+  track_kernel<<<n,1024,0,stream>>>(f,tpl,s,hist,counts,r,c,cfg,scale,ring,ring_n,tick,command,templates,centers,applied);
 }

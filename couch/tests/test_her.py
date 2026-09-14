@@ -189,6 +189,16 @@ def test_her_edge_history_retains_unobserved_pairs_and_appends_cache(data):
     assert history[125][1] and not history[1400][1]
     assert replay._her_planner_events[0] == 1401
     assert replay._her_planner_events[1].tolist() == [0, 120, 1400]
+    snap.edge_ab = snap.edge_ab[::-1].copy()
+    reordered = historical_edges(replay, snap, [-1, 125, 1400, 1400, 2000])
+    assert not reordered[-1].any()
+    np.testing.assert_array_equal(reordered[125], history[125][::-1])
+    np.testing.assert_array_equal(reordered[2000], history[1400][::-1])
+    snap.merged_into[1] = 0
+    assert not historical_edges(replay, snap, [125])[125].any()
+    snap.edge_ab = np.empty((0, 2), np.int64)
+    assert historical_edges(replay, snap, [125])[125].shape == (0,)
+    assert historical_edges(replay, snap, []) == {}
 
 
 def test_her_unknown_breaks_completion_and_zeroes_unresolvable_shaping(data):
