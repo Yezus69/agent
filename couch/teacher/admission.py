@@ -8,12 +8,13 @@ PRIORITY = [
     "CONTROLS",
     "POINT",
     "HUD_CHANGE",
+    "HUD_READ",
     "VERIFY",
     "STRATEGY",
     "LIVE",
     "RETRO",
 ]
-HUD = ("HUD_CHANGE", "HUD_FOLLOWUP", "HUD_SCHEMA")
+HUD = ("HUD_CHANGE", "HUD_READ", "HUD_FOLLOWUP", "HUD_SCHEMA")
 
 
 def rank(job):
@@ -29,6 +30,8 @@ class Admission:
         self.raise_frac, self.drop_depth = a["raise_frac"], a["hud_queue_drop_depth"]
         self.strategy_every, self.strategy_window = c["strategy"]["every_s"], c["strategy"]["window_s"]
         self.hud_gap, self.verify_gap = 1 / c["hud_change_max_hz"], 1 / c["verify"]["max_per_s"]
+        self.read_gap, self.elem_gap = 1 / c["hud_read"]["max_rate_per_s"], c["hud_read"]["coalesce_per_elem_s"]
+        self.read_times, self.last_read = {}, -np.inf
         self.ema = c["self_mode"]["agreement_ema"]
         self.queue, self.samples, self.log, self.counts = [], {}, [], {}
         self.delta_live, self.raised, self.agree = float(self.live_min), 0.0, 0.0
@@ -58,6 +61,12 @@ class Admission:
                 self.count(k, "dropped")
                 return False
             self.last_hud = now
+        if k == "HUD_READ":
+            for old in self.queue:
+                if old["kind"] == k and old["payload"]["slot"] == job["payload"]["slot"]:
+                    old.update(job)
+                    self.count(k, "coalesced")
+                    return True
         self.queue.append(job)
         return True
 
@@ -84,6 +93,11 @@ class Admission:
                     continue
             if k == "VERIFY" and now < self.last_verify + self.verify_gap:
                 continue
+            if k == "HUD_READ":
+                slot = job["payload"]["slot"]
+                if now < max(self.last_read + self.read_gap, self.read_times.get(slot, -np.inf) + self.elem_gap):
+                    continue
+                self.last_read = self.read_times[slot] = now
             self.queue.remove(job)
             self.count(k, "popped")
             if k == "LIVE":

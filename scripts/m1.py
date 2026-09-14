@@ -16,11 +16,14 @@ from couch.memory.replay import Replay
 from couch.memory.topomap import TopoMap
 from couch.perception.encoder import Encoder
 from couch.runtime import probe
-from couch.runtime.actor import NEUTRAL, Actor
+from couch.runtime.actor import Actor
+from couch.runtime.probe import neutral
 from couch.student.model import Student
 
 REPO = Path(__file__).resolve().parents[1]
 TELEM = struct.Struct("<IhhBBhfff")
+NEUTRAL = neutral(SPEC)
+
 SIZES = np.array([n for _, kind, n in SPEC.factors for n in ([n] if kind == "grid" else [3] * n)])
 START, A = 1 + BUTTONS.index("START"), 1 + BUTTONS.index("A")
 CS = [1 + BUTTONS.index(k) for k in ("C_UP", "C_DOWN", "C_LEFT", "C_RIGHT")]

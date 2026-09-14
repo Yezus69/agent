@@ -1,3 +1,4 @@
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -5,11 +6,11 @@ import numpy as np
 from couch.manager import candidates as cd
 from couch.manager.scoring import p_intent, pick, scores
 from couch.memory.replay import LIVE_REASON, REQUEST_KIND
-from couch.teacher.guards import OUTCOME, TYPE
+from couch.teacher.guards import OUTCOME, TYPE, menu_rejected, same_goal
 
-SUCCESS, TIMEOUT, DEATH, SUPERSEDED, RESET = (OUTCOME.index(o) for o in OUTCOME)
+SUCCESS, TIMEOUT, DEATH, SUPERSEDED, RESET, UNCONFIRMED = (OUTCOME.index(o) for o in OUTCOME)
 LIVE, MENU = REQUEST_KIND.index("LIVE"), TYPE.index("menu")
-CAP_SHELVE_S, RECOVER_ARM_S = 3600, 3
+CAP_SHELVE_S = 3600
 
 
 @dataclass
@@ -44,10 +45,13 @@ class Instance:
     frontier_rank: float
     macro_run: int
     age_ticks: int = 0
+    wall_start: float = 0.0
 
 
 class Manager:
-    def __init__(self, cfg, hz, topomap, ledger, replay, attempts_table, requests_table, rng, schemas=None):
+    def __init__(
+        self, cfg, hz, topomap, ledger, replay, attempts_table, requests_table, rng, recover_e_g, schemas=None
+    ):
         self.cfg, self.hz, self.map, self.ledger, self.replay = cfg["manager"], hz, topomap, ledger, replay
         self.mcfg, self.guards = cfg["map"], cfg["teacher"]["guards"]
         self.table, self.requests, self.rng, self.schemas = attempts_table, requests_table, rng, schemas
@@ -56,11 +60,21 @@ class Manager:
         self.next_id, self.n_contracts, self.prev_row = 1, 0, -1
         self.lambda_prior, self.lambda_self = self.cfg["lambda_prior"]["start"], self.cfg["lambda_self"]["before"]
         self.S_H, self.births_per_min, self.teacher_on = self.cfg["S_H_init"], 0.0, True
-        self.nocontrol_ticks, self.armed = 0, False
+        self.nocontrol_ticks, self.armed, self.kept = 0, False, None
+        self.validation, self.recover_e_g = {}, np.asarray(recover_e_g, np.float32)
+        self.recover_step, self.recover_expiries, self.recover_until = 0, [], 0.0
+        self.recover_stuck_long = self.menu_blocked = False
 
     def sidecar(self, d):
         self.lambda_prior = float(d.get("lambda_prior", self.lambda_prior))
         self.S_H = float(d.get("S_H", self.S_H))
+        self.validation.update(
+            {
+                k: d[k]
+                for k in ("intent_cos", "intent_switches", "contract_type_acc", "contract_success_acc", "grounder_iou")
+                if k in d
+            }
+        )
 
     def pair(self, c):
         return (c.schema_id, c.args)
@@ -74,7 +88,13 @@ class Manager:
         if not len(new):
             return False
         c, a = cd.from_row(new[-1]), self.active
-        if any(x is not None and x.source == cd.TEACHER and self.pair(x) == self.pair(c) for x in (a, self.queued)):
+        if c.type == MENU and self.menu_blocked:
+            return False
+        s = c.success
+        if same_goal(s["type"], c.target_node, s["elem_name"], s["k"], [x["box"] for x in c.targets], a):
+            self.kept = c
+            return False
+        if self.queued is not None and self.pair(self.queued) == self.pair(c):
             return False
         self.teacher = c
         return a is not None and a.source == cd.TEACHER
@@ -87,7 +107,7 @@ class Manager:
             n = self.teacher.target_node
             self.teacher.hops = int(d[n]) if 0 <= n < len(d) else -1
             out.append(self.teacher)
-        if student is not None:
+        if student is not None and cd.eligible(self.validation, self.cfg["student_eligibility"]):
             self.e_g_hat = cd.unit(student["intent_next"])
             done = self.ledger.done_for_guards(cur, self.map.hops) if self.ledger is not None else []
             out += cd.student_cands(
@@ -100,14 +120,23 @@ class Manager:
                 self.cfg["self_proposals"],
                 self.cfg["self_ttl"],
                 self.map.hops,
+                self.validation.get("grounder_iou", 0) > self.cfg["student_eligibility"]["grounder_iou_min"],
             )
-        for i, rank in self.map.frontier(cur, t)[: self.cfg["frontier"]]:
+        for i, rank in self.map.frontier(cur, t, d)[: self.cfg["frontier"]]:
             out.append(cd.place(i, self.map.views[i, 0], "frontier", int(d[i]), fr["ttl_s"], rank))
-        for i in self.map.returns(cur, t)[: self.cfg["return"]]:
+        for i in self.map.returns(cur, t, d)[: self.cfg["return"]]:
             out.append(cd.place(i, self.map.views[i, 0], "return", int(d[i]), self.mcfg["return_goals"]["ttl_s"]))
         if (recover_armed or self.armed) and not (self.active is not None and self.active.kind == "recover"):
-            out.append(cd.recover())
-        out = [c for c in out if c.family != cd.PLACE or c.hops >= 2]
+            c = cd.recover(self.recover_e_g)
+            c.ttl_s = self.cfg["recover"]["ttl_s"]
+            out.append(c)
+        out = [
+            c
+            for c in out
+            if not self.is_shelved(c, t)
+            and not (c.type == MENU and self.menu_blocked and c.kind != "recover")
+            and (c.family != cd.PLACE or c.hops >= 2)
+        ]
         if self.active is not None:
             out.append(cd.keep(self.active))
         assert len(out) <= self.cfg["max_candidates"]
@@ -183,7 +212,7 @@ class Manager:
             evidence=b"",
         )
 
-    def commit(self, cand, t, cur, ledger_flags, cands, eps_macro):
+    def commit(self, cand, t, cur, ledger_flags, cands, eps_macro, wall_time=None):
         hops_at_start = self.map.hops(cur, cand.target_node) if cand.target_node >= 0 else -1
         assert cand.family != cd.PLACE or hops_at_start >= 2, (cand.text, hops_at_start)
         if self.active is not None:
@@ -221,7 +250,8 @@ class Manager:
             cand.frontier_rank,
             macro_run,
         )
-        enc = np.zeros((self.cfg["max_candidates"], 936), np.float16)
+        a.wall_start = time.monotonic() if wall_time is None else wall_time
+        enc = np.zeros((self.cfg["max_candidates"], 945), np.float16)
         for i, c in enumerate(cands[: len(enc)]):
             enc[i] = c.encoder_inputs
         a.row = self.table.append(
@@ -237,6 +267,7 @@ class Manager:
             k=s["k"] or 0,
             node=-1 if s["node"] is None else s["node"],
             target_node=a.target_node,
+            target_track=s.get("target_track", 0),
             hops_at_start=hops_at_start,
             target_source=a.target_source,
             stale=a.stale,
@@ -279,12 +310,12 @@ class Manager:
         a = self.active
         if a is None:
             return
-        n, until = a.n_attempts, -1
-        if outcome == TIMEOUT:
+        n, until = a.n_attempts, self.shelved.get(self.pair(a), -1)
+        if outcome in (TIMEOUT, UNCONFIRMED) and a.kind != "recover":
             key = self.pair(a)
             n = self.attempts[key] = self.attempts.get(key, 0) + 1
             if n >= self.guards["max_attempts"]:
-                until = self.shelved[key] = t + self.guards["shelve_min"] * 60 * self.hz
+                until = self.shelved[key] = max(until, t + self.guards["shelve_min"] * 60 * self.hz)
                 self.attempts.pop(key)
             self.request(t, "timeout", a, n, until >= 0)
         r = self.table.rows
@@ -295,15 +326,46 @@ class Manager:
             self.queued = None
         self.active, self.prev_row = None, a.row
 
-    def tick(self, t, cur, nocontrol, ledger_flags):
+    def recover_macro(self, controls):
+        names = (
+            controls.get("pause_controls", ())
+            if self.recover_step == 1
+            else [controls.get("back")]
+            if self.recover_step == 2
+            else []
+        )
+        return [dict(control=c, value="tap", ms=100) for c in names if c]
+
+    def tick(self, t, cur, nocontrol, ledger_flags, wall_time=None, idm_armed=False, ctrl=0.0, pause_recent=False):
+        now, rc = time.monotonic() if wall_time is None else wall_time, self.cfg["recover"]
+        self.menu_blocked = menu_rejected(MENU, idm_armed, nocontrol, ctrl, pause_recent)
         self.nocontrol_ticks = self.nocontrol_ticks + 1 if nocontrol else 0
         a, was = self.active, self.armed
-        self.armed = self.nocontrol_ticks >= RECOVER_ARM_S * self.hz and not (a is not None and a.type == MENU)
+        self.armed = (
+            self.nocontrol_ticks >= rc["arm_after_nocontrol_s"] * self.hz
+            and now >= self.recover_until
+            and not (a is not None and a.type == MENU)
+        )
         if a is None:
             return "recover" if self.armed and not was else None
-        if not nocontrol:
+        if a.kind == "recover":
+            a.age_ticks = max(0, now - a.wall_start) * self.hz
+            if not nocontrol:
+                self.recover_step = 0
+                self.close(SUPERSEDED, t, cur, ledger_flags)
+                return "recover_clear"
+        elif not nocontrol:
             a.age_ticks += 1
         if a.age_ticks >= a.ttl_s * self.hz:
+            if a.kind == "recover":
+                self.recover_expiries = [
+                    x for x in self.recover_expiries if now - x <= rc["expiries_window_min"] * 60
+                ] + [now]
+                self.recover_step = min(self.recover_step + 1, len(rc["escalation"]))
+                self.recover_until = now + rc["rearm_cooldown_s"]
+                self.recover_stuck_long = len(self.recover_expiries) >= rc["expiries_to_stuck_long"]
+                if self.recover_step == 3:
+                    self.request(t, "stuck", a, 0, False)
             self.close(TIMEOUT, t, cur, ledger_flags)
             return "timeout"
         assert a.age_ticks < a.ttl_s * self.hz
@@ -316,7 +378,9 @@ class Manager:
                 return None
             if event.get("capped"):
                 self.shelved[self.pair(a)] = t + CAP_SHELVE_S * self.hz
-            self.close(SUCCESS, t, cur, ledger_flags)
+            if a.kind == "recover" and not event.get("soft"):
+                self.recover_step = 0
+            self.close(UNCONFIRMED if event.get("soft") else SUCCESS, t, cur, ledger_flags)
             return "completion"
         if k == "life_lost":
             td = int(event.get("t", t))

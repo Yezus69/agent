@@ -6,7 +6,7 @@ from couch.memory.schemas import unit
 from couch.student.goal_encoder import symlog
 
 CFG = load("sm64")["ledger"]
-NODE_REACHED, PLACE_TRANSITION = 1, 2
+NODE_REACHED, PLACE_TRANSITION, STATE_CHANGE = 1, 2, 3
 KIND = {k: i for i, k in enumerate(LEDGER_KIND)}
 TOKEN = "completion crossing root_event life_lost reset".split()
 TOKEN_KINDS = {KIND[k] for k in TOKEN[:4]}
@@ -25,14 +25,17 @@ def pad(ids):
 
 def row(kind, **kw):
     r = dict(t=0, kind=KIND[kind], instance=0, schema_id=-1, success=-1, confirmation=-1, soft=0, paid=1, provisional=0)
-    r.update(node=-1, from_node=-1, to_node=-1, elem=-1, elem_name="", k=0, arg_node=-1, value_before=0.0)
+    r.update(
+        node=-1, from_node=-1, to_node=-1, elem=-1, elem_name="", k=0, arg_node=-1, target_track=0, value_before=0.0
+    )
     r.update(value_after=0.0, text="", e_g=np.zeros(256, np.float32), pre_region=pad(()))
     r.update(kw)
     return r
 
 
 def args_of(r):
-    return (r["elem_name"] or None, r["k"] or None, r["arg_node"] if r["arg_node"] >= 0 else None)
+    args = (r["elem_name"] or None, r["k"] or None, r["arg_node"] if r["arg_node"] >= 0 else None)
+    return args + (r["target_track"],) if r["success"] == STATE_CHANGE else args
 
 
 def todict(r):
@@ -71,7 +74,7 @@ class Ledger:
         return r["kind"] == KIND["life_lost"] and r["provisional"] and r["t"] in self.cleared
 
     def completion(self, t, inst, schema_id, args, success, confirmation, soft, paid, node, text, e_g, pre_region=()):
-        elem_name, k, arg_node = args
+        elem_name, k, arg_node = args[:3]
         return self._append(
             "completion",
             t=t,
@@ -80,11 +83,12 @@ class Ledger:
             success=success,
             confirmation=confirmation,
             soft=int(soft),
-            paid=int(paid),
+            paid=int(paid and not soft),
             node=node,
             elem_name=elem_name or "",
             k=k or 0,
             arg_node=-1 if arg_node is None else int(arg_node),
+            target_track=int(args[3]) if success == STATE_CHANGE and len(args) == 4 else 0,
             text=text,
             e_g=np.asarray(e_g, np.float32),
             pre_region=pad(pre_region),
@@ -159,7 +163,8 @@ class Ledger:
             return back or max(self.last("life_lost"), self.last("reset")) > d["t"]
         if d["success"] == NODE_REACHED:
             node = d["args"][2]
-            return node is not None and hops(cur, node) >= CFG["node_reached_undone_min_hops"]
+            h = -1 if node is None else hops(cur, node)
+            return np.isfinite(h) and h >= CFG["node_reached_undone_min_hops"]
         return False
 
     def done_for_guards(self, cur, hops):

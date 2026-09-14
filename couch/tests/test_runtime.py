@@ -1,3 +1,4 @@
+import copy
 import json
 import time
 
@@ -13,13 +14,17 @@ from couch.adapter.sm64_process import STRICT_EXE
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
 from couch.memory.replay import LEDGER_KIND, LIVE_REASON, Replay, Table
+from couch.memory.topomap import TopoMap
 from couch.perception.encoder import Encoder
-from couch.runtime import calib, learner
-from couch.runtime.actor import LAG, NEUTRAL, Actor
+from couch.runtime import calib
+from couch.runtime.actor import LAG, Actor
+from couch.runtime.probe import neutral
 from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs, write_blob
 from couch.student.goal_encoder import FLAG, pack_flags
 from couch.student.model import Student, sample
 from couch.teacher.guards import decode_macro
+
+NEUTRAL = neutral(SPEC)
 
 P, R, C = 300, 15, 20
 SIZES = [25] + [3] * 14
@@ -32,7 +37,7 @@ def build(seed, dev):
 
 
 def random_x(dev, rng):
-    x = inputs(P, dev)
+    x = inputs(P, dev, NEUTRAL)
     for k in ("F", "c", "goal_inputs", "flags", "node_desc", "desc_cur", "desc_goal"):
         x[k].normal_()
     x["nmask"][:, :16] = 1
@@ -72,25 +77,10 @@ class FakeAdapter:
         return out
 
 
-class FakeTrainer:
-    def __init__(self, stop_file, n_stop):
-        self.stop_file, self.n_stop, self.n = stop_file, n_stop, 0
-        self.net = nn.Linear(8, 4)
-
-    def update(self):
-        self.n += 1
-        if self.n == self.n_stop:
-            self.stop_file.write_text("")
-        return {"loss": 1.0 / self.n}
-
-    def publish_blob(self):
-        return torch.cat([p.detach().reshape(-1) for p in self.net.parameters()]), {"S": 1.0}
-
-
 def test_flag_layout():
-    assert LAG == 27
-    assert pack_flags(0, np.zeros(8), *[0] * 9, 1, 0)[LAG] == 1 and pack_flags(0, np.zeros(8), *[0] * 11)[LAG] == 0
-    assert pack_flags(0, np.zeros(8), *[0] * 7, 1, 0, 0, 0)[FLAG["nocontrol"]] == 1
+    f = pack_flags(0, np.zeros(8), 0, 0, 0, 0, 0, 0, 0, 1, 1, 1)
+    assert f[FLAG["lag"]] == f[FLAG["nocontrol"]] == f[FLAG["target_source"]] == 1
+    assert LAG == 26 and not f[28:].any()
 
 
 def test_write_blob_versions(tmp_path):
@@ -103,20 +93,9 @@ def test_write_blob_versions(tmp_path):
     assert write_blob(flat, {"S": 0.5}, tmp_path) == 1
     assert write_blob(flat, {"S": 0.7}, tmp_path) == 2
     assert (tmp_path / "version").read_text() == "2"
-    assert json.loads((tmp_path / "sidecar.json").read_text()) == {"S": 0.7, "version": 2}
-    blob = torch.frombuffer(bytearray((tmp_path / "blob.bin").read_bytes()), dtype=torch.bfloat16)
+    assert json.loads((tmp_path / "sidecar-2.json").read_text()) == {"S": 0.7, "version": 2}
+    blob = torch.frombuffer(bytearray((tmp_path / "blob-2.bin").read_bytes()), dtype=torch.bfloat16)
     assert torch.equal(blob, flat.to(torch.bfloat16)) and not (tmp_path / "blob.tmp").exists()
-
-
-def test_learner_loop(tmp_path):
-    trainer = FakeTrainer(tmp_path / "STOP", 10)
-    t0 = time.perf_counter()
-    n = learner.run(trainer, tmp_path, first_update_s=0.2, rate_caps=(20, 20), publish_every_s=0.1)
-    dt = time.perf_counter() - t0
-    assert n == 10 and 0.2 + 9 / 20 <= dt < 3.0
-    sc = json.loads((tmp_path / "sidecar.json").read_text())
-    assert sc["S"] == 1.0 and sc["version"] >= 2 and sc["updates"] <= 10
-    assert torch.frombuffer(bytearray((tmp_path / "blob.bin").read_bytes()), dtype=torch.bfloat16).numel() == 36
 
 
 @cuda
@@ -127,7 +106,7 @@ def test_publish_state_rebuild(tmp_path):
     torch.manual_seed(0)
     ticks = [random_x(dev, rng) for _ in range(133)]
     live, other = build(0, dev).to(torch.bfloat16), build(1, dev).to(torch.bfloat16)
-    x, state, flat = inputs(P, dev), live.init_state(1, dev), flatten_params(live)
+    x, state, flat = inputs(P, dev, NEUTRAL), live.init_state(1, dev), flatten_params(live)
     gen = torch.Generator(dev)
     gen.manual_seed(3)
     graph, out = capture(live, x, state, gen)
@@ -176,6 +155,7 @@ def test_publish_state_rebuild(tmp_path):
 
 @pytest.fixture(scope="module")
 def enc():
+    torch.set_num_threads(1)
     return Encoder("cuda:0") if torch.cuda.is_available() else None
 
 
@@ -212,7 +192,13 @@ def test_actor_latency_budget(tmp_path, enc, cfg):
     print(f"\nactor fake adapter, student policy, 300 unpaced ticks: {stats}")
     write_blob(actor.flat, {"S": 1.0}, tmp_path / "pub")
     stats2 = actor.run(40)
+    assert actor.ring.n == actor.t and actor.kernel.syncs == actor.t
+    for key, value in actor.ring.x.items():
+        torch.testing.assert_close(value[(actor.t - 1) % actor.ring.L], actor.x[key][0], rtol=0, atol=0)
     actor.close()
+    saved = actor.map.load(tmp_path / "map" / "snapshot.npz")
+    assert saved.t == (actor.t - 1) // actor.snap_every * actor.snap_every
+    assert (saved.last_t <= saved.t).all() and actor.snaps == 6
     print(f"after publish, 40 ticks paced at 10 Hz: swaps {stats2['swaps']} ms, {stats2}")
     check_replay(replay, len(replay))
     assert stats["p99"] < 40 and len(stats2["swaps"]) == 1 and actor.staging.version == 1
@@ -236,6 +222,55 @@ def test_actor_uniform_policy(tmp_path, enc, cfg):
 
 
 @cuda
+def test_tick_map_append_merge_remove(tmp_path, enc, cfg):
+    cfg["map"]["max_nodes"] = 8
+    replay = Replay(tmp_path / "replay", P, 15, 67, 128)
+    actor = Actor(cfg, FakeAdapter(np.random.default_rng(32)), enc, build(32, enc.device), replay, enc.device, tmp_path)
+    actor.run(21, pace=False)
+    desc = actor.result["desc"][0].copy()
+    topo = TopoMap(cfg["map"], cfg["runtime"]["tick_hz"])
+    topo.calibrate(np.linspace(0.5, 1, 101), -desc, actor.t)
+    kernel = actor.kernel
+    kernel.h["map_mode"].fill_(1)
+    kernel.h["loc_enabled"].zero_()
+
+    def check():
+        kernel.map(topo)
+        alive = np.flatnonzero(topo.merged_into[: topo.next_id] == -1)
+        assert np.array_equal(kernel.map_ids[: len(alive)], alive)
+        assert (kernel.map_ids[len(alive) :] == -1).all()
+        assert np.array_equal(kernel.h["views"].numpy()[: len(alive)], topo.views[alive])
+        assert np.array_equal(kernel.h["view_mask"].numpy()[: len(alive)].sum(1), topo.view_count[alive])
+        assert not kernel.h["view_mask"][len(alive) :].any()
+        out = kernel.replay()
+        cos = np.full((topo.next_id, topo.cfg["max_views"]), -2, np.float32)
+        cos[alive] = out["cos"][: len(alive)]
+        packed, view = out["selected"].astype(int)
+        selected = (-1 if packed < 0 else int(kernel.map_ids[packed]), int(view))
+        ref = copy.deepcopy(topo)
+        expected = ref.localize(out["desc"][0], None, topo.t + 1)
+        assert topo.localize(out["desc"][0], None, topo.t + 1, cos=cos, selected=selected) == expected
+        snapshot = ref.snapshot()
+        for key, value in topo.snapshot().items():
+            assert np.array_equal(value, snapshot[key]), key
+
+    check()
+    topo._birth(desc, topo.t)
+    check()
+    other = np.roll(desc, 1)
+    topo._birth(other, topo.t)
+    topo.localize(other, None, topo.t + 1, False, True)
+    check()
+    topo._merge(0, 1)
+    check()
+    topo._remove(2, -2)
+    check()
+    topo._birth(-other, topo.t)
+    check()
+    actor.close()
+
+
+@cuda
 def test_actor_m1_fake(tmp_path, enc, cfg):
     torch.cuda.set_device(enc.device)
     rng = np.random.default_rng(2)
@@ -250,12 +285,12 @@ def test_actor_m1_fake(tmp_path, enc, cfg):
     m, t = replay.m, np.arange(90)
     assert actor.fit_t == 20 and actor.cal_t == 50 and actor.pca is not None and (tmp_path / "pca.pt").exists()
     assert (m["pre_pca"][:90] == (t < 20)).all() and (m["a"][:90] == script[:90]).all()
-    assert (m["macro"][:90] == 1).all() and (m["mu_logprob"][:90] == 0).all()
-    assert (m["flags"][:90, FLAG["macro"]] == 1).all()
+    assert (m["scripted"][:90] == 1).all() and (m["mu_logprob"][:90] == 0).all()
+    assert (m["override_mask"][:90] == 1).all() and not m["flags"][:90, 28:].any()
     assert (m["node_id"][:50] == -1).all() and (m["node_id"][50:90] >= 0).all()
-    assert (m["planner_ids"][50:90, 0] >= 0).all()
+    assert (m["planner_ids"][51:90, 0] >= 0).all()
     assert m["new_node"][50] == 1 and m["view_idx"][50] == 0 and (m["visits"][50:90] >= 1).all()
-    assert (m["planner_feats"][50:90, 0, 0] > 0).all() and actor.snaps == 1
+    assert (m["planner_feats"][51:90, 0, 0] > 0).all() and actor.snaps == 1
     assert (tmp_path / "map" / "snapshot.npz").exists()
     assert actor.ctrl == 1.0 and not actor.armed and stats["lag"] <= 1
     actor.reset_event()
@@ -310,7 +345,7 @@ def test_actor_live_fake(tmp_path, enc, cfg):
     ct = Table.open(tmp_path / "replay", "contracts", "w")
     boxes, feats, valid = np.full((6, 4), -1, np.int16), np.zeros((6, 128), np.float16), np.zeros(6, np.uint8)
     boxes[0], feats[0], valid[0] = [300, 300, 700, 700], box_feat(m["F"][55], [300, 300, 700, 700]), 1
-    enc_in = np.zeros(936, np.float16)
+    enc_in = np.zeros(945, np.float16)
     enc_in[:256] = 1 / 16
     ct.append(
         proposal_id=0,
@@ -351,11 +386,9 @@ def test_actor_live_fake(tmp_path, enc, cfg):
     assert len(at) == 1 and at["instance"][0] == 1 and at["proposal_id"][0] == 0 and at["outcome"][0] == -1
     assert (m["goal_instance_id"][61:80] == 1).all() and (m["tgt_mask"][61:80, 0] == 1).all()
     assert (m["flags"][61:80, 0:8].argmax(1) == 2).all() and np.isfinite(m["psi"][61:80]).all()
-    if g.macro_run:
-        assert (m["a"][61:66, 0] == 22).all() and (m["macro"][61:66] == 1).all() and not m["mu_logprob"][61:66].any()
-        assert (m["flags"][61:66, FLAG["macro"]] == 1).all() and not m["macro"][66:80].any()
-    else:
-        assert not m["macro"][61:80].any()
+    override = m["override_mask"][61:80].astype(bool)
+    assert override.any() and not m["mu_logprob"][61:80][override].any()
+    assert (m["scripted"][61:80] == override.any(1)).all() and not m["flags"][61:80, 28:].any()
     tf, requests = np.zeros((6, 8), np.float32), actor.tab["requests"]
     actor.lost_x, before = False, len(requests)
     for lost in (1, 1, 0, 1):
@@ -410,14 +443,17 @@ def test_macro_behavior_logprob_zero(tmp_path, enc, cfg):
         dict(control="A", value="tap", ms=300),
         dict(control="C_LEFT", value="hold", ms=500),
     ]
-    script = decode_macro(macro, SPEC, cfg["runtime"]["tick_hz"])
+    script, masks = decode_macro(macro, SPEC, cfg["runtime"]["tick_hz"])
     assert script.shape == (18, 15) and script[0, 0] == 22 and script[10, 1] == 1 and (script[13:, 7] == 2).all()
     replay = Replay(tmp_path / "replay", P, 15, 67, 64)
     adapter, student = FakeAdapter(np.random.default_rng(3)), build(0, enc.device)
-    actor = Actor(cfg, adapter, enc, student, replay, enc.device, tmp_path, "student", None, script)
+    actor = Actor(cfg, adapter, enc, student, replay, enc.device, tmp_path, "student")
+    actor.macro, actor.macro_mask = script, masks
     actor.run(30, pace=False)
     m = replay.m
-    assert (m["a"][:18] == script).all() and (m["macro"][:18] == 1).all() and not m["mu_logprob"][:18].any()
-    assert (m["flags"][:18, FLAG["macro"]] == 1).all() and not m["flags"][18:30, FLAG["macro"]].any()
-    ok = m["flags"][18:30, LAG] == 0
-    assert not m["macro"][18:30].any() and ok.sum() >= 8 and (m["mu_logprob"][18:30][ok] < 0).all()
+    rows = m["scripted_source"][:30] == 2
+    override = m["override_mask"][:30][rows].astype(bool)
+    assert rows.sum() >= 16 and (override.sum(1) == 1).all()
+    assert not m["mu_logprob"][:30][rows][override].any()
+    assert (m["mu_logprob"][:30][rows][~override] < 0).all()
+    assert not m["flags"][:30, 28:].any()

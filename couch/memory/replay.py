@@ -3,9 +3,12 @@ from pathlib import Path
 
 import numpy as np
 
+FORMAT = 2
+SCRIPTED_SOURCE = ["none", "probe", "macro", "servo", "injected", "mixed"]
+
 GOAL = np.dtype(
     [
-        ("encoder_inputs", "f2", (936,)),
+        ("encoder_inputs", "f2", (945,)),
         ("issued_t", "i8"),
         ("ttl_s", "f4"),
         ("source", "u1"),
@@ -39,7 +42,10 @@ def fields(P, S, L):
         "mu_logprob": ("f4", (S,)),
         "logits": ("f2", (L,)),
         "flags": ("f2", (32,)),
-        "macro": ("u1", ()),
+        "scripted": ("u1", ()),
+        "scripted_source": ("u1", ()),
+        "override_mask": ("u1", (S,)),
+        "pause_mask": ("u1", (S,)),
         "lag": ("u1", ()),
         "nocontrol": ("u1", ()),
         "pre_pca": ("u1", ()),
@@ -62,7 +68,7 @@ def fields(P, S, L):
 class Replay:
     def __init__(self, root, P, S, L, capacity, mode="w"):
         self.root, self.mode, self.capacity = Path(root), mode, capacity
-        hdr = {"P": P, "S": S, "L": L, "capacity": capacity}
+        hdr = {"format": FORMAT, "P": P, "S": S, "L": L, "capacity": capacity}
         if mode == "w":
             self.root.mkdir(parents=True, exist_ok=True)
             (self.root / "header.json").write_text(json.dumps(hdr))
@@ -71,7 +77,8 @@ class Replay:
             self.jf = open(self.root / "jpeg.bin", "wb")
             self.n = 0
         else:
-            assert json.loads((self.root / "header.json").read_text()) == hdr
+            if json.loads((self.root / "header.json").read_text()) != hdr:
+                raise ValueError("Incompatible replay layout; start a new run (format 2, 945 contract inputs).")
         mm = "w+" if mode == "w" else "r"
         self.m = {}
         for k, (d, s) in fields(P, S, L).items():
@@ -164,7 +171,14 @@ TABLES = {
         ("query_t", "i8"),
         ("caption", "S160"),
     ],
-    "pair_labels": [("clip_a", "i4"), ("clip_b", "i4"), ("preferred", "i1"), ("query_t", "i8")],
+    "pair_labels": [
+        ("clip_a", "i4"),
+        ("clip_b", "i4"),
+        ("preferred", "i1"),
+        ("query_t", "i8"),
+        ("consistent", "u1", (5,)),
+        ("order", "u1"),
+    ],
     "verify_labels": [("instance", "i4"), ("before_t", "i8"), ("after_t", "i8"), ("answer", "i1"), ("query_t", "i8")],
     "hud_labels": [("t", "i8"), ("vals", "f4", (8,)), ("mask", "u1", (8,)), ("hud_changed", "u1"), ("query_t", "i8")],
     "hud_crops": [("t", "i8"), ("crops", "u1", (8, 64, 64, 3)), ("mask", "u1", (8,))],
@@ -184,6 +198,7 @@ TABLES = {
         ("k", "i4"),
         ("node", "i4"),
         ("target_node", "i4"),
+        ("target_track", "i8"),
         ("hops_at_start", "i2"),
         ("parent", "i4"),
         ("pre_at_node", "i4"),
@@ -195,7 +210,7 @@ TABLES = {
         ("evidence", "S160"),
         ("macro", "S320"),
         ("e_g", "f4", (256,)),
-        ("encoder_inputs", "f2", (936,)),
+        ("encoder_inputs", "f2", (945,)),
         ("boxes", "i2", (6, 4)),
         ("tgt_feats", "f2", (6, 128)),
         ("tgt_valid", "u1", (6,)),
@@ -213,6 +228,7 @@ TABLES = {
         ("k", "i4"),
         ("node", "i4"),
         ("target_node", "i4"),
+        ("target_track", "i8"),
         ("hops_at_start", "i2"),
         ("target_source", "u1"),
         ("stale", "u1"),
@@ -229,10 +245,10 @@ TABLES = {
         ("text", "S120"),
         ("evidence", "S160"),
         ("e_g", "f4", (256,)),
-        ("encoder_inputs", "f2", (936,)),
+        ("encoder_inputs", "f2", (945,)),
         ("ledger_flags_start", "f4", (16,)),
         ("ledger_flags_end", "f4", (16,)),
-        ("cands", "f2", (12, 936)),
+        ("cands", "f2", (12, 945)),
         ("cand_mask", "u1", (12,)),
         ("successor", "i4"),
         ("macro_ms", "i4"),
@@ -255,13 +271,22 @@ TABLES = {
         ("elem_name", "S40"),
         ("k", "i4"),
         ("arg_node", "i4"),
+        ("target_track", "i8"),
         ("value_before", "f4"),
         ("value_after", "f4"),
         ("text", "S120"),
         ("e_g", "f4", (256,)),
         ("pre_region", "i4", (32,)),
     ],
-    "macros": [("t", "i8"), ("instance", "i4"), ("macro", "S320")],
+    "macros": [
+        ("t", "i8"),
+        ("instance", "i4"),
+        ("macro", "S320"),
+        ("sent_frame_t", "i8"),
+        ("boxes", "i2", (6, 4)),
+        ("tgt_feats", "f2", (6, 128)),
+        ("tgt_valid", "u1", (6,)),
+    ],
     "requests": [
         ("t", "i8"),
         ("kind", "u1"),
@@ -287,13 +312,20 @@ class Table:
     def __init__(self, root, name, dtype, mode="r"):
         self.root, self.name, self.dtype, self.mode = Path(root), name, np.dtype(dtype), mode
         self.path, self.npath = self.root / f"{name}.bin", self.root / f"{name}_n.bin"
+        layout = self.root / f"{name}_layout.json"
+        signature = json.dumps(self.dtype.descr)
         if mode == "w":
             self.root.mkdir(parents=True, exist_ok=True)
             self.npath.write_bytes(np.zeros(1, np.int64).tobytes())
             self.nf = open(self.npath, "r+b")
             self.n = 0
             self.m = np.memmap(self.path, self.dtype, "w+", shape=(CHUNK,))
+            tmp = layout.with_suffix(".tmp")
+            tmp.write_text(signature)
+            tmp.replace(layout)
         else:
+            if not layout.exists() or layout.read_text() != signature:
+                raise ValueError(f"Incompatible table layout: {self.path}; start a new run.")
             self.m = np.memmap(self.path, self.dtype, "r", shape=(self.path.stat().st_size // self.dtype.itemsize,))
 
     @classmethod

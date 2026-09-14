@@ -89,7 +89,7 @@ def test_ledger_undone_predicate(tmp_path):
     L.life_lost(1700, 2, 0)
     L.reset(1710, 0)
     for d in L.done()[2:]:
-        assert d["args"] in (("stars", 1, None), (None, None, None))
+        assert d["args"] in (("stars", 1, None), (None, None, None, 0))
         for cur in (2, 11, 12, -1):
             assert not L.undone(d, cur, hops)
 

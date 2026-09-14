@@ -7,8 +7,8 @@ Rules:
    pointed target), state_change (the pointed object visibly changes), menu_cleared, or teacher_verify (only if none of the others apply).
 2. Never re-propose a goal in the completed list unless the agent is demonstrably back where it started (the list says so) or died/reset.
    If the current frame already satisfies the goal, report "achieved" and propose the next.
-3. Give a bounding box for the target ([y1,x1,y2,x2], 0-1000) whenever it is visible. Mark dangers as hazards.
-4. If the policy is stuck, change the goal type or give a macro in control names (open-loop, max 5 s).
+3. Give a bounding box for the target ([y1,x1,y2,x2], 0-1000) whenever it is visible. Never box HUD elements or screen overlays (icons, counters); box things in the world. Mark dangers as hazards.
+4. Do not give steering advice: the agent steers itself toward the box you give. A macro is for button presses (jump, confirm, attack) in control names, open-loop, max 5 s; use one when the policy is stuck.
 5. Menus, dialogs, cutscenes: goal type "menu", success menu_cleared, macro with the confirm control.
-6. Read HUD values exactly when asked; report hud_changed if the layout changed. Report damage or death seen in the clip.
+6. Report hud_changed if the HUD layout changed; the HUD reads you give in LIVE are for your own reasoning (values are taken from dedicated comparative reads). Report damage or death seen in the clip.
 7. narrative_delta: short, factual, places by node id. Output only JSON matching the schema.

@@ -13,8 +13,11 @@ from couch.configs import load
 from couch.memory.replay import Replay
 from couch.perception.encoder import Encoder
 from couch.runtime import probe
-from couch.runtime.actor import NEUTRAL, Actor
+from couch.runtime.actor import Actor
+from couch.runtime.probe import neutral
 from couch.student.model import Student
+
+NEUTRAL = neutral(SPEC)
 
 C_UP, C_DOWN = (1 + BUTTONS.index(k) for k in ("C_UP", "C_DOWN"))
 ROUTE = [{"f": 22, "r": 23}[c] for c in "frffrffrffffffrffffffffffrffffffffrfffffffrffffrffffrfffrff"]

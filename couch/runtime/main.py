@@ -14,6 +14,7 @@ from couch.perception.encoder import Encoder
 from couch.runtime import probe
 from couch.runtime.actor import Actor
 from couch.student.model import Student
+from couch.teacher.embed import recover_embedding
 
 REPO = Path(__file__).resolve().parents[2]
 SIZES = np.array([n for _, kind, n in SPEC.factors for n in ([n] if kind == "grid" else [3] * n)])
@@ -34,6 +35,8 @@ def spawn(run, name, args):
 
 def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True, learner=True, adapter=None, stop=None):
     cfg, run = load("sm64"), Path(run_dir)
+    if (run / "replay" / "header.json").exists():
+        raise FileExistsError(f"Run replay already exists: {run}; use a fresh run directory.")
     rc, hz = cfg["runtime"], cfg["runtime"]["tick_hz"]
     dev = torch.device(rc["actor_device"])
     torch.cuda.set_device(dev)
@@ -41,6 +44,7 @@ def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True,
     run.mkdir(parents=True, exist_ok=True)
     (run / "pub").mkdir(exist_ok=True)
     n = minutes * 60 * hz
+    recover_embedding(run)
     enc = Encoder(dev)
     replay = Replay(run / "replay", enc.P, len(SIZES), int(SIZES.sum()), n + 16)
     procs = []
@@ -49,23 +53,39 @@ def main(run_dir, seed=1, minutes=30, url="http://127.0.0.1:8090", teacher=True,
     if teacher:
         procs.append(spawn(run, "teacher", ["-c", TEACHER, str(run), url]))
     game = adapter or Sm64(run / "game", seed)
-    t0 = time.time()
+    t0, actor = time.time(), None
     try:
-        student = Student(enc.P, enc.R, enc.C, SPEC.factors, cfg["student"]).to(dev).eval()
+        student = (
+            Student(enc.P, enc.R, enc.C, SPEC.factors, cfg["student"], cfg["perception"]["idm"]["hidden"])
+            .to(dev)
+            .eval()
+        )
         script = coldstart(cfg, np.random.default_rng(seed))
         actor = Actor(cfg, game, enc, student, replay, dev, run, "student", run / "pub", script, Assessor(), teacher)
-        stats = actor.run(n, True, None if stop is None else (lambda: stop(actor)))
-        actor.close()
+
+        def stopped():
+            for process, log in procs:
+                if process.poll() is not None:
+                    raise RuntimeError(f"{Path(log.name).stem} exited with code {process.returncode}: {log.name}")
+            return (run / "STOP").exists() or (stop is not None and stop(actor))
+
+        stats = actor.run(n, True, stopped)
     finally:
         (run / "STOP").write_text("")
         (run / "pub" / "STOP").write_text("")
-        game.close()
-        for p, log in procs:
+        try:
+            if actor is not None:
+                actor.close()
+        finally:
             try:
-                p.wait(timeout=300)
-            except subprocess.TimeoutExpired:
-                p.kill()
-            log.close()
+                game.close()
+            finally:
+                for p, log in procs:
+                    try:
+                        p.wait(timeout=300)
+                    except subprocess.TimeoutExpired:
+                        p.kill()
+                    log.close()
     return dict(
         stats, ticks=len(replay), wall_s=time.time() - t0, actor=actor.stats(), rc=[p.returncode for p, _ in procs]
     )

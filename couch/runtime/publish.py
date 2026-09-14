@@ -18,7 +18,7 @@ X_SPEC = {
     "tgt_feat": ((6, 128), torch.float16),
     "tfeats": ((6, 8), torch.float32),
     "tgt_mask": ((6,), torch.uint8),
-    "goal_inputs": ((936,), torch.float16),
+    "goal_inputs": ((945,), torch.float16),
     "flags": ((32,), torch.float16),
     "node_desc": ((32, 256), torch.float16),
     "node_feats": ((32, 6), torch.float16),
@@ -30,19 +30,18 @@ X_SPEC = {
     "ledger_in": ((8, 520), torch.float16),
     "ledger_mask": ((8,), torch.uint8),
     "ledger_flags": ((16,), torch.float16),
-    "a_prev": ((15,), torch.int16),
 }
 
 
-def inputs(P, device):
+def inputs(P, device, neutral):
     x = {k: torch.zeros(1, *s, dtype=d, device=device) for k, (s, d) in X_SPEC.items()}
     x["F"] = torch.zeros(1, P, 128, dtype=torch.float16, device=device)
-    x["a_prev"][0, 0] = 12
+    x["a_prev"] = torch.as_tensor(neutral, device=device).short()[None]
     return x
 
 
 def state_tensors(state):
-    return [state[k] for k in ("h", "z", "E_pool_prev", "t")] + list(state["ring"])
+    return [state[k] for k in ("h", "z", "F_prev", "t")] + list(state["ring"])
 
 
 def flatten_params(module):
@@ -92,11 +91,16 @@ def write_blob(flat, sidecar, d):
     v = int((d / "version").read_text()) + 1 if (d / "version").exists() else 1
     blob = flat.detach().to(torch.bfloat16).contiguous().cpu().view(torch.int16).numpy()
     (d / "blob.tmp").write_bytes(blob.tobytes())
-    replace(d / "blob.tmp", d / "blob.bin")
+    replace(d / "blob.tmp", d / f"blob-{v}.bin")
     (d / "sidecar.tmp").write_text(json.dumps(dict(sidecar, version=v)))
-    replace(d / "sidecar.tmp", d / "sidecar.json")
+    replace(d / "sidecar.tmp", d / f"sidecar-{v}.json")
     (d / "version.tmp").write_text(str(v))
     replace(d / "version.tmp", d / "version")
+    for old in (d / f"blob-{v - 2}.bin", d / f"sidecar-{v - 2}.json"):
+        try:
+            old.unlink(missing_ok=True)
+        except PermissionError:
+            pass
     return v
 
 
@@ -119,6 +123,7 @@ class Ring:
         with self.lock:
             r = copy.copy(self)
             r.x = {k: v.clone() for k, v in self.x.items()}
+            torch.cuda.current_stream().synchronize()
         return r
 
 
@@ -128,7 +133,7 @@ class Staging:
         self.flat = flatten_params(self.student)
         self.device = self.flat.device
         self.stream = torch.cuda.Stream(self.device)
-        self.x = inputs(P, self.device)
+        self.x = inputs(P, self.device, live.neutral)
         self.state = self.student.init_state(1, self.device)
         self.gen = torch.Generator(self.device)
         self.gen.manual_seed(0)
@@ -144,8 +149,10 @@ class Staging:
             v = int((d / "version").read_text())
             if v <= self.version:
                 return False
-            self.sidecar = json.loads((d / "sidecar.json").read_text())
-            with open(d / "blob.bin", "rb") as f:
+            self.sidecar = json.loads((d / f"sidecar-{v}.json").read_text())
+            if self.sidecar["version"] != v:
+                raise ValueError("publish sidecar version mismatch")
+            with open(d / f"blob-{v}.bin", "rb") as f:
                 n = f.readinto(self.host.numpy())
         except (OSError, ValueError):
             return False

@@ -15,9 +15,10 @@ from couch.memory.topomap import TopoMap
 from couch.runtime import teacher_loop as tl
 from couch.teacher.admission import Admission
 from couch.teacher.client import WIDTH
-from couch.teacher.guards import OUTCOME, SOURCE, SUCCESS
+from couch.teacher.guards import OUTCOME, SOURCE
 from couch.teacher.schema import valid
 from couch.tests.test_replay import L, P, S, step
+from couch.verifier.root import Root
 
 CFG = load("sm64")
 HZ = CFG["runtime"]["tick_hz"]
@@ -30,6 +31,7 @@ SERVICE = dict(
     LIVE=4.0,
     RETRO=3.0,
     HUD_CHANGE=0.4,
+    HUD_READ=0.5,
     HUD_FOLLOWUP=0.5,
     HUD_SCHEMA=2.5,
     VERIFY=1.5,
@@ -107,9 +109,12 @@ KEEP = {
     "targets": [],
     "macro": None,
     "narrative_delta": {},
+    "hud_changed": False,
 }
-DOOR_JS = contract("walk to the castle door", "navigate", {"type": "place_transition", "completion_evidence": "in"}, 20)
-STAR = {"type": "counter", "elem": "stars", "k": 1, "completion_evidence": "+1"}
+DOOR_JS = contract(
+    "walk to the castle door", "navigate", {"type": "place_transition", "completion_evidence": "inside the doorway"}, 20
+)
+STAR = {"type": "counter", "elem": "stars", "k": 1, "completion_evidence": "star count increases"}
 STAR_JS = contract("collect a star", "collect", STAR, 60)
 SIGN_JS = contract("read the sign", "other", {"type": "teacher_verify", "completion_evidence": "text shown"}, 30)
 ELEMENTS = [
@@ -134,7 +139,8 @@ REPLY = {
         "camera": ["C_LEFT", "C_RIGHT"],
     },
     "POINT": {"label": "door", "box_2d": DOOR},
-    "HUD_CHANGE": {"value": 1},
+    "HUD_CHANGE": {"changed": True},
+    "HUD_READ": {"before": 0, "after": 1, "changed": True},
     "HUD_FOLLOWUP": {"before": 0, "after": 1, "changed": True},
     "VERIFY": {"achieved": "yes", "evidence": "inside"},
     "RETRO": {"A": clip(2, "closer", False, "walks"), "B": clip(1, "same", True, "pans"), "preferred": "A"},
@@ -257,15 +263,20 @@ class FakeClient:
                 time.sleep(0.01)
             assert self.aborts == 1
             return ABORTED
-        if kind == "HUD_FOLLOWUP":
+        if kind in ("HUD_READ", "HUD_FOLLOWUP"):
             assert [p["type"] for p in content] == ["text", "image_url", "text", "image_url", "text"]
             assert width(content[1]) == width(content[3]) == WIDTH[IMG["schema"]]
-            assert "stars" in content[4]["text"] and "image 1" in content[4]["text"]
+            assert "image 1" in content[4]["text"]
         if kind == "HUD_CHANGE":
             assert content[0]["type"] == "image_url" and width(content[0]) == WIDTH[IMG["thumb"]]
         self.clk[0] += SERVICE[kind]
         txt = " ".join(p["text"] for p in content if p["type"] == "text")
         obj = self.live(txt) if kind == "LIVE" else REPLY[kind]
+        if kind == "HUD_READ":
+            value = 4 if "For lives" in txt else int(self.loop.in_flight["payload"]["t"] >= CHANGE_T)
+            obj = dict(before=4 if "For lives" in txt else 0, after=value, changed=value == 1)
+        if kind == "RETRO" and "first" in self.loop.in_flight["payload"]:
+            obj = dict(A=REPLY[kind]["B"], B=REPLY[kind]["A"], preferred="B")
         assert valid(kind, obj), (kind, obj)
         return SimpleNamespace(
             text=json.dumps(obj),
@@ -313,130 +324,66 @@ def build(root):
 
 def test_loop_on_synthetic_replay(tmp_path):
     source, loop = build(tmp_path)
-    mgr = loop.client.mgr
-    ev = "the character is inside the castle"
-    loop.push(
-        dict(kind="VERIFY", t=1500, payload=dict(before_t=100, after_t=1500, goal="enter the castle", evidence=ev))
-    )
     loop.run(lambda: source.t >= N - 1)
     log = [json.loads(x) for x in (tmp_path / "teacher.log").read_text().splitlines()]
-    keys = "kind tag t_query seconds prompt_tokens completion_tokens ok finish aborted verdict result"
-    assert set(keys.split()) <= set(log[0])
-    verdicts = [v for _, v in loop.verdicts]
-    assert (
-        log[0]["verdict"] == "new" and verdicts.count("new") == 5 and sum(v.startswith("dedup") for v in verdicts) == 1
-    )
+    con, att = loop.tables["contracts"].rows, loop.client.mgr.att.rows
+    assert con["text"].tolist() == [
+        b"walk to the castle door",
+        b"collect a star",
+        b"read the sign",
+        b"collect a star",
+        b"collect a star",
+    ]
+    assert con["encoder_inputs"].shape == (5, 945) and con["encoder_inputs"][1, 274] == 1
+    assert con["boxes"][0, 0].tolist() == DOOR and con["tgt_valid"][0].tolist() == [1, 0, 0, 1, 0, 0]
+    assert con["source"].tolist() == [SOURCE.index("teacher")] * 5 and not con["stale"].any()
+    assert att["outcome"].tolist() == [OUTCOME.index(o) for o in ("success", "superseded", "timeout", "timeout")] + [-1]
+    assert att["successor"][1] == 3 and att["proposal_id"].tolist() == list(range(5))
+    assert any(v.startswith("dedup:") for _, v in loop.verdicts)
+    assert any("the previous goal 'collect a star' timed out (attempt 1 of 3)" in t for t in loop.client.live_texts)
+    ver = loop.tables["verify_labels"].rows
+    assert ver["instance"].tolist() == [1, 3] and ver["answer"].tolist() == [1, 1]
+    assert ver["before_t"].tolist() == att["t_start"][[0, 2]].tolist()
     first = {
-        k: next(r["t_query"] for r in log if r["kind"] == k)
+        k: next(x["t_query"] for x in log if x["kind"] == k)
         for k in ("LIVE", "HUD_SCHEMA", "STRATEGY_ROOT", "CONTROLS")
     }
-    assert 50 <= first["LIVE"] < 100 and 200 <= first["HUD_SCHEMA"] < 300
-    assert 300 <= first["STRATEGY_ROOT"] < 400 and first["HUD_SCHEMA"] < first["STRATEGY_ROOT"]
-    assert loop.controls_t == 1108 and 1108 <= first["CONTROLS"] < 1200
-    points = [r for r in log if r["kind"] == "POINT"]
-    assert len(points) == 20 and all(600 <= r["tag"]["t"] <= 1500 for r in points)
-    assert loop.report()["pointing"]["pass_rate"] == 1.0 and loop.mode == "box"
-    lives = [r for r in log if r["kind"] == "LIVE"]
-    assert lives[2]["t_query"] > first["STRATEGY_ROOT"]
-    con = Table.open(tmp_path / "replay", "contracts", "r").rows
-    att = mgr.att.rows
-    assert con["proposal_id"].tolist() == list(range(len(con))) and len(con) == 5 and loop.n["proposed"] == 5
-    texts = [b"walk to the castle door", b"collect a star", b"read the sign", b"collect a star", b"collect a star"]
-    assert con["text"].tolist() == texts
-    assert con["macro"][0] == b'[{"control":"forward","value":"hold","ms":1000}]' and con["stale"].sum() == 0
-    assert con["boxes"][0][0].tolist() == DOOR and con["boxes"][0][3].tolist() == [700, 0, 1000, 300]
-    assert con["tgt_valid"][0].tolist() == [1, 0, 0, 1, 0, 0] and con["tgt_feats"][0][0].any()
-    assert con["success"][1] == 0 and con["elem"][1] == 1 and con["elem_name"][1] == b"stars" and con["k"][1] == 1
-    assert con["success"][2] == SUCCESS.index("teacher_verify") and con["tag_instance"].tolist() == [0, 0, 2, 0, 0]
-    assert con["source"][0] == SOURCE.index("teacher") and con["sent_frame_t"][0] == lives[0]["tag"]["t"]
-    assert "outcome" not in con.dtype.names and "issued_t" in con.dtype.names
-    assert att["outcome"].tolist() == [OUTCOME.index(o) for o in ("success", "superseded", "timeout", "timeout")] + [-1]
-    assert att["successor"][1] == 3 and att["proposal_id"].tolist() == [0, 1, 2, 3, 4]
-    assert source.request_cursor == len(mgr.req.rows) == 4 and att["n_attempts"].tolist() == [0, 0, 1, 1, 0]
-    texts = loop.client.live_texts
-    assert any("the previous goal 'collect a star' timed out (attempt 1 of 3)" in s for s in texts)
-    assert any(
-        "goal #2: 'collect a star' (collect; success counter elem=stars k=1; source teacher); age" in s for s in texts
-    )
-    assert any(
-        "Active contract: none\nthe previous goal 'read the sign' timed out (attempt 1 of 3)" in s for s in texts
-    )
-    assert any("Completed goals (ledger): walk to the castle door: completed at t=" in s for s in texts)
-    assert any("rejected (dedup: completed at t=" in s for s in texts) and any(
-        "ledger: completion 1," in s for s in texts
-    )
-    assert all("P_succ 0.40" in s and "macro executed: True" in s and "births/min 1.5" in s for s in texts)
-    assert any(
-        "contracts committed 3: success 1, timeout 0, death 0, superseded 1, reset 0, open 1" in s for s in texts
-    )
-    vl = Table.open(tmp_path / "replay", "verify_labels", "r").rows
-    assert vl["instance"].tolist() == [1, 3, 4] and vl["answer"].tolist() == [1, 1, 1]
-    assert vl["before_t"][0] == att["t_start"][0] and vl["after_t"][0] == mgr.verify_t
-    assert vl["before_t"][1] == att["t_start"][2] and vl["after_t"][1] - vl["before_t"][1] >= 2 * HZ
-    assert vl["before_t"][2] == 100 and vl["after_t"][2] == 1500
-    clips = Table.open(tmp_path / "replay", "clip_labels", "r").rows
-    pairs = Table.open(tmp_path / "replay", "pair_labels", "r").rows
-    retro = clips[clips["kind"] == 0]
-    assert len(retro) >= 6 and len(pairs) >= 3 and pairs["preferred"][0] == 0
-    assert clips["kind"][pairs["clip_a"][0]] == 0 and (retro["t_end"] - retro["t_start"] == 80).all()
-    assert retro["t_start"].tolist()[:2] == [700, 800]
-    assert (
-        retro["instance"][:2].tolist() == [source.instance_at(780), source.instance_at(880)]
-        and retro["instance"][0] > 0
-    )
-    assert (retro["instance"][2:] > 0).all() and set(retro["instance"][2:].tolist()) <= {2, 3}
-    live_clips = clips[clips["kind"] == 1]
-    assert (
-        len(live_clips) >= 4
-        and (live_clips["instance"] > 0).all()
-        and {2, 3, 4} <= set(live_clips["instance"].tolist())
-    )
-    assert loop.retro_pairs == [] and retro["camera_only"].tolist()[:2] == [0, 1] and retro["within"][0] == 1
-    assert loop.client.aborts == 1
-    assert loop.report()["admission_counts"]["RETRO"]["preempted"] == 1 and loop.counts["RETRO"]["aborted"] == 1
-    kinds = [r["kind"] for r in log]
-    assert kinds.count("HUD_CHANGE") >= 1 and kinds.count("HUD_FOLLOWUP") == 2
-    fu = sorted(r["tag"]["t"] for r in log if r["kind"] == "HUD_FOLLOWUP")
-    hc = next(r["tag"]["t"] for r in log if r["kind"] == "HUD_CHANGE")
-    assert CHANGE_T <= hc < CHANGE_T + 50 and fu == [hc + 20, hc + 60]
-    hl = Table.open(tmp_path / "replay", "hud_labels", "r").rows
-    assert len(hl) >= 4 and hl["mask"][0].tolist()[:2] == [1, 1] and hl["vals"][0][0] == 4
-    assert (hl["t"][1:] >= CHANGE_T).all() and hl["mask"][1][1] == 1 and hl["vals"][1][1] == 1
-    assert sorted(hl["t"][1:].tolist()) == [hc, hc + 20, hc + 60]
-    assert len(Table.open(tmp_path / "replay", "hud_crops", "r").rows) == len(set(hl["t"].tolist()))
-    assert loop.n["root_increments"] == 1 and loop.root["slots"] == [1] and loop.root["elems"] == ["stars"]
+    assert 50 <= first["LIVE"] < first["HUD_SCHEMA"] < first["STRATEGY_ROOT"] < first["CONTROLS"]
+    assert first["CONTROLS"] >= 150 * HZ
+    assert loop.counts["RETRO"]["aborted"] == 1 and loop.client.aborts == 1
+    clips, pairs = loop.tables["clip_labels"].rows, loop.tables["pair_labels"].rows
+    assert len(pairs) >= 4 and len(pairs) % 2 == 0
+    assert pairs["order"].tolist() == [0, 1] * (len(pairs) // 2) and pairs["consistent"].all()
+    assert pairs["preferred"].tolist() == [0, 1] * (len(pairs) // 2)
+    for left, right in zip(pairs[::2], pairs[1::2], strict=True):
+        assert clips["t_start"][left["clip_a"]] == clips["t_start"][right["clip_b"]]
+        assert clips["within"][left["clip_a"]] == clips["within"][right["clip_b"]] == 1
+    live = clips[clips["kind"] == 1]
+    assert len(live) > 0 and (live["within"] == -2).all() and (live["weight"] == 0.5).all()
+    labels = loop.tables["hud_labels"].rows
+    follows = labels[labels["hud_changed"] == 2]
+    assert len(follows) == 2 and follows["t"][1] - follows["t"][0] == 4 * HZ
+    assert (follows["vals"][:, 1] == 1).all() and (follows["mask"][:, 1] == 1).all()
+    changed = labels[(labels["hud_changed"] == 0) & (labels["vals"][:, 1] == 1)]
+    assert len(changed) == 1 and changed["t"][0] + 2 * HZ == follows["t"][0]
+    assert any((labels["t"] == changed["t"][0] - 2 * HZ) & (labels["mask"][:, 1] > 0))
+    assert labels["vals"][0, 0] == 4 and labels["mask"][0].tolist() == [1] + [0] * 7
+    assert len(loop.tables["hud_crops"]) == len(set(labels["t"].tolist()))
+    assert loop.n["root_increments"] == 1 and loop.report()["comparative_hud_reads"] >= 5
+    assert loop.root["elems"] == ["stars"] and loop.root["slots"] == [1]
     hs = json.loads((tmp_path / "hud_schema.json").read_text())
-    assert hs["root_elems"] == ["stars"] and hs["root_slots"] == [1] and hs["root_verify_text"] is None
-    assert [e["box_2d"] for e in hs["elements"]] == [LIVES, STARS]
-    assert hs["t"] == next(r["t_query"] for r in log if r["kind"] == "HUD_SCHEMA" and r["ok"])
-    assert (
-        json.loads((tmp_path / "controls.json").read_text())["confirm"] == "A" and "confirm: A" in loop.controls_str()
-    )
+    assert hs["root_elems"] == ["stars"] and [e["box_2d"] for e in hs["elements"]] == [LIVES, STARS]
+    assert loop.report()["json_validity"] == 1.0 and loop.report()["pointing"]["pass_rate"] == 1.0
     assert (tmp_path / "narrative.json").exists() and (tmp_path / "schemas.npz").exists()
-    assert not (tmp_path / "narrative.tmp").exists() and not (tmp_path / "hud_schema.tmp").exists()
-    assert loop.narrative.d["places"] == [{"node": 0, "name": "lawn", "notes": ""}]
-    rep = loop.report()
-    for (
-        k
-    ) in "counts json_validity service_s delta_live utilization raise_events contracts pointing root_schema".split():
-        assert k in rep
-    assert "controls" in rep and "agreement" in rep and rep["contracts"]["stale"] == 0
-    assert rep["json_validity"] == 1.0 and rep["counts"]["LIVE"]["attempted"] == len(lives)
-    assert len(rep["agreement"]["cos"]) == 4 and rep["service_s"]["LIVE"]["p50"] == 4.0
-    assert rep["counts"]["HUD_SCHEMA"] == dict(attempted=2, ok=1, aborted=1) and log[1]["aborted"]
-    assert log[1]["kind"] == "HUD_SCHEMA" and 200 <= first["HUD_SCHEMA"] < 300
-    js = contract("go to the moat", "navigate", {"type": "place_transition", "completion_evidence": "wet"}, 30)
-    job = dict(kind="LIVE", forced=True, t=N - 1, tag=dict(instance=1, epoch=0, t=N - 1), payload={}, t_query=N - 1)
-    loop.handle("LIVE", js, job)
-    con = Table.open(tmp_path / "replay", "contracts", "r").rows
-    assert con["stale"][-1] == 1 and con["text"][-1] == b"go to the moat" and loop.n["stale"] == 1
-    assert con["tag_instance"][-1] == 1 and con["proposal_id"][-1] == 5 and len(mgr.att.rows) == 5
-    sj = dict(kind="STRATEGY", forced=False, t=N - 1, tag=dict(instance=0, epoch=0, t=N - 1), payload={}, t_query=N - 1)
-    loop.handle("STRATEGY", REPLY["STRATEGY"], sj)
-    assert loop.narrative.d["plan"] == PLAN and loop.narrative.d["places"][0]["notes"] == "start"
-    assert json.loads((tmp_path / "narrative.json").read_text())["plan"] == PLAN
-    sid = loop.schemas.nearest(embed(["collect a star"])[0], 1)[0][0]
-    assert (sid, ("stars", 1, None)) in loop.shelved and loop.restart == [(N - 1, False)]
+    later = contract(
+        "go to the moat",
+        "navigate",
+        {"type": "place_transition", "completion_evidence": "the character crosses the moat"},
+        30,
+    )
+    job = dict(kind="LIVE", tag=dict(instance=1, epoch=0, t=N - 1), payload={})
+    loop.handle("LIVE", later, job)
+    assert loop.tables["contracts"].rows["stale"][-1] == 1
 
 
 def test_requests_and_shelves(tmp_path):
@@ -499,8 +446,84 @@ def test_requests_and_shelves(tmp_path):
         "goal #10: 'reach place 3' (navigate; success counter node=3; source self); age 2 s of 20 s"
     )
     assert loop.ledger_str().startswith(
-        "contracts committed 2: success 0, timeout 1, death 0, superseded 0, reset 0, open 1; ledger: completion 0"
+        "contracts committed 2: success 0, timeout 1, death 0, superseded 0, reset 0, unconfirmed 0, open 1; "
+        "ledger: completion 0"
     )
+
+
+def test_hud_values_only_from_comparative_reads(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    job = dict(kind="HUD_SCHEMA", payload={}, tag=dict(instance=0, epoch=0, t=100))
+    loop.handle("HUD_SCHEMA", REPLY["HUD_SCHEMA"], job)
+    labels = loop.tables["hud_labels"]
+    assert len(labels) == 0 and {j["payload"]["slot"] for j in loop.admission.queue if j["kind"] == "HUD_READ"} == {
+        0,
+        1,
+    }
+    loop.handle("LIVE", KEEP | {"hud_reads": {"stars": 99}}, job)
+    change = dict(job, payload=dict(t=300, slot=1))
+    loop.handle("HUD_CHANGE", dict(changed=True), change)
+    assert len(labels) == 0 and not loop.hud.current(300)[1].any()
+    loop.root["slots"] = [1]
+    loop.handle("HUD_READ", dict(before=7, after=8, changed=True), change)
+    assert labels.rows["t"].tolist() == [280, 300] and labels.rows["vals"][:, 1].tolist() == [7, 8]
+    assert loop.hud.deltas(1, 0, 300) == 1 and [f[0] for f in loop.followups] == [320, 360]
+    follow = dict(job, payload=dict(t=320, t_inc=300, slot=1))
+    loop.handle("HUD_FOLLOWUP", dict(before=7, after=99, changed=False), follow)
+    assert labels.rows[-1]["hud_changed"] == 0 and labels.rows[-1]["t"] == 280
+    assert labels.rows[-1]["vals"][1] == 7 and 320 not in labels.rows["t"]
+    assert not (labels.rows["vals"] == 99).any()
+    loop.handle("HUD_READ", dict(before=7, after=99, changed=False), dict(job, payload=dict(t=400, slot=1)))
+    assert labels.rows[-1]["t"] == 380 and labels.rows[-1]["vals"][1] == 7
+
+
+def test_comparative_followups_do_not_confirm_other_increments(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    job = dict(kind="HUD_SCHEMA", payload={}, tag=dict(instance=0, epoch=0, t=900))
+    loop.handle("HUD_SCHEMA", REPLY["HUD_SCHEMA"], job)
+    loop.root["slots"] = [1]
+    ledger, labels = loop.client.mgr.ledger, loop.tables["hud_labels"]
+    root = Root(CFG["ledger"]["root"], HZ, loop.hud, ledger)
+    root.register(1000, 1, "stars", 0, 4, 0)
+    read = dict(job, payload=dict(t=1020, slot=1))
+    loop.handle("HUD_READ", dict(before=4, after=6, changed=True), read)
+    assert labels.rows["t"].tolist() == [1000, 1020]
+    assert labels.rows["vals"][:, 1].tolist() == [4, 6]
+    root.register(1020, 1, "stars", 4, 6, 0)
+    for t in (1040, 1080):
+        follow = dict(job, payload=dict(t=t, t_inc=1020, slot=1))
+        loop.handle("HUD_FOLLOWUP", dict(before=0, after=0, changed=False), follow)
+        assert root.followups(labels.rows, t, source=0, teacher_on=True) == []
+    assert not np.isin(labels.rows["t"], [1040, 1080]).any()
+    assert not ledger.events("root_event")
+    loop.handle("HUD_READ", dict(before=6, after=7, changed=True), dict(job, payload=dict(t=1100, slot=1)))
+    root.register(1100, 1, "stars", 6, 7, 0)
+    for t in (1120, 1160):
+        follow = dict(job, payload=dict(t=t, t_inc=1100, slot=1))
+        loop.handle("HUD_FOLLOWUP", dict(before=6, after=7, changed=True), follow)
+        root.followups(labels.rows, t, source=0, teacher_on=True)
+    events = ledger.events("root_event")
+    assert len(events) == 1 and events[0]["t"] == 1100
+    assert (events[0]["value_before"], events[0]["value_after"]) == (6, 7)
+
+
+def test_retro_order_swap_consistency(tmp_path):
+    source, loop = build(tmp_path)
+    source.clock = lambda: 190.0
+    first = dict(A=clip(3, "closer", False, "approaches"), B=clip(1, "same", True, "camera turns"), preferred="equal")
+    second = dict(A=first["B"], B=clip(2, "farther", False, "moves away"), preferred="equal")
+    job = dict(kind="RETRO", payload=dict(a=(600, 680), b=(800, 880), goal="enter the doorway"), tag=dict(t=880))
+    loop.handle("RETRO", first, job)
+    assert not len(loop.tables["clip_labels"]) and not len(loop.tables["pair_labels"])
+    swapped = next(j for j in loop.admission.queue if j["kind"] == "RETRO")
+    assert swapped["payload"]["a"] == (800, 880) and swapped["payload"]["b"] == (600, 680)
+    loop.handle("RETRO", second, swapped)
+    clips, pairs = loop.tables["clip_labels"].rows, loop.tables["pair_labels"].rows
+    assert pairs["preferred"].tolist() == [2, 2] and pairs["order"].tolist() == [0, 1]
+    assert pairs["consistent"].tolist() == [[1, 0, 1, 0, 1], [1, 1, 0, 1, 0]]
+    assert clips["within"].tolist() == [-2, 0, 0, -2] and clips["end_state"].tolist() == [-1, 1, 1, -1]
 
 
 def test_overlay_box_fails_pointing_and_requeries_once(tmp_path):

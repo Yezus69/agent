@@ -41,7 +41,7 @@ SIZES_57 = [
     ("KV ring", ["ring"], 4.5),
     ("planner", ["planner"], 10.0),
     ("aux trunk + decoder + WM heads", ["aux", "decoder", "r_l", "d_goal", "c_phys", "loc"], 20.1),
-    ("IDM", ["idm"], 2.2),
+    ("IDM", ["idm"], 2.5),
     ("SEM: grounder, target-node, intent_next, contract", ["grounder", "sem"], 3.2),
     ("goal encoder + actor trunk + heads", ["goal", "actor"], 8.3),
     ("critics V1, V2", ["v1", "v2"], 15.7),
@@ -53,20 +53,23 @@ def split_logits(flat_logits, sizes):
     return list(flat_logits.split(sizes, -1))
 
 
-def sample(logits, unimix=0.01, generator=None):
+def sample(logits, unimix=0.01, generator=None, pause_mask=None):
     a = []
     for p in (probs(x, unimix) for x in logits):
         u = torch.rand(p.shape, generator=generator, device=p.device).clamp_min(1e-20)
         a.append((p.log() - (-u.log()).log()).argmax(-1))
-    return torch.stack(a, -1)
+    a = torch.stack(a, -1)
+    return a if pause_mask is None else a.masked_fill(pause_mask.bool(), 0)
 
 
-def logprob(logits, a, unimix=0.01):
-    return torch.stack([probs(x, unimix).log().gather(-1, a[..., i, None])[..., 0] for i, x in enumerate(logits)], -1)
+def logprob(logits, a, unimix=0.01, pause_mask=None):
+    out = torch.stack([probs(x, unimix).log().gather(-1, a[..., i, None])[..., 0] for i, x in enumerate(logits)], -1)
+    return out if pause_mask is None else out.masked_fill(pause_mask.bool(), 0)
 
 
-def entropy(logits, unimix=0.01):
-    return torch.stack([-(p * p.log()).sum(-1) for p in (probs(x, unimix) for x in logits)], -1)
+def entropy(logits, unimix=0.01, pause_mask=None):
+    out = torch.stack([-(p * p.log()).sum(-1) for p in (probs(x, unimix) for x in logits)], -1)
+    return out if pause_mask is None else out.masked_fill(pause_mask.bool(), 0)
 
 
 def flat(x):
@@ -78,7 +81,7 @@ def unflat(x, B):
 
 
 class Student(nn.Module):
-    def __init__(self, P, R, C, factors, cfg_student):
+    def __init__(self, P, R, C, factors, cfg_student, idm_hidden=1024):
         super().__init__()
         c = cfg_student
         d, heads, width, depth = c["d"], c["heads"], c["trunk"]["width"], c["trunk"]["depth"]
@@ -104,7 +107,7 @@ class Student(nn.Module):
         self.decoder = Decoder(P, R, C, d, c["n_queries"], c["compressor_blocks"], heads, width)
         self.r_l, self.d_goal = TwoHotHead(width + d_g, width, bins), Bern(width + d_g, width)
         self.c_phys, self.loc = Bern(width), Loc(width, 256)
-        self.idm = IDM(factors, 4 * d, width)
+        self.idm = IDM(factors, R, C, idm_hidden)
         self.ring = KVRing(d_hz, d, c["kv_ring"]["len"], c["kv_ring"]["heads"])
         self.planner = Planner(d, c["planner"]["layers_per_loop"], heads)
         self.goal = GoalEncoder(c["goal_encoder"]["in_dim"], d_g)
@@ -133,7 +136,7 @@ class Student(nn.Module):
             h=torch.zeros(B, self.d_h, device=device),
             z=torch.zeros(B, self.d_z, device=device),
             ring=self.ring.init_state(B, device),
-            E_pool_prev=torch.zeros(B, 2 * self.compressor.d, device=device),
+            F_prev=torch.zeros(B, self.idm.rows * self.idm.cols, 128, device=device),
             t=torch.zeros(B, dtype=torch.long, device=device),
         )
 
@@ -183,7 +186,7 @@ class Student(nn.Module):
             intent_next=intent,
             contract=(ty, su, el, k),
             hud=self.hud_head(x["hud_feat"].float()),
-            idm_logits=self.idm(state["E_pool_prev"], E_pool),
+            idm_logits=self.idm(state["F_prev"], x["F"]),
             h=h,
             z=z,
         )
@@ -191,7 +194,7 @@ class Student(nn.Module):
         state["z"].copy_(z)
         for old, new in zip(state["ring"], ring, strict=True):
             old.copy_(new)
-        state["E_pool_prev"].copy_(E_pool)
+        state["F_prev"].copy_(x["F"])
         state["t"].add_(1)
         return out, state
 
@@ -215,7 +218,7 @@ class Student(nn.Module):
             c_hat=unflat(c_hat, B),
             cont_logit=self.c_phys(A)[..., 0],
             loc=self.loc(A),
-            idm_logits=self.idm(E_pool[:, :-1], E_pool[:, 1:]),
+            idm_logits=self.idm(x["F"][:, :-1], x["F"][:, 1:]),
         )
         return wm, dict(state, h=h_last)
 
@@ -258,11 +261,11 @@ class Student(nn.Module):
     def split_logits(self, flat_logits):
         return split_logits(flat_logits, self.sizes)
 
-    def sample(self, logits, generator=None):
-        return sample(logits, self.unimix, generator)
+    def sample(self, logits, generator=None, pause_mask=None):
+        return sample(logits, self.unimix, generator, pause_mask)
 
-    def logprob(self, logits, a):
-        return logprob(logits, a, self.unimix)
+    def logprob(self, logits, a, pause_mask=None):
+        return logprob(logits, a, self.unimix, pause_mask)
 
-    def entropy(self, logits):
-        return entropy(logits, self.unimix)
+    def entropy(self, logits, pause_mask=None):
+        return entropy(logits, self.unimix, pause_mask)

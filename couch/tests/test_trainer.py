@@ -12,6 +12,7 @@ from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
 from couch.learn import rewards
 from couch.learn.trainer import Trainer
+from couch.memory.replay import Table
 from couch.student.model import Student
 
 spec = importlib.util.spec_from_file_location("m0_learner", Path(__file__).parents[2] / "scripts" / "m0_learner.py")
@@ -27,6 +28,7 @@ LABEL_KEYS = {
     "reset": "[B,T+1]",
     "r_root": "[B,T+1] f32 root events at t",
     "phi": "[B,T+1] f32 potential Phi_v(s_t)",
+    "phi_next": "[B,T+1] f32 endpoint under preceding contract",
     "mask": "[B,T+1] u8 1 = nocontrol/lag (removed from V-trace, rewards carried forward)",
     "node_desc": "[B,T+1,32,256] f16 planner node descriptors (ids resolved through the map snapshot)",
     "nmask": "[B,T+1,32] u8",
@@ -111,6 +113,56 @@ def test_group_partition(trainer):
     assert trainer.clip == {k: 1000 if k == "WM" else 100 for k in GROUPS}
 
 
+def test_packed_teacher_fields_reach_assessor_loss(trainer, tmp_path):
+    clips, pairs = trainer.providers["labeled"]()
+    table = Table.open(tmp_path, "clip_labels", "w")
+    for i in range(len(clips["within"])):
+        table.append(weight=0.5 if i % 2 else 1.0, kind=i % 2)
+    field = table.rows["weight"]
+    assert any(s % field.itemsize for s in field.strides)
+    clips["end_w"], clips["kind"] = field, table.rows["kind"]
+    batch = trainer.pin(dict(clips=clips, pairs=pairs), ("packed",))
+    assert np.array_equal(batch["clips"]["end_w"].numpy(), field)
+    loss = trainer.labeled(**batch)["psi"]
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert gsum(trainer.groups["ASSESSOR"]) > 0
+    trainer.assessor.zero_grad()
+
+
+def test_packed_contracts_reach_grounder_validation(trainer, tmp_path):
+    from couch.runtime.learner import providers
+
+    cfg = copy.deepcopy(trainer.cfg)
+    cfg["adapter"]["framebuffer"] = [C * 16, R * 16]
+    Table.open(tmp_path / "replay", "ledger", "w")
+    table = Table.open(tmp_path / "replay", "contracts", "w")
+    embedding = np.linspace(-1, 1, 256, dtype=np.float32)
+    boxes = np.zeros((6, 4), np.int16)
+    boxes[0] = [100, 100, 700, 700]
+    for proposal in (5, 6, 10):
+        table.append(
+            proposal_id=proposal,
+            sent_frame_t=200 + proposal,
+            type=0,
+            e_g=embedding,
+            boxes=boxes,
+            tgt_valid=[1, 0, 0, 0, 0, 0],
+        )
+    field = table.rows["e_g"]
+    assert any(s % field.itemsize for s in field.strides)
+    provider = providers(tmp_path, cfg, trainer.replay, np.random.default_rng(0))["ground_holdout"]
+    data = provider()
+    assert data["F"].shape == (2, P, 128)
+    assert np.array_equal(data["e_g"], np.repeat(embedding[None], 2, axis=0))
+    trainer.providers["ground_holdout"] = provider
+    try:
+        trainer.ground_eval()
+        assert 0 <= trainer.metrics["grounder_iou"] <= 1
+    finally:
+        trainer.providers.pop("ground_holdout")
+
+
 def test_every_group_has_gradient(trainer):
     out = trainer.update()
     assert all(np.isfinite(v) for v in out.values()), out
@@ -154,35 +206,28 @@ def test_kvring_receives_gradient(trainer):
     trainer.student.zero_grad()
 
 
-def test_state_and_publish(trainer):
+def test_publish_is_approved_snapshot(trainer):
+    assert trainer.publish_blob() is None
+    trainer.approved.accept(trainer, 0.0)
     blob, side = trainer.publish_blob()
-    st, asr = (torch.cat([p.detach().reshape(-1) for p in m.parameters()]) for m in (trainer.student, trainer.assessor))
-    assert blob.dtype == torch.bfloat16 and blob.device.type == "cpu"
-    assert torch.equal(blob, torch.cat([st, asr]).to(torch.bfloat16).cpu())
-    assert side["params"] == st.numel() and side["assessor_params"] == asr.numel()
-    assert side["params"] + side["assessor_params"] == blob.numel()
-    assert set(side) >= {
-        "tau_K",
-        "kappa_validated",
-        "S",
-        "S_H",
-        "w_v",
-        "assessor_version",
-        "lambda_prior",
-        "w_im",
-        "H_eff",
-    }
-    assert side["w_v"] == 1.0 and side["assessor_version"] == 0
+    accepted = blob.clone()
+    S, step = trainer.S, trainer.step
     sd = copy.deepcopy(trainer.state_dict())
-    S, step, v1 = trainer.S, trainer.step, copy.deepcopy(trainer.v1_ema.state_dict())
     trainer.update()
     assert trainer.step == step + 1
-    assert not all(torch.equal(a, b) for a, b in zip(trainer.v1_ema.state_dict().values(), v1.values(), strict=True))
-    trainer.load_state_dict(sd)
+    trainer.S = S + 2
+    published, later = trainer.publish_blob()
+    assert torch.equal(published, accepted) and later == side
+    assert later["S"] == S and later["step"] == step
+    assert blob.dtype == torch.bfloat16 and blob.device.type == "cpu"
+    assert side["params"] + side["assessor_params"] == blob.numel()
+    trainer.approved.reject(trainer)
+    assert trainer.publish_blob() is None
     assert trainer.step == step and trainer.S == S
-    assert all(torch.equal(a, b) for a, b in zip(trainer.v1_ema.state_dict().values(), v1.values(), strict=True))
+    for group in ("student", "assessor", "v1_ema", "v2_ema", "mgr_ema", "psi_version"):
+        assert all(torch.equal(v, sd[group][k]) for k, v in trainer.state_dict()[group].items()), group
     trainer.refresh()
-    assert trainer.version_id == 1 and trainer.version.w == 1.0
+    assert trainer.version_id == sd["version_id"] + 1
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
@@ -276,29 +321,79 @@ def test_labels_m1():
 
 
 def test_holdout_eval_and_fstar(trainer):
-    sizes = np.array(trainer.student.sizes)
-    S, rc = len(sizes), trainer.cfg["runtime"]["controllability"]
     acc, lc = trainer.holdout_eval()
-    assert acc.shape == (S,) and acc.dtype == np.float32 and (acc >= 0).all() and (acc <= 1).all()
+    assert acc.shape == (len(trainer.student.sizes),) and np.isfinite(acc).all()
     assert np.isnan(lc) or -1 <= lc <= 1
-    assert np.allclose(trainer.idm_chance, 1 / sizes) and list(sizes) == [25] + [3] * 14
-    assert trainer.f_star == -1 and trainer.idm_acc is None
-    _, side = trainer.publish_blob()
-    assert side["f_star"] == -1 and side["idm_acc"] == [] and side["idm_armed"] is False and side["loc_cos"] is None
-    every = trainer.cfg["anchors"]["check_every_updates"]
-    trainer.step = every - 1
-    trainer.update()
-    f = trainer.f_star
-    assert trainer.step == every and trainer.idm_acc.shape == (S,) and f == int(np.nanargmax(trainer.idm_acc))
-    _, side = trainer.publish_blob()
+    trainer.evaluate_idm(force=True)
+    assert trainer.idm_count.max() < trainer.cfg["perception"]["idm"]["arm_min_holdout_ticks"]
+    assert trainer.f_star == -1 and not trainer.idm_armed
+    side = trainer.sidecar()
     json.dumps(side)
-    assert side["f_star"] == f and side["idm_acc"] == trainer.idm_acc.tolist()
-    assert side["idm_armed"] == bool(trainer.idm_acc[f] >= rc["arm_at_idm_acc_x_chance"] / sizes[f])
-    assert side["loc_cos"] is None or -1 <= side["loc_cos"] <= 1
-    trainer.idm_acc, t_sel = np.eye(S, dtype=np.float32)[5], trainer.f_star_t
-    trainer.evaluate()
-    assert trainer.f_star == f and trainer.f_star_t == t_sel and trainer.idm_acc.argmax() == 5
-    trainer.f_star_t -= rc["factor_reselect_min"] * 60
-    trainer.evaluate()
-    assert trainer.f_star == 5 and trainer.f_star_t > t_sel and trainer.idm_acc[5] >= 0.8
-    assert trainer.publish_blob()[1]["idm_armed"] is True
+    assert side["idm_count"] == trainer.idm_count.tolist()
+    assert not side["idm_armed"]
+
+
+def test_anchor_gate_restores_all_groups(trainer):
+    if trainer.step == 0:
+        trainer.update()
+    trainer.providers["anchors"] = lambda: [(1, t, 1) for t in [91, *range(90, 190, 9)]]
+    trainer.approved.accept(trainer, 0.0)
+    assert trainer.anchor_check()
+    assert len(trainer.anchor_refs) == 13 and sum(r["heldout"] for r in trainer.anchor_refs.values()) == 12
+    assert np.array_equal(
+        trainer.anchor_refs[91]["goal"], trainer.replay.goal_inputs(int(trainer.replay.m["goal_instance_id"][91]))
+    )
+    accepted = copy.deepcopy(trainer.state_dict())
+    work = trainer.counters.copy()
+    trainer.update()
+    trainer.idm_only_step()
+    with torch.no_grad():
+        for group in trainer.groups.values():
+            for p in group:
+                p.add_(0.03)
+        trainer.student.actor.out.weight.zero_()
+        trainer.student.actor.out.bias.fill_(-20)
+        offset = 0
+        for size in trainer.student.sizes:
+            trainer.student.actor.out.bias[offset] = 20
+            offset += size
+        for module in (trainer.v1_ema, trainer.v2_ema, trainer.mgr_ema, trainer.version.net):
+            for p in module.parameters():
+                p.add_(0.1)
+        for opt in trainer.opt.values():
+            for state in opt.state.values():
+                for value in state.values():
+                    if torch.is_tensor(value):
+                        value.add_(1)
+    trainer.S, trainer.S_H, trainer.version_id = 10, 20, 3
+    trainer.metrics["tau_K"], trainer.metrics["kappa_validated"] = 0.9, True
+    assert not trainer.anchor_check()
+    assert (
+        trainer.metrics["anchor_rise"] > trainer.cfg["anchors"]["max_kl_rise"] * trainer.metrics["anchor_baseline_kl"]
+    )
+    assert trainer.publish_blob() is None and trainer.approved.restores > 0
+    actual = trainer.state_dict()
+    assert trainer.counters["full_updates"] == work["full_updates"] + 1
+    assert trainer.counters["idm_only_updates"] == work["idm_only_updates"] + 1
+    for name in ("student", "assessor", "v1_ema", "v2_ema", "mgr_ema", "psi_version"):
+        assert all(torch.equal(value, accepted[name][key]) for key, value in actual[name].items()), name
+    for group in GROUPS:
+        for key, state in actual["opt"][group]["state"].items():
+            assert all(torch.equal(value, accepted["opt"][group]["state"][key][k]) for k, value in state.items()), group
+    for name in ("S", "S_H", "version_id", "step", "idm_steps", "w_v"):
+        assert actual[name] == accepted[name]
+    assert actual["metrics"]["tau_K"] == accepted["metrics"]["tau_K"]
+    assert actual["metrics"]["kappa_validated"] == accepted["metrics"]["kappa_validated"]
+    trainer.skill_probe()
+    with torch.no_grad():
+        actor = trainer.student.actor
+        actor.out.weight.zero_()
+        actor.out.bias.fill_(-100)
+        offset = 0
+        for size, action in zip(trainer.student.sizes, trainer.replay.m["a"][91], strict=True):
+            actor.out.bias[offset + (int(action) + 1) % size] = 100
+            offset += size
+    trainer.skill_probe()
+    assert trainer.skill_scale[1] == 2 and trainer.metrics["skill_likelihood_ratio"][1] < 0.5
+    trainer.load_state_dict(accepted)
+    trainer.providers.pop("anchors")

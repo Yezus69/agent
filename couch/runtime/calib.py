@@ -5,7 +5,7 @@ import torch
 
 from couch.perception.encoder import PCA, prep
 
-MAP_CALIB_S = 90  # 6.1: tau thresholds from cos(desc_t, desc_{t-10}) over t = 60..150 s
+MAP_CALIB_S = 90
 
 
 class Calibration:
@@ -27,9 +27,9 @@ class Calibration:
         self.frames = []
         return PCA().fit(torch.cat(X), torch.cat(cls), *self.dims)
 
-    def push_cos(self, desc, moving):
+    def push_cos(self, desc, moving, camera=False):
         desc = np.asarray(desc, np.float32)
-        if moving and len(self.descs) == self.descs.maxlen:
+        if moving and not camera and len(self.descs) == self.descs.maxlen:
             self.cos.append(float(desc @ self.descs[0]))
         self.descs.append(desc)
 

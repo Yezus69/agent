@@ -1,9 +1,10 @@
 import os
 
 import numpy as np
+import pytest
 
 from couch.configs import load
-from couch.memory.topomap import HOPS_CUR, HOPS_GOAL, NEAR_CUR, NEAR_GOAL, Snapshot, TopoMap
+from couch.memory.topomap import HOPS_CUR, HOPS_GOAL, NEAR_CUR, NEAR_GOAL, Snapshot, TopoMap, save_snapshot
 
 CFG = load("sm64")
 MAP, HZ, T0 = CFG["map"], CFG["runtime"]["tick_hz"], 1500
@@ -134,7 +135,7 @@ def test_topomap_teleport_rule():
 
 
 def test_topomap_birth_controller():
-    lo, hi = MAP["birth_rate_target_per_min"]
+    lo, hi = MAP["birth_rate_target_per_600_translation_ticks"]
     m = fresh()
     tau = m.tau_loc
     rng = np.random.default_rng(0)
@@ -221,10 +222,18 @@ def test_topomap_neighborhood():
     assert not m.neighborhood(-1, -1, m.t)["nmask"].any()
 
 
-def test_topomap_frontier_return_candidates():
+@pytest.mark.parametrize("shared_distance", [False, True])
+def test_topomap_frontier_return_candidates(shared_distance):
     c, r = MAP["frontier"], MAP["return_goals"]
     cool, young = c["cooldown_min"] * 60 * HZ, c["young_min"] * 60 * HZ
     m = fresh()
+
+    def frontier(cur, t):
+        return m.frontier(cur, t, m.dist_from(cur) if shared_distance else None)
+
+    def returns(cur, t):
+        return m.returns(cur, t, m.dist_from(cur) if shared_distance else None)
+
     for k in (1, 2, 3):
         walk(m, k)
     walk(m, 2, 1)
@@ -233,35 +242,35 @@ def test_topomap_frontier_return_candidates():
     walk(m, 5)
     t = m.t
     assert list(m.visits[:6]) == [1, 1, 2, 1, 1, 1] and m.out[2] == {3, 4} and m.hops(0, 5) == -1
-    fr = m.frontier(0, t)
+    fr = frontier(0, t)
     assert [i for i, _ in fr] == [3, 4, 2]
     assert np.allclose([x for _, x in fr], [np.exp(-0.3) / 2, np.exp(-0.3) / 2, np.exp(-0.2) / 3])
-    assert [i for i, _ in m.frontier(0, m.created_t[2] + young)] == [3, 4]
-    assert [i for i, _ in m.frontier(0, m.created_t[2] + young - 1)] == [3, 4, 2]
+    assert [i for i, _ in frontier(0, m.created_t[2] + young)] == [3, 4]
+    assert [i for i, _ in frontier(0, m.created_t[2] + young - 1)] == [3, 4, 2]
     m.flags[3] |= 4
-    assert [i for i, _ in m.frontier(0, t)] == [4, 2]
+    assert [i for i, _ in frontier(0, t)] == [4, 2]
     m.flags[3] = 0
     m.mark_goal_use(4, "frontier", t)
-    assert [i for i, _ in m.frontier(0, t + 1)] == [3, 2]
-    assert [i for i, _ in m.frontier(0, t + cool - 1)] == [3]
-    assert [i for i, _ in m.frontier(0, t + cool)] == [3, 4]
-    assert [i for i, _ in m.frontier(2, t + cool)] == []
+    assert [i for i, _ in frontier(0, t + 1)] == [3, 2]
+    assert [i for i, _ in frontier(0, t + cool - 1)] == [3]
+    assert [i for i, _ in frontier(0, t + cool)] == [3, 4]
+    assert [i for i, _ in frontier(2, t + cool)] == []
     walk(m, 2, 1)
     walk(m, 2, 1)
-    assert m.visits[2] == 3 and [i for i, _ in m.frontier(0, t + 1)] == [3]
+    assert m.visits[2] == 3 and [i for i, _ in frontier(0, t + 1)] == [3]
     m.root_events_here[3] = 1
     m.root_events_here[1] = 1
-    assert m.returns(0, t) == [3] and m.returns(3, t) == []
+    assert returns(0, t) == [3] and returns(3, t) == []
     m.mark_goal_use(4, "refresh", t)
-    assert m.returns(0, t + 1) == [4, 3]
+    assert returns(0, t + 1) == [4, 3]
     m.mark_goal_use(2, "refresh", t + 2)
-    assert m.returns(0, t + 3) == [2, 4] and r["max"] == 2
+    assert returns(0, t + 3) == [2, 4] and r["max"] == 2
     m.mark_goal_use(2, "return", t + 3)
-    assert m.returns(0, t + 4) == [4, 3]
+    assert returns(0, t + 4) == [4, 3]
     rcool = r["cooldown_min"] * 60 * HZ
-    assert m.returns(0, t + 3 + rcool) == [2, 4]
+    assert returns(0, t + 3 + rcool) == [2, 4]
     recent = r["recent_h"] * 3600 * HZ
-    assert m.returns(0, t + recent - 1) == [2, 4] and m.returns(0, t + recent + 2) == [3]
+    assert returns(0, t + recent - 1) == [2, 4] and returns(0, t + recent + 2) == [3]
 
 
 def test_topomap_cap_merge_and_drop():
@@ -308,7 +317,7 @@ def test_topomap_snapshot_roundtrip(tmp_path):
     assert p.exists() and not os.path.exists(f"{p}.tmp")
     s = TopoMap.load(p)
     for k, v in m.snapshot().items():
-        assert np.array_equal(getattr(s, k), v), k
+        assert np.array_equal(getattr(s, k), v.astype(np.float16) if k == "views" else v), k
     assert s.views.dtype == np.float16 and s.views.shape == (5, 8, 256) and s.edge_ab.shape == (5, 2)
     assert s.next_id == 5 and s.tau_loc == m.tau_loc and s.tau_merge == m.tau_merge and s.t == m.t
     assert list(s.known([0, 4])) == [True, True] and not s.known([-1, 5, 99]).any() and s.known(3)
@@ -334,3 +343,49 @@ def test_topomap_snapshot_roundtrip(tmp_path):
     walk(m2, 3)
     s2 = Snapshot(m2.snapshot())
     assert list(s2.known([0, 1, 2, 3])) == [True, True, False, True] and not s2.desc(2, 0).any()
+    frozen = m.snapshot()
+    accepted = frozen["views"].astype(np.float16)
+    m.views.fill(0)
+    save_snapshot(frozen, p)
+    assert np.array_equal(Snapshot.load(p).views, accepted) and accepted.any()
+
+
+def test_camera_only_ticks_append_views_never_birth():
+    m = fresh()
+    walk(m, 1)
+    walk(m, 2)
+    walk(m, 0, 1)
+    edges = {k: v.copy() for k, v in m.edges.items()}
+    births, n = m.births, m.next_id
+    assert m.localize(unit(2), None, m.t + 1, False, True) == (0, 1, 0)
+    assert m.view_count[0] == 2 and np.array_equal(m.views[0, 1], unit(2))
+    for i in range(10, 30):
+        assert m.localize(unit(i), None, m.t + 1, False, True)[0] == 0
+    assert np.array_equal(m.views[0, 0], unit(0)) and m.view_count[0] == MAP["max_views"]
+    assert m.births == births and m.next_id == n and m.edges == edges
+    assert m.candidates == 0 and (0, 2) not in m.edges
+    m.views[0, 1:] = 0
+    m.view_count[0] = 1
+    close = 0.7 * unit(0) + np.sqrt(1 - 0.7**2) * unit(1)
+    assert m.localize(close, None, m.t + 1, False, True)[0] == 0
+    clear = 0.6 * unit(0) + 0.8 * unit(1)
+    assert m.localize(clear, None, m.t + 1, False, True)[0] == 1
+    assert m.edges == edges and m.births == births and m.next_id == n
+    before = m.snapshot()
+    assert m.localize(unit(40), None, m.t + 1, False, False)[0] == 1
+    assert np.array_equal(m.views[:n], before["views"]) and m.candidates == 0
+
+
+def test_topomap_selected_matches_reference():
+    cpu, selected = fresh(), fresh()
+    steps = [(unit(1), True, False, (-1, 0))] * 5
+    steps += [(unit(0), True, False, (0, 0)), (unit(1), False, True, (1, 0))]
+    steps += [(unit(5), False, True, (1, 0)), (mix(0, 8, 0.6), True, False, (0, 0))]
+    steps += [(unit(6), False, False, (-1, 0))]
+    for desc, translation, camera, choice in steps:
+        cos = (selected.views[: selected.next_id].reshape(-1, 256) @ desc).reshape(selected.next_id, MAP["max_views"])
+        expected = cpu.localize(desc, None, cpu.t + 1, translation, camera)
+        actual = selected.localize(desc, None, selected.t + 1, translation, camera, cos, choice)
+        assert actual == expected
+        for key, value in cpu.snapshot().items():
+            assert np.array_equal(value, selected.snapshot()[key]), key

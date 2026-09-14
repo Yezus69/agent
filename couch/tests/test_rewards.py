@@ -28,7 +28,7 @@ def egs(seed):
 
 
 def enc(seed):
-    return np.random.default_rng(seed).standard_normal(936).astype(np.float16)
+    return np.random.default_rng(seed).standard_normal(945).astype(np.float16)
 
 
 def chain_map():
@@ -78,7 +78,7 @@ def attempt(instance, source, t_start, t_end, outcome, successor, **kw):
     row.update(parent=-1, t_start=t_start, t_end=t_end, outcome=outcome, node_start=t_start // 100, ttl_s=60.0)
     row.update(node_end=max(t_end, 0) // 100, n_attempts=1, shelved_until=-1, e_g=egs(instance), successor=successor)
     row.update(encoder_inputs=enc(instance), ledger_flags_start=np.full(16, t_start / 400, np.float32))
-    row.update(ledger_flags_end=np.full(16, t_end / 400, np.float32), cands=np.zeros((12, 936), np.float16))
+    row.update(ledger_flags_end=np.full(16, t_end / 400, np.float32), cands=np.zeros((12, 945), np.float16))
     row.update(cand_mask=np.zeros(12, np.uint8), macro_ms=0, macro_run=0)
     row.update(kw)
     return row
@@ -86,7 +86,7 @@ def attempt(instance, source, t_start, t_end, outcome, successor, **kw):
 
 def attempts_of(root):
     t = Table.open(root, "attempts", "w")
-    cands = np.stack([enc(1), enc(2), enc(3), enc(4)] + [np.zeros(936, np.float16)] * 8)
+    cands = np.stack([enc(1), enc(2), enc(3), enc(4)] + [np.zeros(945, np.float16)] * 8)
     mask = np.array([1, 1, 1, 1] + [0] * 8, np.uint8)
     t.append(**attempt(1, SOURCE.index("frontier"), 75, T_PAID, OUTCOME.index("success"), 2))
     t.append(
@@ -229,3 +229,85 @@ def test_hud_stream_provider(tmp_path):
     assert (b["vals"][:2, 0] == 3).all()
     assert rewards.hud_batch(crops.rows[:0], labels.rows, els, 4, rng, 40, 25) is None
     assert rewards.hud_batch(None, labels.rows, els, 4, rng, 40, 25) is None
+
+
+def test_unconfirmed_and_capped_learning_targets(tmp_path):
+    r, snap = fill(tmp_path / "replay"), chain_map()
+    led = Ledger(Table.open(tmp_path / "replay", "ledger", "w"), HZ)
+    led.completion(T_PAID, 1, 7, (None, None, None), SUCCESS.index("place_transition"), -1, 1, 1, 1, "enter", egs(1))
+    led.completion(T_CAPPED, 2, 8, (None, None, None), SUCCESS.index("teacher_verify"), 1, 0, 0, 2, "open", egs(2))
+    w = window(r, [140, 240], BURNIN + 20)
+    lab = rewards.labels(w, snap, CFG, BURNIN, led, r.goals)
+    assert not lab["completion_paid"].any() and lab["completion"].sum() == 1
+    assert not lab["completion"][0].any() and lab["completion"][1, 5]
+    for i, expected in enumerate((0, 1)):
+        _, kind = rewards.segments(
+            w["goal_instance_id"][i, BURNIN:], *(lab[k][i] for k in ("completion", "life_lost", "reset"))
+        )
+        assert kind[5] == expected
+    assert led.events("completion")[0]["paid"] == 0
+
+
+def test_truncation_potential_uses_preceding_contract(tmp_path):
+    r, snap = fill(tmp_path / "replay"), chain_map()
+    w = window(r, [140], BURNIN + 20)
+    lab = rewards.labels(w, snap, CFG, BURNIN, goals=r.goals)
+    assert lab["phi"][0, 6] == 0.75
+    assert np.isclose(lab["phi_next"][0, 5], np.exp(-2 / CFG["potential"]["hop_scale"]))
+    r.goals["family"][3] = FAMILY.index("text")
+    r.m["tgt_mask"][250:260, 0] = 1
+    w = window(r, [240], BURNIN + 20)
+    lab = rewards.labels(w, snap, CFG, BURNIN, goals=r.goals)
+    assert lab["phi"][0, 6] == 0.75 and lab["phi_next"][0, 5] == 0
+    version = Version(Assessor(d=32, blocks=1, heads=4), 0.5)
+    lab = rewards.labels(w, snap, CFG, BURNIN, goals=r.goals, version=version)
+    assert 0 < lab["phi_next"][0, 5] < 0.5
+
+
+def test_bootstrap_planner_uses_old_goal_and_causal_edges(tmp_path):
+    from couch.student.goal_encoder import FLAG, pack_flags
+
+    r, snap = fill(tmp_path / "replay"), chain_map()
+    r.m["planner_ids"][:] = -1
+    r.m["planner_ids"][:, :4] = np.arange(4)
+    for i in range(3):
+        r.m["planner_adj"][:, i, i + 1] = 1
+    r.m["planner_adj"][300:, 1, 3] = 1
+    r.m["flags"][:150] = pack_flags(TYPE.index("explore"), np.zeros(8), 1, 1, 0, 0.2, 1, 0, 0, 0, 0, 0)
+    r.m["flags"][150:] = pack_flags(TYPE.index("interact"), np.zeros(8), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    r.m["lag"][150], r.m["nocontrol"][150], r.m["desc"][150] = 1, 1, unit(1)
+    w = window(r, [140], BURNIN + 20)
+    before = w["flags"].copy()
+    lab = rewards.labels(w, snap, CFG, BURNIN, goals=r.goals)
+    rows = dict(
+        keep=np.array([[4, 5, 6]]), nxt=np.array([[5, 6, 7]]), valid=np.ones((1, 3), bool), cont=np.ones((1, 3))
+    )
+    cfg = dict(CFG, learn=dict(CFG["learn"], burnin=BURNIN))
+    boot = rewards.bootstrap_inputs(w, lab, rows, r, snap, cfg)
+    assert boot["goal_is_place"].tolist() == [[True, True, False]]
+    assert np.array_equal(boot["desc_goal"][0, 1], unit(3))
+    assert np.array_equal(boot["desc_cur"][0, 1], unit(1))
+    k = int(np.flatnonzero(boot["node_desc"][0, 1, :, 1])[0])
+    assert np.isclose(boot["node_feats"][0, 1, k, 2], 0.2, atol=1e-3)
+    target = int(np.flatnonzero(boot["node_desc"][0, 1, :, 3])[0])
+    assert not boot["adj"][0, 1, k, target]
+    assert boot["flags"][0, 1, TYPE.index("explore")] == 1
+    assert boot["flags"][0, 1, FLAG["lag"]] == boot["flags"][0, 1, FLAG["nocontrol"]] == 1
+    assert boot["flags"][0, 1, FLAG["age_over_ttl"]] > before[0, 9, FLAG["age_over_ttl"]]
+    assert np.array_equal(w["flags"], before)
+    repeated = rewards.bootstrap_inputs(w, lab, rows, r, snap, cfg)
+    assert all(np.array_equal(v, repeated[k]) for k, v in boot.items())
+    for instance in (0, 4):
+        w["goal_instance_id"][0, :10] = instance
+        w["flags"][0, :10] = 0
+        lab = rewards.labels(w, snap, CFG, BURNIN, goals=r.goals)
+        boot = rewards.bootstrap_inputs(w, lab, rows, r, snap, cfg)
+        assert not boot["goal_is_place"][0, 1] and not boot["desc_goal"][0, 1].any()
+        assert boot["flags"][0, 1].sum() == 2
+        assert boot["flags"][0, 1, FLAG["lag"]] == boot["flags"][0, 1, FLAG["nocontrol"]] == 1
+        assert (boot["node_feats"][0, 1, boot["nmask"][0, 1].astype(bool), 2] == -1).all()
+    lab = rewards.labels(w, None, CFG, BURNIN, goals=r.goals)
+    boot = rewards.bootstrap_inputs(w, lab, rows, r, None, cfg)
+    for key in ("node_desc", "node_feats", "adj", "nmask", "desc_goal", "goal_is_place"):
+        assert not boot[key].any()
+    assert np.array_equal(boot["desc_cur"][0, 1], unit(1)) and boot["flags"][0, 1].sum() == 2

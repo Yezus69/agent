@@ -153,8 +153,8 @@ def test_hudcnn_shapes():
 
 
 def test_idm_sizes():
-    m = IDM(FACTORS)
-    out = m(torch.randn(B, 1024), torch.randn(B, 1024))
+    m = IDM(FACTORS, R, C)
+    out = m(torch.randn(B, P, 128), torch.randn(B, P, 128))
     assert [x.shape for x in out] == [(B, s) for s in SIZES]
 
 
@@ -176,7 +176,7 @@ def test_heads_shapes():
     assert out.shape == (B, 256) and (out[1] == 0).all() and out[0].abs().sum() > 0
     flags = torch.randn(B, 16)
     q1, q2, ps, ld = MgrHeads()(torch.randn(B, 5120), torch.randn(B, 256), out, flags, torch.randn(B, 3, 256))
-    assert q1.shape == (B, 3, 255) and q2.shape == (B, 3, 255) and ps.shape == (B, 3, 5) and ld.shape == (B, 3)
+    assert q1.shape == (B, 3, 255) and q2.shape == (B, 3, 255) and ps.shape == (B, 3, 6) and ld.shape == (B, 3)
     sem = SemHeads()
     tn, ty, su, el, k = sem(torch.randn(B, 256), A, out, torch.randn(B, 256))
     it = sem.intent_next(A, out, flags)
@@ -195,7 +195,7 @@ def test_print_sizes(rssm):
         ("aux trunk", AuxTrunk(), 6.3),
         ("decoder", Decoder(P, R, C), 10.5),
         ("R_L, D_goal, C_phys, loc", torch.nn.ModuleList([TwoHotHead(1280), Bern(1280, 1024), Bern(1024), Loc()]), 3.3),
-        ("IDM", IDM(FACTORS), 2.2),
+        ("IDM", IDM(FACTORS, R, C), 2.5),
         ("actor trunk + heads", ActorHead(FACTORS), 8.0),
         ("critics V1, V2", torch.nn.ModuleList([Critic(), Critic()]), 15.7),
         ("SEM target-node + intent_next + contract heads", SemHeads(), 1.7),

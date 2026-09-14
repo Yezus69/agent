@@ -3,6 +3,9 @@ import torch
 
 from couch.assessor.psi_kappa import f_inputs
 from couch.assessor.versions import phi_target
+from couch.memory.replay import CHUNK
+from couch.memory.topomap import HOPS_CUR, HOPS_GOAL, NEAR_CUR, NEAR_GOAL, bfs
+from couch.student.goal_encoder import FLAG
 from couch.student.model import PERCEPTION
 from couch.teacher.guards import FAMILY, OUTCOME, SOURCE
 
@@ -69,6 +72,190 @@ def psi_windows(win, g, hops, burnin, version, sel):
     return np.concatenate(out) if out else np.zeros(0, np.float32)
 
 
+def next_potential(win, g, phi, snap, cfg, burnin, version, terminal):
+    out = np.zeros_like(phi)
+    out[:, :-1] = phi[:, 1:]
+    inst = win["goal_instance_id"][:, burnin:]
+    fw, gi, positions = [], [], []
+    for b, j in zip(*np.nonzero((inst[:, :-1] != inst[:, 1:]) & ~terminal[:, :-1]), strict=True):
+        row, end = g[b, j], burnin + j + 1
+        if not row["valid"] or inst[b, j] == 0:
+            out[b, j] = 0
+            continue
+        node, target = int(win["node_id"][b, end]), int(row["target_node"])
+        h = snap.hops(node, target) if snap.known(node) and snap.known(target) else -1
+        if row["family"] == PLACE:
+            out[b, j] = np.exp(-h / cfg["potential"]["hop_scale"]) if h >= 0 else 0
+            if h < 0:
+                phi[b, inst[b] == inst[b, j]] = 0
+                out[b, inst[b] == inst[b, j]] = 0
+            continue
+        if row["family"] != TEXT:
+            out[b, j] = 0
+            continue
+        tpl = win["tgt_feat"][b, end - 1, 0]
+        values, masks = endpoint_targets(win, b, end, cfg)
+        tf, tracked = values[0], bool(masks[0])
+        prior = phi_target(tracked and not tf[3], tf[0], tf[1], tf[2])
+        weight = 1.0 if version is None else version.w
+        out[b, j] = weight * prior
+        if weight == 1:
+            continue
+        ids = np.maximum(np.arange(end - 7, end + 1), 0)
+        tfeats, features = win["tfeats"][b, ids, 0].copy(), win["tgt_feat"][b, ids, 0].copy()
+        tfeats[-1], features[-1] = tf, tpl
+        nh = np.array(
+            [snap.hops(int(i), target) if snap.known(i) and snap.known(target) else -1 for i in win["node_id"][b, ids]]
+        )
+        new = np.array([win["new_node"][b, max(0, i - 9) : i + 1].max() for i in ids])
+        fw.append(
+            f_inputs(
+                win["c"][b, ids],
+                features,
+                tfeats,
+                win["hud_vals"][b, ids],
+                win["hud_val_mask"][b, ids],
+                nh,
+                new,
+                since_entry(win["node_id"])[b, ids],
+            )
+        )
+        gi.append(row["encoder_inputs"].astype(np.float32))
+        positions.append((b, j))
+    if fw:
+        dev = next(version.net.parameters()).device
+        with torch.no_grad():
+            p = (
+                version.net.psi(torch.as_tensor(np.stack(fw), device=dev), torch.as_tensor(np.stack(gi), device=dev))
+                .float()
+                .cpu()
+                .numpy()
+            )
+        for (b, j), value in zip(positions, p, strict=True):
+            out[b, j] += (1 - version.w) * value
+    return out
+
+
+def endpoint_targets(win, b, end, cfg):
+    from couch.perception.tracker import Tracker
+
+    tc, (R, C) = cfg["perception"]["tracker"], grid(win["F"].shape[2], cfg)
+    values, masks = win["tfeats"][b, end - 1].copy(), win["tgt_mask"][b, end - 1].copy()
+    values[masks == 0] = 0
+    for j in np.flatnonzero(masks):
+        tpl = win["tgt_feat"][b, end - 1, j]
+        start = max(0, end - max(tc["lost_ticks"], tc["changed_ticks"]) - 1)
+        changed = np.flatnonzero(np.any(win["tgt_feat"][b, start:end, j] != tpl, axis=-1))
+        if len(changed):
+            start += changed[-1] + 1
+        tr, initial = Tracker(tc, R, C), win["tfeats"][b, start, j]
+        tr.set(0, tpl, initial[:2], 0, None)
+        tr.lost[0], tr.low[0], tr.last_dir[0] = initial[3], initial[3] * tc["lost_ticks"], initial[4:]
+        for k in range(start + 1, end + 1):
+            _, out, _ = tr.update(win["F"][b, k], k)
+        values[j] = out[0]
+    return values, masks
+
+
+def bootstrap_inputs(win, lab, rows, replay, snap, cfg):
+    bi, hz = cfg["learn"]["burnin"], cfg["runtime"]["tick_hz"]
+    ar, keep, nxt = np.arange(rows["keep"].shape[0])[:, None], rows["keep"], rows["nxt"]
+    out = {k: lab[k][ar, nxt].copy() for k in ("node_desc", "nmask", "desc_goal", "goal_is_place")}
+    for k, source in (
+        ("node_feats", "planner_feats"),
+        ("adj", "planner_adj"),
+        ("desc_cur", "desc"),
+        ("flags", "flags"),
+    ):
+        out[k] = win[source][ar, nxt + bi].copy()
+    inst = win["goal_instance_id"][:, bi:]
+    cut = rows["valid"] & rows["cont"].astype(bool) & (inst[ar, keep] != inst[ar, nxt])
+    cuts = sorted((int(win["t"][b, bi + nxt[b, j]]), b, j) for b, j in zip(*np.nonzero(cut), strict=True))
+    if snap is None:
+        for key in ("node_desc", "node_feats", "adj", "nmask", "desc_goal", "goal_is_place"):
+            out[key][:] = 0
+    for _, b, j in cuts:
+        end, old = bi + int(nxt[b, j]), bi + int(keep[b, j])
+        iid = int(inst[b, keep[b, j]])
+        valid = 0 < iid < len(replay.goals) and replay.goals[iid]["valid"]
+        out["flags"][b, j] = win["flags"][b, old] if valid else 0
+        f = out["flags"][b, j]
+        f[FLAG["nocontrol"]], f[FLAG["lag"]] = win["nocontrol"][b, end], win["lag"][b, end]
+        if not valid:
+            out["desc_goal"][b, j], out["goal_is_place"][b, j] = 0, False
+            continue
+        goal = replay.goals[iid]
+        tf, mask = endpoint_targets(win, b, end, cfg)
+        f[8:16] = tf[0]
+        f[FLAG["tracked"]], f[FLAG["hazards"]] = (
+            (mask[:3] * (1 - tf[:3, 3])).sum() / 3,
+            (mask[3:] * (1 - tf[3:, 3])).sum() / 3,
+        )
+        age = (~win["nocontrol"][b, old:end].astype(bool)).sum() / max(1, goal["ttl_s"] * hz)
+        f[FLAG["age_over_ttl"]] = min(2, f[FLAG["age_over_ttl"]] + age)
+    if not cuts or snap is None:
+        return out
+    m, total = replay.m, len(replay)
+    seen, events = getattr(replay, "_planner_events", (0, np.zeros(0, np.int64)))
+    for start in range(max(1, seen), total, CHUNK):
+        end = min(total, start + CHUNK)
+        changed = np.any(m["planner_ids"][start:end] != m["planner_ids"][start - 1 : end - 1], axis=1)
+        changed |= np.any(m["planner_adj"][start:end] != m["planner_adj"][start - 1 : end - 1], axis=(1, 2))
+        changed |= np.any(
+            m["planner_feats"][start:end, :, 3:5] != m["planner_feats"][start - 1 : end - 1, :, 3:5], axis=(1, 2)
+        )
+        events = np.append(events, start + np.flatnonzero(changed))
+    if seen == 0:
+        events = np.insert(events, 0, 0)
+    replay._planner_events = total, events
+    n, adjacency, flags = snap.next_id, np.zeros((snap.next_id, snap.next_id), bool), np.zeros((snap.next_id, 2))
+    event_pos = 0
+    for tick, b, j in cuts:
+        end = bi + int(nxt[b, j])
+        while event_pos < len(events) and m["t"][events[event_pos]] <= tick:
+            i = events[event_pos]
+            valid = np.flatnonzero(snap.known(m["planner_ids"][i]))
+            ids = m["planner_ids"][i, valid]
+            adjacency[np.ix_(ids, ids)] = m["planner_adj"][i][np.ix_(valid, valid)]
+            flags[ids] = m["planner_feats"][i, valid, 3:5]
+            event_pos += 1
+        cutoff, cur = int(win["t"][b, end - 1]), int(win["node_id"][b, end - 1])
+        iid = int(inst[b, keep[b, j]])
+        valid_goal = 0 < iid < len(replay.goals) and replay.goals[iid]["valid"]
+        target = int(replay.goals[iid]["target_node"]) if valid_goal else -1
+        alive = snap.known(np.arange(n)) & (snap.created_t <= cutoff)
+        adj = adjacency & alive[:, None] & alive[None]
+        dc = bfs(lambda i, adj=adj: np.flatnonzero(adj[i]), cur, n)
+        dg = bfs(lambda i, adj=adj: np.flatnonzero(adj[:, i]), target if 0 <= target < n and alive[target] else -1, n)
+        stop = int(np.searchsorted(m["t"][:total], cutoff, side="right"))
+        nodes = m["node_id"][:stop]
+        valid = np.flatnonzero((nodes >= 0) & (nodes < n))
+        last = np.full(n, -1, np.int64)
+        np.maximum.at(last, nodes[valid], valid)
+        visits = np.where(last >= 0, m["visits"][np.maximum(last, 0)], 0)
+        ids = sorted(np.flatnonzero(alive & (dc >= 0) & (dc <= HOPS_CUR)), key=lambda i: (dc[i], -last[i], i))[
+            :NEAR_CUR
+        ]
+        rest = set(np.flatnonzero(alive & (dg >= 0) & (dg <= HOPS_GOAL))) - set(ids)
+        ids += sorted(rest, key=lambda i: (dg[i], -last[i], i))[:NEAR_GOAL]
+        ids = np.asarray(ids, np.int64)
+        for key in ("node_desc", "node_feats", "adj", "nmask"):
+            out[key][b, j] = 0
+        out["node_desc"][b, j, : len(ids)] = snap.desc(ids, 0)
+        out["nmask"][b, j, : len(ids)] = 1
+        out["adj"][b, j, : len(ids), : len(ids)] = adj[np.ix_(ids, ids)]
+        cols = [
+            np.log1p(visits[ids]),
+            np.where(dc[ids] >= 0, dc[ids] / 10, -1),
+            np.where(dg[ids] >= 0, dg[ids] / 10, -1),
+        ]
+        age = np.log1p((tick - snap.created_t[ids]) / hz) / 10
+        out["node_feats"][b, j, : len(ids)] = np.column_stack([*cols, flags[ids], age])
+        out["desc_goal"][b, j] = snap.desc(target, 0)
+        out["goal_is_place"][b, j] = bool(valid_goal and replay.goals[iid]["family"] == PLACE and snap.known(target))
+    return out
+
+
 def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=None, contracts_rows=None, version=None):
     burnin = cfg["learn"]["burnin"] if burnin is None else burnin
     hz, B, W, P = cfg["runtime"]["tick_hz"], *win["F"].shape[:3]
@@ -80,7 +267,7 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
 
     known = snap.known if snap else (lambda i: np.zeros(np.shape(i), bool))
     lab = {k: z(d=np.uint8) for k in ("completion", "completion_paid", "life_lost", "reset")}
-    lab.update(r_root=z(), phi=z(), mask=np.maximum(win["lag"], win["nocontrol"])[:, burnin:])
+    lab.update(r_root=z(), phi=z(), phi_next=z(), mask=np.maximum(win["lag"], win["nocontrol"])[:, burnin:])
     lab["node_desc"] = snap.desc(ids, 0) if snap else z(32, 256, d=np.float16)
     lab["nmask"] = ((ids >= 0) & known(ids)).astype(np.uint8)
     lab.update(desc_goal=z(256), goal_is_place=z(d=bool), ledger_in=z(8, 520, d=np.float16))
@@ -101,9 +288,10 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
     if ledger is not None:
         comp = ledger.events("completion")
         ct = np.array([(r["t"] << 32) + r["instance"] for r in comp], np.int64)
-        paid = np.array([r["paid"] for r in comp], bool)
+        verified = np.array([not r["soft"] for r in comp], bool)
+        paid = verified & np.array([r["paid"] for r in comp], bool)
         key = (tt << 32) + inst
-        lab["completion"], lab["completion_paid"] = np.isin(key, ct), np.isin(key, ct[paid])
+        lab["completion"], lab["completion_paid"] = np.isin(key, ct[verified]), np.isin(key, ct[paid])
         ll, now = ledger.events("life_lost"), max(tt.max(), max((r["t"] for r in ledger.rows), default=0))
         mature = cfg["perception"]["life_lost"]["provisional_confirm_s"] * hz
         lab["life_lost"] = np.isin(tt, [r["t"] for r in ll if not r["provisional"] or now - r["t"] >= mature])
@@ -131,6 +319,7 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
         bad = np.unique(seg[is_place[b] & (hops[b] < 0)])
         phi[b][np.isin(seg, bad)] = 0
     tf, tracked = win["tfeats"][:, burnin:, 0], win["tgt_mask"][:, burnin:, 0].astype(np.float32)
+    tracked *= 1 - tf[:, :, 3]
     pt = phi_target(tracked, tf[:, :, 0], tf[:, :, 1], tf[:, :, 2])
     w = 1.0 if version is None else version.w
     phi[is_text] = w * pt[is_text]
@@ -138,6 +327,8 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
         hops_full = np.full((B, W), -1, np.int64)
         hops_full[:, burnin:] = hops
         phi[is_text] += (1 - w) * psi_windows(win, g, hops_full, burnin, version, is_text)
+    terminal = lab["completion"] | lab["life_lost"] | lab["reset"]
+    lab["phi_next"] = next_potential(win, g, phi, snap, cfg, burnin, version, terminal).astype(np.float32)
     lab["phi"] = phi.astype(np.float32)
     lab["dijkstra_dist"] = np.where(hops >= 0, hops, 0).astype(np.float32)
     for b, t in zip(*np.nonzero(is_place & (hops > 0)), strict=True):
@@ -267,23 +458,18 @@ def compose(completion, F, r_root, life_lost, w_completion=1.0, w_root=5.0, w_de
 
 
 def carry_forward(r_L, mask, seg_id, gamma):
-    T = len(r_L)
     keep = np.flatnonzero(mask == 0)
     r = np.asarray(r_L, np.float64)[keep].copy()
     disc = np.ones(len(keep))
-    for n, i in enumerate(keep):
-        end = i + 1
-        while end < T and seg_id[end] == seg_id[i] and (n + 1 == len(keep) or end < keep[n + 1]):
-            end += 1
-        disc[n] = gamma ** (end - i)
-        if end == T or seg_id[end] != seg_id[i]:
-            r[n] += sum(gamma ** (m - i) * r_L[m] for m in range(i + 1, end))
-    start = None
-    for t in range(T):
-        if mask[t] and (start is None or seg_id[t] != seg_id[start]):
-            start = t
-        if mask[t] == 0 and start is not None:
-            if seg_id[t] == seg_id[start]:
-                r[np.searchsorted(keep, t)] += sum(gamma ** (m - start) * r_L[m] for m in range(start, t))
-            start = None
+    starts = np.r_[0, 1 + np.flatnonzero(seg_id[1:] != seg_id[:-1])]
+    for start, end in zip(starts, np.r_[starts[1:], len(r_L)], strict=True):
+        positions = np.flatnonzero((keep >= start) & (keep < end))
+        if not len(positions):
+            continue
+        first = positions[0]
+        r[first] += sum(gamma ** (t - start) * r_L[t] for t in range(start, keep[first]))
+        for j in positions:
+            stop = keep[j + 1] if j < positions[-1] else end
+            r[j] += sum(gamma ** (t - keep[j]) * r_L[t] for t in range(keep[j] + 1, stop))
+            disc[j] = gamma ** (stop - keep[j])
     return r, disc, keep

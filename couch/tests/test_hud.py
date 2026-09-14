@@ -39,10 +39,12 @@ def test_change_fires_on_stable_pixels_only():
     digit[0, 20:40, 20:40] = 255
     digit[2, 20:40, 20:40] = 255
     transient[0, 20:40, 20:40] = 128
-    assert not ch(transient, mask).any() and not ch(digit, mask).any() and not ch(digit, mask).any()
+    assert not ch(transient, mask).any() and not ch(digit, mask).any()
     c = ch(digit, mask)
     assert c.dtype == bool and c.tolist() == [True] + [False] * 7
+    ch.rereference(digit, [0])
     assert not any(ch(digit, mask).any() for _ in range(5))
+    assert not ch(still, mask).any() and ch(still, mask)[0]
     noise = [rng.integers(0, 256, still.shape, np.uint8) for _ in range(4)]
     ch2 = Change()
     assert not any(ch2(x, mask).any() for x in noise + [noise[0]])
@@ -109,3 +111,40 @@ def test_head_reads_and_source_switch():
     assert h.current(310)[2][0] == 1
     h.schema([ELEMS[1]])
     assert h.names == ["stars"] and not h.current(310)[1].any() and not h.epoch.any()
+
+
+def test_stable_head_reads_confirm_root_at_increment_tick(tmp_path):
+    from couch.memory.ledger import Ledger
+    from couch.memory.replay import Table
+    from couch.memory.topomap import TopoMap
+    from couch.runtime.actor import Actor
+    from couch.verifier.confirm import Verifier
+
+    cfg = load("sm64")
+    actor = Actor.__new__(Actor)
+    actor.hz, actor.elements = 10, [ELEMS[1]]
+    actor.hud = HudSource(CFG, actor.hz)
+    actor.hud.schema(actor.elements)
+    actor.root_slots, actor.lives_slot, actor.label_last = [0], -1, {}
+    actor.ledger = Ledger(Table.open(tmp_path, "ledger", "w"), actor.hz)
+    actor.map = TopoMap(cfg["map"], actor.hz)
+    actor.map.calibrate(np.ones(10), np.eye(256, dtype=np.float32)[0], 0)
+    actor.verifier = Verifier(
+        cfg,
+        actor.hz,
+        actor.ledger,
+        actor.hud,
+        None,
+        Table.open(tmp_path, "requests", "w"),
+        Table.open(tmp_path, "verify_labels", "w"),
+        np.random.default_rng(0),
+    )
+    actor.result = {k: np.zeros(8) for k in ("hud_entropy", "hud_value", "hud_bar")}
+    for t in range(6, 127, 10):
+        actor.result["hud_value"][0] = float(t >= 26)
+        actor.verifier.t = t
+        actor.hud_reads(t, 0)
+        assert len(actor.ledger.events("root_event")) == int(t >= 96)
+    event = actor.ledger.events("root_event")[0]
+    assert event["t"] == 36 and event["value_before"] == 0 and event["value_after"] == 1
+    assert actor.map.root_events_here[0] == 1

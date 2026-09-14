@@ -1,1 +1,1 @@
-This crop shows one HUD element: {name} (type {type}). Read its value exactly as displayed: the number shown (a bar's filled fraction from 0 to 1), null if no value is readable.
+The glyph detector saw this HUD element change: {name} (type {type}). Is a changed HUD glyph visible here? Answer changed only; do not read or supply a value.

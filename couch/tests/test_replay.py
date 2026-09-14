@@ -90,14 +90,14 @@ def test_jpeg_roundtrip(tmp_path):
 
 def test_goals_roundtrip(tmp_path):
     r, rng = fill(tmp_path, 1)
-    e = rng.standard_normal(936).astype(np.float16)
+    e = rng.standard_normal(945).astype(np.float16)
     r.add_goal(3, e, 1234, 60.0, 2, 1, 5, 17, 4)
     ro = Replay(tmp_path, P, S, L, 2000, mode="r")
     g = ro.goal_row(3)
     assert (g["encoder_inputs"] == e).all() and g["issued_t"] == 1234 and g["ttl_s"] == 60.0 and g["valid"] == 1
     assert (g["source"], g["family"], g["type"], g["target_node"], g["hops_at_start"]) == (2, 1, 5, 17, 4)
     gi = ro.goal_inputs(np.array([[3, 0], [0, 3]]))
-    assert gi.shape == (2, 2, 936) and gi.dtype == np.float16
+    assert gi.shape == (2, 2, 945) and gi.dtype == np.float16
     assert (gi[0, 0] == e).all() and not gi[0, 1].any() and not ro.goal_row(0)["valid"]
 
 

@@ -12,7 +12,7 @@ WEIGHTS = {"end": 0.5, "pair": 1.0, "within": 0.5, "camera": 0.5, "bootstrap": 0
 CLIP_KEYS = {
     "f": ("float", (T, 340)),
     "valid": ("u8", (T,)),
-    "goal_inputs": ("float", (936,)),
+    "goal_inputs": ("float", (945,)),
     "end_state": ("long", ()),
     "end_w": ("float", ()),
     "within": ("long", ()),
@@ -23,7 +23,7 @@ CLIP_KEYS = {
 PAIR_KEYS = {
     "f_before": ("float", (8, 340)),
     "f_after": ("float", (8, 340)),
-    "goal_inputs": ("float", (936,)),
+    "goal_inputs": ("float", (945,)),
     "dt": ("float", ()),
     "answer": ("long", ()),
 }
@@ -42,7 +42,7 @@ def clips_batch(b=8, n_pairs=6, seed=0):
     return {
         "f": torch.randn(b, T, 340, generator=g) * valid[:, :, None],
         "valid": valid,
-        "goal_inputs": torch.randn(b, 936, generator=g),
+        "goal_inputs": torch.randn(b, 945, generator=g),
         "end_state": torch.randint(0, 4, (b,), generator=g),
         "end_w": torch.tensor([1.0, 0.5, 0.0, 1.0, 1.0, 0.5, 1.0, 0.0][:b]),
         "within": torch.tensor([1, -1, 0, 1, 0, -1, 1, 0][:b]),
@@ -59,7 +59,7 @@ def pairs_batch(b=16, seed=1):
     return {
         "f_before": torch.randn(b, 8, 340, generator=g),
         "f_after": torch.randn(b, 8, 340, generator=g),
-        "goal_inputs": torch.randn(b, 936, generator=g),
+        "goal_inputs": torch.randn(b, 945, generator=g),
         "dt": torch.randint(20, 800, (b,), generator=g).float(),
         "answer": torch.randint(0, 3, (b,), generator=g),
     }
@@ -76,7 +76,7 @@ def test_batch_keys():
 
 def test_shapes_and_param_counts():
     a = Assessor()
-    f, g = torch.randn(4, 8, 340), torch.randn(4, 936)
+    f, g = torch.randn(4, 8, 340), torch.randn(4, 945)
     assert a.window(f).shape == (4, 256)
     p = a.psi(f, g)
     assert p.shape == (4,) and ((p > 0) & (p < 1)).all()
@@ -155,7 +155,7 @@ def test_next_w_schedule():
 def test_version_frozen():
     torch.manual_seed(0)
     a = Assessor()
-    f, g, pt = torch.randn(4, 8, 340), torch.randn(4, 936), torch.rand(4)
+    f, g, pt = torch.randn(4, 8, 340), torch.randn(4, 945), torch.rand(4)
     v = Version(a, 0.7)
     before = v.phi(f, g, pt)
     assert torch.allclose(before, 0.7 * pt + 0.3 * a.psi(f, g).detach())

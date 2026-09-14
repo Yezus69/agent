@@ -8,12 +8,11 @@ from couch.student.goal_encoder import encode_inputs
 from couch.teacher.guards import FAMILY, SOURCE, SUCCESS, TYPE
 
 M_FIXED = np.linalg.qr(np.random.default_rng(0).standard_normal((256, 256)))[0].astype(np.float32)
-RECOVER_E_G = unit(np.random.default_rng(7).standard_normal(256))
 RECOVER_TTL_S = 60.0
 PLACE, RECOVER = FAMILY.index("place"), FAMILY.index("recover")
 TEACHER, SELF = SOURCE.index("teacher"), SOURCE.index("self")
-COUNTER, NODE_REACHED, MENU_CLEARED, TEACHER_VERIFY = (
-    SUCCESS.index(s) for s in ("counter", "node_reached", "menu_cleared", "teacher_verify")
+COUNTER, NODE_REACHED, STATE_CHANGE, MENU_CLEARED, TEACHER_VERIFY = (
+    SUCCESS.index(s) for s in ("counter", "node_reached", "state_change", "menu_cleared", "teacher_verify")
 )
 NEEDS_TARGET = {SUCCESS.index("place_transition"), SUCCESS.index("state_change")}
 
@@ -45,8 +44,10 @@ class Cand:
     hops: int = -1
 
 
-def success(type_, elem=None, elem_name=None, k=None, node=None, evidence=""):
-    return dict(type=type_, elem=elem, elem_name=elem_name, k=k, node=node, evidence=evidence)
+def success(type_, elem=None, elem_name=None, k=None, node=None, evidence="", target_track=0):
+    return dict(
+        type=type_, elem=elem, elem_name=elem_name, k=k, node=node, evidence=evidence, target_track=target_track
+    )
 
 
 def place_e_g(desc):
@@ -69,10 +70,10 @@ def child(parent, node, desc, hops):
     return place(node, desc, "child", hops, RECOVER_TTL_S, 0.0, TEACHER, f"reach place {node} for: {parent.text}")
 
 
-def recover():
+def recover(e_g):
     typ, src = TYPE.index("menu"), SOURCE.index("recover")
-    enc = encode_inputs(RECOVER_E_G, RECOVER, typ, MENU_CLEARED, None, None, 0, 0, 0, None, None, None, 0, src)
-    c = Cand("recover", src, -1, (None, None, None), "recover", RECOVER_E_G, RECOVER, typ, success(MENU_CLEARED), enc)
+    enc = encode_inputs(e_g, RECOVER, typ, MENU_CLEARED, None, None, 0, 0, 0, None, None, None, 0, src)
+    c = Cand("recover", src, -1, (None, None, None), "recover", e_g, RECOVER, typ, success(MENU_CLEARED), enc)
     c.ttl_s = RECOVER_TTL_S
     return c
 
@@ -103,12 +104,12 @@ def from_row(r):
         "teacher",
         int(r["source"]),
         int(r["schema_id"]),
-        (name, k, node),
+        (name, k, node) + ((int(r["target_track"]),) if r["success"] == STATE_CHANGE else ()),
         r["text"].decode(errors="replace"),
         np.asarray(r["e_g"], np.float32),
         int(r["family"]),
         int(r["type"]),
-        success(int(r["success"]), elem, name, k, node, r["evidence"].decode(errors="replace")),
+        success(int(r["success"]), elem, name, k, node, r["evidence"].decode(errors="replace"), int(r["target_track"])),
         np.asarray(r["encoder_inputs"], np.float32),
         [s for s in slots[:3] if s],
         [s for s in slots[3:] if s],
@@ -161,17 +162,28 @@ def decode(e_g, type_, succ, elem, k, tgt, node, desc, hud, text, schema_id, ttl
         None,
         0,
         SELF,
+        success_elem=elem,
     )
     arg_node = node if succ == NODE_REACHED else None
     s = success(succ, elem, name, k, arg_node)
-    c = Cand("student", SELF, schema_id, (name, k, arg_node), text, e_g, fam, type_, s, enc, [tgt] if tgt else [])
+    args = (name, k, arg_node) + ((0,) if succ == STATE_CHANGE else ())
+    c = Cand("student", SELF, schema_id, args, text, e_g, fam, type_, s, enc, [tgt] if tgt else [])
     c.target_node, c.ttl_s, c.target_source = node, ttl_s, 1
     return c
 
 
-def student_cands(st, topomap, cur, schemas, teacher_on, done, cfg_self, cfg_ttl, hops):
+def eligible(metrics, cfg):
+    return (
+        metrics.get("intent_cos", 0) >= cfg["intent_cos_min"]
+        and metrics.get("intent_switches", 0) >= cfg["min_switches"]
+        and metrics.get("contract_type_acc", 0) >= cfg["contract_heads_acc_min"]
+        and metrics.get("contract_success_acc", 0) >= cfg["contract_heads_acc_min"]
+    )
+
+
+def student_cands(st, topomap, cur, schemas, teacher_on, done, cfg_self, cfg_ttl, hops, target_eligible):
     e_g_hat, tgt = unit(st["intent_next"]), None
-    if st.get("grounder") is not None and st["grounder"][1] >= 0.5:
+    if target_eligible and st.get("grounder") is not None and st["grounder"][1] >= 0.5:
         tgt = grounder_target(st["grounder"][0], st["F"], *st["grid"])
     alive = np.flatnonzero(topomap.merged_into[: topomap.next_id] == -1)
     node, desc, h = -1, None, -1
@@ -201,7 +213,14 @@ def student_cands(st, topomap, cur, schemas, teacher_on, done, cfg_self, cfg_ttl
         args = (e_g, r["type"], r["success"], el, k, tgt, node, desc, hud, r["text"], sid, ttl(r), teacher_on)
         out.append(decode(*args))
     dedup = {(d["schema_id"], tuple(d["args"])) for d in done if not d["undone"]}
-    out = [c for c in out if c is not None and (c.success["type"] == COUNTER or (c.schema_id, c.args) not in dedup)]
+    changed = {d["schema_id"] for d in done if d["success"] == STATE_CHANGE}
+    out = [
+        c
+        for c in out
+        if c is not None
+        and (c.success["type"] != STATE_CHANGE or c.schema_id not in changed)
+        and (c.success["type"] == COUNTER or (c.schema_id, c.args) not in dedup)
+    ]
     for c in out:
         c.hops = h
     return out

@@ -8,22 +8,25 @@ import cv2
 import numpy as np
 import torch
 
-from couch.assessor.psi_kappa import f_inputs
+from couch.adapter.base import STICK, ControlHints
 from couch.manager.attempts import Manager
-from couch.memory.ledger import Ledger
-from couch.memory.replay import LIVE_REASON, REQUEST_KIND, TABLES, Table
-from couch.memory.topomap import TopoMap
+from couch.manager.candidates import PLACE, eligible
+from couch.memory.ledger import KIND, Ledger
+from couch.memory.replay import LIVE_REASON, REQUEST_KIND, SCRIPTED_SOURCE, TABLES, Table
+from couch.memory.topomap import TopoMap, save_snapshot
 from couch.perception import hud
 from couch.perception.exposure import resolve
-from couch.perception.tracker import Tracker
+from couch.perception.servo import Effects, Servo
+from couch.perception.tracker_gpu import GPUTracker
 from couch.runtime import calib
-from couch.runtime.publish import Ring, Staging, capture, flatten_params, inputs, replace
+from couch.runtime.probe import neutral
+from couch.runtime.publish import Ring, Staging, flatten_params, inputs, replace
+from couch.runtime.tick_graph import TickGraph
 from couch.student.goal_encoder import FLAG, pack_flags
-from couch.student.heads import twohot_decode
-from couch.teacher.guards import FAMILY, SOURCE, TYPE, decode_macro
+from couch.teacher.embed import recover_embedding
+from couch.teacher.guards import FAMILY, OUTCOME, SOURCE, SUCCESS, TYPE, decode_macro, guarded_macro
 from couch.verifier.confirm import Verifier
 
-NEUTRAL = np.array([12] + [0] * 14, np.int16)
 LAG = FLAG["lag"]
 NB0 = dict(ids=np.full(32, -1, np.int32), feats=np.zeros((32, 6), np.float32), adj=np.zeros((32, 32), np.uint8))
 NEW_RECENT, PSI_HIST_S, PROPOSAL_EVERY_S = 10, 90, 30
@@ -45,7 +48,7 @@ class Rows:
     @property
     def rows(self):
         if self.tab is None:
-            if not ((self.root / f"{self.name}.bin").exists() and (self.root / f"{self.name}_n.bin").exists()):
+            if not (self.root / f"{self.name}_layout.json").exists():
                 return np.zeros(0, TABLES[self.name])
             self.tab = Table.open(self.root, self.name, "r")
         return self.tab.rows
@@ -72,6 +75,8 @@ class Actor:
         assessor=None,
         teacher=False,
     ):
+        if torch.get_num_threads() != 1:
+            torch.set_num_threads(1)
         r, hz = cfg["runtime"], cfg["runtime"]["tick_hz"]
         self.cfg, self.tick_ns, self.tap_frames, self.hz, self.ctl = (
             cfg,
@@ -85,19 +90,19 @@ class Actor:
         self.device, self.policy, self.publish_dir, self.teacher = torch.device(device), policy, publish_dir, teacher
         self.run_dir = Path(run_dir)
         self.sizes = np.array(student.sizes)
+        self.neutral = neutral(adapter.action_spec)
         self.uniform_lp = np.log(1 / self.sizes).astype(np.float32)
-        self.x = inputs(encoder.P, self.device)
+        self.x = inputs(encoder.P, self.device, self.neutral)
         self.state = student.init_state(1, self.device)
         self.flat = flatten_params(student.to(torch.bfloat16))
         self.assessor = None if assessor is None else assessor.to(self.device).to(torch.bfloat16).eval()
         self.aflat = None if assessor is None else flatten_params(self.assessor)
         self.gen = torch.Generator(self.device)
         self.gen.manual_seed(0)
-        self.graph, self.out = capture(student, self.x, self.state, self.gen)
         self.ring = Ring(self.x, r["publish"]["state_rebuild_ticks"])
         self.rng = np.random.default_rng(0)
         self.applies, self.actions, self.prev_ns, self.prev_id = [], {}, None, -1
-        self.a, self.ms, self.t, self.n_lag, self.swaps, self.sidecars = NEUTRAL, 0.0, 0, 0, [], []
+        self.a, self.ms, self.t, self.n_lag, self.swaps, self.sidecars = self.neutral, 0.0, 0, 0, [], []
         self.lag_prev, self.error, self.pending, self.running = 0, None, False, publish_dir is not None
         self.pca, self.calib, self.map = None, calib.Calibration(cfg["perception"], hz), TopoMap(cfg["map"], hz)
         self.fit_t = cfg["perception"]["pca"]["fit_at_s"] * hz
@@ -105,14 +110,17 @@ class Actor:
         self.lochead_cos, self.loc, self.loc_on = cfg["map"]["lochead_enable_cos"], None, False
         self.f_star, self.armed, self.ctrl, self.n_low, self.nocontrol, self.n_nocontrol = -1, False, 1.0, 0, 0, 0
         self.births0, self.n_moving, self.minutes, self.snaps, self.sidecar = 0, 0, [], 0, {}
+        self.map_write = None
         (self.run_dir / "map").mkdir(parents=True, exist_ok=True)
         self.tab = {k: Table.open(self.run_dir / "replay", k, "w") for k in ("ledger", "attempts", "requests")}
         self.rd = {k: Rows(self.run_dir / "replay", k) for k in ("hud_labels", "contracts", "verify_labels", "macros")}
         self.ledger = Ledger(self.tab["ledger"], hz, self.node_desc)
-        self.tracker = Tracker(cfg["perception"]["tracker"], encoder.R, encoder.C)
+        self.tracker = GPUTracker(cfg["perception"]["tracker"], encoder.R, encoder.C, self.device)
+        self.effects = Effects(cfg["perception"]["servo"], adapter.action_spec, self.device)
+        self.servo = Servo(cfg["perception"]["servo"], adapter.action_spec, hz, self.rng)
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], hz)
         self.elements, self.boxes, self.root_slots, self.lives_slot, self.bars = [], [], [], -1, []
-        self.mtimes, self.confirm, self.pause, self.label_last, self.bar0_t = {}, None, None, {}, -(10**9)
+        self.mtimes, self.confirm, self.label_last, self.bar0_t = {}, None, {}, -(10**9)
         self.buttons = button_slots(adapter.action_spec)
         self.verifier = Verifier(
             cfg,
@@ -126,20 +134,41 @@ class Actor:
             lambda: self.sidecar,
             self.kappa,
         )
+        self.verifier.teacher_on = teacher
         self.manager = Manager(
-            cfg, hz, self.map, self.ledger, replay, self.tab["attempts"], self.tab["requests"], self.rng
+            cfg,
+            hz,
+            self.map,
+            self.ledger,
+            replay,
+            self.tab["attempts"],
+            self.tab["requests"],
+            self.rng,
+            recover_embedding(self.run_dir),
         )
         self.manager.teacher_on = teacher
         self.f_win, self.psi, self.psi_hist = deque(maxlen=8), 0.0, deque(maxlen=PSI_HIST_S * hz)
-        self.macro, self.macro_i = np.zeros((0, len(NEUTRAL)), np.int16), 0
+        self.macro, self.macro_i = np.zeros((0, len(self.neutral)), np.int16), 0
         self.entry_t, self.new_t, self.nc_t, self.nc_live, self.tap_t = 0, -(10**9), -1, False, -(10**9)
         self.nc_len, self.nc_end = 0, -(10**9)
         self.req_t, self.stuck_t, self.long_t, self.psi_x, self.lost_x = -(10**9), -(10**9), 0, False, False
         self.p_succ, self.v_dis, self.lf, self.Fnp, self.forced = 0.0, 0.0, np.zeros(16, np.float32), None, False
         if hasattr(adapter, "native"):
             adapter.native = []
+        hints = getattr(adapter, "control_hints", ControlHints())
+        self.pause_names, self.camera_names = set(hints.pause_controls), set(hints.camera_controls)
+        self.confirm = self.buttons.get(hints.confirm_control)
+        self.back, self.last_pause_t, self.measured_camera = None, -(10**9), set()
+        self.motion = deque(maxlen=cfg["perception"]["nocontrol"]["window_ticks"])
+        self.feature_ratio, self.last_inject = float("inf"), -(10**9)
+        self.override_total = np.zeros(len(self.sizes), np.int64)
+        self.macro_mask = np.zeros_like(self.macro, bool)
+        self.current_candidates, self.proposal, self.result = [], None, None
+        self.kernel = TickGraph(self)
         if self.running:
             self.staging = Staging(student, encoder.P, self.assessor)
+        self.kernel.warmup()
+        if self.running:
             self.thread = threading.Thread(target=self.publisher, daemon=True)
             self.thread.start()
 
@@ -164,29 +193,32 @@ class Actor:
         self.running = False
         if self.publish_dir is not None:
             self.thread.join()
+        if self.map_write is not None:
+            self.map_write.join()
         self.write_stats(self.t)
+        if self.error is not None:
+            raise self.error
+
+    def save_map(self, data):
+        try:
+            save_snapshot(data, self.run_dir / "map" / "snapshot.npz")
+            self.snaps += 1
+        except BaseException as e:
+            self.error = e
 
     def node_desc(self, i):
         m = self.map
         return m.views[i, 0] if 0 <= i < m.next_id and m.merged_into[i] == -1 else None
 
     def kappa(self, f_start, f_now, goal_inputs, dt):
-        if self.assessor is None:
-            return 0.0
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-            args = [
-                torch.as_tensor(np.asarray(v, np.float32), device=self.device)[None]
-                for v in (f_start, f_now, goal_inputs)
-            ]
-            lg = self.assessor.kappa(*args, torch.tensor([float(dt)], device=self.device))
-        return torch.softmax(lg.float(), -1)[0, 1].item()
+        return float(self.result["kappa"][0, 1])
 
     def reset_event(self):
         self.map.event(4)
         self.ledger.reset(self.t, self.map.cur)
         self.manager.on_event(dict(kind="reset"), self.t, self.map.cur, self.lf)
         self.tracker.clear_all()
-        self.macro, self.prev_ns, self.prev_id, self.a, self.lag_prev = self.macro[:0], None, -1, NEUTRAL, 0
+        self.macro, self.prev_ns, self.prev_id, self.a, self.lag_prev = self.macro[:0], None, -1, self.neutral, 0
 
     def json_file(self, name):
         p = self.run_dir / name
@@ -211,17 +243,42 @@ class Actor:
             self.hud.schema(self.elements)
             self.root_slots = [int(s) for s in js.get("root_slots") or []]
             self.lives_slot = next((i for i, e in enumerate(self.elements) if e.get("lives")), -1)
-            self.bars = [i for i, e in enumerate(self.elements) if e["type"] == "bar"]
+            self.bars = [i for i, e in enumerate(self.elements) if e["type"] == "bar" and e["polarity"] == "+"]
         js = self.json_file("controls.json")
         if js is not None:
             self.confirm = self.buttons.get(js.get("confirm"), self.confirm)
-            self.pause = self.buttons.get(js.get("pause"), self.pause)
+            self.pause_names.update([js["pause"]] if js.get("pause") else [])
+            self.camera_names.update(js.get("camera", []))
+            self.back = js.get("back", self.back)
         g = self.manager.active
         for r in self.rd["macros"].new():
-            if g is not None and int(r["instance"]) == g.instance_id and self.macro_i >= len(self.macro):
-                if not g.stale and self.rng.random() < self.eps_macro(t):
-                    macro = json.loads(r["macro"].decode(errors="replace"))
-                    self.macro_i, self.macro = 0, decode_macro(macro, self.adapter.action_spec, self.hz)
+            if g is None or int(r["instance"]) != g.instance_id:
+                continue
+            if r["tgt_valid"].any():
+                self.rebox(r["boxes"], r["tgt_feats"], r["tgt_valid"], int(r["sent_frame_t"]), t)
+                for start, targets in ((0, g.targets), (3, g.hazards)):
+                    for j in np.flatnonzero(r["tgt_valid"][start : start + 3]):
+                        y1, x1, y2, x2 = r["boxes"][start + j]
+                        target = dict(
+                            box=[int(v) for v in (y1, x1, y2, x2)],
+                            tgt_feat=r["tgt_feats"][start + j].astype(np.float32),
+                            cx=(x1 + x2) / 2000,
+                            cy=(y1 + y2) / 2000,
+                            area=(int(y2) - int(y1)) * (int(x2) - int(x1)) / 1e6,
+                            valid=1,
+                            sent_frame_t=int(r["sent_frame_t"]),
+                        )
+                        if j < len(targets):
+                            targets[j] = target
+                        else:
+                            targets.append(target)
+            if not g.stale and self.macro_i >= len(self.macro) and self.rng.random() < self.eps_macro(t):
+                tracked = bool(r["tgt_valid"][0]) or (
+                    self.result is not None and bool(self.result["tgt_mask"][0]) and not self.result["tfeats"][0, 3]
+                )
+                macro = guarded_macro(json.loads(r["macro"].decode(errors="replace") or "[]"), tracked)
+                self.macro, self.macro_mask = decode_macro(macro or [], self.adapter.action_spec, self.hz)
+                self.macro_i = 0
         rows = self.rd["hud_labels"].new()
         if len(rows):
             for r in rows:
@@ -231,64 +288,98 @@ class Actor:
                         self.change(int(r["t"]), int(s), float(r["vals"][s]), node)
             self.followups(rows, t, node)
         self.forced |= self.manager.proposals(self.rd["contracts"].rows)
+        kept, self.manager.kept = self.manager.kept, None
+        if kept is not None and g is not None:
+            sent = int(self.rd["contracts"].rows[kept.proposal_id]["sent_frame_t"])
+            if kept.targets and kept.targets[0].get("valid"):
+                if not np.array_equal(kept.targets[0]["tgt_feat"], self.tracker.templates[0].numpy()):
+                    self.effects.reset()
+                else:
+                    self.effects.rebase()
+                self.servo.reset(t)
+            for j, target in enumerate(kept.targets):
+                if target.get("valid"):
+                    target["sent_frame_t"] = sent
+                    self.tracker.set(j, target["tgt_feat"], (target["cx"], target["cy"]), sent)
+            if kept.targets:
+                g.targets = kept.targets
+            if self.rng.random() < self.eps_macro(t):
+                self.macro, self.macro_mask = decode_macro(kept.macro or [], self.adapter.action_spec, self.hz)
+                self.macro_i = 0
 
-    def perceive(self, frame, t, moving):
+    def rebox(self, boxes, templates, valid, sent, t):
+        if valid[0]:
+            if not np.array_equal(templates[0], self.tracker.templates[0].numpy()):
+                self.effects.reset()
+            else:
+                self.effects.rebase()
+            self.servo.reset(t)
+        for j in np.flatnonzero(valid):
+            y1, x1, y2, x2 = boxes[j]
+            self.tracker.set(int(j), templates[j], ((x1 + x2) / 2000, (y1 + y2) / 2000), sent)
+        if self.manager.active is not None:
+            for j, target in enumerate(self.manager.active.targets):
+                if valid[j]:
+                    target["box"] = boxes[j].tolist()
+
+    def calibrate(self, t):
         if self.pca is None:
             self.calib.push(getattr(self.adapter, "native", []))
-            if t != self.fit_t:
-                return None, -1, -1, 0
-            self.pca = self.calib.fit(self.enc, self.device)
-            self.pca.save(self.run_dir / "pca.pt")
-            torch.cuda.empty_cache()
-            self.adapter.native = None
-        F, c, desc = self.pca(*self.enc.one(frame.rgb))
-        self.x["F"].copy_(F)
-        self.x["c"].copy_(c)
-        self.x["desc_cur"].copy_(desc)
-        d = desc[0].cpu().numpy()
-        if t < self.cal_t:
-            self.calib.push_cos(d.astype(np.float32), moving)
-            return d, -1, -1, 0
-        if t == self.cal_t:
-            self.map.calibrate(self.calib.samples, d.astype(np.float32), t)
-            return d, self.map.cur, 0, 1
-        node, view, new = self.map.localize(d.astype(np.float32), self.loc if self.loc_on else None, t)
-        self.n_moving += moving
-        if self.n_moving == 60 * self.hz:
-            births = self.map.births - self.births0
-            self.map.minute(births)
-            self.minutes.append((births, t, self.map.tau_loc))
-            self.births0, self.n_moving = self.map.births, 0
-        return d, node, view, new
+            if t == self.fit_t:
+                self.pca = self.calib.fit(self.enc, self.device)
+                self.pca.save(self.run_dir / "pca.pt")
+                self.kernel.pca(self.pca)
+                torch.cuda.empty_cache()
+                self.adapter.native = None
+
+    def control_class(self, action):
+        camera, translation, other, slot = False, False, False, 0
+        for name, kind, n in self.adapter.action_spec.factors:
+            if kind == "grid":
+                if action[slot] != self.neutral[slot]:
+                    cam = (
+                        name in self.camera_names
+                        or (slot, int(action[slot])) in self.measured_camera
+                        or any(STICK.get(k) == action[slot] for k in self.camera_names)
+                    )
+                    camera |= cam
+                    translation |= not cam
+                slot += 1
+            else:
+                for j, control in enumerate(self.adapter.action_spec.names[name]):
+                    if action[slot + j]:
+                        cam = control in self.camera_names or (slot + j, 1) in self.measured_camera
+                        camera |= cam
+                        other |= not cam
+                slot += n
+        return translation, camera, camera and not translation and not other
 
     @property
     def births_per_min(self):
         return float(self.minutes[-1][0]) if self.minutes else 0.0
 
-    def controllability(self):
-        f = self.f_star
-        if not self.armed or self.a[f] == NEUTRAL[f]:
+    def controllability(self, exposure, ambiguous):
+        cfg, f = self.cfg["perception"]["nocontrol"], self.f_star
+        if not ambiguous and self.pca is not None:
+            self.motion.append((bool((exposure != self.neutral).any()), float(self.result["motion"][0])))
+        positive = [v for pressed, v in self.motion if pressed]
+        neutral = [v for pressed, v in self.motion if not pressed]
+        self.feature_ratio = np.mean(positive) / max(np.mean(neutral), 1e-9) if positive and neutral else float("inf")
+        if not self.armed:
+            self.nocontrol = self.n_low = 0
             return
-        p = torch.softmax(self.out["idm_logits"][f][0].float(), 0)[int(self.a[f])].item()
-        self.ctrl = self.ctl["ema"] * self.ctrl + (1 - self.ctl["ema"]) * p
-        self.n_low = self.n_low + 1 if self.ctrl < self.ctl["nocontrol_thresh"] else 0
-        if self.n_low >= self.ctl["ticks"] and not self.nocontrol:
-            self.nocontrol = 1
-            self.map.event(2)
-        if self.ctrl > self.ctl["clear_thresh"]:
-            self.nocontrol = 0
-
-    def hud_inputs(self, rgb):
-        if not self.boxes:
-            self.x["hud_feat"].zero_()
-            self.x["hud_mask"].zero_()
-            return np.zeros(8, np.uint8)
-        crops, mask = hud.crops(rgb, self.boxes)
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-            feat = self.student.hudcnn(torch.from_numpy(crops).to(self.device).permute(0, 3, 1, 2)[None])
-        self.x["hud_feat"][0].copy_(feat[0])
-        self.x["hud_mask"][0].copy_(torch.from_numpy(mask))
-        return mask
+        if not ambiguous and exposure[f] != self.neutral[f]:
+            logits = np.split(self.result["idm"][0], np.cumsum(self.sizes)[:-1])[f]
+            p = np.exp(logits - logits.max())
+            p = p[int(exposure[f])] / p.sum()
+            self.ctrl = self.ctl["ema"] * self.ctrl + (1 - self.ctl["ema"]) * p
+            low = self.ctrl < cfg["ctrl_thresh"] and self.feature_ratio < cfg["feature_ratio_max"]
+            self.n_low = self.n_low + 1 if low else 0
+            if self.n_low >= cfg["ticks"] and not self.nocontrol:
+                self.nocontrol = 1
+                self.map.event(2)
+        if self.ctrl > cfg["clear_ctrl"] or self.feature_ratio > cfg["feature_ratio_clear"]:
+            self.nocontrol = self.n_low = 0
 
     def change(self, t, s, v, node, src=0):
         prev, prev_t = self.label_last.get((s, src), (None, -1))
@@ -298,12 +389,12 @@ class Actor:
         if prev is None or s >= len(self.elements):
             return
         if v > prev and s in self.root_slots:
-            self.verifier.root(t, s, self.elements[s]["name"], prev, v, node)
+            self.verifier.root(t, s, self.elements[s]["name"], prev, v, node, src)
         if v < prev and s == self.lives_slot:
-            self.verifier.lives_drop(t, s, self.elements[s]["name"], prev, v, node)
+            self.verifier.lives_drop(t, s, self.elements[s]["name"], prev, v, node, src)
 
-    def followups(self, rows, t, node):
-        for ev in self.verifier.root_followups(rows):
+    def followups(self, rows, t, node, source=0):
+        for ev in self.verifier.root_followups(rows, source):
             if ev["kind"] == "root_event":
                 self.long_t = t
                 if ev["node"] >= 0:
@@ -314,36 +405,37 @@ class Actor:
     def hud_reads(self, t, node):
         if not self.elements or t % self.hz != 6:
             return
-        lg = self.out["hud"][0].float()
-        p = torch.softmax(lg[:, :-1], -1)
-        ent = -(p * p.clamp_min(1e-9).log()).sum(-1).cpu().numpy()
-        val, bar = twohot_decode(lg[:, :-1]).cpu().numpy(), torch.sigmoid(lg[:, -1]).cpu().numpy()
+        ent, val, bar = (self.result[k] for k in ("hud_entropy", "hud_value", "hud_bar"))
         row = dict(t=t, vals=np.zeros(8, np.float32), mask=np.zeros(8, np.uint8), hud_changed=2)
         for i, e in enumerate(self.elements):
+            if e["type"] not in ("counter", "timer", "bar"):
+                continue
             v = float(bar[i]) if e["type"] == "bar" else float(np.rint(val[i]))
             n = len(self.hud.chain[i][1])
             self.hud.head(t, i, v, float(ent[i]))
-            if len(self.hud.chain[i][1]) > n and self.hud.source(i, t) == 1:
+            pending = self.hud.pending[i]
+            stable = pending is not None and pending[1] >= self.hud.stable
+            if stable and self.hud.source(i, t) == 1:
                 row["vals"][i], row["mask"][i] = v, 1
-                self.change(t, i, v, node, 1)
+                if len(self.hud.chain[i][1]) > n:
+                    self.change(t, i, v, node, 1)
         if row["mask"].any():
-            self.followups([row], t, node)
+            self.followups([row], t, node, 1)
 
-    def goal_inputs(self, t, node, tfeats, tmask, lag, scripted):
+    def goal_inputs(self, t, node, tfeats, tmask, lag):
         g, nc = self.manager.active, self.nocontrol
-        macro_on = self.macro_i < len(self.macro)
         if g is None:
-            self.x["goal_inputs"].zero_()
-            self.x["desc_goal"].zero_()
-            self.x["goal_is_place"].zero_()
+            self.cpu["goal_inputs"].zero_()
+            self.cpu["desc_goal"].zero_()
+            self.cpu["goal_is_place"].zero_()
             flags, target = np.zeros(32, np.float32), -1
-            flags[LAG], flags[FLAG["macro"]], flags[FLAG["nocontrol"]] = lag, scripted or macro_on, nc
+            flags[LAG], flags[FLAG["nocontrol"]] = lag, nc
         else:
             target = int(g.target_node)
             d = self.node_desc(target) if target >= 0 else None
-            self.x["goal_inputs"][0].copy_(torch.from_numpy(np.asarray(g.encoder_inputs, np.float32)))
-            self.x["desc_goal"][0].copy_(torch.from_numpy(np.zeros(256, np.float32) if d is None else d))
-            self.x["goal_is_place"][0] = bool(g.family == FAMILY.index("place") and d is not None)
+            self.cpu["goal_inputs"][0].copy_(torch.from_numpy(np.asarray(g.encoder_inputs, np.float32)))
+            self.cpu["desc_goal"][0].copy_(torch.from_numpy(np.zeros(256, np.float32) if d is None else d))
+            self.cpu["goal_is_place"][0] = bool(g.family == FAMILY.index("place") and d is not None)
             tracked = int(sum(tmask[j] and tfeats[j, 3] == 0 for j in range(3)))
             hazards = int(sum(tmask[j] and tfeats[j, 3] == 0 for j in range(3, 6)))
             flags = pack_flags(
@@ -357,69 +449,33 @@ class Actor:
                 tracked,
                 hazards,
                 nc,
-                int(scripted or macro_on),
                 lag,
                 int(g.target_source),
             )
-        self.x["flags"][0].copy_(torch.from_numpy(flags.astype(np.float16)))
+        self.cpu["flags"][0].copy_(torch.from_numpy(flags.astype(np.float16)))
         return flags, target
 
     def ledger_inputs(self, t, node, nc):
         li, lm = self.ledger.tokens(t)
-        self.x["ledger_in"][0].copy_(torch.from_numpy(li))
-        self.x["ledger_mask"][0].copy_(torch.from_numpy(lm))
+        self.cpu["ledger_in"][0].copy_(torch.from_numpy(li))
+        self.cpu["ledger_mask"][0].copy_(torch.from_numpy(lm))
         if t % self.hz == 3:
             st = self.manager.stats(t)
             args = (t, node, self.map, st, int(self.teacher), 0, nc, st["shelved"], self.births_per_min)
             self.lf = np.asarray(self.ledger.flags(*args), np.float32)
-        self.x["ledger_flags"][0].copy_(torch.from_numpy(self.lf.astype(np.float16)))
-
-    def assess(self, c, tgt_feat, tfeats, hud_vals, hud_mask, node, target, new, t):
-        hops = self.map.hops(node, target) if node >= 0 and target >= 0 else -1
-        f = f_inputs(
-            c, tgt_feat[0], tfeats[0], hud_vals, hud_mask, hops, float(t - self.new_t <= NEW_RECENT), t - self.entry_t
-        )
-        self.f_win.append(f)
-        g = self.manager.active
-        if self.assessor is None or g is None or len(self.f_win) < self.f_win.maxlen:
-            self.psi = 0.0
-        else:
-            with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-                fw = torch.as_tensor(np.stack(self.f_win), device=self.device)[None]
-                gi = torch.as_tensor(np.asarray(g.encoder_inputs, np.float32), device=self.device)[None]
-                self.psi = self.assessor.psi(fw, gi).item()
-        self.psi_hist.append(self.psi)
-        return f
-
-    def score(self, enc, node):
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-            g = self.student.goal(torch.as_tensor(np.asarray(enc, np.float32), device=self.device))
-            hz = torch.cat([self.out["h"], self.out["z"]], -1)
-            lt = self.student.ledger(self.x["ledger_in"], self.x["ledger_mask"])
-            d = self.node_desc(node)
-            desc = torch.as_tensor(
-                np.zeros(256, np.float32) if d is None else np.asarray(d, np.float32), device=self.device
-            )
-            m = self.student.mgr_forward(hz, desc[None], lt, self.x["ledger_flags"].float(), g[None])
-            q = torch.minimum(twohot_decode(m["Q_H1"]), twohot_decode(m["Q_H2"]))[0]
-            p = torch.softmax(m["P_succ"][0].float(), -1)[:, 0]
-        return q.float().cpu().numpy(), p.float().cpu().numpy()
+        self.cpu["ledger_flags"][0].copy_(torch.from_numpy(self.lf.astype(np.float16)))
 
     def student_proposal(self, Fnp):
-        o = self.out
-        ty, su, el, k = (v[0].float() for v in o["contract"])
-        with torch.no_grad(), torch.autocast("cuda", torch.bfloat16):
-            onehot = torch.zeros(1, 8, device=self.device)
-            onehot[0, int(ty.argmax())] = 1
-            pl, vis = self.student.grounder(self.x["F"], o["intent_next"].float(), onehot)
+        o = self.result
+        ty, su, el, k = np.split(o["contract"][0], [8, 14, 23])
         return dict(
-            intent_next=o["intent_next"][0].float().cpu().numpy(),
-            type_logits=ty.cpu().numpy(),
-            succ_logits=su.cpu().numpy(),
-            elem_logits=el.cpu().numpy(),
-            k=float(k),
-            tnode=o["tnode"][0].float().cpu().numpy(),
-            grounder=(pl[0].float().cpu().numpy(), torch.sigmoid(vis[0].float()).item()),
+            intent_next=o["intent"][0].copy(),
+            type_logits=ty.copy(),
+            succ_logits=su.copy(),
+            elem_logits=el.copy(),
+            k=float(k[0]),
+            tnode=o["tnode"][0].copy(),
+            grounder=(o["ground"][0].copy(), float(o["visible"][0])),
             F=Fnp,
             grid=(self.enc.R, self.enc.C),
             hud=[e["name"] for e in self.elements],
@@ -439,7 +495,14 @@ class Actor:
         self.forced = False
         if node < 0 or (not at_boundary and t % self.hz):
             return
-        cands = self.manager.candidates(t, node, self.student_proposal(self.Fnp), False, self.births_per_min)
+        ids = [
+            i
+            for i, c in enumerate(self.current_candidates)
+            if not self.manager.is_shelved(c, t)
+            and (c.kind != "keep" or self.manager.active is not None)
+            and (c.kind == "keep" or c.family != PLACE or self.map.hops(node, c.target_node) >= 2)
+        ]
+        cands = [self.current_candidates[i] for i in ids]
         if not cands:
             if t - self.req_t >= PROPOSAL_EVERY_S * self.hz:
                 self.req_t = t
@@ -448,7 +511,8 @@ class Actor:
         qp = {}
 
         def score(enc):
-            qp["q"], qp["p"] = self.score(enc, node)
+            assert len(enc) == len(ids)
+            qp["q"], qp["p"] = self.result["Q"][0, ids], self.result["succ"][0, ids]
             return qp["q"], qp["p"]
 
         pick = self.manager.decide(t, node, cands, score, at_boundary)
@@ -463,22 +527,32 @@ class Actor:
         self.on_commit(inst, t, node)
 
     def on_commit(self, inst, t, node):
+        if inst.targets and inst.targets[0].get("valid"):
+            if not np.array_equal(inst.targets[0]["tgt_feat"], self.tracker.templates[0].numpy()):
+                self.effects.reset()
+            else:
+                self.effects.rebase()
         self.tracker.clear_all()
         sent = int(self.rd["contracts"].rows[inst.proposal_id]["sent_frame_t"]) if inst.proposal_id >= 0 else t
         slots = list(inst.targets)[:3] + [None] * (3 - min(3, len(inst.targets))) + list(inst.hazards)[:3]
         for j, tg in enumerate(slots):
             if tg is not None and tg.get("valid"):
-                self.tracker.set(j, tg["tgt_feat"], (tg["cx"], tg["cy"]), sent, self.F_at)
+                self.tracker.set(j, tg["tgt_feat"], (tg["cx"], tg["cy"]), sent)
         self.macro_i = 0
-        self.macro = decode_macro(inst.macro, self.adapter.action_spec, self.hz) if inst.macro_run else self.macro[:0]
+        macro = (
+            self.manager.recover_macro(dict(pause_controls=sorted(self.pause_names), back=self.back))
+            if inst.kind == "recover"
+            else []
+        )
+        self.macro, self.macro_mask = decode_macro(
+            macro or (inst.macro if inst.macro_run else []), self.adapter.action_spec, self.hz
+        )
+        self.servo.reset(t)
         self.verifier.start(inst, t, node, self.f_window())
         self.psi_x = self.lost_x = False
 
     def f_window(self):
         return np.stack(self.f_win) if len(self.f_win) == self.f_win.maxlen else None
-
-    def F_at(self, t):
-        return self.Fnp if t >= len(self.replay) else np.asarray(self.replay.m["F"][t], np.float32)
 
     def boundary(self, ev, t, node):
         if ev is None:
@@ -519,7 +593,8 @@ class Actor:
             if dpsi < gd["stuck_dphi"] and t - max(self.ledger.last("root_event"), self.ledger.last("crossing")) >= w:
                 self.stuck_t = t
                 self.request("LIVE", LIVE_REASON.index("stuck"), t, g.instance_id if g else 0, g.text if g else "")
-        if t - max(self.long_t, self.cal_t) >= gd["stuck_long_min"] * 60 * hz:
+        if self.manager.recover_stuck_long or t - max(self.long_t, self.cal_t) >= gd["stuck_long_min"] * 60 * hz:
+            self.manager.recover_stuck_long = False
             self.long_t = t
             self.request("STRATEGY", 0, t)
 
@@ -532,7 +607,7 @@ class Actor:
     def life(self, t, node, prev_node, hud_vals, hud_mask):
         if any(hud_mask[b] and hud_vals[b] <= 0 for b in self.bars):
             self.bar0_t = t
-        bar = t - self.bar0_t <= 5 * self.hz and self.ctrl < self.ctl["nocontrol_thresh"]
+        bar = t - self.bar0_t <= 5 * self.hz and self.ctrl < self.cfg["perception"]["nocontrol"]["ctrl_thresh"]
         edge = self.map.edges.get((prev_node, node)) if node != prev_node and prev_node >= 0 else None
         nc_len = t - self.nc_t if self.nc_t >= 0 else self.nc_len
         recent = self.nc_t >= 0 or t - self.nc_end <= self.cfg["map"]["teleport"]["jump_max_ticks"]
@@ -543,9 +618,65 @@ class Actor:
 
     def write_stats(self, t):
         g = self.manager.active
+        end = min(t + 1, len(self.replay))
+        start = max(0, end - 3600 * self.hz)
+        window_s = (end - start) / self.hz
+        per_hour = 3600 / max(window_s, 1 / self.hz)
+        ledger = self.tab["ledger"].rows
+        recent = ledger[(ledger["t"] >= start) & (ledger["t"] < end)]
+        completions = recent[recent["kind"] == KIND["completion"]]
+        confirmed, soft, capped = {}, {}, {}
+        for i, name in enumerate(SUCCESS):
+            rows = completions[completions["success"] == i]
+            confirmed[name] = {
+                source: int(((rows["confirmation"] == level) & (rows["soft"] == 0)).sum()) * per_hour
+                for level, source in enumerate(("code", "teacher", "kappa"))
+            }
+            soft[name] = int(rows["soft"].sum()) * per_hour
+            capped[name] = int(((rows["soft"] == 0) & (rows["paid"] == 0)).sum()) * per_hour
+        attempts = self.tab["attempts"].rows
+        ended = attempts[(attempts["t_end"] >= start) & (attempts["t_end"] < end)]
+        outcomes = {name: int((ended["outcome"] == i).sum()) for i, name in enumerate(OUTCOME)}
+        ent, confidence = [], None
+        if self.result is not None:
+            for logits in np.split(self.result["logits"][0], np.cumsum(self.sizes)[:-1]):
+                p = np.exp(logits - logits.max())
+                p = (1 - self.student.unimix) * p / p.sum() + self.student.unimix / len(p)
+                ent.append(float(-(p * np.log(p)).sum()))
+            ent = np.log(self.sizes) if self.policy == "uniform" else np.asarray(ent)
+            if end:
+                ent[self.replay.m["pause_mask"][end - 1].astype(bool)] = 0
+            ent = ent.tolist()
+            node, view = self.result["selected"].astype(int)
+            if node >= 0 and self.result["cos"][node, view] >= -1:
+                confidence = float(self.result["cos"][node, view])
         d = dict(
             t=t,
+            rates_window_s=window_s,
+            completions_per_hour=confirmed,
+            soft_completions_per_hour=soft,
+            capped_completions_per_hour=capped,
+            root_events_per_hour=int((recent["kind"] == KIND["root_event"]).sum()) * per_hour,
+            attempts_per_hour=int(((attempts["t_start"] >= start) & (attempts["t_start"] < end)).sum()) * per_hour,
+            attempt_outcome_counts=outcomes,
+            attempt_outcome_mix={name: count / max(1, len(ended)) for name, count in outcomes.items()},
+            entropy_per_factor=ent,
+            loc_confidence=confidence,
             psi=self.psi,
+            idm_armed=self.armed,
+            last_pause_t=self.last_pause_t,
+            intent_next=[] if self.proposal is None else self.proposal["intent_next"].tolist(),
+            target_tracked=bool(
+                self.result is not None and self.result["tgt_mask"][0] and not self.result["tfeats"][0, 3]
+            ),
+            feature_ratio=self.feature_ratio if np.isfinite(self.feature_ratio) else None,
+            tick_host_syncs=self.kernel.syncs,
+            servo_eps=self.servo.eps,
+            servo_handoffs=self.servo.handoffs,
+            trust_resets=0 if self.result is None else int(self.result["trust_resets"].sum()),
+            override_fractions=(self.override_total / max(t + 1, 1)).tolist(),
+            student_eligible=eligible(self.manager.validation, self.cfg["manager"]["student_eligibility"]),
+            student_validation=self.manager.validation,
             ctrl=self.ctrl,
             nocontrol=int(self.nocontrol),
             v_disagree=self.v_dis,
@@ -567,101 +698,212 @@ class Actor:
         frame = self.adapter.get_frame()
         if self.prev_ns is None:
             self.prev_ns = frame.capture_ns - self.tick_ns
-            self.applies, self.actions = [(0, self.prev_ns)], {0: NEUTRAL}
+            self.applies, self.actions = [(0, self.prev_ns)], {0: self.neutral}
         self.applies += [(k.command_id, k.apply_ns) for k in self.adapter.acks()]
         expo, amb = resolve(self.applies, self.prev_ns, frame.capture_ns, self.dominant)
-        a_exp = self.actions.get(expo, NEUTRAL)
+        a_exp = self.actions.get(expo, self.neutral)
         keep = max(k for k, (_, ns) in enumerate(self.applies) if ns <= frame.capture_ns)
         for cid, _ in self.applies[:keep]:
             self.actions.pop(cid, None)
         self.applies = self.applies[keep:]
-        stale = frame.frame_id == self.prev_id
+        stale, prev_node = frame.frame_id == self.prev_id, self.map.cur
         repeat = int(stale or self.lag_prev)
-        prev_node = self.map.cur
-        desc, node, view, new = self.perceive(frame, t, a_exp[0] != NEUTRAL[0])
-        if desc is None:
-            self.x["F"].zero_()
-            self.x["c"].zero_()
-            desc = np.zeros(256, np.float16)
-        Fnp = self.Fnp = self.x["F"][0].cpu().numpy()
-        cnp = self.x["c"][0].cpu().numpy()
-        if node != prev_node:
-            self.entry_t = t
+        self.calibrate(t)
         self.verifier.t, self.verifier.teacher_on = t, self.teacher
         if t % self.hz == 0:
-            self.ingest(t, node)
-        hmask = self.hud_inputs(frame.rgb)
+            self.ingest(t, prev_node)
         hud_vals, hud_mask, hud_src = self.hud.current(t)
-        tgt_feat, tfeats, tmask = self.tracker.update(Fnp, t)
-        self.x["tgt_feat"][0].copy_(torch.from_numpy(tgt_feat))
-        self.x["tfeats"][0].copy_(torch.from_numpy(tfeats))
-        self.x["tgt_mask"][0].copy_(torch.from_numpy(tmask))
-        scripted = self.script is not None and t < len(self.script)
-        flags, target = self.goal_inputs(t, node, tfeats, tmask, repeat, scripted)
-        nb = self.map.neighborhood(node, target, t) if node >= 0 else NB0
-        if node >= 0:
-            self.x["node_desc"][0].copy_(torch.from_numpy(nb["desc"]))
-            self.x["node_feats"][0].copy_(torch.from_numpy(nb["feats"]))
-            self.x["adj"][0].copy_(torch.from_numpy(nb["adj"]))
-            self.x["nmask"][0].copy_(torch.from_numpy(nb["nmask"]))
-        nc = self.nocontrol
-        self.ledger_inputs(t, node, nc)
-        self.x["a_prev"][0].copy_(torch.from_numpy(self.a))
-        self.graph.replay()
-        self.controllability()
+        old_tf = np.zeros((6, 8), np.float32) if self.result is None else self.result["tfeats"]
+        old_mask = np.zeros(6, np.uint8) if self.result is None else self.result["tgt_mask"]
+        _, target = self.goal_inputs(t, prev_node, old_tf, old_mask, repeat)
+        nb = self.map.neighborhood(prev_node, target, t) if prev_node >= 0 else NB0
+        if prev_node >= 0:
+            for key, name in (("node_desc", "desc"), ("node_feats", "feats"), ("adj", "adj"), ("nmask", "nmask")):
+                self.cpu[key][0].copy_(torch.from_numpy(nb[name]))
+        self.ledger_inputs(t, prev_node, self.nocontrol)
+        self.current_candidates = (
+            self.manager.candidates(t, prev_node, self.proposal, False, self.births_per_min) if prev_node >= 0 else []
+        )
+        kg = self.kernel
+        kg.h["effect_reset"].fill_(self.effects.reset_pending)
+        self.effects.reset_pending = False
+        kg.h["mgr_desc"].zero_()
+        if prev_node >= 0:
+            kg.h["mgr_desc"][0].copy_(torch.from_numpy(self.map.views[prev_node, 0]))
+        kg.h["candidates"].zero_()
+        for i, cand in enumerate(self.current_candidates):
+            kg.h["candidates"][0, i].copy_(torch.as_tensor(cand.encoder_inputs))
+        kg.h["rgb"][0].copy_(torch.from_numpy(frame.rgb.copy()))
+        crops, hmask = hud.crops(frame.rgb, self.boxes)
+        kg.h["crops"][0].copy_(torch.from_numpy(crops).permute(0, 3, 1, 2))
+        self.cpu["hud_mask"][0].copy_(torch.from_numpy(hmask))
+        kg.h["hud_vals"].copy_(torch.from_numpy(hud_vals))
+        kg.h["hud_mask"].copy_(torch.from_numpy(hud_mask))
+        hops = self.map.hops(prev_node, target) if prev_node >= 0 and target >= 0 else -1
+        kg.h["tail"].copy_(
+            torch.tensor(
+                [hops / 10 if hops >= 0 else -1, float(t - self.new_t <= NEW_RECENT), (t - self.entry_t) / 100, 0]
+            )
+        )
+        if self.verifier.f0 is not None:
+            kg.h["before"].copy_(torch.from_numpy(self.verifier.f0))
+        kg.h["dt"].fill_((t - self.verifier.t0) / self.hz)
+        kg.h["tick"].fill_(t)
+        kg.h["exposure"].copy_(torch.from_numpy(a_exp))
+        kg.h["ambiguous"].fill_(bool(amb))
+        pause = np.zeros(len(self.sizes), bool)
+        for name in self.pause_names:
+            if name in self.buttons:
+                pause[self.buttons[name]] = True
+        kg.h["pause"][0].copy_(torch.from_numpy(pause))
+        self.cpu["a_prev"][0].copy_(torch.from_numpy(self.a))
+        kg.map(self.map)
+        tr, cam, only = self.control_class(a_exp)
+        kg.h["map_mode"].fill_(0 if amb else 2 if only else int(tr))
+        kg.h["loc_enabled"].fill_(self.loc_on)
+        o = self.result = kg.replay()
+        self.tracker.sync(o["tracker"], o["tracker_hist"], o["tracker_counts"], t)
+        Fnp, cnp, desc = o["F"][0], o["c"][0], o["desc"][0]
+        self.Fnp = Fnp
+        self.measured_camera = {
+            (int(np.flatnonzero(a != self.neutral)[0]), int(a[a != self.neutral][0]))
+            for a in self.servo.actions[o["camera"].astype(bool)]
+        }
+        translation, camera, camera_only = self.control_class(a_exp)
+        node, view, new = prev_node, self.map.view_idx, 0
+        if self.pca is not None:
+            if t < self.cal_t:
+                self.calib.push_cos(desc, translation and not amb, camera)
+            elif self.map.tau_loc is None:
+                self.map.calibrate(self.calib.samples, desc, t)
+                node, view, new = self.map.cur, 0, 1
+            else:
+                cos = np.full((self.map.next_id, self.map.cfg["max_views"]), -2, np.float32)
+                valid = kg.map_ids >= 0
+                cos[kg.map_ids[valid]] = o["cos"][valid]
+                node, view, new = self.map.localize(
+                    desc,
+                    self.loc if self.loc_on else None,
+                    t,
+                    translation and not amb,
+                    camera_only and not amb,
+                    cos,
+                    selected=(
+                        int(kg.map_ids[int(o["selected"][0])]) if o["selected"][0] >= 0 else -1,
+                        int(o["selected"][1]),
+                    ),
+                )
+            self.n_moving += bool(translation and not amb and t >= self.cal_t)
+            if self.n_moving >= 60 * self.hz:
+                births = self.map.births - self.births0
+                self.map.minute(births)
+                self.minutes.append((births, t, self.map.tau_loc))
+                self.births0, self.n_moving = self.map.births, 0
+        if node != prev_node:
+            self.entry_t = t
+        self.controllability(a_exp, amb)
         self.hud_reads(t, node)
-        self.loc = self.out["loc"][0].float().cpu().numpy()
-        self.assess(cnp, tgt_feat, tfeats, hud_vals, hud_mask, node, target, new, t)
+        self.loc, self.psi = o["loc"][0].copy(), float(o["psi"].reshape(-1)[0])
+        self.f_win.append(o["f"].copy())
+        self.psi_hist.append(self.psi)
+        self.proposal = self.student_proposal(Fnp.copy())
+        tgt_feat, tfeats, tmask = o["tgt_feat"], o["tfeats"], o["tgt_mask"]
+        g, nc = self.manager.active, self.nocontrol
+        scripted = self.script is not None and t < len(self.script)
         macro_on = self.macro_i < len(self.macro)
-        if scripted:
-            a, mu = self.script[t], np.zeros(15, np.float32)
-        elif macro_on:
-            a, mu, self.macro_i = self.macro[self.macro_i].copy(), np.zeros(15, np.float32), self.macro_i + 1
-            if self.pause is not None:
-                a[self.pause] = 0
-        elif repeat:
-            a, mu = self.a, np.zeros(15, np.float32)
-        elif self.policy == "uniform":
-            a, mu = (self.rng.random(15) * self.sizes).astype(np.int16), self.uniform_lp
+        a, mu, override, sources = o["a"][0].astype(np.int16), o["mu"][0].copy(), np.zeros(len(self.sizes), bool), set()
+        if self.policy == "uniform":
+            a, mu = (self.rng.random(len(self.sizes)) * self.sizes).astype(np.int16), self.uniform_lp.copy()
+            a[pause], mu[pause] = 0, 0
+        if scripted or repeat:
+            a = self.script[t].copy() if scripted else self.a.copy()
+            override[:] = True
+            sources.add("probe" if scripted else "injected")
         else:
-            a, mu = self.out["a"][0].to(torch.int16).cpu().numpy(), self.out["mu_logprob"][0].cpu().numpy()
-            if self.pause is not None and a[self.pause]:
-                a, mu = a.copy(), mu.copy()
-                a[self.pause], mu[self.pause] = 0, 0.0
+            cameras = o["camera"].astype(bool) | np.array([n in self.camera_names for n in self.effects.names])
+            steer = self.servo.act(
+                t,
+                0 if g is None else g.instance_id,
+                "" if g is None else TYPE[g.type],
+                tfeats[0],
+                tmask[0],
+                bool(o["tracker"][0, 11]),
+                o["effects"],
+                o["effect_count"],
+                o["trusted"].astype(bool),
+                cameras,
+            )
+            if steer is not None:
+                mask = steer != self.neutral
+                a[mask], override[mask] = steer[mask], True
+                sources.add("servo")
+            if macro_on:
+                mask = self.macro_mask[self.macro_i]
+                a[mask], override[mask] = self.macro[self.macro_i, mask], True
+                self.macro_i += 1
+                sources.add("macro")
+            c = self.cfg["perception"]["nocontrol"]
+            if (
+                self.ctrl < c["ctrl_thresh"]
+                and not macro_on
+                and steer is None
+                and t - self.last_inject >= c["neutral_injection_every"]
+            ):
+                a, override[:], self.last_inject = self.neutral.copy(), True, t
+                sources.add("injected")
         if nc and self.confirm is not None and t - self.tap_t >= self.ctl["confirm_tap_period_s"] * self.hz:
-            a, mu, self.tap_t = a.copy(), mu.copy(), t
-            a[self.confirm], mu[self.confirm] = 1, 0.0
+            a[self.confirm], override[self.confirm], self.tap_t = 1, True, t
+            sources.add("injected")
+        mu[override] = 0
+        if (a[pause] != 0).any():
+            self.last_pause_t = t
+        self.override_total += override
         cmd = self.adapter.set_pad(a, self.tap_frames)
-        self.actions[cmd] = a
-        g = self.manager.active
+        self.actions[cmd] = a.copy()
         at_boundary = self.life(t, node, prev_node, hud_vals, hud_mask)
         for ev in self.verifier.provisional_due(t):
             at_boundary |= self.death(ev, t, node) if ev["kind"] == "life_lost" else self.boundary(ev, t, node)
         at_boundary |= self.boundary(self.verifier.resolve(), t, node)
         if g is not None and self.manager.active is g:
-            args = (g, t, node, new, nc, self.ctrl, self.psi, self.map.hops, self.teacher, self.f_window())
-            at_boundary |= self.boundary(self.verifier.check(*args), t, node)
+            at_boundary |= self.boundary(
+                self.verifier.check(
+                    g, t, node, new, nc, self.ctrl, self.psi, self.map.hops, self.teacher, self.f_window()
+                ),
+                t,
+                node,
+            )
         else:
             self.verifier.hist.append(int(node))
-        at_boundary |= self.manager.tick(t, node, nc, self.lf) is not None
+        at_boundary |= (
+            self.manager.tick(
+                t,
+                node,
+                nc,
+                self.lf,
+                idm_armed=self.armed,
+                ctrl=self.ctrl,
+                pause_recent=t - self.last_pause_t <= 5 * self.hz,
+            )
+            is not None
+        )
         if self.manager.active is None and self.verifier.inst is not None:
             self.verifier.start(None, t, node, None)
         self.triggers(t, node, new, nc, tfeats, tmask)
         if not scripted:
             self.decide(t, node, hud_vals, hud_mask, at_boundary)
-        lag = int(stale or (time.perf_counter() - t0) * 1e3 > self.lag_budget)
-        i = len(self.replay)
+        lag, i = int(stale or (time.perf_counter() - t0) * 1e3 > self.lag_budget), len(self.replay)
         if i % 16 == 0:
-            self.replay.append_hz(i, self.out["h"][0].cpu().numpy(), self.out["z"][0].cpu().numpy())
+            self.replay.append_hz(i, o["h"][0], o["z"][0])
         jpg = cv2.imencode(".jpg", frame.rgb[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 80])[1]
         self.replay.append_jpeg(i, jpg.tobytes())
+        source = "mixed" if len(sources) > 1 else next(iter(sources), "none")
         self.replay.append(
             t=t,
             capture_ns=frame.capture_ns,
             F=Fnp,
             c=cnp,
             desc=desc,
-            hud_feat=self.x["hud_feat"][0].cpu().numpy(),
+            hud_feat=o["hud_feat"][0],
             hud_mask=hmask,
             hud_vals=hud_vals,
             hud_val_mask=hud_mask,
@@ -673,10 +915,13 @@ class Actor:
             a_exposure=a_exp,
             ambiguous=amb,
             mu_logprob=mu,
-            logits=self.out["logits"][0].cpu().numpy(),
-            flags=flags,
+            logits=o["logits"][0],
+            flags=o["flags"][0],
             lag=lag,
-            macro=int(scripted or macro_on),
+            scripted=int(override.any()),
+            scripted_source=SCRIPTED_SOURCE.index(source),
+            override_mask=override,
+            pause_mask=pause,
             nocontrol=nc,
             pre_pca=int(self.pca is None),
             node_id=node,
@@ -686,20 +931,20 @@ class Actor:
             planner_ids=nb["ids"],
             planner_feats=nb["feats"],
             planner_adj=nb["adj"],
-            target_source=0 if g is None else int(g.target_source),
-            goal_instance_id=0 if g is None else int(g.instance_id),
+            target_source=0 if g is None else g.target_source,
+            goal_instance_id=0 if g is None else g.instance_id,
             cmd_id=cmd,
             ledger_flags=self.lf,
             psi=self.psi,
             ms=self.ms,
         )
-        self.ring.push(self.x)
         if t >= self.cal_t and t % self.snap_every == 0:
-            self.map.save(self.run_dir / "map" / "snapshot.npz")
-            self.snaps += 1
+            if self.map_write is not None:
+                self.map_write.join()
+            self.map_write = threading.Thread(target=self.save_map, args=(self.map.snapshot(),), daemon=True)
+            self.map_write.start()
+        self.v_dis = abs(float(o["V"][0, 0] - o["V"][1, 0])) / max(1, float(self.sidecar.get("S", 1)))
         if t % self.hz == 0:
-            v1, v2 = (twohot_decode(self.out[k][0].float()).item() for k in ("V1", "V2"))
-            self.v_dis = abs(v1 - v2) / max(1.0, float(self.sidecar.get("S") or 1.0))
             self.write_stats(t)
         self.a, self.prev_ns, self.prev_id, self.lag_prev = a, frame.capture_ns, frame.frame_id, lag
         self.t, self.n_lag, self.n_nocontrol = t + 1, self.n_lag + lag, self.n_nocontrol + nc
@@ -712,6 +957,7 @@ class Actor:
             time.sleep(0)
         if self.staging.n == self.ring.n:
             self.swaps.append(self.staging.swap(self.flat, self.state, self.gen, self.aflat))
+            self.kernel.loc_prev.copy_(self.staging.out["loc"][0])
             self.pending = False
             sc = self.sidecar = self.staging.sidecar
             self.manager.sidecar(sc)

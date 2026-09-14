@@ -204,14 +204,14 @@ def test_reset_is_terminal():
     assert abs(tgt[0, 5].item() - (r[5] + GAMMA * 10.0)) < 1e-6
 
 
-def test_masked_rewards_carry_forward():
+def test_masked_reward_to_preceding_decision():
     g = 0.9
     r_L = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
     mask = np.array([0, 1, 1, 0, 0, 1])
     seg = np.zeros(6, np.int64)
     r, disc, keep = rewards.carry_forward(r_L, mask, seg, g)
     assert list(keep) == [0, 3, 4]
-    assert np.allclose(r, [1.0, 4.0 + 2.0 + g * 3.0, 5.0 + g * 6.0])
+    assert np.allclose(r, [1.0 + g * 2.0 + g**2 * 3.0, 4.0, 5.0 + g * 6.0])
     assert np.allclose(disc, [g**3, g, g**2])
     seg = np.array([0, 0, 0, 1, 1, 1])
     mask = np.array([0, 0, 1, 1, 0, 0])
@@ -308,3 +308,20 @@ def test_sem_mgr_losses():
         torch.zeros(B, 5), torch.tensor([5.0, 1.0, 9.0]).log(), torch.tensor([0, 1, 0]), torch.tensor([5.0, 3.0, 9.0])
     )
     assert abs(ls.item() - math.log(5)) < 1e-5
+
+
+def test_masked_terminal_and_truncation_bootstraps():
+    gamma = 0.9
+    r = np.array([0.0, 0.0, 5.0, 100.0, 1.0, 2.0])
+    mask, inst = np.array([0, 1, 1, 0, 1, 0]), np.array([1, 1, 1, 2, 2, 3])
+    terminal = np.array([0, 0, 1, 0, 0, 0])
+    seg, kind = rewards.segments(inst, terminal, terminal * 0, terminal * 0)
+    packed, disc, keep = rewards.carry_forward(r, mask, seg, gamma)
+    assert keep.tolist() == [0, 3, 5] and np.allclose(packed, [5 * gamma**2, 100 + gamma, 2])
+    next_index = np.array([3, 5, 6])
+    cont = kind[next_index - 1] == 0
+    args = [torch.tensor(x)[None] for x in (packed, np.zeros(3), np.full(3, 10), np.zeros(3), cont, disc)]
+    target, _ = vtrace(*args, torch.ones(1, 3, dtype=torch.bool), torch.ones(1, 3, dtype=torch.bool), 1.0)
+    assert np.allclose(target, [[5 * gamma**2, 100 + gamma + gamma**2 * 10, 2 + gamma * 10]])
+    leading = rewards.carry_forward(np.array([4.0, 5.0, 6.0]), np.array([1, 1, 0]), np.zeros(3), gamma)
+    assert leading[2].tolist() == [2] and leading[0][0] == 6 + 4 + gamma * 5 and leading[1][0] == gamma

@@ -19,7 +19,7 @@ S, L = 15, 67
 def fill(root, P, n, rng, capacity=None):
     r, fs = Replay(root, P, S, L, capacity or n), fields(P, S, L)
     for g in (1, 2, 3):
-        r.add_goal(g, rng.standard_normal(936).astype(np.float16), 0, 60.0, 0, 0, g, -1, 0)
+        r.add_goal(g, rng.standard_normal(945).astype(np.float16), 0, 60.0, 0, 0, g, -1, 0)
     for i in range(n):
         d = {
             k: np.asarray(rng.standard_normal(s) if t[0] == "f" else rng.integers(0, 2, s), t)
@@ -29,7 +29,11 @@ def fill(root, P, n, rng, capacity=None):
         d["a_exposure"] = d["a"]
         d["mu_logprob"] = np.where(np.arange(S) == 0, np.log(1 / 25), np.log(1 / 3)).astype(np.float32)
         d.update(t=i, capture_ns=i * 100_000_000 // 3, pre_pca=0, nocontrol=0, ambiguous=rng.random() < 0.02)
-        d.update(lag=rng.random() < 0.05, macro=rng.random() < 0.2, goal_instance_id=i // 50 % 4, node_id=-1)
+        d.update(lag=rng.random() < 0.05, scripted=rng.random() < 0.2, goal_instance_id=i // 50 % 4, node_id=-1)
+        d["override_mask"] = np.full(S, d["scripted"], np.uint8)
+        d["pause_mask"] = np.zeros(S, np.uint8)
+        d["scripted_source"] = int(d["scripted"])
+        d["mu_logprob"][d["override_mask"].astype(bool)] = 0
         d["planner_ids"] = np.where(rng.random(32) < 0.5, rng.integers(0, 100, 32), -1)
         r.append(**d)
         if i % 16 == 0:
@@ -100,9 +104,9 @@ def providers(replay, cfg, P, rng):
         for k in ("start", "end"):
             at[f"ledger_in_{k}"], at[f"ledger_mask_{k}"] = rn(Ba, 8, 520).astype(np.float16), coin(Ba, 8)
             at[f"ledger_flags_{k}"], at[f"desc_node_{k}"] = rn(Ba, 16), rn(Ba, 256)
-        at.update(goal=rn(Ba, 936), cands=rn(Ba, N, 936), cand_mask=coin(Ba, N, p=0.7).astype(np.uint8))
+        at.update(goal=rn(Ba, 945), cands=rn(Ba, N, 945), cand_mask=coin(Ba, N, p=0.7).astype(np.uint8))
         at.update(R_root=rng.random(Ba, dtype=np.float32), tau=rng.random(Ba, dtype=np.float32) * 600 + 10)
-        at.update(c=coin(Ba, p=0.95).astype(np.float32), outcome=ri(0, 5, Ba))
+        at.update(c=coin(Ba, p=0.95).astype(np.float32), outcome=ri(0, 6, Ba))
         at["outcome"][0] = 0
         return at
 
@@ -112,12 +116,12 @@ def providers(replay, cfg, P, rng):
         n_valid = np.full(Bl, T)
         n_valid[::2] = ls["pre_ticks"] + 60
         valid = (np.arange(T)[None] < n_valid[:, None]).astype(np.uint8)
-        clips = dict(f=rn(Bl, T, 340) * valid[:, :, None], valid=valid, goal_inputs=rn(Bl, 936))
+        clips = dict(f=rn(Bl, T, 340) * valid[:, :, None], valid=valid, goal_inputs=rn(Bl, 945))
         clips.update(end_state=ri(0, 4, Bl), end_w=(np.round(rng.random(Bl)) / 2 + 0.5).astype(np.float32))
         clips.update(within=ri(-1, 2, Bl), camera_only=coin(Bl, p=0.3).astype(np.uint8))
         clips.update(phi_target=rng.random((Bl, T), dtype=np.float32), bootstrap_mask=coin(Bl, T, p=0.7) * valid)
         clips.update(pair_idx=ri(0, Bl, n_pairs, 2), preferred=ri(0, 2, n_pairs), pair_holdout=coin(n_pairs, p=0.2))
-        pairs = dict(f_before=rn(16, 8, 340), f_after=rn(16, 8, 340), goal_inputs=rn(16, 936))
+        pairs = dict(f_before=rn(16, 8, 340), f_after=rn(16, 8, 340), goal_inputs=rn(16, 945))
         pairs.update(dt=ri(20, 800, 16).astype(np.float32), answer=ri(0, 3, 16))
         return clips, pairs
 

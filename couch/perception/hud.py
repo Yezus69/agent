@@ -5,7 +5,8 @@ from couch.configs import load
 
 CFG = load()["perception"]["hud"]
 PX, MAX = CFG["crop_px"], CFG["max_elements"]
-PIX_DIFF, STABLE_FRAC, STABLE_AGE, GLYPH_AGE = 32, 0.02, 2, 300
+PIX_DIFF, STABLE_FRAC = 32, 0.02
+STABLE_AGE, GLYPH_AGE = CFG["change_detector"]["confirm_ticks"], CFG["change_detector"]["mask_ticks"]
 
 
 def crops(rgb, boxes):
@@ -28,8 +29,12 @@ def crops(rgb, boxes):
 
 class Change:
     def __init__(self):
-        self.ref = self.prev = self.age = self.stable = None
+        self.ref = self.prev = self.age = self.stable = self.glyph = None
         self.t = 0
+
+    def rereference(self, cur, slots):
+        if self.ref is not None:
+            self.ref[slots], self.prev[slots], self.age[slots] = cur[slots], cur[slots], 0
 
     def __call__(self, cur, mask, t=None):
         t = self.t + 1 if t is None else t
@@ -39,14 +44,15 @@ class Change:
             self.age, self.stable = (np.zeros(cur.shape[:3], np.int32) for _ in range(2))
             return np.zeros(len(cur), bool)
         moved = np.abs(cur.astype(np.int16) - self.prev.astype(np.int16)).max(-1) > PIX_DIFF
-        self.age, self.prev = np.where(moved, 0, self.age + dt), cur.copy()
+        self.age, self.prev = np.where(moved, 1, self.age + dt), cur.copy()
         diff = np.abs(cur.astype(np.int16) - self.ref.astype(np.int16)).max(-1) > PIX_DIFF
-        glyph = self.stable >= GLYPH_AGE
-        self.stable = np.clip(self.stable + np.where(diff, -dt, dt), 0, 4 * GLYPH_AGE)
-        n = glyph.sum((1, 2)).clip(min=1)
-        out = ((diff & (self.age >= STABLE_AGE) & glyph).sum((1, 2)) > STABLE_FRAC * n) & (mask > 0)
-        self.ref[out], self.stable[out] = cur[out], 0
-        return out
+        if self.glyph is None:
+            self.stable = np.where(diff, 0, self.stable + dt)
+            if self.stable.max() < GLYPH_AGE:
+                return np.zeros(len(cur), bool)
+            self.glyph = self.stable >= GLYPH_AGE
+        n = self.glyph.sum((1, 2)).clip(min=1)
+        return ((diff & (self.age >= STABLE_AGE) & self.glyph).sum((1, 2)) > STABLE_FRAC * n) & (mask > 0)
 
 
 class HudSource:

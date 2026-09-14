@@ -35,7 +35,7 @@ def inputs(*lead, device="cpu"):
 
     x = dict(F=rn(P, 128), c=rn(192), hud_feat=rn(8, 128), hud_mask=zb(8), tgt_feat=rn(6, 128), tfeats=rn(6, 8))
     x["tgt_mask"] = zb(6)
-    goal = dict(goal_inputs=rn(936), flags=rn(32), ledger_in=rn(8, 520), ledger_mask=zb(8), ledger_flags=rn(16))
+    goal = dict(goal_inputs=rn(945), flags=rn(32), ledger_in=rn(8, 520), ledger_mask=zb(8), ledger_flags=rn(16))
     planner = dict(node_desc=rn(K, 256), node_feats=rn(K, 6), adj=zb(K, K), nmask=zb(K), desc_cur=rn(256))
     planner["desc_goal"], planner["goal_is_place"] = rn(256), torch.zeros(*lead, dtype=torch.bool, device=device)
     planner["nmask"][..., : K // 2] = 1
@@ -77,7 +77,7 @@ def test_step_convention(student):
     assert out["E_pool"].shape == (1, 1024) and out["hud"].shape == (1, 8, 256)
     assert [c.shape for c in out["contract"]] == [(1, 8), (1, 6), (1, 9), (1,)]
     assert out["z"].shape == (1, 2048) and out["z"].view(64, 32).sum(-1).eq(1).all()
-    assert (state["E_pool_prev"] == out["E_pool"]).all()
+    assert (state["F_prev"] == x["F"]).all()
     assert all(torch.isfinite(v).all() for v in out.values() if torch.is_tensor(v))
 
 
@@ -166,7 +166,7 @@ def test_sem_mgr_hud(student):
     student.zero_grad()
     mgr = student.mgr_forward(torch.randn(B, 5120), torch.randn(B, 256), lt, lf, torch.randn(B, 3, 256))
     assert mgr["Q_H1"].shape == mgr["Q_H2"].shape == (B, 3, 255)
-    assert mgr["P_succ"].shape == (B, 3, 5) and mgr["log_dur"].shape == (B, 3)
+    assert mgr["P_succ"].shape == (B, 3, 6) and mgr["log_dur"].shape == (B, 3)
     assert student.hud_forward(torch.randint(0, 256, (B, 8, 3, 64, 64), dtype=torch.uint8)).shape == (B, 8, 256)
 
 

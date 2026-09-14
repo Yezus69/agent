@@ -2,6 +2,7 @@ import json
 import sys
 import time
 from pathlib import Path
+from threading import local
 
 import numpy as np
 import torch
@@ -9,33 +10,72 @@ import torch
 from couch.adapter.sm64 import SPEC
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
-from couch.learn.rewards import attempt_batch, hud_batch, labels
+from couch.learn.rewards import attempt_batch, bootstrap_inputs, box_target, hud_batch, labels
+from couch.learn.streams import labeled
 from couch.learn.trainer import Trainer
 from couch.memory.ledger import Ledger
 from couch.memory.replay import Replay, Table
+from couch.memory.skills import anchor_steps, sample, segments, windows
 from couch.memory.topomap import Snapshot
 from couch.runtime.publish import write_blob
 from couch.student.model import Student
+from couch.teacher.guards import SOURCE
 
 
-def run(trainer, publish_dir, first_update_s=180, rate_caps=(1, 3), publish_every_s=5, stop_file=None, t0=None):
+def ready(replay, cfg):
+    lc, hz, n = cfg["learn"], cfg["runtime"]["tick_hz"], len(replay)
+    W = lc["burnin"] + lc["T"] + lc["T_extra"]
+    hi = int(n - lc["holdout_recent_min"] * 60 * hz - W)
+    starts = np.arange(0, max(0, hi + 1), 16)
+    cs = np.pad(np.cumsum(replay.m["pre_pca"][:n], dtype=np.int64), (1, 0))
+    return bool(len(starts) and (cs[starts + W] == cs[starts]).any())
+
+
+def run(trainer, publish_dir, first_update_s=0, rate_caps=(1, 3), publish_every_s=5, stop_file=None, t0=None):
     stop_file = Path(stop_file or Path(publish_dir) / "STOP")
-    t0 = t0 or time.time()
-    while time.time() < t0 + first_update_s and not stop_file.exists():
-        time.sleep(min(1.0, t0 + first_update_s - time.time()))
-    n, last_pub = 0, 0.0
+    t0 = t0 or time.time() - len(trainer.replay) / trainer.cfg["runtime"]["tick_hz"]
+    full_due = idm_due = pub_due = log_due = 0.0
+    stats, ic = {}, trainer.cfg["perception"]["idm"]
     while not stop_file.exists():
-        t1 = time.perf_counter()
-        stats = trainer.update()
-        n += 1
-        if time.time() - last_pub >= publish_every_s:
-            blob, sidecar = trainer.publish_blob()
-            v = write_blob(blob, dict(sidecar, updates=n), publish_dir)
-            last_pub = time.time()
-            print(f"update {n} publish v{v} " + " ".join(f"{k}={float(x):.4g}" for k, x in stats.items()))
-        cap = rate_caps[0] if time.time() - t0 < 600 else rate_caps[1]
-        time.sleep(max(0.0, 1 / cap - (time.perf_counter() - t1)))
-    return n
+        now, elapsed = time.time(), time.time() - t0
+        if elapsed >= 75 and elapsed < ic["cold_start_until_s"] and now >= idm_due:
+            loss = trainer.idm_only_step()
+            if loss is not None:
+                stats["idm_only_loss"] = loss
+            idm_due = now + 1 / ic["cold_start_rate_per_s"]
+        if elapsed >= first_update_s and now >= full_due and ready(trainer.replay, trainer.cfg):
+            started = time.time()
+            stats.update(trainer.update())
+            full_due = started + 1 / (rate_caps[0] if elapsed < 600 else rate_caps[1])
+        if now >= pub_due:
+            approved = trainer.publish_blob()
+            if approved is not None:
+                blob, sidecar = approved
+                v = write_blob(blob, sidecar, publish_dir)
+                print(f"update {trainer.step} publish v{v} approved_step={sidecar['step']}", flush=True)
+            pub_due = now + publish_every_s
+        if now >= log_due:
+            out = dict(
+                stats | trainer.counters | trainer.metrics,
+                updates=trainer.counters["full_updates"],
+                idm_updates=trainer.counters["idm_only_updates"],
+                training_step=trainer.step,
+                idm_schedule_step=trainer.idm_steps,
+                approved_step=None if trainer.approved.sidecar is None else trainer.approved.sidecar["step"],
+                idm_armed=trainer.idm_armed,
+                idm_holdout_counts=trainer.idm_count.tolist(),
+                f_star=trainer.f_star,
+                publish_blocked=trainer.approved.blocked,
+                anchor_restores=trainer.approved.restores,
+            )
+            path = Path(publish_dir).parent / "learner_stats.json"
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(out))
+            tmp.replace(path)
+            print(json.dumps(out), flush=True)
+            log_due = now + 5
+        time.sleep(0.005)
+    return trainer.step
 
 
 def poll(path, load):
@@ -58,7 +98,7 @@ def tables(root):
 
     def rows(name):
         if name not in open_:
-            if not (root / f"{name}.bin").exists():
+            if not (root / f"{name}_layout.json").exists():
                 return None
             open_[name] = Table.open(root, name, "r")
         return open_[name].rows
@@ -71,6 +111,7 @@ def providers(rd, cfg, replay, rng):
     snap = poll(rd / "map" / "snapshot.npz", Snapshot.load)
     schema = poll(rd / "hud_schema.json", lambda p: json.loads(p.read_text()))
     rows = tables(rd / "replay")
+    batch = local()
 
     def desc(i):
         s = snap()
@@ -78,40 +119,115 @@ def providers(rd, cfg, replay, rng):
 
     ledger = Ledger(Table.open(rd / "replay", "ledger", "r"), hz, desc)
 
-    def lab(win, version, burnin=None):
+    def lab(win, version, burnin=None, train=True):
         ledger.sync()
-        return labels(win, snap(), cfg, burnin, ledger, replay.goals, rows("attempts"), rows("contracts"), version)
+        bi = lc["burnin"] if burnin is None else burnin
+        batch.snapshot = snap()
+        out = labels(win, batch.snapshot, cfg, bi, ledger, replay.goals, rows("attempts"), rows("contracts"), version)
+        if train:
+            out["contract_valid"] &= win["goal_instance_id"][:, bi:] % 5 != 0
+            ar, cr, tt = rows("attempts"), rows("contracts"), win["t"][:, bi:]
+            if ar is not None:
+                for r in ar[(ar["source"] == SOURCE.index("teacher")) & (ar["instance"] % 5 == 0)]:
+                    out["intent_valid"] &= ~((tt >= r["t_start"] - 30) & (tt < r["t_start"]))
+            if cr is not None:
+                for r in cr[cr["proposal_id"] % 5 == 0]:
+                    out["ground_valid"] &= ~((tt >= r["sent_frame_t"]) & (tt <= r["sent_frame_t"] + 30))
+        return out
 
     def hud():
         e = (schema() or {}).get("elements", [])
-        n = len(replay)
         return hud_batch(
-            rows("hud_crops"), rows("hud_labels"), e, lc["hud_stream"]["B"], rng, n, 60 * hz * lc["mixture_recent_min"]
+            rows("hud_crops"),
+            rows("hud_labels"),
+            e,
+            lc["hud_stream"]["B"],
+            rng,
+            len(replay),
+            60 * hz * lc["mixture_recent_min"],
         )
 
     def attempts():
         ledger.sync()
         return attempt_batch(rows("attempts"), replay, ledger, snap(), cfg, rng, len(replay))
 
-    return dict(labels=lab, hud=hud, attempts=attempts, skill=lambda: None, labeled=lambda: None)
+    def skills():
+        return segments(rows("ledger"), replay, cfg)
+
+    def skill():
+        d = sample(replay, skills(), cfg, rng)
+        return (d, lab(d, None, lc["skill_batch"]["burnin"])) if d is not None else None
+
+    def semantic_holdout():
+        ar = rows("attempts")
+        if ar is None:
+            return None
+        ar = ar[(ar["source"] == SOURCE.index("teacher")) & (ar["instance"] % 5 == 0)]
+        W = lc["burnin"] + lc["T"] + lc["T_extra"]
+        start = (ar["t_start"] - 30 - lc["burnin"]) // 16 * 16
+        ok = (start >= 0) & (start + W <= len(replay))
+        start, ar = start[ok], ar[ok]
+        good = [i for i, t in enumerate(start) if not replay.m["pre_pca"][t : t + W].any()]
+        if not good:
+            return None
+        ix = rng.choice(good, min(len(good), 64), replace=False)
+        d = windows(replay, start[ix], W)
+        out = lab(d, None, train=False)
+        tt, held = d["t"][:, lc["burnin"] :], ar[ix]["t_start"]
+        out["intent_valid"] &= (tt >= held[:, None] - 30) & (tt < held[:, None])
+        out["contract_valid"] &= d["goal_instance_id"][:, lc["burnin"] :] % 5 == 0
+        return d, out, len(np.unique(ar[ix]["instance"]))
+
+    def ground_holdout():
+        cr = rows("contracts")
+        if cr is None:
+            return None
+        cr = cr[(cr["proposal_id"] % 5 == 0) & (cr["tgt_valid"][:, 0] > 0) & (cr["sent_frame_t"] < len(replay))]
+        cr = cr[~replay.m["pre_pca"][cr["sent_frame_t"]].astype(bool)]
+        if not len(cr):
+            return None
+        cr = cr[rng.choice(len(cr), min(len(cr), 512), replace=False)]
+        width, height = cfg["adapter"]["framebuffer"]
+        target = np.stack([box_target(r["boxes"][0], height // 16, width // 16) for r in cr])
+        return dict(F=replay.m["F"][cr["sent_frame_t"]], e_g=cr["e_g"].copy(), type=cr["type"], target=target)
+
+    return dict(
+        labels=lab,
+        bootstrap=lambda win, lab, rr: bootstrap_inputs(win, lab, rr, replay, batch.snapshot, cfg),
+        hud=hud,
+        attempts=attempts,
+        skill=skill,
+        anchors=lambda: anchor_steps(skills(), cfg),
+        labeled=lambda: labeled(replay, rows, snap(), cfg, rng),
+        labeled_holdout=lambda: labeled(replay, rows, snap(), cfg, rng, holdout=True),
+        semantic_holdout=semantic_holdout,
+        ground_holdout=ground_holdout,
+    )
 
 
 def main(run_dir):
-    t0, rd, cfg = time.time(), Path(run_dir), load("sm64")
-    rc, lc, hz = cfg["runtime"], cfg["learn"], cfg["runtime"]["tick_hz"]
+    rd, cfg = Path(run_dir), load("sm64")
+    rc, lc = cfg["runtime"], cfg["learn"]
     dev = torch.device(rc["learner_device"])
     torch.cuda.set_device(dev)
     replay, stop = Replay.open(rd / "replay"), rd / "pub" / "STOP"
-    W, fit = lc["burnin"] + lc["T"] + lc["T_extra"], cfg["perception"]["pca"]["fit_at_s"] * hz
-    need = rc["first_learner_update_s"] * hz + W + (-fit) % 16
-    while len(replay) < need and not stop.exists():
-        time.sleep(1)
+    while not (rd / "replay" / "ledger_layout.json").exists() and not stop.exists():
+        time.sleep(0.1)
+    if stop.exists():
+        return
     w, h = cfg["adapter"]["framebuffer"]
-    R, C = h // 16, w // 16
-    student, assessor = Student(R * C, R, C, SPEC.factors, cfg["student"]).to(dev), Assessor().to(dev)
-    trainer = Trainer(student, assessor, replay, cfg, dev, providers(rd, cfg, replay, np.random.default_rng(0)))
-    caps = (lc["rate_cap_per_s"]["first10min"], lc["rate_cap_per_s"]["after"])
-    run(trainer, rd / "pub", first_update_s=0, rate_caps=caps, publish_every_s=rc["publish"]["interval_s"], t0=t0)
+    student = Student(
+        w * h // 256, h // 16, w // 16, SPEC.factors, cfg["student"], cfg["perception"]["idm"]["hidden"]
+    ).to(dev)
+    trainer = Trainer(
+        student, Assessor().to(dev), replay, cfg, dev, providers(rd, cfg, replay, np.random.default_rng(0))
+    )
+    run(
+        trainer,
+        rd / "pub",
+        rate_caps=(lc["rate_cap_per_s"]["first10min"], lc["rate_cap_per_s"]["after"]),
+        publish_every_s=rc["publish"]["interval_s"],
+    )
 
 
 if __name__ == "__main__":

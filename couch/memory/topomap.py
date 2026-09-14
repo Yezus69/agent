@@ -21,6 +21,13 @@ def bfs(nbrs, src, n, max_d=None):
     return d
 
 
+def save_snapshot(data, path):
+    tmp = f"{path}.tmp"
+    with open(tmp, "wb") as f:
+        np.savez(f, **(data | {"views": data["views"].astype(np.float16, copy=False)}))
+    replace(tmp, path)
+
+
 class Snapshot:
     def __init__(self, d):
         for k, v in d.items():
@@ -74,6 +81,8 @@ class TopoMap:
         self.edges, self.out, self.inn, self.names, self.used = {}, {}, {}, {}, {}
         self.next_id = self.n_alive = self.candidates = self.events = self.births = self.t = 0
         self.cur = self.view_idx = -1
+        self.dirty = set()
+        self.view_last = np.zeros_like(self.view_count[:, None] + np.arange(cfg_map["max_views"])[None])
 
     def _rows(self, n):
         m, d = self.cfg["max_views"], self.cfg["desc_dim"]
@@ -97,20 +106,52 @@ class TopoMap:
         self.t = t
         self.cur, self.view_idx, self.events = self._birth(desc0, t), 0, 0
 
-    def localize(self, desc, loc_pred, t):
+    def localize(self, desc, loc_pred, t, translation=True, camera_only=False, cos=None, selected=None):
         if self.tau_loc is None:
             return -1, -1, 0
         self.t, n, m = t, self.next_id, self.cfg["max_views"]
         vc = self.view_count[:n]
-        cos = (self.views[:n].reshape(-1, desc.shape[0]) @ desc).reshape(n, m)
-        cos[np.arange(m) >= vc[:, None]] = -2
-        vi, score = cos.argmax(1), cos.max(1)
-        score[[self.cur, *self.out.get(self.cur, ())]] += self.cfg["prior_weight"]
-        if loc_pred is not None:
-            score += self.cfg["lochead_weight"] * (self.views[:n, 0] @ loc_pred)
-        score[self.merged_into[:n] != -1] = -np.inf
-        i = int(score.argmax())
-        if score[i] >= self.tau_loc:
+        if not translation and not camera_only:
+            return self.cur, self.view_idx, 0
+        if cos is None:
+            cos = (self.views[:n].reshape(-1, desc.shape[0]) @ desc).reshape(n, m)
+        if selected is None:
+            cos[np.arange(m) >= vc[:, None]] = -2
+        if camera_only:
+            if selected is None:
+                ids, scores = [self.cur, *self.out.get(self.cur, ())], cos.max(1)
+                i = max(ids, key=lambda k: scores[k])
+                if (
+                    scores[i] < self.tau_loc
+                    or scores[i] < scores[self.cur] + self.cfg["camera_only_ticks"]["neighbour_switch_margin"]
+                ):
+                    i = self.cur
+                vi = int(cos[i].argmax())
+            else:
+                i, vi = selected
+            self.view_last[i, vi] = t
+            if cos[i, vi] < self.tau_loc:
+                vi = int(vc[i]) if vc[i] < m else 1 + int(self.view_last[i, 1:].argmin())
+                self.views[i, vi], self.view_last[i, vi] = desc, t
+                self.view_count[i] = min(m, int(vc[i]) + 1)
+                self.dirty.add(i)
+            if i != self.cur:
+                self.visits[i] += 1
+            self.cur, self.view_idx, self.candidates = i, vi, 0
+            self.last_t[i], self.ticks_here[i] = t, self.ticks_here[i] + 1
+            return i, vi, 0
+        if selected is None:
+            score = cos.max(1)
+            score[[self.cur, *self.out.get(self.cur, ())]] += self.cfg["prior_weight"]
+            if loc_pred is not None:
+                score += self.cfg["lochead_weight"] * (self.views[:n, 0] @ loc_pred)
+            score[self.merged_into[:n] != -1] = -np.inf
+            i = int(score.argmax())
+            vi, found = int(cos[i].argmax()), score[i] >= self.tau_loc
+        else:
+            i, vi = selected
+            found = i >= 0
+        if found:
             self.candidates = 0
             if i != self.cur:
                 self.visits[i] += 1
@@ -119,11 +160,14 @@ class TopoMap:
             self.events = 0
             self.ticks_here[i] += 1
             self.last_t[i] = t
-            self.view_idx = int(vi[i])
-            if vc[i] < m and cos[i, : vc[i]].max() < self.tau_merge:
+            self.view_idx = int(vi)
+            self.view_last[i, self.view_idx] = t
+            if vc[i] < m and cos[i, vi] < self.tau_merge:
                 self.views[i, vc[i]] = desc
                 self.view_idx = int(vc[i])
                 self.view_count[i] += 1
+                self.view_last[i, self.view_idx] = t
+                self.dirty.add(i)
             return i, self.view_idx, 0
         self.candidates += 1
         if self.candidates < self.cfg["candidate_ticks"]:
@@ -140,9 +184,11 @@ class TopoMap:
             self.cap()
         j = self.next_id
         if j == len(self.views):
+            self.view_last = np.concatenate([self.view_last, np.zeros_like(self.view_last)])
             for k, v in self._rows(self.cfg["max_nodes"]).items():
                 setattr(self, k, np.concatenate([getattr(self, k), v]))
         self.next_id, self.n_alive = j + 1, self.n_alive + 1
+        self.dirty.add(j)
         self.views[j, 0] = desc
         self.view_count[j] = self.visits[j] = self.ticks_here[j] = 1
         self.created_t[j] = self.last_t[j] = t
@@ -216,26 +262,27 @@ class TopoMap:
                     o["adj"][x, pos[b]] = 1
         return o
 
-    def frontier(self, cur, t):
+    def frontier(self, cur, t, d=None):
         c, n = self.cfg["frontier"], self.next_id
-        d = self.dist_from(cur)
+        d = self.dist_from(cur) if d is None else d
         young, cool = c["young_min"] * 60 * self.hz, c["cooldown_min"] * 60 * self.hz
-        out = []
-        for i in np.flatnonzero(
+        ids = np.flatnonzero(
             (self.merged_into[:n] == -1) & (d >= c["min_hops_at_start"]) & (self.visits[:n] <= c["max_visits"])
-        ):
-            i = int(i)
-            if (
-                (len(self.out.get(i, ())) < c["dead_end_out_degree_below"] or t - self.created_t[i] < young)
-                and not (c["exclude_hazard"] and self.flags[i] & 4)
-                and t - self.used.get((i, "frontier"), -cool) >= cool
-            ):
-                out.append((i, float(np.exp(-d[i] / c["hop_scale"]) / (1 + self.visits[i]))))
-        return sorted(out, key=lambda x: -x[1])
+        )
+        degree = np.fromiter((len(self.out.get(i, ())) for i in ids), np.int64)
+        last = np.fromiter((self.used.get((i, "frontier"), -cool) for i in ids), np.int64)
+        ids = ids[
+            ((degree < c["dead_end_out_degree_below"]) | (t - self.created_t[ids] < young))
+            & ((self.flags[ids] & 4 == 0) | (not c["exclude_hazard"]))
+            & (t - last >= cool)
+        ]
+        rank = np.exp(-d[ids] / c["hop_scale"]) / (1 + self.visits[ids])
+        order = np.argsort(-rank, kind="stable")
+        return list(zip(ids[order].tolist(), rank[order].tolist(), strict=True))
 
-    def returns(self, cur, t):
+    def returns(self, cur, t, d=None):
         c, n = self.cfg["return_goals"], self.next_id
-        d = self.dist_from(cur)
+        d = self.dist_from(cur) if d is None else d
         recent, cool = c["recent_h"] * 3600 * self.hz, c["cooldown_min"] * 60 * self.hz
         ok = [
             int(i)
@@ -249,7 +296,7 @@ class TopoMap:
         self.used[(node, kind)] = t
 
     def minute(self, births):
-        lo, hi = self.cfg["birth_rate_target_per_min"]
+        lo, hi = self.cfg["birth_rate_target_per_600_translation_ticks"]
         tau = self.tau_loc + self.cfg["tau_step"] * ((births < lo) - (births > hi))
         self.tau_loc = float(np.clip(tau, *self.cfg["tau_clip"]))
 
@@ -272,6 +319,7 @@ class TopoMap:
             if self.view_count[s] < m and (self.views[s, : self.view_count[s]] @ v).max() < self.tau_merge:
                 self.views[s, self.view_count[s]] = v
                 self.view_count[s] += 1
+                self.dirty.add(s)
         for k in ("visits", "ticks_here", "root_events_here"):
             getattr(self, k)[s] += getattr(self, k)[x]
         self.flags[s] |= self.flags[x]
@@ -312,7 +360,7 @@ class TopoMap:
         tau = [float("nan") if x is None else x for x in (self.tau_loc, self.tau_merge)]
         rows = ("view_count", "visits", "created_t", "last_t", "flags", "root_events_here", "merged_into")
         return {
-            "views": self.views[:n].astype(np.float16),
+            "views": self.views[:n].copy(),
             **{k: getattr(self, k)[:n].copy() for k in rows},
             "edge_ab": np.array(E, np.int32).reshape(-1, 2),
             "edge_steps": np.array([self.edges[k][1] for k in E], np.float32),
@@ -325,9 +373,6 @@ class TopoMap:
         }
 
     def save(self, path):
-        tmp = f"{path}.tmp"
-        with open(tmp, "wb") as f:
-            np.savez(f, **self.snapshot())
-        replace(tmp, path)
+        save_snapshot(self.snapshot(), path)
 
     load = staticmethod(Snapshot.load)

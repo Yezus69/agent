@@ -1,5 +1,5 @@
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 import numpy as np
@@ -51,9 +51,17 @@ class Ack:
     release_ns: int | None
 
 
+@dataclass(frozen=True)
+class ControlHints:
+    pause_controls: list[str] = field(default_factory=list)
+    confirm_control: str | None = None
+    camera_controls: list[str] = field(default_factory=list)
+
+
 class GameAdapter(Protocol):
     brief: str
     action_spec: ActionSpec
+    control_hints: ControlHints
     native_fps: int
     realtime: bool
 

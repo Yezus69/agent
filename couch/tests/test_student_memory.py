@@ -107,19 +107,19 @@ def test_goal_encoder_distinguishes_targets():
     e_g = np.random.randn(256).astype(np.float32)
     a = encode_inputs(e_g, 0, 2, 1, 3.0, np.ones(128, np.float32), 0.4, 0.6, 0.1, None, None, None, None, 0)
     b = encode_inputs(e_g, 0, 2, 1, 3.0, -np.ones(128, np.float32), 0.4, 0.6, 0.1, None, None, None, None, 0)
-    assert a.shape == (936,) and a.dtype == np.float32
+    assert a.shape == (945,) and a.dtype == np.float32
     assert np.array_equal(a[:256], e_g) and a[256] == 1 and a[259 + 2] == 1 and a[267 + 1] == 1
-    assert np.isclose(a[273], np.log1p(3.0)) and a[274] == 1
-    assert np.allclose(a[403:407], [0.4, 0.6, 0.1, 1])
-    assert a[663] == 0 and a[920] == 0 and a[930] == 0 and a[931] == 1
-    assert not np.array_equal(a[275:403], b[275:403]) and np.array_equal(a[403:], b[403:])
+    assert np.isclose(a[282], np.log1p(3.0)) and a[283] == 1
+    assert np.allclose(a[412:416], [0.4, 0.6, 0.1, 1])
+    assert a[672] == 0 and a[929] == 0 and a[939] == 0 and a[940] == 1
+    assert not np.array_equal(a[284:412], b[284:412]) and np.array_equal(a[412:], b[412:])
     c = encode_inputs(e_g, 1, 0, 0, None, None, 0, 0, 0, e_g, e_g, 2, 5.0, 4)
-    assert c[273] == 0 and c[274] == 0 and c[406] == 0 and c[663] == 1 and c[920] == 1
-    assert c[921 + 2] == 1 and np.isclose(c[929], np.log1p(5.0)) and c[930] == 1 and c[935] == 1
+    assert c[282] == 0 and c[283] == 0 and c[415] == 0 and c[672] == 1 and c[929] == 1
+    assert c[930 + 2] == 1 and np.isclose(c[938], np.log1p(5.0)) and c[939] == 1 and c[944] == 1
     enc = GoalEncoder()
     ga, gb = enc(torch.from_numpy(np.stack([a, b])))
     assert ga.shape == (256,) and not torch.allclose(ga, gb)
-    f = pack_flags(3, np.arange(8), 1, 2, 0, 0.5, 2, 1, 0, 0, 1, 1, 0)
+    f = pack_flags(3, np.arange(8), 1, 2, 0, 0.5, 2, 1, 0, 0, 1, 0)
     assert f.shape == (32,) and f.dtype == np.float32
     assert f[3] == 1 and f[8:16].tolist() == list(range(8)) and f[16] == 1 and f[19] == 1
     assert (
@@ -127,8 +127,8 @@ def test_goal_encoder_distinguishes_targets():
         and np.isclose(f[22], 2 / 3)
         and np.isclose(f[23], 1 / 3)
         and f[26] == 1
-        and f[27] == 1
-        and (f[29:] == 0).all()
+        and f[27] == 0
+        and (f[28:] == 0).all()
     )
 
 

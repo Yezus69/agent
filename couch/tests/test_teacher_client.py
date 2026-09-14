@@ -138,12 +138,44 @@ def test_valid_rejects_wrong_enum():
     assert not schema.valid("RETRO", {"A": clip, "B": clip, "preferred": "C"})
     assert not schema.valid("RETRO", {"A": clip | {"within": "nearer"}, "B": clip, "preferred": "A"})
     live = {"situation": "s", "progress": "none", "contract": {"action": "keep"}, "narrative_delta": {}}
-    live.update(targets=[], macro=None)
+    live.update(targets=[], macro=None, damage="none", hud_changed=False)
     assert schema.valid("LIVE", live) and not schema.valid("LIVE", live | {"progress": "done"})
     assert not schema.valid("LIVE", live | {"contract": {"action": "new", "type": "walk"}})
     assert schema.valid("POINT_SOM", {"label": "x", "cell": "H5"}) and not schema.valid(
         "POINT_SOM", {"label": "x", "cell": "Z9"}
     )
+
+
+def test_live_schema_rejects_incomplete_contract():
+    live = dict(
+        situation="on a path",
+        progress="none",
+        damage="none",
+        contract=dict(action="keep"),
+        targets=[],
+        macro=None,
+        hud_changed=False,
+        narrative_delta={},
+    )
+    assert schema.valid("LIVE", live)
+    assert not schema.valid("LIVE", live | {"contract": dict(action="new")})
+    assert not schema.valid("LIVE", live | {"contract": dict(action="keep", text="enter the doorway")})
+    new = dict(
+        action="new",
+        text="enter the doorway",
+        type="navigate",
+        timeout_s=60,
+        success=dict(type="place_transition", completion_evidence="the character is inside the doorway"),
+    )
+    assert schema.valid("LIVE", live | {"contract": new})
+    for key in ("action", "text", "type", "success", "timeout_s"):
+        assert not schema.valid("LIVE", live | {"contract": {k: v for k, v in new.items() if k != key}})
+    for key in ("damage", "targets", "macro", "hud_changed"):
+        assert not schema.valid("LIVE", {k: v for k, v in live.items() if k != key})
+    for text in ("short", "x" * 121):
+        assert not schema.valid("LIVE", live | {"contract": new | {"text": text}})
+    assert not schema.valid("LIVE", live | {"contract": new | {"success": {"type": "place_transition"}}})
+    assert not schema.valid("HUD_CHANGE", {"changed": True, "value": 1})
 
 
 @server
@@ -198,16 +230,17 @@ def test_every_kind_once(J, client):
         rep = client.chat(prompts.messages(kind, c), kind)
         assert rep.ok and rep.finish == "stop", (kind, rep.finish, rep.text[:200])
         assert rep.seconds < 40 and rep.completion_tokens < schema.MAX_TOKENS[kind]
-    assert schema.valid("HUD_CHANGE", {"value": None}) and schema.valid(
+    assert schema.valid("HUD_CHANGE", {"changed": False}) and schema.valid(
         "STRATEGY_ROOT", {"root_elems": [], "root_verify_text": None}
     )
 
 
 @cuda
-def test_embedder():
-    from couch.teacher.embed import Embedder
+def test_embedder(tmp_path):
+    from couch.teacher.embed import RECOVER_TEXT, Embedder, recover_embedding
 
-    v = Embedder()(
+    embedder = Embedder()
+    v = embedder(
         [
             "enter the castle through the front door",
             "go inside the castle via the main door",
@@ -219,3 +252,6 @@ def test_embedder():
     assert np.allclose(np.linalg.norm(v, axis=1), 1, atol=1e-4)
     c = v @ v.T
     assert c[0, 1] > 0.7 and c[0, 2] < 0.5 and c[0, 3] < 0.5 and c[2, 3] < 0.5
+    recover = recover_embedding(tmp_path, embedder)
+    assert np.array_equal(recover, embedder([RECOVER_TEXT])[0])
+    assert np.array_equal(recover_embedding(tmp_path), recover) and not (tmp_path / "recover_e_g.tmp").exists()

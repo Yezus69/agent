@@ -7,6 +7,27 @@ from safetensors.torch import load_file
 from transformers import AutoModel, AutoTokenizer
 
 REPO = "unsloth/embeddinggemma-300m"
+RECOVER_TEXT = "dismiss the menu or wait for the cutscene"
+_RECOVER = None
+
+
+def recover_embedding(run_dir, embedder=None):
+    global _RECOVER
+    path = Path(run_dir) / "recover_e_g.npy"
+    if path.exists():
+        e_g = np.load(path, allow_pickle=False)
+    else:
+        if _RECOVER is None:
+            _RECOVER = (embedder or Embedder())([RECOVER_TEXT])[0]
+        e_g = _RECOVER.copy()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        with tmp.open("wb") as f:
+            np.save(f, e_g, allow_pickle=False)
+        tmp.replace(path)
+    if e_g.shape != (256,) or not np.isfinite(e_g).all() or not np.isclose(np.linalg.norm(e_g), 1, atol=1e-4):
+        raise ValueError(f"invalid recover embedding: {path}")
+    return e_g.astype(np.float32)
 
 
 class Embedder:

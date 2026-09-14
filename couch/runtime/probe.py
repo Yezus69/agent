@@ -40,9 +40,11 @@ def schedule(action_spec, cfg_probe, tick_hz, rng):
 
 
 def confirm_taps(rows, action_spec, after, confirm, rel):
-    names = {
-        n: i + 1 for f, kind, _ in action_spec.factors if kind != "grid" for i, n in enumerate(action_spec.names[f])
-    }
+    names, slot = {}, 0
+    for f, kind, n in action_spec.factors:
+        if kind != "grid":
+            names.update({name: slot + j for j, name in enumerate(action_spec.names[f])})
+        slot += 1 if kind == "grid" else n
     held = (rows[:, [names[n] for n in after]] == 2).any(1)
     rows[np.flatnonzero(held[:-1] & ~held[1:]) + rel, names[confirm]] = 1
     return rows

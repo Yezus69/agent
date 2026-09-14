@@ -7,24 +7,26 @@ from couch.configs import load
 CFG = load()["teacher"]
 
 LIVE = json.loads(
-    """{"type":"object","required":["situation","progress","contract","narrative_delta"],
+    """{"type":"object","required":["situation","progress","damage","contract","targets","macro","hud_changed","narrative_delta"],
  "properties":{
   "situation":{"type":"string","maxLength":300},
   "progress":{"enum":["regressed","none","partial","achieved"]},
   "damage":{"enum":["none","damage","death"]},
   "stuck_diagnosis":{"type":"string","maxLength":200},
-  "contract":{"type":"object","required":["action"],"properties":{
-     "action":{"enum":["keep","new"]},
-     "text":{"type":"string","maxLength":120},
-     "type":{"enum":["navigate","interact","collect","avoid","survive","menu","explore","other"]},
-     "success":{"type":"object","required":["type"],"properties":{
-        "type":{"enum":["counter","node_reached","place_transition","state_change","menu_cleared","teacher_verify"]},
-        "elem":{"type":["string","null"]},"k":{"type":["integer","null"]},"node":{"type":["integer","null"]},
-        "completion_evidence":{"type":"string","maxLength":160}}},
-     "preconditions":{"type":"array","maxItems":2,"items":{"type":"object","properties":{"at_node":{"type":["integer","null"]},"counter_elem":{"type":["string","null"]},"counter_min":{"type":["integer","null"]}}}},
-     "parent":{"type":["integer","null"]},
-     "timeout_s":{"type":"integer","minimum":20,"maximum":180},
-     "target_node":{"type":["integer","null"]}}},
+  "contract":{"anyOf":[
+     {"type":"object","required":["action"],"properties":{"action":{"const":"keep"}},"additionalProperties":false},
+     {"type":"object","required":["action","text","type","success","timeout_s"],"properties":{
+        "action":{"const":"new"},
+        "text":{"type":"string","minLength":8,"maxLength":120},
+        "type":{"enum":["navigate","interact","collect","avoid","survive","menu","explore","other"]},
+        "success":{"type":"object","required":["type","completion_evidence"],"properties":{
+           "type":{"enum":["counter","node_reached","place_transition","state_change","menu_cleared","teacher_verify"]},
+           "elem":{"type":["string","null"]},"k":{"type":["integer","null"]},"node":{"type":["integer","null"]},
+           "completion_evidence":{"type":"string","minLength":8,"maxLength":160}}},
+        "preconditions":{"type":"array","maxItems":2,"items":{"type":"object","properties":{"at_node":{"type":["integer","null"]},"counter_elem":{"type":["string","null"]},"counter_min":{"type":["integer","null"]}}}},
+        "parent":{"type":["integer","null"]},
+        "timeout_s":{"type":"integer","minimum":20,"maximum":180},
+        "target_node":{"type":["integer","null"]}}}]},
   "targets":{"type":"array","maxItems":3,"items":{"type":"object","properties":{"label":{"type":"string"},"box_2d":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4}}}},
   "hazards":{"type":"array","maxItems":3,"items":{"type":"object","properties":{"label":{"type":"string"},"box_2d":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4}}}},
   "macro":{"type":["array","null"],"maxItems":8,"items":{"type":"object","required":["control","value","ms"],
@@ -36,12 +38,7 @@ LIVE = json.loads(
      "hazards_add":{"type":"array","items":{"type":"object","properties":{"node":{"type":["integer","null"]},"text":{"type":"string"}}}},
      "beliefs":{"type":"string","maxLength":600}}}}}"""
 )
-NEW = LIVE["properties"]["contract"]
-NEW["required"], NEW["properties"]["action"] = ["action", "text", "type", "success"], {"enum": ["new"]}
-NEW["properties"]["success"]["required"] = ["type", "completion_evidence"]
-KEEP = {"type": "object", "required": ["action"], "properties": {"action": {"enum": ["keep"]}}}
-LIVE["properties"]["contract"] = {"anyOf": [KEEP, NEW]}
-LIVE["required"] = ["situation", "progress", "contract", "targets", "macro", "narrative_delta"]
+NEW = LIVE["properties"]["contract"]["anyOf"][1]
 SUCCESS = NEW["properties"]["success"]["properties"]["type"]["enum"]
 DAMAGE = LIVE["properties"]["damage"]["enum"]
 BOX = {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}
@@ -111,12 +108,13 @@ SCHEMA = {
         ),
         hud_changed={"type": "boolean"},
     ),
-    "HUD_CHANGE": obj("value", value={"type": ["number", "null"]}),
+    "HUD_CHANGE": obj("changed", changed={"type": "boolean"}) | {"additionalProperties": False},
     "CONTROLS": obj(
         "controls confirm pause camera",
         controls=array(obj("control effect", control=string(24), effect=string(80))),
         confirm={"type": ["string", "null"], "maxLength": 24},
         pause={"type": ["string", "null"], "maxLength": 24},
+        back={"type": ["string", "null"], "maxLength": 24},
         camera=array(string(24), 8),
     ),
     "POINT": obj("label box_2d", label=string(40), box_2d=BOX),
@@ -124,7 +122,7 @@ SCHEMA = {
         "label cell", label=string(40), cell={"type": "string", "pattern": f"^[A-{chr(64 + COLS)}][1-{ROWS}]$"}
     ),
 }
-SCHEMA["HUD_FOLLOWUP"] = obj(
+SCHEMA["HUD_READ"] = SCHEMA["HUD_FOLLOWUP"] = obj(
     "before after changed",
     before={"type": ["number", "null"]},
     after={"type": ["number", "null"]},
@@ -139,7 +137,8 @@ MAX_TOKENS = {
     "STRATEGY_ROOT": 128,
     "HUD_SCHEMA": 1024,
     "HUD_CHANGE": 32,
-    "HUD_FOLLOWUP": 48,
+    "HUD_FOLLOWUP": 64,
+    "HUD_READ": 64,
     "CONTROLS": 1024,
     "POINT": 64,
     "POINT_SOM": 48,

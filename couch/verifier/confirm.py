@@ -3,14 +3,15 @@ from collections import deque
 from couch.memory.replay import REQUEST_KIND, VERIFY_REASON
 from couch.teacher.guards import CAP_N, CAP_S
 from couch.verifier.root import Root
-from couch.verifier.typed import COUNTER, MENU, NODE, PLACE, TEACHER, Necessary, pre_region
+from couch.verifier.typed import COUNTER, MENU, NODE, PLACE, STATE, TEACHER, Necessary, pre_region
 
 DEATH_WINDOW_S, VERIFY_KIND = 5, REQUEST_KIND.index("VERIFY")
 
 
 def args_of(s):
     node = s.get("node")
-    return (s.get("elem_name") or None, s.get("k") or None, None if node is None or node < 0 else int(node))
+    args = (s.get("elem_name") or None, s.get("k") or None, None if node is None or node < 0 else int(node))
+    return args + (int(s.get("target_track", 0)),) if s["type"] == STATE else args
 
 
 class Verifier:
@@ -88,7 +89,8 @@ class Verifier:
         if self.kappa is not None and sc.get("kappa_validated") and f_window is not None and self.f0 is not None:
             if self.kappa(self.f0, f_window, inst.encoder_inputs, (t - self.t0) / self.hz) >= sc["tau_K"]:
                 return self.complete(t, cur, 2, 0)
-        return self.complete(t, cur, 0, 1)
+            return None
+        return self.complete(t, cur, -1, 1)
 
     def request(self, reason, t, cur):
         inst = self.inst
@@ -116,7 +118,7 @@ class Verifier:
                 continue
             if self.inst.success["type"] == TEACHER:
                 if ans == 1 and after - int(r["before_t"]) >= self.min_gap:
-                    out = self.complete(self.t, self.cur, 1, 1)
+                    out = self.complete(self.t, self.cur, 1, 0)
                 continue
             job = next((j for j in self.pending if j["after_t"] == after and j["reason"] == "necessary"), None)
             if job is None:
@@ -130,9 +132,9 @@ class Verifier:
 
     def complete(self, t, node, confirmation, soft, pre=None):
         inst, st = self.inst, self.inst.success["type"]
-        args, paid = args_of(inst.success), 1
-        if self.ledger.completions_since(inst.schema_id, args, t - CAP_S * self.hz) >= CAP_N:
-            paid = 0
+        args = args_of(inst.success)
+        capped = self.ledger.completions_since(inst.schema_id, args, t - CAP_S * self.hz) >= CAP_N
+        paid = int(not soft and not capped)
         pre = (pre_region(self.hist, node) if pre is None else pre) if st == PLACE else ()
         row = self.ledger.completion(
             t,
@@ -151,7 +153,7 @@ class Verifier:
         crossing = st == PLACE and not soft
         if crossing:
             self.ledger.crossing(t, inst.instance_id, self.node0, node, pre)
-        if st == PLACE:
+        if crossing:
             self.place_t.append(t)
         self.done = True
         return dict(
@@ -164,20 +166,21 @@ class Verifier:
             confirmation=confirmation,
             soft=soft,
             paid=paid,
-            capped=not paid,
+            capped=capped,
             node=node,
             crossing=crossing,
             row=row,
         )
 
-    def root(self, t, slot, elem_name, before, after, node):
-        self.root_.register(t, slot, elem_name, before, after, node)
+    def root(self, t, slot, elem_name, before, after, node, source=0):
+        if source == 0 or not self.teacher_on:
+            self.root_.register(t, slot, elem_name, before, after, node, source=source)
 
-    def lives_drop(self, t, slot, elem_name, before, after, node):
-        self.root_.register(t, slot, elem_name, before, after, node, True)
+    def lives_drop(self, t, slot, elem_name, before, after, node, source=0):
+        self.root_.register(t, slot, elem_name, before, after, node, True, source)
 
-    def root_followups(self, rows):
-        return self.root_.followups(rows, self.t, 1 if self.teacher_on else 0)
+    def root_followups(self, rows, source=0):
+        return self.root_.followups(rows, self.t, source, self.teacher_on)
 
     def life_lost(self, t, cur, bar_zero_ctrl_drop, teleport_after_nocontrol, menu_active):
         fired, self.bar_fired = self.bar_fired, bar_zero_ctrl_drop

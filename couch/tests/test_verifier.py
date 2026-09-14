@@ -73,7 +73,7 @@ def inst(iid, st, schema_id=7, hops_at_start=3, **s):
         success=success,
         hops_at_start=hops_at_start,
         n_attempts=0,
-        encoder_inputs=np.zeros(936, np.float32),
+        encoder_inputs=np.zeros(945, np.float32),
     )
 
 
@@ -160,9 +160,9 @@ def test_verifier_typed_evidence(tmp_path):
     (ev,) = run(v, i2, [1210, 1211, 1212], 4, hops, new_node=1, teacher_on=False)
     assert (ev["t"], ev["confirmation"], ev["soft"], ev["paid"], ev["crossing"], ev["node"]) == (
         1210,
+        -1,
+        1,
         0,
-        1,
-        1,
         False,
         4,
     )
@@ -178,15 +178,17 @@ def test_verifier_typed_evidence(tmp_path):
     i4 = inst(4, PLACE)
     v.sidecar = lambda: dict(tau_K=0.95, kappa_validated=True)
     v.start(i4, 1400, 4, f_a)
-    (ev,) = run(v, i4, [1400], 5, hops, new_node=1, teacher_on=False, f_window=f_b)
-    assert (ev["confirmation"], ev["soft"], ev["paid"], ev["capped"]) == (0, 1, 0, True)
+    assert run(v, i4, [1400], 5, hops, new_node=1, teacher_on=False, f_window=f_b) == [] and not v.done
+    v.sidecar = lambda: dict(kappa_validated=False)
+    (ev,) = run(v, i4, [1401], 5, hops, new_node=1, teacher_on=False, f_window=f_b)
+    assert (ev["confirmation"], ev["soft"], ev["paid"], ev["capped"]) == (-1, 1, 0, True)
     assert led.of("completion")[3]["paid"] == 0 and len(led.of("completion")) == 4
     v.start(inst(5, PLACE, schema_id=8), 1500, 5, None)
     (ev,) = run(v, inst(5, PLACE, schema_id=8), [1500], 6, hops, new_node=1, teacher_on=False)
-    assert (ev["paid"], ev["capped"]) == (1, False)
+    assert (ev["paid"], ev["capped"]) == (0, False)
     v.start(inst(6, PLACE), 40100, 6, None)
     (ev,) = run(v, inst(6, PLACE), [40100], 7, hops, new_node=1, teacher_on=False)
-    assert (ev["paid"], ev["capped"]) == (1, False)
+    assert (ev["paid"], ev["capped"]) == (0, False)
     i7 = inst(7, COUNTER, schema_id=9, elem=0, elem_name="stars", k=2)
     v.start(i7, 40200, 7, None)
     hud.label(40200, 0, 1)
@@ -232,7 +234,7 @@ def test_verifier_typed_evidence(tmp_path):
     assert v.resolve() is None
     answer(lw, 10, 40500, 40521, 1, 40526)
     ev = v.resolve()
-    assert (ev["confirmation"], ev["soft"], ev["success"], ev["t"]) == (1, 1, TEACHER, 40524)
+    assert (ev["confirmation"], ev["soft"], ev["success"], ev["t"]) == (1, 0, TEACHER, 40524)
     assert [r["kind"] for r in led.rows].count("completion") == 10 and len(led.of("crossing")) == 2
     assert all(k in LEDGER_KIND for k in {r["kind"] for r in led.rows})
 
@@ -292,10 +294,11 @@ def test_root_event_time_is_increment_tick(tmp_path):
     assert v.root_followups(rows((820, 2))) == []
     assert v.root_followups(rows((830, 1), (860, 2))) == [] and len(led.rows) == 1
     v.root(900, 0, "stars", 1, 2, 3)
-    assert v.root_followups(rows((905, 2), (920, 2))) == []
+    assert v.root_followups(rows((905, 2), (930, 2), (970, 2))) == []
+    assert v.root_followups(rows((920, 2))) == []
     run(v, None, [960], 3, None, teacher_on=False)
     (ev,) = v.root_followups(rows((960, 3)))
-    assert (ev["t"], ev["value_after"], ev["confirmation"]) == (900, 2, 0) and len(led.rows) == 2
+    assert (ev["t"], ev["value_after"], ev["confirmation"]) == (900, 2, 1) and len(led.rows) == 2
     v.root(1000, 1, "lives", 4, 5, 3)
     run(v, None, [2000], 3, None)
     assert v.root_followups(rows((1020, 5), (1060, 5))) == [] and len(led.rows) == 2
@@ -308,11 +311,12 @@ def test_life_lost_sources(tmp_path):
     assert v.root_followups([dict(t=125, vals=[4] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2)]) == []
     assert v.root_followups([dict(t=170, vals=[3] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2)]) == []
     v.lives_drop(105, 0, "lives", 4, 3, 2)
-    rows = [dict(t=t, vals=[3] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2) for t in (126, 166)]
+    rows = [dict(t=t, vals=[3] + [0] * 7, mask=[1] + [0] * 7, hud_changed=2) for t in (125, 165)]
     assert v.root_followups(rows) == [dict(kind="life_lost", t=105, node=2, provisional=0, elem=0)]
     assert v.life_lost(200, 2, True, True, True) == dict(kind="life_lost", t=200, node=2, provisional=0)
     assert v.life_lost(300, 2, False, True, True) is None
     assert v.life_lost(300, 2, False, False, False) is None
+
     assert v.life_lost(300, 2, False, True, False) == dict(kind="life_lost", t=300, node=2, provisional=1)
     assert [(r["t"], r["provisional"]) for r in led.of("life_lost")] == [(105, 0), (200, 0), (300, 1)]
     assert v.provisional_due(350) == [] and v.provisional_due(399) == []
@@ -323,8 +327,35 @@ def test_life_lost_sources(tmp_path):
     v.start(i, 500, 2, None)
     tracker.area_hist[0, -1] = 0.5
     (ev,) = run(v, i, [630], 4, lambda a, b: -1, new_node=1, teacher_on=False)
-    assert ev["soft"] == 1 and v.provisional_due(640) == [dict(kind="life_lost_cleared", t=600, node=3)]
-    assert led.of("life_lost_cleared") == [dict(kind="life_lost_cleared", t=600)] and v.provisional_due(800) == []
-    assert v.life_lost(634, 4, False, True, False) is None
-    assert v.life_lost(681, 4, False, True, False)["provisional"] == 1
-    assert v.provisional_due(781) == [dict(kind="life_lost", t=681, node=4, provisional=1, final=1)]
+    assert ev["soft"] == 1 and v.provisional_due(640) == []
+    assert v.provisional_due(700) == [dict(kind="life_lost", t=600, node=3, provisional=1, final=1)]
+    assert not led.of("life_lost_cleared")
+    assert v.life_lost(800, 4, False, True, False)["provisional"] == 1
+    v.start(inst(2, PLACE), 750, 4, None)
+    v.complete(830, 5, 1, 0)
+    assert v.provisional_due(840) == [dict(kind="life_lost_cleared", t=800, node=4)]
+    assert v.life_lost(834, 5, False, True, False) is None
+    assert v.life_lost(881, 5, False, True, False)["provisional"] == 1
+    assert v.provisional_due(981) == [dict(kind="life_lost", t=881, node=5, provisional=1, final=1)]
+
+
+def test_root_followups_require_registration_source(tmp_path):
+    v, led, hud, tracker, req, lw = make(tmp_path)
+    run(v, None, [100], 2, None)
+    v.root(100, 0, "stars", 0, 1, 2, source=0)
+    assert v.root_followups(rows((120, 1), (160, 1)), source=1) == []
+    assert v.root_followups(rows((120, 1)), source=0) == []
+    (ev,) = v.root_followups(rows((160, 1)), source=0)
+    assert ev["t"] == 100 and ev["confirmation"] == 1
+    v.root(200, 0, "stars", 1, 2, 2, source=1)
+    assert not v.root_.pending
+    run(v, None, [300], 2, None, teacher_on=False)
+    v.root(300, 0, "stars", 1, 2, 2, source=1)
+    assert v.root_followups(rows((320, 2), (360, 2)), source=0) == []
+    (ev,) = v.root_followups(rows((320, 2), (360, 2)), source=1)
+    assert ev["t"] == 300 and ev["confirmation"] == 0
+    v.lives_drop(400, 0, "lives", 3, 2, 2, source=0)
+    assert v.root_followups(rows((420, 2), (460, 2)), source=1) == []
+    assert v.root_followups(rows((420, 2), (460, 2)), source=0) == [
+        dict(kind="life_lost", t=400, node=2, provisional=0, elem=0)
+    ]

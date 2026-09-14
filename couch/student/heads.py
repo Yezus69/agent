@@ -104,13 +104,18 @@ class Loc(nn.Module):
 
 
 class IDM(nn.Module):
-    def __init__(self, factors, d_in=2048, hidden=1024):
+    def __init__(self, factors, rows, cols, hidden=1024):
         super().__init__()
         self.sizes = subfactors(factors)
-        self.net = head(d_in, hidden, sum(self.sizes))
+        self.rows, self.cols = rows, cols
+        self.net = head(2304, hidden, sum(self.sizes))
 
-    def forward(self, e0, e1):
-        return list(self.net(torch.cat([e0, e1], -1)).split(self.sizes, -1))
+    def forward(self, f0, f1):
+        delta = (f1.float() - f0.float()).detach()
+        grid = delta.reshape(-1, self.rows, self.cols, 128).permute(0, 3, 1, 2)
+        grid = F_.adaptive_avg_pool2d(grid, (4, 4)).permute(0, 2, 3, 1).reshape(*delta.shape[:-2], 2048)
+        x = torch.cat([f0.detach().float().mean(-2), delta.mean(-2), grid], -1)
+        return list(self.net(x.to(self.net[0].weight.dtype)).split(self.sizes, -1))
 
 
 class ActorHead(nn.Module):
@@ -150,13 +155,13 @@ class MgrHeads(nn.Module):
     def __init__(self, d_hz=5120, d=512, d_x=1296, hidden=1024):
         super().__init__()
         self.a_h = nn.Sequential(nn.Linear(d_hz, d), nn.SiLU(), nn.RMSNorm(d))
-        self.q1, self.q2, self.succ = TwoHotHead(d_x, hidden), TwoHotHead(d_x, hidden), nn.Linear(d_x, 6)
+        self.q1, self.q2, self.succ = TwoHotHead(d_x, hidden), TwoHotHead(d_x, hidden), nn.Linear(d_x, 7)
 
     def forward(self, hz_sg, desc_node, lt, ledger_flags, gctx_cand):
         x = torch.cat([self.a_h(hz_sg), desc_node, lt, ledger_flags], -1)
         x = torch.cat([x[:, None].expand(-1, gctx_cand.shape[1], -1), gctx_cand], -1)
         s = self.succ(x)
-        return self.q1(x), self.q2(x), s[..., :5], s[..., 5]
+        return self.q1(x), self.q2(x), s[..., :6], s[..., 6]
 
 
 class SemHeads(nn.Module):

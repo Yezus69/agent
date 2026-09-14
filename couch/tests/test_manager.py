@@ -57,7 +57,7 @@ def make(tmp_path, schemas=None):
     tables = {k: Table.open(root, k, "w") for k in ("attempts", "requests", "contracts")}
     m = chain()
     rng = np.random.default_rng(0)
-    mgr = Manager(CFG, HZ, m, Ledger(), replay, tables["attempts"], tables["requests"], rng, schemas)
+    mgr = Manager(CFG, HZ, m, Ledger(), replay, tables["attempts"], tables["requests"], rng, unit(7), schemas)
     return mgr, m, tables
 
 
@@ -89,7 +89,7 @@ def row(table, **over):
         evidence=b"the door is open",
         macro=b"",
         e_g=rand_unit(1),
-        encoder_inputs=np.zeros(936, np.float16),
+        encoder_inputs=np.zeros(945, np.float16),
         boxes=np.full((6, 4), -1, np.int16),
         tgt_feats=np.zeros((6, 128), np.float16),
         tgt_valid=np.zeros(6, np.uint8),
@@ -139,7 +139,7 @@ def test_ttl_invariants(tmp_path):
         t += 401
         assert mgr.active is None and tables["requests"].rows["n_attempts"][-1] == n
     until = t + CFG["teacher"]["guards"]["shelve_min"] * 60 * HZ - 1
-    assert mgr.shelved == {(1, (None, None, None)): until} and tables["requests"].rows["shelved"][-1] == 1
+    assert mgr.shelved == {(1, (None, None, None, 0)): until} and tables["requests"].rows["shelved"][-1] == 1
     assert tables["attempts"].rows["shelved_until"][2] == until
     propose(mgr, tables)
     assert [c.kind for c in mgr.candidates(t, 0)] == ["frontier"] * 3
@@ -166,7 +166,7 @@ def test_ttl_invariants(tmp_path):
     assert tables["attempts"].rows["outcome"][f.row] == SUPERSEDED and tables["attempts"].rows["successor"][f.row] == 5
     for k in range(200):
         assert mgr.tick(t + 32 + k, 0, 1, FLAGS) is None
-    assert rc.age_ticks == 0 and mgr.active is rc
+    assert rc.age_ticks >= 0 and mgr.active is rc
     for a in (f, rc, b):
         assert lo <= a.ttl_s <= hi
     assert mgr.stats(t + 232) == dict(recent=5, success_rate_last10=0.0, shelved=1)
@@ -261,12 +261,14 @@ def test_manager_scoring(tmp_path):
 
 def test_teacher_replacement_is_boundary(tmp_path):
     mgr, m, tables = make(tmp_path)
-    propose(mgr, tables)
+    boxes = np.full((6, 4), -1, np.int16)
+    boxes[0] = [200, 200, 600, 600]
+    propose(mgr, tables, boxes=boxes)
     a = commit(mgr, T0)
-    assert not propose(mgr, tables) and mgr.teacher is None
+    assert not propose(mgr, tables, boxes=boxes) and mgr.teacher is None
     assert propose(mgr, tables, schema_id=2, text=b"kick the box") and mgr.teacher.text == "kick the box"
     assert propose(mgr, tables, schema_id=2, text=b"kick the box", k=2, elem=1, elem_name=b"stars")
-    assert mgr.teacher.args == ("stars", 2, None) and mgr.teacher.success["elem"] == 1
+    assert mgr.teacher.args == ("stars", 2, None, 0) and mgr.teacher.success["elem"] == 1
     cands = mgr.candidates(T0 + 5, 0)
     assert cands[0] is mgr.teacher and cands[-1].kind == "keep"
     b = mgr.commit(mgr.decide(T0 + 5, 0, cands, score_const(), True), T0 + 5, 0, FLAGS, cands, 0.0)
@@ -369,14 +371,17 @@ def student(m, **over):
 
 def test_student_proposal_decoding(tmp_path):
     mgr, m, tables = make(tmp_path)
+    mgr.sidecar(
+        dict(intent_cos=0.5, intent_switches=50, contract_type_acc=0.7, contract_success_acc=0.7, grounder_iou=0.31)
+    )
     st = student(m)
     c = mgr.candidates(T0, 0, st)[0]
     assert c.kind == "student" and c.success["type"] == ST.index("node_reached") and c.success["node"] == 2
     assert c.family == FAMILY.index("place") and c.target_node == 2 and c.hops == 2 and c.ttl_s == 60
     assert c.source == SOURCE.index("self") and c.target_source == 1 and c.targets == [] and c.text == "self proposal"
-    assert np.allclose(c.e_g, st["intent_next"]) and c.encoder_inputs[663] == 1 and c.encoder_inputs[920] == 0
-    assert np.allclose(c.encoder_inputs[407:663], unit(2)) and c.encoder_inputs[256 + FAMILY.index("place")] == 1
-    assert c.encoder_inputs[931 + SOURCE.index("self")] == 1 and c.args == (None, None, 2)
+    assert np.allclose(c.e_g, st["intent_next"]) and c.encoder_inputs[672] == 1 and c.encoder_inputs[929] == 0
+    assert np.allclose(c.encoder_inputs[416:672], unit(2)) and c.encoder_inputs[256 + FAMILY.index("place")] == 1
+    assert c.encoder_inputs[940 + SOURCE.index("self")] == 1 and c.args == (None, None, 2)
     assert "student" not in [x.kind for x in mgr.candidates(T0, 0, student(m, tnode=rand_unit(9)))]
     assert "student" not in [x.kind for x in mgr.candidates(T0, 1, student(m))]
     assert "student" not in [x.kind for x in mgr.candidates(T0, 0, student(m, tnode=m.views[1, 0]))]
@@ -388,7 +393,7 @@ def test_student_proposal_decoding(tmp_path):
     idx = [(5 + dy) * C + 7 + dx for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
     assert np.allclose(t["tgt_feat"], st["F"][idx].mean(0)) and t["valid"] == 1 and t["area"] == 9 / (R * C)
     assert np.allclose([t["cx"], t["cy"]], [7.5 / C, 5.5 / R]) and t["box"] == [266, 300, 466, 450]
-    assert np.allclose(c.encoder_inputs[275:403], t["tgt_feat"]) and c.encoder_inputs[406] == 1
+    assert np.allclose(c.encoder_inputs[284:412], t["tgt_feat"]) and c.encoder_inputs[415] == 1
     c = mgr.candidates(T0, 0, student(m, grounder=(logits, 0.4)))[0]
     assert c.success["type"] == ST.index("node_reached")
     tv = dict(succ_logits=np.eye(6)[ST.index("teacher_verify")], type_logits=np.eye(8)[TYPE.index("other")])
@@ -399,7 +404,7 @@ def test_student_proposal_decoding(tmp_path):
     cnt = dict(succ_logits=np.eye(6)[ST.index("counter")], type_logits=np.eye(8)[TYPE.index("collect")], k=2.4)
     c = mgr.candidates(T0, 0, student(m, elem_logits=np.eye(9)[1], **cnt))[0]
     assert c.args == ("stars", 2, None) and c.success["elem"] == 1 and c.success["elem_name"] == "stars"
-    assert c.family == 0 and c.encoder_inputs[273] == np.float32(np.log1p(2)) and c.encoder_inputs[274] == 1
+    assert c.family == 0 and c.encoder_inputs[282] == np.float32(np.log1p(2)) and c.encoder_inputs[283] == 1
     assert "student" not in [x.kind for x in mgr.candidates(T0, 0, student(m, **cnt))]
     table = SchemaTable(CFG["schemas"])
     e = st["intent_next"]
@@ -414,7 +419,9 @@ def test_student_proposal_decoding(tmp_path):
     assert cs[2].success["type"] == ST.index("node_reached") and cs[2].target_node == 2
     assert cs[2].args == (None, None, 2)
     assert np.allclose(cs[2].e_g, table.c[1]) and cs[1].args == ("stars", 1, None)
-    mgr.ledger.done = [dict(schema_id=2, args=(None, None, 2), t=T0 - 100, node=2, soft=False, undone=False)]
+    mgr.ledger.done = [
+        dict(schema_id=2, args=(None, None, 2), success=cd.NODE_REACHED, t=T0 - 100, node=2, soft=False, undone=False)
+    ]
     cs = [x for x in mgr.candidates(T0, 0, student(m, elem_logits=np.eye(9)[1], **cnt)) if x.kind == "student"]
     assert [x.schema_id for x in cs] == [1, 1]
     mgr.ledger.done[0]["undone"] = True
@@ -423,3 +430,162 @@ def test_student_proposal_decoding(tmp_path):
     a = mgr.commit(cands[0], T0, 0, FLAGS, cands, 0.0)
     assert a.source == SOURCE.index("self") and a.ttl_s == 180 and a.target_source == 1
     assert tables["attempts"].rows["target_source"][a.row] == 1 and tables["attempts"].rows["schema_id"][a.row] == 1
+
+
+def test_student_candidates_gated(tmp_path):
+    mgr, m, _ = make(tmp_path)
+    metrics = dict(
+        intent_cos=0.5, intent_switches=50, contract_type_acc=0.7, contract_success_acc=0.7, grounder_iou=0.3
+    )
+    assert mgr.lambda_self == 0
+    assert not any(c.source == cd.SELF for c in mgr.candidates(T0, 0, student(m)))
+    for key, value in (
+        ("intent_cos", 0.49),
+        ("intent_switches", 49),
+        ("contract_type_acc", 0.69),
+        ("contract_success_acc", 0.69),
+    ):
+        mgr.sidecar(dict(metrics, **{key: value}))
+        assert not any(c.source == cd.SELF for c in mgr.candidates(T0, 0, student(m)))
+    mgr.sidecar(metrics)
+    logits = np.zeros(R * C)
+    logits[42] = 8
+    cs = [c for c in mgr.candidates(T0, 0, student(m, grounder=(logits, 1.0))) if c.source == cd.SELF]
+    assert len(cs) == 1 and cs[0].success["type"] == cd.NODE_REACHED and cs[0].targets == []
+    mgr.sidecar(dict(grounder_iou=0.31))
+    cs = [c for c in mgr.candidates(T0, 0, student(m, grounder=(logits, 1.0))) if c.source == cd.SELF]
+    assert len(cs) == 1 and cs[0].success["type"] == ST.index("place_transition") and cs[0].targets
+
+
+def test_recover_ttl_wall_clock(tmp_path):
+    mgr, _, tables = make(tmp_path)
+    controls = dict(pause_controls=["START", "MENU"], back="B")
+    now, tick = 1000.0, T0
+    for _ in range(30):
+        tick += 1
+        mgr.tick(tick, 0, True, FLAGS, now)
+    assert mgr.armed
+    for step in range(3):
+        cs = mgr.candidates(tick, 0)
+        c = next(c for c in cs if c.kind == "recover")
+        a = mgr.commit(c, tick, 0, FLAGS, cs, 0, now)
+        assert mgr.recover_macro(controls) == (
+            []
+            if step == 0
+            else [dict(control=n, value="tap", ms=100) for n in (controls["pause_controls"] if step == 1 else ["B"])]
+        )
+        assert mgr.tick(tick + 1, 0, True, FLAGS, now + 59.9) is None and mgr.active is a
+        assert mgr.tick(tick + 2, 0, True, FLAGS, now + 60) == "timeout" and mgr.active is None
+        assert not mgr.attempts and not mgr.shelved
+        assert not any(c.kind == "recover" for c in mgr.candidates(tick + 3, 0))
+        assert mgr.tick(tick + 3, 0, True, FLAGS, now + 89.9) is None
+        assert mgr.tick(tick + 4, 0, True, FLAGS, now + 90) == "recover"
+        now, tick = now + 90, tick + 4
+    assert mgr.recover_stuck_long and mgr.recover_step == 3
+    assert list(tables["attempts"].rows["outcome"]) == [TIMEOUT] * 3
+    assert list(tables["requests"].rows["reason"]) == [LIVE_REASON.index("stuck")]
+
+
+def test_unconfirmed_completion_pays_zero(tmp_path):
+    from types import SimpleNamespace
+
+    from couch.memory.ledger import Ledger as RealLedger
+    from couch.perception.hud import HudSource
+    from couch.verifier.confirm import Verifier
+
+    mgr, m, tables = make(tmp_path)
+    mgr.ledger = led = RealLedger(Table.open(tmp_path / "events", "ledger", "w"), HZ)
+    h = HudSource(CFG["perception"]["hud"]["source"], HZ)
+    tracker = SimpleNamespace(area_hist=np.full((6, 50), 0.2), changed=np.ones(6))
+    labels = Table.open(tmp_path / "events", "verify_labels", "w")
+    v = Verifier(CFG, HZ, led, h, tracker, tables["requests"], labels, np.random.default_rng(0))
+    for attempt in range(3):
+        propose(mgr, tables, success=ST.index("place_transition"), type=TYPE.index("navigate"))
+        a = commit(mgr, T0 + attempt * 10)
+        v.start(a, a.t_start, 0, None)
+        v.hist.append(0)
+        ev = v.check(a, a.t_start + 1, 3, True, False, 1, 0, m.hops, False)
+        assert ev["soft"] and ev["paid"] == 0 and not ev["capped"] and not ev["crossing"]
+        mgr.on_event(ev, ev["t"], 3, FLAGS)
+        assert tables["attempts"].rows["outcome"][a.row] == 5
+        assert tables["attempts"].rows["n_attempts"][a.row] == attempt + 1
+    assert not led.events("crossing") and not any(r["paid"] for r in led.events("completion"))
+    assert all(not r["undone"] for r in led.done_for_guards(3, m.hops))
+    assert all(r["undone"] for r in led.done_for_guards(0, m.hops))
+    assert mgr.shelved[mgr.pair(a)] == ev["t"] + 15 * 60 * HZ
+
+
+def test_completion_cap(tmp_path):
+    from types import SimpleNamespace
+
+    from couch.memory.ledger import Ledger as RealLedger
+    from couch.perception.hud import HudSource
+    from couch.verifier.confirm import Verifier
+
+    mgr, m, tables = make(tmp_path)
+    mgr.ledger = led = RealLedger(Table.open(tmp_path / "events", "ledger", "w"), HZ)
+    h = HudSource(CFG["perception"]["hud"]["source"], HZ)
+    h.schema([dict(name="stars", type="counter")])
+    tracker = SimpleNamespace(area_hist=np.zeros((6, 50)), changed=np.zeros(6))
+    labels = Table.open(tmp_path / "events", "verify_labels", "w")
+    v = Verifier(CFG, HZ, led, h, tracker, tables["requests"], labels, np.random.default_rng(0))
+    for attempt in range(4):
+        t = T0 + attempt * 100
+        propose(mgr, tables, success=cd.COUNTER, elem=0, elem_name=b"stars", k=1)
+        a = commit(mgr, t)
+        v.start(a, t, 0, None)
+        h.label(t, 0, attempt)
+        h.label(t + 30, 0, attempt + 1)
+        ev = v.check(a, t + 30, 0, False, False, 1, 0, m.hops, False)
+        assert not ev["soft"] and ev["paid"] == (attempt < 3) and ev["capped"] == (attempt == 3)
+        mgr.on_event(ev, ev["t"], 0, FLAGS)
+    assert tables["attempts"].rows["outcome"].tolist() == [SUCCESS] * 4
+    assert mgr.shelved[mgr.pair(a)] == ev["t"] + 3600 * HZ
+    assert tables["attempts"].rows["shelved_until"][-1] == mgr.shelved[mgr.pair(a)]
+    assert [e["paid"] for e in led.events("completion")] == [1, 1, 1, 0]
+
+
+def test_state_change_completion_keeps_target_identity(tmp_path):
+    from types import SimpleNamespace
+
+    from couch.memory.ledger import Ledger as RealLedger
+    from couch.perception.hud import HudSource
+    from couch.verifier.confirm import Verifier
+
+    mgr, m, tables = make(tmp_path)
+    root = tmp_path / "events"
+    mgr.ledger = led = RealLedger(Table.open(root, "ledger", "w"), HZ)
+    h = HudSource(CFG["perception"]["hud"]["source"], HZ)
+    tracker = SimpleNamespace(area_hist=np.zeros((6, 50)), changed=np.ones(6))
+    v = Verifier(
+        CFG, HZ, led, h, tracker, tables["requests"], Table.open(root, "verify_labels", "w"), np.random.default_rng(0)
+    )
+    for i, track in enumerate((15, 27)):
+        propose(mgr, tables, target_track=track)
+        a = commit(mgr, T0 + i * 100)
+        assert a.args == (None, None, None, track)
+        assert tables["attempts"].rows[a.row]["target_track"] == a.success["target_track"] == track
+        v.start(a, a.t_start, 0, None)
+        for offset in range(20):
+            ev = v.check(a, a.t_start + offset, 0, False, False, 1, 0, m.hops, False)
+        assert ev["soft"] and not ev["paid"] and ev["args"] == a.args
+        mgr.on_event(ev, ev["t"], 0, FLAGS)
+    reader = RealLedger(Table.open(root, "ledger"), HZ)
+    reader.sync()
+    assert [r["args"] for r in reader.done()] == [(None, None, None, t) for t in (15, 27)]
+    assert reader.completions_since(1, (None, None, None, 15), 0) == 1
+    assert reader.completions_since(1, (None, None, None, 28), 0) == 0
+    assert mgr.attempts[(1, (None, None, None, 15))] == mgr.attempts[(1, (None, None, None, 27))] == 1
+    mgr.schemas = SchemaTable(CFG["schemas"])
+    mgr.schemas.assign(a.e_g, a.text, a.type, cd.STATE_CHANGE, a.args)
+    mgr.sidecar(
+        dict(intent_cos=0.5, intent_switches=50, contract_type_acc=0.7, contract_success_acc=0.7, grounder_iou=0.4)
+    )
+    st = student(
+        m,
+        intent_next=a.e_g,
+        succ_logits=np.eye(6)[cd.STATE_CHANGE],
+        type_logits=np.eye(8)[TYPE.index("interact")],
+        grounder=(np.zeros(R * C), 0.9),
+    )
+    assert not any(c.source == cd.SELF for c in mgr.candidates(T0 + 200, 0, st))

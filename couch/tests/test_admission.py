@@ -130,7 +130,9 @@ def test_priority_and_root_gate():
     clock[0] = 100.0
     assert adm.pop() is None
     assert adm.push(job("STRATEGY", 100, forced=True)) and adm.pop()["kind"] == "STRATEGY"
-    assert rank(job("LIVE", 0, forced=True)) == PRIORITY.index("LIVE_FORCED") and rank(job("RETRO", 0)) == 10
+    assert rank(job("LIVE", 0, forced=True)) == PRIORITY.index("LIVE_FORCED") and rank(job("RETRO", 0)) > rank(
+        job("LIVE", 0)
+    )
     assert not adm.preempts(job("LIVE", 0, forced=True), None)
     assert not adm.preempts(job("LIVE", 0, forced=True), job("LIVE", 0))
     assert not adm.preempts(job("HUD_CHANGE", 0), job("RETRO", 0))
@@ -154,6 +156,20 @@ def test_agreement_and_delta():
         adm.record("LIVE", 25.0)
     assert adm.delta_live == 37.5
     assert adm.utilization() == 13.5 / 37.5
+
+
+def test_hud_read_coalescing_and_followup_priority():
+    clock = [0.0]
+    adm = Admission(CFG, lambda: clock[0])
+    for t in (1, 2, 3):
+        assert adm.push(job("HUD_READ", t, payload=dict(t=t, slot=0)))
+    assert len(adm.queue) == 1 and adm.pop()["payload"]["t"] == 3
+    adm.push(job("HUD_READ", 4, payload=dict(t=4, slot=1)))
+    assert adm.pop() is None
+    adm.push(job("HUD_FOLLOWUP", 4, payload=dict(t=4, slot=0)))
+    assert adm.pop()["kind"] == "HUD_FOLLOWUP"
+    clock[0] = 1 / CFG["hud_read"]["max_rate_per_s"]
+    assert adm.pop()["payload"]["slot"] == 1
 
 
 def test_late_live_tagging():

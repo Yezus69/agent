@@ -1,5 +1,4 @@
 import copy
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -7,15 +6,31 @@ import torch
 import torch.nn.functional as F_
 from torch import nn
 
-from couch.assessor.psi_kappa import kappa_loss, psi_loss
+from couch.assessor.psi_kappa import endpoints, kappa_loss, psi_loss
+from couch.assessor.thresholds import tau_from_fpr
 from couch.assessor.versions import Version, next_w
 from couch.learn import losses, rewards, vtrace
+from couch.learn.anchors import Approved, host_copy
+from couch.learn.streams import idm_pairs
+from couch.memory.skills import windows
 from couch.student.heads import twohot_ce, twohot_decode
 from couch.student.model import PERCEPTION, flat, unflat
+from couch.student.rssm import probs
 
-REWARD_KEYS = ("completion", "completion_paid", "life_lost", "reset", "r_root", "phi", "mask")
+REWARD_KEYS = ("completion", "completion_paid", "life_lost", "reset", "r_root", "phi", "phi_next", "mask")
 COLS = ("keep", "nxt", "r", "disc", "cont", "valid", "seg_end")
-WIN = PERCEPTION + ("a", "t", "flags", "ambiguous", "mu_logprob", "macro", "goal_instance_id")
+WIN = PERCEPTION + (
+    "a",
+    "t",
+    "flags",
+    "ambiguous",
+    "mu_logprob",
+    "scripted",
+    "override_mask",
+    "pause_mask",
+    "a_exposure",
+    "goal_instance_id",
+)
 WM_LAB = ("ledger_in", "ledger_mask", "ledger_flags", "completion", "life_lost", "reset", "loc_target", "loc_valid")
 SEM_LAB = ("patch_target", "visible", "ground_valid", "tnode_target", "tnode_valid", "e_g_next", "intent_valid")
 SEM_LAB += ("type", "succ", "elem", "k", "k_valid", "contract_valid")
@@ -128,7 +143,8 @@ class Trainer:
         self.S, self.S_H, self.step = 1.0, float(cfg["manager"]["S_H_init"]), 0
         self.version, self.version_id = Version(assessor, cfg["potential"]["w_schedule"]["start"]), 0
         self.pair_hits = self.pair_n = 0
-        self.rng, self.graphs, self.pending, self.open_starts = np.random.default_rng(0), {}, {}, None
+        self.rng, self.graphs, self.pending = np.random.default_rng(0), {}, {}
+        self.open_starts = lc["open_loop"]["starts_per_window"]
         self.host, self.devb, self.stream = {}, {}, torch.cuda.Stream() if self.device.type == "cuda" else None
         self.pool, self.batch, self.n_sampled = ThreadPoolExecutor(1), None, 0
         if self.stream is not None:
@@ -140,6 +156,47 @@ class Trainer:
         self.idm_chance = 1 / np.array(student.sizes)
         self.mempool = torch.cuda.graph_pool_handle() if self.graph else None
         self.params = list(student.parameters())
+        self.idm_count, self.idm_armed, self.idm_steps, self.idm_eval_t = (
+            np.zeros(len(student.sizes), np.int64),
+            False,
+            0,
+            -1e9,
+        )
+        self.metrics = dict(
+            intent_cos=0.0,
+            intent_switches=0,
+            contract_type_acc=0.0,
+            contract_success_acc=0.0,
+            grounder_iou=0.0,
+            acc_pair=0.0,
+            camera_same_acc=0.0,
+            kappa_negatives=0,
+            kappa_fpr=None,
+            kappa_recall=None,
+            tau_K=None,
+            kappa_validated=False,
+        )
+        self.counters = dict(
+            labeled_batches=0,
+            full_updates=0,
+            idm_only_updates=0,
+            labeled_live_clips=0,
+            labeled_retro_clips=0,
+            consistent_pair_batches=0,
+            kappa_batches=0,
+            hud_batches=0,
+            idm_batches=0,
+            skill_batches=0,
+            carried_rewards=0,
+            blocked_publishes=0,
+            anchor_checks=0,
+        )
+        self.kappa_sources = ("verify", "code_completion", "pre_completion", "timeout", "same", "different_instance")
+        self.counters.update({f"kappa_{source}_pairs": 0 for source in self.kappa_sources})
+        self.approved, self.anchor_refs = Approved(), {}
+        self.skill_probe_t, self.skill_scores, self.skill_scale = 0.0, {}, {}
+        self.lambda_prior, self.w_im, self.H_eff = cfg["manager"]["lambda_prior"]["start"], 0.0, 0
+        self.approved.state = host_copy(self.state_dict(), self.device.type == "cuda")
 
     def graphed(self, name, fn, params, d):
         if not self.graph:
@@ -167,6 +224,8 @@ class Trainer:
             if v is None or isinstance(v, dict):
                 out[k] = v and self.pin(v, name + (k,))
                 continue
+            if isinstance(v, np.ndarray) and any(s < 0 or s % v.itemsize for s in v.strides):
+                v = v.copy()
             v = torch.as_tensor(v)
             if self.stream is None:
                 out[k] = v.to(self.device)
@@ -207,13 +266,21 @@ class Trainer:
         c.update(valid=np.zeros((B, T), bool), seg_end=np.zeros((B, T), bool))
         for b in range(B):
             seg, kind = rewards.segments(inst[b], *(lab[k][b] for k in ("completion", "life_lost", "reset")))
-            Fb = rewards.shaping(lab["phi"][b][: T + 1], g, kind[:T])
+            Fb = (
+                g * lab["phi_next"][b][:T] * (kind[:T] == 0) - lab["phi"][b][:T]
+                if "phi_next" in lab
+                else rewards.shaping(lab["phi"][b][: T + 1], g, kind[:T])
+            )
             paid = lab.get("completion_paid", lab["completion"])
             args = (paid[b][:T], Fb, lab["r_root"][b][:T], lab["life_lost"][b][:T])
             r_l = rewards.compose(*args, 1.0, rw["root_in_local"], rw["death"])
             c["seg_id"][b], c["r_rl"][b] = seg, rewards.compose(*args, 0.0, rw["root_in_local"], rw["death"])
             rb, db, kb = rewards.carry_forward(r_l, lab["mask"][b][:T], seg[:T], g)
             n = len(kb)
+            if n:
+                self.counters["carried_rewards"] += int(
+                    np.count_nonzero(lab["mask"][b][:T] & (r_l != 0) & np.isin(seg[:T], seg[kb]))
+                )
             if n == 0:
                 continue
             sk, span = seg[kb], np.rint(np.log(db) / np.log(g)).astype(np.int64)
@@ -229,17 +296,15 @@ class Trainer:
         win = self.replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
         lab = pv["labels"](win, self.version)
         b = dict(d=win, lab=lab, rows=self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS if k in lab}))
+        b["bootstrap"] = pv["bootstrap"](win, lab, b["rows"]) if "bootstrap" in pv else None
         b["g"] = self.replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
         at, cl, hb, kb = pv["attempts"](), pv["labeled"](), pv["hud"](), pv["skill"]()
         b.update(at=at, hb=hb, kb=kb and dict(d=kb[0], lab=kb[1]), cl=None)
         if kb:
             b["kb"]["g"] = self.replay.goal_inputs(kb[0]["goal_instance_id"][:, lc["skill_batch"]["burnin"] :])
         if cl:
-            clips, pairs = cl
-            pi, pref = npy(clips["pair_idx"]), npy(clips["preferred"])
-            ho = npy(clips["pair_holdout"]).astype(bool) if "pair_holdout" in clips else np.zeros(len(pi), bool)
-            clips = dict(clips, pair_idx=pi[~ho], preferred=pref[~ho], ho_idx=pi[ho], ho_pref=pref[ho])
-            b["cl"] = dict(clips=clips, pairs=pairs)
+            b["cl"] = dict(clips=cl[0], pairs=cl[1])
+        b["idm"] = idm_pairs(self.replay, cfg["perception"]["idm"]["stream_B"], self.rng)
         n_loop = int(self.rng.integers(1, cfg["student"]["planner"]["loops_train_max"] + 1))
         return dict(self.pin(b, ("b", n)), n_loop=n_loop, parity=n)
 
@@ -295,7 +360,6 @@ class Trainer:
         L["D"] = bce(gc["D_goal"][:, :T], comp)
         L["cont"] = bce(wm["cont_logit"][:, :T], 1 - torch.maximum(life, reset))
         L["loc"] = losses.cos_loss(wm["loc"][:, :T], d["loc_target"][:, :T], d["loc_valid"][:, :T])
-        L["idm"] = losses.idm_loss(wm["idm_logits"], a[:, :T], amb[:, 1 : T + 1] == 0)
         L.update(self.sem(hz, x["F"], d["g_in"], gc["lt"], d))
         return dict(L, hz=hz, s_prime=gc["s_prime"], gctx=gc["gctx"])
 
@@ -331,27 +395,32 @@ class Trainer:
         keep, nxt, r, disc, cont, valid, seg_end = (d[k] for k in COLS)
         pi = [lg[ar, keep] for lg in pi_logits]
         ak = a[ar, keep]
-        lp = st.logprob(pi, ak)
+        pm = d["pause_mask"][ar, keep].bool()
+        lp = st.logprob(pi, ak, pm)
         log_ratio = (lp - d["mu_logprob"][ar, keep].float()).sum(-1).detach()
         with torch.no_grad():
             inst = d["goal_instance_id"]
             same = (inst[ar, nxt] == inst[ar, keep])[..., None]
-            pb = torch.where(same, p[ar, nxt], p[ar, keep])
+            pb = d.get("bootstrap_p", torch.where(same, p[ar, nxt], p[ar, keep]))
+            fb = d.get("bootstrap_flags", torch.where(same, fl[ar, nxt], fl[ar, keep]))
             xk = torch.cat([u[ar, keep], p[ar, keep], gctx[ar, keep], fl[ar, keep]], -1)
-            xb = torch.cat([u[ar, nxt], pb, gctx[ar, keep], torch.where(same, fl[ar, nxt], fl[ar, keep])], -1)
+            xb = torch.cat([u[ar, nxt], pb, gctx[ar, keep], fb], -1)
             v1e, v2e = twohot_decode(self.v1_ema(xk)), twohot_decode(self.v2_ema(xk))
             vb = torch.minimum(twohot_decode(self.v1_ema(xb)), twohot_decode(self.v2_ema(xb)))
             v = (twohot_decode(V1[ar, keep]) + twohot_decode(V2[ar, keep])) / 2
             targets, adv = vtrace.vtrace(r, v, vb, log_ratio, cont, disc, seg_end, valid, self.lam)
         L["critic"] = vtrace.critic_loss(V1[ar, keep], V2[ar, keep], targets, v1e, v2e, valid)
-        L["actor"] = vtrace.actor_loss(lp, st.entropy(pi).sum(-1), adv, S, valid, lc["entropy"])
+        L["actor"] = vtrace.actor_loss(lp, st.entropy(pi, pm).sum(-1), adv, S, valid, lc["entropy"])
         bc = lc["bc"]
         rise = (d["phi"][:, 1:] - d["phi"][:, :1]).max(1).values > bc["phi_rise"]
         rise = rise | d["completion"][:, :T].bool().any(1)
-        m = valid & d["macro"][ar, keep].bool() & rise[:, None]
+        override = d["override_mask"][ar, keep].bool() & ~pm
+        m = valid & override.any(-1) & rise[:, None]
         wb = (bc["beta"] * adv / S).exp().clamp(max=bc["clip"])
         xd = torch.cat([u[ar, keep].detach(), p[ar, keep].detach(), gctx[ar, keep], fl[ar, keep]], -1)
-        L["bc"] = -((wb * st.logprob(st.actor(xd), ak).sum(-1)) * m).sum() / m.sum().clamp(min=1)
+        L["bc"] = -((wb.detach() * (st.logprob(st.actor(xd), ak, pm) * override).sum(-1)) * m).sum() / m.sum().clamp(
+            min=1
+        )
         return dict(L, S=prange(targets, valid))
 
     def main(self, b, state):
@@ -365,6 +434,13 @@ class Trainer:
         p, nl, dist = self.plan(d, lab, gctx, torch.cat([hz, s_prime.detach()], -1), bi, b["n_loop"])
         S = torch.full((), max(1.0, self.S), device=self.device)
         ad = dict(w, hz=hz, s_prime=s_prime, gctx=gctx, p=p, next_logits=nl, dist=dist, S=S)
+        if b.get("bootstrap") is not None:
+            with torch.no_grad():
+                ar = torch.arange(hz.shape[0], device=self.device)[:, None]
+                u = torch.cat([hz, s_prime], -1)[ar, c["nxt"]]
+                bp = {k: flat(v) for k, v in b["bootstrap"].items() if k != "flags"}
+                pb, _, _ = self.student.plan(bp, flat(gctx[ar, c["keep"]]), flat(u), self.student.n_loop)
+                ad.update(bootstrap_p=unflat(pb, hz.shape[0]), bootstrap_flags=b["bootstrap"]["flags"])
         ad.update({k: c[k] for k in COLS}, **{k: lab[k] for k in AC_LAB})
         o2 = self.graphed("ac", self.ac, self.params, ad)
         self.pending["S"] = o2.pop("S")
@@ -379,7 +455,13 @@ class Trainer:
             u = torch.cat([o["hz"], o["s_prime"]], -1)[:, bi:]
             p, _, _ = self.plan(d, lab, gctx, u, bi, st.n_loop)
         xd = torch.cat([u, p, gctx, d["flags"][:, bi:].float()], -1)
-        return {"cons": -st.logprob(st.actor(xd), d["a"][:, bi:].long()).sum(-1).mean()}
+        lp = st.logprob(st.actor(xd), d["a"][:, bi:].long(), d["pause_mask"][:, bi:]).sum(-1)
+        valid = d.get("cons_valid", torch.ones_like(lp, dtype=torch.bool))
+        scale = torch.ones_like(lp)
+        if "schema_id" in d:
+            for schema, weight in self.skill_scale.items():
+                scale = torch.where(d["schema_id"] == schema, weight, scale)
+        return {"cons": -(lp * valid * scale).sum() / valid.sum().clamp_min(1)}
 
     def attempts(self, at, hz_s, hz_e):
         st = self.student
@@ -402,24 +484,56 @@ class Trainer:
         return L
 
     def labeled(self, clips, pairs):
-        w, ac = self.w, self.cfg["assessor"]
-        bp = ac["bootstrap_prior"]
+        w, bp = self.w, self.cfg["assessor"]["bootstrap_prior"]
         bw = bp["w"] * (not bp["first_hour_only"] or len(self.replay) < 3600 * self.cfg["runtime"]["tick_hz"])
-        wts = {
-            "end": w["psi_ordinal"],
-            "pair": w["psi_pair"],
-            "within": w["psi_within"],
-            "camera": w["psi_camera"],
-            "bootstrap": bw,
-        }
-        with torch.no_grad():
-            f, n, k = clips["f"], clips["valid"].sum(1).long(), self.assessor.temb.shape[0]
-            idx = (n[:, None] - k + torch.arange(k, device=f.device))[:, :, None].expand(-1, k, f.shape[2])
-            p_end = self.assessor.psi(f.gather(1, idx), clips["goal_inputs"])
-            a, b = clips["ho_idx"].unbind(1)
-            self.pair_hits = self.pair_hits + ((p_end[a] > p_end[b]) == clips["ho_pref"].bool()).sum()
-            self.pair_n += len(a)
-        return dict(psi=psi_loss(self.assessor, clips, wts)[0], kappa=kappa_loss(self.assessor, pairs))
+        out = {}
+        if clips is not None:
+            weights = dict(end=w["psi_ordinal"], pair=w["psi_pair_consistent"], within=w["psi_within"], bootstrap=bw)
+            out["psi"] = psi_loss(self.assessor, clips, weights)[0]
+            self.counters["labeled_batches"] += 1
+            valid = (clips["within"] > -2) | (clips["end_w"] > 0)
+            if bw > 0:
+                valid |= clips["bootstrap_mask"].bool().any(-1)
+            pairs_ok = clips.get("pair_valid", torch.ones_like(clips["preferred"], dtype=torch.bool)).bool()
+            self.counters["consistent_pair_batches"] += int(pairs_ok.any())
+            valid[clips["pair_idx"][pairs_ok].flatten()] = True
+            if "kind" in clips:
+                counts = torch.bincount(clips["kind"][valid].long(), minlength=2).cpu().tolist()
+                self.counters["labeled_retro_clips"] += counts[0]
+                self.counters["labeled_live_clips"] += counts[1]
+        if pairs is not None:
+            out["kappa"] = kappa_loss(self.assessor, pairs)
+            self.counters["kappa_batches"] += 1
+            if "source" in pairs:
+                counts = torch.bincount(pairs["source"].long(), minlength=len(self.kappa_sources)).cpu().tolist()
+                for source, count in zip(self.kappa_sources, counts, strict=True):
+                    self.counters[f"kappa_{source}_pairs"] += count
+        return out
+
+    def idm(self, pairs):
+        lg = self.student.idm(pairs["f0"], pairs["f1"])
+        return losses.idm_loss(lg, pairs["a"].long(), torch.ones_like(pairs["t"], dtype=torch.bool))
+
+    def idm_only_step(self):
+        pairs = idm_pairs(self.replay, self.cfg["perception"]["idm"]["stream_B"], self.rng)
+        if pairs is None:
+            return None
+        d = {k: torch.as_tensor(v).to(self.device) for k, v in pairs.items()}
+        opt, o = self.opt["WM"], self.lc["opt"]
+        opt.zero_grad(set_to_none=True)
+        with torch.autocast("cuda", torch.bfloat16, enabled=self.device.type == "cuda"):
+            loss = self.w["idm"] * self.idm(d)
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.student.idm.parameters(), self.clip["WM"])
+        for g in opt.param_groups:
+            g["lr"] = g["base_lr"] * min(1, (self.idm_steps + 1) / o["warmup"])
+        opt.step()
+        opt.zero_grad(set_to_none=True)
+        self.idm_steps += 1
+        self.counters["idm_only_updates"] += 1
+        self.counters["idm_batches"] += 1
+        self.evaluate_idm()
+        return float(loss.detach())
 
     def parts(self, b=None):
         b = b or self.h2d(self.sample())
@@ -437,10 +551,15 @@ class Trainer:
         if b["cl"]:
             L.update(self.labeled(b["cl"]["clips"], b["cl"]["pairs"]))
         if b["hb"]:
+            self.counters["hud_batches"] += 1
             hb = b["hb"]
             L["hud"] = losses.hud_loss(self.student.hud_forward(hb["crops"]), hb["vals"], hb["val_mask"], hb["is_bar"])
         if b["kb"]:
+            self.counters["skill_batches"] += 1
             L.update(self.skill(b["kb"]))
+        if b.get("idm"):
+            self.counters["idm_batches"] += 1
+            L["idm"] = self.idm(b["idm"])
         L.update(self.main(b, state))
         return L
 
@@ -457,6 +576,7 @@ class Trainer:
         ema_(self.v2_ema, self.student.v2, o["critic_ema"])
         ema_(self.mgr_ema, self.student.mgr, o["qh_ema"])
         self.step += 1
+        self.counters["full_updates"] += 1
         if self.step % self.cfg["potential"]["version_refresh_updates"] == 0:
             self.refresh()
         return out
@@ -465,7 +585,7 @@ class Trainer:
         self.pending = {}
         b = self.batch or self.h2d(self.sample())
         if self.stream is not None:
-            self.copied[self.n_sampled % 2].synchronize()
+            self.copied[b["parity"]].synchronize()
         fut = self.pool.submit(self.sample)
         with torch.autocast("cuda", torch.bfloat16, enabled=self.device.type == "cuda"):
             L = self.parts(b)
@@ -473,14 +593,18 @@ class Trainer:
         total.backward()
         out = dict(L, total=total, **self.step_groups(), **self.pending)
         self.batch = self.h2d(fut.result())
-        if self.step % self.cfg["anchors"]["check_every_updates"] == 0:
-            self.evaluate()
         out = dict(zip(out, torch.stack([v.detach().float() for v in out.values()]).tolist(), strict=True))
         ema = self.lc["return_norm"]["ema"]
         for k in ("S", "S_H"):
             if np.isfinite(out.get(k, np.nan)):
                 setattr(self, k, ema * getattr(self, k) + (1 - ema) * out[k])
-        out.update(S=self.S, S_H=self.S_H)
+        self.evaluate_idm()
+        if len(self.replay) / self.cfg["runtime"]["tick_hz"] - self.skill_probe_t >= 3600:
+            self.skill_probe()
+        if self.step % self.cfg["anchors"]["check_every_updates"] == 0:
+            self.evaluate()
+            self.anchor_check()
+        out.update(S=self.S, S_H=self.S_H, **self.counters)
         return out
 
     @torch.no_grad()
@@ -504,19 +628,48 @@ class Trainer:
         cos, v = F_.cosine_similarity(wm["loc"][:, :T].float(), tgt.float(), -1), valid.bool()
         return acc, cos[v].mean().item() if v.any() else float("nan")
 
+    @torch.no_grad()
+    def evaluate_idm(self, force=False):
+        now = len(self.replay) / self.cfg["runtime"]["tick_hz"]
+        rc, ic = self.cfg["runtime"]["controllability"], self.cfg["perception"]["idm"]
+        if not force and now - self.idm_eval_t < rc["arm_recheck_s"]:
+            return
+        pairs = idm_pairs(self.replay, 8192, self.rng, holdout=True)
+        if pairs is None:
+            return
+        a = torch.as_tensor(pairs["a"], device=self.device).long()
+        hit, count = np.zeros(len(self.student.sizes)), np.zeros(len(self.student.sizes), np.int64)
+        for i in range(0, len(a), ic["stream_B"]):
+            d = {k: torch.as_tensor(v[i : i + ic["stream_B"]]).to(self.device) for k, v in pairs.items()}
+            lg = self.student.idm(d["f0"], d["f1"])
+            nz = d["a"] != torch.tensor(self.student.neutral, device=self.device)
+            count += nz.sum(0).cpu().numpy()
+            hit += (
+                torch.stack([((x.argmax(-1) == d["a"][:, j]) & nz[:, j]).sum() for j, x in enumerate(lg)]).cpu().numpy()
+            )
+        self.idm_count, self.idm_acc = (
+            count,
+            np.divide(hit, count, out=np.full(len(count), np.nan), where=count > 0).astype(np.float32),
+        )
+        eligible = count >= ic["arm_min_holdout_ticks"]
+        if self.f_star < 0 or now - self.f_star_t >= rc["factor_reselect_min"] * 60:
+            if eligible.any():
+                self.f_star = int(np.nanargmax(np.where(eligible, self.idm_acc, np.nan)))
+                self.f_star_t = now
+        f = self.f_star
+        if f >= 0:
+            threshold = ic["disarm_x_chance"] if self.idm_armed else ic["arm_x_chance"]
+            self.idm_armed = bool(eligible[f] and self.idm_acc[f] > threshold * self.idm_chance[f])
+        self.idm_eval_t = now
+
     def evaluate(self):
-        rc = self.cfg["runtime"]["controllability"]
-        acc, lc = self.holdout_eval()
-        if self.idm_acc is None:
-            self.idm_acc = acc
-        else:
-            f, old = np.isfinite(acc), self.idm_acc
-            self.idm_acc[f] = np.where(np.isfinite(old[f]), rc["ema"] * old[f] + (1 - rc["ema"]) * acc[f], acc[f])
+        _, lc = self.holdout_eval()
         if np.isfinite(lc):
-            self.loc_cos = lc if self.loc_cos is None else rc["ema"] * self.loc_cos + (1 - rc["ema"]) * lc
-        due = self.f_star < 0 or time.time() - self.f_star_t >= rc["factor_reselect_min"] * 60
-        if due and np.isfinite(self.idm_acc).any():
-            self.f_star, self.f_star_t = int(np.nanargmax(self.idm_acc)), time.time()
+            self.loc_cos = float(lc)
+        self.evaluate_idm()
+        self.semantic_eval()
+        self.ground_eval()
+        self.assessor_eval()
 
     def refresh(self):
         acc = float(self.pair_hits) / max(1, self.pair_n)
@@ -543,6 +696,22 @@ class Trainer:
             S_H=self.S_H,
             step=self.step,
             pairs=(float(self.pair_hits), self.pair_n),
+            metrics=copy.deepcopy(self.metrics),
+            idm_acc=self.idm_acc,
+            idm_count=self.idm_count,
+            idm_armed=self.idm_armed,
+            idm_steps=self.idm_steps,
+            idm_eval_t=self.idm_eval_t,
+            f_star=self.f_star,
+            f_star_t=self.f_star_t,
+            loc_cos=self.loc_cos,
+            lambda_prior=self.lambda_prior,
+            w_im=self.w_im,
+            H_eff=self.H_eff,
+            anchor_refs=self.anchor_refs,
+            skill_probe_t=self.skill_probe_t,
+            skill_scores=self.skill_scores,
+            skill_scale=self.skill_scale,
         )
 
     def load_state_dict(self, sd):
@@ -556,16 +725,272 @@ class Trainer:
         self.version.net.load_state_dict(sd["psi_version"])
         self.version_id, self.S, self.S_H, self.step = sd["version_id"], sd["S"], sd["S_H"], sd["step"]
         self.pair_hits, self.pair_n = sd["pairs"]
+        for k in (
+            "metrics",
+            "idm_acc",
+            "idm_count",
+            "idm_armed",
+            "idm_steps",
+            "idm_eval_t",
+            "f_star",
+            "f_star_t",
+            "loc_cos",
+            "lambda_prior",
+            "w_im",
+            "H_eff",
+            "anchor_refs",
+            "skill_probe_t",
+            "skill_scores",
+            "skill_scale",
+        ):
+            setattr(self, k, copy.deepcopy(sd[k]))
+
+    def anchor_inputs(self, steps):
+        batches = []
+        for off in range(0, len(steps), 16):
+            ticks = np.asarray(steps[off : off + 16])
+            starts = ticks // 16 * 16 - 64
+            d = windows(self.replay, starts, 80)
+            lab = self.providers["labels"](d, self.version, 64)
+            goal = self.replay.goal_inputs(d["goal_instance_id"][:, 64:])
+            d = {k: torch.as_tensor(v).to(self.device) for k, v in d.items()}
+            lab = {k: torch.as_tensor(v).to(self.device) for k, v in lab.items()}
+            batches.append((ticks, d, lab, torch.as_tensor(goal).to(self.device)))
+        return batches
+
+    @torch.no_grad()
+    def policy_at(self, batches):
+        st, result = self.student, []
+        for ticks, d, lab, goal in batches:
+            with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
+                torch.manual_seed(0)
+                o = self.burnin([(d, slice(None))])
+            u = torch.cat([o["hz"], o["s_prime"]], -1)[:, 64:]
+            gc = st.goal(goal.float())
+            plan, _, _ = self.plan(d, lab, gc, u, 64, st.n_loop)
+            pi, v1, v2 = st.policy(u, plan, gc, d["flags"][:, 64:])
+            j, ar = torch.as_tensor(ticks % 16, device=self.device), torch.arange(len(ticks), device=self.device)
+            logits = torch.cat([x[ar, j] for x in pi], -1).float().cpu()
+            values = ((twohot_decode(v1[ar, j]) + twohot_decode(v2[ar, j])) / 2).cpu()
+            result.extend(zip(logits, values, strict=True))
+        return result
+
+    def anchor_check(self):
+        records = self.providers.get("anchors", lambda: [])()
+        records = [(s, t, inst) for s, t, inst in records if t >= 64 and t // 16 * 16 + 16 < len(self.replay)]
+        if not records:
+            self.approved.blocked = True
+            return False
+        ac = self.cfg["anchors"]
+        held = [(s, t, inst) for s, t, inst in records if t % 9 == 0][: ac["holdout"]]
+        if not held:
+            self.approved.blocked = True
+            return False
+        self.anchor_refs = {t: self.anchor_refs[t] for _, t, _ in records if t in self.anchor_refs}
+        chosen = [held[i] for i in self.rng.choice(len(held), min(len(held), ac["sample"]), replace=False)]
+        ts = [t for _, t, _ in chosen]
+        batch = self.anchor_inputs(ts)
+        now = self.policy_at(batch)
+        live = {k: v.detach().cpu().clone() for k, v in self.student.state_dict().items()}
+        self.student.load_state_dict(self.approved.state["student"])
+        missing = [(s, t, inst) for s, t, inst in records if t not in self.anchor_refs]
+        for off in range(0, len(missing), 16):
+            chunk = missing[off : off + 16]
+            values = self.policy_at(self.anchor_inputs([t for _, t, _ in chunk]))
+            for (schema, t, _), (_, value) in zip(chunk, values, strict=True):
+                self.anchor_refs[t] = dict(
+                    logits=torch.tensor(self.replay.m["logits"][t].astype(np.float32)),
+                    V=float(value),
+                    goal=self.replay.goal_inputs(int(self.replay.m["goal_instance_id"][t])).copy(),
+                    schema=schema,
+                    heldout=t % 9 == 0,
+                )
+        old = self.policy_at(batch)
+        self.student.load_state_dict(live)
+        old_kl, new_kl = [], []
+        for (_, t, _), (logits, _), (base_logits, _) in zip(chosen, now, old, strict=True):
+            ref = self.anchor_refs[t]["logits"]
+            mask = self.replay.m["pause_mask"][t].astype(bool)
+
+            def kl(x, ref=ref, mask=mask):
+                terms = []
+                for j, (a, b) in enumerate(
+                    zip(ref.split(self.student.sizes), x.split(self.student.sizes), strict=True)
+                ):
+                    if not mask[j]:
+                        p, q = probs(a, self.student.unimix), probs(b, self.student.unimix)
+                        terms.append((p * (p.log() - q.log())).sum())
+                return float(torch.stack(terms).sum()) if terms else 0.0
+
+            old_kl.append(kl(base_logits))
+            new_kl.append(kl(logits))
+        baseline, current = max(0, float(np.mean(old_kl))), max(0, float(np.mean(new_kl)))
+        measured = dict(
+            anchor_kl=current,
+            anchor_baseline_kl=baseline,
+            anchor_rise=current - baseline,
+            anchor_n=len(ts),
+            anchor_records=len(self.anchor_refs),
+            anchor_holdout=sum(r["heldout"] for r in self.anchor_refs.values()),
+        )
+        self.metrics.update(measured)
+        self.counters["anchor_checks"] += 1
+        ok = current - baseline < ac["max_kl_rise"] * baseline + 1e-7
+        if ok:
+            self.approved.accept(self, current)
+        else:
+            self.approved.reject(self)
+            self.batch = None
+            self.metrics.update(measured)
+        self.metrics["anchor_restores"] = self.approved.restores
+        return ok
+
+    @torch.no_grad()
+    def skill_probe(self):
+        records = [(t, r) for t, r in self.anchor_refs.items() if not r["heldout"]]
+        if not records:
+            return
+        result = [
+            item
+            for off in range(0, len(records), 16)
+            for item in self.policy_at(self.anchor_inputs([t for t, _ in records[off : off + 16]]))
+        ]
+        scores, refs = {}, {}
+        for (t, ref), (lg, _) in zip(records, result, strict=True):
+            a = torch.tensor(self.replay.m["a"][t]).long()
+            mask = torch.tensor(self.replay.m["pause_mask"][t]).bool()
+            schema = ref["schema"]
+            for source, table in ((lg, scores), (ref["logits"], refs)):
+                lp = self.student.logprob(list(source.split(self.student.sizes)), a, mask)
+                table.setdefault(schema, []).append(float(lp.sum() / (~mask).sum().clamp_min(1)))
+        now = {s: float(np.mean(v)) for s, v in scores.items()}
+        ratio = {s: float(np.exp(v - self.skill_scores.get(s, np.mean(refs[s])))) for s, v in now.items()}
+        self.skill_scale = {s: 2.0 if v < 0.5 else 1.0 for s, v in ratio.items()}
+        self.skill_scores, self.skill_probe_t = now, len(self.replay) / self.cfg["runtime"]["tick_hz"]
+        self.metrics.update(skill_likelihood_ratio=ratio, skill_doubled=sum(v == 2 for v in self.skill_scale.values()))
+
+    @torch.no_grad()
+    def assessor_eval(self):
+        cl = self.providers.get("labeled_holdout", lambda: None)()
+        if cl is None:
+            return
+        clips, pairs = cl
+        if clips is not None:
+            c = {k: torch.as_tensor(v).to(self.device) for k, v in clips.items()}
+            start, end = endpoints(self.assessor, c)
+            a, b = c["pair_idx"].unbind(1)
+            d, pref = end.sigmoid()[a] - end.sigmoid()[b], c["preferred"]
+            valid = c["pair_valid"].bool()
+            correct = torch.where(pref == 2, d.abs() < 0.1, (d > 0) == (pref == 0))
+            self.pair_hits, self.pair_n = int(correct[valid].sum()), int(valid.sum())
+            same = (c["within"] == 0) & (c["camera_only"] == 1)
+            self.metrics.update(
+                acc_pair=self.pair_hits / max(1, self.pair_n),
+                camera_same_acc=float(((end.sigmoid() - start.sigmoid()).abs()[same] < 0.1).float().mean())
+                if same.any()
+                else 0.0,
+            )
+        if pairs is not None:
+            p = {k: torch.as_tensor(v).to(self.device) for k, v in pairs.items()}
+            yes = (
+                self.assessor.kappa(p["f_before"], p["f_after"], p["goal_inputs"], p["dt"])
+                .softmax(-1)[:, 1]
+                .cpu()
+                .numpy()
+            )
+            neg, pos = yes[pairs["answer"] == 0], yes[pairs["answer"] == 1]
+            c = self.cfg["assessor"]["kappa"]
+            tau = tau_from_fpr(neg, pos, c["fpr_target"], c["min_holdout_negatives"], c["min_recall"])
+            self.metrics.update(
+                tau_K=tau,
+                kappa_validated=tau is not None,
+                kappa_negatives=len(neg),
+                kappa_fpr=float((neg >= tau).mean()) if tau is not None else None,
+                kappa_recall=float((pos >= tau).mean()) if tau is not None else None,
+            )
+
+    @torch.no_grad()
+    def semantic_eval(self):
+        provider = self.providers.get("semantic_holdout")
+        if provider is None:
+            return
+        data = provider()
+        if data is None:
+            return
+        win, lab, switches = data
+        st, bi = self.student, self.lc["burnin"]
+        d = {k: torch.as_tensor(v).to(self.device) for k, v in win.items()}
+        lab = {k: torch.as_tensor(v).to(self.device) for k, v in lab.items()}
+        o = self.burnin([(d, slice(None))])
+        hz, g = (
+            o["hz"][:, bi:],
+            torch.as_tensor(self.replay.goal_inputs(win["goal_instance_id"][:, bi:])).to(self.device),
+        )
+        lt = st.ledger(flat(lab["ledger_in"]), flat(lab["ledger_mask"]))
+        n = hz.shape[0] * hz.shape[1]
+        sem = st.sem_forward(
+            flat(hz),
+            flat(d["F"][:, bi:]),
+            flat(g)[..., :256],
+            flat(g)[..., 259:267],
+            lt,
+            flat(lab["ledger_flags"]),
+            torch.ones(n, 1, device=self.device, dtype=torch.bool),
+        )
+        iv, cv = (lab[k].flatten().bool() for k in ("intent_valid", "contract_valid"))
+
+        def avg(v, mask):
+            return float(v[mask].float().mean()) if mask.any() else 0.0
+
+        self.metrics.update(
+            intent_cos=avg(F_.cosine_similarity(sem["intent"], flat(lab["e_g_next"])), iv),
+            intent_switches=int(switches),
+            contract_type_acc=avg(sem["type"].argmax(-1) == lab["type"].flatten(), cv),
+            contract_success_acc=avg(sem["success"].argmax(-1) == lab["succ"].flatten(), cv),
+        )
+
+    @torch.no_grad()
+    def ground_eval(self):
+        data = self.providers.get("ground_holdout", lambda: None)()
+        if data is None:
+            return
+        d = {k: torch.as_tensor(v).to(self.device) for k, v in data.items()}
+        onehot = F_.one_hot(d["type"].long(), 8).float()
+        lg, visible = self.student.grounder(d["F"], d["e_g"], onehot)
+        pred, R, C = lg.argmax(-1), self.student.idm.rows, self.student.idm.cols
+        yy, xx = torch.arange(R, device=self.device)[:, None], torch.arange(C, device=self.device)[None]
+        mask = ((yy[None] - (pred // C)[:, None, None]).abs() <= 1) & (
+            (xx[None] - (pred % C)[:, None, None]).abs() <= 1
+        )
+        mask = mask.flatten(1) & (visible.sigmoid() >= 0.5)[:, None]
+        target = d["target"] > 0
+        iou = (mask & target).sum(-1) / (mask | target).sum(-1).clamp_min(1)
+        self.metrics["grounder_iou"] = float(iou.mean())
+
+    def sidecar(self):
+        side = dict(
+            self.metrics,
+            S=self.S,
+            S_H=self.S_H,
+            w_v=self.version.w,
+            params=sum(p.numel() for p in self.student.parameters()),
+            assessor_params=sum(p.numel() for p in self.assessor.parameters()),
+            lambda_prior=self.lambda_prior,
+            w_im=self.w_im,
+            H_eff=self.H_eff,
+            step=self.step,
+            assessor_version=self.version_id,
+            f_star=self.f_star,
+            idm_acc=[] if self.idm_acc is None else [float(x) if np.isfinite(x) else None for x in self.idm_acc],
+            idm_count=self.idm_count.tolist(),
+            idm_armed=self.idm_armed,
+            loc_cos=self.loc_cos,
+            idm_updates=self.idm_steps,
+        )
+        return side
 
     def publish_blob(self):
-        ps = [torch.cat([p.detach().reshape(-1) for p in m.parameters()]) for m in (self.student, self.assessor)]
-        flat = torch.cat(ps).to(torch.bfloat16).cpu()
-        side = dict(tau_K=None, kappa_validated=False, S=self.S, S_H=self.S_H, w_v=self.version.w, params=ps[0].numel())
-        side["assessor_params"] = ps[1].numel()
-        side.update(lambda_prior=self.cfg["manager"]["lambda_prior"]["start"], w_im=0.0, H_eff=0, step=self.step)
-        side["assessor_version"] = self.version_id
-        rc, f = self.cfg["runtime"]["controllability"], self.f_star
-        acc = [] if self.idm_acc is None else [float(x) if np.isfinite(x) else None for x in self.idm_acc]
-        armed = f >= 0 and acc[f] is not None and acc[f] >= rc["arm_at_idm_acc_x_chance"] * self.idm_chance[f]
-        side.update(f_star=f, idm_acc=acc, idm_armed=bool(armed), loc_cos=self.loc_cos)
-        return flat, side
+        out = self.approved.publish()
+        if out is None:
+            self.counters["blocked_publishes"] += 1
+        return out

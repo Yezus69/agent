@@ -119,3 +119,15 @@ def test_calibration_fit_pca(tmp_path):
     pca.save(tmp_path / "pca.pt")
     F2, _, _ = PCA.load(tmp_path / "pca.pt", "cuda:0")(*enc.one(frames[0]))
     assert torch.equal(F, F2)
+
+
+def test_calibration_excludes_camera_ticks():
+    cal = Calibration(CFG["perception"], HZ)
+    rng = np.random.default_rng(4)
+    desc = rng.standard_normal((80, 256)).astype(np.float32)
+    desc /= np.linalg.norm(desc, axis=1, keepdims=True)
+    translation, camera = np.arange(80) % 2 == 0, np.arange(80) % 3 == 0
+    for t in range(80):
+        cal.push_cos(desc[t], translation[t], camera[t])
+    expected = [desc[t] @ desc[t - HZ] for t in range(HZ, 80) if translation[t] and not camera[t]]
+    assert len(expected) > 0 and np.allclose(cal.samples, expected)

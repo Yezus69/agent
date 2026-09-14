@@ -27,7 +27,7 @@ class Necessary:
         )
         self.node_ticks, self.node_min_hops = L["node_reached_ticks"], L["node_reached_min_hops_at_start"]
         self.state_ticks, self.menu_ticks = L["state_change_ticks"], L["menu_cleared_ticks"]
-        self.ctrl_clear = cfg["runtime"]["controllability"]["clear_thresh"]
+        self.ctrl_clear = cfg["perception"]["nocontrol"]["clear_ctrl"]
         self.start(None, 0, -1, -1)
 
     def start(self, success, t, node, hops_at_start):

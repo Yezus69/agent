@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 
+import cv2
 import numpy as np
 
 from couch.adapter.base import STICK
@@ -11,9 +12,10 @@ FAMILY = ["text", "place", "recover"]
 TYPE = ["navigate", "interact", "collect", "avoid", "survive", "menu", "explore", "other"]
 SUCCESS = ["counter", "node_reached", "place_transition", "state_change", "menu_cleared", "teacher_verify"]
 SOURCE = ["teacher", "self", "frontier", "return", "recover"]
-OUTCOME = ["success", "timeout", "death", "superseded", "reset"]
+OUTCOME = ["success", "timeout", "death", "superseded", "reset", "unconfirmed"]
 CONSISTENT = {"collect": ("counter",), "navigate": ("node_reached", "place_transition"), "menu": ("menu_cleared",)}
 GUARDS = load("sm64")["teacher"]["guards"]
+TRACKER = load("sm64")["perception"]["tracker"]
 CAP_N, CAP_S = 3, 3600
 LEVEL = {"hold": 2, "pull": 2, "half": 1, "release": 0}
 
@@ -43,6 +45,7 @@ class Contract:
     issued_t: int
     sent_frame_t: int
     args: tuple
+    target_track: int = 0
 
 
 def overlay(box, boxes, frac):
@@ -51,6 +54,80 @@ def overlay(box, boxes, frac):
     return area > 0 and any(
         max(0, min(y2, b[2]) - max(y1, b[0])) * max(0, min(x2, b[3]) - max(x1, b[1])) >= frac * area for b in boxes
     )
+
+
+def same_goal(success, target_node, elem, k, boxes, active):
+    if active is None or active.source != SOURCE.index("teacher"):
+        return False
+    s = active.success
+    st = s["type"] if isinstance(s, dict) else s
+    if success != st:
+        return False
+    ae, ak = (
+        (s.get("elem_name") or s.get("elem"), s.get("k"))
+        if isinstance(s, dict)
+        else (active.elem_name or None, active.k or None)
+    )
+    if success == SUCCESS.index("counter"):
+        return (elem, k) == (ae, ak)
+    if success == SUCCESS.index("menu_cleared"):
+        return True
+    if target_node is not None and target_node >= 0 and target_node == active.target_node:
+        return True
+    old = [t["box"] for t in active.targets] if hasattr(active, "targets") else active.boxes
+    for a in boxes:
+        for b in old:
+            inter = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
+            union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+            if union > 0 and inter / union >= GUARDS["same_goal_keep_iou"]:
+                return True
+    return False
+
+
+def menu_rejected(type_, armed, nocontrol, ctrl, pause_recent):
+    return (
+        type_ == TYPE.index("menu")
+        and armed
+        and not nocontrol
+        and ctrl > GUARDS["menu_reject_ctrl_above"]
+        and not pause_recent
+    )
+
+
+def guarded_macro(macro, tracked):
+    if not macro or sum(m["ms"] for m in macro) > GUARDS["macro_total_ms"]:
+        return None
+    if tracked and all(m["control"].lower() in STICK or m["control"].lower().startswith("stick_") for m in macro):
+        return None
+    return macro
+
+
+def bind_target(rows, schema_id, box, F, R, C, new_id):
+    seen, uncertain = set(), []
+    y, x = np.indices((R, C))
+    inside = ((y + 0.5) * 1000 / R >= box[0]) & ((y + 0.5) * 1000 / R < box[2])
+    inside &= ((x + 0.5) * 1000 / C >= box[1]) & ((x + 0.5) * 1000 / C < box[3])
+    Fn = None if F is None else F / np.maximum(np.linalg.norm(F, axis=1, keepdims=True), 1e-6)
+    for r in rows:
+        track = int(r["target_track"])
+        if r["schema_id"] != schema_id or r["success"] != SUCCESS.index("state_change") or track <= 0 or track in seen:
+            continue
+        seen.add(track)
+        if Fn is None or not r["tgt_valid"][0]:
+            uncertain.append(track)
+            continue
+        template = np.asarray(r["tgt_feats"][0], np.float32)
+        sim = (Fn @ (template / max(np.linalg.norm(template), 1e-6))).reshape(R, C)
+        peak, rc = np.unravel_index(sim.argmax(), sim.shape), TRACKER["reacquire"]
+        outside = (abs(y - peak[0]) > rc["neighbourhood"] // 2) | (abs(x - peak[1]) > rc["neighbourhood"] // 2)
+        if sim[peak] < rc["min_sim"] or sim[outside].max(initial=-1) >= sim[peak] - rc["margin"]:
+            uncertain.append(track)
+            continue
+        _, labels = cv2.connectedComponents((sim > TRACKER["area_thresh"]).astype(np.uint8), connectivity=4)
+        component = labels[peak]
+        if component and np.any(inside & (labels == component)):
+            return track, "same"
+    return (uncertain[0], "ambiguous") if uncertain else (new_id, "new")
 
 
 def target(o, F, sent_t, R, C):
@@ -88,6 +165,14 @@ def apply(js, ctx):
     elem, k, node = s.get("elem"), s.get("k"), s.get("node")
     if type_ not in TYPE or st not in SUCCESS:
         return None, "requery: no checkable success"
+    if menu_rejected(
+        TYPE.index(type_),
+        ctx.get("idm_armed", False),
+        ctx.get("nocontrol", False),
+        ctx.get("ctrl", 0),
+        ctx.get("pause_recent", False),
+    ):
+        return None, "menu: the agent has control and no pause control was recently pressed"
     if not c.get("text"):
         return None, "requery: the contract needs a text"
     if type_ in CONSISTENT and st not in CONSISTENT[type_]:
@@ -113,9 +198,32 @@ def apply(js, ctx):
     e_g, args, table = np.asarray(ctx["embed"]([text])[0], np.float32), (elem, k, node), ctx["schemas"]
     near = table.nearest(e_g, 1)
     schema_id = near[0][0] if near and near[0][1] > table.merge_cos else table.next_id
-    active = ctx.get("active")
-    if active is not None and (active.schema_id, active.args) == (schema_id, args):
+    if same_goal(
+        SUCCESS.index(st),
+        place,
+        elem,
+        k,
+        [o["box_2d"] for o in js.get("targets") or [] if "box_2d" in o],
+        ctx.get("active"),
+    ):
         return None, "keep"
+    sent_t = ctx["tag"]["t"]
+    F, R, C = ctx["replay_F"](sent_t), ctx["R"], ctx["C"]
+    targets = [target(o, F, sent_t, R, C) for o in (js.get("targets") or [])[:3] if o.get("box_2d")]
+    hazards = [target(o, F, sent_t, R, C) for o in (js.get("hazards") or [])[:3] if o.get("box_2d")]
+    if st in ("place_transition", "state_change") and not targets:
+        return None, f"requery: success {st} needs the target's box in targets[0]"
+    track = 0
+    if st == "state_change":
+        rows = ctx.get("target_rows", [])
+        track, binding = bind_target(rows, schema_id, targets[0]["box"], F, R, C, len(rows) + 1)
+        completed = [d for d in ctx["done"] if d["schema_id"] == schema_id and tuple(d["args"][:3]) == args]
+        if binding == "ambiguous" and completed:
+            track = int(completed[-1]["args"][3])
+        args += (track,)
+        counts = ctx.get("track_counts")
+        if counts is not None:
+            counts[binding] = counts.get(binding, 0) + 1
     t, hz, g = ctx["t"], ctx["hz"], GUARDS
     until = ctx["shelved"].get((schema_id, args))
     if until is not None and t < until:
@@ -133,15 +241,7 @@ def apply(js, ctx):
         justification = f"{line}; undone"
     lo, hi = g["ttl_s"]
     ttl = float(np.clip(c.get("timeout_s") or hi, lo, hi))
-    macro = js.get("macro") or None
-    if macro and sum(m["ms"] for m in macro) > g["macro_total_ms"]:
-        macro = None
-    sent_t = ctx["tag"]["t"]
-    F, R, C = ctx["replay_F"](sent_t), ctx["R"], ctx["C"]
-    targets = [target(o, F, sent_t, R, C) for o in (js.get("targets") or [])[:3] if o.get("box_2d")]
-    hazards = [target(o, F, sent_t, R, C) for o in (js.get("hazards") or [])[:3] if o.get("box_2d")]
-    if st in ("place_transition", "state_change") and not targets:
-        return None, f"requery: success {st} needs the target's box in targets[0]"
+    macro = guarded_macro(js.get("macro"), ctx.get("tracked", False) or bool(targets and targets[0]["valid"]))
     fam = FAMILY.index("place" if st == "node_reached" else "text")
     tg = targets[0] if targets else None
     enc = encode_inputs(
@@ -159,6 +259,7 @@ def apply(js, ctx):
         ctx["hud"].index(ce) if ce else None,
         cm,
         SOURCE.index("teacher"),
+        ctx["hud"].index(elem) if elem is not None else None,
     )
     parent = c.get("parent")
     contract = Contract(
@@ -173,7 +274,14 @@ def apply(js, ctx):
         target_node=place,
         parent_instance_id=-1 if parent is None else int(parent),
         preconditions=pre,
-        success=dict(type=SUCCESS.index(st), elem=elem, k=k, node=node, evidence=s.get("completion_evidence") or ""),
+        success=dict(
+            type=SUCCESS.index(st),
+            elem=elem,
+            k=k,
+            node=node,
+            evidence=s.get("completion_evidence") or "",
+            target_track=track,
+        ),
         macro=macro,
         ttl_s=ttl,
         justification=justification,
@@ -185,6 +293,7 @@ def apply(js, ctx):
         issued_t=t,
         sent_frame_t=sent_t,
         args=args,
+        target_track=track,
     )
     return contract, "new"
 
@@ -197,21 +306,29 @@ def decode_macro(macro, action_spec, tick_hz):
         else:
             slot.update({b: i + j for j, b in enumerate(action_spec.names[name])})
         i += 1 if kind == "grid" else n
-    rows = []
+    rows, masks = [], []
     for m in macro or []:
         control, value, n = m["control"], m["value"].lower(), max(1, round(m["ms"] * tick_hz / 1000))
         control = control.upper() if control.upper() in slot else control.lower()
         a = np.tile(base, (n, 1))
+        mask = np.zeros(a.shape, bool)
         if control in STICK or slot.get(control) in grids:
             cell = STICK["center"] if value == "release" else STICK.get(control, STICK.get(value, STICK["center"]))
-            a[:, slot[control] if control in slot else grids[0]] = cell
+            idx = slot[control] if control in slot else grids[0]
+            a[:, idx], mask[:, idx] = cell, True
         elif control in slot:
+            mask[:, slot[control]] = True
             if value in ("tap", "press"):
                 a[0, slot[control]] = 1
             else:
                 a[:, slot[control]] = LEVEL.get(value, 0)
         rows.append(a)
-    return np.concatenate(rows).astype(np.int16) if rows else np.zeros((0, len(base)), np.int16)
+        masks.append(mask)
+    return (
+        (np.concatenate(rows).astype(np.int16), np.concatenate(masks))
+        if rows
+        else (np.zeros((0, len(base)), np.int16), np.zeros((0, len(base)), bool))
+    )
 
 
 def stale(tag_ended_t, now, window_s):

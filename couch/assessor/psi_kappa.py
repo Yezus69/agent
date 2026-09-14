@@ -19,7 +19,7 @@ def f_inputs(c, tgt_feat0, tfeats0, hud_vals, hud_mask, hops_goal, new_recent, s
 
 
 class Assessor(nn.Module):
-    def __init__(self, f_dim=340, d=256, blocks=2, heads=4, window=8, gc_in=936):
+    def __init__(self, f_dim=340, d=256, blocks=2, heads=4, window=8, gc_in=945):
         super().__init__()
         self.inp = nn.Linear(f_dim, d)
         self.temb = nn.Parameter(torch.zeros(window, d))
@@ -46,33 +46,51 @@ class Assessor(nn.Module):
         return self.kappa_mlp(torch.cat(x, -1))
 
 
+def endpoints(assessor, clips):
+    f, g = clips["f"], clips["goal_inputs"]
+    w = assessor.temb.shape[0]
+    n = clips["valid"].sum(1).long()
+    idx = (n[:, None] - w + torch.arange(w, device=f.device))[:, :, None].expand(-1, w, f.shape[2])
+    return assessor.psi_logit(torch.cat([f[:, :w], f.gather(1, idx)]), torch.cat([g, g])).chunk(2)
+
+
 def psi_loss(assessor, clips, weights):
     f, valid, g = clips["f"], clips["valid"].float(), clips["goal_inputs"]
-    b, t, _ = f.shape
-    w = assessor.temb.shape[0]
-    n = valid.sum(1).long()
-    idx = (n[:, None] - w + torch.arange(w, device=f.device))[:, :, None].expand(b, w, f.shape[2])
-    logit = assessor.psi_logit(torch.cat([f[:, :w], f.gather(1, idx)]), torch.cat([g, g]))
-    p_start, p_end = torch.sigmoid(logit).chunk(2)
+    start, end = endpoints(assessor, clips)
+    p_start, p_end = start.sigmoid(), end.sigmoid()
     diff = p_end - p_start
-    bce = F_.binary_cross_entropy_with_logits(logit[b:], clips["end_state"].float() / 3, reduction="none")
-    parts = {"end": masked_mean(bce, clips["end_w"].float())}
-    a, c = clips["pair_idx"].unbind(1)
-    bt = -F_.logsigmoid((2 * clips["preferred"].float() - 1) * (p_end[a] - p_end[c]))
-    parts["pair"] = bt.sum() / max(len(bt), 1)
+    train = 1 - clips.get("holdout", torch.zeros_like(start)).float()
+    ew = clips["end_w"].float() * train
+    target = clips["end_state"].float().clamp_min(0) / 3
+    parts = {
+        "end": (F_.binary_cross_entropy_with_logits(end, target, reduction="none") * ew).sum()
+        / ((clips["end_w"] > 0).float() * train).sum().clamp_min(1)
+    }
+    a, b = clips["pair_idx"].unbind(1)
+    preferred = clips["preferred"]
+    target = torch.where(preferred == 2, 0.5, (preferred == 0).float())
+    bt = F_.binary_cross_entropy_with_logits(p_end[a] - p_end[b], target, reduction="none")
+    pair_mask = clips.get("pair_valid", torch.ones_like(preferred)).float()
+    pair_mask *= 1 - clips.get("pair_holdout", torch.zeros_like(preferred)).float()
+    parts["pair"] = masked_mean(bt, pair_mask)
     s = clips["within"].float()
-    parts["within"] = masked_mean(-F_.logsigmoid(s * diff), (s != 0).float())
-    parts["camera"] = masked_mean(-0.5 * (F_.logsigmoid(diff) + F_.logsigmoid(-diff)), clips["camera_only"].float())
+    within = F_.binary_cross_entropy_with_logits(diff, (s.clamp(-1, 1) + 1) / 2, reduction="none")
+    parts["within"] = masked_mean(within, (s >= -1).float() * train * clips.get("weight", torch.ones_like(s)))
+    if "camera" in weights:
+        parts["camera"] = diff.sum() * 0
+    w = assessor.temb.shape[0]
     if weights["bootstrap"]:
         win = f.unfold(1, w, 1).permute(0, 1, 3, 2)[:, 1:].reshape(-1, w, f.shape[2])
-        lg = assessor.psi_logit(win, g.repeat_interleave(t - w, 0)).view(b, t - w)
+        lg = assessor.psi_logit(win, g.repeat_interleave(f.shape[1] - w, 0)).view(f.shape[0], -1)
         bce = F_.binary_cross_entropy_with_logits(lg, clips["phi_target"][:, w:].float(), reduction="none")
-        parts["bootstrap"] = masked_mean(bce, clips["bootstrap_mask"][:, w:].float() * valid[:, w:])
+        mask = clips["bootstrap_mask"][:, w:].float() * valid[:, w:] * train[:, None]
+        parts["bootstrap"] = masked_mean(bce, mask)
     else:
-        parts["bootstrap"] = torch.zeros((), device=f.device)
+        parts["bootstrap"] = diff.sum() * 0
     return sum(weights[k] * v for k, v in parts.items()), parts
 
 
 def kappa_loss(assessor, pairs):
     logits = assessor.kappa(pairs["f_before"], pairs["f_after"], pairs["goal_inputs"], pairs["dt"])
-    return F_.cross_entropy(logits, pairs["answer"].long())
+    loss = F_.cross_entropy(logits, pairs["answer"].long(), reduction="none")
+    return masked_mean(loss, 1 - pairs.get("holdout", torch.zeros_like(loss)).float())

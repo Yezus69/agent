@@ -21,7 +21,7 @@ from couch.teacher.guards import OUTCOME, SOURCE, SUCCESS, TYPE
 from couch.teacher.schema import enum_schema
 
 PATCH, CONTROLS_CHUNK = 16, 1
-LIVE0_S, HUD0_S, HUD_EVERY_S, CONTROLS_S, POINT_SPAN_S, RETRO_RECENT_S = 5, 20, 600, 100, (60, 150), 600
+LIVE0_S, HUD0_S, HUD_EVERY_S, CONTROLS_S, POINT_SPAN_S, RETRO_RECENT_S = 5, 20, 600, 150, (60, 150), 600
 NARRATIVE_CHARS = 2400
 POINT_MARGIN, POINT_MIN = 0.15, 2
 STICK_NAME = {v: k for k, v in STICK.items()}
@@ -57,7 +57,8 @@ def write_json(path, obj):
 
 
 def args_of(r):
-    return (r["elem_name"].decode() or None, int(r["k"]) or None, int(r["node"]) if r["node"] >= 0 else None)
+    args = (r["elem_name"].decode() or None, int(r["k"]) or None, int(r["node"]) if r["node"] >= 0 else None)
+    return args + (int(r["target_track"]),) if r["success"] == SUCCESS.index("state_change") else args
 
 
 def coherence(F, box, R, C):
@@ -111,13 +112,13 @@ class Source:
 
     def rows(self, name):
         if name not in self.tables:
-            if not (self.run_dir / "replay" / f"{name}.bin").exists():
+            if not (self.run_dir / "replay" / f"{name}_layout.json").exists():
                 return np.zeros(0, np.dtype(TABLES[name]))
             self.tables[name] = Table.open(self.run_dir / "replay", name, "r")
         return self.tables[name].rows
 
     def ledger(self):
-        if self.led is None and (self.run_dir / "replay" / "ledger.bin").exists():
+        if self.led is None and (self.run_dir / "replay" / "ledger_layout.json").exists():
             from couch.memory.ledger import Ledger
 
             self.led = Ledger(Table.open(self.run_dir / "replay", "ledger", "r"), self.hz)
@@ -217,14 +218,16 @@ class TeacherLoop:
         self.retro_pairs = list(retro_pairs or [])
         self.tables = {k: Table.open(self.run_dir / "replay", k, "w") for k in TEACHER_TABLES}
         self.narrative, self.schemas = Narrative(), SchemaTable(cfg["schemas"])
+        self.track_counts = {}
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
-        self.elements, self.boxes, self.hud_t, self.hud_last, self.labelled = [], [], -1, {}, set()
+        self.elements, self.boxes, self.hud_t, self.labelled = [], [], -1, set()
         self.hud_change = hud.Change()
+        self.hud_reads = 0
         self.hud_schema_t, self.hud_push_t = None, None
         self.root = {"elems": [], "slots": [], "verify_text": None, "done": False}
         self.controls, self.controls_done, self.restart = None, 0, []
         self.proposals, self.shelved = {}, {}
-        self.prev_e_g, self.agree, self.verdicts = None, [], []
+        self.agree, self.verdicts = [], []
         self.mode, self.points = "box", []
         self.log = open(self.run_dir / "teacher.log", "w")
         self.counts, self.n = {}, dict(proposed=0, stale=0, rejected=0, requeried=0, root_increments=0)
@@ -317,8 +320,8 @@ class TeacherLoop:
             self.push(dict(kind="POINT", forced=True, payload=dict(t=int(self.point_ts[self.point_k]))))
             self.point_k += 1
         due, self.followups = [f for f in self.followups if f[0] <= t], [f for f in self.followups if f[0] > t]
-        for td, slot, t_inc, down, prev in due:
-            pl = dict(t=td, slot=slot, t_inc=t_inc, down=down, prev=prev)
+        for td, slot, t_inc in due:
+            pl = dict(t=td, slot=slot, t_inc=t_inc)
             self.push(dict(kind="HUD_FOLLOWUP", forced=True, payload=pl))
         self.hud_check(t)
         if self.root["done"] and "LIVE" not in self.queued:
@@ -443,6 +446,7 @@ class TeacherLoop:
         job["tag"] = dict(instance=0 if a is None else int(a["instance"]), epoch=len(self.source.rows("attempts")))
         job["tag"]["t"], job["t_query"] = p.get("t", t), t
         if k == "LIVE":
+            job["tag"]["intent"] = self.source.stats().get("intent_next")
             cur, lv, n = self.source.node(t), self.tc["live"], self.cfg["map"]["landmarks"]["live"]
             snap = self.source.snapshot()
             ids = [cur] if snap is not None and 0 <= cur < snap.next_id else []
@@ -462,11 +466,13 @@ class TeacherLoop:
                 failure_clips=self.failure_clips() if p.get("stuck") else [],
             )
         if k == "RETRO":
-            pair = self.retro_pair(t, True)
-            if pair is None:
-                return None
-            a, b, goal, src = pair
-            job["payload"], rt = dict(a=a, b=b, goal=goal, pair=src), self.tc["retro"]
+            if "a" not in p:
+                pair = self.retro_pair(t, True)
+                if pair is None:
+                    return None
+                a, b, goal, src = pair
+                p.update(a=a, b=b, goal=goal, pair=src)
+            a, b, goal, rt = p["a"], p["b"], p["goal"], self.tc["retro"]
             clips = [self.source.clip(int(x[1]), rt["frames"], rt["clip_s"]) for x in (a, b)]
             return dict(goal=goal, A=clips[0], B=clips[1])
         if k == "VERIFY":
@@ -486,13 +492,13 @@ class TeacherLoop:
             return dict(brief=self.brief, current=self.source.jpeg(t), hud=self.hud_str(t))
         if k == "HUD_SCHEMA":
             return dict(current=self.source.jpeg(t), hud=self.hud_str(t, values=False))
-        if k in ("HUD_CHANGE", "HUD_FOLLOWUP"):
+        if k in ("HUD_CHANGE", "HUD_READ", "HUD_FOLLOWUP"):
             if p["slot"] >= len(self.elements):
                 return None
             e = self.elements[p["slot"]]
-            if k == "HUD_FOLLOWUP":
-                gap = self.cfg["ledger"]["root"]["followup_reads_s"][0]
-                t0 = max(0, p["t_inc"] - gap * self.hz)
+            if k != "HUD_CHANGE":
+                gap = self.cfg["perception"]["hud"]["read_before_s"]
+                t0 = p["before_t"] = max(0, p.get("t_inc", p["t"]) - round(gap * self.hz))
                 before, hl = self.source.jpeg(t0), self.hud_str(p["t"], values=False)
                 cur = self.source.jpeg(p["t"])
                 return dict(
@@ -554,13 +560,10 @@ class TeacherLoop:
             c["aborted"] + int(reply.aborted),
         )
         if reply.aborted:
-            if job["payload"].get("pair") is not None:
-                self.retro_pairs.insert(0, job["payload"]["pair"])
             if self.preempted:
-                job["payload"] = {} if kind == "RETRO" else job["payload"]
                 self.queued.add(kind)
             elif not job.get("retried"):
-                self.push({**job, "retried": True, "payload": {} if kind == "RETRO" else job["payload"]})
+                self.push({**job, "retried": True})
             self.write_log(job, reply)
             return True
         self.admission.record(kind, reply.seconds)
@@ -570,7 +573,7 @@ class TeacherLoop:
                 self.push(dict(kind="CONTROLS", forced=True, payload=dict(summary=True)))
         if reply.ok:
             self.handle(kind, reply.obj, job)
-        elif kind in ("LIVE", "STRATEGY_ROOT") and not job["payload"].get("retry"):
+        elif kind in ("LIVE", "STRATEGY_ROOT", "RETRO", "HUD_READ", "HUD_FOLLOWUP") and not job["payload"].get("retry"):
             self.push(dict(kind=kind, forced=True, payload={**job["payload"], "retry": True}))
         elif kind == "STRATEGY_ROOT":
             self.root["done"] = True
@@ -608,10 +611,30 @@ class TeacherLoop:
         if kind == "LIVE":
             self.live(js, job, t)
         elif kind == "RETRO":
-            ids = [self.clip_row(js[x], p[x.lower()], t) for x in ("A", "B")]
-            self.tables["pair_labels"].append(
-                clip_a=ids[0], clip_b=ids[1], preferred=PREFERRED[js["preferred"]], query_t=t
-            )
+            if "first" not in p:
+                self.push(dict(kind="RETRO", payload={**p, "a": p["b"], "b": p["a"], "first": js}))
+            else:
+                first = p["first"]
+                consistent = [first["preferred"] == {"A": "B", "B": "A", "equal": "equal"}[js["preferred"]]]
+                consistent += [
+                    first[a][key] == js[b][key] for key in ("within", "end_state") for a, b in (("A", "B"), ("B", "A"))
+                ]
+                for order, answer, spans, cm in (
+                    (0, first, (p["b"], p["a"]), consistent),
+                    (1, js, (p["a"], p["b"]), [consistent[i] for i in (0, 2, 1, 4, 3)]),
+                ):
+                    ids = [
+                        self.clip_row(answer[x], span, t, cm[i + 1], cm[i + 3], (js if order == 0 else first)["BA"[i]])
+                        for i, (x, span) in enumerate(zip(("A", "B"), spans, strict=True))
+                    ]
+                    self.tables["pair_labels"].append(
+                        clip_a=ids[0],
+                        clip_b=ids[1],
+                        preferred=PREFERRED[answer["preferred"]],
+                        query_t=t,
+                        consistent=cm,
+                        order=order,
+                    )
         elif kind == "VERIFY":
             self.tables["verify_labels"].append(
                 instance=p["instance"],
@@ -621,14 +644,15 @@ class TeacherLoop:
                 query_t=t,
             )
         elif kind == "HUD_CHANGE":
-            if js.get("value") is not None:
-                self.label(p["t"], p["slot"], float(js["value"]), t)
-        elif kind == "HUD_FOLLOWUP":
-            v = js.get("after") if js.get("changed") else p["prev"]
-            if v is not None:
-                self.label(p["t"], p["slot"], float(v), t, True)
+            if js["changed"]:
+                self.push(dict(kind="HUD_READ", payload=p.copy()))
+            else:
+                cur, _ = self.source.crops(p["t"], self.boxes)
+                self.hud_change.rereference(cur, [p["slot"]])
+        elif kind in ("HUD_READ", "HUD_FOLLOWUP"):
+            self.comparative(js, p, t, kind == "HUD_FOLLOWUP")
         elif kind == "HUD_SCHEMA":
-            self.hud_schema(js, tag["t"], t)
+            self.hud_schema(js, tag["t"])
             self.write_hud_schema()
         elif kind == "STRATEGY_ROOT":
             self.root.update(elems=list(js.get("root_elems") or []), verify_text=js.get("root_verify_text"), done=True)
@@ -647,7 +671,9 @@ class TeacherLoop:
         elif kind == "CONTROLS":
             c = self.controls or dict(controls=[], confirm=None, pause=None, camera=[])
             if p.get("summary"):
-                c.update(confirm=js.get("confirm"), pause=js.get("pause"), camera=js.get("camera") or [])
+                c.update(
+                    confirm=js.get("confirm"), pause=js.get("pause"), back=js.get("back"), camera=js.get("camera") or []
+                )
             else:
                 c["controls"] += js["controls"]
             self.controls = c
@@ -688,7 +714,7 @@ class TeacherLoop:
         return self.shelved
 
     def guard_ctx(self, job, t):
-        snap, cur = self.source.snapshot(), self.source.node(job["tag"]["t"])
+        snap, cur, stats = self.source.snapshot(), self.source.node(job["tag"]["t"]), self.source.stats()
         R, C = self.source.grid
         vals, mask, _ = self.hud.current(t)
         a = self.source.active(t)
@@ -715,6 +741,13 @@ class TeacherLoop:
             done=self.done(cur),
             shelved=self.shelved_now(t),
             active=active,
+            target_rows=self.tables["contracts"].rows,
+            track_counts=self.track_counts,
+            idm_armed=stats.get("idm_armed", False),
+            ctrl=stats.get("ctrl", 0),
+            nocontrol=stats.get("nocontrol", False),
+            pause_recent=t - stats.get("last_pause_t", -(10**9)) <= self.tc["guards"]["menu_pause_grace_s"] * self.hz,
+            tracked=stats.get("target_tracked", False),
             hops=hops,
             desc=lambda node: np.asarray(snap.views[node, 0], np.float32) if known(node) else None,
             cur_node=cur,
@@ -740,9 +773,6 @@ class TeacherLoop:
                 query_t=t,
                 caption=js["situation"].encode()[:160],
             )
-        for name, v in (js.get("hud_reads") or {}).items():
-            if v is not None and self.slot(name) >= 0:
-                self.label(tag["t"], self.slot(name), float(v), t)
         if js.get("hud_changed") and "HUD_SCHEMA" not in self.queued:
             self.hud_push_t = t
             self.push(dict(kind="HUD_SCHEMA", forced=True))
@@ -754,10 +784,33 @@ class TeacherLoop:
                 ev = a["evidence"].decode(errors="replace") or text
                 pl = dict(instance=int(a["instance"]), before_t=int(a["t_start"]), after_t=t, goal=text, evidence=ev)
                 self.push(dict(kind="VERIFY", payload=pl))
-        c, reason = guards.apply(js, self.guard_ctx(job, t))
-        if reason == "keep" and js.get("macro") and tag["instance"] > 0:
-            macro = json.dumps(js["macro"], separators=(",", ":")).encode()[:320]
-            self.tables["macros"].append(t=t, instance=tag["instance"], macro=macro)
+        ctx = self.guard_ctx(job, t)
+        c, reason = guards.apply(js, ctx)
+        macro = guards.guarded_macro(js.get("macro"), ctx["tracked"] or bool(js.get("targets")))
+        if reason == "keep" and (macro or js.get("targets")) and tag["instance"] > 0:
+            encoded = json.dumps(macro or [], separators=(",", ":")).encode()
+            if len(encoded) <= 320:
+                boxes, feats, valid = (
+                    np.full((6, 4), -1, np.int16),
+                    np.zeros((6, 128), np.float16),
+                    np.zeros(6, np.uint8),
+                )
+                F = ctx["replay_F"](tag["t"])
+                for i, tg in [(j, o) for j, o in enumerate(js.get("targets") or [])] + [
+                    (j + 3, o) for j, o in enumerate(js.get("hazards") or [])
+                ]:
+                    if "box_2d" in tg:
+                        tg = guards.target(tg, F, tag["t"], ctx["R"], ctx["C"])
+                        boxes[i], feats[i], valid[i] = tg["box"], tg["tgt_feat"], tg["valid"]
+                self.tables["macros"].append(
+                    t=t,
+                    instance=tag["instance"],
+                    macro=encoded,
+                    sent_frame_t=tag["t"],
+                    boxes=boxes,
+                    tgt_feats=feats,
+                    tgt_valid=valid,
+                )
         job["verdict"] = reason
         self.verdicts.append((t, reason))
         if c is None and reason != "keep":
@@ -807,6 +860,7 @@ class TeacherLoop:
             k=c.success.get("k") or 0,
             node=-1 if c.success.get("node") is None else int(c.success["node"]),
             target_node=c.target_node,
+            target_track=c.target_track,
             hops_at_start=c.hops_at_start,
             parent=c.parent_instance_id,
             pre_at_node=at,
@@ -825,40 +879,52 @@ class TeacherLoop:
         )
         self.proposals[pid] = c
         self.n["proposed"], self.n["stale"] = self.n["proposed"] + 1, self.n["stale"] + int(stale)
-        e = np.asarray(c.e_g, np.float32)
-        if self.prev_e_g is not None:
-            cos = float(self.prev_e_g @ e)
+        intent = tag.get("intent")
+        if intent is not None:
+            cos = float(np.asarray(intent, np.float32) @ c.e_g)
             self.agree.append(cos)
             self.admission.agreement(cos)
-        self.prev_e_g = e
 
-    def clip_row(self, c, span, t):
+    def clip_row(self, c, span, t, within_valid, end_valid, other):
         return self.tables["clip_labels"].append(
             t_start=span[0],
             t_end=span[1],
             instance=self.source.instance_at(span[1]),
-            end_state=int(c["end_state"]),
-            within=WITHIN[c["within"]],
-            camera_only=int(bool(c["camera_only"])),
-            damage=DAMAGE[c["damage"]],
+            end_state=int(c["end_state"]) if end_valid else -1,
+            within=WITHIN[c["within"]] if within_valid else -2,
+            camera_only=int(bool(c["camera_only"])) if c["camera_only"] == other["camera_only"] else -1,
+            damage=DAMAGE[c["damage"]] if c["damage"] == other["damage"] else -1,
             weight=1.0,
             kind=0,
             query_t=t,
             caption=c["caption"].encode()[:160],
         )
 
+    def comparative(self, js, p, query_t, followup):
+        t, slot = p["t"], p["slot"]
+        before_t = p.get(
+            "before_t", max(0, p.get("t_inc", t) - round(self.cfg["perception"]["hud"]["read_before_s"] * self.hz))
+        )
+        before, after = js["before"], js["after"] if js["changed"] else None
+        if before is not None:
+            self.label(before_t, slot, float(before), query_t)
+        if after is not None:
+            self.label(t, slot, float(after), query_t, followup)
+        if not followup and before is not None and after is not None:
+            root_inc = slot in self.root["slots"] and after > before
+            life_dec = self.elements[slot].get("lives") and after < before
+            if (root_inc or life_dec) and not any(f[1:3] == (slot, t) for f in self.followups):
+                self.n["root_increments"] += int(root_inc)
+                self.followups += [
+                    (t + round(d * self.hz), slot, t) for d in self.cfg["ledger"]["root"]["followup_reads_s"]
+                ]
+        if before is not None or after is not None:
+            cur, _ = self.source.crops(t, self.boxes)
+            self.hud_change.rereference(cur, [slot])
+        self.hud_reads += 1
+
     def label(self, t, slot, v, query_t, followup=False):
         self.hud.label(t, slot, v)
-        prev, self.hud_last[slot] = self.hud_last.get(slot), v
-        lives = slot < len(self.elements) and self.elements[slot].get("lives")
-        if not followup and prev is not None and v != prev and ((v > prev and slot in self.root["slots"]) or lives):
-            if slot in self.root["slots"] and v > prev:
-                self.n["root_increments"] += 1
-            if not any(f[1] == slot for f in self.followups):
-                self.followups += [
-                    (t + round(d * self.hz), slot, t, v < prev, prev)
-                    for d in self.cfg["ledger"]["root"]["followup_reads_s"]
-                ]
         vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
         vals[slot], mask[slot] = v, 1
         self.tables["hud_labels"].append(t=t, vals=vals, mask=mask, hud_changed=2 * followup, query_t=query_t)
@@ -871,22 +937,15 @@ class TeacherLoop:
         self.tables["hud_crops"].append(t=t, crops=crops, mask=mask)
         self.labelled.add(t)
 
-    def hud_schema(self, js, tq, t):
+    def hud_schema(self, js, tq):
         els = list(js["elements"])[: self.cfg["perception"]["hud"]["max_elements"]]
         self.elements, self.boxes = els, [e["box_2d"] for e in els]
         self.hud.schema(els)
-        self.hud_change, self.hud_last, self.hud_schema_t = hud.Change(), {}, tq
+        self.hud_change, self.hud_schema_t = hud.Change(), tq
         self.root["slots"] = [i for i, e in enumerate(els) if e["name"] in self.root["elems"]]
-        vals, mask = np.zeros(8, np.float32), np.zeros(8, np.uint8)
         for i, e in enumerate(els):
-            if e.get("value") is not None:
-                vals[i], mask[i], self.hud_last[i] = e["value"], 1, float(e["value"])
-                self.hud.label(tq, i, float(e["value"]))
-        self.tables["hud_labels"].append(
-            t=tq, vals=vals, mask=mask, hud_changed=int(bool(js.get("hud_changed"))), query_t=t
-        )
-        if els:
-            self.crops_row(tq)
+            if e["type"] in ("counter", "timer", "bar"):
+                self.push(dict(kind="HUD_READ", payload=dict(t=tq, slot=i)))
 
     def run(self, stop):
         self.source.start()
@@ -913,6 +972,7 @@ class TeacherLoop:
             strategy_windows=st["strategy_windows"],
             admission_counts=st["counts"],
             contracts=self.n,
+            target_tracks=self.track_counts,
             verdicts=self.verdicts,
             pointing=dict(
                 pass_rate=float(np.mean([x["passed"] for x in self.points])) if self.points else None,
@@ -925,16 +985,18 @@ class TeacherLoop:
             agreement=dict(cos=self.agree, ema=st["agreement"]),
             restart=self.restart,
             retro_pairs_left=len(self.retro_pairs),
+            comparative_hud_reads=self.hud_reads,
         )
 
 
 def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None, verify_jobs=()):
     from couch.adapter.sm64 import SPEC
     from couch.teacher.client import Client
-    from couch.teacher.embed import Embedder
+    from couch.teacher.embed import Embedder, recover_embedding
 
     cfg, run_dir = load("sm64"), Path(run_dir)
     embedder, t0 = Embedder(), time.monotonic()
+    recover_embedding(run_dir, embedder)
     source = Source(run_dir, cfg["runtime"]["tick_hz"], playback)
     admission = Admission(cfg["teacher"], lambda: time.monotonic() - t0)
     loop = TeacherLoop(cfg, source, Client(url), embedder, admission, cfg["brief"], SPEC, run_dir, retro_pairs)

@@ -90,8 +90,8 @@ def hud_change(ctx):
 def hud_followup(ctx):
     line = P["hud_followup"].format(name=ctx["name"], type=ctx["type"], hud=ctx["hud"], gap=ctx["gap"])
     return (
-        labelled("Image 1", [ctx["before"]], T["schema"])
-        + labelled("Image 2", [ctx["current"]], T["schema"])
+        labelled("Image 1", [ctx["before"]], T["hud_read"])
+        + labelled("Image 2", [ctx["current"]], T["hud_read"])
         + [text(line)]
     )
 
@@ -124,6 +124,7 @@ BUILD = {
     "HUD_SCHEMA": hud_schema,
     "HUD_CHANGE": hud_change,
     "HUD_FOLLOWUP": hud_followup,
+    "HUD_READ": hud_followup,
     "CONTROLS": controls,
     "POINT": point,
     "POINT_SOM": lambda ctx: point(ctx | {"som": True}),
