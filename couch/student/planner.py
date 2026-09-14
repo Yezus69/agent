@@ -17,18 +17,17 @@ class Planner(nn.Module):
         super().__init__()
         self.heads, self.biased_heads = heads, biased_heads
         self.u = nn.Linear(5632, d)
-        self.desc = nn.Linear(256, d)
-        self.text = nn.Linear(256, d)
-        self.node = nn.Linear(262, d)
+        self.desc, self.text, self.node = nn.Linear(256, d), nn.Linear(256, d), nn.Linear(262, d)
         self.temb = nn.Parameter(torch.randn(4, d) * 0.02)
         self.blocks = nn.ModuleList(Block(d, heads, bias=False) for _ in range(layers))
-        self.next = nn.Linear(d, 1)
-        self.dist = nn.Linear(d, 1)
+        self.next, self.dist = nn.Linear(d, 1), nn.Linear(d, 1)
 
-    def forward(self, node_desc, node_feats, adj, nmask, desc_cur, desc_goal, gctx_sg, goal_is_place, u_sg, n_loop):
-        n_goal = torch.where(goal_is_place[:, None], self.desc(desc_goal), self.text(gctx_sg))
-        specials = torch.stack([self.u(u_sg), self.desc(desc_cur), n_goal], 1)
-        nodes = self.node(torch.cat([node_desc, node_feats], -1))
+    def forward(self, desc, feats, adj, nmask, desc_cur, desc_goal, gctx, is_place, u, n_loop, stats_valid=None):
+        n_goal = torch.where(is_place[:, None], self.desc(desc_goal), self.text(gctx))
+        specials = torch.stack([self.u(u), self.desc(desc_cur), n_goal], 1)
+        nodes = self.node(torch.cat([desc, feats], -1))
+        if stats_valid is not None:
+            nodes = nodes - (~stats_valid.bool())[..., None] * self.node.bias.to(nodes.dtype)
         temb = self.temb.to(nodes.dtype)
         x0 = torch.cat([specials + temb[:3], nodes + temb[3]], 1)
         bias = attn_bias(adj, nmask, self.heads, self.biased_heads)

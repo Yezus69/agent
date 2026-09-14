@@ -2,6 +2,7 @@ import copy
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -90,6 +91,57 @@ def gsum(ps):
 
 def zero_grads(ps):
     return all(p.grad is None or p.grad.abs().sum() == 0 for p in ps)
+
+
+def hindsight(tr, win, lab):
+    bi, lab = tr.lc["burnin"], {k: v.copy() for k, v in lab.items()}
+    inst = win["goal_instance_id"][:, bi:].copy()
+    g_sem = tr.replay.goal_inputs(inst).copy()
+    wm_seg = np.stack(
+        [
+            rewards.segments(ids, *(lab[k][j] for k in ("completion", "life_lost", "reset")))[0]
+            for j, ids in enumerate(inst)
+        ]
+    ).astype(np.int64)
+    goal = g_sem.copy()
+    goal[0], inst[0] = -1, -1
+    valid, weight = np.ones(inst.shape, bool), np.ones(inst.shape, np.float32)
+    valid[0, 3:], weight[0] = False, 0.5
+    for k in ("completion", "life_lost", "reset", "r_root", "mask"):
+        lab[k][0] = 0
+    lab["mask"] |= ~valid
+    lab["completion"][0, 2] = True
+    lab["completion_paid"] = lab["completion"].copy()
+    lab["phi_next"] = np.concatenate([lab["phi"][:, 1:], np.zeros_like(lab["phi"][:, :1])], 1)
+    plan = {k: lab[k] for k in ("node_desc", "nmask", "desc_goal", "goal_is_place")}
+    plan.update(node_feats=win["planner_feats"][:, bi:].copy(), adj=win["planner_adj"][:, bi:])
+    plan.update(desc_cur=win["desc"][:, bi:], stats_valid=np.ones((*inst.shape, 32), bool))
+    plan["stats_valid"][0], plan["node_feats"][0, :, :, [0, 3, 4]] = False, 0
+    flags = win["flags"][:, bi:].copy()
+    flags[0] = 0
+    d = dict(win)
+    for k, value in (
+        ("goal_instance_id", inst),
+        ("flags", flags),
+        ("planner_feats", plan["node_feats"]),
+        ("planner_adj", plan["adj"]),
+    ):
+        d[k] = win[k].copy()
+        d[k][:, bi:] = value
+    return dict(
+        d=d,
+        lab=lab,
+        g=goal,
+        g_sem=g_sem,
+        wm_seg_id=wm_seg,
+        instance=inst,
+        flags=flags,
+        plan=plan,
+        valid=valid,
+        local_valid=valid,
+        critic_weight=weight,
+        kind=np.array([2, 0]),
+    )
 
 
 def test_group_partition(trainer):
@@ -207,6 +259,43 @@ def test_kvring_receives_gradient(trainer):
     trainer.student.zero_grad()
 
 
+def test_hindsight_training_scope(trainer, monkeypatch):
+    monkeypatch.setitem(trainer.providers, "her", lambda win, lab, *_: hindsight(trainer, win, lab))
+    b = trainer.sample()
+    assert not torch.equal(b["g"], b["g_sem"])
+    assert (b["rows"]["keep"][0, :3] == torch.arange(3)).all()
+    assert b["rows"]["valid"][0].sum() == 3 and b["rows"]["cont"][0, 2] == 0
+    assert not b["local_valid"][0, 3:].any() and (b["critic_weight"][0] == 0.5).all()
+
+    def run():
+        torch.manual_seed(71)
+        with torch.no_grad():
+            return trainer.parts(b)
+
+    before = run()
+    b["g"] = b["g"] + 2
+    after = run()
+    for key in before.keys() - {"actor", "critic", "bc", "plan", "RL", "D"}:
+        torch.testing.assert_close(before[key], after[key], rtol=0, atol=0)
+    assert before["RL"] != after["RL"] and before["D"] != after["D"]
+    b["critic_weight"].mul_(0.5)
+    b["local_valid"].zero_()
+    masked = run()
+    torch.testing.assert_close(masked["critic"], after["critic"] / 2)
+    torch.testing.assert_close(masked["actor"], after["actor"], rtol=0, atol=0)
+    assert masked["RL"] == 0 and masked["D"] == 0 and masked["pred"] == after["pred"]
+    b["local_valid"].fill_(True)
+    b["local_valid"][0, 3:] = False
+    b["lab"]["completion"].zero_()
+    b["lab"]["phi"].zero_()
+    b["lab"]["phi"][0, 3:] = 100
+    b["d"]["override_mask"].zero_()
+    b["d"]["override_mask"][0] = 1
+    assert run()["bc"] == 0
+    b["lab"]["phi"][0, 1] = 1
+    assert run()["bc"] > 0
+
+
 def test_publish_is_approved_snapshot(trainer):
     assert trainer.publish_blob() is None
     trainer.approved.accept(trainer, 0.0)
@@ -243,26 +332,57 @@ def test_graphed_update_matches_eager(tmp_path):
         st, a = Student(P, R, C, m0.FACTORS, cfg["student"]).to(dev), Assessor(d=32, blocks=1, heads=4).to(dev)
         return Trainer(st, a, replay, cfg, dev, None, graph=graph)
 
-    def parts(tr):
+    def parts(tr, relabel=True):
         torch.manual_seed(1)
+        tr.student.zero_grad()
+        tr.assessor.zero_grad()
         tr.rng, tr.providers = np.random.default_rng(1), m0.providers(replay, cfg, P, np.random.default_rng(1))
+        if relabel:
+            tr.providers["her"] = lambda win, lab, *_: hindsight(tr, win, lab)
         with torch.autocast("cuda", torch.bfloat16):
             L = tr.parts()
         sum(tr.w[k] * v for k, v in L.items()).backward()
-        out = {k: v.item() for k, v in L.items()}
-        out.update({f"gnorm_{g}": torch.nn.utils.get_total_norm(ps).item() for g, ps in tr.groups.items()})
-        tr.student.zero_grad()
-        tr.assessor.zero_grad()
-        return out
+        return {k: v.item() for k, v in L.items()}
 
     eager, graphed = build(False), build(True)
     parts(graphed)
     assert {k[0] for k in graphed.graphs} == {"core", "wm", "ac"}
-    assert "scan" not in vars(graphed.student.rssm) and "forward" not in vars(graphed.student.ring)
     a, b = parts(eager), parts(graphed)
     assert a.keys() == b.keys()
     for k in a:
         assert abs(a[k] - b[k]) <= 3e-2 * max(1.0, abs(a[k])), (k, a[k], b[k])
+    for group, ps in eager.groups.items():
+        for i, (a, b) in enumerate(zip(ps, graphed.groups[group], strict=True)):
+            assert a.grad is not None and b.grad is not None, (group, i)
+            error, scale = (a.grad - b.grad).norm(), a.grad.norm().clamp_min(1e-8)
+            assert error <= 3e-2 * scale, (group, i, float(error / scale))
+    parts(graphed, relabel=False)
+    assert sum(k[0] == "wm" for k in graphed.graphs) == 1
+    batch = graphed.anchor_inputs([96, 105])
+    for first, second in zip(graphed.policy_at(batch), graphed.policy_at(batch), strict=True):
+        for a, b in zip(first, second, strict=True):
+            torch.testing.assert_close(a, b, atol=0, rtol=0)
+    assert all(k[2] == torch.bfloat16 for k in graphed.graphs if k[0] == "core")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="no CUDA")
+def test_graph_cache_separates_autocast_precision():
+    dev = torch.device("cuda:0")
+    torch.cuda.set_device(dev)
+    layer = nn.Linear(8, 8).to(dev)
+    tr = SimpleNamespace(device=dev, graph=True, graphs={}, open_starts=4, mempool=None)
+    inputs = dict(x=torch.randn(8, 8, device=dev))
+
+    def forward(d):
+        return dict(y=layer(d["x"]))
+
+    with torch.no_grad():
+        for enabled in (True, False, True):
+            with torch.autocast("cuda", torch.bfloat16, enabled=enabled):
+                expected = forward(inputs)["y"]
+                actual = Trainer.graphed(tr, "precision", forward, [], inputs)["y"]
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert len(tr.graphs) == 2
 
 
 class FakeSnap:

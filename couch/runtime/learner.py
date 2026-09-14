@@ -10,6 +10,7 @@ import torch
 from couch.adapter.sm64 import SPEC
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
+from couch.learn.her import resolve
 from couch.learn.rewards import attempt_batch, bootstrap_inputs, box_target, hud_batch, labels
 from couch.learn.streams import labeled
 from couch.learn.trainer import Trainer
@@ -110,7 +111,17 @@ def providers(rd, cfg, replay, rng):
     snap = poll(rd / "map" / "snapshot.npz", Snapshot.load)
     schema = poll(rd / "hud_schema.json", lambda p: json.loads(p.read_text()))
     rows = tables(rd / "replay")
-    batch = local()
+    batch, captions, embedder = local(), {}, []
+
+    def embed(texts):
+        missing = list(dict.fromkeys(t for t in texts if t not in captions))
+        if missing:
+            if not embedder:
+                from couch.teacher.embed import Embedder
+
+                embedder.append(Embedder())
+            captions.update(zip(missing, embedder[0](missing), strict=True))
+        return np.stack([captions[t] for t in texts])
 
     def desc(i):
         s = snap()
@@ -192,6 +203,9 @@ def providers(rd, cfg, replay, rng):
 
     return dict(
         labels=lab,
+        her=lambda win, lab, version, draw: resolve(
+            win, lab, replay, batch.snapshot, cfg, draw, rows("clip_labels"), embed, version
+        ),
         bootstrap=lambda win, lab, rr: bootstrap_inputs(win, lab, rr, replay, batch.snapshot, cfg),
         hud=hud,
         attempts=attempts,

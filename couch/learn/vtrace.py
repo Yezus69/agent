@@ -22,14 +22,14 @@ def vtrace(r, v, v_boot, log_ratio, cont, disc, seg_end, valid, lam):
     return targets * valid, adv * valid
 
 
-def critic_loss(v1_logits, v2_logits, targets, v1_ema, v2_ema, valid):
+def critic_loss(v1_logits, v2_logits, targets, v1_ema, v2_ema, valid, weight=1.0):
     ce = (
         twohot_ce(v1_logits, targets)
         + twohot_ce(v1_logits, v1_ema)
         + twohot_ce(v2_logits, targets)
         + twohot_ce(v2_logits, v2_ema)
     )
-    return masked_mean(ce, valid)
+    return masked_mean(ce * weight, valid)
 
 
 def actor_loss(logprob, entropy, adv, scale, valid, eta=3e-4):

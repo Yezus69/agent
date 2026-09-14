@@ -18,6 +18,7 @@ from couch.student.model import PERCEPTION, flat, unflat
 from couch.student.rssm import probs
 
 CONTROL_N, ANCHOR_DRIFT_CAP = 64, 1.0
+HER_COUNTERS = "her_place_windows her_caption_windows her_completion_steps".split()
 
 
 def kl_factors(ref, x, sizes, unimix, mask):
@@ -79,8 +80,9 @@ def npy(x):
     return x.cpu().numpy() if torch.is_tensor(x) else np.asarray(x)
 
 
-def bce(logit, target):
-    return F_.binary_cross_entropy_with_logits(logit.float(), target.float())
+def bce(logit, target, valid=None):
+    loss = F_.binary_cross_entropy_with_logits(logit.float(), target.float(), reduction="none")
+    return loss.mean() if valid is None else losses.masked_mean(loss, valid)
 
 
 def prange(x, valid):
@@ -192,20 +194,14 @@ class Trainer:
             tau_K=None,
             kappa_validated=False,
         )
-        self.counters = dict(
-            labeled_batches=0,
-            full_updates=0,
-            idm_only_updates=0,
-            labeled_live_clips=0,
-            labeled_retro_clips=0,
-            consistent_pair_batches=0,
-            kappa_batches=0,
-            hud_batches=0,
-            idm_batches=0,
-            skill_batches=0,
-            carried_rewards=0,
-            blocked_publishes=0,
-            anchor_checks=0,
+        self.counters = dict.fromkeys(
+            (
+                "labeled_batches full_updates idm_only_updates labeled_live_clips labeled_retro_clips "
+                "consistent_pair_batches kappa_batches hud_batches idm_batches skill_batches carried_rewards "
+                "blocked_publishes anchor_checks"
+            ).split()
+            + HER_COUNTERS,
+            0,
         )
         self.kappa_sources = ("verify", "code_completion", "pre_completion", "timeout", "same", "different_instance")
         self.counters.update({f"kappa_{source}_pairs": 0 for source in self.kappa_sources})
@@ -220,7 +216,8 @@ class Trainer:
         grad = torch.is_grad_enabled()
         keys, xs = pack(d)
         params = params if grad else []
-        key = (name, grad, self.open_starts, *((tuple(x.shape), x.dtype) for x in xs))
+        dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
+        key = (name, grad, dtype, self.open_starts, *((tuple(x.shape), x.dtype) for x in xs))
         if key not in self.graphs:
             out_keys = []
 
@@ -311,10 +308,24 @@ class Trainer:
         lc, cfg, pv, n = self.lc, self.cfg, self.providers, self.n_sampled % 2
         self.n_sampled += 1
         win = self.replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
-        lab = pv["labels"](win, self.version)
-        b = dict(d=win, lab=lab, rows=self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS if k in lab}))
+        version = self.version
+        lab = pv["labels"](win, version)
+        g = self.replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
+        b = dict(d=win, lab=lab, g=g, g_sem=g)
+        b.update(local_valid=np.ones(g.shape[:2], bool), critic_weight=np.ones(g.shape[:2], np.float32))
+        relabel = pv["her"](win, lab, version, self.rng) if "her" in pv else None
+        counts = (0, 0, 0)
+        if relabel is not None:
+            keys = "d lab g g_sem wm_seg_id local_valid critic_weight plan".split()
+            b.update({k: relabel[k] for k in keys})
+            win, lab, kind = b["d"], b["lab"], relabel["kind"]
+            positives = lab["completion"][:, : lc["T"]] & b["local_valid"][:, : lc["T"]] & (kind[:, None] > 0)
+            counts = (int((kind == 1).sum()), int((kind == 2).sum()), int(positives.sum()))
+        b["rows"] = self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS if k in lab})
+        b.setdefault("wm_seg_id", b["rows"]["seg_id"])
         b["bootstrap"] = pv["bootstrap"](win, lab, b["rows"]) if "bootstrap" in pv else None
-        b["g"] = self.replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
+        if b["bootstrap"] is not None and b.get("plan") is not None:
+            b["bootstrap"]["stats_valid"] = b["plan"]["stats_valid"][np.arange(lc["B"])[:, None], b["rows"]["nxt"]]
         at, cl, hb, kb = pv["attempts"](), pv["labeled"](), pv["hud"](), pv["skill"]()
         b.update(at=at, hb=hb, kb=kb and dict(d=kb[0], lab=kb[1]), cl=None)
         if kb:
@@ -323,7 +334,7 @@ class Trainer:
             b["cl"] = dict(clips=cl[0], pairs=cl[1])
         b["idm"] = idm_pairs(self.replay, cfg["perception"]["idm"]["stream_B"], self.rng)
         n_loop = int(self.rng.integers(1, cfg["student"]["planner"]["loops_train_max"] + 1))
-        return dict(self.pin(b, ("b", n)), n_loop=n_loop, parity=n)
+        return dict(self.pin(b, ("b", n)), n_loop=n_loop, parity=n, her_counts=counts)
 
     def core(self, d):
         st, B = self.student, d["a"].shape[0]
@@ -373,11 +384,11 @@ class Trainer:
             F_hat, x["F"][:, idx[:, 1:]].flatten(0, 1), ok.flatten(0, 1), lc["open_loop"]["decay"]
         )
         comp, life, reset = (d[k][:, :T].float() for k in ("completion", "life_lost", "reset"))
-        L["RL"] = twohot_ce(gc["R_L"][:, :T], d["r_rl"][:, :T]).mean()
-        L["D"] = bce(gc["D_goal"][:, :T], comp)
+        L["RL"] = losses.masked_mean(twohot_ce(gc["R_L"][:, :T], d["r_rl"][:, :T]), d["local_valid"][:, :T])
+        L["D"] = bce(gc["D_goal"][:, :T], comp, d["local_valid"][:, :T])
         L["cont"] = bce(wm["cont_logit"][:, :T], 1 - torch.maximum(life, reset))
         L["loc"] = losses.cos_loss(wm["loc"][:, :T], d["loc_target"][:, :T], d["loc_valid"][:, :T])
-        L.update(self.sem(hz, x["F"], d["g_in"], gc["lt"], d))
+        L.update(self.sem(hz, x["F"], d["g_sem"], gc["lt"], d))
         return dict(L, hz=hz, s_prime=gc["s_prime"], gctx=gc["gctx"])
 
     def sem(self, hz, F, g_in, lt, lab):
@@ -426,10 +437,13 @@ class Trainer:
             vb = torch.minimum(twohot_decode(self.v1_ema(xb)), twohot_decode(self.v2_ema(xb)))
             v = (twohot_decode(V1[ar, keep]) + twohot_decode(V2[ar, keep])) / 2
             targets, adv = vtrace.vtrace(r, v, vb, log_ratio, cont, disc, seg_end, valid, self.lam)
-        L["critic"] = vtrace.critic_loss(V1[ar, keep], V2[ar, keep], targets, v1e, v2e, valid)
+        L["critic"] = vtrace.critic_loss(
+            V1[ar, keep], V2[ar, keep], targets, v1e, v2e, valid, d["critic_weight"][ar, keep]
+        )
         L["actor"] = vtrace.actor_loss(lp, st.entropy(pi, pm).sum(-1), adv, S, valid, lc["entropy"])
         bc = lc["bc"]
-        rise = (d["phi"][:, 1:] - d["phi"][:, :1]).max(1).values > bc["phi_rise"]
+        gain = (d["phi"][:, 1:] - d["phi"][:, :1]).masked_fill(~d["local_valid"][:, 1:], -torch.inf)
+        rise = gain.max(1).values > bc["phi_rise"]
         rise = rise | d["completion"][:, :T].bool().any(1)
         override = d["override_mask"][ar, keep].bool() & ~pm
         m = valid & override.any(-1) & rise[:, None]
@@ -444,13 +458,22 @@ class Trainer:
         lc, d, lab, c = self.lc, b["d"], b["lab"], b["rows"]
         bi = lc["burnin"]
         w = {k: d[k][:, bi:] for k in WIN}
-        wd = dict(w, **state, g_in=b["g"], seg_id=c["seg_id"], r_rl=c["r_rl"])
+        wd = dict(w, **state, g_in=b["g"], seg_id=b["wm_seg_id"], r_rl=c["r_rl"])
+        wd.update({k: b[k] for k in ("g_sem", "local_valid")})
         wd.update({k: lab[k] for k in WM_LAB + SEM_LAB})
         o = self.graphed("wm", self.wm, self.params, wd)
         hz, s_prime, gctx = o.pop("hz").detach(), o.pop("s_prime"), o.pop("gctx")
-        p, nl, dist = self.plan(d, lab, gctx, torch.cat([hz, s_prime.detach()], -1), bi, b["n_loop"])
+        u = torch.cat([hz, s_prime.detach()], -1)
+        if b.get("plan") is None:
+            p, nl, dist = self.plan(d, lab, gctx, u, bi, b["n_loop"])
+        else:
+            p, nl, dist = self.student.plan(
+                {k: flat(v) for k, v in b["plan"].items()}, flat(gctx.detach()), flat(u), b["n_loop"]
+            )
+            p, nl, dist = unflat(p, hz.shape[0]), unflat(nl, hz.shape[0]), dist.view(hz.shape[:2])
         S = torch.full((), max(1.0, self.S), device=self.device)
         ad = dict(w, hz=hz, s_prime=s_prime, gctx=gctx, p=p, next_logits=nl, dist=dist, S=S)
+        ad.update({k: b[k] for k in ("critic_weight", "local_valid")})
         if b.get("bootstrap") is not None:
             with torch.no_grad():
                 ar = torch.arange(hz.shape[0], device=self.device)[:, None]
@@ -556,6 +579,8 @@ class Trainer:
         b = b or self.h2d(self.sample())
         if self.stream is not None:
             torch.cuda.current_stream().wait_stream(self.stream)
+        for key, count in zip(HER_COUNTERS, b.get("her_counts", (0, 0, 0)), strict=True):
+            self.counters[key] += count
         lc, d, at = self.lc, b["d"], b["at"]
         B = d["a"].shape[0]
         ds = [(d, slice(None, lc["burnin"]))] + ([(at["start"], slice(None)), (at["end"], slice(None))] if at else [])
@@ -743,18 +768,19 @@ class Trainer:
     @torch.no_grad()
     def policy_at(self, batches):
         st, result = self.student, []
-        for ticks, d, lab, goal in batches:
-            with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
-                torch.manual_seed(0)
-                o = self.burnin([(d, slice(None))])
-            u = torch.cat([o["hz"], o["s_prime"]], -1)[:, 64:]
-            gc = st.goal(goal.float())
-            plan, _, _ = self.plan(d, lab, gc, u, 64, st.n_loop)
-            pi, v1, v2 = st.policy(u, plan, gc, d["flags"][:, 64:])
-            j, ar = torch.as_tensor(ticks % 16, device=self.device), torch.arange(len(ticks), device=self.device)
-            logits = torch.cat([x[ar, j] for x in pi], -1).float().cpu()
-            values = ((twohot_decode(v1[ar, j]) + twohot_decode(v2[ar, j])) / 2).cpu()
-            result.extend(zip(logits, values, strict=True))
+        with torch.autocast("cuda", torch.bfloat16, enabled=self.device.type == "cuda"):
+            for ticks, d, lab, goal in batches:
+                with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
+                    torch.manual_seed(0)
+                    o = self.burnin([(d, slice(None))])
+                u = torch.cat([o["hz"], o["s_prime"]], -1)[:, 64:]
+                gc = st.goal(goal.float())
+                plan, _, _ = self.plan(d, lab, gc, u, 64, st.n_loop)
+                pi, v1, v2 = st.policy(u, plan, gc, d["flags"][:, 64:])
+                j, ar = torch.as_tensor(ticks % 16, device=self.device), torch.arange(len(ticks), device=self.device)
+                logits = torch.cat([x[ar, j] for x in pi], -1).float().cpu()
+                values = ((twohot_decode(v1[ar, j]) + twohot_decode(v2[ar, j])) / 2).cpu()
+                result.extend(zip(logits, values, strict=True))
         return result
 
     def anchor_check(self):

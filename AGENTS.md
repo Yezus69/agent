@@ -66,7 +66,7 @@ p50 meanwhile); whole run p99 240 ms, lag 8.3%. Teacher: 122 LIVE (p50 6.6 s, De
 +0.015 (61%) on actor-owned stretches; eps ended 0.75, 68 handoffs, 15 trust resets. IDM: not armed (f* = A, stick at chance);
 nocontrol 0. Film: none (no entry).
 
-Unbuilt or open: HER, imagination and its gate, plasticity monitors and interventions, runtime checkpoint/rollback, self mode
+Unbuilt or open: imagination and its gate, plasticity monitors and interventions, runtime checkpoint/rollback, self mode
 beyond the eligibility gate, root_verify, STRATEGY plan diversity/restart, the lambda_prior calibration gate (9.6), the overfit
 monitor (9.1), hud_crops for the HUD head are cut from the stored JPEG while the live HUDCNN sees raw frames, the learner's
 endpoint re-tracking guesses the tracker's low streak, exposure ignores release_ns (lockstep unaffected), the ctrl EMA runs only
@@ -78,7 +78,7 @@ Next, in order: (1) run `scripts/m3.py` on HEAD with llama-server up (5 starts f
 map/snapshot.npz, `approved_step` advancing in learner_stats.json, blobs in pub/, ledger rows, and judge the film. (2) The door is
 one patch from the start, so the tracker cannot hold it and the servo measures nothing: make templates robust for boxes under
 ~4 patches or have the teacher box the castle first (a spec question). (3) The IDM never arms on the stick (M1, M3, this run):
-check the frozen delta-grid input and the non-neutral labels. (4) M4: HER, imagination gate, plasticity monitors, lambda_prior
+check the frozen delta-grid input and the non-neutral labels. (4) M4: imagination gate, plasticity monitors, lambda_prior
 gate, overfit monitor, checkpoint/rollback. (5) hud_crops parity. The M0-M3 sections below are historical measurements; use the
 current spec for new gates. History before 9a1de86 is not reference.
 

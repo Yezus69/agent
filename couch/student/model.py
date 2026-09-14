@@ -145,16 +145,15 @@ class Student(nn.Module):
 
     def plan(self, p, gctx_sg, u_sg, n_loop):
         return self.planner(
-            p["node_desc"].float(),
-            p["node_feats"].float(),
-            p["adj"],
-            p["nmask"],
-            p["desc_cur"].float(),
-            p["desc_goal"].float(),
+            *(
+                p[k] if k in ("adj", "nmask") else p[k].float()
+                for k in ("node_desc", "node_feats", "adj", "nmask", "desc_cur", "desc_goal")
+            ),
             gctx_sg,
             p["goal_is_place"].bool(),
             u_sg,
             n_loop,
+            p.get("stats_valid"),
         )
 
     @torch.no_grad()
