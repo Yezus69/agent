@@ -9,7 +9,7 @@ from torch import nn
 from couch.assessor.psi_kappa import endpoints, kappa_loss, psi_loss
 from couch.assessor.thresholds import tau_from_fpr
 from couch.assessor.versions import Version, next_w
-from couch.learn import gate, losses, rewards, vtrace
+from couch.learn import gate, losses, recovery, rewards, vtrace
 from couch.learn.anchors import Approved, host_copy
 from couch.learn.imagine import imagine
 from couch.learn.streams import idm_pairs
@@ -51,7 +51,7 @@ SEM_LAB += ("type", "succ", "elem", "k", "k_valid", "contract_valid")
 AC_LAB = ("dijkstra_next", "dijkstra_dist", "plan_valid", "nmask", "phi", "completion")
 STATE = (
     "version_id S S_H step metrics idm_acc idm_count idm_armed idm_steps idm_eval_t f_star f_star_t loc_cos "
-    "lambda_prior w_im H_eff anchor_refs skill_probe_t skill_scores skill_scale"
+    "lambda_prior w_im H_eff anchor_refs skill_probe_t skill_scores skill_scale plasticity_baseline"
 ).split()
 
 
@@ -209,6 +209,7 @@ class Trainer:
         self.approved, self.anchor_refs, self.anchor_fails = Approved(), {}, 0
         self.skill_probe_t, self.skill_scores, self.skill_scale = 0.0, {}, {}
         self.lambda_prior, self.w_im, self.H_eff = cfg["manager"]["lambda_prior"]["start"], 0.0, 0
+        self.recovery = self.plasticity_baseline = None
         self.approved.state = host_copy(self.state_dict(), self.device.type == "cuda")
 
     def graphed(self, name, fn, params, d):
@@ -568,6 +569,8 @@ class Trainer:
         return losses.idm_loss(lg, pairs["a"].long(), torch.ones_like(pairs["t"], dtype=torch.bool))
 
     def idm_only_step(self):
+        if self.recovery is not None:
+            return None
         pairs = idm_pairs(self.replay, self.cfg["perception"]["idm"]["stream_B"], self.rng)
         if pairs is None:
             return None
@@ -637,6 +640,8 @@ class Trainer:
         return out
 
     def update(self):
+        if self.recovery is not None:
+            return recovery.update(self)
         self.pending = {}
         b = self.batch or self.h2d(self.sample())
         if self.stream is not None:
@@ -659,9 +664,12 @@ class Trainer:
         if self.lc["imagination"]["enabled"] == "gate" and self.step % self.lc["imagination"]["every"] == 0:
             self.metrics.update(gate.measure(self))
             self.H_eff, self.w_im = self.metrics["H_eff"], self.metrics["w_im"]
+        repair = recovery.monitor(self) if self.step % self.lc["plasticity"]["monitor_every"] == 0 else None
         if self.step % self.cfg["anchors"]["check_every_updates"] == 0:
             self.evaluate()
             self.anchor_check()
+        if repair is not None:
+            recovery.start(self, *repair)
         out.update(S=self.S, S_H=self.S_H, **self.counters)
         return out
 
@@ -723,6 +731,8 @@ class Trainer:
         return dict(gate=s["acc_pair_gate"], min_pairs=s["min_pairs"], step=s["step"])
 
     def state_dict(self):
+        if self.recovery is not None:
+            return self.approved.state
         return dict(
             student=self.student.state_dict(),
             assessor=self.assessor.state_dict(),
@@ -737,18 +747,19 @@ class Trainer:
         )
 
     def load_state_dict(self, sd):
+        self.recovery = None
         started = self.metrics.get("anchor_started", False)
         self.student.load_state_dict(sd["student"])
         self.assessor.load_state_dict(sd["assessor"])
         for k, o in self.opt.items():
-            o.load_state_dict(sd["opt"][k])
+            o.load_state_dict(copy.deepcopy(sd["opt"][k]) if self.device.type == "cpu" else sd["opt"][k])
         for m, k in ((self.v1_ema, "v1_ema"), (self.v2_ema, "v2_ema"), (self.mgr_ema, "mgr_ema")):
             m.load_state_dict(sd[k])
         self.version = Version(self.assessor, sd["w_v"])
         self.version.net.load_state_dict(sd["psi_version"])
         self.pair_hits, self.pair_n = sd["pairs"]
         for k in STATE:
-            setattr(self, k, copy.deepcopy(sd[k]))
+            setattr(self, k, copy.deepcopy(sd.get(k)) if k == "plasticity_baseline" else copy.deepcopy(sd[k]))
         self.metrics["anchor_started"] = started or self.metrics.get("anchor_started", False)
 
     def anchor_inputs(self, steps):

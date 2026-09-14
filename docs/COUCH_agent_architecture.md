@@ -1088,7 +1088,7 @@ learn:
   bc: {phi_rise: 0.2, beta: 1.0, clip: 3.0}
   opt: {lr_wm: 1.0e-4, lr_mem: 3.0e-5, lr_plan: 1.0e-4, lr_actor: 3.0e-5, lr_critic: 3.0e-5, lr_sem: 1.0e-4, lr_mgr: 1.0e-4, lr_assessor: 5.0e-5,
         wd: 0.01, betas: [0.9, 0.999], eps: 1.0e-8, warmup: 1000, clip_wm: 1000, clip_other: 100, critic_ema: 0.98, qh_ema: 0.98}
-  plasticity: {interventions: gated, monitor_every: 500, dormant_thresh: 0.01, dormant_sample_steps: 512, dormant_trigger: 0.20,
+  plasticity: {interventions: gated, monitor_every: 500, baseline_updates: 10000, dormant_thresh: 0.01, dormant_sample_steps: 512, dormant_trigger: 0.20,
                rank_trigger_frac: 0.4, targets: [ACTOR, CRITIC], reset_last_layers: 2, recovery_updates: 2000, anchor_gate: 0.02}
 ```
 

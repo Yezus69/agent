@@ -61,7 +61,7 @@ def test_gate_decision_is_applied_before_snapshot_approval(monkeypatch):
     tr.cfg = load()
     tr.lc = tr.cfg["learn"]
     tr.lc["imagination"]["every"] = tr.cfg["anchors"]["check_every_updates"] = 1
-    tr.step, tr.w_im, tr.H_eff, tr.skill_probe_t = 0, 0.0, 0, 0
+    tr.step, tr.w_im, tr.H_eff, tr.skill_probe_t, tr.recovery = 0, 0.0, 0, 0, None
     tr.replay, tr.metrics, tr.counters, tr.pending = [], {}, {}, {}
     tr.S, tr.S_H, tr.stream, tr.batch = 1.0, 1.0, None, {"sentinel": True}
     tr.sample, tr.h2d = lambda: {"sentinel": True}, lambda x: x
