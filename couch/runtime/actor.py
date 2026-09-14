@@ -303,7 +303,7 @@ class Actor:
                     if r["hud_changed"] != 2:
                         self.change(int(r["t"]), int(s), float(r["vals"][s]), node)
             self.followups(rows, t, node)
-        self.forced |= self.manager.proposals(self.rd["contracts"].rows)
+        self.forced |= self.manager.proposals(self.rd["contracts"].rows, self.tracked_box())
         kept, self.manager.kept = self.manager.kept, None
         if kept is not None and g is not None:
             sent = int(self.rd["contracts"].rows[kept.proposal_id]["sent_frame_t"])
@@ -377,6 +377,13 @@ class Actor:
     @property
     def births_per_min(self):
         return float(self.minutes[-1][0]) if self.minutes else 0.0
+
+    def tracked_box(self):
+        if self.result is None or not self.result["tgt_mask"][0] or self.result["tfeats"][0, 3]:
+            return None
+        cx, cy, area = self.result["tfeats"][0, :3]
+        r = np.sqrt(max(float(area), 0.0)) / 2
+        return [int(np.clip(v * 1000, 0, 1000)) for v in (cy - r, cx - r, cy + r, cx + r)]
 
     def controllability(self, exposure, ambiguous):
         cfg, f = self.cfg["perception"]["nocontrol"], self.f_star
@@ -689,9 +696,8 @@ class Actor:
             idm_armed=self.armed,
             last_pause_t=self.last_pause_t,
             intent_next=[] if self.proposal is None else self.proposal["intent_next"].tolist(),
-            target_tracked=bool(
-                self.result is not None and self.result["tgt_mask"][0] and not self.result["tfeats"][0, 3]
-            ),
+            target_tracked=self.tracked_box() is not None,
+            target_box=self.tracked_box(),
             feature_ratio=self.feature_ratio if np.isfinite(self.feature_ratio) else None,
             tick_host_syncs=self.kernel.syncs,
             servo_eps=self.servo.eps,

@@ -82,14 +82,14 @@ class Manager:
     def is_shelved(self, c, t):
         return self.shelved.get(self.pair(c), -1) > t
 
-    def proposals(self, rows):
+    def proposals(self, rows, tracked=None):
         new = rows[self.n_contracts :]
         self.n_contracts = len(rows)
         if not len(new):
             return False
         c, a = cd.from_row(new[-1]), self.active
         s = c.success
-        if same_goal(s["type"], c.target_node, s["elem_name"], s["k"], [x["box"] for x in c.targets], a):
+        if same_goal(s["type"], c.target_node, s["elem_name"], s["k"], [x["box"] for x in c.targets], a, tracked):
             self.kept = c
             return False
         if c.type == MENU and self.menu_blocked:

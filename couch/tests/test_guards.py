@@ -248,18 +248,14 @@ def test_same_goal_is_keep():
         == "keep"
     )
     far = [dict(label="other doorway", box_2d=[0, 0, 200, 200])]
-    assert (
-        apply(
-            js(
-                text="walk through another entrance",
-                type="navigate",
-                success=dict(type="place_transition"),
-                targets=far,
-            ),
-            x,
-        )[1]
-        == "new"
+    other = js(
+        text="walk through another entrance", type="navigate", success=dict(type="place_transition"), targets=far
     )
+    assert apply(other, x)[1] == "new"
+    assert apply(other, x | dict(tracked_box=[0, 0, 220, 220]))[1] == "keep"
+    assert apply(other, x | dict(lost=True))[1] == "new"
+    rebox = js(text="enter the large door", type="navigate", success=dict(type="place_transition"), targets=far)
+    assert apply(rebox, x | dict(lost=True))[1] == "keep" and apply(rebox, x)[1] == "new"
     star, _ = apply(js(), ctx())
     x["active"] = star
     assert apply(js(text="gather another star"), x)[1] == "keep"

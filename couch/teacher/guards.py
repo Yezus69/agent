@@ -56,11 +56,16 @@ def overlay(box, boxes, frac):
     )
 
 
-def same_goal(success, target_node, elem, k, boxes, active):
+def active_success(active):
+    s = active.success
+    return s["type"] if isinstance(s, dict) else s
+
+
+def same_goal(success, target_node, elem, k, boxes, active, tracked=None):
     if active is None or active.source != SOURCE.index("teacher"):
         return False
     s = active.success
-    st = s["type"] if isinstance(s, dict) else s
+    st = active_success(active)
     if success != st:
         return False
     ae, ak = (
@@ -75,6 +80,7 @@ def same_goal(success, target_node, elem, k, boxes, active):
     if target_node is not None and target_node >= 0 and target_node == active.target_node:
         return True
     old = [t["box"] for t in active.targets] if hasattr(active, "targets") else active.boxes
+    old = old + ([tracked] if tracked is not None else [])
     for a in boxes:
         for b in old:
             inter = max(0, min(a[2], b[2]) - max(a[0], b[0])) * max(0, min(a[3], b[3]) - max(a[1], b[1]))
@@ -198,13 +204,23 @@ def apply(js, ctx):
     e_g, args, table = np.asarray(ctx["embed"]([text])[0], np.float32), (elem, k, node), ctx["schemas"]
     near = table.nearest(e_g, 1)
     schema_id = near[0][0] if near and near[0][1] > table.merge_cos else table.next_id
+    active = ctx.get("active")
     if same_goal(
         SUCCESS.index(st),
         place,
         elem,
         k,
         [o["box_2d"] for o in js.get("targets") or [] if "box_2d" in o],
-        ctx.get("active"),
+        active,
+        ctx.get("tracked_box"),
+    ):
+        return None, "keep"
+    if (
+        ctx.get("lost")
+        and active is not None
+        and active.source == SOURCE.index("teacher")
+        and active_success(active) == SUCCESS.index(st)
+        and float(e_g @ active.e_g) > table.merge_cos
     ):
         return None, "keep"
     sent_t = ctx["tag"]["t"]

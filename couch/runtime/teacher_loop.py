@@ -282,7 +282,8 @@ class TeacherLoop:
             reason = LIVE_REASON[r["reason"]]
             line = REASON_LINE[reason].format(text=text, n=int(r["n_attempts"]), max=self.tc["guards"]["max_attempts"])
             line += SHELVED_LINE if r["shelved"] else ""
-            self.push(dict(kind="LIVE", forced=True, payload=dict(reason=line, stuck=reason == "stuck")))
+            payload = dict(reason=line, stuck=reason == "stuck", lost=reason == "target_lost")
+            self.push(dict(kind="LIVE", forced=True, payload=payload))
         elif kind == "VERIFY":
             ev = r["evidence"].decode(errors="replace") or text
             pl = dict(instance=int(r["instance"]), before_t=int(r["before_t"]), after_t=int(r["after_t"]))
@@ -753,6 +754,10 @@ class TeacherLoop:
             nocontrol=stats.get("nocontrol", False),
             pause_recent=t - stats.get("last_pause_t", -(10**9)) <= self.tc["guards"]["menu_pause_grace_s"] * self.hz,
             tracked=stats.get("target_tracked", False),
+            tracked_box=stats.get("target_box")
+            if a is not None and stats.get("active_instance") == int(a["instance"])
+            else None,
+            lost=bool(job["payload"].get("lost", False)),
             hops=hops,
             desc=lambda node: np.asarray(snap.views[node, 0], np.float32) if known(node) else None,
             cur_node=cur,
