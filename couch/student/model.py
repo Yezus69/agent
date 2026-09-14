@@ -241,14 +241,12 @@ class Student(nn.Module):
         xc = torch.cat([u, p.detach(), gctx.detach(), flags.float()], -1)
         return self.actor(xa), self.v1(xc), self.v2(xc)
 
-    def sem_forward(self, hz_sg, F, e_g, type_onehot, lt_sg, ledger_flags, force):
-        ground_logits, visible = ckpt(self.grounder, F, e_g.float(), type_onehot.float())
+    def sem_forward(self, hz_sg, e_g, lt_sg, ledger_flags, force):
         A_sg = self.aux(hz_sg).detach()
         intent = self.sem.intent_next(A_sg, lt_sg, ledger_flags.float())
         e_g_in = torch.where(force, intent.detach(), e_g.float())
         tnode, ty, su, el, k = self.sem(e_g.float(), A_sg, lt_sg, e_g_in)
-        sem = dict(ground_logits=ground_logits, visible=visible, tnode=tnode, intent=intent)
-        return dict(sem, type=ty, success=su, elem=el, k=k)
+        return dict(tnode=tnode, intent=intent, type=ty, success=su, elem=el, k=k)
 
     def hud_forward(self, crops):
         return self.hud_head(self.hudcnn(crops))

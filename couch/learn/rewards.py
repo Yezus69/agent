@@ -3,6 +3,7 @@ import torch
 
 from couch.assessor.psi_kappa import f_inputs
 from couch.assessor.versions import phi_target
+from couch.learn.grounding import labels as ground_labels
 from couch.memory.replay import CHUNK
 from couch.memory.topomap import HOPS_CUR, HOPS_GOAL, NEAR_CUR, NEAR_GOAL, bfs
 from couch.student.goal_encoder import FLAG
@@ -15,7 +16,7 @@ PLACE, TEXT, TEACHER, RESET = (
     SOURCE.index("teacher"),
     OUTCOME.index("reset"),
 )
-INTENT_TICKS, GROUND_TICKS, HUD_RECENT_FRAC, R_ROOT_S = 30, 30, 0.6, 1800
+INTENT_TICKS, HUD_RECENT_FRAC, R_ROOT_S = 30, 0.6, 1800
 
 
 def hits(t, ts):
@@ -28,19 +29,6 @@ def grid(P, cfg):
     w, h = cfg["adapter"]["framebuffer"]
     R = int(round((P * h / w) ** 0.5))
     return R, P // R
-
-
-def box_target(box, R, C):
-    y1, x1, y2, x2 = (int(v) for v in box)
-    ry, rx = (np.arange(R) + 0.5) * 1000 / R, (np.arange(C) + 0.5) * 1000 / C
-    return (((ry >= y1) & (ry < y2))[:, None] & ((rx >= x1) & (rx < x2))[None]).ravel().astype(np.float32)
-
-
-def patch_target(cx, cy, R, C):
-    r, c = int(np.clip(cy * R, 0, R - 1)), int(np.clip(cx * C, 0, C - 1))
-    m = np.zeros((R, C), np.float32)
-    m[max(0, r - 1) : r + 2, max(0, c - 1) : c + 2] = 1
-    return m.ravel()
 
 
 def since_entry(node):
@@ -258,7 +246,7 @@ def bootstrap_inputs(win, lab, rows, replay, snap, cfg):
 
 def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=None, contracts_rows=None, version=None):
     burnin = cfg["learn"]["burnin"] if burnin is None else burnin
-    hz, B, W, P = cfg["runtime"]["tick_hz"], *win["F"].shape[:3]
+    hz, B, W = cfg["runtime"]["tick_hz"], *win["F"].shape[:2]
     n = W - burnin
     ids, node, view = (win[k][:, burnin:] for k in ("planner_ids", "node_id", "view_idx"))
 
@@ -278,7 +266,8 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
         ok[ok] = view[ok] < snap.view_count[node[ok]]
     lab["loc_valid"] = ok
     lab.update(dijkstra_next=z(d=np.int64), dijkstra_dist=z(), plan_valid=z(d=bool))
-    lab.update(patch_target=z(P), visible=z(), ground_valid=z(d=bool), tnode_target=z(256), tnode_valid=z(d=bool))
+    resets = [r["t"] for r in ledger.events("reset")] if ledger is not None else ()
+    lab.update(ground_labels(win, contracts_rows, cfg, burnin, resets), tnode_target=z(256), tnode_valid=z(d=bool))
     lab.update(e_g_next=z(256), intent_valid=z(d=bool), type=z(d=np.int64), succ=z(d=np.int64), elem=z(d=np.int64))
     lab.update(k=z(), k_valid=z(d=bool), contract_valid=z(d=bool))
     if ledger is None and goals is None:
@@ -349,20 +338,6 @@ def labels(win, snap, cfg, burnin=None, ledger=None, goals=None, attempts_rows=N
         for r in ar[(ar["t_start"] > lo) & (ar["t_start"] - INTENT_TICKS <= hi)]:
             m = (tt >= r["t_start"] - INTENT_TICKS) & (tt < r["t_start"])
             lab["e_g_next"][m], lab["intent_valid"][m] = r["e_g"], True
-    if contracts_rows is not None and len(contracts_rows):
-        R, C = grid(P, cfg)
-        cr = contracts_rows[(contracts_rows["tgt_valid"][:, 0] > 0) & (contracts_rows["sent_frame_t"] <= hi)]
-        for r in cr[cr["sent_frame_t"] + GROUND_TICKS >= lo]:
-            ts = int(r["sent_frame_t"])
-            box = box_target(r["boxes"][0], R, C)
-            if box.sum():
-                m = tt == ts
-                lab["patch_target"][m], lab["visible"][m], lab["ground_valid"][m] = box / box.sum(), 1, True
-            m = (tt > ts) & (tt <= ts + GROUND_TICKS) & (tracked > 0)
-            for b, t in zip(*np.nonzero(m), strict=True):
-                p = patch_target(tf[b, t, 0], tf[b, t, 1], R, C)
-                lab["patch_target"][b, t], lab["visible"][b, t] = p / p.sum(), 1 - tf[b, t, 3]
-                lab["ground_valid"][b, t] = True
     return lab
 
 

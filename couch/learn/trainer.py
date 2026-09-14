@@ -14,6 +14,7 @@ from couch.learn.anchors import Approved, host_copy
 from couch.learn.imagine import imagine
 from couch.learn.streams import idm_pairs
 from couch.memory.skills import windows
+from couch.student.blocks import ckpt
 from couch.student.heads import twohot_ce, twohot_decode
 from couch.student.model import PERCEPTION, flat, unflat
 from couch.student.rssm import probs
@@ -46,7 +47,8 @@ WIN = PERCEPTION + (
     "goal_instance_id",
 )
 WM_LAB = ("ledger_in", "ledger_mask", "ledger_flags", "completion", "life_lost", "reset", "loc_target", "loc_valid")
-SEM_LAB = ("patch_target", "visible", "ground_valid", "tnode_target", "tnode_valid", "e_g_next", "intent_valid")
+SEM_LAB = ("patch_target", "visible", "ground_valid", "ground_e_g", "ground_type")
+SEM_LAB += ("tnode_target", "tnode_valid", "e_g_next", "intent_valid")
 SEM_LAB += ("type", "succ", "elem", "k", "k_valid", "contract_valid")
 AC_LAB = ("dijkstra_next", "dijkstra_dist", "plan_valid", "nmask", "phi", "completion")
 STATE = (
@@ -396,15 +398,12 @@ class Trainer:
     def sem(self, hz, F, g_in, lt, lab):
         st, cfg = self.student, self.cfg
         hz, g_in, lt = hz.detach().flatten(0, 1), g_in.flatten(0, 1).float(), lt.detach().flatten(0, 1)
-        e_g, ty1h, lf = g_in[:, :256], g_in[:, 259:267], lab["ledger_flags"].flatten(0, 1).float()
+        e_g, lf = g_in[:, :256], lab["ledger_flags"].flatten(0, 1).float()
         force = torch.rand(e_g.shape[0], 1, device=self.device) < cfg["student"]["contract_heads"]["student_forcing_p"]
-        s = st.sem_forward(hz, F.flatten(0, 1), e_g, ty1h, lt, lf, force)
+        s = st.sem_forward(hz, e_g, lt, lf, force)
         fl = {k: lab[k].flatten(0, 1) for k in SEM_LAB}
-        L = dict(
-            ground=losses.ground_loss(
-                s["ground_logits"], fl["patch_target"], s["visible"], fl["visible"], fl["ground_valid"]
-            )
-        )
+        logits, visible = ckpt(st.grounder, F.flatten(0, 1), fl["ground_e_g"], fl["ground_type"])
+        L = dict(ground=losses.ground_loss(logits, fl["patch_target"], visible, fl["visible"], fl["ground_valid"]))
         L["tnode"] = losses.cos_loss(s["tnode"], fl["tnode_target"], fl["tnode_valid"])
         L["intent"] = losses.cos_loss(s["intent"], fl["e_g_next"], fl["intent_valid"])
         tg = (fl["type"].long(), fl["succ"].long(), fl["elem"].long(), fl["k"], fl["k_valid"], fl["contract_valid"])
@@ -962,9 +961,7 @@ class Trainer:
         n = hz.shape[0] * hz.shape[1]
         sem = st.sem_forward(
             flat(hz),
-            flat(d["F"][:, bi:]),
             flat(g)[..., :256],
-            flat(g)[..., 259:267],
             lt,
             flat(lab["ledger_flags"]),
             torch.ones(n, 1, device=self.device, dtype=torch.bool),

@@ -77,6 +77,7 @@ def providers(replay, cfg, P, rng):
         pt = np.exp(rn(B, n, P))
         lab.update(patch_target=pt / pt.sum(-1, keepdims=True), visible=coin(B, n).astype(np.float32))
         lab.update(ground_valid=coin(B, n, p=0.7), tnode_target=unit(B, n, 256), tnode_valid=coin(B, n, p=0.7))
+        lab.update(ground_e_g=unit(B, n, 256), ground_type=np.eye(8, dtype=np.float32)[ri(0, 8, B, n)])
         lab.update(e_g_next=unit(B, n, 256), intent_valid=coin(B, n, p=0.7))
         lab["k"] = rng.random((B, n), dtype=np.float32) * 10
         lab.update(k_valid=coin(B, n, p=0.7), type=ri(0, 8, B, n), succ=ri(0, 6, B, n), elem=ri(0, 9, B, n))

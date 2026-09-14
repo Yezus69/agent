@@ -44,9 +44,12 @@ LABEL_KEYS = {
     "dijkstra_next": "[B,T+1] long",
     "dijkstra_dist": "[B,T+1] f32 hops",
     "plan_valid": "[B,T+1]",
+    "ground_e_g": "[B,T+1,256] proposal embedding",
+    "ground_type": "[B,T+1,8] proposal type one-hot",
     "patch_target": "[B,T+1,P] soft",
     "visible": "[B,T+1]",
     "ground_valid": "[B,T+1]",
+    "ground_id": "[B,T+1] int64 source identity",
     "tnode_target": "[B,T+1,256]",
     "tnode_valid": "[B,T+1]",
     "e_g_next": "[B,T+1,256]",
@@ -432,7 +435,8 @@ def test_labels_m1():
     kn = (ids >= 0) & (ids < 6) & (ids != 2)
     assert lab["nmask"].dtype == np.uint8 and (lab["nmask"] == kn).all() and 0 < kn.sum() < kn.size
     assert (lab["node_desc"][kn] == snap.views[ids[kn], 0]).all() and not lab["node_desc"][~kn].any()
-    for k in set(LABEL_KEYS) - {"mask", "loc_target", "loc_valid", "node_desc", "nmask"}:
+    assert (lab["ground_id"] == -1).all()
+    for k in set(LABEL_KEYS) - {"mask", "loc_target", "loc_valid", "node_desc", "nmask", "ground_id"}:
         assert not lab[k].any(), k
     assert lab["dijkstra_next"].dtype == np.int64 and lab["type"].dtype == np.int64 and lab["k"].dtype == np.float32
     lab0 = rewards.labels(win, None, cfg, bi)
@@ -567,3 +571,24 @@ def test_qh_backup_propagates_star(tmp_path):
     print("\nQ_H before", before.round(3), "\nQ_H after", after.round(3), "\nchain", disc ** np.arange(n)[::-1])
     assert after[n - 1] > 0.8 and after[0] > before[0] + 0.2 and (np.diff(after[:n]) > 0).all()
     assert abs(after[0] - disc ** (n - 1)) < 0.15 and abs(after[n]) < 0.1
+
+
+def test_grounding_gradient_uses_label_goal_and_leaves_active_semantics_alone(trainer):
+    st, bi, T = trainer.student, trainer.lc["burnin"], trainer.lc["T"]
+    win = trainer.replay.sample_windows(2, T + 1, bi, np.random.default_rng(88), **trainer.sw)
+    lab = {k: torch.as_tensor(v) for k, v in trainer.providers["labels"](win, None).items()}
+    hz = torch.randn(2, T + 1, st.d_h + st.d_z, requires_grad=True)
+    lt = torch.randn(2, T + 1, 256, requires_grad=True)
+    features = torch.tensor(win["F"][:, bi:].astype(np.float32), requires_grad=True)
+    goal = torch.randn(2, T + 1, 945, requires_grad=True)
+    params = tuple(st.grounder.parameters())
+    first = trainer.sem(hz, features, goal, lt, lab)["ground"]
+    grads = torch.autograd.grad(first, params + (hz, lt, features, goal), allow_unused=True)
+    second = trainer.sem(hz + 3, features, -goal, lt - 7, lab)["ground"]
+    changed = torch.autograd.grad(second, params)
+    torch.testing.assert_close(first, second, rtol=0, atol=0)
+    for a, b in zip(grads[: len(params)], changed, strict=True):
+        torch.testing.assert_close(a, b, rtol=0, atol=0)
+    assert grads[len(params)] is None and grads[len(params) + 1] is None and grads[-1] is None
+    lab["ground_e_g"] = -lab["ground_e_g"]
+    assert not torch.isclose(first, trainer.sem(hz, features, goal, lt, lab)["ground"])

@@ -10,8 +10,9 @@ import torch
 from couch.adapter.sm64 import SPEC
 from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
+from couch.learn.grounding import box_target, sources
 from couch.learn.her import resolve
-from couch.learn.rewards import attempt_batch, bootstrap_inputs, box_target, hud_batch, labels
+from couch.learn.rewards import attempt_batch, bootstrap_inputs, hud_batch, labels
 from couch.learn.streams import labeled
 from couch.learn.trainer import Trainer
 from couch.memory.ledger import Ledger
@@ -133,16 +134,15 @@ def providers(rd, cfg, replay, rng):
         ledger.sync()
         bi = lc["burnin"] if burnin is None else burnin
         batch.snapshot = snap()
-        out = labels(win, batch.snapshot, cfg, bi, ledger, replay.goals, rows("attempts"), rows("contracts"), version)
+        boxes = sources(rows("contracts"), rows("macros"), replay.goals)
+        out = labels(win, batch.snapshot, cfg, bi, ledger, replay.goals, rows("attempts"), boxes, version)
         if train:
             out["contract_valid"] &= win["goal_instance_id"][:, bi:] % 5 != 0
-            ar, cr, tt = rows("attempts"), rows("contracts"), win["t"][:, bi:]
+            ar, tt = rows("attempts"), win["t"][:, bi:]
             if ar is not None:
                 for r in ar[(ar["source"] == SOURCE.index("teacher")) & (ar["instance"] % 5 == 0)]:
                     out["intent_valid"] &= ~((tt >= r["t_start"] - 30) & (tt < r["t_start"]))
-            if cr is not None:
-                for r in cr[cr["proposal_id"] % 5 == 0]:
-                    out["ground_valid"] &= ~((tt >= r["sent_frame_t"]) & (tt <= r["sent_frame_t"] + 30))
+            out["ground_valid"] &= out["ground_id"] % 5 != 0
         return out
 
     def hud():
@@ -189,9 +189,7 @@ def providers(rd, cfg, replay, rng):
         return d, out, len(np.unique(ar[ix]["instance"]))
 
     def ground_holdout():
-        cr = rows("contracts")
-        if cr is None:
-            return None
+        cr = sources(rows("contracts"), rows("macros"), replay.goals)
         cr = cr[(cr["proposal_id"] % 5 == 0) & (cr["tgt_valid"][:, 0] > 0) & (cr["sent_frame_t"] < len(replay))]
         cr = cr[~replay.m["pre_pca"][cr["sent_frame_t"]].astype(bool)]
         if not len(cr):
@@ -199,7 +197,9 @@ def providers(rd, cfg, replay, rng):
         cr = cr[rng.choice(len(cr), min(len(cr), 512), replace=False)]
         width, height = cfg["adapter"]["framebuffer"]
         target = np.stack([box_target(r["boxes"][0], height // 16, width // 16) for r in cr])
-        return dict(F=replay.m["F"][cr["sent_frame_t"]], e_g=cr["e_g"].copy(), type=cr["type"], target=target)
+        cr, target = cr[target.any(-1)], target[target.any(-1)]
+        if len(cr):
+            return dict(F=replay.m["F"][cr["sent_frame_t"]], e_g=cr["e_g"].copy(), type=cr["type"], target=target)
 
     return dict(
         labels=lab,

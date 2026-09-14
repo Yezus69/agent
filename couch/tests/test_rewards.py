@@ -161,13 +161,6 @@ def test_rewards_labels_from_tables(tmp_path):
         (lab["contract_valid"] == teach).all() and (lab["type"][teach] == 1).all() and (lab["succ"][teach] == 3).all()
     )
     assert (lab["elem"][teach] == 8).all() and not lab["k_valid"].any() and not lab["type"][~teach].any()
-    g0 = tt == 146
-    assert g0.sum() == 1 and lab["ground_valid"][g0].all() and lab["visible"][g0] == 1
-    assert np.allclose(lab["patch_target"][g0][0], [0.5, 0.5] + [0] * 10)
-    prop = (tt > 146) & (tt <= 176) & tracked
-    assert prop.sum() == 17 and (lab["ground_valid"] == (g0 | prop)).all() and (lab["visible"][prop] == 1).all()
-    nine = np.array([0, 1, 1, 1] * 3, np.float32) / 9
-    assert np.allclose(lab["patch_target"][prop], nine) and np.allclose(lab["patch_target"].sum(-1)[~(g0 | prop)], 0)
     assert (lab["mask"] == 0).all() and (lab["loc_valid"] == (win["node_id"][:, BURNIN:] < 4)).all()
     torch.manual_seed(0)
     v = Version(Assessor(d=32, blocks=1, heads=4), 0.5)
