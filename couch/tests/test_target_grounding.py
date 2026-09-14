@@ -6,7 +6,7 @@ import pytest
 
 from couch.teacher import prompts
 from couch.teacher.client import Reply, decode, encode
-from couch.teacher.grounding import accepted, menu_messages, messages, refine
+from couch.teacher.grounding import accepted, menu_messages, messages, refine, semantic_label
 from couch.teacher.schema import valid
 
 
@@ -133,3 +133,32 @@ def test_menu_present_and_unknown_remain_distinct(ok, visible, text, expected):
                               encode(np.zeros((24, 32, 3), np.uint8)), dict(menu_check=True))
     assert updated == js
     assert records[0]["accepted"] == expected and not records[0]["explicit_absence"]
+
+
+@pytest.mark.parametrize("label", ["A1", "d2", "(D2)", "cell D2", "D 2", "B1/C2", "A1 and D2",
+                                  "[30,40,99,200]", "", None])
+def test_coordinate_or_missing_label_is_not_negative_visibility_supervision(label):
+    assert not semantic_label(label)
+    calls = []
+    js = dict(contract=dict(action="keep"), targets=[dict(label=label, cell="D2")],
+              macro=[dict(control="button", value="tap", ms=100)])
+    updated, records = refine(SimpleNamespace(chat=lambda *args: calls.append(args)), js, b"exact source", {})
+    assert not calls and updated["targets"] == [] and updated["macro"] is None
+    assert records[0]["kind"] == "GROUND_LABEL" and not records[0]["accepted"]
+    assert records[0]["reply"]["obj"] is None and not records[0]["reply"]["ok"]
+    assert records[0]["reply"]["finish"] == "not_requested"
+    assert all(r["kind"] != "GROUND" for r in records)
+    assert "name the object" in records[0]["reason"] and js["macro"]
+
+
+@pytest.mark.parametrize("label", ["arched entrance", "A1 entrance", "green island shore", "door 2", "入口"])
+def test_semantic_object_labels_remain_usable(label):
+    assert semantic_label(label)
+
+
+def test_live_label_is_object_name_and_cell_is_coordinate():
+    jpeg = encode(np.zeros((24, 32, 3), np.uint8))
+    ctx = dict(brief="brief", controls="", hud="", done=[], active="", current=jpeg, current_only=True, som=True)
+    line = prompts.live(ctx)[-1]["text"]
+    assert "label is a short object noun phrase" in line
+    assert "coordinates only in cell or box_2d, never in label" in line

@@ -1,6 +1,8 @@
 runtime:
   reset_after_probe: true
   bootstrap_wait_s: 60
+  retry_after_lost_s: 120
+  retry_min_interval_s: 300
 potential:
   area_weighted: true
 perception:
@@ -18,6 +20,8 @@ perception:
     measured_samples: 5
     neutral_on_invalid: true
     interrupt_phi_drop: 0.01
+    interrupt_area_ratio: 0.95
+    ucb_std_frac: 0
     edge_margin: 0.1
 learn:
   bc:

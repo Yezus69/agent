@@ -10,7 +10,7 @@ import numpy as np
 
 from couch.adapter.base import STICK
 from couch.configs import load
-from couch.memory.replay import LIVE_REASON, REQUEST_KIND, TABLES, Replay, Table
+from couch.memory.replay import LEDGER_KIND, LIVE_REASON, REQUEST_KIND, TABLES, Replay, Table
 from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import Snapshot
 from couch.perception import hud
@@ -863,6 +863,7 @@ class TeacherLoop:
             ctrl=stats.get("ctrl", 0),
             nocontrol=stats.get("nocontrol", False),
             pause_recent=t - stats.get("last_pause_t", -(10**9)) <= self.tc["guards"]["menu_pause_grace_s"] * self.hz,
+            full_contract=self.tc.get("live_full_contract", False),
             tracked=stats.get("target_tracked", False),
             tracked_box=stats.get("target_box")
             if a is not None and stats.get("active_instance") == int(a["instance"])
@@ -914,7 +915,29 @@ class TeacherLoop:
 
     def live(self, js, job, t):
         tag, p, lv = job["tag"], job["payload"], self.tc["live"]
+        ledger = self.source.rows("ledger")
+        resets = ledger[(ledger["kind"] == LEDGER_KIND.index("reset")) & (ledger["t"] <= t)]
+        if len(resets) and tag["t"] < int(resets["t"].max()):
+            reason = "stale source: frame predates reset"
+            job["verdict"] = reason
+            self.verdicts.append((t, reason))
+            self.n["rejected"] += 1
+            self.n["requeried"] += 1
+            self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=reason)))
+            return
         grounding = self.tc.get("grounding", {})
+        invalid = [r for r in job.get("grounding", []) if r.get("kind") == "GROUND_LABEL" and not r["accepted"]]
+        if grounding.get("enabled") and invalid:
+            digest = hashlib.sha256(self.source.jpeg(tag["t"])).hexdigest()
+            invalid = [r for r in invalid if r["source_sha256"] == digest]
+            if invalid:
+                reason = "target label invalid"
+                job["verdict"] = reason
+                self.verdicts.append((t, reason))
+                self.n["rejected"] += 1
+                self.n["requeried"] += 1
+                self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=invalid[0]["reason"])))
+                return
         if grounding.get("enabled") and grounding.get("menu_check"):
             contract = js.get("contract", {})
             if contract.get("action") == "keep":

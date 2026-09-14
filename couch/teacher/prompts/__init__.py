@@ -77,6 +77,10 @@ def live(ctx):
             " from top to bottom. For each target or hazard, return cell:"
             " the label of the cell holding most of that object."
         )
+    line += (
+        " For each target or hazard, label is a short object noun phrase describing what to find. "
+        "Put coordinates only in cell or box_2d, never in label."
+    )
     return parts + [text(line)]
 
 

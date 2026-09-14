@@ -168,7 +168,7 @@ class Servo:
         self.best, self.hold_until, self.choice = None, t, -1
         self.lost_off = False
         self.lost_since, self.hold_phi, self.last_t = None, 0.0, t
-        self.hold_edge, self.probe_cursor = 0.0, 0
+        self.hold_edge, self.hold_area, self.probe_cursor = 0.0, 0.0, 0
         self.order = np.arange(len(self.actions))
         if self.cfg.get("balanced_bootstrap", False):
             other = np.setdiff1d(self.order, self.adjacent)
@@ -231,7 +231,7 @@ class Servo:
         edge = min(target[0], target[1], 1 - target[0], 1 - target[1])
         if self.best is None:
             self.best, self.hold_phi, self.last_t = p, p, t
-            self.hold_edge = edge
+            self.hold_edge, self.hold_area = edge, target[2]
         self.elapsed[self.owner] += max(0, t - self.last_t)
         self.stalled[self.owner] += max(0, t - self.last_t)
         self.last_t = t
@@ -249,7 +249,14 @@ class Servo:
             and self.choice >= 0
             and self.sticks[self.choice]
             and (
-                (c.get("interrupt_phi_drop", 0) > 0 and p < self.hold_phi - c["interrupt_phi_drop"])
+                (
+                    c.get("interrupt_phi_drop", 0) > 0
+                    and p < self.hold_phi - c["interrupt_phi_drop"]
+                    and (
+                        c.get("interrupt_area_ratio") is None
+                        or target[2] < c["interrupt_area_ratio"] * self.hold_area
+                    )
+                )
                 or (edge < c.get("edge_margin", 0) and edge < self.hold_edge)
             )
         )
@@ -259,7 +266,7 @@ class Servo:
             d = c["ema"]
             self.gain_var = d * self.gain_var + (1 - d) * (gain - self.gain_mean) ** 2
             self.gain_mean = d * self.gain_mean + (1 - d) * gain
-            self.hold_phi, self.hold_edge = p, edge
+            self.hold_phi, self.hold_edge, self.hold_area = p, edge, target[2]
             self.owner = int(self.rng.random() < self.eps)
             holds = np.where(
                 count < c.get("measured_samples", 0), c.get("unmeasured_hold_ticks", c["hold_ticks"]), c["hold_ticks"]

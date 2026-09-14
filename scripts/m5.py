@@ -13,6 +13,7 @@ import numpy as np
 
 from couch.adapter.sm64 import Sm64
 from couch.memory.replay import LEDGER_KIND, Replay, Table
+from couch.runtime.initial import stage
 from couch.runtime.main import main
 
 TELEM = struct.Struct("<IhhBBhfff")
@@ -62,11 +63,24 @@ def score(run):
     return result
 
 
-def start(run, seed=1, minutes=180, unwhiten_tracker=False, url="http://127.0.0.1:8090", config=None):
+def start(
+    run,
+    seed=1,
+    minutes=180,
+    unwhiten_tracker=False,
+    url="http://127.0.0.1:8090",
+    config=None,
+    initial_checkpoint=None,
+    initial_pca=None,
+):
     run = Path(run)
     if run.exists() and any(run.iterdir()):
         raise FileExistsError(f"Run directory is not empty: {run}")
     run.mkdir(parents=True, exist_ok=True)
+    if (initial_checkpoint is None) != (initial_pca is None):
+        raise ValueError("Initial checkpoint and PCA must be supplied together")
+    if initial_checkpoint is not None:
+        stage(run, initial_checkpoint, initial_pca)
     if config is not None:
         (run / "config.yaml").write_bytes(Path(config).read_bytes())
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -131,4 +145,6 @@ if __name__ == "__main__":
             len(sys.argv) > 4 and sys.argv[4] == "unwhitened",
             sys.argv[5] if len(sys.argv) > 5 else "http://127.0.0.1:8090",
             sys.argv[6] if len(sys.argv) > 6 else None,
+            sys.argv[7] if len(sys.argv) > 7 else None,
+            sys.argv[8] if len(sys.argv) > 8 else None,
         )

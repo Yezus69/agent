@@ -17,6 +17,7 @@ from couch.memory.replay import LIVE_REASON, REQUEST_KIND, SCRIPTED_SOURCE, TABL
 from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import TopoMap, save_snapshot
 from couch.perception import hud
+from couch.perception.encoder import PCA
 from couch.perception.exposure import resolve
 from couch.perception.rgb_tracker import RGBTracker
 from couch.perception.servo import Effects, Servo, compose
@@ -410,7 +411,9 @@ class Actor:
         if self.pca is None:
             self.calib.push(getattr(self.adapter, "native", []))
             if t == self.fit_t:
-                self.pca = self.calib.fit(self.enc, self.device)
+                basis = self.run_dir / "initial" / "pca.pt"
+                self.pca = PCA.load(basis, self.device) if basis.exists() else self.calib.fit(self.enc, self.device)
+                self.calib.frames.clear()
                 self.pca.save(self.run_dir / "pca.pt")
                 self.kernel.pca(self.pca)
                 if self.cfg["perception"]["tracker"].get("unwhitened_matching"):

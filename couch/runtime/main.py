@@ -12,8 +12,9 @@ from couch.assessor.psi_kappa import Assessor
 from couch.configs import load
 from couch.memory.replay import Replay
 from couch.perception.encoder import Encoder
-from couch.runtime import probe
+from couch.runtime import initial, probe
 from couch.runtime.actor import Actor
+from couch.runtime.episodic_retry import EpisodicRetry
 from couch.student.model import Student
 from couch.teacher.embed import recover_embedding
 
@@ -84,7 +85,9 @@ def main(
         )
         script = coldstart(cfg, np.random.default_rng(seed))
         actor = Actor(cfg, game, enc, student, replay, dev, run, "student", run / "pub", script, Assessor(), teacher)
+        initial.actor(actor, run)
         restarts, probe_reset = 0, False
+        retry = EpisodicRetry(rc, hz, len(script))
 
         def stopped():
             nonlocal restarts, probe_reset
@@ -111,6 +114,21 @@ def main(
                 game.reset()
                 actor.reset_event()
                 probe_reset = True
+            if retry.lost_ticks and retry.step(actor.t, actor.tracked_box() is not None, actor.ledger.rows):
+                with (run / "runtime_retries.jsonl").open("a") as events:
+                    events.write(
+                        json.dumps(
+                            dict(
+                                t=actor.t,
+                                lost_s=(actor.t - retry.visible_t) / hz,
+                                progress_s=(actor.t - retry.progress_t) / hz,
+                            )
+                        )
+                        + "\n"
+                    )
+                game.reset()
+                actor.reset_event()
+                retry.reset(actor.t)
             return False
 
         stats = actor.run(n, True, stopped)

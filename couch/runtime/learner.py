@@ -19,6 +19,7 @@ from couch.memory.ledger import Ledger
 from couch.memory.replay import Replay, Table
 from couch.memory.skills import anchor_steps, sample, segments, windows
 from couch.memory.topomap import Snapshot
+from couch.runtime import initial
 from couch.runtime.checkpoint import Checkpoints
 from couch.runtime.publish import replace, write_blob
 from couch.student.model import Student
@@ -300,7 +301,7 @@ def main(run_dir, seed=1):
     )
     checkpoints = Checkpoints(rd, cfg)
     try:
-        if checkpoints.restore(trainer) is not None:
+        if checkpoints.restore(trainer) is not None or initial.learner(trainer, rd):
             write_blob(*trainer.approved.publish(), rd / "pub")
         run(
             trainer,

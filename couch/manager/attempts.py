@@ -6,7 +6,7 @@ import numpy as np
 from couch.manager import candidates as cd
 from couch.manager.scoring import p_intent, pick, scores
 from couch.memory.replay import LIVE_REASON, REQUEST_KIND
-from couch.teacher.guards import OUTCOME, TYPE, menu_rejected, same_goal
+from couch.teacher.guards import OUTCOME, TYPE, menu_rejected, repeat_goal, same_goal
 
 SUCCESS, TIMEOUT, DEATH, SUPERSEDED, RESET, UNCONFIRMED = (OUTCOME.index(o) for o in OUTCOME)
 LIVE, MENU = REQUEST_KIND.index("LIVE"), TYPE.index("menu")
@@ -58,6 +58,8 @@ class Manager:
         self.active = self.teacher = self.queued = self.e_g_hat = None
         self.shelved, self.attempts, self.history = {}, {}, []
         self.next_id, self.n_contracts, self.prev_row = 1, 0, -1
+        self.reset_t = -1
+        self.full_contract = cfg["teacher"].get("live_full_contract", False)
         self.lambda_prior, self.lambda_self = self.cfg["lambda_prior"]["start"], self.cfg["lambda_self"]["before"]
         self.S_H, self.births_per_min, self.teacher_on = self.cfg["S_H_init"], 0.0, True
         self.nocontrol_ticks, self.armed, self.kept = 0, False, None
@@ -120,11 +122,14 @@ class Manager:
     def proposals(self, rows, tracked=None):
         new = rows[self.n_contracts :]
         self.n_contracts = len(rows)
+        new = new[new["sent_frame_t"] >= self.reset_t]
         if not len(new):
             return False
         c, a = cd.from_row(new[-1]), self.active
         s = c.success
-        if same_goal(s["type"], c.target_node, s["elem_name"], s["k"], [x["box"] for x in c.targets], a, tracked):
+        if (
+            self.full_contract and repeat_goal(c.text, c.type, s["type"], c.args, a)
+        ) or same_goal(s["type"], c.target_node, s["elem_name"], s["k"], [x["box"] for x in c.targets], a, tracked):
             self.kept = c
             return False
         if c.type == MENU and self.menu_blocked:
@@ -432,7 +437,8 @@ class Manager:
             return "death"
         if k == "reset":
             self.close(RESET, t, cur, ledger_flags)
-            self.queued = None
+            self.reset_t = max(self.reset_t, t)
+            self.teacher = self.queued = self.kept = None
             return "reset"
         if k == "life_lost_cleared":
             rows = self.table.rows

@@ -90,6 +90,15 @@ def same_goal(success, target_node, elem, k, boxes, active, tracked=None):
     return False
 
 
+def repeat_goal(text, type_, success, args, active):
+    return (
+        active is not None and active.source == SOURCE.index("teacher")
+        and type_ == TYPE.index("navigate") and success == SUCCESS.index("place_transition")
+        and active.text == text and active.type == type_
+        and active_success(active) == success and active.args == args
+    )
+
+
 def menu_rejected(type_, armed, nocontrol, ctrl, pause_recent):
     return (
         type_ == TYPE.index("menu")
@@ -217,6 +226,8 @@ def apply(js, ctx):
     near = table.nearest(e_g, 1)
     schema_id = near[0][0] if near and near[0][1] > table.merge_cos else table.next_id
     active = ctx.get("active")
+    if ctx.get("full_contract") and repeat_goal(text, TYPE.index(type_), SUCCESS.index(st), args, active):
+        return None, "keep"
     if same_goal(
         SUCCESS.index(st),
         place,

@@ -416,7 +416,7 @@ def test_precondition_sequencing(tmp_path):
     r = tables["attempts"].rows
     assert b.instance_id == 2 and b.proposal_id == 0 and r["successor"][a.row] == 2 and r["outcome"][a.row] == SUCCESS
     mgr.on_event(dict(kind="reset"), T0 + 50, 0, FLAGS)
-    propose(mgr, tables, pre_at_node=4)
+    propose(mgr, tables, pre_at_node=4, sent_frame_t=T0 + 51, issued_t=T0 + 51)
     c = mgr.candidates(T0 + 51, 0)[0]
     ch = mgr.preconditions(c, 0, hv, hm, m.hops)
     mgr.commit(ch, T0 + 51, 0, FLAGS, [ch], 0.0)
@@ -425,22 +425,22 @@ def test_precondition_sequencing(tmp_path):
         mgr.tick(T0 + 52 + k, 0, 0, FLAGS)
     assert mgr.active is None and mgr.queued is None
     assert mgr.decide(T0 + 700, 0, mgr.candidates(T0 + 700, 0), score_const(), True).kind == "frontier"
-    propose(mgr, tables, pre_at_node=1)
+    propose(mgr, tables, pre_at_node=1, sent_frame_t=T0 + 701, issued_t=T0 + 701)
     c = mgr.candidates(T0 + 701, 0)[0]
     assert mgr.preconditions(c, 0, hv, hm, m.hops) is None and mgr.teacher is None
     q = tables["requests"].rows
     assert q["reason"][-1] == LIVE_REASON.index("precondition") and q["text"][-1] == b"open the big door"
-    propose(mgr, tables, pre_elem=1, pre_min=1)
+    propose(mgr, tables, pre_elem=1, pre_min=1, sent_frame_t=T0 + 702, issued_t=T0 + 702)
     c = mgr.candidates(T0 + 702, 0)[0]
     assert c.preconditions == [dict(counter_elem=1, counter_min=1)]
     assert mgr.preconditions(c, 0, hv, hm, m.hops) is None and len(q) + 1 == len(tables["requests"])
     hv[1] = 1
-    propose(mgr, tables, pre_elem=1, pre_min=1)
+    propose(mgr, tables, pre_elem=1, pre_min=1, sent_frame_t=T0 + 703, issued_t=T0 + 703)
     c = mgr.candidates(T0 + 703, 0)[0]
     assert mgr.preconditions(c, 0, hv, hm, m.hops) is c
     hm[1] = 0
     assert mgr.preconditions(c, 0, hv, hm, m.hops) is None
-    propose(mgr, tables, pre_at_node=0)
+    propose(mgr, tables, pre_at_node=0, sent_frame_t=T0 + 704, issued_t=T0 + 704)
     c = mgr.candidates(T0 + 704, 0)[0]
     assert mgr.preconditions(c, 0, hv, hm, m.hops) is c
 

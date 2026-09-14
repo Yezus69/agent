@@ -1,8 +1,9 @@
 import copy
 import hashlib
+import re
 from dataclasses import asdict
 
-from couch.teacher.client import image_part
+from couch.teacher.client import Reply, image_part
 
 
 def messages(current, label, budget=560, image_model=None):
@@ -47,6 +48,16 @@ def menu_contract(contract):
     return contract.get("type") == "menu" or contract.get("success", {}).get("type") == "menu_cleared"
 
 
+def semantic_label(label):
+    if not isinstance(label, str) or not any(c.isalpha() for c in label):
+        return False
+    words = re.findall(r"\w+", label.casefold())
+    coordinate = "".join(w for w in words if w not in {
+        "grid", "cell", "cells", "point", "points", "coordinate", "coordinates", "and",
+    })
+    return re.fullmatch(r"(?:[a-z]{1,3}[0-9]{1,3})+", coordinate) is None
+
+
 def refine(client, js, current, config, image_model=None, active=None):
     out, records = copy.deepcopy(js), []
     contract = out.get("contract") or {}
@@ -68,9 +79,16 @@ def refine(client, js, current, config, image_model=None, active=None):
     targets = out.get("targets") or []
     if not targets:
         return out, records
-    label = targets[0].get("label", "").strip()
+    raw_label = targets[0].get("label", "")
+    label = raw_label.strip() if isinstance(raw_label, str) else ""
     out["targets"] = []
-    if not label:
+    if not semantic_label(label):
+        out["macro"] = None
+        records.append(dict(
+            kind="GROUND_LABEL", label=label, source_sha256=hashlib.sha256(current).hexdigest(),
+            messages=[], reply=asdict(Reply("", None, False, "not_requested", 0, 0, 0.0, False)), accepted=False,
+            reason="unusable target label; name the object in label and put coordinates in cell or box_2d",
+        ))
         return out, records
     request = messages(current, label, config.get("image_tokens", 560), image_model)
     reply = client.chat(request, "GROUND")

@@ -2,6 +2,7 @@ import hashlib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 
 from couch.runtime.teacher_loop import TeacherLoop
@@ -16,7 +17,9 @@ class ContinueLive(Exception):
 def loop_and_job(accepted=False, absent=True):
     loop = TeacherLoop.__new__(TeacherLoop)
     loop.tc = dict(live={}, grounding=dict(enabled=True, menu_check=True))
-    loop.source = SimpleNamespace(jpeg=lambda _: b"source")
+    loop.source = SimpleNamespace(
+        jpeg=lambda _: b"source", rows=lambda _: np.empty(0, dtype=[("kind", "u1"), ("t", "i8")])
+    )
     loop.verdicts, loop.n = [], dict(rejected=0, requeried=0)
     loop.push, loop.narrative, loop.schemas = Mock(), Mock(), Mock()
     loop.ground_labels = Mock(side_effect=ContinueLive)
