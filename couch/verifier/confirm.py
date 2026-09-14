@@ -35,6 +35,8 @@ class Verifier:
             Root(cfg["ledger"]["root"], hz, hud_source, ledger),
         )
         tv = cfg["teacher"]["verify"]
+        self.review_gap = round(hz * tv.get("transition_review_s", 0))
+        self.review_wait = round(hz * tv.get("transition_wait_s", 30))
         self.gap, self.min_gap, self.sample_p = (
             round(hz / tv["max_per_s"]),
             tv["min_gap_s"] * hz,
@@ -60,7 +62,42 @@ class Verifier:
         )
         self.done, self.psi_prev, self.psi_sent, self.last_sent, self.block = False, None, False, -(10**9), (-1, -1)
         self.pending = []
+        self.target_seen, self.last_claim, self.review_after = False, -1, t
         self.need.start(None if inst is None else inst.success, t, cur, -1 if inst is None else inst.hops_at_start)
+
+    def waiting(self, t):
+        if not self.review_gap:
+            return False
+        expired = any(t - j["requested_t"] >= self.review_wait for j in self.pending)
+        if expired:
+            self.pending = [j for j in self.pending if t - j["requested_t"] < self.review_wait]
+            self.review_after = max(self.review_after, t + self.review_gap)
+        return self.inst is not None and not self.done and bool(self.pending)
+
+    def claims(self, rows, t, node_at):
+        if (
+            self.waiting(t)
+            or not self.review_gap
+            or t < self.review_after
+            or not self.teacher_on
+            or self.inst is None
+            or self.done
+        ):
+            return
+        if self.inst.success["type"] not in (PLACE, STATE, MENU, TEACHER) or t - self.last_sent < self.gap:
+            return
+        for r in reversed(rows):
+            after = int(r["t_end"])
+            if (
+                int(r["instance"]) == self.iid
+                and int(r["kind"]) == 1
+                and int(r["end_state"]) == 3
+                and self.t0 + self.min_gap <= after <= t
+                and after > self.last_claim
+            ):
+                self.last_claim = after
+                self.request("achieved", t, int(node_at(after)), after_t=after)
+                return
 
     def check(self, inst, t, cur, new_node, nocontrol, ctrl, psi, hops, teacher_on, f_window=None):
         self.t, self.cur, self.teacher_on = t, cur, teacher_on
@@ -70,6 +107,19 @@ class Verifier:
         st, fired = inst.success["type"], self.need(t, cur, new_node, nocontrol, ctrl, hops)
         rising = self.psi_prev is not None and self.psi_prev < self.psi_thr <= psi
         self.psi_prev = psi
+        self.target_seen |= self.need.tracker.area_hist[0, -1] > 0
+        if self.waiting(t) or (self.review_gap and t < self.review_after):
+            return None
+        if (
+            self.review_gap
+            and teacher_on
+            and st == PLACE
+            and self.target_seen
+            and (self.need.new or self.need.tracker.changed[0])
+            and t - max(self.t0, self.last_sent) >= self.review_gap
+        ):
+            self.request("scene_change", t, cur)
+            return None
         if st == TEACHER:
             if rising and not self.psi_sent and teacher_on and t - self.t0 >= self.min_gap:
                 self.psi_sent = True
@@ -93,35 +143,48 @@ class Verifier:
             return None
         return self.complete(t, cur, -1, 1)
 
-    def request(self, reason, t, cur):
+    def request(self, reason, t, cur, after_t=None):
         inst = self.inst
+        after_t = t if after_t is None else after_t
         self.req.append(
             t=t,
             kind=VERIFY_KIND,
             reason=VERIFY_REASON.index(reason),
             instance=inst.instance_id,
             before_t=self.t0,
-            after_t=t,
+            after_t=after_t,
             n_attempts=inst.n_attempts,
             shelved=0,
             text=str(inst.text).encode()[:120],
             evidence=str(inst.success.get("evidence") or "").encode()[:160],
         )
         self.last_sent = t
-        self.pending.append(dict(after_t=t, reason=reason, node=cur, pre=pre_region(self.hist, cur)))
+        self.pending.append(
+            dict(after_t=after_t, requested_t=t, reason=reason, node=cur, pre=pre_region(self.hist, cur))
+        )
 
     def resolve(self):
+        self.waiting(self.t)
         out = None
         for r in self.labels.rows[self.cursor :]:
             self.cursor += 1
             after, ans = int(r["after_t"]), int(r["answer"])
             if self.inst is None or self.done or int(r["instance"]) != self.iid:
                 continue
-            if self.inst.success["type"] == TEACHER:
+            if self.inst.success["type"] == TEACHER and not self.review_gap:
                 if ans == 1 and after - int(r["before_t"]) >= self.min_gap:
                     out = self.complete(self.t, self.cur, 1, 0)
                 continue
-            job = next((j for j in self.pending if j["after_t"] == after and j["reason"] == "necessary"), None)
+            if int(r["before_t"]) != self.t0 or after < self.t0 + self.min_gap:
+                continue
+            job = next(
+                (
+                    j
+                    for j in self.pending
+                    if j["after_t"] == after and j["reason"] in ("necessary", "achieved", "scene_change", "psi_cross")
+                ),
+                None,
+            )
             if job is None:
                 continue
             self.pending = [j for j in self.pending if j["after_t"] > after]

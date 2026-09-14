@@ -260,12 +260,98 @@ def test_motor_macro_bypasses_servo_and_records_complete_causal_action(tmp_path,
     try:
         actor.queue_rgb([300, 300, 600, 600], 0)
         actor.run(9, pace=False)
-        assert calls == [8] and actor.macro_i == 8
+        assert calls == [] and actor.macro_i == 8
+        assert actor.motor_wait_until == 7 + 20 * cfg["runtime"]["tick_hz"]
         assert (replay.m["a"][:8] == script).all()
         assert (replay.m["a_exposure"][1:9] == script).all()
         assert (replay.m["scripted_source"][:8] == SCRIPTED_SOURCE.index("macro")).all()
-        assert replay.m["override_mask"][:8].all() and not replay.m["mu_logprob"][:8].any()
-        assert not replay.m["ambiguous"][:9].any() and actor.kernel.syncs == 9
+        assert (replay.m["a"][8] == NEUTRAL).all()
+        assert replay.m["scripted_source"][8] == SCRIPTED_SOURCE.index("injected")
+        assert replay.m["override_mask"][:9].all() and not replay.m["mu_logprob"][:9].any()
+        actor.motor_wait_until = actor.t
+        actor.run(1, pace=False)
+        assert calls == [9] and actor.macro_i == 8
+        assert (replay.m["a_exposure"][9] == NEUTRAL).all()
+        assert not replay.m["ambiguous"][:10].any() and actor.kernel.syncs == 10
+    finally:
+        actor.close()
+
+
+@cuda
+def test_transition_review_hold_completion_and_next_goal_in_actor(tmp_path, enc, cfg):
+    from couch.learn import rewards
+    from couch.manager.candidates import Cand, success
+    from couch.memory.replay import REQUEST_KIND, VERIFY_REASON
+
+    torch.cuda.set_device(enc.device)
+    cfg["perception"]["pca"]["fit_at_s"] = 1000
+    cfg["perception"]["tracker"]["rgb"] = dict(enabled=True)
+    cfg["teacher"]["verify"].update(transition_review_s=2, transition_wait_s=30)
+    adapter = FakeAdapter(np.random.default_rng(14))
+    before, after = adapter.frames[0].copy(), adapter.frames[1].copy()
+    adapter.frames[:3], adapter.frames[3:] = before, after
+    replay = Replay(tmp_path / "replay", P, 15, 67, 64)
+    actor = Actor(cfg, adapter, enc, build(0, enc.device), replay, enc.device, tmp_path, "student", teacher=True)
+    feature, embedding = np.eye(1, 128, dtype=np.float32)[0], np.eye(1, 256, dtype=np.float32)[0]
+    target = dict(box=[300, 300, 600, 600], tgt_feat=feature, cx=0.45, cy=0.45, area=0.09, valid=1)
+    first = Cand(
+        "teacher", 0, 1, (None, None, None), "cross the visible opening", embedding, 0, 0,
+        success(2, evidence="the view changes from the source side to the room beyond"),
+        np.zeros(945, np.float32), targets=[target],
+    )
+    second = Cand(
+        "teacher", 0, 2, (None, None, None, 2), "interact with the visible object", np.roll(embedding, 1), 0, 1,
+        success(3, evidence="the object changes after interaction", target_track=2),
+        np.ones(945, np.float32), targets=[target],
+    )
+    try:
+        actor.map.calibrate(np.linspace(0.5, 1, 101), embedding, 0)
+        actor.run(1, pace=False)
+        initial = actor.manager.commit(first, actor.t, 0, actor.lf, [first], 0)
+        actor.on_commit(initial, actor.t, 0)
+        actor.run(25, pace=False)
+        requests = actor.tab["requests"].rows
+        jobs = requests[
+            (requests["kind"] == REQUEST_KIND.index("VERIFY"))
+            & (requests["reason"] == VERIFY_REASON.index("scene_change"))
+        ]
+        assert len(jobs) == 1 and actor.verifier.waiting(actor.t)
+        job = jobs[0].copy()
+        assert job["before_t"] == initial.t_start and job["after_t"] >= initial.t_start + 20
+        assert replay.m["tfeats"][: actor.t, 0, 2].max() < 0.15
+        assert not actor.ledger.events("completion") and actor.manager.active is initial
+        actor.manager.teacher, actor.forced = second, True
+        age = initial.age_ticks
+        held_from = int(job["after_t"]) + 1
+        actor.run(2, pace=False)
+        assert actor.manager.active is initial and initial.age_ticks == age and actor.forced
+        held_to = actor.t
+        assert (replay.m["a"][held_from:held_to] == NEUTRAL).all()
+        assert replay.m["override_mask"][held_from:held_to].all()
+        assert not replay.m["mu_logprob"][held_from:held_to].any()
+        assert (replay.m["scripted_source"][held_from:held_to] == SCRIPTED_SOURCE.index("injected")).all()
+        labels = Table.open(tmp_path / "replay", "verify_labels", "w")
+        labels.append(
+            instance=initial.instance_id, before_t=job["before_t"], after_t=job["after_t"],
+            answer=1, query_t=actor.t,
+        )
+        actor.run(2, pace=False)
+        completed, = actor.ledger.events("completion")
+        crossing, = actor.ledger.events("crossing")
+        done_t = int(completed["t"])
+        assert completed["instance"] == crossing["instance"] == initial.instance_id
+        assert completed["paid"] == 1 and completed["confirmation"] == 1 and not completed["soft"]
+        assert replay.m["goal_instance_id"][done_t] == initial.instance_id
+        assert actor.manager.active.schema_id == second.schema_id and not actor.verifier.waiting(actor.t)
+        assert replay.m["goal_instance_id"][done_t + 1] == actor.manager.active.instance_id
+        attempt = actor.tab["attempts"].rows[0]
+        assert attempt["outcome"] == 0 and attempt["t_end"] == done_t
+        assert attempt["successor"] == actor.manager.active.instance_id
+        win = {key: value[: actor.t][None] for key, value in replay.m.items()}
+        credit = rewards.labels(win, None, cfg, 0, ledger=actor.ledger)
+        assert credit["completion_paid"].sum() == 1 and credit["completion_paid"][0, done_t]
+        assert (replay.m["a_exposure"][1:actor.t] == replay.m["a"][:actor.t - 1]).all()
+        assert actor.kernel.syncs == actor.t and not replay.m["ambiguous"][:actor.t].any()
     finally:
         actor.close()
 

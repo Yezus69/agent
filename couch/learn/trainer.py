@@ -13,6 +13,7 @@ from couch.learn import gate, losses, overfit, qh, recovery, rewards, vtrace
 from couch.learn.anchors import Approved, host_copy
 from couch.learn.imagine import imagine
 from couch.learn.streams import idm_pairs
+from couch.memory.replay import SCRIPTED_SOURCE
 from couch.memory.skills import windows
 from couch.student.blocks import ckpt
 from couch.student.heads import twohot_ce, twohot_decode
@@ -41,6 +42,7 @@ WIN = PERCEPTION + (
     "ambiguous",
     "mu_logprob",
     "scripted",
+    "scripted_source",
     "override_mask",
     "pause_mask",
     "a_exposure",
@@ -466,7 +468,8 @@ class Trainer:
             motor = d["motor_positive"][ar, keep].bool() & (inst[ar, keep] > 0) & d["local_valid"][ar, keep]
             rise |= motor
             rise &= ~d["motor_holdout"][ar, keep].bool()
-        m = valid & override.any(-1) & rise
+        injected = d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("injected")
+        m = valid & override.any(-1) & rise & ~injected
         wb = (bc["beta"] * adv / S).exp().clamp(max=bc["clip"])
         wb = torch.where(motor, torch.ones_like(wb), wb)
         xd = torch.cat([u[ar, keep].detach(), p[ar, keep].detach(), gctx[ar, keep], fl[ar, keep]], -1)

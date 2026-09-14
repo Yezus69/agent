@@ -277,6 +277,7 @@ def test_trainer_bc_learns_only_stable_held_approaches(trainer, monkeypatch):
         flags=torch.zeros(*shape, 32),
         a=torch.tensor(st.neutral).expand(action_shape).clone(),
         override_mask=torch.ones(action_shape, dtype=torch.bool),
+        scripted_source=torch.full(shape, 2, dtype=torch.uint8),
         pause_mask=torch.zeros(action_shape, dtype=torch.bool),
         mu_logprob=torch.zeros(action_shape),
         next_logits=torch.zeros(*shape, 32),

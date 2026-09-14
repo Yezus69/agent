@@ -19,6 +19,8 @@ HELD = ("HUD_CHANGE", "HUD_READ", "VERIFY")
 
 
 def rank(job):
+    if job["kind"] == "VERIFY" and job.get("forced", False):
+        return 0.5
     return PRIORITY.index("LIVE_FORCED" if job.get("forced", False) and job["kind"] == "LIVE" else job["kind"])
 
 
@@ -73,6 +75,7 @@ class Admission:
             self.windows.add(int(now // self.strategy_every))
         queued = any(j["kind"] == "STRATEGY" for j in self.queue)
         hold = win and queued and int(now // self.strategy_every) != self.strategy_win
+
         def priority(job):
             if self.interleave_bootstrap and job["kind"] == "LIVE" and not job.get("forced", False):
                 return PRIORITY.index("CONTROLS") - 0.5
@@ -80,7 +83,7 @@ class Admission:
 
         for job in sorted(self.queue, key=priority):
             k, forced = job["kind"], job.get("forced", False)
-            if hold and k in HELD:
+            if hold and k in HELD and not (k == "VERIFY" and forced):
                 continue
             if k == "STRATEGY" and not forced:
                 if not win or (int(now // self.strategy_every) == self.strategy_win and not job.get("preempted")):

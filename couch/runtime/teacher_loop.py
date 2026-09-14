@@ -10,7 +10,7 @@ import numpy as np
 
 from couch.adapter.base import STICK
 from couch.configs import load
-from couch.memory.replay import LEDGER_KIND, LIVE_REASON, REQUEST_KIND, TABLES, Replay, Table
+from couch.memory.replay import LEDGER_KIND, LIVE_REASON, REQUEST_KIND, TABLES, VERIFY_REASON, Replay, Table
 from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import Snapshot
 from couch.perception import hud
@@ -309,7 +309,8 @@ class TeacherLoop:
         elif kind == "VERIFY":
             ev = r["evidence"].decode(errors="replace") or text
             pl = dict(instance=int(r["instance"]), before_t=int(r["before_t"]), after_t=int(r["after_t"]))
-            self.push(dict(kind="VERIFY", payload=dict(pl, goal=text, evidence=ev)))
+            urgent = VERIFY_REASON[r["reason"]] in ("achieved", "scene_change")
+            self.push(dict(kind="VERIFY", forced=urgent, payload=dict(pl, goal=text, evidence=ev)))
         else:
             self.push(dict(kind="STRATEGY", forced=True, payload=dict(stuck=True)))
 
@@ -496,7 +497,7 @@ class TeacherLoop:
                 experiment = episode(self.source, t, self.hz, self.motor_reviewed_end)
                 if experiment is not None:
                     experiment["actions"] = action_text(
-                        self.source.replay.m["a"][experiment["start"]:experiment["end"]], self.spec, self.hz
+                        self.source.replay.m["a"][experiment["start"] : experiment["end"]], self.spec, self.hz
                     )
                     job["motor_episode"] = experiment
             job["som"] = self.mode == "som"
@@ -527,9 +528,9 @@ class TeacherLoop:
                 motor=self.tc.get("motor", {}).get("enabled", False),
                 motor_history=self.motor_history[-6:],
                 experiment=experiment,
-                experiment_frames=[] if experiment is None else [
-                    self.source.jpeg(experiment[key]) for key in ("start", "end")
-                ],
+                experiment_frames=[]
+                if experiment is None
+                else [self.source.jpeg(experiment[key]) for key in ("start", "end")],
             )
         if k == "RETRO":
             if "a" not in p:
@@ -544,7 +545,14 @@ class TeacherLoop:
         if k == "VERIFY":
             p.setdefault("instance", self.source.instance_at(p["after_t"]))
             before, after = self.source.jpeg(p["before_t"]), self.source.jpeg(p["after_t"])
-            return dict(goal=p["goal"], evidence=p["evidence"], before=before, after=after)
+            attempts = self.source.rows("attempts")
+            source = attempts[attempts["instance"] == p["instance"]]
+            transition = bool(
+                len(source)
+                and source[-1]["success"]
+                in [SUCCESS.index(kind) for kind in ("place_transition", "state_change", "menu_cleared")]
+            )
+            return dict(goal=p["goal"], evidence=p["evidence"], before=before, after=after, transition=transition)
         if k == "STRATEGY":
             ids = self.source.landmarks(self.cfg["map"]["landmarks"]["strategy"], self.named())
             rows = self.source.rows("attempts")
@@ -629,20 +637,29 @@ class TeacherLoop:
             names = []
         schema = (
             enum_schema(qk, names, ctx.get("role_names"), job.get("som", False), ctx["full_contract"])
-            if names or (qk == "LIVE" and ctx["full_contract"]) else None
+            if names or (qk == "LIVE" and ctx["full_contract"])
+            else None
         )
         if qk == "LIVE" and schema is not None and self.tc.get("grounding", {}).get("enabled", False):
             schema["properties"]["targets"]["items"]["required"] = [
-                "label", "cell" if job.get("som", False) else "box_2d"
+                "label",
+                "cell" if job.get("som", False) else "box_2d",
             ]
         if qk == "LIVE" and ctx.get("motor"):
             schema["properties"]["macro"]["maxItems"] = 1
             schema["properties"]["macro"]["items"]["properties"]["ms"]["maximum"] = 2000
             schema["properties"]["macro"]["items"]["properties"]["with"] = {
-                "type": "array", "maxItems": 3,
-                "items": {"type": "object", "required": ["control", "value"], "properties": {
-                    "control": {"enum": names}, "value": {"enum": ["tap", "hold", "release"]},
-                }, "additionalProperties": False},
+                "type": "array",
+                "maxItems": 3,
+                "items": {
+                    "type": "object",
+                    "required": ["control", "value"],
+                    "properties": {
+                        "control": {"enum": names},
+                        "value": {"enum": ["tap", "hold", "release"]},
+                    },
+                    "additionalProperties": False,
+                },
             }
 
         def work():
@@ -694,16 +711,27 @@ class TeacherLoop:
                 self.admission.record("CONTROL_REVIEW", sum(r["seconds"] for r in result["reviews"]))
                 job["motor_review"] = result
                 self.motor_reviewed_end = result["end"]
-                self.motor_history.append(dict(
-                    goal=result["goal"], actions=result["actions"],
-                    result={-2: "unknown", -1: "farther", 0: "same", 1: "closer"}[result["within"]],
-                ))
+                self.motor_history.append(
+                    dict(
+                        goal=result["goal"],
+                        actions=result["actions"],
+                        result={-2: "unknown", -1: "farther", 0: "same", 1: "closer"}[result["within"]],
+                    )
+                )
                 self.tables["clip_labels"].append(
-                    t_start=result["start"], t_end=result["end"], instance=result["instance"],
-                    end_state=-1, within=result["within"], camera_only=-1, damage=result["damage"],
-                    weight=1.0, kind=2, query_t=self.source.t,
+                    t_start=result["start"],
+                    t_end=result["end"],
+                    instance=result["instance"],
+                    end_state=-1,
+                    within=result["within"],
+                    camera_only=-1,
+                    damage=result["damage"],
+                    weight=1.0,
+                    kind=2,
+                    query_t=self.source.t,
                     caption=result["reviews"][0]["answer"].get("evidence", "").encode()[:160]
-                    if result["reviews"][0]["answer"] else b"",
+                    if result["reviews"][0]["answer"]
+                    else b"",
                 )
         elif kind in ("LIVE", "STRATEGY_ROOT", "RETRO", "HUD_READ", "HUD_FOLLOWUP") and not job["payload"].get("retry"):
             self.push(dict(kind=kind, forced=True, payload={**job["payload"], "retry": True}))
@@ -953,10 +981,17 @@ class TeacherLoop:
                 continue
             table = self.tables["ground_labels"]
             table.append(
-                query_id=len(table), sent_frame_t=tag["t"], issued_t=t, source_instance=tag["instance"],
-                type=type_, visible=int(record["accepted"]), e_g=e_g,
+                query_id=len(table),
+                sent_frame_t=tag["t"],
+                issued_t=t,
+                source_instance=tag["instance"],
+                type=type_,
+                visible=int(record["accepted"]),
+                e_g=e_g,
                 box=answer["box_2d"] if record["accepted"] else [-1] * 4,
-                source_sha256=digest.encode(), target_text=label.encode(), goal_text=text.encode(),
+                source_sha256=digest.encode(),
+                target_text=label.encode(),
+                goal_text=text.encode(),
             )
 
     def live(self, js, job, t):
@@ -996,7 +1031,8 @@ class TeacherLoop:
             if contract.get("type") == "menu" or (contract.get("success") or {}).get("type") == "menu_cleared":
                 digest = hashlib.sha256(self.source.jpeg(tag["t"])).hexdigest()
                 checks = [
-                    r for r in job.get("grounding", [])
+                    r
+                    for r in job.get("grounding", [])
                     if r.get("kind") == "MENU_VISIBLE" and r.get("source_sha256") == digest
                 ]
                 if not any(r["accepted"] for r in checks):
@@ -1008,7 +1044,8 @@ class TeacherLoop:
                     self.n["requeried"] += 1
                     line = (
                         "the current-frame check found no visible menu or dialog; propose a visible world goal"
-                        if absent else "the current-frame check could not verify a menu or dialog; inspect again"
+                        if absent
+                        else "the current-frame check could not verify a menu or dialog; inspect again"
                     )
                     self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=line)))
                     return
@@ -1061,7 +1098,12 @@ class TeacherLoop:
         self.narrative.patch(js.get("narrative_delta") or {})
         self.narrative.save(self.run_dir / "narrative.json")
         a = self.source.active(t)
-        if js["progress"] == "achieved" and a is not None and a["instance"] == tag["instance"]:
+        if (
+            not self.tc["verify"].get("transition_review_s", 0)
+            and js["progress"] == "achieved"
+            and a is not None
+            and a["instance"] == tag["instance"]
+        ):
             if a["success"] == VERIFY_IDX and t - a["t_start"] >= self.tc["verify"]["min_gap_s"] * self.hz:
                 text = a["text"].decode(errors="replace")
                 ev = a["evidence"].decode(errors="replace") or text

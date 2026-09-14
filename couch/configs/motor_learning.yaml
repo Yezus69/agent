@@ -1,8 +1,6 @@
 runtime:
   reset_after_probe: true
   bootstrap_wait_s: 60
-  retry_after_lost_s: 120
-  retry_min_interval_s: 300
 potential:
   area_weighted: true
 perception:
@@ -40,6 +38,9 @@ student:
   grounder:
     explicit_visibility_labels: true
 teacher:
+  verify:
+    transition_review_s: 20
+    transition_wait_s: 30
   admission:
     interleave_bootstrap: true
   live_current_only: true

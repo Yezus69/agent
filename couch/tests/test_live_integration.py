@@ -228,7 +228,12 @@ def test_strategy_restart_requires_full_stuck_interval_fresh_plan_and_cooldown(
     actor.long_t, actor.restart_t, actor.restart_pending = last_progress, last_restart, False
     actor.forced, actor.result, actor.lf, actor.v_dis = False, None, np.zeros(16), 0.0
     actor.json_file = lambda name: dict(restart=True, t=issued) if name == "strategy.json" else None
-    actor.verifier = SimpleNamespace(root_verify=lambda rows, node_at: [], damage_labels=lambda rows: [])
+    actor.verifier = SimpleNamespace(
+        root_verify=lambda rows, node_at: [],
+        damage_labels=lambda rows: [],
+        claims=lambda *args: None,
+        waiting=lambda t: False,
+    )
     actor.manager = SimpleNamespace(
         active=None, kept=None, strategy=lambda *args: False, proposals=lambda *args: False, autonomy=lambda *args: None
     )

@@ -258,10 +258,12 @@ class Actor:
         return js
 
     def ingest(self, t, node):
-        for ev in self.verifier.damage_labels(self.rd["clip_labels"].new()):
+        clips = self.rd["clip_labels"].new()
+        for ev in self.verifier.damage_labels(clips):
             self.boundary(ev, t, node)
+        self.verifier.claims(clips, t, lambda after: self.replay.m["node_id"][after])
         self.manager.autonomy(t, self.v_dis, self.json_file("self_mode.json"))
-        js = self.json_file("strategy.json")
+        js = None if self.verifier.waiting(t) else self.json_file("strategy.json")
         if js is not None:
             self.forced |= self.manager.strategy(js, t, node, self.lf)
             gd = self.cfg["teacher"]["guards"]
@@ -344,6 +346,8 @@ class Actor:
                     if r["hud_changed"] != 2:
                         self.change(int(r["t"]), int(s), float(r["vals"][s]), node)
             self.followups(rows, t, node)
+        if self.verifier.waiting(t):
+            return
         self.forced |= self.manager.proposals(self.rd["contracts"].rows, self.tracked_box())
         kept, self.manager.kept = self.manager.kept, None
         if kept is not None and g is not None:
@@ -612,6 +616,8 @@ class Actor:
         self.tab["requests"].append(**row)
 
     def decide(self, t, node, hud_vals, hud_mask, at_boundary):
+        if self.verifier.waiting(t):
+            return
         at_boundary |= self.forced
         self.forced = False
         if node < 0 or (not at_boundary and t % self.hz):
@@ -978,6 +984,9 @@ class Actor:
             a = self.script[t].copy() if scripted else self.a.copy()
             override[:] = True
             sources.add("probe" if scripted else "injected")
+        elif self.verifier.waiting(t):
+            a, override[:] = self.neutral.copy(), True
+            sources.add("injected")
         elif t < self.bootstrap_until:
             a, override[:] = self.neutral.copy(), True
             sources.add("injected")
@@ -986,17 +995,21 @@ class Actor:
             sources.add("injected")
         else:
             cameras = np.array([self.control_class(a)[2] for a in self.servo.actions])
-            steer = None if macro_on and self.motor else self.servo.act(
-                t,
-                0 if g is None else g.instance_id,
-                "" if g is None else TYPE[g.type],
-                tfeats[0],
-                tmask[0],
-                self.reacq,
-                o["effects"],
-                o["effect_count"],
-                o["trusted"].astype(bool),
-                cameras,
+            steer = (
+                None
+                if macro_on and self.motor
+                else self.servo.act(
+                    t,
+                    0 if g is None else g.instance_id,
+                    "" if g is None else TYPE[g.type],
+                    tfeats[0],
+                    tmask[0],
+                    self.reacq,
+                    o["effects"],
+                    o["effect_count"],
+                    o["trusted"].astype(bool),
+                    cameras,
+                )
             )
             self.reacq = False
             if steer is not None:
@@ -1045,7 +1058,8 @@ class Actor:
         else:
             self.verifier.hist.append(int(node))
         at_boundary |= (
-            self.manager.tick(
+            not self.verifier.waiting(t)
+            and self.manager.tick(
                 t,
                 node,
                 nc,

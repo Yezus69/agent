@@ -10,7 +10,17 @@ from couch.student.model import entropy, logprob
 
 
 def bc_gradients(
-    instance, phi, completion=(), invalid=(), masked=(), deaths=(), override=None, pause=None, motor=None, motor_held=()
+    instance,
+    phi,
+    completion=(),
+    invalid=(),
+    masked=(),
+    deaths=(),
+    override=None,
+    pause=None,
+    motor=None,
+    motor_held=(),
+    sources=None,
 ):
     n, cfg = len(instance), load("sm64")
     cfg["learn"].update(T=n - 1, burnin=0)
@@ -42,6 +52,7 @@ def bc_gradients(
     d.update({k: torch.as_tensor(v) for k, v in lab.items()})
     d.update(
         goal_instance_id=torch.as_tensor(inst),
+        scripted_source=torch.full((1, n), 2, dtype=torch.uint8),
         a=torch.zeros(1, n, 1, dtype=torch.long),
         flags=torch.zeros(1, n, 1),
         p=torch.zeros(1, n, 1),
@@ -62,6 +73,8 @@ def bc_gradients(
         local_valid=torch.ones(1, n, dtype=torch.bool),
     )
     d["local_valid"][0, list(invalid)] = False
+    if sources is not None:
+        d["scripted_source"][0] = torch.tensor(sources)
     if motor is not None:
         tr.lc["bc"]["motor_feedback"] = True
         d["motor_positive"] = torch.zeros(1, n, dtype=torch.bool)
@@ -119,3 +132,10 @@ def test_motor_feedback_credits_only_reviewed_actions_without_area_rise():
 
 def test_motor_holdout_excludes_area_qualified_bc():
     assert bc_gradients([1] * 5, [0.1, 0.1, 0.2, 0.4, 0.4], motor=(), motor_held=(1, 2)) == [0, 3]
+
+
+def test_bc_never_imitates_injected_neutral_ticks():
+    sources = [2, 4, 2, 4, 2]
+    assert bc_gradients([1] * 5, [0.1, 0.1, 0.2, 0.4, 0.4], sources=sources) == [0, 2]
+    assert bc_gradients([1] * 5, [0.1] * 5, (3,), sources=sources) == [0, 2]
+    assert bc_gradients([1] * 5, [0.1] * 5, motor=(0, 1, 2, 3), sources=sources) == [0, 2]

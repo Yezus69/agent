@@ -67,14 +67,30 @@ def test_motor_rejects_duplicate_factor():
 
 
 @pytest.mark.parametrize(
-    "answers,within", [(("closer", "farther"), 1), (("closer", "closer"), -2), (("unknown", "same"), -2)]
+    "answers,within",
+    [
+        (("B", "A"), 1),
+        (("A", "B"), -1),
+        (("equal", "equal"), 0),
+        (("B", "B"), -2),
+        (("unknown", "equal"), -2),
+        (("unknown", "unknown"), -2),
+    ],
 )
 def test_review_requires_opposite_order_agreement(monkeypatch, answers, within):
     monkeypatch.setattr(motor, "image_part", lambda *args: {})
     pending = iter(answers)
     client = SimpleNamespace(image_model="gemma")
     client.chat = lambda *args: SimpleNamespace(
-        ok=True, seconds=1, obj=dict(progress=next(pending), damage="none", evidence="relative position")
+        ok=True,
+        seconds=1,
+        obj=dict(
+            preferred=next(pending),
+            damage="none",
+            evidence="relative position",
+            image_a_facts="left of opening",
+            image_b_facts="at opening",
+        ),
     )
     sample = dict(start=5, end=15, instance=1, goal="reach the opening")
     result = motor.review(client, SimpleNamespace(jpeg=lambda t: bytes([t])), sample)
@@ -86,3 +102,61 @@ def test_motor_prompt_removes_contradictory_steering_ban(monkeypatch):
     messages = prompts.messages("LIVE", dict(current_only=True, motor=True))
     assert "Do not give steering advice" not in messages[0]["content"]
     assert "Macros are full actions" in messages[0]["content"]
+
+
+@pytest.mark.parametrize(
+    "damages,expected",
+    [(("none", "none"), 0), (("none", "damage"), 1), (("death", "none"), 2), (("none", "unknown"), -1)],
+)
+def test_review_requires_both_damage_reports_for_safe_credit(monkeypatch, damages, expected):
+    monkeypatch.setattr(motor, "image_part", lambda *args: {})
+    pending = iter(zip(("B", "A"), damages, strict=True))
+    client = SimpleNamespace(image_model="gemma")
+
+    def chat(*args):
+        preferred, damage = next(pending)
+        return SimpleNamespace(
+            ok=True, seconds=1, obj=dict(preferred=preferred, damage=damage, evidence="visible relation")
+        )
+
+    client.chat = chat
+    result = motor.review(
+        client, SimpleNamespace(jpeg=lambda t: bytes([t])), dict(start=5, end=15, instance=1, goal="reach opening")
+    )
+    assert result["within"] == 1 and result["damage"] == expected
+    assert (result["within"] == 1 and result["damage"] == 0) == (damages == ("none", "none"))
+
+
+def test_review_swaps_images_without_exposing_action_intent(monkeypatch):
+    monkeypatch.setattr(motor, "image_part", lambda jpeg, *args: dict(type="test_image", jpeg=jpeg))
+    calls = []
+    client = SimpleNamespace(image_model="gemma")
+
+    def chat(messages, *args):
+        calls.append(messages)
+        return SimpleNamespace(ok=True, seconds=1, obj=dict(preferred="equal", damage="none", evidence="unchanged"))
+
+    client.chat = chat
+    motor.review(
+        client,
+        SimpleNamespace(jpeg=lambda t: bytes([t])),
+        dict(start=5, end=15, instance=1, goal="reach opening", actions="1s: stick_l=forward"),
+    )
+    pairs = [[item["jpeg"] for item in messages[1]["content"] if item["type"] == "test_image"] for messages in calls]
+    assert pairs == [[bytes([5]), bytes([15])], [bytes([15]), bytes([5])]]
+    assert "stick_l" not in str(calls) and "chronological order is intentionally unspecified" in str(calls)
+
+
+def test_review_rejects_failed_reverse_request(monkeypatch):
+    monkeypatch.setattr(motor, "image_part", lambda *args: {})
+    calls = iter(
+        [
+            SimpleNamespace(ok=True, seconds=1, obj=dict(preferred="B", damage="none")),
+            SimpleNamespace(ok=False, seconds=1, obj=None),
+        ]
+    )
+    client = SimpleNamespace(image_model="gemma", chat=lambda *args: next(calls))
+    result = motor.review(
+        client, SimpleNamespace(jpeg=lambda t: bytes([t])), dict(start=5, end=15, instance=1, goal="reach opening")
+    )
+    assert result["within"] == -2 and result["damage"] == -1

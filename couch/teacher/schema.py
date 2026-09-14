@@ -95,11 +95,14 @@ CLIP = obj(
 SCHEMA = {
     "LIVE": LIVE,
     "CONTROL_REVIEW": obj(
-        "progress damage evidence",
-        progress={"enum": ["closer", "same", "farther", "unknown"]},
-        damage={"enum": ["none", "damage", "death", "unknown"]},
+        "image_a_facts image_b_facts preferred evidence damage",
+        image_a_facts=string(200),
+        image_b_facts=string(200),
+        preferred={"enum": ["A", "B", "equal", "unknown"]},
         evidence=string(160),
-    ) | {"additionalProperties": False},
+        damage={"enum": ["none", "damage", "death", "unknown"]},
+    )
+    | {"additionalProperties": False},
     "RETRO": obj("A B preferred", A=CLIP, B=CLIP, preferred={"enum": ["A", "B", "equal"]}),
     "VERIFY": obj("achieved evidence", achieved={"enum": ["yes", "no", "unknown"]}, evidence=string(160)),
     "STRATEGY": obj(
@@ -159,7 +162,9 @@ SCHEMA = {
         box_2d={"anyOf": [BOX, {"type": "null"}]},
     ),
     "MENU_VISIBLE": obj(
-        "visible text", visible={"type": "boolean"}, text={"type": ["string", "null"], "maxLength": 240},
+        "visible text",
+        visible={"type": "boolean"},
+        text={"type": ["string", "null"], "maxLength": 240},
     ),
 }
 SCHEMA["HUD_READ"] = SCHEMA["HUD_FOLLOWUP"] = obj(
@@ -184,7 +189,7 @@ MAX_TOKENS = {
     "POINT_SOM": 48,
     "GROUND": 192,
     "MENU_VISIBLE": 160,
-    "CONTROL_REVIEW": 192,
+    "CONTROL_REVIEW": 384,
 }
 
 

@@ -69,8 +69,7 @@ def live(ctx):
             "Describe the actual current scene before choosing a goal. A menu or dialog must be visibly present "
             "in this frame; an earlier menu instruction is not evidence that it remains open. "
             "No clip is available: report progress none and damage none "
-            "unless the current frame itself establishes them. "
-            + line
+            "unless the current frame itself establishes them. " + line
         )
     if ctx.get("macro_controls"):
         line += " Allowed macro control names: " + ", ".join(ctx["macro_controls"]) + "."
@@ -119,10 +118,19 @@ def retro(ctx):
 
 
 def verify(ctx):
+    line = P["verify"].replace("{G}", ctx["goal"]).replace("{completion_evidence}", ctx["evidence"])
+    if ctx.get("transition"):
+        line += (
+            " This is a transition criterion: yes requires a change from the source state in Image 1"
+            " to the destination state in Image 2 by the requested transition or interaction."
+            " If the criterion was already satisfied in Image 1, answer no."
+            " Camera movement or a different view alone is insufficient;"
+            " if the transition cannot be established, answer unknown."
+        )
     return (
         labelled(ctx, "Image 1", [ctx["before"]], T["current"])
         + labelled(ctx, "Image 2", [ctx["after"]], T["current"])
-        + [text(P["verify"].replace("{G}", ctx["goal"]).replace("{completion_evidence}", ctx["evidence"]))]
+        + [text(line)]
     )
 
 
@@ -236,6 +244,6 @@ def messages(kind, ctx):
             "Useful experiments train a fast policy. Describe uncertainty honestly.",
         ).replace(
             "You see one current frame,",
-            "You see a current frame and, when available, before/after control experiments,"
+            "You see a current frame and, when available, before/after control experiments,",
         )
     return [{"role": "system", "content": system}, {"role": "user", "content": BUILD[kind](ctx)}]

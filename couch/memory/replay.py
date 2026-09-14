@@ -330,7 +330,7 @@ LEDGER_KIND = "completion crossing root_event life_lost reset nocontrol_start no
 LEDGER_KIND = LEDGER_KIND.split() + ["life_lost_cleared"]
 REQUEST_KIND = ["LIVE", "VERIFY", "STRATEGY"]
 LIVE_REASON = "boot stuck timeout life_lost nocontrol psi_cross target_lost proposal precondition".split()
-VERIFY_REASON = ["necessary", "psi_cross", "sample", "achieved"]
+VERIFY_REASON = ["necessary", "psi_cross", "sample", "achieved", "scene_change"]
 
 
 class Table:
