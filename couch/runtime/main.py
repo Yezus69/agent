@@ -14,6 +14,7 @@ from couch.memory.replay import Replay
 from couch.perception.encoder import Encoder
 from couch.runtime import initial, probe
 from couch.runtime.actor import Actor
+from couch.runtime.checkpoint import read
 from couch.runtime.episodic_retry import EpisodicRetry
 from couch.student.model import Student
 from couch.teacher.embed import recover_embedding
@@ -98,6 +99,7 @@ def main(
                     if (
                         Path(log.name).stem == "learner"
                         and (run / "checkpoints" / "snapshots.json").exists()
+                        and read(run / "checkpoints" / "final.json", {}).get("clean_exit") is not False
                         and restarts < 3
                     ):
                         with (run / "runtime_restarts.jsonl").open("a") as events:

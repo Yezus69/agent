@@ -184,7 +184,7 @@ class Trainer:
         self.pool, self.batch, self.n_sampled = ThreadPoolExecutor(1), None, 0
         if self.stream is not None:
             self.done, self.copied = torch.cuda.Event(), (torch.cuda.Event(), torch.cuda.Event())
-        self.graph = self.device.type == "cuda" if graph is None else graph
+        self.graph = (self.device.type == "cuda" and self.lc.get("cuda_graphs", True)) if graph is None else graph
         self.sw = dict(recent_s=int(lc["mixture_recent_min"] * 60), holdout_s=int(lc["holdout_recent_min"] * 60))
         self.sw["tick_hz"] = cfg["runtime"]["tick_hz"]
         self.idm_acc, self.loc_cos, self.f_star, self.f_star_t = None, None, -1, 0.0

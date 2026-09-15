@@ -5,6 +5,8 @@ brief: >-
   effects and this objective. C buttons control the camera; A advances menus
   and dialogues. Learn the required interactions from play.
 runtime:
+  checkpoint_reserve_bytes: 6442450944
+  minimum_free_bytes: 2147483648
   reset_after_probe: true
   bootstrap_wait_s: 60
 potential:
@@ -29,6 +31,8 @@ perception:
     ucb_std_frac: 0
     edge_margin: 0.1
 learn:
+  cuda_graphs: false
+  release_cuda_cache: true
   independent_life_evidence: true
   holdout_recent_min: 0.25
   bc:

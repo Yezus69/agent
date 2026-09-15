@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -21,6 +22,10 @@ def write(path, value):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(value))
     replace(tmp, path)
+
+
+def failure(error):
+    return dict(type=type(error).__name__, message=str(error), errno=getattr(error, "errno", None))
 
 
 def performance(replay, ledger, start, end, elapsed_s, w_im):
@@ -94,6 +99,48 @@ class Checkpoints:
     def __init__(self, run, cfg, now=None):
         self.root, self.cfg = Path(run) / "checkpoints", cfg["runtime"]
         self.root.mkdir(exist_ok=True)
+        self.reserve = None
+        count = int(self.cfg.get("checkpoint_reserve_bytes", 0))
+        if count < 0:
+            raise ValueError("checkpoint_reserve_bytes must be nonnegative")
+        if count:
+            reserve = self.root / "final.reserve"
+            if (
+                reserve.is_symlink()
+                or reserve.exists()
+                and (reserve.stat().st_size != count or reserve.stat().st_nlink != 1)
+            ):
+                raise ValueError("Checkpoint reserve has an unexpected size or ownership")
+            reused = reserve.exists()
+            if not reused:
+                created = False
+                try:
+                    with reserve.open("xb") as stream:
+                        created = True
+                        block = os.urandom(min(count, 1024**2))
+                        left = count
+                        while left:
+                            size = min(left, len(block))
+                            if stream.write(block[:size]) != size:
+                                raise OSError("Incomplete checkpoint reserve write")
+                            left -= size
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                except BaseException:
+                    if created:
+                        reserve.unlink(missing_ok=True)
+                    raise
+            self.reserve = reserve
+            print(
+                json.dumps(
+                    dict(
+                        checkpoint_reserve=dict(
+                            file=str(reserve), bytes=count, reused=reused, allocation="written_random_blocks_fsynced"
+                        )
+                    )
+                ),
+                flush=True,
+            )
         self.pool, self.pending = ThreadPoolExecutor(1), None
         self.saved = self.marked = time.time() if now is None else now
         self.applied = read(self.root / "rollback_applied.json", {})
@@ -181,10 +228,20 @@ class Checkpoints:
     def publish_allowed(self, now):
         return now >= self.freeze_until
 
-    def finalize(self, trainer, now, tick):
+    def finalize(self, trainer, now, tick, error=None):
+        pending_error = pending_exception = None
         if self.pending is not None:
-            self.pending.result()
-            self.pending = None
+            try:
+                self.pending.result()
+            except Exception as exc:
+                pending_error, pending_exception = failure(exc), exc
+            finally:
+                self.pending = None
+        released = 0
+        if self.reserve is not None:
+            released = self.reserve.stat().st_size
+            self.reserve.unlink()
+            self.reserve = None
         approved = trainer.approved
         state = host_copy(trainer.state_dict())
         meta = dict(
@@ -194,6 +251,10 @@ class Checkpoints:
             approved_step=None if approved.sidecar is None else int(approved.sidecar["step"]),
             eligible=False,
             final=True,
+            clean_exit=error is None and pending_error is None,
+            error=None if error is None else failure(error),
+            pending_error=pending_error,
+            reserve_released_bytes=released,
         )
         meta["file"] = f"final-{int(now * 1000)}-{meta['step']}.pt"
         payload = dict(
@@ -202,9 +263,12 @@ class Checkpoints:
             blob=approved.blob,
             counters=copy.deepcopy(trainer.counters),
             approved=dict(state=approved.state, sidecar=approved.sidecar, blob=approved.blob, blocked=approved.blocked),
+            finalization=copy.deepcopy(meta),
         )
         self.save(payload, meta, True)
         write(self.root / "final.json", meta)
+        if error is None and pending_exception is not None:
+            raise pending_exception
         return meta
 
     def close(self):

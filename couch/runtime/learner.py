@@ -1,4 +1,5 @@
 import json
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -24,7 +25,7 @@ from couch.memory.replay import Replay, Table
 from couch.memory.skills import anchor_steps, sample, segments, windows
 from couch.memory.topomap import Snapshot
 from couch.runtime import initial
-from couch.runtime.checkpoint import Checkpoints
+from couch.runtime.checkpoint import Checkpoints, failure
 from couch.runtime.publish import replace, write_blob
 from couch.student.model import Student
 from couch.teacher.guards import SOURCE
@@ -55,6 +56,23 @@ def run(
     stats, ic = {}, trainer.cfg["perception"]["idm"]
     while not stop_file.exists():
         now, elapsed = time.time(), time.time() - t0
+        minimum = int(trainer.cfg["runtime"].get("minimum_free_bytes", 0))
+        if minimum > 0:
+            root = Path(publish_dir).parent
+            free = shutil.disk_usage(root).free
+            if free < minimum:
+                resource = dict(
+                    time=now,
+                    reason="minimum_free_bytes",
+                    free_bytes=free,
+                    minimum_free_bytes=minimum,
+                    training_step=trainer.step,
+                )
+                (root / "resource_stop.json").write_text(json.dumps(resource))
+                stop_file.touch()
+                (root / "STOP").touch()
+                print(json.dumps(dict(resource_stop=resource)), flush=True)
+                break
         if elapsed >= 75 and elapsed < ic["cold_start_until_s"] and now >= idm_due:
             loss = trainer.idm_only_step()
             if loss is not None:
@@ -63,6 +81,8 @@ def run(
         if elapsed >= first_update_s and now >= full_due and ready(trainer.replay, trainer.cfg):
             started = time.time()
             stats.update(trainer.update())
+            if trainer.lc.get("release_cuda_cache", False) and trainer.device.type == "cuda":
+                torch.cuda.empty_cache()
             cap = (rate_caps[0] if elapsed < 600 else rate_caps[1]) * trainer.metrics.get("overfit_rate_factor", 1.0)
             stats["rate_cap"] = max(trainer.lc["rate_cap_per_s"]["min"], cap)
             full_due = started + 1 / stats["rate_cap"]
@@ -411,6 +431,7 @@ def main(run_dir, seed=1):
         student, Assessor().to(dev), replay, cfg, dev, providers(rd, cfg, replay, np.random.default_rng(0))
     )
     checkpoints = Checkpoints(rd, cfg)
+    error = None
     try:
         if checkpoints.restore(trainer) is not None or initial.learner(trainer, rd):
             approved = trainer.approved.publish()
@@ -426,10 +447,26 @@ def main(run_dir, seed=1):
             publish_every_s=rc["publish"]["interval_s"],
             checkpoints=checkpoints,
         )
-        final = checkpoints.finalize(trainer, time.time(), len(replay))
-        print(json.dumps(dict(final_checkpoint=final)), flush=True)
+    except BaseException as exc:
+        error = exc
+        raise
     finally:
-        checkpoints.close()
+        try:
+            try:
+                final = checkpoints.finalize(trainer, time.time(), len(replay), error=error)
+                print(json.dumps(dict(final_checkpoint=final)), flush=True)
+            except BaseException as exc:
+                print(json.dumps(dict(final_checkpoint_error=failure(exc))), file=sys.stderr, flush=True)
+                if error is None:
+                    error = exc
+                    raise
+        finally:
+            try:
+                checkpoints.close()
+            except BaseException as exc:
+                print(json.dumps(dict(checkpoint_close_error=failure(exc))), file=sys.stderr, flush=True)
+                if error is None:
+                    raise
 
 
 if __name__ == "__main__":

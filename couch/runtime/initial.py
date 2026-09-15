@@ -22,7 +22,7 @@ def stage(run, checkpoint, pca, model_blob=None, model_sidecar=None):
         raise ValueError("Model overlay blob and sidecar must be supplied together")
     root = run / "initial"
     root.mkdir()
-    saved = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    saved = torch.load(checkpoint, map_location="cpu", weights_only=False, mmap=True)
     blob, sidecar = saved["blob"], saved["sidecar"]
     overlay = None
     if model_blob is not None:
@@ -70,7 +70,7 @@ def learner(trainer, run):
     path = Path(run) / "initial" / "checkpoint.pt"
     if not path.exists():
         return False
-    checkpoint = torch.load(path, map_location="cpu", weights_only=False)
+    checkpoint = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
     saved = checkpoint["state"]
     state = trainer.state_dict()
     state.update({k: saved[k] for k in TRANSFER})
