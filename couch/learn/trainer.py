@@ -33,7 +33,7 @@ def kl_factors(ref, x, sizes, unimix, mask):
     return total
 
 
-REWARD_KEYS = ("completion", "completion_paid", "life_lost", "reset", "r_root", "phi", "phi_next", "mask")
+REWARD_KEYS = ("completion", "completion_paid", "life_lost", "life_valid", "reset", "r_root", "phi", "phi_next", "mask")
 COLS = ("keep", "nxt", "r", "disc", "cont", "valid", "seg_end")
 WIN = PERCEPTION + (
     "a",
@@ -317,6 +317,9 @@ class Trainer:
                 continue
             sk, span = seg[kb], np.rint(np.log(db) / np.log(g)).astype(np.int64)
             row = dict(keep=kb, nxt=kb + span, r=rb, disc=db, cont=kind[kb + span - 1] == 0, valid=np.ones(n, bool))
+            if "life_valid" in lab:
+                unknown = np.r_[0, np.cumsum(~lab["life_valid"][b][:T].astype(bool))]
+                row["valid"] &= unknown[kb + span] == unknown[kb]
             row["seg_end"] = np.append(sk[1:] != sk[:-1], True)
             for k, v in row.items():
                 c[k][b, :n] = v
@@ -331,39 +334,45 @@ class Trainer:
             index = (self.n_sampled // self.rehearsal_period - 1) % len(prior)
             replay, pv = prior[index]["replay"], prior[index]["providers"]
             self.rehearsal_counts[index] += 1
-        win = replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
-        if lc["bc"].get("motor_feedback") and "motor_mix" in pv:
-            win = pv["motor_mix"](win, self.rng)
-        version = self.version
-        lab = pv["labels"](win, version)
-        g = replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
-        b = dict(d=win, lab=lab, g=g, g_sem=g)
-        b.update(local_valid=np.ones(g.shape[:2], bool), critic_weight=np.ones(g.shape[:2], np.float32))
-        relabel = pv["her"](win, lab, version, self.rng) if "her" in pv else None
-        counts = (0, 0, 0)
-        if relabel is not None:
-            keys = "d lab g g_sem wm_seg_id local_valid critic_weight plan".split()
-            b.update({k: relabel[k] for k in keys})
-            win, lab, kind = b["d"], b["lab"], relabel["kind"]
-            positives = lab["completion"][:, : lc["T"]] & b["local_valid"][:, : lc["T"]] & (kind[:, None] > 0)
-            counts = (int((kind == 1).sum()), int((kind == 2).sum()), int(positives.sum()))
-        b["rows"] = self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS if k in lab})
-        b.setdefault("wm_seg_id", b["rows"]["seg_id"])
-        b["bootstrap"] = pv["bootstrap"](win, lab, b["rows"]) if "bootstrap" in pv else None
-        if b["bootstrap"] is not None and b.get("plan") is not None:
-            b["bootstrap"]["stats_valid"] = b["plan"]["stats_valid"][np.arange(lc["B"])[:, None], b["rows"]["nxt"]]
-        at, cl, hb, kb = pv["attempts"](), pv["labeled"](), pv["hud"](), pv["skill"]()
-        b.update(at=at, hb=hb, kb=kb and dict(d=kb[0], lab=kb[1]), cl=None)
-        if kb:
-            b["kb"]["g"] = replay.goal_inputs(kb[0]["goal_instance_id"][:, lc["skill_batch"]["burnin"] :])
-        if cl:
-            b["cl"] = dict(clips=cl[0], pairs=cl[1])
-        b["idm"] = idm_pairs(replay, cfg["perception"]["idm"]["stream_B"], self.rng)
-        n_loop = int(self.rng.integers(1, cfg["student"]["planner"]["loops_train_max"] + 1))
-        out = dict(self.pin(b, ("b", n)), n_loop=n_loop, parity=n, her_counts=counts)
-        if kb:
-            out["kb"]["historical"] = replay is not self.replay
-        return out
+        try:
+            if "begin" in pv:
+                pv["begin"]()
+            win = replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
+            if lc["bc"].get("motor_feedback") and "motor_mix" in pv:
+                win = pv["motor_mix"](win, self.rng)
+            version = self.version
+            lab = pv["labels"](win, version)
+            g = replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
+            b = dict(d=win, lab=lab, g=g, g_sem=g)
+            b.update(local_valid=np.ones(g.shape[:2], bool), critic_weight=np.ones(g.shape[:2], np.float32))
+            relabel = pv["her"](win, lab, version, self.rng) if "her" in pv else None
+            counts = (0, 0, 0)
+            if relabel is not None:
+                keys = "d lab g g_sem wm_seg_id local_valid critic_weight plan".split()
+                b.update({k: relabel[k] for k in keys})
+                win, lab, kind = b["d"], b["lab"], relabel["kind"]
+                positives = lab["completion"][:, : lc["T"]] & b["local_valid"][:, : lc["T"]] & (kind[:, None] > 0)
+                counts = (int((kind == 1).sum()), int((kind == 2).sum()), int(positives.sum()))
+            b["rows"] = self.rows(win, {k: npy(lab[k]) for k in REWARD_KEYS if k in lab})
+            b.setdefault("wm_seg_id", b["rows"]["seg_id"])
+            b["bootstrap"] = pv["bootstrap"](win, lab, b["rows"]) if "bootstrap" in pv else None
+            if b["bootstrap"] is not None and b.get("plan") is not None:
+                b["bootstrap"]["stats_valid"] = b["plan"]["stats_valid"][np.arange(lc["B"])[:, None], b["rows"]["nxt"]]
+            at, cl, hb, kb = pv["attempts"](), pv["labeled"](), pv["hud"](), pv["skill"]()
+            b.update(at=at, hb=hb, kb=kb and dict(d=kb[0], lab=kb[1]), cl=None)
+            if kb:
+                b["kb"]["g"] = replay.goal_inputs(kb[0]["goal_instance_id"][:, lc["skill_batch"]["burnin"] :])
+            if cl:
+                b["cl"] = dict(clips=cl[0], pairs=cl[1])
+            b["idm"] = idm_pairs(replay, cfg["perception"]["idm"]["stream_B"], self.rng)
+            n_loop = int(self.rng.integers(1, cfg["student"]["planner"]["loops_train_max"] + 1))
+            out = dict(self.pin(b, ("b", n)), n_loop=n_loop, parity=n, her_counts=counts)
+            if kb:
+                out["kb"]["historical"] = replay is not self.replay
+            return out
+        finally:
+            if "end" in pv:
+                pv["end"]()
 
     def core(self, d):
         st, B = self.student, d["a"].shape[0]
@@ -414,9 +423,16 @@ class Trainer:
             F_hat, x["F"][:, idx[:, 1:]].flatten(0, 1), ok.flatten(0, 1), lc["open_loop"]["decay"]
         )
         comp, life, reset = (d[k][:, :T].float() for k in ("completion", "life_lost", "reset"))
-        L["RL"] = losses.masked_mean(twohot_ce(gc["R_L"][:, :T], d["r_rl"][:, :T]), d["local_valid"][:, :T])
+        reward_valid = d["local_valid"][:, :T]
+        if "life_valid" in d:
+            reward_valid = reward_valid & d["life_valid"][:, :T]
+        L["RL"] = losses.masked_mean(twohot_ce(gc["R_L"][:, :T], d["r_rl"][:, :T]), reward_valid)
         L["D"] = bce(gc["D_goal"][:, :T], comp, d["local_valid"][:, :T])
-        L["cont"] = bce(wm["cont_logit"][:, :T], 1 - torch.maximum(life, reset))
+        L["cont"] = bce(
+            wm["cont_logit"][:, :T],
+            1 - torch.maximum(life, reset),
+            d["life_valid"][:, :T] if "life_valid" in d else None,
+        )
         L["loc"] = losses.cos_loss(wm["loc"][:, :T], d["loc_target"][:, :T], d["loc_valid"][:, :T])
         L.update(self.sem(hz, x["F"], d["g_sem"], gc["lt"], d))
         return dict(L, hz=hz, s_prime=gc["s_prime"], gctx=gc["gctx"])
@@ -543,6 +559,7 @@ class Trainer:
         wd = dict(w, **state, g_in=b["g"], seg_id=b["wm_seg_id"], r_rl=c["r_rl"])
         wd.update({k: b[k] for k in ("g_sem", "local_valid")})
         wd.update({k: lab[k] for k in WM_LAB + SEM_LAB})
+        wd["life_valid"] = lab.get("life_valid", torch.ones_like(lab["life_lost"], dtype=torch.bool))
         o = self.graphed("wm", self.wm, self.params, wd)
         hz, s_prime, gctx = o.pop("hz").detach(), o.pop("s_prime"), o.pop("gctx")
         u = torch.cat([hz, s_prime.detach()], -1)

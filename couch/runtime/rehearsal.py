@@ -9,6 +9,7 @@ import yaml
 
 from couch.configs import _merge
 from couch.learn import motor
+from couch.learn.life_evidence import SourceEvidence
 from couch.memory.replay import Replay, Table
 
 
@@ -81,7 +82,10 @@ def source(run, pca_sha256, layout, cfg, reviews=None, manifest=None):
         raise ValueError("Review overlay requires its provenance manifest")
     clips = original if reviews is None else reviewed_rows(original, reviews, manifest)
     clips.flags.writeable = False
-    ledger = Table.open(run / "replay", "ledger", "r").rows
+    original_cfg["learn"]["independent_life_evidence"] = cfg["learn"].get("independent_life_evidence", False)
+    evidence = SourceEvidence(run, original_cfg, closed=True, replay=replay)
+    view = evidence.refresh()
+    ledger = view["ledger"]
     episodes = {
         key: motor.episodes(replay, clips, ledger, cfg, held, sign)
         for key, held, sign in (
@@ -104,9 +108,10 @@ def source(run, pca_sha256, layout, cfg, reviews=None, manifest=None):
         review_sha256=None if reviews is None else digest(reviews),
         motor_rows=int((clips["kind"] == 2).sum()),
         episodes=episodes,
+        life_evidence=view["meta"],
         unique_ticks={k: len({t for lo, hi, _ in values for t in range(lo, hi)}) for k, values in episodes.items()},
     )
-    return dict(run=run, replay=replay, clips=clips, meta=meta)
+    return dict(run=run, replay=replay, clips=clips, meta=meta, evidence=evidence)
 
 
 def install(trainer, run_dir):
@@ -137,7 +142,7 @@ def install(trainer, run_dir):
         prior_cfg = copy.deepcopy(trainer.cfg)
         prior_cfg["rewards"]["her"]["p"] = 0
         item["providers"] = providers(
-            item["run"], prior_cfg, item["replay"], np.random.default_rng(index), item["clips"]
+            item["run"], prior_cfg, item["replay"], np.random.default_rng(index), item["clips"], item.get("evidence")
         )
         items.append(item)
     if len({str(item["run"].resolve()) for item in items}) != len(items):

@@ -201,6 +201,10 @@ def apply(js, ctx):
     for m in [m for stage in macro for m in [stage, *stage.get("with", [])]]:
         if m["control"] not in ctx["macro_controls"]:
             return None, f"requery: unknown macro control {m['control']!r}; use an adapter control name"
+    try:
+        decode_macro(macro, ctx["action_spec"], ctx["hz"])
+    except (ValueError, KeyError) as exc:
+        return None, f"requery: {exc}"
     boxes = [o["box_2d"] for k in ("targets", "hazards") for o in js.get(k) or [] if "box_2d" in o]
     if any(len(b) != 4 or not (0 <= b[0] < b[2] <= 1000 and 0 <= b[1] < b[3] <= 1000) for b in boxes):
         return None, "box: point to a nonempty box within the 0-1000 image grid"
@@ -385,8 +389,19 @@ def decode_macro(macro, action_spec, tick_hz, isolated=False):
             raise ValueError(f"unknown macro control {m['control']!r}")
         a = np.tile(base, (n, 1))
         mask = np.zeros(a.shape, bool)
-        if control in STICK or slot.get(control) in grids:
-            cell = STICK["center"] if value == "release" else STICK.get(control, STICK.get(value, STICK["center"]))
+        grid = slot.get(control) in grids or control not in slot and bool(grids) and control in STICK
+        allowed = (*STICK, "hold", "release") if control in slot else ("hold", "release")
+        if not grid:
+            allowed = (*LEVEL, "tap", "press")
+        if value not in allowed:
+            raise ValueError(
+                f"unsupported macro value {m['value']!r} for control {m['control']!r}; expected {', '.join(allowed)}"
+            )
+        if grid:
+            if control in slot:
+                cell = STICK.get(value, STICK["center"])
+            else:
+                cell = STICK["center"] if value == "release" else STICK[control]
             idx = slot[control] if control in slot else grids[0]
             a[:, idx], mask[:, idx] = cell, True
         elif control in slot:
@@ -394,7 +409,7 @@ def decode_macro(macro, action_spec, tick_hz, isolated=False):
             if value in ("tap", "press"):
                 a[0, slot[control]] = 1
             else:
-                a[:, slot[control]] = LEVEL.get(value, 0)
+                a[:, slot[control]] = LEVEL[value]
         for extra in m.get("with", []):
             ea, em = decode_macro([dict(extra, ms=m["ms"])], action_spec, tick_hz)
             if (mask & em).any():

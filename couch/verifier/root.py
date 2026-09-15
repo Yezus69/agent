@@ -49,7 +49,7 @@ class Root:
             if r["hud_changed"] != 2:
                 continue
             for p in self.pending:
-                eligible = p["source"] == source and (p["down"] or source == 0 or not teacher_on)
+                eligible = p["source"] == source and (source == 0 or not teacher_on)
                 if eligible and r["mask"][p["slot"]] and t > p["t"]:
                     p["reads"][t] = float(r["vals"][p["slot"]])
         out, keep = [], []

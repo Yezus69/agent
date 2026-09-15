@@ -267,6 +267,7 @@ def labels(
     contracts_rows=None,
     version=None,
     ground_cache=None,
+    life_unknown=(),
 ):
     burnin = cfg["learn"]["burnin"] if burnin is None else burnin
     hz, B, W = cfg["runtime"]["tick_hz"], *win["F"].shape[:2]
@@ -278,6 +279,7 @@ def labels(
 
     known = snap.known if snap else (lambda i: np.zeros(np.shape(i), bool))
     lab = {k: z(d=np.uint8) for k in ("completion", "completion_paid", "life_lost", "reset")}
+    lab["life_valid"] = ~np.isin(win["t"][:, burnin:], life_unknown)
     lab.update(r_root=z(), phi=z(), phi_next=z(), mask=np.maximum(win["lag"], win["nocontrol"])[:, burnin:])
     lab["node_desc"] = snap.desc(ids, 0) if snap else z(32, 256, d=np.float16)
     lab["nmask"] = ((ids >= 0) & known(ids)).astype(np.uint8)
@@ -312,6 +314,7 @@ def labels(
         mature = cfg["perception"]["life_lost"]["provisional_confirm_s"] * hz
         lab["life_lost"] = np.isin(tt, [r["t"] for r in ll if not r["provisional"] or now - r["t"] >= mature])
         lab["reset"] = np.isin(tt, [r["t"] for r in ledger.events("reset")])
+        lab["life_valid"] |= lab["reset"].astype(bool)
         lab["r_root"] = hits(tt, [r["t"] for r in ledger.events("root_event")]).astype(np.float32)
         li, lm = ledger.tokens_batch(tt.ravel())
         lab["ledger_in"], lab["ledger_mask"] = li.reshape(B, n, 8, 520), lm.reshape(B, n, 8)

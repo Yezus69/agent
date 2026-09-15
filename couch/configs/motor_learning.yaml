@@ -29,6 +29,7 @@ perception:
     ucb_std_frac: 0
     edge_margin: 0.1
 learn:
+  independent_life_evidence: true
   holdout_recent_min: 0.25
   bc:
     held_gain: true
@@ -65,6 +66,11 @@ teacher:
     strategy_service_s: 30
     strategy_clean_current: true
     strategy_plan_s: 240
+    mechanics:
+      observer_path: runs/learning_loop_20260914/staged_visual_observer6b/package
+      interval_s: 30
+      service_s: 15
+      margin: 1.0
   eps_macro:
     start: 0.5
     end: 0.5

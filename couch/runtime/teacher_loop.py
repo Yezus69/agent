@@ -256,6 +256,7 @@ class TeacherLoop:
         self.memory_t = -1
         self.track_counts = {}
         self.motor_reviewed_end, self.motor_history = -1, []
+        self.observer, self.mechanics_at = None, -np.inf
         self.motor_reviewed_source = dict(macro=-1, student=-1)
         self.motor_review_next = "macro"
         self.menu_history = []
@@ -313,7 +314,7 @@ class TeacherLoop:
         if job["kind"] in HUD:
             job["payload"].setdefault("schema_t", self.hud_schema_t)
             if self.tc.get("motor", {}).get("strategy_interval_s", 0) > 0:
-                job["root_hud"] = job["payload"].get("slot") in self.root["slots"]
+                job["root_hud"] = job.get("root_hud", False) or job["payload"].get("slot") in self.root["slots"]
         if job["t"] > self.source.t:
             self.pending.append(job)
             return True
@@ -431,6 +432,23 @@ class TeacherLoop:
             self.push(dict(kind="HUD_CHANGE", payload=dict(t=t, slot=int(s))))
         for s in {*self.root["slots"], *(i for i, e in enumerate(self.elements) if e.get("lives"))}:
             lt = int(self.hud.label_t[s])
+            m, chain = self.source.replay.m, self.hud.chain[s][0]
+            known = lt >= (self.hud_schema_t or 0) and bool(chain) and m["hud_val_mask"][t, s]
+            suspected = bool(
+                known
+                and m["hud_source"][t, s] == 1
+                and (
+                    self.elements[s].get("lives")
+                    and m["hud_vals"][t, s] < chain[-1][1]
+                    or s in self.root["slots"]
+                    and m["hud_vals"][t, s] > chain[-1][1]
+                )
+            )
+            gap = max(self.cfg["ledger"]["root"]["followup_reads_s"]) * self.hz
+            if suspected and t - self.stale_read.get(s, -1) >= gap:
+                self.stale_read[s] = t
+                self.push(dict(kind="HUD_READ", root_hud=True, payload=dict(t=t, slot=int(s), before_t=lt)))
+                continue
             if lt >= 0 and t - max(lt, self.stale_read.get(s, -1)) >= STALE_READ_S * self.hz:
                 self.stale_read[s] = t
                 self.push(dict(kind="HUD_READ", payload=dict(t=t, slot=int(s), before_t=lt)))
@@ -739,6 +757,14 @@ class TeacherLoop:
                 t0 = p.setdefault("before_t", max(0, p.get("t_inc", p["t"]) - round(gap * self.hz)))
                 before, hl = self.source.jpeg(t0), self.hud_str(p["t"], values=False)
                 cur = self.source.jpeg(p["t"])
+                job["hud_source"] = dict(
+                    slot=p["slot"],
+                    before_t=t0,
+                    after_t=p["t"],
+                    schema_t=p.get("schema_t"),
+                    before_sha256=hashlib.sha256(before).hexdigest(),
+                    after_sha256=hashlib.sha256(cur).hexdigest(),
+                )
                 return dict(
                     before=before, current=cur, name=e["name"], type=e["type"], hud=hl, gap=(p["t"] - t0) / self.hz
                 )
@@ -763,6 +789,39 @@ class TeacherLoop:
 
     def query_kind(self, kind):
         return "POINT_SOM" if kind == "POINT" and self.mode == "som" else kind
+
+    def mechanics(self, ctx, job):
+        cfg = self.tc.get("motor", {}).get("mechanics", {})
+        if not cfg.get("observer_path") or self.admission.now() - self.mechanics_at < cfg.get("interval_s", 30):
+            return None
+        events = self.source.rows("ledger")
+        resets = events["t"][events["kind"] == LEDGER_KIND.index("reset")]
+        since = max(int(resets[-1]) if len(resets) else -1, job["t_query"] - 60 * self.hz)
+        recent = [row for row in self.motor_history if row.get("end", -1) > since]
+        if len(recent) < 2 or any(row["result"] == "closer" for row in recent[-2:]):
+            return None
+        from couch.teacher.observer import Observer, eligible, query
+
+        self.mechanics_at = self.admission.now()
+        started = time.perf_counter()
+        try:
+            if self.observer is None:
+                self.observer = Observer(cfg["observer_path"], "cuda:0")
+            observation = self.observer.observe(ctx["current"], job["t_query"])
+            job["mechanics"] = dict(observation=observation, selected=False)
+            if not eligible(observation, cfg.get("margin", 1.0)) or self.preempted or job.get("budget_abort"):
+                return None
+            elapsed = time.perf_counter() - started
+            job["mechanics"].update(selected=True, started=time.monotonic())
+            reply, audit = query(
+                self.client, observation, dict(ctx, motor_history=recent[-6:], tick_hz=self.hz), self.spec
+            )
+            job["mechanics"].update(selected=True, query=audit)
+            reply.seconds += elapsed
+            return reply
+        except (AssertionError, OSError, ValueError, RuntimeError) as error:
+            job["mechanics"] = dict(selected=False, error=str(error), seconds=time.perf_counter() - started)
+            return None
 
     def step(self):
         job = self.admission.pop()
@@ -832,7 +891,13 @@ class TeacherLoop:
             if self.preempted or job.get("budget_abort"):
                 r = Reply("", None, False, "aborted", 0, 0, 0.0, True)
             else:
-                r = self.client.chat(msgs, qk, schema, **thinking)
+                r = self.mechanics(ctx, job) if qk == "LIVE" and ctx.get("motor") else None
+                if r is None:
+                    r = (
+                        Reply("", None, False, "aborted", 0, 0, 0.0, True)
+                        if self.preempted or job.get("budget_abort")
+                        else self.client.chat(msgs, qk, schema, **thinking)
+                    )
             if (
                 r.ok
                 and not self.preempted
@@ -862,6 +927,15 @@ class TeacherLoop:
         th.start()
         while th.is_alive():
             self.triggers()
+            mechanics = job.get("mechanics", {})
+            if (
+                mechanics.get("selected")
+                and not job.get("budget_abort")
+                and time.monotonic() - mechanics["started"]
+                >= self.tc.get("motor", {}).get("mechanics", {}).get("service_s", 15)
+            ):
+                job["budget_abort"], job["verdict"] = True, "mechanics service budget exceeded"
+                self.client.abort()
             if (
                 job["payload"].get("motor_plan")
                 and not job.get("budget_abort")
@@ -907,6 +981,9 @@ class TeacherLoop:
                 self.motor_history.append(
                     dict(
                         goal=result["goal"],
+                        start=result["start"],
+                        end=result["end"],
+                        instance=result["instance"],
                         actions=result["actions"],
                         result={-2: "unknown", -1: "farther", 0: "same", 1: "closer"}[result["within"]],
                     )
@@ -959,6 +1036,10 @@ class TeacherLoop:
         )
         if "grounding" in job:
             rec["grounding"] = job["grounding"]
+        if "hud_source" in job:
+            rec["hud_source"] = job["hud_source"]
+        if "mechanics" in job:
+            rec["mechanics"] = job["mechanics"]
         self.log.write(json.dumps(rec) + "\n")
         self.log.flush()
 
@@ -1010,6 +1091,8 @@ class TeacherLoop:
             if js["changed"]:
                 self.push(dict(kind="HUD_READ", payload=p.copy()))
         elif kind in ("HUD_READ", "HUD_FOLLOWUP"):
+            if "hud_source" in job:
+                job["hud_source"]["query_t"] = t
             self.comparative(js, p, t, kind == "HUD_FOLLOWUP")
         elif kind == "HUD_SCHEMA":
             self.hud_schema(js, tag["t"])
@@ -1129,6 +1212,7 @@ class TeacherLoop:
             active=active,
             active_instance=0 if a is None else int(a["instance"]),
             macro_controls=self.macro_controls,
+            action_spec=self.spec,
             motor=self.tc.get("motor", {}).get("enabled", False),
             target_rows=self.tables["contracts"].rows,
             track_counts=self.track_counts,
@@ -1196,11 +1280,6 @@ class TeacherLoop:
     def live(self, js, job, t):
         menu_verified = False
         tag, p, lv = job["tag"], job["payload"], self.tc["live"]
-        if self.tc.get("motor", {}).get("enabled", False):
-            try:
-                guards.decode_macro(js.get("macro") or [], self.spec, self.hz, True)
-            except (ValueError, KeyError):
-                js = {**js, "macro": None}
         ledger = self.source.rows("ledger")
         resets = ledger[(ledger["kind"] == LEDGER_KIND.index("reset")) & (ledger["t"] <= t)]
         if len(resets) and tag["t"] < int(resets["t"].max()):
@@ -1313,7 +1392,7 @@ class TeacherLoop:
                     ),
                 )
             )
-        if tag["instance"] > 0:
+        if tag["instance"] > 0 and not job.get("mechanics", {}).get("selected"):
             self.tables["clip_labels"].append(
                 t_start=max(0, tag["t"] - lv["clip_span_s"] * self.hz),
                 t_end=tag["t"],

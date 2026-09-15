@@ -3,6 +3,7 @@ import sys
 import time
 from pathlib import Path
 from threading import local
+from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -13,6 +14,8 @@ from couch.configs import load
 from couch.learn import motor
 from couch.learn.grounding import box_target, explicit_labels, explicit_sources, source_ids, sources
 from couch.learn.her import resolve
+from couch.learn.life_evidence import SourceEvidence
+from couch.learn.life_evidence import flags as life_flags
 from couch.learn.rewards import attempt_batch, bootstrap_inputs, hud_batch, labels
 from couch.learn.streams import labeled
 from couch.learn.trainer import Trainer
@@ -126,13 +129,26 @@ def tables(root):
     return rows
 
 
-def providers(rd, cfg, replay, rng, clip_rows=None):
+def providers(rd, cfg, replay, rng, clip_rows=None, evidence=None):
     hz, lc = cfg["runtime"]["tick_hz"], cfg["learn"]
     snap = poll(rd / "map" / "snapshot.npz", Snapshot.load)
     schema = poll(rd / "hud_schema.json", lambda p: json.loads(p.read_text()))
     original_rows = tables(rd / "replay")
+    evidence = evidence or SourceEvidence(rd, cfg, replay=replay)
+
+    def life_view():
+        return batch.life if hasattr(batch, "life") else evidence.refresh()
+
+    def begin():
+        batch.life = evidence.refresh()
+
+    def end():
+        if hasattr(batch, "life"):
+            del batch.life
 
     def rows(name):
+        if name == "ledger":
+            return life_view()["ledger"]
         return clip_rows if name == "clip_labels" and clip_rows is not None else original_rows(name)
 
     batch, captions, embedder = local(), {}, []
@@ -159,10 +175,26 @@ def providers(rd, cfg, replay, rng, clip_rows=None):
         s = snap()
         return s.desc(i, 0).astype(np.float32) if s is not None and s.known(i) else None
 
-    ledger = Ledger(Table.open(rd / "replay", "ledger", "r"), hz, desc)
+    def ledger_view(view=None):
+        view = life_view() if view is None else view
+        if getattr(batch, "ledger_source", None) is not view:
+            batch.ledger_source = view
+            batch.ledger = Ledger(SimpleNamespace(rows=view["ledger"]), hz, desc)
+            batch.ledger.sync()
+        return batch.ledger
 
     def lab(win, version, burnin=None, train=True):
-        ledger.sync()
+        owned = not hasattr(batch, "life")
+        if owned:
+            begin()
+        try:
+            return label_window(win, version, burnin, train)
+        finally:
+            if owned:
+                end()
+
+    def label_window(win, version, burnin, train):
+        view, ledger = life_view(), ledger_view()
         tracker = cfg["perception"]["tracker"]
         if tracker.get("unwhitened_matching") and "matching_scale" not in tracker:
             basis = torch.load(rd / "pca.pt", map_location="cpu", weights_only=True)["W_p"]
@@ -176,8 +208,20 @@ def providers(rd, cfg, replay, rng, clip_rows=None):
             boxes = boxes.copy()
             boxes["proposal_id"] = source_ids(boxes["sent_frame_t"])
         out = labels(
-            win, batch.snapshot, cfg, bi, ledger, replay.goals, rows("attempts"), boxes, version, batch.ground_cache
+            win,
+            batch.snapshot,
+            cfg,
+            bi,
+            ledger,
+            replay.goals,
+            rows("attempts"),
+            boxes,
+            version,
+            batch.ground_cache,
+            life_unknown=view["unknown"],
         )
+        if view["enabled"]:
+            out["ledger_flags"] = life_flags(out["ledger_flags"], win["t"][:, bi:], view["deaths"], hz)
         if visibility_labels:
             explicit_labels(out, win, direct(), cfg, bi)
         if lc["bc"].get("motor_feedback"):
@@ -233,7 +277,7 @@ def providers(rd, cfg, replay, rng, clip_rows=None):
         negative_held = motor_episodes(True, -1) if lc["bc"].get("motor_negative_weight", 0) > 0 else []
         prior = motor_priors() if lc["bc"].get("motor_prior_weight", 0) > 0 else []
         prior_held = motor_priors(True) if lc["bc"].get("motor_prior_weight", 0) > 0 else []
-        return dict(
+        counts = dict(
             motor_train_episodes=len(train),
             motor_train_ticks=len({t for lo, hi, _ in train for t in range(lo, hi)}),
             motor_holdout_episodes=len(held),
@@ -246,15 +290,22 @@ def providers(rd, cfg, replay, rng, clip_rows=None):
             motor_prior_holdout_episodes=len(prior_held),
             motor_prior_holdout_ticks=len({t for lo, hi, _ in prior_held for t in range(lo, hi)}),
         )
+        view = life_view()
+        if view["enabled"]:
+            counts.update(
+                life_events_admitted=len(view["deaths"]),
+                life_events_uncorroborated=len(view["unknown"]),
+                life_manager_excluded=len(view["meta"]["excluded_manager_instances"]),
+            )
+        return counts
 
     def attempts():
-        ledger.sync()
-        return attempt_batch(rows("attempts"), replay, ledger, snap(), cfg, rng, len(replay))
+        view = life_view()
+        return attempt_batch(view["attempts"], replay, ledger_view(view), snap(), cfg, rng, len(replay))
 
     def qh_calibration():
-        ledger.sync()
-        ar, snapshot = rows("attempts"), snap()
-        return (ar, ledger, snapshot) if ar is not None and snapshot is not None else None
+        view, snapshot = life_view(), snap()
+        return (view["attempts"], ledger_view(view), snapshot) if snapshot is not None else None
 
     def skills():
         return segments(rows("ledger"), replay, cfg)
@@ -316,6 +367,8 @@ def providers(rd, cfg, replay, rng, clip_rows=None):
         return out if len(out["F"]) else None
 
     return dict(
+        begin=begin,
+        end=end,
         labels=lab,
         motor_mix=motor_mix,
         motor_holdout=motor_holdout,

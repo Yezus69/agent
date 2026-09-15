@@ -41,6 +41,7 @@ def ctx(**over):
         active=None,
         active_instance=0,
         macro_controls=macro_controls(SPEC),
+        action_spec=SPEC,
         hops=lambda n: 3,
         hud_vals={"lives": 4.0, "stars": 0.0},
         desc=lambda n: None,
