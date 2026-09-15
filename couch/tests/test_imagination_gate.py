@@ -8,7 +8,7 @@ from couch.learn import gate
 from couch.learn.trainer import Trainer
 from couch.student.heads import twohot
 from couch.student.model import PERCEPTION
-from scripts.m0_learner import providers
+from couch.tests.synthetic import providers
 
 
 def controlled(blind=False, bad_goal=False, bad_reward=False, noise=0.0):

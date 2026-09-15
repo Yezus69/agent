@@ -197,15 +197,6 @@ class Sm64Process:
     def alive(self) -> bool:
         return self.proc is not None and self.proc.poll() is None and self.sock is not None
 
-    def abort_transport(self) -> None:
-        sock, self.sock, self._reader, self._pending = self.sock, None, None, 0
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            sock.close()
-
     def send_act_frame(self, stick_x: int, stick_y: int, buttons: int, repeat: int = 3) -> None:
         if self.sock is None:
             raise Sm64BridgeError("bridge not connected")

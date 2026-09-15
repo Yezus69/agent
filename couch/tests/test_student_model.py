@@ -50,7 +50,6 @@ def test_groups_partition(student):
         n = sum(p.numel() for p in ps) / 1e6
         print(f"group {k:6s} {n:7.2f}M  spec {SPEC_GROUPS[k]:6.1f}M")
         assert abs(n - SPEC_GROUPS[k]) / SPEC_GROUPS[k] < 0.2, k
-    student.print_sizes()
 
 
 def test_step_convention(student):

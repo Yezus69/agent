@@ -34,8 +34,16 @@ def observe(effects, target, action, **kwargs):
 
 def choose(servo, effects, t, target):
     return servo.act(
-        t, 1, "navigate", target, True, False,
-        effects.estimate().numpy(), effects.count.numpy(), effects.trusted.numpy(), effects.camera().numpy(),
+        t,
+        1,
+        "navigate",
+        target,
+        True,
+        False,
+        effects.estimate().numpy(),
+        effects.count.numpy(),
+        effects.trusted.numpy(),
+        effects.camera().numpy(),
     )
 
 

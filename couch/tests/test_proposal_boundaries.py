@@ -133,7 +133,9 @@ def test_nonsemantic_target_label_rejects_source_before_labels_or_beliefs(tmp_pa
     seen = []
     loop.ground_labels = lambda *args: seen.append(args)
     record = dict(
-        kind="GROUND_LABEL", accepted=False, label="D2",
+        kind="GROUND_LABEL",
+        accepted=False,
+        label="D2",
         source_sha256=hashlib.sha256(source.jpeg(1800)).hexdigest() if source_matches else "0" * 64,
         reason="target label must name a visible object; coordinates belong in cell",
     )

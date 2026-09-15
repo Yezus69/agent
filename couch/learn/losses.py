@@ -40,7 +40,7 @@ def held_gain(d, horizon, gain, area_ratio):
     out = torch.zeros_like(valid)
     if n <= 0:
         return out
-    good = (phi[:, horizon:] - phi[:, :n] > gain)
+    good = phi[:, horizon:] - phi[:, :n] > gain
     good &= tf[:, horizon:, 2] >= area_ratio * tf[:, :n, 2]
     for k in range(horizon + 1):
         good &= valid[:, k : k + n] & (inst[:, k : k + n] == inst[:, :n])

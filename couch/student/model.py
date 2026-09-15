@@ -34,19 +34,6 @@ GROUPS = {
     "SEM": ["grounder", "sem", "hudcnn", "hud_head"],
     "MGR": ["ledger", "mgr"],
 }
-SIZES_57 = [
-    ("HUDCNN", ["hudcnn"], 0.5),
-    ("compressor + pools", ["compressor"], 10.0),
-    ("posterior, prior, gru_in, LNGRU", ["rssm"], 74.8),
-    ("KV ring", ["ring"], 4.5),
-    ("planner", ["planner"], 10.0),
-    ("aux trunk + decoder + WM heads", ["aux", "decoder", "r_l", "d_goal", "c_phys", "loc"], 20.1),
-    ("IDM", ["idm"], 2.5),
-    ("SEM: grounder, target-node, intent_next, contract", ["grounder", "sem"], 3.2),
-    ("goal encoder + actor trunk + heads", ["goal", "actor"], 8.3),
-    ("critics V1, V2", ["v1", "v2"], 15.7),
-    ("MGR: ledger tokens + A_H + Q_H + P_succ", ["ledger", "mgr"], 6.0),
-]
 
 
 def split_logits(flat_logits, sizes):
@@ -123,13 +110,6 @@ class Student(nn.Module):
         g = {k: [p for n in v for p in getattr(self, n).parameters()] for k, v in GROUPS.items()}
         assert sorted(id(p) for ps in g.values() for p in ps) == sorted(id(p) for p in self.parameters())
         return g
-
-    def print_sizes(self):
-        for name, mods, spec in SIZES_57:
-            n = sum(p.numel() for m in mods for p in getattr(self, m).parameters()) / 1e6
-            print(f"{name:52s} {n:7.2f}M  spec {spec:5.1f}M")
-        total = sum(p.numel() for p in self.parameters()) / 1e6
-        print(f"{'total trainable (+ HUD head)':52s} {total:7.2f}M  spec 160.0M")
 
     def init_state(self, B, device):
         return dict(

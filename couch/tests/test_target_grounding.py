@@ -74,9 +74,19 @@ def test_grounding_keep_without_new_box_makes_no_query():
 def test_current_only_live_preserves_intent_without_stale_visual_context():
     jpeg = encode(np.full((240, 320, 3), 64, np.uint8))
     ctx = dict(
-        brief="test objective", controls="test controls", hud="test HUD", done=["verified success"],
-        active="test active goal", narrative="STALE_NARRATIVE", stats="STALE_STATS", thumbs=[(1, jpeg)],
-        clip=[jpeg] * 6, failure_clips=[[jpeg] * 3], stuck=True, current=jpeg, current_only=True,
+        brief="test objective",
+        controls="test controls",
+        hud="test HUD",
+        done=["verified success"],
+        active="test active goal",
+        narrative="STALE_NARRATIVE",
+        stats="STALE_STATS",
+        thumbs=[(1, jpeg)],
+        clip=[jpeg] * 6,
+        failure_clips=[[jpeg] * 3],
+        stuck=True,
+        current=jpeg,
+        current_only=True,
         current_image_tokens=560,
     )
     request = prompts.messages("LIVE", ctx)
@@ -92,8 +102,16 @@ def test_current_only_live_preserves_intent_without_stale_visual_context():
 def test_default_live_retains_clip_narrative_and_thumbnails():
     jpeg = encode(np.full((24, 32, 3), 64, np.uint8))
     ctx = dict(
-        brief="brief", controls="controls", hud="HUD", done=[], active="", narrative="NARRATIVE", stats="stats",
-        thumbs=[(1, jpeg)], clip=[jpeg] * 6, current=jpeg,
+        brief="brief",
+        controls="controls",
+        hud="HUD",
+        done=[],
+        active="",
+        narrative="NARRATIVE",
+        stats="stats",
+        thumbs=[(1, jpeg)],
+        clip=[jpeg] * 6,
+        current=jpeg,
     )
     content = prompts.live(ctx)
     assert len([p for p in content if p["type"] == "image_url"]) == 8
@@ -116,32 +134,43 @@ def test_absent_menu_suppresses_macro_without_rewriting_goal(keep):
     client = SimpleNamespace(chat=lambda *args: calls.append(args) or response)
     contract = dict(action="keep") if keep else dict(action="new", type="menu", success=dict(type="menu_cleared"))
     js = dict(contract=contract, macro=[dict(control="button", value="tap", ms=100)])
-    updated, records = refine(client, js, encode(np.zeros((24, 32, 3), np.uint8)), dict(menu_check=True),
-                              active=dict(type="menu") if keep else None)
+    updated, records = refine(
+        client,
+        js,
+        encode(np.zeros((24, 32, 3), np.uint8)),
+        dict(menu_check=True),
+        active=dict(type="menu") if keep else None,
+    )
     assert calls[0][1] == "MENU_VISIBLE" and len(calls) == 1
     assert updated["contract"] == js["contract"] and updated["macro"] is None
     assert js["macro"] and records[0]["explicit_absence"] and not records[0]["accepted"]
     assert records[0]["kind"] == "MENU_VISIBLE" and "label" not in records[0]
 
 
-@pytest.mark.parametrize("ok,visible,text,expected", [(True, True, "Continue", True), (False, False, None, False),
-                                                   (True, True, "", False)])
+@pytest.mark.parametrize(
+    "ok,visible,text,expected", [(True, True, "Continue", True), (False, False, None, False), (True, True, "", False)]
+)
 def test_menu_present_and_unknown_remain_distinct(ok, visible, text, expected):
     response = Reply("raw", dict(visible=visible, text=text), ok, "stop", 20, 10, 1.2, False)
     js = dict(contract=dict(action="new", type="menu"), macro=[dict(control="button", value="tap", ms=100)])
-    updated, records = refine(SimpleNamespace(chat=lambda *_: response), js,
-                              encode(np.zeros((24, 32, 3), np.uint8)), dict(menu_check=True))
+    updated, records = refine(
+        SimpleNamespace(chat=lambda *_: response), js, encode(np.zeros((24, 32, 3), np.uint8)), dict(menu_check=True)
+    )
     assert updated == js
     assert records[0]["accepted"] == expected and not records[0]["explicit_absence"]
 
 
-@pytest.mark.parametrize("label", ["A1", "d2", "(D2)", "cell D2", "D 2", "B1/C2", "A1 and D2",
-                                  "[30,40,99,200]", "", None])
+@pytest.mark.parametrize(
+    "label", ["A1", "d2", "(D2)", "cell D2", "D 2", "B1/C2", "A1 and D2", "[30,40,99,200]", "", None]
+)
 def test_coordinate_or_missing_label_is_not_negative_visibility_supervision(label):
     assert not semantic_label(label)
     calls = []
-    js = dict(contract=dict(action="keep"), targets=[dict(label=label, cell="D2")],
-              macro=[dict(control="button", value="tap", ms=100)])
+    js = dict(
+        contract=dict(action="keep"),
+        targets=[dict(label=label, cell="D2")],
+        macro=[dict(control="button", value="tap", ms=100)],
+    )
     updated, records = refine(SimpleNamespace(chat=lambda *args: calls.append(args)), js, b"exact source", {})
     assert not calls and updated["targets"] == [] and updated["macro"] is None
     assert records[0]["kind"] == "GROUND_LABEL" and not records[0]["accepted"]

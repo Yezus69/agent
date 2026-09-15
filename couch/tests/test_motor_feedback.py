@@ -168,7 +168,9 @@ def test_student_holdout_includes_unoverridden_unpaused_factors(recording):
     replay.m["scripted_source"][:] = SCRIPTED_SOURCE.index("none")
     logits = torch.tensor([8.0, -8.0, -8.0, 8.0, -8.0])
     trainer = SimpleNamespace(
-        lc=cfg["learn"], replay=replay, metrics={},
+        lc=cfg["learn"],
+        replay=replay,
+        metrics={},
         providers={"motor_holdout": lambda: [100, 101]},
         student=SimpleNamespace(sizes=[2, 3], neutral=[1, 0], logprob=lambda x, a, p: logprob(x, a, pause_mask=p)),
         anchor_inputs=lambda ticks: ticks,

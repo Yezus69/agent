@@ -7,8 +7,6 @@ from couch.learn.losses import masked_mean
 from couch.student.blocks import Block
 from couch.student.heads import symlog
 
-F_DIM = 340
-
 
 def f_inputs(c, tgt_feat0, tfeats0, hud_vals, hud_mask, hops_goal, new_recent, since_entry):
     hv = np.sign(hud_vals) * np.log1p(np.abs(hud_vals)) * hud_mask

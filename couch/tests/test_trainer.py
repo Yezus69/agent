@@ -1,7 +1,5 @@
 import copy
-import importlib.util
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,10 +15,7 @@ from couch.learn.trainer import Trainer, ema_
 from couch.memory.replay import Table
 from couch.student.heads import twohot_decode
 from couch.student.model import Student
-
-spec = importlib.util.spec_from_file_location("m0_learner", Path(__file__).parents[2] / "scripts" / "m0_learner.py")
-m0 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(m0)
+from couch.tests import synthetic as m0
 
 P, R, C = 12, 3, 4
 GROUPS = ["WM", "MEM", "PLAN", "ACTOR", "CRITIC", "SEM", "MGR", "ASSESSOR"]

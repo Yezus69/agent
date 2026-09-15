@@ -30,7 +30,7 @@ class RGBTracker:
         self.h, self.w, self.t, self.active = h, w, int(t), True
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         pad = max(x2 - x1, y2 - y1) * self.cfg.get("context", 0.4)
-        tx1, ty1, tx2, ty2 = np.array([max(0, x1-pad), max(0, y1-pad), min(w, x2+pad), min(h, y2+pad)], int)
+        tx1, ty1, tx2, ty2 = np.array([max(0, x1 - pad), max(0, y1 - pad), min(w, x2 + pad), min(h, y2 + pad)], int)
         self.template = gray[ty1:ty2, tx1:tx2].copy()
         self.rel = corners - np.array([tx1, ty1], np.float32)
         self.reference = self._crop(rgb, corners)
@@ -71,19 +71,28 @@ class RGBTracker:
     def _commit(self, gray, corners, points, confidence):
         self.gray, self.corners, self.points = gray, corners, points
         self.confidence, self.changed, self.missing = float(confidence), False, 0
-        self.scale = float(np.linalg.norm(corners[1]-corners[0]) / np.linalg.norm(self.rel[1]-self.rel[0]))
+        self.scale = float(np.linalg.norm(corners[1] - corners[0]) / np.linalg.norm(self.rel[1] - self.rel[0]))
         cx, cy = corners.mean(0) / [self.w, self.h]
         frame = np.array([[0, 0], [self.w, 0], [self.w, self.h], [0, self.h]], np.float32)
         area = cv2.intersectConvexConvex(corners.astype(np.float32), frame)[0] / (self.w * self.h)
         self.tf[:4] = cx, cy, max(0, min(1, area)), 0
-        distances = np.array([cy*self.h, (1-cy)*self.h, cx*self.w, (1-cx)*self.w])
+        distances = np.array([cy * self.h, (1 - cy) * self.h, cx * self.w, (1 - cx) * self.w])
         self.tf[4:] = 0
         if distances.min() <= self.cfg.get("edge_px", 32):
-            self.tf[4+int(distances.argmin())] = 1
-        self.box = np.clip(
-            [corners[:, 1].min()/self.h, corners[:, 0].min()/self.w,
-             corners[:, 1].max()/self.h, corners[:, 0].max()/self.w], 0, 1
-        ).astype(np.float32) * 1000
+            self.tf[4 + int(distances.argmin())] = 1
+        self.box = (
+            np.clip(
+                [
+                    corners[:, 1].min() / self.h,
+                    corners[:, 0].min() / self.w,
+                    corners[:, 1].max() / self.h,
+                    corners[:, 0].max() / self.w,
+                ],
+                0,
+                1,
+            ).astype(np.float32)
+            * 1000
+        )
 
     def _lost(self, elapsed):
         self.tf[2:4] = 0, 1
@@ -102,7 +111,7 @@ class RGBTracker:
         if back is None:
             return False
         good = (ok[:, 0] > 0) & (reverse[:, 0] > 0) & (error[:, 0] < 20)
-        good &= np.linalg.norm(back-self.points, axis=2)[:, 0] < self.cfg.get("fb_error", 1.0)
+        good &= np.linalg.norm(back - self.points, axis=2)[:, 0] < self.cfg.get("fb_error", 1.0)
         src, dst = self.points[good, 0], new[good, 0]
         if len(src) < 3:
             return False
@@ -126,17 +135,17 @@ class RGBTracker:
     def _find(self, rgb, gray):
         if self.template.std() < 2:
             return False
-        small = cv2.resize(gray, (self.w//2, self.h//2), interpolation=cv2.INTER_AREA)
+        small = cv2.resize(gray, (self.w // 2, self.h // 2), interpolation=cv2.INTER_AREA)
         choices = []
         for scale in self.scale * np.array([0.7, 0.85, 1.0, 1.15, 1.3]):
-            w, h = (round(self.template.shape[1]*scale)//2, round(self.template.shape[0]*scale)//2)
+            w, h = (round(self.template.shape[1] * scale) // 2, round(self.template.shape[0] * scale) // 2)
             if min(w, h) < 4 or w >= small.shape[1] or h >= small.shape[0]:
                 continue
             template = cv2.resize(self.template, (w, h), interpolation=cv2.INTER_AREA)
             scores = cv2.matchTemplate(small, template, cv2.TM_CCOEFF_NORMED)
             _, peak, _, (x, y) = cv2.minMaxLoc(scores)
-            scores[max(0, y-h//2):y+h//2+1, max(0, x-w//2):x+w//2+1] = -1
-            choices.append((peak, peak-float(scores.max()), scale, x*2, y*2))
+            scores[max(0, y - h // 2) : y + h // 2 + 1, max(0, x - w // 2) : x + w // 2 + 1] = -1
+            choices.append((peak, peak - float(scores.max()), scale, x * 2, y * 2))
         if not choices:
             return False
         peak, margin, scale, x, y = max(choices)
@@ -160,7 +169,7 @@ class RGBTracker:
             raise ValueError("RGB tracker ticks must advance")
         if rgb.shape[:2] != (self.h, self.w):
             raise ValueError("RGB tracker frame shape changed")
-        elapsed = t-self.t
+        elapsed = t - self.t
         self.reacquired = False
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
         tracked = not self.tf[3] and elapsed == 1 and self._flow(rgb, gray)

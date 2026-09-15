@@ -35,9 +35,17 @@ def test_full_contract_step_proposes_castle_navigation_over_active_frontier(tmp_
     loop.tc = deepcopy(loop.tc)
     loop.tc["live_full_contract"], loop.tc["live_current_only"] = True, True
     loop.client.mgr.att.append(
-        instance=2, t_start=1800, t_end=-1, proposal_id=-1, schema_id=-1,
-        source=SOURCE.index("frontier"), family=FAMILY.index("place"), type=TYPE.index("explore"),
-        success=SUCCESS.index("node_reached"), text=b"Explore the remembered frontier", target_node=0,
+        instance=2,
+        t_start=1800,
+        t_end=-1,
+        proposal_id=-1,
+        schema_id=-1,
+        source=SOURCE.index("frontier"),
+        family=FAMILY.index("place"),
+        type=TYPE.index("explore"),
+        success=SUCCESS.index("node_reached"),
+        text=b"Explore the remembered frontier",
+        target_node=0,
     )
     requests = []
 

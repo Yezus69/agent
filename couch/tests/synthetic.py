@@ -1,16 +1,6 @@
-import sys
-import tempfile
-import time
-from pathlib import Path
-
 import numpy as np
-import torch
 
-from couch.assessor.psi_kappa import Assessor
-from couch.configs import load
-from couch.learn.trainer import Trainer
 from couch.memory.replay import Replay, fields
-from couch.student.model import Student
 
 FACTORS = [("stick_l", "grid", 25), ("btn", "tap_hold", 14)]
 S, L = 15, 67
@@ -127,39 +117,3 @@ def providers(replay, cfg, P, rng):
         return clips, pairs
 
     return dict(labels=labels, hud=hud, skill=skill, attempts=attempts, labeled=labeled)
-
-
-def main():
-    cfg, dev, rng = load("sm64"), torch.device("cuda:1"), np.random.default_rng(0)
-    torch.cuda.set_device(dev)
-    P = 300
-    t0 = time.perf_counter()
-    replay = fill(Path(tempfile.mkdtemp()) / "replay", P, 4000, rng)
-    print(f"replay: {len(replay)} random steps in {time.perf_counter() - t0:.1f} s")
-    torch.manual_seed(0)
-    student, assessor = Student(P, 15, 20, FACTORS, cfg["student"]).to(dev), Assessor().to(dev)
-    B, T = (int(sys.argv[1]), int(sys.argv[2])) if len(sys.argv) > 2 else (16, 64)
-    starts = None if len(sys.argv) < 4 or sys.argv[3] == "all" else int(sys.argv[3])
-    cfg["learn"]["B"], cfg["learn"]["T"] = B, T
-    tag = f"rung B={B} T={T}+1 burnin={cfg['learn']['burnin']} open_starts={starts or 'all'}"
-    tr = Trainer(student, assessor, replay, cfg, dev, providers(replay, cfg, P, rng))
-    tr.open_starts = starts
-    try:
-        for _ in range(3):
-            tr.update()
-        torch.cuda.synchronize()
-        torch.cuda.reset_peak_memory_stats()
-        t0 = time.perf_counter()
-        for _ in range(30):
-            out = tr.update()
-        torch.cuda.synchronize()
-        rate = 30 / (time.perf_counter() - t0)
-        peak, res = torch.cuda.max_memory_allocated() / 1e9, torch.cuda.memory_reserved() / 1e9
-        print(f"{tag}: {rate:.2f} updates/s, peak {peak:.1f} GB allocated, {res:.1f} GB reserved")
-        print(" ".join(f"{k}={v:.3g}" for k, v in out.items()))
-    except torch.OutOfMemoryError:
-        print(f"{tag}: OOM, peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB allocated")
-
-
-if __name__ == "__main__":
-    main()

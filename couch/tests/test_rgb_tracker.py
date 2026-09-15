@@ -10,10 +10,10 @@ def scene(x=100, y=80, copies=1):
     rng = np.random.default_rng(3)
     patch = rng.integers(0, 200, (24, 40, 3), dtype=np.uint8)
     patch[:, :, 0] = 210
-    rgb[y:y+24, x:x+40] = patch
+    rgb[y : y + 24, x : x + 40] = patch
     if copies == 2:
         rgb[160:184, 220:260] = patch
-    return rgb, np.array([y/240, x/320, (y+24)/240, (x+40)/320]) * 1000
+    return rgb, np.array([y / 240, x / 320, (y + 24) / 240, (x + 40) / 320]) * 1000
 
 
 def test_translates_scales_and_keeps_extent():
@@ -23,16 +23,16 @@ def test_translates_scales_and_keeps_extent():
     center = np.array([120, 92], np.float32)
     expected_area = 40 * 24 / (320 * 240)
     for t in range(1, 8):
-        scale = 1.02 ** t
+        scale = 1.02**t
         matrix = cv2.getRotationMatrix2D(tuple(center.astype(float)), 0, scale)
-        matrix[:, 2] += [3*t, 2*t]
+        matrix[:, 2] += [3 * t, 2 * t]
         frame = cv2.warpAffine(rgb, matrix, (320, 240), borderValue=(30, 30, 30))
         tf = tracker.update(frame, t)
         assert not tf[3]
-        np.testing.assert_allclose(tf[:2] * [320, 240], center + [3*t, 2*t], atol=1.5)
+        np.testing.assert_allclose(tf[:2] * [320, 240], center + [3 * t, 2 * t], atol=1.5)
         assert tf[2] == pytest.approx(expected_area * scale**2, rel=0.12)
-    y1, x1, y2, x2 = tracker.box / [1000/240, 1000/320, 1000/240, 1000/320]
-    assert (x2-x1)/(y2-y1) == pytest.approx(40/24, rel=0.05)
+    y1, x1, y2, x2 = tracker.box / [1000 / 240, 1000 / 320, 1000 / 240, 1000 / 320]
+    assert (x2 - x1) / (y2 - y1) == pytest.approx(40 / 24, rel=0.05)
 
 
 def test_loses_blank_and_reacquires_same_appearance_after_jump():
@@ -119,6 +119,6 @@ def test_source_box_is_known_even_without_trackable_texture():
     tracker = RGBTracker()
     tracker.set(rgb, box, 0)
     assert not tracker.tf[3]
-    assert tracker.area_hist[-1] == pytest.approx(40*24/(320*240))
+    assert tracker.area_hist[-1] == pytest.approx(40 * 24 / (320 * 240))
     tracker.update(rgb, 1)
     assert tracker.tf[3] and tracker.box is None

@@ -24,7 +24,9 @@ def loop_and_job(accepted=False, absent=True):
     loop.push, loop.narrative, loop.schemas = Mock(), Mock(), Mock()
     loop.ground_labels = Mock(side_effect=ContinueLive)
     record = dict(
-        kind="MENU_VISIBLE", accepted=accepted, explicit_absence=absent,
+        kind="MENU_VISIBLE",
+        accepted=accepted,
+        explicit_absence=absent,
         source_sha256=hashlib.sha256(b"source").hexdigest(),
     )
     job = dict(tag=dict(t=10, instance=2), payload={}, grounding=[record])
@@ -80,7 +82,11 @@ def test_menu_keep_uses_dispatch_active_contract_before_async_changes(tmp_path):
     source.clock = lambda: 190.0
     attempts = loop.client.mgr.att
     attempts.append(
-        instance=2, t_start=1800, t_end=-1, type=TYPE.index("menu"), success=SUCCESS.index("menu_cleared"),
+        instance=2,
+        t_start=1800,
+        t_end=-1,
+        type=TYPE.index("menu"),
+        success=SUCCESS.index("menu_cleared"),
     )
     job = dict(kind="LIVE", payload={})
     context = loop.ctx(job)

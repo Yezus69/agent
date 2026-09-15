@@ -259,8 +259,7 @@ class Servo:
                     and t - self.hold_start >= c.get("settle_ticks", 0)
                     and p < self.hold_phi - c["interrupt_phi_drop"]
                     and (
-                        c.get("interrupt_area_ratio") is None
-                        or target[2] < c["interrupt_area_ratio"] * self.hold_area
+                        c.get("interrupt_area_ratio") is None or target[2] < c["interrupt_area_ratio"] * self.hold_area
                     )
                 )
                 or (edge < c.get("edge_margin", 0) and edge < self.hold_edge)

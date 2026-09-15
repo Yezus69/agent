@@ -1654,7 +1654,7 @@ class TeacherLoop:
         )
 
 
-def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None, verify_jobs=()):
+def main(run_dir, url="http://127.0.0.1:8090"):
     from couch.adapter.sm64 import SPEC, Sm64
     from couch.teacher.client import Client
     from couch.teacher.embed import Embedder, recover_embedding
@@ -1663,7 +1663,7 @@ def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None,
     cfg = load("sm64", run_dir)
     embedder, t0 = Embedder(), time.monotonic()
     recover_embedding(run_dir, embedder)
-    source = Source(run_dir, cfg["runtime"]["tick_hz"], playback)
+    source = Source(run_dir, cfg["runtime"]["tick_hz"])
     admission = Admission(cfg["teacher"], lambda: time.monotonic() - t0)
     client = Client(url)
     (run_dir / "teacher_model.json").write_text(json.dumps(client.model()))
@@ -1676,17 +1676,9 @@ def main(run_dir, url="http://127.0.0.1:8090", playback=False, retro_pairs=None,
         cfg["brief"],
         SPEC,
         run_dir,
-        retro_pairs,
         control_hints=asdict(Sm64.control_hints),
     )
-    for before_t, after_t, goal, evidence in verify_jobs:
-        loop.push(
-            dict(
-                kind="VERIFY", t=after_t, payload=dict(before_t=before_t, after_t=after_t, goal=goal, evidence=evidence)
-            )
-        )
-    stop = (lambda: source.t >= len(source.replay) - 1) if playback else (lambda: (run_dir / "STOP").exists())
-    loop.run(stop)
+    loop.run(lambda: (run_dir / "STOP").exists())
     rep = dict(loop.report(), wall_s=time.monotonic() - t0, ticks=len(source.replay))
     (run_dir / "teacher_report.json").write_text(json.dumps(rep, indent=1, default=float))
     return rep
