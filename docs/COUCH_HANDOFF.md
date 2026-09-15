@@ -55,7 +55,7 @@ Code, spec and runs 1-8 were read, and every root cause was adversarially re-che
    - The effect table has no state index.
    - The only valid RSSM action-sensitivity test (long_gemma) gave 0.952 against a gate of < 0.8. Imagination never produced an update.
    - The map is 3-10 view-cluster nodes shared by the interior and exterior; this is secondary.
-6. **Runtime.** 59% of post-probe ticks in runs 2-8 were injected neutral (config dependent: 71-76% in runs 2-4, 49.6% in run5). Motor labels are capped by review throughput: run5 had 240 student trials, 56 reviews and 8 positives.
+6. **Runtime.** 59% of post-probe ticks in runs 2-8 were injected neutral (config dependent: 71-76% in runs 2, 4 and 8, 53% in run3, 49.6% in runs 5 and 6b). Motor labels are capped by review throughput: run5 had 240 student trials, 56 student-trial reviews with 5 positives (73 reviews and 8 positives overall).
 7. **Painting near miss (run5, ticks ~16129-18758).**
    - At 17275 Mario stood in the Bob-omb painting room facing the painting.
    - LIVE proposed entering it with an A tap and later forward+A.
@@ -92,7 +92,7 @@ A conditional RLS effect predictor was tried and rejected: held-out scaled MSE 1
 - Independent transition, scene and goal-switch verification with a neutral wait of at most 30 s. Dialogue memory. Reserved STRATEGY without thinking.
 - SigLIP2 mechanics observer (margin 1.0; never selected live). Independent life-loss evidence. Rehearsal of finalized runs every third batch.
 - Eager learner (`cuda_graphs: false`, `release_cuda_cache`). 6 GiB checkpoint reserve, 2 GiB minimum free. Exception-safe final save with a `clean_exit=false` restart guard. Mmap initialization.
-- M4b disables practice, macros and servo.
+- M4b disables practice, teacher macros, servo and the learner. It keeps teacher goal guidance and the confirm/recover reflexes, so its result measures teacher-guided control, not teacher-free competence.
 - Rejected or unapplied: Qwen2.5-VL-7B teacher, extra SCENE pass, single-frame criterion gate, staged RGB scale search, LIVE thinking.
 
 ## 5. Retained learning state
@@ -106,28 +106,29 @@ Everything is under ignored `runs/learning_loop_20260914/`.
 | Run8 effective config | `motor_learning8/config.yaml` | motor_learning.yaml plus `learn.rehearsal` (absolute source paths) |
 | Rehearsal sources | `motor_learning2` (+ `review_staged/review_all36.jsonl` `95eb5649…`, `review_all36.manifest.json` `c8148f5e…`), `motor_learning3`, `motor_learning4`, `motor_learning5`, `motor_learning6b` | Admission (`couch/runtime/rehearsal.py`) needs `run.json` rc [0,0], `checkpoints/final.json`, `pca.pt`, `source.tar`, `config.yaml`, `replay/`, `teacher.log`, `map/snapshot.npz`, `hud_schema.json`. Replays are NTFS-compressed. |
 | Frozen-eval baseline | `motor_learning2/initial/weights.bin` + `weights.json` + `motor_learning2/initial.json` | step 980, SHA256 `e41569b537b2c17bf6accb1055d588e1ccdde5de69caa827952d016dc9ae5427` |
-| Mechanics observer | `staged_visual_observer6b/package/` (+ `prepare_cache.py` recipe) | google/siglip2-large-patch16-256 at `787800c8990e6f058423089178e718139608408c`; hashes checked at load |
+| Mechanics observer | `staged_visual_observer6b/package/` (+ `prepare_cache.py` recipe, which reads `siglip_preflight6b/{metadata,download}.json`) | google/siglip2-large-patch16-256 at `787800c8990e6f058423089178e718139608408c`; hashes checked at load |
 | Teacher launch record | `teacher560.json` | exact llama-server args |
-| Matched-eval launcher | `start_matched_eval.py {baseline,trained} --training motor_learning8 --baseline-training motor_learning2` | runs `scripts/m4b.py` |
+| Matched-eval launcher | `start_matched_eval.py {baseline,trained} --training motor_learning8 --baseline-training motor_learning2` | runs `scripts/m4b.py`; both flags are required (the defaults point at moved runs) |
 
-Lineage: run8 started from `evaluation_audit7/eager2` 4764, which was approved model 4760 over optimizer/EMA 4741 (run7's unapproved updates were lost). Run8's own replay is kept but rejected by current admission, because it has no reviewed motor episodes. `runs/m1_1/replay/{jpeg.bin,offsets.bin}` are kept as the fixture for `couch/tests/test_teacher_client.py`.
+Lineage: run8 started from `evaluation_audit7/eager2` 4764. That descends from `trainer2` 4762, which was initialized with approved model 4760 over optimizer/EMA 4741 (run7's unapproved updates were lost). Run8's own replay is kept but rejected by current admission, because it has no reviewed motor episodes. `runs/m1_1/replay/{jpeg.bin,offsets.bin}` are kept as the fixture for `couch/tests/test_teacher_client.py`.
 
 ## 6. Operating this computer
 
 - Windows 10. Use bash. Python is `C:/Program Files/Python310/python.exe` (bash: `/c/Program Files/Python310/python.exe`), with torch 2.13/cu126 and transformers 5.13. `rg` is unavailable.
 - GPUs by PCI index: 0 = RTX 2080 Ti (never used for learning), 1 = teacher + actor, 2 = learner. CUDA, PCI and DXGI indices are different namespaces.
   - Actor/learner child environment: `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES=1,2`, `SM64_DXGI_ADAPTER=2`, `PYTHONPATH=.`, cwd = repo.
-  - Isolated GPU tests use PCI2 only (`CUDA_VISIBLE_DEVICES=2`), never beside a live actor/learner. CPU tests use `CUDA_VISIBLE_DEVICES=-1`.
+  - Torch's default CUDA order puts the 4090s at cuda:0 and cuda:1 and the 2080 Ti at cuda:2, so always set `CUDA_DEVICE_ORDER=PCI_BUS_ID` before choosing indices.
+  - Isolated GPU tests use PCI2 only (`CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=2`), never beside a live actor/learner. CPU tests use `CUDA_VISIBLE_DEVICES=-1`. A full CPU suite writes about 14 GiB of fixtures into its `--basetemp`; remove it afterwards.
 - Teacher, with child env `CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1`:
   - Command: `C:/Users/Asav/tools/llamacpp/llama-server.exe -m <gemma-4-26B_q4_0-it.gguf> --mmproj <gemma-4-26B-it-mmproj.gguf> --host 127.0.0.1 --port 8090 -np 2 -c 16384 -ngl 99 -fa on --jinja --image-max-tokens 560 -b 4096 -ub 4096 --reasoning-budget 512`
   - Models are in `C:/Users/Asav/.cache/huggingface/hub/models--google--gemma-4-26B-A4B-it-qat-q4_0-gguf/snapshots/d1c082be9cf3c8a514acf63b8761f4b41935842e/`.
-  - Request facts: `--jinja` is needed for `enable_thinking: false`; `json_schema` response formats compile to a grammar; check `finish_reason == "length"`; image budgets come from pre-resizing; never put example values in prompts.
+  - Request facts: `--jinja` is needed for `enable_thinking: false`; `json_schema` response formats compile to a grammar; check `finish_reason == "length"`; image budgets come from pre-resizing; an aborted request needs its socket closed; never put example values in prompts.
 - Other cached weights: `facebook/dinov3-vitb16-pretrain-lvd1689m`, `unsloth/embeddinggemma-300m`.
 - Live run: `scripts/m5.py RUN SEED MINUTES unwhitened http://127.0.0.1:8090 CONFIG [INITIAL_CHECKPOINT INITIAL_PCA [MODEL_BLOB MODEL_SIDECAR]]`.
   - Initial transfer keeps model, optimizer and EMAs, and starts fresh replay, working memory and validation.
   - A new run needs a new directory, a clean git tree and at least 25 GiB free.
   - Stop through the run's `STOP` file and let the final checkpoint finish.
-- Frozen evaluation: `scripts/m4b.py RUN BLOB SIDECAR PCA --config CONFIG --seed SEED --minutes 15 --unwhiten-tracker`. `compare` rejects mismatched source hashes, so run baseline and trained on the same code.
+- Frozen evaluation: `scripts/m4b.py RUN BLOB SIDECAR PCA --config CONFIG --seed SEED --minutes 15 --unwhiten-tracker`, then `scripts/m4b.py compare BASELINE TRAINED OUTPUT`. `compare` rejects mismatched source hashes, so run baseline and trained on the same code.
 - Native build: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build_sm64_port.ps1 -Mode strict`.
   - Needs MSYS2 at `C:/msys64`, the ignored baserom, and clean git trees.
   - Needs `extern/sm64-port` at `9b76826c` on local branch `codex/dxgi-render-device`. Its 19 commits are not on any remote, so do not delete it.
@@ -139,7 +140,7 @@ Lineage: run8 started from `evaluation_audit7/eager2` 4764, which was approved m
 
 | Run | Source | Ticks / wall s | Full / approved | Outcome |
 |---|---|---|---|---|
-| motor_learning | 65da7d9 | 793 / 105 | 980 | probe only |
+| motor_learning | 65da7d9 | 793 / 106 | 980 | probe only |
 | motor_learning2 | 9c1ce96 | 8,795 / 907 | 1733 / 1720 | assisted castle entry 3891 (also 5948, 6011); unpaid |
 | offline_rehearsal2 | — | 120 updates | 1853 / 1840 | reviewed-label rehearsal |
 | motor_learning3 | e33f8ec | 9,192 / 947 | 2651 / 2640 | moat, off-screen entrance stall |
@@ -150,6 +151,7 @@ Lineage: run8 started from `evaluation_audit7/eager2` 4764, which was approved m
 | motor_learning6b | c188ae2 | 3,974 / 428 | 4713 / 4700 | false HUD life_lost; poor STRATEGY |
 | ordinary20a / ordinary8 | — | 28 updates | 4741 / 4740 | unknown life boundaries masked |
 | motor_learning7 | ac20bb0 | 1,576 | approved 4760 | ENOSPC; optimizer state lost |
+| trainer2 | — | 2 updates | 4762 / 4760 | model 4760 over optimizer 4741; graph memory profile |
 | eager2 | — | 2 updates | 4764 / 4760 | eager memory profile |
 | motor_learning8 | d9c7868 | 2,589 / 289 | 4850 / 4840 | no entry; stopped by user |
 
@@ -170,4 +172,7 @@ Earlier: M1 IDM gate failed (1.7%). M2 RETRO agreement 0.26 and camera-only 0/20
   - All of it is recoverable from commit `05a07fc`.
 - **Ignored data:** everything under `runs/` except section 5, plus the unused `extern/{mast3r-geometry,nitrogen,open-p2p}` clones and the stale tracker DLL, was moved (not deleted) to `C:/Users/Asav/couch_removed_20260915/` with the same relative paths.
   - That covers owner evidence, films, telemetry, audits, preflights, superseded checkpoints and publications, and M0-M3/prerequisite/painting/control runs.
-  - Handoff and provenance paths that point there are historical. `motor_learning8/initial.json` still names the moved 4764 initializer.
+  - `MOVED.json` there lists every move. `siglip_preflight6b/{metadata,download}.json` were moved back for the observer recipe.
+  - Provenance paths that point there are historical. `motor_learning8/initial.json` still names the moved 4764 initializer.
+  - `runs/painting_20260914` is left empty, because a process held its directory handle.
+  - Delete the holding folder permanently to reclaim about 190 GB.
