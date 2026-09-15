@@ -1,3 +1,9 @@
+brief: >-
+  Super Mario 64 (N64), a third-person platformer. Objective: rescue Peach.
+  Immediate milestones: enter the castle, enter a painting to reach a course,
+  defeat a boss, and collect its Power Star. Use only screenshots, controller
+  effects and this objective. C buttons control the camera; A advances menus
+  and dialogues. Learn the required interactions from play.
 runtime:
   reset_after_probe: true
   bootstrap_wait_s: 60
@@ -31,6 +37,7 @@ learn:
     area_ratio: 0.95
     motor_feedback: true
     motor_negative_weight: 0.25
+    motor_prior_weight: 0.1
     motor_sample_fraction: 0.5
 rewards:
   her:
@@ -53,6 +60,11 @@ teacher:
     student_repeat_s: 2
     student_epoch_s: 30
     settle_wait_s: 1
+    strategy_interval_s: 120
+    strategy_no_completion_s: 90
+    strategy_service_s: 30
+    strategy_clean_current: true
+    strategy_plan_s: 240
   eps_macro:
     start: 0.5
     end: 0.5

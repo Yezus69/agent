@@ -75,7 +75,7 @@ def measure(trainer):
                     r = rows[offset : offset + trainer.lc["attempt_batch"]["B"]]
                     ws = [rewards.window(replay, int(t), bi) for t in r["t_start"]]
                     d = {k: torch.as_tensor(np.stack([w[k] for w in ws]), device=device) for k in ws[0]}
-                    hz = trainer.burnin([(d, slice(None))])["hz"][:, -1]
+                    hz = trainer.burnin([(d, slice(None))], graph=False)["hz"][:, -1]
                     li, lm = ledger.tokens_batch(r["t_start"])
                     inputs = (snap.desc(r["node_start"], 0), li, lm, r["ledger_flags_start"], r["encoder_inputs"])
                     desc, li, lm, flags, goal = [torch.as_tensor(np.array(x), device=device).float() for x in inputs]

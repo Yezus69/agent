@@ -24,7 +24,7 @@ def inputs(trainer, win, bi):
     d = {k: torch.as_tensor(v, device=device) for k, v in win.items()}
     lab = {k: torch.as_tensor(v, device=device) for k, v in lab.items()}
     with torch.autocast("cuda", torch.bfloat16, enabled=device.type == "cuda"):
-        o = trainer.burnin([(d, slice(None))])
+        o = trainer.burnin([(d, slice(None))], graph=False)
         u = torch.cat([o["hz"], o["s_prime"]], -1)[:, bi:]
         g = torch.as_tensor(trainer.replay.goal_inputs(win["goal_instance_id"][:, bi:]), device=device).float()
         gc = st.goal(g)

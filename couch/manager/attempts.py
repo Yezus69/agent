@@ -46,6 +46,7 @@ class Instance:
     macro_run: int
     age_ticks: int = 0
     wall_start: float = 0.0
+    menu_verified: bool = False
 
 
 class Manager:
@@ -127,6 +128,8 @@ class Manager:
             return False
         c, a = cd.from_row(new[-1]), self.active
         s = c.success
+        if c.type == MENU and self.menu_blocked and not (c.menu_verified and c.source == cd.TEACHER and not c.stale):
+            return False
         if (self.full_contract and repeat_goal(c.text, c.type, s["type"], c.args, a, s.get("evidence"))) or same_goal(
             s["type"],
             c.target_node,
@@ -138,8 +141,6 @@ class Manager:
             s.get("evidence"),
         ):
             self.kept = c
-            return False
-        if c.type == MENU and self.menu_blocked:
             return False
         if (
             self.queued is not None
@@ -185,7 +186,12 @@ class Manager:
             c
             for c in out
             if (c.kind == "recover" or not self.is_shelved(c, t))
-            and not (c.type == MENU and self.menu_blocked and c.kind != "recover")
+            and not (
+                c.type == MENU
+                and self.menu_blocked
+                and c.kind != "recover"
+                and not (c.menu_verified and c.source == cd.TEACHER and not c.stale)
+            )
             and (c.family != cd.PLACE or c.hops >= 2)
         ]
         if self.active is not None:
@@ -300,6 +306,7 @@ class Manager:
             cand.args,
             cand.frontier_rank,
             macro_run,
+            menu_verified=cand.menu_verified,
         )
         a.wall_start = time.monotonic() if wall_time is None else wall_time
         enc = np.zeros((self.cfg["max_candidates"], 945), np.float16)

@@ -41,6 +41,15 @@ def live(ctx):
         parts.insert(0, text("Narrative: " + (ctx["narrative"] or "none yet")))
         parts += [text("Stats: " + ctx["stats"])] + thumbs(ctx, ctx["thumbs"]) + clip(ctx, ctx["clip"], T["clip"])
     if ctx.get("motor"):
+        if ctx.get("strategy_plan"):
+            parts.append(
+                text(
+                    "Advisory intentions from an earlier frozen-model STRATEGY query; "
+                    "these are not current facts or confirmed achievements. "
+                    "Reconcile this proposed plan with the historical ledger and current frame, "
+                    "then choose a feasible remaining goal: " + json.dumps(ctx["strategy_plan"])
+                )
+            )
         if ctx.get("dialogue_history"):
             parts.append(
                 text(
@@ -137,6 +146,37 @@ def verify(ctx):
 
 
 def strategy(ctx):
+    if ctx.get("clean_current"):
+        parts = [
+            text("Brief: " + ctx["brief"]),
+            text(
+                "Confirmed historical criteria, not the current scene: "
+                + ("; ".join(ctx.get("verified_done", [])) or "none")
+            ),
+        ]
+        if ctx.get("strategy_plan"):
+            parts.append(text("Earlier model plan, advisory intentions only: " + json.dumps(ctx["strategy_plan"])))
+        parts += labelled(
+            ctx,
+            "current frame; use this image alone for present visible facts",
+            [ctx["current"]],
+            ctx.get("current_image_tokens", T["current"]),
+        )
+        return parts + [
+            text(
+                "First inspect the current frame without treating the brief, historical criteria or earlier plan as "
+                "visible objects. Fill narrative with current visible facts only; leave unsupported fields empty. "
+                "No remembered node identities are supplied: leave places empty and use null hazard nodes. "
+                "Do not invent numerical requirements, unseen entrances, enemies or objects from game knowledge. "
+                "Then propose the next three intentions toward the brief. The first must resolve the currently visible "
+                "obstacle or missing view; later goals are hypotheses to recheck when reached. "
+                "A historical completion does not establish current location or object visibility. "
+                "Do not restate a completed criterion as the next goal unless the image shows it is undone. "
+                "No elapsed evidence establishes 30-minute failure or an hour-long stall; "
+                "set no_progress and restart false. "
+                "Return the required schema JSON."
+            )
+        ]
     parts = [
         text("Narrative: " + (ctx["narrative"] or "none yet")),
         text("Brief: " + ctx["brief"]),
@@ -151,6 +191,25 @@ def strategy(ctx):
         )
     for k, c in enumerate(ctx.get("failure_clips") or []):
         parts += labelled(ctx, f"failure clip {k + 1}", c, T["clip"])
+    if ctx.get("current"):
+        parts[0] = text(
+            "Historical model memory and hypotheses, not current facts: " + (ctx["narrative"] or "none yet")
+        )
+        parts += [text("Historical completions (ledger): " + ("; ".join(ctx.get("done", [])) or "none"))]
+        parts += labelled(
+            ctx,
+            "current frame; authoritative for current visible facts",
+            [ctx["current"]],
+            ctx.get("current_image_tokens", T["current"]),
+        )
+        parts += [
+            text(
+                "Propose the next three intentions toward the brief after considering historical completions. "
+                "A previous completion does not establish current location; a plan does not establish an achievement. "
+                "Use the current image to choose a feasible immediate goal; keep later goals as hypotheses. "
+                "No 30-minute lack of progress or hour-long failure is established by this planning request."
+            )
+        ]
     return parts + [text(P["strategy"])]
 
 

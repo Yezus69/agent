@@ -19,8 +19,12 @@ HELD = ("HUD_CHANGE", "HUD_READ", "VERIFY")
 
 
 def rank(job):
+    if job.get("root_hud"):
+        return 0.5
     if job["kind"] == "VERIFY" and job.get("forced", False):
         return 0.5
+    if job["kind"] == "STRATEGY" and job.get("payload", {}).get("motor_plan"):
+        return 0.75
     return PRIORITY.index("LIVE_FORCED" if job.get("forced", False) and job["kind"] == "LIVE" else job["kind"])
 
 
@@ -31,6 +35,9 @@ class Admission:
         self.live_min, self.live_max = c["live"]["interval_min_s"], c["live"]["interval_max_s"]
         self.factor, self.util_target, self.window = a["live_service_factor"], a["util_target"], a["util_window_s"]
         self.interleave_bootstrap = a.get("interleave_bootstrap", False)
+        self.motor_strategy = (
+            c.get("motor", {}).get("enabled", False) and c.get("motor", {}).get("strategy_interval_s", 0) > 0
+        )
         self.raise_frac, self.drop_depth = a["raise_frac"], a["hud_queue_drop_depth"]
         self.strategy_every, self.strategy_window = c["strategy"]["every_s"], c["strategy"]["window_s"]
         self.hud_gap, self.verify_gap = 1 / c["hud_change_max_hz"], 1 / c["verify"]["max_per_s"]
@@ -74,15 +81,20 @@ class Admission:
         if win:
             self.windows.add(int(now // self.strategy_every))
         queued = any(j["kind"] == "STRATEGY" for j in self.queue)
-        hold = win and queued and int(now // self.strategy_every) != self.strategy_win
+        reserved = any(j.get("payload", {}).get("motor_plan") for j in self.queue)
+        hold = win and queued and not reserved and int(now // self.strategy_every) != self.strategy_win
 
         def priority(job):
+            if job["kind"] == "VERIFY" and reserved:
+                return 0.5
             if self.interleave_bootstrap and job["kind"] == "LIVE" and not job.get("forced", False):
                 return PRIORITY.index("CONTROLS") - 0.5
             return rank(job)
 
         for job in sorted(self.queue, key=priority):
             k, forced = job["kind"], job.get("forced", False)
+            if k == "STRATEGY" and self.motor_strategy and not job.get("payload", {}).get("motor_plan"):
+                continue
             if hold and k in HELD and not (k == "VERIFY" and forced):
                 continue
             if k == "STRATEGY" and not forced:
@@ -120,6 +132,11 @@ class Admission:
     def preempts(self, new_job, in_flight):
         if in_flight is None or in_flight["kind"] not in ("RETRO", "STRATEGY"):
             return False
+        if in_flight.get("payload", {}).get("motor_plan"):
+            if new_job["kind"] != "VERIFY" and new_job["kind"] != "HUD_FOLLOWUP" and not new_job.get("root_hud"):
+                return False
+            self.count(in_flight["kind"], "preempted")
+            return True
         if rank(new_job) > PRIORITY.index("LIVE_FORCED"):
             return False
         if not any(j is in_flight for j in self.queue):

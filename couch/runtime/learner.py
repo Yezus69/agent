@@ -76,7 +76,7 @@ def run(
             pub_due = now + publish_every_s
         if now >= log_due:
             out = dict(
-                stats | trainer.counters | trainer.metrics,
+                stats | trainer.counters | trainer.metrics | getattr(trainer, "cache_stats", lambda: {})(),
                 updates=trainer.counters["full_updates"],
                 idm_updates=trainer.counters["idm_only_updates"],
                 training_step=trainer.step,
@@ -87,6 +87,7 @@ def run(
                 f_star=trainer.f_star,
                 publish_blocked=trainer.approved.blocked,
                 anchor_restores=trainer.approved.restores,
+                rehearsal_batches=getattr(trainer, "rehearsal_counts", []),
             )
             tmp = Path(publish_dir).parent / "learner_stats.tmp"
             tmp.write_text(json.dumps(out))
@@ -125,11 +126,15 @@ def tables(root):
     return rows
 
 
-def providers(rd, cfg, replay, rng):
+def providers(rd, cfg, replay, rng, clip_rows=None):
     hz, lc = cfg["runtime"]["tick_hz"], cfg["learn"]
     snap = poll(rd / "map" / "snapshot.npz", Snapshot.load)
     schema = poll(rd / "hud_schema.json", lambda p: json.loads(p.read_text()))
-    rows = tables(rd / "replay")
+    original_rows = tables(rd / "replay")
+
+    def rows(name):
+        return clip_rows if name == "clip_labels" and clip_rows is not None else original_rows(name)
+
     batch, captions, embedder = local(), {}, []
     visibility_labels = cfg["student"]["grounder"].get("explicit_visibility_labels", False)
 
@@ -181,6 +186,9 @@ def providers(rd, cfg, replay, rng):
             if lc["bc"].get("motor_negative_weight", 0) > 0:
                 out["motor_negative"] = motor.labels(win, motor_episodes(within=-1), bi)
                 out["motor_holdout"] |= motor.labels(win, motor_episodes(True, -1), bi)
+            if lc["bc"].get("motor_prior_weight", 0) > 0:
+                out["motor_prior"] = motor.labels(win, motor_priors(), bi)
+                out["motor_holdout"] |= motor.labels(win, motor_priors(True), bi)
         if train:
             out["contract_valid"] &= win["goal_instance_id"][:, bi:] % 5 != 0
             ar, tt = rows("attempts"), win["t"][:, bi:]
@@ -205,10 +213,15 @@ def providers(rd, cfg, replay, rng):
     def motor_episodes(holdout=False, within=1):
         return motor.episodes(replay, rows("clip_labels"), rows("ledger"), cfg, holdout, within)
 
+    def motor_priors(holdout=False):
+        return motor.priors(replay, rows("clip_labels"), rows("ledger"), cfg, holdout)
+
     def motor_mix(win, draw):
         episodes = motor_episodes()
         if lc["bc"].get("motor_negative_weight", 0) > 0:
             episodes += motor_episodes(within=-1)
+        if lc["bc"].get("motor_prior_weight", 0) > 0:
+            episodes += motor_priors()
         return motor.mix(win, replay, episodes, cfg, draw)
 
     def motor_holdout():
@@ -218,6 +231,8 @@ def providers(rd, cfg, replay, rng):
         train, held = motor_episodes(), motor_episodes(True)
         negative = motor_episodes(within=-1) if lc["bc"].get("motor_negative_weight", 0) > 0 else []
         negative_held = motor_episodes(True, -1) if lc["bc"].get("motor_negative_weight", 0) > 0 else []
+        prior = motor_priors() if lc["bc"].get("motor_prior_weight", 0) > 0 else []
+        prior_held = motor_priors(True) if lc["bc"].get("motor_prior_weight", 0) > 0 else []
         return dict(
             motor_train_episodes=len(train),
             motor_train_ticks=len({t for lo, hi, _ in train for t in range(lo, hi)}),
@@ -226,6 +241,10 @@ def providers(rd, cfg, replay, rng):
             motor_negative_train_ticks=len({t for lo, hi, _ in negative for t in range(lo, hi)}),
             motor_negative_holdout_episodes=len(negative_held),
             motor_negative_holdout_ticks=len({t for lo, hi, _ in negative_held for t in range(lo, hi)}),
+            motor_prior_train_episodes=len(prior),
+            motor_prior_train_ticks=len({t for lo, hi, _ in prior for t in range(lo, hi)}),
+            motor_prior_holdout_episodes=len(prior_held),
+            motor_prior_holdout_ticks=len({t for lo, hi, _ in prior_held for t in range(lo, hi)}),
         )
 
     def attempts():
@@ -344,6 +363,9 @@ def main(run_dir, seed=1):
             approved = trainer.approved.publish()
             if approved is not None:
                 write_blob(*approved, rd / "pub")
+        from couch.runtime.rehearsal import install
+
+        install(trainer, rd)
         run(
             trainer,
             rd / "pub",

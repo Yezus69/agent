@@ -18,7 +18,7 @@ from couch.runtime import probe
 from couch.runtime.publish import replace
 from couch.teacher import guards, prompts
 from couch.teacher.admission import HUD, Admission
-from couch.teacher.client import som_box
+from couch.teacher.client import Reply, som_box
 from couch.teacher.guards import OUTCOME, SOURCE, SUCCESS, TYPE
 from couch.teacher.schema import enum_schema
 
@@ -197,8 +197,26 @@ class Narrative:
             for s in js.get("shelve") or []
         ]
 
-    def text(self):
+    def plan(self, t, hz, events, max_age_s=240):
+        source, goals = self.d.get("plan_source") or {}, self.d["plan"]
+        query, result = source.get("query_t", -1), source.get("result_t", -1)
+        if not goals or source.get("kind") != "STRATEGY" or not 0 <= query <= result <= t:
+            return None
+        if (
+            t - result >= max_age_s * hz
+            or source.get("sha256") != hashlib.sha256(json.dumps(goals, sort_keys=True).encode()).hexdigest()
+        ):
+            return None
+        boundary = np.isin(events["kind"], [LEDGER_KIND.index(k) for k in ("reset", "life_lost")])
+        if np.any(boundary & (events["t"] > query) & (events["t"] <= t)):
+            return None
+        return dict(source=dict(source), goals=list(goals))
+
+    def text(self, include_plan=True):
         d = {**self.d, "places": list(self.d["places"]), "hazards": list(self.d["hazards"])}
+        if not include_plan:
+            d.pop("plan", None)
+            d.pop("plan_source", None)
         while len(s := json.dumps(d)) > NARRATIVE_CHARS and (d["hazards"] or d["places"]):
             (d["hazards"] or d["places"]).pop(0)
         return s
@@ -241,6 +259,7 @@ class TeacherLoop:
         self.motor_reviewed_source = dict(macro=-1, student=-1)
         self.motor_review_next = "macro"
         self.menu_history = []
+        self.motor_strategy_at, self.motor_strategy_done = -np.inf, -1
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
         self.elements, self.boxes, self.hud_t, self.stale_read = [], [], -1, {}
         self.hud_change = hud.Change()
@@ -284,8 +303,17 @@ class TeacherLoop:
 
     def push(self, job):
         job = {"forced": False, "t": self.source.t, "tag": None, "payload": {}, **job}
+        if job["kind"] == "STRATEGY" and self.tc.get("motor", {}).get("strategy_interval_s", 0) > 0:
+            if (
+                any(j["kind"] == "STRATEGY" for j in self.admission.queue)
+                or self.in_flight is not None
+                and self.in_flight["kind"] == "STRATEGY"
+            ):
+                return False
         if job["kind"] in HUD:
             job["payload"].setdefault("schema_t", self.hud_schema_t)
+            if self.tc.get("motor", {}).get("strategy_interval_s", 0) > 0:
+                job["root_hud"] = job["payload"].get("slot") in self.root["slots"]
         if job["t"] > self.source.t:
             self.pending.append(job)
             return True
@@ -360,10 +388,40 @@ class TeacherLoop:
         self.hud_check(t)
         if self.root["done"] and "LIVE" not in self.queued:
             self.push(dict(kind="LIVE"))
-        if "STRATEGY" not in self.queued:
+        if "STRATEGY" not in self.queued and (self.in_flight is None or self.in_flight["kind"] != "STRATEGY"):
             self.push(dict(kind="STRATEGY"))
+        self.reserve_strategy(t)
         if "RETRO" not in self.queued and self.retro_pair(t, False) is not None:
             self.push(dict(kind="RETRO"))
+
+    def reserve_strategy(self, t):
+        motor = self.tc.get("motor", {})
+        interval = motor.get("strategy_interval_s", 0)
+        if not motor.get("enabled") or interval <= 0 or t < self.controls_t:
+            return
+        if self.in_flight is not None and self.in_flight["kind"] == "STRATEGY":
+            return
+        now = self.admission.now()
+        if now - self.motor_strategy_at < interval:
+            return
+        rows = self.source.rows("ledger")
+        confirmed = rows[
+            (rows["kind"] == LEDGER_KIND.index("completion"))
+            & (rows["confirmation"] == 1)
+            & (rows["soft"] == 0)
+            & (rows["t"] <= t)
+        ]
+        latest = int(confirmed["t"].max()) if len(confirmed) else -1
+        if (
+            latest <= self.motor_strategy_done
+            and t - max(latest, self.controls_t) < motor.get("strategy_no_completion_s", 90) * self.hz
+        ):
+            return
+        job = next((j for j in self.admission.queue if j["kind"] == "STRATEGY"), None)
+        if job is None or job["payload"].get("motor_plan"):
+            return
+        job["forced"], job["payload"]["motor_plan"] = True, True
+        self.motor_strategy_at, self.motor_strategy_done = now, latest
 
     def hud_check(self, t):
         if not self.elements or t == self.hud_t:
@@ -581,6 +639,9 @@ class TeacherLoop:
                 motor=self.tc.get("motor", {}).get("enabled", False),
                 motor_history=self.motor_history[-6:],
                 dialogue_history=self.menu_history,
+                strategy_plan=self.narrative.plan(
+                    t, self.hz, self.source.rows("ledger"), self.tc.get("motor", {}).get("strategy_plan_s", 240)
+                ),
                 experiment=experiment,
                 experiment_frames=[]
                 if experiment is None
@@ -618,6 +679,22 @@ class TeacherLoop:
         if k == "STRATEGY":
             ids = self.source.landmarks(self.cfg["map"]["landmarks"]["strategy"], self.named())
             rows = self.source.rows("attempts")
+            events = self.source.rows("ledger")
+            confirmed = events[
+                (events["kind"] == LEDGER_KIND.index("completion"))
+                & (events["confirmation"] == 1)
+                & (events["soft"] == 0)
+                & (events["t"] <= t)
+            ]
+            completed = [
+                d
+                for d in self.done(self.source.node(t))
+                if np.any(
+                    (confirmed["instance"] == d["instance"])
+                    & (confirmed["schema_id"] == d["schema_id"])
+                    & (confirmed["t"] == d["t"])
+                )
+            ]
             p["avoid"] = (
                 [
                     dict(text=r["text"].decode(errors="replace"), e_g=r["e_g"].tolist())
@@ -627,12 +704,27 @@ class TeacherLoop:
                 else []
             )
             return dict(
-                narrative=self.narrative.text(),
+                narrative=self.narrative.text(
+                    include_plan=bool(
+                        self.narrative.plan(
+                            t, self.hz, self.source.rows("ledger"), self.tc.get("motor", {}).get("strategy_plan_s", 240)
+                        )
+                    )
+                ),
                 brief=self.brief,
                 ledger_summary=self.ledger_str(),
                 avoid="; ".join(r["text"] for r in p["avoid"]),
                 thumbs=self.source.thumbs(ids),
                 failure_clips=self.failure_clips() if p.get("stuck") else [],
+                current=self.source.jpeg(t) if p.get("motor_plan") else None,
+                done=self.done_str(self.done(self.source.node(t))) if p.get("motor_plan") else [],
+                verified_done=self.done_str(completed),
+                clean_current=bool(
+                    p.get("motor_plan") and self.tc.get("motor", {}).get("strategy_clean_current", False)
+                ),
+                strategy_plan=self.narrative.plan(
+                    t, self.hz, events, self.tc.get("motor", {}).get("strategy_plan_s", 240)
+                ),
             )
         if k == "STRATEGY_ROOT":
             return dict(brief=self.brief, current=self.source.jpeg(t), hud=self.hud_str(t))
@@ -732,8 +824,22 @@ class TeacherLoop:
             }
 
         def work():
-            r = self.client.chat(msgs, qk, schema)
-            if r.ok and qk == "LIVE" and self.tc.get("grounding", {}).get("enabled", False):
+            thinking = (
+                dict(thinking=True)
+                if job["payload"].get("motor_plan") and self.tc.get("motor", {}).get("strategy_thinking", False)
+                else {}
+            )
+            if self.preempted or job.get("budget_abort"):
+                r = Reply("", None, False, "aborted", 0, 0, 0.0, True)
+            else:
+                r = self.client.chat(msgs, qk, schema, **thinking)
+            if (
+                r.ok
+                and not self.preempted
+                and not job.get("budget_abort")
+                and qk == "LIVE"
+                and self.tc.get("grounding", {}).get("enabled", False)
+            ):
                 from couch.teacher.grounding import refine
 
                 r.obj, job["grounding"] = refine(
@@ -743,14 +849,26 @@ class TeacherLoop:
                 r.prompt_tokens += sum(record["reply"]["prompt_tokens"] for record in job["grounding"])
                 r.completion_tokens += sum(record["reply"]["completion_tokens"] for record in job["grounding"])
             with self.lock:
+                if self.preempted or job.get("budget_abort"):
+                    r.ok, r.aborted, r.finish = False, True, "aborted"
                 self.in_flight = None
                 out.append(r)
 
         th = threading.Thread(target=work, daemon=True)
         self.in_flight, self.preempted = job, False
+        started = time.monotonic()
+        if job["payload"].get("motor_plan"):
+            self.motor_strategy_at = self.admission.now()
         th.start()
         while th.is_alive():
             self.triggers()
+            if (
+                job["payload"].get("motor_plan")
+                and not job.get("budget_abort")
+                and time.monotonic() - started >= self.tc.get("motor", {}).get("strategy_service_s", 30)
+            ):
+                job["budget_abort"], job["verdict"] = True, "motor strategy service budget exceeded"
+                self.client.abort()
             th.join(0.05)
         reply = out[0]
         c = self.counts.setdefault(kind, dict(attempted=0, ok=0, aborted=0))
@@ -760,7 +878,9 @@ class TeacherLoop:
             c["aborted"] + int(reply.aborted),
         )
         if reply.aborted:
-            if self.preempted:
+            if job["payload"].get("motor_plan") or job.get("budget_abort"):
+                self.queued.discard(kind)
+            elif self.preempted:
                 self.queued.add(kind)
             elif not job.get("retried"):
                 self.push({**job, "retried": True})
@@ -914,6 +1034,12 @@ class TeacherLoop:
                 return
             until = t + self.tc["guards"]["shelve_min"] * 60 * self.hz
             self.narrative.replace(js, until)
+            self.narrative.d["plan_source"] = dict(
+                kind="STRATEGY",
+                query_t=job["t_query"],
+                result_t=t,
+                sha256=hashlib.sha256(json.dumps(js["plan"], sort_keys=True).encode()).hexdigest(),
+            )
             for s in js.get("shelve") or []:
                 near = self.schemas.nearest(self.embed([s["schema_text"]])[0], 1)
                 if near and near[0][1] > self.cfg["schemas"]["merge_cos"]:
@@ -1068,6 +1194,7 @@ class TeacherLoop:
             )
 
     def live(self, js, job, t):
+        menu_verified = False
         tag, p, lv = job["tag"], job["payload"], self.tc["live"]
         if self.tc.get("motor", {}).get("enabled", False):
             try:
@@ -1097,6 +1224,33 @@ class TeacherLoop:
                 self.n["requeried"] += 1
                 self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=invalid[0]["reason"])))
                 return
+        contract = js.get("contract", {})
+        if contract.get("action") == "keep":
+            contract = job.get("active_contract") or {}
+        if grounding.get("enabled") and contract.get("type") == "interact":
+            from couch.teacher.grounding import absent_target
+
+            missing = absent_target(job.get("grounding", []), self.source.jpeg(tag["t"]))
+            if missing:
+                reason = "interaction target absent"
+                self.ground_labels(js, job, t)
+                job["verdict"] = reason
+                self.verdicts.append((t, reason))
+                self.n["rejected"] += 1
+                self.n["requeried"] += 1
+                self.push(
+                    dict(
+                        kind="LIVE",
+                        forced=True,
+                        payload=dict(
+                            requery=True,
+                            reason="The current-frame check did not find the named interaction target "
+                            + missing
+                            + "; inspect or search the current scene before attempting that interaction.",
+                        ),
+                    )
+                )
+                return
         if grounding.get("enabled") and grounding.get("menu_check"):
             contract = js.get("contract", {})
             if contract.get("action") == "keep":
@@ -1122,6 +1276,7 @@ class TeacherLoop:
                     )
                     self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=line)))
                     return
+                menu_verified = True
                 if grounding.get("remember_dialogue"):
                     for check in checks:
                         if check["accepted"]:
@@ -1190,6 +1345,7 @@ class TeacherLoop:
                 pl = dict(instance=int(a["instance"]), before_t=int(a["t_start"]), after_t=t, goal=text, evidence=ev)
                 self.push(dict(kind="VERIFY", payload=pl))
         ctx = self.guard_ctx(job, t)
+        ctx["menu_verified"] = menu_verified
         c, reason = guards.apply(js, ctx)
         macro = guards.guarded_macro(js.get("macro"), ctx["tracked"], ctx.get("motor", False))
         if reason == "keep" and (macro or js.get("targets")) and tag["instance"] > 0:
@@ -1279,6 +1435,7 @@ class TeacherLoop:
             pre_elem=self.slot(ce),
             pre_min=cm,
             stale=int(stale),
+            menu_verified=int(c.menu_verified and not stale),
             justification=c.justification.encode()[:80],
             text=c.text.encode()[:120],
             evidence=c.success["evidence"].encode()[:160],

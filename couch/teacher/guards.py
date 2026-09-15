@@ -50,6 +50,7 @@ class Contract:
     sent_frame_t: int
     args: tuple
     target_track: int = 0
+    menu_verified: bool = False
 
 
 def overlay(box, boxes, frac):
@@ -118,13 +119,14 @@ def repeat_goal(text, type_, success, args, active, evidence=None):
     )
 
 
-def menu_rejected(type_, armed, nocontrol, ctrl, pause_recent):
+def menu_rejected(type_, armed, nocontrol, ctrl, pause_recent, menu_verified=False):
     return (
         type_ == TYPE.index("menu")
         and armed
         and not nocontrol
         and ctrl > GUARDS["menu_reject_ctrl_above"]
         and not pause_recent
+        and not menu_verified
     )
 
 
@@ -222,6 +224,7 @@ def apply(js, ctx):
         ctx.get("nocontrol", False),
         ctx.get("ctrl", 0),
         ctx.get("pause_recent", False),
+        ctx.get("menu_verified", False),
     ):
         return None, "menu: the agent has control and no pause control was recently pressed"
     if not c.get("text"):
@@ -361,6 +364,7 @@ def apply(js, ctx):
         sent_frame_t=sent_t,
         args=args,
         target_track=track,
+        menu_verified=bool(ctx.get("menu_verified", False)),
     )
     return contract, "new"
 

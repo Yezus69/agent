@@ -340,7 +340,9 @@ class Actor:
                             targets.append(target)
             macro = json.loads(r["macro"].decode(errors="replace") or "[]")
             expiry = int(r["t"]) + self.cfg["teacher"]["live"]["stale_commit_window_s"] * self.hz
-            self.pending_macro = (g.instance_id, expiry, macro) if macro and not g.stale else None
+            self.pending_macro = (
+                (g.instance_id, expiry, macro, int(r["sent_frame_t"]), int(r["instance"])) if macro else None
+            )
         rows = self.rd["hud_labels"].new()
         if len(rows):
             self.raw_hud.labels(rows)
@@ -374,13 +376,34 @@ class Actor:
                 g.targets = kept.targets
             issued = int(self.rd["contracts"].rows[kept.proposal_id]["issued_t"])
             expiry = issued + self.cfg["teacher"]["live"]["stale_commit_window_s"] * self.hz
-            self.pending_macro = (g.instance_id, expiry, kept.macro) if kept.macro and not kept.stale else None
+            self.pending_macro = (
+                (
+                    g.instance_id,
+                    expiry,
+                    kept.macro,
+                    sent,
+                    int(self.rd["contracts"].rows[kept.proposal_id]["tag_instance"]),
+                )
+                if kept.macro and not kept.stale
+                else None
+            )
         pending = getattr(self, "pending_macro", None)
         if pending is not None:
             if (
                 g is None
                 or g.instance_id != pending[0]
-                or g.stale
+                or (
+                    g.stale
+                    and (
+                        len(pending) < 5
+                        or g.source != SOURCE.index("teacher")
+                        or pending[4] != g.instance_id
+                        or pending[3] < max(g.t_start, self.manager.reset_t)
+                        or not pending[3]
+                        <= (pending[1] - self.cfg["teacher"]["live"]["stale_commit_window_s"] * self.hz)
+                        <= t
+                    )
+                )
                 or g.age_ticks >= g.ttl_s * self.hz
                 or self.forced
                 or t >= pending[1]
@@ -392,6 +415,9 @@ class Actor:
                 and (self.cfg["teacher"].get("motor", {}).get("student_repeat_s", 0) <= 0 or t >= self.motor_wait_until)
             ):
                 macro = guarded_macro(pending[2], self.tracked_box() is not None, self.motor) or []
+                if macro and g.stale:
+                    g.stale = 0
+                    self.manager.table.rows["stale"][g.row] = 0
                 self.control_trial(macro, t, g.instance_id)
 
     def rebox(self, boxes, templates, valid, sent, t):

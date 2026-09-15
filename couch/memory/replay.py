@@ -220,6 +220,7 @@ TABLES = {
         ("pre_elem", "i1"),
         ("pre_min", "i4"),
         ("stale", "u1"),
+        ("menu_verified", "u1"),
         ("justification", "S80"),
         ("text", "S120"),
         ("evidence", "S160"),
@@ -362,6 +363,10 @@ class Table:
         if mode == "r" and name in LEGACY_HUD and layout.exists():
             if layout.read_text() == json.dumps(np.dtype(LEGACY_HUD[name]).descr):
                 dtype = LEGACY_HUD[name]
+        if mode == "r" and name == "contracts" and layout.exists():
+            legacy = [field for field in TABLES[name] if field[0] != "menu_verified"]
+            if layout.read_text() == json.dumps(np.dtype(legacy).descr):
+                dtype = legacy
         return cls(root, name, dtype, mode)
 
     def __len__(self):

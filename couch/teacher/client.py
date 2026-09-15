@@ -92,14 +92,14 @@ class Client:
             raise ValueError(f"Unknown teacher image encoding: {name}")
         return dict(name=name, image_model=self.image_model)
 
-    def chat(self, messages, kind, schema=None):
+    def chat(self, messages, kind, schema=None, thinking=None):
         schema = schema or SCHEMA[kind]
         body = {
             "messages": messages,
             "temperature": 0,
             "max_tokens": MAX_TOKENS[kind],
             "response_format": {"type": "json_schema", "json_schema": {"name": kind.lower(), "schema": schema}},
-            "chat_template_kwargs": {"enable_thinking": kind in THINKING},
+            "chat_template_kwargs": {"enable_thinking": kind in THINKING if thinking is None else bool(thinking)},
         }
         n, t0 = self.aborts, time.perf_counter()
         if t0 - self.last > IDLE_S:

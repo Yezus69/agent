@@ -42,6 +42,7 @@ class Cand:
     proposal_id: int = -1
     target_source: int = 0
     hops: int = -1
+    menu_verified: bool = False
 
 
 def success(type_, elem=None, elem_name=None, k=None, node=None, evidence="", target_track=0):
@@ -81,6 +82,7 @@ def recover(e_g):
 def keep(a):
     c = Cand("keep", a.source, a.schema_id, a.args, a.text, a.e_g, a.family, a.type, a.success, a.encoder_inputs)
     c.stale, c.frontier_rank, c.target_node = a.stale, a.frontier_rank, a.target_node
+    c.menu_verified = getattr(a, "menu_verified", False)
     return c
 
 
@@ -122,6 +124,7 @@ def from_row(r):
         int(r["stale"]),
         0.0,
         int(r["proposal_id"]),
+        menu_verified=bool(r["menu_verified"]) if "menu_verified" in r.dtype.names else False,
     )
 
 

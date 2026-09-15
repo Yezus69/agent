@@ -4,6 +4,7 @@ import re
 from dataclasses import asdict
 
 from couch.teacher.client import Reply, image_part
+from couch.teacher.schema import valid
 
 
 def messages(current, label, budget=560, image_model=None):
@@ -99,7 +100,7 @@ def refine(client, js, current, config, image_model=None, active=None):
                 explicit_absence=absent,
             )
         )
-        if absent:
+        if absent or reply.aborted:
             out["macro"] = None
             return out, records
     targets = out.get("targets") or []
@@ -138,3 +139,22 @@ def refine(client, js, current, config, image_model=None, active=None):
     if valid:
         out["targets"] = [dict(label=label, box_2d=reply.obj["box_2d"])]
     return out, records
+
+
+def absent_target(records, current):
+    digest = hashlib.sha256(current).hexdigest()
+    for record in records:
+        reply = record.get("reply") or {}
+        obj = reply.get("obj") or {}
+        if (
+            record.get("kind", "GROUND") == "GROUND"
+            and record.get("source_sha256") == digest
+            and semantic_label(record.get("label"))
+            and reply.get("ok")
+            and not reply.get("aborted")
+            and valid("GROUND", obj)
+            and obj.get("visible") is False
+            and obj.get("box_2d") is None
+        ):
+            return record["label"]
+    return None

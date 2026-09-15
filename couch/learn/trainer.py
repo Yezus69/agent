@@ -324,13 +324,19 @@ class Trainer:
 
     def sample(self):
         lc, cfg, pv, n = self.lc, self.cfg, self.providers, self.n_sampled % 2
+        replay = self.replay
+        prior = getattr(self, "rehearsal", [])
         self.n_sampled += 1
-        win = self.replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
+        if prior and self.n_sampled % self.rehearsal_period == 0:
+            index = (self.n_sampled // self.rehearsal_period - 1) % len(prior)
+            replay, pv = prior[index]["replay"], prior[index]["providers"]
+            self.rehearsal_counts[index] += 1
+        win = replay.sample_windows(lc["B"], lc["T"] + lc["T_extra"], lc["burnin"], self.rng, **self.sw)
         if lc["bc"].get("motor_feedback") and "motor_mix" in pv:
             win = pv["motor_mix"](win, self.rng)
         version = self.version
         lab = pv["labels"](win, version)
-        g = self.replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
+        g = replay.goal_inputs(win["goal_instance_id"][:, lc["burnin"] :])
         b = dict(d=win, lab=lab, g=g, g_sem=g)
         b.update(local_valid=np.ones(g.shape[:2], bool), critic_weight=np.ones(g.shape[:2], np.float32))
         relabel = pv["her"](win, lab, version, self.rng) if "her" in pv else None
@@ -349,12 +355,15 @@ class Trainer:
         at, cl, hb, kb = pv["attempts"](), pv["labeled"](), pv["hud"](), pv["skill"]()
         b.update(at=at, hb=hb, kb=kb and dict(d=kb[0], lab=kb[1]), cl=None)
         if kb:
-            b["kb"]["g"] = self.replay.goal_inputs(kb[0]["goal_instance_id"][:, lc["skill_batch"]["burnin"] :])
+            b["kb"]["g"] = replay.goal_inputs(kb[0]["goal_instance_id"][:, lc["skill_batch"]["burnin"] :])
         if cl:
             b["cl"] = dict(clips=cl[0], pairs=cl[1])
-        b["idm"] = idm_pairs(self.replay, cfg["perception"]["idm"]["stream_B"], self.rng)
+        b["idm"] = idm_pairs(replay, cfg["perception"]["idm"]["stream_B"], self.rng)
         n_loop = int(self.rng.integers(1, cfg["student"]["planner"]["loops_train_max"] + 1))
-        return dict(self.pin(b, ("b", n)), n_loop=n_loop, parity=n, her_counts=counts)
+        out = dict(self.pin(b, ("b", n)), n_loop=n_loop, parity=n, her_counts=counts)
+        if kb:
+            out["kb"]["historical"] = replay is not self.replay
+        return out
 
     def core(self, d):
         st, B = self.student, d["a"].shape[0]
@@ -367,12 +376,13 @@ class Trainer:
         return dict(hz=hz, h=h_last, ring=ring, s_prime=s_prime)
 
     @torch.no_grad()
-    def burnin(self, parts):
+    def burnin(self, parts, graph=True):
         def cat(k):
             return torch.cat([d[k][:, sl] for d, sl in parts])
 
         h0 = torch.cat([d["hz0"][:, : self.student.d_h] for d, _ in parts]).float()
-        return self.graphed("core", self.core, [], dict({k: cat(k) for k in PERCEPTION + ("a", "t")}, h=h0))
+        inputs = dict({k: cat(k) for k in PERCEPTION + ("a", "t")}, h=h0)
+        return self.graphed("core", self.core, [], inputs) if graph else self.core(inputs)
 
     def plan(self, d, lab, gctx, u, burnin, n_loop):
         st, B = self.student, u.shape[0]
@@ -483,6 +493,12 @@ class Trainer:
             negative = d["motor_negative"][ar, keep].bool() & (inst[ar, keep] > 0) & d["local_valid"][ar, keep]
             negative &= ~d["motor_holdout"][ar, keep].bool()
             rise &= ~negative
+        prior_review = torch.zeros_like(valid)
+        if bc.get("motor_feedback") and bc.get("motor_prior_weight", 0) > 0:
+            prior_review = d["motor_prior"][ar, keep].bool()
+            completed = d["completion"].bool() & (inst > 0) & d["local_valid"]
+            verified = ((segment[ar, keep, None] == segment[:, None]) & completed[:, None]).any(-1)
+            rise &= ~prior_review | motor | verified
         student_motor = motor & (d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("none"))
         override |= student_motor[..., None] & ~pm
         injected = d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("injected")
@@ -500,6 +516,13 @@ class Trainer:
         rho = (bc_lp.detach() - d["mu_logprob"][ar, keep].float()).sum(-1).clamp(max=0).exp()
         penalty = (rho * bc_lp.sum(-1) * nm).sum() / nm.sum().clamp(min=1)
         L["bc"] += bc.get("motor_negative_weight", 0) * penalty
+        prior = torch.zeros_like(valid)
+        if bc.get("motor_feedback") and bc.get("motor_prior_weight", 0) > 0:
+            prior = prior_review & valid & d["local_valid"][ar, keep]
+            prior &= (inst[ar, keep] > 0) & ~d["motor_holdout"][ar, keep].bool()
+            prior &= (source == SCRIPTED_SOURCE.index("macro")) & override.any(-1) & ~negative & ~motor & ~m
+            prior_loss = -((bc_lp * override).sum(-1) * prior).sum() / prior.sum().clamp(min=1)
+            L["bc"] += bc["motor_prior_weight"] * prior_loss
         return dict(
             L,
             S=prange(targets, valid),
@@ -510,6 +533,7 @@ class Trainer:
             motor_negative_student_ticks=(nm & student_negative).sum(),
             motor_negative_scripted_ticks=(nm & scripted_negative).sum(),
             motor_negative_rho=(rho * nm).sum() / nm.sum().clamp(min=1),
+            motor_prior_ticks=prior.sum(),
         )
 
     def main(self, b, state):
@@ -544,6 +568,8 @@ class Trainer:
             ad.update({k: lab[k] for k in ("motor_positive", "motor_holdout")})
             if lc["bc"].get("motor_negative_weight", 0) > 0:
                 ad["motor_negative"] = lab["motor_negative"]
+            if lc["bc"].get("motor_prior_weight", 0) > 0:
+                ad["motor_prior"] = lab["motor_prior"]
         o2 = self.graphed("ac", self.ac, self.params, ad)
         self.pending["S"] = o2.pop("S")
         for key in (
@@ -554,6 +580,7 @@ class Trainer:
             "motor_negative_student_ticks",
             "motor_negative_scripted_ticks",
             "motor_negative_rho",
+            "motor_prior_ticks",
         ):
             self.pending[key] = o2.pop(key)
         if self.w_im > 0:
@@ -576,7 +603,7 @@ class Trainer:
         lp = st.logprob(st.actor(xd), d["a"][:, bi:].long(), d["pause_mask"][:, bi:]).sum(-1)
         valid = d.get("cons_valid", torch.ones_like(lp, dtype=torch.bool))
         scale = torch.ones_like(lp)
-        if "schema_id" in d:
+        if "schema_id" in d and not k.get("historical", False):
             for schema, weight in self.skill_scale.items():
                 scale = torch.where(d["schema_id"] == schema, weight, scale)
         return {"cons": -(lp * valid * scale).sum() / valid.sum().clamp_min(1)}
@@ -810,6 +837,25 @@ class Trainer:
         s = self.cfg["potential"]["w_schedule"]
         return dict(gate=s["acc_pair_gate"], min_pairs=s["min_pairs"], step=s["step"])
 
+    def cache_stats(self):
+        out = dict(
+            graph_count=len(self.graphs),
+            core_graph_count=sum(k[0] == "core" for k in self.graphs),
+            fp32_core_graph_count=sum(k[0] == "core" and k[2] is None for k in self.graphs),
+            host_cache_bytes=sum(v.numel() * v.element_size() for v in self.host.values()),
+            device_cache_bytes=sum(v.numel() * v.element_size() for v in self.devb.values()),
+        )
+        if self.device.type == "cuda":
+            free, total = torch.cuda.mem_get_info(self.device)
+            out.update(
+                cuda_allocated_bytes=torch.cuda.memory_allocated(self.device),
+                cuda_reserved_bytes=torch.cuda.memory_reserved(self.device),
+                cuda_peak_allocated_bytes=torch.cuda.max_memory_allocated(self.device),
+                cuda_free_bytes=free,
+                cuda_total_bytes=total,
+            )
+        return out
+
     def state_dict(self):
         if self.recovery is not None:
             return self.approved.state
@@ -862,7 +908,7 @@ class Trainer:
             for ticks, d, lab, goal in batches:
                 with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
                     torch.manual_seed(0)
-                    o = self.burnin([(d, slice(None))])
+                    o = self.burnin([(d, slice(None))], graph=False)
                 u = torch.cat([o["hz"], o["s_prime"]], -1)[:, 64:]
                 gc = st.goal(goal.float())
                 plan, _, _ = self.plan(d, lab, gc, u, 64, st.n_loop)
@@ -1030,33 +1076,38 @@ class Trainer:
         if data is None:
             return
         win, lab, switches = data
-        st, bi = self.student, self.lc["burnin"]
-        d = {k: torch.as_tensor(v).to(self.device) for k, v in win.items()}
-        lab = {k: torch.as_tensor(v).to(self.device) for k, v in lab.items()}
-        o = self.burnin([(d, slice(None))])
-        hz, g = (
-            o["hz"][:, bi:],
-            torch.as_tensor(self.replay.goal_inputs(win["goal_instance_id"][:, bi:])).to(self.device),
-        )
-        lt = st.ledger(flat(lab["ledger_in"]), flat(lab["ledger_mask"]))
-        n = hz.shape[0] * hz.shape[1]
-        sem = st.sem_forward(
-            flat(hz),
-            flat(g)[..., :256],
-            lt,
-            flat(lab["ledger_flags"]),
-            torch.ones(n, 1, device=self.device, dtype=torch.bool),
-        )
-        iv, cv = (lab[k].flatten().bool() for k in ("intent_valid", "contract_valid"))
-
-        def avg(v, mask):
-            return float(v[mask].float().mean()) if mask.any() else 0.0
-
+        st, bi, totals = self.student, self.lc["burnin"], np.zeros(5)
+        with torch.autocast("cuda", torch.bfloat16, enabled=self.device.type == "cuda"):
+            for start in range(0, len(win["t"]), 4):
+                sl = slice(start, start + 4)
+                d = {k: torch.as_tensor(v[sl]).to(self.device) for k, v in win.items()}
+                labels = {k: torch.as_tensor(v[sl]).to(self.device) for k, v in lab.items()}
+                hz = self.burnin([(d, slice(None))], graph=False)["hz"][:, bi:]
+                goal = self.replay.goal_inputs(win["goal_instance_id"][sl, bi:])
+                g = torch.as_tensor(goal).to(self.device)
+                lt = st.ledger(flat(labels["ledger_in"]), flat(labels["ledger_mask"]))
+                n = hz.shape[0] * hz.shape[1]
+                sem = st.sem_forward(
+                    flat(hz),
+                    flat(g)[..., :256],
+                    lt,
+                    flat(labels["ledger_flags"]),
+                    torch.ones(n, 1, device=self.device, dtype=torch.bool),
+                )
+                iv, cv = (labels[k].flatten().bool() for k in ("intent_valid", "contract_valid"))
+                values = (
+                    F_.cosine_similarity(sem["intent"].float(), flat(labels["e_g_next"]).float())[iv].sum(),
+                    (sem["type"].argmax(-1) == labels["type"].flatten())[cv].sum(),
+                    (sem["success"].argmax(-1) == labels["succ"].flatten())[cv].sum(),
+                    iv.sum(),
+                    cv.sum(),
+                )
+                totals += torch.stack(values).float().cpu().numpy()
         self.metrics.update(
-            intent_cos=avg(F_.cosine_similarity(sem["intent"], flat(lab["e_g_next"])), iv),
+            intent_cos=float(totals[0] / max(1, totals[3])),
             intent_switches=int(switches),
-            contract_type_acc=avg(sem["type"].argmax(-1) == lab["type"].flatten(), cv),
-            contract_success_acc=avg(sem["success"].argmax(-1) == lab["succ"].flatten(), cv),
+            contract_type_acc=float(totals[1] / max(1, totals[4])),
+            contract_success_acc=float(totals[2] / max(1, totals[4])),
         )
 
     @torch.no_grad()

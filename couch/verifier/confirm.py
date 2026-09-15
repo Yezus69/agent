@@ -141,8 +141,8 @@ class Verifier:
         if (
             self.review_gap
             and teacher_on
-            and st == PLACE
-            and self.target_seen
+            and st in (PLACE, TEACHER)
+            and (self.target_seen or st == TEACHER)
             and (self.need.new or self.need.tracker.changed[0])
             and t - max(self.t0, self.last_sent) >= self.review_gap
         ):
