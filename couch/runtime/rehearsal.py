@@ -122,7 +122,13 @@ def install(trainer, run_dir):
     run_dir = Path(run_dir)
     header = json.loads((run_dir / "replay/header.json").read_text())
     layout = {k: header[k] for k in ("P", "S", "L")}
-    pca_sha256 = digest(run_dir / "pca.pt")
+    basis = run_dir / "pca.pt"
+    if not basis.exists():
+        basis = run_dir / "initial/pca.pt"
+        expected = json.loads((run_dir / "initial.json").read_text())["pca_sha256"]
+        if digest(basis) != expected:
+            raise ValueError("Staged fixed PCA differs from initialization provenance")
+    pca_sha256 = digest(basis)
     items = []
     for index, entry in enumerate(configured):
         item = source(entry["run"], pca_sha256, layout, trainer.cfg, entry.get("reviews"), entry.get("manifest"))
