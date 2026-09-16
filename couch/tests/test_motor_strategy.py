@@ -144,7 +144,7 @@ def test_generated_plan_has_exact_model_source_and_reaches_current_only_live(tmp
     loop.brief, loop.mode = "Complete the objective", "box"
     loop.spec, loop.macro_controls = SPEC, []
     loop.motor_reviewed_end, loop.motor_reviewed_source, loop.motor_review_next = -1, {}, "macro"
-    loop.motor_history, loop.menu_history = [], []
+    loop.motor_history = []
     loop.controls_str = lambda: ""
     loop.hud_str = lambda t: ""
     loop.active_str = lambda *args: ""

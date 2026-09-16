@@ -6,3 +6,4 @@
 *.safetensors -text
 *.gguf -text
 *.patch -whitespace
+*.cu text eol=lf

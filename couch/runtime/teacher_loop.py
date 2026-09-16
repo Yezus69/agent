@@ -256,10 +256,8 @@ class TeacherLoop:
         self.memory_t = -1
         self.track_counts = {}
         self.motor_reviewed_end, self.motor_history = -1, []
-        self.observer, self.mechanics_at = None, -np.inf
         self.motor_reviewed_source = dict(macro=-1, student=-1)
         self.motor_review_next = "macro"
-        self.menu_history = []
         self.motor_strategy_at, self.motor_strategy_done = -np.inf, -1
         self.hud = hud.HudSource(cfg["perception"]["hud"]["source"], self.hz)
         self.elements, self.boxes, self.hud_t, self.stale_read = [], [], -1, {}
@@ -656,7 +654,6 @@ class TeacherLoop:
                 failure_clips=self.failure_clips() if p.get("stuck") else [],
                 motor=self.tc.get("motor", {}).get("enabled", False),
                 motor_history=self.motor_history[-6:],
-                dialogue_history=self.menu_history,
                 strategy_plan=self.narrative.plan(
                     t, self.hz, self.source.rows("ledger"), self.tc.get("motor", {}).get("strategy_plan_s", 240)
                 ),
@@ -790,39 +787,6 @@ class TeacherLoop:
     def query_kind(self, kind):
         return "POINT_SOM" if kind == "POINT" and self.mode == "som" else kind
 
-    def mechanics(self, ctx, job):
-        cfg = self.tc.get("motor", {}).get("mechanics", {})
-        if not cfg.get("observer_path") or self.admission.now() - self.mechanics_at < cfg.get("interval_s", 30):
-            return None
-        events = self.source.rows("ledger")
-        resets = events["t"][events["kind"] == LEDGER_KIND.index("reset")]
-        since = max(int(resets[-1]) if len(resets) else -1, job["t_query"] - 60 * self.hz)
-        recent = [row for row in self.motor_history if row.get("end", -1) > since]
-        if len(recent) < 2 or any(row["result"] == "closer" for row in recent[-2:]):
-            return None
-        from couch.teacher.observer import Observer, eligible, query
-
-        self.mechanics_at = self.admission.now()
-        started = time.perf_counter()
-        try:
-            if self.observer is None:
-                self.observer = Observer(cfg["observer_path"], "cuda:0")
-            observation = self.observer.observe(ctx["current"], job["t_query"])
-            job["mechanics"] = dict(observation=observation, selected=False)
-            if not eligible(observation, cfg.get("margin", 1.0)) or self.preempted or job.get("budget_abort"):
-                return None
-            elapsed = time.perf_counter() - started
-            job["mechanics"].update(selected=True, started=time.monotonic())
-            reply, audit = query(
-                self.client, observation, dict(ctx, motor_history=recent[-6:], tick_hz=self.hz), self.spec
-            )
-            job["mechanics"].update(selected=True, query=audit)
-            reply.seconds += elapsed
-            return reply
-        except (AssertionError, OSError, ValueError, RuntimeError) as error:
-            job["mechanics"] = dict(selected=False, error=str(error), seconds=time.perf_counter() - started)
-            return None
-
     def step(self):
         job = self.admission.pop()
         if job is None:
@@ -888,16 +852,11 @@ class TeacherLoop:
                 if job["payload"].get("motor_plan") and self.tc.get("motor", {}).get("strategy_thinking", False)
                 else {}
             )
-            if self.preempted or job.get("budget_abort"):
-                r = Reply("", None, False, "aborted", 0, 0, 0.0, True)
-            else:
-                r = self.mechanics(ctx, job) if qk == "LIVE" and ctx.get("motor") else None
-                if r is None:
-                    r = (
-                        Reply("", None, False, "aborted", 0, 0, 0.0, True)
-                        if self.preempted or job.get("budget_abort")
-                        else self.client.chat(msgs, qk, schema, **thinking)
-                    )
+            r = (
+                Reply("", None, False, "aborted", 0, 0, 0.0, True)
+                if self.preempted or job.get("budget_abort")
+                else self.client.chat(msgs, qk, schema, **thinking)
+            )
             if (
                 r.ok
                 and not self.preempted
@@ -927,15 +886,6 @@ class TeacherLoop:
         th.start()
         while th.is_alive():
             self.triggers()
-            mechanics = job.get("mechanics", {})
-            if (
-                mechanics.get("selected")
-                and not job.get("budget_abort")
-                and time.monotonic() - mechanics["started"]
-                >= self.tc.get("motor", {}).get("mechanics", {}).get("service_s", 15)
-            ):
-                job["budget_abort"], job["verdict"] = True, "mechanics service budget exceeded"
-                self.client.abort()
             if (
                 job["payload"].get("motor_plan")
                 and not job.get("budget_abort")
@@ -1038,8 +988,6 @@ class TeacherLoop:
             rec["grounding"] = job["grounding"]
         if "hud_source" in job:
             rec["hud_source"] = job["hud_source"]
-        if "mechanics" in job:
-            rec["mechanics"] = job["mechanics"]
         self.log.write(json.dumps(rec) + "\n")
         self.log.flush()
 
@@ -1356,13 +1304,6 @@ class TeacherLoop:
                     self.push(dict(kind="LIVE", forced=True, payload=dict(requery=True, reason=line)))
                     return
                 menu_verified = True
-                if grounding.get("remember_dialogue"):
-                    for check in checks:
-                        if check["accepted"]:
-                            text = check["reply"]["obj"]["text"][:240]
-                            self.menu_history = [r for r in self.menu_history if r["text"] != text]
-                            self.menu_history.append(dict(t_s=tag["t"] / self.hz, text=text))
-                            self.menu_history = self.menu_history[-4:]
         self.ground_labels(js, job, t)
         if job.get("som"):
             js = js | {
@@ -1392,7 +1333,7 @@ class TeacherLoop:
                     ),
                 )
             )
-        if tag["instance"] > 0 and not job.get("mechanics", {}).get("selected"):
+        if tag["instance"] > 0:
             self.tables["clip_labels"].append(
                 t_start=max(0, tag["t"] - lv["clip_span_s"] * self.hz),
                 t_end=tag["t"],

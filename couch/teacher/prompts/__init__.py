@@ -50,13 +50,6 @@ def live(ctx):
                     "then choose a feasible remaining goal: " + json.dumps(ctx["strategy_plan"])
                 )
             )
-        if ctx.get("dialogue_history"):
-            parts.append(
-                text(
-                    "Historical in-game panel text, not evidence that a panel is currently open: "
-                    + json.dumps(ctx["dialogue_history"])
-                )
-            )
         parts += [text("Recent observed control experiments: " + json.dumps(ctx.get("motor_history", [])))]
         if ctx.get("experiment"):
             ex = ctx["experiment"]

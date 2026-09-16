@@ -42,7 +42,6 @@ learn:
     area_ratio: 0.95
     motor_feedback: true
     motor_negative_weight: 0.25
-    motor_prior_weight: 0.1
     motor_sample_fraction: 0.5
 rewards:
   her:
@@ -70,16 +69,10 @@ teacher:
     strategy_service_s: 30
     strategy_clean_current: true
     strategy_plan_s: 240
-    mechanics:
-      observer_path: runs/learning_loop_20260914/staged_visual_observer6b/package
-      interval_s: 30
-      service_s: 15
-      margin: 1.0
   eps_macro:
     start: 0.5
     end: 0.5
   grounding:
     enabled: true
     menu_check: true
-    remember_dialogue: true
     image_tokens: 560

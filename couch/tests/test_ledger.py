@@ -1,12 +1,13 @@
 import numpy as np
 
+from couch.adapter.sm64 import SPEC
 from couch.configs import load
 from couch.memory.ledger import MIN10, MIN30, TYPE_EMB, Ledger
 from couch.memory.replay import Table
 from couch.memory.schemas import SchemaTable
 from couch.memory.topomap import TopoMap
 from couch.student.goal_encoder import symlog
-from couch.teacher.guards import SUCCESS, apply
+from couch.teacher.guards import SUCCESS, apply, macro_controls
 
 CFG = load("sm64")
 HZ = CFG["runtime"]["tick_hz"]
@@ -116,6 +117,8 @@ def test_ledger_undone_predicate(tmp_path):
         reject_overlay_frac=CFG["perception"]["tracker"]["reject_overlay_frac"],
         shelved={},
         active=None,
+        macro_controls=macro_controls(SPEC),
+        action_spec=SPEC,
         hops=lambda n: 3,
         hud_vals={},
         desc=lambda n: None,

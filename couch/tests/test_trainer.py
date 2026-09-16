@@ -23,6 +23,7 @@ LABEL_KEYS = {
     "completion": "[B,T+1] u8/bool",
     "completion_paid": "[B,T+1] u8/bool completion with paid == 1 (the +1)",
     "life_lost": "[B,T+1]",
+    "life_valid": "[B,T+1] bool life credit is trusted at t",
     "reset": "[B,T+1]",
     "r_root": "[B,T+1] f32 root events at t",
     "phi": "[B,T+1] f32 potential Phi_v(s_t)",
@@ -521,6 +522,7 @@ def test_labels_m1():
     n = W - bi
     win = dict(F=np.zeros((B, W, P, 128), np.float16), lag=rng.integers(0, 2, (B, W)).astype(np.uint8))
     win.update(nocontrol=rng.integers(0, 2, (B, W)).astype(np.uint8), planner_ids=rng.integers(-1, 9, (B, W, 32)))
+    win["t"] = np.arange(B * W, dtype=np.int64).reshape(B, W)
     win["node_id"] = np.array([[-1, 0, 1, 2, 3, 6, 5, 4, 1], [3, 3, 2, 2, 2, 1, 0, 0, -1]], np.int32)
     win["view_idx"] = np.array([[-1, 0, 1, 2, 3, 4, 5, -1, 7], [0, 1, 2, 3, 4, 5, 6, 7, -1]], np.int8)
     snap = FakeSnap(rng)
@@ -541,7 +543,8 @@ def test_labels_m1():
     assert lab["nmask"].dtype == np.uint8 and (lab["nmask"] == kn).all() and 0 < kn.sum() < kn.size
     assert (lab["node_desc"][kn] == snap.views[ids[kn], 0]).all() and not lab["node_desc"][~kn].any()
     assert (lab["ground_id"] == -1).all()
-    for k in set(LABEL_KEYS) - {"mask", "loc_target", "loc_valid", "node_desc", "nmask", "ground_id"}:
+    assert lab["life_valid"].all()
+    for k in set(LABEL_KEYS) - {"mask", "loc_target", "loc_valid", "node_desc", "nmask", "ground_id", "life_valid"}:
         assert not lab[k].any(), k
     assert lab["dijkstra_next"].dtype == np.int64 and lab["type"].dtype == np.int64 and lab["k"].dtype == np.float32
     lab0 = rewards.labels(win, None, cfg, bi)

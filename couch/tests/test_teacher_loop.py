@@ -68,6 +68,7 @@ def make_run(root):
     F0[inside] = rng.standard_normal(128) + 0.1 * F0[inside]
     for i in range(N):
         d = step(rng, i)
+        d["hud_val_mask"][:] = 0
         d["F"], d["node_id"] = F0, -1 if i < MAP_T else (i - MAP_T) // 100
         d["new_node"] = int(i >= MAP_T and (i - MAP_T) % 100 == 0)
         r.append_jpeg(i, jb if i >= CHANGE_T else ja)
@@ -447,7 +448,8 @@ def test_requests_and_shelves(tmp_path):
     ctx = loop.guard_ctx(dict(kind="LIVE", payload={}, t=50, tag=dict(instance=10, epoch=2, t=50)), 50)
     assert ctx["active"] is None and ctx["done"] == [] and ctx["next_instance_id"]() == 0
     assert loop.active_str(50, {}).startswith(
-        "goal #10: 'reach place 3' (navigate; success counter node=3; source self); age 2 s of 20 s"
+        "goal #10: 'reach place 3' (navigate; success counter node=3; source self); "
+        "completion evidence: ; age 2 s of 20 s; attempts 0"
     )
     assert loop.ledger_str().startswith(
         "contracts committed 2: success 0, timeout 1, death 0, superseded 0, reset 0, unconfirmed 0, open 1; "

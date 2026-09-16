@@ -48,11 +48,13 @@ def test_full_contract_step_proposes_castle_navigation_over_active_frontier(tmp_
         target_node=0,
     )
     requests = []
+    reply = deepcopy(DOOR_JS)
+    reply["narrative_delta"]["places_add"] = []
 
     def chat(messages, kind, schema):
         requests.append((messages, kind, schema))
-        assert kind == "LIVE" and valid(kind, DOOR_JS, schema) and not valid(kind, KEEP, schema)
-        return Reply("raw", deepcopy(DOOR_JS), True, "stop", 20, 10, 1, False)
+        assert kind == "LIVE" and valid(kind, reply, schema) and not valid(kind, KEEP, schema)
+        return Reply("raw", deepcopy(reply), True, "stop", 20, 10, 1, False)
 
     loop.client.chat, loop.triggers = chat, lambda: None
     loop.admission.queue.clear()

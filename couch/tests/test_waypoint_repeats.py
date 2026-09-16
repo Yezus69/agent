@@ -121,6 +121,7 @@ def test_visual_predicate_survives_teacher_storage_manager_and_active_context(tm
     teacher.hud = SimpleNamespace(current=lambda t: ([], [], []))
     teacher.elements, teacher.boxes, teacher.track_counts = [], [], {}
     teacher.embed, teacher.macro_controls = context["embed"], context["macro_controls"]
+    teacher.spec = context["action_spec"]
     teacher.done, teacher.shelved_now = lambda cur: [], lambda t: {}
     guarded = teacher.guard_ctx(dict(tag=dict(instance=active.instance_id, t=T0), payload={}), T0)
     assert guarded["active"] is contract

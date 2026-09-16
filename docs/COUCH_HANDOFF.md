@@ -24,7 +24,7 @@ Solve the learning problem, implement it, and demonstrate competent SM64 play: e
 | [couch/adapter](../couch/adapter/) | Native SM64 lockstep bridge (`realtime=False`), frames/pad at 10 Hz, exact action exposure, normal reset |
 | [couch/perception](../couch/perception/) | Frozen DINOv3-B/16 + fixed PCA, HUD crops, DINO and RGB trackers, effect-table servo |
 | [couch/student](../couch/student/), [couch/learn](../couch/learn/) | RSSM world model, KV ring, planner, goal-conditioned actor/critics, SEM/MGR heads, assessor, V-trace, filtered and motor BC, HER, gated imagination, plasticity, anchors |
-| [couch/teacher](../couch/teacher/), [teacher_loop.py](../couch/runtime/teacher_loop.py) | Frozen Gemma requests (LIVE, CONTROLS, HUD, VERIFY, RETRO, STRATEGY, CONTROL_REVIEW, grounding, menu), guards, admission, SigLIP2 mechanics observer |
+| [couch/teacher](../couch/teacher/), [teacher_loop.py](../couch/runtime/teacher_loop.py) | Frozen Gemma requests (LIVE, CONTROLS, HUD, VERIFY, RETRO, STRATEGY, CONTROL_REVIEW, grounding, menu), guards, admission |
 | [couch/manager](../couch/manager/), [couch/memory](../couch/memory/), [couch/verifier](../couch/verifier/) | Goal/attempt lifecycle, directed topomap, ledger, schemas, replay, skills; typed completion checks |
 | [couch/runtime](../couch/runtime/) | Actor tick graph, learner, publish with state rebuild, checkpoint/final save, initial transfer, rehearsal of finalized runs |
 | [scripts/m5.py](../scripts/m5.py), [scripts/m4b.py](../scripts/m4b.py) | Live run plus owner scorer; frozen-weight matched evaluation |
@@ -87,10 +87,10 @@ A conditional RLS effect predictor was tried and rejected: held-out scaled MSE 1
 
 - Settled action effects: 4 valid intervals, 8-tick holds, 5 samples. RGB tracking with area-weighted potential.
 - Teacher full-controller macros of at most 2 s, with neutral settling. Blind two-order CONTROL_REVIEW, whose `clip_labels kind=2` give exact-endpoint BC.
-- Signed motor credit: negative 0.25, frozen-teacher prior 0.1, sample fraction 0.5.
+- Signed motor credit: negative 0.25, sample fraction 0.5. (The weak frozen-teacher prior at 0.1 was removed on 2026-09-15.)
 - Recurring student practice: 2 s trials, 1 s settle, 30 s epochs, replay `motor_trial` byte.
-- Independent transition, scene and goal-switch verification with a neutral wait of at most 30 s. Dialogue memory. Reserved STRATEGY without thinking.
-- SigLIP2 mechanics observer (margin 1.0; never selected live). Independent life-loss evidence. Rehearsal of finalized runs every third batch.
+- Independent transition, scene and goal-switch verification with a neutral wait of at most 30 s. Reserved STRATEGY without thinking.
+- Independent life-loss evidence. Rehearsal of finalized runs every third batch.
 - Eager learner (`cuda_graphs: false`, `release_cuda_cache`). 6 GiB checkpoint reserve, 2 GiB minimum free. Exception-safe final save with a `clean_exit=false` restart guard. Mmap initialization.
 - M4b disables practice, teacher macros, servo and the learner. It keeps teacher goal guidance and the confirm/recover reflexes, so its result measures teacher-guided control, not teacher-free competence.
 - Rejected or unapplied: Qwen2.5-VL-7B teacher, extra SCENE pass, single-frame criterion gate, staged RGB scale search, LIVE thinking.
@@ -106,7 +106,6 @@ Everything is under ignored `runs/learning_loop_20260914/`.
 | Run8 effective config | `motor_learning8/config.yaml` | motor_learning.yaml plus `learn.rehearsal` (absolute source paths) |
 | Rehearsal sources | `motor_learning2` (+ `review_staged/review_all36.jsonl` `95eb5649…`, `review_all36.manifest.json` `c8148f5e…`), `motor_learning3`, `motor_learning4`, `motor_learning5`, `motor_learning6b` | Admission (`couch/runtime/rehearsal.py`) needs `run.json` rc [0,0], `checkpoints/final.json`, `pca.pt`, `source.tar`, `config.yaml`, `replay/`, `teacher.log`, `map/snapshot.npz`, `hud_schema.json`. Replays are NTFS-compressed. |
 | Frozen-eval baseline | `motor_learning2/initial/weights.bin` + `weights.json` + `motor_learning2/initial.json` | step 980, SHA256 `e41569b537b2c17bf6accb1055d588e1ccdde5de69caa827952d016dc9ae5427` |
-| Mechanics observer | `staged_visual_observer6b/package/` (+ `prepare_cache.py` recipe, which reads `siglip_preflight6b/{metadata,download}.json`) | google/siglip2-large-patch16-256 at `787800c8990e6f058423089178e718139608408c`; hashes checked at load |
 | Teacher launch record | `teacher560.json` | exact llama-server args |
 | Matched-eval launcher | `start_matched_eval.py {baseline,trained} --training motor_learning8 --baseline-training motor_learning2` | runs `scripts/m4b.py`; both flags are required (the defaults point at moved runs) |
 
@@ -133,7 +132,7 @@ Lineage: run8 started from `evaluation_audit7/eager2` 4764. That descends from `
   - Needs MSYS2 at `C:/msys64`, the ignored baserom, and clean git trees.
   - Needs `extern/sm64-port` at `9b76826c` on local branch `codex/dxgi-render-device`. Its 19 commits are not on any remote, so do not delete it.
   - Output: `binaries/sm64.us.strict.exe`, SHA256 `94662dae49263b7f8f5384a53005397f927f07402ae0073a961c7df1b49a29de`, plus `manifest.json`.
-- The GPU tracker DLL `binaries/tracker_<sha256(tracker.cu)[:16]>_sm_89.dll` rebuilds automatically with VS2022 + CUDA 12.6 when `tracker.cu` changes.
+- The GPU tracker DLL `binaries/tracker_<sha256(tracker.cu)[:16]>_sm_89.dll` rebuilds automatically with VS2022 + CUDA 12.6 when `tracker.cu` changes. `.gitattributes` pins `*.cu` to LF so the checked-out bytes keep hashing to the cached `tracker_031b17b9034d4ba5_sm_89.dll`; with CRLF the tag becomes `4d6c3a57c222e104` and every run rebuilds through nvcc.
 - Resources: CUDA-graph training expands the Windows pagefile by about 12 GiB, so the motor learner runs eager. Full-loop p99 was about 49.5 ms with teacher load, against a 40 ms spec gate.
 
 ## 7. Run ledger
@@ -170,9 +169,29 @@ Earlier: M1 IDM gate failed (1.7%). M2 RETRO agreement 0.26 and camera-only 0/20
   - Removed `scripts/{m0_actor,m1,m2,m3,prerequisites,diagnose_idm,diagnose_servo,diagnose_tracker,profile_learner}.py`, `couch/configs/control_bootstrap.yaml`, `couch/tests/test_prerequisite_approval.py`, `docs/archive/`, and a few unreferenced symbols.
   - Synthetic trainer fixtures moved from `scripts/m0_learner.py` to `couch/tests/synthetic.py`.
   - All of it is recoverable from commit `05a07fc`.
-- **Ignored data:** everything under `runs/` except section 5, plus the unused `extern/{mast3r-geometry,nitrogen,open-p2p}` clones and the stale tracker DLL, was moved (not deleted) to `C:/Users/Asav/couch_removed_20260915/` with the same relative paths.
+- **Ignored data:** everything under `runs/` except section 5, plus the unused `extern/{mast3r-geometry,nitrogen,open-p2p}` clones and the stale tracker DLL, was moved to `C:/Users/Asav/couch_removed_20260915/` with the same relative paths, and the user then deleted that content (about 190 GB; free space went to 225 GB). Only the retired SigLIP observer package and its rebuild inputs remain there.
   - That covers owner evidence, films, telemetry, audits, preflights, superseded checkpoints and publications, and M0-M3/prerequisite/painting/control runs.
-  - `MOVED.json` there lists every move. `siglip_preflight6b/{metadata,download}.json` were moved back for the observer recipe.
   - Provenance paths that point there are historical. `motor_learning8/initial.json` still names the moved 4764 initializer.
-  - `runs/painting_20260914` is left empty, because a process held its directory handle.
-  - Delete the holding folder permanently to reclaim about 190 GB.
+
+## 10. Second cleanup pass, 2026-09-15
+
+`codex/painting-20260914` was fast-forwarded into `main` (it was 20 commits ahead and main had nothing it lacked) and the branch was deleted. Everything below is recoverable from git.
+
+Deleted as dead code:
+- `couch/runtime/episodic_retry.py` and its `main.py` wiring: its only switch, `runtime.retry_after_lost_s`, exists in no committed config.
+- `Version.phi` in `couch/assessor/versions.py`: no caller; both call sites blend inline.
+- Tests `test_episodic_retry.py`, `test_servo_area_guard.py` (subsumed by `test_motor_bootstrap.py` and `test_servo_settling.py`) and `test_imagination_training.py` (subsumed by `test_imagination_gate.py` and `test_imagine.py`).
+
+Deleted as failed experiments (each measured, none produced anything):
+- The SigLIP2 mechanics observer: `couch/teacher/observer.py`, its `teacher_loop.py` scheduling, the `teacher.motor.mechanics` config block and `test_observer.py` / `test_mechanics_schedule.py`. It was selected once, ever, with `selected=false`. Its package and rebuild inputs moved to the holding folder.
+- The weak frozen-teacher action prior: `motor.priors`, its trainer/learner wiring, `learn.bc.motor_prior_weight` and `test_teacher_prior.py`. It supplied 79 and 105 prior ticks in runs 6b and 8 with no outcome credit.
+- Dialogue memory: `menu_history`, the LIVE prompt injection, `teacher.grounding.remember_dialogue` and `test_dialogue_memory.py`. The MENU_VISIBLE check itself stays. It did not unblock the run5 near miss.
+
+Fixed: `.gitattributes` pins `*.cu` to LF, so the cached tracker DLL matches `sha256(tracker.cu)` again.
+
+**Not deleted, deliberately.** Two audits proposed removing about 100 "unreferenced" keys from `default.yaml`. That is wrong: `couch/learn/trainer.py:175` builds optimizer keys as `lr_{group}`, so `learn.opt.lr_*` and similar dynamic lookups do not appear as literals. The config mirrors the spec's Appendix A; leave it alone unless each key is checked at runtime.
+
+**Known defects, none fixed here (each changes behavior):**
+- `couch/teacher/admission.py:90` gives unforced LIVE a priority above CONTROLS whenever `teacher.admission.interleave_bootstrap` is set, so CONTROLS can never be popped while a LIVE is queued: 30 pushed, 0 popped in runs 6b and 8.
+- `couch/teacher/schema.py:6` reads `load()['teacher']` at import, so schema image budgets never see `motor_learning.yaml`.
+- `couch/teacher/guards.py:204` catches `KeyError` from `decode_macro` and reports it to the teacher as `requery: <key>`, so a missing context key is retried forever instead of failing loudly.

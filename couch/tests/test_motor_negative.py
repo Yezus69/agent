@@ -234,7 +234,7 @@ def test_live_provider_carries_negative_masks_sampler_and_denominators(recording
     table = Table.open(tmp_path / "replay", "clip_labels", "w")
     for row in clips:
         table.append(**{k: row[k] for k in clips.dtype.names})
-    monkeypatch.setattr(learner, "labels", lambda *args: {})
+    monkeypatch.setattr(learner, "labels", lambda *args, **kwargs: {})
     providers = learner.providers(tmp_path, cfg, replay, np.random.default_rng(1))
     win = {k: v[None] for k, v in replay.m.items()}
     labels = providers["labels"](win, None, burnin=90, train=False)

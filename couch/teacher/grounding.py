@@ -33,13 +33,8 @@ def accepted(reply):
     )
 
 
-def menu_messages(current, budget=560, image_model=None, full_text=False):
-    transcription = (
-        "Transcribe the readable panel text exactly, up to 240 characters, including visible numerical "
-        "requirements and controller instructions. Do not complete unreadable words from game knowledge. "
-        if full_text
-        else "Transcribe one short line exactly as it appears inside that panel. "
-    )
+def menu_messages(current, budget=560, image_model=None):
+    transcription = "Transcribe one short line exactly as it appears inside that panel. "
     prompt = (
         "Inspect this image for a visible menu or dialogue panel containing readable "
         "choices, instructions or conversation. "
@@ -82,9 +77,7 @@ def refine(client, js, current, config, image_model=None, active=None):
     contract = out.get("contract") or {}
     menu = menu_contract(contract) or contract.get("action") == "keep" and menu_contract(active or {})
     if config.get("menu_check", False) and menu:
-        request = menu_messages(
-            current, config.get("image_tokens", 560), image_model, config.get("remember_dialogue", False)
-        )
+        request = menu_messages(current, config.get("image_tokens", 560), image_model)
         reply = client.chat(request, "MENU_VISIBLE")
         ok = reply.ok and not reply.aborted
         obj = reply.obj or {}

@@ -509,12 +509,6 @@ class Trainer:
             negative = d["motor_negative"][ar, keep].bool() & (inst[ar, keep] > 0) & d["local_valid"][ar, keep]
             negative &= ~d["motor_holdout"][ar, keep].bool()
             rise &= ~negative
-        prior_review = torch.zeros_like(valid)
-        if bc.get("motor_feedback") and bc.get("motor_prior_weight", 0) > 0:
-            prior_review = d["motor_prior"][ar, keep].bool()
-            completed = d["completion"].bool() & (inst > 0) & d["local_valid"]
-            verified = ((segment[ar, keep, None] == segment[:, None]) & completed[:, None]).any(-1)
-            rise &= ~prior_review | motor | verified
         student_motor = motor & (d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("none"))
         override |= student_motor[..., None] & ~pm
         injected = d["scripted_source"][ar, keep] == SCRIPTED_SOURCE.index("injected")
@@ -532,13 +526,6 @@ class Trainer:
         rho = (bc_lp.detach() - d["mu_logprob"][ar, keep].float()).sum(-1).clamp(max=0).exp()
         penalty = (rho * bc_lp.sum(-1) * nm).sum() / nm.sum().clamp(min=1)
         L["bc"] += bc.get("motor_negative_weight", 0) * penalty
-        prior = torch.zeros_like(valid)
-        if bc.get("motor_feedback") and bc.get("motor_prior_weight", 0) > 0:
-            prior = prior_review & valid & d["local_valid"][ar, keep]
-            prior &= (inst[ar, keep] > 0) & ~d["motor_holdout"][ar, keep].bool()
-            prior &= (source == SCRIPTED_SOURCE.index("macro")) & override.any(-1) & ~negative & ~motor & ~m
-            prior_loss = -((bc_lp * override).sum(-1) * prior).sum() / prior.sum().clamp(min=1)
-            L["bc"] += bc["motor_prior_weight"] * prior_loss
         return dict(
             L,
             S=prange(targets, valid),
@@ -549,7 +536,6 @@ class Trainer:
             motor_negative_student_ticks=(nm & student_negative).sum(),
             motor_negative_scripted_ticks=(nm & scripted_negative).sum(),
             motor_negative_rho=(rho * nm).sum() / nm.sum().clamp(min=1),
-            motor_prior_ticks=prior.sum(),
         )
 
     def main(self, b, state):
@@ -585,8 +571,6 @@ class Trainer:
             ad.update({k: lab[k] for k in ("motor_positive", "motor_holdout")})
             if lc["bc"].get("motor_negative_weight", 0) > 0:
                 ad["motor_negative"] = lab["motor_negative"]
-            if lc["bc"].get("motor_prior_weight", 0) > 0:
-                ad["motor_prior"] = lab["motor_prior"]
         o2 = self.graphed("ac", self.ac, self.params, ad)
         self.pending["S"] = o2.pop("S")
         for key in (
@@ -597,7 +581,6 @@ class Trainer:
             "motor_negative_student_ticks",
             "motor_negative_scripted_ticks",
             "motor_negative_rho",
-            "motor_prior_ticks",
         ):
             self.pending[key] = o2.pop(key)
         if self.w_im > 0:

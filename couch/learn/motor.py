@@ -49,24 +49,6 @@ def episodes(replay, clips, ledger, cfg, holdout=False, within=1):
     return result
 
 
-def priors(replay, clips, ledger, cfg, holdout=False):
-    if clips is None:
-        return []
-    period = max(2, round(1 / cfg["assessor"]["acc_pair_holdout_frac"]))
-    blocked = []
-    for ordinal, row in enumerate(clips[clips["kind"] == 2]):
-        if row["within"] == -1 or row["damage"] != 0 or not holdout and (ordinal + 1) % period == 0:
-            blocked.append((int(row["t_start"]), int(row["t_end"])))
-    candidates = episodes(replay, clips, ledger, cfg, holdout, 0)
-    candidates += episodes(replay, clips, ledger, cfg, holdout, -2)
-    return [
-        (lo, hi, inst)
-        for lo, hi, inst in candidates
-        if (replay.m["scripted_source"][lo:hi] == SCRIPTED_SOURCE.index("macro")).all()
-        and not any(start < hi and end > lo for start, end in blocked)
-    ]
-
-
 def labels(win, episodes, burnin):
     ticks = win["t"][:, burnin:]
     inst = win["goal_instance_id"][:, burnin:]

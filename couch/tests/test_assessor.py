@@ -155,15 +155,16 @@ def test_next_w_schedule():
 def test_version_frozen():
     torch.manual_seed(0)
     a = Assessor()
-    f, g, pt = torch.randn(4, 8, 340), torch.randn(4, 945), torch.rand(4)
+    f, g = torch.randn(4, 8, 340), torch.randn(4, 945)
     v = Version(a, 0.7)
-    before = v.phi(f, g, pt)
-    assert torch.allclose(before, 0.7 * pt + 0.3 * a.psi(f, g).detach())
+    before = v.net.psi(f, g)
+    assert torch.allclose(before, a.psi(f, g).detach())
     assert not before.requires_grad and all(not p.requires_grad for p in v.net.parameters())
     opt = torch.optim.Adam(a.parameters(), 1e-2)
     for _ in range(3):
         opt.zero_grad()
         (psi_loss(a, clips_batch(), WEIGHTS)[0] + kappa_loss(a, pairs_batch())).backward()
         opt.step()
-    assert not torch.allclose(a.psi(f, g).detach(), (before - 0.7 * pt) / 0.3)
-    assert torch.equal(v.phi(f, g, pt), before)
+    assert not torch.allclose(a.psi(f, g).detach(), before)
+    assert torch.equal(v.net.psi(f, g), before)
+    assert v.w == 0.7

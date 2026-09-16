@@ -101,7 +101,7 @@ def test_qh_measure_rebuilds_boundaries_and_publishes_only_measured_prior(tmp_pa
         device=torch.device("cpu"),
         providers=dict(qh_calibration=lambda: (rows.rows, ledger, snap)),
         student=SimpleNamespace(mgr=mgr, ledger=lambda li, lm: torch.zeros(len(li), 256), goal=lambda x: x),
-        burnin=lambda parts: dict(hz=torch.zeros(len(parts[0][0]["t"]), 64, 5120)),
+        burnin=lambda parts, graph=True: dict(hz=torch.zeros(len(parts[0][0]["t"]), 64, 5120)),
     )
     monkeypatch.setattr(rewards, "window", window)
     result = qh.measure(trainer)
