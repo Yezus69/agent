@@ -6,17 +6,25 @@ param(
     [string]$Baserom = "",
     [switch]$NoAutoFindBaserom,
     [switch]$Incremental,
+    [string]$PortRoot = "",
+    [string]$OutputRoot = "",
+    [ValidateSet(1, 2)]
+    [int]$Telem = 1,
     [int]$Jobs = [Environment]::ProcessorCount
 )
 
 $ErrorActionPreference = "Stop"
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$PortRoot = Join-Path $RepoRoot "extern\sm64-port"
-$OutputRoot = Join-Path $RepoRoot "binaries"
+if (!$PortRoot) { $PortRoot = Join-Path $RepoRoot "extern\sm64-port" }
+if (!$OutputRoot) { $OutputRoot = Join-Path $RepoRoot "binaries" }
+$PortRoot = [IO.Path]::GetFullPath($PortRoot)
+$OutputRoot = [IO.Path]::GetFullPath($OutputRoot)
+$TelemBytes = @{ 1 = 24; 2 = 64 }[$Telem]
 $Bash = "C:\msys64\usr\bin\bash.exe"
 $TelemV1Patch = Join-Path $PSScriptRoot "patches\rl_telem_v1.patch"
 $Frame640Patch = Join-Path $PSScriptRoot "patches\rl_frame_640x360.patch"
+$TelemV2Patch = Join-Path $PSScriptRoot "patches\rl_telem_v2.patch"
 $BuildModeMarker = Join-Path $OutputRoot ".last-native-build-mode"
 
 function Get-CleanGitRevision([string]$Path, [string]$Label) {
@@ -118,6 +126,7 @@ $BuilderSourceRevision = Get-CleanGitRevision $RepoRoot "Builder repository"
 
 $TelemV1AppliedByBuild = $false
 $Frame640AppliedByBuild = $false
+$TelemV2AppliedByBuild = $false
 try {
 
 # TELEMv1 adds the fixed 24-byte tail and the one-shot native seed handshake.
@@ -146,6 +155,17 @@ if (!$Frame640PatchApplied) {
         throw "Failed to apply 640x360 framebuffer patch."
     }
     $Frame640AppliedByBuild = $true
+}
+
+if ($Telem -eq 2 -and !(Test-GitPatch $PortRoot $TelemV2Patch -Reverse)) {
+    if (!(Test-GitPatch $PortRoot $TelemV2Patch)) {
+        throw "TELEMv2 patch is neither fully applied nor cleanly applicable."
+    }
+    & git -C $PortRoot apply $TelemV2Patch
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply TELEMv2 patch."
+    }
+    $TelemV2AppliedByBuild = $true
 }
 
 # Keep this explicit postcondition even after git accepts the patch.  It makes
@@ -204,6 +224,12 @@ $BridgeSafetySentinels = [ordered]@{
     "TELEMv1 reserved byte" = 'wire[9] = 0;'
     "640-wide native framebuffer" = '#define RL_FRAME_MAX_W 640'
     "360-high native framebuffer" = '#define RL_FRAME_MAX_H 360'
+}
+if ($Telem -eq 2) {
+    $BridgeSafetySentinels["TELEMv2 fixed byte count"] = '#define RL_TELEM_BYTES 64'
+    $BridgeSafetySentinels["TELEMv2 capability"] = '\"telem\":\"TELEMv2\"'
+    $BridgeSafetySentinels["TELEMv2 byte capability"] = '\"telem_bytes\":64'
+    $BridgeSafetySentinels["TELEMv2 rendered camera"] = 'gLakituState.pos[i]'
 }
 $BridgeText = Get-Content -LiteralPath $BridgeSource -Raw
 $MissingBridgeSafety = @(
@@ -359,8 +385,8 @@ function Invoke-Build([string]$Tag, [string]$ExtraFlags, [bool]$Clean) {
     $CleanCommand = if ($Clean) { "make clean >/dev/null 2>&1 || true; " } else { "" }
     $Command = "export PATH=/mingw64/bin:/usr/bin:`$PATH; export OS=Windows_NT; " +
         "cd '$MsysPort'; $CleanCommand" +
-        "make VERSION=$Version RL_TELEM=1 " +
-        "OPT_FLAGS='-O2 -DRL_TELEM=1' $ExtraFlags -j$Jobs"
+        "make VERSION=$Version RL_TELEM=$Telem " +
+        "OPT_FLAGS='-O2 -DRL_TELEM=$Telem' $ExtraFlags -j$Jobs"
     & $Bash -lc $Command
     if ($LASTEXITCODE -ne 0) {
         throw "Native $Tag build failed with exit code $LASTEXITCODE."
@@ -405,8 +431,8 @@ foreach ($Tag in $BuiltTags) {
         savestate = ($Tag -ne "strict")
         realtime = ($Tag -ne "rl")
         rt_protocol = $(if ($Tag -eq "rl") { 0 } else { 4 })
-        telemetry = "TELEMv1"
-        telem_bytes = 24
+        telemetry = "TELEMv$Telem"
+        telem_bytes = $TelemBytes
         seed_handshake = $true
     }
 }
@@ -438,6 +464,7 @@ if ($Mode -ne "all") {
 Write-Host "Build complete: $OutputRoot"
 } finally {
     $CleanupPatches = @(
+        @($TelemV2AppliedByBuild, $TelemV2Patch),
         @($Frame640AppliedByBuild, $Frame640Patch),
         @($TelemV1AppliedByBuild, $TelemV1Patch)
     )

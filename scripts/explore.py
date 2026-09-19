@@ -88,6 +88,7 @@ if __name__ == "__main__":
     p.add_argument("--shards", type=int)
     p.add_argument("--adapters")
     p.add_argument("--buttons")
+    p.add_argument("--exe")
     p.add_argument("--prior", choices=["nitrogen"])
     p.add_argument("--prior-ticks", default="0,600")
     p.add_argument("--prior-every", type=int, default=12)
@@ -106,6 +107,7 @@ if __name__ == "__main__":
 
         kw = {"shards": args.shards, "adapters": args.adapters and tuple(int(a) for a in args.adapters.split(","))}
         kw["buttons"] = args.buttons and tuple(args.buttons.split(","))
+        kw["exe"] = args.exe and Path(args.exe).resolve()
         env, watch, size, gray = make(args.envs, Path(args.run) / "sims", args.seed, **{k: v for k, v in kw.items() if v}), Sm64Watch(args.envs), (96, 128), False
     else:
         from couch.adapter.ale import make

@@ -15,7 +15,7 @@ import numpy as np
 
 REPO = Path(__file__).resolve().parents[2]
 STRICT_EXE = REPO / "binaries" / ("sm64.us.strict.exe" if sys.platform.startswith("win") else "sm64.us.strict")
-TELEM_BYTES = 24
+TELEM_BYTES = {"TELEMv1": 24, "TELEMv2": 64}
 _PORTS, _PORT_LOCK = set(), threading.Lock()
 PORTS = None
 
@@ -100,10 +100,13 @@ def kill_children_with_parent():
         raise Sm64BridgeError(f"job object failed: {ctypes.get_last_error()}")
 
 
-def _verify(exe: Path) -> None:
+def artifact(exe: Path) -> dict:
     manifest = json.loads((exe.parent / "manifest.json").read_text(encoding="utf-8-sig"))
-    want = next(a["sha256"] for a in manifest["artifacts"] if a["file"] == exe.name)
-    if hashlib.sha256(exe.read_bytes()).hexdigest() != want:
+    return next(a for a in manifest["artifacts"] if a["file"] == exe.name)
+
+
+def _verify(exe: Path) -> None:
+    if hashlib.sha256(exe.read_bytes()).hexdigest() != artifact(exe)["sha256"]:
         raise Sm64BridgeError(f"{exe.name} does not match {exe.parent / 'manifest.json'}")
 
 
@@ -135,6 +138,7 @@ class Sm64Process:
         self.proc = None
         self.sock = None
         self.telem = b""
+        self.telem_bytes = 0
         self._reader = None
         self._log = None
         self._release = None
@@ -192,7 +196,8 @@ class Sm64Process:
             self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self._reader = _SocketReader(self.sock)
             hello = self._read_json()
-            if hello.get("protocol") != 2 or hello.get("telem") != "TELEMv1" or hello.get("telem_bytes") != TELEM_BYTES:
+            self.telem_bytes = TELEM_BYTES.get(hello.get("telem"), 0)
+            if hello.get("protocol") != 2 or not self.telem_bytes or hello.get("telem_bytes") != self.telem_bytes:
                 raise Sm64BridgeError(f"unexpected greeting: {hello}")
             self._read_json()
             self.sock.sendall(f"SEED {self.seed}\n".encode("ascii"))
@@ -243,14 +248,14 @@ class Sm64Process:
         self._pending -= 1
         msg = self._read_json(allow_error=True)
         if msg.get("type") == "error":
-            self._read_exact(TELEM_BYTES)
+            self._read_exact(self.telem_bytes)
             raise Sm64BridgeError(msg.get("message", "bridge error"))
         if msg.get("type") != "frame":
             raise Sm64BridgeError(f"unexpected ACTFRAME reply: {msg}")
         frame = np.frombuffer(self._read_exact(int(msg["size"])), dtype=np.uint8).reshape(
             int(msg["h"]), int(msg["w"]), 3
         )
-        self.telem = self._read_exact(TELEM_BYTES)
+        self.telem = self._read_exact(self.telem_bytes)
         return frame, int(msg.get("tick", -1)), int(msg.get("action_seq", -1))
 
     def act_frame(self, stick_x: int, stick_y: int, buttons: int, repeat: int = 3) -> tuple[np.ndarray, int, int]:

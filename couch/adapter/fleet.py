@@ -23,11 +23,25 @@ TELEM = np.dtype(
         ("z", "<f4"),
     ]
 )
+TELEM2 = np.dtype(
+    TELEM.descr
+    + [
+        ("cam", "<f4", 3),
+        ("focus", "<f4", 3),
+        ("fvel", "<f4"),
+        ("action", "<u4"),
+        ("face_yaw", "<i2"),
+        ("cam_yaw", "<i2"),
+        ("health", "<i2"),
+        ("pad2", "<u2"),
+    ]
+)
+TELEMS = {d.itemsize: d for d in (TELEM, TELEM2)}
 START = 4
 
 
 class Fleet:
-    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), adapters=(None,)):
+    def __init__(self, n, run_dir, seed, framebuffer=(320, 240), adapters=(None,), exe=sm64_process.STRICT_EXE):
         self.n = n
         self.factors = [25] + [3] * 14
         self.pool = ThreadPoolExecutor(n)
@@ -36,6 +50,7 @@ class Fleet:
                 lambda i: Sm64(
                     Path(run_dir) / f"sim{i}",
                     seed + (i << 16),
+                    exe,
                     framebuffer=framebuffer,
                     exclusive=False,
                     dxgi_adapter=adapters[i % len(adapters)],
@@ -44,6 +59,7 @@ class Fleet:
             )
         )
         self.frame_hw = self.sims[0].frame.rgb.shape[:2]
+        self.dtype = TELEMS[self.sims[0].proc.telem_bytes]
 
     def send(self, actions):
         actions = np.array(actions)
@@ -60,7 +76,7 @@ class Fleet:
         return self.recv()
 
     def telem(self):
-        return np.frombuffer(b"".join(sim.telem for sim in self.sims), TELEM)
+        return np.frombuffer(b"".join(sim.telem for sim in self.sims), self.dtype)
 
     def reset(self, i=None):
         list(self.pool.map(self._reset, range(self.n) if i is None else [i]))
@@ -81,13 +97,13 @@ class Fleet:
 def _views(fb, tb, ab, db, n, hw):
     return (
         np.frombuffer(fb, np.uint8).reshape(n, *hw, 3),
-        np.frombuffer(tb, TELEM),
+        np.frombuffer(tb, TELEMS[len(tb) // n]),
         np.frombuffer(ab, np.int32).reshape(n, -1),
         np.frombuffer(db, np.bool_),
     )
 
 
-def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, first, episode_ticks, prefix, cols, factors, bufs, conn):
+def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, factors, bufs, conn):
     sm64_process.kill_children_with_parent()
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
     frames, telem, acts, dones = _views(*bufs, n, framebuffer[::-1])
@@ -100,7 +116,7 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, first, episode_tic
         d = Path(run_dir) / f"w{k}{'ab'[ep % 2]}"
         for f in d.glob("sim*/sm64_save_file.bin"):
             f.unlink()
-        fleet = Fleet(m, d, seed + (lo << 16) + ep, framebuffer, adapters)
+        fleet = Fleet(m, d, seed + (lo << 16) + ep, framebuffer, adapters, exe)
         ks = rng.integers(prefix[0], prefix[1] + 1, m)
         a = np.zeros((prefix[1], m, 15), np.int64)
         a[:, :, cols] = rng.integers(0, factors, (prefix[1], m, len(factors)))
@@ -163,13 +179,14 @@ class ShardedFleet:
         prefix=(30, 100),
         buttons=("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN"),
         stagger=True,
+        exe=sm64_process.STRICT_EXE,
     ):
         assert "START" not in buttons
         self.n, self.factors, self.frame_hw = n, [25] + [2] * len(buttons), framebuffer[::-1]
         cols = [0] + [1 + BUTTONS.index(b) for b in buttons]
         bufs = (
             mp.RawArray("B", n * framebuffer[0] * framebuffer[1] * 3),
-            mp.RawArray("B", n * TELEM.itemsize),
+            mp.RawArray("B", n * sm64_process.artifact(Path(exe))["telem_bytes"]),
             mp.RawArray("i", n * len(cols)),
             mp.RawArray("B", n),
         )
@@ -179,7 +196,7 @@ class ShardedFleet:
         for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
             a, b = mp.Pipe()
             first = episode_ticks * (shards + k + 1) // (2 * shards) if stagger else episode_ticks
-            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, adapters, first, episode_ticks, prefix, cols, self.factors, bufs, b)
+            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, self.factors, bufs, b)
             p = mp.Process(target=_work, args=args, daemon=True)
             p.start()
             self.conns.append(a)

@@ -1,0 +1,48 @@
+diff --git a/src/pc/rl_bridge.c b/src/pc/rl_bridge.c
+--- a/src/pc/rl_bridge.c
++++ b/src/pc/rl_bridge.c
+@@ -50,7 +50,11 @@ typedef int rl_socket_t;
+ extern struct SaveBuffer gSaveBuffer;
+ 
+ #if defined(RL_TELEM) && RL_TELEM
++#if RL_TELEM >= 2
++#define RL_TELEM_BYTES 64
++#else
+ #define RL_TELEM_BYTES 24
++#endif
+ #define RL_TELEM_FLAG_PAUSED 0x01
+ #define RL_TELEM_FLAG_DEATH 0x02
+ #define RL_TELEM_FLAG_HOLDS_BOSS 0x04
+@@ -1017,6 +1021,19 @@ static bool rl_send_telem_v1(rl_socket_t sock) {
+     rl_telem_put_f32(wire + 12, m != NULL ? m->pos[0] : 0.0f);
+     rl_telem_put_f32(wire + 16, m != NULL ? m->pos[1] : 0.0f);
+     rl_telem_put_f32(wire + 20, m != NULL ? m->pos[2] : 0.0f);
++#if RL_TELEM >= 2
++    if (m != NULL) {
++        for (int i = 0; i < 3; i++) {
++            rl_telem_put_f32(wire + 24 + 4 * i, gLakituState.pos[i]);
++            rl_telem_put_f32(wire + 36 + 4 * i, gLakituState.focus[i]);
++        }
++        rl_telem_put_f32(wire + 48, m->forwardVel);
++        rl_telem_put_u32(wire + 52, (uint32_t)m->action);
++        rl_telem_put_u16(wire + 56, (uint16_t)m->faceAngle[1]);
++        rl_telem_put_u16(wire + 58, (uint16_t)gLakituState.yaw);
++        rl_telem_put_u16(wire + 60, (uint16_t)m->health);
++    }
++#endif
+     return rl_send_all(sock, (const char *)wire, sizeof(wire));
+ }
+ #endif
+@@ -1794,7 +1811,11 @@ static bool rl_handle_client(rl_socket_t client, void (*run_one_game_iter)(void)
+     /* Burst telemetry belongs to one client and is consumed by OBS. */
+     rl_burst_reset();
+ 
+-#if defined(RL_TELEM) && RL_TELEM
++#if RL_TELEM >= 2
++    if (!rl_send_line(client,
++            "{\"type\":\"hello\",\"protocol\":2,\"telem\":\"TELEMv2\","
++            "\"telem_bytes\":64,\"seed_required\":true}\n")) {
++#elif defined(RL_TELEM) && RL_TELEM
+     if (!rl_send_line(client,
+             "{\"type\":\"hello\",\"protocol\":2,\"telem\":\"TELEMv1\","
+             "\"telem_bytes\":24,\"seed_required\":true}\n")) {
