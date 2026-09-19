@@ -13,6 +13,8 @@ import requests
 import yaml
 
 OUT = Path("runs/r3")
+OUTB = Path("runs/r3b")
+PX = {"sm64": 1000000, "mz": 500000}
 URL = "http://127.0.0.1:8091"
 HUB = Path.home() / ".cache/huggingface/hub"
 MODELS = {
@@ -25,11 +27,11 @@ BRIEF = {
 }
 
 
-def serve(name, ctx="8192", img="560", ub="4096"):
+def serve(name, ctx="8192", img="560", ub="4096", slots="2", *extra):
     repo, gguf, proj = MODELS[name]
     d = next((HUB / repo / "snapshots").iterdir())
     cmd = ["C:/Users/Asav/tools/llamacpp/llama-server.exe", "-m", str(d / gguf), "--mmproj", str(d / proj), "--host", "127.0.0.1", "--port", "8091"]
-    cmd += ["-np", "2", "-c", ctx, "-ngl", "99", "-fa", "on", "--jinja", "-b", ub, "-ub", ub, "--image-max-tokens", img, "-t", "4"]
+    cmd += ["-np", slots, "-c", ctx, "-ngl", "99", "-fa", "on", "--jinja", "-b", ub, "-ub", ub, "--image-max-tokens", img, "-t", "4", *extra]
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="2")
     OUT.mkdir(parents=True, exist_ok=True)
     p = subprocess.Popen(cmd, env=env, stdout=open(OUT / f"server_{name}.log", "wb"), stderr=subprocess.STDOUT, creationflags=0x00000208)
@@ -237,9 +239,12 @@ def jpeg(path, px):
     return base64.b64encode(cv2.imencode(".jpg", im, [cv2.IMWRITE_JPEG_QUALITY, 92])[1].tobytes()).decode()
 
 
+def txt(t):
+    return {"type": "text", "text": t}
+
+
 def ask(game, first, second, px=0):
     img = lambda f: {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + jpeg(f, px)}}
-    txt = lambda t: {"type": "text", "text": t}
     content = [txt(BRIEF[game] + "\n\nTwo screenshots from this game follow.\nScreenshot A:"), img(first), txt("Screenshot B:"), img(second)]
     content.append(txt("Which screenshot, A or B, shows the player further along toward the game's objective? Answer with one letter."))
     body = {"messages": [{"role": "user", "content": content}], "max_tokens": 1, "temperature": 0, "logprobs": True, "top_logprobs": 20}
@@ -268,6 +273,148 @@ def rank(model, game, px="0", stride="1"):
         if k % 25 == 24:
             print(f"{k + 1}/{len(todo)} {2 * (k + 1) / (time.time() - t0):.2f} queries/s", flush=True)
     open(OUT / f"rank_{model}_{game}_px{px}.time.json", "a").write("\n" + json.dumps({"queries": 2 * len(todo), "wall_s": time.time() - t0}))
+
+
+def chat(content, max_tokens, schema=None, think=False, top=0):
+    body = {"messages": [{"role": "user", "content": content}], "max_tokens": max_tokens, "temperature": 0, "chat_template_kwargs": {"enable_thinking": think}}
+    if schema:
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "r", "schema": schema}}
+    if top:
+        body |= {"logprobs": True, "top_logprobs": top}
+    c = requests.post(URL + "/v1/chat/completions", json=body, timeout=3600).json()["choices"][0]
+    assert max_tokens == 1 or c["finish_reason"] != "length", c
+    return c
+
+
+def shot(path, game):
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + jpeg(path, PX[game])}}
+
+
+def load(name):
+    path = OUTB / name
+    return [json.loads(l) for l in open(path)] if path.exists() else []
+
+
+def per_frame(name, game, fn, stride):
+    OUTB.mkdir(parents=True, exist_ok=True)
+    done = {r["path"] for r in load(f"{name}_{game}.jsonl")}
+    todo = [f for f in sorted({q["path"] for p in json.load(open(OUT / "pairs.json")) if p["game"] == game for q in (p["a"], p["b"])}) if f not in done][:: int(stride)]
+    f, t0 = open(OUTB / f"{name}_{game}.jsonl", "a"), time.time()
+    for k, row in enumerate(ThreadPoolExecutor(2).map(lambda p: {"path": p, **fn(p)}, todo)):
+        f.write(json.dumps(row) + "\n")
+        f.flush()
+        if k % 50 == 49:
+            print(f"{name} {game} {k + 1}/{len(todo)} {(k + 1) / (time.time() - t0):.2f} frames/s", flush=True)
+    open(OUTB / "time.jsonl", "a").write(json.dumps({"job": name, "game": game, "queries": len(todo), "wall_s": time.time() - t0}) + "\n")
+
+
+PLACE = {"desc": "in a few words, the name of the area, room or level of the game that this screenshot shows, as specifically as you can tell, and the landmark nearest to the player character.", "descplain": "a few words naming where the player character is."}
+
+
+def describe(game, stride="1", desc="desc"):
+    q = f"This is a screenshot from this game. Fill three short fields. place: {PLACE[desc]} state: a few words saying what the player character is doing and what condition it is in. hud: the counters and items shown on screen, with their values."
+    schema = {"type": "object", "properties": {k: {"type": "string"} for k in ("place", "state", "hud")}, "required": ["place", "state", "hud"]}
+    per_frame(desc, game, lambda p: json.loads(chat([txt(BRIEF[game]), shot(p, game), txt(q)], 200, schema)["message"]["content"]), stride)
+
+
+def key(r, fields=("place", "state")):
+    return " | ".join(" ".join(r[k].lower().split()).strip(".") for k in fields)
+
+
+def score_names(game, think="0", fields="place,state", chunk="60", desc="desc", per_tier="0"):
+    fields, think, tiers = fields.split(","), think == "1", {}
+    for p in json.load(open(OUT / "pairs.json")):
+        tiers.setdefault(p["tier"], []).append(p)
+    keep = {q["path"] for ps in tiers.values() for p in ps[: int(per_tier) or None] for q in (p["a"], p["b"])}
+    names = [str(n) for n in np.random.default_rng(0).permutation(sorted({key(r, fields) for r in load(f"{desc}_{game}.jsonl") if r["path"] in keep}))]
+    q = f"\n\nBelow is a numbered list of situations in which a player of this game was observed, each written as {' | '.join(fields)}. Using your knowledge of this game, give every situation a progress score from 0 to 100 toward the objective in the brief: a higher score means the player is further along the way to the objective, and situations that are harmful, wasteful or a setback score low. Answer with a JSON object that maps each number to its score.\n\n"
+    out, t0, n = {}, time.time(), int(chunk)
+    for i in range(0, len(names), n):
+        part = names[i : i + n]
+        schema = {"type": "object", "properties": {str(j + 1): {"type": "integer", "minimum": 0, "maximum": 100} for j in range(len(part))}, "required": [str(j + 1) for j in range(len(part))]}
+        c = chat([txt(BRIEF[game] + q + "\n".join(f"{j + 1}. {s}" for j, s in enumerate(part)))], 14000 if think else 1200, schema, think)
+        got = json.loads(c["message"]["content"])
+        out |= {s: got[str(j + 1)] for j, s in enumerate(part)}
+        print(i, len(names), f"{time.time() - t0:.0f}s", flush=True)
+    tag = f"{game}_{'-'.join(fields)}{'_think' if think else ''}{'_n' + per_tier if per_tier != '0' else ''}{'_plain' if desc == 'descplain' else ''}"
+    json.dump(out, open(OUTB / f"names_{tag}.json", "w"), indent=1)
+    open(OUTB / "time.jsonl", "a").write(json.dumps({"job": "score_names_" + tag, "game": game, "queries": -(-len(names) // n), "names": len(names), "wall_s": time.time() - t0}) + "\n")
+
+
+def rubric(game):
+    q = "\n\nWrite a short rubric for judging a single screenshot of this game, using your knowledge of the game. First list the visual signs that the player has made progress toward the objective, in order of increasing progress. Then list the visual signs of harmful or wasteful situations. At most 150 words."
+    OUTB.mkdir(parents=True, exist_ok=True)
+    (OUTB / f"rubric_{game}.txt").write_text(chat([txt(BRIEF[game] + q)], 500)["message"]["content"], encoding="utf8")
+
+
+def pyes(game, use_rubric="1", stride="1"):
+    head = BRIEF[game] + ("\n\nRubric:\n" + (OUTB / f"rubric_{game}.txt").read_text(encoding="utf8") if use_rubric == "1" else "")
+    q = "Is the player in this screenshot in a good position that reflects progress toward the objective? Answer with one word, yes or no."
+
+    def one(p):
+        top = chat([txt(head), shot(p, game), txt(q)], 1, top=20)["logprobs"]["content"][0]["top_logprobs"]
+        y, n = (sum(np.exp(t["logprob"]) for t in top if t["token"].strip().lower() == k) for k in ("yes", "no"))
+        return {"p": float(y / (y + n)) if y + n else 0.5, "mass": float(y + n)}
+
+    per_frame("pyes_rubric" if use_rubric == "1" else "pyes_plain", game, one, stride)
+
+
+def rows_of(game, variant):
+    return load(f"{'descplain' if variant.endswith('plain') else 'desc'}_{game}.jsonl")
+
+
+def frame_scores(game, variant):
+    if variant.startswith("pyes"):
+        return {r["path"]: r["p"] for r in load(f"{variant}_{game}.jsonl")}
+    names = json.load(open(OUTB / f"names_{game}_{variant}.json"))
+    return {r["path"]: names[k] for r in rows_of(game, variant) if (k := key(r, variant.split("_")[0].split("-"))) in names}
+
+
+def table(game, *variants):
+    common = set.intersection(*(set(frame_scores(game, v)) for v in variants))
+    for variant in variants:
+        s = {f: x for f, x in frame_scores(game, variant).items() if f in common}
+        pairs = [p for p in json.load(open(OUT / "pairs.json")) if p["game"] == game and p["a"]["path"] in s and p["b"]["path"] in s]
+        wet = [p for p in pairs if "water" in (p["a"]["cat"], p["b"]["cat"])]
+        groups = [(t, [p for p in pairs if p["tier"] == t]) for t in sorted({p["tier"] for p in pairs})]
+        groups += [("water_vs_anything", wet), ("water_vs_inside", [p for p in wet if p["tier"][:2] in ("T1", "T2")]), ("water_vs_neardoor", [p for p in wet if p["tier"][:2] == "T3"]), ("ALL", pairs)]
+        print(f"\n\n== {game} {variant}\ngroup | n | acc, ties wrong | ties | acc, ties dropped | acc top-50% by score gap | mean score good / bad")
+        for name, ps in groups:
+            if ps:
+                good = np.array([s[p[p["truth"]]["path"]] for p in ps], float)
+                bad = np.array([s[p["b" if p["truth"] == "a" else "a"]["path"]] for p in ps], float)
+                gap = good - bad
+                top = np.argsort(-np.abs(gap), kind="stable")[: (len(ps) + 1) // 2]
+                print(f"{name} | {len(ps)} | {wilson(int((gap > 0).sum()), len(ps))} | {int((gap == 0).sum())} | {wilson(int((gap > 0).sum()), int((gap != 0).sum()))} | {wilson(int((gap[top] > 0).sum()), len(top))} | {good.mean():.3g} / {bad.mean():.3g}")
+
+
+def purity(names, truth):
+    n = {}
+    for a, b in zip(names, truth):
+        n.setdefault(a, {})[b] = n.setdefault(a, {}).get(b, 0) + 1
+    return sum(max(c.values()) for c in n.values()) / len(names), len(n)
+
+
+def naming(game, *variants):
+    meta = {q["path"]: q for p in json.load(open(OUT / "pairs.json")) if p["game"] == game for q in (p["a"], p["b"])}
+    rows = rows_of(game, variants[0] if variants else "")
+    truth = {"room": [meta[r["path"]]["room"] for r in rows]} if game == "mz" else {"level": [meta[r["path"]]["level"] for r in rows], "region": [meta[r["path"]]["cat"] for r in rows]}
+    place, state = [key(r, ["place"]) for r in rows], [key(r, ["state"]) for r in rows]
+    head = [p.split(",")[0] for p in place]
+    print(f"\n== naming {game}: {len(rows)} frames, distinct place {len(set(place))}, place head {len(set(head))}, state {len(set(state))}, place|state {len({key(r) for r in rows})}, place|state|hud {len({key(r, ['place', 'state', 'hud']) for r in rows})}")
+    for t, v in truth.items():
+        print(f"purity vs {t} ({len(set(v))} classes, majority share {max(v.count(c) for c in set(v)) / len(v):.3f}): place {purity(place, v)[0]:.3f}, place head {purity(head, v)[0]:.3f}, names as classes: {t} given place head {purity(v, head)[0]:.3f}")
+    cls = truth["room" if game == "mz" else "region"]
+    for c in sorted(set(cls), key=str):
+        hs = [h for h, k in zip(head, cls) if k == c]
+        words = " ".join(f"{w}={np.mean([w in key(r) for r, k in zip(rows, cls) if k == c]):.2f}" for w in ("bob-omb", "painting", "swim", "water", "key", "dead", "skull", "lost", "died"))
+        print(f"{c} n={len(hs)} top place heads: {sorted(((hs.count(h), h) for h in set(hs)), reverse=True)[:5]} | share of frames whose place|state contains: {words}")
+    for variant in variants:
+        names, fields = json.load(open(OUTB / f"names_{game}_{variant}.json")), variant.split("_")[0].split("-")
+        keys = [key(r, fields) for r in rows]
+        lines = sorted(((names[k], keys.count(k), k, sorted(((sum(1 for a, b in zip(keys, cls) if a == k and b == c), str(c)) for c in set(cls)), reverse=True)) for k in set(keys)), key=lambda x: (-x[0], -x[1]))
+        (OUTB / f"names_{game}_{variant}.tsv").write_text("".join(f"{s}\t{n}\t{k}\t{' '.join(f'{c}:{m}' for m, c in h if m)}\n" for s, n, k, h in lines), encoding="utf8")
+        print(f"\n-- {game} {variant}: mean assigned score by true class: " + ", ".join(f"{c}={np.mean([names[k] for k, b in zip(keys, cls) if b == c]):.1f}" for c in sorted(set(cls), key=str)))
 
 
 def wilson(k, n, z=1.96):

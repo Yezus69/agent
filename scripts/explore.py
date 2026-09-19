@@ -90,6 +90,8 @@ if __name__ == "__main__":
     p.add_argument("--buttons")
     p.add_argument("--prior", choices=["nitrogen"])
     p.add_argument("--prior-ticks", default="0,600")
+    p.add_argument("--potential", action="store_true")
+    p.add_argument("--potential-scale", type=float, default=5.0)
     p.add_argument("--bf16", action="store_true")
     args = p.parse_args()
     if args.debug_extrinsic == (args.game in ("montezuma", "sm64")):
@@ -121,6 +123,12 @@ if __name__ == "__main__":
             out[:, :, 1:] = out[:, :, 1:] > 0
             return out
 
+    potential = None
+    if args.potential:
+        from couch.agent.phi import Phi
+
+        potential = Phi("cuda")
+
     try:
         train(
             env,
@@ -138,6 +146,8 @@ if __name__ == "__main__":
             coefs=(2.0, args.int_coef),
             lr=args.lr,
             prior=prior,
+            potential=potential,
+            potential_scale=args.potential_scale,
             prior_ticks=tuple(int(x) for x in args.prior_ticks.split(",")),
             ent_coef=args.ent_coef,
             bf16=args.bf16,

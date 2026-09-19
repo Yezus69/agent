@@ -92,6 +92,8 @@ def train(
     prior=None,
     prior_ticks=(0, 600),
     prior_every=12,
+    potential=None,
+    potential_scale=5.0,
 ):
     torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = True
@@ -131,14 +133,21 @@ def train(
             f.write(json.dumps(row) + "\n")
 
     pin = torch.empty((n, *env.frame_hw, 3), dtype=torch.uint8).pin_memory()
+    phi = torch.zeros(n, device=dev)
     luma = torch.tensor([0.299, 0.587, 0.114], device=dev).view(1, 3, 1, 1)
 
     def see(frames):
+        nonlocal phi_new
         pin.numpy()[:] = frames
-        x = pin.to(dev).permute(0, 3, 1, 2).float()
+        raw_frames = pin.to(dev)
+        if potential:
+            phi_new = potential_scale * potential(raw_frames).float()
+        x = raw_frames.permute(0, 3, 1, 2).float()
         if gray:
             x = (x * luma).sum(1, keepdim=True)
         return F.interpolate(x, size, mode="area").round().to(torch.uint8)
+
+    phi_new = phi
 
     def act(a):
         frames = env.step(a)
@@ -173,6 +182,7 @@ def train(
             obs_rms.update(torch.cat(buf).float())
             st["init_decisions"] += n * steps
     watch.report()
+    phi = phi_new
     mean, std = obs_rms.mean.float(), obs_rms.var.sqrt().float()
     log({"init_decisions": st["init_decisions"], "init_s": time.perf_counter() - t00, "resume": resume, "n": n, "factors": list(env.factors), "size": list(size), "gray": gray})
 
@@ -218,6 +228,9 @@ def train(
             if extrinsic:
                 rext[t] = torch.from_numpy(extrinsic(tel)).to(dev).float()
             nxt[t] = x = see(frames)
+            if potential:
+                rext[t] = (gammas[0] * phi_new - phi) * (1 - torch.from_numpy(d).to(dev).float())
+                phi = phi_new
             hist = push(hist, x, done)
             done = torch.from_numpy(d).to(dev).float()
             td = time.perf_counter()
@@ -274,7 +287,7 @@ def train(
         row |= {"int_raw": raw.mean().item(), "int_raw_max": raw.max().item(), "int_norm": rint.mean().item(), "ext": rext.sum().item() / n}
         row |= dict(zip(["pg_loss", "entropy", "v_loss_ext", "v_loss_int", "rnd_loss", "approx_kl", "clipfrac"], s))
         row |= {"v_ext": vals[0].mean().item(), "v_int": vals[1].mean().item(), "env_s": round(tm["env"], 2), "act_s": round(tm["act"], 2), "see_s": round(tm["see"], 2), "update_s": round(now - tu, 2)}
-        row |= {"own": own.mean().item(), "telem": watch.report()}
+        row |= {"own": own.mean().item(), "phi": phi.mean().item() / potential_scale if potential else 0.0, "telem": watch.report()}
         log(row)
         print(json.dumps(row), flush=True)
         if st["updates"] % save_every == 0:
