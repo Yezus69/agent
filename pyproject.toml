@@ -5,8 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "couch"
 version = "0.1.0"
-description = "An agent that learns unfamiliar 3D games from pixels at 10 Hz, with a slow VLM teacher."
-readme = "docs/COUCH_agent_architecture.md"
+description = "Pixels-and-controller game agents: adapters, fleet, measurement harness and learners."
+readme = "docs/COUCH_HANDOFF.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
@@ -28,7 +28,7 @@ include = ["couch*"]
 exclude = ["couch.tests*"]
 
 [tool.setuptools.package-data]
-couch = ["configs/*.yaml", "adapter/*.yaml", "teacher/prompts/*.txt", "perception/*.cu"]
+couch = ["configs/*.yaml", "adapter/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["couch/tests"]

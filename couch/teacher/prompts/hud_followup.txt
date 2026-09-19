@@ -1,1 +1,0 @@
-Image 1 shows the HUD {gap} s before image 2. Elements: {hud}. For {name} (type {type}): what number is displayed next to its icon in image 1, and in image 2 (a bar's filled fraction from 0 to 1; null if not readable), and did that number change between the two images?

@@ -1,1 +1,0 @@
-Goal: {G}. Success criterion: {completion_evidence}. Image 1 is the moment the goal started; image 2 is now. Has the criterion been met? Answer yes, no, or unknown, with one sentence of evidence.

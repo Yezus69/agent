@@ -1,1 +1,0 @@
-The glyph detector saw this HUD element change: {name} (type {type}). Is a changed HUD glyph visible here? Answer changed only; do not read or supply a value.
