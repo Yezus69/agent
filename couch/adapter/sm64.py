@@ -30,11 +30,23 @@ class Sm64:
     native_fps = 30
     realtime = False
 
-    def __init__(self, instance_dir, seed, executable=STRICT_EXE, framebuffer=(320, 240), tick_hz=10, visible=False):
+    def __init__(
+        self,
+        instance_dir,
+        seed,
+        executable=STRICT_EXE,
+        framebuffer=(320, 240),
+        tick_hz=10,
+        visible=False,
+        exclusive=True,
+        dxgi_adapter=None,
+    ):
         if 30 % tick_hz:
             raise ValueError("tick_hz must divide 30")
         self.repeat = 30 // tick_hz
-        self.proc = Sm64Process(instance_dir, seed, executable, framebuffer, visible)
+        self.proc = Sm64Process(
+            instance_dir, seed, executable, framebuffer, visible, exclusive=exclusive, dxgi_adapter=dxgi_adapter
+        )
         self.frame = None
         self.pending = 0
         self.cmd = 0

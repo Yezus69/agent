@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -15,6 +16,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parents[2]
 STRICT_EXE = REPO / "binaries" / ("sm64.us.strict.exe" if sys.platform.startswith("win") else "sm64.us.strict")
 TELEM_BYTES = 24
+_PORTS, _PORT_LOCK = set(), threading.Lock()
 
 
 class Sm64BridgeError(RuntimeError):
@@ -98,6 +100,8 @@ class Sm64Process:
         framebuffer: tuple[int, int] = (320, 240),
         visible: bool = False,
         connect_timeout: float = 90.0,
+        exclusive: bool = True,
+        dxgi_adapter: int | None = None,
     ) -> None:
         w, h = framebuffer
         if not (64 <= w <= 640 and 48 <= h <= 360):
@@ -110,6 +114,8 @@ class Sm64Process:
         self.framebuffer = (w, h)
         self.visible = visible
         self.connect_timeout = connect_timeout
+        self.exclusive = exclusive
+        self.dxgi_adapter = dxgi_adapter
         self.proc = None
         self.sock = None
         self.telem = b""
@@ -117,17 +123,22 @@ class Sm64Process:
         self._log = None
         self._release = None
         self._pending = 0
+        self._port = None
 
     def start(self) -> None:
         if self.proc is not None:
             raise RuntimeError("SM64 process is already started")
         _verify(self.executable)
-        self._release = _lease()
+        self._release = _lease() if self.exclusive else None
         try:
             self.instance_dir.mkdir(parents=True, exist_ok=True)
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-                probe.bind(("127.0.0.1", 0))
-                port = probe.getsockname()[1]
+            port = None
+            while port is None:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe, _PORT_LOCK:
+                    probe.bind(("127.0.0.1", 0))
+                    if probe.getsockname()[1] not in _PORTS:
+                        port = self._port = probe.getsockname()[1]
+                        _PORTS.add(port)
             env = os.environ | {
                 "SM64_RL": "1",
                 "SM64_RL_PORT": str(port),
@@ -136,8 +147,11 @@ class Sm64Process:
                 "SM64_RL_FAST": "1",
                 "SM64_RL_PIXELS": "1",
                 "SM64_RL_STRICT_PIXELS": "1",
+                "SM64_RL_NO_AUDIO": "1",
                 "SM64_RL_WINDOW": f"{self.framebuffer[0]}x{self.framebuffer[1]}",
             }
+            if self.dxgi_adapter is not None:
+                env["SM64_DXGI_ADAPTER"] = str(self.dxgi_adapter)
             self._log = open(self.instance_dir / "sm64.log", "w", encoding="utf-8")
             self.proc = subprocess.Popen(
                 [str(self.executable)], cwd=str(self.instance_dir), env=env, stdout=self._log, stderr=subprocess.STDOUT
@@ -192,6 +206,7 @@ class Sm64Process:
             log.close()
         if release is not None:
             release()
+        _PORTS.discard(self._port)
 
     @property
     def alive(self) -> bool:
