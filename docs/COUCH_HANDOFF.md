@@ -223,3 +223,25 @@ Source: a literature sweep, a repo inventory and a four-critic red-team, all in 
 - Parked, not deleted: RSSM imagination, assessor, manager `Q_H`, topomap planner, ledger. Retained state in section 5 is untouched.
 
 **Owner decisions (2026-09-18).** (a) Faster-than-real-time multi-instance training: yes. (b) The game waits for the VLM during training: yes. (c) NitroGen as a prior: yes (whether SM64 footage is in its data is still unverified). (d) Returning to the frontier by replaying recorded action tapes: NO, because online multiplayer has no such luxury; no mechanism may depend on it. (e) WARP-build boss diagnostics and (f) TELEMv2: undecided, so neither is used; TELEMv1 already carries death and holds-boss flags. (g) Second game: Montezuma's Revenge (installed `ale_py`), or another extreme sparse-reward environment that is cheap to add; every mechanism must run unchanged on both games. (h) The goal stays a true agent; intermediate rows are evidence, not the deliverable. The owner also asked for speed and full use of the two 4090s and 24 cores: build with parallel agents, keep both GPUs busy.
+
+## 12. Results table (measured on this machine; code at af29488 unless noted)
+
+All numbers were taken while other builders loaded the box, so throughput is a lower bound. Raw outputs are under ignored `runs/r0/`. One decision is one 10 Hz tick (3 game frames, frame read back). Telemetry scored every row and entered no model.
+
+| Row | What | Result | N | Reproduce |
+|---|---|---|---|---|
+| R0-1 | SM64 lock-step fleet, one process, 320x240, bare | 417 / 840 / 912 / 934 dec/s at n = 1 / 4 / 8 / 12 | 300 steps | `scripts/r0.py throughput --part grid` |
+| R0-2 | same, three 8-instance shards | 1584 bare, 1528 with JPEG logging | 600 steps | `r0.py throughput --part shard` |
+| R0-3 | same with CUDA-graphed DINOv3-B/16 on the render GPU | 562 at n = 12; 1356 when the 2080 Ti renders only (owner approval needed before relying on it) | 300-600 steps | as above |
+| R0-4 | free-running single-instance processes | about 1960-1990 per 4090 adapter, about 3000 across three adapters | 1500 steps | `r0.py free` |
+| R0-5 | SM64 baselines from power-on, 30-100 random prefix ticks then 1200 ticks | castle entry 0/240 random, 0/240 constant-forward, 0/240 babble (pooled babble 0/504, Wilson 95% upper bound 0.76%); 0 deaths | 984 episodes | `r0.py baselines`, `r0.py report` |
+| R0-6 | action-dense SM64 dataset | 264 episodes, 333,900 ticks, 5.2 GB, 344 distinct 500-unit XZ cells, stick centre 4%, A 15.6% | - | `runs/r0/sm64-fleet/babble/` |
+| R0-7 | Montezuma adapter (`couch/adapter/ale.py`, 10 Hz, sticky 0.25, 18 actions) | 5,000-7,200 dec/s at n = 24-48 | 500 steps | `python -m couch.adapter.ale bench 1 8 16 24 48` |
+| R0-8 | Montezuma random policy | 0/2400 episodes with any reward (upper bound 0.16%), start room only | 2400 episodes | `python -m couch.adapter.ale random 2400 0` |
+| R0-9 | NitroGen zero-shot on SM64 (`couch/prior/nitrogen.py`, 494M, 1.7 GB) | castle entry 0/25 sighted; max displacement 4.8-7.6k units against 0.85k random and 2.4k babble, but 5.0k when fed only the frozen spawn frame, so the movement is a run-forward bias and not steering; A pressed on 0.26-0.45 of ticks; 420-690 ms per 18-step chunk under contention | 5 episodes x 600 ticks per cell | `runs/r0/c/smoke.py` |
+| R1-1 | v7 from power-on, Gemma 4 26B teacher (worktree `C:/Users/Asav/couch_v7_wt`) | castle entry 0/5 in 12,952 decisions; 3 of 5 runs ended in the moat; 62-82% of decisions motionless. The recorded "castle in 30-60 s" did not reproduce (one GPU instead of two, native binary rebuilt after v7, shared server) | 5 runs | `runs/r0/d/` |
+| R1-2 | v7 jump-into-painting program from under the painting | course entry 3/3 (deterministic, effectively one trajectory) | 3 | `runs/r0/d/jump_test.py` |
+| R1-3 | v7 placed in the Bob-omb room (owner diagnostic start, not an agent mechanism) | 0 entries. With the painting in view the teacher boxed it 17 times in a row and Mario stood 51 units from it for 24 decisions, but the walk-to-program trigger (feet within 60 px of the box's bottom-centre) never fired. With the painting out of view the teacher's box was null in 77-98% of answers and the rest were hallucinated (pillar edge, star door). The teacher also hallucinated the star-select menu (49 A presses) | 4 runs, 8 classified opportunities | `runs/r0/d/` |
+| R1-4 | one llama-server, Gemma 4 26B | 0.56-0.65 queries/s solo, 1.5-2.0 s per query; does not keep up with two clients | - | `runs/r0/d/llama_server*.log` |
+
+What the rows say: the data shortfall is closed (1e7 SM64 decisions is about 2-5 hours, Montezuma about 30 minutes). Undirected play never enters the castle, so exploration needs direction. An online VLM pointer at about 0.6 queries/s with 64-98% null boxes cannot direct it in the loop. NitroGen is an action-dense babble source, not a navigator.
