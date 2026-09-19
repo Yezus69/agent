@@ -89,6 +89,9 @@ def train(
     minibatches=4,
     max_norm=0.5,
     bf16=False,
+    prior=None,
+    prior_ticks=(0, 600),
+    prior_every=12,
 ):
     torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = True
@@ -162,6 +165,7 @@ def train(
         buf = []
         for _ in range(stack if resume else steps):
             frames, d, _ = act(random())
+            view = frames
             buf.append(see(frames))
             hist = push(hist, buf[-1], done)
             done = torch.from_numpy(d).to(dev).float()
@@ -176,6 +180,9 @@ def train(
     nxt = torch.zeros((steps, n, c, *size), dtype=torch.uint8, device=dev)
     acts = torch.zeros((steps, n, nf), dtype=torch.long, device=dev)
     logps, rext, dones = (torch.zeros((steps, n), device=dev) for _ in range(3))
+    own = torch.ones((steps, n), device=dev)
+    age, lead, g = np.zeros(n, int), rng.integers(prior_ticks[0], prior_ticks[1] + 1, n) if prior else np.zeros(n, int), 0
+    chunk, ptr = None, np.full(n, 10**9)
     vals = torch.zeros((2, steps + 1, n), device=dev)
     cast = lambda: torch.autocast("cuda", torch.bfloat16, enabled=bf16)
     while not stop():
@@ -185,10 +192,28 @@ def train(
             obs[t], dones[t] = hist, done
             with torch.no_grad(), cast():
                 a, logps[t], _, vals[0, t], vals[1, t] = policy(hist.contiguous(memory_format=torch.channels_last))
-            acts[t] = a
             a = a.cpu().numpy()
+            if prior:
+                led = age < lead
+                if g % prior_every == 0 and led.any():
+                    i = np.flatnonzero(led)
+                    plan = prior(view[i])
+                    if chunk is None:
+                        chunk = np.zeros((n, *plan.shape[1:]), int)
+                    chunk[i], ptr[i] = plan, 0
+                has = led & (ptr < (chunk.shape[1] if chunk is not None else 0))
+                a[led] = random()[led]
+                if has.any():
+                    a[has] = chunk[has, ptr[has]]
+                    ptr[has] += 1
+                own[t] = torch.from_numpy(~led).to(dev).float()
+            acts[t] = torch.from_numpy(a).to(dev)
             tb = time.perf_counter()
             frames, d, tel = act(a)
+            view, g = frames, g + 1
+            age += 1
+            if prior and d.any():
+                age[d], lead[d], ptr[d] = 0, rng.integers(prior_ticks[0], prior_ticks[1] + 1, int(d.sum())), 10**9
             tc = time.perf_counter()
             if extrinsic:
                 rext[t] = torch.from_numpy(extrinsic(tel)).to(dev).float()
@@ -217,7 +242,7 @@ def train(
             b_adv = (coefs[0] * adv[0] + coefs[1] * adv[1]).flatten()
             obs_rms.update(nxt.flatten(0, 1).float())
             mean, std = obs_rms.mean.float(), obs_rms.var.sqrt().float()
-        b_obs, b_nxt, b_act, b_lp = obs.flatten(0, 1), nxt.flatten(0, 1), acts.flatten(0, 1), logps.flatten()
+        b_obs, b_nxt, b_act, b_lp, b_own = obs.flatten(0, 1), nxt.flatten(0, 1), acts.flatten(0, 1), logps.flatten(), own.flatten()
         torch.cuda.synchronize()
         tu, stats = time.perf_counter(), []
         for _ in range(epochs):
@@ -227,16 +252,19 @@ def train(
                 err = rnd(normed(b_nxt[mb])).mean(1)
                 mask = (torch.rand(len(mb), device=dev) < rnd_prop).float()
                 rnd_loss = (err * mask).sum() / mask.sum().clamp_min(1)
-                ratio, a = (lp - b_lp[mb]).exp(), b_adv[mb]
-                a = (a - a.mean()) / (a.std() + 1e-8)
-                pg = torch.max(-a * ratio, -a * ratio.clamp(1 - clip, 1 + clip)).mean()
-                ve_loss, vi_loss = 0.5 * (ve - ret[0, mb]).pow(2).mean(), 0.5 * (vi - ret[1, mb]).pow(2).mean()
-                loss = pg - ent_coef * ent.mean() + vf_coef * (ve_loss + vi_loss) + rnd_loss
+                w = b_own[mb]
+                k = w.sum().clamp_min(1)
+                ratio, a = (lp - b_lp[mb]).exp().where(w > 0, torch.ones_like(lp)), b_adv[mb]
+                mu = (a * w).sum() / k
+                a = (a - mu) / (((a - mu).pow(2) * w).sum() / k).sqrt().add(1e-8)
+                pg = (torch.max(-a * ratio, -a * ratio.clamp(1 - clip, 1 + clip)) * w).sum() / k
+                ve_loss, vi_loss = 0.5 * ((ve - ret[0, mb]).pow(2) * w).sum() / k, 0.5 * ((vi - ret[1, mb]).pow(2) * w).sum() / k
+                loss = pg - ent_coef * (ent * w).sum() / k + vf_coef * (ve_loss + vi_loss) + rnd_loss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 nn.utils.clip_grad_norm_(params, max_norm)
                 opt.step()
-                stats.append(torch.stack([pg, ent.mean(), ve_loss, vi_loss, rnd_loss, ((ratio - 1) - (lp - b_lp[mb])).mean(), ((ratio - 1).abs() > clip).float().mean()]).detach())
+                stats.append(torch.stack([pg, ent.mean(), ve_loss, vi_loss, rnd_loss, (((ratio - 1) - (lp - b_lp[mb])) * w).sum() / k, (((ratio - 1).abs() > clip).float() * w).sum() / k]).detach())
         s = torch.stack(stats).mean(0).tolist()
         now = time.perf_counter()
         st["updates"] += 1
@@ -246,7 +274,7 @@ def train(
         row |= {"int_raw": raw.mean().item(), "int_raw_max": raw.max().item(), "int_norm": rint.mean().item(), "ext": rext.sum().item() / n}
         row |= dict(zip(["pg_loss", "entropy", "v_loss_ext", "v_loss_int", "rnd_loss", "approx_kl", "clipfrac"], s))
         row |= {"v_ext": vals[0].mean().item(), "v_int": vals[1].mean().item(), "env_s": round(tm["env"], 2), "act_s": round(tm["act"], 2), "see_s": round(tm["see"], 2), "update_s": round(now - tu, 2)}
-        row |= {"telem": watch.report()}
+        row |= {"own": own.mean().item(), "telem": watch.report()}
         log(row)
         print(json.dumps(row), flush=True)
         if st["updates"] % save_every == 0:

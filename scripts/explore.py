@@ -88,6 +88,8 @@ if __name__ == "__main__":
     p.add_argument("--shards", type=int)
     p.add_argument("--adapters")
     p.add_argument("--buttons")
+    p.add_argument("--prior", choices=["nitrogen"])
+    p.add_argument("--prior-ticks", default="0,600")
     p.add_argument("--bf16", action="store_true")
     args = p.parse_args()
     if args.debug_extrinsic == (args.game in ("montezuma", "sm64")):
@@ -105,6 +107,20 @@ if __name__ == "__main__":
         from couch.adapter.ale import make
 
         env, watch, size, gray = make(args.envs, args.run, args.seed, game=ALE[args.game], frameskip=args.frameskip, workers=args.workers), AleWatch(args.envs), (84, 84), True
+    prior = None
+    if args.prior:
+        from couch.adapter.sm64 import BUTTONS
+        from couch.prior.nitrogen import NitroGen, to_sm64
+
+        ng = NitroGen("cuda")
+        ng.net.num_inference_timesteps = 8
+        cols = [0] + [1 + BUTTONS.index(b) for b in args.buttons.split(",")]
+
+        def prior(frames):
+            out = np.array([[to_sm64(step)[cols] for step in c] for c in ng.act(frames)])
+            out[:, :, 1:] = out[:, :, 1:] > 0
+            return out
+
     try:
         train(
             env,
@@ -121,6 +137,8 @@ if __name__ == "__main__":
             seed=args.seed,
             coefs=(2.0, args.int_coef),
             lr=args.lr,
+            prior=prior,
+            prior_ticks=tuple(int(x) for x in args.prior_ticks.split(",")),
             ent_coef=args.ent_coef,
             bf16=args.bf16,
         )
