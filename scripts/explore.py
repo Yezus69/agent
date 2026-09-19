@@ -95,6 +95,7 @@ if __name__ == "__main__":
     p.add_argument("--prior-flow", type=int, default=8)
     p.add_argument("--potential", action="store_true")
     p.add_argument("--potential-scale", type=float, default=5.0)
+    p.add_argument("--potential-every", type=int, default=3)
     p.add_argument("--bf16", action="store_true")
     args = p.parse_args()
     if (args.prior or args.potential) and (args.game != "sm64" or not args.buttons):
@@ -155,6 +156,7 @@ if __name__ == "__main__":
             prior_every=args.prior_every,
             potential=potential,
             potential_scale=args.potential_scale,
+            potential_every=args.potential_every,
             cfg={"prior": args.prior, "prior_ticks": args.prior_ticks, "potential": args.potential, "potential_scale": args.potential_scale, "buttons": args.buttons},
             prior_ticks=tuple(int(x) for x in args.prior_ticks.split(",")),
             ent_coef=args.ent_coef,

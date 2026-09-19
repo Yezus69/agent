@@ -94,6 +94,7 @@ def train(
     prior_every=12,
     potential=None,
     potential_scale=5.0,
+    potential_every=2,
     cfg=None,
 ):
     torch.manual_seed(seed)
@@ -137,13 +138,15 @@ def train(
 
     pin = torch.empty((n, *env.frame_hw, 3), dtype=torch.uint8).pin_memory()
     phi_raw = ema = best = torch.zeros(n, device=dev)
+    looks = 0
     luma = torch.tensor([0.299, 0.587, 0.114], device=dev).view(1, 3, 1, 1)
 
     def see(frames):
-        nonlocal phi_raw
+        nonlocal phi_raw, looks
         pin.numpy()[:] = frames
         raw_frames = pin.to(dev)
-        if potential:
+        looks += 1
+        if potential and looks % potential_every == 0:
             dark = raw_frames.float().mean((1, 2, 3)) < 10
             phi_raw = torch.where(dark, phi_raw, potential_scale * potential(raw_frames).float())
         x = raw_frames.permute(0, 3, 1, 2).float()
@@ -232,7 +235,8 @@ def train(
             nxt[t] = x = see(frames)
             if potential:
                 fresh = torch.from_numpy(d).to(dev) | (done > 0)
-                ema = torch.where(fresh, phi_raw, 0.7 * ema + 0.3 * phi_raw)
+                ema = torch.where(fresh, phi_raw, 0.85 * ema + 0.15 * phi_raw)
+                fresh = fresh | (own[t] == 0)
                 rext[t] = (torch.maximum(ema, best) - best) * (~fresh).float()
                 best = torch.where(fresh, ema, torch.maximum(ema, best))
             hist = push(hist, x, done)
