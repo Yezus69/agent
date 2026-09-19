@@ -1,9 +1,14 @@
+import itertools
+import multiprocessing as mp
+import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
-from couch.adapter.sm64 import Sm64
+from couch.adapter import sm64_process
+from couch.adapter.sm64 import BUTTONS, Sm64
 
 TELEM = np.dtype(
     [
@@ -71,3 +76,149 @@ class Fleet:
         for sim in self.sims:
             sim.close()
         self.pool.shutdown()
+
+
+def _views(fb, tb, ab, db, n, hw):
+    return (
+        np.frombuffer(fb, np.uint8).reshape(n, *hw, 3),
+        np.frombuffer(tb, TELEM),
+        np.frombuffer(ab, np.int32).reshape(n, -1),
+        np.frombuffer(db, np.bool_),
+    )
+
+
+def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, first, episode_ticks, prefix, cols, factors, bufs, conn):
+    sm64_process.kill_children_with_parent()
+    sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
+    frames, telem, acts, dones = _views(*bufs, n, framebuffer[::-1])
+    rng, pool, m = np.random.default_rng([seed, k]), ThreadPoolExecutor(1), hi - lo
+    adapters = tuple(adapters[(lo + j) % len(adapters)] for j in range(len(adapters)))
+    full = np.zeros((m, 15), np.int64)
+
+    def boot(ep):
+        t0 = time.perf_counter()
+        d = Path(run_dir) / f"w{k}{'ab'[ep % 2]}"
+        for f in d.glob("sim*/sm64_save_file.bin"):
+            f.unlink()
+        fleet = Fleet(m, d, seed + (lo << 16) + ep, framebuffer, adapters)
+        ks = rng.integers(prefix[0], prefix[1] + 1, m)
+        a = np.zeros((prefix[1], m, 15), np.int64)
+        a[:, :, cols] = rng.integers(0, factors, (prefix[1], m, len(factors)))
+        a[:, :, cols[1:]] *= 2
+
+        def play(j):
+            for t in range(ks[j]):
+                fleet.sims[j].set_pad(a[t, j])
+            fleet.sims[j].acks()
+            fleet.sims[j].get_frame()
+
+        list(fleet.pool.map(play, range(m)))
+        return fleet, time.perf_counter() - t0
+
+    def emit():
+        for j, sim in enumerate(fleet.sims):
+            frames[lo + j] = sim.get_frame().rgb
+        telem[lo:hi] = fleet.telem()
+
+    ep, spare, dt, left = 0, None, None, first
+    fleet, boot_s = boot(0)
+    try:
+        emit()
+        conn.send(boot_s)
+        last = time.perf_counter()
+        while (cmd := conn.recv()) is not None:
+            now = time.perf_counter()
+            dt, last = now - last if dt is None else 0.9 * dt + 0.1 * (now - last), now
+            left = left - 1 if cmd < 0 else 0
+            if spare is None and left * dt <= 2 * boot_s:
+                ep += 1
+                spare = pool.submit(boot, ep)
+            dones[lo:hi] = left == 0
+            if left:
+                full[:, cols] = acts[lo:hi]
+                full[:, cols[1:]] *= 2
+                fleet.send(full)
+            else:
+                old, (fleet, boot_s), spare, left = fleet, spare.result(), None, episode_ticks
+                pool.submit(old.close)
+            emit()
+            conn.send(time.perf_counter() - now)
+    finally:
+        pool.shutdown()
+        fleet.close()
+        if spare is not None:
+            spare.result()[0].close()
+
+
+class ShardedFleet:
+    def __init__(
+        self,
+        n,
+        run_dir,
+        seed,
+        shards,
+        framebuffer=(320, 240),
+        adapters=(2,),
+        episode_ticks=2400,
+        prefix=(30, 100),
+        buttons=("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN"),
+        stagger=True,
+    ):
+        assert "START" not in buttons
+        self.n, self.factors, self.frame_hw = n, [25] + [2] * len(buttons), framebuffer[::-1]
+        cols = [0] + [1 + BUTTONS.index(b) for b in buttons]
+        bufs = (
+            mp.RawArray("B", n * framebuffer[0] * framebuffer[1] * 3),
+            mp.RawArray("B", n * TELEM.itemsize),
+            mp.RawArray("i", n * len(cols)),
+            mp.RawArray("B", n),
+        )
+        self.frames, self._telem, self._acts, self._dones = _views(*bufs, n, self.frame_hw)
+        self.cuts = np.linspace(0, n, shards + 1).astype(int)
+        self.conns, self.procs = [], []
+        for k, (lo, hi) in enumerate(zip(self.cuts[:-1], self.cuts[1:])):
+            a, b = mp.Pipe()
+            first = episode_ticks * (shards + k + 1) // (2 * shards) if stagger else episode_ticks
+            args = (k, lo, hi, n, str(run_dir), seed, framebuffer, adapters, first, episode_ticks, prefix, cols, self.factors, bufs, b)
+            p = mp.Process(target=_work, args=args, daemon=True)
+            p.start()
+            self.conns.append(a)
+            self.procs.append(p)
+        self.boot_s = self._recv(self.conns)
+
+    def _recv(self, conns):
+        out = []
+        for c in conns:
+            if not c.poll(300):
+                raise TimeoutError("SM64 shard did not answer in 300 s")
+            out.append(c.recv())
+        return out
+
+    def step(self, actions):
+        self._acts[:] = actions
+        for c in self.conns:
+            c.send(-1)
+        self.work_s = self._recv(self.conns)
+        return self.frames
+
+    def dones(self):
+        return self._dones.copy()
+
+    def telem(self):
+        return self._telem.copy()
+
+    def reset(self, i):
+        c = self.conns[int(np.searchsorted(self.cuts, i, "right")) - 1]
+        c.send(i)
+        self._recv([c])
+
+    def close(self):
+        for c in self.conns:
+            c.send(None)
+        for p in self.procs:
+            p.join(30)
+            p.kill()
+
+
+def make(n, run_dir, seed, **kw):
+    return ShardedFleet(n, run_dir, seed, kw.pop("shards", 8), **kw)

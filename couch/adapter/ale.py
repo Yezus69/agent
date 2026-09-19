@@ -87,6 +87,9 @@ class AleVec:
     def telem(self):
         return self._telem.copy()
 
+    def dones(self):
+        return self._telem["done"].copy()
+
     def reset(self, i):
         self._sync(i)
 
@@ -96,6 +99,10 @@ class AleVec:
         for p in self.procs:
             p.join(5)
             p.kill()
+
+
+def make(n, run_dir, seed, **kw):
+    return AleVec(n, seed=seed, **kw)
 
 
 if __name__ == "__main__":

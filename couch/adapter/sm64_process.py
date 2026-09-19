@@ -17,6 +17,7 @@ REPO = Path(__file__).resolve().parents[2]
 STRICT_EXE = REPO / "binaries" / ("sm64.us.strict.exe" if sys.platform.startswith("win") else "sm64.us.strict")
 TELEM_BYTES = 24
 _PORTS, _PORT_LOCK = set(), threading.Lock()
+PORTS = None
 
 
 class Sm64BridgeError(RuntimeError):
@@ -84,6 +85,21 @@ def _lease():
     return release
 
 
+def kill_children_with_parent():
+    if not sys.platform.startswith("win"):
+        return
+    import ctypes
+
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateJobObjectW.restype = k.GetCurrentProcess.restype = ctypes.c_void_p
+    k.SetInformationJobObject.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+    k.AssignProcessToJobObject.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+    job, info = k.CreateJobObjectW(None, None), (ctypes.c_uint32 * 36)()
+    info[4] = 0x2000
+    if not (k.SetInformationJobObject(job, 9, info, 144) and k.AssignProcessToJobObject(job, k.GetCurrentProcess())):
+        raise Sm64BridgeError(f"job object failed: {ctypes.get_last_error()}")
+
+
 def _verify(exe: Path) -> None:
     manifest = json.loads((exe.parent / "manifest.json").read_text(encoding="utf-8-sig"))
     want = next(a["sha256"] for a in manifest["artifacts"] if a["file"] == exe.name)
@@ -135,7 +151,10 @@ class Sm64Process:
             port = None
             while port is None:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe, _PORT_LOCK:
-                    probe.bind(("127.0.0.1", 0))
+                    try:
+                        probe.bind(("127.0.0.1", next(PORTS) if PORTS else 0))
+                    except OSError:
+                        continue
                     if probe.getsockname()[1] not in _PORTS:
                         port = self._port = probe.getsockname()[1]
                         _PORTS.add(port)
@@ -163,7 +182,7 @@ class Sm64Process:
                         f"SM64 exited during startup (rc={self.proc.returncode}); see {self._log.name}"
                     )
                 try:
-                    self.sock = socket.create_connection(("127.0.0.1", port), timeout=2.0)
+                    self.sock = socket.create_connection(("127.0.0.1", port), timeout=10.0)
                     break
                 except OSError as error:
                     if time.monotonic() > deadline:
