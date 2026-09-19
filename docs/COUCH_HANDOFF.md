@@ -195,3 +195,31 @@ Fixed: `.gitattributes` pins `*.cu` to LF, so the cached tracker DLL matches `sh
 - `couch/teacher/admission.py:90` gives unforced LIVE a priority above CONTROLS whenever `teacher.admission.interleave_bootstrap` is set, so CONTROLS can never be popped while a LIVE is queued: 30 pushed, 0 popped in runs 6b and 8.
 - `couch/teacher/schema.py:6` reads `load()['teacher']` at import, so schema image budgets never see `motor_learning.yaml`.
 - `couch/teacher/guards.py:204` catches `KeyError` from `decode_macro` and reports it to the teacher as `requery: <key>`, so a missing context key is retried forever instead of failing loudly.
+
+## 11. Direction after the 2026-09-18 review (proposed; owner decisions pending; nothing built)
+
+Source: a literature sweep, a repo inventory and a four-critic red-team, all in [COUCH_EVIDENCE_2026-09-18.md](COUCH_EVIDENCE_2026-09-18.md). This section replaces no earlier section and records no measurement.
+
+**What the review found beyond section 3.**
+- Every run was paced (`Actor.run(pace=True)`, about 9 ticks/s). The bridge steps at about 650 ticks/s and a pre-pivot `Sm64Fleet` (`git show 60e9ae4^:src/agent/sm64_env.py`) stepped 8 instances. Total experience, about 3e5 steps, is 100-1000x below every long-horizon precedent found (RAM-state SM64 RL: 0.6-12M steps per skill; DreamerV3 diamonds: about 30M steps with programmatic milestone rewards). No pixels-only, no-demo SM64 star has been published by anyone.
+- Retained replays are 56-79% stick-centre with A on 1-2.6% of ticks, which by itself explains the below-majority IDM and the action-blind RSSM.
+- TELEMv1 carries true Mario xyz, level, area and stars every tick. It was never used to benchmark a component, and the old `telem.bin` files are gone. `scripts/m4b.py` was never executed live and keeps teacher guidance on.
+- v7 (`git show 60e9ae4^:docs/ARCHITECTURE.md`) and COUCH both stalled in the Bob-omb painting room. Neither failure was diagnosed against ground truth before the design was replaced.
+- Literature: zero-shot VLM yes/no verification of an intended goal is 50-77% accurate with a false-positive bias; area naming, neutral hindsight description and single-image pointing are usable. Hindsight BC on undirected play scores about 0-11% on OGBench visual tasks. Every long-horizon success used deterministic programmatic reward, cell or coordinate novelty with a return mechanism, 1e7+ steps and small policies. A learned world model should not be load-bearing while the real game runs faster than real time.
+
+**Working rules added by the review.**
+1. The project's asset is a results table (git hash, seeds, N, Wilson 95% bound), not a design document. No new architecture document until the first rows exist.
+2. One mechanism per rung. No mocks (the game boots in about 1.4 s). Nothing is composed before it is measured alone against telemetry.
+3. No VLM yes/no pays reward. Milestones are ordered, once-per-episode pixel events; detector acceptance is telemetry-free, and telemetry only scores that procedure (false positives per 1e5 ticks, recall, timing).
+4. Every evaluation is frozen-weights and teacher-free, starts after a random-length random-action prefix, and reports a blind-student control and the best constant-action and open-loop-tape baselines beside it.
+5. The deployed agent's evaluation-time inputs are written down before any rung that trains a student.
+
+**Ladder.**
+- R0 (at most about 400 lines on `Sm64Process`, no learner, no VLM): opt-out singleton lease, `SM64_RL_NO_AUDIO=1`, fleet stepping, per-tick frame + action + TELEMv1 sidecar. Harness check: the recorded open-loop castle route reaches level 16 -> 6 on 8/8 instances (never training data). Throughput table for N = 1, 4, 8, 12: bare, with batched DINOv3, learner-inclusive, with VLM wait. Baselines at N >= 200: random, constant-forward, action-dense babble. Output: the ruler, the baselines and an action-dense labelled dataset.
+- R0.5 probes on that harness: (i) body bake-off, P(true XZ goal reached in 3 s) by bearing for the v7 RLS servo, the COUCH servo, constant-forward, random and NitroGen zero-shot; (ii) stick and pose decodability from frozen DINOv3 + frame difference against a small trainable conv stem on an avatar-centred crop; (iii) kNN purity of candidate place codes against true 500-unit XZ cells; (iv) whether an open-loop tape alone passes the castle gate.
+- R1 frontier diagnosis: v7 in a git worktree with a telemetry sidecar, 5 runs of 15 min, each painting-room failure classified from film as pointing, approach, jump program or judge. Measure the VLM's jobs on telemetry-labelled lobby frames.
+- R2 first learning-in-weights row: distil the best measured body into a small student with one imitation objective on exact executed actions (transition-balanced, per-factor masked), evaluated under rule 4.
+- Fork, decided by R0-R2 data and not before: (A) prior-heavy: the slow mind drives measured skills past the frontier while the game waits, successes are distilled, then RL against that baseline; (B) emulator regime: small end-to-end conv policy, pixel-cell novelty, ordered event rewards, return to the frontier, 1e7-step budgets. The summit climb (no pixel event for roughly 600-900 ticks) and the boss are the research risk under either branch.
+- Parked, not deleted: RSSM imagination, assessor, manager `Q_H`, topomap planner, ledger. Retained state in section 5 is untouched.
+
+**Owner decisions needed.** (a) Faster-than-real-time multi-instance training where a game allows it. (b) The game waiting for the VLM during training only. (c) NitroGen as a prior (trained on human play of other games; whether SM64 footage is in its data is unverified). (d) Return to the frontier by replaying the agent's own action tape from power-on. (e) Owner-only boss-arena diagnostics on the non-strict WARP build with all weights discarded. (f) Evaluation-only TELEMv2 (camera yaw, facing, action id). (g) A second, first-person adapter (for example ViZDoom with bots) from R0, or an explicit relabel of this plan as SM64-first. (h) Whether teacher-free course entry retained in weights counts as the committed deliverable if no star arrives.
