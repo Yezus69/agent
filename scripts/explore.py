@@ -90,6 +90,8 @@ if __name__ == "__main__":
     p.add_argument("--buttons")
     p.add_argument("--prior", choices=["nitrogen"])
     p.add_argument("--prior-ticks", default="0,600")
+    p.add_argument("--prior-every", type=int, default=12)
+    p.add_argument("--prior-flow", type=int, default=8)
     p.add_argument("--potential", action="store_true")
     p.add_argument("--potential-scale", type=float, default=5.0)
     p.add_argument("--bf16", action="store_true")
@@ -115,7 +117,7 @@ if __name__ == "__main__":
         from couch.prior.nitrogen import NitroGen, to_sm64
 
         ng = NitroGen("cuda")
-        ng.net.num_inference_timesteps = 8
+        ng.net.num_inference_timesteps = args.prior_flow
         cols = [0] + [1 + BUTTONS.index(b) for b in args.buttons.split(",")]
 
         def prior(frames):
@@ -146,6 +148,7 @@ if __name__ == "__main__":
             coefs=(2.0, args.int_coef),
             lr=args.lr,
             prior=prior,
+            prior_every=args.prior_every,
             potential=potential,
             potential_scale=args.potential_scale,
             prior_ticks=tuple(int(x) for x in args.prior_ticks.split(",")),
