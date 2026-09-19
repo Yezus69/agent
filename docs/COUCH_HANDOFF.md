@@ -334,4 +334,4 @@ A llama.cpp presentation bug was found: consecutive images are fused pairwise fo
 4. Budget: state the token plan at the start; default to solo thinking plus Astra consults; at most three Claude subagents alive at once, cheaper models for mechanical work; stop and summarise at 25% of the weekly Fable meter.
 5. The session ends with rows in section 12's table for each channel tested and a plain statement of which channel, if any, carries information into control.
 
-**Housekeeping left for the owner or the next session.** Removable worktrees: `C:/Users/Asav/couch_v7_wt`, `C:/Users/Asav/couch_telemv2_wt` (branch `telemv2`, merged), `C:/Users/Asav/sm64_port_telemv2_wt`. Keep `C:/Users/Asav/sm64-port-backup-20260919.bundle`. Nothing is running.
+**Housekeeping.** The three worktrees (`couch_v7_wt`, `couch_telemv2_wt`, `sm64_port_telemv2_wt`) were removed on 2026-09-19 at the owner's request; the v7 diagnostic edits survive as `runs/r0/d/v7_worktree_diag.diff`, and the merged branch `telemv2` still exists. Keep `C:/Users/Asav/sm64-port-backup-20260919.bundle`. Nothing is running.
