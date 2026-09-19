@@ -94,6 +94,7 @@ def train(
     prior_every=12,
     potential=None,
     potential_scale=5.0,
+    cfg=None,
 ):
     torch.manual_seed(seed)
     torch.backends.cudnn.benchmark = True
@@ -114,6 +115,8 @@ def train(
         opt.load_state_dict(k["opt"])
         (obs_rms.mean, obs_rms.var, obs_rms.count), (ret_rms.mean, ret_rms.var, ret_rms.count) = k["obs_rms"], k["ret_rms"]
         st, watch.state = k["st"], k["watch"]
+        if k.get("cfg", cfg) != cfg:
+            raise SystemExit(f"resume with a different configuration: {k.get('cfg')} != {cfg}")
         if k["rewems"].shape == rewems.shape:
             rewems = k["rewems"]
         torch.set_rng_state(k["rng"][0].cpu())
@@ -122,7 +125,7 @@ def train(
         raise SystemExit(f"{ckpt} exists: pass --resume or choose a new run directory")
 
     def save():
-        k = {"policy": policy.state_dict(), "rnd": rnd.state_dict(), "opt": opt.state_dict(), "st": st, "watch": watch.state, "rewems": rewems}
+        k = {"policy": policy.state_dict(), "rnd": rnd.state_dict(), "opt": opt.state_dict(), "st": st, "watch": watch.state, "rewems": rewems, "cfg": cfg}
         k |= {"obs_rms": (obs_rms.mean, obs_rms.var, obs_rms.count), "ret_rms": (ret_rms.mean, ret_rms.var, ret_rms.count)}
         k |= {"rng": (torch.get_rng_state(), torch.cuda.get_rng_state())}
         torch.save(k, run / "ckpt.tmp")
@@ -133,21 +136,20 @@ def train(
             f.write(json.dumps(row) + "\n")
 
     pin = torch.empty((n, *env.frame_hw, 3), dtype=torch.uint8).pin_memory()
-    phi = torch.zeros(n, device=dev)
+    phi_raw = ema = best = torch.zeros(n, device=dev)
     luma = torch.tensor([0.299, 0.587, 0.114], device=dev).view(1, 3, 1, 1)
 
     def see(frames):
-        nonlocal phi_new
+        nonlocal phi_raw
         pin.numpy()[:] = frames
         raw_frames = pin.to(dev)
         if potential:
-            phi_new = potential_scale * potential(raw_frames).float()
+            dark = raw_frames.float().mean((1, 2, 3)) < 10
+            phi_raw = torch.where(dark, phi_raw, potential_scale * potential(raw_frames).float())
         x = raw_frames.permute(0, 3, 1, 2).float()
         if gray:
             x = (x * luma).sum(1, keepdim=True)
         return F.interpolate(x, size, mode="area").round().to(torch.uint8)
-
-    phi_new = phi
 
     def act(a):
         frames = env.step(a)
@@ -182,9 +184,9 @@ def train(
             obs_rms.update(torch.cat(buf).float())
             st["init_decisions"] += n * steps
     watch.report()
-    phi = phi_new
+    ema = best = phi_raw
     mean, std = obs_rms.mean.float(), obs_rms.var.sqrt().float()
-    log({"init_decisions": st["init_decisions"], "init_s": time.perf_counter() - t00, "resume": resume, "n": n, "factors": list(env.factors), "size": list(size), "gray": gray})
+    log({"init_decisions": st["init_decisions"], "init_s": time.perf_counter() - t00, "resume": resume, "n": n, "factors": list(env.factors), "size": list(size), "gray": gray, "cfg": cfg})
 
     obs = torch.zeros((steps, n, c * stack, *size), dtype=torch.uint8, device=dev)
     nxt = torch.zeros((steps, n, c, *size), dtype=torch.uint8, device=dev)
@@ -229,8 +231,10 @@ def train(
                 rext[t] = torch.from_numpy(extrinsic(tel)).to(dev).float()
             nxt[t] = x = see(frames)
             if potential:
-                rext[t] = (gammas[0] * phi_new - phi) * (1 - torch.from_numpy(d).to(dev).float())
-                phi = phi_new
+                fresh = torch.from_numpy(d).to(dev) | (done > 0)
+                ema = torch.where(fresh, phi_raw, 0.7 * ema + 0.3 * phi_raw)
+                rext[t] = (torch.maximum(ema, best) - best) * (~fresh).float()
+                best = torch.where(fresh, ema, torch.maximum(ema, best))
             hist = push(hist, x, done)
             done = torch.from_numpy(d).to(dev).float()
             td = time.perf_counter()
@@ -252,7 +256,13 @@ def train(
                 delta = torch.stack([rext[t] + gammas[0] * vals[0, t + 1] * live, rint[t] + gammas[1] * vals[1, t + 1]]) - vals[:, t]
                 adv[:, t] = last = delta + lam * torch.stack([gammas[0] * live * last[0], gammas[1] * last[1]])
             ret = (adv + vals[:, :steps]).flatten(1)
-            b_adv = (coefs[0] * adv[0] + coefs[1] * adv[1]).flatten()
+            k_own = own.sum().clamp_min(1)
+            adv_mu = (adv * own).sum((1, 2), keepdim=True) / k_own
+            adv_sd = (((adv - adv_mu).pow(2) * own).sum((1, 2)) / k_own).sqrt()
+            if potential or extrinsic:
+                b_adv = (coefs[0] * adv[0] / (adv_sd[0] + 1e-8) + coefs[1] * adv[1] / (adv_sd[1] + 1e-8)).flatten()
+            else:
+                b_adv = (coefs[0] * adv[0] + coefs[1] * adv[1]).flatten()
             obs_rms.update(nxt.flatten(0, 1).float())
             mean, std = obs_rms.mean.float(), obs_rms.var.sqrt().float()
         b_obs, b_nxt, b_act, b_lp, b_own = obs.flatten(0, 1), nxt.flatten(0, 1), acts.flatten(0, 1), logps.flatten(), own.flatten()
@@ -267,7 +277,7 @@ def train(
                 rnd_loss = (err * mask).sum() / mask.sum().clamp_min(1)
                 w = b_own[mb]
                 k = w.sum().clamp_min(1)
-                ratio, a = (lp - b_lp[mb]).exp().where(w > 0, torch.ones_like(lp)), b_adv[mb]
+                ratio, a = ((lp - b_lp[mb]) * w).exp(), b_adv[mb]
                 mu = (a * w).sum() / k
                 a = (a - mu) / (((a - mu).pow(2) * w).sum() / k).sqrt().add(1e-8)
                 pg = (torch.max(-a * ratio, -a * ratio.clamp(1 - clip, 1 + clip)) * w).sum() / k
@@ -277,7 +287,7 @@ def train(
                 loss.backward()
                 nn.utils.clip_grad_norm_(params, max_norm)
                 opt.step()
-                stats.append(torch.stack([pg, ent.mean(), ve_loss, vi_loss, rnd_loss, (((ratio - 1) - (lp - b_lp[mb])) * w).sum() / k, (((ratio - 1).abs() > clip).float() * w).sum() / k]).detach())
+                stats.append(torch.stack([pg, (ent * w).sum() / k, ve_loss, vi_loss, rnd_loss, (((ratio - 1) - (lp - b_lp[mb])) * w).sum() / k, (((ratio - 1).abs() > clip).float() * w).sum() / k]).detach())
         s = torch.stack(stats).mean(0).tolist()
         now = time.perf_counter()
         st["updates"] += 1
@@ -287,7 +297,7 @@ def train(
         row |= {"int_raw": raw.mean().item(), "int_raw_max": raw.max().item(), "int_norm": rint.mean().item(), "ext": rext.sum().item() / n}
         row |= dict(zip(["pg_loss", "entropy", "v_loss_ext", "v_loss_int", "rnd_loss", "approx_kl", "clipfrac"], s))
         row |= {"v_ext": vals[0].mean().item(), "v_int": vals[1].mean().item(), "env_s": round(tm["env"], 2), "act_s": round(tm["act"], 2), "see_s": round(tm["see"], 2), "update_s": round(now - tu, 2)}
-        row |= {"own": own.mean().item(), "phi": phi.mean().item() / potential_scale if potential else 0.0, "telem": watch.report()}
+        row |= {"own": own.mean().item(), "phi": ema.mean().item() / potential_scale, "best": best.mean().item() / potential_scale, "adv_ext_sd": adv_sd[0].item(), "adv_int_sd": adv_sd[1].item(), "telem": watch.report()}
         log(row)
         print(json.dumps(row), flush=True)
         if st["updates"] % save_every == 0:

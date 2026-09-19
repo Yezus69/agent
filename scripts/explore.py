@@ -97,6 +97,8 @@ if __name__ == "__main__":
     p.add_argument("--potential-scale", type=float, default=5.0)
     p.add_argument("--bf16", action="store_true")
     args = p.parse_args()
+    if (args.prior or args.potential) and (args.game != "sm64" or not args.buttons):
+        p.error("--prior and --potential need --game sm64 and --buttons")
     if args.debug_extrinsic == (args.game in ("montezuma", "sm64")):
         raise SystemExit("--debug-extrinsic is required for pong/breakout and refused for montezuma/sm64: telemetry never pays reward there")
 
@@ -153,6 +155,7 @@ if __name__ == "__main__":
             prior_every=args.prior_every,
             potential=potential,
             potential_scale=args.potential_scale,
+            cfg={"prior": args.prior, "prior_ticks": args.prior_ticks, "potential": args.potential, "potential_scale": args.potential_scale, "buttons": args.buttons},
             prior_ticks=tuple(int(x) for x in args.prior_ticks.split(",")),
             ent_coef=args.ent_coef,
             bf16=args.bf16,
