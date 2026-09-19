@@ -29,10 +29,11 @@ TAGS = ["jump", "dive", "crouch", "punch", "run", "stand", "swim", "other"]
 POST = requests.post
 FIELD_RESPONSE = threading.local()
 DIVE = r"^ACT_(DIVE|DIVE_SLIDE|STOMACH_SLIDE)$"
+LAG = int(os.environ.get("R5_LAG", "3"))
 
 
 def names(part):
-    return json.load(open(OUT / "split.json"))[part]
+    return json.load(open(OUT / os.environ.get("R5_SPLIT", "split.json")))[part]
 
 
 def policy(name):
@@ -173,12 +174,13 @@ class Student(nn.Module):
         super().__init__()
         self.trunk = trunk(12, nn.ReLU)
         self.goal = nn.Embedding(8, 32)
+        self.drop = nn.Dropout(float(os.environ.get("R5_DROP", "0.5")))
         self.mlp = nn.Sequential(nn.Linear(3168, 256), nn.ReLU())
         self.stick = nn.Linear(256, 25)
         self.buttons = nn.Linear(256, 3)
 
     def forward(self, x, goals, uncond=False):
-        z = self.trunk(x.float() / 255)
+        z = self.drop(self.trunk(x.float() / 255))
         e = self.goal(goals)
         if uncond:
             e = torch.zeros_like(e)
@@ -211,10 +213,14 @@ def packet_map(xs, seed):
     return out
 
 
-def load_frames(xs):
+def load_frames(xs, light=False):
     out, acts = {}, {}
     for c in xs:
         z = r4.load(c)
+        acts[c] = z[2].astype(np.int64)
+        if light:
+            out[c] = None
+            continue
         out[c] = np.stack([cv2.resize(r4.frame(z, t), (128, 96), interpolation=cv2.INTER_AREA)[..., ::-1] for t in range(200)])
         acts[c] = z[2].astype(np.int64)
     return out, acts
@@ -242,29 +248,46 @@ def model_logp(model, x, act, uncond=False):
 
 def train(channel, arm, seed):
     seed, updates, batch = int(seed), int(os.environ.get("R5_UPDATES", "3000")), int(os.environ.get("R5_BATCH", "256"))
-    assert channel in ("field", "text") and arm in ("true", "shuffle", "uncond", "blind")
+    assert arm in ("true", "shuffle", "uncond", "blind", "blindshuffle")
     torch.manual_seed(seed)
     rng, dev = np.random.default_rng(seed), torch.device("cuda" if torch.cuda.is_available() else "cpu")
     xs, q = names("train"), json.load(open(OUT / f"q_{channel}_train.json"))
-    frames, acts = load_frames(xs)
-    mapping = packet_map(xs, seed + 1701) if arm == "shuffle" else {x: x for x in xs}
+    frames, acts = load_frames(xs, "blind" in arm)
+    mapping = packet_map(xs, seed + 1701) if "shuffle" in arm else {x: x for x in xs}
     model = Student()
     pretrained = init_trunk(model)
     model.to(dev).train()
-    opt = torch.optim.AdamW(model.parameters(), lr=3e-4)
+    for p_ in model.trunk.parameters():
+        p_.requires_grad_(False)
+    opt = torch.optim.AdamW([p_ for p_ in model.parameters() if p_.requires_grad], lr=3e-4, weight_decay=0.05)
+    hs, hq = names("heldout"), json.load(open(OUT / f"q_{channel}_heldout.json"))
+    hframes, hacts = load_frames(hs, "blind" in arm)
+    best, curve = (float("inf"), None, 0), []
     for u in range(updates):
         ci, ts = rng.integers(len(xs), size=batch), rng.integers(200, size=batch)
         cs = [xs[i] for i in ci]
-        x = torch.from_numpy(stacks(frames, cs, ts, arm == "blind")).to(dev)
+        x = torch.from_numpy(stacks(frames, cs, ts, "blind" in arm)).to(dev)
         a = torch.from_numpy(np.stack([acts[c][t] for c, t in zip(cs, ts)])).to(dev)
-        qq = torch.tensor(np.stack([q[mapping[c]][str(min(19, (int(t) + 3) // 10))] for c, t in zip(cs, ts)]), device=dev)
+        qq = torch.tensor(np.stack([q[mapping[c]][str(min(19, (int(t) + LAG) // 10))] for c, t in zip(cs, ts)]), device=dev)
         loss = -(model_logp(model, x, a, arm == "uncond").sum(-1) * qq).sum(-1).mean()
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
-        if u % 100 == 0 or u + 1 == updates:
-            print(u + 1, float(loss.detach()), flush=True)
-    config = {"channel": channel, "arm": arm, "seed": seed, "updates": updates, "batch": batch, "pretrained_trunk": pretrained, "shuffle": mapping if arm == "shuffle" else None, "shuffle_method": "seeded_same_policy_derangement", "blind": arm == "blind", "uncond": arm == "uncond"}
+        if u % 50 == 0 or u + 1 == updates:
+            model.eval()
+            with torch.no_grad():
+                v = []
+                for c in hs:
+                    hx = torch.from_numpy(stacks(hframes, [c] * 200, np.arange(200), "blind" in arm)).to(dev)
+                    hqq = torch.tensor(np.stack([hq[c][str(min(19, (t + LAG) // 10))] for t in range(200)]), device=dev)
+                    v.append(-(model_logp(model, hx, torch.from_numpy(hacts[c]).to(dev), arm == "uncond").sum(-1) * hqq).sum(-1).mean().item())
+            model.train()
+            curve.append((u, float(np.mean(v))))
+            if curve[-1][1] < best[0]:
+                best = (curve[-1][1], {k: t.detach().clone() for k, t in model.state_dict().items()}, u)
+            print(u, float(loss.detach()), curve[-1][1], flush=True)
+    model.load_state_dict(best[1])
+    config = {"channel": channel, "arm": arm, "seed": seed, "updates": updates, "batch": batch, "pretrained_trunk": pretrained, "shuffle": mapping if "shuffle" in arm else None, "shuffle_method": "seeded_same_policy_derangement", "blind": "blind" in arm, "uncond": arm == "uncond", "best_update": best[2], "best_heldout_nll": best[0], "curve": curve, "frozen_trunk": True, "dropout": float(os.environ.get("R5_DROP", "0.5")), "weight_decay": 0.05}
     OUT.mkdir(parents=True, exist_ok=True)
     torch.save({"model": model.state_dict(), "config": config}, OUT / f"ckpt_{channel}_{arm}_{seed}.pt")
     print(json.dumps(config))
@@ -300,7 +323,7 @@ def y1(channel, seed):
             for arm in per:
                 lp = model_logp(models[arm][0], x, a, models[arm][1]["uncond"])
                 for packet, src in (("true", c), ("shuffled", mapping[c])):
-                    qq = torch.tensor(np.stack([q[src][str(min(19, (t + 3) // 10))] for t in ts]), device=dev)
+                    qq = torch.tensor(np.stack([q[src][str(min(19, (t + LAG) // 10))] for t in ts]), device=dev)
                     per[arm][packet].append(((lp - base) * qq[:, :, None]).sum(1).mean(0).cpu().numpy() / np.log(2))
     rng, out = np.random.default_rng(seed + 3701), {}
     for arm in per:

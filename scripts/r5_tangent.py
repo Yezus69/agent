@@ -14,9 +14,9 @@ sys.path.insert(0, str(ROOT))
 from scripts import r4_coach as r4
 
 OUT = ROOT / "runs/r5/tangent"
-WORDS = ["jumping", "diving", "sliding", "crouching", "crawling", "punching", "kicking", "running", "walking", "standing", "swimming", "falling", "climbing", "flying"]
+WORDS = ["jumping", "diving", "sliding", "kneeling", "crawling", "punching", "kicking", "running", "walking", "standing", "swimming", "falling", "climbing", "flying"]
 EFFECTS = ["jump", "dive", "crouch", "punch", "run", "stand"]
-WORD_GROUPS = {"jump": ["jumping"], "dive": ["diving", "sliding"], "crouch": ["crouching", "crawling"], "punch": ["punching", "kicking"], "run": ["running", "walking"], "stand": ["standing"]}
+WORD_GROUPS = {"jump": ["jumping"], "dive": ["diving", "sliding"], "crouch": ["kneeling", "crawling"], "punch": ["punching", "kicking"], "run": ["running", "walking"], "stand": ["standing"]}
 
 
 def identity(name):
@@ -26,14 +26,15 @@ def identity(name):
     return m.group(1), int(m.group(2))
 
 
-def action_features(a):
+def action_features(act, w):
+    a, prev = act[10 * w + 10:10 * w + 20], act[10 * w + 9:10 * w + 19]
     h = np.bincount(a[:, 0], minlength=25).astype(np.float32) / len(a)
     x = a[:, 0] % 5 - 2
     y = a[:, 0] // 5 - 2
     b = []
     for j in range(1, 4):
         q = a[:, j] > 0
-        b += [q.mean(), np.count_nonzero(q & ~np.r_[False, q[:-1]])]
+        b += [q.mean(), np.count_nonzero(q & ~(prev[:, j] > 0))]
     return np.r_[h, x.mean(), y.mean(), b].astype(np.float32)
 
 
@@ -46,13 +47,17 @@ def extract(limit="0", batch="8"):
     processor = AutoProcessor.from_pretrained(model_path, local_files_only=True, min_pixels=80 * 28 * 28, max_pixels=110 * 28 * 28)
     processor.tokenizer.padding_side = "left"
     model = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_path, torch_dtype=torch.bfloat16, attn_implementation="sdpa", local_files_only=True).to("cuda").eval()
+    torch.set_grad_enabled(False)
     head = model.get_output_embeddings()
-    ids = [processor.tokenizer.encode(" " + w, add_special_tokens=False)[0] for w in WORDS]
+    ids = [processor.tokenizer.encode(" " + w, add_special_tokens=False) for w in WORDS]
+    assert all(len(i) == 1 for i in ids)
+    ids = [i[0] for i in ids]
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "z").mkdir(exist_ok=True)
     (OUT / "words.json").write_text(json.dumps(dict(zip(WORDS, ids)), indent=1), encoding="utf-8")
     np.save(OUT / "U.npy", head.weight.detach().float().cpu().numpy()[ids])
     names = sorted(p.stem for p in r4.CLIPS.glob("*.npz"))
+    names = np.random.default_rng(0).permutation(names).tolist()
     if int(limit):
         names = names[: int(limit)]
     prompt = [{"role": "user", "content": [{"type": "image"}] * 6 + [{"type": "text", "text": "These are six consecutive frames from Super Mario 64 spanning one second. In one word, what is Mario doing?"}]}]
@@ -72,7 +77,7 @@ def extract(limit="0", batch="8"):
             images = [Image.fromarray(r4.frame(clip, min(199, 10 * w + k))[..., ::-1]) for w in ws for k in (0, 2, 4, 6, 8, 10)]
             inp = processor(text=[text] * len(ws), images=images, padding=True, return_tensors="pt")
             inp = {k: v.to("cuda") for k, v in inp.items()}
-            with torch.inference_mode():
+            with torch.no_grad():
                 out = model(**inp, output_hidden_states=True, use_cache=False, logits_to_keep=1)
             h = out.hidden_states[-1][:, -1]
             if not checked:
@@ -123,7 +128,7 @@ def datasets(projected):
                 continue
             act = r4.load(name)[2]
             for w in range(19):
-                z.append(q[w]); y.append(q[w + 1] - q[w]); u.append(action_features(act[10 * w + 7:10 * w + 17])); policy.append(p); meta.append((name, w))
+                z.append(q[w]); y.append(q[w + 1] - q[w]); u.append(action_features(act, w)); policy.append(p); meta.append((name, w))
         sets[split] = tuple(map(np.asarray, (z, u, y, policy, meta)))
     return sets
 
