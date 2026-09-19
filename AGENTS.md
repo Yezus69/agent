@@ -1,6 +1,8 @@
 # COUCH
 
-Read `docs/COUCH_HANDOFF.md` before changing anything: sections 6 (operating this computer), 11 (working rules, owner decisions) and 12 (the results table: every measured row with its reproduce command) are current. `docs/COUCH_agent_architecture.md` is the original COUCH specification. Its implementation failed and was deleted on 2026-09-19 (git tag `couch-final` holds it); the document is kept as a historical reference and need not be read.
+The project has ONE open question: how a language model's knowledge becomes a learning signal on a student's low-level controls (handoff sections 14 and 15). Work that does not attack that question directly is out of scope: no scaffolding, no new infrastructure, no long runs, no VLM in the play loop, no undirected exploration.
+
+Read `docs/COUCH_HANDOFF.md` before changing anything: sections 14-15 (the question, the measured coach channel, the brief and rules for the current work) come first; sections 6 (operating this computer), 11 (working rules, owner decisions) and 12 (the results table: every measured row with its reproduce command) are current. `docs/COUCH_agent_architecture.md` is the original COUCH specification. Its implementation failed and was deleted on 2026-09-19 (git tag `couch-final` holds it); the document is kept as a historical reference and need not be read.
 
 The user wants an intelligent learner implemented and demonstrated, not another assessment or a sequence of isolated bug fixes. The immediate behavioral sequence is castle entry, painting/course entry, boss completion and a Power Star, with evidence that practice improves behavior retained in student weights. Movement-only diagnostics are intermediate checks, not a substitute for that objective.
 
