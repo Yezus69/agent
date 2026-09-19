@@ -87,6 +87,7 @@ if __name__ == "__main__":
     p.add_argument("--workers", type=int)
     p.add_argument("--shards", type=int)
     p.add_argument("--adapters")
+    p.add_argument("--buttons")
     p.add_argument("--bf16", action="store_true")
     args = p.parse_args()
     if args.debug_extrinsic == (args.game in ("montezuma", "sm64")):
@@ -98,6 +99,7 @@ if __name__ == "__main__":
         from couch.adapter.fleet import make
 
         kw = {"shards": args.shards, "adapters": args.adapters and tuple(int(a) for a in args.adapters.split(","))}
+        kw["buttons"] = args.buttons and tuple(args.buttons.split(","))
         env, watch, size, gray = make(args.envs, Path(args.run) / "sims", args.seed, **{k: v for k, v in kw.items() if v}), Sm64Watch(args.envs), (96, 128), False
     else:
         from couch.adapter.ale import make
