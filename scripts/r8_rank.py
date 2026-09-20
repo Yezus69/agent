@@ -148,5 +148,61 @@ def score():
         print(f"place {c:2d} coach {s[c]:+.2f} dist {dist[c]:6.0f} y {y[c]:5.0f} xz {int(np.median(M[m, 3])):6d} {int(np.median(M[m, 5])):6d} share {m.mean():.3f} D {np.nanmean(D[m]):4.1f} | {names[c].most_common(1)[0][0] if names[c] else ''}")
 
 
+def pairs(url="http://127.0.0.1:8091", per="27", workers="4"):
+    from concurrent.futures import ThreadPoolExecutor
+    rng = np.random.default_rng(0)
+    Z, clips = {}, {"meadow": [], "slab": [], "start": []}
+    for fi, name in enumerate(FILES):
+        z = np.load(OUT / f"roll_ev_{name}.npz")
+        T, G = z["pick"].shape
+        tel = z["tel"][:-1:10][:T]
+        ok = (tel["level"] == 9) & (tel["area"] == 1) & (tel["action"] != UNINIT)
+        Z[fi] = ({"jpg": z["jpg"], "off": z["off"]}, G)
+        for g in range(G):
+            for a, b in r4.runs(ok[:, g]):
+                x, y, zz = (tel[n][a:b, g] for n in "xyz")
+                kind = {"meadow": y > 600, "slab": (np.hypot(x - LIFT[0], zz - LIFT[1]) < 400) & (y < 100), "start": (x < -5500) & (zz > 5500) & (np.arange(b - a) >= 60)}
+                for n, m in kind.items():
+                    m = m & np.r_[m[1:], False] & np.r_[m[2:], False, False]
+                    m[:6] = False
+                    k = np.flatnonzero(m)
+                    if len(k) and k[0] + 30 < b - a:
+                        clips[n].append((fi, g, a + int(k[0])))
+    print({n: len(v) for n, v in clips.items()}, flush=True)
+    calls = []
+    for p, q in (("meadow", "slab"), ("meadow", "start"), ("slab", "start")):
+        for _ in range(int(per)):
+            c, d = clips[p][rng.integers(len(clips[p]))], clips[q][rng.integers(len(clips[q]))]
+            calls += [(p, q, c, d), (q, p, d, c)]
+    schema = {"type": "object", "properties": {"why": {"type": "string"}, "better": {"type": "string", "enum": ["A", "B", "unknown"]}}, "required": ["why", "better"]}
+
+    def one(call):
+        p, q, c, d = call
+        msg = [{"type": "text", "text": f'A student is learning to play Super Mario 64 from the screen and the controller only. Overall objective: {r4.BRIEF} It is inside the course Bob-omb Battlefield and its current plan step is "{STEP}". Below are two clips, A and B, from its own play in different games, each 35 seconds long, frames in order with the time in seconds.'}]
+        for tag, (fi, g, k) in (("A", c), ("B", d)):
+            for j, dt in enumerate(range(-5, 31, 5)):
+                msg += [{"type": "text", "text": f"Clip {tag}, {dt + 5} s:"}, P7.image(Z[fi][0], k + dt, g, Z[fi][1])]
+        msg.append({"type": "text", "text": 'Which clip leaves the student in the better position for its next attempt at this plan step? Answer with JSON: "why": one sentence; "better": "A", "B" or "unknown".'})
+        try:
+            out = C7.chat(url, msg, schema)
+        except Exception as e:
+            out = {"why": str(e), "better": "unknown"}
+        return {"A": p, "B": q, "clipA": list(map(int, c)), "clipB": list(map(int, d)), **out}
+
+    with ThreadPoolExecutor(int(workers)) as ex_:
+        res = []
+        for k, o in enumerate(ex_.map(one, calls)):
+            res.append(o)
+            print(k, o["A"], o["B"], o["better"], o["why"][:160], flush=True)
+            (OUT / "r8_pairs.json").write_text(json.dumps(res), encoding="utf-8")
+    for p, q in (("meadow", "slab"), ("meadow", "start"), ("slab", "start")):
+        win = Counter()
+        for u, v in zip(res[::2], res[1::2]):
+            if (u["A"], u["B"]) == (p, q):
+                a, b = {"A": p, "B": q}.get(u["better"]), {"A": q, "B": p}.get(v["better"])
+                win[a if a == b and a else "undecided"] += 1
+        print(p, "vs", q, dict(win))
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]](*sys.argv[2:])
