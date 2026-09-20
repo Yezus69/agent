@@ -89,17 +89,8 @@ if __name__ == "__main__":
     p.add_argument("--adapters")
     p.add_argument("--buttons")
     p.add_argument("--exe")
-    p.add_argument("--prior", choices=["nitrogen"])
-    p.add_argument("--prior-ticks", default="0,600")
-    p.add_argument("--prior-every", type=int, default=12)
-    p.add_argument("--prior-flow", type=int, default=8)
-    p.add_argument("--potential", action="store_true")
-    p.add_argument("--potential-scale", type=float, default=5.0)
-    p.add_argument("--potential-every", type=int, default=3)
     p.add_argument("--bf16", action="store_true")
     args = p.parse_args()
-    if (args.prior or args.potential) and (args.game != "sm64" or not args.buttons):
-        p.error("--prior and --potential need --game sm64 and --buttons")
     if args.debug_extrinsic == (args.game in ("montezuma", "sm64")):
         raise SystemExit("--debug-extrinsic is required for pong/breakout and refused for montezuma/sm64: telemetry never pays reward there")
 
@@ -116,26 +107,6 @@ if __name__ == "__main__":
         from couch.adapter.ale import make
 
         env, watch, size, gray = make(args.envs, args.run, args.seed, game=ALE[args.game], frameskip=args.frameskip, workers=args.workers), AleWatch(args.envs), (84, 84), True
-    prior = None
-    if args.prior:
-        from couch.adapter.sm64 import BUTTONS
-        from couch.prior.nitrogen import NitroGen, to_sm64
-
-        ng = NitroGen("cuda")
-        ng.net.num_inference_timesteps = args.prior_flow
-        cols = [0] + [1 + BUTTONS.index(b) for b in args.buttons.split(",")]
-
-        def prior(frames):
-            out = np.array([[to_sm64(step)[cols] for step in c] for c in ng.act(frames)])
-            out[:, :, 1:] = out[:, :, 1:] > 0
-            return out
-
-    potential = None
-    if args.potential:
-        from couch.agent.phi import Phi
-
-        potential = Phi("cuda")
-
     try:
         train(
             env,
@@ -152,13 +123,7 @@ if __name__ == "__main__":
             seed=args.seed,
             coefs=(2.0, args.int_coef),
             lr=args.lr,
-            prior=prior,
-            prior_every=args.prior_every,
-            potential=potential,
-            potential_scale=args.potential_scale,
-            potential_every=args.potential_every,
-            cfg={"prior": args.prior, "prior_ticks": args.prior_ticks, "potential": args.potential, "potential_scale": args.potential_scale, "buttons": args.buttons},
-            prior_ticks=tuple(int(x) for x in args.prior_ticks.split(",")),
+            cfg={"buttons": args.buttons},
             ent_coef=args.ent_coef,
             bf16=args.bf16,
         )

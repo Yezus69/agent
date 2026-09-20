@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "couch"
 version = "0.1.0"
 description = "Pixels-and-controller game agents: adapters, fleet, measurement harness and learners."
-readme = "docs/COUCH_HANDOFF.md"
+readme = "docs/STATE.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
