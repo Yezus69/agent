@@ -16,7 +16,7 @@ PROBES = {
     "dist": ("How close is Mario to Princess Peach's castle in this picture? Answer near, far, or unknown. Answer unknown when its location cannot be determined.", "Distance:", ["near", "far", "unknown"]),
 }
 
-for _k, _noun in (("bridge", "the wooden bridge"), ("tree", "the nearest tree"), ("door", "the castle's front door"), ("painting", "the Bob-omb Battlefield painting"), ("adoor", "the nearest door")):
+for _k, _noun in (("bridge", "the wooden bridge"), ("tree", "the nearest tree"), ("door", "the castle's front door"), ("painting", "the Bob-omb Battlefield painting"), ("adoor", "the nearest door"), ("ddoor", "the wooden double doors"), ("shore", "the grassy shoreline"), ("stairs", "the red-carpeted staircase"), ("ywall", "the yellowish plaster wall where the course paintings hang"), ("bobp", "the Bob-omb Battlefield painting showing three black Bob-ombs against a blue sky"), ("spath", "the stone path")):
     PROBES[f"side_{_k}"] = (PROBES["side"][0].replace("Princess Peach's castle", _noun).replace("the castle is absent", "it is absent"), "Location:", PROBES["side"][2])
     PROBES[f"dist_{_k}"] = (PROBES["dist"][0].replace("Princess Peach's castle", _noun), "Distance:", PROBES["dist"][2])
 

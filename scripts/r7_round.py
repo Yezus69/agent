@@ -69,14 +69,15 @@ def data(new=""):
     done[2, cert[g] - 1, g] = True
     end = done[0] | done[2]
     first = np.where(end.any(0), end.argmax(0), n)
-    return X, A, MU, src, done, first, water
+    w2 = torch.load(OUT / "det_water2.pt", weights_only=False)
+    return X, A, MU, src, done, first, water, 1 / (1 + np.exp(-(((F - w2["mu"]) / w2["sd"]) @ w2["w"] + w2["b"])))
 
 
 def fit(tag, new="", shuffle="0", steps="3000", gamma="0.97", hold="", init="q2", only="", heads="3"):
     steps, gamma = int(steps), float(gamma)
     rng = np.random.default_rng(0)
     torch.manual_seed(0)
-    X, A, MU, src, done, first, water = data(",".join(n_ for n_ in (new, hold) if n_))
+    X, A, MU, src, done, first, water, _ = data(",".join(n_ for n_ in (new, hold) if n_))
     heads = int(heads)
     done = done[:heads]
     nh = len([n_ for n_ in hold.split(",") if n_])
@@ -135,12 +136,68 @@ def fit(tag, new="", shuffle="0", steps="3000", gamma="0.97", hold="", init="q2"
     print("tau", tau)
 
 
+def fitu(tag, new="", shuffle="0", steps="3000", gamma="0.97", init="r3", only=""):
+    steps, gamma = int(steps), float(gamma)
+    rng = np.random.default_rng(0)
+    torch.manual_seed(0)
+    X, A, MU, src, done, first, water, cost = data(new)
+    n, G = A.shape
+    done = done[:3].copy()
+    done[0] = False
+    alive = np.arange(n)[:, None] <= np.where(done[2].any(0), done[2].argmax(0), n)[None]
+    if shuffle == "1":
+        ids = [k + 1 for k, n_ in enumerate(n_ for n_ in new.split(",") if n_) if n_.startswith(only)]
+        g = np.flatnonzero(np.isin(src, ids))
+        pm = rng.permutation(g)
+        done[:, :, g], cost[:, g] = done[:, :, pm], cost[:, pm]
+    q0 = torch.load(OUT / f"q_{init}.pt", weights_only=False)
+    a6 = torch.load(OUT / "student_s3b.pt", weights_only=False)
+    tau_r6 = 0.2 * a6["spread"]["true"]
+    dev = "cuda"
+    xr = torch.as_tensor(X, dtype=torch.float32, device=dev)
+    x = (xr - torch.as_tensor(q0["mu"], device=dev)) / torch.as_tensor(q0["sd"], device=dev)
+    a = torch.as_tensor(A, dtype=torch.long, device=dev)
+    prev = torch.cat([torch.zeros_like(a[:1]), a[:-1]])
+    d = torch.as_tensor(done, dtype=torch.float32, device=dev).permute(1, 2, 0)
+    c = torch.as_tensor(cost, dtype=torch.float32, device=dev)
+    al = torch.as_tensor(alive, dtype=torch.float32, device=dev)
+    net, tgt = QNet(X.shape[-1]).to(dev), QNet(X.shape[-1]).to(dev)
+    net.load_state_dict({k: v[:48] if k.startswith("out.") else v for k, v in q0["net"].items()}); tgt.load_state_dict(net.state_dict())
+    opt = torch.optim.Adam(net.parameters(), 1e-3)
+    print(tag, "episodes", G, "| mean water cost", round(float(cost[alive].mean()), 3), "| entry events", int(done[2].sum()), flush=True)
+    for it in range(steps):
+        ep = torch.as_tensor(rng.choice(G, 128, replace=False), device=dev)
+        logits, _ = net(x[:, ep], prev[:, ep])
+        with torch.no_grad():
+            lt = tgt(x[:, ep], prev[:, ep])[0]
+            pi, _ = policy(xr[:, ep], lt, tau_r6, spread(lt))
+            v = (pi[..., None, :] * torch.sigmoid(lt)).sum(-1)
+            nxt = torch.cat([v[1:], torch.zeros_like(v[:1])]) * torch.cat([al[1:, ep], torch.zeros_like(al[:1, ep])])[..., None]
+            y = d[:, ep] + gamma * (1 - d[:, ep]) * nxt
+            y[..., 0] = (1 - gamma) * torch.cat([c[1:, ep], torch.zeros_like(c[:1, ep])]) + gamma * nxt[..., 0]
+        qa = logits.gather(-1, a[:, ep, None, None].expand(-1, -1, 3, 1))[..., 0]
+        w = al[:, ep, None].expand(-1, -1, 3)
+        loss = (torch.nn.functional.binary_cross_entropy_with_logits(qa, y.clamp(0, 1), reduction="none") * w).sum() / w.sum()
+        opt.zero_grad(); loss.backward(); opt.step()
+        with torch.no_grad():
+            for pt, pn in zip(tgt.parameters(), net.parameters()):
+                pt.mul_(.99).add_(.01 * pn)
+        if it % 1000 == 0 or it == steps - 1:
+            print(it, round(float(loss), 5), "mean Q", [round(float((torch.sigmoid(qa[..., j]) * w[..., j]).sum() / w[..., j].sum()), 4) for j in range(3)], flush=True)
+    with torch.no_grad():
+        lg = net(x, prev)[0]
+        tau = spread(lg)
+        inw = torch.as_tensor(cost > .5, device=dev) & (al > 0)
+        print("tau", tau, "| in water: spread of the water-cost head", round(float((lg[..., 0, :].max(-1).values - lg[..., 0, :].min(-1).values)[inw].median()), 3), "of the entry head", round(float((lg[..., 2, :].max(-1).values - lg[..., 2, :].min(-1).values)[inw].median()), 3))
+    torch.save({"net": net.state_dict(), "mu": q0["mu"], "sd": q0["sd"], "tau": tau, "nin": X.shape[-1]}, OUT / f"q_{tag}.pt")
+
+
 def gate(label, spec, lam="1"):
     a6 = torch.load(OUT / "student_s3b.pt", weights_only=False)
     Us, W1, W5, Ms, KL = [], [], [], [], []
     for part in spec.split(";"):
         tag, hold, new = part.split(":")
-        X, A, MU, src, done, first, water = data(",".join(n_ for n_ in (new, hold) if n_))
+        X, A, MU, src, done, first, water, _ = data(",".join(n_ for n_ in (new, hold) if n_))
         g = np.flatnonzero(src > src.max() - len(hold.split(",")))
         n = X.shape[0]
         alive = (np.arange(n)[:, None] <= first[None])[:, g]
@@ -188,16 +245,23 @@ def roll(tag, seed="40", games="32", ticks="1200", adapter="0", lam="1", lob="",
     net = QNet(qa["nin"], len(qa["net"]["out.bias"]) // 16).to(dev).eval()
     net.load_state_dict(qa["net"])
     cands = np.array(a["cands"])
+    scopes = []
     if lob:
-        from scripts import r7_noun as N7
         clf, dd = C7.fit2("full", "0", "c4")
         cw, cb, cmu, csd = t(clf.coef_[0]), float(clf.intercept_[0]), t(dd["mu"]), t(dd["sd"])
-        sl = torch.load(OUT / f"student_lob_{lob}.pt", weights_only=False)
-        lfm, lfs, lhead, lb, lUD = t(sl["fm"]), t(sl["fs"]), t(sl["head"]), t(sl["bs" if arm == "shuffle" else "b"]), t(sl["UD"])
+        w2 = torch.load(OUT / "det_water2.pt", weights_only=False)
+        ww, wb, wmu, wsd = t(w2["w"]), float(w2["b"]), t(w2["mu"]), t(w2["sd"])
+        for part in lob.split(","):
+            sc, nouns = part.split(":") if ":" in part else ("inside", part)
+            for noun in nouns.split(">"):
+                sl = torch.load(OUT / f"student_lob_{noun.rstrip('~')}.pt", weights_only=False)
+                scopes.append((sc, t(sl["fm"]), t(sl["fs"]), t(sl["head"]), t(sl["bs" if arm == "shuffle" or noun.endswith("~") else "b"]), t(sl["UD"]), sl["spread"], t(sl.get("ym", np.zeros(7))), t(sl.get("ys", np.ones(7))), noun != nouns.split(">")[0]))
         run, inside = torch.zeros(games, device=dev), torch.zeros(games, dtype=torch.bool, device=dev)
+        dc = torch.load(OUT / "det_course.pt", weights_only=False) if "course:" in lob else None
+        crun, course = torch.zeros(games, device=dev), torch.zeros(games, dtype=torch.bool, device=dev)
     rng = np.random.default_rng([seed, 11])
     torch.manual_seed(seed)
-    env = make(games, OUT / "sims" / f"r7_{tag}_l{lam}_{lob}{arm if lob else ''}_{seed}", seed, shards=2, adapters=(int(adapter),), buttons=r4.BUTTONS, episode_ticks=ticks + 10, stagger=False, exe=r4.EXE)
+    env = make(games, OUT / "sims" / f"r7_{tag}_l{lam}_{lob.replace(':', '-').replace(',', '+').replace('>', '.').replace('~', 'x')}{arm if lob else ''}_{seed}", seed, shards=2, adapters=(int(adapter),), buttons=r4.BUTTONS, episode_ticks=ticks + 10, stagger=False, exe=r4.EXE)
     tel, acts, jpg, xs, feats, lgs, picks = [], [], [], [], [], [], []
     h, prev = None, torch.zeros(games, dtype=torch.long, device=dev)
     try:
@@ -213,9 +277,15 @@ def roll(tag, seed="40", games="32", ticks="1200", adapter="0", lam="1", lob="",
                         hit = (((f[:, :768] - cmu) / csd) @ cw + cb) > 0
                         run = (run + 1) * hit
                         inside |= run >= 3
-                        yh = torch.cat([(f - lfm) / lfs, torch.ones(games, 1, device=dev)], 1) @ lhead
-                        q = torch.stack([torch.cat([torch.ones(games, 1, device=dev), yh, lUD[d:d + 1].expand(games, -1), (yh[:, :, None] * lUD[d:d + 1].expand(games, -1)[:, None, :]).flatten(1)], 1) @ lb for d in range(len(lUD))], 1)
-                        logits = torch.where(inside[:, None], (q - q.max(1, keepdim=True).values) / (0.2 * sl["spread"]), logits)
+                        inwater = ((((f[:, :768] - wmu) / wsd) @ ww + wb) > 0) & ~inside
+                        if dc is not None:
+                            crun = (crun + 1) * ((((f[:, :768] - t(dc["mu"])) / t(dc["sd"])) @ t(dc["w"]) + float(dc["b"])) > 0)
+                            course |= crun >= 3
+                        for sc, lfm, lfs, lhead, lb, lUD, lsp, lym, lys, gated in scopes:
+                            yh = torch.cat([(f - lfm) / lfs, torch.ones(games, 1, device=dev)], 1) @ lhead
+                            seen = torch.softmax((yh * lys + lym)[:, 4:], 1)[:, 2] < .5 if gated else torch.ones(games, dtype=torch.bool, device=dev)
+                            q = torch.stack([torch.cat([torch.ones(games, 1, device=dev), yh, lUD[d:d + 1].expand(games, -1), (yh[:, :, None] * lUD[d:d + 1].expand(games, -1)[:, None, :]).flatten(1)], 1) @ lb for d in range(len(lUD))], 1)
+                            logits = torch.where(({"inside": inside & ~course, "course": course}.get(sc, inwater) & seen)[:, None], (q - q.max(1, keepdim=True).values) / (0.2 * lsp), logits)
                     pick = torch.multinomial(torch.softmax(logits, 1), 1)[:, 0]
                     rnd = torch.as_tensor(rng.random(games) < 0.1, device=dev)
                     pick = torch.where(rnd, torch.as_tensor(rng.integers(0, len(cands), games), device=dev), pick)
@@ -241,7 +311,7 @@ def roll(tag, seed="40", games="32", ticks="1200", adapter="0", lam="1", lob="",
     ins = tel["level"] == 6
     extra = {"bob_entries": int(np.any(tel["level"] == 9, 0).sum()), "levels": np.unique(tel["level"]).tolist(), "games_opening_a_door_inside": int((np.isin(tel["action"], door) & ins).any(0).sum()), "door_names": sorted({r4.NAMES[int(c)] for c in np.unique(tel["action"][ins]) if int(c) in set(door.tolist())})}
     out = {"arm": tag + (f"+{lob}:{arm}" if lob else ""), "lam": float(lam), "ticks": ticks, "seed": seed, "games": games, "median_closest": float(np.median(d.min(0))), "entries": int(np.any(tel["level"] == 6, 0).sum()), "water_ticks": float(np.isin(tel["action"], wat).mean()), "dialog_ticks": float(np.isin(tel["action"], dlg).mean()), "ever_water": int(np.isin(tel["action"], wat).any(0).sum()), **extra}
-    np.savez(OUT / f"roll_ev_{tag}_l{lam}_{(lob + arm + '_') if lob else ''}{seed}.npz", tel=tel, act=np.asarray(acts), x=np.asarray(xs), f=np.asarray(feats), logits=np.asarray(lgs), pick=np.asarray(picks), jpg=np.concatenate([np.concatenate(r) for r in jpg]), off=np.cumsum([0] + [len(v) for r in jpg for v in r]))
+    np.savez(OUT / f"roll_ev_{tag}_l{lam}_{(lob.replace(':', '-').replace(',', '+').replace('>', '.').replace('~', 'x') + arm + '_') if lob else ''}{seed}.npz", tel=tel, act=np.asarray(acts), x=np.asarray(xs), f=np.asarray(feats), logits=np.asarray(lgs), pick=np.asarray(picks), jpg=np.concatenate([np.concatenate(r) for r in jpg]), off=np.cumsum([0] + [len(v) for r in jpg for v in r]))
     print(json.dumps(out))
     with open(OUT / "rolls_r7.jsonl", "a") as fh:
         fh.write(json.dumps(out) + "\n")

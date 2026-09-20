@@ -293,5 +293,85 @@ def confirm(seeds="30,31,32", qtag="q2"):
     report("old absolute rule (c4 sigmoid > 0.9 twice)", first_run(1 / (1 + np.exp(-Xn[..., 68])) > .9, 2))
 
 
+def landdet(probe="e0"):
+    from scripts import r6_events as E
+    from scripts import r6_student as S6
+    v = E.yes_no()
+    names = sorted(q.stem for q in (OUT / "p1" / f"z_{probe}").glob("*.npz"))
+    X = S6.dino(names).astype(np.float32).reshape(-1, 9984)
+    Y = np.concatenate([np.load(OUT / "p1" / f"z_{probe}" / f"{n}.npz")["h"].astype(np.float32) @ v for n in names])
+    m, s_ = X.mean(0), X.std(0) + 1e-6
+    A = np.c_[(X - m) / s_, np.ones(len(X))]
+    fold = np.repeat(np.arange(len(names)) % 3, 20)
+    cv = np.zeros(len(Y), np.float32)
+    for k in range(3):
+        cv[fold == k] = (A[fold == k] @ S6.ridge(A[fold != k], Y[fold != k, None], 1e4))[:, 0]
+    torch.save({"m": m, "s": s_, "W": S6.ridge(A, Y[:, None], 1e4)}, OUT / f"det_{probe}.pt")
+    print(f"{probe}: {len(names)} clips, coach says yes on {(Y > 0).mean():.3f} of frames, cross-fitted corr {np.corrcoef(cv, Y)[0, 1]:.3f}")
+
+
+def landcheck(files="q2_true_30,q2_true_31,q2_true_32,q2_true_40,q2_true_41,q2_true_42,r2_l1_40,r2_l1_41,r2_l1_42,r3_l1_50,r3_l1_51,r3_l1_52", probe="e0", lt=".9", wt=".5", back="5"):
+    lt, wt, back = float(lt), float(wt), int(back)
+    det = torch.load(OUT / f"det_{probe}.pt", weights_only=False)
+    wat = np.array([c for c, n in r4.NAMES.items() if re.search(WATER, n)])
+    ev_n = ev_true = ex_n = ex_hit = 0
+    for nm in files.split(","):
+        z = np.load(OUT / f"roll_ev_{nm}.npz")
+        f = z["f"].astype(np.float32)
+        n, G = f.shape[:2]
+        land = 1 / (1 + np.exp(-(np.c_[((f - det["m"]) / det["s"]).reshape(-1, 9984), np.ones(n * G)] @ det["W"])[:, 0].reshape(n, G)))
+        pw = 1 / (1 + np.exp(-z["x"][..., 64]))
+        W = np.isin(z["tel"][:-1:10][:n]["action"], wat)
+        ok = (land > lt) & (pw < wt)
+        ev = np.zeros((n, G), bool)
+        for t in range(back, n - 1):
+            ev[t + 1] = ok[t] & ok[t + 1] & (pw[t - back:t] > .9).any(0) & ~ev[t - 4:t + 1].any(0)
+        ex = np.zeros((n, G), bool)
+        for t in range(n - 3):
+            ex[t] = W[t] & ~W[t + 1] & ~W[t + 2] & ~W[t + 3]
+        ev_n += ev.sum(); ev_true += (ev & ~W & np.r_[W[:1] * 0, ~W[:-1]].astype(bool)).sum()
+        ex_n += ex.sum()
+        for t, g in zip(*np.nonzero(ex)):
+            ex_hit += ev[max(0, t - 3):t + 5, g].any()
+    print(f"lt {lt} wt {wt} back {back}: events {ev_n}, truly on land for those 2 s: {ev_true} (precision {ev_true / max(1, ev_n):.3f}) | true 3 s exits {ex_n}, detected within [-3, +4] s: {ex_hit} (recall {ex_hit / max(1, ex_n):.3f})")
+
+
+def water2(train="q2_true_30,q2_true_31,q2_true_32,q2_true_40,q2_true_41,q2_true_42", test="r2_l1_40,r2_l1_41,r2_l1_42,r2_l1_50,r2_l1_51,r2_l1_52,r3_l1_50,r3_l1_51,r3_l1_52"):
+    from sklearn.linear_model import LogisticRegression
+    wat = np.array([c for c, n in r4.NAMES.items() if re.search(WATER, n)])
+
+    def load_(names):
+        F, P, W = [], [], []
+        for nm in names.split(","):
+            z = np.load(OUT / f"roll_ev_{nm}.npz")
+            F.append(z["f"][..., :768].astype(np.float32)); P.append(1 / (1 + np.exp(-z["x"][..., 64]))); W.append(np.isin(z["tel"][:-1:10][:z["x"].shape[0]]["action"], wat))
+        return np.concatenate(F, 1), np.concatenate(P, 1), np.concatenate(W, 1)
+
+    F, P, _ = load_(train)
+    n, G = P.shape
+    first = np.where((P > .5).any(0), (P > .5).argmax(0), n)
+    neg = np.arange(n)[:, None] < first[None] - 5
+    pos = P > .9
+    mu, sd = F.reshape(-1, 768).mean(0), F.reshape(-1, 768).std(0) + 1e-6
+    clf = LogisticRegression(C=0.01, max_iter=300, class_weight="balanced").fit(np.r_[((F - mu) / sd)[pos], ((F - mu) / sd)[neg]], np.r_[np.ones(pos.sum()), np.zeros(neg.sum())])
+    torch.save({"mu": mu, "sd": sd, "w": clf.coef_[0], "b": clf.intercept_[0]}, OUT / "det_water2.pt")
+    print(f"trained on {int(pos.sum())} sure-water and {int(neg.sum())} before-first-water frames (no telemetry)")
+    F, P, W = load_(test)
+    n, G = P.shape
+    Q = (((F - mu) / sd) @ clf.coef_[0] + clf.intercept_[0]) > 0
+    for name, D in (("first-generation detector > 0.9", P > .9), ("second-generation", Q)):
+        line = f"{name}: frame precision {W[D].mean():.3f} recall {D[W].mean():.3f}"
+        for k in (2, 3):
+            ev, ex = D[:n - k].copy(), W[:n - k].copy()
+            for j in range(1, k + 1):
+                ev &= ~D[j:n - k + j]; ex &= ~W[j:n - k + j]
+            tru = np.ones_like(ev)
+            for j in range(1, k + 1):
+                tru &= ~W[j:n - k + j]
+            hit = sum(ev[max(0, t - 3):t + 4, g].any() for t, g in zip(*np.nonzero(ex)))
+            line += f" | cleared {k} s: {int(ev.sum())} events, precision {tru[ev].mean():.3f}, recall {hit}/{int(ex.sum())}"
+        print(line)
+
+
 if __name__ == "__main__":
     globals()[sys.argv[1]](*sys.argv[2:])
