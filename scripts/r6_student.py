@@ -116,7 +116,7 @@ def fit(tag="s1", H="1", lam_b="1000", buttons="0", extra=""):
 
     rng = np.random.default_rng(0)
     perm = {}
-    for p in {F6.identity(n)[0] for n in train}:
+    for p in sorted({F6.identity(n)[0] for n in train}):
         c = [n for n in train if F6.identity(n)[0] == p]
         perm.update(dict(zip(c, rng.permutation(c))))
     z, u, y = rows(Z, Z, train)
@@ -154,9 +154,10 @@ def roll(tag="s1", arm="true", games="32", ticks="1200", seed="0", adapter="0", 
     dev = enc.device
     fm, fs, head = (torch.as_tensor(a[k], device=dev) for k in ("fm", "fs", "head"))
     UD = torch.as_tensor(a["UD"], device=dev)
-    b = None if arm == "random" else torch.as_tensor(a["B"][arm], dtype=torch.float32, device=dev)
+    sign, key = (-1, "true") if arm == "away" else (1, arm)
+    b = None if arm == "random" else sign * torch.as_tensor(a["B"][key], dtype=torch.float32, device=dev)
     inter, cands = a["inter"], np.array(a.get("cands", [(d, 0) for d in range(8)]))
-    tau = float(temp) * a["spread"][arm] if float(temp) and arm != "random" else 0
+    tau = float(temp) * a["spread"][key] if float(temp) and arm != "random" else 0
     import cv2
     rng = np.random.default_rng([seed, 7])
     torch.manual_seed(seed)

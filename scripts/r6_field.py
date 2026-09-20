@@ -246,7 +246,27 @@ def main(zdirs="runs/r5/tangent/z", tag="verb", goals="0:approaching,entering", 
     (OUT / f"field_{tag}.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
 
 
+def quality():
+    L = logs()
+    S, D, ang, dist = [], [], [], []
+    for p in sorted((OUT / "z_side").glob("*.npz")):
+        ls, ld, tel = np.load(p)["logp"].astype(float), np.load(OUT / "z_dist" / p.name)["logp"].astype(float), L[p.stem][1]
+        for w in range(20):
+            t = min(199, 10 * w + 10)
+            if tel["level"][t] != 16:
+                continue
+            view = np.array([tel["focus"][t][0] - tel["cam"][t][0], tel["focus"][t][2] - tel["cam"][t][2]], float)
+            tg = np.array([r4.DOOR[0] - tel["cam"][t][0], r4.DOOR[1] - tel["cam"][t][2]], float)
+            S.append(ls[w]); D.append(ld[w]); ang.append(np.arctan2(view[0] * tg[1] - view[1] * tg[0], view @ tg)); dist.append(geometry(tel, t)[1])
+    S, D, ang, dist = map(np.asarray, (S, D, ang, dist))
+    fr = np.abs(ang) < np.pi / 6
+    print("frames", len(S), "in view", round(float(fr.mean()), 3))
+    print("not in view, AUC of logp(none)", round(roc_auc_score(~fr, S[:, 3]), 3))
+    print("in view, corr(logp right - left, signed angle)", round(float(np.corrcoef(S[fr, 2] - S[fr, 0], ang[fr])[0, 1]), 3))
+    print("corr(logp near - far, -distance)", round(float(np.corrcoef(D[:, 0] - D[:, 1], -dist)[0, 1]), 3))
+
+
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    quality() if sys.argv[1:] == ["quality"] else main(*sys.argv[1:])
 
 
