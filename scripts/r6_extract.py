@@ -17,6 +17,12 @@ PROBES = {
 }
 
 
+if (OUT / "ga2/probes.json").exists():
+    _p = json.loads((OUT / "ga2/probes.json").read_text(encoding="utf-8"))
+    for _i, _q in enumerate([x["question"] for x in _p["situations"]] + [_p["goal_question"]]):
+        PROBES[f"c{_i}"] = (_q + " Answer yes or no.", "Answer:", ["yes", "no"])
+
+
 def main(probe, shard="0", shards="1", limit="0", root="", sub=""):
     if root:
         r4.CLIPS = ROOT / root
