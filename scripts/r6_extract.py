@@ -16,11 +16,16 @@ PROBES = {
     "dist": ("How close is Mario to Princess Peach's castle in this picture? Answer near, far, or unknown. Answer unknown when its location cannot be determined.", "Distance:", ["near", "far", "unknown"]),
 }
 
+for _k, _noun in (("bridge", "the wooden bridge"), ("tree", "the nearest tree"), ("door", "the castle's front door"), ("painting", "the Bob-omb Battlefield painting"), ("adoor", "the nearest door")):
+    PROBES[f"side_{_k}"] = (PROBES["side"][0].replace("Princess Peach's castle", _noun).replace("the castle is absent", "it is absent"), "Location:", PROBES["side"][2])
+    PROBES[f"dist_{_k}"] = (PROBES["dist"][0].replace("Princess Peach's castle", _noun), "Distance:", PROBES["dist"][2])
 
 if (OUT / "ga2/probes.json").exists():
     _p = json.loads((OUT / "ga2/probes.json").read_text(encoding="utf-8"))
     for _i, _q in enumerate([x["question"] for x in _p["situations"]] + [_p["goal_question"]]):
         PROBES[f"c{_i}"] = (_q + " Answer yes or no.", "Answer:", ["yes", "no"])
+    for _i, _s in enumerate(_p["situations"]):
+        PROBES[f"e{_i}"] = (f"Statement: \"{_s['ends_when']}\" Is the statement true in this picture? Answer yes or no.", "Answer:", ["yes", "no"])
 
 
 def main(probe, shard="0", shards="1", limit="0", root="", sub=""):

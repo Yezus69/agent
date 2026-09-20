@@ -261,14 +261,18 @@ def roll(arm="true", seed="20", games="32", ticks="1200", adapter="0", qtag="q1"
     rng = np.random.default_rng([seed, 11])
     torch.manual_seed(seed)
     env = make(games, OUT / "sims" / f"ev_{arm}_{seed}", seed, shards=2, adapters=(int(adapter),), buttons=r4.BUTTONS, episode_ticks=ticks + 10, stagger=False, exe=r4.EXE)
-    tel, acts, used = [], [], []
+    import cv2
+    tel, acts, used, jpg, xs, feats, lgs, picks = [], [], [], [], [], [], [], []
     h, prev = None, torch.zeros(games, dtype=torch.long, device=dev)
     try:
         view = env.frames.copy()
         for k in range(ticks):
             if k % 10 == 0:
                 with torch.no_grad():
-                    x = state(S6.pooled(enc, view), fm, fs, head, UD, b, a["inter"], dm, ds, dW)
+                    f = S6.pooled(enc, view)
+                    x = state(f, fm, fs, head, UD, b, a["inter"], dm, ds, dW)
+                    jpg.append([cv2.imencode(".jpg", v[..., ::-1], [cv2.IMWRITE_JPEG_QUALITY, 92])[1] for v in view])
+                    xs.append(x.cpu().numpy()); feats.append(f.half().cpu().numpy())
                     lg, h = net(((x - mu) / sd)[None], prev[None], None if arm == "reset" else h)
                     lg = lg[0]
                     r6 = x[:, 64 + len(PROBES):]
@@ -281,6 +285,7 @@ def roll(arm="true", seed="20", games="32", ticks="1200", adapter="0", qtag="q1"
                     rnd = torch.as_tensor(rng.random(games) < 0.1, device=dev)
                     pick = torch.where(rnd, torch.as_tensor(rng.integers(0, len(cands), games), device=dev), pick)
                     prev = pick
+                    lgs.append(logits.cpu().numpy()); picks.append(pick.cpu().numpy())
                     used.append(inbox.cpu().numpy())
                 p = pick.cpu().numpy()
                 stick, button = S6.CELLS[cands[p, 0]], cands[p, 1]
@@ -298,7 +303,7 @@ def roll(arm="true", seed="20", games="32", ticks="1200", adapter="0", qtag="q1"
     wat = np.array([c for c, n in r4.NAMES.items() if re.search(WATER, n)])
     dlg = np.array([c for c, n in r4.NAMES.items() if "DIALOG" in n])
     out = {"arm": arm, "qtag": qtag, "seed": seed, "games": games, "median_closest": float(np.median(d.min(0))), "entries": int(np.any(tel["level"] == 6, 0).sum()), "water_ticks": float(np.isin(tel["action"], wat).mean()), "dialog_ticks": float(np.isin(tel["action"], dlg).mean()), "ever_water": int(np.isin(tel["action"], wat).any(0).sum()), "box_detector_fired": float(np.mean(used))}
-    np.savez(OUT / f"roll_ev_{qtag}_{arm}_{seed}.npz", tel=tel, act=np.asarray(acts))
+    np.savez(OUT / f"roll_ev_{qtag}_{arm}_{seed}.npz", tel=tel, act=np.asarray(acts), x=np.asarray(xs), f=np.asarray(feats), logits=np.asarray(lgs), pick=np.asarray(picks), jpg=np.concatenate([np.concatenate(r) for r in jpg]), off=np.cumsum([0] + [len(v) for r in jpg for v in r]))
     print(json.dumps(out))
     with open(OUT / "rolls_ev.jsonl", "a") as fh:
         fh.write(json.dumps(out) + "\n")
