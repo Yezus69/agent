@@ -430,7 +430,9 @@ class Guard:
             return None
         base, suspect = trial["base"], set(json.loads(read(self.path / "suspect.json") or "[]"))
         depth = lambda t: sum(v for k, v in t["reached"].items() if k not in suspect)
-        lost = [k for k, v in base["reached"].items() if k not in suspect and v * base["episodes"] >= 4 and cand["reached"].get(k, 0) < 0.4 * v]
+        rare = lambda hits, mean: sum(np.exp(-mean) * mean ** j / np.prod(np.arange(1, j + 1)) for j in range(int(round(hits)) + 1)) < 0.05
+        lost = [k for k, v in base["reached"].items() if k not in suspect and v * base["episodes"] >= 4 and cand["reached"].get(k, 0) < 0.4 * v
+                and rare(cand["reached"].get(k, 0) * cand["episodes"], v * cand["episodes"])]
         bad = cand["goal_frac"] < base["goal_frac"] - 0.1 or depth(cand) < 0.6 * depth(base) or bool(lost)
         if cand["episodes"] < self.TRIAL and not (bad and depth(cand) < 0.3 * depth(base)):
             return None
@@ -784,6 +786,8 @@ class Think:
         if tool == "quarantine":
             if event["kind"] == "round" and args["name"] != event["skill"]:
                 raise ValueError(f"This audit must address {event['skill']}")
+            if args["name"] in self.mind.suspect:
+                raise ValueError(f"{args['name']} is already quarantined: its reward is withdrawn and it runs as a goal only. Activate a validated replacement under the same name to restore its reward")
             self.guard.spend("quarantine", 2)
             self.guard.edit(f"quarantine {args['name']}: {args['reason'][:80]}", self.event_id)
             self.mind.quarantine(args["name"], args["reason"])
