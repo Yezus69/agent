@@ -384,6 +384,7 @@ class Think:
             except Exception as error:
                 seen.append(f"target overlay failed: {error}")
             content.append({"type": "text", "text": "what S1 sees here (circles are drawn on the image): " + ("; ".join(seen) or "no target above its threshold")})
+            frame = np.asarray(Image.fromarray(frame).resize((frame.shape[1] * 2, frame.shape[0] * 2), Image.BICUBIC))
             encoded = base64.b64encode(store.jpeg(frame)).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
         return content
