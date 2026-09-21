@@ -73,7 +73,7 @@ def play(
     clip=0.2,
     epochs=3,
     ent_coef=0.005,
-    kl_coef=0.2,
+    kl_coef=0.03,
     max_norm=0.5,
     round_every=10,
     save_every=10,
