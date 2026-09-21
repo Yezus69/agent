@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from transformers import AutoModel, AutoTokenizer
 
 from couch.agent import store
-from couch.agent.s1 import CELLS, GEO, META, S1, Calibration, prior_logits
+from couch.agent.s1 import GEO, META, S1, prior_logits
 from couch.agent.signals import Eyes, Sig, Targets, scene
 from couch.agent.skills import Mem, Mind
 
@@ -91,21 +91,20 @@ def play(
     P = (env.frame_hw[0] // 16) * (env.frame_hw[1] // 16)
     actor, learner = S1(factors, P).to(dev).eval(), S1(factors, P).to(dev)
     opt = torch.optim.Adam(learner.parameters(), lr=lr, eps=1e-5)
-    calib, st, ckpt = Calibration(), {"updates": 0, "ticks": 0, "seconds": 0.0, "skipped": 0}, run / "ckpt.pt"
+    st, ckpt = {"updates": 0, "ticks": 0, "seconds": 0.0, "skipped": 0}, run / "ckpt.pt"
     if resume and not ckpt.exists():
         raise SystemExit(f"{ckpt} does not exist")
     if (resume or not learn) and ckpt.exists():
         k = torch.load(ckpt, map_location=dev, weights_only=False)
         learner.load_state_dict(k["s1"])
         opt.load_state_dict(k["opt"])
-        calib.load(k["calib"])
         st = k["st"]
     elif learn and ckpt.exists():
         raise SystemExit(f"{ckpt} exists: pass --resume or choose a new run directory")
     actor.load_state_dict(learner.state_dict())
 
     def save():
-        torch.save({"s1": learner.state_dict(), "opt": opt.state_dict(), "calib": calib.state(), "st": st}, run / "ckpt.tmp")
+        torch.save({"s1": learner.state_dict(), "opt": opt.state_dict(), "st": st}, run / "ckpt.tmp")
         os.replace(run / "ckpt.tmp", ckpt)
 
     def log(row):
@@ -137,7 +136,7 @@ def play(
     h = torch.zeros((n, actor.hidden), device=dev)
     queued = older = np.zeros((n, nfac), np.int64)
     queued[:, 0] = older[:, 0] = 12
-    prev_frames = prev_cls = prev_gray = rel_prev = None
+    prev_frames = prev_cls = prev_gray = None
     lock, fresh, worker = threading.Lock(), [None], [None]
     cast = lambda: torch.autocast("cuda", torch.bfloat16)
 
@@ -234,7 +233,7 @@ def play(
                 anchor = geo[1][:2] if len(geo) > 1 and geo[1][4] else ANCHOR
                 rel[i] = geo[0][:2] - anchor
             mode[i], named[i], beta[i] = k.prior, tuple(k.buttons), prior_scale * (1 - mind.ledger.rate(g))
-        return text, tgt, torch.from_numpy(meta).to(dev), rel, torch.from_numpy(prior_logits(factors, buttons, rel, mode, named, beta, calib)).to(dev)
+        return text, tgt, torch.from_numpy(meta).to(dev), rel, torch.from_numpy(prior_logits(factors, buttons, rel, mode, named, beta)).to(dev)
 
     def update(b, snap, base_hist):
         t0 = time.perf_counter()
@@ -305,7 +304,7 @@ def play(
         st["updates"] += 1
         row = dict(zip(["pg", "v_loss", "entropy", "s_loss", "e_loss", "kl", "drift"], torch.stack(stats).mean(0).tolist()))
         row |= {"update": st["updates"], "ticks": st["ticks"], "reward": float(rew.sum() / n), "goal_frac": float(has.mean()), "update_s": round(time.perf_counter() - t0, 2)}
-        row |= {"success": int((b.term[:T] == 1).sum()), "failure": int((b.term[:T] == 2).sum()), "timeout": int((b.term[:T] == 3).sum()), "skipped": st["skipped"], "calib": calib.k}
+        row |= {"success": int((b.term[:T] == 1).sum()), "failure": int((b.term[:T] == 2).sum()), "timeout": int((b.term[:T] == 3).sum()), "skipped": st["skipped"]}
         log(row)
         print(json.dumps(row), flush=True)
         if st["updates"] % round_every == 0 and tops:
@@ -363,9 +362,6 @@ def play(
                     last_cut[i] = now()
                     store.emit(run, "cut", env=i, ep=int(ep[i]), tick=int(etick[i]))
             text, tgt, meta, rel, prior = condition(m)
-            if rel_prev is not None:
-                calib.update(CELLS[send[:, 0]], np.where(d[:, None], np.nan, rel_prev), rel)
-            rel_prev = rel
             x = {"patches": patches, "gray": torch.stack([gray, prev_gray], 1), "text": text, "target": tgt, "meta": meta, "prev_pad": torch.from_numpy(send).to(dev), "prior": prior, "done": torch.from_numpy(d.astype(np.float32)).to(dev)}
             if t == 0:
                 b.h0.copy_(h)
@@ -420,7 +416,7 @@ def play(
             if changed:
                 reset_hist()
                 ep_row[:] = WINDOW
-                goal, rel_prev = [None] * n, None
+                goal = [None] * n
             st["seconds"] = time.perf_counter() - t00
     finally:
         if worker[0] is not None:

@@ -75,34 +75,10 @@ class S1(nn.Module):
         return action, lp, ent, self.value(hs).squeeze(-1).float(), self.success(hs).squeeze(-1).float(), effect, drift, h
 
 
-class Calibration:
-    def __init__(self, floor=2000):
-        self.a, self.b, self.k, self.floor = np.eye(2) * 1e-3, np.zeros((2, 2)), 0, floor
-
-    def update(self, stick, rel_before, rel_after):
-        ok = np.isfinite(rel_before).all(1) & np.isfinite(rel_after).all(1) & (np.abs(stick).sum(1) > 0)
-        s, y = stick[ok], (rel_before - rel_after)[ok]
-        self.a += s.T @ s
-        self.b += y.T @ s
-        self.k += int(ok.sum())
-
-    def stick_for(self, rel):
-        m = self.b @ np.linalg.inv(self.a)
-        if self.k < self.floor or abs(np.linalg.det(m)) < 1e-8:
-            return rel * np.array([1.0, -1.0], np.float32)
-        return rel @ np.linalg.inv(m).T
-
-    def state(self):
-        return {"a": self.a, "b": self.b, "k": self.k}
-
-    def load(self, s):
-        self.a, self.b, self.k = s["a"], s["b"], s["k"]
-
-
-def prior_logits(factors, buttons, rel, mode, named, beta, calib):
+def prior_logits(factors, buttons, rel, mode, named, beta):
     out = np.zeros((len(rel), sum(factors)), np.float32)
     sign = np.array([{"toward": 1.0, "away": -1.0}.get(m, 0.0) for m in mode], np.float32)
-    want = calib.stick_for(np.where(np.isfinite(rel), rel, 0.0) * sign[:, None])
+    want = np.where(np.isfinite(rel), rel, 0.0) * sign[:, None] * np.array([1.0, -1.0], np.float32)
     unit = want / np.maximum(np.linalg.norm(want, axis=1, keepdims=True), 1e-6)
     out[:, :25] = beta[:, None] * (unit @ CELLS.T) * (np.linalg.norm(want, axis=1, keepdims=True) > 1e-6)
     i = factors[0]
