@@ -1,0 +1,26 @@
+diff --git a/src/pc/rl_bridge.c b/src/pc/rl_bridge.c
+index 3fe8aa7c..c6effede 100644
+--- a/src/pc/rl_bridge.c
++++ b/src/pc/rl_bridge.c
+@@ -732,6 +732,9 @@ static bool rl_send_frame(rl_socket_t sock) {
+ #define RL_RT_FRAME_FLAG_TOP_DOWN 1
+ #define RL_RT_JUDGE_COMPLETE 1
+ #define RL_RT_JUDGE_DEATH 2
++#define RL_RT_JUDGE_LOCATION 4
++#define RL_RT_JUDGE_CASTLE 8
++#define RL_RT_JUDGE_BOB 16
+ #define RL_RT_STRINGIFY_INNER(value) #value
+ #define RL_RT_STRINGIFY(value) RL_RT_STRINGIFY_INNER(value)
+ 
+@@ -1408,7 +1411,10 @@ static bool rl_run_realtime(rl_socket_t client, void (*run_one_game_iter)(void))
+         meta.missed_deadline_count = state.missed_deadline_count;
+         meta.star_count = rl_rt_star_count();
+         meta.judge_flags = (rl_rt_complete() ? RL_RT_JUDGE_COMPLETE : 0)
+-            | (rl_rt_death() ? RL_RT_JUDGE_DEATH : 0);
++            | (rl_rt_death() ? RL_RT_JUDGE_DEATH : 0)
++            | RL_RT_JUDGE_LOCATION
++            | (gCurrLevelNum == LEVEL_CASTLE ? RL_RT_JUDGE_CASTLE : 0)
++            | (gCurrLevelNum == LEVEL_BOB ? RL_RT_JUDGE_BOB : 0);
+         meta.progress_count = rl_rt_progress_count();
+         meta.width = (uint16_t)rl_frame_w;
+         meta.height = (uint16_t)rl_frame_h;

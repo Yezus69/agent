@@ -27,7 +27,7 @@ TELEM = np.dtype([("stars", "<u4"), ("flags", "<u4"), ("progress", "<u8")])
 class RtGame:
     def __init__(
         self, instance_dir, seed, framebuffer=(320, 240), prefix=(30, 100),
-        buttons=PAD_BUTTONS, dxgi_adapter=0, exe=EXE,
+        buttons=PAD_BUTTONS, dxgi_adapter=0, exe=EXE, start=True,
     ):
         if len(prefix) != 2 or not 0 <= prefix[0] <= prefix[1]:
             raise ValueError("prefix must be a nonnegative inclusive range")
@@ -67,20 +67,25 @@ class RtGame:
             if any(ready.get(k) != v for k, v in expected.items()):
                 raise Sm64BridgeError(f"unexpected RTSTART reply: {ready}")
             self._rt = True
-            self._seq = 1
-            self.sock.sendall(
-                RECORD.pack(b"S64R", 4, 2, 32, 1, 0, 0, 0, time.perf_counter_ns())
-                + RECORD.pack(b"S64R", 4, 5, 32, 1, 0, 0, 0, 0)
-            )
-            self.sock.setblocking(False)
-            self._thread = threading.Thread(target=self._read_frames, daemon=True)
-            self._thread.start()
-            if not self._ready.wait(10):
-                raise Sm64BridgeError("no real-time frame within 10 seconds of ARM")
-            self.newest()
+            if start:
+                self.start()
         except BaseException:
             self.close()
             raise
+
+    def start(self, wait=True):
+        self._seq = 1
+        self.sock.sendall(
+            RECORD.pack(b"S64R", 4, 2, 32, 1, 0, 0, 0, time.perf_counter_ns())
+            + RECORD.pack(b"S64R", 4, 5, 32, 1, 0, 0, 0, 0)
+        )
+        self.sock.setblocking(False)
+        self._thread = threading.Thread(target=self._read_frames, daemon=True)
+        self._thread.start()
+        if wait:
+            if not self._ready.wait(10):
+                raise Sm64BridgeError("no real-time frame within 10 seconds of ARM")
+            self.newest()
 
     def _read(self, size):
         data = bytearray(size)
@@ -201,16 +206,32 @@ class RtFleet:
         self._ages = np.zeros(n)
         self._drops = np.zeros(n, np.uint64)
         self._received = np.zeros(n, np.uint64)
+        self._executed = np.zeros((n, len(self.factors)), np.int64)
+        self._executed[:, 0] = 12
+        self._submitted = self._executed.copy()
+        self._actions = [{1: pad.copy()} for pad in self._executed]
+        self._late = np.zeros(n, bool)
+        self._decisions = np.zeros(n, np.int64)
+        self._late_total = np.zeros(n, np.int64)
+        self._intervals = np.zeros(n, np.int64)
+        self._held = np.zeros(n, np.int64)
         self._meta = [None] * n
         self.frames = np.empty((n, *self.frame_hw, 3), np.uint8)
         self._pool = ThreadPoolExecutor(n)
+        self._epoch = None
+
+    def _start(self):
         try:
-            for i in range(n):
-                self._boots[i] = self._pool.submit(self._boot, i)
-            for i in range(n):
+            for i in range(self.n):
+                self._boots[i] = self._pool.submit(self._boot, i, start=False)
+            for i in range(self.n):
                 self.sims[i] = self._boots[i].result()
                 self._boots[i] = None
-            for i in range(n):
+            for game in self.sims:
+                game.start(wait=False)
+            for i, game in enumerate(self.sims):
+                if not game._ready.wait(10):
+                    raise Sm64BridgeError("no real-time frame within 10 seconds of ARM")
                 self._capture(i)
             self._epoch = time.perf_counter_ns()
             self._boundary = 0
@@ -219,7 +240,7 @@ class RtFleet:
             self.close()
             raise
 
-    def _boot(self, i, previous=None):
+    def _boot(self, i, previous=None, start=True):
         if previous is not None:
             previous.close()
         if self._closed:
@@ -228,13 +249,16 @@ class RtFleet:
         return RtGame(
             self._dir / f"sim{i}" / f"ep{ep}", (self._seed + (i << 16) + ep) & 0xFFFFFFFF,
             framebuffer=self._framebuffer, prefix=self._prefix, buttons=self.buttons,
-            dxgi_adapter=self._adapters[i % len(self._adapters)], exe=self._exe,
+            dxgi_adapter=self._adapters[i % len(self._adapters)], exe=self._exe, start=start,
         )
 
     def _capture(self, i):
         game = self.sims[i]
         frame, self._meta[i] = game.newest()
         self.frames[i] = frame
+        seq = self._meta[i]["applied_action_seq"]
+        self._executed[i] = self._actions[i][seq]
+        self._actions[i] = {k: v for k, v in self._actions[i].items() if k >= seq}
         self._drops[i] = self._meta[i]["dropped_frames"]
         self._received[i] = self._meta[i]["frame_seq"] - self._drops[i]
 
@@ -250,18 +274,31 @@ class RtFleet:
             or np.any(actions < 0) or np.any(actions >= self.factors)
         ):
             raise ValueError("actions must be integer [n, 1+nb] within the action factors")
+        if self._epoch is None:
+            self._start()
         now = time.perf_counter_ns()
+        previous_boundary = self._boundary
         self._boundary = max(self._boundary + 1, int((now - self._epoch) * self._hz // 1_000_000_000) + 1)
+        elapsed = self._boundary - previous_boundary
         deadline = self._epoch + round(self._boundary * 1_000_000_000 / self._hz)
         self._latency.fill(np.nan)
         self._dones[:] = False
-        pads = actions[:, 1:] @ self._masks
+        self._late[:] = False
         for i, game in enumerate(self.sims):
             if game is not None:
-                sx, sy = self._sticks[actions[i, 0]]
-                sent = game.act(int(sx), int(sy), int(pads[i]))
+                self._late[i] = time.perf_counter_ns() - self._meta[i]["capture_ns"] > 1_000_000_000 / self._hz
+                if not self._late[i]:
+                    self._submitted[i] = actions[i]
+                sx, sy = self._sticks[self._submitted[i, 0]]
+                pad = self._submitted[i, 1:] @ self._masks
+                sent = game.act(int(sx), int(sy), int(pad))
+                self._actions[i][game._seq] = self._submitted[i].copy()
                 self._latency[i] = (sent - self._meta[i]["capture_ns"]) / 1e6
-                self._ticks[i] += 1
+                self._ticks[i] += elapsed
+                self._decisions[i] += 1
+                self._late_total[i] += int(self._late[i])
+                self._intervals[i] += elapsed
+                self._held[i] += elapsed - 1 + int(self._late[i])
         while (left := deadline - time.perf_counter_ns()) > 0:
             time.sleep(left / 1e9)
         for i, game in enumerate(self.sims):
@@ -276,12 +313,25 @@ class RtFleet:
                 self._boots[i] = None
                 self._ticks[i] = 0
                 self._dones[i] = True
+                self._executed[i] = 0
+                self._executed[i, 0] = 12
+                self._submitted[i] = self._executed[i]
+                self._actions[i] = {1: self._executed[i].copy()}
                 self._capture(i)
         self._age(time.perf_counter_ns())
         return self.frames
 
     def latency_ms(self):
         return self._latency.copy()
+
+    def executed_actions(self):
+        return self._executed.copy()
+
+    def late_actions(self):
+        return self._late.copy()
+
+    def deadline_stats(self):
+        return {"decisions": int(self._decisions.sum()), "late_decisions": int(self._late_total.sum()), "controller_intervals": int(self._intervals.sum()), "held_intervals": int(self._held.sum())}
 
     def stats(self):
         return {

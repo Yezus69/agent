@@ -20,8 +20,9 @@ def ortho(m, gain=math.sqrt(2)):
 
 
 class S1(nn.Module):
-    def __init__(self, factors, patches, feat=768, text=768, dim=256, hidden=512, heads=4, press=0.1):
+    def __init__(self, factors, patches, feat=768, text=768, dim=256, hidden=512, heads=4, press=0.1, direct=True):
         super().__init__()
+        self.direct = direct
         self.factors, self.nf = list(factors), sum(factors)
         self.proj, self.pos = ortho(nn.Linear(feat, dim)), nn.Parameter(torch.zeros(patches, dim))
         self.text = ortho(nn.Linear(text, dim))
@@ -51,7 +52,8 @@ class S1(nn.Module):
     def see(self, x):
         k = self.proj(x["patches"].float()) + self.pos
         q = torch.cat([self.text(x["text"]).unsqueeze(1), self.target(x["target"]), self.meta(x["meta"]).unsqueeze(1), self.scene.expand(len(k), -1, -1)], 1)
-        a = self.attn(q, k, k, need_weights=False)[0].flatten(1)
+        a = self.attn(q, k, k, need_weights=False)[0]
+        a = (F.layer_norm(a, (a.shape[-1],)) + F.layer_norm(q, (q.shape[-1],)) if self.direct else a).flatten(1)
         g = x["gray"].float() / 255
         m = self.motion(torch.stack([g[:, 0], g[:, 0] - g[:, 1]], 1))
         return self.mix(torch.cat([a, m, self.pad(self.onehot(x["prev_pad"]))], 1))
@@ -62,12 +64,13 @@ class S1(nn.Module):
         with torch.autocast("cuda", enabled=False):
             hs, h = self.gru(z.float(), h.float()[None].contiguous())
         ref = x["prior"] + self.base
-        r = BOUND * torch.tanh(self.actor(hs).float() / BOUND) * x["open"]
+        r = self.actor(hs).float()
+        r = (r if self.direct else BOUND * torch.tanh(r / BOUND)) * x["open"]
         logp = [F.log_softmax(l, -1) for l in (ref + r).split(self.factors, -1)]
         if action is None:
             action = torch.cat([torch.multinomial(p.flatten(0, 1).exp(), 1) for p in logp], 1).view(T, B, -1)
         drift = sum((p.exp() * (p - F.log_softmax(q, -1))).sum(-1) for p, q in zip(logp, ref.split(self.factors, -1)))
-        probs, feat = torch.cat([p.exp() for p in logp], -1), hs.detach()
+        probs, feat = torch.cat([p.exp() for p in logp], -1), hs if self.direct else hs.detach()
         return action, r, probs, self.value(feat).squeeze(-1).float(), self.success(feat).squeeze(-1).float(), drift, h[0]
 
 

@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -21,6 +23,7 @@ class Watch:
     def __call__(self, t, d):
         names = t.dtype.names
         dead = (t["flags"] & 2) > 0
+        self.dead[d] = False
         self.deaths += int((dead & ~self.dead).sum())
         self.dead, self.episodes = dead, self.episodes + int(d.sum())
         self.stars = np.maximum(self.stars, t["stars"])
@@ -33,24 +36,47 @@ class Watch:
 
 if __name__ == "__main__":
     p = arguments()
+    p.set_defaults(realtime=True)
+    p.add_argument("--lockstep", dest="realtime", action="store_false")
     p.add_argument("--source", required=True)
     p.add_argument("--arm", required=True, choices=list(ARMS))
+    p.add_argument("--episodes", type=int, default=0)
     args = p.parse_args()
+    if args.episodes < 0:
+        p.error("--episodes must be nonnegative")
     from couch.agent.play import play
 
     run, source, arm = Path(args.run), Path(args.source), dict(ARMS[args.arm])
     if run.exists():
         raise SystemExit(f"{run} exists: evaluation needs a fresh directory")
     run.mkdir(parents=True)
-    shutil.copytree(source / "mind", run / "mind", ignore=shutil.ignore_patterns("snapshots", "history", "log.jsonl"))
+    omit = lambda path, names: set(names) & ({"snapshots", "log.jsonl", "history"} if Path(path) == source / "mind" else {"snapshots", "log.jsonl"})
+    shutil.copytree(source / "mind", run / "mind", ignore=omit)
+    if (source / "episodes").exists():
+        shutil.copytree(source / "episodes", run / "episodes", copy_function=os.link, ignore=shutil.ignore_patterns("*.tmp.npz"))
+    first_episodes = {i: 1 + max((int(path.name.split("_")[1]) for path in (run / "episodes").glob(f"e{i:02d}_*.npz")), default=-1) for i in range(min(args.record, args.envs))}
+    fingerprint = hashlib.sha256()
+    for path in sorted((run / "mind").rglob("*")):
+        if path.is_file():
+            fingerprint.update(str(path.relative_to(run / "mind")).encode())
+            fingerprint.update(path.read_bytes())
+    meta = json.loads((source / "meta.json").read_text()) if (source / "meta.json").exists() else {}
+    model_seed = meta.get("model_seed", meta.get("seed", 0))
     ledger = lambda: json.loads((run / "mind" / "ledger.json").read_text()) if (run / "mind" / "ledger.json").exists() else {}
     before = ledger()
-    if not arm.pop("fresh", False):
-        shutil.copy(source / "ckpt.pt", run / "ckpt.pt")
+    initial = arm.pop("fresh", False)
+    checkpoint = source / ("initial.pt" if initial else "ckpt.pt")
+    if checkpoint.exists():
+        shutil.copy(checkpoint, run / "ckpt.pt")
+    elif initial:
+        arm["direct"] = False
+    else:
+        raise SystemExit(f"{checkpoint} does not exist")
     env = make_env(args, run)
     watch, miles = Watch(env.n), Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, learn=False, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
+        out = play(env, run, args.minutes, learn=False, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, model_seed=model_seed, episode_limit=args.episodes, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
+        deadlines = env.deadline_stats() if args.realtime else None
     finally:
         env.close()
     events, _ = store.tail(run)
@@ -60,14 +86,22 @@ if __name__ == "__main__":
             goals.setdefault(e["goal"], {}).setdefault(e["outcome"], 0)
             goals[e["goal"]][e["outcome"]] += 1
     lat = np.array(out["lat_ms"], np.float32)
+    lat = lat[np.isfinite(lat)]
     gain = lambda name, row: {k: row[k] - (before.get(name, {}).get(k, 0) if before.get(name, {}).get("version") == row["version"] else 0) for k in ("attempts", "success", "failure", "timeout")}
-    report = {"arm": args.arm, "source": str(source), "ticks": out["ticks"], "telemetry": watch.report() | {"per_episode": miles.total}, "skills": {name: gain(name, row) for name, row in ledger().items() if "@" not in name}, "goals_recorded_envs": goals}
+    report = {"arm": args.arm, "source": str(source), "realtime": args.realtime, "seed": args.seed, "model_seed": model_seed, "source_mind_sha256": fingerprint.hexdigest(), "checkpoint": str(checkpoint) if checkpoint.exists() else "fresh zero policy head; original initial weights unavailable", "thinker_on": (run / "mind" / "log.jsonl").exists(), "ticks": out["ticks"], "telemetry": watch.report() | {"per_episode": miles.total, "castle_course_available": miles.available, "height_available": miles.height_available}, "skills": {name: gain(name, row) for name, row in ledger().items() if "@" not in name}, "goals_recorded_envs": goals}
+    report |= {"episode_limit": args.episodes, "first_recorded_episode": first_episodes}
     if len(lat):
-        report["latency_ms"] = {"p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "late_frac": float((lat > 100).mean())}
+        report["latency_ms"] = {"p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "late_frac": float((lat > 100).mean()), "samples": len(lat)}
+    if deadlines is not None:
+        report["deadlines"] = deadlines
+    if not miles.available:
+        report["telemetry"]["limitation"] = "Real-time protocol exposes stars, death and save progress only; castle, course and height are unavailable."
+    elif not miles.height_available:
+        report["telemetry"]["limitation"] = "Real-time protocol exposes castle and course flags; height is unavailable."
     (run / "report.json").write_text(json.dumps(report, indent=1))
     print(json.dumps(report, indent=1))
-    for env_i in range(args.record):
-        ep = 0
+    for env_i, first in first_episodes.items():
+        ep = first
         while (clip := store.load(run, env_i, ep, 0, 10**6)) and clip.get("frames"):
             pick = range(0, len(clip["frames"]), 50)
             store.sheet([clip["frames"][j] for j in pick], [f"{clip['tick'][j] / 10:.0f}s {clip['goal'][j]}" for j in pick], run / "sheets" / f"e{env_i:02d}_{ep:03d}.png", cols=8)

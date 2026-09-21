@@ -204,7 +204,9 @@ def _statuses(skill, s, indices):
         yes, no = skill.success(window), skill.failure(window)
         if yes and no:
             raise SkillError(f"{skill.name}: success and failure both fired at tick {tick}")
-        status[tick] = 1 if yes else 2 if no else 0
+        status[tick] = 1 if yes else 2 if no else 3 if tick >= skill.timeout else 0
+        if status[tick]:
+            break
     return status
 
 
@@ -400,7 +402,11 @@ class Mind:
 
 
 def shadow(skill, clips):
-    fires, first_fire, gains, errors = {}, {}, {}, []
+    fires, first_fire, gains, errors, cases, counterexamples = {}, {}, {}, [], [], []
+    names = sorted(set(skill.targets) | {a.value for n in ast.walk(ast.parse(skill.source))
+                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                   and n.func.attr in ("x", "y", "score", "area", "seen", "dist")
+                   for a in n.args if isinstance(a, ast.Constant) and isinstance(a.value, str)})
     for i, (label, sig) in enumerate(clips):
         fires.setdefault(label, [])
         first_fire.setdefault(label, [])
@@ -411,10 +417,24 @@ def shadow(skill, clips):
             progress = skill.progress(sig)
             status = _statuses(skill, sig, range(sig.T))
             hits = np.flatnonzero(status == 1)
+            terminal = np.flatnonzero(status)
+            tick = int(terminal[0]) if len(terminal) else sig.T - 1
+            case = {"index": i, "label": label, "tick": tick,
+                    "outcome": ("none", "success", "failure", "timeout")[status[tick]]}
+            cases.append(case)
             fires[label].append(bool(len(hits)))
             if len(hits):
                 first_fire[label].append(int(hits[0]))
             gains[label].append(float(progress[-1] - progress[0]))
+            if bool(len(hits)) != (label == "success") and len(counterexamples) < 3:
+                start = max(tick + 1 - WINDOW, 0)
+                window = sig[start:tick + 1]
+                rounded = lambda x: [round(float(v), 3) if np.isfinite(v) else None for v in x]
+                counterexamples.append(case | {"window_start": start,
+                    "scene_last": {k: rounded(getattr(window, k)[-8:]) for k in ("motion", "cut", "dark")},
+                    "targets": {name: {"score_min_max_last": rounded([np.min(window.score(name)), np.max(window.score(name)), window.score(name)[-1]]),
+                                       "seen_0_1_unknown": [int(np.sum(window.seen(name) == v)) for v in (0, 1)] + [int(np.isnan(window.seen(name)).sum())],
+                                       "seen_last": rounded(window.seen(name)[-8:])} for name in names}})
         except Exception as exc:
             fires[label].append(False)
             errors.append(f"{label}[{i}]: {exc}")
@@ -424,13 +444,14 @@ def shadow(skill, clips):
     return {"fires": fire_rates,
             "first_fire": {label: float(np.mean(values)) if values else None for label, values in first_fire.items()},
             "progress_gain": {label: float(np.mean(values)) if values else None for label, values in gains.items()},
-            "errors": errors, "pass": bool(passed)}
+            "errors": errors, "pass": bool(passed), "counterexamples": counterexamples, "clips": cases}
 
 
 def negatives(sig):
-    reverse = type(sig)(sig.names, sig.match[::-1].copy(), sig.motion[::-1].copy(), sig.cut[::-1].copy(),
-                        sig.dark[::-1].copy(), sig.pad[::-1].copy(), sig.buttons)
-    out = [("reversed", reverse)]
+    reverse = type(sig)(sig.names, sig.match[::-1].copy(), np.r_[0, sig.motion[:0:-1]] if sig.T else [],
+                        np.r_[0, sig.cut[:0:-1]] if sig.T else [], sig.dark[::-1].copy(),
+                        sig.pad[::-1].copy(), sig.buttons, sig._hi)
+    out = [("reversed", reverse, slice(None, None, -1))]
     camera = [i for i, name in enumerate(sig.buttons) if name.upper().startswith("C_") or
               name.upper() in ("CUP", "CDOWN", "CLEFT", "CRIGHT")]
     if not camera or not sig.T:
@@ -443,5 +464,5 @@ def negatives(sig):
     edges = np.diff(np.r_[False, mask, False].astype(np.int8))
     for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
         if end - start >= 2 and held[start:end, camera].any():
-            out.append(("camera", sig[start:end]))
+            out.append(("camera", sig[start:end], slice(start, end)))
     return out

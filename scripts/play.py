@@ -31,27 +31,38 @@ class Milestones:
         self.castle, self.course, self.star = (np.zeros(n, bool) for _ in range(3))
         self.height = np.full(n, -1e9)
         self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
-        self.window = {"episodes": 0, "castle": 0, "course": 0, "star": 0, "course_height_max": -1e9}
+        self.window = self.total | {"course_height_max": None}
+        self.available = None
+        self.height_available = None
 
     def __call__(self, t, d):
-        if "level" in t.dtype.names:
-            self.castle |= t["level"] == 6
-            course = t["level"] == 9
-            self.course |= course
-            self.height = np.where(course, np.maximum(self.height, t["y"]), self.height)
-        self.star |= t["stars"] > 0
+        if self.available is None:
+            self.available = "level" in t.dtype.names or bool("flags" in t.dtype.names and np.all(t["flags"] & 4))
+            self.height_available = "level" in t.dtype.names and "y" in t.dtype.names
+            if not self.available:
+                self.total["castle"] = self.total["course"] = None
+                self.window["castle"] = self.window["course"] = None
         for i in np.flatnonzero(d):
             for k, v in (("episodes", True), ("castle", self.castle[i]), ("course", self.course[i]), ("star", self.star[i])):
-                self.total[k] += int(v)
-                self.window[k] += int(v)
-            self.window["course_height_max"] = max(self.window["course_height_max"], float(self.height[i]))
+                if self.total[k] is not None:
+                    self.total[k] += int(v)
+                    self.window[k] += int(v)
+            if self.height[i] > -1e9:
+                self.window["course_height_max"] = max(self.window["course_height_max"] or -1e9, float(self.height[i]))
             self.castle[i] = self.course[i] = self.star[i] = False
             self.height[i] = -1e9
+        if self.available:
+            self.castle |= (t["level"] == 6) if "level" in t.dtype.names else (t["flags"] & 8) != 0
+            course = (t["level"] == 9) if "level" in t.dtype.names else (t["flags"] & 16) != 0
+            self.course |= course
+            if self.height_available:
+                self.height = np.where(course, np.maximum(self.height, t["y"]), self.height)
+        self.star |= t["stars"] > 0
         if time.time() - self.last >= self.every:
-            row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "open_castle": int(self.castle.sum()), "open_course": int(self.course.sum())}
+            row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "open_castle": int(self.castle.sum()) if self.available else None, "open_course": int(self.course.sum()) if self.available else None}
             with open(self.path, "a") as f:
                 f.write(json.dumps(row) + chr(10))
-            self.last, self.window = time.time(), {"episodes": 0, "castle": 0, "course": 0, "star": 0, "course_height_max": -1e9}
+            self.last, self.window = time.time(), {k: 0 if v is not None else None for k, v in self.total.items()} | {"course_height_max": None}
 
 
 def arguments():

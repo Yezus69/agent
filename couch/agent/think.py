@@ -33,15 +33,16 @@ S1 sees frozen visual features, motion, target descriptors, its previous pad,
 goal text and goal age. It has recurrent memory across goals within an episode.
 It can learn timing, movement and button combinations, but a new sentence does
 not give it motor competence. HOW S1 LEARNS: from whole attempts of your skills.
-Every tick of an attempt is credited with how the attempt ENDED: +1 for your
-success verdict, 0 for failure or timeout, plus half of how much your
-progress(s) rose from that tick to the attempt's last tick; S1 then imitates its
-own attempts that ended better than it expected, the early decisions included.
-Consequences for you: a skill that never succeeds teaches nothing, so after
-about 50 attempts at 0% split it into an effect that does happen sometimes;
-progress must be highest AT the destination, because an attempt that merely ends
-with high progress is reinforced too (progress on a big landmark's size pays for
-ending at its nearest face); a verdict that fires on the wrong scene teaches the
+Returns use +1 for your success verdict, 0 for failure or timeout, and unclipped
+changes in half of progress(s), smoothed over five ticks. S1 increases the
+likelihood of its own certified successful actions when their return exceeds
+its prediction, including early decisions, with a KL penalty for drifting from
+its prior. Its value and success predictions also learn from unsuccessful
+attempts. This recipe does not guarantee motor improvement. With no successes
+it has no successful actions to reinforce: after about 50 attempts at 0%, inspect
+failures and split the effect into one that sometimes happens. Progress must be
+a state potential highest AT the destination, not accumulated time or the size
+of a landmark's wrong face. A verdict that fires on the wrong scene teaches the
 wrong scene. TRAPS: when audits or failures show the agent in a state it does
 not leave for hundreds of ticks (fallen into water, a pit, behind a fence), that
 state needs three things from you: a target that detects it, a failure() verdict
@@ -104,7 +105,7 @@ SKILL SOURCE: assign TEXT (plain-language effect), TARGETS (primary first, optio
 anchor second), PRIOR ('toward', 'away', 'none'), BUTTONS (real button names worth
 exploring, possibly empty), TIMEOUT (positive ticks; 300 is 30 s at 10 Hz).
 Define progress(s), success(s), failure(s). progress returns float[s.T] in [0,1].
-Its tick-to-tick difference is clipped to [-0.1,0.1], initially zero. The first
+Half its value is smoothed over five ticks, then differenced without clipping. The first
 success adds +1; failure and TIMEOUT add 0: a failure verdict only ends a hopeless
 attempt early, it is not a punishment (a penalty made S1 avoid the whole region
 where the failure happens, the way to the goal included). success/failure judge the LAST tick and
@@ -224,7 +225,14 @@ the target to be seen (score), never area alone: area is meaningless when unseen
 label(skill,env,ep,t0,t1,outcome): record a visually supported success or failure.
 write_skill(name,source): compile into shadow, automatically recompute signals
 using CURRENT targets on that skill's labels and generated negatives, return
-fires by label, first_fire, progress_gain, errors and pass. Inspect all fields.
+fires by label, first_fire, progress_gain, errors and pass. Only the first terminal
+verdict before TIMEOUT counts, just as in play. Failed clips include the exact
+source and terminal tick, the last window's target scores, counts of seen/absent/
+unknown ticks, and recent scene signals. null means unknown, not absent. The
+first counterexample's preceding context and tested frames are shown next turn
+(the tested frames are reversed for a synthetic reversed clip). A label may
+truncate the cause or consequence: inspect the earlier context and extend or
+correct the label when needed, rather than weakening a verifier to fit it.
 activate(name): only the last passing report for this exact candidate, targets
 and labels permits activation. Pointing/relabeling invalidates old approvals;
 write_skill again to revalidate. Empty evidence cannot authorise activation.
@@ -469,6 +477,7 @@ class Think:
         self.event_id = 0
         self.calls = deque(maxlen=8)
         self.turn = True
+        self.serviced, self.last_skill = {}, None
 
     def vision(self, frames):
         hw = frames[0].shape[:2]
@@ -593,12 +602,17 @@ class Think:
                     except (ValueError, KeyError):
                         continue
         targets = sorted(p.stem for p in (self.path / "targets").glob("*.pt"))
-        system = CORE + "\nGAME BRIEF\n" + self.brief + "\n\nPER-GAME GUIDANCE\n" + read(self.path / "prompt.md")
+        names = list(dict.fromkeys(name for name in
+                     (event.get("goal") or event.get("skill") or event.get("name"), self.last_skill) if name))[:2]
+        sources = {name: {kind: read(self.path / "skills" / kind / f"{name}.py")
+                         for kind in ("active", "shadow")} for name in names}
+        system = "GAME BRIEF\n" + self.brief + "\n\n" + CORE + "\n\nPER-GAME GUIDANCE\n" + read(self.path / "prompt.md")
         notes = read(self.path / "notes.md")
         if len(notes) > 6000:
             notes = "[the notebook is too long and only its end is shown: use rewrite_notes to keep a short plan and the durable facts]\n" + notes[-6000:]
         parts = ["NOTEBOOK\n" + notes, "YOUR LAST AUDITS\n" + "\n".join(read(self.path / "audits.md").splitlines()[-6:]), "LEDGER\n" + "\n".join(table),
                  "ACTIVE PROGRAM\n" + read(self.path / "program.py"), "ACTIVE SKILLS\n" + json.dumps(skills),
+                 "CURRENT SKILL SOURCE (active runs; shadow is the candidate being tested)\n" + json.dumps(sources),
                  "KNOWN TARGETS\n" + json.dumps(targets), "BUTTON NAMES\n" + (json.dumps(self.buttons) if self.buttons else "unknown; store has no button-name metadata"),
                  "LOAD ERRORS\n" + json.dumps(self.mind.errors),
                  "CERTIFIED PROGRESS PER EPISODE, newest window last (reached = fraction of episodes in which the skill succeeded; this is what the guard protects and what you are here to raise)\n" + json.dumps([{k: w[k] for k in ("episodes", "goal_frac", "reached")} for w in self.guard.state["windows"][-3:]]),
@@ -657,7 +671,7 @@ class Think:
             row = json.loads(line)
             if row["skill"] == skill.name:
                 labelled[tuple(row[k] for k in ("env", "ep", "t0", "t1"))] = row
-        clips, errors, unknown_buttons = [], [], False
+        clips, origins, errors, unknown_buttons = [], [], [], False
         before = self.stamp()
         for row in labelled.values():
             try:
@@ -666,11 +680,25 @@ class Think:
                 buttons = self.button_names(data["pad"].shape[1])
                 unknown_buttons |= buttons != self.buttons
                 sig = resignal(self.eyes, self.targets, data["frames"], data["pad"], buttons)
-                clips.append((row["outcome"], sig))
-                clips.extend(negatives(sig))
+                for label, value, index in [(row["outcome"], sig, slice(None)), *negatives(sig)]:
+                    clips.append((label, value))
+                    origins.append((row, data["tick"][index]))
             except Exception as error:
                 errors.append(f"{row}: {type(error).__name__}: {error}")
         report = shadow(skill, clips)
+        for case in report["clips"] + report["counterexamples"]:
+            row, ticks = origins[case["index"]]
+            case["source"] = {k: row[k] for k in ("env", "ep", "t0", "t1")}
+            case["source"]["tick"] = int(ticks[case["tick"]])
+        if report["counterexamples"]:
+            case = report["counterexamples"][0]
+            row, ticks = origins[case["index"]]
+            context = [(row["env"], row["ep"], int(t)) for t in
+                       np.unique(np.linspace(max(0, row["t0"] - 100), row["t0"] - 1, min(3, row["t0"]), dtype=int))]
+            tested = [(row["env"], row["ep"], int(ticks[t])) for t in
+                      np.unique(np.linspace(case["window_start"], case["tick"], min(6, case["tick"] + 1), dtype=int))]
+            self.views = context + tested
+            report["frames_next_turn"] = {"preceding_context": context, "tested_window": tested}
         report.setdefault("errors", []).extend(errors)
         if not labelled:
             report["errors"].append("No labelled own-play clips; an empty shadow pass cannot authorise activation")
@@ -768,6 +796,7 @@ class Think:
             return {"label": args}
         if tool == "write_skill":
             self.checked.pop(args["name"], None)
+            self.last_skill = args["name"]
             skill = self.mind.propose(args["name"], args["source"])
             return {"name": skill.name, "version": skill.version, "shadow": self.check_skill(skill)}
         if tool == "activate":
@@ -866,7 +895,8 @@ class Think:
         if not self.pending:
             return None
         counts = Counter(group(event) for event in self.pending)
-        chosen = min(self.pending, key=lambda e: (priority(e), -counts[group(e)], e.get("wall", 0)))
+        chosen = min(self.pending, key=lambda e: (priority(e), self.serviced.get(group(e), 0), -counts[group(e)], e.get("wall", 0)))
+        self.serviced[group(chosen)] = time.monotonic()
         self.pending.remove(chosen)
         self.turn = chosen["kind"] != "round"
         if chosen["kind"] == "round":

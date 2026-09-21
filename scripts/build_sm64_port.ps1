@@ -25,6 +25,7 @@ $Bash = "C:\msys64\usr\bin\bash.exe"
 $TelemV1Patch = Join-Path $PSScriptRoot "patches\rl_telem_v1.patch"
 $Frame640Patch = Join-Path $PSScriptRoot "patches\rl_frame_640x360.patch"
 $TelemV2Patch = Join-Path $PSScriptRoot "patches\rl_telem_v2.patch"
+$RtMilestonesPatch = Join-Path $PSScriptRoot "patches\rl_rt_milestones.patch"
 $BuildModeMarker = Join-Path $OutputRoot ".last-native-build-mode"
 
 function Get-CleanGitRevision([string]$Path, [string]$Label) {
@@ -127,6 +128,7 @@ $BuilderSourceRevision = Get-CleanGitRevision $RepoRoot "Builder repository"
 $TelemV1AppliedByBuild = $false
 $Frame640AppliedByBuild = $false
 $TelemV2AppliedByBuild = $false
+$RtMilestonesAppliedByBuild = $false
 try {
 
 # TELEMv1 adds the fixed 24-byte tail and the one-shot native seed handshake.
@@ -168,6 +170,17 @@ if ($Telem -eq 2 -and !(Test-GitPatch $PortRoot $TelemV2Patch -Reverse)) {
     $TelemV2AppliedByBuild = $true
 }
 
+if (!(Test-GitPatch $PortRoot $RtMilestonesPatch -Reverse)) {
+    if (!(Test-GitPatch $PortRoot $RtMilestonesPatch)) {
+        throw "RT milestone patch is neither fully applied nor cleanly applicable."
+    }
+    & git -C $PortRoot apply $RtMilestonesPatch
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply RT milestone patch."
+    }
+    $RtMilestonesAppliedByBuild = $true
+}
+
 # Keep this explicit postcondition even after git accepts the patch.  It makes
 # the independent boot-, transition-, camera-, and perception-safety
 # requirements reviewable and prevents an accidentally weakened replacement
@@ -205,6 +218,11 @@ $BridgeSafetySentinels = [ordered]@{
     "sealed RT star count" = 'meta.star_count = rl_rt_star_count()'
     "sealed monotonic RT progress count" = 'meta.progress_count = rl_rt_progress_count()'
     "sealed RT judge flags" = 'meta.judge_flags = (rl_rt_complete()'
+    "RT location support" = '#define RL_RT_JUDGE_LOCATION 4'
+    "RT castle flag" = '#define RL_RT_JUDGE_CASTLE 8'
+    "RT course flag" = '#define RL_RT_JUDGE_BOB 16'
+    "RT castle location" = 'gCurrLevelNum == LEVEL_CASTLE ? RL_RT_JUDGE_CASTLE : 0'
+    "RT course location" = 'gCurrLevelNum == LEVEL_BOB ? RL_RT_JUDGE_BOB : 0'
     "TELEMv1 fixed byte count" = '#define RL_TELEM_BYTES 24'
     "TELEMv1 capability" = '\"telem\":\"TELEMv1\"'
     "TELEMv1 byte capability" = '\"telem_bytes\":24'
@@ -464,6 +482,7 @@ if ($Mode -ne "all") {
 Write-Host "Build complete: $OutputRoot"
 } finally {
     $CleanupPatches = @(
+        @($RtMilestonesAppliedByBuild, $RtMilestonesPatch),
         @($TelemV2AppliedByBuild, $TelemV2Patch),
         @($Frame640AppliedByBuild, $Frame640Patch),
         @($TelemV1AppliedByBuild, $TelemV1Patch)
