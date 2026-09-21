@@ -146,8 +146,13 @@ Do not use elapsed ticks or episode IDs as a fixed route through a particular ru
 
 TOOLS: exactly one per answer, JSON {"thought":...,"tool":...,"args":{...}}.
 look(env,ep,t0,n,stride): show up to 8 stored frames next turn; t0 is inclusive.
-point(name,env,ep,tick,box,fixed): box [x0,y0,x1,y1] in 0..1000; appends an
-exemplar, then reports score/x/y/area on five other recent frames when available.
+point(name,env,ep,tick,box,fixed,reset): box [x0,y0,x1,y1] in 0..1000; appends an
+exemplar (reset=true first DISCARDS all earlier exemplars of that name), then
+reports score/x/y/area on five other recent frames when available. A match is the
+best over all exemplars, so one bad exemplar pollutes the target for good: if it
+scores high or reads a large area on frames that do not contain the object, point
+again with reset=true on a clean frame with a tight box. A verifier must require
+the target to be seen (score), never area alone: area is meaningless when unseen.
 label(skill,env,ep,t0,t1,outcome): record a visually supported success or failure.
 write_skill(name,source): compile into shadow, automatically recompute signals
 using CURRENT targets on that skill's labels and generated negatives, return
@@ -192,7 +197,7 @@ TEXT = {"type": "string"}
 INDEX = {"type": "integer", "minimum": 0}
 TOOLS = {
     "look": {"env": INDEX, "ep": INDEX, "t0": INDEX, "n": {"type": "integer", "minimum": 1, "maximum": 8}, "stride": {"type": "integer", "minimum": 1}},
-    "point": {"name": NAME, "env": INDEX, "ep": INDEX, "tick": INDEX, "box": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}, "fixed": {"type": "boolean"}},
+    "point": {"name": NAME, "env": INDEX, "ep": INDEX, "tick": INDEX, "box": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}, "fixed": {"type": "boolean"}, "reset": {"type": "boolean"}},
     "label": {"skill": NAME, "env": INDEX, "ep": INDEX, "t0": INDEX, "t1": INDEX, "outcome": {"type": "string", "enum": ["success", "failure"]}},
     "write_skill": {"name": NAME, "source": TEXT},
     "activate": {"name": NAME},
@@ -467,6 +472,8 @@ class Think:
             data = self.clip(*ref, ref[2] + 1)
             self.vision(data["frames"])
             patches, _ = self.eyes(np.stack(data["frames"]))
+            if args["reset"]:
+                (self.path / "targets" / f"{args['name']}.pt").unlink(missing_ok=True)
             self.targets.add(args["name"], patches[0], box.tolist(), fixed=args["fixed"])
             self.checked.clear()
             self.targets.refresh()
@@ -539,11 +546,13 @@ class Think:
                 return 1
             if kind == "skill_error":
                 return 2
-            if kind == "stall":
+            if kind == "round":
                 return 3
-            if kind == "goal" and event.get("outcome") in ("failure", "timeout"):
+            if kind == "stall":
                 return 4
-            return 5 if kind == "round" else 6 if kind == "goal" else 7
+            if kind == "goal" and event.get("outcome") in ("failure", "timeout"):
+                return 5
+            return 6 if kind == "goal" else 7
 
         def group(event):
             outcome = event.get("outcome")
