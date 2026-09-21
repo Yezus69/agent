@@ -42,11 +42,12 @@ class Buffer:
         self.attempt, self.term = np.zeros((T + 1, n), np.int64), np.zeros((T + 1, n), np.int8)
         self.ep, self.etick = np.zeros((T + 1, n), np.int64), np.zeros((T + 1, n), np.int64)
         self.since = np.zeros((T + 1, n), np.int64)
+        self.trust = torch.zeros((T + 1, n), device=dev)
 
     def carry(self, other, T):
         for k in self.x:
             self.x[k][0] = other.x[k][T]
-        for a, b in ((self.act, other.act), (self.logp, other.logp), (self.val, other.val)):
+        for a, b in ((self.act, other.act), (self.logp, other.logp), (self.val, other.val), (self.trust, other.trust)):
             a[0] = b[T]
         for a, b in ((self.goal, other.goal), (self.attempt, other.attempt), (self.term, other.term), (self.ep, other.ep), (self.etick, other.etick), (self.since, other.since)):
             a[0] = b[T]
@@ -72,6 +73,7 @@ def play(
     clip=0.2,
     epochs=3,
     ent_coef=0.005,
+    kl_coef=0.2,
     max_norm=0.5,
     round_every=10,
     save_every=10,
@@ -251,7 +253,9 @@ def play(
                     lo, hi = max(WINDOW + a - int(b.since[a, i]), 0), WINDOW + e + (term != 5) + 1
                     s = Sig(base_hist["names"], base_hist["match"][lo:hi, i], base_hist["motion"][lo:hi, i], base_hist["cut"][lo:hi, i], base_hist["dark"][lo:hi, i], base_hist["pad"][lo:hi, i], buttons, base_hist["hi"])
                     try:
-                        d = np.clip(np.diff(np.asarray(snap[name].progress(s), np.float32)), -0.1, 0.1)
+                        p = np.asarray(snap[name].progress(s), np.float32)
+                        p = np.convolve(np.concatenate([np.full(4, p[0], np.float32), p]), np.ones(5, np.float32) / 5, "valid")
+                        d = np.clip(np.diff(p), -0.1, 0.1)
                         rew[a : e + 1, i] = np.nan_to_num(d if term != 5 else np.append(d, 0.0))[-(e - a + 1) :]
                     except Exception as err:
                         broken.add(name)
@@ -281,7 +285,7 @@ def play(
                 g = torch.from_numpy(g).to(dev)
                 x = {k: v[:T, g] for k, v in b.x.items()}
                 with cast():
-                    _, lp, ent, v, succ, effect, _ = learner(x, b.h0[g], b.act[:T, g])
+                    _, lp, ent, v, succ, effect, drift, _ = learner(x, b.h0[g], b.act[:T, g])
                 w = has[:, g]
                 k = w.sum().clamp_min(1)
                 a = adv[:, g]
@@ -291,14 +295,15 @@ def play(
                 v_loss = 0.5 * ((v - ret[:, g]).pow(2) * w).sum() / k
                 s_loss = (F.binary_cross_entropy_with_logits(succ, label_t[:, g], reduction="none") * known_t[:, g]).sum() / known_t[:, g].sum().clamp_min(1)
                 e_loss = (F.smooth_l1_loss(effect, eff_y[:, g], reduction="none").sum(-1) * eff_w[:, g]).sum() / eff_w[:, g].sum().clamp_min(1)
-                loss = pg + 0.5 * v_loss - ent_coef * (ent * w).sum() / k + 0.5 * s_loss + 0.5 * e_loss
+                d_loss = (drift * b.trust[:T, g] * w).sum() / k
+                loss = pg + 0.5 * v_loss - ent_coef * (ent * w).sum() / k + 0.5 * s_loss + 0.5 * e_loss + kl_coef * d_loss
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm)
                 opt.step()
-                stats.append(torch.stack([pg, v_loss, (ent * w).sum() / k, s_loss, e_loss, (((ratio - 1) - (lp - b.logp[:T, g])) * w).sum() / k]).detach())
+                stats.append(torch.stack([pg, v_loss, (ent * w).sum() / k, s_loss, e_loss, (((ratio - 1) - (lp - b.logp[:T, g])) * w).sum() / k, d_loss]).detach())
         st["updates"] += 1
-        row = dict(zip(["pg", "v_loss", "entropy", "s_loss", "e_loss", "kl"], torch.stack(stats).mean(0).tolist()))
+        row = dict(zip(["pg", "v_loss", "entropy", "s_loss", "e_loss", "kl", "drift"], torch.stack(stats).mean(0).tolist()))
         row |= {"update": st["updates"], "ticks": st["ticks"], "reward": float(rew.sum() / n), "goal_frac": float(has.mean()), "update_s": round(time.perf_counter() - t0, 2)}
         row |= {"success": int((b.term[:T] == 1).sum()), "failure": int((b.term[:T] == 2).sum()), "timeout": int((b.term[:T] == 3).sum()), "skipped": st["skipped"], "calib": calib.k}
         log(row)
@@ -366,10 +371,11 @@ def play(
                 b.h0.copy_(h)
             h_before = h
             with torch.no_grad(), cast():
-                a, lp, _, v, succ, _, h = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
+                a, lp, _, v, succ, _, _, h = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
             for k, u in x.items():
                 b.x[k][t] = u
             b.act[t], b.logp[t], b.val[t] = a[0], lp[0], v[0]
+            b.trust[t] = torch.tensor([1 - mind.ledger.rate(g) if g else 0.0 for g in goal], device=dev)
             psucc = torch.sigmoid(succ[0]).cpu().numpy()
             b.goal[t], b.attempt[t] = [g or "" for g in goal], np.where([g is not None for g in goal], attempt, 0)
             b.ep[t], b.etick[t], b.since[t] = ep, etick, since

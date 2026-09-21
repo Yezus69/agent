@@ -43,6 +43,7 @@ class S1(nn.Module):
             bias[i + 1] = math.log(press / (1 - press))
             i += f
         self.hidden = hidden
+        self.register_buffer("base", bias.clone())
 
     def onehot(self, pad):
         return torch.cat([F.one_hot(pad[..., i], f) for i, f in enumerate(self.factors)], -1).float()
@@ -68,8 +69,10 @@ class S1(nn.Module):
             action = torch.cat([torch.multinomial(p.flatten(0, 1).exp(), 1) for p in logp], 1).view(T, B, -1)
         lp = sum(p.gather(-1, action[..., i : i + 1]).squeeze(-1) for i, p in enumerate(logp))
         ent = sum(-(p.exp() * p).sum(-1) for p in logp)
+        ref = [F.log_softmax(l, -1) for l in (x["prior"] + self.base).split(self.factors, -1)]
+        drift = sum((p.exp() * (p - r)).sum(-1) for p, r in zip(logp, ref))
         effect = self.effect(torch.cat([hs, self.onehot(action)], -1)).float()
-        return action, lp, ent, self.value(hs).squeeze(-1).float(), self.success(hs).squeeze(-1).float(), effect, h
+        return action, lp, ent, self.value(hs).squeeze(-1).float(), self.success(hs).squeeze(-1).float(), effect, drift, h
 
 
 class Calibration:
