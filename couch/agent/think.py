@@ -34,7 +34,7 @@ goal text and goal age. It has recurrent memory across goals within an episode.
 It can learn timing, movement and button combinations, but a new sentence does
 not give it motor competence. HOW S1 LEARNS: from whole attempts of your skills.
 Every tick of an attempt is credited with how the attempt ENDED: +1 for your
-success verdict, -0.5 for failure, 0 for timeout, plus half of how much your
+success verdict, 0 for failure or timeout, plus half of how much your
 progress(s) rose from that tick to the attempt's last tick; S1 then imitates its
 own attempts that ended better than it expected, the early decisions included.
 Consequences for you: a skill that never succeeds teaches nothing, so after
@@ -105,7 +105,9 @@ anchor second), PRIOR ('toward', 'away', 'none'), BUTTONS (real button names wor
 exploring, possibly empty), TIMEOUT (positive ticks; 300 is 30 s at 10 Hz).
 Define progress(s), success(s), failure(s). progress returns float[s.T] in [0,1].
 Its tick-to-tick difference is clipped to [-0.1,0.1], initially zero. The first
-success adds +1; first failure adds -0.5. success/failure judge the LAST tick and
+success adds +1; failure and TIMEOUT add 0: a failure verdict only ends a hopeless
+attempt early, it is not a punishment (a penalty made S1 avoid the whole region
+where the failure happens, the way to the goal included). success/failure judge the LAST tick and
 return True, False or None for unknown. They see ONLY the current attempt's
 observations (at most the last 64 ticks of it) and are not consulted during its
 first 10 ticks: the effect must happen during the attempt, caused by the agent.

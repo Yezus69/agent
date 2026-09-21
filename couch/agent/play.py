@@ -18,7 +18,7 @@ from couch.agent.skills import GRACE, WINDOW, Mem, Mind
 CHUNK = 64
 SHAPE = 0.5
 ANCHOR = np.array([0.5, 0.8], np.float32)
-TERMINAL = {"success": 1.0, "failure": -0.5, "timeout": 0.0}
+TERMINAL = {"success": 1.0, "failure": 0.0, "timeout": 0.0}
 
 
 class Words:

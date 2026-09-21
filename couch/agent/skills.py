@@ -208,19 +208,6 @@ def _statuses(skill, s, indices):
     return status
 
 
-def rewards(skill, s):
-    progress = skill.progress(s)
-    r = np.zeros(s.T, dtype=np.float32)
-    r[1:] = np.clip(np.diff(progress), -0.1, 0.1)
-    indices = range(s.T) if s.T <= 256 else np.unique(np.linspace(0, s.T - 1, 256, dtype=int))
-    status = _statuses(skill, s, indices)
-    for code, bonus in ((1, 1.0), (2, -0.5)):
-        hits = np.flatnonzero(status == code)
-        if len(hits):
-            r[hits[0]] += bonus
-    return r, status
-
-
 def _atomic(path, text):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
