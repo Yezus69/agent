@@ -113,6 +113,7 @@ class Targets:
         patches = torch.as_tensor(patches, device=self.device, dtype=torch.float32)
         if patches.ndim != 2 or patches.shape[1] != 768:
             raise ValueError("patches must have shape [P,768]")
+        patches = patches - patches.mean(0, keepdim=True)
         exemplar = patches[self._inside(len(patches), box)].mean(0, keepdim=True)
         if not torch.isfinite(exemplar).all() or exemplar.norm() == 0:
             raise ValueError("target exemplar must be finite and nonzero")
@@ -140,6 +141,7 @@ class Targets:
         out = torch.empty((n, len(self.names), 4), device=self.device, dtype=torch.float32)
         if not self.names:
             return out
+        patches = patches - patches.mean(1, keepdim=True)
         xy, features = self._grid(p), F.normalize(patches, dim=-1)
         for k, name in enumerate(self.names):
             value = self._data[name]

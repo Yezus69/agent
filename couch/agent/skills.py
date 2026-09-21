@@ -85,13 +85,16 @@ def _compile(source, functions, fields=()):
                     raise SkillError(f"forbidden construct: {type(item).__name__}")
                 if isinstance(item, ast.Name) and (item.id.startswith("_") or
                                                   item.id not in locals_ | set(BUILTINS) | {"np"}):
-                    raise SkillError(f"forbidden name: {item.id}")
+                    raise SkillError(f"line {item.lineno}: forbidden name: {item.id} (allowed: np, {', '.join(BUILTINS)}, your parameters and locals)")
                 if isinstance(item, ast.arg) and item.arg.startswith("_"):
                     raise SkillError(f"forbidden parameter: {item.arg}")
                 if isinstance(item, ast.Attribute) and (item.attr.startswith("_") or item.attr not in ATTRIBUTES):
                     raise SkillError(f"forbidden attribute: {item.attr}")
-                if isinstance(item, (ast.Attribute, ast.Subscript)) and isinstance(item.ctx, ast.Store):
-                    raise SkillError("only local names can be assigned")
+                if isinstance(item, ast.Attribute) and isinstance(item.ctx, ast.Store):
+                    raise SkillError(f"line {item.lineno}: attributes cannot be assigned")
+                if isinstance(item, ast.Subscript) and isinstance(item.ctx, ast.Store) and not (
+                        isinstance(item.value, ast.Name) and item.value.id in locals_):
+                    raise SkillError(f"line {item.lineno}: only elements of your own local arrays can be assigned, e.g. out[i] = v")
                 if isinstance(item, ast.keyword) and (item.arg is None or item.arg.startswith("_") or item.arg == "out"):
                     raise SkillError("expanded, private and out keyword arguments are forbidden")
                 if isinstance(item, ast.AnnAssign) or (isinstance(item, ast.comprehension) and item.is_async):
