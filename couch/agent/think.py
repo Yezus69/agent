@@ -132,7 +132,7 @@ the held-button array. Numerical button columns whose names are unknown cannot
 identify a named button or certify camera-only behaviour.
 
 Only np and abs min max sum len range float int bool any all round sorted
-enumerate zip are available, plus function parameters/locals. No imports, while,
+enumerate zip slice are available, plus function parameters/locals. No imports, while,
 with, try, class, global, nonlocal, lambda, async, yield, delete, or names/attributes
 starting with _. No filesystem, network, torch, time or controller APIs. Errors
 are returned as SkillError text. Keep every-tick verifiers cheap and bounded.

@@ -20,7 +20,7 @@ class SkillError(Exception):
 
 
 BUILTINS = {name: getattr(builtins, name) for name in
-            "abs min max sum len range float int bool any all round sorted enumerate zip".split()}
+            "abs min max sum len range float int bool any all round sorted enumerate zip slice".split()}
 NUMERIC = set("abs absolute all any arange argmax argmin argsort array asarray bool_ ceil clip concatenate "
               "convolve count_nonzero cumprod cumsum diff dot exp expm1 float32 float64 floor full full_like "
               "hypot int32 int64 interp isclose isfinite isinf isnan linspace log log1p logical_and logical_not "
@@ -87,7 +87,7 @@ def _compile(source, functions, fields=()):
             for item in ast.walk(node):
                 if type(item) not in NODES or (isinstance(item, ast.FunctionDef) and item is not node):
                     raise SkillError(f"forbidden construct: {type(item).__name__}")
-                if isinstance(item, ast.Name) and (item.id.startswith("_") or
+                if isinstance(item, ast.Name) and ((item.id.startswith("_") and item.id != "_") or
                                                   item.id not in locals_ | set(BUILTINS) | {"np"}):
                     raise SkillError(f"line {item.lineno}: forbidden name: {item.id} (allowed: np, {', '.join(BUILTINS)}, your parameters and locals)")
                 if isinstance(item, ast.arg) and item.arg.startswith("_"):
