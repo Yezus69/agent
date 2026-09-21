@@ -42,8 +42,12 @@ about 50 attempts at 0% split it into an effect that does happen sometimes;
 progress must be highest AT the destination, because an attempt that merely ends
 with high progress is reinforced too (progress on a big landmark's size pays for
 ending at its nearest face); a verdict that fires on the wrong scene teaches the
-wrong scene. When a 'toward' skill's primary target comes into view after at
-least a second out of view, S1 gets a small one-time bonus for finding it. Your target-relative PRIOR and named BUTTONS softly
+wrong scene. TRAPS: when audits or failures show the agent in a state it does
+not leave for hundreds of ticks (fallen into water, a pit, behind a fence), that
+state needs three things from you: a target that detects it, a failure() verdict
+on the skill that leads into it (so the attempt ends there and S1 learns to avoid
+it instead of wasting the episode), and a recovery skill, chosen by the program
+while the detector is on, whose success is the detector turning off. Your target-relative PRIOR and named BUTTONS softly
 bias exploration; they do not execute actions or exclude alternatives. The option
 program runs locally every tick. You are too slow to time a jump or rescue a
 current frame. Write reusable, state-dependent branches, not instructions for a
@@ -459,6 +463,7 @@ class Think:
         self.guard = Guard(self.path)
         self.event_id = 0
         self.calls = deque(maxlen=8)
+        self.turn = True
 
     def vision(self, frames):
         hw = frames[0].shape[:2]
@@ -584,7 +589,10 @@ class Think:
                         continue
         targets = sorted(p.stem for p in (self.path / "targets").glob("*.pt"))
         system = CORE + "\nGAME BRIEF\n" + self.brief + "\n\nPER-GAME GUIDANCE\n" + read(self.path / "prompt.md")
-        parts = ["NOTEBOOK\n" + read(self.path / "notes.md"), "LEDGER\n" + "\n".join(table),
+        notes = read(self.path / "notes.md")
+        if len(notes) > 6000:
+            notes = "[the notebook is too long and only its end is shown: use rewrite_notes to keep a short plan and the durable facts]\n" + notes[-6000:]
+        parts = ["NOTEBOOK\n" + notes, "YOUR LAST AUDITS\n" + "\n".join(read(self.path / "audits.md").splitlines()[-6:]), "LEDGER\n" + "\n".join(table),
                  "ACTIVE PROGRAM\n" + read(self.path / "program.py"), "ACTIVE SKILLS\n" + json.dumps(skills),
                  "KNOWN TARGETS\n" + json.dumps(targets), "BUTTON NAMES\n" + (json.dumps(self.buttons) if self.buttons else "unknown; store has no button-name metadata"),
                  "LOAD ERRORS\n" + json.dumps(self.mind.errors),
@@ -789,7 +797,7 @@ class Think:
             self.mind.refresh()
             return {"program": args["source"], "errors": self.mind.errors}
         if tool == "note":
-            with (self.path / "notes.md").open("a", encoding="utf-8") as stream:
+            with (self.path / ("audits.md" if event["kind"] == "round" else "notes.md")).open("a", encoding="utf-8") as stream:
                 stream.write("\n" + args["text"] + "\n")
             return {"noted": args["text"]}
         filename = "notes.md" if tool == "rewrite_notes" else "prompt.md"
@@ -802,11 +810,13 @@ class Think:
             if event["kind"] == "window":
                 self.guard.window(event)
             elif event["kind"] == "round":
+                self.pending = [e for e in self.pending if e["kind"] != "round"]
                 for name, row in event.get("skills", {}).items():
-                    for env, ep, t0, t1, reward in row.get("top", []):
-                        self.pending.append({"kind": "round", "wall": event.get("wall", 0), "update": event["update"],
-                                             "skill": name, "env": env, "ep": ep, "t0": t0, "t1": t1,
-                                             "reward": reward, "attempts": row.get("attempts", 0), "rate": row.get("rate", 0)})
+                    for env, ep, t0, t1, reward in row.get("top", [])[:1]:
+                        if reward >= 0.5:
+                            self.pending.append({"kind": "round", "wall": event.get("wall", 0), "update": event["update"],
+                                                 "skill": name, "env": env, "ep": ep, "t0": t0, "t1": t1,
+                                                 "reward": reward, "attempts": row.get("attempts", 0), "rate": row.get("rate", 0)})
             elif event["kind"] in ("idle", "unknown_target", "skill_error", "program_gap", "stall", "goal", "cut"):
                 self.pending.append(event)
         verdict = self.guard.check()
@@ -831,11 +841,11 @@ class Think:
             if kind == "skill_error":
                 return 2
             if kind == "round":
-                return 3
+                return 3 if self.turn else 5.5
             if kind == "stall":
-                return 4
-            if kind == "goal" and event.get("outcome") in ("failure", "timeout"):
                 return 5
+            if kind == "goal" and event.get("outcome") in ("failure", "timeout"):
+                return 4
             return 6 if kind == "goal" else 7
 
         def group(event):
@@ -851,6 +861,7 @@ class Think:
         counts = Counter(group(event) for event in self.pending)
         chosen = min(self.pending, key=lambda e: (priority(e), -counts[group(e)], e.get("wall", 0)))
         self.pending.remove(chosen)
+        self.turn = chosen["kind"] != "round"
         if chosen["kind"] == "round":
             return chosen
         cluster, rest = [chosen], []

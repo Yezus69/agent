@@ -287,9 +287,6 @@ class Mem:
     def count(self, name):
         return self._count.get(name, 0)
 
-    def reached(self):
-        return sorted(self._done)
-
     def rate(self, name):
         return self.ledger.rate(name) if self.ledger is not None else 0.0
 

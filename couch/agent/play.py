@@ -17,7 +17,6 @@ from couch.agent.skills import GRACE, WINDOW, Mem, Mind
 
 CHUNK = 64
 SHAPE = 0.5
-FOUND = 0.05
 ANCHOR = np.array([0.5, 0.8], np.float32)
 TERMINAL = {"success": 1.0, "failure": -0.5, "timeout": 0.0}
 
@@ -41,7 +40,7 @@ class Ring:
         self.size = size
         self.x = {"patches": z(P, 768, dtype=torch.float16), "gray": z(2, 60, 80, dtype=torch.uint8), "text": z(768), "target": z(2, 768 + GEO)}
         self.x |= {"meta": z(META), "prev_pad": z(nfac, dtype=torch.long), "prior": z(nf)}
-        self.y = {"act": z(nfac, dtype=torch.long), "val": z(), "h0": z(hidden), "ret": z(), "known": z(), "label": z()}
+        self.y = {"act": z(nfac, dtype=torch.long), "logp": z(), "val": z(), "h0": z(hidden), "ret": z(), "adv": z(), "known": z(), "label": z()}
 
     def take(self, i, a, L):
         pos = torch.arange(a, a + L) % self.size
@@ -75,6 +74,8 @@ def play(
     seed=0,
     lr=1e-4,
     gamma=0.999,
+    lam=0.95,
+    clip=0.2,
     ent_coef=0.003,
     max_norm=0.5,
     ring=768,
@@ -139,7 +140,7 @@ def play(
     writers = [store.Writer(run, i, lambda: targets.names) for i in range(min(record, n))]
     goal, since, want, want_n = [None] * n, np.zeros(n, np.int64), [None] * n, np.zeros(n, int)
     segs, seg0, parked = [[] for _ in range(n)], np.zeros(n, np.int64), [None] * n
-    mems, found = [Mem(mind.ledger) for _ in range(n)], [set() for _ in range(n)]
+    mems, won = [Mem(mind.ledger) for _ in range(n)], [set() for _ in range(n)]
     ep, etick, psucc, ep_start = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float32), np.zeros(n, np.int64)
     ep[: len(writers)] = [w.ep for w in writers]
     lag = rng.integers(0, 2, n) if delay and not realtime else np.zeros(n, int)
@@ -172,14 +173,6 @@ def play(
                 p = SHAPE * k.progress(s)
                 p = np.convolve(np.concatenate([np.full(4, p[0], np.float32), p]), np.ones(5, np.float32) / 5, "valid")
                 r[: len(p) - 1] = np.diff(p)
-                if k.prior == "toward" and k.targets and k.targets[0] not in found[i] and s.T >= 15:
-                    seen = (s.seen(k.targets[0]) == 1).astype(np.float32)
-                    run5 = np.convolve(seen, np.ones(5), "valid") == 5
-                    gone = np.convolve(1 - seen, np.ones(10), "valid") == 10
-                    hits = [t + 4 for t in np.flatnonzero(run5) if gone[: max(t - 9, 0)].any()]
-                    if hits and hits[0] - 1 < len(r):
-                        r[max(hits[0] - 1, 0)] += FOUND
-                        found[i].add(k.targets[0])
             except Exception as err:
                 broken.add(k.name)
                 say("skill_error", k.name, name=k.name, message=repr(err))
@@ -189,13 +182,16 @@ def play(
         if outcome not in TERMINAL:
             nxt = float(R.y["val"][spans[-1][1] % H, i])
             spans[-1], rs[-1] = (spans[-1][0], spans[-1][1] - 1), rs[-1][:-1]
+        v_next, gae = nxt, 0.0
         for (a, e), r in zip(reversed(spans), reversed(rs)):
-            g = np.zeros_like(r)
+            pos = torch.arange(a, e + 1) % H
+            g, adv, val = np.zeros_like(r), np.zeros_like(r), R.y["val"][pos, i].numpy()
             for j in reversed(range(len(r))):
                 g[j] = nxt = r[j] + gamma * nxt
+                adv[j] = gae = r[j] + gamma * v_next - val[j] + gamma * lam * gae
+                v_next = val[j]
             if len(r):
-                pos = torch.arange(a, e + 1) % H
-                R.y["ret"][pos, i] = torch.from_numpy(g)
+                R.y["ret"][pos, i], R.y["adv"][pos, i] = torch.from_numpy(g), torch.from_numpy(adv)
                 R.y["known"][pos, i], R.y["label"][pos, i] = float(outcome in TERMINAL), float(outcome == "success")
                 closed.append((i, a, e, k.name, k.version, outcome == "success"))
         return total
@@ -208,6 +204,8 @@ def play(
             mind.ledger.record(k.name, k.version, outcome, int(since[i]), float(np.clip(psucc[i], 0, 1)))
             row = win["skills"].setdefault(k.name, [0, 0])
             row[0], row[1] = row[0] + 1, row[1] + (outcome == "success")
+            if outcome == "success":
+                won[i].add(k.name)
         else:
             mind.ledger.censor(k.name, k.version)
         total = settle(i, k, "switch" if k.name in mind.suspect else outcome, spans, judged) if learn else 0.0
@@ -312,14 +310,14 @@ def play(
             new = []
             while pending and len(new) < 8:
                 i, a, L, name, version, won = pending.popleft()
-                if tick - a > H - 16 or name not in skills or skills[name].version != version:
+                if tick - a > H - 16 or name not in skills or skills[name].version != version or name in mind.suspect:
                     st["dropped"] += 1
                     continue
                 c = R.take(i, a, L) | {"age": torch.full((L,), float(st["updates"]))}
                 new.append(c)
                 if won:
                     replay.append([name, version, c, 0])
-            replay = [r for r in replay if r[3] < reuse and r[0] in skills and skills[r[0]].version == r[1]]
+            replay = [r for r in replay if r[3] < reuse and r[0] in skills and skills[r[0]].version == r[1] and r[0] not in mind.suspect]
             count = {}
             for r in replay:
                 count[r[0]] = count.get(r[0], 0) + 1
@@ -339,9 +337,11 @@ def play(
             with cast():
                 _, lp, ent, v, succ, _, drift, _ = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
             wf, k = w * (1 - rep), w.sum().clamp_min(1)
-            adv = data["ret"] - torch.where(rep.bool(), v.detach(), data["val"])
-            weight = (adv.clamp_min(0) / 0.25).clamp_max(4) * data["known"] * w * (0.5 ** ((st["updates"] - data["age"]) / half_life)).clamp_min(0.1)
-            a_loss = -(weight * lp).sum() / k
+            whole = (data["ret"] - torch.where(rep.bool(), v.detach(), data["val"])) * data["known"]
+            local = data["adv"] * wf
+            weight = (torch.maximum(whole, local).clamp_min(0) / 0.25).clamp_max(4) * w * (0.5 ** ((st["updates"] - data["age"]) / half_life)).clamp_min(0.1)
+            ratio, worse = ((lp - data["logp"]) * wf).exp(), local.clamp_max(0)
+            a_loss = -(weight * lp).sum() / k - torch.min(ratio * worse, ratio.clamp(1 - clip, 1 + clip) * worse).sum() / wf.sum().clamp_min(1)
             v_loss = (F.huber_loss(v, data["ret"], reduction="none") * wf).sum() / wf.sum().clamp_min(1)
             known = data["known"] * wf
             s_loss = (F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none") * known).sum() / known.sum().clamp_min(1)
@@ -395,12 +395,12 @@ def play(
                 ep_start[i], motion[i], cut[i], want[i], still[i] = tick, 0.0, 0.0, None, 0
                 if not d[i]:
                     continue
-                win["episodes"], win["depth"] = win["episodes"] + 1, win["depth"] + len(mems[i].reached())
-                for name in set(mems[i].reached()) - mind.suspect:
+                win["episodes"], win["depth"] = win["episodes"] + 1, win["depth"] + len(won[i])
+                for name in won[i]:
                     win["reached"][name] = win["reached"].get(name, 0) + 1
+                won[i].clear()
                 ep[i], etick[i] = ep[i] + 1, 0
                 mems[i].reset()
-                found[i].clear()
                 prev_gray[i] = gray[i]
                 if i < len(writers):
                     writers[i].end_episode()
@@ -420,9 +420,9 @@ def play(
             x = {"patches": patches, "gray": torch.stack([gray, prev_gray], 1), "text": text, "target": tgt, "meta": meta, "prev_pad": torch.from_numpy(send).to(dev), "prior": prior}
             h = h * (1 - torch.from_numpy(d.astype(np.float32)).to(dev)).unsqueeze(1)
             with torch.no_grad(), cast():
-                a, _, _, v, succ, _, _, h2 = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
+                a, lp, _, v, succ, _, _, h2 = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
             if learn:
-                for k, u in (x | {"act": a[0], "val": v[0], "h0": h}).items():
+                for k, u in (x | {"act": a[0], "logp": lp[0], "val": v[0], "h0": h}).items():
                     slots[k][row].copy_(u, non_blocking=True)
             h = h2
             psucc = torch.sigmoid(succ[0]).cpu().numpy()
