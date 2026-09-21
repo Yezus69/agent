@@ -568,6 +568,8 @@ class Think:
             mask = self.marked["marks"] == args["region"]
             if not mask.any():
                 raise ValueError(f"Region {args['region']} does not exist on that frame; valid regions are 0..{int(self.marked['marks'].max())}")
+            if mask.sum() < 4 and not args["fixed"]:
+                raise ValueError(f"Region {args['region']} covers only {int(mask.sum())} patches: too small for a stable descriptor (it will match lookalikes). Choose the larger landmark it belongs to, or a frame where the object is closer")
             data = self.clip(*ref, ref[2] + 1)
             self.vision(data["frames"])
             patches, _ = self.eyes(np.stack(data["frames"]))
