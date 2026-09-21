@@ -64,7 +64,7 @@ class S1(nn.Module):
         logp = [F.log_softmax(l, -1) for l in (self.actor(hs).float() + x["prior"]).split(self.factors, -1)]
         if action is None:
             action = torch.cat([torch.multinomial(p.flatten(0, 1).exp(), 1) for p in logp], 1).view(T, B, -1)
-        lp = sum(p.gather(-1, action[..., i : i + 1]).squeeze(-1) for i, p in enumerate(logp))
+        lp = torch.stack([p.gather(-1, action[..., i : i + 1]).squeeze(-1) for i, p in enumerate(logp)], -1)
         ent = -(logp[0].exp() * logp[0]).sum(-1)
         ref = [F.log_softmax(l, -1) for l in (x["prior"] + self.base).split(self.factors, -1)]
         drift = sum((p.exp() * (p - r)).sum(-1) for p, r in zip(logp, ref))
@@ -82,6 +82,6 @@ def prior_logits(factors, buttons, rel, mode, named, beta, prev):
     out[blind, prev[blind]] += beta[blind]
     i = factors[0]
     for j, b in enumerate(buttons):
-        out[:, i + 1] = -0.5 * beta * np.array([b not in names for names in named], np.float32)
+        out[:, i + 1] = -2.5 * np.array([b not in names for names in named], np.float32)
         i += factors[1 + j]
     return out

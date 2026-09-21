@@ -40,7 +40,7 @@ class Ring:
         self.size = size
         self.x = {"patches": z(P, 768, dtype=torch.float16), "gray": z(2, 60, 80, dtype=torch.uint8), "text": z(768), "target": z(2, 768 + GEO)}
         self.x |= {"meta": z(META), "prev_pad": z(nfac, dtype=torch.long), "prior": z(nf)}
-        self.y = {"act": z(nfac, dtype=torch.long), "logp": z(), "val": z(), "h0": z(hidden), "ret": z(), "adv": z(), "known": z(), "label": z()}
+        self.y = {"act": z(nfac, dtype=torch.long), "logp": z(nfac), "open": z(nfac), "val": z(), "h0": z(hidden), "ret": z(), "adv": z(), "known": z(), "label": z()}
 
     def take(self, i, a, L):
         pos = torch.arange(a, a + L) % self.size
@@ -296,6 +296,7 @@ def play(
     def condition(m):
         text, tgt, meta = np.zeros((n, 768), np.float32), np.zeros((n, 2, 768 + GEO), np.float32), np.zeros((n, META), np.float32)
         rel, mode, named, beta = np.full((n, 2), np.nan, np.float32), ["none"] * n, [()] * n, np.zeros(n, np.float32)
+        opened = np.zeros((n, nfac), np.float32)
         names, geos = sorted(skills), {}
         for name in targets.names:
             g = np.nan_to_num(m[:, targets.names.index(name)])
@@ -314,8 +315,9 @@ def play(
             if len(geo) == len(k.targets[:2]) and geo and geo[0][4]:
                 rel[i] = geo[0][:2] - (geo[1][:2] if len(geo) > 1 and geo[1][4] else ANCHOR)
             mode[i], named[i], beta[i] = k.prior, tuple(k.buttons), prior_scale * (1 - mind.ledger.rate(g))
+            opened[i] = [1.0] + [b in k.buttons for b in buttons]
         prior = prior_logits(factors, buttons, rel, mode, named, beta, queued[:, 0])
-        return tuple(torch.from_numpy(v).to(dev) for v in (text, tgt, meta, prior))
+        return tuple(torch.from_numpy(v).to(dev) for v in (text, tgt, meta, prior, opened))
 
     def learn_loop():
         replay, stats, t_step = [], [], time.perf_counter()
@@ -370,7 +372,8 @@ def play(
             mean = lambda x, m: (x * m).sum() / m.sum().clamp_min(1)
             with cast():
                 _, lp, ent, v, succ, _, drift, _ = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
-            step = (lp - data["logp"]) * wl
+            lp = (lp * data["open"]).sum(-1)
+            step = (lp - (data["logp"] * data["open"]).sum(-1)) * wl
             ratio, kl = step.exp(), mean(step.exp() - 1 - step, wl)
             pg = -mean(torch.min(ratio * data["adv"], ratio.clamp(1 - clip, 1 + clip) * data["adv"]), wl) * (kl < 0.02)
             weight = (data["ret"] - v.detach() - 0.05).clamp(0, 1) * data["known"] * data["label"]
@@ -449,13 +452,13 @@ def play(
                 if i < len(writers) and cut[i] > 0.4 and now() - last_cut[i] > 20:
                     last_cut[i] = now()
                     store.emit(run, "cut", env=i, ep=int(ep[i]), tick=int(etick[i]))
-            text, tgt, meta, prior = condition(m)
+            text, tgt, meta, prior, opened = condition(m)
             x = {"patches": patches, "gray": torch.stack([gray, prev_gray], 1), "text": text, "target": tgt, "meta": meta, "prev_pad": torch.from_numpy(send).to(dev), "prior": prior}
             h = h * (1 - torch.from_numpy(d.astype(np.float32)).to(dev)).unsqueeze(1)
             with torch.no_grad(), cast():
                 a, lp, _, v, succ, _, _, h2 = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
             if learn:
-                for k, u in (x | {"act": a[0], "logp": lp[0], "val": v[0], "h0": h}).items():
+                for k, u in (x | {"act": a[0], "logp": lp[0], "open": opened, "val": v[0], "h0": h}).items():
                     slots[k][row].copy_(u, non_blocking=True)
                 vals = v[0].float().cpu().numpy()
                 for i in range(n):

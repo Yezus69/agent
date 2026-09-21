@@ -194,9 +194,10 @@ do not assume, and do not lower a threshold into the junk range to make a target
 S1's stick is pulled toward the primary target only while that target is SEEN;
 with nothing seen it wanders. So make the primary target something visible from
 far away (a big landmark), and chain goals: reach the landmark, then the small
-thing on it. BUTTONS is a real lever: while a skill is unreliable, buttons you do
-not name are strongly suppressed and named ones are merely allowed, so name the
-jump button when the effect needs a jump, and nothing when moving is enough. Do
+thing on it. BUTTONS is a real lever: it is the set of buttons S1 may LEARN for
+this skill. S1 learns the stick and the buttons you name; buttons you do not name
+stay rare and get no credit, so name the jump button when the effect needs a
+jump, the grab button when it needs a grab, and nothing when moving is enough. Do
 not name camera buttons for movement goals: a turning camera makes every target
 appear and disappear and ruins both the prior and your verifiers.
 Use notes as a PLAN, not only a log: the chain of effects from here to the
