@@ -65,7 +65,7 @@ class S1(nn.Module):
         if action is None:
             action = torch.cat([torch.multinomial(p.flatten(0, 1).exp(), 1) for p in logp], 1).view(T, B, -1)
         lp = sum(p.gather(-1, action[..., i : i + 1]).squeeze(-1) for i, p in enumerate(logp))
-        ent = sum(-(p.exp() * p).sum(-1) for p in logp)
+        ent = -(logp[0].exp() * logp[0]).sum(-1)
         ref = [F.log_softmax(l, -1) for l in (x["prior"] + self.base).split(self.factors, -1)]
         drift = sum((p.exp() * (p - r)).sum(-1) for p, r in zip(logp, ref))
         effect = self.effect(torch.cat([hs, self.onehot(action)], -1)).float()
