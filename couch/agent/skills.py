@@ -1,0 +1,451 @@
+import ast
+import builtins
+import json
+import math
+import os
+import re
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+
+
+class SkillError(Exception):
+    pass
+
+
+BUILTINS = {name: getattr(builtins, name) for name in
+            "abs min max sum len range float int bool any all round sorted enumerate zip".split()}
+NUMERIC = set("abs absolute all any arange argmax argmin argsort array asarray bool_ ceil clip concatenate "
+              "convolve count_nonzero cumprod cumsum diff dot exp expm1 float32 float64 floor full full_like "
+              "hypot int32 int64 interp isclose isfinite isinf isnan linspace log log1p logical_and logical_not "
+              "logical_or logical_xor max maximum mean median min minimum nan nanmax nanmean nanmedian nanmin "
+              "nanstd nansum nan_to_num newaxis nonzero ones ones_like pad percentile quantile repeat reshape "
+              "round sign sin sqrt stack std sum tanh transpose unique where zeros zeros_like".split())
+NUMPY = SimpleNamespace(**{name: getattr(np, name) for name in NUMERIC},
+                        linalg=SimpleNamespace(norm=np.linalg.norm))
+ATTRIBUTES = NUMERIC | set("linalg norm T motion cut dark pad stick x y score area seen dist button "
+                           "done count rate ticks goal shape size ndim astype copy flatten ravel".split())
+NODES = {getattr(ast, name) for name in
+         "FunctionDef arguments arg Return Assign AnnAssign AugAssign Expr If For Break Continue Pass "
+         "Name Load Store Constant List Tuple Dict Set Subscript Slice Attribute Call keyword BinOp "
+         "UnaryOp BoolOp Compare IfExp ListComp SetComp DictComp GeneratorExp comprehension JoinedStr "
+         "FormattedValue Add Sub Mult Div FloorDiv Mod Pow MatMult UAdd USub Not Invert And Or Eq NotEq "
+         "Lt LtE Gt GtE Is IsNot In NotIn BitAnd BitOr BitXor LShift RShift".split()}
+
+
+def _name(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+        raise SkillError("invalid skill name")
+    return name
+
+
+class _Loops(ast.NodeTransformer):
+    def visit_For(self, node):
+        self.generic_visit(node)
+        node.iter = ast.Call(ast.Name("_iterate", ast.Load()), [node.iter], [])
+        return node
+
+    def visit_comprehension(self, node):
+        self.generic_visit(node)
+        node.iter = ast.Call(ast.Name("_iterate", ast.Load()), [node.iter], [])
+        return node
+
+
+def _compile(source, functions, fields=()):
+    try:
+        if not isinstance(source, str) or len(source) > 32768:
+            raise SkillError("source must be a string of at most 32768 characters")
+        tree = ast.parse(source)
+        if sum(1 for _ in ast.walk(tree)) > 4096:
+            raise SkillError("source exceeds 4096 AST nodes")
+        metadata, found = {}, set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                key = node.targets[0].id
+                if key not in fields or key in metadata:
+                    raise SkillError(f"unexpected or duplicate metadata: {key}")
+                metadata[key] = ast.literal_eval(node.value)
+                continue
+            if not isinstance(node, ast.FunctionDef) or node.name not in functions or node.name in found:
+                raise SkillError("only the specified functions and literal metadata are allowed at module scope")
+            found.add(node.name)
+            args = node.args
+            if (node.decorator_list or node.returns or args.defaults or args.kw_defaults or args.vararg or
+                    args.kwarg or args.posonlyargs or args.kwonlyargs or
+                    [a.arg for a in args.args] != functions[node.name] or any(a.annotation for a in args.args)):
+                raise SkillError(f"{node.name}: use the exact parameters, without decorators, annotations or defaults")
+            locals_ = {a.arg for a in args.args} | {n.id for n in ast.walk(node) if isinstance(n, ast.Name)
+                                                  and isinstance(n.ctx, ast.Store)}
+            if locals_ & (set(BUILTINS) | {"np"}):
+                raise SkillError("locals cannot overwrite np or sandbox builtins")
+            for item in ast.walk(node):
+                if type(item) not in NODES or (isinstance(item, ast.FunctionDef) and item is not node):
+                    raise SkillError(f"forbidden construct: {type(item).__name__}")
+                if isinstance(item, ast.Name) and (item.id.startswith("_") or
+                                                  item.id not in locals_ | set(BUILTINS) | {"np"}):
+                    raise SkillError(f"forbidden name: {item.id}")
+                if isinstance(item, ast.arg) and item.arg.startswith("_"):
+                    raise SkillError(f"forbidden parameter: {item.arg}")
+                if isinstance(item, ast.Attribute) and (item.attr.startswith("_") or item.attr not in ATTRIBUTES):
+                    raise SkillError(f"forbidden attribute: {item.attr}")
+                if isinstance(item, (ast.Attribute, ast.Subscript)) and isinstance(item.ctx, ast.Store):
+                    raise SkillError("only local names can be assigned")
+                if isinstance(item, ast.keyword) and (item.arg is None or item.arg.startswith("_") or item.arg == "out"):
+                    raise SkillError("expanded, private and out keyword arguments are forbidden")
+                if isinstance(item, ast.AnnAssign) or (isinstance(item, ast.comprehension) and item.is_async):
+                    raise SkillError("annotations and async comprehensions are forbidden")
+        if found != set(functions) or set(metadata) != set(fields):
+            raise SkillError(f"required functions: {', '.join(functions)}; metadata: {', '.join(fields)}")
+        budget = [0]
+
+        def iterate(values):
+            for value in values:
+                budget[0] -= 1
+                if budget[0] < 0:
+                    raise SkillError("execution exceeded 10000 loop iterations")
+                yield value
+
+        scope = {"__builtins__": BUILTINS.copy(), "np": NUMPY, "_iterate": iterate}
+        code = compile(ast.fix_missing_locations(_Loops().visit(tree)), "<skill>", "exec")
+        exec(code, scope)
+
+        def wrap(fn):
+            def call(*args):
+                budget[0] = 10000
+                try:
+                    return fn(*args)
+                except Exception as exc:
+                    raise SkillError(f"{fn.__name__}: {type(exc).__name__}: {exc}") from exc
+            return call
+
+        return metadata, {name: wrap(scope[name]) for name in functions}
+    except SkillError:
+        raise
+    except Exception as exc:
+        raise SkillError(f"{type(exc).__name__}: {exc}") from exc
+
+
+class Skill:
+    def __init__(self, name, version, source, metadata, functions):
+        self.name, self.version, self.source = name, version, source
+        self.text, self.targets, self.prior = metadata["TEXT"], metadata["TARGETS"], metadata["PRIOR"]
+        self.buttons, self.timeout, self._functions = metadata["BUTTONS"], metadata["TIMEOUT"], functions
+
+    def progress(self, s):
+        try:
+            result = np.asarray(self._functions["progress"](s), dtype=np.float32)
+            if result.shape != (s.T,) or not np.isfinite(result).all() or ((result < 0) | (result > 1)).any():
+                raise SkillError(f"{self.name}.progress must return finite [T] values in 0..1")
+            return result
+        except SkillError:
+            raise
+        except Exception as exc:
+            raise SkillError(f"{self.name}.progress: {exc}") from exc
+
+    def _verdict(self, name, s):
+        value = self._functions[name](s)
+        if value is not None and not isinstance(value, (bool, np.bool_)):
+            raise SkillError(f"{self.name}.{name} must return True, False or None")
+        return None if value is None else bool(value)
+
+    def success(self, s):
+        return self._verdict("success", s)
+
+    def failure(self, s):
+        return self._verdict("failure", s)
+
+
+def compile_skill(name, source, version=0):
+    _name(name)
+    if type(version) is not int or version < 0:
+        raise SkillError("version must be a nonnegative integer")
+    fields = ("TEXT", "TARGETS", "PRIOR", "BUTTONS", "TIMEOUT")
+    metadata, functions = _compile(source, {"progress": ["s"], "success": ["s"], "failure": ["s"]}, fields)
+    if not isinstance(metadata["TEXT"], str) or not metadata["TEXT"].strip():
+        raise SkillError("TEXT must be nonempty text")
+    for key in ("TARGETS", "BUTTONS"):
+        value = metadata[key]
+        if not isinstance(value, list) or any(not isinstance(v, str) or not v for v in value):
+            raise SkillError(f"{key} must be a list of nonempty names")
+    if metadata["PRIOR"] not in ("toward", "away", "none"):
+        raise SkillError("PRIOR must be toward, away or none")
+    if type(metadata["TIMEOUT"]) is not int or metadata["TIMEOUT"] < 1:
+        raise SkillError("TIMEOUT must be a positive integer")
+    return Skill(name, version, source, metadata, functions)
+
+
+def compile_program(source):
+    _, functions = _compile(source, {"program": ["s", "m"]})
+
+    def program(s, m):
+        result = functions["program"](s, m)
+        if result is not None and not isinstance(result, str):
+            raise SkillError("program must return a skill name or None")
+        return result
+
+    return program
+
+
+def _statuses(skill, s, indices):
+    status = np.zeros(s.T, dtype=np.int8)
+    for tick in indices:
+        window = s[:tick + 1]
+        yes, no = skill.success(window), skill.failure(window)
+        if yes and no:
+            raise SkillError(f"{skill.name}: success and failure both fired at tick {tick}")
+        status[tick] = 1 if yes else 2 if no else 0
+    return status
+
+
+def rewards(skill, s):
+    progress = skill.progress(s)
+    r = np.zeros(s.T, dtype=np.float32)
+    r[1:] = np.clip(np.diff(progress), -0.1, 0.1)
+    indices = range(s.T) if s.T <= 256 else np.unique(np.linspace(0, s.T - 1, 256, dtype=int))
+    status = _statuses(skill, s, indices)
+    for code, bonus in ((1, 1.0), (2, -0.5)):
+        hits = np.flatnonzero(status == code)
+        if len(hits):
+            r[hits[0]] += bonus
+    return r, status
+
+
+def _atomic(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+class Ledger:
+    def __init__(self, path):
+        self.path, self._stamp, self._rows, self._dirty = Path(path), None, {}, False
+        self._refresh()
+
+    def _refresh(self):
+        if self._dirty or not self.path.exists():
+            return
+        stat = self.path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if stamp != self._stamp:
+            rows = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(rows, dict):
+                raise SkillError("ledger must be an object")
+            self._rows, self._stamp = rows, stamp
+
+    def row(self, name):
+        self._refresh()
+        return dict(self._rows.get(name, {"version": 0, "attempts": 0, "success": 0, "failure": 0,
+                                          "timeout": 0, "mean_ticks": 0.0, "p_success_mean": 0.0}))
+
+    def rate(self, name):
+        row = self.row(name)
+        return row["success"] / row["attempts"] if row["attempts"] else 0.0
+
+    def record(self, name, version, outcome, ticks, p_success):
+        _name(name)
+        if outcome not in ("success", "failure", "timeout"):
+            raise SkillError("outcome must be success, failure or timeout")
+        if not math.isfinite(ticks) or ticks < 0 or not math.isfinite(p_success) or not 0 <= p_success <= 1:
+            raise SkillError("ticks must be nonnegative and p_success must be finite in 0..1")
+        row = self.row(name)
+        row["version"], row["attempts"] = int(version), row["attempts"] + 1
+        row[outcome] += 1
+        row["mean_ticks"] += (float(ticks) - row["mean_ticks"]) / row["attempts"]
+        row["p_success_mean"] += (float(p_success) - row["p_success_mean"]) / row["attempts"]
+        self._rows[name], self._dirty = row, True
+
+    def save(self):
+        self._refresh()
+        _atomic(self.path, json.dumps(self._rows, indent=2, allow_nan=False) + "\n")
+        stat = self.path.stat()
+        self._stamp, self._dirty = (stat.st_mtime_ns, stat.st_size), False
+
+
+class Mem:
+    def __init__(self, ledger=None):
+        self.ledger = ledger
+        self.reset()
+
+    def done(self, name):
+        return name in self._done
+
+    def count(self, name):
+        return self._count.get(name, 0)
+
+    def rate(self, name):
+        return self.ledger.rate(name) if self.ledger is not None else 0.0
+
+    def start(self, goal):
+        self.goal, self.ticks = goal, 0
+
+    def finish(self, goal, outcome):
+        if outcome not in ("success", "failure", "timeout"):
+            raise SkillError("outcome must be success, failure or timeout")
+        self._count[goal] = self.count(goal) + 1
+        if outcome == "success":
+            self._done.add(goal)
+        if self.goal == goal:
+            self.goal, self.ticks = None, 0
+
+    def reset(self):
+        self._done, self._count, self.goal, self.ticks = set(), {}, None, 0
+
+
+class Mind:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.targets_dir, self.notes, self.prompt = self.path / "targets", self.path / "notes.md", self.path / "prompt.md"
+        self.labels = self.path / "labels.jsonl"
+        for folder in ("targets", "skills/active", "skills/shadow", "skills/history", "history"):
+            (self.path / folder).mkdir(parents=True, exist_ok=True)
+        for path in (self.notes, self.prompt, self.labels):
+            path.touch(exist_ok=True)
+        self.ledger = Ledger(self.path / "ledger.json")
+        self.skills, self.errors, self.program, self._stamp = {}, {}, None, {}
+        self.refresh()
+
+    def _version(self, name):
+        versions = [int(p.stem.rsplit(".v", 1)[1]) for p in (self.path / "skills/history").glob(f"{name}.v*.py")
+                    if p.stem.rsplit(".v", 1)[-1].isdigit()]
+        return max(versions, default=0)
+
+    def refresh(self):
+        files = {p.stem: p for p in sorted((self.path / "skills/active").glob("*.py"))}
+        program = self.path / "program.py"
+        if program.exists():
+            files["program.py"] = program
+        changed = False
+        for name in self._stamp.keys() - files.keys():
+            self._stamp.pop(name)
+            self.errors.pop(name, None)
+            if name == "program.py":
+                self.program = None
+            else:
+                self.skills.pop(name, None)
+            changed = True
+        for name, path in files.items():
+            try:
+                stat = path.stat()
+                stamp = (stat.st_mtime_ns, stat.st_size)
+                if self._stamp.get(name) == stamp:
+                    continue
+                self._stamp[name] = stamp
+                source = path.read_text(encoding="utf-8")
+                if name == "program.py":
+                    self.program = compile_program(source)
+                else:
+                    version = 0
+                    for old in (self.path / "skills/history").glob(f"{name}.v*.py"):
+                        tail = old.stem.rsplit(".v", 1)[-1]
+                        if (tail.isdigit() and old.stat().st_mtime_ns == stat.st_mtime_ns and
+                                old.read_text(encoding="utf-8") == source):
+                            version = max(version, int(tail))
+                    self.skills[name] = compile_skill(name, source, version)
+                self.errors.pop(name, None)
+                changed = True
+            except Exception as exc:
+                self.errors[name] = str(exc)
+        return changed
+
+    def propose(self, name, source):
+        _name(name)
+        skill = compile_skill(name, source, self._version(name) + 1)
+        history = self.path / "skills/history" / f"{name}.v{skill.version}.py"
+        path = self.path / "skills/shadow" / f"{name}.py"
+        previous = max((p.stat().st_mtime_ns for p in history.parent.glob(f"{name}.v*.py")), default=0)
+        _atomic(history, source)
+        stamp = max(history.stat().st_mtime_ns, previous + 1000000)
+        os.utime(history, ns=(stamp, stamp))
+        _atomic(path, source)
+        os.utime(path, ns=(stamp, stamp))
+        return skill
+
+    def activate(self, name):
+        _name(name)
+        path = self.path / "skills/shadow" / f"{name}.py"
+        try:
+            source = path.read_text(encoding="utf-8")
+            compile_skill(name, source)
+            stamp = path.stat().st_mtime_ns
+            archived = any(p.stat().st_mtime_ns == stamp and p.read_text(encoding="utf-8") == source
+                           for p in (self.path / "skills/history").glob(f"{name}.v*.py"))
+            if not archived:
+                history = self.path / "skills/history" / f"{name}.v{self._version(name) + 1}.py"
+                _atomic(history, source)
+                os.utime(history, ns=(stamp, stamp))
+            os.replace(path, self.path / "skills/active" / f"{name}.py")
+            self.refresh()
+        except SkillError:
+            raise
+        except Exception as exc:
+            raise SkillError(f"activate {name}: {exc}") from exc
+
+    def quarantine(self, name, reason):
+        _name(name)
+        path = self.path / "skills/active" / f"{name}.py"
+        if path.exists():
+            source, stamp = path.read_text(encoding="utf-8"), path.stat().st_mtime_ns
+            history = next((p for p in (self.path / "skills/history").glob(f"{name}.v*.py")
+                            if p.stat().st_mtime_ns == stamp and p.read_text(encoding="utf-8") == source),
+                           self.path / "skills/history" / f"{name}.v{self._version(name) + 1}.py")
+            os.replace(path, history)
+            with self.notes.open("a", encoding="utf-8") as f:
+                f.write(f"\nQuarantined {name}: {reason}\n")
+        self.refresh()
+
+
+def shadow(skill, clips):
+    fires, first_fire, gains, errors = {}, {}, {}, []
+    for i, (label, sig) in enumerate(clips):
+        fires.setdefault(label, [])
+        first_fire.setdefault(label, [])
+        gains.setdefault(label, [])
+        try:
+            if label not in ("success", "failure", "camera", "reversed", "other") or sig.T == 0:
+                raise SkillError("shadow needs a nonempty clip and a valid label")
+            progress = skill.progress(sig)
+            status = _statuses(skill, sig, range(sig.T))
+            hits = np.flatnonzero(status == 1)
+            fires[label].append(bool(len(hits)))
+            if len(hits):
+                first_fire[label].append(int(hits[0]))
+            gains[label].append(float(progress[-1] - progress[0]))
+        except Exception as exc:
+            fires[label].append(False)
+            errors.append(f"{label}[{i}]: {exc}")
+    fire_rates = {label: float(np.mean(values)) for label, values in fires.items()}
+    passed = not errors and all(rate >= 0.6 if label == "success" else rate <= 0.1
+                                for label, rate in fire_rates.items())
+    return {"fires": fire_rates,
+            "first_fire": {label: float(np.mean(values)) if values else None for label, values in first_fire.items()},
+            "progress_gain": {label: float(np.mean(values)) if values else None for label, values in gains.items()},
+            "errors": errors, "pass": bool(passed)}
+
+
+def negatives(sig):
+    reverse = type(sig)(sig.names, sig.match[::-1].copy(), sig.motion[::-1].copy(), sig.cut[::-1].copy(),
+                        sig.dark[::-1].copy(), sig.pad[::-1].copy(), sig.buttons)
+    out = [("reversed", reverse)]
+    camera = [i for i, name in enumerate(sig.buttons) if name.upper().startswith("C_") or
+              name.upper() in ("CUP", "CDOWN", "CLEFT", "CRIGHT")]
+    if not camera or not sig.T:
+        return out
+    other = [i for i in range(len(sig.buttons)) if i not in camera]
+    held = sig.pad[:, 1:] != 0
+    mask = (sig.stick == 0).all(1)
+    if other:
+        mask &= ~held[:, other].any(1)
+    edges = np.diff(np.r_[False, mask, False].astype(np.int8))
+    for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
+        if end - start >= 2 and held[start:end, camera].any():
+            out.append(("camera", sig[start:end]))
+    return out

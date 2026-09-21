@@ -1,0 +1,607 @@
+import base64
+import hashlib
+import json
+import os
+import re
+import time
+from collections import Counter, deque
+from pathlib import Path
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+from couch.agent import store
+from couch.agent.signals import Eyes, Targets, resignal
+from couch.agent.skills import Mind, SkillError, compile_program, negatives, shadow
+from couch.configs import load as load_config
+
+CORE = """You are System 2, the slow thinker of ONE learning game agent. System 1 is
+your hands: a recurrent, goal-conditioned policy learning from its own play. It
+emits a controller pad every tick, at least 10 Hz, while you think. It never waits
+for you. You author effect goals, visual verifiers, an option program, targets and
+notes. You NEVER write pad actions, controller sequences or action tapes.
+Your only evidence is this agent's recorded screens and executed pad, plus the
+game brief. No demonstrations, savestates, game internals or evaluation telemetry.
+Use pretrained game knowledge to propose goals and early drills, then test those
+hypotheses against your own play; do not encode a timed route.
+
+S1 sees frozen visual features, motion, target descriptors, its previous pad,
+goal text and goal age. It has recurrent memory across goals within an episode.
+It can learn timing, movement and button combinations, but a new sentence does
+not give it motor competence. Your target-relative PRIOR and named BUTTONS softly
+bias exploration; they do not execute actions or exclude alternatives. The option
+program runs locally every tick. You are too slow to time a jump or rescue a
+current frame. Write reusable, state-dependent branches, not instructions for a
+scene that may already have ended. Never change the evaluation boundary.
+
+YOUR JUDGEMENTS ARE HYPOTHESES. Seeing something that resembles an interior,
+summit, victory or progress is not proof. Consequences certify: a persistent new
+scene, an object visibly held, a text box replaced by gameplay, a changed visible
+HUD, or the next interaction becoming possible. Ask what observable consequence
+would distinguish the effect from camera motion, occlusion, respawn or a lookalike.
+Read on-screen text carefully, quote its relevant words in notes, and translate
+its instructions into effect goals and practice opportunities. If text is not
+legible, use look; do not invent it. Say unknown when the clip cannot decide.
+
+Never grade progress by eye, invent a percent complete, or pay your confidence
+as reward. Author a measurable potential from pixel-derived signals and certify
+discrete visible effects. Target area, screen distance, camera changes and cuts
+can shape exploration, but alone do not certify approach, travel or completion.
+Reward is a hypothesis too. Test it on labelled own-play clips, reversed clips and
+actual camera-only windows. Inspect its highest-reward clips for exploitation.
+A shadow pass is a filter, not gameplay competence or proof of generalisation.
+Use separate attempts for checking a rule and for designing it when available.
+With only failure evidence, a non-firing verifier is provisional, not validated
+success detection. No usable labelled clips means activation is blocked.
+
+CURRICULUM: read attempts as well as pass rate. Zero attempts means unknown.
+At pass rate 0 after actual attempts, inspect failures and split the effect into
+smaller, individually observable effects; identify the first missing competence.
+Do not repeat the same broad goal and hope language fixes it. At rate >0.9 over
+enough varied attempts, compose reliable effects into a longer goal or program.
+Keep recovery branches and old competencies. Schedule bounded drills EARLY for
+moves you know will be needed later, using objects already available in this game.
+Learn a reusable effect such as attaching an object, not an object-specific pad
+script. Transfer to a later opponent or object remains a hypothesis to test.
+
+FILES, all under mind/:
+prompt.md is your revisable per-game guidance; notes.md is your notebook. Keep
+both concise and separate facts with clip references from hypotheses and next
+experiments. Previous rewritten versions are kept in history/. program.py is the
+active option program. skills/shadow/<name>.py holds a candidate; active/ is what
+play loads; skills/history/<name>.v<k>.py preserves versions. targets/<name>.pt
+contains L2-normalised DINO patch exemplars, fixed flag and normalised box. Point
+at a tight discriminative region; fixed=True is for screen-anchored HUD/text,
+not objects that move on screen. Review the returned matches on other frames:
+cosine similarity is not a calibrated probability. You cannot edit tensor files.
+labels.jsonl rows are {skill,env,ep,t0,t1,outcome}, outcome success or failure;
+intervals are [t0,t1), and success means the requested effect actually occurred.
+For failure, include confusing near-misses, not just empty scenes. Corrections to
+the same interval replace its interpretation. ledger.json is written by play:
+version, attempts, success, failure, timeout, mean_ticks, p_success_mean per skill.
+Predicted success is S1's estimate, not a judge. log.jsonl is your turn record.
+
+SKILL SOURCE: assign TEXT (plain-language effect), TARGETS (primary first, optional
+anchor second), PRIOR ('toward', 'away', 'none'), BUTTONS (real button names worth
+exploring, possibly empty), TIMEOUT (positive ticks; 300 is 30 s at 10 Hz).
+Define progress(s), success(s), failure(s). progress returns float[s.T] in [0,1].
+Its tick-to-tick difference is clipped to [-0.1,0.1], initially zero. The first
+success adds +1; first failure adds -0.5. success/failure judge the LAST tick and
+return True, False or None for unknown. Use only the window's past; no future
+frames. A terminal label on a clip is NOT permission to fire before its effect.
+Unknown evidence is not failure. Check histories and missing targets explicitly.
+
+s is ONE game's window, newest last: s.T; s.motion (grey frame difference/255),
+s.cut (1-cosine of consecutive scene descriptors), s.dark (mean luma/255), s.pad;
+s.x(name), s.y(name) in [0,1], s.score(name) (peak cosine), s.area(name) (matched
+patch fraction); unknown names give nan. s.seen(name,hi=0.55,lo=0.35) gives 1/0/nan,
+not bool: compare to 1 explicitly, never bool(nan). s.dist(a,b) is screen distance,
+nan if either unseen. s.stick is [T,2], x right/y up in [-1,1]; s.button(name) is
+the held-button array. Numerical button columns whose names are unknown cannot
+identify a named button or certify camera-only behaviour.
+
+Only np and abs min max sum len range float int bool any all round sorted
+enumerate zip are available, plus function parameters/locals. No imports, while,
+with, try, class, global, nonlocal, lambda, async, yield, delete, or names/attributes
+starting with _. No filesystem, network, torch, time or controller APIs. Errors
+are returned as SkillError text. Keep every-tick verifiers cheap and bounded.
+
+Worked format example, NOT a ready-made verifier or a game route. First point
+doorway, avatar and a distinct destination view on YOUR clips and label crossings
+and lookalikes; thresholds below must survive those counterexamples:
+TEXT = "enter the space beyond this doorway"
+TARGETS = ["doorway", "avatar"]
+PRIOR = "toward"
+BUTTONS = []
+TIMEOUT = 300
+def progress(s):
+    return np.where(s.seen("doorway") == 1, np.clip(s.area("doorway") * 4, 0, 1), 0)
+def success(s):
+    if s.T < 4:
+        return None
+    after = s.seen("destination")[-3:]
+    if np.any(np.isnan(after)):
+        return None
+    return bool(np.all(after == 1) and np.any(s.seen("doorway")[:-3] == 1) and np.max(s.cut) > 0.15)
+def failure(s):
+    return None
+The destination consequence, not the cut alone, must distinguish entry. A cut
+plus a lookalike is a counterexample. A single recogniser may be inadequate.
+
+PROGRAM SOURCE: only def program(s,m), returning an ACTIVE skill name or None.
+m.done(name) means succeeded this episode; m.count(name) counts attempts;
+m.rate(name) is the ledger pass rate (0 when untried); m.ticks is ticks in the
+current goal; m.goal is its name or None. Choose persistent goals; rapid switching
+destroys practice. Activate all referenced skills first. Example with three
+already validated skills; dialog interrupts the current task:
+def program(s, m):
+    if s.seen("text_box")[-1] == 1:
+        return "clear_text_box"
+    if not m.done("enter_space"):
+        return "enter_space"
+    return "find_next_object"
+Give each task a bounded timeout and choose recoveries from observable state.
+Do not use elapsed ticks or episode IDs as a fixed route through a particular run.
+
+TOOLS: exactly one per answer, JSON {"thought":...,"tool":...,"args":{...}}.
+look(env,ep,t0,n,stride): show up to 8 stored frames next turn; t0 is inclusive.
+point(name,env,ep,tick,box,fixed): box [x0,y0,x1,y1] in 0..1000; appends an
+exemplar, then reports score/x/y/area on five other recent frames when available.
+label(skill,env,ep,t0,t1,outcome): record a visually supported success or failure.
+write_skill(name,source): compile into shadow, automatically recompute signals
+using CURRENT targets on that skill's labels and generated negatives, return
+fires by label, first_fire, progress_gain, errors and pass. Inspect all fields.
+activate(name): only the last passing report for this exact candidate, targets
+and labels permits activation. Pointing/relabeling invalidates old approvals;
+write_skill again to revalidate. Empty evidence cannot authorise activation.
+quarantine(name,reason): withdraw a suspect reward and preserve its source.
+write_program(source): compile before replacing the active program.
+note(text): append a finding with evidence or a bounded practice plan.
+rewrite_notes(text), rewrite_prompt(text): replace, preserving previous versions.
+wait(): finish this event and wait for new evidence. You have at most 12 turns
+per event. Use names matching [A-Za-z][A-Za-z0-9_]*, at most 48 characters.
+
+At bootstrap inspect own play, point useful references, label evidence, propose
+small verifiable skills, then activate and compose them. If no frames are stored,
+wait; do not invent a scene. Missing or unflushed frames are not negative evidence.
+Each round audit shows one highest-reward clip and asks: "is this the effect you
+asked for, or is the reward being exploited?" You MUST answer with quarantine
+for a demonstrated exploit, or note with the specific observed consequence or
+why evidence is inconclusive. Do not certify a clip you cannot see. Audit every
+presented clip; success counters and high rewards do not settle that question.
+State expected outcome, subjective odds, time bound and kill criterion when
+planning practice. Learned gameplay is assessed separately by frozen-weights
+real-time play on fresh seeds, thinker on/off and shuffled controls, with frames
+inspected. Losses, gradients and agreement with you are not learned gameplay.
+"""
+
+URL = "http://127.0.0.1:8091"
+NAME = {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_]{0,47}$"}
+TEXT = {"type": "string"}
+INDEX = {"type": "integer", "minimum": 0}
+TOOLS = {
+    "look": {"env": INDEX, "ep": INDEX, "t0": INDEX, "n": {"type": "integer", "minimum": 1, "maximum": 8}, "stride": {"type": "integer", "minimum": 1}},
+    "point": {"name": NAME, "env": INDEX, "ep": INDEX, "tick": INDEX, "box": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}, "fixed": {"type": "boolean"}},
+    "label": {"skill": NAME, "env": INDEX, "ep": INDEX, "t0": INDEX, "t1": INDEX, "outcome": {"type": "string", "enum": ["success", "failure"]}},
+    "write_skill": {"name": NAME, "source": TEXT},
+    "activate": {"name": NAME},
+    "quarantine": {"name": NAME, "reason": TEXT},
+    "write_program": {"source": TEXT},
+    "note": {"text": TEXT},
+    "rewrite_notes": {"text": TEXT},
+    "rewrite_prompt": {"text": TEXT},
+    "wait": {},
+}
+
+
+def schema(audit=False):
+    return {"oneOf": [
+        {"type": "object", "properties": {
+            "thought": TEXT, "tool": {"const": name},
+            "args": {"type": "object", "properties": fields, "required": list(fields), "additionalProperties": False},
+        }, "required": ["thought", "tool", "args"], "additionalProperties": False}
+        for name, fields in TOOLS.items() if not audit or name in ("note", "quarantine")
+    ]}
+
+
+def validate(value, spec):
+    kind = spec["type"]
+    valid = {"string": isinstance(value, str), "integer": type(value) is int,
+             "number": type(value) in (int, float), "boolean": type(value) is bool,
+             "array": isinstance(value, list)}[kind]
+    if not valid:
+        raise ValueError(f"Expected {kind}")
+    if kind in ("integer", "number"):
+        if not np.isfinite(value) or value < spec.get("minimum", -np.inf) or value > spec.get("maximum", np.inf):
+            raise ValueError("Number outside permitted range")
+    if "enum" in spec and value not in spec["enum"]:
+        raise ValueError(f"Expected one of {spec['enum']}")
+    if "pattern" in spec and re.fullmatch(spec["pattern"], value) is None:
+        raise ValueError("Names must be 1..48 letters/digits/underscores, starting with a letter")
+    if kind == "array":
+        if not spec["minItems"] <= len(value) <= spec["maxItems"]:
+            raise ValueError("Expected a four-coordinate box")
+        for item in value:
+            validate(item, spec["items"])
+
+
+def read(path):
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def atomic(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{time.time_ns()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+class Think:
+    def __init__(self, run, game, buttons=()):
+        self.run = Path(run)
+        self.path = self.run / "mind"
+        self.mind = Mind(self.path)
+        config = load_config(game)
+        self.brief = config["brief"]
+        meta = self.run / "meta.json"
+        self.buttons = tuple(buttons or (json.loads(read(meta))["buttons"] if meta.exists() else ()))
+        self.eyes = self.targets = None
+        self.hw = None
+        self.checked = {}
+        self.offset = 0
+        self.pending = []
+        self.views = []
+
+    def vision(self, frames):
+        hw = frames[0].shape[:2]
+        if self.eyes is None:
+            self.eyes = Eyes("cuda:0", hw=hw)
+            self.targets = Targets(self.path / "targets", "cuda:0")
+            self.hw = hw
+        if hw != self.hw or any(f.shape[:2] != hw for f in frames):
+            raise ValueError("Clip frame size changed within this run")
+        self.targets.refresh()
+
+    def button_names(self, width):
+        if len(self.buttons) == width - 1:
+            return self.buttons
+        return tuple(f"column_{i}" for i in range(1, width))
+
+    def recent(self, n=8, exclude=None):
+        refs = []
+        paths = sorted((self.run / "episodes").glob("e*_*.npz"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        for path in paths:
+            match = re.fullmatch(r"e(\d+)_(\d+)_(\d+)\.npz", path.name)
+            if match is None:
+                continue
+            env, ep, _ = map(int, match.groups())
+            with np.load(path) as data:
+                start, count = int(data["tick0"]), len(data["pad"])
+            if not count:
+                continue
+            for tick in np.unique(np.linspace(start, start + count - 1, min(n + 1, count), dtype=int))[::-1]:
+                ref = (env, ep, int(tick))
+                if ref != exclude:
+                    refs.append(ref)
+                if len(refs) == n:
+                    return refs[::-1]
+        return refs[::-1]
+
+    def clip(self, env, ep, t0, t1):
+        if t1 <= t0:
+            raise ValueError("Require t1 > t0; intervals are [t0,t1)")
+        chunks = []
+        for start in range(t0 // store.PART * store.PART, t1, store.PART):
+            chunk = store.load(self.run, env, ep, max(t0, start), min(t1, start + store.PART))
+            if chunk and len(chunk["frames"]):
+                chunks.append(chunk)
+        if not chunks:
+            raise ValueError(f"No stored frames for env {env} ep {ep} [{t0},{t1}); they may not be flushed yet")
+        data = {key: np.concatenate([c[key] for c in chunks]) for key in ("pad", "ns", "tick")}
+        data["frames"] = [f for c in chunks for f in c["frames"]]
+        if not np.array_equal(data["tick"], np.arange(t0, t1)):
+            raise ValueError(f"Incomplete stored clip env {env} ep {ep} [{t0},{t1}); do not label or validate missing frames")
+        return data
+
+    def images(self, refs):
+        content, origins = [], {}
+        for env, ep, tick in refs:
+            try:
+                clip = self.clip(env, ep, tick, tick + 1)
+            except ValueError as error:
+                content.append({"type": "text", "text": str(error)})
+                continue
+            ns = int(clip["ns"][0])
+            origin = origins.setdefault((env, ep), ns)
+            pad = clip["pad"][0]
+            cell = int(pad[0])
+            buttons = self.button_names(len(pad))
+            pressed = [name for name, held in zip(buttons, pad[1:]) if held]
+            x, y = cell % 5 - 2, cell // 5 - 2
+            line = f"env {env} ep {ep} tick {tick} (+{(ns - origin) / 1e9:.1f} s) pad: stick=cell {cell} grid=({x},{y}) buttons={','.join(pressed) or 'none'}"
+            if buttons != self.buttons:
+                line += "; button names unavailable, column numbers only"
+            content.append({"type": "text", "text": line})
+            encoded = base64.b64encode(store.jpeg(clip["frames"][0])).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
+        return content
+
+    def event_refs(self, event):
+        if "env" not in event or "ep" not in event:
+            return self.recent()
+        end = int(event.get("t1", int(event.get("tick", 79)) + 1))
+        start = max(0, int(event.get("t0", end - 80)))
+        if end <= start:
+            return []
+        return [(event["env"], event["ep"], int(t)) for t in np.unique(np.linspace(start, end - 1, min(8, end - start), dtype=int))]
+
+    def context(self, event, feedback):
+        self.mind.refresh()
+        ledger = json.loads(read(self.path / "ledger.json") or "{}")
+        table = ["skill | version | attempts | success | failure | timeout | mean_ticks | p_success_mean | pass_rate"]
+        for name, row in sorted(ledger.items()):
+            rate = row.get("success", 0) / max(1, row.get("attempts", 0))
+            table.append(" | ".join(map(str, [name, *(row.get(k, 0) for k in ("version", "attempts", "success", "failure", "timeout", "mean_ticks", "p_success_mean")), round(rate, 4)])))
+        skills = [{"name": name, "TEXT": skill.text, "version": skill.version,
+                   "pass_rate": ledger.get(name, {}).get("success", 0) / max(1, ledger.get(name, {}).get("attempts", 0))}
+                  for name, skill in sorted(self.mind.skills.items())]
+        history = []
+        log = self.path / "log.jsonl"
+        if log.exists():
+            with log.open(encoding="utf-8") as stream:
+                for line in deque(stream, maxlen=8):
+                    try:
+                        row = json.loads(line)
+                        history.append({"tool": row["tool"], "result": row["result"]})
+                    except (ValueError, KeyError):
+                        continue
+        targets = sorted(p.stem for p in (self.path / "targets").glob("*.pt"))
+        system = CORE + "\nGAME BRIEF\n" + self.brief + "\n\nPER-GAME GUIDANCE\n" + read(self.path / "prompt.md")
+        parts = ["NOTEBOOK\n" + read(self.path / "notes.md"), "LEDGER\n" + "\n".join(table),
+                 "ACTIVE PROGRAM\n" + read(self.path / "program.py"), "ACTIVE SKILLS\n" + json.dumps(skills),
+                 "KNOWN TARGETS\n" + json.dumps(targets), "BUTTON NAMES\n" + (json.dumps(self.buttons) if self.buttons else "unknown; store has no button-name metadata"),
+                 "LOAD ERRORS\n" + json.dumps(self.mind.errors), "LAST 8 TOOLS (no earlier thoughts)\n" + json.dumps(history),
+                 "EVENT\n" + json.dumps(event), "LAST TOOL RESULT\n" + json.dumps(feedback)]
+        content = [{"type": "text", "text": "\n\n".join(parts)}]
+        content.extend(self.images(self.event_refs(event)))
+        if self.views:
+            content.append({"type": "text", "text": "Additional requested frames / target generalisation probes:"})
+            content.extend(self.images(self.views))
+        instruction = "Choose ONE tool now. Return only JSON with thought, tool and args matching the schema."
+        if event["kind"] == "round":
+            instruction = f"Audit skill {event['skill']}: is this the effect you asked for, or is the reward being exploited? Answer with quarantine for this skill, or note with the observed evidence and uncertainty. " + instruction
+        content.append({"type": "text", "text": instruction})
+        return [{"role": "system", "content": system}, {"role": "user", "content": content}]
+
+    def ask(self, messages, audit=False):
+        body = {"messages": messages, "temperature": 0.2, "max_tokens": 4096,
+                "response_format": {"type": "json_schema", "json_schema": {"name": "think_action", "strict": True, "schema": schema(audit)}}}
+        request = Request(URL + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+        with urlopen(request, timeout=180) as response:
+            answer = json.load(response)
+        choice = answer["choices"][0]
+        if choice.get("finish_reason") != "stop":
+            raise ValueError(f"Incomplete model answer: finish_reason={choice.get('finish_reason')}; no tool executed")
+        action = json.loads(choice["message"]["content"])
+        self.check_action(action, audit)
+        return action
+
+    def check_action(self, action, audit=False):
+        if not isinstance(action, dict) or set(action) != {"thought", "tool", "args"} or not isinstance(action["thought"], str):
+            raise ValueError("Expected exactly {thought: string, tool: string, args: object}")
+        name, args = action["tool"], action["args"]
+        if not isinstance(name, str) or name not in TOOLS or not isinstance(args, dict):
+            raise ValueError("Unknown tool or invalid args")
+        if audit and name not in ("note", "quarantine"):
+            raise ValueError("Round audit requires quarantine or note")
+        if set(args) != set(TOOLS[name]):
+            raise ValueError(f"{name} requires exactly {list(TOOLS[name])}")
+        for key, spec in TOOLS[name].items():
+            validate(args[key], spec)
+
+    def stamp(self):
+        targets = [(p.name, p.stat().st_mtime_ns, p.stat().st_size) for p in sorted((self.path / "targets").glob("*.pt"))]
+        return hashlib.sha256((json.dumps(targets) + read(self.path / "labels.jsonl")).encode("utf-8")).hexdigest()
+
+    def check_skill(self, skill):
+        labelled = {}
+        for line in read(self.path / "labels.jsonl").splitlines():
+            row = json.loads(line)
+            if row["skill"] == skill.name:
+                labelled[tuple(row[k] for k in ("env", "ep", "t0", "t1"))] = row
+        clips, errors, unknown_buttons = [], [], False
+        before = self.stamp()
+        for row in labelled.values():
+            try:
+                data = self.clip(row["env"], row["ep"], row["t0"], row["t1"])
+                self.vision(data["frames"])
+                buttons = self.button_names(data["pad"].shape[1])
+                unknown_buttons |= buttons != self.buttons
+                sig = resignal(self.eyes, self.targets, data["frames"], data["pad"], buttons)
+                clips.append((row["outcome"], sig))
+                clips.extend(negatives(sig))
+            except Exception as error:
+                errors.append(f"{row}: {type(error).__name__}: {error}")
+        report = shadow(skill, clips)
+        report.setdefault("errors", []).extend(errors)
+        if not labelled:
+            report["errors"].append("No labelled own-play clips; an empty shadow pass cannot authorise activation")
+        if before != self.stamp():
+            report["errors"].append("Targets or labels changed during validation; write_skill again")
+        report["pass"] = bool(report.get("pass") and not report["errors"])
+        report["labelled_clips"] = len(labelled)
+        report["button_names"] = "unknown; camera-only negatives cannot be identified" if unknown_buttons else list(self.buttons)
+        self.checked[skill.name] = {"source": skill.source, "stamp": before, "report": report}
+        return report
+
+    def replace(self, name, text):
+        path = self.path / name
+        if path.exists():
+            atomic(self.path / "history" / f"{path.stem}.{time.time_ns()}{path.suffix}", read(path))
+        atomic(path, text)
+
+    def execute(self, action, event):
+        self.check_action(action, event["kind"] == "round")
+        tool, args = action["tool"], action["args"]
+        if tool == "wait":
+            return {"waiting": True}
+        if tool == "look":
+            self.views = [(args["env"], args["ep"], args["t0"] + i * args["stride"]) for i in range(args["n"])]
+            return {"frames_next_turn": self.views}
+        if tool == "point":
+            box = np.array(args["box"], np.float32) / 1000
+            if not (box[0] < box[2] and box[1] < box[3]):
+                raise ValueError("Box must have x0 < x1 and y0 < y1")
+            ref = (args["env"], args["ep"], args["tick"])
+            data = self.clip(*ref, ref[2] + 1)
+            self.vision(data["frames"])
+            patches, _ = self.eyes(np.stack(data["frames"]))
+            self.targets.add(args["name"], patches[0], box.tolist(), fixed=args["fixed"])
+            self.checked.clear()
+            self.targets.refresh()
+            self.views = self.recent(5, exclude=ref)
+            probes = []
+            for other in self.views:
+                frame = self.clip(*other, other[2] + 1)["frames"]
+                patches, _ = self.eyes(np.stack(frame))
+                values = self.targets.match(patches)[0, self.targets.names.index(args["name"])].detach().cpu().tolist()
+                probes.append(dict(zip(("env", "ep", "tick", "x", "y", "score", "area"), [*other, *values])))
+            return {"target": args["name"], "probes": probes, "missing_probes": 5 - len(probes)}
+        if tool == "label":
+            self.clip(args["env"], args["ep"], args["t0"], args["t1"])
+            with (self.path / "labels.jsonl").open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(args) + "\n")
+            self.checked.clear()
+            return {"label": args}
+        if tool == "write_skill":
+            self.checked.pop(args["name"], None)
+            skill = self.mind.propose(args["name"], args["source"])
+            return {"name": skill.name, "version": skill.version, "shadow": self.check_skill(skill)}
+        if tool == "activate":
+            name = args["name"]
+            checked = self.checked.get(name)
+            if not checked or not checked["report"]["pass"]:
+                raise SkillError("Activation requires a passing shadow report in this session; write_skill first")
+            if checked["stamp"] != self.stamp() or checked["source"] != read(self.path / "skills" / "shadow" / f"{name}.py"):
+                raise SkillError("Candidate, targets or labels changed; write_skill again before activation")
+            self.mind.activate(name)
+            self.checked.pop(name, None)
+            self.mind.refresh()
+            return {"active": name}
+        if tool == "quarantine":
+            if event["kind"] == "round" and args["name"] != event["skill"]:
+                raise ValueError(f"This audit must address {event['skill']}")
+            self.mind.quarantine(args["name"], args["reason"])
+            self.checked.pop(args["name"], None)
+            return {"quarantined": args["name"], "reason": args["reason"]}
+        if tool == "write_program":
+            compile_program(args["source"])
+            self.replace("program.py", args["source"])
+            self.mind.refresh()
+            return {"program": args["source"], "errors": self.mind.errors}
+        if tool == "note":
+            with (self.path / "notes.md").open("a", encoding="utf-8") as stream:
+                stream.write("\n" + args["text"] + "\n")
+            return {"noted": args["text"]}
+        filename = "notes.md" if tool == "rewrite_notes" else "prompt.md"
+        self.replace(filename, args["text"])
+        return {"rewritten": filename, "text": args["text"]}
+
+    def poll(self):
+        events, self.offset = store.tail(self.run, self.offset)
+        for event in events:
+            if event["kind"] == "round":
+                for name, row in event.get("skills", {}).items():
+                    for env, ep, t0, t1, reward in row.get("top", []):
+                        self.pending.append({"kind": "round", "wall": event.get("wall", 0), "update": event["update"],
+                                             "skill": name, "env": env, "ep": ep, "t0": t0, "t1": t1,
+                                             "reward": reward, "attempts": row.get("attempts", 0), "rate": row.get("rate", 0)})
+            elif event["kind"] in ("idle", "unknown_target", "skill_error", "stall", "goal", "cut"):
+                self.pending.append(event)
+
+    def pick(self):
+        def priority(event):
+            kind = event["kind"]
+            if kind in ("idle", "bootstrap"):
+                return 0
+            if kind == "unknown_target":
+                return 1
+            if kind == "skill_error":
+                return 2
+            if kind == "stall":
+                return 3
+            if kind == "goal" and event.get("outcome") in ("failure", "timeout"):
+                return 4
+            return 5 if kind == "round" else 6 if kind == "goal" else 7
+
+        def group(event):
+            outcome = event.get("outcome")
+            if outcome in ("failure", "timeout"):
+                outcome = "failed"
+            return event["kind"], event.get("name"), event.get("goal"), outcome
+
+        counts = Counter(group(event) for event in self.pending)
+        chosen = min(self.pending, key=lambda e: (priority(e), -counts[group(e)], e.get("wall", 0)))
+        self.pending.remove(chosen)
+        if chosen["kind"] == "round":
+            return chosen
+        cluster, rest = [chosen], []
+        for event in self.pending:
+            if group(event) == group(chosen):
+                cluster.append(event)
+            else:
+                rest.append(event)
+        self.pending = rest
+        latest = dict(max(cluster, key=lambda e: e.get("wall", 0)))
+        latest["cluster_count"] = len(cluster)
+        latest["recent_examples"] = [{k: row[k] for k in ("env", "ep", "t0", "t1", "tick", "outcome", "p_success") if k in row} for row in cluster[-8:]]
+        return latest
+
+    def log(self, event, action, result):
+        summary = json.dumps(result, ensure_ascii=False)
+        row = {"wall": time.time(), "event": event, "thought": action["thought"], "tool": action["tool"],
+               "args": action["args"], "result": summary if len(summary) <= 4000 else summary[:3990] + " [cut]"}
+        with (self.path / "log.jsonl").open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+        print(json.dumps({"event": event["kind"], "tool": row["tool"], "result": row["result"]}, ensure_ascii=False), flush=True)
+
+    def handle(self, event):
+        self.views, feedback = [], {}
+        for _ in range(12):
+            if (self.run / "STOP").exists():
+                return
+            action = {"thought": "", "tool": "response_error", "args": {}}
+            try:
+                action = self.ask(self.context(event, feedback), event["kind"] == "round")
+                feedback = self.execute(action, event)
+            except (URLError, TimeoutError) as error:
+                self.log(event, action, {"error": f"{type(error).__name__}: {error}; event remains pending"})
+                self.pending.append(event)
+                time.sleep(1)
+                return
+            except Exception as error:
+                feedback = {"error": f"{type(error).__name__}: {error}"}
+            self.log(event, action, feedback)
+            if "error" not in feedback and (action["tool"] == "wait" or event["kind"] == "round"):
+                return
+        if event["kind"] == "round":
+            self.pending.append(event)
+
+    def loop(self, once=False):
+        with urlopen(URL + "/health", timeout=8) as response:
+            health = json.load(response)
+        if health.get("status") != "ok":
+            raise RuntimeError(f"llama-server is not ready: {health}")
+        self.mind.refresh()
+        if not self.mind.skills or not read(self.path / "program.py").strip():
+            self.pending.append({"kind": "bootstrap", "wall": time.time()})
+        while not (self.run / "STOP").exists():
+            self.poll()
+            if self.pending:
+                self.handle(self.pick())
+            elif not once:
+                time.sleep(1)
+                continue
+            if once:
+                return

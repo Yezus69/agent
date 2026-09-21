@@ -183,6 +183,7 @@ class ShardedFleet:
     ):
         assert "START" not in buttons
         self.n, self.factors, self.frame_hw = n, [25] + [2] * len(buttons), framebuffer[::-1]
+        self.buttons = tuple(buttons)
         cols = [0] + [1 + BUTTONS.index(b) for b in buttons]
         bufs = (
             mp.RawArray("B", n * framebuffer[0] * framebuffer[1] * 3),
@@ -223,6 +224,9 @@ class ShardedFleet:
 
     def telem(self):
         return self._telem.copy()
+
+    def latency_ms(self):
+        return None
 
     def reset(self, i):
         c = self.conns[int(np.searchsorted(self.cuts, i, "right")) - 1]
