@@ -18,12 +18,17 @@ if __name__ == "__main__":
     parser.add_argument("--run", required=True)
     parser.add_argument("--game", required=True)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--from-now", action="store_true")
     args = parser.parse_args()
 
     try:
         from couch.agent.think import Think
 
-        Think(args.run, args.game).loop(once=args.once)
+        think = Think(args.run, args.game)
+        events = Path(args.run) / "events.jsonl"
+        if args.from_now and events.exists():
+            think.offset = events.stat().st_size
+        think.loop(once=args.once)
     except KeyboardInterrupt:
         pass
     except Exception as error:
