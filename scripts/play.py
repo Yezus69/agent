@@ -1,7 +1,11 @@
 import argparse
+import json
 import os
 import sys
+import time
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -19,6 +23,35 @@ def make_env(args, run):
     from couch.adapter.fleet import make
 
     return make(args.envs, run / "sims", args.seed, shards=args.shards, **kw)
+
+
+class Milestones:
+    def __init__(self, run, n, every=300):
+        self.path, self.every, self.last, self.t0 = Path(run) / "eval_milestones.jsonl", every, time.time(), time.time()
+        self.castle, self.course, self.star = (np.zeros(n, bool) for _ in range(3))
+        self.height = np.full(n, -1e9)
+        self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
+        self.window = {"episodes": 0, "castle": 0, "course": 0, "star": 0, "course_height_max": -1e9}
+
+    def __call__(self, t, d):
+        if "level" in t.dtype.names:
+            self.castle |= t["level"] == 6
+            course = t["level"] == 9
+            self.course |= course
+            self.height = np.where(course, np.maximum(self.height, t["y"]), self.height)
+        self.star |= t["stars"] > 0
+        for i in np.flatnonzero(d):
+            for k, v in (("episodes", True), ("castle", self.castle[i]), ("course", self.course[i]), ("star", self.star[i])):
+                self.total[k] += int(v)
+                self.window[k] += int(v)
+            self.window["course_height_max"] = max(self.window["course_height_max"], float(self.height[i]))
+            self.castle[i] = self.course[i] = self.star[i] = False
+            self.height[i] = -1e9
+        if time.time() - self.last >= self.every:
+            row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "open_castle": int(self.castle.sum()), "open_course": int(self.course.sum())}
+            with open(self.path, "a") as f:
+                f.write(json.dumps(row) + chr(10))
+            self.last, self.window = time.time(), {"episodes": 0, "castle": 0, "course": 0, "star": 0, "course_height_max": -1e9}
 
 
 def arguments():
@@ -46,6 +79,6 @@ if __name__ == "__main__":
     run = Path(args.run)
     env = make_env(args, run)
     try:
-        play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed)
+        play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, watch=Milestones(run, env.n))
     finally:
         env.close()

@@ -70,7 +70,8 @@ class Targets:
                 if not isinstance(value["fixed"], bool):
                     raise ValueError("fixed must be a bool")
                 self._data[name] = {
-                    "desc": F.normalize(desc, dim=1), "fixed": value["fixed"], "box": _box(value["box"])
+                    "desc": F.normalize(desc, dim=1), "fixed": value["fixed"], "box": _box(value["box"]),
+                    "hi": float(value.get("hi", 0.6))
                 }
                 self._stamp[name] = stamp
                 self.errors.pop(name, None)
@@ -121,7 +122,19 @@ class Targets:
         desc = F.normalize(exemplar, dim=1)
         if name in self._data:
             desc = torch.cat((self._data[name]["desc"], desc), dim=0)
-        value = {"desc": desc.cpu(), "fixed": bool(fixed), "box": box}
+        self._save(name, {"desc": desc.cpu(), "fixed": bool(fixed), "box": box,
+                          "hi": self._data[name]["hi"] if name in self._data else 0.6})
+
+    @property
+    def hi(self):
+        return {name: self._data[name]["hi"] for name in self.names}
+
+    def set_hi(self, name, hi):
+        self.refresh()
+        value = self._data[name]
+        self._save(name, {"desc": value["desc"].cpu(), "fixed": value["fixed"], "box": value["box"], "hi": float(hi)})
+
+    def _save(self, name, value):
         fd, tmp = tempfile.mkstemp(dir=self.path, suffix=".tmp")
         os.close(fd)
         try:
@@ -197,8 +210,8 @@ def scene(frames, prev_frames, cls, prev_cls):
 
 
 class Sig:
-    def __init__(self, names, match, motion, cut, dark, pad, buttons):
-        self.names, self.buttons = tuple(names), tuple(buttons)
+    def __init__(self, names, match, motion, cut, dark, pad, buttons, hi=None):
+        self.names, self.buttons, self._hi = tuple(names), tuple(buttons), dict(hi or {})
         self._index = {name: k for k, name in enumerate(self.names)}
         self.match = np.asarray(match, dtype=np.float32).view()
         self.motion, self.cut, self.dark = (np.asarray(v, dtype=np.float32).view() for v in (motion, cut, dark))
@@ -220,7 +233,7 @@ class Sig:
         if isinstance(index, (int, np.integer)):
             index = [index]
         return Sig(self.names, self.match[index], self.motion[index], self.cut[index], self.dark[index],
-                   self.pad[index], self.buttons)
+                   self.pad[index], self.buttons, self._hi)
 
     def _field(self, name, col):
         k = self._index.get(name)
@@ -238,7 +251,9 @@ class Sig:
     def area(self, name):
         return self._field(name, 3)
 
-    def seen(self, name, hi=0.55, lo=0.35):
+    def seen(self, name, hi=None, lo=None):
+        hi = self._hi.get(name, 0.6) if hi is None else hi
+        lo = max(hi - 0.2, 0.0) if lo is None else lo
         if not 0 <= lo <= hi <= 1:
             raise ValueError("seen thresholds must satisfy 0 <= lo <= hi <= 1")
         score = self.score(name)
@@ -281,6 +296,6 @@ def resignal(eyes, targets, frames, pad, buttons):
         prev_frame, prev_cls = batch[-1:], cls[-1:]
     if not frames:
         pad = np.asarray(pad).reshape(0, 1 + len(buttons))
-        return Sig(targets.names, np.empty((0, len(targets.names), 4)), [], [], [], pad, buttons)
+        return Sig(targets.names, np.empty((0, len(targets.names), 4)), [], [], [], pad, buttons, targets.hi)
     return Sig(targets.names, np.concatenate(matches), np.concatenate(motions), np.concatenate(cuts),
-               np.concatenate(darks), pad, buttons)
+               np.concatenate(darks), pad, buttons, targets.hi)

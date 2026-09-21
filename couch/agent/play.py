@@ -16,7 +16,6 @@ from couch.agent.skills import Mem, Mind
 
 WINDOW = 64
 GRACE = 10
-SEEN = 0.45
 ANCHOR = np.array([0.5, 0.8], np.float32)
 
 
@@ -63,7 +62,7 @@ def play(
     steps=128,
     record=4,
     delay=True,
-    prior_scale=2.0,
+    prior_scale=5.0,
     shuffle=False,
     watch=None,
     seed=0,
@@ -121,7 +120,7 @@ def play(
 
     def sig(i, lo, hi):
         lo = max(lo, int(ep_row[i]))
-        return Sig(targets.names, hist["match"][lo:hi, i], hist["motion"][lo:hi, i], hist["cut"][lo:hi, i], hist["dark"][lo:hi, i], hist["pad"][lo:hi, i], buttons)
+        return Sig(targets.names, hist["match"][lo:hi, i], hist["motion"][lo:hi, i], hist["cut"][lo:hi, i], hist["dark"][lo:hi, i], hist["pad"][lo:hi, i], buttons, targets.hi)
 
     mind.refresh()
     targets.refresh()
@@ -200,8 +199,8 @@ def play(
     def geometry(m, name):
         if name not in targets.names:
             return np.zeros((n, GEO), np.float32)
-        g = m[:, targets.names.index(name)]
-        return np.concatenate([np.nan_to_num(g), np.ones((n, 1), np.float32)], 1)
+        g = np.nan_to_num(m[:, targets.names.index(name)])
+        return np.concatenate([g, (g[:, 2:3] >= targets.hi[name]).astype(np.float32)], 1)
 
     def condition(m):
         geos, descs = {}, {}
@@ -229,8 +228,8 @@ def play(
                 tgt[i, j] = torch.cat([desc_of(name), torch.from_numpy(geo_of(name)[i]).to(dev)])
             meta[i] = (np.log1p(since[i]) / 6, 1.0, since[i] / max(k.timeout, 1))
             geo = [geo_of(name)[i] for name in k.targets[:2]]
-            if geo and geo[0][4] and geo[0][2] >= SEEN:
-                anchor = geo[1][:2] if len(geo) > 1 and geo[1][4] and geo[1][2] >= SEEN else ANCHOR
+            if geo and geo[0][4]:
+                anchor = geo[1][:2] if len(geo) > 1 and geo[1][4] else ANCHOR
                 rel[i] = geo[0][:2] - anchor
             mode[i], named[i], beta[i] = k.prior, tuple(k.buttons), prior_scale * (1 - mind.ledger.rate(g))
         return text, tgt, torch.from_numpy(meta).to(dev), rel, torch.from_numpy(prior_logits(factors, buttons, rel, mode, named, beta, calib)).to(dev)
@@ -250,7 +249,7 @@ def play(
                 name, term = b.goal[a, i], int(b.term[e, i])
                 if name in snap:
                     lo, hi = max(WINDOW + a - int(b.since[a, i]), 0), WINDOW + e + (term != 5) + 1
-                    s = Sig(base_hist["names"], base_hist["match"][lo:hi, i], base_hist["motion"][lo:hi, i], base_hist["cut"][lo:hi, i], base_hist["dark"][lo:hi, i], base_hist["pad"][lo:hi, i], buttons)
+                    s = Sig(base_hist["names"], base_hist["match"][lo:hi, i], base_hist["motion"][lo:hi, i], base_hist["cut"][lo:hi, i], base_hist["dark"][lo:hi, i], base_hist["pad"][lo:hi, i], buttons, base_hist["hi"])
                     try:
                         d = np.clip(np.diff(np.asarray(snap[name].progress(s), np.float32)), -0.1, 0.1)
                         rew[a : e + 1, i] = np.nan_to_num(d if term != 5 else np.append(d, 0.0))[-(e - a + 1) :]
@@ -267,7 +266,8 @@ def play(
         has, known_t, label_t = torch.from_numpy((b.attempt[:T] > 0).astype(np.float32)).to(dev), torch.from_numpy(known).to(dev), torch.from_numpy(label).to(dev)
         prim = torch.nan_to_num(b.x["target"][:, :, 0, 768 : 768 + 4])
         eff_y = (prim[1 : T + 1][..., [0, 1, 3]] - prim[:T][..., [0, 1, 3]]) * 10
-        eff_w = has * (prim[:T, :, 2] >= SEEN).float() * (prim[1 : T + 1, :, 2] >= SEEN).float() * (1 - term_t)
+        seen_t = b.x["target"][:, :, 0, 768 + 4]
+        eff_w = has * seen_t[:T] * seen_t[1 : T + 1] * (1 - term_t)
         with torch.no_grad():
             adv, last = torch.zeros((T, n), device=dev), torch.zeros(n, device=dev)
             for t in reversed(range(T)):
@@ -388,7 +388,7 @@ def play(
                 worker[0].join()
                 busy = False
             if learn and not busy and b.attempt[:T].any():
-                snap, base = dict(skills), {k: v.copy() for k, v in hist.items()} | {"names": list(targets.names)}
+                snap, base = dict(skills), {k: v.copy() for k, v in hist.items()} | {"names": list(targets.names), "hi": targets.hi}
                 worker[0] = threading.Thread(target=update, args=(b, snap, base), daemon=True)
                 worker[0].start()
                 cur = 1 - cur

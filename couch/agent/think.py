@@ -10,6 +10,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 from couch.agent import store
 from couch.agent.signals import Eyes, Targets, resignal
@@ -98,10 +99,12 @@ frames. A terminal label on a clip is NOT permission to fire before its effect.
 Unknown evidence is not failure. Check histories and missing targets explicitly.
 
 s is ONE game's window, newest last: s.T; s.motion (grey frame difference/255),
-s.cut (1-cosine of consecutive scene descriptors), s.dark (mean luma/255), s.pad;
+s.cut (1-cosine of consecutive scene descriptors), s.dark (mean BRIGHTNESS in
+0..1: near 0 is a BLACK screen; many games fade to black between places), s.pad;
 s.x(name), s.y(name) in [0,1], s.score(name) (peak cosine), s.area(name) (matched
-patch fraction); unknown names give nan. s.seen(name,hi=0.55,lo=0.35) gives 1/0/nan,
-not bool: compare to 1 explicitly, never bool(nan). s.dist(a,b) is screen distance,
+patch fraction); unknown names give nan. s.seen(name) gives 1/0/nan using THAT
+TARGET'S threshold (set with the threshold tool; 1 at or above it, 0 when 0.2
+below it, nan between): compare to 1 explicitly, never bool(nan). s.dist(a,b) is screen distance,
 nan if either unseen. s.stick is [T,2], x right/y up in [-1,1]; s.button(name) is
 the held-button array. Numerical button columns whose names are unknown cannot
 identify a named button or certify camera-only behaviour.
@@ -149,7 +152,25 @@ def program(s, m):
 Give each task a bounded timeout and choose recoveries from observable state.
 Do not use elapsed ticks or episode IDs as a fixed route through a particular run.
 
+TARGETS ARE YOUR EYES AND S1'S. Every frame you are shown has the currently seen
+targets circled and listed with scores: that is exactly what S1 and your verifiers
+see. A circle on the wrong thing, or a target listed SEEN when the object is not
+in the frame, means every skill using it is wrong: fix the target before writing
+code (reset + tight box on a clean frame, then the threshold tool). A true match
+of a tight box usually scores 0.7-0.9 and junk 0.3-0.6, but LOOK, do not assume.
+S1's stick is pulled toward the primary target only while that target is SEEN;
+with nothing seen it wanders. So make the primary target something visible from
+far away (a big landmark), and chain goals: reach the landmark, then the small
+thing on it. BUTTONS is a real lever: while a skill is unreliable, buttons you do
+not name are strongly suppressed and named ones encouraged, so name the jump
+button when the effect needs a jump, a camera button only if the view must turn,
+and nothing when walking is enough.
+Use notes as a PLAN, not only a log: the chain of effects from here to the
+objective, which skill covers each, what is proven and what is next. Put durable
+lessons about this game in prompt.md with rewrite_prompt.
+
 TOOLS: exactly one per answer, JSON {"thought":...,"tool":...,"args":{...}}.
+threshold(name,hi): set a target's seen threshold after looking at circled frames.
 look(env,ep,t0,n,stride): show up to 8 stored frames next turn; t0 is inclusive.
 point(name,env,ep,tick,box,fixed,reset): box [x0,y0,x1,y1] in 0..1000; appends an
 exemplar (reset=true first DISCARDS all earlier exemplars of that name), then
@@ -203,6 +224,7 @@ INDEX = {"type": "integer", "minimum": 0}
 TOOLS = {
     "look": {"env": INDEX, "ep": INDEX, "t0": INDEX, "n": {"type": "integer", "minimum": 1, "maximum": 8}, "stride": {"type": "integer", "minimum": 1}},
     "point": {"name": NAME, "env": INDEX, "ep": INDEX, "tick": INDEX, "box": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}, "fixed": {"type": "boolean"}, "reset": {"type": "boolean"}},
+    "threshold": {"name": NAME, "hi": {"type": "number", "minimum": 0.3, "maximum": 0.95}},
     "label": {"skill": NAME, "env": INDEX, "ep": INDEX, "t0": INDEX, "t1": INDEX, "outcome": {"type": "string", "enum": ["success", "failure"]}},
     "write_skill": {"name": NAME, "source": TEXT},
     "activate": {"name": NAME},
@@ -272,6 +294,7 @@ class Think:
         self.offset = 0
         self.pending = []
         self.views = []
+        self.focus = None
 
     def vision(self, frames):
         hw = frames[0].shape[:2]
@@ -343,7 +366,25 @@ class Think:
             if buttons != self.buttons:
                 line += "; button names unavailable, column numbers only"
             content.append({"type": "text", "text": line})
-            encoded = base64.b64encode(store.jpeg(clip["frames"][0])).decode("ascii")
+            frame, seen = clip["frames"][0], []
+            try:
+                self.vision([frame])
+                patches, _ = self.eyes(frame[None])
+                image = Image.fromarray(frame)
+                draw = ImageDraw.Draw(image)
+                for name, (tx, ty, score, area) in zip(self.targets.names, self.targets.match(patches)[0].cpu().tolist()):
+                    hit = score >= self.targets.hi[name]
+                    if hit or name == self.focus:
+                        px, py = tx * frame.shape[1], ty * frame.shape[0]
+                        colour = (255, 0, 255) if hit else (150, 150, 150)
+                        draw.ellipse([px - 6, py - 6, px + 6, py + 6], outline=colour, width=2)
+                        draw.text((px + 8, py - 6), f"{name} {score:.2f}", fill=colour)
+                        seen.append(f"{name} score={score:.2f} x={tx:.2f} y={ty:.2f} area={area:.3f} {'SEEN' if hit else 'below its threshold'}")
+                frame = np.asarray(image)
+            except Exception as error:
+                seen.append(f"target overlay failed: {error}")
+            content.append({"type": "text", "text": "what S1 sees here (circles are drawn on the image): " + ("; ".join(seen) or "no target above its threshold")})
+            encoded = base64.b64encode(store.jpeg(frame)).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
         return content
 
@@ -482,14 +523,28 @@ class Think:
             self.targets.add(args["name"], patches[0], box.tolist(), fixed=args["fixed"])
             self.checked.clear()
             self.targets.refresh()
-            self.views = self.recent(5, exclude=ref)
-            probes = []
-            for other in self.views:
-                frame = self.clip(*other, other[2] + 1)["frames"]
-                patches, _ = self.eyes(np.stack(frame))
-                values = self.targets.match(patches)[0, self.targets.names.index(args["name"])].detach().cpu().tolist()
-                probes.append(dict(zip(("env", "ep", "tick", "x", "y", "score", "area"), [*other, *values])))
-            return {"target": args["name"], "probes": probes, "missing_probes": 5 - len(probes)}
+            self.focus, scored = args["name"], []
+            for other in self.recent(64, exclude=ref):
+                try:
+                    patches, _ = self.eyes(np.stack(self.clip(*other, other[2] + 1)["frames"]))
+                except ValueError:
+                    continue
+                scored.append((float(self.targets.match(patches)[0, self.targets.names.index(args["name"]), 2]), other))
+            scored.sort(key=lambda item: -item[0])
+            rest = scored[4:]
+            self.views = [ref for _, ref in scored[:4] + rest[:: max(len(rest) // 3, 1)][:3]]
+            values = np.array([v for v, _ in scored] or [0.0])
+            return {"target": args["name"], "threshold": self.targets.hi[args["name"]], "frames_scored": len(scored),
+                    "score_quantiles": {q: round(float(np.quantile(values, q / 100)), 2) for q in (10, 50, 90, 100)},
+                    "next_turn": "you will SEE the 4 highest-scoring recent frames and 3 others with this target's circle drawn; if the circle is not on the object, reset and point a tighter box; otherwise set its threshold between the wrong and the right scores"}
+        if tool == "threshold":
+            self.vision(self.clip(*self.recent(1)[0], self.recent(1)[0][2] + 1)["frames"])
+            if args["name"] not in self.targets.names:
+                raise ValueError(f"Unknown target {args['name']}")
+            self.targets.set_hi(args["name"], args["hi"])
+            self.checked.clear()
+            self.focus = args["name"]
+            return {"target": args["name"], "threshold": args["hi"]}
         if tool == "label":
             self.clip(args["env"], args["ep"], args["t0"], args["t1"])
             with (self.path / "labels.jsonl").open("a", encoding="utf-8") as stream:
@@ -565,6 +620,10 @@ class Think:
                 outcome = "failed"
             return event["kind"], event.get("name"), event.get("goal"), outcome
 
+        edited = max([p.stat().st_mtime for p in [*self.path.glob("program.py"), *self.path.glob("skills/active/*.py"), *self.path.glob("targets/*.pt")]] or [0])
+        self.pending = [e for e in self.pending if not (e["kind"] in ("idle", "unknown_target", "skill_error") and e.get("wall", 0) < edited + 30)]
+        if not self.pending:
+            return None
         counts = Counter(group(event) for event in self.pending)
         chosen = min(self.pending, key=lambda e: (priority(e), -counts[group(e)], e.get("wall", 0)))
         self.pending.remove(chosen)
@@ -622,8 +681,9 @@ class Think:
             self.pending.append({"kind": "bootstrap", "wall": time.time()})
         while not (self.run / "STOP").exists():
             self.poll()
-            if self.pending:
-                self.handle(self.pick())
+            event = self.pick() if self.pending else None
+            if event:
+                self.handle(event)
             elif not once:
                 time.sleep(1)
                 continue
