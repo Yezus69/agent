@@ -26,8 +26,9 @@ def part_path(run, env, ep, tick0):
 
 class Writer:
     def __init__(self, run, env, names_of):
-        self.run, self.env, self.names_of, self.ep, self.tick, self.rows = Path(run), env, names_of, 0, 0, []
+        self.run, self.env, self.names_of, self.tick, self.rows = Path(run), env, names_of, 0, []
         (self.run / "episodes").mkdir(parents=True, exist_ok=True)
+        self.ep = 1 + max([int(p.name.split("_")[1]) for p in (self.run / "episodes").glob(f"e{env:02d}_*.npz")], default=-1)
 
     def add(self, rgb, pad, goal, reward, ns, lat_ms, match, motion, cut, dark, p_success):
         self.rows.append((jpeg(rgb), pad, goal or "", reward, ns, lat_ms, match, motion, cut, dark, p_success))

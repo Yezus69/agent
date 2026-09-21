@@ -131,6 +131,7 @@ def play(
     goal, attempt, since, want, want_n = [None] * n, np.zeros(n, np.int64), np.zeros(n, np.int64), [None] * n, np.zeros(n, int)
     mems = [Mem(mind.ledger) for _ in range(n)]
     ep, etick, psucc, ep_row = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float32), np.zeros(n, np.int64)
+    ep[: len(writers)] = [w.ep for w in writers]
     lag = rng.integers(0, 2, n) if delay and not realtime else np.zeros(n, int)
     still, last_cut, tops = np.zeros(n, int), np.zeros(n, int), {}
     h = torch.zeros((n, actor.hidden), device=dev)
