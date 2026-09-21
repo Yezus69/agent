@@ -76,18 +76,16 @@ def play(
     gamma=0.999,
     lam=0.95,
     clip=0.2,
-    ent_coef=0.001,
+    ent_coef=0.003,
     max_norm=0.5,
     ring=768,
-    replay_ticks=30000,
-    reuse=8,
     round_every=20,
     save_every=200,
     device="cuda",
 ):
     torch.manual_seed(seed)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-    run, dev, rng, lrng = Path(run), torch.device(device), np.random.default_rng(seed), np.random.default_rng(seed + 1)
+    run, dev, rng = Path(run), torch.device(device), np.random.default_rng(seed)
     run.mkdir(parents=True, exist_ok=True)
     n, factors, buttons, H = env.n, list(env.factors), tuple(env.buttons), ring
     (run / "meta.json").write_text(json.dumps({"buttons": list(buttons), "factors": factors, "realtime": realtime}))
@@ -209,7 +207,7 @@ def play(
                 pos = torch.arange(a, e + 1) % H
                 R.y["ret"][pos, i] = torch.from_numpy(g)
                 R.y["known"][pos, i], R.y["label"][pos, i] = float(outcome in TERMINAL), float(outcome == "success")
-                closed.append((i, a, e, k.name, k.version, outcome == "success"))
+                closed.append((i, a, e, k.name, k.version))
         return total
 
     def finish(i, outcome, judged=True):
@@ -320,13 +318,13 @@ def play(
         return tuple(torch.from_numpy(v).to(dev) for v in (text, tgt, meta, prior, opened))
 
     def learn_loop():
-        replay, stats, t_step = [], [], time.perf_counter()
+        stats, t_step = [], time.perf_counter()
         usable = lambda a, name, version: tick - a <= H - 16 and name in skills and skills[name].version == version and name not in mind.suspect
         cut = lambda a, e: [(c, min(CHUNK, e + 1 - c)) for c in range(a, e + 1, CHUNK) if e + 1 - c >= 4]
         while not halt.is_set():
             while closed:
-                i, a, e, name, version, won = closed.popleft()
-                pending.extend((i, c, L, name, version, won) for c, L in cut(a, e))
+                i, a, e, name, version = closed.popleft()
+                pending.extend((i, c, L, name, version) for c, L in cut(a, e))
             while recent:
                 i, a, e, name, version, born = recent.popleft()
                 fresh_l.extend((i, c, L, name, version, born) for c, L in cut(a, e))
@@ -345,54 +343,40 @@ def play(
                 else:
                     st["stale"] += 1
             while pending and len(new) < 8:
-                i, a, L, name, version, won = pending.popleft()
-                if not usable(a, name, version):
+                i, a, L, name, version = pending.popleft()
+                if usable(a, name, version):
+                    new.append(R.take(i, a, L))
+                else:
                     st["dropped"] += 1
-                    continue
-                new.append(R.take(i, a, L))
-                if won:
-                    replay.append([name, version, new[-1], 0])
-            replay = [r for r in replay if r[3] < reuse and r[0] in skills and skills[r[0]].version == r[1] and r[0] not in mind.suspect]
-            count = {}
-            for r in replay:
-                count[r[0]] = count.get(r[0], 0) + 1
-            while sum(len(r[2]["act"]) for r in replay) > replay_ticks:
-                big = max(count, key=count.get)
-                replay.remove(next(r for r in replay if r[0] == big))
-                count[big] -= 1
             if not loc and not new:
                 continue
-            share = np.array([1 / count[r[0]] for r in replay])
-            old = [replay[j] for j in lrng.choice(len(replay), min(8, max(len(replay) // 4, 1)), replace=False, p=share / share.sum())] if replay else []
-            for r in old:
-                r[3] += 1
-            data, w = batch(loc + new + [r[2] for r in old], dev)
-            kind = torch.tensor([0] * len(loc) + [1] * len(new) + [2] * len(old), device=dev)
-            wl, ww, wi = w * (kind == 0), w * (kind == 1), w * (kind > 0)
+            data, w = batch(loc + new, dev)
+            kind = torch.tensor([0] * len(loc) + [1] * len(new), device=dev)
+            wl, ww = w * (kind == 0), w * (kind == 1)
             mean = lambda x, m: (x * m).sum() / m.sum().clamp_min(1)
             with cast():
                 _, lp, ent, v, succ, _, drift, _ = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
-            lp = (lp * data["open"]).sum(-1)
-            step = (lp - (data["logp"] * data["open"]).sum(-1)) * wl
-            ratio, kl = step.exp(), mean(step.exp() - 1 - step, wl)
-            pg = -mean(torch.min(ratio * data["adv"], ratio.clamp(1 - clip, 1 + clip) * data["adv"]), wl) * (kl < 0.02)
-            weight = (data["ret"] - v.detach() - 0.05).clamp(0, 1) * data["known"] * data["label"]
-            imitate = -mean(weight * lp, wi)
-            v_loss, known = mean(F.huber_loss(v, data["ret"], reduction="none"), ww), data["known"] * ww
+            step = ((lp - data["logp"]) * data["open"]).sum(-1)
+            ratio, known = step.exp(), data["known"] * ww
+            adv = torch.where(kind == 0, data["adv"], data["ret"] - data["val"])
+            gain = torch.min(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)
+            kl_l, kl_w = mean(ratio - 1 - step, wl), mean(ratio - 1 - step, known)
+            pg = -mean(gain, wl) * (kl_l < 0.02) - mean(gain, known) * (kl_w < 0.02)
+            v_loss = mean(F.huber_loss(v, data["ret"], reduction="none"), ww)
             s_loss = mean(F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none"), known)
-            loss = pg + imitate + 0.5 * v_loss + 0.1 * s_loss - ent_coef * mean(ent, w)
+            loss = pg + 0.5 * v_loss + 0.1 * s_loss - ent_coef * mean(ent, w)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm)
             opt.step()
             st["updates"] += 1
-            stats.append(torch.stack([pg, kl, imitate, mean(weight, wi), v_loss, s_loss, mean(ent, w), mean(drift, w), mean(v - data["ret"], known), wl.sum(), ww.sum(), (wi - ww).sum()]).detach())
+            stats.append(torch.stack([pg, kl_l, kl_w, mean(adv.abs(), known), v_loss, s_loss, mean(ent, w), mean(drift, w), mean(v - data["ret"], known), wl.sum(), ww.sum()]).detach())
             with lock:
                 fresh[0] = {k: v.detach().clone() for k, v in learner.state_dict().items()}
             if len(stats) == 20:
-                names = ["pg", "kl", "imitate", "weight", "v_loss", "s_loss", "stick_entropy", "drift", "v_bias", "local_ticks", "whole_ticks", "replay_ticks"]
+                names = ["pg", "kl_local", "kl_whole", "abs_adv", "v_loss", "s_loss", "stick_entropy", "drift", "v_bias", "local_ticks", "whole_ticks"]
                 row = {k: round(x, 4) for k, x in zip(names, torch.stack(stats).mean(0).tolist())}
-                log(row | {"update": st["updates"], "ticks": st["ticks"], "held": count, "pending": len(pending) + len(fresh_l), "dropped": st["dropped"], "stale": st["stale"]})
+                log(row | {"update": st["updates"], "ticks": st["ticks"], "pending": len(pending) + len(fresh_l), "dropped": st["dropped"], "stale": st["stale"]})
                 stats = []
             if st["updates"] % save_every == 0:
                 save()
