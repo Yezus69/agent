@@ -153,7 +153,7 @@ def play(
             mems[i].finish(name, outcome)
         b.term[max(t - 1, 0), i] = {"success": 1, "failure": 2, "timeout": 3, "episode": 5}.get(outcome, 4)
         if i < len(writers):
-            store.emit(run, "goal", env=i, ep=int(ep[i]), t0=int(etick[i] - since[i]), t1=int(etick[i]), goal=name, outcome=outcome, p_success=float(psucc[i]))
+            store.emit(run, "goal", env=i, ep=int(ep[i]), t0=int(etick[i] - since[i]), t1=int(etick[i]) + (outcome != "episode"), goal=name, outcome=outcome, p_success=float(psucc[i]))
         goal[i] = None
 
     def decide(i, b, t, row):
@@ -256,7 +256,7 @@ def play(
                 if term in (1, 2, 3):
                     known[a : e + 1, i], label[a : e + 1, i] = 1.0, float(term == 1)
                 if i < len(writers) and term:
-                    tops.setdefault(name, []).append([i, int(b.ep[a, i]), int(b.etick[a, i]), int(b.etick[e, i]) + 1, float(rew[a : e + 1, i].sum())])
+                    tops.setdefault(name, []).append([i, int(b.ep[a, i]), int(b.etick[a, i]), int(b.etick[e, i]) + 1 + (term != 5), float(rew[a : e + 1, i].sum())])
                 a = e + 1
         rew_t, term_t = torch.from_numpy(rew).to(dev), torch.from_numpy((b.term[:T] > 0).astype(np.float32)).to(dev)
         has, known_t, label_t = torch.from_numpy((b.attempt[:T] > 0).astype(np.float32)).to(dev), torch.from_numpy(known).to(dev), torch.from_numpy(label).to(dev)

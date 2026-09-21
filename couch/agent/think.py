@@ -162,9 +162,19 @@ rewrite_notes(text), rewrite_prompt(text): replace, preserving previous versions
 wait(): finish this event and wait for new evidence. You have at most 12 turns
 per event. Use names matching [A-Za-z][A-Za-z0-9_]*, at most 48 characters.
 
-At bootstrap inspect own play, point useful references, label evidence, propose
-small verifiable skills, then activate and compose them. If no frames are stored,
-wait; do not invent a scene. Missing or unflushed frames are not negative evidence.
+BOOTSTRAP: S1 learns ONLY while a skill is active, so an imperfect measurable
+skill now beats a perfect one later; you audit its top clips every round and can
+quarantine it. Within your first event: point the avatar and one or two visible
+landmarks that lie toward the objective; label two or three clips of current own
+play as failure for the first skill (the agent has not done it yet: that is what
+they are); write a skill whose effect is measurable TODAY, such as bringing the
+landmark close and large and holding it for a second; activate it; write the
+program; then wait for evidence. Do not spend an event only looking.
+A place the agent has never reached cannot be pointed at. Certify arrival without
+a destination exemplar: a cut, then the origin scene's references (landmark,
+ground, sky) unseen for a sustained run of ticks, then gameplay motion resuming.
+Add a destination target later, from the agent's own first arrival. If no frames
+are stored, wait; do not invent a scene. Unflushed frames are not negative evidence.
 Each round audit shows one highest-reward clip and asks: "is this the effect you
 asked for, or is the reward being exploited?" You MUST answer with quarantine
 for a demonstrated exploit, or note with the specific observed consequence or
