@@ -10,6 +10,7 @@ from couch.adapter.base import stick_dir
 CELLS = np.array([[ux * ring / 2, uy * ring / 2] for ux, uy, ring in map(stick_dir, range(25))], np.float32)
 GEO = 5
 META = 3
+BOUND = 0.35
 
 
 def ortho(m, gain=math.sqrt(2)):
@@ -34,16 +35,15 @@ class S1(nn.Module):
         self.pad = ortho(nn.Linear(self.nf, 64))
         self.mix = nn.Sequential(ortho(nn.Linear(5 * dim + dim + 64, hidden)), nn.ReLU())
         self.gru = nn.GRU(hidden, hidden)
-        self.actor = nn.Sequential(ortho(nn.Linear(hidden, hidden), 0.1), nn.ReLU(), ortho(nn.Linear(hidden, self.nf), 0.01))
+        self.actor = nn.Sequential(ortho(nn.Linear(hidden, hidden), 0.1), nn.ReLU(), ortho(nn.Linear(hidden, self.nf), 0.0))
         self.value = ortho(nn.Linear(hidden, 1), 0.01)
         self.success = ortho(nn.Linear(hidden, 1), 0.01)
-        self.effect = nn.Sequential(ortho(nn.Linear(hidden + self.nf, hidden)), nn.ReLU(), ortho(nn.Linear(hidden, 3), 0.1))
-        bias, i = self.actor[-1].bias.data, self.factors[0]
+        base, i = torch.zeros(self.nf), self.factors[0]
         for f in self.factors[1:]:
-            bias[i + 1] = math.log(press / (1 - press))
+            base[i + 1] = math.log(press / (1 - press))
             i += f
         self.hidden = hidden
-        self.register_buffer("base", bias.clone())
+        self.register_buffer("base", base)
 
     def onehot(self, pad):
         return torch.cat([F.one_hot(pad[..., i], f) for i, f in enumerate(self.factors)], -1).float()
@@ -58,18 +58,17 @@ class S1(nn.Module):
 
     def forward(self, x, h, action=None):
         T, B = x["meta"].shape[:2]
-        z = self.see({k: v.flatten(0, 1) for k, v in x.items() if k != "prior"}).view(T, B, -1)
+        z = self.see({k: v.flatten(0, 1) for k, v in x.items() if k not in ("prior", "open")}).view(T, B, -1)
         with torch.autocast("cuda", enabled=False):
             hs, h = self.gru(z.float(), h.float()[None].contiguous())
-        logp = [F.log_softmax(l, -1) for l in (self.actor(hs).float() + x["prior"]).split(self.factors, -1)]
+        ref = x["prior"] + self.base
+        r = BOUND * torch.tanh(self.actor(hs).float() / BOUND) * x["open"]
+        logp = [F.log_softmax(l, -1) for l in (ref + r).split(self.factors, -1)]
         if action is None:
             action = torch.cat([torch.multinomial(p.flatten(0, 1).exp(), 1) for p in logp], 1).view(T, B, -1)
-        lp = torch.stack([p.gather(-1, action[..., i : i + 1]).squeeze(-1) for i, p in enumerate(logp)], -1)
-        ent = -(logp[0].exp() * logp[0]).sum(-1)
-        ref = [F.log_softmax(l, -1) for l in (x["prior"] + self.base).split(self.factors, -1)]
-        drift = sum((p.exp() * (p - r)).sum(-1) for p, r in zip(logp, ref))
-        effect = self.effect(torch.cat([hs, self.onehot(action)], -1)).float()
-        return action, lp, ent, self.value(hs).squeeze(-1).float(), self.success(hs).squeeze(-1).float(), effect, drift, h[0]
+        drift = sum((p.exp() * (p - F.log_softmax(q, -1))).sum(-1) for p, q in zip(logp, ref.split(self.factors, -1)))
+        probs, feat = torch.cat([p.exp() for p in logp], -1), hs.detach()
+        return action, r, probs, self.value(feat).squeeze(-1).float(), self.success(feat).squeeze(-1).float(), drift, h[0]
 
 
 def prior_logits(factors, buttons, rel, mode, named, beta, prev):

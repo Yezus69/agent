@@ -67,8 +67,7 @@ def arguments():
     p.add_argument("--shards", type=int, default=8)
     p.add_argument("--episode-ticks", type=int, default=2400)
     p.add_argument("--ring", type=int, default=768)
-    p.add_argument("--lr", type=float, default=2.5e-4)
-    p.add_argument("--epochs", type=int, default=4)
+    p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--adapters")
     p.add_argument("--buttons")
     p.add_argument("--exe")
@@ -82,6 +81,6 @@ if __name__ == "__main__":
     run = Path(args.run)
     env = make_env(args, run)
     try:
-        play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, ring=args.ring, lr=args.lr, epochs=args.epochs, watch=Milestones(run, env.n))
+        play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, ring=args.ring, lr=args.lr, watch=Milestones(run, env.n))
     finally:
         env.close()
