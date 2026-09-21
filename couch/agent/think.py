@@ -140,7 +140,10 @@ plus a lookalike is a counterexample. A single recogniser may be inadequate.
 PROGRAM SOURCE: only def program(s,m), returning an ACTIVE skill name or None.
 m.done(name) means succeeded this episode; m.count(name) counts attempts;
 m.rate(name) is the ledger pass rate (0 when untried); m.ticks is ticks in the
-current goal; m.goal is its name or None. Choose persistent goals; rapid switching
+current goal; m.goal is its name or None; m.ago(name, outcome) is ticks since that
+skill last ended with that outcome ('success', 'failure', 'timeout', or omit it
+for any), a huge number if never: use it to order events, e.g. being inside a
+place means entering it succeeded more recently than leaving it. Choose persistent goals; rapid switching
 destroys practice. Activate all referenced skills first. Example with three
 already validated skills; dialog interrupts the current task:
 def program(s, m):

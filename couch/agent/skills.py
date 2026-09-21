@@ -26,7 +26,7 @@ NUMERIC = set("abs absolute all any arange argmax argmin argsort array asarray b
 NUMPY = SimpleNamespace(**{name: getattr(np, name) for name in NUMERIC},
                         linalg=SimpleNamespace(norm=np.linalg.norm))
 ATTRIBUTES = NUMERIC | set("linalg norm T motion cut dark pad stick x y score area seen dist button "
-                           "done count rate ticks goal shape size ndim astype copy flatten ravel".split())
+                           "done count rate ticks goal ago shape size ndim astype copy flatten ravel".split())
 NODES = {getattr(ast, name) for name in
          "FunctionDef arguments arg Return Assign AnnAssign AugAssign Expr If For Break Continue Pass "
          "Name Load Store Constant List Tuple Dict Set Subscript Slice Attribute Call keyword BinOp "
@@ -294,13 +294,17 @@ class Mem:
         if outcome not in ("success", "failure", "timeout"):
             raise SkillError("outcome must be success, failure or timeout")
         self._count[goal] = self.count(goal) + 1
+        self._at[goal, outcome] = self._at[goal, None] = self.now
         if outcome == "success":
             self._done.add(goal)
         if self.goal == goal:
             self.goal, self.ticks = None, 0
 
+    def ago(self, name, outcome=None):
+        return self.now - self._at[name, outcome] if (name, outcome) in self._at else 10**9
+
     def reset(self):
-        self._done, self._count, self.goal, self.ticks = set(), {}, None, 0
+        self._done, self._count, self._at, self.goal, self.ticks, self.now = set(), {}, {}, None, 0, 0
 
 
 class Mind:

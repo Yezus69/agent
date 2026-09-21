@@ -175,7 +175,7 @@ def play(
                     say("skill_error", k.name, name=k.name, message=f"terminates after {r['mean_ticks']:.0f} ticks on average over {r['attempts']} attempts: success/failure must describe an effect the agent causes during the attempt, and failure means it can no longer succeed, not that it has not succeeded yet")
         if mind.program is None:
             return say("idle", "program", reason="no program")
-        mems[i].ticks, mems[i].goal = int(since[i]), goal[i]
+        mems[i].ticks, mems[i].goal, mems[i].now = int(since[i]), goal[i], int(etick[i])
         try:
             w = mind.program(s, mems[i])
         except Exception as e:
