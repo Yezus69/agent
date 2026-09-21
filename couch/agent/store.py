@@ -20,8 +20,8 @@ def unjpeg(data):
     return np.asarray(Image.open(io.BytesIO(data)).convert("RGB"))
 
 
-def part_path(run, env, ep, part):
-    return Path(run) / "episodes" / f"e{env:02d}_{ep:05d}_{part:04d}.npz"
+def part_path(run, env, ep, tick0):
+    return Path(run) / "episodes" / f"e{env:02d}_{ep:05d}_{tick0:06d}.npz"
 
 
 class Writer:
@@ -40,7 +40,7 @@ class Writer:
             return
         jp, pad, goal, reward, ns, lat, match, motion, cut, dark, ps = zip(*self.rows)
         off = np.cumsum([0, *map(len, jp)])
-        path = part_path(self.run, self.env, self.ep, (self.tick - 1) // PART)
+        path = part_path(self.run, self.env, self.ep, self.tick - len(self.rows))
         tmp = path.with_suffix(".tmp.npz")
         np.savez(
             tmp,
@@ -69,10 +69,9 @@ class Writer:
 
 def load(run, env, ep, t0, t1):
     out, t0 = {}, max(t0, 0)
-    for part in range(t0 // PART, (max(t1, t0 + 1) - 1) // PART + 1):
-        path = part_path(run, env, ep, part)
-        if not path.exists():
-            break
+    for path in sorted((Path(run) / "episodes").glob(f"e{env:02d}_{ep:05d}_*.npz")):
+        if ".tmp" in path.name or int(path.stem.rsplit("_", 1)[1]) >= t1:
+            continue
         z = np.load(path)
         lo, hi = max(t0 - int(z["tick0"]), 0), min(t1 - int(z["tick0"]), len(z["pad"]))
         if hi <= lo:

@@ -119,6 +119,7 @@ def play(
         hist.update({k: np.zeros((WINDOW + T + 1, n), np.float32) for k in ("motion", "cut", "dark")})
 
     def sig(i, lo, hi):
+        lo = max(lo, int(ep_row[i]))
         return Sig(targets.names, hist["match"][lo:hi, i], hist["motion"][lo:hi, i], hist["cut"][lo:hi, i], hist["dark"][lo:hi, i], hist["pad"][lo:hi, i], buttons)
 
     mind.refresh()
@@ -128,14 +129,14 @@ def play(
     writers = [store.Writer(run, i, lambda: targets.names) for i in range(min(record, n))]
     goal, attempt, since, want, want_n = [None] * n, np.zeros(n, np.int64), np.zeros(n, np.int64), [None] * n, np.zeros(n, int)
     mems = [Mem(mind.ledger) for _ in range(n)]
-    ep, etick, psucc = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float32)
+    ep, etick, psucc, ep_row = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float32), np.zeros(n, np.int64)
     lag = rng.integers(0, 2, n) if delay and not realtime else np.zeros(n, int)
     still, last_cut, tops = np.zeros(n, int), np.zeros(n, int), {}
     h = torch.zeros((n, actor.hidden), device=dev)
     queued = older = np.zeros((n, nfac), np.int64)
     queued[:, 0] = older[:, 0] = 12
     prev_frames = prev_cls = prev_gray = rel_prev = None
-    lock, fresh, worker = threading.Lock(), [False], [None]
+    lock, fresh, worker = threading.Lock(), [None], [None]
     cast = lambda: torch.autocast("cuda", torch.bfloat16)
 
     now = lambda: st["ticks"] // n
@@ -150,7 +151,7 @@ def play(
         if outcome in ("success", "failure", "timeout"):
             mind.ledger.record(name, skills[name].version, outcome, int(since[i]), float(np.clip(psucc[i], 0, 1)))
             mems[i].finish(name, outcome)
-        b.term[t, i] = {"success": 1, "failure": 2, "timeout": 3}.get(outcome, 4)
+        b.term[max(t - 1, 0), i] = {"success": 1, "failure": 2, "timeout": 3, "episode": 5}.get(outcome, 4)
         if i < len(writers):
             store.emit(run, "goal", env=i, ep=int(ep[i]), t0=int(etick[i] - since[i]), t1=int(etick[i]), goal=name, outcome=outcome, p_success=float(psucc[i]))
         goal[i] = None
@@ -243,16 +244,16 @@ def play(
                     e += 1
                 name, term = b.goal[a, i], int(b.term[e, i])
                 if name in snap:
-                    lo = max(WINDOW + a - int(b.since[a, i]), 0)
-                    s = Sig(base_hist["names"], base_hist["match"][lo : WINDOW + e + 1, i], base_hist["motion"][lo : WINDOW + e + 1, i], base_hist["cut"][lo : WINDOW + e + 1, i], base_hist["dark"][lo : WINDOW + e + 1, i], base_hist["pad"][lo : WINDOW + e + 1, i], buttons)
+                    lo, hi = max(WINDOW + a - int(b.since[a, i]), 0), WINDOW + e + (term != 5) + 1
+                    s = Sig(base_hist["names"], base_hist["match"][lo:hi, i], base_hist["motion"][lo:hi, i], base_hist["cut"][lo:hi, i], base_hist["dark"][lo:hi, i], base_hist["pad"][lo:hi, i], buttons)
                     try:
-                        p = np.asarray(snap[name].progress(s), np.float32) * np.ones(s.T, np.float32)
-                        rew[a : e + 1, i] = np.nan_to_num(np.clip(np.diff(p, prepend=p[0]), -0.1, 0.1))[-(e - a + 1) :]
+                        d = np.clip(np.diff(np.asarray(snap[name].progress(s), np.float32)), -0.1, 0.1)
+                        rew[a : e + 1, i] = np.nan_to_num(d if term != 5 else np.append(d, 0.0))[-(e - a + 1) :]
                     except Exception as err:
                         broken.add(name)
                         say("skill_error", name, name=name, message=repr(err))
                 rew[e, i] += {1: 1.0, 2: -0.5}.get(term, 0.0)
-                if term:
+                if term in (1, 2, 3):
                     known[a : e + 1, i], label[a : e + 1, i] = 1.0, float(term == 1)
                 if i < len(writers) and term:
                     tops.setdefault(name, []).append([i, int(b.ep[a, i]), int(b.etick[a, i]), int(b.etick[e, i]) + 1, float(rew[a : e + 1, i].sum())])
@@ -303,7 +304,7 @@ def play(
         if st["updates"] % save_every == 0:
             save()
         with lock:
-            fresh[0] = True
+            fresh[0] = {k: v.detach().clone() for k, v in learner.state_dict().items()}
 
     t00, t, cur, lats = time.perf_counter(), 0, 0, []
     stop = lambda: (run / "STOP").exists() or time.perf_counter() - t00 > minutes * 60
@@ -319,8 +320,8 @@ def play(
                 lats.extend(np.asarray(lat, np.float32).tolist())
             with lock:
                 if fresh[0]:
-                    actor.load_state_dict(learner.state_dict())
-                    fresh[0] = False
+                    actor.load_state_dict(fresh[0])
+                    fresh[0] = None
             ft = torch.from_numpy(frames).to(dev)
             patches, cls = eyes(ft)
             gray = F.interpolate(ft.permute(0, 3, 1, 2).float().mean(1, keepdim=True), (60, 80), mode="area").round().to(torch.uint8)[:, 0]
@@ -331,8 +332,8 @@ def play(
             row = WINDOW + t
             for i in np.flatnonzero(d):
                 if goal[i] is not None:
-                    finish(i, "episode", b, max(t - 1, 0))
-                hist["match"][:row, i], motion[i], cut[i] = np.nan, 0.0, 0.0
+                    finish(i, "episode", b, t)
+                ep_row[i], motion[i], cut[i] = row, 0.0, 0.0
                 ep[i], etick[i], want[i], still[i] = ep[i] + 1, 0, None, 0
                 mems[i].reset()
                 prev_gray[i] = gray[i]
@@ -394,6 +395,7 @@ def play(
                 b.h0.copy_(h_before)
             for k in hist:
                 hist[k][: WINDOW + 1] = hist[k][T : T + WINDOW + 1]
+            ep_row = np.maximum(ep_row - T, 0)
             t = 1
             for w in writers:
                 w.flush()
@@ -405,6 +407,7 @@ def play(
                     say("skill_error", name, name=name, message=message)
             if changed:
                 reset_hist()
+                ep_row[:] = WINDOW
                 goal, rel_prev = [None] * n, None
             st["seconds"] = time.perf_counter() - t00
     finally:
