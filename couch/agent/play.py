@@ -72,10 +72,11 @@ def play(
     shuffle=False,
     watch=None,
     seed=0,
-    lr=1e-4,
+    lr=2.5e-4,
     gamma=0.999,
     lam=0.95,
     clip=0.2,
+    epochs=4,
     ent_coef=0.003,
     max_norm=0.5,
     ring=768,
@@ -354,21 +355,22 @@ def play(
             kind = torch.tensor([0] * len(loc) + [1] * len(new), device=dev)
             wl, ww = w * (kind == 0), w * (kind == 1)
             mean = lambda x, m: (x * m).sum() / m.sum().clamp_min(1)
-            with cast():
-                _, lp, ent, v, succ, _, drift, _ = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
-            step = ((lp - data["logp"]) * data["open"]).sum(-1)
-            ratio, known = step.exp(), data["known"] * ww
-            adv = torch.where(kind == 0, data["adv"], data["ret"] - data["val"])
-            gain = torch.min(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)
-            kl_l, kl_w = mean(ratio - 1 - step, wl), mean(ratio - 1 - step, known)
-            pg = -mean(gain, wl) * (kl_l < 0.02) - mean(gain, known) * (kl_w < 0.02)
-            v_loss = mean(F.huber_loss(v, data["ret"], reduction="none"), ww)
-            s_loss = mean(F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none"), known)
-            loss = pg + 0.5 * v_loss + 0.1 * s_loss - ent_coef * mean(ent, w)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm)
-            opt.step()
+            for _ in range(epochs):
+                with cast():
+                    _, lp, ent, v, succ, _, drift, _ = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
+                step = ((lp - data["logp"]) * data["open"]).sum(-1)
+                ratio, known = step.exp(), data["known"] * ww
+                adv = torch.where(kind == 0, data["adv"], data["ret"] - data["val"])
+                gain = torch.min(ratio * adv, ratio.clamp(1 - clip, 1 + clip) * adv)
+                kl_l, kl_w = mean(ratio - 1 - step, wl), mean(ratio - 1 - step, known)
+                pg = -mean(gain, wl) * (kl_l < 0.02) - mean(gain, known) * (kl_w < 0.02)
+                v_loss = mean(F.huber_loss(v, data["ret"], reduction="none"), ww)
+                s_loss = mean(F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none"), known)
+                loss = pg + 0.5 * v_loss + 0.1 * s_loss - ent_coef * mean(ent, w)
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm)
+                opt.step()
             st["updates"] += 1
             stats.append(torch.stack([pg, kl_l, kl_w, mean(adv.abs(), known), v_loss, s_loss, mean(ent, w), mean(drift, w), mean(v - data["ret"], known), wl.sum(), ww.sum()]).detach())
             with lock:
