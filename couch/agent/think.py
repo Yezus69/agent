@@ -13,7 +13,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from couch.agent import store
-from couch.agent.signals import Eyes, Targets, resignal
+from couch.agent.signals import Eyes, Targets, regions, resignal
 from couch.agent.skills import Mind, SkillError, compile_program, negatives, shadow
 from couch.configs import load as load_config
 
@@ -156,15 +156,18 @@ TARGETS ARE YOUR EYES AND S1'S. Every frame you are shown has the currently seen
 targets circled and listed with scores: that is exactly what S1 and your verifiers
 see. A circle on the wrong thing, or a target listed SEEN when the object is not
 in the frame, means every skill using it is wrong: fix the target before writing
-code (reset + tight box on a clean frame, then the threshold tool). A true match
-of a tight box usually scores 0.7-0.9 and junk 0.3-0.6, but LOOK, do not assume.
+code (regions on a clean frame, point the right region with reset=true, then the
+threshold tool). A true match usually scores 0.7-0.9 and junk 0.3-0.6, but LOOK,
+do not assume, and do not lower a threshold into the junk range to make a target
+'seen': that feeds S1 and your verifiers noise.
 S1's stick is pulled toward the primary target only while that target is SEEN;
 with nothing seen it wanders. So make the primary target something visible from
 far away (a big landmark), and chain goals: reach the landmark, then the small
 thing on it. BUTTONS is a real lever: while a skill is unreliable, buttons you do
-not name are strongly suppressed and named ones encouraged, so name the jump
-button when the effect needs a jump, a camera button only if the view must turn,
-and nothing when walking is enough.
+not name are strongly suppressed and named ones are merely allowed, so name the
+jump button when the effect needs a jump, and nothing when moving is enough. Do
+not name camera buttons for movement goals: a turning camera makes every target
+appear and disappear and ruins both the prior and your verifiers.
 Use notes as a PLAN, not only a log: the chain of effects from here to the
 objective, which skill covers each, what is proven and what is next. Put durable
 lessons about this game in prompt.md with rewrite_prompt.
@@ -172,9 +175,14 @@ lessons about this game in prompt.md with rewrite_prompt.
 TOOLS: exactly one per answer, JSON {"thought":...,"tool":...,"args":{...}}.
 threshold(name,hi): set a target's seen threshold after looking at circled frames.
 look(env,ep,t0,n,stride): show up to 8 stored frames next turn; t0 is inclusive.
-point(name,env,ep,tick,box,fixed,reset): box [x0,y0,x1,y1] in 0..1000; appends an
-exemplar (reset=true first DISCARDS all earlier exemplars of that name), then
-reports score/x/y/area on five other recent frames when available. A match is the
+regions(env,ep,tick): next turn shows that frame cut into numbered, outlined
+regions that are coherent in S1's own visual features (an object, a wall, the
+ground, a HUD element each get their own number).
+point(name,env,ep,tick,region,fixed,reset): call regions on that exact frame
+first, then give the NUMBER of the region that covers only the object; never
+guess coordinates. It appends an exemplar (reset=true first DISCARDS all earlier
+exemplars of that name), then shows you the highest-scoring recent frames with
+this target circled. A match is the
 best over all exemplars, so one bad exemplar pollutes the target for good: if it
 scores high or reads a large area on frames that do not contain the object, point
 again with reset=true on a clean frame with a tight box. A verifier must require
@@ -223,7 +231,8 @@ TEXT = {"type": "string"}
 INDEX = {"type": "integer", "minimum": 0}
 TOOLS = {
     "look": {"env": INDEX, "ep": INDEX, "t0": INDEX, "n": {"type": "integer", "minimum": 1, "maximum": 8}, "stride": {"type": "integer", "minimum": 1}},
-    "point": {"name": NAME, "env": INDEX, "ep": INDEX, "tick": INDEX, "box": {"type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1000}, "minItems": 4, "maxItems": 4}, "fixed": {"type": "boolean"}, "reset": {"type": "boolean"}},
+    "regions": {"env": INDEX, "ep": INDEX, "tick": INDEX},
+    "point": {"name": NAME, "env": INDEX, "ep": INDEX, "tick": INDEX, "region": INDEX, "fixed": {"type": "boolean"}, "reset": {"type": "boolean"}},
     "threshold": {"name": NAME, "hi": {"type": "number", "minimum": 0.3, "maximum": 0.95}},
     "label": {"skill": NAME, "env": INDEX, "ep": INDEX, "t0": INDEX, "t1": INDEX, "outcome": {"type": "string", "enum": ["success", "failure"]}},
     "write_skill": {"name": NAME, "source": TEXT},
@@ -268,6 +277,33 @@ def validate(value, spec):
             validate(item, spec["items"])
 
 
+PALETTE = [(255, 0, 255), (0, 255, 255), (255, 255, 0), (255, 128, 0), (0, 128, 255), (255, 0, 0), (0, 255, 0), (160, 0, 255), (255, 255, 255)]
+
+
+def draw_marks(frame, marks, scale=3):
+    h, w = frame.shape[:2]
+    image = Image.fromarray(frame).resize((w * scale, h * scale), Image.BICUBIC)
+    draw = ImageDraw.Draw(image)
+    rows, cols = marks.shape
+    ph, pw = h * scale / rows, w * scale / cols
+    for r in range(rows):
+        for c in range(cols):
+            m = marks[r, c]
+            if m < 0:
+                continue
+            x0, y0, x1, y1 = c * pw, r * ph, (c + 1) * pw, (r + 1) * ph
+            for (rr, cc), line in (((r - 1, c), (x0, y0, x1, y0)), ((r + 1, c), (x0, y1, x1, y1)), ((r, c - 1), (x0, y0, x0, y1)), ((r, c + 1), (x1, y0, x1, y1))):
+                if not (0 <= rr < rows and 0 <= cc < cols) or marks[rr, cc] != m:
+                    draw.line(line, fill=PALETTE[m % len(PALETTE)], width=3)
+    for m in range(int(marks.max()) + 1):
+        ys, xs = np.nonzero(marks == m)
+        i = np.argmin((ys - ys.mean()) ** 2 + (xs - xs.mean()) ** 2)
+        x, y = (xs[i] + 0.5) * pw, (ys[i] + 0.5) * ph
+        draw.rectangle([x - 12, y - 9, x + 12, y + 9], fill=(0, 0, 0))
+        draw.text((x - 8, y - 6), str(m), fill=PALETTE[m % len(PALETTE)])
+    return np.asarray(image)
+
+
 def read(path):
     return path.read_text(encoding="utf-8") if path.exists() else ""
 
@@ -295,6 +331,7 @@ class Think:
         self.pending = []
         self.views = []
         self.focus = None
+        self.marked = None
 
     def vision(self, frames):
         hw = frames[0].shape[:2]
@@ -427,6 +464,11 @@ class Think:
                  "EVENT\n" + json.dumps(event), "LAST TOOL RESULT\n" + json.dumps(feedback)]
         content = [{"type": "text", "text": "\n\n".join(parts)}]
         content.extend(self.images(self.event_refs(event)))
+        if self.marked is not None:
+            env, ep, tick = self.marked["ref"]
+            content.append({"type": "text", "text": f"Numbered regions of env {env} ep {ep} tick {tick} (each outline is one visually coherent region; the number sits inside it):"})
+            encoded = base64.b64encode(store.jpeg(draw_marks(self.marked["frame"], self.marked["marks"]), 90)).decode("ascii")
+            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
         if self.views:
             content.append({"type": "text", "text": "Additional requested frames / target generalisation probes:"})
             content.extend(self.images(self.views))
@@ -511,17 +553,27 @@ class Think:
         if tool == "look":
             self.views = [(args["env"], args["ep"], args["t0"] + i * args["stride"]) for i in range(args["n"])]
             return {"frames_next_turn": self.views}
-        if tool == "point":
-            box = np.array(args["box"], np.float32) / 1000
-            if not (box[0] < box[2] and box[1] < box[3]):
-                raise ValueError("Box must have x0 < x1 and y0 < y1")
+        if tool == "regions":
             ref = (args["env"], args["ep"], args["tick"])
+            frame = self.clip(*ref, ref[2] + 1)["frames"][0]
+            self.vision([frame])
+            patches, _ = self.eyes(frame[None])
+            marks = regions(patches[0], frame.shape[0] // 16, frame.shape[1] // 16)
+            self.marked = {"ref": ref, "marks": marks, "frame": frame}
+            return {"regions": int(marks.max()) + 1, "next_turn": "you will see this frame with numbered region outlines; then point(name, env, ep, tick, region, fixed, reset) with the number of the region that covers ONLY the object"}
+        if tool == "point":
+            ref = (args["env"], args["ep"], args["tick"])
+            if self.marked is None or self.marked["ref"] != ref:
+                raise ValueError("Call regions(env, ep, tick) on this exact frame first, look at the numbered outlines, then point with a region number")
+            mask = self.marked["marks"] == args["region"]
+            if not mask.any():
+                raise ValueError(f"Region {args['region']} does not exist on that frame; valid regions are 0..{int(self.marked['marks'].max())}")
             data = self.clip(*ref, ref[2] + 1)
             self.vision(data["frames"])
             patches, _ = self.eyes(np.stack(data["frames"]))
             if args["reset"]:
                 (self.path / "targets" / f"{args['name']}.pt").unlink(missing_ok=True)
-            self.targets.add(args["name"], patches[0], box.tolist(), fixed=args["fixed"])
+            self.targets.add(args["name"], patches[0], None, fixed=args["fixed"], mask=mask)
             self.checked.clear()
             self.targets.refresh()
             self.focus, scored = args["name"], []

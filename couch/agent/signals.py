@@ -107,15 +107,21 @@ class Targets:
         return mask
 
     @torch.inference_mode()
-    def add(self, name, patches, box, fixed=False):
+    def add(self, name, patches, box, fixed=False, mask=None):
         if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
             raise ValueError("invalid target name")
-        box = _box(box)
+        box = _box(box) if mask is None else None
         patches = torch.as_tensor(patches, device=self.device, dtype=torch.float32)
         if patches.ndim != 2 or patches.shape[1] != 768:
             raise ValueError("patches must have shape [P,768]")
         patches = patches - patches.mean(0, keepdim=True)
-        exemplar = patches[self._inside(len(patches), box)].mean(0, keepdim=True)
+        if mask is not None:
+            mask = torch.as_tensor(mask, device=self.device, dtype=torch.bool).flatten()
+            grid = self._grid(len(patches))
+            xy, hx, hy = grid[mask], 0.5 / len(grid[:, 0].unique()), 0.5 / len(grid[:, 1].unique())
+            box = _box([max(float(xy[:, 0].min()) - hx, 0.0), max(float(xy[:, 1].min()) - hy, 0.0),
+                        min(float(xy[:, 0].max()) + hx, 1.0), min(float(xy[:, 1].max()) + hy, 1.0)])
+        exemplar = patches[self._inside(len(patches), box) if mask is None else mask].mean(0, keepdim=True)
         if not torch.isfinite(exemplar).all() or exemplar.norm() == 0:
             raise ValueError("target exemplar must be finite and nonzero")
         self.refresh()
@@ -182,6 +188,29 @@ class Targets:
             if name in self._data:
                 out[i] = self._data[name]["desc"].mean(0)
         return out
+
+
+@torch.inference_mode()
+def regions(patches, rows, cols, k=10, iters=15, smallest=2, most=24):
+    from scipy import ndimage
+
+    f = torch.as_tensor(patches).float()
+    f = F.normalize(f - f.mean(0), dim=-1)
+    centres = [f[0]]
+    for _ in range(k - 1):
+        centres.append(f[torch.stack([(f - c).square().sum(-1) for c in centres]).min(0).values.argmax()])
+    c = torch.stack(centres)
+    for _ in range(iters):
+        a = (f @ c.T).argmax(-1)
+        c = F.normalize(torch.stack([f[a == j].mean(0) if (a == j).any() else c[j] for j in range(k)]), dim=-1)
+    grid, parts = a.view(rows, cols).cpu().numpy(), []
+    for j in range(k):
+        lab, count = ndimage.label(grid == j)
+        parts += [lab == i for i in range(1, count + 1)]
+    out = np.full((rows, cols), -1)
+    for i, m in enumerate(sorted((m for m in parts if m.sum() >= smallest), key=lambda m: -m.sum())[:most]):
+        out[m] = i
+    return out
 
 
 def _gray(frames):

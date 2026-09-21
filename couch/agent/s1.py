@@ -104,6 +104,6 @@ def prior_logits(factors, buttons, rel, mode, named, beta, calib):
     out[:, :25] = beta[:, None] * (unit @ CELLS.T) * (np.linalg.norm(want, axis=1, keepdims=True) > 1e-6)
     i = factors[0]
     for j, b in enumerate(buttons):
-        out[:, i + 1] = 0.5 * beta * np.array([1.0 if b in names else -1.0 for names in named], np.float32)
+        out[:, i + 1] = -0.5 * beta * np.array([b not in names for names in named], np.float32)
         i += factors[1 + j]
     return out
