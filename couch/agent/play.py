@@ -330,7 +330,7 @@ def play(
             motion, cut, dark = scene(frames, prev_frames, cls, prev_cls)
             m = targets.match(patches).float().cpu().numpy() if targets.names else np.zeros((n, 0, 4), np.float32)
             row = WINDOW + t
-            for i in np.flatnonzero(d):
+            for i in map(int, np.flatnonzero(d)):
                 if goal[i] is not None:
                     finish(i, "episode", b, t)
                 ep_row[i], motion[i], cut[i] = row, 0.0, 0.0
