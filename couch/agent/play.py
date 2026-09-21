@@ -2,6 +2,7 @@ import json
 import os
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -12,11 +13,13 @@ from transformers import AutoModel, AutoTokenizer
 from couch.agent import store
 from couch.agent.s1 import GEO, META, S1, prior_logits
 from couch.agent.signals import Eyes, Sig, Targets, scene
-from couch.agent.skills import Mem, Mind
+from couch.agent.skills import GRACE, WINDOW, Mem, Mind
 
-WINDOW = 64
-GRACE = 10
+CHUNK = 64
+SHAPE = 0.5
+FOUND = 0.05
 ANCHOR = np.array([0.5, 0.8], np.float32)
+TERMINAL = {"success": 1.0, "failure": -0.5, "timeout": 0.0}
 
 
 class Words:
@@ -28,29 +31,32 @@ class Words:
     def __call__(self, text):
         if text not in self.cache:
             h = self.model(**self.tok([text], return_tensors="pt").to(self.device)).last_hidden_state
-            self.cache[text] = F.normalize(h.mean(1), dim=-1)[0].float()
+            self.cache[text] = F.normalize(h.mean(1), dim=-1)[0].float().cpu().numpy()
         return self.cache[text]
 
 
-class Buffer:
-    def __init__(self, T, n, P, nfac, nf, hidden, dev):
-        z = lambda *s, dtype=torch.float32: torch.zeros((T + 1, n, *s), dtype=dtype, device=dev)
+class Ring:
+    def __init__(self, size, n, P, nfac, nf, hidden):
+        z = lambda *s, dtype=torch.float32: torch.zeros((size, n, *s), dtype=dtype)
+        self.size = size
         self.x = {"patches": z(P, 768, dtype=torch.float16), "gray": z(2, 60, 80, dtype=torch.uint8), "text": z(768), "target": z(2, 768 + GEO)}
-        self.x |= {"meta": z(META), "prev_pad": z(nfac, dtype=torch.long), "prior": z(nf), "done": z()}
-        self.act, self.logp, self.val, self.h0 = z(nfac, dtype=torch.long), z(), z(), torch.zeros((n, hidden), device=dev)
-        self.goal = np.full((T + 1, n), "", "U48")
-        self.attempt, self.term = np.zeros((T + 1, n), np.int64), np.zeros((T + 1, n), np.int8)
-        self.ep, self.etick = np.zeros((T + 1, n), np.int64), np.zeros((T + 1, n), np.int64)
-        self.since = np.zeros((T + 1, n), np.int64)
-        self.trust = torch.zeros((T + 1, n), device=dev)
+        self.x |= {"meta": z(META), "prev_pad": z(nfac, dtype=torch.long), "prior": z(nf)}
+        self.y = {"act": z(nfac, dtype=torch.long), "val": z(), "h0": z(hidden), "ret": z(), "known": z(), "label": z()}
 
-    def carry(self, other, T):
-        for k in self.x:
-            self.x[k][0] = other.x[k][T]
-        for a, b in ((self.act, other.act), (self.logp, other.logp), (self.val, other.val), (self.trust, other.trust)):
-            a[0] = b[T]
-        for a, b in ((self.goal, other.goal), (self.attempt, other.attempt), (self.term, other.term), (self.ep, other.ep), (self.etick, other.etick), (self.since, other.since)):
-            a[0] = b[T]
+    def take(self, i, a, L):
+        pos = torch.arange(a, a + L) % self.size
+        return {k: v[pos, i] for k, v in (self.x | self.y).items()}
+
+
+def batch(chunks, dev):
+    out = {k: torch.zeros((CHUNK, len(chunks), *v.shape[1:]), dtype=v.dtype, device=dev) for k, v in chunks[0].items()}
+    w = torch.zeros((CHUNK, len(chunks)), device=dev)
+    for j, c in enumerate(chunks):
+        L = len(c["act"])
+        w[:L, j] = 1
+        for k, v in c.items():
+            out[k][:L, j] = v.to(dev, non_blocking=True)
+    return out, w
 
 
 def play(
@@ -67,23 +73,23 @@ def play(
     shuffle=False,
     watch=None,
     seed=0,
-    lr=2.5e-4,
-    gamma=0.995,
-    lam=0.95,
-    clip=0.2,
-    epochs=3,
-    ent_coef=0.005,
-    kl_coef=0.03,
+    lr=1e-4,
+    gamma=0.999,
+    ent_coef=0.003,
     max_norm=0.5,
-    round_every=10,
-    save_every=10,
+    ring=768,
+    replay_ticks=30000,
+    reuse=8,
+    half_life=2000,
+    round_every=20,
+    save_every=200,
     device="cuda",
 ):
     torch.manual_seed(seed)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
     run, dev, rng, lrng = Path(run), torch.device(device), np.random.default_rng(seed), np.random.default_rng(seed + 1)
     run.mkdir(parents=True, exist_ok=True)
-    n, factors, buttons, T = env.n, list(env.factors), tuple(env.buttons), steps
+    n, factors, buttons, H = env.n, list(env.factors), tuple(env.buttons), ring
     (run / "meta.json").write_text(json.dumps({"buttons": list(buttons), "factors": factors, "realtime": realtime}))
     nfac, nf = len(factors), sum(factors)
     eyes, words, mind = Eyes(dev, env.frame_hw), Words(dev), Mind(run / "mind")
@@ -91,14 +97,14 @@ def play(
     P = (env.frame_hw[0] // 16) * (env.frame_hw[1] // 16)
     actor, learner = S1(factors, P).to(dev).eval(), S1(factors, P).to(dev)
     opt = torch.optim.Adam(learner.parameters(), lr=lr, eps=1e-5)
-    st, ckpt = {"updates": 0, "ticks": 0, "seconds": 0.0, "skipped": 0}, run / "ckpt.pt"
+    st, ckpt = {"updates": 0, "ticks": 0, "seconds": 0.0, "dropped": 0}, run / "ckpt.pt"
     if resume and not ckpt.exists():
         raise SystemExit(f"{ckpt} does not exist")
     if (resume or not learn) and ckpt.exists():
         k = torch.load(ckpt, map_location=dev, weights_only=False)
         learner.load_state_dict(k["s1"])
         opt.load_state_dict(k["opt"])
-        st = k["st"]
+        st |= k["st"]
     elif learn and ckpt.exists():
         raise SystemExit(f"{ckpt} exists: pass --resume or choose a new run directory")
     actor.load_state_dict(learner.state_dict())
@@ -110,36 +116,43 @@ def play(
     def log(row):
         with open(run / "log.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
+        print(json.dumps(row), flush=True)
 
-    bufs = [Buffer(T, n, P, nfac, nf, actor.hidden, dev) for _ in range(2)]
-    hist = {}
+    R = Ring(H, n, P, nfac, nf, actor.hidden) if learn else None
+    slots = R.x | R.y if learn else {}
+    hist, descs = {}, {}
 
     def reset_hist():
-        K = len(targets.names)
-        hist.update(match=np.full((WINDOW + T + 1, n, K, 4), np.nan, np.float32), pad=np.zeros((WINDOW + T + 1, n, nfac), np.int8))
-        hist.update({k: np.zeros((WINDOW + T + 1, n), np.float32) for k in ("motion", "cut", "dark")})
+        hist.update(names=list(targets.names), hi=targets.hi, match=np.full((H, n, len(targets.names), 4), np.nan, np.float32), pad=np.zeros((H, n, nfac), np.int8))
+        hist.update({k: np.zeros((H, n), np.float32) for k in ("motion", "cut", "dark")})
+        descs.clear()
+        descs.update({name: targets.desc([name])[0].cpu().numpy() for name in targets.names})
 
     def sig(i, lo, hi):
-        lo = max(lo, int(ep_row[i]))
-        return Sig(targets.names, hist["match"][lo:hi, i], hist["motion"][lo:hi, i], hist["cut"][lo:hi, i], hist["dark"][lo:hi, i], hist["pad"][lo:hi, i], buttons, targets.hi)
+        rows = np.arange(max(lo, int(ep_start[i]), tick - H + 1), hi) % H
+        return Sig(hist["names"], hist["match"][rows, i], hist["motion"][rows, i], hist["cut"][rows, i], hist["dark"][rows, i], hist["pad"][rows, i], buttons, hist["hi"])
 
     mind.refresh()
     targets.refresh()
     reset_hist()
     skills, broken, said = dict(mind.skills), set(), {}
     writers = [store.Writer(run, i, lambda: targets.names) for i in range(min(record, n))]
-    goal, attempt, since, want, want_n = [None] * n, np.zeros(n, np.int64), np.zeros(n, np.int64), [None] * n, np.zeros(n, int)
-    mems = [Mem(mind.ledger) for _ in range(n)]
-    ep, etick, psucc, ep_row = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float32), np.zeros(n, np.int64)
+    goal, since, want, want_n = [None] * n, np.zeros(n, np.int64), [None] * n, np.zeros(n, int)
+    segs, seg0, parked = [[] for _ in range(n)], np.zeros(n, np.int64), [None] * n
+    mems, found = [Mem(mind.ledger) for _ in range(n)], [set() for _ in range(n)]
+    ep, etick, psucc, ep_start = np.zeros(n, np.int64), np.zeros(n, np.int64), np.zeros(n, np.float32), np.zeros(n, np.int64)
     ep[: len(writers)] = [w.ep for w in writers]
     lag = rng.integers(0, 2, n) if delay and not realtime else np.zeros(n, int)
     still, last_cut, tops = np.zeros(n, int), np.zeros(n, int), {}
+    blank = lambda: {"began": time.time(), "episodes": 0, "depth": 0, "goal_ticks": 0, "ticks": 0, "skills": {}, "reached": {}}
+    win = blank()
     h = torch.zeros((n, actor.hidden), device=dev)
     queued = older = np.zeros((n, nfac), np.int64)
     queued[:, 0] = older[:, 0] = 12
-    prev_frames = prev_cls = prev_gray = None
-    lock, fresh, worker = threading.Lock(), [None], [None]
+    prev_ft = prev_cls = prev_gray = None
+    lock, fresh, closed, pending, halt = threading.Lock(), [None], deque(), deque(), threading.Event()
     cast = lambda: torch.autocast("cuda", torch.bfloat16)
+    tick = 0
 
     now = lambda: st["ticks"] // n
 
@@ -148,20 +161,72 @@ def play(
             said[(kind, key)] = now()
             store.emit(run, kind, **event)
 
-    def finish(i, outcome, b, t):
-        name = goal[i]
-        if outcome in ("success", "failure", "timeout"):
-            mind.ledger.record(name, skills[name].version, outcome, int(since[i]), float(np.clip(psucc[i], 0, 1)))
-            mems[i].finish(name, outcome)
-        b.term[max(t - 1, 0), i] = {"success": 1, "failure": 2, "timeout": 3, "episode": 5}.get(outcome, 4)
-        if i < len(writers):
-            store.emit(run, "goal", env=i, ep=int(ep[i]), t0=int(etick[i] - since[i]), t1=int(etick[i]) + (outcome != "episode"), goal=name, outcome=outcome, p_success=float(psucc[i]))
-        goal[i] = None
+    def settle(i, k, outcome, spans, judged):
+        spans = [(max(a, tick - H + CHUNK), e) for a, e in spans if e >= max(a, tick - H + CHUNK)]
+        if not spans or outcome == "error":
+            return 0.0
+        rs = []
+        for j, (a, e) in enumerate(spans):
+            s, r = sig(i, a, e + 1 + (judged or j + 1 < len(spans))), np.zeros(e - a + 1, np.float32)
+            try:
+                p = SHAPE * k.progress(s)
+                p = np.convolve(np.concatenate([np.full(4, p[0], np.float32), p]), np.ones(5, np.float32) / 5, "valid")
+                r[: len(p) - 1] = np.diff(p)
+                if k.prior == "toward" and k.targets and k.targets[0] not in found[i] and s.T >= 15:
+                    seen = (s.seen(k.targets[0]) == 1).astype(np.float32)
+                    run5 = np.convolve(seen, np.ones(5), "valid") == 5
+                    gone = np.convolve(1 - seen, np.ones(10), "valid") == 10
+                    hits = [t + 4 for t in np.flatnonzero(run5) if gone[: max(t - 9, 0)].any()]
+                    if hits and hits[0] - 1 < len(r):
+                        r[max(hits[0] - 1, 0)] += FOUND
+                        found[i].add(k.targets[0])
+            except Exception as err:
+                broken.add(k.name)
+                say("skill_error", k.name, name=k.name, message=repr(err))
+            rs.append(r)
+        rs[-1][-1] += TERMINAL.get(outcome, 0.0)
+        total, nxt = float(sum(r.sum() for r in rs)), 0.0
+        if outcome not in TERMINAL:
+            nxt = float(R.y["val"][spans[-1][1] % H, i])
+            spans[-1], rs[-1] = (spans[-1][0], spans[-1][1] - 1), rs[-1][:-1]
+        for (a, e), r in zip(reversed(spans), reversed(rs)):
+            g = np.zeros_like(r)
+            for j in reversed(range(len(r))):
+                g[j] = nxt = r[j] + gamma * nxt
+            if len(r):
+                pos = torch.arange(a, e + 1) % H
+                R.y["ret"][pos, i] = torch.from_numpy(g)
+                R.y["known"][pos, i], R.y["label"][pos, i] = float(outcome in TERMINAL), float(outcome == "success")
+                closed.append((i, a, e, k.name, k.version, outcome == "success"))
+        return total
 
-    def decide(i, b, t, row):
-        s = sig(i, row - WINDOW + 1, row + 1)
+    def finish(i, outcome, judged=True):
+        k, spans = skills[goal[i]], segs[i] + [(int(seg0[i]), tick - 1)]
+        if outcome in TERMINAL:
+            mems[i].finish(k.name, outcome)
+        if outcome in TERMINAL and k.name not in mind.suspect:
+            mind.ledger.record(k.name, k.version, outcome, int(since[i]), float(np.clip(psucc[i], 0, 1)))
+            row = win["skills"].setdefault(k.name, [0, 0])
+            row[0], row[1] = row[0] + 1, row[1] + (outcome == "success")
+        else:
+            mind.ledger.censor(k.name, k.version)
+        total = settle(i, k, "switch" if k.name in mind.suspect else outcome, spans, judged) if learn else 0.0
+        if i < len(writers):
+            t0, t1 = int(etick[i] - (tick - spans[0][0])), int(etick[i]) + (outcome != "episode")
+            store.emit(run, "goal", env=i, ep=int(ep[i]), t0=max(t0, 0), t1=t1, goal=k.name, outcome=outcome, p_success=float(psucc[i]))
+            tops.setdefault(k.name, []).append([i, int(ep[i]), max(t0, 0), t1, total + (outcome == "success")])
+        goal[i], segs[i] = None, []
+
+    def drop(i):
+        if parked[i] and skills.get(parked[i][0]) is parked[i][3]:
+            mind.ledger.censor(parked[i][0], parked[i][3].version)
+            if learn:
+                settle(i, parked[i][3], "switch", parked[i][2], True)
+        parked[i] = None
+
+    def decide(i):
         if goal[i] is not None and since[i] >= GRACE:
-            k, own = skills[goal[i]], sig(i, max(row - WINDOW + 1, row - int(since[i])), row + 1)
+            k, own = skills[goal[i]], sig(i, max(tick - WINDOW + 1, segs[i][0][0] if segs[i] else int(seg0[i])), tick + 1)
             try:
                 outcome = "success" if k.success(own) is True else "failure" if k.failure(own) is True else "timeout" if since[i] >= k.timeout else None
             except Exception as e:
@@ -169,57 +234,51 @@ def play(
                 say("skill_error", goal[i], name=goal[i], message=repr(e))
                 outcome = "error"
             if outcome:
-                finish(i, outcome, b, t)
+                finish(i, outcome)
                 r = mind.ledger.row(k.name)
-                if r["attempts"] >= 30 and r["mean_ticks"] < 2 * GRACE:
+                if r["attempts"] >= 30 and r["mean_ticks"] <= GRACE + 1:
                     broken.add(k.name)
-                    say("skill_error", k.name, name=k.name, message=f"terminates after {r['mean_ticks']:.0f} ticks on average over {r['attempts']} attempts: success/failure must describe an effect the agent causes during the attempt, and failure means it can no longer succeed, not that it has not succeeded yet")
+                    say("skill_error", k.name, name=k.name, message=f"ends at the first judged tick on average ({r['mean_ticks']:.0f} ticks over {r['attempts']} attempts): its verdict is already true when the attempt starts. success/failure must describe an effect the agent causes during the attempt")
         if mind.program is None:
             return say("idle", "program", reason="no program")
         mems[i].ticks, mems[i].goal, mems[i].now = int(since[i]), goal[i], int(etick[i])
-        try:
-            w = mind.program(s, mems[i])
-        except Exception as e:
-            return say("skill_error", "program", name="program", message=repr(e))
-        if w is not None and (w not in skills or w in broken):
-            say("idle", w, reason=f"program asked for {w!r}, which is not an active skill")
-            w = None
-        if w is not None:
-            for name in skills[w].targets:
-                if name not in targets.names:
-                    say("unknown_target", name, name=name, skill=w)
+        s, w = sig(i, tick - WINDOW + 1, tick + 1), None
+        for name, program in (("program", mind.program), ("previous program", mind.fallback)):
+            try:
+                w = program(s, mems[i]) if program else None
+            except Exception as e:
+                say("skill_error", name, name=name, message=repr(e))
+            if w is not None and (w not in skills or w in broken):
+                say("idle", w, reason=f"{name} asked for {w!r}, which is not an active skill")
+                w = None
+            if w is not None:
+                if name != "program":
+                    say("program_gap", w, reason=f"the active program returned no usable goal where the previous program returns {w!r}; the previous program's goal is being used. Fix the program: it must never leave the agent without a goal where the previous one had one")
+                break
+        for name in skills[w].targets if w else ():
+            if name not in targets.names:
+                say("unknown_target", name, name=name, skill=w)
         want_n[i] = want_n[i] + 1 if w == want[i] else 1
         want[i] = w
         if w != goal[i] and (goal[i] is None or want_n[i] >= 3):
             if goal[i] is not None:
-                finish(i, "switch", b, t)
-            goal[i], since[i] = w, 0
+                drop(i)
+                parked[i] = (goal[i], int(since[i]), segs[i] + [(int(seg0[i]), tick - 1)], skills[goal[i]])
+            elif parked[i] and parked[i][0] != w:
+                drop(i)
+            goal[i], since[i], segs[i], seg0[i] = w, 0, [], tick
+            if parked[i] and parked[i][0] == w:
+                since[i], segs[i], parked[i] = parked[i][1], parked[i][2], None
             if w is not None:
-                attempt[i] += 1
                 mems[i].start(w)
 
-    def geometry(m, name):
-        if name not in targets.names:
-            return np.zeros((n, GEO), np.float32)
-        g = np.nan_to_num(m[:, targets.names.index(name)])
-        return np.concatenate([g, (g[:, 2:3] >= targets.hi[name]).astype(np.float32)], 1)
-
     def condition(m):
-        geos, descs = {}, {}
-
-        def geo_of(name):
-            if name not in geos:
-                geos[name] = geometry(m, name)
-            return geos[name]
-
-        def desc_of(name):
-            if name not in descs:
-                descs[name] = targets.desc([name])[0]
-            return descs[name]
-
-        text, tgt = torch.zeros((n, 768), device=dev), torch.zeros((n, 2, 768 + GEO), device=dev)
-        meta, rel, mode, named, beta = np.zeros((n, META), np.float32), np.full((n, 2), np.nan, np.float32), ["none"] * n, [()] * n, np.zeros(n, np.float32)
-        names = sorted(skills)
+        text, tgt, meta = np.zeros((n, 768), np.float32), np.zeros((n, 2, 768 + GEO), np.float32), np.zeros((n, META), np.float32)
+        rel, mode, named, beta = np.full((n, 2), np.nan, np.float32), ["none"] * n, [()] * n, np.zeros(n, np.float32)
+        names, geos = sorted(skills), {}
+        for name in targets.names:
+            g = np.nan_to_num(m[:, targets.names.index(name)])
+            geos[name] = np.concatenate([g, (g[:, 2:3] >= targets.hi[name]).astype(np.float32)], 1)
         for i, g in enumerate(goal):
             if g is None:
                 continue
@@ -227,102 +286,92 @@ def play(
             c = skills[names[(names.index(g) + 1) % len(names)]] if shuffle else k
             text[i] = words(c.text)
             for j, name in enumerate(c.targets[:2]):
-                tgt[i, j] = torch.cat([desc_of(name), torch.from_numpy(geo_of(name)[i]).to(dev)])
+                if name in geos:
+                    tgt[i, j] = np.concatenate([descs[name], geos[name][i]])
             meta[i] = (np.log1p(since[i]) / 6, 1.0, since[i] / max(k.timeout, 1))
-            geo = [geo_of(name)[i] for name in k.targets[:2]]
-            if geo and geo[0][4]:
-                anchor = geo[1][:2] if len(geo) > 1 and geo[1][4] else ANCHOR
-                rel[i] = geo[0][:2] - anchor
+            geo = [geos[name][i] for name in k.targets[:2] if name in geos]
+            if len(geo) == len(k.targets[:2]) and geo and geo[0][4]:
+                rel[i] = geo[0][:2] - (geo[1][:2] if len(geo) > 1 and geo[1][4] else ANCHOR)
             mode[i], named[i], beta[i] = k.prior, tuple(k.buttons), prior_scale * (1 - mind.ledger.rate(g))
-        return text, tgt, torch.from_numpy(meta).to(dev), rel, torch.from_numpy(prior_logits(factors, buttons, rel, mode, named, beta)).to(dev)
+        prior = prior_logits(factors, buttons, rel, mode, named, beta, queued[:, 0])
+        return tuple(torch.from_numpy(v).to(dev) for v in (text, tgt, meta, prior))
 
-    def update(b, snap, base_hist):
-        t0 = time.perf_counter()
-        rew, known, label = np.zeros((T, n), np.float32), np.zeros((T, n), np.float32), np.zeros((T, n), np.float32)
-        for i in range(n):
-            a = 0
-            while a < T:
-                if not b.attempt[a, i]:
-                    a += 1
+    def learn_loop():
+        replay, stats, t_step = [], [], time.perf_counter()
+        while not halt.is_set():
+            while closed:
+                i, a, e, name, version, won = closed.popleft()
+                pending.extend((i, c, min(CHUNK, e + 1 - c), name, version, won) for c in range(a, e + 1, CHUNK) if e + 1 - c >= 4)
+            while realtime and len(pending) > 96:
+                pending.popleft()
+                st["dropped"] += 1
+            if len(pending) < 8 and not (pending and time.perf_counter() - t_step > 2):
+                time.sleep(0.02)
+                continue
+            t_step = time.perf_counter()
+            new = []
+            while pending and len(new) < 8:
+                i, a, L, name, version, won = pending.popleft()
+                if tick - a > H - 16 or name not in skills or skills[name].version != version:
+                    st["dropped"] += 1
                     continue
-                e = a
-                while e + 1 < T and b.attempt[e + 1, i] == b.attempt[a, i] and not b.term[e, i]:
-                    e += 1
-                name, term = b.goal[a, i], int(b.term[e, i])
-                if name in snap:
-                    lo, hi = max(WINDOW + a - int(b.since[a, i]), 0), WINDOW + e + (term != 5) + 1
-                    s = Sig(base_hist["names"], base_hist["match"][lo:hi, i], base_hist["motion"][lo:hi, i], base_hist["cut"][lo:hi, i], base_hist["dark"][lo:hi, i], base_hist["pad"][lo:hi, i], buttons, base_hist["hi"])
-                    try:
-                        p = np.asarray(snap[name].progress(s), np.float32)
-                        p = np.convolve(np.concatenate([np.full(4, p[0], np.float32), p]), np.ones(5, np.float32) / 5, "valid")
-                        d = np.clip(np.diff(p), -0.1, 0.1)
-                        rew[a : e + 1, i] = np.nan_to_num(d if term != 5 else np.append(d, 0.0))[-(e - a + 1) :]
-                    except Exception as err:
-                        broken.add(name)
-                        say("skill_error", name, name=name, message=repr(err))
-                rew[e, i] += {1: 1.0, 2: -0.5}.get(term, 0.0)
-                if term in (1, 2, 3):
-                    known[a : e + 1, i], label[a : e + 1, i] = 1.0, float(term == 1)
-                if i < len(writers) and term:
-                    tops.setdefault(name, []).append([i, int(b.ep[a, i]), int(b.etick[a, i]), int(b.etick[e, i]) + 1 + (term != 5), float(rew[a : e + 1, i].sum())])
-                a = e + 1
-        rew_t, term_t = torch.from_numpy(rew).to(dev), torch.from_numpy((b.term[:T] > 0).astype(np.float32)).to(dev)
-        has, known_t, label_t = torch.from_numpy((b.attempt[:T] > 0).astype(np.float32)).to(dev), torch.from_numpy(known).to(dev), torch.from_numpy(label).to(dev)
-        prim = torch.nan_to_num(b.x["target"][:, :, 0, 768 : 768 + 4])
-        eff_y = (prim[1 : T + 1][..., [0, 1, 3]] - prim[:T][..., [0, 1, 3]]) * 10
-        seen_t = b.x["target"][:, :, 0, 768 + 4]
-        eff_w = has * seen_t[:T] * seen_t[1 : T + 1] * (1 - term_t)
-        with torch.no_grad():
-            adv, last = torch.zeros((T, n), device=dev), torch.zeros(n, device=dev)
-            for t in reversed(range(T)):
-                live = (1 - term_t[t]) * (1 - b.x["done"][t + 1])
-                delta = rew_t[t] + gamma * b.val[t + 1] * live - b.val[t]
-                adv[t] = last = delta + gamma * lam * live * last
-            ret = adv + b.val[:T]
-        stats, groups = [], np.array_split(lrng.permutation(n), max(n // 8, 1))
-        for _ in range(epochs):
-            for g in groups:
-                g = torch.from_numpy(g).to(dev)
-                x = {k: v[:T, g] for k, v in b.x.items()}
-                with cast():
-                    _, lp, ent, v, succ, effect, drift, _ = learner(x, b.h0[g], b.act[:T, g])
-                w = has[:, g]
-                k = w.sum().clamp_min(1)
-                a = adv[:, g]
-                a = (a - (a * w).sum() / k) / (((a - (a * w).sum() / k).pow(2) * w).sum() / k).sqrt().add(1e-8)
-                ratio = ((lp - b.logp[:T, g]) * w).exp()
-                pg = (torch.max(-a * ratio, -a * ratio.clamp(1 - clip, 1 + clip)) * w).sum() / k
-                v_loss = 0.5 * ((v - ret[:, g]).pow(2) * w).sum() / k
-                s_loss = (F.binary_cross_entropy_with_logits(succ, label_t[:, g], reduction="none") * known_t[:, g]).sum() / known_t[:, g].sum().clamp_min(1)
-                e_loss = (F.smooth_l1_loss(effect, eff_y[:, g], reduction="none").sum(-1) * eff_w[:, g]).sum() / eff_w[:, g].sum().clamp_min(1)
-                d_loss = (drift * b.trust[:T, g] * w).sum() / k
-                loss = pg + 0.5 * v_loss - ent_coef * (ent * w).sum() / k + 0.5 * s_loss + 0.5 * e_loss + kl_coef * d_loss
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm)
-                opt.step()
-                stats.append(torch.stack([pg, v_loss, (ent * w).sum() / k, s_loss, e_loss, (((ratio - 1) - (lp - b.logp[:T, g])) * w).sum() / k, d_loss]).detach())
-        st["updates"] += 1
-        row = dict(zip(["pg", "v_loss", "entropy", "s_loss", "e_loss", "kl", "drift"], torch.stack(stats).mean(0).tolist()))
-        row |= {"update": st["updates"], "ticks": st["ticks"], "reward": float(rew.sum() / n), "goal_frac": float(has.mean()), "update_s": round(time.perf_counter() - t0, 2)}
-        row |= {"success": int((b.term[:T] == 1).sum()), "failure": int((b.term[:T] == 2).sum()), "timeout": int((b.term[:T] == 3).sum()), "skipped": st["skipped"]}
-        log(row)
-        print(json.dumps(row), flush=True)
-        if st["updates"] % round_every == 0 and tops:
-            store.emit(run, "round", update=st["updates"], skills={k: {**mind.ledger.row(k), "top": sorted(v, key=lambda c: -c[4])[:3]} for k, v in tops.items()})
-            tops.clear()
-        if st["updates"] % save_every == 0:
-            save()
-        with lock:
-            fresh[0] = {k: v.detach().clone() for k, v in learner.state_dict().items()}
+                c = R.take(i, a, L) | {"age": torch.full((L,), float(st["updates"]))}
+                new.append(c)
+                if won:
+                    replay.append([name, version, c, 0])
+            replay = [r for r in replay if r[3] < reuse and r[0] in skills and skills[r[0]].version == r[1]]
+            count = {}
+            for r in replay:
+                count[r[0]] = count.get(r[0], 0) + 1
+            while sum(len(r[2]["act"]) for r in replay) > replay_ticks:
+                big = max(count, key=count.get)
+                replay.remove(next(r for r in replay if r[0] == big))
+                count[big] -= 1
+            if not new:
+                continue
+            share = np.array([1 / count[r[0]] for r in replay])
+            old = [replay[j] for j in lrng.choice(len(replay), min(len(new), max(len(replay) // 4, 1)), replace=False, p=share / share.sum())] if replay else []
+            for r in old:
+                r[3] += 1
+            old = [r[2] for r in old]
+            data, w = batch(new + old, dev)
+            rep = torch.tensor([0.0] * len(new) + [1.0] * len(old), device=dev)
+            with cast():
+                _, lp, ent, v, succ, _, drift, _ = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
+            wf, k = w * (1 - rep), w.sum().clamp_min(1)
+            adv = data["ret"] - torch.where(rep.bool(), v.detach(), data["val"])
+            weight = (adv.clamp_min(0) / 0.25).clamp_max(4) * data["known"] * w * (0.5 ** ((st["updates"] - data["age"]) / half_life)).clamp_min(0.1)
+            a_loss = -(weight * lp).sum() / k
+            v_loss = (F.huber_loss(v, data["ret"], reduction="none") * wf).sum() / wf.sum().clamp_min(1)
+            known = data["known"] * wf
+            s_loss = (F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none") * known).sum() / known.sum().clamp_min(1)
+            loss = a_loss + 0.5 * v_loss + 0.1 * s_loss - ent_coef * (ent * w).sum() / k
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm)
+            opt.step()
+            st["updates"] += 1
+            stats.append(torch.stack([a_loss, v_loss, s_loss, (ent * w).sum() / k, (drift * w).sum() / k, weight.sum() / k, (weight > 0).float().sum() / k, wf.sum(), (w * rep).sum()]).detach())
+            with lock:
+                fresh[0] = {k: v.detach().clone() for k, v in learner.state_dict().items()}
+            if len(stats) == 20:
+                row = dict(zip(["a_loss", "v_loss", "s_loss", "entropy", "drift", "weight", "weighted_frac", "fresh_ticks", "replay_ticks"], torch.stack(stats).mean(0).tolist()))
+                log(row | {"update": st["updates"], "ticks": st["ticks"], "held": count, "pending": len(pending), "dropped": st["dropped"]})
+                stats = []
+            if st["updates"] % save_every == 0:
+                save()
 
-    t00, t, cur, lats = time.perf_counter(), 0, 0, []
+    worker = threading.Thread(target=learn_loop, daemon=True)
+    if learn:
+        worker.start()
+    t00 = t_win = time.perf_counter()
+    lats = []
     stop = lambda: (run / "STOP").exists() or time.perf_counter() - t00 > minutes * 60
     try:
         while not stop():
-            b, send = bufs[cur], np.where(lag[:, None] > 0, older, queued)
-            frames = env.step(send[:, : 1 + len(buttons)])
-            d = env.dones()
+            send = np.where(lag[:, None] > 0, older, queued)
+            frames = env.step(send)
+            d, live = env.dones(), env.live()
             if watch:
                 watch(env.telem(), d)
             lat = env.latency_ms() if realtime else None
@@ -335,96 +384,96 @@ def play(
             ft = torch.from_numpy(frames).to(dev)
             patches, cls = eyes(ft)
             gray = F.interpolate(ft.permute(0, 3, 1, 2).float().mean(1, keepdim=True), (60, 80), mode="area").round().to(torch.uint8)[:, 0]
-            if prev_frames is None:
-                prev_frames, prev_cls, prev_gray = frames, cls, gray
-            motion, cut, dark = scene(frames, prev_frames, cls, prev_cls)
+            if prev_ft is None:
+                prev_ft, prev_cls, prev_gray = ft, cls, gray
+            motion, cut, dark = scene(ft, prev_ft, cls, prev_cls)
             m = targets.match(patches).float().cpu().numpy() if targets.names else np.zeros((n, 0, 4), np.float32)
-            row = WINDOW + t
-            for i in map(int, np.flatnonzero(d)):
+            for i in map(int, np.flatnonzero(d | ~live)):
                 if goal[i] is not None:
-                    finish(i, "episode", b, t)
-                ep_row[i], motion[i], cut[i] = row, 0.0, 0.0
-                ep[i], etick[i], want[i], still[i] = ep[i] + 1, 0, None, 0
+                    finish(i, "episode", False)
+                drop(i)
+                ep_start[i], motion[i], cut[i], want[i], still[i] = tick, 0.0, 0.0, None, 0
+                if not d[i]:
+                    continue
+                win["episodes"], win["depth"] = win["episodes"] + 1, win["depth"] + len(mems[i].reached())
+                for name in set(mems[i].reached()) - mind.suspect:
+                    win["reached"][name] = win["reached"].get(name, 0) + 1
+                ep[i], etick[i] = ep[i] + 1, 0
                 mems[i].reset()
+                found[i].clear()
                 prev_gray[i] = gray[i]
                 if i < len(writers):
                     writers[i].end_episode()
                 if delay and not realtime:
                     lag[i] = rng.integers(0, 2)
+            row = tick % H
             hist["match"][row], hist["motion"][row], hist["cut"][row], hist["dark"][row], hist["pad"][row] = m, motion, cut, dark, send
-            b.goal[t], b.attempt[t], b.term[t] = "", 0, 0
-            for i in range(n):
-                if n <= 8 or (now() + i) % 3 == 0:
-                    decide(i, b, t, row)
-                still[i] = still[i] + 1 if motion[i] < 0.004 and goal[i] is not None else 0
+            for i in map(int, np.flatnonzero(live)):
+                decide(i)
+                still[i] = still[i] + 1 if motion[i] < 0.012 and goal[i] is not None else 0
                 if i < len(writers) and still[i] == 50:
                     store.emit(run, "stall", env=i, ep=int(ep[i]), tick=int(etick[i]), goal=goal[i])
                 if i < len(writers) and cut[i] > 0.4 and now() - last_cut[i] > 20:
                     last_cut[i] = now()
                     store.emit(run, "cut", env=i, ep=int(ep[i]), tick=int(etick[i]))
-            text, tgt, meta, rel, prior = condition(m)
-            x = {"patches": patches, "gray": torch.stack([gray, prev_gray], 1), "text": text, "target": tgt, "meta": meta, "prev_pad": torch.from_numpy(send).to(dev), "prior": prior, "done": torch.from_numpy(d.astype(np.float32)).to(dev)}
-            if t == 0:
-                b.h0.copy_(h)
-            h_before = h
+            text, tgt, meta, prior = condition(m)
+            x = {"patches": patches, "gray": torch.stack([gray, prev_gray], 1), "text": text, "target": tgt, "meta": meta, "prev_pad": torch.from_numpy(send).to(dev), "prior": prior}
+            h = h * (1 - torch.from_numpy(d.astype(np.float32)).to(dev)).unsqueeze(1)
             with torch.no_grad(), cast():
-                a, lp, _, v, succ, _, _, h = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
-            for k, u in x.items():
-                b.x[k][t] = u
-            b.act[t], b.logp[t], b.val[t] = a[0], lp[0], v[0]
-            b.trust[t] = torch.tensor([1 - mind.ledger.rate(g) if g else 0.0 for g in goal], device=dev)
+                a, _, _, v, succ, _, _, h2 = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
+            if learn:
+                for k, u in (x | {"act": a[0], "val": v[0], "h0": h}).items():
+                    slots[k][row].copy_(u, non_blocking=True)
+            h = h2
             psucc = torch.sigmoid(succ[0]).cpu().numpy()
-            b.goal[t], b.attempt[t] = [g or "" for g in goal], np.where([g is not None for g in goal], attempt, 0)
-            b.ep[t], b.etick[t], b.since[t] = ep, etick, since
             for i, w in enumerate(writers):
-                w.add(frames[i], send[i], goal[i], 0.0, time.perf_counter_ns(), float(lat[i]) if lat is not None else 0.0, m[i], motion[i], cut[i], dark[i], psucc[i])
+                if live[i]:
+                    w.add(frames[i], send[i], goal[i], 0.0, time.perf_counter_ns(), float(lat[i]) if lat is not None else 0.0, m[i], motion[i], cut[i], dark[i], psucc[i])
             older, queued = queued, a[0].cpu().numpy()
-            prev_frames, prev_cls, prev_gray = frames, cls, gray
-            since += [g is not None for g in goal]
+            prev_ft, prev_cls, prev_gray = ft, cls, gray
+            has = np.array([g is not None for g in goal])
+            since += has
             etick += 1
+            tick += 1
             st["ticks"] += n
-            if t < T:
-                t += 1
+            win["goal_ticks"], win["ticks"] = win["goal_ticks"] + int(has.sum()), win["ticks"] + n
+            while learn and not realtime and len(pending) > 64 and worker.is_alive():
+                time.sleep(0.005)
+            if tick % steps:
                 continue
-            busy = worker[0] is not None and worker[0].is_alive()
-            if learn and busy and not realtime:
-                worker[0].join()
-                busy = False
-            if learn and not busy and b.attempt[:T].any():
-                snap, base = dict(skills), {k: v.copy() for k, v in hist.items()} | {"names": list(targets.names), "hi": targets.hi}
-                worker[0] = threading.Thread(target=update, args=(b, snap, base), daemon=True)
-                worker[0].start()
-                cur = 1 - cur
-                bufs[cur].carry(b, T)
-                bufs[cur].h0.copy_(h_before)
-            else:
-                st["skipped"] += int(learn)
-                b.carry(b, T)
-                b.h0.copy_(h_before)
-            for k in hist:
-                hist[k][: WINDOW + 1] = hist[k][T : T + WINDOW + 1]
-            ep_row = np.maximum(ep_row - T, 0)
-            t = 1
             for w in writers:
                 w.flush()
             mind.ledger.save()
+            if win["episodes"] >= 2 * n:
+                rate = {k: round(v / win["episodes"], 4) for k, v in win["reached"].items()}
+                event = {"episodes": win["episodes"], "depth": round(win["depth"] / win["episodes"], 4), "goal_frac": round(win["goal_ticks"] / win["ticks"], 4), "reached": rate, "skills": win["skills"], "began": win["began"]}
+                store.emit(run, "window", **event)
+                log(event | {"ticks": st["ticks"], "tps": round(win["ticks"] / (time.perf_counter() - t_win), 1), "updates": st["updates"]})
+                win, t_win = blank(), time.perf_counter()
+            if (tick // steps) % round_every == 0 and tops:
+                store.emit(run, "round", update=st["updates"], skills={k: {**mind.ledger.row(k), "top": sorted(v, key=lambda c: -c[4])[:3]} for k, v in tops.items()})
+                tops.clear()
             changed = targets.refresh()
             if mind.refresh() or changed:
-                skills, broken = dict(mind.skills), set()
-                goal = [g if g in skills else None for g in goal]
-                for name, message in getattr(mind, "errors", {}).items():
+                fresh_skills = dict(mind.skills)
+                for i in range(n):
+                    if goal[i] is not None and (changed or skills[goal[i]] is not fresh_skills.get(goal[i])):
+                        finish(i, "switch", False)
+                    if parked[i] and (changed or parked[i][3] is not fresh_skills.get(parked[i][0])):
+                        drop(i)
+                skills, broken = fresh_skills, set()
+                for name, message in mind.errors.items():
                     say("skill_error", name, name=name, message=message)
             if changed:
                 reset_hist()
-                ep_row[:] = WINDOW
-                goal = [None] * n
+                ep_start[:] = tick
             st["seconds"] = time.perf_counter() - t00
     finally:
-        if worker[0] is not None:
-            worker[0].join()
+        halt.set()
+        if learn:
+            worker.join()
+            save()
         for w in writers:
             w.flush()
-        if learn:
-            save()
         mind.ledger.save()
     return {"ticks": st["ticks"], "lat_ms": lats}

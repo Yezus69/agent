@@ -11,6 +11,10 @@ from types import SimpleNamespace
 import numpy as np
 
 
+WINDOW = 64
+GRACE = 10
+
+
 class SkillError(Exception):
     pass
 
@@ -194,7 +198,9 @@ def compile_program(source):
 def _statuses(skill, s, indices):
     status = np.zeros(s.T, dtype=np.int8)
     for tick in indices:
-        window = s[:tick + 1]
+        if tick < GRACE:
+            continue
+        window = s[max(tick + 1 - WINDOW, 0):tick + 1]
         yes, no = skill.success(window), skill.failure(window)
         if yes and no:
             raise SkillError(f"{skill.name}: success and failure both fired at tick {tick}")
@@ -230,22 +236,13 @@ def _atomic(path, text):
 
 class Ledger:
     def __init__(self, path):
-        self.path, self._stamp, self._rows, self._dirty = Path(path), None, {}, False
-        self._refresh()
-
-    def _refresh(self):
-        if self._dirty or not self.path.exists():
-            return
-        stat = self.path.stat()
-        stamp = (stat.st_mtime_ns, stat.st_size)
-        if stamp != self._stamp:
-            rows = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(rows, dict):
+        self.path, self._rows = Path(path), {}
+        if self.path.exists():
+            self._rows = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(self._rows, dict):
                 raise SkillError("ledger must be an object")
-            self._rows, self._stamp = rows, stamp
 
     def row(self, name):
-        self._refresh()
         return dict(self._rows.get(name, {"version": 0, "attempts": 0, "success": 0, "failure": 0,
                                           "timeout": 0, "mean_ticks": 0.0, "p_success_mean": 0.0}))
 
@@ -260,17 +257,23 @@ class Ledger:
         if not math.isfinite(ticks) or ticks < 0 or not math.isfinite(p_success) or not 0 <= p_success <= 1:
             raise SkillError("ticks must be nonnegative and p_success must be finite in 0..1")
         row = self.row(name)
+        if row["attempts"] and row["version"] != int(version):
+            self._rows[f"{name}@v{row['version']}"] = row
+            row = self.row(None)
         row["version"], row["attempts"] = int(version), row["attempts"] + 1
         row[outcome] += 1
         row["mean_ticks"] += (float(ticks) - row["mean_ticks"]) / row["attempts"]
         row["p_success_mean"] += (float(p_success) - row["p_success_mean"]) / row["attempts"]
-        self._rows[name], self._dirty = row, True
+        self._rows[name] = row
+
+    def censor(self, name, version):
+        row = self.row(name)
+        if row["version"] == int(version) or not row["attempts"]:
+            row["version"], row["censored"] = int(version), row.get("censored", 0) + 1
+            self._rows[name] = row
 
     def save(self):
-        self._refresh()
-        _atomic(self.path, json.dumps(self._rows, indent=2, allow_nan=False) + "\n")
-        stat = self.path.stat()
-        self._stamp, self._dirty = (stat.st_mtime_ns, stat.st_size), False
+        _atomic(self.path, json.dumps(self._rows, indent=2, allow_nan=False) + chr(10))
 
 
 class Mem:
@@ -283,6 +286,9 @@ class Mem:
 
     def count(self, name):
         return self._count.get(name, 0)
+
+    def reached(self):
+        return sorted(self._done)
 
     def rate(self, name):
         return self.ledger.rate(name) if self.ledger is not None else 0.0
@@ -317,7 +323,7 @@ class Mind:
         for path in (self.notes, self.prompt, self.labels):
             path.touch(exist_ok=True)
         self.ledger = Ledger(self.path / "ledger.json")
-        self.skills, self.errors, self.program, self._stamp = {}, {}, None, {}
+        self.skills, self.errors, self.program, self.fallback, self.suspect, self._stamp = {}, {}, None, None, set(), {}
         self.refresh()
 
     def _version(self, name):
@@ -327,15 +333,16 @@ class Mind:
 
     def refresh(self):
         files = {p.stem: p for p in sorted((self.path / "skills/active").glob("*.py"))}
-        program = self.path / "program.py"
-        if program.exists():
-            files["program.py"] = program
+        programs = {"program.py": "program", "program.prev.py": "fallback"}
+        files |= {name: self.path / name for name in (*programs, "suspect.json") if (self.path / name).exists()}
         changed = False
         for name in self._stamp.keys() - files.keys():
             self._stamp.pop(name)
             self.errors.pop(name, None)
-            if name == "program.py":
-                self.program = None
+            if name in programs:
+                setattr(self, programs[name], None)
+            elif name == "suspect.json":
+                self.suspect = set()
             else:
                 self.skills.pop(name, None)
             changed = True
@@ -347,8 +354,10 @@ class Mind:
                     continue
                 self._stamp[name] = stamp
                 source = path.read_text(encoding="utf-8")
-                if name == "program.py":
-                    self.program = compile_program(source)
+                if name in programs:
+                    setattr(self, programs[name], compile_program(source))
+                elif name == "suspect.json":
+                    self.suspect = set(json.loads(source))
                 else:
                     version = 0
                     for old in (self.path / "skills/history").glob(f"{name}.v*.py"):
@@ -390,6 +399,7 @@ class Mind:
                 _atomic(history, source)
                 os.utime(history, ns=(stamp, stamp))
             os.replace(path, self.path / "skills/active" / f"{name}.py")
+            _atomic(self.path / "suspect.json", json.dumps(sorted(self.suspect - {name})))
             self.refresh()
         except SkillError:
             raise
@@ -398,15 +408,10 @@ class Mind:
 
     def quarantine(self, name, reason):
         _name(name)
-        path = self.path / "skills/active" / f"{name}.py"
-        if path.exists():
-            source, stamp = path.read_text(encoding="utf-8"), path.stat().st_mtime_ns
-            history = next((p for p in (self.path / "skills/history").glob(f"{name}.v*.py")
-                            if p.stat().st_mtime_ns == stamp and p.read_text(encoding="utf-8") == source),
-                           self.path / "skills/history" / f"{name}.v{self._version(name) + 1}.py")
-            os.replace(path, history)
+        if (self.path / "skills/active" / f"{name}.py").exists():
+            _atomic(self.path / "suspect.json", json.dumps(sorted(self.suspect | {name})))
             with self.notes.open("a", encoding="utf-8") as f:
-                f.write(f"\nQuarantined {name}: {reason}\n")
+                f.write(f"\nQuarantined {name} (reward withdrawn, goal kept): {reason}\n")
         self.refresh()
 
 

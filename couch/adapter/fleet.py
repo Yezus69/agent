@@ -222,6 +222,9 @@ class ShardedFleet:
     def dones(self):
         return self._dones.copy()
 
+    def live(self):
+        return np.ones(self.n, bool)
+
     def telem(self):
         return self._telem.copy()
 

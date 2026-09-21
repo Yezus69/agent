@@ -1,8 +1,10 @@
+import ast
 import base64
 import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from collections import Counter, deque
 from pathlib import Path
@@ -30,7 +32,18 @@ hypotheses against your own play; do not encode a timed route.
 S1 sees frozen visual features, motion, target descriptors, its previous pad,
 goal text and goal age. It has recurrent memory across goals within an episode.
 It can learn timing, movement and button combinations, but a new sentence does
-not give it motor competence. Your target-relative PRIOR and named BUTTONS softly
+not give it motor competence. HOW S1 LEARNS: from whole attempts of your skills.
+Every tick of an attempt is credited with how the attempt ENDED: +1 for your
+success verdict, -0.5 for failure, 0 for timeout, plus half of how much your
+progress(s) rose from that tick to the attempt's last tick; S1 then imitates its
+own attempts that ended better than it expected, the early decisions included.
+Consequences for you: a skill that never succeeds teaches nothing, so after
+about 50 attempts at 0% split it into an effect that does happen sometimes;
+progress must be highest AT the destination, because an attempt that merely ends
+with high progress is reinforced too (progress on a big landmark's size pays for
+ending at its nearest face); a verdict that fires on the wrong scene teaches the
+wrong scene. When a 'toward' skill's primary target comes into view after at
+least a second out of view, S1 gets a small one-time bonus for finding it. Your target-relative PRIOR and named BUTTONS softly
 bias exploration; they do not execute actions or exclude alternatives. The option
 program runs locally every tick. You are too slow to time a jump or rescue a
 current frame. Write reusable, state-dependent branches, not instructions for a
@@ -98,7 +111,10 @@ about 20 ticks on average is reported back to you as broken. Use only the window
 frames. A terminal label on a clip is NOT permission to fire before its effect.
 Unknown evidence is not failure. Check histories and missing targets explicitly.
 
-s is ONE game's window, newest last: s.T; s.motion (grey frame difference/255),
+s is ONE game's window, newest last: s.T; s.motion (mean grey-level change/255
+between consecutive frames: about 0.03-0.08 while the avatar runs and the camera
+follows, under 0.01 when the picture is frozen by a text box or menu or the
+avatar stands still or pushes against a wall),
 s.cut (1-cosine of consecutive scene descriptors), s.dark (mean BRIGHTNESS in
 0..1: near 0 is a BLACK screen; many games fade to black between places), s.pad;
 s.x(name), s.y(name) in [0,1], s.score(name) (peak cosine), s.area(name) (matched
@@ -144,7 +160,15 @@ current goal; m.goal is its name or None; m.ago(name, outcome) is ticks since th
 skill last ended with that outcome ('success', 'failure', 'timeout', or omit it
 for any), a huge number if never: use it to order events, e.g. being inside a
 place means entering it succeeded more recently than leaving it. Choose persistent goals; rapid switching
-destroys practice. Activate all referenced skills first. Example with three
+destroys practice. SWITCHING AWAY from a running goal CENSORS that attempt: no
+success is recorded and S1 learns nothing from it (the ledger's censored column
+counts these). If the program returns the next skill the moment the running
+skill's success condition starts to hold, the running skill can never succeed:
+return m.goal while a goal runs and let its own success, failure or TIMEOUT end
+it; interrupt only for something that blocks play, such as a text box. The
+program must return a goal in every situation the agent can be in: no goal means
+no prior, no reward and no learning. If your program returns nothing where the
+previous program had a goal, play uses the previous program there and tells you. Activate all referenced skills first. Example with three
 already validated skills; dialog interrupts the current task:
 def program(s, m):
     if s.seen("text_box")[-1] == 1:
@@ -197,12 +221,33 @@ fires by label, first_fire, progress_gain, errors and pass. Inspect all fields.
 activate(name): only the last passing report for this exact candidate, targets
 and labels permits activation. Pointing/relabeling invalidates old approvals;
 write_skill again to revalidate. Empty evidence cannot authorise activation.
-quarantine(name,reason): withdraw a suspect reward and preserve its source.
+quarantine(name,reason): withdraw a suspect skill's REWARD: S1 stops learning from
+its verdicts and its milestone stops counting, but it keeps running as a goal so
+the chain after it is not cut; activate a stricter verifier under the same name
+to restore its reward.
 write_program(source): compile before replacing the active program.
 note(text): append a finding with evidence or a bounded practice plan.
 rewrite_notes(text), rewrite_prompt(text): replace, preserving previous versions.
 wait(): finish this event and wait for new evidence. You have at most 12 turns
 per event. Use names matching [A-Za-z][A-Za-z0-9_]*, at most 48 characters.
+
+THE GUARD. What play loads (the active skills, the program, and targets they use)
+is the LIVE MIND. activate, quarantine, write_program, and point/threshold on a
+target that live skills use are LIVE EDITS. The live edits of one event are one
+transaction: the harness snapshots the live mind before the first of them, then
+runs a TRIAL of about 48 fresh episodes and compares certified progress per
+episode (fraction of episodes in which each skill succeeded, and the fraction of
+time the agent had a goal) with the windows before the edit. If progress
+collapsed, the snapshot is restored and you are told what was lost. While a trial
+runs, further live edits are refused; looking, labelling, notes, write_skill
+(shadow) and pointing NEW targets stay available. Live edits also have hourly
+budgets, and repeating an identical tool call is refused. So: never remove or
+reset something that produces certified progress without putting a validated
+replacement in its place in the SAME event; prefer adding the next link of the
+chain to re-doing links that work; a skill with certified successes whose verdict
+is sometimes wrong should be REPLACED by a stricter version UNDER THE SAME NAME
+(write_skill with that name, then activate), not quarantined into a hole: the
+guard protects every milestone by name, so a milestone that disappears counts as lost.
 
 BOOTSTRAP: S1 learns ONLY while a skill is active, so an imperfect measurable
 skill now beats a perfect one later; you audit its top clips every round and can
@@ -318,6 +363,82 @@ def atomic(path, text):
     os.replace(tmp, path)
 
 
+class Guard:
+    TRIAL = 48
+
+    def __init__(self, path):
+        self.path, self.file = path, path / "guard.json"
+        self.state = json.loads(read(self.file) or "null") or {"trial": None, "spent": [], "windows": [], "verdicts": []}
+
+    def save(self):
+        atomic(self.file, json.dumps(self.state))
+
+    def live(self):
+        return [*(self.path / "targets").glob("*.pt"), *(self.path / "skills" / "active").glob("*.py"), *self.path.glob("program*.py"), *self.path.glob("suspect.json")]
+
+    def window(self, event):
+        self.state["windows"] = (self.state["windows"] + [event])[-16:]
+        self.save()
+
+    def total(self, windows):
+        n = sum(w["episodes"] for w in windows)
+        names = set().union(*(w["reached"] for w in windows)) if n else ()
+        return n and {"episodes": n, "goal_frac": round(sum(w["goal_frac"] * w["episodes"] for w in windows) / n, 3),
+                      "reached": {k: round(sum(w["reached"].get(k, 0) * w["episodes"] for w in windows) / n, 3) for k in names}}
+
+    def after(self):
+        return self.total([w for w in self.state["windows"] if w["began"] >= self.state["trial"]["armed"] + 30])
+
+    def spend(self, key, limit):
+        now = time.time()
+        self.state["spent"] = [r for r in self.state["spent"] if now - r[0] < 3600]
+        used = [r for r in self.state["spent"] if r[1] == key]
+        if len(used) >= limit:
+            raise ValueError(f"The hourly budget for {key} is spent ({limit} per hour); the next one is free in {int((3600 - now + used[0][0]) / 60) + 1} min. Look at play, label clips, write notes or prepare a candidate with write_skill instead")
+        self.state["spent"].append([now, key])
+        self.save()
+
+    def edit(self, what, event_id):
+        trial = self.state["trial"]
+        if trial and trial["event"] != event_id:
+            seen = self.after()
+            raise ValueError(f"A trial of your previous live edits ({'; '.join(trial['edits'])}) is running: {seen['episodes'] if seen else 0} of {self.TRIAL} episodes seen. Live edits are refused until it ends; look, label, note, write_skill and pointing new targets remain available")
+        if not trial:
+            base = self.total([w for w in self.state["windows"] if time.time() - w["wall"] < 2400][-4:])
+            if not base or base["episodes"] < 24 or not sum(base["reached"].values()):
+                return
+            snap = self.path / "snapshots" / str(time.time_ns())
+            for f in self.live():
+                (snap / f.relative_to(self.path)).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, snap / f.relative_to(self.path))
+            trial = self.state["trial"] = {"event": event_id, "snapshot": snap.name, "edits": [], "base": base}
+        trial["edits"].append(what)
+        trial["armed"] = time.time()
+        self.save()
+
+    def check(self):
+        trial = self.state["trial"]
+        cand = trial and self.after()
+        if not cand or cand["episodes"] < self.TRIAL // 2:
+            return None
+        base, suspect = trial["base"], set(json.loads(read(self.path / "suspect.json") or "[]"))
+        depth = lambda t: sum(v for k, v in t["reached"].items() if k not in suspect)
+        lost = [k for k, v in base["reached"].items() if k not in suspect and v * base["episodes"] >= 4 and cand["reached"].get(k, 0) < 0.4 * v]
+        bad = cand["goal_frac"] < base["goal_frac"] - 0.1 or depth(cand) < 0.6 * depth(base) or bool(lost)
+        if cand["episodes"] < self.TRIAL and not (bad and depth(cand) < 0.3 * depth(base)):
+            return None
+        verdict = {"kind": "rollback" if bad else "accepted", "wall": time.time(), "edits": trial["edits"], "before": base, "after": cand, "lost": lost}
+        if bad:
+            for f in self.live():
+                f.unlink()
+            snap = self.path / "snapshots" / trial["snapshot"]
+            for f in (f for f in snap.rglob("*") if f.is_file()):
+                shutil.copy2(f, self.path / f.relative_to(snap))
+        self.state["trial"], self.state["verdicts"] = None, (self.state["verdicts"] + [verdict])[-5:]
+        self.save()
+        return verdict
+
+
 class Think:
     def __init__(self, run, game, buttons=()):
         self.run = Path(run)
@@ -335,6 +456,9 @@ class Think:
         self.views = []
         self.focus = None
         self.marked = None
+        self.guard = Guard(self.path)
+        self.event_id = 0
+        self.calls = deque(maxlen=8)
 
     def vision(self, frames):
         hw = frames[0].shape[:2]
@@ -419,7 +543,7 @@ class Think:
                         colour = (255, 0, 255) if hit else (150, 150, 150)
                         draw.ellipse([px - 6, py - 6, px + 6, py + 6], outline=colour, width=2)
                         draw.text((px + 8, py - 6), f"{name} {score:.2f}", fill=colour)
-                        seen.append(f"{name} score={score:.2f} x={tx:.2f} y={ty:.2f} area={area:.3f} {'SEEN' if hit else 'below its threshold'}")
+                        seen.append(f"{name} score={score:.2f} x={tx:.2f} y={ty:.2f} area={area:.3f} " + ("SEEN" if hit else "NOT seen (grey circle = best guess only; this is correct when the object is absent from this frame)"))
                 frame = np.asarray(image)
             except Exception as error:
                 seen.append(f"target overlay failed: {error}")
@@ -455,7 +579,7 @@ class Think:
                 for line in deque(stream, maxlen=8):
                     try:
                         row = json.loads(line)
-                        history.append({"tool": row["tool"], "result": row["result"]})
+                        history.append({"thought": row["thought"][:240], "tool": row["tool"], "args": {k: v if len(str(v)) < 120 else str(v)[:120] + "..." for k, v in row["args"].items()}, "result": row["result"][:600]})
                     except (ValueError, KeyError):
                         continue
         targets = sorted(p.stem for p in (self.path / "targets").glob("*.pt"))
@@ -463,7 +587,10 @@ class Think:
         parts = ["NOTEBOOK\n" + read(self.path / "notes.md"), "LEDGER\n" + "\n".join(table),
                  "ACTIVE PROGRAM\n" + read(self.path / "program.py"), "ACTIVE SKILLS\n" + json.dumps(skills),
                  "KNOWN TARGETS\n" + json.dumps(targets), "BUTTON NAMES\n" + (json.dumps(self.buttons) if self.buttons else "unknown; store has no button-name metadata"),
-                 "LOAD ERRORS\n" + json.dumps(self.mind.errors), "LAST 8 TOOLS (no earlier thoughts)\n" + json.dumps(history),
+                 "LOAD ERRORS\n" + json.dumps(self.mind.errors),
+                 "CERTIFIED PROGRESS PER EPISODE, newest window last (reached = fraction of episodes in which the skill succeeded; this is what the guard protects and what you are here to raise)\n" + json.dumps([{k: w[k] for k in ("episodes", "goal_frac", "reached")} for w in self.guard.state["windows"][-3:]]),
+                 "GUARD\n" + json.dumps({"trial_running": self.guard.state["trial"] and {"edits": self.guard.state["trial"]["edits"], "episodes_seen": (self.guard.after() or {}).get("episodes", 0)}, "last_verdicts": [{k: v[k] for k in ("kind", "edits", "before", "after", "lost")} for v in self.guard.state["verdicts"][-2:]]}),
+                 "YOUR LAST 8 TURNS\n" + json.dumps(history),
                  "EVENT\n" + json.dumps(event), "LAST TOOL RESULT\n" + json.dumps(feedback)]
         content = [{"type": "text", "text": "\n\n".join(parts)}]
         content.extend(self.images(self.event_refs(event)))
@@ -553,6 +680,17 @@ class Think:
         tool, args = action["tool"], action["args"]
         if tool == "wait":
             return {"waiting": True}
+        call = json.dumps([tool, args], sort_keys=True)
+        if call in self.calls:
+            raise ValueError("You made exactly this call within your last 8 turns; its result is in YOUR LAST 8 TURNS. Repeating it changes nothing: do something else, or wait")
+        self.calls.append(call)
+        self.mind.refresh()
+        live = set()
+        for source in (read(self.path / "program.py"), read(self.path / "program.prev.py"), *(k.source for k in self.mind.skills.values())):
+            try:
+                live |= {node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+            except SyntaxError:
+                pass
         if tool == "look":
             self.views = [(args["env"], args["ep"], args["t0"] + i * args["stride"]) for i in range(args["n"])]
             return {"frames_next_turn": self.views}
@@ -576,6 +714,9 @@ class Think:
             data = self.clip(*ref, ref[2] + 1)
             self.vision(data["frames"])
             patches, _ = self.eyes(np.stack(data["frames"]))
+            if args["name"] in live:
+                self.guard.spend(f"target {args['name']}", 3)
+                self.guard.edit(f"point {args['name']} reset={args['reset']}", self.event_id)
             if args["reset"]:
                 (self.path / "targets" / f"{args['name']}.pt").unlink(missing_ok=True)
             self.targets.add(args["name"], patches[0], None, fixed=args["fixed"], mask=mask)
@@ -599,6 +740,9 @@ class Think:
             self.vision(self.clip(*self.recent(1)[0], self.recent(1)[0][2] + 1)["frames"])
             if args["name"] not in self.targets.names:
                 raise ValueError(f"Unknown target {args['name']}")
+            if args["name"] in live:
+                self.guard.spend(f"target {args['name']}", 3)
+                self.guard.edit(f"threshold {args['name']} {args['hi']}", self.event_id)
             self.targets.set_hi(args["name"], args["hi"])
             self.checked.clear()
             self.focus = args["name"]
@@ -620,6 +764,8 @@ class Think:
                 raise SkillError("Activation requires a passing shadow report in this session; write_skill first")
             if checked["stamp"] != self.stamp() or checked["source"] != read(self.path / "skills" / "shadow" / f"{name}.py"):
                 raise SkillError("Candidate, targets or labels changed; write_skill again before activation")
+            self.guard.spend("activate", 6)
+            self.guard.edit(f"activate {name}", self.event_id)
             self.mind.activate(name)
             self.checked.pop(name, None)
             self.mind.refresh()
@@ -627,11 +773,18 @@ class Think:
         if tool == "quarantine":
             if event["kind"] == "round" and args["name"] != event["skill"]:
                 raise ValueError(f"This audit must address {event['skill']}")
+            self.guard.spend("quarantine", 2)
+            self.guard.edit(f"quarantine {args['name']}: {args['reason'][:80]}", self.event_id)
             self.mind.quarantine(args["name"], args["reason"])
             self.checked.pop(args["name"], None)
-            return {"quarantined": args["name"], "reason": args["reason"]}
+            return {"quarantined": args["name"], "reason": args["reason"], "effect": "its reward, ledger and milestone are withdrawn; it keeps running as a goal WITHOUT reward so the chain after it is not cut. Write a stricter verifier under the same name with write_skill and activate it to restore its reward"}
         if tool == "write_program":
             compile_program(args["source"])
+            self.guard.spend("write_program", 4)
+            first = not (self.guard.state["trial"] and "write_program" in self.guard.state["trial"]["edits"])
+            self.guard.edit("write_program", self.event_id)
+            if first and (self.path / "program.py").exists():
+                shutil.copy2(self.path / "program.py", self.path / "program.prev.py")
             self.replace("program.py", args["source"])
             self.mind.refresh()
             return {"program": args["source"], "errors": self.mind.errors}
@@ -646,19 +799,32 @@ class Think:
     def poll(self):
         events, self.offset = store.tail(self.run, self.offset)
         for event in events:
-            if event["kind"] == "round":
+            if event["kind"] == "window":
+                self.guard.window(event)
+            elif event["kind"] == "round":
                 for name, row in event.get("skills", {}).items():
                     for env, ep, t0, t1, reward in row.get("top", []):
                         self.pending.append({"kind": "round", "wall": event.get("wall", 0), "update": event["update"],
                                              "skill": name, "env": env, "ep": ep, "t0": t0, "t1": t1,
                                              "reward": reward, "attempts": row.get("attempts", 0), "rate": row.get("rate", 0)})
-            elif event["kind"] in ("idle", "unknown_target", "skill_error", "stall", "goal", "cut"):
+            elif event["kind"] in ("idle", "unknown_target", "skill_error", "program_gap", "stall", "goal", "cut"):
                 self.pending.append(event)
+        verdict = self.guard.check()
+        if verdict:
+            self.mind.refresh()
+            self.checked.clear()
+            text = f"GUARD {verdict['kind'].upper()}: live edits [{'; '.join(verdict['edits'])}]. Certified progress per episode before {json.dumps(verdict['before'])} -> after {json.dumps(verdict['after'])}."
+            if verdict["kind"] == "rollback":
+                text += f" Lost: {verdict['lost'] or 'overall depth or goal fraction'}. The previous live mind was RESTORED. Do not repeat these edits; if something was wrong with a working skill, put a validated replacement in place in the same event."
+                self.pending.append(verdict)
+            with (self.path / "notes.md").open("a", encoding="utf-8") as stream:
+                stream.write(chr(10) + text + chr(10))
+            self.log(verdict, {"thought": "", "tool": "guard", "args": {}}, {"guard": text})
 
     def pick(self):
         def priority(event):
             kind = event["kind"]
-            if kind in ("idle", "bootstrap"):
+            if kind in ("idle", "bootstrap", "rollback", "program_gap"):
                 return 0
             if kind == "unknown_target":
                 return 1
@@ -679,7 +845,7 @@ class Think:
             return event["kind"], event.get("name"), event.get("goal"), outcome
 
         edited = max([p.stat().st_mtime for p in [*self.path.glob("program.py"), *self.path.glob("skills/active/*.py"), *self.path.glob("targets/*.pt")]] or [0])
-        self.pending = [e for e in self.pending if not (e["kind"] in ("idle", "unknown_target", "skill_error") and e.get("wall", 0) < edited + 30)]
+        self.pending = [e for e in self.pending if not (e["kind"] in ("idle", "unknown_target", "skill_error", "program_gap") and e.get("wall", 0) < edited + 30)]
         if not self.pending:
             return None
         counts = Counter(group(event) for event in self.pending)
@@ -708,7 +874,7 @@ class Think:
         print(json.dumps({"event": event["kind"], "tool": row["tool"], "result": row["result"]}, ensure_ascii=False), flush=True)
 
     def handle(self, event):
-        self.views, feedback = [], {}
+        self.views, feedback, self.event_id = [], {}, time.time_ns()
         for _ in range(12):
             if (self.run / "STOP").exists():
                 return

@@ -33,7 +33,7 @@ class S1(nn.Module):
         )
         self.pad = ortho(nn.Linear(self.nf, 64))
         self.mix = nn.Sequential(ortho(nn.Linear(5 * dim + dim + 64, hidden)), nn.ReLU())
-        self.gru = nn.GRUCell(hidden, hidden)
+        self.gru = nn.GRU(hidden, hidden)
         self.actor = nn.Sequential(ortho(nn.Linear(hidden, hidden), 0.1), nn.ReLU(), ortho(nn.Linear(hidden, self.nf), 0.01))
         self.value = ortho(nn.Linear(hidden, 1), 0.01)
         self.success = ortho(nn.Linear(hidden, 1), 0.01)
@@ -57,13 +57,10 @@ class S1(nn.Module):
         return self.mix(torch.cat([a, m, self.pad(self.onehot(x["prev_pad"]))], 1))
 
     def forward(self, x, h, action=None):
-        T, B = x["done"].shape
-        z = self.see({k: v.flatten(0, 1) for k, v in x.items() if k not in ("done", "prior")}).view(T, B, -1)
-        hs = []
-        for t in range(T):
-            h = self.gru(z[t], h * (1 - x["done"][t]).unsqueeze(1))
-            hs.append(h)
-        hs = torch.stack(hs)
+        T, B = x["meta"].shape[:2]
+        z = self.see({k: v.flatten(0, 1) for k, v in x.items() if k != "prior"}).view(T, B, -1)
+        with torch.autocast("cuda", enabled=False):
+            hs, h = self.gru(z.float(), h.float()[None].contiguous())
         logp = [F.log_softmax(l, -1) for l in (self.actor(hs).float() + x["prior"]).split(self.factors, -1)]
         if action is None:
             action = torch.cat([torch.multinomial(p.flatten(0, 1).exp(), 1) for p in logp], 1).view(T, B, -1)
@@ -72,15 +69,17 @@ class S1(nn.Module):
         ref = [F.log_softmax(l, -1) for l in (x["prior"] + self.base).split(self.factors, -1)]
         drift = sum((p.exp() * (p - r)).sum(-1) for p, r in zip(logp, ref))
         effect = self.effect(torch.cat([hs, self.onehot(action)], -1)).float()
-        return action, lp, ent, self.value(hs).squeeze(-1).float(), self.success(hs).squeeze(-1).float(), effect, drift, h
+        return action, lp, ent, self.value(hs).squeeze(-1).float(), self.success(hs).squeeze(-1).float(), effect, drift, h[0]
 
 
-def prior_logits(factors, buttons, rel, mode, named, beta):
+def prior_logits(factors, buttons, rel, mode, named, beta, prev):
     out = np.zeros((len(rel), sum(factors)), np.float32)
     sign = np.array([{"toward": 1.0, "away": -1.0}.get(m, 0.0) for m in mode], np.float32)
     want = np.where(np.isfinite(rel), rel, 0.0) * sign[:, None] * np.array([1.0, -1.0], np.float32)
-    unit = want / np.maximum(np.linalg.norm(want, axis=1, keepdims=True), 1e-6)
-    out[:, :25] = beta[:, None] * (unit @ CELLS.T) * (np.linalg.norm(want, axis=1, keepdims=True) > 1e-6)
+    norm = np.linalg.norm(want, axis=1, keepdims=True)
+    out[:, :25] = beta[:, None] * (want / np.maximum(norm, 1e-6) @ CELLS.T) * (norm > 1e-6)
+    blind = norm[:, 0] <= 1e-6
+    out[blind, prev[blind]] += beta[blind]
     i = factors[0]
     for j, b in enumerate(buttons):
         out[:, i + 1] = -0.5 * beta * np.array([b not in names for names in named], np.float32)

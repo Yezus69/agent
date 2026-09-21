@@ -6,8 +6,65 @@ adapter:
   native_fps: 30
   realtime: false
   probe_fixup: {confirm: A, after: [START, C_UP]}
-brief: >-
-  Super Mario 64 (N64). Third-person platformer. Objective: collect Power Stars. Start outside Peach's castle;
-  enter through the front door, then enter paintings inside to reach courses; each course has stars. The camera
-  is controlled by the C buttons. Coins restore health; falling in water is safe but wastes time; losing all
-  health loses a life. Menus/dialogs advance with A.
+brief: |
+  GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer. You are playing it through System 1.
+  The avatar is Mario: red cap and shirt, blue overalls, seen from behind by a following camera.
+  OBJECTIVE OF THE WHOLE GAME: collect Power Stars (yellow five-pointed stars with eyes). Stars open doors in
+  Peach's castle; enough stars open the three Bowser levels; beating the last Bowser wins the game.
+  FIRST OBJECTIVE, and the measure of this agent today: the first Power Star, "Big Bob-omb on the Summit",
+  in course 1, Bob-omb Battlefield. Every episode starts from power-on outside the castle, so the whole chain
+  below is replayed every episode, and an episode is only a few minutes long: reliable early links matter.
+
+  THE CHAIN OF EFFECTS FROM POWER-ON TO THE FIRST STAR (each is a separate, observable effect):
+  1. Outside. Mario stands on grass in front of Peach's castle: a large white-walled castle with red roofs, a
+     tall central tower and a stained-glass window of the princess above the entrance. A path leads over a
+     BRIDGE across the MOAT (water around the castle) to the wooden double FRONT DOOR at the base of the
+     central tower. The door is only reached over the bridge; the grass on either side ends in the moat, and a
+     Mario swimming in the moat under the castle wall has gone the wrong way. Near the bridge a text box from
+     the camera crew (Lakitu) may appear.
+  2. Through the front door. Touching the door opens it; the screen fades or wipes, and Mario stands inside.
+     A text box from Bowser appears on first entry.
+  3. The lobby: a big hall with a black-and-white checkered floor, a round sun-pattern rug, a wide central
+     staircase straight ahead (it leads to a locked door with a big star: wrong way for now) and doors on
+     both sides. THE DOOR TO BOB-OMB BATTLEFIELD is on the LEFT side of the lobby, up a short flight of
+     steps: a wooden door with a star and NO number on it. The other doors show a number (stars needed) and
+     stay shut.
+  4. Behind that door is a small room. On its far wall hangs a PAINTING of Bob-ombs (black round bombs with
+     eyes and feet, under a blue sky). Paintings are entrances: JUMP INTO the painting (run at it, press A).
+     The picture ripples and the screen goes white.
+  5. A star-select screen appears (a star, the words BIG BOB-OMB ON THE SUMMIT). Press A to start.
+  6. Bob-omb Battlefield: a green field under a blue sky, with a brown MOUNTAIN in the middle; the boss
+     stands on its flat SUMMIT. Follow the dirt path from the start: over a wooden bridge, past a CHAIN CHOMP
+     (a huge black ball with teeth, chained to a stake; it lunges and hurts: keep clear of it), through the
+     gate area, over a tilting seesaw bridge, then the path winds UP AND AROUND the mountain. Black iron
+     balls roll down that path; stay to the side of them. Goombas (brown mushrooms) and walking Bob-ombs
+     hurt on contact; a punch or a jump on top removes a Goomba. Pink Bob-ombs are friendly and only talk.
+  7. The summit: KING BOB-OMB, a very large bomb with a crown and a moustache. He talks first (text box).
+     HOW HE IS BEATEN: get BEHIND him, press B to GRAB him (Mario lifts him over his head), press B again to
+     THROW him onto the ground. Three throws and he bursts. From the front he grabs and throws Mario. If he is
+     thrown off the summit he jumps back and that throw does not count.
+  8. The POWER STAR appears on the summit. Walk into it to take it. Mario makes a victory pose; the star
+     counter in the top right of the HUD goes from 0 to 1. THAT is the objective.
+
+  CONTROLS (names as the pad has them). Stick: move; direction is RELATIVE TO THE CAMERA (stick up = away
+  from the camera, into the screen); tilt = speed. A: jump (hold = higher; A again on landing = double and
+  triple jump); also advances text boxes and confirms menus. B: punch; next to a small object or behind the
+  boss it GRABS; while holding something B THROWS it; B while running dives; B also advances text.
+  Z: crouch (Z then A = backflip; Z in the air = ground pound). C_LEFT / C_RIGHT rotate the camera around
+  Mario, C_UP looks closer, C_DOWN pulls the camera back. Text boxes block play until advanced with A or B.
+
+  HUD AND CONSEQUENCES YOU CAN CERTIFY FROM PIXELS: top left, Mario's head and the lives count; top
+  middle, a coin count; top right, a star and the star count. A round POWER METER (health pie) appears at
+  the top centre when Mario is hurt or under water; it empties slice by slice; empty = a life lost, and
+  inside a course that throws Mario back out into the castle. Coins (yellow, spinning) refill health. Deep
+  water is safe for a while but air runs out. Scene changes are fades, wipes or a white flash: a persistent
+  new scene after one is the evidence of having passed a door or a painting. Falling from great height hurts.
+
+  WHAT EARLIER WORK ON THIS GAME FOUND (facts about this agent, not a route): a reward built on the castle
+  facade's on-screen size made S1 swim to the nearest castle wall in the moat; pay for the DOOR, and let the
+  terminal success carry the rest. The front door's look also matches the wooden doors INSIDE the lobby, so a
+  verifier for "reached the front door" must also require exterior context (castle or sky seen just before).
+  A small far-away target (the left door from across the lobby) is rarely seen: chain through a bigger
+  landmark that is visible from the entrance (the short steps, the left wall) before the small one.
+  Drill early what the boss needs: grabbing with B from behind works on small walking Bob-ombs in the course
+  field too, so "pick up an object" can be practised long before the summit.

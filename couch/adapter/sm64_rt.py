@@ -254,6 +254,7 @@ class RtFleet:
         self._boundary = max(self._boundary + 1, int((now - self._epoch) * self._hz // 1_000_000_000) + 1)
         deadline = self._epoch + round(self._boundary * 1_000_000_000 / self._hz)
         self._latency.fill(np.nan)
+        self._dones[:] = False
         pads = actions[:, 1:] @ self._masks
         for i, game in enumerate(self.sims):
             if game is not None:
@@ -267,7 +268,6 @@ class RtFleet:
             if game is not None:
                 self._capture(i)
                 if self._ticks[i] >= self._limit:
-                    self._dones[i] = True
                     self.sims[i] = None
                     self._episodes[i] += 1
                     self._boots[i] = self._pool.submit(self._boot, i, game)
@@ -275,7 +275,7 @@ class RtFleet:
                 self.sims[i] = self._boots[i].result()
                 self._boots[i] = None
                 self._ticks[i] = 0
-                self._dones[i] = False
+                self._dones[i] = True
                 self._capture(i)
         self._age(time.perf_counter_ns())
         return self.frames
@@ -295,6 +295,9 @@ class RtFleet:
 
     def dones(self):
         return self._dones.copy()
+
+    def live(self):
+        return np.array([game is not None for game in self.sims])
 
     def telem(self):
         return np.array([(m["star_count"], m["judge_flags"], m["progress_count"]) for m in self._meta], TELEM)

@@ -7,7 +7,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from play import arguments, make_env
+from play import Milestones, arguments, make_env
 
 from couch.agent import store
 
@@ -42,13 +42,15 @@ if __name__ == "__main__":
     if run.exists():
         raise SystemExit(f"{run} exists: evaluation needs a fresh directory")
     run.mkdir(parents=True)
-    shutil.copytree(source / "mind", run / "mind")
+    shutil.copytree(source / "mind", run / "mind", ignore=shutil.ignore_patterns("snapshots", "history", "log.jsonl"))
+    ledger = lambda: json.loads((run / "mind" / "ledger.json").read_text()) if (run / "mind" / "ledger.json").exists() else {}
+    before = ledger()
     if not arm.pop("fresh", False):
         shutil.copy(source / "ckpt.pt", run / "ckpt.pt")
-    env, watch = make_env(args, run), None
-    watch = Watch(env.n)
+    env = make_env(args, run)
+    watch, miles = Watch(env.n), Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, learn=False, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, watch=watch, **arm)
+        out = play(env, run, args.minutes, learn=False, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
     finally:
         env.close()
     events, _ = store.tail(run)
@@ -58,7 +60,8 @@ if __name__ == "__main__":
             goals.setdefault(e["goal"], {}).setdefault(e["outcome"], 0)
             goals[e["goal"]][e["outcome"]] += 1
     lat = np.array(out["lat_ms"], np.float32)
-    report = {"arm": args.arm, "source": str(source), "ticks": out["ticks"], "telemetry": watch.report(), "goals_recorded_envs": goals}
+    gain = lambda name, row: {k: row[k] - (before.get(name, {}).get(k, 0) if before.get(name, {}).get("version") == row["version"] else 0) for k in ("attempts", "success", "failure", "timeout")}
+    report = {"arm": args.arm, "source": str(source), "ticks": out["ticks"], "telemetry": watch.report() | {"per_episode": miles.total}, "skills": {name: gain(name, row) for name, row in ledger().items() if "@" not in name}, "goals_recorded_envs": goals}
     if len(lat):
         report["latency_ms"] = {"p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "late_frac": float((lat > 100).mean())}
     (run / "report.json").write_text(json.dumps(report, indent=1))

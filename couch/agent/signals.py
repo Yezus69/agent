@@ -213,21 +213,22 @@ def regions(patches, rows, cols, k=10, iters=15, smallest=2, most=24):
     return out
 
 
-def _gray(frames):
+def _gray(frames, device):
     if not torch.is_tensor(frames):
         frames = torch.from_numpy(np.ascontiguousarray(frames))
     if frames.ndim != 4 or frames.shape[-1] != 3:
         raise ValueError("frames must have shape [n,H,W,3]")
-    x = frames.float()
+    x = frames.to(device).float()
     return (x * x.new_tensor([0.299, 0.587, 0.114])).sum(-1).unsqueeze(1) / 255
 
 
 def scene(frames, prev_frames, cls, prev_cls):
-    gray = _gray(frames)
+    device = cls.device if torch.is_tensor(cls) else "cpu"
+    gray = _gray(frames, device)
     dark = gray.mean((1, 2, 3))
     motion = torch.zeros_like(dark)
     if prev_frames is not None:
-        prev = _gray(prev_frames).to(gray.device)
+        prev = _gray(prev_frames, device)
         motion = (F.interpolate(gray, (60, 80), mode="area") -
                   F.interpolate(prev, (60, 80), mode="area")).abs().mean((1, 2, 3))
     cut = torch.zeros_like(dark)
