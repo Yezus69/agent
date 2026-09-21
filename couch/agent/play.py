@@ -15,6 +15,7 @@ from couch.agent.signals import Eyes, Sig, Targets, scene
 from couch.agent.skills import Mem, Mind
 
 WINDOW = 64
+GRACE = 10
 SEEN = 0.45
 ANCHOR = np.array([0.5, 0.8], np.float32)
 
@@ -158,16 +159,20 @@ def play(
 
     def decide(i, b, t, row):
         s = sig(i, row - WINDOW + 1, row + 1)
-        if goal[i] is not None:
-            k = skills[goal[i]]
+        if goal[i] is not None and since[i] >= GRACE:
+            k, own = skills[goal[i]], sig(i, max(row - WINDOW + 1, row - int(since[i])), row + 1)
             try:
-                outcome = "success" if k.success(s) is True else "failure" if k.failure(s) is True else "timeout" if since[i] >= k.timeout else None
+                outcome = "success" if k.success(own) is True else "failure" if k.failure(own) is True else "timeout" if since[i] >= k.timeout else None
             except Exception as e:
                 broken.add(goal[i])
                 say("skill_error", goal[i], name=goal[i], message=repr(e))
                 outcome = "error"
             if outcome:
                 finish(i, outcome, b, t)
+                r = mind.ledger.row(k.name)
+                if r["attempts"] >= 30 and r["mean_ticks"] < 2 * GRACE:
+                    broken.add(k.name)
+                    say("skill_error", k.name, name=k.name, message=f"terminates after {r['mean_ticks']:.0f} ticks on average over {r['attempts']} attempts: success/failure must describe an effect the agent causes during the attempt, and failure means it can no longer succeed, not that it has not succeeded yet")
         if mind.program is None:
             return say("idle", "program", reason="no program")
         mems[i].ticks, mems[i].goal = int(since[i]), goal[i]
@@ -403,6 +408,7 @@ def play(
             changed = targets.refresh()
             if mind.refresh() or changed:
                 skills, broken = dict(mind.skills), set()
+                goal = [g if g in skills else None for g in goal]
                 for name, message in getattr(mind, "errors", {}).items():
                     say("skill_error", name, name=name, message=message)
             if changed:

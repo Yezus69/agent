@@ -88,7 +88,12 @@ exploring, possibly empty), TIMEOUT (positive ticks; 300 is 30 s at 10 Hz).
 Define progress(s), success(s), failure(s). progress returns float[s.T] in [0,1].
 Its tick-to-tick difference is clipped to [-0.1,0.1], initially zero. The first
 success adds +1; first failure adds -0.5. success/failure judge the LAST tick and
-return True, False or None for unknown. Use only the window's past; no future
+return True, False or None for unknown. They see ONLY the current attempt's
+observations (at most the last 64 ticks of it) and are not consulted during its
+first 10 ticks: the effect must happen during the attempt, caused by the agent.
+failure means the attempt can NO LONGER succeed (death, reset, the scene gone);
+'not succeeded yet' is None, and TIMEOUT ends the rest. A skill that ends within
+about 20 ticks on average is reported back to you as broken. Use only the window's past; no future
 frames. A terminal label on a clip is NOT permission to fire before its effect.
 Unknown evidence is not failure. Check histories and missing targets explicitly.
 
