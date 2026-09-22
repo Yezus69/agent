@@ -27,7 +27,7 @@ class Recorder:
         self.frames = [[] for _ in range(n)]
 
     def decision(self, i, tick, x, f, pick, mu, scene, target, frame):
-        self.rows[i].append((tick, x, f, pick, mu, scene, target, jpeg(frame)))
+        self.rows[i].append((tick, x, f, pick, mu, scene, target, jpeg(frame), float(frame[::4, ::4].mean())))
 
     def frame(self, i, tick, pad, frame):
         self.frames[i].append((tick, pad, jpeg(frame, 70)))
@@ -39,7 +39,7 @@ class Recorder:
             fj = [r[2] for r in frames]
             np.savez(self.path / f"e{i:02d}_{self.ep[i]:05d}.npz", tick=np.array([r[0] for r in rows], np.int32), x=np.stack([r[1] for r in rows]).astype(np.float32),
                      f=np.stack([r[2] for r in rows]).astype(np.float16), pick=np.array([r[3] for r in rows], np.int16), mu=np.array([r[4] for r in rows], np.float32),
-                     scene=np.array([r[5] for r in rows], "U24"), target=np.array([r[6] for r in rows], "U24"),
+                     scene=np.array([r[5] for r in rows], "U24"), target=np.array([r[6] for r in rows], "U24"), dark=np.array([r[8] for r in rows], np.float32),
                      jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]),
                      film_tick=np.array([r[0] for r in frames], np.int32), film_pad=np.array([r[1] for r in frames], np.int8).reshape(len(frames), 4),
                      film_jpg=np.frombuffer(b"".join(fj), np.uint8), film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)))

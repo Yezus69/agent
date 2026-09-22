@@ -17,6 +17,8 @@ def brightness(path):
     if cache.exists():
         return np.load(cache)
     z = np.load(path)
+    if "dark" in z.files:
+        return z["dark"]
     g = np.array([np.asarray(Image.open(io.BytesIO(z["jpg"][z["off"][i]:z["off"][i + 1]].tobytes())).convert("L").reduce(4), np.float32).mean() for i in range(len(z["tick"]))], np.float32)
     np.save(cache, g)
     return g

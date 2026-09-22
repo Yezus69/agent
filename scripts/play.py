@@ -15,7 +15,9 @@ EXE = Path(__file__).resolve().parents[1] / "binaries" / "v2" / "sm64.us.strict.
 def make_env(args, run):
     kw = {"buttons": args.buttons and tuple(args.buttons.split(",")), "adapters": args.adapters and tuple(int(a) for a in args.adapters.split(","))}
     kw |= {"exe": Path(args.exe).resolve() if args.exe else EXE, "episode_ticks": args.episode_ticks}
-    kw = {k: v for k, v in kw.items() if v}
+    if not args.realtime:
+        kw["stagger"] = not args.no_stagger
+    kw = {k: v for k, v in kw.items() if v is not None and v != ""}
     if args.realtime:
         from couch.adapter.sm64_rt import RtFleet
 
@@ -97,6 +99,7 @@ def arguments():
     p.add_argument("--adapters", default="0")
     p.add_argument("--buttons", default="A,B,Z")
     p.add_argument("--exe")
+    p.add_argument("--no-stagger", action="store_true")
     return p
 
 
