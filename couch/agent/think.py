@@ -637,21 +637,18 @@ class Think:
                  "YOUR LAST 8 TURNS\n" + json.dumps(history),
                  "EVENT\n" + json.dumps(event)]
         content = [{"type": "text", "text": "\n\n".join(parts)}]
-        content.extend(self.images(self.event_refs(event)))
+        content.extend(self.images(self.views or self.event_refs(event)))
         if self.marked is not None:
             env, ep, tick = self.marked["ref"]
             content.append({"type": "text", "text": f"Numbered regions of env {env} ep {ep} tick {tick} (each outline is one visually coherent region; the number sits inside it):"})
             encoded = base64.b64encode(store.jpeg(draw_marks(self.marked["frame"], self.marked["marks"]), 90)).decode("ascii")
             content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
-        if self.views:
-            content.append({"type": "text", "text": "Additional requested frames / target generalisation probes:"})
-            content.extend(self.images(self.views))
         checks = {name: {k: self.checked[name]["report"].get(k) for k in ("pass", "errors", "counterexamples")} for name in names if name in self.checked}
         if checks:
             content.append({"type": "text", "text": "CURRENT CANDIDATE VALIDATION (a failed report still blocks activation after other tool calls)\n" + json.dumps(checks)})
         content.append({"type": "text", "text": "LAST TOOL RESULT\n" + json.dumps(feedback)})
         instruction = "Choose ONE tool now. Return only JSON with thought, tool and args matching the schema."
-        if event["kind"] == "program_gap" and "interrupted_by" in event:
+        if event["kind"] == "program_gap" and "interrupted_by" in event and not feedback:
             instruction = (f"At tick {event['cut_tick']}, the program parked {event['goal']} and started {event['interrupted_by']} without recording a parent failure. "
                            f"The check at tick {event['verdict_tick']} is diagnostic only: it records no terminal outcome and assigns no failure credit. "
                            "Recognizing or labelling a real failure does not resolve this event. If the failure predates interruption, repair and validate the parent's verifier or program timing so a live failure can fire before the switch. "
