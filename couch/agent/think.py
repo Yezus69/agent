@@ -178,9 +178,11 @@ current goal; m.goal is its name or None; m.ago(name, outcome) is ticks since th
 skill last ended with that outcome ('success', 'failure', 'timeout', or omit it
 for any), a huge number if never: use it to order events, e.g. being inside a
 place means entering it succeeded more recently than leaving it. Choose persistent goals; rapid switching
-destroys practice. SWITCHING AWAY from a running goal CENSORS that attempt: no
-success is recorded and S1 learns nothing from it (the ledger's censored column
-counts these). If the program returns the next skill the moment the running
+destroys practice. SWITCHING AWAY parks a running attempt without a terminal
+actor update; it can resume after an interruption. If abandoned, only its value
+bootstrap trains, and the ledger counts it as censored. Verifiers run before
+the program; a different proposed goal must persist for 3 ticks before switching.
+If the program returns the next skill the moment the running
 skill's success condition starts to hold, the running skill can never succeed:
 return m.goal while a goal runs and let its own success, failure or TIMEOUT end
 it; interrupt only for something that blocks play, such as a text box. The
@@ -630,7 +632,7 @@ class Think:
                  "CERTIFIED PROGRESS PER EPISODE, newest window last (reached = fraction of episodes in which the skill succeeded; this is what the guard protects and what you are here to raise)\n" + json.dumps([{k: w[k] for k in ("episodes", "goal_frac", "reached")} for w in self.guard.state["windows"][-3:]]),
                  "GUARD\n" + json.dumps({"trial_running": self.guard.state["trial"] and {"edits": self.guard.state["trial"]["edits"], "episodes_seen": (self.guard.after() or {}).get("episodes", 0)}, "last_verdicts": [{k: v[k] for k in ("kind", "edits", "before", "after", "lost")} for v in self.guard.state["verdicts"][-2:]]}),
                  "YOUR LAST 8 TURNS\n" + json.dumps(history),
-                 "EVENT\n" + json.dumps(event), "LAST TOOL RESULT\n" + json.dumps(feedback)]
+                 "EVENT\n" + json.dumps(event)]
         content = [{"type": "text", "text": "\n\n".join(parts)}]
         content.extend(self.images(self.event_refs(event)))
         if self.marked is not None:
@@ -641,7 +643,13 @@ class Think:
         if self.views:
             content.append({"type": "text", "text": "Additional requested frames / target generalisation probes:"})
             content.extend(self.images(self.views))
+        content.append({"type": "text", "text": "LAST TOOL RESULT\n" + json.dumps(feedback)})
         instruction = "Choose ONE tool now. Return only JSON with thought, tool and args matching the schema."
+        if event["kind"] == "program_gap" and "interrupted_by" in event:
+            instruction = (f"At tick {event['cut_tick']}, the program parked {event['goal']} and started {event['interrupted_by']} without recording a parent failure. "
+                           f"The check at tick {event['verdict_tick']} is diagnostic only: it records no terminal outcome and assigns no failure credit. "
+                           "Recognizing or labelling a real failure does not resolve this event. If the failure predates interruption, repair and validate the parent's verifier or program timing so a live failure can fire before the switch. "
+                           "If the child caused the failure, explain that evidence instead. " + instruction)
         if event["kind"] == "round":
             instruction = f"Audit skill {event['skill']}: is this the effect you asked for, or is the reward being exploited? Answer with quarantine for this skill, or note with the observed evidence and uncertainty. " + instruction
         content.append({"type": "text", "text": instruction})
@@ -882,8 +890,10 @@ class Think:
     def pick(self):
         def priority(event):
             kind = event["kind"]
-            if kind in ("idle", "bootstrap", "rollback", "program_gap"):
+            if kind in ("idle", "bootstrap", "rollback"):
                 return 0
+            if kind == "program_gap":
+                return 4 if group(event) in self.serviced else 0
             if kind == "unknown_target":
                 return 1
             if kind == "skill_error":
@@ -939,6 +949,7 @@ class Think:
         for _ in range(12):
             if (self.run / "STOP").exists():
                 return
+            self.poll()
             action = {"thought": "", "tool": "response_error", "args": {}}
             try:
                 action = self.ask(self.context(event, feedback), event["kind"] == "round")

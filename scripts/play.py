@@ -59,10 +59,13 @@ class Milestones:
                 self.height = np.where(course, np.maximum(self.height, t["y"]), self.height)
         self.star |= t["stars"] > 0
         if time.time() - self.last >= self.every:
-            row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "open_castle": int(self.castle.sum()) if self.available else None, "open_course": int(self.course.sum()) if self.available else None}
-            with open(self.path, "a") as f:
-                f.write(json.dumps(row) + chr(10))
-            self.last, self.window = time.time(), {k: 0 if v is not None else None for k, v in self.total.items()} | {"course_height_max": None}
+            self.flush()
+
+    def flush(self):
+        row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "open_castle": int(self.castle.sum()) if self.available else None, "open_course": int(self.course.sum()) if self.available else None}
+        with open(self.path, "a") as f:
+            f.write(json.dumps(row) + chr(10))
+        self.last, self.window = time.time(), {k: 0 if v is not None else None for k, v in self.total.items()} | {"course_height_max": None}
 
 
 def arguments():
@@ -91,7 +94,11 @@ if __name__ == "__main__":
 
     run = Path(args.run)
     env = make_env(args, run)
+    miles = Milestones(run, env.n)
     try:
-        play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, ring=args.ring, lr=args.lr, watch=Milestones(run, env.n))
+        play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, ring=args.ring, lr=args.lr, watch=miles)
     finally:
-        env.close()
+        try:
+            miles.flush()
+        finally:
+            env.close()

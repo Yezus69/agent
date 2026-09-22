@@ -69,7 +69,7 @@ def objective(model, data, w, fresh, outputs):
         ratio = (lp - old_lp).clamp(-20, 20).exp()
         weight = data["ret"] - data["val"]
         mask = fresh * data["known"] * data["policy"]
-        actor = -mean(torch.minimum(ratio * weight, ratio.clamp(0.8, 1.2) * weight), mask) + 0.1 * mean(drift, fresh)
+        actor = -mean(torch.minimum(ratio * weight, ratio.clamp(0.8, 1.2) * weight), mask) + 0.1 * mean(drift, mask)
     else:
         weight = ((data["ret"] - v.detach() - 0.05) / 0.25).clamp(0, 4) * data["known"] * data["label"] * data["policy"]
         contrast = ((model.onehot(data["act"]) - data["mu"]) * r).sum(-1)
@@ -77,7 +77,7 @@ def objective(model, data, w, fresh, outputs):
     known = data["known"] * fresh
     v_loss = mean(F.huber_loss(v, data["ret"], reduction="none"), fresh)
     s_loss = mean(F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none"), known)
-    stats = torch.stack([actor, mean(weight, mask if model.direct else w), mean((r.abs() > 0.33).float().mean(-1), w), v_loss, s_loss, mean(drift, w), mean(v - data["ret"], known), fresh.sum(), (w - fresh).sum(), mean((data["val"] - data["ret"]).square(), known), mean(data["ret"], known), mean(data["ret"].square(), known)])
+    stats = torch.stack([actor, mean(weight, mask if model.direct else w), mean((r.abs() > 0.33).float().mean(-1), w), v_loss, s_loss, mean(drift, w), mean(v - data["ret"], known), fresh.sum(), (w - fresh).sum(), mean((data["val"] - data["ret"]).square(), known), mean(data["ret"], known), mean(data["ret"].square(), known), (fresh * data["known"] * data["policy"]).sum(), known.sum()])
     return actor + 0.5 * v_loss + 0.1 * s_loss, stats
 
 
@@ -384,8 +384,12 @@ def play(
             with lock:
                 fresh[0] = {k: v.detach().clone() for k, v in learner.state_dict().items()}
             if len(stats) == 20:
-                names = ["actor", "weight", "residual_over_033", "v_loss", "s_loss", "drift", "v_bias", "fresh_ticks", "replay_ticks", "acting_v_mse", "return_mean", "return_square_mean"]
-                row = {k: round(x, 4) for k, x in zip(names, torch.stack(stats).mean(0).tolist())}
+                names = ["actor", "weight", "residual_over_033", "v_loss", "s_loss", "drift", "v_bias", "fresh_ticks", "replay_ticks", "acting_v_mse", "return_mean", "return_square_mean", "known_policy_ticks", "known_ticks"]
+                values = torch.stack(stats)
+                counts, summary = values[:, -1], values.mean(0)
+                columns = [4, 6, 9, 10, 11]
+                summary[columns] = (values[:, columns] * counts[:, None]).sum(0) / counts.sum().clamp_min(1)
+                row = {k: round(x, 4) for k, x in zip(names, summary.tolist())}
                 log(row | {"update": st["updates"], "ticks": st["ticks"], "held": count, "pending": len(pending), "dropped": st["dropped"]})
                 stats = []
             if st["updates"] % save_every == 0:

@@ -79,7 +79,10 @@ if __name__ == "__main__":
         deadlines = env.deadline_stats() if args.realtime else None
         native_stats = env.stats() if args.realtime else None
     finally:
-        env.close()
+        try:
+            miles.flush()
+        finally:
+            env.close()
     events, _ = store.tail(run)
     goals = {}
     for e in events:
