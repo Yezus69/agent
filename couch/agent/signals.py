@@ -12,12 +12,12 @@ from couch.perception.encoder import Encoder, prep
 
 
 class Eyes:
-    def __init__(self, device, hw=(240, 320)):
+    def __init__(self, device, hw=(240, 320), batch_size=1):
         self.device = torch.device(device)
         self.hw = tuple(16 * (int(v) // 16) for v in hw)
         if min(self.hw) < 16:
             raise ValueError("frame dimensions must be at least 16")
-        self.encoder = Encoder(self.device, self.hw)
+        self.encoder = Encoder(self.device, self.hw, batch_size=batch_size)
 
     @torch.inference_mode()
     def __call__(self, frames):
@@ -219,7 +219,7 @@ def _gray(frames, device):
     if frames.ndim != 4 or frames.shape[-1] != 3:
         raise ValueError("frames must have shape [n,H,W,3]")
     x = frames.to(device).float()
-    return (x * x.new_tensor([0.299, 0.587, 0.114])).sum(-1).unsqueeze(1) / 255
+    return (x[..., 0] * 0.299 + x[..., 1] * 0.587 + x[..., 2] * 0.114).unsqueeze(1) / 255
 
 
 def scene(frames, prev_frames, cls, prev_cls):

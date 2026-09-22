@@ -18,7 +18,6 @@ from couch.agent.skills import GRACE, WINDOW, Mem, Mind
 
 CHUNK = 64
 BURN = 32
-SHAPE = 0.5
 ANCHOR = np.array([0.5, 0.8], np.float32)
 TERMINAL = {"success": 1.0, "failure": 0.0, "timeout": 0.0}
 
@@ -62,18 +61,23 @@ def batch(chunks, dev):
 def objective(model, data, w, fresh, outputs):
     _, r, probs, v, succ, drift, _ = outputs
     mean = lambda x, m: (x * m).sum() / m.sum().clamp_min(1)
-    weight = ((data["ret"] - v.detach() - 0.05) / 0.25).clamp(0, 4) * data["known"] * data["label"] * data["policy"]
     if model.direct:
         lp = sum(p.clamp_min(1e-8).log().gather(-1, data["act"][..., j, None]).squeeze(-1)
                  for j, p in enumerate(probs.split(model.factors, -1)))
-        actor = -mean(weight * lp, w) + 0.02 * mean(drift, w)
+        old_lp = sum(p.clamp_min(1e-8).log().gather(-1, data["act"][..., j, None]).squeeze(-1)
+                     for j, p in enumerate(data["mu"].split(model.factors, -1)))
+        ratio = (lp - old_lp).clamp(-20, 20).exp()
+        weight = data["ret"] - data["val"]
+        mask = fresh * data["known"] * data["policy"]
+        actor = -mean(torch.minimum(ratio * weight, ratio.clamp(0.8, 1.2) * weight), mask) + 0.1 * mean(drift, fresh)
     else:
+        weight = ((data["ret"] - v.detach() - 0.05) / 0.25).clamp(0, 4) * data["known"] * data["label"] * data["policy"]
         contrast = ((model.onehot(data["act"]) - data["mu"]) * r).sum(-1)
         actor = -mean(weight * contrast, w)
     known = data["known"] * fresh
     v_loss = mean(F.huber_loss(v, data["ret"], reduction="none"), fresh)
     s_loss = mean(F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none"), known)
-    stats = torch.stack([actor, mean(weight, w), mean((r.abs() > 0.33).float().mean(-1), w), v_loss, s_loss, mean(drift, w), mean(v - data["ret"], known), fresh.sum(), (w - fresh).sum(), mean((data["val"] - data["ret"]).square(), known), mean(data["ret"], known), mean(data["ret"].square(), known)])
+    stats = torch.stack([actor, mean(weight, mask if model.direct else w), mean((r.abs() > 0.33).float().mean(-1), w), v_loss, s_loss, mean(drift, w), mean(v - data["ret"], known), fresh.sum(), (w - fresh).sum(), mean((data["val"] - data["ret"]).square(), known), mean(data["ret"], known), mean(data["ret"].square(), known)])
     return actor + 0.5 * v_loss + 0.1 * s_loss, stats
 
 
@@ -114,7 +118,7 @@ def play(
     n, factors, buttons, H = env.n, list(env.factors), tuple(env.buttons), ring
     (run / "meta.json").write_text(json.dumps({"buttons": list(buttons), "factors": factors, "realtime": realtime, "model_seed": model_seed, "seed": seed}))
     nfac, nf = len(factors), sum(factors)
-    eyes, words, mind = Eyes(dev, env.frame_hw), Words(dev), Mind(run / "mind")
+    eyes, words, mind = Eyes(dev, env.frame_hw, batch_size=n), Words(dev), Mind(run / "mind")
     targets = Targets(mind.targets_dir, dev)
     P = (env.frame_hw[0] // 16) * (env.frame_hw[1] // 16)
     actor, learner = S1(factors, P, direct=direct).to(dev).eval(), S1(factors, P, direct=direct).to(dev)
@@ -169,6 +173,8 @@ def play(
     targets.refresh()
     reset_hist()
     skills, broken, said = dict(mind.skills), set(), {}
+    for skill in skills.values():
+        words(skill.text)
     writers = [store.Writer(run, i, lambda: targets.names) for i in range(min(record, n))]
     goal, since, want, want_n = [None] * n, np.zeros(n, np.int64), [None] * n, np.zeros(n, int)
     segs, seg0, parked = [[] for _ in range(n)], np.zeros(n, np.int64), [None] * n
@@ -196,25 +202,11 @@ def play(
             said[(kind, key)] = now()
             store.emit(run, kind, **event)
 
-    def shaped(i, k, lo, hi):
-        try:
-            p = SHAPE * k.progress(sig(i, lo, hi))
-            return np.diff(np.convolve(np.concatenate([np.full(4, p[0], np.float32), p]), np.ones(5, np.float32) / 5, "valid"))
-        except Exception as err:
-            broken.add(k.name)
-            say("skill_error", k.name, name=k.name, message=repr(err))
-            return np.zeros(max(hi - lo - 1, 0), np.float32)
-
-    def settle(i, k, outcome, spans, judged):
+    def settle(i, k, outcome, spans):
         spans = [(max(a, tick - H + CHUNK), e) for a, e in spans if e >= max(a, tick - H + CHUNK)]
         if not spans or outcome == "error":
             return 0.0
-        rs = []
-        for j, (a, e) in enumerate(spans):
-            r = np.zeros(e - a + 1, np.float32)
-            d = shaped(i, k, a, e + 1 + (judged or j + 1 < len(spans)))
-            r[: len(d)] = d
-            rs.append(r)
+        rs = [np.zeros(e - a + 1, np.float32) for a, e in spans]
         rs[-1][-1] += TERMINAL.get(outcome, 0.0)
         total, nxt = float(sum(r.sum() for r in rs)), 0.0
         if outcome not in TERMINAL:
@@ -231,7 +223,7 @@ def play(
                 closed.append((i, a, e, k.name, k.version, outcome == "success", max(int(ep_start[i]), tick - H + 1)))
         return total
 
-    def finish(i, outcome, judged=True):
+    def finish(i, outcome):
         k, spans = skills[goal[i]], segs[i] + [(int(seg0[i]), tick - 1)]
         if outcome in TERMINAL:
             mems[i].finish(k.name, outcome)
@@ -243,7 +235,7 @@ def play(
                 won[i].add(k.name)
         else:
             mind.ledger.censor(k.name, k.version)
-        total = settle(i, k, outcome, spans, judged) if learn and k.name not in mind.suspect else 0.0
+        total = settle(i, k, outcome, spans) if learn and k.name not in mind.suspect else 0.0
         if i < len(writers):
             t0, t1 = int(etick[i] - (tick - spans[0][0])), int(etick[i]) + (outcome != "episode")
             store.emit(run, "goal", env=i, ep=int(ep[i]), t0=max(t0, 0), t1=t1, goal=k.name, outcome=outcome, p_success=float(psucc[i]))
@@ -254,10 +246,21 @@ def play(
         if parked[i] and skills.get(parked[i][0]) is parked[i][3]:
             mind.ledger.censor(parked[i][0], parked[i][3].version)
             if learn and parked[i][0] not in mind.suspect:
-                settle(i, parked[i][3], "switch", parked[i][2], True)
+                settle(i, parked[i][3], "switch", parked[i][2])
         parked[i] = None
 
     def decide(i):
+        if i < len(writers) and parked[i]:
+            name, age, spans, k = parked[i]
+            cut = spans[-1][1] + 1
+            if age >= GRACE and 0 < tick - cut <= GRACE and skills.get(name) is k and name not in mind.suspect:
+                try:
+                    fired = k.failure(sig(i, max(tick - WINDOW + 1, spans[0][0]), tick + 1)) is True
+                except Exception:
+                    fired = False
+                if fired:
+                    source_tick, cut_tick = int(etick[i] - tick + spans[0][0]), int(etick[i] - tick + cut)
+                    say("program_gap", f"interrupted:{name}:{goal[i]}", env=i, ep=int(ep[i]), goal=name, interrupted_by=goal[i], version=k.version, source_tick=source_tick, cut_tick=cut_tick, verdict_tick=int(etick[i]), t0=max(0, cut_tick - WINDOW), t1=int(etick[i]) + 1, reason="Parent actions received no failure credit at interruption; its failure verifier fired shortly afterward. Inspect whether the failure was already present and align the verifier and program timing if so.")
         if goal[i] is not None and since[i] >= GRACE:
             k, own = skills[goal[i]], sig(i, max(tick - WINDOW + 1, segs[i][0][0] if segs[i] else int(seg0[i])), tick + 1)
             try:
@@ -351,7 +354,7 @@ def play(
                     st["dropped"] += 1
                     continue
                 new.append(R.take(i, a, L, max(begin, tick - H + 1)))
-                if won:
+                if won and not learner.direct:
                     replay.append([name, version, new[-1], 0])
             replay = [r for r in replay if r[3] < reuse and r[0] in skills and skills[r[0]].version == r[1] and r[0] not in mind.suspect]
             count = {}
@@ -374,7 +377,7 @@ def play(
             loss, metrics = objective(learner, data, w, ww, outputs)
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm)
+            torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm, error_if_nonfinite=True)
             opt.step()
             st["updates"] += 1
             stats.append(metrics.detach())
@@ -415,7 +418,7 @@ def play(
             if watch:
                 watch(env.telem(), d)
             lat = env.latency_ms() if realtime else None
-            if lat is not None:
+            if lat is not None and tick == 0:
                 lats.extend(np.asarray(lat, np.float32).tolist())
             with lock:
                 if fresh[0]:
@@ -430,7 +433,7 @@ def play(
             m = targets.match(patches).float().cpu().numpy() if targets.names else np.zeros((n, 0, 4), np.float32)
             for i in map(int, np.flatnonzero(d | ~live)):
                 if goal[i] is not None:
-                    finish(i, "episode", False)
+                    finish(i, "episode")
                 drop(i)
                 ep_start[i], motion[i], cut[i], want[i], still[i] = tick, 0.0, 0.0, None, 0
                 if not d[i]:
@@ -466,11 +469,14 @@ def play(
                 for k, u in (x | {"act": a[0], "mu": mu[0], "val": v[0], "h0": h}).items():
                     slots[k][row].copy_(u, non_blocking=True)
             h = h2
+            older, queued = queued, a[0].cpu().numpy()
+            if realtime:
+                env.submit(queued)
+                lats.extend(np.asarray(env.latency_ms(), np.float32).tolist())
             psucc = torch.sigmoid(succ[0]).cpu().numpy()
             for i, w in enumerate(writers):
                 if live[i]:
                     w.add(frames[i], send[i], goal[i], 0.0, time.perf_counter_ns(), float(lat[i]) if lat is not None else 0.0, m[i], motion[i], cut[i], dark[i], psucc[i])
-            older, queued = queued, a[0].cpu().numpy()
             prev_ft, prev_cls, prev_gray = ft, cls, gray
             has = np.array([g is not None for g in goal])
             since += has
@@ -499,7 +505,7 @@ def play(
                 fresh_skills = dict(mind.skills)
                 for i in range(n):
                     if goal[i] is not None and (changed or skills[goal[i]] is not fresh_skills.get(goal[i])):
-                        finish(i, "switch", False)
+                        finish(i, "switch")
                     if parked[i] and (changed or parked[i][3] is not fresh_skills.get(parked[i][0])):
                         drop(i)
                 skills, broken = fresh_skills, set()

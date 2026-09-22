@@ -50,7 +50,7 @@ if __name__ == "__main__":
     if run.exists():
         raise SystemExit(f"{run} exists: evaluation needs a fresh directory")
     run.mkdir(parents=True)
-    omit = lambda path, names: set(names) & ({"snapshots", "log.jsonl", "history"} if Path(path) == source / "mind" else {"snapshots", "log.jsonl"})
+    omit = lambda path, names: set(names) & ({"log.jsonl", "history"} if Path(path) == source / "mind" else {"log.jsonl"})
     shutil.copytree(source / "mind", run / "mind", ignore=omit)
     if (source / "episodes").exists():
         shutil.copytree(source / "episodes", run / "episodes", copy_function=os.link, ignore=shutil.ignore_patterns("*.tmp.npz"))
@@ -77,6 +77,7 @@ if __name__ == "__main__":
     try:
         out = play(env, run, args.minutes, learn=False, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, model_seed=model_seed, episode_limit=args.episodes, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
         deadlines = env.deadline_stats() if args.realtime else None
+        native_stats = env.stats() if args.realtime else None
     finally:
         env.close()
     events, _ = store.tail(run)
@@ -94,6 +95,7 @@ if __name__ == "__main__":
         report["latency_ms"] = {"p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "late_frac": float((lat > 100).mean()), "samples": len(lat)}
     if deadlines is not None:
         report["deadlines"] = deadlines
+        report["native_stats"] = {"scope": "Per slot latest captured episode; counters reset after reboot and are not run totals.", **{key: np.asarray(value).tolist() for key, value in native_stats.items()}}
     if not miles.available:
         report["telemetry"]["limitation"] = "Real-time protocol exposes stars, death and save progress only; castle, course and height are unavailable."
     elif not miles.height_available:

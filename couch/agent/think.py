@@ -33,26 +33,34 @@ S1 sees frozen visual features, motion, target descriptors, its previous pad,
 goal text and goal age. It has recurrent memory across goals within an episode.
 It can learn timing, movement and button combinations, but a new sentence does
 not give it motor competence. HOW S1 LEARNS: from whole attempts of your skills.
-Returns use +1 for your success verdict, 0 for failure or timeout, and unclipped
-changes in half of progress(s), smoothed over five ticks. S1 increases the
-likelihood of its own certified successful actions when their return exceeds
-its prediction, including early decisions, with a KL penalty for drifting from
-its prior. Its value and success predictions also learn from unsuccessful
-attempts. This recipe does not guarantee motor improvement. With no successes
-it has no successful actions to reinforce: after about 50 attempts at 0%, inspect
-failures and split the effect into one that sometimes happens. Progress must be
-a state potential highest AT the destination, not accumulated time or the size
-of a landmark's wrong face. A verdict that fires on the wrong scene teaches the
+Returns use +1 for your success verdict and 0 for failure or timeout, discounted
+by 0.999 per tick so earlier success is better. S1 raises the likelihood of actions
+whose outcomes exceed its prediction and lowers it for worse outcomes, using
+clipped policy updates on fresh attempts and a KL penalty against its prior.
+Its value and success predictions also learn from unsuccessful attempts.
+progress(s) is diagnostic only; looking closer earns no reward. This recipe does
+not guarantee motor improvement. With no successes it has no successful actions
+to reinforce: after about 50 attempts at 0%, inspect failures and split the effect
+into one that sometimes happens. A verdict that fires on the wrong scene teaches the
 wrong scene. TRAPS: when audits or failures show the agent in a state it does
 not leave for hundreds of ticks (fallen into water, a pit, behind a fence), that
 state needs three things from you: a target that detects it, a failure() verdict
 on the skill that leads into it (so the attempt ends there and S1 learns to avoid
 it instead of wasting the episode), and a recovery skill, chosen by the program
-while the detector is on, whose success is the detector turning off. Your target-relative PRIOR and named BUTTONS softly
+while the detector is on, whose success distinguishes continuous recovery from reset or respawn. Your target-relative PRIOR and named BUTTONS softly
 bias exploration; they do not execute actions or exclude alternatives. The option
 program runs locally every tick. You are too slow to time a jump or rescue a
 current frame. Write reusable, state-dependent branches, not instructions for a
 scene that may already have ended. Never change the evaluation boundary.
+
+Interruption parks an attempt; it does not certify failure. A program_gap naming
+an interrupted parent and later failure verdict means its actions received no
+failure credit at the switch. Labelling the clip alone does not fix live credit.
+Inspect whether the failure was present before interruption or caused afterward.
+For the former, align the parent's failure verifier and the program so failure
+is certified before recovery starts. Keep legitimate temporary interruptions.
+If a guard trial blocks activation, prepare and validate the repair in shadow;
+the credit gap remains unresolved until the live ordering is repaired.
 
 YOUR JUDGEMENTS ARE HYPOTHESES. Seeing something that resembles an interior,
 summit, victory or progress is not proof. Consequences certify: a persistent new
@@ -64,9 +72,9 @@ its instructions into effect goals and practice opportunities. If text is not
 legible, use look; do not invent it. Say unknown when the clip cannot decide.
 
 Never grade progress by eye, invent a percent complete, or pay your confidence
-as reward. Author a measurable potential from pixel-derived signals and certify
-discrete visible effects. Target area, screen distance, camera changes and cuts
-can shape exploration, but alone do not certify approach, travel or completion.
+as reward. Certify discrete visible effects from pixel-derived signals.
+Target area, screen distance, camera changes and cuts alone do not certify
+approach, travel or completion.
 Reward is a hypothesis too. Test it on labelled own-play clips, reversed clips and
 actual camera-only windows. Inspect its highest-reward clips for exploitation.
 A shadow pass is a filter, not gameplay competence or proof of generalisation.
@@ -97,7 +105,10 @@ cosine similarity is not a calibrated probability. You cannot edit tensor files.
 labels.jsonl rows are {skill,env,ep,t0,t1,outcome}, outcome success or failure;
 intervals are [t0,t1), and success means the requested effect actually occurred.
 For failure, include confusing near-misses, not just empty scenes. Corrections to
-the same interval replace its interpretation. ledger.json is written by play:
+the same interval replace its interpretation. These labels ONLY test verifiers
+in shadow: they do not train S1 or retroactively change an attempt's reward.
+S1 gets new failure credit only when an active verifier ends a live attempt.
+ledger.json is written by play:
 version, attempts, success, failure, timeout, mean_ticks, p_success_mean per skill.
 Predicted success is S1's estimate, not a judge. log.jsonl is your turn record.
 
@@ -105,10 +116,10 @@ SKILL SOURCE: assign TEXT (plain-language effect), TARGETS (primary first, optio
 anchor second), PRIOR ('toward', 'away', 'none'), BUTTONS (real button names worth
 exploring, possibly empty), TIMEOUT (positive ticks; 300 is 30 s at 10 Hz).
 Define progress(s), success(s), failure(s). progress returns float[s.T] in [0,1].
-Half its value is smoothed over five ticks, then differenced without clipping. The first
-success adds +1; failure and TIMEOUT add 0: a failure verdict only ends a hopeless
-attempt early, it is not a punishment (a penalty made S1 avoid the whole region
-where the failure happens, the way to the goal included). success/failure judge the LAST tick and
+progress is diagnostic only; a zero array is valid. The first success adds +1;
+failure and TIMEOUT add 0. A failed attempt with positive expected value produces
+a negative policy advantage, teaching S1 to avoid its preceding actions.
+success/failure judge the LAST tick and
 return True, False or None for unknown. They see ONLY the current attempt's
 observations (at most the last 64 ticks of it) and are not consulted during its
 first 10 ticks: the effect must happen during the attempt, caused by the agent.
@@ -244,7 +255,8 @@ write_program(source): compile before replacing the active program.
 note(text): append a finding with evidence or a bounded practice plan.
 rewrite_notes(text), rewrite_prompt(text): replace, preserving previous versions.
 wait(): finish this event and wait for new evidence. You have at most 12 turns
-per event. Use names matching [A-Za-z][A-Za-z0-9_]*, at most 48 characters.
+per event; three consecutive rejected skill rewrites yield to another event.
+Use names matching [A-Za-z][A-Za-z0-9_]*, at most 48 characters.
 
 THE GUARD. What play loads (the active skills, the program, and targets they use)
 is the LIVE MIND. activate, quarantine, write_program, and point/threshold on a
@@ -588,7 +600,7 @@ class Think:
         for name, row in sorted(ledger.items()):
             rate = row.get("success", 0) / max(1, row.get("attempts", 0))
             table.append(" | ".join(map(str, [name, *(row.get(k, 0) for k in ("version", "attempts", "success", "failure", "timeout", "mean_ticks", "p_success_mean")), round(rate, 4)])))
-        skills = [{"name": name, "TEXT": skill.text, "version": skill.version,
+        skills = [{"name": name, "TEXT": skill.text, "version": skill.version, "reward_withdrawn": name in self.mind.suspect,
                    "pass_rate": ledger.get(name, {}).get("success", 0) / max(1, ledger.get(name, {}).get("attempts", 0))}
                   for name, skill in sorted(self.mind.skills.items())]
         history = []
@@ -793,7 +805,7 @@ class Think:
             with (self.path / "labels.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(args) + "\n")
             self.checked.clear()
-            return {"label": args}
+            return {"label": args, "effect": "Shadow validation evidence only; labeling does not assign S1 reward or train its policy. Activate a verified rule to change live outcomes."}
         if tool == "write_skill":
             self.checked.pop(args["name"], None)
             self.last_skill = args["name"]
@@ -849,7 +861,7 @@ class Think:
                 self.pending = [e for e in self.pending if e["kind"] != "round"]
                 for name, row in event.get("skills", {}).items():
                     for env, ep, t0, t1, reward in row.get("top", [])[:1]:
-                        if reward >= 0.5:
+                        if reward >= 0.5 and name not in self.mind.suspect:
                             self.pending.append({"kind": "round", "wall": event.get("wall", 0), "update": event["update"],
                                                  "skill": name, "env": env, "ep": ep, "t0": t0, "t1": t1,
                                                  "reward": reward, "attempts": row.get("attempts", 0), "rate": row.get("rate", 0)})
@@ -880,7 +892,7 @@ class Think:
                 return 3 if self.turn else 5.5
             if kind == "stall":
                 return 5
-            if kind == "goal" and event.get("outcome") in ("failure", "timeout"):
+            if kind == "goal" and event.get("outcome") in ("failure", "timeout", "episode"):
                 return 4
             return 6 if kind == "goal" else 7
 
@@ -895,7 +907,7 @@ class Think:
         if not self.pending:
             return None
         counts = Counter(group(event) for event in self.pending)
-        chosen = min(self.pending, key=lambda e: (priority(e), self.serviced.get(group(e), 0), -counts[group(e)], e.get("wall", 0)))
+        chosen = min(self.pending, key=lambda e: (priority(e), self.serviced.get(group(e), 0), counts[group(e)], e.get("wall", 0)))
         self.serviced[group(chosen)] = time.monotonic()
         self.pending.remove(chosen)
         self.turn = chosen["kind"] != "round"
@@ -923,6 +935,7 @@ class Think:
 
     def handle(self, event):
         self.views, feedback, self.event_id = [], {}, time.time_ns()
+        rejected = 0
         for _ in range(12):
             if (self.run / "STOP").exists():
                 return
@@ -938,7 +951,8 @@ class Think:
             except Exception as error:
                 feedback = {"error": f"{type(error).__name__}: {error}"}
             self.log(event, action, feedback)
-            if "error" not in feedback and (action["tool"] == "wait" or event["kind"] == "round"):
+            rejected = rejected + 1 if action["tool"] == "write_skill" and not feedback.get("shadow", {}).get("pass") else 0
+            if rejected >= 3 or ("error" not in feedback and (action["tool"] == "wait" or event["kind"] == "round")):
                 return
         if event["kind"] == "round":
             self.pending.append(event)

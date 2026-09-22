@@ -219,6 +219,7 @@ class RtFleet:
         self.frames = np.empty((n, *self.frame_hw, 3), np.uint8)
         self._pool = ThreadPoolExecutor(n)
         self._epoch = None
+        self._deadline = None
 
     def _start(self):
         try:
@@ -265,9 +266,11 @@ class RtFleet:
     def _age(self, now):
         self._ages[:] = [(now - m["capture_ns"]) / 1e6 for m in self._meta]
 
-    def step(self, actions):
+    def submit(self, actions):
         if self._closed:
             raise RuntimeError("real-time fleet is closed")
+        if self._deadline is not None:
+            raise RuntimeError("real-time action already pending")
         actions = np.asarray(actions)
         if (
             actions.shape != (self.n, len(self.factors)) or not np.issubdtype(actions.dtype, np.integer)
@@ -280,7 +283,7 @@ class RtFleet:
         previous_boundary = self._boundary
         self._boundary = max(self._boundary + 1, int((now - self._epoch) * self._hz // 1_000_000_000) + 1)
         elapsed = self._boundary - previous_boundary
-        deadline = self._epoch + round(self._boundary * 1_000_000_000 / self._hz)
+        self._deadline = self._epoch + round(self._boundary * 1_000_000_000 / self._hz)
         self._latency.fill(np.nan)
         self._dones[:] = False
         self._late[:] = False
@@ -299,7 +302,13 @@ class RtFleet:
                 self._late_total[i] += int(self._late[i])
                 self._intervals[i] += elapsed
                 self._held[i] += elapsed - 1 + int(self._late[i])
-        while (left := deadline - time.perf_counter_ns()) > 0:
+
+    def step(self, actions):
+        if self._closed:
+            raise RuntimeError("real-time fleet is closed")
+        if self._deadline is None:
+            self.submit(actions)
+        while (left := self._deadline - time.perf_counter_ns()) > 0:
             time.sleep(left / 1e9)
         for i, game in enumerate(self.sims):
             if game is not None:
@@ -319,6 +328,7 @@ class RtFleet:
                 self._actions[i] = {1: self._executed[i].copy()}
                 self._capture(i)
         self._age(time.perf_counter_ns())
+        self._deadline = None
         return self.frames
 
     def latency_ms(self):

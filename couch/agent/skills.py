@@ -143,8 +143,12 @@ class Skill:
     def progress(self, s):
         try:
             result = np.asarray(self._functions["progress"](s), dtype=np.float32)
-            if result.shape != (s.T,) or not np.isfinite(result).all() or ((result < 0) | (result > 1)).any():
-                raise SkillError(f"{self.name}.progress must return finite [T] values in 0..1")
+            if result.shape != (s.T,):
+                raise SkillError(f"{self.name}.progress returned shape {result.shape}; expected ({s.T},), one value per frame, not a scalar")
+            if not np.isfinite(result).all():
+                raise SkillError(f"{self.name}.progress returned {int((~np.isfinite(result)).sum())} nonfinite values")
+            if ((result < 0) | (result > 1)).any():
+                raise SkillError(f"{self.name}.progress range {result.min():.3f}..{result.max():.3f} is outside 0..1")
             return result
         except SkillError:
             raise
@@ -439,7 +443,7 @@ def shadow(skill, clips):
             fires[label].append(False)
             errors.append(f"{label}[{i}]: {exc}")
     fire_rates = {label: float(np.mean(values)) for label, values in fires.items()}
-    passed = not errors and all(rate >= 0.6 if label == "success" else rate <= 0.1
+    passed = not errors and all(rate >= 0.6 if label == "success" else rate == 0.0
                                 for label, rate in fire_rates.items())
     return {"fires": fire_rates,
             "first_fire": {label: float(np.mean(values)) if values else None for label, values in first_fire.items()},
