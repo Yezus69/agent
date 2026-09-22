@@ -31,7 +31,7 @@ def load(runs, plan, last=600):
 
 def events(X, F7, R, V, water_cert):
     w, b, mu, sd = (np.asarray(v, np.float32) if not np.isscalar(v) else v for v in (water_cert["w"], water_cert["b"], water_cert["mu"], water_cert["sd"]))
-    cost = 1 / (1 + np.exp(-(((F7 - mu) / sd) @ w + b)))
+    cost = 1 / (1 + np.exp(-(((F7 - mu) / sd) @ w + b))) / (1 + np.exp(-X[..., 64 + WATER]))
     box = 1 / (1 + np.exp(-X[..., 64 + TEXT])) > .9
     done = np.zeros((3,) + R.shape, bool)
     done[1, :-1] = box[:-1] & ~box[1:] & V[1:]
