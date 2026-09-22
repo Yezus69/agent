@@ -102,10 +102,12 @@ contains L2-normalised DINO patch exemplars, fixed flag and normalised box. Poin
 at a tight discriminative region; fixed=True is for screen-anchored HUD/text,
 not objects that move on screen. Review the returned matches on other frames:
 cosine similarity is not a calibrated probability. You cannot edit tensor files.
-labels.jsonl rows are {skill,env,ep,t0,t1,outcome}, outcome success or failure;
+labels.jsonl rows are {skill,env,ep,t0,t1,outcome}, outcome success, failure or unknown;
 intervals are [t0,t1), and success means the requested effect actually occurred.
 For failure, include confusing near-misses, not just empty scenes. Corrections to
-the same interval replace its interpretation. These labels ONLY test verifiers
+the same interval replace its interpretation. Use unknown to withdraw a confounded
+interval whose success/failure interpretation is invalid, then label narrower
+intervals; the withdrawal stays in the audit log. These labels ONLY test verifiers
 in shadow: they do not train S1 or retroactively change an attempt's reward.
 S1 gets new failure credit only when an active verifier ends a live attempt.
 ledger.json is written by play:
@@ -235,7 +237,8 @@ best over all exemplars, so one bad exemplar pollutes the target for good: if it
 scores high or reads a large area on frames that do not contain the object, point
 again with reset=true on a clean frame with a tight box. A verifier must require
 the target to be seen (score), never area alone: area is meaningless when unseen.
-label(skill,env,ep,t0,t1,outcome): record a visually supported success or failure.
+label(skill,env,ep,t0,t1,outcome): record success/failure, or unknown to withdraw
+that exact interval from shadow evidence before relabelling narrower intervals.
 write_skill(name,source): compile into shadow, automatically recompute signals
 using CURRENT targets on that skill's labels and generated negatives, return
 fires by label, first_fire, progress_gain, errors and pass. Only the first terminal
@@ -311,7 +314,7 @@ TOOLS = {
     "regions": {"env": INDEX, "ep": INDEX, "tick": INDEX},
     "point": {"name": NAME, "env": INDEX, "ep": INDEX, "tick": INDEX, "region": INDEX, "fixed": {"type": "boolean"}, "reset": {"type": "boolean"}},
     "threshold": {"name": NAME, "hi": {"type": "number", "minimum": 0.3, "maximum": 0.95}},
-    "label": {"skill": NAME, "env": INDEX, "ep": INDEX, "t0": INDEX, "t1": INDEX, "outcome": {"type": "string", "enum": ["success", "failure"]}},
+    "label": {"skill": NAME, "env": INDEX, "ep": INDEX, "t0": INDEX, "t1": INDEX, "outcome": {"type": "string", "enum": ["success", "failure", "unknown"]}},
     "write_skill": {"name": NAME, "source": TEXT},
     "activate": {"name": NAME},
     "quarantine": {"name": NAME, "reason": TEXT},
@@ -694,6 +697,7 @@ class Think:
             row = json.loads(line)
             if row["skill"] == skill.name:
                 labelled[tuple(row[k] for k in ("env", "ep", "t0", "t1"))] = row
+        labelled = {key: row for key, row in labelled.items() if row["outcome"] != "unknown"}
         clips, origins, errors, unknown_buttons = [], [], [], False
         before = self.stamp()
         for row in labelled.values():
@@ -816,7 +820,7 @@ class Think:
             with (self.path / "labels.jsonl").open("a", encoding="utf-8") as stream:
                 stream.write(json.dumps(args) + "\n")
             self.checked.clear()
-            return {"label": args, "effect": "Shadow validation evidence only; labeling does not assign S1 reward or train its policy. Activate a verified rule to change live outcomes."}
+            return {"label": args, "effect": "Exact interval withdrawn from shadow evidence; audit row retained." if args["outcome"] == "unknown" else "Shadow validation evidence only; labeling does not assign S1 reward or train its policy. Activate a verified rule to change live outcomes."}
         if tool == "write_skill":
             self.checked.pop(args["name"], None)
             self.last_skill = args["name"]
