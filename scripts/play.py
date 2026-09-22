@@ -31,6 +31,7 @@ class Milestones:
         self.castle, self.course, self.star = (np.zeros(n, bool) for _ in range(3))
         self.height = np.full(n, -1e9)
         self.tick, self.first_castle, self.first_course = np.zeros(n, int), np.full(n, -1), np.full(n, -1)
+        self.landed = np.zeros(n, bool)
         self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
         self.window = self.total | {"course_height_max": None}
         self.available = None
@@ -53,7 +54,7 @@ class Milestones:
             with open(self.path.with_name("eval_episodes.jsonl"), "a") as f:
                 f.write(json.dumps({"env": int(i), "ticks": int(self.tick[i]), "castle": int(self.first_castle[i]), "course": int(self.first_course[i]), "course_y_max": float(self.height[i]) if self.height[i] > -1e9 else None, "star": bool(self.star[i])}) + chr(10))
             self.castle[i] = self.course[i] = self.star[i] = False
-            self.height[i], self.tick[i], self.first_castle[i], self.first_course[i] = -1e9, 0, -1, -1
+            self.height[i], self.tick[i], self.first_castle[i], self.first_course[i], self.landed[i] = -1e9, 0, -1, -1, False
         if self.available:
             castle = (t["level"] == 6) if "level" in t.dtype.names else (t["flags"] & 8) != 0
             course = (t["level"] == 9) if "level" in t.dtype.names else (t["flags"] & 16) != 0
@@ -62,8 +63,8 @@ class Milestones:
             self.castle |= castle
             self.course |= course
             if self.height_available:
-                grounded = course & (self.tick - self.first_course >= 60)
-                self.height = np.where(grounded, np.maximum(self.height, t["y"]), self.height)
+                self.landed |= course & (t["y"] < 100)
+                self.height = np.where(course & self.landed, np.maximum(self.height, t["y"]), self.height)
         self.tick += 1
         self.star |= t["stars"] > 0
         if time.time() - self.last >= self.every:
