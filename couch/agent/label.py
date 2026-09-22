@@ -60,14 +60,27 @@ def fit(body, name, text, f, logp, groups, lam=1e4, device="cuda"):
     return {"noun": name, "frames": len(f), "r2": np.round(r2, 3).tolist(), "p_none": float(np.median(np.exp(Y[:, 3]))), "seen": float((np.exp(Y[:, 3]) < .5).mean()), "spread": spread}
 
 
-def frames(run, scene=None, limit=3000, seed=0):
-    rows = []
+def frames(run, scene=None, limit=3000, seed=0, rare=0.5):
+    rows, cls = [], []
     for p in sorted((Path(run) / "episodes").glob("e*_*.npz")):
         z = np.load(p)
         keep = np.flatnonzero(z["scene"] == scene) if scene else np.arange(len(z["tick"]))
-        rows += [(p, int(k)) for k in keep]
+        if len(keep):
+            f = z["f"][keep].astype(np.float32)
+            spread = f[:, 768:].reshape(len(keep), -1, 768).std(1).mean(1)
+            rows += [(p, int(k), s) for k, s in zip(keep, spread)]
+            cls.append(f[:, :768] / np.linalg.norm(f[:, :768], axis=1, keepdims=True))
     rng = np.random.default_rng(seed)
-    rows = [rows[i] for i in sorted(rng.choice(len(rows), min(limit, len(rows)), replace=False))] if rows else []
+    if len(rows) > limit:
+        F = np.concatenate(cls)
+        ref = F[rng.choice(len(F), min(2000, len(F)), replace=False)]
+        score = 1 - np.sort(F @ ref.T, 1)[:, -10:].mean(1)
+        varied = np.array([r[2] for r in rows]) >= np.percentile([r[2] for r in rows], 40)
+        top = [i for i in np.argsort(-score) if varied[i]][: int(limit * rare)]
+        rest = np.setdiff1d(np.arange(len(rows)), top)
+        pick = np.concatenate([top, rng.choice(rest, limit - len(top), replace=False)]).astype(int)
+        rows = [rows[i] for i in sorted(pick)]
+    rows = [(p, k) for p, k, _ in rows]
     feats, images, groups, cache = [], [], [], {}
     for p, k in rows:
         if p not in cache:
