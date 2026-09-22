@@ -41,9 +41,12 @@ if __name__ == "__main__":
     p.add_argument("--source", required=True)
     p.add_argument("--arm", required=True, choices=list(ARMS))
     p.add_argument("--episodes", type=int, default=0)
+    p.add_argument("--checkpoint")
     args = p.parse_args()
     if args.episodes < 0:
         p.error("--episodes must be nonnegative")
+    if args.checkpoint and args.arm == "initial":
+        p.error("--checkpoint cannot replace the initial arm")
     from couch.agent.play import play
 
     run, source, arm = Path(args.run), Path(args.source), dict(ARMS[args.arm])
@@ -65,7 +68,7 @@ if __name__ == "__main__":
     ledger = lambda: json.loads((run / "mind" / "ledger.json").read_text()) if (run / "mind" / "ledger.json").exists() else {}
     before = ledger()
     initial = arm.pop("fresh", False)
-    checkpoint = source / ("initial.pt" if initial else "ckpt.pt")
+    checkpoint = Path(args.checkpoint) if args.checkpoint else source / ("initial.pt" if initial else "ckpt.pt")
     if checkpoint.exists():
         shutil.copy(checkpoint, run / "ckpt.pt")
     elif initial:
@@ -75,7 +78,7 @@ if __name__ == "__main__":
     env = make_env(args, run)
     watch, miles = Watch(env.n), Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, learn=False, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, model_seed=model_seed, episode_limit=args.episodes, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
+        out = play(env, run, args.minutes, learn=False, capture=args.capture, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, model_seed=model_seed, episode_limit=args.episodes, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
         deadlines = env.deadline_stats() if args.realtime else None
         native_stats = env.stats() if args.realtime else None
     finally:
@@ -93,7 +96,7 @@ if __name__ == "__main__":
     lat = lat[np.isfinite(lat)]
     gain = lambda name, row: {k: row[k] - (before.get(name, {}).get(k, 0) if before.get(name, {}).get("version") == row["version"] else 0) for k in ("attempts", "success", "failure", "timeout")}
     report = {"arm": args.arm, "source": str(source), "realtime": args.realtime, "seed": args.seed, "model_seed": model_seed, "source_mind_sha256": fingerprint.hexdigest(), "checkpoint": str(checkpoint) if checkpoint.exists() else "fresh zero policy head; original initial weights unavailable", "thinker_on": (run / "mind" / "log.jsonl").exists(), "ticks": out["ticks"], "telemetry": watch.report() | {"per_episode": miles.total, "castle_course_available": miles.available, "height_available": miles.height_available}, "skills": {name: gain(name, row) for name, row in ledger().items() if "@" not in name}, "goals_recorded_envs": goals}
-    report |= {"episode_limit": args.episodes, "first_recorded_episode": first_episodes}
+    report |= {"episode_limit": args.episodes, "first_recorded_episode": first_episodes, "effects": out["effects"]}
     if len(lat):
         report["latency_ms"] = {"clock": "frame_capture_to_action_send", "p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "over_100ms_frac": float((lat > 100).mean()), "samples": len(lat)}
     if deadlines is not None:

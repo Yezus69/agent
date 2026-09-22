@@ -32,12 +32,13 @@ hypotheses against your own play; do not encode a timed route.
 S1 sees frozen visual features, motion, target descriptors, its previous pad,
 goal text and goal age. It has recurrent memory across goals within an episode.
 It can learn timing, movement and button combinations, but a new sentence does
-not give it motor competence. HOW S1 LEARNS: from whole attempts of your skills.
-Returns use +1 for your success verdict and 0 for failure or timeout, discounted
-by 0.999 per tick so earlier success is better. S1 raises the likelihood of actions
-whose outcomes exceed its prediction and lowers it for worse outcomes, using
-clipped policy updates on fresh attempts and a KL penalty against its prior.
-Its value and success predictions also learn from unsuccessful attempts.
+not give it motor competence. HOW S1 LEARNS: persistent replay stores actual
+actions, their observations and certified uninterrupted skill outcomes. Success
+is +1; failure or timeout is 0. Discounting prefers earlier success. The current
+replay learner fits observed-action values and favours actions with better
+predicted outcomes, keeping the visual and recurrent representation frozen.
+It is undergoing an isolated motor test; live learning is not connected yet.
+Quarantined goals and ambiguous interrupted endpoints receive no training credit.
 progress(s) is diagnostic only; looking closer earns no reward. This recipe does
 not guarantee motor improvement. With no successes it has no successful actions
 to reinforce: after about 50 attempts at 0%, inspect failures and split the effect
@@ -659,12 +660,14 @@ class Think:
         return [{"role": "system", "content": system}, {"role": "user", "content": content}]
 
     def ask(self, messages, audit=False):
+        self.generation = None
         body = {"messages": messages, "temperature": 0.2, "max_tokens": 4096,
                 "response_format": {"type": "json_schema", "json_schema": {"name": "think_action", "strict": True, "schema": schema(audit)}}}
         request = Request(URL + "/v1/chat/completions", data=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
         with urlopen(request, timeout=180) as response:
             answer = json.load(response)
         choice = answer["choices"][0]
+        self.generation = {"usage": answer.get("usage"), "reasoning_chars": len(choice["message"]["reasoning_content"]) if isinstance(choice["message"].get("reasoning_content"), str) else None}
         if choice.get("finish_reason") != "stop":
             raise ValueError(f"Incomplete model answer: finish_reason={choice.get('finish_reason')}; no tool executed")
         action = json.loads(choice["message"]["content"])
@@ -734,6 +737,23 @@ class Think:
         self.checked[skill.name] = {"source": skill.source, "stamp": before, "report": report}
         return report
 
+    def review_target(self, name, ref):
+        self.vision(self.clip(*ref, ref[2] + 1)["frames"])
+        self.focus, scored = name, []
+        for other in self.recent(64, exclude=ref):
+            try:
+                patches, _ = self.eyes(np.stack(self.clip(*other, other[2] + 1)["frames"]))
+            except ValueError:
+                continue
+            scored.append((float(self.targets.match(patches)[0, self.targets.names.index(name), 2]), other))
+        scored.sort(key=lambda item: -item[0])
+        rest = scored[4:]
+        self.views = [ref] + [other for _, other in scored[:4] + rest[:: max(len(rest) // 3, 1)][:3]]
+        values = np.array([v for v, _ in scored] or [0.0])
+        return {"target": name, "source_frame": ref, "threshold": self.targets.hi[name], "frames_scored": len(scored),
+                "score_quantiles": {q: round(float(np.quantile(values, q / 100)), 2) for q in (10, 50, 90, 100)},
+                "next_turn": "The source frame is shown FIRST, then the 4 highest-scoring recent frames and 3 others with this target's circle. Quantiles EXCLUDE the source; recent frames may not contain the object. If the circle is wrong, reset and point a tighter box; otherwise set its threshold between true and false matches."}
+
     def replace(self, name, text):
         path = self.path / name
         if path.exists():
@@ -787,20 +807,7 @@ class Think:
             self.targets.add(args["name"], patches[0], None, fixed=args["fixed"], mask=mask)
             self.checked.clear()
             self.targets.refresh()
-            self.focus, scored = args["name"], []
-            for other in self.recent(64, exclude=ref):
-                try:
-                    patches, _ = self.eyes(np.stack(self.clip(*other, other[2] + 1)["frames"]))
-                except ValueError:
-                    continue
-                scored.append((float(self.targets.match(patches)[0, self.targets.names.index(args["name"]), 2]), other))
-            scored.sort(key=lambda item: -item[0])
-            rest = scored[4:]
-            self.views = [ref for _, ref in scored[:4] + rest[:: max(len(rest) // 3, 1)][:3]]
-            values = np.array([v for v, _ in scored] or [0.0])
-            return {"target": args["name"], "threshold": self.targets.hi[args["name"]], "frames_scored": len(scored),
-                    "score_quantiles": {q: round(float(np.quantile(values, q / 100)), 2) for q in (10, 50, 90, 100)},
-                    "next_turn": "you will SEE the 4 highest-scoring recent frames and 3 others with this target's circle drawn; if the circle is not on the object, reset and point a tighter box; otherwise set its threshold between the wrong and the right scores"}
+            return self.review_target(args["name"], ref)
         if tool == "threshold":
             self.vision(self.clip(*self.recent(1)[0], self.recent(1)[0][2] + 1)["frames"])
             if args["name"] not in self.targets.names:
@@ -942,13 +949,38 @@ class Think:
     def log(self, event, action, result):
         summary = json.dumps(result, ensure_ascii=False)
         row = {"wall": time.time(), "event": event, "thought": action["thought"], "tool": action["tool"],
-               "args": action["args"], "result": summary if len(summary) <= 4000 else summary[:3990] + " [cut]"}
+               "generation": getattr(self, "generation", None) if action["tool"] != "guard" else None,
+               "views": self.views, "focus": self.focus, "last_skill": self.last_skill,
+               "marked": self.marked and {"ref": self.marked["ref"], "marks": self.marked["marks"].tolist()},
+               "args": action["args"], "result": summary}
         with (self.path / "log.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row, ensure_ascii=False) + "\n")
         print(json.dumps({"event": event["kind"], "tool": row["tool"], "result": row["result"]}, ensure_ascii=False), flush=True)
 
     def handle(self, event):
         self.views, feedback, self.event_id = [], {}, time.time_ns()
+        self.focus = self.marked = self.last_skill = None
+        for line in reversed(read(self.path / "log.jsonl").splitlines()):
+            try:
+                row = json.loads(line)
+                result = json.loads(row["result"])
+            except (ValueError, KeyError):
+                continue
+            if row["event"] != event:
+                continue
+            if "views" in row:
+                self.views, self.focus, self.last_skill, feedback = [tuple(ref) for ref in row["views"]], row["focus"], row.get("last_skill"), result
+                if row.get("marked"):
+                    ref = tuple(row["marked"]["ref"])
+                    self.marked = {"ref": ref, "marks": np.array(row["marked"]["marks"]), "frame": self.clip(*ref, ref[2] + 1)["frames"][0]}
+            elif "error" not in result and row["tool"] == "point":
+                args = row["args"]
+                feedback = self.review_target(args["name"], (args["env"], args["ep"], args["tick"]))
+            elif "error" not in result and row["tool"] in ("look", "regions"):
+                feedback = self.execute({k: row[k] for k in ("thought", "tool", "args")}, event)
+            else:
+                continue
+            break
         rejected = 0
         for _ in range(12):
             if (self.run / "STOP").exists():

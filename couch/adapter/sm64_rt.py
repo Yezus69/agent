@@ -339,6 +339,9 @@ class RtFleet:
     def executed_actions(self):
         return self._executed.copy()
 
+    def frame_times_ns(self):
+        return np.array([m["capture_ns"] for m in self._meta], np.int64)
+
     def late_actions(self):
         return self._late.copy()
 

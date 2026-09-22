@@ -1,128 +1,100 @@
 import argparse
+import hashlib
 import json
-import math
-import os
-import time
 from pathlib import Path
-
-os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-os.environ["CUDA_VISIBLE_DEVICES"] = "1"
-os.environ["HF_HUB_OFFLINE"] = "1"
-
 import numpy as np
 import torch
 import torch.nn.functional as F
-
-from couch.agent.play import objective
-from couch.agent.s1 import BOUND, S1
-
-
-def diagnostic(output, source, steps, minutes, seeds, delayed=False):
-    torch.set_num_threads(4)
-    dev = torch.device("cuda")
-    if "4090" not in torch.cuda.get_device_name(dev):
-        raise RuntimeError(torch.cuda.get_device_name(dev))
-    began = time.monotonic()
-    x = {
-        "patches": torch.ones(1, 2, 300, 768, device=dev),
-        "gray": torch.zeros(1, 2, 2, 60, 80, dtype=torch.uint8, device=dev),
-        "text": F.one_hot(torch.arange(2, device=dev), 768).float()[None],
-        "target": torch.zeros(1, 2, 2, 773, device=dev),
-        "meta": torch.zeros(1, 2, 3, device=dev),
-        "prev_pad": torch.zeros(1, 2, 2, dtype=torch.long, device=dev),
-        "prior": torch.zeros(1, 2, 27, device=dev),
-        "open": torch.ones(1, 2, 27, device=dev),
-    }
-    x["prev_pad"][..., 0] = 12
-    if source:
-        from couch.agent.signals import Eyes
-        from couch.agent.store import load
-        frames = torch.as_tensor(np.stack(load(source, 0, 0, 499, 501)["frames"]), device=dev)
-        eyes = Eyes(dev)
-        x["patches"][:] = eyes(frames)[0][-1]
-        x["gray"][:] = F.interpolate(frames.permute(0, 3, 1, 2).float().mean(1, keepdim=True), (60, 80), mode="area").round().to(torch.uint8)[:, 0].flip(0)
-        del eyes
-    context = torch.arange(2, device=dev).repeat_interleave(50)
-    act = torch.cartesian_prod(torch.arange(25, device=dev), torch.arange(2, device=dev)).repeat(2, 1)[None]
-    label = ((act[..., 0] == (24 * context)[None]) & (act[..., 1] == context[None])).float()
-    data = {"act": act, "ret": label, "known": torch.ones_like(label), "label": label, "policy": torch.ones_like(label)}
-    results = {"gpu": torch.cuda.get_device_name(dev), "steps": steps, "source": source, "arms": [],
-               "probe": "delayed-outcome choice probe" if delayed else "immediate contextual choice",
-               "legacy_max_stick_probability": math.exp(2 * BOUND) / (math.exp(2 * BOUND) + 24),
-               "legacy_max_button_press": math.exp(2 * BOUND) / (9 + math.exp(2 * BOUND))}
-    if delayed:
-        results.update(delays={"success": 64, "wrong_choice": 8, "waiting_timeout": 128}, reversal_update=steps // 2,
-                       failure_only_updates=10, limitation="Analytical terminal discount; no recurrent long-horizon credit or burn-in test.")
-    for seed in seeds:
-        for arm in (("positive_only", "signed") if delayed else ("legacy", "signed")):
-            prior_kl = 0.02 if arm == "positive_only" else 0.1 if arm == "signed" else 0
-            torch.manual_seed(seed)
-            model = S1([25, 2], 300, direct=arm != "legacy").to(dev)
-            opt = torch.optim.Adam(model.parameters(), lr=1e-4, eps=1e-5)
-            h = torch.zeros(2, model.hidden, device=dev)
-            history, reversal = [], {}
-            old_score = lambda p: p[0, [0, 1], [0, 24]] * p[0, [0, 1], [25, 26]]
-            for step in range(steps):
-                if time.monotonic() - began > minutes * 60:
-                    raise TimeoutError("diagnostic time limit")
-                changed = delayed and step >= steps // 2
-                label = ((act[..., 0] == (24 * (1 - context if changed else context))[None]) & (act[..., 1] == context[None])).float()
-                data["label"], data["ret"] = label, label * (0.999 ** 63 if delayed else 1)
-                outputs = model(x, h)
-                expanded = tuple(u[:, context] if j < 6 else u[context] for j, u in enumerate(outputs))
-                mu = expanded[2].detach()
-                data["mu"], data["val"] = mu, expanded[3].detach()
-                w = mu[..., :25].gather(-1, act[..., :1]).squeeze(-1) * mu[..., 25:].gather(-1, act[..., 1:]).squeeze(-1) / 2
-                if delayed and steps // 2 <= step < steps // 2 + 10:
-                    w = w * (1 - label)
-                    w = w / w.sum().clamp_min(1e-8)
-                loss, stats = objective(model, data, w, w, expanded)
-                actor = stats[0]
-                prior = prior_kl * (expanded[5] * w).sum() / w.sum().clamp_min(1)
-                if arm == "positive_only":
-                    lp = sum(p.clamp_min(1e-8).log().gather(-1, act[..., j, None]).squeeze(-1) for j, p in enumerate(expanded[2].split(model.factors, -1)))
-                    weight = ((data["ret"] - expanded[3].detach() - 0.05) / 0.25).clamp(0, 4) * label
-                    actor = -(weight * lp * w).sum() / w.sum().clamp_min(1) + prior
-                    loss = loss - stats[0] + actor
-                if delayed and step == steps // 2:
-                    grad = torch.autograd.grad(actor - prior, outputs[1], retain_graph=True)[0]
-                    reversal.update(old_choice_before=old_score(outputs[2]).detach().tolist(), failed_logit_gradient=grad[0, [0, 1], [0, 24]].detach().tolist())
-                if not torch.isfinite(loss):
-                    raise RuntimeError("nonfinite loss")
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
-                opt.step()
-                if delayed and step == steps // 2 + 9:
-                    with torch.no_grad():
-                        reversal["old_choice_after_failure_only"] = old_score(model(x, h)[2]).tolist()
-                if step in (0, 9, 49, 199, steps // 2 - 1, steps // 2, steps // 2 + 9, steps - 1):
-                    history.append({"step": step + 1, "expected_success": float((w * label).sum()), "loss": float(loss.detach())})
+from couch.agent.s1 import BOUND
+def diagnostic(source, device="cpu", checkpoint=None):
+    source, device = Path(source), torch.device(device)
+    meta = json.loads((source / "meta.json").read_text())
+    ckpt = torch.load(checkpoint or source / "ckpt.pt", map_location="cpu", weights_only=False)
+    state, direct, factors = ckpt["s1"], ckpt.get("direct", False), meta["factors"]
+    digest = hashlib.sha256(str(direct).encode())
+    for name, value in state.items():
+        if not name.startswith(("actor.", "value.", "success.")):
+            digest.update(name.encode())
+            digest.update(value.detach().contiguous().numpy().tobytes())
+    errors, differences, goals, films = [], [], {}, {}
+    count = checked = missing = mismatched = not_recorded = 0
+    offsets, examples = {i: 0 for i in (-3, -2, -1, 1, 2, 3)}, []
+    if digest.hexdigest() != meta.get("feature_sha256"):
+        errors.append("Frozen feature SHA256 differs from collector metadata")
+    head = {k: v.to(device) for k, v in state.items() if k.startswith("actor.") or k == "base"}
+    fields = "h next_h act prior open mu goal version segment env ep tick elapsed reward terminal".split()
+    def check(ok, message):
+        if not ok:
+            raise ValueError(message)
+    for path in sorted((source / "replay").glob("*.npz")):
+        if ".tmp" in path.name:
+            continue
+        try:
+            with np.load(path, allow_pickle=False) as z:
+                data = {k: z[k] for k in fields}
+            n, width = len(data["act"]), sum(factors)
+            shapes = {"h": (n, head["actor.0.weight"].shape[1]), "next_h": (n, head["actor.0.weight"].shape[1]),
+                      "act": (n, len(factors)), **{k: (n, width) for k in ("prior", "open", "mu")}}
+            check(all(v.shape == shapes.get(k, (n,)) for k, v in data.items()), "Replay shapes differ")
+            check(all(np.isfinite(v).all() for k, v in data.items() if k != "goal"), "Nonfinite replay value")
+            for k in ("act", "version", "segment", "env", "ep", "tick"):
+                check(np.issubdtype(data[k].dtype, np.integer) and (data[k] >= 0).all(), f"Invalid {k}")
+            check((data["act"] < np.array(factors)).all(), "Pad outside action factors")
+            check(np.isin(data["open"], (0, 1)).all() and np.isin(data["terminal"], (0, 1)).all(), "Invalid mask")
+            check(((data["elapsed"] >= 0.5) & (data["elapsed"] <= 1.5)).all(), "Invalid elapsed ticks")
+            check(np.isin(data["reward"], (0, 1)).all() and (data["reward"] <= data["terminal"]).all(), "Invalid reward")
+            check(data["goal"].dtype.kind in "US" and (data["goal"] != "").all() and ((data["mu"] >= 0) & (data["mu"] <= 1)).all(), "Invalid goal/probability")
+            check(all(np.allclose(p.sum(1), 1, atol=1e-3) for p in np.split(data["mu"], np.cumsum(factors)[:-1], 1)), "Unnormalized factors")
             with torch.no_grad():
-                _, r, probs, value, _, _, _ = model(x, h)
-                shuffled = model(dict(x, text=x["text"].flip(1)), h)[2]
-                score = lambda p: p[0, [0, 1], [24, 0] if delayed else [0, 24]] * p[0, [0, 1], [25, 26]]
-                success = score(probs)
-                row = {"seed": seed, "arm": arm, "direct": model.direct, "prior_kl": prior_kl, "expected_success": success.tolist(),
-                       "expected_return": (success * (0.999 ** 63 if delayed else 1)).tolist(), "reversal": reversal,
-                       "shuffled_success": score(shuffled).tolist(), "value": value[0].tolist(),
-                       "press_on_command": float(probs[0, 1, 26]), "press_without_command": float(probs[0, 0, 26]),
-                       "history": history}
-            results["arms"].append(row)
-            print(json.dumps(row), flush=True)
-            Path(output).mkdir(parents=True, exist_ok=True)
-            results["seconds"] = time.monotonic() - began
-            (Path(output) / "report.json").write_text(json.dumps(results, indent=2))
-    print(json.dumps(results, indent=2), flush=True)
-
-
+                h = torch.as_tensor(data["h"], device=device).float()
+                r = F.linear(F.relu(F.linear(h, head["actor.0.weight"], head["actor.0.bias"])), head["actor.2.weight"], head["actor.2.bias"])
+                r = r if direct else BOUND * torch.tanh(r / BOUND)
+                logits = torch.as_tensor(data["prior"], device=device).float() + head["base"] + r * torch.as_tensor(data["open"], device=device)
+                probs = torch.cat([p.softmax(-1) for p in logits.split(factors, -1)], -1).cpu().numpy()
+            check(np.isfinite(probs).all(), "Nonfinite reconstructed probabilities")
+            differences.append(np.abs(probs - data["mu"]).ravel())
+            count += n
+            for i, goal in enumerate(data["goal"]):
+                row = goals.setdefault(str(goal), {"transitions": 0, "terminal_success": 0, "terminal_failure": 0})
+                row["transitions"] += 1
+                row["terminal_success" if data["reward"][i] else "terminal_failure"] += int(data["terminal"][i])
+                key = (int(data["env"][i]), int(data["ep"][i]))
+                if meta.get("recorded_envs") is not None and key[0] >= meta["recorded_envs"]:
+                    not_recorded += 1
+                    continue
+                if key not in films:
+                    films[key] = {}
+                    for clip in sorted((source / "episodes").glob(f"e{key[0]:02d}_{key[1]:05d}_*.npz")):
+                        if ".tmp" not in clip.name:
+                            with np.load(clip, allow_pickle=False) as z:
+                                check(len(z["off"]) == len(z["pad"]) + 1, f"Missing film frames: {clip.name}")
+                                films[key].update({int(z["tick0"]) + j: pad for j, pad in enumerate(z["pad"])})
+                tick, pad = int(data["tick"][i]) + 1, data["act"][i]
+                actual = films[key].get(tick)
+                missing += int(actual is None)
+                checked += int(actual is not None)
+                bad = actual is not None and not np.array_equal(actual, pad)
+                mismatched += int(bad)
+                if bad or actual is None:
+                    candidates = [off for off in offsets if np.array_equal(films[key].get(tick + off), pad)]
+                    for off in candidates:
+                        offsets[off] += 1
+                    if len(examples) < 8:
+                        examples.append({"env": key[0], "ep": key[1], "expected_film_tick": tick, "missing": actual is None, "matching_offsets": candidates})
+        except (ValueError, KeyError, OSError, TypeError) as error:
+            errors.append(f"{path.name}: {error}")
+    diff = np.concatenate(differences) if differences else np.array([])
+    if count == 0 or not np.isfinite(diff).all() or diff.max() > 1e-3 or mismatched:
+        errors.append("Empty replay, actor probability error above 1e-3, or film pad mismatch")
+    report = {"status": "failed" if errors else "incomplete" if missing else "passed", "transitions": count,
+              "feature_sha256": digest.hexdigest(), "probability_error": {"max": float(diff.max()) if len(diff) else None, "p99": float(np.percentile(diff, 99)) if len(diff) else None, "tolerance": 1e-3},
+              "film": {"checked": checked, "not_recorded": not_recorded, "missing": missing, "mismatched": mismatched, "candidate_offsets": offsets, "examples": examples}, "goals": goals, "errors": errors}
+    print(json.dumps(report, indent=2))
+    return report
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output", default="runs/f2/diagnostic")
-    parser.add_argument("--source")
-    parser.add_argument("--steps", type=int, default=600)
-    parser.add_argument("--minutes", type=float, default=2)
-    parser.add_argument("--seeds", default="73,74,75")
-    parser.add_argument("--delayed", action="store_true")
+    parser.add_argument("--source", required=True)
+    parser.add_argument("--device", default="cpu")
+    parser.add_argument("--checkpoint")
     args = parser.parse_args()
-    diagnostic(args.output, args.source, args.steps, args.minutes, [int(s) for s in args.seeds.split(",")], args.delayed)
+    raise SystemExit({"passed": 0, "failed": 1, "incomplete": 2}[diagnostic(args.source, args.device, args.checkpoint)["status"]])

@@ -1,9 +1,7 @@
 import json
 import copy
-import os
-import threading
+import hashlib
 import time
-from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -16,8 +14,6 @@ from couch.agent.s1 import GEO, META, S1, prior_logits
 from couch.agent.signals import Eyes, Sig, Targets, scene
 from couch.agent.skills import GRACE, WINDOW, Mem, Mind
 
-CHUNK = 64
-BURN = 32
 ANCHOR = np.array([0.5, 0.8], np.float32)
 TERMINAL = {"success": 1.0, "failure": 0.0, "timeout": 0.0}
 
@@ -33,58 +29,6 @@ class Words:
             h = self.model(**self.tok([text], return_tensors="pt").to(self.device)).last_hidden_state
             self.cache[text] = F.normalize(h.mean(1), dim=-1)[0].float().cpu().numpy()
         return self.cache[text]
-
-
-class Ring:
-    def __init__(self, size, n, P, nfac, nf, hidden):
-        z = lambda *s, dtype=torch.float32: torch.zeros((size, n, *s), dtype=dtype)
-        self.size = size
-        self.x = {"patches": z(P, 768, dtype=torch.float16), "gray": z(2, 60, 80, dtype=torch.uint8), "text": z(768), "target": z(2, 768 + GEO)}
-        self.x |= {"meta": z(META), "prev_pad": z(nfac, dtype=torch.long), "prior": z(nf), "open": z(nf)}
-        self.y = {"act": z(nfac, dtype=torch.long), "mu": z(nf), "val": z(), "h0": z(hidden), "ret": z(), "known": z(), "label": z(), "policy": z()}
-
-    def take(self, i, a, L, begin):
-        start = max(begin, a - BURN)
-        pos = torch.arange(start, a + L) % self.size
-        return {k: v[pos, i] for k, v in (self.x | self.y).items()} | {"weight": (torch.arange(start, a + L) >= a).float()}
-
-
-def batch(chunks, dev):
-    out = {k: torch.zeros((CHUNK + BURN, len(chunks), *v.shape[1:]), dtype=v.dtype, device=dev) for k, v in chunks[0].items()}
-    for j, c in enumerate(chunks):
-        L = len(c["act"])
-        for k, v in c.items():
-            out[k][:L, j] = v.to(dev, non_blocking=True)
-    return out, out.pop("weight")
-
-
-def objective(model, data, w, fresh, outputs, inspect=False):
-    _, r, probs, v, succ, drift, _ = outputs
-    mean = lambda x, m: (x * m).sum() / m.sum().clamp_min(1)
-    attribution = r.new_zeros(5)
-    if model.direct:
-        lp = sum(p.clamp_min(1e-8).log().gather(-1, data["act"][..., j, None]).squeeze(-1)
-                 for j, p in enumerate(probs.split(model.factors, -1)))
-        old_lp = sum(p.clamp_min(1e-8).log().gather(-1, data["act"][..., j, None]).squeeze(-1)
-                     for j, p in enumerate(data["mu"].split(model.factors, -1)))
-        ratio = (lp - old_lp).clamp(-20, 20).exp()
-        weight = data["ret"] - data["val"]
-        mask = fresh * data["known"] * data["policy"]
-        pg = -mean(torch.minimum(ratio * weight, ratio.clamp(0.8, 1.2) * weight), mask)
-        kl = 0.1 * mean(drift, mask)
-        actor = pg + kl
-        if inspect and mask.any():
-            gp, gk = [torch.autograd.grad(term, model.actor[-1].weight, retain_graph=True)[0] for term in (pg, kl)]
-            attribution = torch.stack([gp.norm(), gk.norm(), (gp * gk).sum(), F.cosine_similarity(gp.flatten(), gk.flatten(), dim=0, eps=1e-12), mask.sum()])
-    else:
-        weight = ((data["ret"] - v.detach() - 0.05) / 0.25).clamp(0, 4) * data["known"] * data["label"] * data["policy"]
-        contrast = ((model.onehot(data["act"]) - data["mu"]) * r).sum(-1)
-        actor = -mean(weight * contrast, w)
-    known = data["known"] * fresh
-    v_loss = mean(F.huber_loss(v, data["ret"], reduction="none"), fresh)
-    s_loss = mean(F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none"), known)
-    stats = torch.stack([actor, mean(weight, mask if model.direct else w), mean((r.abs() > 0.33).float().mean(-1), w), v_loss, s_loss, mean(drift, w), mean(v - data["ret"], known), fresh.sum(), (w - fresh).sum(), mean((data["val"] - data["ret"]).square(), known), mean(data["ret"], known), mean(data["ret"].square(), known), (fresh * data["known"] * data["policy"]).sum(), known.sum()])
-    return actor + 0.5 * v_loss + 0.1 * s_loss, torch.cat([stats, attribution])
 
 
 def play(
@@ -104,14 +48,9 @@ def play(
     model_seed=None,
     direct=True,
     episode_limit=0,
-    lr=1e-4,
-    gamma=0.999,
-    max_norm=0.5,
+    capture=False,
     ring=768,
-    replay_ticks=30000,
-    reuse=8,
     round_every=20,
-    save_every=200,
     device="cuda",
 ):
     run = Path(run)
@@ -119,49 +58,55 @@ def play(
     model_seed = previous_meta.get("model_seed", seed) if model_seed is None else model_seed
     torch.manual_seed(model_seed)
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = True
-    run, dev, rng, rng_l = Path(run), torch.device(device), np.random.default_rng(seed), np.random.default_rng(seed + 1)
+    run, dev, rng = Path(run), torch.device(device), np.random.default_rng(seed)
     run.mkdir(parents=True, exist_ok=True)
     n, factors, buttons, H = env.n, list(env.factors), tuple(env.buttons), ring
-    (run / "meta.json").write_text(json.dumps({"buttons": list(buttons), "factors": factors, "realtime": realtime, "model_seed": model_seed, "seed": seed}))
+    run_meta = {"buttons": list(buttons), "factors": factors, "realtime": realtime, "model_seed": model_seed,
+                "seed": seed, "envs": n, "recorded_envs": min(record, n), "replay_session": time.time_ns()}
     nfac, nf = len(factors), sum(factors)
     eyes, words, mind = Eyes(dev, env.frame_hw, batch_size=n), Words(dev), Mind(run / "mind")
     targets = Targets(mind.targets_dir, dev)
     P = (env.frame_hw[0] // 16) * (env.frame_hw[1] // 16)
-    actor, learner = S1(factors, P, direct=direct).to(dev).eval(), S1(factors, P, direct=direct).to(dev)
-    opt = torch.optim.Adam(learner.parameters(), lr=lr, eps=1e-5)
+    actor = S1(factors, P, direct=direct).to(dev).eval()
     st, ckpt = {"updates": 0, "ticks": 0, "seconds": 0.0, "dropped": 0}, run / "ckpt.pt"
     if resume and not ckpt.exists():
         raise SystemExit(f"{ckpt} does not exist")
     if (resume or not learn) and ckpt.exists():
         k = torch.load(ckpt, map_location=dev, weights_only=False)
-        learner.load_state_dict(k["s1"])
-        learner.direct = actor.direct = k.get("direct", False)
-        opt.load_state_dict(k["opt"])
+        actor.load_state_dict(k["s1"])
+        actor.direct = k.get("direct", False)
         st |= k["st"]
     elif learn and ckpt.exists():
         raise SystemExit(f"{ckpt} exists: pass --resume or choose a new run directory")
-    actor.load_state_dict(learner.state_dict())
     if not learn:
         st.update(ticks=0, seconds=0.0, dropped=0)
 
-    def save():
-        torch.save({"s1": learner.state_dict(), "opt": opt.state_dict(), "st": st, "direct": learner.direct}, run / "ckpt.tmp")
-        os.replace(run / "ckpt.tmp", ckpt)
-        archive = run / "checkpoints" / f"{st['updates']:06d}.pt"
-        archive.parent.mkdir(exist_ok=True)
-        if not archive.exists():
-            os.link(ckpt, archive)
+    def feature_id(state):
+        digest = hashlib.sha256(str(actor.direct).encode())
+        for name, value in state.items():
+            if not name.startswith(("actor.", "value.", "success.")):
+                digest.update(name.encode())
+                digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+        return digest.hexdigest()
 
+    body_id = feature_id(actor.state_dict())
+    if (learn or capture) and previous_meta.get("feature_sha256", body_id) != body_id:
+        raise RuntimeError("Stored replay uses a different frozen representation")
+    meta_path = run / "meta.json"
+    meta_path.write_text(json.dumps(run_meta | {"feature_sha256": body_id}))
     if learn and not resume:
-        torch.save({"s1": learner.state_dict(), "opt": opt.state_dict(), "st": st.copy(), "direct": learner.direct}, run / "initial.pt")
+        initial = {"s1": actor.state_dict(), "st": st.copy(), "direct": actor.direct}
+        torch.save(initial, run / "initial.pt")
+        torch.save(initial, ckpt)
+    loaded_mtime = ckpt.stat().st_mtime_ns if ckpt.exists() else 0
+    experience = store.Experience(run) if learn or capture else None
+    previous = None
 
     def log(row):
         with open(run / "log.jsonl", "a") as f:
             f.write(json.dumps(row) + "\n")
         print(json.dumps(row), flush=True)
 
-    R = Ring(H, n, P, nfac, nf, actor.hidden) if learn else None
-    slots = R.x | R.y if learn else {}
     hist, descs = {}, {}
 
     def reset_hist():
@@ -181,6 +126,7 @@ def play(
     for skill in skills.values():
         words(skill.text)
     writers = [store.Writer(run, i, lambda: targets.names) for i in range(min(record, n))]
+    effects = [] if not learn else None
     goal, since, want, want_n = [None] * n, np.zeros(n, np.int64), [None] * n, np.zeros(n, int)
     segs, seg0, parked = [[] for _ in range(n)], np.zeros(n, np.int64), [None] * n
     rates = mind.ledger if learn else copy.deepcopy(mind.ledger)
@@ -192,13 +138,16 @@ def play(
     blank = lambda: {"began": time.time(), "episodes": 0, "depth": 0, "goal_ticks": 0, "ticks": 0, "skills": {}, "reached": {}, "press": np.zeros(nfac - 1)}
     win = blank()
     h = torch.zeros((n, actor.hidden), device=dev)
-    policy = actor.capture({k: v.to(dev) for k, v in Ring(1, n, P, nfac, nf, actor.hidden).x.items()}, h) if realtime else lambda x, h: actor(x, h, compute_drift=False)
+    zero = lambda *shape, dtype=torch.float32: torch.zeros((1, n, *shape), dtype=dtype, device=dev)
+    inputs = {"patches": zero(P, 768, dtype=torch.float16), "gray": zero(2, 60, 80, dtype=torch.uint8),
+              "text": zero(768), "target": zero(2, 768 + GEO), "meta": zero(META),
+              "prev_pad": zero(nfac, dtype=torch.long), "prior": zero(nf), "open": zero(nf)}
+    policy = actor.capture(inputs, h) if realtime else lambda x, h: actor(x, h, compute_drift=False)
     torch.manual_seed(seed)
     queued = older = np.zeros((n, nfac), np.int64)
     queued[:, 0] = older[:, 0] = 12
     prev_ft = prev_cls = prev_gray = None
-    lock, fresh, closed, pending, halt = threading.Lock(), [None], deque(), deque(), threading.Event()
-    failed = []
+    terminal, reward, endpoint = np.zeros(n, bool), np.zeros(n, np.float32), np.zeros(n, bool)
     cast = lambda: torch.autocast("cuda", torch.bfloat16)
     tick = completed = 0
 
@@ -209,29 +158,14 @@ def play(
             said[(kind, key)] = now()
             store.emit(run, kind, **event)
 
-    def settle(i, k, outcome, spans):
-        spans = [(max(a, tick - H + CHUNK), e) for a, e in spans if e >= max(a, tick - H + CHUNK)]
-        if not spans or outcome == "error":
-            return 0.0
-        rs = [np.zeros(e - a + 1, np.float32) for a, e in spans]
-        rs[-1][-1] += TERMINAL.get(outcome, 0.0)
-        total, nxt = float(sum(r.sum() for r in rs)), 0.0
-        if outcome not in TERMINAL:
-            nxt = float(R.y["val"][spans[-1][1] % H, i])
-            spans[-1], rs[-1] = (spans[-1][0], spans[-1][1] - 1), rs[-1][:-1]
-        for (a, e), r in zip(reversed(spans), reversed(rs)):
-            g = np.zeros_like(r)
-            for j in reversed(range(len(r))):
-                g[j] = nxt = r[j] + gamma * nxt
-            if len(r):
-                pos = torch.arange(a, e + 1) % H
-                R.y["ret"][pos, i] = torch.from_numpy(g)
-                R.y["known"][pos, i], R.y["label"][pos, i] = float(outcome in TERMINAL), float(outcome == "success")
-                closed.append((i, a, e, k.name, k.version, outcome == "success", max(int(ep_start[i]), tick - H + 1)))
-        return total
+    def effect(i, k, outcome, active_ticks):
+        if effects is not None:
+            effects.append({"env": i, "ep": int(ep[i]), "name": k.name, "version": k.version, "outcome": outcome,
+                            "active_ticks": int(active_ticks), "timeout": k.timeout, "certified": outcome == "success" and k.name not in mind.suspect})
 
     def finish(i, outcome):
         k, spans = skills[goal[i]], segs[i] + [(int(seg0[i]), tick - 1)]
+        effect(i, k, outcome, since[i])
         if outcome in TERMINAL:
             mems[i].finish(k.name, outcome)
         if outcome in TERMINAL and k.name not in mind.suspect:
@@ -242,7 +176,10 @@ def play(
                 won[i].add(k.name)
         else:
             mind.ledger.censor(k.name, k.version)
-        total = settle(i, k, outcome, spans) if learn and k.name not in mind.suspect else 0.0
+        trusted = outcome in TERMINAL and k.name not in mind.suspect and not segs[i]
+        if trusted:
+            terminal[i], reward[i], endpoint[i] = True, TERMINAL[outcome], True
+        total = float(outcome == "success")
         if i < len(writers):
             t0, t1 = int(etick[i] - (tick - spans[0][0])), int(etick[i]) + (outcome != "episode")
             store.emit(run, "goal", env=i, ep=int(ep[i]), t0=max(t0, 0), t1=t1, goal=k.name, outcome=outcome, p_success=float(psucc[i]))
@@ -250,10 +187,10 @@ def play(
         goal[i], segs[i] = None, []
 
     def drop(i):
+        if parked[i]:
+            effect(i, parked[i][3], "censored", parked[i][1])
         if parked[i] and skills.get(parked[i][0]) is parked[i][3]:
             mind.ledger.censor(parked[i][0], parked[i][3].version)
-            if learn and parked[i][0] not in mind.suspect:
-                settle(i, parked[i][3], "switch", parked[i][2])
         parked[i] = None
 
     def decide(i):
@@ -341,90 +278,17 @@ def play(
         prior = prior_logits(factors, buttons, rel, mode, named, beta, send[:, 0])
         return tuple(torch.from_numpy(v).to(dev) for v in (text, tgt, meta, prior, opened))
 
-    def updates():
-        replay, stats, t_step = [], [], time.perf_counter()
-        usable = lambda a, name, version: tick - a <= H - 16 and name in skills and skills[name].version == version and name not in mind.suspect
-        while not halt.is_set():
-            while closed:
-                i, a, e, name, version, won, begin = closed.popleft()
-                pending.extend((i, c, min(CHUNK, e + 1 - c), name, version, won, begin) for c in range(a, e + 1, CHUNK) if e + 1 - c >= 4)
-            while realtime and len(pending) > 96:
-                pending.popleft()
-                st["dropped"] += 1
-            if len(pending) < 8 and not (pending and time.perf_counter() - t_step > 2):
-                time.sleep(0.02)
-                continue
-            t_step, new = time.perf_counter(), []
-            while pending and len(new) < 8:
-                i, a, L, name, version, won, begin = pending.popleft()
-                if not usable(a, name, version):
-                    st["dropped"] += 1
-                    continue
-                new.append(R.take(i, a, L, max(begin, tick - H + 1)))
-                if won and not learner.direct:
-                    replay.append([name, version, new[-1], 0])
-            replay = [r for r in replay if r[3] < reuse and r[0] in skills and skills[r[0]].version == r[1] and r[0] not in mind.suspect]
-            count = {}
-            for r in replay:
-                count[r[0]] = count.get(r[0], 0) + 1
-            while sum(len(r[2]["act"]) for r in replay) > replay_ticks:
-                big = max(count, key=count.get)
-                replay.remove(next(r for r in replay if r[0] == big))
-                count[big] -= 1
-            if not new:
-                continue
-            share = np.array([1 / count[r[0]] for r in replay])
-            old = [replay[j] for j in rng_l.choice(len(replay), min(8, max(len(replay) // 4, 1)), replace=False, p=share / share.sum())] if replay else []
-            for r in old:
-                r[3] += 1
-            data, w = batch(new + [r[2] for r in old], dev)
-            ww = w * torch.tensor([1.0] * len(new) + [0.0] * len(old), device=dev)
-            with cast():
-                outputs = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
-            loss, metrics = objective(learner, data, w, ww, outputs, inspect=len(stats) == 19)
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm, error_if_nonfinite=True)
-            opt.step()
-            st["updates"] += 1
-            stats.append(metrics.detach())
-            with lock:
-                fresh[0] = {k: v.detach().clone() for k, v in learner.state_dict().items()}
-            if len(stats) == 20:
-                names = ["actor", "weight", "residual_over_033", "v_loss", "s_loss", "drift", "v_bias", "fresh_ticks", "replay_ticks", "acting_v_mse", "return_mean", "return_square_mean", "known_policy_ticks", "known_ticks", "actor_grad_pg", "actor_grad_kl", "actor_grad_dot", "actor_grad_cos", "actor_grad_ticks"]
-                values = torch.stack(stats)
-                counts, summary = values[:, 13], values.mean(0)
-                columns = [4, 6, 9, 10, 11]
-                summary[columns] = (values[:, columns] * counts[:, None]).sum(0) / counts.sum().clamp_min(1)
-                summary[-5:] = values[-1, -5:]
-                row = {k: x if k.startswith("actor_grad_") else round(x, 4) for k, x in zip(names, summary.tolist())}
-                log(row | {"update": st["updates"], "ticks": st["ticks"], "held": count, "pending": len(pending), "dropped": st["dropped"]})
-                stats = []
-            if st["updates"] % save_every == 0:
-                save()
-
-    def learn_loop():
-        try:
-            updates()
-        except BaseException as error:
-            failed.append(error)
-
-    worker = threading.Thread(target=learn_loop, daemon=True)
-    if learn:
-        worker.start()
     t00 = t_win = time.perf_counter()
     lats = []
     stop = lambda: (run / "STOP").exists() or time.perf_counter() - t00 > minutes * 60 or (episode_limit and completed >= episode_limit)
     try:
         while not stop():
-            if failed:
-                raise RuntimeError("learner stopped") from failed[0]
+            terminal[:], reward[:], endpoint[:] = False, 0.0, False
             send = np.where(lag[:, None] > 0, older, queued)
             frames = env.step(send)
+            frame_ns = env.frame_times_ns() if realtime else np.full(n, tick * 100_000_000, np.int64)
             if realtime:
                 send = env.executed_actions()
-                if learn and tick:
-                    R.y["policy"][(tick - 1) % H] = torch.from_numpy((~env.late_actions() & (send == queued).all(1)).astype(np.float32))
             d, live = env.dones(), env.live()
             completed += int(d.sum())
             if watch:
@@ -432,10 +296,6 @@ def play(
             lat = env.latency_ms() if realtime else None
             if lat is not None and tick == 0:
                 lats.extend(np.asarray(lat, np.float32).tolist())
-            with lock:
-                if fresh[0]:
-                    actor.load_state_dict(fresh[0])
-                    fresh[0] = None
             ft = torch.from_numpy(frames).to(dev)
             patches, cls = eyes(ft)
             gray = F.interpolate(ft.permute(0, 3, 1, 2).float().mean(1, keepdim=True), (60, 80), mode="area").round().to(torch.uint8)[:, 0]
@@ -476,15 +336,32 @@ def play(
             h = h * (1 - torch.from_numpy(d.astype(np.float32)).to(dev)).unsqueeze(1)
             with torch.no_grad(), cast():
                 a, _, mu, v, succ, _, h2 = policy({k: u.unsqueeze(0) for k, u in x.items()}, h)
-            if learn:
-                R.y["policy"][row] = 1
-                for k, u in (x | {"act": a[0], "mu": mu[0], "val": v[0], "h0": h}).items():
-                    slots[k][row].copy_(u, non_blocking=True)
             h = h2
             older, queued = queued, a[0].cpu().numpy()
             if realtime:
                 env.submit(queued)
                 lats.extend(np.asarray(env.latency_ms(), np.float32).tolist())
+            if experience:
+                state = h2.detach().cpu().numpy().astype(np.float16)
+                if previous is not None:
+                    stable = np.array([g is not None and g == goal[i] and g in skills and
+                                       previous["version"][i] == skills[g].version and
+                                       g not in mind.suspect and previous["segment"][i] == seg0[i]
+                                       for i, g in enumerate(previous["goal"])])
+                    elapsed = (frame_ns - previous["ns"]) / 100_000_000
+                    valid = live & ~d & previous["valid"] & (stable | endpoint) & (elapsed >= 0.5) & (elapsed <= 1.5)
+                    experience.add({**{k: previous[k][valid].copy() for k in
+                                      ("h", "prior", "open", "mu", "goal", "version", "segment", "session", "env", "ep", "tick")},
+                                    "next_h": state[valid].copy(), "act": send[valid].astype(np.int8),
+                                    "elapsed": elapsed[valid].astype(np.float32),
+                                    "reward": reward[valid].copy(), "terminal": terminal[valid].copy()})
+                previous = {"h": state, "prior": prior.cpu().numpy().astype(np.float16),
+                            "mu": mu[0].cpu().numpy().astype(np.float16), "ns": frame_ns,
+                            "open": opened.cpu().numpy().astype(np.float16), "goal": np.array([g or "" for g in goal], "U48"),
+                            "version": np.array([skills[g].version if g else 0 for g in goal], np.int32),
+                            "segment": seg0.copy(), "valid": live & np.array([g is not None and g not in mind.suspect for g in goal]),
+                            "session": np.full(n, run_meta["replay_session"], np.int64),
+                            "env": np.arange(n, dtype=np.int16), "ep": ep.copy(), "tick": etick.copy()}
             psucc = torch.sigmoid(succ[0]).cpu().numpy()
             for i, w in enumerate(writers):
                 if live[i]:
@@ -496,13 +373,18 @@ def play(
             tick += 1
             st["ticks"] += n
             win["goal_ticks"], win["ticks"], win["press"] = win["goal_ticks"] + int(has.sum()), win["ticks"] + n, win["press"] + send[:, 1:].sum(0)
-            while learn and not realtime and len(pending) > 64 and worker.is_alive():
-                time.sleep(0.005)
             if tick % steps:
                 continue
             for w in writers:
                 w.flush()
             mind.ledger.save()
+            if learn and ckpt.exists() and ckpt.stat().st_mtime_ns != loaded_mtime:
+                k = torch.load(ckpt, map_location=dev, weights_only=False)
+                if feature_id(k["s1"]) != body_id:
+                    raise RuntimeError("Replay head learner changed the frozen representation")
+                actor.load_state_dict(k["s1"])
+                st["updates"] = k["st"]["updates"]
+                loaded_mtime = ckpt.stat().st_mtime_ns
             if win["episodes"] >= 2 * n:
                 rate = {k: round(v / win["episodes"], 4) for k, v in win["reached"].items()}
                 event = {"episodes": win["episodes"], "depth": round(win["depth"] / win["episodes"], 4), "goal_frac": round(win["goal_ticks"] / win["ticks"], 4), "reached": rate, "skills": win["skills"], "began": win["began"]}
@@ -529,11 +411,15 @@ def play(
                 ep_start[:] = tick
             st["seconds"] = time.perf_counter() - t00
     finally:
-        halt.set()
-        if learn:
-            worker.join()
-            save()
+        if effects is not None:
+            for i in range(n):
+                if goal[i] is not None:
+                    effect(i, skills[goal[i]], "censored", since[i])
+                if parked[i]:
+                    effect(i, parked[i][3], "censored", parked[i][1])
+        if experience:
+            experience.flush()
         for w in writers:
             w.flush()
         mind.ledger.save()
-    return {"ticks": st["ticks"], "lat_ms": lats}
+    return {"ticks": st["ticks"], "lat_ms": lats, "effects": effects}

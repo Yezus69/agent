@@ -68,6 +68,31 @@ class Writer:
         self.ep, self.tick = self.ep + 1, 0
 
 
+class Experience:
+    def __init__(self, run):
+        self.path = Path(run) / "replay"
+        self.path.mkdir(exist_ok=True)
+        self.part = 1 + max((int(p.stem) for p in self.path.glob("*.npz") if p.stem.isdigit()), default=-1)
+        self.rows, self.count = [], 0
+
+    def add(self, rows):
+        if not len(rows["reward"]):
+            return
+        self.rows.append(rows)
+        self.count += len(rows["reward"])
+        if self.count >= 4096:
+            self.flush()
+
+    def flush(self):
+        if not self.rows:
+            return
+        path = self.path / f"{self.part:06d}.npz"
+        tmp = path.with_suffix(".tmp.npz")
+        np.savez(tmp, **{k: np.concatenate([r[k] for r in self.rows]) for k in self.rows[0]})
+        os.replace(tmp, path)
+        self.part, self.rows, self.count = self.part + 1, [], 0
+
+
 def load(run, env, ep, t0, t1):
     out, t0 = {}, max(t0, 0)
     for path in sorted((Path(run) / "episodes").glob(f"e{env:02d}_{ep:05d}_*.npz")):
@@ -78,7 +103,8 @@ def load(run, env, ep, t0, t1):
         if hi <= lo:
             continue
         rows = {k: z[k][lo:hi] for k in ("pad", "goal", "reward", "ns", "lat_ms", "match", "motion", "cut", "dark", "p_success")}
-        rows["frames"] = [unjpeg(z["jpeg"][z["off"][i] : z["off"][i + 1]].tobytes()) for i in range(lo, hi)]
+        jpg, off = z["jpeg"], z["off"]
+        rows["frames"] = [unjpeg(jpg[off[i] : off[i + 1]].tobytes()) for i in range(lo, hi)]
         rows["tick"] = np.arange(lo, hi) + int(z["tick0"])
         if out and list(z["names"]) != out["names"]:
             break
