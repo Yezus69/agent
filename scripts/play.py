@@ -72,19 +72,16 @@ def arguments():
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
     p.add_argument("--minutes", type=float, required=True)
-    p.add_argument("--envs", type=int, default=32)
+    p.add_argument("--envs", type=int, default=16)
     p.add_argument("--realtime", action="store_true")
-    p.add_argument("--resume", action="store_true")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--steps", type=int, default=128)
-    p.add_argument("--record", type=int, default=4)
+    p.add_argument("--episodes", type=int, default=0)
+    p.add_argument("--film", type=int, default=4)
     p.add_argument("--shards", type=int, default=8)
-    p.add_argument("--episode-ticks", type=int, default=2400)
-    p.add_argument("--ring", type=int, default=768)
-    p.add_argument("--capture", action="store_true")
-    p.add_argument("--probe-rate", type=float)
-    p.add_argument("--adapters")
-    p.add_argument("--buttons")
+    p.add_argument("--episode-ticks", type=int, default=3600)
+    p.add_argument("--shuffle", action="store_true")
+    p.add_argument("--adapters", default="0")
+    p.add_argument("--buttons", default="A,B,Z")
     p.add_argument("--exe")
     return p
 
@@ -97,7 +94,7 @@ if __name__ == "__main__":
     env = make_env(args, run)
     miles = Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, ring=args.ring, capture=args.capture, probe_rate=args.probe_rate, watch=miles)
+        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]
