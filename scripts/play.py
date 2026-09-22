@@ -32,6 +32,7 @@ class Milestones:
         self.height = np.full(n, -1e9)
         self.tick, self.first_castle, self.first_course = np.zeros(n, int), np.full(n, -1), np.full(n, -1)
         self.landed = np.zeros(n, bool)
+        self.deaths, self.dying = np.zeros(n, int), np.zeros(n, bool)
         self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
         self.window = self.total | {"course_height_max": None}
         self.available = None
@@ -52,9 +53,10 @@ class Milestones:
             if self.height[i] > -1e9:
                 self.window["course_height_max"] = max(self.window["course_height_max"] or -1e9, float(self.height[i]))
             with open(self.path.with_name("eval_episodes.jsonl"), "a") as f:
-                f.write(json.dumps({"env": int(i), "ticks": int(self.tick[i]), "castle": int(self.first_castle[i]), "course": int(self.first_course[i]), "course_y_max": float(self.height[i]) if self.height[i] > -1e9 else None, "star": bool(self.star[i])}) + chr(10))
+                f.write(json.dumps({"env": int(i), "ticks": int(self.tick[i]), "castle": int(self.first_castle[i]), "course": int(self.first_course[i]), "course_y_max": float(self.height[i]) if self.height[i] > -1e9 else None, "star": bool(self.star[i]), "deaths": int(self.deaths[i])}) + chr(10))
             self.castle[i] = self.course[i] = self.star[i] = False
             self.height[i], self.tick[i], self.first_castle[i], self.first_course[i], self.landed[i] = -1e9, 0, -1, -1, False
+            self.deaths[i], self.dying[i] = 0, False
         if self.available:
             castle = (t["level"] == 6) if "level" in t.dtype.names else (t["flags"] & 8) != 0
             course = (t["level"] == 9) if "level" in t.dtype.names else (t["flags"] & 16) != 0
@@ -67,6 +69,9 @@ class Milestones:
                 self.height = np.where(course & self.landed, np.maximum(self.height, t["y"]), self.height)
         self.tick += 1
         self.star |= t["stars"] > 0
+        dying = (t["flags"] & 2) != 0 if "level" not in t.dtype.names else (t["health"] < 256) if "health" in t.dtype.names else np.zeros(len(t), bool)
+        self.deaths += dying & ~self.dying
+        self.dying = dying
         if time.time() - self.last >= self.every:
             self.flush()
 
