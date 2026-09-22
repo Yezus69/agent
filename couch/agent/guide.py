@@ -15,19 +15,23 @@ from couch.configs import load as load_config
 URL = os.environ.get("COUCH_THINK_URL", "http://127.0.0.1:8091")
 
 CORE = """You are System 2, the thinker of one game-playing agent. System 1 plays every 100 ms and never waits for you.
-In each scene System 1 steers the avatar toward the target object you named for that scene: a small vision model
-reads, on every frame, where that object is (left/middle/right/none) and how close the avatar is to it
+In each scene System 1 steers the avatar toward the targets you named for that scene: a small vision model
+reads, on every frame, where a target is (left/middle/right/none) and how close the avatar is to it
 (near/far/unknown), and System 1's learned map of how the stick moves things on screen chooses the pad.
-Your job is to name what System 1 should move toward next. You never press buttons and you never judge success:
+Your job is to name what System 1 should move toward. You never press buttons and you never judge success:
 progress is measured from the agent's own play (which scenes it reaches and how long it stays).
 A good target is VISIBLE in the frames you are shown, lies on the way to the next step of the objective, and is
 named as it looks on screen (a short noun phrase with colour and shape) so that it can be recognised in single
-frames. If a previous target did not help, say why and name a different one."""
+frames. The targets of a scene form an ordered CHAIN of waypoints along the route: System 1 pursues the LAST target
+in the chain that is visible in the current frame, otherwise the first one. A winding route needs waypoints that are
+each visible from where the previous one leads; a big landmark straight ahead is useless if a cliff or a gap lies in
+between. When the agent already reaches a waypoint, extend the chain with the next one visible from there. If a
+target did not help, say why and drop or replace it."""
 
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["seen", "reason", "name", "phrase", "use"], "properties": {
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["seen", "reason", "new_name", "new_phrase", "chain"], "properties": {
     "seen": {"type": "string"}, "reason": {"type": "string"},
-    "name": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,23}$"}, "phrase": {"type": "string"},
-    "use": {"type": "string", "enum": ["replace", "add"]}}}
+    "new_name": {"type": "string", "pattern": "^([a-z][a-z0-9_]{1,23})?$"}, "new_phrase": {"type": "string"},
+    "chain": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 6}}}
 
 
 def episodes(run, last=200):
@@ -60,23 +64,43 @@ def frontier(led, least=3):
     return reached[-1] if reached else None
 
 
-def trials(run, scene, target, last=200, least=20):
-    return [(p, [i for i, (s, t) in enumerate(zip(scenes, targets)) if s == scene and t == target]) for p, scenes, _, targets in episodes(run, last)
-            if sum(s == scene and t == target for s, t in zip(scenes, targets)) >= least]
+def trials(run, scene, since, least=20):
+    return [(p, [i for i, x in enumerate(scenes) if x == scene]) for p, scenes, _, _ in episodes(run, 400) if p.stat().st_mtime > since and scenes.count(scene) >= least]
 
 
-def stall_frames(run, scene, target, k=12, seed=0):
-    rng, picks = np.random.default_rng(seed), []
-    for p, idx in trials(run, scene, target):
-        if len(idx) >= 20:
-            picks.append((p, idx[len(idx) // 3:]))
-    rng.shuffle(picks)
-    out = []
-    for p, idx in picks[:k]:
-        z = np.load(p)
-        i = idx[int(rng.integers(len(idx)))]
-        out.append(bytes(z["jpg"][z["off"][i]:z["off"][i + 1]]))
-    return out
+def jpeg(path, i):
+    z = np.load(path)
+    return bytes(z["jpg"][z["off"][i]:z["off"][i + 1]])
+
+
+def frontier_frames(run, scene, since, rare=8, common=4, seed=0):
+    rows = []
+    for p, idx in trials(run, scene, since):
+        idx = idx[15:]
+        z = np.load(p)["f"][idx].astype(np.float32)
+        spread = z[:, 768:].reshape(len(idx), -1, 768).std(1).mean(1)
+        rows += [(p, i, v / np.linalg.norm(v), s) for i, v, s in zip(idx, z[:, :768], spread)]
+    if rows:
+        cut = np.percentile([r[3] for r in rows], 40)
+        rows = [r for r in rows if r[3] >= cut]
+    if len(rows) < rare + common:
+        return [], []
+    F = np.stack([r[2] for r in rows])
+    rng = np.random.default_rng(seed)
+    ref = F[rng.choice(len(F), min(2000, len(F)), replace=False)]
+    score = 1 - np.sort(F @ ref.T, 1)[:, -10:].mean(1)
+    used, picked = {}, []
+    for j in np.argsort(-score):
+        gray = np.asarray(Image.open(io.BytesIO(jpeg(rows[j][0], rows[j][1]))).convert("L"), np.float32)
+        if gray.std() < 40 or not 40 < gray.mean() < 190:
+            continue
+        if used.get(rows[j][0], 0) < 2:
+            used[rows[j][0]] = used.get(rows[j][0], 0) + 1
+            picked.append(int(j))
+        if len(picked) == rare:
+            break
+    typical = [int(j) for j in rng.choice(np.argsort(score)[: len(score) // 2], common, replace=False)]
+    return [jpeg(rows[j][0], rows[j][1]) for j in picked], [jpeg(rows[j][0], rows[j][1]) for j in typical]
 
 
 class Guide:
@@ -96,21 +120,28 @@ class Guide:
         with open(self.notes, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(row | {"wall": time.time()}) + "\n")
 
-    def ask(self, scene, jpegs, led):
+    def noun_text(self, name):
+        import torch
+        p = self.body / "nouns" / f"{name}.pt"
+        return torch.load(p, weights_only=False, map_location="cpu").get("text", name) if p.exists() else name
+
+    def ask(self, scene, rare, typical, led):
         plan = self.plan()
         nouns = next(s for s in plan["scenes"] if s["name"] == scene).get("nouns", [])
-        texts = {n: self.noun_text(n) for n in nouns}
-        past = [h for h in self.history() if h.get("scene") == scene][-6:]
+        library = {p.stem: self.noun_text(p.stem) for p in sorted((self.body / "nouns").glob("*.pt"))}
+        past = [{k: h.get(k) for k in ("decision", "result")} for h in self.history() if h.get("scene") == scene][-6:]
         text = (f"SCENE '{scene}' is the deepest scene the agent reaches regularly, and it rarely gets further.\n"
                 f"Ledger of the agent's own recent episodes (no telemetry): {json.dumps(led)}\n"
-                f"Current targets for this scene, in order (the first is always pursued, later ones take over while visible): {json.dumps(texts)}\n"
+                f"Current chain for this scene: {json.dumps([{n: library.get(n, n)} for n in nouns])}\n"
+                f"Targets System 1 already knows (id: phrase): {json.dumps(library)}\n"
                 f"Your earlier decisions for this scene and what happened: {json.dumps(past)}\n"
-                f"Below are {len(jpegs)} frames from the agent's own play in this scene while it pursued the current first target, taken after it had already spent a while there.")
+                f"Frames 1-{len(rare)} are the RAREST places the agent reached in this scene since the last change (its frontier, the farthest it gets); "
+                f"frames {len(rare) + 1}-{len(rare) + len(typical)} are where it usually is.")
         content = [{"type": "text", "text": text}]
-        for i, jp in enumerate(jpegs):
-            content.append({"type": "text", "text": f"Frame {i + 1}:"})
+        for i, jp in enumerate(rare + typical):
+            content.append({"type": "text", "text": f"Frame {i + 1}{' (frontier)' if i < len(rare) else ' (typical)'}:"})
             content.append({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jp).decode()}})
-        content.append({"type": "text", "text": "Say what you see the avatar doing and what blocks it (seen), what it should move toward next and why (reason), then name ONE target: an id (name), the noun phrase as it looks on screen (phrase), and whether it replaces the current first target or is added as a target that takes over when visible (use). Answer in JSON."})
+        content.append({"type": "text", "text": "Say what you see the avatar doing at its frontier and what blocks it (seen) and what it should move toward next and why (reason). If a new target is needed, give its id (new_name) and the noun phrase as it looks on screen (new_phrase); otherwise leave both empty. Then give the full new chain for this scene as a list of ids (chain), using known ids and the new id. Answer in JSON."})
         body = {"messages": [{"role": "system", "content": "GAME BRIEF\n" + self.brief + "\n\n" + CORE}, {"role": "user", "content": content}],
                 "temperature": 0.3, "max_tokens": 4096, "response_format": {"type": "json_schema", "json_schema": {"name": "target", "strict": True, "schema": SCHEMA}}}
         with urlopen(Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}), timeout=600) as r:
@@ -120,48 +151,44 @@ class Guide:
             raise ValueError(f"incomplete answer: {choice.get('finish_reason')}")
         return json.loads(choice["message"]["content"]), answer.get("usage")
 
-    def noun_text(self, name):
-        import torch
-        p = self.body / "nouns" / f"{name}.pt"
-        return torch.load(p, weights_only=False, map_location="cpu").get("text", name) if p.exists() else name
-
     def teach(self, scene, decision, limit=1500):
-        from couch.agent.label import fit, frames
-        f, images, groups = frames(self.run, scene, limit)
-        if len(f) < 100:
-            return {"error": f"only {len(f)} frames of scene {scene}"}
-        name = re.sub(r"[^a-z0-9_]", "_", decision["name"].lower())[:24]
-        logp = self.labeler(images, decision["phrase"])
-        report = fit(self.body, name, decision["phrase"], f, logp, groups)
-        if report["seen"] < 0.05:
-            return report | {"accepted": False, "why": "the vision model almost never sees this target in the scene's frames"}
+        report = {}
+        name = re.sub(r"[^a-z0-9_]", "_", decision["new_name"].lower())[:24]
+        if name and decision["new_phrase"].strip():
+            from couch.agent.label import fit, frames
+            f, images, groups = frames(self.run, scene, limit)
+            if len(f) < 100:
+                return {"error": f"only {len(f)} frames of scene {scene}"}
+            report = fit(self.body, name, decision["new_phrase"], f, self.labeler(images, decision["new_phrase"]), groups)
+        chain = [n for n in decision["chain"] if (self.body / "nouns" / f"{n}.pt").exists()]
+        if not chain:
+            return report | {"accepted": False, "why": "the chain names no known target"}
         plan = self.plan()
         for s in plan["scenes"]:
             if s["name"] == scene:
-                nouns = [n for n in s.get("nouns", []) if n != name]
-                s["nouns"] = [name] + nouns[1:] if decision["use"] == "replace" and nouns else nouns + [name] if decision["use"] == "add" else [name]
+                s["nouns"] = chain
         tmp = self.body / "plan.tmp"
         tmp.write_text(json.dumps(plan, indent=1))
         os.replace(tmp, self.body / "plan.json")
-        return report | {"accepted": True, "plan": plan}
+        return report | {"accepted": True, "chain": chain}
 
-    def step(self, least=3, trial=6):
+    def step(self, least=3, trial=6, episode_seconds=420):
         plan = self.plan()
         led = ledger(self.run, plan)
         scene = frontier(led, least)
         if scene is None:
             return None
-        nouns = next(s for s in plan["scenes"] if s["name"] == scene).get("nouns", [])
-        current = nouns[0] if nouns else ""
-        if len(trials(self.run, scene, current)) < trial:
-            return {"scene": scene, "waiting": f"fewer than {trial} episodes have pursued {current or 'the default'} in {scene} for 20 decisions"}
-        jpegs = stall_frames(self.run, scene, current)
-        if len(jpegs) < 4:
+        edits = [h["wall"] for h in self.history() if h.get("scene") == scene and h.get("result", {}).get("accepted")]
+        since = (max(edits) + episode_seconds) if edits else 0
+        if len(trials(self.run, scene, since)) < trial:
+            return {"scene": scene, "waiting": f"fewer than {trial} episodes with 20 decisions in {scene} since the last edit"}
+        rare, typical = frontier_frames(self.run, scene, since)
+        if not rare:
             return None
         t0 = time.time()
-        decision, usage = self.ask(scene, jpegs, led)
+        decision, usage = self.ask(scene, rare, typical, led)
         result = self.teach(scene, decision)
-        row = {"scene": scene, "ledger": led, "decision": decision, "result": {k: v for k, v in result.items() if k != "plan"}, "seconds": round(time.time() - t0, 1), "usage": usage}
+        row = {"scene": scene, "ledger": led, "decision": decision, "result": result, "seconds": round(time.time() - t0, 1), "usage": usage}
         self.note(row)
         return row
 
