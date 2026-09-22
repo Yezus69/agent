@@ -58,7 +58,7 @@ class S1(nn.Module):
         m = self.motion(torch.stack([g[:, 0], g[:, 0] - g[:, 1]], 1))
         return self.mix(torch.cat([a, m, self.pad(self.onehot(x["prev_pad"]))], 1))
 
-    def forward(self, x, h, action=None):
+    def forward(self, x, h, action=None, compute_drift=True):
         T, B = x["meta"].shape[:2]
         z = self.see({k: v.flatten(0, 1) for k, v in x.items() if k not in ("prior", "open")}).view(T, B, -1)
         with torch.autocast("cuda", enabled=False):
@@ -69,9 +69,31 @@ class S1(nn.Module):
         logp = [F.log_softmax(l, -1) for l in (ref + r).split(self.factors, -1)]
         if action is None:
             action = torch.cat([torch.multinomial(p.flatten(0, 1).exp(), 1) for p in logp], 1).view(T, B, -1)
-        drift = sum((p.exp() * (p - F.log_softmax(q, -1))).sum(-1) for p, q in zip(logp, ref.split(self.factors, -1)))
+        drift = sum((p.exp() * (p - F.log_softmax(q, -1))).sum(-1) for p, q in zip(logp, ref.split(self.factors, -1))) if compute_drift else None
         probs, feat = torch.cat([p.exp() for p in logp], -1), hs if self.direct else hs.detach()
         return action, r, probs, self.value(feat).squeeze(-1).float(), self.success(feat).squeeze(-1).float(), drift, h[0]
+
+    @torch.no_grad()
+    def capture(self, x, h):
+        inputs, state = {k: v.clone() for k, v in x.items()}, h.clone()
+        stream = torch.cuda.Stream(h.device)
+        stream.wait_stream(torch.cuda.current_stream(h.device))
+        with torch.cuda.stream(stream), torch.autocast("cuda", torch.bfloat16, cache_enabled=False):
+            for _ in range(3):
+                self(inputs, state, compute_drift=False)
+        torch.cuda.current_stream(h.device).wait_stream(stream)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream), torch.autocast("cuda", torch.bfloat16, cache_enabled=False):
+            outputs = self(inputs, state, compute_drift=False)
+
+        def replay(x, h):
+            for k, v in x.items():
+                inputs[k].copy_(v)
+            state.copy_(h)
+            graph.replay()
+            return tuple(v.clone() if v is not None else None for v in outputs)
+
+        return replay
 
 
 def prior_logits(factors, buttons, rel, mode, named, beta, prev):

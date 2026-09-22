@@ -135,7 +135,6 @@ def play(
     elif learn and ckpt.exists():
         raise SystemExit(f"{ckpt} exists: pass --resume or choose a new run directory")
     actor.load_state_dict(learner.state_dict())
-    torch.manual_seed(seed)
     if not learn:
         st.update(ticks=0, seconds=0.0, dropped=0)
 
@@ -187,6 +186,8 @@ def play(
     blank = lambda: {"began": time.time(), "episodes": 0, "depth": 0, "goal_ticks": 0, "ticks": 0, "skills": {}, "reached": {}, "press": np.zeros(nfac - 1)}
     win = blank()
     h = torch.zeros((n, actor.hidden), device=dev)
+    policy = actor.capture({k: v.to(dev) for k, v in Ring(1, n, P, nfac, nf, actor.hidden).x.items()}, h) if realtime else lambda x, h: actor(x, h, compute_drift=False)
+    torch.manual_seed(seed)
     queued = older = np.zeros((n, nfac), np.int64)
     queued[:, 0] = older[:, 0] = 12
     prev_ft = prev_cls = prev_gray = None
@@ -467,7 +468,7 @@ def play(
             x = {"patches": patches, "gray": torch.stack([gray, prev_gray], 1), "text": text, "target": tgt, "meta": meta, "prev_pad": torch.from_numpy(send).to(dev), "prior": prior, "open": opened}
             h = h * (1 - torch.from_numpy(d.astype(np.float32)).to(dev)).unsqueeze(1)
             with torch.no_grad(), cast():
-                a, _, mu, v, succ, _, h2 = actor({k: u.unsqueeze(0) for k, u in x.items()}, h)
+                a, _, mu, v, succ, _, h2 = policy({k: u.unsqueeze(0) for k, u in x.items()}, h)
             if learn:
                 R.y["policy"][row] = 1
                 for k, u in (x | {"act": a[0], "mu": mu[0], "val": v[0], "h0": h}).items():
@@ -499,7 +500,8 @@ def play(
                 rate = {k: round(v / win["episodes"], 4) for k, v in win["reached"].items()}
                 event = {"episodes": win["episodes"], "depth": round(win["depth"] / win["episodes"], 4), "goal_frac": round(win["goal_ticks"] / win["ticks"], 4), "reached": rate, "skills": win["skills"], "began": win["began"]}
                 store.emit(run, "window", **event)
-                log(event | {"ticks": st["ticks"], "tps": round(win["ticks"] / (time.perf_counter() - t_win), 1), "updates": st["updates"], "press": dict(zip(buttons, (win["press"] / win["ticks"]).round(4).tolist()))})
+                timing = {"latency_ms": dict(zip(("p50", "p99"), np.nanpercentile(lats, [50, 99]).round(2).tolist())), "deadlines": env.deadline_stats()} if realtime else {}
+                log(event | timing | {"ticks": st["ticks"], "tps": round(win["ticks"] / (time.perf_counter() - t_win), 1), "updates": st["updates"], "press": dict(zip(buttons, (win["press"] / win["ticks"]).round(4).tolist()))})
                 win, t_win = blank(), time.perf_counter()
             if (tick // steps) % round_every == 0 and tops:
                 store.emit(run, "round", update=st["updates"], skills={k: {**mind.ledger.row(k), "top": sorted(v, key=lambda c: -c[4])[:3]} for k, v in tops.items()})

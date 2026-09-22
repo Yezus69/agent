@@ -643,6 +643,9 @@ class Think:
         if self.views:
             content.append({"type": "text", "text": "Additional requested frames / target generalisation probes:"})
             content.extend(self.images(self.views))
+        checks = {name: {k: self.checked[name]["report"].get(k) for k in ("pass", "errors", "counterexamples")} for name in names if name in self.checked}
+        if checks:
+            content.append({"type": "text", "text": "CURRENT CANDIDATE VALIDATION (a failed report still blocks activation after other tool calls)\n" + json.dumps(checks)})
         content.append({"type": "text", "text": "LAST TOOL RESULT\n" + json.dumps(feedback)})
         instruction = "Choose ONE tool now. Return only JSON with thought, tool and args matching the schema."
         if event["kind"] == "program_gap" and "interrupted_by" in event:
