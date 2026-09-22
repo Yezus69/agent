@@ -34,7 +34,7 @@ def episodes(run, last=200):
     out = []
     for p in sorted((Path(run) / "episodes").glob("e*_*.npz"), key=lambda p: p.stat().st_mtime)[-last:]:
         z = np.load(p)
-        out.append((p, list(z["scene"]), json.loads(str(z["outcome"]))))
+        out.append((p, list(z["scene"]), json.loads(str(z["outcome"])), list(z["target"])))
     return out
 
 
@@ -42,7 +42,7 @@ def ledger(run, plan, last=200):
     order = [s["name"] for s in reversed(plan["scenes"])]
     rank = {s: i for i, s in enumerate(order)}
     rows = {s: {"entered": 0, "exited": 0, "ended": 0, "decisions": 0} for s in order}
-    for _, scenes, outcome in episodes(run, last):
+    for _, scenes, outcome, _ in episodes(run, last):
         seen = [s for s in scenes if s in rank]
         if not seen or outcome.get("censored"):
             continue
@@ -60,10 +60,14 @@ def frontier(led, least=3):
     return reached[-1] if reached else None
 
 
-def stall_frames(run, scene, k=12, last=60, seed=0):
+def trials(run, scene, target, last=200, least=20):
+    return [(p, [i for i, (s, t) in enumerate(zip(scenes, targets)) if s == scene and t == target]) for p, scenes, _, targets in episodes(run, last)
+            if sum(s == scene and t == target for s, t in zip(scenes, targets)) >= least]
+
+
+def stall_frames(run, scene, target, k=12, seed=0):
     rng, picks = np.random.default_rng(seed), []
-    for p, scenes, _ in episodes(run, last):
-        idx = [i for i, s in enumerate(scenes) if s == scene]
+    for p, idx in trials(run, scene, target):
         if len(idx) >= 20:
             picks.append((p, idx[len(idx) // 3:]))
     rng.shuffle(picks)
@@ -101,7 +105,7 @@ class Guide:
                 f"Ledger of the agent's own recent episodes (no telemetry): {json.dumps(led)}\n"
                 f"Current targets for this scene, in order (the first is always pursued, later ones take over while visible): {json.dumps(texts)}\n"
                 f"Your earlier decisions for this scene and what happened: {json.dumps(past)}\n"
-                f"Below are {len(jpegs)} frames from the agent's own play in this scene, taken after it had already spent a while there.")
+                f"Below are {len(jpegs)} frames from the agent's own play in this scene while it pursued the current first target, taken after it had already spent a while there.")
         content = [{"type": "text", "text": text}]
         for i, jp in enumerate(jpegs):
             content.append({"type": "text", "text": f"Frame {i + 1}:"})
@@ -141,13 +145,17 @@ class Guide:
         os.replace(tmp, self.body / "plan.json")
         return report | {"accepted": True, "plan": plan}
 
-    def step(self, least=3):
+    def step(self, least=3, trial=6):
         plan = self.plan()
         led = ledger(self.run, plan)
         scene = frontier(led, least)
         if scene is None:
             return None
-        jpegs = stall_frames(self.run, scene)
+        nouns = next(s for s in plan["scenes"] if s["name"] == scene).get("nouns", [])
+        current = nouns[0] if nouns else ""
+        if len(trials(self.run, scene, current)) < trial:
+            return {"scene": scene, "waiting": f"fewer than {trial} episodes have pursued {current or 'the default'} in {scene} for 20 decisions"}
+        jpegs = stall_frames(self.run, scene, current)
         if len(jpegs) < 4:
             return None
         t0 = time.time()
