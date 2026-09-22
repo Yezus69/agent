@@ -1,3 +1,4 @@
+import io
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,19 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from PIL import Image
+
 from couch.agent.pursuit import TEXT, WATER, QNet
+
+
+def brightness(path):
+    cache = path.with_suffix(".dark.npy")
+    if cache.exists():
+        return np.load(cache)
+    z = np.load(path)
+    g = np.array([np.asarray(Image.open(io.BytesIO(z["jpg"][z["off"][i]:z["off"][i + 1]].tobytes())).convert("L").reduce(4), np.float32).mean() for i in range(len(z["tick"]))], np.float32)
+    np.save(cache, g)
+    return g
 
 
 def rank_of(plan):
@@ -25,18 +38,31 @@ def load(runs, plan, last=600):
         z = np.load(p)
         if len(z["tick"]) < 10:
             continue
-        eps.append((z["x"], z["pick"].astype(np.int64), z["f"][:, :768].astype(np.float32), level(plan, z["scene"], z["target"])))
+        eps.append((z["x"], z["pick"].astype(np.int64), z["f"][:, :768].astype(np.float32), level(plan, z["scene"], z["target"]), brightness(p)))
     T, E = max(len(e[0]) for e in eps), len(eps)
     X, A, F7, R, V = np.zeros((T, E, 85), np.float32), np.zeros((T, E), np.int64), np.zeros((T, E, 768), np.float32), np.zeros((T, E), np.int64), np.zeros((T, E), bool)
-    for j, (x, a, f, r) in enumerate(eps):
+    D = np.full((T, E), 128, np.float32)
+    for j, (x, a, f, r, g) in enumerate(eps):
         n = len(x)
-        X[:n, j], A[:n, j], F7[:n, j], R[:n, j], V[:n, j] = x, a, f, r, True
-    return X, A, F7, R, V
+        X[:n, j], A[:n, j], F7[:n, j], R[:n, j], V[:n, j], D[:n, j] = x, a, f, r, True, g
+    return X, A, F7, R, V, D
 
 
-def events(X, F7, R, V, water_cert):
+def blackouts(R, V, D, dark=35, within=15, penalty=60):
+    T = len(R)
+    cost = np.zeros(R.shape, np.float32)
+    best = np.maximum.accumulate(R, 0)
+    for t, j in zip(*np.nonzero((D < dark) & V)):
+        if not (R[t + 1:t + within, j] > best[t, j]).any():
+            cost[t:t + penalty, j] = 1
+    return cost * V
+
+
+def events(X, F7, R, V, water_cert, D=None):
     w, b, mu, sd = (np.asarray(v, np.float32) if not np.isscalar(v) else v for v in (water_cert["w"], water_cert["b"], water_cert["mu"], water_cert["sd"]))
     cost = 1 / (1 + np.exp(-(((F7 - mu) / sd) @ w + b))) / (1 + np.exp(-X[..., 64 + WATER]))
+    if D is not None:
+        cost = np.maximum(cost, blackouts(R, V, D))
     box = 1 / (1 + np.exp(-X[..., 64 + TEXT])) > .9
     done = np.zeros((3,) + R.shape, bool)
     done[1, :-1] = box[:-1] & ~box[1:] & V[1:]
@@ -50,8 +76,8 @@ def refit(runs, body, steps=2000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     plan = json.loads((body / "plan.json").read_text())
-    X, A, F7, R, V = load(runs, plan, last)
-    cost, done = events(X, F7, R, V, torch.load(body / "certs" / "water.pt", weights_only=False))
+    X, A, F7, R, V, D = load(runs, plan, last)
+    cost, done = events(X, F7, R, V, torch.load(body / "certs" / "water.pt", weights_only=False), D)
     if shuffle:
         perm = rng.permutation(X.shape[1])
         cost, done = cost[:, perm] * V, done[:, :, perm] & V[None]

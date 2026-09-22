@@ -13,7 +13,7 @@ from couch.agent.learn import events, load
 def arm(run):
     run = Path(run)
     plan = json.loads((run / "mind" / "body" / "plan.json").read_text())
-    X, A, F7, R, V = load([run], plan, 10000)
+    X, A, F7, R, V, D = load([run], plan, 10000)
     cost, _ = events(X, F7, R, V, torch.load(run / "mind" / "body" / "certs" / "water.pt", weights_only=False))
     water = ((cost > .5) & V).sum(0) / V.sum(0)
     rows = [json.loads(l) for l in (run / "eval_episodes.jsonl").read_text().splitlines()]
