@@ -281,7 +281,9 @@ class RtFleet:
             self._start()
         now = time.perf_counter_ns()
         previous_boundary = self._boundary
-        self._boundary = max(self._boundary + 1, int((now - self._epoch) * self._hz // 1_000_000_000) + 1)
+        due = self._epoch + round((previous_boundary + 1) * 1_000_000_000 / self._hz)
+        boundary = int((now - self._epoch) * self._hz // 1_000_000_000)
+        self._boundary = max(previous_boundary + 1, boundary + (now > self._epoch + round(boundary * 1_000_000_000 / self._hz)))
         elapsed = self._boundary - previous_boundary
         self._deadline = self._epoch + round(self._boundary * 1_000_000_000 / self._hz)
         self._latency.fill(np.nan)
@@ -289,7 +291,7 @@ class RtFleet:
         self._late[:] = False
         for i, game in enumerate(self.sims):
             if game is not None:
-                self._late[i] = time.perf_counter_ns() - self._meta[i]["capture_ns"] > 1_000_000_000 / self._hz
+                self._late[i] = time.perf_counter_ns() > due
                 if not self._late[i]:
                     self._submitted[i] = actions[i]
                 sx, sy = self._sticks[self._submitted[i, 0]]
@@ -341,7 +343,7 @@ class RtFleet:
         return self._late.copy()
 
     def deadline_stats(self):
-        return {"decisions": int(self._decisions.sum()), "late_decisions": int(self._late_total.sum()), "controller_intervals": int(self._intervals.sum()), "held_intervals": int(self._held.sum())}
+        return {"clock": "scheduled_controller_boundary", "tick_hz": self._hz, "decisions": int(self._decisions.sum()), "late_decisions": int(self._late_total.sum()), "controller_intervals": int(self._intervals.sum()), "held_intervals": int(self._held.sum())}
 
     def stats(self):
         return {

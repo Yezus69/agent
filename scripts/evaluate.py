@@ -95,7 +95,7 @@ if __name__ == "__main__":
     report = {"arm": args.arm, "source": str(source), "realtime": args.realtime, "seed": args.seed, "model_seed": model_seed, "source_mind_sha256": fingerprint.hexdigest(), "checkpoint": str(checkpoint) if checkpoint.exists() else "fresh zero policy head; original initial weights unavailable", "thinker_on": (run / "mind" / "log.jsonl").exists(), "ticks": out["ticks"], "telemetry": watch.report() | {"per_episode": miles.total, "castle_course_available": miles.available, "height_available": miles.height_available}, "skills": {name: gain(name, row) for name, row in ledger().items() if "@" not in name}, "goals_recorded_envs": goals}
     report |= {"episode_limit": args.episodes, "first_recorded_episode": first_episodes}
     if len(lat):
-        report["latency_ms"] = {"p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "late_frac": float((lat > 100).mean()), "samples": len(lat)}
+        report["latency_ms"] = {"clock": "frame_capture_to_action_send", "p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "over_100ms_frac": float((lat > 100).mean()), "samples": len(lat)}
     if deadlines is not None:
         report["deadlines"] = deadlines
         report["native_stats"] = {"scope": "Per slot latest captured episode; counters reset after reboot and are not run totals.", **{key: np.asarray(value).tolist() for key, value in native_stats.items()}}
