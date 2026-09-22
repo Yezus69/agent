@@ -1,5 +1,6 @@
 import ast
 import builtins
+import hashlib
 import json
 import math
 import os
@@ -23,7 +24,7 @@ BUILTINS = {name: getattr(builtins, name) for name in
             "abs min max sum len range float int bool any all round sorted enumerate zip slice".split()}
 NUMERIC = set("abs absolute all any arange argmax argmin argsort array asarray bool_ ceil clip concatenate "
               "convolve count_nonzero cumprod cumsum diff dot exp expm1 float32 float64 floor full full_like "
-              "hypot int32 int64 interp isclose isfinite isinf isnan linspace log log1p logical_and logical_not "
+              "hypot int32 int64 interp inf isclose isfinite isinf isnan linspace log log1p logical_and logical_not "
               "logical_or logical_xor max maximum mean median min minimum nan nanmax nanmean nanmedian nanmin "
               "nanstd nansum nan_to_num newaxis nonzero ones ones_like pad percentile quantile repeat reshape "
               "round sign sin sqrt stack std sum tanh transpose unique where zeros zeros_like".split())
@@ -57,7 +58,7 @@ class _Loops(ast.NodeTransformer):
         return node
 
 
-def _compile(source, functions, fields=()):
+def _compile(source, functions, fields=(), optional=()):
     try:
         if not isinstance(source, str) or len(source) > 32768:
             raise SkillError("source must be a string of at most 32768 characters")
@@ -103,8 +104,8 @@ def _compile(source, functions, fields=()):
                     raise SkillError("expanded, private and out keyword arguments are forbidden")
                 if isinstance(item, ast.AnnAssign) or (isinstance(item, ast.comprehension) and item.is_async):
                     raise SkillError("annotations and async comprehensions are forbidden")
-        if found != set(functions) or set(metadata) != set(fields):
-            raise SkillError(f"required functions: {', '.join(functions)}; metadata: {', '.join(fields)}")
+        if not set(functions).difference(optional) <= found or set(metadata) != set(fields):
+            raise SkillError(f"required functions: {', '.join(name for name in functions if name not in optional)}; metadata: {', '.join(fields)}")
         budget = [0]
 
         def iterate(values):
@@ -127,7 +128,7 @@ def _compile(source, functions, fields=()):
                     raise SkillError(f"{fn.__name__}: {type(exc).__name__}: {exc}") from exc
             return call
 
-        return metadata, {name: wrap(scope[name]) for name in functions}
+        return metadata, {name: wrap(scope[name]) for name in found}
     except SkillError:
         raise
     except Exception as exc:
@@ -139,21 +140,25 @@ class Skill:
         self.name, self.version, self.source = name, version, source
         self.text, self.targets, self.prior = metadata["TEXT"], metadata["TARGETS"], metadata["PRIOR"]
         self.buttons, self.timeout, self._functions = metadata["BUTTONS"], metadata["TIMEOUT"], functions
+        self.has_control = "control" in functions
+        self.key = hashlib.sha256(json.dumps([self.text, self.targets]).encode()).hexdigest()[:32]
 
-    def progress(self, s):
-        try:
-            result = np.asarray(self._functions["progress"](s), dtype=np.float32)
-            if result.shape != (s.T,):
-                raise SkillError(f"{self.name}.progress returned shape {result.shape}; expected ({s.T},), one value per frame, not a scalar")
-            if not np.isfinite(result).all():
-                raise SkillError(f"{self.name}.progress returned {int((~np.isfinite(result)).sum())} nonfinite values")
-            if ((result < 0) | (result > 1)).any():
-                raise SkillError(f"{self.name}.progress range {result.min():.3f}..{result.max():.3f} is outside 0..1")
-            return result
-        except SkillError:
-            raise
-        except Exception as exc:
-            raise SkillError(f"{self.name}.progress: {exc}") from exc
+    def control(self, s, p):
+        result = np.asarray(self._functions["control"](s, p), np.float32) if self.has_control else np.zeros(p.T, np.float32)
+        if result.shape != (p.T,):
+            raise SkillError(f"{self.name}.control returned shape {result.shape}; expected ({p.T},), one utility per candidate")
+        if not np.isfinite(result).all():
+            raise SkillError(f"{self.name}.control returned {int((~np.isfinite(result)).sum())} nonfinite utilities")
+        if ((result < -1) | (result > 1)).any():
+            raise SkillError(f"{self.name}.control utilities must lie in [-1,1]")
+        return result
+
+    def control_only(self, other):
+        if other is None or not (self.has_control or other.has_control):
+            return False
+        body = lambda source: ast.dump(ast.Module([node for node in ast.parse(source).body
+                                                  if not isinstance(node, ast.FunctionDef) or node.name != "control"], type_ignores=[]))
+        return body(self.source) == body(other.source) and ast.dump(ast.parse(self.source)) != ast.dump(ast.parse(other.source))
 
     def _verdict(self, name, s):
         value = self._functions[name](s)
@@ -173,7 +178,7 @@ def compile_skill(name, source, version=0):
     if type(version) is not int or version < 0:
         raise SkillError("version must be a nonnegative integer")
     fields = ("TEXT", "TARGETS", "PRIOR", "BUTTONS", "TIMEOUT")
-    metadata, functions = _compile(source, {"progress": ["s"], "success": ["s"], "failure": ["s"]}, fields)
+    metadata, functions = _compile(source, {"progress": ["s"], "success": ["s"], "failure": ["s"], "control": ["s", "p"]}, fields, optional=("progress", "control"))
     if not isinstance(metadata["TEXT"], str) or not metadata["TEXT"].strip():
         raise SkillError("TEXT must be nonempty text")
     for key in ("TARGETS", "BUTTONS"):
@@ -199,16 +204,16 @@ def compile_program(source):
     return program
 
 
-def _statuses(skill, s, indices):
+def _statuses(skill, s, indices, start=0):
     status = np.zeros(s.T, dtype=np.int8)
     for tick in indices:
-        if tick < GRACE:
+        if tick - start < GRACE:
             continue
         window = s[max(tick + 1 - WINDOW, 0):tick + 1]
         yes, no = skill.success(window), skill.failure(window)
         if yes and no:
             raise SkillError(f"{skill.name}: success and failure both fired at tick {tick}")
-        status[tick] = 1 if yes else 2 if no else 3 if tick >= skill.timeout else 0
+        status[tick] = 1 if yes else 2 if no else 3 if tick - start >= skill.timeout else 0
         if status[tick]:
             break
     return status
@@ -290,6 +295,7 @@ class Mem:
         if outcome not in ("success", "failure", "timeout"):
             raise SkillError("outcome must be success, failure or timeout")
         self._count[goal] = self.count(goal) + 1
+        self._events[goal, self.now] = (outcome, self.now)
         self._at[goal, outcome] = self._at[goal, None] = self.now
         if outcome == "success":
             self._done.add(goal)
@@ -299,8 +305,21 @@ class Mem:
     def ago(self, name, outcome=None):
         return self.now - self._at[name, outcome] if (name, outcome) in self._at else 10**9
 
+    def review(self, goal, recorded_tick, outcome, endpoint_tick):
+        if outcome == "unknown":
+            self._events.pop((goal, recorded_tick), None)
+        else:
+            self._events[goal, recorded_tick] = (outcome, endpoint_tick)
+        self._done, self._count, self._at = set(), {}, {}
+        for (name, _), (verdict, tick) in sorted(self._events.items(), key=lambda item: item[1][1]):
+            self._count[name] = self.count(name) + 1
+            self._at[name, verdict] = self._at[name, None] = tick
+            if verdict == "success":
+                self._done.add(name)
+
     def reset(self):
         self._done, self._count, self._at, self.goal, self.ticks, self.now = set(), {}, {}, None, 0, 0
+        self._events = {}
 
 
 class Mind:
@@ -364,6 +383,14 @@ class Mind:
 
     def propose(self, name, source):
         _name(name)
+        tree = ast.parse(source)
+        if len(tree.body) == 1 and isinstance(tree.body[0], ast.FunctionDef) and tree.body[0].name == "control":
+            self.refresh()
+            if name not in self.skills:
+                raise SkillError("A new skill needs metadata and verifiers as well as control")
+            tree.body = [node for node in ast.parse(self.skills[name].source).body
+                         if not isinstance(node, ast.FunctionDef) or node.name != "control"] + tree.body
+            source = ast.unparse(tree)
         skill = compile_skill(name, source, self._version(name) + 1)
         history = self.path / "skills/history" / f"{name}.v{skill.version}.py"
         path = self.path / "skills/shadow" / f"{name}.py"
@@ -375,12 +402,17 @@ class Mind:
         os.utime(path, ns=(stamp, stamp))
         return skill
 
-    def activate(self, name):
+    def activate(self, name, control_only=False, provisional=False):
         _name(name)
         path = self.path / "skills/shadow" / f"{name}.py"
         try:
             source = path.read_text(encoding="utf-8")
-            compile_skill(name, source)
+            skill = compile_skill(name, source)
+            self.refresh()
+            if control_only and not skill.control_only(self.skills.get(name)):
+                raise SkillError("Control-only activation cannot change metadata or verifiers")
+            if provisional and control_only:
+                raise SkillError("Provisional activation needs a new or changed verifier")
             stamp = path.stat().st_mtime_ns
             archived = any(p.stat().st_mtime_ns == stamp and p.read_text(encoding="utf-8") == source
                            for p in (self.path / "skills/history").glob(f"{name}.v*.py"))
@@ -389,7 +421,10 @@ class Mind:
                 _atomic(history, source)
                 os.utime(history, ns=(stamp, stamp))
             os.replace(path, self.path / "skills/active" / f"{name}.py")
-            _atomic(self.path / "suspect.json", json.dumps(sorted(self.suspect - {name})))
+            if provisional:
+                _atomic(self.path / "suspect.json", json.dumps(sorted(self.suspect | {name})))
+            elif not control_only:
+                _atomic(self.path / "suspect.json", json.dumps(sorted(self.suspect - {name})))
             self.refresh()
         except SkillError:
             raise
@@ -401,35 +436,34 @@ class Mind:
         if (self.path / "skills/active" / f"{name}.py").exists():
             _atomic(self.path / "suspect.json", json.dumps(sorted(self.suspect | {name})))
             with self.notes.open("a", encoding="utf-8") as f:
-                f.write(f"\nQuarantined {name} (reward withdrawn, goal kept): {reason}\n")
+                f.write(f"\nQuarantined {name} (verifier uncertified; goal execution and reviewed learning continue): {reason}\n")
         self.refresh()
 
 
 def shadow(skill, clips):
-    fires, first_fire, gains, errors, cases, counterexamples = {}, {}, {}, [], [], []
+    fires, first_fire, errors, cases, counterexamples = {}, {}, [], [], []
     names = sorted(set(skill.targets) | {a.value for n in ast.walk(ast.parse(skill.source))
                    if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                    and n.func.attr in ("x", "y", "score", "area", "seen", "dist")
                    for a in n.args if isinstance(a, ast.Constant) and isinstance(a.value, str)})
-    for i, (label, sig) in enumerate(clips):
+    for i, clip in enumerate(clips):
+        label, sig = clip[:2]
+        start = clip[2] if len(clip) == 3 else 0
         fires.setdefault(label, [])
         first_fire.setdefault(label, [])
-        gains.setdefault(label, [])
         try:
-            if label not in ("success", "failure", "camera", "reversed", "other") or sig.T == 0:
+            if label not in ("success", "failure", "camera", "reversed", "other") or not 0 <= start < sig.T:
                 raise SkillError("shadow needs a nonempty clip and a valid label")
-            progress = skill.progress(sig)
-            status = _statuses(skill, sig, range(sig.T))
+            status = _statuses(skill, sig, range(start, sig.T), start)
             hits = np.flatnonzero(status == 1)
             terminal = np.flatnonzero(status)
             tick = int(terminal[0]) if len(terminal) else sig.T - 1
-            case = {"index": i, "label": label, "tick": tick,
+            case = {"index": i, "label": label, "tick": tick, "judged_start": start, "attempt_tick": tick - start,
                     "outcome": ("none", "success", "failure", "timeout")[status[tick]]}
             cases.append(case)
             fires[label].append(bool(len(hits)))
             if len(hits):
-                first_fire[label].append(int(hits[0]))
-            gains[label].append(float(progress[-1] - progress[0]))
+                first_fire[label].append(int(hits[0]) - start)
             if bool(len(hits)) != (label == "success") and len(counterexamples) < 3:
                 start = max(tick + 1 - WINDOW, 0)
                 window = sig[start:tick + 1]
@@ -447,7 +481,6 @@ def shadow(skill, clips):
                                 for label, rate in fire_rates.items())
     return {"fires": fire_rates,
             "first_fire": {label: float(np.mean(values)) if values else None for label, values in first_fire.items()},
-            "progress_gain": {label: float(np.mean(values)) if values else None for label, values in gains.items()},
             "errors": errors, "pass": bool(passed), "counterexamples": counterexamples, "clips": cases}
 
 

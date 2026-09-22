@@ -53,7 +53,9 @@ brief: |
   triple jump); also advances text boxes and confirms menus. B: punch; next to a small object or behind the
   boss it GRABS; while holding something B THROWS it; B while running dives; B also advances text.
   Z: crouch (Z then A = backflip; Z in the air = ground pound). C_LEFT / C_RIGHT rotate the camera around
-  Mario, C_UP looks closer, C_DOWN pulls the camera back. Text boxes block play until advanced with A or B.
+  Mario, C_UP enters look-around mode where the stick moves the view while Mario stands still; A resumes
+  play, as the outdoor tutorial says. C_DOWN pulls the camera back. Text boxes block play until advanced
+  with A or B. Changing the view alone is not travel toward the objective.
 
   HUD AND CONSEQUENCES YOU CAN CERTIFY FROM PIXELS: top left, Mario's head and the lives count; top
   middle, a coin count; top right, a star and the star count. A round POWER METER (health pie) appears at

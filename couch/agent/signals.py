@@ -267,7 +267,10 @@ class Sig:
 
     def _field(self, name, col):
         k = self._index.get(name)
-        return np.full(self.T, np.nan, dtype=np.float32) if k is None else self.match[:, k, col]
+        if k is None:
+            return np.full(self.T, np.nan, dtype=np.float32)
+        value = self.match[:, k, col]
+        return value if col == 2 else np.where(self.seen(name) == 1, value, np.nan)
 
     def x(self, name):
         return self._field(name, 0)

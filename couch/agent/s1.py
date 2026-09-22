@@ -109,3 +109,76 @@ def prior_logits(factors, buttons, rel, mode, named, beta, prev):
         out[:, i + 1] = -2.5 * np.array([b not in names for names in named], np.float32)
         i += factors[1 + j]
     return out
+
+
+class Motor(nn.Module):
+    def __init__(self, factors, hidden=128):
+        super().__init__()
+        self.factors, self.nf, self.hidden = list(factors), sum(factors), hidden
+        self.register_buffer("projection", torch.randn(768, 32, generator=torch.Generator().manual_seed(0)) / math.sqrt(768))
+        self.visual = nn.Sequential(nn.Linear(1280, hidden), nn.SiLU())
+        self.past = nn.Sequential(nn.Linear(5 * self.nf, hidden), nn.SiLU())
+        self.context = nn.Sequential(nn.Linear(4 * hidden, hidden), nn.SiLU())
+        self.target = nn.Linear(768, hidden)
+        self.geometry = nn.Linear(17, hidden)
+        self.action = nn.ModuleList([nn.Linear(self.nf, hidden), nn.Linear(5 * self.nf, hidden)])
+        self.effect = nn.Sequential(nn.Linear(3 * hidden, hidden), nn.SiLU(), nn.Linear(hidden, 4))
+        nn.init.zeros_(self.effect[-1].weight)
+        nn.init.zeros_(self.effect[-1].bias)
+
+    def onehot(self, pad):
+        return torch.cat([F.one_hot(pad[..., i].long(), size) for i, size in enumerate(self.factors)], -1).float()
+
+    @torch.no_grad()
+    def observe(self, patches, cls, hw):
+        rows, cols = int(hw[0]) // 16, int(hw[1]) // 16
+        with torch.autocast(patches.device.type, enabled=False):
+            grid = patches.float().reshape(len(patches), rows, cols, 768).permute(0, 3, 1, 2)
+            pooled = F.adaptive_avg_pool2d(grid, (4, 4)).permute(0, 2, 3, 1).reshape(len(patches), 16, 768)
+            return torch.cat([cls.float(), (pooled @ self.projection.float()).flatten(1)], -1).half()
+
+    def features(self, visual, match, query, past_pad):
+        visual, match, query = visual.float(), torch.nan_to_num(match.float()), query.float()
+        visual = torch.cat([F.layer_norm(visual[..., :768], (768,)), F.layer_norm(visual[..., 768:], (512,))], -1)
+        state = self.context(torch.cat([self.visual(visual).flatten(1), self.past(self.onehot(past_pad).flatten(1))], -1))
+        if query.ndim == 2:
+            query = query.unsqueeze(0).expand(len(visual), -1, -1)
+        geometry = torch.cat([match.permute(0, 2, 1, 3).flatten(2), query[..., 768:]], -1)
+        return F.silu(state[:, None] + self.target(F.layer_norm(query[..., :768], (768,))) + self.geometry(geometry))
+
+    def forward(self, visual, match, query, past_pad, future_pad):
+        state = self.features(visual, match, query, past_pad)
+        pad = self.onehot(future_pad)
+        action = torch.stack([self.action[0](pad[:, :, 0]), self.action[1](pad.flatten(2))], 2)
+        state, action = torch.broadcast_tensors(state[:, None, :, None], action[:, :, None])
+        return self.effect(torch.cat([state, action, state * action], -1))
+
+
+class Critic(nn.Module):
+    def __init__(self, factors, hidden=128):
+        super().__init__()
+        self.factors, self.hidden = list(factors), hidden
+        self.heads = nn.ModuleDict()
+        self.register_buffer("anchor", torch.empty(0), persistent=False)
+
+    def ensure(self, key):
+        if key not in self.heads:
+            head = nn.Sequential(nn.Linear(self.hidden + 3 + sum(self.factors), self.hidden), nn.SiLU(), nn.Linear(self.hidden, 1))
+            nn.init.zeros_(head[-1].weight)
+            nn.init.constant_(head[-1].bias, 0.5)
+            self.heads[key] = head.to(self.anchor.device)
+        return self.heads[key]
+
+    def forward(self, feature, pad, key):
+        if key not in self.heads:
+            return feature.new_full(pad.shape[:-1], 0.5)
+        action = torch.cat([F.one_hot(pad[..., i].long(), size) for i, size in enumerate(self.factors)], -1).float()
+        if pad.ndim == 3:
+            feature = feature[:, None].expand(-1, pad.shape[1], -1)
+        return self.heads[key](torch.cat([feature.float(), action], -1)).squeeze(-1)
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        for name in state_dict:
+            if name.startswith("heads."):
+                self.ensure(name.split(".")[1])
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)

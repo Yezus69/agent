@@ -74,12 +74,13 @@ class Experience:
         self.path.mkdir(exist_ok=True)
         self.part = 1 + max((int(p.stem) for p in self.path.glob("*.npz") if p.stem.isdigit()), default=-1)
         self.rows, self.count = [], 0
+        self.metadata = {}
 
     def add(self, rows):
-        if not len(rows["reward"]):
+        if not len(rows["tick"]):
             return
         self.rows.append(rows)
-        self.count += len(rows["reward"])
+        self.count += len(rows["tick"])
         if self.count >= 4096:
             self.flush()
 
@@ -88,7 +89,7 @@ class Experience:
             return
         path = self.path / f"{self.part:06d}.npz"
         tmp = path.with_suffix(".tmp.npz")
-        np.savez(tmp, **{k: np.concatenate([r[k] for r in self.rows]) for k in self.rows[0]})
+        np.savez(tmp, **{k: np.concatenate([r[k] for r in self.rows]) for k in self.rows[0]}, **self.metadata)
         os.replace(tmp, path)
         self.part, self.rows, self.count = self.part + 1, [], 0
 
@@ -106,17 +107,28 @@ def load(run, env, ep, t0, t1):
         jpg, off = z["jpeg"], z["off"]
         rows["frames"] = [unjpeg(jpg[off[i] : off[i + 1]].tobytes()) for i in range(lo, hi)]
         rows["tick"] = np.arange(lo, hi) + int(z["tick0"])
-        if out and list(z["names"]) != out["names"]:
-            break
-        out.setdefault("names", list(z["names"]))
+        names = out.setdefault("names", [])
+        added = [name for name in z["names"] if name not in names]
+        names.extend(added)
+        if added and "match" in out:
+            out["match"] = np.pad(out["match"], ((0, 0), (0, len(added)), (0, 0)), constant_values=np.nan)
+        aligned = np.full((hi - lo, len(names), 4), np.nan, rows["match"].dtype)
+        aligned[:, [names.index(name) for name in z["names"]]] = rows["match"]
+        rows["match"] = aligned
         for k, v in rows.items():
             out[k] = v if k not in out else (out[k] + v if k == "frames" else np.concatenate([out[k], v]))
     return out
 
 
 def emit(run, kind, **event):
+    line = json.dumps({"kind": kind, "wall": time.time(), **event}) + "\n"
+    if kind == "goal":
+        path = Path(run) / "mind"
+        path.mkdir(parents=True, exist_ok=True)
+        with (path / "attempts.jsonl").open("a", encoding="utf-8") as f:
+            f.write(line)
     with open(Path(run) / "events.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({"kind": kind, "wall": time.time(), **event}) + "\n")
+        f.write(line)
 
 
 def tail(run, offset=0):

@@ -82,6 +82,7 @@ def arguments():
     p.add_argument("--episode-ticks", type=int, default=2400)
     p.add_argument("--ring", type=int, default=768)
     p.add_argument("--capture", action="store_true")
+    p.add_argument("--probe-rate", type=float)
     p.add_argument("--adapters")
     p.add_argument("--buttons")
     p.add_argument("--exe")
@@ -96,7 +97,12 @@ if __name__ == "__main__":
     env = make_env(args, run)
     miles = Milestones(run, env.n)
     try:
-        play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, ring=args.ring, capture=args.capture, watch=miles)
+        out = play(env, run, args.minutes, resume=args.resume, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, ring=args.ring, capture=args.capture, probe_rate=args.probe_rate, watch=miles)
+        if args.realtime:
+            latency = np.asarray(out["lat_ms"])
+            latency = latency[np.isfinite(latency)]
+            runtime = {"deadlines": env.deadline_stats(), "frame_to_pad_ms": dict(zip(("p50", "p99"), np.percentile(latency, [50, 99]).tolist())) if len(latency) else {}}
+            (run / "runtime.json").write_text(json.dumps(runtime, indent=2))
     finally:
         try:
             miles.flush()

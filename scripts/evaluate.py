@@ -48,6 +48,7 @@ if __name__ == "__main__":
     if args.checkpoint and args.arm == "initial":
         p.error("--checkpoint cannot replace the initial arm")
     from couch.agent.play import play
+    import torch
 
     run, source, arm = Path(args.run), Path(args.source), dict(ARMS[args.arm])
     if run.exists():
@@ -68,6 +69,9 @@ if __name__ == "__main__":
     ledger = lambda: json.loads((run / "mind" / "ledger.json").read_text()) if (run / "mind" / "ledger.json").exists() else {}
     before = ledger()
     initial = arm.pop("fresh", False)
+    source_state = torch.load(source / "ckpt.pt", map_location="cpu", weights_only=False)
+    if "critic" in source_state:
+        arm["review_counts"] = source_state["critic"]["counts"]
     checkpoint = Path(args.checkpoint) if args.checkpoint else source / ("initial.pt" if initial else "ckpt.pt")
     if checkpoint.exists():
         shutil.copy(checkpoint, run / "ckpt.pt")
@@ -78,7 +82,7 @@ if __name__ == "__main__":
     env = make_env(args, run)
     watch, miles = Watch(env.n), Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, learn=False, capture=args.capture, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, model_seed=model_seed, episode_limit=args.episodes, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
+        out = play(env, run, args.minutes, learn=False, capture=args.capture, probe_rate=args.probe_rate, realtime=args.realtime, steps=args.steps, record=args.record, seed=args.seed, model_seed=model_seed, episode_limit=args.episodes, watch=lambda t, d: (watch(t, d), miles(t, d)), **arm)
         deadlines = env.deadline_stats() if args.realtime else None
         native_stats = env.stats() if args.realtime else None
     finally:
@@ -97,6 +101,8 @@ if __name__ == "__main__":
     gain = lambda name, row: {k: row[k] - (before.get(name, {}).get(k, 0) if before.get(name, {}).get("version") == row["version"] else 0) for k in ("attempts", "success", "failure", "timeout")}
     report = {"arm": args.arm, "source": str(source), "realtime": args.realtime, "seed": args.seed, "model_seed": model_seed, "source_mind_sha256": fingerprint.hexdigest(), "checkpoint": str(checkpoint) if checkpoint.exists() else "fresh zero policy head; original initial weights unavailable", "thinker_on": (run / "mind" / "log.jsonl").exists(), "ticks": out["ticks"], "telemetry": watch.report() | {"per_episode": miles.total, "castle_course_available": miles.available, "height_available": miles.height_available}, "skills": {name: gain(name, row) for name, row in ledger().items() if "@" not in name}, "goals_recorded_envs": goals}
     report |= {"episode_limit": args.episodes, "first_recorded_episode": first_episodes, "effects": out["effects"]}
+    report["review_counts"] = arm.get("review_counts", {})
+    report["probe_rate"] = args.probe_rate or 0.0
     if len(lat):
         report["latency_ms"] = {"clock": "frame_capture_to_action_send", "p50": float(np.percentile(lat, 50)), "p99": float(np.percentile(lat, 99)), "over_100ms_frac": float((lat > 100).mean()), "samples": len(lat)}
     if deadlines is not None:
@@ -112,5 +118,7 @@ if __name__ == "__main__":
         ep = first
         while (clip := store.load(run, env_i, ep, 0, 10**6)) and clip.get("frames"):
             pick = range(0, len(clip["frames"]), 50)
-            store.sheet([clip["frames"][j] for j in pick], [f"{clip['tick'][j] / 10:.0f}s {clip['goal'][j]}" for j in pick], run / "sheets" / f"e{env_i:02d}_{ep:03d}.png", cols=8)
+            seconds = (clip["ns"] - clip["ns"][0]) / 1e9 if args.realtime else clip["tick"] / 10
+            unit = "s wall" if args.realtime else "s"
+            store.sheet([clip["frames"][j] for j in pick], [f"{seconds[j]:.0f}{unit} {clip['goal'][j]}" for j in pick], run / "sheets" / f"e{env_i:02d}_{ep:03d}.png", cols=8)
             ep += 1
