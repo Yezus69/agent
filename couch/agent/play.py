@@ -58,9 +58,10 @@ def batch(chunks, dev):
     return out, out.pop("weight")
 
 
-def objective(model, data, w, fresh, outputs):
+def objective(model, data, w, fresh, outputs, inspect=False):
     _, r, probs, v, succ, drift, _ = outputs
     mean = lambda x, m: (x * m).sum() / m.sum().clamp_min(1)
+    attribution = r.new_zeros(5)
     if model.direct:
         lp = sum(p.clamp_min(1e-8).log().gather(-1, data["act"][..., j, None]).squeeze(-1)
                  for j, p in enumerate(probs.split(model.factors, -1)))
@@ -69,7 +70,12 @@ def objective(model, data, w, fresh, outputs):
         ratio = (lp - old_lp).clamp(-20, 20).exp()
         weight = data["ret"] - data["val"]
         mask = fresh * data["known"] * data["policy"]
-        actor = -mean(torch.minimum(ratio * weight, ratio.clamp(0.8, 1.2) * weight), mask) + 0.1 * mean(drift, mask)
+        pg = -mean(torch.minimum(ratio * weight, ratio.clamp(0.8, 1.2) * weight), mask)
+        kl = 0.1 * mean(drift, mask)
+        actor = pg + kl
+        if inspect and mask.any():
+            gp, gk = [torch.autograd.grad(term, model.actor[-1].weight, retain_graph=True)[0] for term in (pg, kl)]
+            attribution = torch.stack([gp.norm(), gk.norm(), (gp * gk).sum(), F.cosine_similarity(gp.flatten(), gk.flatten(), dim=0, eps=1e-12), mask.sum()])
     else:
         weight = ((data["ret"] - v.detach() - 0.05) / 0.25).clamp(0, 4) * data["known"] * data["label"] * data["policy"]
         contrast = ((model.onehot(data["act"]) - data["mu"]) * r).sum(-1)
@@ -78,7 +84,7 @@ def objective(model, data, w, fresh, outputs):
     v_loss = mean(F.huber_loss(v, data["ret"], reduction="none"), fresh)
     s_loss = mean(F.binary_cross_entropy_with_logits(succ, data["label"], reduction="none"), known)
     stats = torch.stack([actor, mean(weight, mask if model.direct else w), mean((r.abs() > 0.33).float().mean(-1), w), v_loss, s_loss, mean(drift, w), mean(v - data["ret"], known), fresh.sum(), (w - fresh).sum(), mean((data["val"] - data["ret"]).square(), known), mean(data["ret"], known), mean(data["ret"].square(), known), (fresh * data["known"] * data["policy"]).sum(), known.sum()])
-    return actor + 0.5 * v_loss + 0.1 * s_loss, stats
+    return actor + 0.5 * v_loss + 0.1 * s_loss, torch.cat([stats, attribution])
 
 
 def play(
@@ -375,7 +381,7 @@ def play(
             ww = w * torch.tensor([1.0] * len(new) + [0.0] * len(old), device=dev)
             with cast():
                 outputs = learner({k: data[k] for k in R.x}, data["h0"][0], data["act"])
-            loss, metrics = objective(learner, data, w, ww, outputs)
+            loss, metrics = objective(learner, data, w, ww, outputs, inspect=len(stats) == 19)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(learner.parameters(), max_norm, error_if_nonfinite=True)
@@ -385,12 +391,13 @@ def play(
             with lock:
                 fresh[0] = {k: v.detach().clone() for k, v in learner.state_dict().items()}
             if len(stats) == 20:
-                names = ["actor", "weight", "residual_over_033", "v_loss", "s_loss", "drift", "v_bias", "fresh_ticks", "replay_ticks", "acting_v_mse", "return_mean", "return_square_mean", "known_policy_ticks", "known_ticks"]
+                names = ["actor", "weight", "residual_over_033", "v_loss", "s_loss", "drift", "v_bias", "fresh_ticks", "replay_ticks", "acting_v_mse", "return_mean", "return_square_mean", "known_policy_ticks", "known_ticks", "actor_grad_pg", "actor_grad_kl", "actor_grad_dot", "actor_grad_cos", "actor_grad_ticks"]
                 values = torch.stack(stats)
-                counts, summary = values[:, -1], values.mean(0)
+                counts, summary = values[:, 13], values.mean(0)
                 columns = [4, 6, 9, 10, 11]
                 summary[columns] = (values[:, columns] * counts[:, None]).sum(0) / counts.sum().clamp_min(1)
-                row = {k: round(x, 4) for k, x in zip(names, summary.tolist())}
+                summary[-5:] = values[-1, -5:]
+                row = {k: x if k.startswith("actor_grad_") else round(x, 4) for k, x in zip(names, summary.tolist())}
                 log(row | {"update": st["updates"], "ticks": st["ticks"], "held": count, "pending": len(pending), "dropped": st["dropped"]})
                 stats = []
             if st["updates"] % save_every == 0:
