@@ -766,7 +766,7 @@ class Think:
         if tool == "wait":
             return {"waiting": True}
         call = json.dumps([tool, args], sort_keys=True)
-        if call in self.calls:
+        if tool != "write_skill" and call in self.calls:
             raise ValueError("You made exactly this call within your last 8 turns; its result is in YOUR LAST 8 TURNS. Repeating it changes nothing: do something else, or wait")
         self.calls.append(call)
         self.mind.refresh()
