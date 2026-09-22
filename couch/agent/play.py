@@ -349,17 +349,20 @@ def play(
                                        g not in mind.suspect and previous["segment"][i] == seg0[i]
                                        for i, g in enumerate(previous["goal"])])
                     elapsed = (frame_ns - previous["ns"]) / 100_000_000
-                    valid = live & ~d & previous["valid"] & (stable | endpoint) & (elapsed >= 0.5) & (elapsed <= 1.5)
+                    valid = live & ~d & previous["valid"] & (elapsed >= 0.5) & (elapsed <= 1.5)
+                    eligible = previous["eligible"] & (stable | endpoint)
                     experience.add({**{k: previous[k][valid].copy() for k in
                                       ("h", "prior", "open", "mu", "goal", "version", "segment", "session", "env", "ep", "tick")},
                                     "next_h": state[valid].copy(), "act": send[valid].astype(np.int8),
+                                    "eligible": eligible[valid].copy(),
                                     "elapsed": elapsed[valid].astype(np.float32),
                                     "reward": reward[valid].copy(), "terminal": terminal[valid].copy()})
                 previous = {"h": state, "prior": prior.cpu().numpy().astype(np.float16),
                             "mu": mu[0].cpu().numpy().astype(np.float16), "ns": frame_ns,
                             "open": opened.cpu().numpy().astype(np.float16), "goal": np.array([g or "" for g in goal], "U48"),
                             "version": np.array([skills[g].version if g else 0 for g in goal], np.int32),
-                            "segment": seg0.copy(), "valid": live & np.array([g is not None and g not in mind.suspect for g in goal]),
+                            "segment": seg0.copy(), "valid": live & np.array([g is not None for g in goal]),
+                            "eligible": np.array([g is not None and g not in mind.suspect for g in goal]),
                             "session": np.full(n, run_meta["replay_session"], np.int64),
                             "env": np.arange(n, dtype=np.int16), "ep": ep.copy(), "tick": etick.copy()}
             psucc = torch.sigmoid(succ[0]).cpu().numpy()

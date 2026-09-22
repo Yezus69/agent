@@ -56,8 +56,11 @@ if __name__ == "__main__":
         digest.update(path.read_bytes())
         with np.load(path) as data:
             keep = (data["goal"] == args.goal) & (data["version"] == version)
+            if "eligible" in data:
+                keep &= data["eligible"]
             if keep.any():
-                pieces.append({k: data[k][keep] for k in data.files})
+                pieces.append({k: data[k][keep] for k in
+                               ("h", "next_h", "act", "prior", "open", "reward", "terminal", "goal", "version", "elapsed")})
     if not pieces:
         raise SystemExit("No matching recorded transitions")
     data = {k: np.concatenate([part[k] for part in pieces]) for k in pieces[0]}

@@ -34,8 +34,10 @@ class Learner:
         self.updates = 0
 
     def update(self, batch):
-        keep = torch.tensor([g == self.goal for g in batch["goal"]], device=self.device)
+        keep = torch.tensor([g == self.goal for g in batch["goal"]], dtype=torch.bool, device=self.device)
         keep &= batch["version"].to(self.device) == self.version
+        if "eligible" in batch:
+            keep &= batch["eligible"].to(self.device).bool()
         n = int(keep.sum())
         if not n:
             return {"n": 0, "updates": self.updates}

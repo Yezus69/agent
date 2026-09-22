@@ -32,7 +32,9 @@ def diagnostic(source, device="cpu", checkpoint=None):
         try:
             with np.load(path, allow_pickle=False) as z:
                 data = {k: z[k] for k in fields}
+                eligible = z["eligible"] if "eligible" in z else np.ones(len(data["act"]), bool)
             n, width = len(data["act"]), sum(factors)
+            check(eligible.shape == (n,) and np.isin(eligible, (0, 1)).all(), "Invalid training eligibility")
             shapes = {"h": (n, head["actor.0.weight"].shape[1]), "next_h": (n, head["actor.0.weight"].shape[1]),
                       "act": (n, len(factors)), **{k: (n, width) for k in ("prior", "open", "mu")}}
             check(all(v.shape == shapes.get(k, (n,)) for k, v in data.items()), "Replay shapes differ")
@@ -55,8 +57,9 @@ def diagnostic(source, device="cpu", checkpoint=None):
             differences.append(np.abs(probs - data["mu"]).ravel())
             count += n
             for i, goal in enumerate(data["goal"]):
-                row = goals.setdefault(str(goal), {"transitions": 0, "terminal_success": 0, "terminal_failure": 0})
+                row = goals.setdefault(str(goal), {"transitions": 0, "eligible": 0, "terminal_success": 0, "terminal_failure": 0})
                 row["transitions"] += 1
+                row["eligible"] += int(eligible[i])
                 row["terminal_success" if data["reward"][i] else "terminal_failure"] += int(data["terminal"][i])
                 key = (int(data["env"][i]), int(data["ep"][i]))
                 if meta.get("recorded_envs") is not None and key[0] >= meta["recorded_envs"]:
