@@ -13,6 +13,11 @@ def rank_of(plan):
     return {s["name"]: i for i, s in enumerate(reversed(plan["scenes"]))}
 
 
+def level(plan, scenes, targets):
+    rank, chains = rank_of(plan), {s["name"]: s.get("nouns", []) for s in plan["scenes"]}
+    return np.array([10 * rank.get(s, 0) + (chains.get(s, []).index(t) + 1 if t in chains.get(s, []) else 0) for s, t in zip(scenes, targets)])
+
+
 def load(runs, plan, last=600):
     rank, eps = rank_of(plan), []
     paths = sorted((p for run in runs for p in (Path(run) / "episodes").glob("e*_*.npz")), key=lambda p: p.stat().st_mtime)[-last:]
@@ -20,7 +25,7 @@ def load(runs, plan, last=600):
         z = np.load(p)
         if len(z["tick"]) < 10:
             continue
-        eps.append((z["x"], z["pick"].astype(np.int64), z["f"][:, :768].astype(np.float32), np.array([rank.get(s, 0) for s in z["scene"]])))
+        eps.append((z["x"], z["pick"].astype(np.int64), z["f"][:, :768].astype(np.float32), level(plan, z["scene"], z["target"])))
     T, E = max(len(e[0]) for e in eps), len(eps)
     X, A, F7, R, V = np.zeros((T, E, 85), np.float32), np.zeros((T, E), np.int64), np.zeros((T, E, 768), np.float32), np.zeros((T, E), np.int64), np.zeros((T, E), bool)
     for j, (x, a, f, r) in enumerate(eps):

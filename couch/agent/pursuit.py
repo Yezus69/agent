@@ -148,10 +148,12 @@ class Pursuit:
                             if j == 0 or U[k][i] < .5:
                                 chosen[i] = self.target[i] = k
                         break
+            critic = self.lam * centred(lg, 2, b.tau) - centred(lg, 0, b.tau) if b.plan.get("critic_in_scenes") else 0
             for k in used:
                 m = torch.as_tensor(chosen == k, device=b.dev)
                 if m.any():
-                    logits = torch.where(m[:, None], (Q[k] - Q[k].max(1, keepdim=True).values) / (0.2 * b.nouns[k]["spread"]), logits)
+                    steer = (Q[k] - Q[k].max(1, keepdim=True).values) / (0.2 * b.nouns[k]["spread"]) + critic
+                    logits = torch.where(m[:, None], torch.where(text[:, None], centred(lg, 1, b.tau), steer) if b.plan.get("critic_in_scenes") else steer, logits)
             new = torch.multinomial(torch.softmax(logits, 1), 1)[:, 0]
             rnd = torch.as_tensor(self.rng.random(self.n) < self.eps, device=b.dev)
             new = torch.where(rnd, torch.as_tensor(self.rng.integers(0, len(b.cands), self.n), device=b.dev), new)
