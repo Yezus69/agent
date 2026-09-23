@@ -136,7 +136,7 @@ def load(runs, plan, body, last=2000, device="cuda", pca=None):
             nvis += vis.max() + 1
         if pca is None:
             sample.append(z["f"][np.sort(rng.choice(len(tick), min(20, len(tick)), replace=False))].astype(np.float32))
-        gap = np.diff(tick, append=tick[-1] + 10).clip(1, 10)
+        gap = np.diff(tick, append=tick[-1] + 10).clip(1, 60)
         eps.append((p, x, z["pick"].astype(np.int64), r, gap, died(p, body) if use_hud else np.zeros(len(tick), bool), wet, idx))
     if pca is None:
         S = np.concatenate(sample)
@@ -317,8 +317,15 @@ def remember(runs, body, device="cuda", last=2000):
     return q | {"episodic": mem, "beta": beta, "gauge": info}, {"episodes": int(X.shape[1]), "memory": len(mem["a"]), "beta": beta, "curve": curve}
 
 
-def visits(runs, body, last=2000, least=20, tail=10, spawn=0.8, share=0.1):
-    deepest = json.loads((Path(body) / "plan.json").read_text())["scenes"][0]["name"]
+def unit(x):
+    return x / (np.linalg.norm(x, axis=-1, keepdims=True) + 1e-6)
+
+
+def visits(runs, body, last=2000, least=20, tail=10, spawn=0.8, share=0.1, dark=20):
+    plan = json.loads((Path(body) / "plan.json").read_text())
+    deepest, when = plan["scenes"][0]["name"], plan["scenes"][0].get("when")
+    c = torch.load(Path(body) / "certs" / f"{when}.pt", weights_only=False)
+    cw, cb, cm, cs = np.asarray(c["w"], np.float32), float(c["b"]), np.asarray(c["mu"], np.float32), np.asarray(c["sd"], np.float32)
     paths = sorted((p for run in runs for p in (Path(run) / "episodes").glob("e*_*.npz") if p.stem.count(".") == 0), key=lambda p: p.stat().st_mtime)[-last:]
     eps = []
     for p in paths:
@@ -328,27 +335,27 @@ def visits(runs, body, last=2000, least=20, tail=10, spawn=0.8, share=0.1):
             eps.append((p, z, np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)))
     if not eps:
         return None
-    heads = np.stack([z["g"][seg[:3]].astype(np.float32).mean(0) for _, z, segs in eps for seg in segs])
-    heads -= heads.mean(0)
-    heads /= np.linalg.norm(heads, axis=1, keepdims=True)
-    S = heads @ heads.T
-    np.fill_diagonal(S, -1)
-    fresh, j = (S >= spawn).mean(1) >= share, 0
+    gm = np.concatenate([z["g"][::20] for _, z, _ in eps]).astype(np.float32).mean(0)
+    ex = unit(np.stack([z["g"][segs[0][:3]].astype(np.float32).mean(0) for _, z, segs in eps]) - gm)
     G, V, T, ok, P, src = [], [], [], [], [], []
     for p, z, segs in eps:
+        entries = [segs[0][0]]
+        for k in range(1, len(segs)):
+            w = np.arange(segs[k - 1][-1] + 1, min(segs[k][0] + 3, len(z["tick"])))
+            like = ((unit(z["g"][w].astype(np.float32) - gm) @ ex.T) >= spawn).mean(1) >= share
+            if like.any():
+                entries.append(w[np.argmax(like)])
+        cert = (((z["f"][:, :768].astype(np.float32) - cm) / cs) @ cw + cb) > 0
         box = 1 / (1 + np.exp(-z["x"][:, 64 + TEXT])) > .9
-        runs_ = []
-        for k, seg in enumerate(segs):
-            if k == 0 or fresh[j]:
-                runs_.append([seg[0], seg[-1]])
-            else:
-                runs_[-1][1] = seg[-1]
-            j += 1
-        for a, b in runs_:
-            s = np.arange(a, b + 1)
-            if len(s) < least:
-                continue
+        for e, nxt in zip(entries, entries[1:] + [segs[-1][-1] + 1]):
+            s = np.arange(e, nxt)
             t = (z["tick"][s] - z["tick"][s[0]]) / 10.0
+            blk = np.flatnonzero((z["dark"][s] < dark) & (t >= 10))
+            s = s[:blk[0]] if len(blk) else s
+            ct = np.flatnonzero(cert[s])
+            if not len(ct) or ct[-1] + 1 < least:
+                continue
+            s, t = s[:ct[-1] + 1], t[:ct[-1] + 1]
             G.append(z["g"][s].astype(np.float32))
             V.append(np.full(len(s), len(src)))
             T.append(t)

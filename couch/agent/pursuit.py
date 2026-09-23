@@ -147,6 +147,7 @@ class Pursuit:
         self.frontier = explore if frontier is None else frontier
         self.route, self.ptr, self.lost, self.sim, self.walked = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, np.float32), np.zeros(n, bool)
         self.belief, self.stall, self.tries, self.version = [None] * n, np.zeros(n, int), np.zeros(n, int), None
+        self.front, self.routed, self.pressed = np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, bool)
         self.hold = np.zeros(n, int)
         dev = body.dev
         self.seed = seed
@@ -184,6 +185,7 @@ class Pursuit:
                 self.lives.reset(i)
         self.pick[done], self.since[done], self.banned[done], self.ban_left[done], self.hold[done] = 0, 10, -1, 0, 0
         self.route[done], self.ptr[done], self.lost[done], self.walked[done], self.tries[done] = -1, 0, 0, False, 0
+        self.front[done], self.routed[done], self.pressed[done] = False, False, False
         for k in self.runs:
             self.runs[k][d], self.latched[k][d] = 0, False
 
@@ -209,10 +211,11 @@ class Pursuit:
             k = int(self.belief[i].argmax())
             self.sim[i] = s[k]
             self.lost[i] = self.lost[i] + 1 if s[k] < SIM else 0
-            adv[i] = k > self.ptr[i]
-            self.ptr[i] = max(self.ptr[i], k)
+            adv[i] = k > self.ptr[i] and s[k] >= SIM
+            self.ptr[i] = k if adv[i] else self.ptr[i]
             self.stall[i] = 0 if adv[i] else self.stall[i] + 1
-            if k >= len(s) - 2 or self.lost[i] > LOST or self.stall[i] > STALL + SEARCH:
+            if self.ptr[i] >= len(s) - 2 or self.lost[i] > LOST or self.stall[i] > STALL + SEARCH:
+                self.front[i] = self.ptr[i] >= len(s) - 2 or self.stall[i] > STALL + SEARCH
                 self.route[i], adv[i] = -1, False
         return adv
 
@@ -231,7 +234,7 @@ class Pursuit:
         motion = ((pool - self.anchor).norm(dim=1) / self.anchor.norm(dim=1).clamp(min=1e-6)).cpu().numpy()
         blocked = live & (CANDS[self.pick, 0] != NEUTRAL) & (self.since >= 6) & (motion < 0.6 * b.motion) & ~text.cpu().numpy()
         adv = self.locate(g, live)
-        steady = (self.route >= 0) & (self.lost == 0) & (self.stall < STALL)
+        steady = (self.route >= 0) & (self.lost == 0) & (self.stall < STALL) & self.routed
         decide = live & (((self.since >= 10) & ~steady) | event | blocked | adv)
         why = np.where(blocked, 2, np.where(event, 1, np.where(adv, 4, 0)))
         for i in np.flatnonzero(decide & blocked):
@@ -293,7 +296,7 @@ class Pursuit:
             R = b.routes
             for i in np.flatnonzero(decide):
                 if self.scene[i] != deepest:
-                    self.route[i], self.walked[i], self.tries[i] = -1, False, 0
+                    self.route[i], self.walked[i], self.tries[i], self.front[i] = -1, False, 0, False
                 elif self.route[i] < 0 and not self.walked[i]:
                     if self.tries[i] == 0 and not (R is not None and g is not None and self.rngs[i].random() < self.follow):
                         self.walked[i] = True
@@ -317,15 +320,16 @@ class Pursuit:
                 if free and self.route[i] >= 0 and self.lost[i] == 0 and self.stall[i] < STALL:
                     rp = R["pick"][self.route[i]][self.ptr[i]]
                     if not (self.ban_left[i] > 0 and CANDS[rp, 0] == self.banned[i]):
-                        new[i], why[i], self.hold[i] = rp, 4, 0
+                        new[i], why[i], self.hold[i], self.routed[i] = rp, 4, 0, True
                         continue
+                self.routed[i] = False
                 if self.hold[i] > 0 and free:
                     self.hold[i] -= 1
                     why[i] = 3
                     continue
                 self.hold[i] = 0
                 new[i] = rng.choice(len(CANDS), p=probs[i] / probs[i].sum())
-                if free and rng.random() < (self.frontier if b.routes is not None and self.walked[i] and (self.route[i] < 0 or self.stall[i] >= STALL) else self.explore):
+                if free and rng.random() < (self.frontier if (self.front[i] and self.route[i] < 0) or (self.route[i] >= 0 and self.stall[i] >= STALL) else self.explore):
                     new[i], self.hold[i], why[i] = rng.integers(16), min(int(rng.zipf(1.6)), 10), 3
             self.ban_left[decide] = np.maximum(self.ban_left[decide] - 1, 0)
             self.pick = np.where(decide, new, self.pick)
@@ -338,7 +342,8 @@ class Pursuit:
         pad = np.zeros((self.n, 4), np.int64)
         pad[:, 0] = STICKS[CANDS[self.pick, 0]]
         btn = CANDS[self.pick, 1]
-        tap = (btn > 0) & (self.since < 3)
+        tap = (btn > 0) & (self.since < 3) & ~((self.since == 0) & self.pressed)
         pad[np.flatnonzero(tap), btn[tap]] = 1
+        self.pressed = tap
         self.since += 1
         return pad, info
