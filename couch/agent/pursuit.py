@@ -146,7 +146,7 @@ class Pursuit:
         self.body, self.n, self.lam, self.eps, self.shuffle, self.ban, self.explore, self.follow = body, n, lam, eps, shuffle, ban, explore, follow
         self.frontier = explore if frontier is None else frontier
         self.route, self.ptr, self.lost, self.sim, self.walked = np.full(n, -1), np.zeros(n, int), np.zeros(n, int), np.zeros(n, np.float32), np.zeros(n, bool)
-        self.belief, self.stall, self.tries = [None] * n, np.zeros(n, int), np.zeros(n, int)
+        self.belief, self.stall, self.tries, self.version = [None] * n, np.zeros(n, int), np.zeros(n, int), None
         self.hold = np.zeros(n, int)
         dev = body.dev
         self.seed = seed
@@ -192,6 +192,9 @@ class Pursuit:
 
     def locate(self, g, live):
         R, adv = self.body.routes, np.zeros(self.n, bool)
+        if R is not None and R["version"] != self.version:
+            self.version = R["version"]
+            self.route[:], self.walked[:], self.tries[:] = -1, False, 0
         on = np.flatnonzero(live & (self.route >= 0))
         if R is None or g is None or not len(on):
             return adv
