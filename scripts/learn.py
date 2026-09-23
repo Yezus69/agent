@@ -14,9 +14,10 @@ if __name__ == "__main__":
     p.add_argument("--body", required=True)
     p.add_argument("--out", required=True)
     p.add_argument("--steps", type=int, default=2000)
-    p.add_argument("--last", type=int, default=600)
+    p.add_argument("--last", type=int, default=2000)
     p.add_argument("--shuffle", action="store_true")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--beta", type=float)
     a = p.parse_args()
     from couch.agent.learn import publish, refit
 
@@ -25,6 +26,6 @@ if __name__ == "__main__":
         if out.exists():
             raise SystemExit(f"{out} exists")
         shutil.copytree(a.body, out)
-    state, stats = refit(a.runs, out, a.steps, shuffle=a.shuffle, seed=a.seed, last=a.last)
+    state, stats = refit(a.runs, out, a.steps, shuffle=a.shuffle, seed=a.seed, last=a.last, beta=a.beta)
     version = publish(state, out)
     print(json.dumps({"out": str(out), "previous_saved_as": version} | stats))

@@ -68,8 +68,10 @@ class Body:
         self.dm, self.ds, self.dW = t(d["m"]), t(d["s"]), t(d["W"])
         q = torch.load(self.path / "critic.pt", weights_only=False, map_location="cpu")
         self.mu, self.sd, self.tau = t(q["mu"]), t(q["sd"]), [float(v) for v in q["tau"]]
-        self.critic = QNet(q["nin"], len(q["net"]["out.bias"]) // 16).to(self.dev).eval()
+        nact = q.get("nact", 16)
+        self.critic = QNet(q["nin"], len(q["net"]["out.bias"]) // nact, nact).to(self.dev).eval()
         self.critic.load_state_dict(q["net"])
+        self.beta, self.gamma, self.weights = q.get("beta"), q.get("gamma", 0.97), q.get("weights")
         certs = {p.stem: torch.load(p, weights_only=False, map_location="cpu") for p in sorted((self.path / "certs").glob("*.pt"))}
         self.certs = {k: (t(v["w"]), float(v["b"]), t(v["mu"]), t(v["sd"])) for k, v in certs.items()}
         self.motion = float(json.loads((self.path / "motion.json").read_text())["still"]) if (self.path / "motion.json").exists() else MOTION
@@ -164,7 +166,12 @@ class Pursuit:
             dm = torch.as_tensor(decide, device=b.dev)
             lg, h = b.critic(((x - b.mu) / b.sd)[None], self.prev[None], self.h)
             lg = lg[0]
-            logits = (r6 - r6.max(-1, keepdim=True).values) / (0.2 * b.spread) - centred(lg, 0, b.tau) + self.lam * centred(lg, 2, b.tau)
+            if b.beta is None:
+                critic = self.lam * centred(lg, 2, b.tau) - centred(lg, 0, b.tau)
+            else:
+                from couch.agent.learn import advantage
+                critic = advantage(lg, b.beta, b.gamma, b.weights)
+            logits = (r6 - r6.max(-1, keepdim=True).values) / (0.2 * b.spread) + critic
             for k in self.runs:
                 self.runs[k] = torch.where(dm, (self.runs[k] + 1) * b.cert(k, f), self.runs[k])
                 self.latched[k] |= self.runs[k] >= 3
@@ -187,7 +194,7 @@ class Pursuit:
                             if j == 0 or U[k][i] < .5:
                                 chosen[i] = self.target[i] = k
                         break
-            critic = self.lam * centred(lg, 2, b.tau) - centred(lg, 0, b.tau) if b.plan.get("critic_in_scenes") else 0
+            critic = critic if (b.plan.get("critic_in_scenes") or b.beta is not None) else 0
             for k in used:
                 m = torch.as_tensor(chosen == k, device=b.dev)
                 if m.any():
