@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import os
@@ -32,8 +33,8 @@ def rank_of(plan):
 
 
 def died(path, body):
-    cache = path.with_suffix(".died.npy")
-    if cache.exists() and cache.stat().st_mtime > (Path(body) / "hud.npz").stat().st_mtime:
+    cache = path.with_suffix(f".died{hashlib.md5((Path(body) / 'hud.npz').read_bytes()).hexdigest()[:8]}.npy")
+    if cache.exists():
         return np.load(cache)
     d = hud.deaths(hud.lives(path, body))
     np.save(cache, d)
