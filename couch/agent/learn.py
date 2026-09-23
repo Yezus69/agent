@@ -177,20 +177,18 @@ def memory(X, A, R, G, V, P, frontier, gamma=0.97, perm=None):
 
 
 def recall(q, mem, k=64, nact=18, optimism=None):
-    S = q @ mem["e"].T
     out = torch.full((len(q), nact), float("nan"), device=q.device)
-    for a in range(nact):
-        idx = mem["by"][a]
-        if len(idx) >= k:
-            r = mem["r"][idx][S[:, idx].topk(k, dim=1).indices].float()
-            out[:, a] = r.mean(1) if optimism is None else r.quantile(optimism, dim=1)
+    for a, (E, r) in enumerate(mem["by"]):
+        if len(r) >= k:
+            v = r[(q @ E.T).topk(k, dim=1).indices].float()
+            out[:, a] = v.mean(1) if optimism is None else v.kthvalue(max(1, round(optimism * k)), dim=1).values
     return torch.where(torch.isnan(out), out.nanmean(1, keepdim=True), out)
 
 
 def episodic(mem, device, k=64, sample=4000, seed=0, optimism=None):
     t = {"e": torch.as_tensor(mem["e"], device=device), "r": torch.as_tensor(mem["r"], device=device)}
     a = torch.as_tensor(mem["a"].astype(np.int64), device=device)
-    t["by"] = [torch.nonzero(a == j)[:, 0] for j in range(18)]
+    t["by"] = [(t["e"][a == j].contiguous(), t["r"][a == j].contiguous()) for j in range(18)]
     pick = np.random.default_rng(seed).choice(len(mem["a"]), min(sample, len(mem["a"])), replace=False)
     q = recall(t["e"][torch.as_tensor(pick, device=device)], t, k, optimism=optimism)
     return t, 5.0 / (float((q.max(1).values - q.mean(1)).median()) + 1e-6)

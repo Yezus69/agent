@@ -32,11 +32,10 @@ def place(patches, hw, keep):
 
 
 def bilinear(z, UD, b, inter=None):
-    n, zi = len(z), z if inter is None else z[:, inter]
-    q = torch.stack([torch.cat([z.new_ones(n, 1), z, UD[k:k + 1].expand(n, -1), (zi[:, :, None] * UD[k:k + 1].expand(n, -1)[:, None, :]).flatten(1)], 1) @ b for k in range(len(UD))], 1)
-    if len(UD) > 16:
-        q[:, 16:] = q[:, :16].min(1, keepdim=True).values
-    return q
+    zi = z if inter is None else z[:, inter]
+    U, dz, du = UD[:16], z.shape[1], UD.shape[1]
+    q = b[0] + (z @ b[1:1 + dz])[:, None] + (U @ b[1 + dz:1 + dz + du])[None] + (zi @ b[1 + dz + du:].view(zi.shape[1], du)) @ U.T
+    return torch.cat([q, q.min(1, keepdim=True).values.expand(len(z), len(UD) - q.shape[1])], 1)
 
 
 class QNet(torch.nn.Module):
