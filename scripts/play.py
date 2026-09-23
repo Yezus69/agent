@@ -39,6 +39,9 @@ class Milestones:
         self.window = self.total | {"course_height_max": None}
         self.available = None
         self.height_available = None
+        self.trace = [[] for _ in range(n)]
+        self.traced = np.array([1 + max([int(p.stem.split("_")[1]) for p in (Path(run) / "episodes").glob(f"e{i:02d}_*.npz")], default=-1) for i in range(n)])
+        (Path(run) / "eval_trace").mkdir(exist_ok=True)
 
     def __call__(self, t, d):
         if self.available is None:
@@ -48,6 +51,7 @@ class Milestones:
                 self.total["castle"] = self.total["course"] = None
                 self.window["castle"] = self.window["course"] = None
         for i in np.flatnonzero(d):
+            self.save(i, False)
             for k, v in (("episodes", True), ("castle", self.castle[i]), ("course", self.course[i]), ("star", self.star[i])):
                 if self.total[k] is not None:
                     self.total[k] += int(v)
@@ -55,7 +59,7 @@ class Milestones:
             if self.height[i] > -1e9:
                 self.window["course_height_max"] = max(self.window["course_height_max"] or -1e9, float(self.height[i]))
             with open(self.path.with_name("eval_episodes.jsonl"), "a") as f:
-                f.write(json.dumps({"env": int(i), "ticks": int(self.tick[i]), "castle": int(self.first_castle[i]), "course": int(self.first_course[i]), "course_y_max": float(self.height[i]) if self.height[i] > -1e9 else None, "star": bool(self.star[i]), "deaths": int(self.deaths[i])}) + chr(10))
+                f.write(json.dumps({"env": int(i), "episode": int(self.traced[i] - 1), "ticks": int(self.tick[i]), "castle": int(self.first_castle[i]), "course": int(self.first_course[i]), "course_y_max": float(self.height[i]) if self.height[i] > -1e9 else None, "star": bool(self.star[i]), "deaths": int(self.deaths[i])}) + chr(10))
             self.castle[i] = self.course[i] = self.star[i] = False
             self.height[i], self.tick[i], self.first_castle[i], self.first_course[i], self.landed[i] = -1e9, 0, -1, -1, False
             self.deaths[i], self.dying[i], self.spawned[i] = 0, False, False
@@ -70,13 +74,27 @@ class Milestones:
                 self.spawned |= course & (t["y"] > 900)
                 self.landed |= self.spawned & course & (t["y"] < 100)
                 self.height = np.where(course & self.landed, np.maximum(self.height, t["y"]), self.height)
+        if "x" in t.dtype.names:
+            for i in range(len(t)):
+                self.trace[i].append(t[i])
         self.tick += 1
         self.star |= t["stars"] > 0
-        dying = (t["flags"] & 2) != 0 if "level" not in t.dtype.names else (t["health"] < 256) if "health" in t.dtype.names else np.zeros(len(t), bool)
+        dying = (t["flags"] & 2) != 0
         self.deaths += dying & ~self.dying
         self.dying = dying
         if time.time() - self.last >= self.every:
             self.flush()
+
+    def save(self, i, censored):
+        if self.trace[i]:
+            r = np.array(self.trace[i])
+            np.savez(self.path.parent / "eval_trace" / f"e{i:02d}_{self.traced[i]:05d}.npz", censored=censored, **{k: r[k] for k in r.dtype.names if k in ("level", "area", "flags", "stars", "x", "y", "z", "fvel", "action", "health", "face_yaw", "cam_yaw")})
+        self.trace[i], self.traced[i] = [], self.traced[i] + 1
+
+    def close(self):
+        for i in range(len(self.trace)):
+            self.save(i, True)
+        self.flush()
 
     def flush(self):
         row = {"minutes": round((time.time() - self.t0) / 60, 1), "window": self.window, "total": self.total, "open_castle": int(self.castle.sum()) if self.available else None, "open_course": int(self.course.sum()) if self.available else None}
@@ -120,6 +138,6 @@ if __name__ == "__main__":
             (run / "runtime.json").write_text(json.dumps(runtime, indent=2))
     finally:
         try:
-            miles.flush()
+            miles.close()
         finally:
             env.close()

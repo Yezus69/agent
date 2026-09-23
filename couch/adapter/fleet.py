@@ -103,6 +103,13 @@ def _views(fb, tb, ab, db, n, hw):
     )
 
 
+def quiet_close(fleet):
+    try:
+        fleet.close()
+    except (OSError, EOFError, sm64_process.Sm64BridgeError):
+        pass
+
+
 def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episode_ticks, prefix, cols, factors, bufs, conn):
     sm64_process.kill_children_with_parent()
     sm64_process.PORTS = itertools.cycle([20000 + 1000 * k + (os.getpid() + j) % 1000 for j in range(1000)])
@@ -153,10 +160,19 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
             if left:
                 full[:, cols] = acts[lo:hi]
                 full[:, cols[1:]] *= 2
-                fleet.send(full)
-            else:
-                old, (fleet, boot_s), spare, left = fleet, spare.result(), None, episode_ticks
-                pool.submit(old.close)
+                try:
+                    fleet.send(full)
+                    emit()
+                    conn.send(time.perf_counter() - now)
+                    continue
+                except (OSError, EOFError, sm64_process.Sm64BridgeError) as error:
+                    print(f"shard {k}: a game failed ({error!r}); its episodes end here", flush=True)
+                    dones[lo:hi] = True
+                    if spare is None:
+                        ep += 1
+                        spare = pool.submit(boot, ep)
+            old, (fleet, boot_s), spare, left = fleet, spare.result(), None, episode_ticks
+            pool.submit(quiet_close, old)
             emit()
             conn.send(time.perf_counter() - now)
     finally:

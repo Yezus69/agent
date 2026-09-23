@@ -5,8 +5,20 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-STICKS = np.array([22, 24, 14, 4, 2, 0, 10, 20])
+STICKS = np.array([22, 24, 14, 4, 2, 0, 10, 20, 12])
+CANDS = np.array([[k % 8, int(k >= 8)] for k in range(16)] + [[8, 0], [8, 1]])
+NEUTRAL = 8
 WATER, TEXT = 0, 2
+MOTION = 0.267
+
+
+def encode(um, us):
+    u = np.zeros((len(CANDS), 33))
+    for k, (s, a) in enumerate(CANDS):
+        cell = STICKS[s]
+        u[k, cell], u[k, 25], u[k, 26] = 1, cell % 5 - 2, cell // 5 - 2
+        u[k, 27:29] = (0.3, 1) if a else (0, 0)
+    return (u - um) / us
 
 
 def pooled(patches, cls, hw, grid=(3, 4)):
@@ -16,7 +28,10 @@ def pooled(patches, cls, hw, grid=(3, 4)):
 
 def bilinear(z, UD, b, inter=None):
     n, zi = len(z), z if inter is None else z[:, inter]
-    return torch.stack([torch.cat([z.new_ones(n, 1), z, UD[k:k + 1].expand(n, -1), (zi[:, :, None] * UD[k:k + 1].expand(n, -1)[:, None, :]).flatten(1)], 1) @ b for k in range(len(UD))], 1)
+    q = torch.stack([torch.cat([z.new_ones(n, 1), z, UD[k:k + 1].expand(n, -1), (zi[:, :, None] * UD[k:k + 1].expand(n, -1)[:, None, :]).flatten(1)], 1) @ b for k in range(len(UD))], 1)
+    if len(UD) > 16:
+        q[:, 16:] = q[:, :16].min(1, keepdim=True).values
+    return q
 
 
 class QNet(torch.nn.Module):
@@ -28,8 +43,10 @@ class QNet(torch.nn.Module):
         self.heads, self.nact = heads, nact
 
     def forward(self, x, prev, h=None):
-        y, h = self.gru(torch.relu(self.inp(torch.cat([x, F.one_hot(prev, self.nact).float()], -1))), h)
-        return self.out(y).unflatten(-1, (self.heads, self.nact)), h
+        a = F.one_hot(prev.clamp(max=self.nact), self.nact + 1)[..., :self.nact].float()
+        y, h = self.gru(torch.relu(self.inp(torch.cat([x, a], -1))), h)
+        lg = self.out(y).unflatten(-1, (self.heads, self.nact))
+        return torch.cat([lg, lg.mean(-1, keepdim=True).expand(*lg.shape[:-1], len(CANDS) - self.nact)], -1), h
 
 
 def centred(lg, j, tau):
@@ -41,10 +58,12 @@ class Body:
         self.path, self.dev, self.stamp = Path(path), torch.device(device), {}
         t = lambda x: torch.as_tensor(np.asarray(x), dtype=torch.float32, device=self.dev)
         self.t = t
+        m = torch.load(self.path / "map7.pt", weights_only=False, map_location="cpu")
+        self.UD = t(encode(np.asarray(m["um"]), np.asarray(m["us"])))
         c = torch.load(self.path / "castle.pt", weights_only=False, map_location="cpu")
-        self.fm, self.fs, self.head, self.UD = t(c["fm"]), t(c["fs"]), t(c["head"]), t(c["UD"])
+        self.fm, self.fs, self.head = t(c["fm"]), t(c["fs"]), t(c["head"])
         self.b, self.b_shuffle = t(c["b"]), t(c["b_shuffle"])
-        self.inter, self.cands, self.spread = list(c["inter"]), np.asarray(c["cands"]), float(c["spread"])
+        self.inter, self.spread = list(c["inter"]), float(c["spread"])
         d = torch.load(self.path / "detectors.pt", weights_only=False, map_location="cpu")
         self.dm, self.ds, self.dW = t(d["m"]), t(d["s"]), t(d["W"])
         q = torch.load(self.path / "critic.pt", weights_only=False, map_location="cpu")
@@ -53,6 +72,7 @@ class Body:
         self.critic.load_state_dict(q["net"])
         certs = {p.stem: torch.load(p, weights_only=False, map_location="cpu") for p in sorted((self.path / "certs").glob("*.pt"))}
         self.certs = {k: (t(v["w"]), float(v["b"]), t(v["mu"]), t(v["sd"])) for k, v in certs.items()}
+        self.motion = float(json.loads((self.path / "motion.json").read_text())["still"]) if (self.path / "motion.json").exists() else MOTION
         self.nouns, self.plan = {}, {"scenes": []}
         self.refresh()
 
@@ -62,7 +82,7 @@ class Body:
             s = p.stat().st_mtime_ns
             if self.stamp.get(p.stem) != s:
                 v = torch.load(p, weights_only=False, map_location="cpu")
-                self.nouns[p.stem] = {k: self.t(v[k]) for k in ("fm", "fs", "head", "ym", "ys", "b", "bs", "UD")} | {"spread": float(v["spread"]), "text": v.get("text", p.stem)}
+                self.nouns[p.stem] = {k: self.t(v[k]) for k in ("fm", "fs", "head", "ym", "ys", "b", "bs")} | {"spread": float(v["spread"]), "text": v.get("text", p.stem)}
                 self.stamp[p.stem], changed = s, True
         p = self.path / "plan.json"
         if p.exists() and self.stamp.get("plan.json") != p.stat().st_mtime_ns:
@@ -72,7 +92,8 @@ class Body:
     def state(self, f, shuffle=False):
         zh = ((f - self.fm) / self.fs) @ self.head
         e = torch.cat([(f - self.dm) / self.ds, torch.ones(len(f), 1, device=self.dev)], 1) @ self.dW
-        return torch.cat([zh, e, bilinear(zh, self.UD, self.b_shuffle if shuffle else self.b, self.inter)], 1)
+        r6 = bilinear(zh, self.UD, self.b_shuffle if shuffle else self.b, self.inter)
+        return torch.cat([zh, e, r6[:, :16]], 1), r6
 
     def cert(self, name, f):
         w, b, mu, sd = self.certs[name]
@@ -84,14 +105,19 @@ class Body:
 
 
 class Pursuit:
-    def __init__(self, body, n, seed, lam=1.0, eps=0.1, shuffle=False):
-        self.body, self.n, self.lam, self.eps, self.shuffle = body, n, lam, eps, shuffle
+    def __init__(self, body, n, seed, lam=1.0, eps=0.1, shuffle=False, ban=5.0):
+        self.body, self.n, self.lam, self.eps, self.shuffle, self.ban = body, n, lam, eps, shuffle, ban
         dev = body.dev
-        self.rng = np.random.default_rng([seed, 11])
+        self.seed = seed
+        self.rngs = [np.random.default_rng([seed, i, 0]) for i in range(n)]
+        self.episodes = np.zeros(n, int)
         self.h = torch.zeros(1, n, 128, device=dev)
         self.prev = torch.zeros(n, dtype=torch.long, device=dev)
-        self.pick = torch.zeros(n, dtype=torch.long, device=dev)
+        self.pick = np.zeros(n, int)
         self.since = np.full(n, 10)
+        self.banned = np.full(n, -1)
+        self.ban_left = np.zeros(n, int)
+        self.anchor = None
         self.runs = {k: torch.zeros(n, device=dev) for k in body.certs}
         self.latched = {k: torch.zeros(n, dtype=torch.bool, device=dev) for k in self.runs}
         self.text = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -104,28 +130,41 @@ class Pursuit:
             return
         d = torch.as_tensor(done, device=self.body.dev)
         self.h[:, d] = 0
-        self.prev[d], self.pick[d] = 0, 0
-        self.since[done] = 10
+        self.prev[d] = 0
+        for i in np.flatnonzero(done):
+            self.episodes[i] += 1
+            self.rngs[i] = np.random.default_rng([self.seed, i, self.episodes[i]])
+        self.pick[done], self.since[done], self.banned[done], self.ban_left[done] = 0, 10, -1, 0
         for k in self.runs:
             self.runs[k][d], self.latched[k][d] = 0, False
+
+    def ignored(self, hazard):
+        return np.array([hazard in next((s.get("ignore", []) for s in self.body.plan["scenes"] if s["name"] == sc), []) for sc in self.scene])
 
     @torch.no_grad()
     def act(self, f, live):
         b = self.body
-        x = b.state(f, self.shuffle)
+        x, r6 = b.state(f, self.shuffle)
         text = torch.sigmoid(x[:, 64 + TEXT]) > .9
         water = b.cert("water", f) if "water" in b.certs else torch.sigmoid(x[:, 64 + WATER]) > .9
+        water &= ~torch.as_tensor(self.ignored("water"), device=b.dev)
         event = ((text & ~self.text) | (water & ~self.water)).cpu().numpy()
         self.text, self.water = text, water
-        decide = live & ((self.since >= 10) | event)
-        info = {"x": x, "decide": decide}
+        pool = f[:, 768:]
+        if self.anchor is None:
+            self.anchor = pool.clone()
+        motion = ((pool - self.anchor).norm(dim=1) / self.anchor.norm(dim=1).clamp(min=1e-6)).cpu().numpy()
+        blocked = live & (CANDS[self.pick, 0] != NEUTRAL) & (self.since >= 6) & (motion < 0.6 * b.motion) & ~text.cpu().numpy()
+        decide = live & ((self.since >= 10) | event | blocked)
+        why = np.where(blocked, 2, np.where(event, 1, 0))
+        for i in np.flatnonzero(decide & blocked):
+            self.banned[i], self.ban_left[i] = CANDS[self.pick[i], 0], 3
+        info = {"x": x, "decide": decide, "why": why, "motion": motion}
         if decide.any():
             dm = torch.as_tensor(decide, device=b.dev)
             lg, h = b.critic(((x - b.mu) / b.sd)[None], self.prev[None], self.h)
             lg = lg[0]
-            r6 = x[:, 69:85]
             logits = (r6 - r6.max(-1, keepdim=True).values) / (0.2 * b.spread) - centred(lg, 0, b.tau) + self.lam * centred(lg, 2, b.tau)
-            logits = torch.where(text[:, None], centred(lg, 1, b.tau), logits)
             for k in self.runs:
                 self.runs[k] = torch.where(dm, (self.runs[k] + 1) * b.cert(k, f), self.runs[k])
                 self.latched[k] |= self.runs[k] >= 3
@@ -137,7 +176,7 @@ class Pursuit:
             used = sorted({k for _, _, ns in plan for k in ns})
             key = "bs" if self.shuffle else "b"
             Z = {k: b.noun(k, f) for k in used}
-            Q = {k: bilinear(Z[k], b.nouns[k]["UD"], b.nouns[k][key]) for k in used}
+            Q = {k: bilinear(Z[k], b.UD, b.nouns[k][key]) for k in used}
             U = {k: torch.softmax((Z[k] * b.nouns[k]["ys"] + b.nouns[k]["ym"])[:, 4:], 1)[:, 2].cpu().numpy() for k in used}
             chosen = np.full(self.n, "", object)
             for i in np.flatnonzero(decide):
@@ -153,19 +192,25 @@ class Pursuit:
                 m = torch.as_tensor(chosen == k, device=b.dev)
                 if m.any():
                     steer = (Q[k] - Q[k].max(1, keepdim=True).values) / (0.2 * b.nouns[k]["spread"]) + critic
-                    logits = torch.where(m[:, None], torch.where(text[:, None], centred(lg, 1, b.tau), steer) if b.plan.get("critic_in_scenes") else steer, logits)
-            new = torch.multinomial(torch.softmax(logits, 1), 1)[:, 0]
-            rnd = torch.as_tensor(self.rng.random(self.n) < self.eps, device=b.dev)
-            new = torch.where(rnd, torch.as_tensor(self.rng.integers(0, len(b.cands), self.n), device=b.dev), new)
-            self.pick = torch.where(dm, new, self.pick)
-            self.prev = torch.where(dm, new, self.prev)
+                    logits = torch.where(m[:, None], steer, logits)
+            logits = torch.where(text[:, None], centred(lg, 1, b.tau), logits)
+            banned = torch.as_tensor((CANDS[None, :, 0] == self.banned[:, None]) & (self.ban_left[:, None] > 0), device=b.dev)
+            logits = logits - self.ban * banned
+            probs = (torch.softmax(logits, 1) * (1 - self.eps) + self.eps / len(CANDS)).cpu().numpy().astype(np.float64)
+            new = self.pick.copy()
+            for i in np.flatnonzero(decide):
+                new[i] = self.rngs[i].choice(len(CANDS), p=probs[i] / probs[i].sum())
+            self.ban_left[decide] = np.maximum(self.ban_left[decide] - 1, 0)
+            self.pick = np.where(decide, new, self.pick)
+            nt = torch.as_tensor(new, device=b.dev)
+            self.prev = torch.where(dm, nt, self.prev)
             self.h = torch.where(dm[None, :, None], h, self.h)
+            self.anchor = torch.where(dm[:, None], pool, self.anchor)
             self.since[decide] = 0
-            info |= {"logits": logits, "pick": new}
-        p = self.pick.cpu().numpy()
+            info |= {"logits": logits, "pick": new, "probs": probs}
         pad = np.zeros((self.n, 4), np.int64)
-        pad[:, 0] = STICKS[b.cands[p, 0]]
-        btn = b.cands[p, 1]
+        pad[:, 0] = STICKS[CANDS[self.pick, 0]]
+        btn = CANDS[self.pick, 1]
         tap = (btn > 0) & (self.since < 3)
         pad[np.flatnonzero(tap), btn[tap]] = 1
         self.since += 1
