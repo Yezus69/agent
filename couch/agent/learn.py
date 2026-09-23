@@ -83,7 +83,7 @@ def gauge(G, V, T, q=0.2, k=2, device="cuda", chunk=512, seed=0):
         m = (S >= radius) & (Vt[s:s + chunk, None] != Vt[None])
         first = torch.full((len(S), nv), float("inf"), device=dev).scatter_reduce(1, Vt[None].expand_as(S), torch.where(m, Tt[None].expand_as(S), float("inf")), "amin")
         kth = first.sort(1).values[:, k - 1]
-        out[s:s + chunk] = torch.where(torch.isfinite(kth), kth, out[s:s + chunk])
+        out[s:s + chunk] = torch.where(torch.isfinite(kth), kth, Tt[s:s + chunk])
     return out.cpu().numpy(), {"mean": mean, "radius": radius, "q": q, "k": k}
 
 
@@ -176,22 +176,23 @@ def memory(X, A, R, G, V, P, frontier, gamma=0.97, perm=None):
     return {"e": (e / np.linalg.norm(e, axis=1, keepdims=True)).astype(np.float16), "a": A[m].astype(np.int16), "r": ret[m].astype(np.float16)}
 
 
-def recall(q, mem, k=64, nact=18):
+def recall(q, mem, k=64, nact=18, optimism=None):
     S = q @ mem["e"].T
     out = torch.full((len(q), nact), float("nan"), device=q.device)
     for a in range(nact):
         idx = mem["by"][a]
         if len(idx) >= k:
-            out[:, a] = mem["r"][idx][S[:, idx].topk(k, dim=1).indices].float().mean(1)
+            r = mem["r"][idx][S[:, idx].topk(k, dim=1).indices].float()
+            out[:, a] = r.mean(1) if optimism is None else r.quantile(optimism, dim=1)
     return torch.where(torch.isnan(out), out.nanmean(1, keepdim=True), out)
 
 
-def episodic(mem, device, k=64, sample=4000, seed=0):
+def episodic(mem, device, k=64, sample=4000, seed=0, optimism=None):
     t = {"e": torch.as_tensor(mem["e"], device=device), "r": torch.as_tensor(mem["r"], device=device)}
     a = torch.as_tensor(mem["a"].astype(np.int64), device=device)
     t["by"] = [torch.nonzero(a == j)[:, 0] for j in range(18)]
     pick = np.random.default_rng(seed).choice(len(mem["a"]), min(sample, len(mem["a"])), replace=False)
-    q = recall(t["e"][torch.as_tensor(pick, device=device)], t, k)
+    q = recall(t["e"][torch.as_tensor(pick, device=device)], t, k, optimism=optimism)
     return t, 5.0 / (float((q.max(1).values - q.mean(1)).median()) + 1e-6)
 
 
@@ -295,14 +296,14 @@ def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
         live = v > 0
         tau = [0.2 * float((lg[..., j, :].max(-1).values - lg[..., j, :].mean(-1))[live].median()) + 1e-6 for j in range(H)]
         if beta is None:
-            beta = calibrate(lg, t(R, torch.long), live, rank_of(plan), gamma)
-            beta["episodic"] = episodic(mem, dev)[1]
+            beta = calibrate(lg, live, gamma)
+            beta["episodic"] = episodic(mem, dev, optimism=q0.get("optimism"))[1]
     reach, gain = (R == frontier).any(0), P.sum(0)
     curve = [[s, round(float(reach[s:s + 200].mean()), 3), round(float(gain[s:s + 200].mean()), 3)] for s in range(0, E, 200)]
     stats = {"episodes": int(E), "decisions": int(V.sum()), "events": {h: round(float(ev[j].sum()), 1) for j, h in enumerate(HEADS)}, "tau": tau, "beta": beta, "shuffle": shuffle,
              "gauge": {k: v for k, v in (info or {}).items() if k != "mean"}, "curve": curve, "log": log}
     state = {"net": {k: val.cpu() for k, val in net.state_dict().items()}, "mu": mu, "sd": sdv, "tau": tau, "beta": beta, "weights": list(WEIGHTS), "heads": list(HEADS), "nact": nact, "nin": nx,
-             "gamma": gamma, "pca": pca, "gauge": info, "episodic": mem, "source": {"runs": [str(r) for r in runs], "stats": stats}}
+             "gamma": gamma, "pca": pca, "gauge": info, "episodic": mem, "optimism": q0.get("optimism"), "source": {"runs": [str(r) for r in runs], "stats": stats}}
     return state, stats
 
 
@@ -312,21 +313,16 @@ def remember(runs, body, device="cuda", last=2000):
     q = torch.load(body / "critic.pt", weights_only=False, map_location="cpu")
     X, A, R, G, D, V, W, P, pca, info, paths = load(runs, plan, body, last, device, {k: np.asarray(v) for k, v in q["pca"].items()})
     mem = memory(X, A, R, G, V, P, max(rank_of(plan).values()), q["gamma"])
-    beta = dict(q["beta"]) | {"episodic": episodic(mem, torch.device(device))[1]}
+    beta = {"": q["beta"][""], "episodic": episodic(mem, torch.device(device), optimism=q.get("optimism"))[1]}
     reach, gain = (R == max(rank_of(plan).values())).any(0), P.sum(0)
     curve = [[s, round(float(reach[s:s + 200].mean()), 3), round(float(gain[s:s + 200].mean()), 3)] for s in range(0, X.shape[1], 200)]
     return q | {"episodic": mem, "beta": beta, "gauge": info}, {"episodes": int(X.shape[1]), "memory": len(mem["a"]), "beta": beta, "curve": curve}
 
 
-def calibrate(lg, R, live, rank, gamma=0.97, weights=WEIGHTS):
+def calibrate(lg, live, gamma=0.97, weights=WEIGHTS):
     adv = advantage(lg, 1.0, gamma, weights)
     spread = adv.max(-1).values - adv.mean(-1)
-    beta = {"": 5.0 / (float(spread[live].median()) + 1e-6)}
-    for name, i in rank.items():
-        m = live & (R == i)
-        if m.sum() >= 100:
-            beta[name] = 5.0 / (float(spread[m].median()) + 1e-6)
-    return beta
+    return {"": 5.0 / (float(spread[live].median()) + 1e-6)}
 
 
 def advantage(lg, beta, gamma=0.97, weights=WEIGHTS):

@@ -96,6 +96,7 @@ class Body:
         if "episodic" in q:
             from couch.agent.learn import episodic
             self.memory = episodic(q["episodic"], self.dev, sample=1)[0]
+        self.optimism = q.get("optimism")
 
     def critic_input(self, x, f):
         if self.pca is not None:
@@ -244,7 +245,7 @@ class Pursuit:
                 from couch.agent.learn import recall
                 deep = torch.as_tensor([sc == (b.plan["scenes"][0]["name"] if b.plan["scenes"] else None) for sc in self.scene], device=b.dev)
                 e = F.normalize((f - b.pca[0]) @ b.pca[1], dim=1).half()
-                q = recall(e, b.memory)
+                q = recall(e, b.memory, optimism=b.optimism)
                 ec = torch.cat([q - q.mean(1, keepdim=True), q.new_zeros(len(q), len(CANDS) - q.shape[1])], 1)
                 logits = logits + b.beta["episodic"] * ec * deep[:, None]
             logits[:, 18:] -= UNTRIED

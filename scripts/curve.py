@@ -20,5 +20,5 @@ if __name__ == "__main__":
         b = rows[s:s + a.block]
         c = [r for r in b if r["course"]]
         print(json.dumps({"episodes": f"{s}-{s + len(b)}", "course": len(c), "depth_max_median": round(float(np.median([r["depth_max"] for r in c])), 1) if c else None,
-                          "king_min_median": round(float(np.median([r["king_min"] for r in c])), 0) if c else None, "king_below_3000": sum(r["king_min"] < 3000 for r in c),
+                          "king_min_median": round(float(np.median([r["king_min"] for r in c])), 0) if c else None, "king_below_4000": sum(r["king_min"] < 4000 for r in c), "route_min_median": round(float(np.median([min(r["route_min"], 40000) for r in c])), 0) if c else None, "route_best": round(min([r["route_min"] for r in c], default=40000), 0),
                           "y_max": round(max([r["course_y_max"] for r in c], default=0), 0), "above1100": sum(r["course_y_max"] > 1100 for r in c), "deaths": int(sum(r["deaths"] for r in b))}))
