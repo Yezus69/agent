@@ -95,7 +95,7 @@ class Body:
         self.memory = None
         if "episodic" in q:
             from couch.agent.learn import episodic
-            self.memory = episodic(q["episodic"], self.dev, sample=1)[0]
+            self.memory = episodic(q["episodic"], self.dev, sample=2000)[0]
         self.optimism = q.get("optimism")
 
     def critic_input(self, x, f):
@@ -245,7 +245,9 @@ class Pursuit:
                 from couch.agent.learn import recall
                 deep = torch.as_tensor([sc == (b.plan["scenes"][0]["name"] if b.plan["scenes"] else None) for sc in self.scene], device=b.dev)
                 e = F.normalize((f - b.pca[0]) @ b.pca[1], dim=1).half()
-                q = recall(e, b.memory, optimism=b.optimism)
+                q, nn = recall(e, b.memory, optimism=b.optimism)
+                hi, lo = b.memory["familiar"]
+                novel = ((hi - nn[:, 0]) / (hi - lo + 1e-6)).clamp(0, 1).cpu().numpy()
                 ec = torch.cat([q - q.mean(1, keepdim=True), q.new_zeros(len(q), len(CANDS) - q.shape[1])], 1)
                 logits = logits + b.beta["episodic"] * ec * deep[:, None]
             logits[:, 18:] -= UNTRIED
@@ -253,6 +255,8 @@ class Pursuit:
             banned = torch.as_tensor((CANDS[None, :, 0] == self.banned[:, None]) & (self.ban_left[:, None] > 0), device=b.dev)
             logits = logits - self.ban * banned
             probs = (torch.softmax(logits, 1) * (1 - self.eps) + self.eps / len(CANDS)).cpu().numpy().astype(np.float64)
+            if b.memory is None:
+                novel = np.zeros(self.n)
             new = self.pick.copy()
             deepest = b.plan["scenes"][0]["name"] if b.plan["scenes"] else None
             tx = text.cpu().numpy()
@@ -264,7 +268,7 @@ class Pursuit:
                     continue
                 self.hold[i] = 0
                 new[i] = rng.choice(len(CANDS), p=probs[i] / probs[i].sum())
-                if free and rng.random() < self.explore:
+                if free and rng.random() < self.explore * (1 + 4 * novel[i]):
                     new[i], self.hold[i], why[i] = rng.integers(16), min(int(rng.zipf(1.6)), 10), 3
             self.ban_left[decide] = np.maximum(self.ban_left[decide] - 1, 0)
             self.pick = np.where(decide, new, self.pick)

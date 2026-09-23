@@ -184,7 +184,7 @@ def recall(q, mem, k=64, nact=18, optimism=None):
         if len(idx) >= k:
             r = mem["r"][idx][S[:, idx].topk(k, dim=1).indices].float()
             out[:, a] = r.mean(1) if optimism is None else r.quantile(optimism, dim=1)
-    return torch.where(torch.isnan(out), out.nanmean(1, keepdim=True), out)
+    return torch.where(torch.isnan(out), out.nanmean(1, keepdim=True), out), S.topk(k, dim=1).values[:, -1:].float()
 
 
 def episodic(mem, device, k=64, sample=4000, seed=0, optimism=None):
@@ -192,7 +192,8 @@ def episodic(mem, device, k=64, sample=4000, seed=0, optimism=None):
     a = torch.as_tensor(mem["a"].astype(np.int64), device=device)
     t["by"] = [torch.nonzero(a == j)[:, 0] for j in range(18)]
     pick = np.random.default_rng(seed).choice(len(mem["a"]), min(sample, len(mem["a"])), replace=False)
-    q = recall(t["e"][torch.as_tensor(pick, device=device)], t, k, optimism=optimism)
+    q, nn = recall(t["e"][torch.as_tensor(pick, device=device)], t, k, optimism=optimism)
+    t["familiar"] = (float(nn[:, 0].quantile(0.5)), float(nn[:, 0].quantile(0.05)))
     return t, 5.0 / (float((q.max(1).values - q.mean(1)).median()) + 1e-6)
 
 
