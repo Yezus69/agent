@@ -62,7 +62,7 @@ def fit(body, name, text, f, logp, groups, lam=1e4, device="cuda"):
 
 def frames(run, scene=None, limit=3000, seed=0, rare=0.5):
     rows, cls = [], []
-    for p in sorted((Path(run) / "episodes").glob("e??_?????.npz")):
+    for p in sorted((Path(run) / "episodes").glob("e*_*.npz")):
         z = np.load(p)
         keep = np.flatnonzero(z["scene"] == scene) if scene else np.arange(len(z["tick"]))
         if len(keep):

@@ -244,7 +244,6 @@ class Pursuit:
             if b.memory is not None:
                 from couch.agent.learn import recall
                 deep = torch.as_tensor([sc == (b.plan["scenes"][0]["name"] if b.plan["scenes"] else None) for sc in self.scene], device=b.dev)
-                logits = torch.where(deep[:, None], critic if torch.is_tensor(critic) else torch.zeros_like(logits), logits)
                 e = F.normalize((f - b.pca[0]) @ b.pca[1], dim=1).half()
                 q, nn = recall(e, b.memory, optimism=b.optimism)
                 hi, lo = b.memory["familiar"]

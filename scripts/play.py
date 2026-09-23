@@ -40,7 +40,7 @@ class Milestones:
         self.available = None
         self.height_available = None
         self.trace = [[] for _ in range(n)]
-        self.traced = np.array([1 + max([int(p.stem.split("_")[1]) for p in (Path(run) / "episodes").glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
+        self.traced = np.array([1 + max([int(p.stem.split("_")[1]) for p in (Path(run) / "episodes").glob(f"e{i:02d}_*.npz")], default=-1) for i in range(n)])
         (Path(run) / "eval_trace").mkdir(exist_ok=True)
 
     def __call__(self, t, d):
