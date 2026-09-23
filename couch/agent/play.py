@@ -22,7 +22,7 @@ class Recorder:
         self.path = Path(run) / "episodes"
         self.path.mkdir(parents=True, exist_ok=True)
         self.n, self.film = n, film
-        self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_*.npz")], default=-1) for i in range(n)])
+        self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
         self.rows = [[] for _ in range(n)]
         self.frames = [[] for _ in range(n)]
 

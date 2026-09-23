@@ -194,7 +194,7 @@ def episodic(mem, device, k=64, sample=4000, seed=0, optimism=None):
     pick = np.random.default_rng(seed).choice(len(mem["a"]), min(sample, len(mem["a"])), replace=False)
     q, nn = recall(t["e"][torch.as_tensor(pick, device=device)], t, k, optimism=optimism)
     t["familiar"] = (float(nn[:, 0].quantile(0.5)), float(nn[:, 0].quantile(0.05)))
-    return t, 5.0 / (float((q.max(1).values - q.mean(1)).median()) + 1e-6)
+    return t, 10.0 / (float((q.max(1).values - q.mean(1)).median()) + 1e-6)
 
 
 def events(X, R, V, D, W, P, frontier):
