@@ -97,7 +97,9 @@ def events(X, F7, R, V, D, water_cert, frontier):
     ev[2, :-1] = (R[1:] > best[:-1]) & V[1:]
     ev[3, :-1] = ((R[1:] < R[:-1]) | D[1:]) & V[1:]
     ev[4, :-1] = nov[1:]
-    return ev * V[None], cells
+    end = np.zeros(R.shape, np.float32)
+    end[:-1] = D[1:] & V[1:]
+    return ev * V[None], end, cells
 
 
 def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, device="cuda", last=2000, beta=None):
@@ -107,11 +109,12 @@ def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
     plan = json.loads((body / "plan.json").read_text())
     frontier = max(rank_of(plan).values())
     X, A, F7, R, G, D, V = load(runs, plan, body, last)
-    ev, cells = events(X, F7, R, V, D, torch.load(body / "certs" / "water.pt", weights_only=False), frontier)
+    ev, end, cells = events(X, F7, R, V, D, torch.load(body / "certs" / "water.pt", weights_only=False), frontier)
     if shuffle:
         perm = rng.permutation(X.shape[1])
         for j in (0, 2, 3, 4):
             ev[j] = ev[j][:, perm] * V
+        end = end[:, perm] * V
     q0 = torch.load(body / "critic.pt", weights_only=False, map_location="cpu")
     dev = torch.device(device)
     t = lambda v, dt=torch.float32: torch.as_tensor(v, dtype=dt, device=dev)
@@ -119,7 +122,7 @@ def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
     a = t(A, torch.long)
     prev = torch.cat([torch.zeros_like(a[:1]), a[:-1]])
     e, v = t(ev).permute(1, 2, 0), t(V)
-    disc = t(gamma ** (G / 10.0))
+    disc, alive = t(gamma ** (G / 10.0)), t(1 - end)
     live_next = torch.cat([v[1:], torch.zeros_like(v[:1])])
     nact, H = len(CANDS), len(HEADS)
     net, tgt = QNet(q0["nin"], H, nact).to(dev), QNet(q0["nin"], H, nact).to(dev)
@@ -148,8 +151,8 @@ def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
             lt, _ = tgt(x[:, ep], prev[:, ep])
             q = torch.sigmoid(lt.gather(-1, a[:, ep, None, None].expand(-1, -1, H, 1))[..., 0])
             boot = torch.cat([q[1:], torch.zeros_like(q[:1])]) * live_next[:, ep, None]
-            g = disc[:, ep, None]
-            y = torch.where(rate, (1 - g) * e[:, ep] + g * boot, e[:, ep] + g * (1 - e[:, ep]) * boot)
+            g, k = disc[:, ep, None], alive[:, ep, None] * boot
+            y = torch.where(rate, (1 - g) * e[:, ep] + g * k, e[:, ep] + g * (1 - e[:, ep]) * k)
         qa = lg.gather(-1, a[:, ep, None, None].expand(-1, -1, H, 1))[..., 0]
         w = v[:, ep, None].expand(-1, -1, H)
         loss = (F.binary_cross_entropy_with_logits(qa, y.clamp(0, 1), reduction="none") * w).sum() / w.sum()
@@ -175,7 +178,7 @@ def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
     return state, stats
 
 
-WEIGHTS = (-1 / 30, 0.0, 1.0, -1.0, 0.3)
+WEIGHTS = (-1 / 30, 0.0, 1.0, -3.0, 0.0)
 
 
 def advantage(lg, beta, gamma=0.97, weights=WEIGHTS):
