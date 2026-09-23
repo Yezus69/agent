@@ -36,7 +36,7 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["seen", 
 
 def episodes(run, last=200):
     out = []
-    for p in sorted((Path(run) / "episodes").glob("e*_*.npz"), key=lambda p: p.stat().st_mtime)[-last:]:
+    for p in sorted((Path(run) / "episodes").glob("e??_?????.npz"), key=lambda p: p.stat().st_mtime)[-last:]:
         z = np.load(p)
         out.append((p, list(z["scene"]), json.loads(str(z["outcome"])), list(z["target"])))
     return out
