@@ -317,6 +317,150 @@ def remember(runs, body, device="cuda", last=2000):
     return q | {"episodic": mem, "beta": beta, "gauge": info}, {"episodes": int(X.shape[1]), "memory": len(mem["a"]), "beta": beta, "curve": curve}
 
 
+def visits(runs, body, last=2000, least=20, tail=10, spawn=0.8, share=0.1):
+    deepest = json.loads((Path(body) / "plan.json").read_text())["scenes"][0]["name"]
+    paths = sorted((p for run in runs for p in (Path(run) / "episodes").glob("e*_*.npz") if p.stem.count(".") == 0), key=lambda p: p.stat().st_mtime)[-last:]
+    eps = []
+    for p in paths:
+        z = np.load(p)
+        idx = np.flatnonzero(z["scene"] == deepest) if "g" in z.files else []
+        if len(idx):
+            eps.append((p, z, np.split(idx, np.flatnonzero(np.diff(idx) > 1) + 1)))
+    if not eps:
+        return None
+    heads = np.stack([z["g"][seg[:3]].astype(np.float32).mean(0) for _, z, segs in eps for seg in segs])
+    heads -= heads.mean(0)
+    heads /= np.linalg.norm(heads, axis=1, keepdims=True)
+    S = heads @ heads.T
+    np.fill_diagonal(S, -1)
+    fresh, j = (S >= spawn).mean(1) >= share, 0
+    G, V, T, ok, P, src = [], [], [], [], [], []
+    for p, z, segs in eps:
+        box = 1 / (1 + np.exp(-z["x"][:, 64 + TEXT])) > .9
+        runs_ = []
+        for k, seg in enumerate(segs):
+            if k == 0 or fresh[j]:
+                runs_.append([seg[0], seg[-1]])
+            else:
+                runs_[-1][1] = seg[-1]
+            j += 1
+        for a, b in runs_:
+            s = np.arange(a, b + 1)
+            if len(s) < least:
+                continue
+            t = (z["tick"][s] - z["tick"][s[0]]) / 10.0
+            G.append(z["g"][s].astype(np.float32))
+            V.append(np.full(len(s), len(src)))
+            T.append(t)
+            ok.append(~box[s] & (z["scene"][s] == deepest) & (np.arange(len(s)) < len(s) - tail) & (t >= 10))
+            P.append(z["pick"][s].astype(np.int64))
+            src.append((str(p), s))
+    if not src:
+        return None
+    return np.concatenate(G), np.concatenate(V), np.concatenate(T), np.concatenate(ok), np.concatenate(P), src
+
+
+def shortest(X, V, T, near, link, iters=3, chunk=256, gap=5):
+    dev, N = X.device, len(X)
+    nv = int(V.max()) + 1
+    Vt, idx = torch.as_tensor(V, device=dev), torch.arange(N, device=dev)
+    Xp = torch.cat([X[:1], X[:-1]])
+    cont = torch.cat([torch.zeros(1, dtype=torch.bool, device=dev), Vt[1:] == Vt[:-1]])
+    starts = np.r_[0, np.flatnonzero(np.diff(V)) + 1]
+    bounds = list(zip(starts, np.r_[starts[1:], N]))
+    D = np.full(N, np.inf, np.float32)
+    D[starts] = 0
+    entry, src, count = np.arange(N), np.full(N, -1), np.zeros(N, np.int64)
+
+    def along():
+        for a, b in bounds:
+            e = D[a:b] - T[a:b]
+            acc = np.minimum.accumulate(e)
+            new = e < np.r_[np.inf, acc[:-1]] - 1e-4
+            entry[a:b] = a + np.maximum.accumulate(np.where(new, np.arange(b - a), 0))
+            D[a:b] = acc + T[a:b]
+
+    along()
+    for it in range(iters):
+        Dt = torch.as_tensor(D, device=dev)
+        for s in range(0, N, chunk):
+            S = (X[s:s + chunk] @ X.T).float()
+            if it == 0:
+                count[s:s + chunk] = torch.zeros(len(S), nv, device=dev).scatter_reduce(1, Vt[None].expand(len(S), -1), (S >= near).float(), "amax").sum(1).long().cpu().numpy()
+            m = (S >= link) & ~((Vt[s:s + chunk, None] == Vt[None]) & ((idx[s:s + chunk, None] - idx[None]).abs() < gap))
+            m &= ((Xp[s:s + chunk] @ Xp.T).float() >= link) & cont[s:s + chunk, None] & cont[None]
+            L, arg = torch.where(m, Dt[None], torch.inf).min(1)
+            better = (L < Dt[s:s + chunk] - 1e-3).cpu().numpy()
+            j = np.flatnonzero(better) + s
+            D[j], src[j] = L.cpu().numpy()[better], arg.cpu().numpy()[better]
+        along()
+    return D, entry, src, count
+
+
+def path(c, entry, src):
+    segs, i = [], c
+    for _ in range(64):
+        k = entry[i]
+        segs.append(np.arange(k, i + 1))
+        if src[k] < 0:
+            break
+        i = src[k]
+    return np.concatenate(segs[::-1]), len(segs)
+
+
+def routes(runs, body, last=2000, top=24, q=0.2, link=0.92, span=10, device="cuda"):
+    v = visits(runs, body, last)
+    if v is None or v[1].max() < 7:
+        return None, {"visits": 0 if v is None else int(v[1].max()) + 1}
+    G, V, T, ok, P, src = v
+    mean = G.mean(0)
+    dev = torch.device(device)
+    X = F.normalize(torch.as_tensor(G - mean, device=dev), dim=1).half()
+    Vt = torch.as_tensor(V, device=dev)
+    probe = torch.as_tensor(np.random.default_rng(0).choice(len(X), min(20000, len(X)), replace=False), device=dev)
+    nn = torch.cat([torch.where(Vt[probe[s:s + 256], None] == Vt[None], -2.0, (X[probe[s:s + 256]] @ X.T).float()).max(1).values for s in range(0, len(probe), 256)])
+    near = float(torch.quantile(nn, q))
+    D, entry, lsrc, count = shortest(X, V, T, near, link)
+    nv = len(src)
+    depth = gauge(G, V, T, device=device)[0]
+    starts = np.r_[0, np.flatnonzero(np.diff(V)) + 1]
+    deep = np.zeros_like(depth)
+    for a, b in zip(starts, np.r_[starts[1:], len(V)]):
+        deep[a:b] = np.lib.stride_tricks.sliding_window_view(np.r_[np.full(span, depth[a]), depth[a:b], np.full(span, depth[b - 1])], 2 * span + 1).min(1)
+    score = np.where(ok & np.isfinite(D), deep / np.sqrt(np.maximum(count, 1)), -np.inf)
+    picked, seen = [], set()
+    for c in np.argsort(-score):
+        if not np.isfinite(score[c]):
+            break
+        if V[c] in seen or (picked and float((X[[int(c)]] @ X[torch.as_tensor(picked, device=dev)].T).max()) >= near):
+            continue
+        seen.add(V[c])
+        picked.append(int(c))
+        if len(picked) == top:
+            break
+    first = np.r_[0, np.cumsum(np.bincount(V, minlength=nv))[:-1]]
+    out = {"mean": mean, "g": [], "pick": [], "w": [], "meta": [], "src": [p for p, _ in src], "nodes": []}
+    for c in picked:
+        nodes, segs = path(c, entry, lsrc)
+        out["nodes"].append(np.stack([V[nodes], [src[V[k]][1][k - first[V[k]]] for k in nodes]], 1).astype(np.int32))
+        out["g"].append(X[torch.as_tensor(nodes, device=dev)].float().cpu().numpy().astype(np.float16))
+        out["pick"].append(P[nodes])
+        out["w"].append(1.0)
+        out["meta"].append({"src": src[V[c]][0], "end": int(src[V[c]][1][c - np.flatnonzero(V == V[c])[0]]), "seconds": float(D[c]), "own_seconds": float(T[c]), "count": int(count[c]), "deep": float(deep[c]), "segments": segs, "nodes": len(nodes)})
+    return out, {"visits": nv, "near": round(near, 3), "link": round(link, 3), "routes": len(picked), "deep": [round(m["deep"]) for m in out["meta"]], "count": [m["count"] for m in out["meta"]], "depth_median": round(float(np.median(D[np.isfinite(D)])), 1),
+                 "seconds": [round(m["seconds"]) for m in out["meta"]], "own": [round(m["own_seconds"]) for m in out["meta"]], "segments": [m["segments"] for m in out["meta"]]}
+
+
+def publish_routes(r, body):
+    body = Path(body)
+    r["version"] = 1 + max((int(p.stem[8:]) for p in body.glob("routes_v*.pt")), default=0)
+    torch.save(r, body / f"routes_v{r['version']:03d}.pt")
+    tmp = body / "routes.tmp"
+    torch.save(r, tmp)
+    os.replace(tmp, body / "routes.pt")
+    return r["version"]
+
+
 def calibrate(lg, live, gamma=0.97, weights=WEIGHTS):
     adv = advantage(lg, 1.0, gamma, weights)
     spread = adv.max(-1).values - adv.mean(-1)

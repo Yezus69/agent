@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from couch.agent.pursuit import Body, Pursuit, pooled
+from couch.agent.pursuit import Body, Pursuit, place, pooled
 from couch.agent.signals import Eyes
 
 
@@ -26,8 +26,8 @@ class Recorder:
         self.rows = [[] for _ in range(n)]
         self.frames = [[] for _ in range(n)]
 
-    def decision(self, i, tick, x, f, pick, mu, scene, target, frame, why, motion):
-        self.rows[i].append((tick, x, f, pick, mu, scene, target, jpeg(frame), float(frame[::4, ::4].mean()), why, motion))
+    def decision(self, i, tick, x, f, pick, mu, scene, target, frame, why, motion, g, route, ptr, sim, rv):
+        self.rows[i].append((tick, x, f, pick, mu, scene, target, jpeg(frame), float(frame[::4, ::4].mean()), why, motion, g, route, ptr, sim, rv))
 
     def frame(self, i, tick, pad, frame):
         self.frames[i].append((tick, pad, jpeg(frame, 70)))
@@ -40,7 +40,8 @@ class Recorder:
             np.savez(self.path / f"e{i:02d}_{self.ep[i]:05d}.npz", tick=np.array([r[0] for r in rows], np.int32), x=np.stack([r[1] for r in rows]).astype(np.float32),
                      f=np.stack([r[2] for r in rows]).astype(np.float16), pick=np.array([r[3] for r in rows], np.int16), mu=np.array([r[4] for r in rows], np.float32),
                      scene=np.array([r[5] for r in rows], "U24"), target=np.array([r[6] for r in rows], "U24"), dark=np.array([r[8] for r in rows], np.float32),
-                     why=np.array([r[9] for r in rows], np.int8), motion=np.array([r[10] for r in rows], np.float32),
+                     why=np.array([r[9] for r in rows], np.int8), motion=np.array([r[10] for r in rows], np.float32), g=np.stack([r[11] for r in rows]).astype(np.float16),
+                     route=np.array([r[12] for r in rows], np.int16), ptr=np.array([r[13] for r in rows], np.int16), sim=np.array([r[14] for r in rows], np.float32), rv=np.array([r[15] for r in rows], np.int32),
                      jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]),
                      film_tick=np.array([r[0] for r in frames], np.int32), film_pad=np.array([r[1] for r in frames], np.int8).reshape(len(frames), 4),
                      film_jpg=np.frombuffer(b"".join(fj), np.uint8), film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)))
@@ -54,12 +55,12 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, eps=0.1, device="cuda", watch=None, explore=0.0):
+def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, eps=0.1, device="cuda", watch=None, explore=0.0, follow=1.0, frontier=None):
     run, dev = Path(run), torch.device(device)
     n = env.n
     eyes = Eyes(dev, env.frame_hw, batch_size=n)
     body = Body(run / "mind" / "body", dev)
-    pol = Pursuit(body, n, seed, lam=lam, eps=eps, shuffle=shuffle, explore=explore)
+    pol = Pursuit(body, n, seed, lam=lam, eps=eps, shuffle=shuffle, explore=explore, follow=follow, frontier=frontier)
     rec = Recorder(run, n, film)
     torch.manual_seed(seed)
     pad = np.zeros((n, len(env.factors)), np.int64)
@@ -78,15 +79,16 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
             pol.reset(d)
             patches, cls = eyes(frames)
             f = pooled(patches, cls, env.frame_hw)
-            act, info = pol.act(f, live, frames)
+            g = place(patches, eyes.hw, body.keep)
+            act, info = pol.act(f, live, frames, g)
             pad[:] = 0
             pad[:, :act.shape[1]] = act
             if "pick" in info:
                 pk = info["pick"]
                 mu = info["probs"][np.arange(n), pk]
-                x, fc = info["x"].cpu().numpy(), f.half().cpu().numpy()
+                x, fc, gc = info["x"].cpu().numpy(), f.half().cpu().numpy(), g.half().cpu().numpy()
                 for i in np.flatnonzero(info["decide"]):
-                    rec.decision(i, etick[i], x[i], fc[i], pk[i], mu[i], pol.scene[i], pol.target[i], frames[i], info["why"][i], info["motion"][i])
+                    rec.decision(i, etick[i], x[i], fc[i], pk[i], mu[i], pol.scene[i], pol.target[i], frames[i], info["why"][i], info["motion"][i], gc[i], info["route"][i], info["ptr"][i], info["sim"][i], info["rv"])
             for i in range(min(film, n)):
                 if live[i] and etick[i] % 5 == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i])

@@ -120,6 +120,8 @@ def arguments():
     p.add_argument("--exe")
     p.add_argument("--no-stagger", action="store_true")
     p.add_argument("--explore", type=float, default=0.0)
+    p.add_argument("--follow", type=float, default=1.0)
+    p.add_argument("--frontier", type=float)
     return p
 
 
@@ -131,7 +133,7 @@ if __name__ == "__main__":
     env = make_env(args, run)
     miles = Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, explore=args.explore)
+        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, explore=args.explore, follow=args.follow, frontier=args.frontier)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]

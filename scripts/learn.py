@@ -21,10 +21,12 @@ if __name__ == "__main__":
     p.add_argument("--beta-from")
     p.add_argument("--every", type=float, default=0)
     p.add_argument("--refit-every", type=int, default=1)
+    p.add_argument("--routes", action="store_true")
+    p.add_argument("--routes-only", action="store_true")
     a = p.parse_args()
     import torch
 
-    from couch.agent.learn import publish, refit, remember
+    from couch.agent.learn import publish, publish_routes, refit, remember, routes
 
     beta = torch.load(a.beta_from, weights_only=False)["beta"] if a.beta_from else None
 
@@ -37,13 +39,20 @@ if __name__ == "__main__":
     n = 0
     while True:
         t0 = time.time()
-        if n % a.refit_every == 0:
-            state, stats = refit(a.runs, out, a.steps, shuffle=a.shuffle, seed=a.seed, last=a.last, beta=beta)
-        else:
-            state, stats = remember(a.runs, out, last=a.last)
+        row = {"out": str(out), "wall": round(t0)}
+        if not a.routes_only:
+            if n % a.refit_every == 0:
+                state, stats = refit(a.runs, out, a.steps, shuffle=a.shuffle, seed=a.seed, last=a.last, beta=beta)
+            else:
+                state, stats = remember(a.runs, out, last=a.last)
+            row |= {"previous_saved_as": publish(state, out)} | stats
+        if a.routes or a.routes_only:
+            r, rs = routes(a.runs, out, last=a.last)
+            if r is not None:
+                publish_routes(r, out)
+            row |= {"routes": rs}
         n += 1
-        version = publish(state, out)
-        print(json.dumps({"out": str(out), "previous_saved_as": version, "wall": round(t0), "seconds": round(time.time() - t0)} | stats), flush=True)
+        print(json.dumps(row | {"seconds": round(time.time() - t0)}), flush=True)
         if not a.every:
             break
         while time.time() - t0 < a.every * 60 and not stop.exists():

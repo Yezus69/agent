@@ -36,6 +36,8 @@ if __name__ == "__main__":
     if a.decisions or not len(z["film_tick"]):
         ticks, jpg, off = z["tick"], z["jpg"], z["off"]
         extra = [f"{s[:3]} {t[:6]}" for s, t in zip(z["scene"], z["target"])]
+        if "route" in z.files:
+            extra = [f"{e} r{r}:{q} {m:.2f} w{w}" if r >= 0 else f"{e} w{w}" for e, r, q, m, w in zip(extra, z["route"], z["ptr"], z["sim"], z["why"])]
     else:
         ticks, jpg, off = z["film_tick"], z["film_jpg"], z["film_off"]
         scene = {int(t): f"{s[:3]} {g[:6]}" for t, s, g in zip(z["tick"], z["scene"], z["target"])}
