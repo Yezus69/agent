@@ -13,13 +13,41 @@ URL = "http://127.0.0.1:8091"
 
 
 def glyph(jpg):
-    a = np.asarray(Image.open(io.BytesIO(jpg)).convert("RGB").crop(BOX), np.int16)
+    return mark(np.asarray(Image.open(io.BytesIO(jpg)).convert("RGB")))
+
+
+def mark(rgb):
+    a = rgb[BOX[1]:BOX[3], BOX[0]:BOX[2]].astype(np.int16)
     return ((a[..., 0] > 235) & (a[..., 1] > 120) & (a[..., 2] < 120)).astype(np.float32).ravel()
+
+
+class Counter:
+    def __init__(self, path, n, window=9):
+        h = np.load(path)
+        self.C, self.labels, self.window = h["centroids"], h["lives"], window
+        self.seen = [[] for _ in range(n)]
+        self.value = np.full(n, -1)
+
+    def reset(self, i):
+        self.seen[i], self.value[i] = [], -1
+
+    def __call__(self, i, rgb):
+        self.seen[i] = (self.seen[i] + [int(self.labels[((mark(rgb)[None] - self.C) ** 2).sum(1).argmin()])])[-self.window:]
+        w = np.array([v for v in self.seen[i] if v >= 0])
+        if not len(w):
+            return False
+        v, c = np.unique(w, return_counts=True)
+        if c.max() <= len(w) / 2:
+            return False
+        died = 0 <= v[c.argmax()] < self.value[i]
+        self.value[i] = v[c.argmax()]
+        return bool(died)
 
 
 def glyphs(path):
     z = np.load(path)
-    return np.stack([glyph(z["jpg"][z["off"][i]:z["off"][i + 1]].tobytes()) for i in range(len(z["tick"]))])
+    jpg, off = z["jpg"], z["off"]
+    return np.stack([glyph(jpg[off[i]:off[i + 1]].tobytes()) for i in range(len(off) - 1)])
 
 
 def kmeans(X, k, iters=25, seed=0):
@@ -95,3 +123,33 @@ def deaths(L, hold=10):
         if L[b] < L[a] and (L[b:b + hold][L[b:b + hold] >= 0] == L[b]).all():
             out[b] = True
     return out
+
+
+OVERLAY = ("This is a frame of a video game. Some elements are drawn on top of the game world as a fixed overlay that does not move with the camera: counters, "
+           "meters, icons, the heads-up display. List every such overlay element visible in this frame with its bounding box [x1, y1, x2, y2] in coordinates from "
+           "0 to 1000 relative to the image width and height. Do not include anything that is part of the game world. Answer in JSON.")
+BOXES = {"type": "object", "required": ["overlays"], "properties": {"overlays": {"type": "array", "items": {"type": "object", "required": ["name", "box"], "properties": {
+    "name": {"type": "string"}, "box": {"type": "array", "items": {"type": "number"}, "minItems": 4, "maxItems": 4}}}}}}
+
+
+def overlay(paths, body, frames=16, least=2, seed=0):
+    rng = np.random.default_rng(seed)
+    counts, names = None, []
+    for p in rng.choice(paths, frames, replace=len(paths) < frames):
+        z = np.load(p)
+        i = int(rng.integers(len(z["tick"])))
+        jpg = z["jpg"][z["off"][i]:z["off"][i + 1]].tobytes()
+        h, w = np.asarray(Image.open(io.BytesIO(jpg))).shape[:2]
+        req = {"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpg).decode()}}, {"type": "text", "text": OVERLAY}]}],
+                 "temperature": 0, "max_tokens": 3000, "response_format": {"type": "json_schema", "json_schema": {"name": "overlays", "strict": True, "schema": BOXES}}}
+        with urlopen(Request(URL + "/v1/chat/completions", data=json.dumps(req).encode(), headers={"Content-Type": "application/json"}), timeout=300) as r:
+            found = json.loads(json.load(r)["choices"][0]["message"]["content"])["overlays"]
+        grid = np.zeros((h // 16, w // 16), bool)
+        for o in found:
+            x1, y1, x2, y2 = (min(max(v, 0), 1000) / 1000 for v in o["box"])
+            grid[int(y1 * h) // 16:max(int(y1 * h) // 16 + 1, -(-int(y2 * h) // 16)), int(x1 * w) // 16:max(int(x1 * w) // 16 + 1, -(-int(x2 * w) // 16))] = True
+        counts = grid.astype(int) if counts is None else counts + grid
+        names.append([o["name"] for o in found])
+    mask = counts >= least
+    np.save(Path(body) / "hud_mask.npy", mask)
+    return {"cells": int(mask.sum()), "names": names, "counts": counts.tolist()}

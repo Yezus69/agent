@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import sys
+import time
 from pathlib import Path
 
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
@@ -13,19 +14,39 @@ if __name__ == "__main__":
     p.add_argument("--runs", nargs="+", required=True)
     p.add_argument("--body", required=True)
     p.add_argument("--out", required=True)
-    p.add_argument("--steps", type=int, default=2000)
-    p.add_argument("--last", type=int, default=2000)
+    p.add_argument("--steps", type=int, default=3000)
+    p.add_argument("--last", type=int, default=2500)
     p.add_argument("--shuffle", action="store_true")
     p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--beta", type=float)
+    p.add_argument("--beta-from")
+    p.add_argument("--every", type=float, default=0)
+    p.add_argument("--refit-every", type=int, default=1)
     a = p.parse_args()
-    from couch.agent.learn import publish, refit
+    import torch
+
+    from couch.agent.learn import publish, refit, remember
+
+    beta = torch.load(a.beta_from, weights_only=False)["beta"] if a.beta_from else None
 
     out = Path(a.out)
     if out.resolve() != Path(a.body).resolve():
         if out.exists():
             raise SystemExit(f"{out} exists")
         shutil.copytree(a.body, out)
-    state, stats = refit(a.runs, out, a.steps, shuffle=a.shuffle, seed=a.seed, last=a.last, beta=a.beta)
-    version = publish(state, out)
-    print(json.dumps({"out": str(out), "previous_saved_as": version} | stats))
+    stop = out.parent.parent / "STOP"
+    n = 0
+    while True:
+        t0 = time.time()
+        if n % a.refit_every == 0:
+            state, stats = refit(a.runs, out, a.steps, shuffle=a.shuffle, seed=a.seed, last=a.last, beta=beta)
+        else:
+            state, stats = remember(a.runs, out, last=a.last)
+        n += 1
+        version = publish(state, out)
+        print(json.dumps({"out": str(out), "previous_saved_as": version, "wall": round(t0), "seconds": round(time.time() - t0)} | stats), flush=True)
+        if not a.every:
+            break
+        while time.time() - t0 < a.every * 60 and not stop.exists():
+            time.sleep(10)
+        if stop.exists():
+            break

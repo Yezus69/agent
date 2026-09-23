@@ -54,12 +54,12 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, eps=0.1, device="cuda", watch=None):
+def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, eps=0.1, device="cuda", watch=None, explore=0.0):
     run, dev = Path(run), torch.device(device)
     n = env.n
     eyes = Eyes(dev, env.frame_hw, batch_size=n)
     body = Body(run / "mind" / "body", dev)
-    pol = Pursuit(body, n, seed, lam=lam, eps=eps, shuffle=shuffle)
+    pol = Pursuit(body, n, seed, lam=lam, eps=eps, shuffle=shuffle, explore=explore)
     rec = Recorder(run, n, film)
     torch.manual_seed(seed)
     pad = np.zeros((n, len(env.factors)), np.int64)
@@ -78,7 +78,7 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
             pol.reset(d)
             patches, cls = eyes(frames)
             f = pooled(patches, cls, env.frame_hw)
-            act, info = pol.act(f, live)
+            act, info = pol.act(f, live, frames)
             pad[:] = 0
             pad[:, :act.shape[1]] = act
             if "pick" in info:

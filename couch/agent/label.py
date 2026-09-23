@@ -84,9 +84,10 @@ def frames(run, scene=None, limit=3000, seed=0, rare=0.5):
     feats, images, groups, cache = [], [], [], {}
     for p, k in rows:
         if p not in cache:
-            cache = {p: np.load(p)}
-        z = cache[p]
-        feats.append(z["f"][k].astype(np.float32))
-        images.append(np.asarray(Image.open(io.BytesIO(z["jpg"][z["off"][k]:z["off"][k + 1]].tobytes())).convert("RGB")))
+            z = np.load(p)
+            cache = {p: (z["f"], z["jpg"], z["off"])}
+        f, jpg, off = cache[p]
+        feats.append(f[k].astype(np.float32))
+        images.append(np.asarray(Image.open(io.BytesIO(jpg[off[k]:off[k + 1]].tobytes())).convert("RGB")))
         groups.append(hash(p.stem) & 0xFFFF)
     return np.stack(feats) if feats else np.zeros((0, 9984), np.float32), images, np.array(groups)

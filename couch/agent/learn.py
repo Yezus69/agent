@@ -7,25 +7,15 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-
 from PIL import Image
 
 from couch.agent import hud
-from couch.agent.pursuit import CANDS, TEXT, WATER, QNet
+from couch.agent.pursuit import CANDS, TEXT, WATER, QNet, place
 
-HEADS = ("water", "text", "progress", "regress", "novelty")
-
-
-def brightness(path):
-    cache = path.with_suffix(".dark.npy")
-    if cache.exists():
-        return np.load(cache)
-    z = np.load(path)
-    if "dark" in z.files:
-        return z["dark"]
-    g = np.array([np.asarray(Image.open(io.BytesIO(z["jpg"][z["off"][i]:z["off"][i + 1]].tobytes())).convert("L").reduce(4), np.float32).mean() for i in range(len(z["tick"]))], np.float32)
-    np.save(cache, g)
-    return g
+HEADS = ("water", "text", "progress", "regress", "depth")
+RATE = ("water", "depth")
+WEIGHTS = (-1 / 30, 0.0, 1.0, -3.0, 0.0)
+PCA = 64
 
 
 def rank_of(plan):
@@ -41,65 +31,209 @@ def died(path, body):
     return d
 
 
-def load(runs, plan, body, last=2000):
-    rank, eps = rank_of(plan), []
-    paths = sorted((p for run in runs for p in (Path(run) / "episodes").glob("e*_*.npz")), key=lambda p: p.stat().st_mtime)[-last:]
+class Places:
+    def __init__(self, body, device):
+        self.keep = ~np.load(Path(body) / "hud_mask.npy")
+        self.tag = hashlib.md5(self.keep.tobytes()).hexdigest()[:8]
+        self.dev, self.enc = torch.device(device), None
+
+    def encode(self, z, idx):
+        from couch.perception.encoder import Encoder, prep
+        jpg, off = z["jpg"], z["off"]
+        frames = [np.asarray(Image.open(io.BytesIO(jpg[off[i]:off[i + 1]].tobytes())).convert("RGB")) for i in idx]
+        hw = tuple(16 * (v // 16) for v in frames[0].shape[:2])
+        if self.enc is None:
+            self.enc = Encoder(self.dev, hw, batch_size=64)
+        out = []
+        for s in range(0, len(frames), 64):
+            x = prep(np.stack(frames[s:s + 64]), self.dev, long_side=max(hw))
+            m = len(x)
+            if m < 64:
+                x = torch.cat([x, x.new_zeros(64 - m, *x.shape[1:])])
+            p, _ = self.enc(x)
+            out.append(place(p[:m], hw, torch.as_tensor(self.keep, device=self.dev)).half().cpu().numpy())
+        return np.concatenate(out)
+
+    def __call__(self, path, z, idx):
+        cache = path.with_suffix(f".place{self.tag}.npz")
+        have = {}
+        if cache.exists():
+            c = np.load(cache)
+            have = dict(zip(c["idx"].tolist(), c["g"]))
+        need = [i for i in idx if i not in have]
+        if need:
+            have |= dict(zip(need, self.encode(z, need)))
+            k = sorted(have)
+            np.savez(cache, idx=np.array(k, np.int32), g=np.stack([have[i] for i in k]))
+        return np.stack([have[i] for i in idx]).astype(np.float32)
+
+
+def gauge(G, V, T, q=0.2, k=2, device="cuda", chunk=512, seed=0):
+    dev = torch.device(device)
+    mean = G.mean(0)
+    X = F.normalize(torch.as_tensor(G - mean, device=dev), dim=1).half()
+    Vt, Tt, nv = torch.as_tensor(V, device=dev), torch.as_tensor(T, dtype=torch.float32, device=dev), int(V.max()) + 1
+    rng = np.random.default_rng(seed)
+    probe = torch.as_tensor(rng.choice(len(X), min(20000, len(X)), replace=False), device=dev)
+    nn = torch.cat([torch.where(Vt[probe[s:s + chunk], None] == Vt[None], -2.0, (X[probe[s:s + chunk]] @ X.T).float()).max(1).values for s in range(0, len(probe), chunk)])
+    radius = float(torch.quantile(nn, q))
+    out = torch.full((len(X),), float("nan"), device=dev)
+    for s in range(0, len(X), chunk):
+        S = (X[s:s + chunk] @ X.T).float()
+        m = (S >= radius) & (Vt[s:s + chunk, None] != Vt[None])
+        first = torch.full((len(S), nv), float("inf"), device=dev).scatter_reduce(1, Vt[None].expand_as(S), torch.where(m, Tt[None].expand_as(S), float("inf")), "amin")
+        kth = first.sort(1).values[:, k - 1]
+        out[s:s + chunk] = torch.where(torch.isfinite(kth), kth, out[s:s + chunk])
+    return out.cpu().numpy(), {"mean": mean, "radius": radius, "q": q, "k": k}
+
+
+def progress(depth, frontier_mask):
+    d = np.where(frontier_mask, depth, np.nan)
+    pad = np.concatenate([[np.nan], d, [np.nan]])
+    win = np.stack([pad[:-2], pad[1:-1], pad[2:]])
+    ok = np.isfinite(win).sum(0) >= 2
+    med = np.zeros(len(d))
+    med[ok] = np.nanmedian(win[:, ok], 0)
+    best = np.maximum.accumulate(med)
+    return np.diff(best, append=best[-1])
+
+
+def cached(path, name, tag, make):
+    cache = path.with_suffix(f".{name}{tag}.npy")
+    if cache.exists():
+        return np.load(cache)
+    v = make()
+    np.save(cache, v)
+    return v
+
+
+def load(runs, plan, body, last=2000, device="cuda", pca=None):
+    rank = rank_of(plan)
+    frontier = max(rank.values())
+    wc = torch.load(Path(body) / "certs" / "water.pt", weights_only=False)
+    w, b, mu, sd = (np.asarray(v, np.float32) if not np.isscalar(v) else v for v in (wc["w"], wc["b"], wc["mu"], wc["sd"]))
+    wtag = hashlib.md5(np.asarray(w).tobytes()).hexdigest()[:8]
+    places = Places(body, device)
+    paths = sorted((p for run in runs for p in (Path(run) / "episodes").glob("e*_*.npz") if p.stem.count(".") == 0), key=lambda p: p.stat().st_mtime)[-last:]
     use_hud = (Path(body) / "hud.npz").exists()
+    rng = np.random.default_rng(0)
+    eps, sample, G, V, T, nvis = [], [], [], [], [], 0
     for p in paths:
         z = np.load(p)
-        if len(z["tick"]) < 10:
+        tick = z["tick"]
+        if len(tick) < 10:
             continue
-        gap = np.diff(z["tick"], append=z["tick"][-1] + 10).clip(1, 10)
-        eps.append((z["x"], z["pick"].astype(np.int64), z["f"][:, :768].astype(np.float32), np.array([rank.get(s, 0) for s in z["scene"]]), gap, died(p, body) if use_hud else np.zeros(len(z["tick"]), bool)))
-    T, E = max(len(e[0]) for e in eps), len(eps)
-    X, A, F7 = np.zeros((T, E, 85), np.float32), np.zeros((T, E), np.int64), np.zeros((T, E, 768), np.float32)
-    R, G, D, V = np.zeros((T, E), np.int64), np.full((T, E), 10, np.int64), np.zeros((T, E), bool), np.zeros((T, E), bool)
-    for j, (x, a, f, r, g, d) in enumerate(eps):
+        x = z["x"]
+        r = np.array([rank.get(s, 0) for s in z["scene"]])
+        wet = cached(p, "wet", wtag, lambda: (1 / (1 + np.exp(-(((z["f"][:, :768].astype(np.float32) - mu) / sd) @ w + b))) / (1 + np.exp(-x[:, 64 + WATER]))).astype(np.float32))
+        idx = np.flatnonzero(r == frontier)
+        if len(idx):
+            start = np.r_[True, np.diff(idx) > 1]
+            vis = np.cumsum(start) - 1
+            G.append(places(p, z, idx))
+            V.append(vis + nvis)
+            T.append((tick[idx] - tick[idx][start][vis]) / 10.0)
+            nvis += vis.max() + 1
+        if pca is None:
+            sample.append(z["f"][np.sort(rng.choice(len(tick), min(20, len(tick)), replace=False))].astype(np.float32))
+        gap = np.diff(tick, append=tick[-1] + 10).clip(1, 10)
+        eps.append((p, x, z["pick"].astype(np.int64), r, gap, died(p, body) if use_hud else np.zeros(len(tick), bool), wet, idx))
+    if pca is None:
+        S = np.concatenate(sample)
+        m = S.mean(0)
+        lam, vec = np.linalg.eigh(np.cov((S - m).T))
+        pca = {"m": m, "w": (vec[:, ::-1][:, :PCA] / np.sqrt(lam[::-1][:PCA] + 1e-6)).astype(np.float32)}
+    ptag = hashlib.md5(pca["w"].tobytes()).hexdigest()[:8]
+    depth, info = gauge(np.concatenate(G), np.concatenate(V), np.concatenate(T), device=device) if G else (np.zeros(0), None)
+    scale = float(np.nanpercentile(depth, 95)) if len(depth) else 1.0
+    if info is not None:
+        info["scale"] = scale
+    Tn, E = max(len(e[1]) for e in eps), len(eps)
+    nin = eps[0][1].shape[1]
+    X, A = np.zeros((Tn, E, nin + PCA), np.float32), np.zeros((Tn, E), np.int64)
+    R, Gp, D, Vm, W, P = np.zeros((Tn, E), np.int64), np.full((Tn, E), 10, np.int64), np.zeros((Tn, E), bool), np.zeros((Tn, E), bool), np.zeros((Tn, E), np.float32), np.zeros((Tn, E), np.float32)
+    off = 0
+    for j, (p, x, a, r, g, d, wet, idx) in enumerate(eps):
         n = len(x)
-        X[:n, j], A[:n, j], F7[:n, j], R[:n, j], G[:n, j], D[:n, j], V[:n, j] = x, a, f, r, g, d, True
-    return X, A, F7, R, G, D, V
+        X[:n, j, :nin], X[:n, j, nin:] = x, cached(p, "pca", ptag, lambda: ((np.load(p)["f"].astype(np.float32) - pca["m"]) @ pca["w"]).astype(np.float32))
+        A[:n, j], R[:n, j], Gp[:n, j], D[:n, j], Vm[:n, j], W[:n, j] = a, r, g, d, True, wet
+        dd = np.full(n, np.nan)
+        dd[idx] = depth[off:off + len(idx)] / scale
+        off += len(idx)
+        P[:n, j] = progress(dd, r == frontier)
+    return X, A, R, Gp, D, Vm, W, P, pca, info, [str(e[0]) for e in eps]
 
 
-def novelty(F7, R, V, frontier, k=64, seed=0):
+def memory(X, A, R, G, V, P, frontier, gamma=0.97, perm=None):
+    ret, acc = np.zeros_like(P), np.zeros(P.shape[1], np.float32)
+    for t in range(len(P) - 1, -1, -1):
+        acc = np.where(R[t] == frontier, P[t] + gamma ** (G[t] / 10.0) * acc, 0.0)
+        ret[t] = acc
+    if perm is not None:
+        ret = ret[:, perm]
     m = V & (R == frontier)
-    if m.sum() < 10 * k:
-        return np.zeros(R.shape, np.float32), None
-    Xc = F7[m] / np.linalg.norm(F7[m], axis=1, keepdims=True)
-    rng = np.random.default_rng(seed)
-    C = Xc[rng.choice(len(Xc), k, replace=False)]
-    for _ in range(25):
-        a = np.argmax(Xc @ C.T, 1)
-        C = np.stack([Xc[a == j].mean(0) if (a == j).any() else C[j] for j in range(k)])
-        C /= np.linalg.norm(C, axis=1, keepdims=True)
-    cell = np.full(R.shape, -1)
-    cell[m] = np.argmax(Xc @ C.T, 1)
-    visits = np.array([(cell == j).any(0).sum() for j in range(k)])
-    w = np.sqrt(visits[visits > 0].min() / np.maximum(visits, 1))
-    nov = np.zeros(R.shape, np.float32)
-    for e in range(R.shape[1]):
-        seen = set()
-        for t in np.flatnonzero(cell[:, e] >= 0):
-            if cell[t, e] not in seen:
-                seen.add(cell[t, e])
-                nov[t, e] = w[cell[t, e]]
-    return nov, {"centroids": C, "weight": w, "visits": visits}
+    e = X[..., -PCA:][m]
+    return {"e": (e / np.linalg.norm(e, axis=1, keepdims=True)).astype(np.float16), "a": A[m].astype(np.int16), "r": ret[m].astype(np.float16)}
 
 
-def events(X, F7, R, V, D, water_cert, frontier):
-    w, b, mu, sd = (np.asarray(v, np.float32) if not np.isscalar(v) else v for v in (water_cert["w"], water_cert["b"], water_cert["mu"], water_cert["sd"]))
-    cost = 1 / (1 + np.exp(-(((F7 - mu) / sd) @ w + b))) / (1 + np.exp(-X[..., 64 + WATER])) * (R < frontier)
+def recall(q, mem, k=64, nact=18):
+    S = q @ mem["e"].T
+    out = torch.full((len(q), nact), float("nan"), device=q.device)
+    for a in range(nact):
+        idx = mem["by"][a]
+        if len(idx) >= k:
+            out[:, a] = mem["r"][idx][S[:, idx].topk(k, dim=1).indices].float().mean(1)
+    return torch.where(torch.isnan(out), out.nanmean(1, keepdim=True), out)
+
+
+def episodic(mem, device, k=64, sample=4000, seed=0):
+    t = {"e": torch.as_tensor(mem["e"], device=device), "r": torch.as_tensor(mem["r"], device=device)}
+    a = torch.as_tensor(mem["a"].astype(np.int64), device=device)
+    t["by"] = [torch.nonzero(a == j)[:, 0] for j in range(18)]
+    pick = np.random.default_rng(seed).choice(len(mem["a"]), min(sample, len(mem["a"])), replace=False)
+    q = recall(t["e"][torch.as_tensor(pick, device=device)], t, k)
+    return t, 5.0 / (float((q.max(1).values - q.mean(1)).median()) + 1e-6)
+
+
+def events(X, R, V, D, W, P, frontier):
     box = 1 / (1 + np.exp(-X[..., 64 + TEXT])) > .9
-    nov, cells = novelty(F7, R, V, frontier)
     ev = np.zeros((len(HEADS),) + R.shape, np.float32)
     best = np.maximum.accumulate(R, 0)
-    ev[0, :-1] = cost[1:]
+    ev[0, :-1] = W[1:] * (R[1:] < frontier)
     ev[1, :-1] = box[:-1] & ~box[1:] & V[1:]
     ev[2, :-1] = (R[1:] > best[:-1]) & V[1:]
     ev[3, :-1] = ((R[1:] < R[:-1]) | D[1:]) & V[1:]
-    ev[4, :-1] = nov[1:]
+    ev[4] = P
     end = np.zeros(R.shape, np.float32)
     end[:-1] = D[1:] & V[1:]
-    return ev * V[None], end, cells
+    return ev * V[None], end
+
+
+def warm(q0, nin, nact, H):
+    old = {k: torch.as_tensor(v) for k, v in q0["net"].items()}
+    nin0 = q0["nin"]
+    na0 = old["inp.weight"].shape[1] - nin0
+    h0 = len(old["out.bias"]) // na0
+    names0 = q0.get("heads", HEADS[:3])[:h0]
+    net = QNet(nin, H, nact)
+    sd = net.state_dict()
+    for k in ("gru.weight_ih_l0", "gru.weight_hh_l0", "gru.bias_ih_l0", "gru.bias_hh_l0", "inp.bias"):
+        sd[k] = old[k]
+    xin = min(nin0, nin)
+    sd["inp.weight"].zero_()
+    sd["inp.weight"][:, :xin] = old["inp.weight"][:, :xin]
+    sd["inp.weight"][:, nin:nin + na0] = old["inp.weight"][:, nin0:]
+    ow, ob = old["out.weight"].view(h0, na0, -1), old["out.bias"].view(h0, na0)
+    Wt, Bt = sd["out.weight"].view(H, nact, -1), sd["out.bias"].view(H, nact)
+    for j, h in enumerate(HEADS):
+        if h in names0:
+            s = names0.index(h)
+            Wt[j] = torch.cat([ow[s], ow[s].mean(0, keepdim=True).expand(nact - na0, -1)])
+            Bt[j] = torch.cat([ob[s], ob[s].mean(0, keepdim=True).expand(nact - na0)])
+        else:
+            Wt[j], Bt[j] = 0, float(np.log(0.02 / 0.98))
+    net.load_state_dict(sd)
+    return net
 
 
 def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, device="cuda", last=2000, beta=None):
@@ -108,42 +242,34 @@ def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
     rng = np.random.default_rng(seed)
     plan = json.loads((body / "plan.json").read_text())
     frontier = max(rank_of(plan).values())
-    X, A, F7, R, G, D, V = load(runs, plan, body, last)
-    ev, end, cells = events(X, F7, R, V, D, torch.load(body / "certs" / "water.pt", weights_only=False), frontier)
+    q0 = torch.load(body / "critic.pt", weights_only=False, map_location="cpu")
+    X, A, R, G, D, V, W, P, pca, info, paths = load(runs, plan, body, last, device, {k: np.asarray(v) for k, v in q0["pca"].items()} if "pca" in q0 else None)
+    nx = X.shape[-1]
+    ev, end = events(X, R, V, D, W, P, frontier)
+    perm = rng.permutation(X.shape[1]) if shuffle else None
+    mem = memory(X, A, R, G, V, P, frontier, gamma, perm)
     if shuffle:
-        perm = rng.permutation(X.shape[1])
         for j in (0, 2, 3, 4):
             ev[j] = ev[j][:, perm] * V
         end = end[:, perm] * V
-    q0 = torch.load(body / "critic.pt", weights_only=False, map_location="cpu")
     dev = torch.device(device)
     t = lambda v, dt=torch.float32: torch.as_tensor(v, dtype=dt, device=dev)
-    x = (t(X) - t(np.asarray(q0["mu"]))) / t(np.asarray(q0["sd"]))
+    mu0, sd0 = np.asarray(q0["mu"], np.float32), np.asarray(q0["sd"], np.float32)
+    mu = np.concatenate([mu0, np.zeros(nx - len(mu0), np.float32)])
+    sdv = np.concatenate([sd0, np.ones(nx - len(sd0), np.float32)])
+    x = (t(X) - t(mu)) / t(sdv)
     a = t(A, torch.long)
     prev = torch.cat([torch.zeros_like(a[:1]), a[:-1]])
     e, v = t(ev).permute(1, 2, 0), t(V)
     disc, alive = t(gamma ** (G / 10.0)), t(1 - end)
     live_next = torch.cat([v[1:], torch.zeros_like(v[:1])])
     nact, H = len(CANDS), len(HEADS)
-    net, tgt = QNet(q0["nin"], H, nact).to(dev), QNet(q0["nin"], H, nact).to(dev)
-    old = {k: torch.as_tensor(val) for k, val in q0["net"].items()}
-    na0, h0 = old["inp.weight"].shape[1] - q0["nin"], len(old["out.bias"]) // (old["inp.weight"].shape[1] - q0["nin"])
-    sd = net.state_dict()
-    for k in ("gru.weight_ih_l0", "gru.weight_hh_l0", "gru.bias_ih_l0", "gru.bias_hh_l0", "inp.bias"):
-        sd[k] = old[k]
-    sd["inp.weight"][:, :q0["nin"] + na0] = old["inp.weight"]
-    sd["inp.weight"][:, q0["nin"] + na0:] = 0
-    ow, ob = old["out.weight"].view(h0, na0, -1), old["out.bias"].view(h0, na0)
-    W, B = sd["out.weight"].view(H, nact, -1), sd["out.bias"].view(H, nact)
-    for j in range(H):
-        src = j if j < min(h0, 3) else None
-        W[j] = torch.cat([ow[src], ow[src].mean(0, keepdim=True).expand(nact - na0, -1)]) if src is not None else 0
-        B[j] = torch.cat([ob[src], ob[src].mean(0, keepdim=True).expand(nact - na0)]) if src is not None else float(np.log(0.02 / 0.98))
-    net.load_state_dict(sd)
+    net = warm(q0, nx, nact, H).to(dev)
+    tgt = QNet(nx, H, nact).to(dev)
     tgt.load_state_dict(net.state_dict())
     opt = torch.optim.Adam(net.parameters(), lr)
     E, log = X.shape[1], []
-    rate = torch.tensor([j in (0, 4) for j in range(H)], device=dev)
+    rate = torch.tensor([h in RATE for h in HEADS], device=dev)
     for it in range(steps):
         ep = t(rng.choice(E, min(64, E), replace=False), torch.long)
         lg, _ = net(x[:, ep], prev[:, ep])
@@ -168,23 +294,45 @@ def refit(runs, body, steps=3000, gamma=0.97, lr=1e-3, shuffle=False, seed=0, de
         lg = torch.cat([net(x[:, s:s + 64], prev[:, s:s + 64])[0] for s in range(0, E, 64)], 1)
         live = v > 0
         tau = [0.2 * float((lg[..., j, :].max(-1).values - lg[..., j, :].mean(-1))[live].median()) + 1e-6 for j in range(H)]
-        adv = advantage(lg, 1.0, gamma)
         if beta is None:
-            beta = 5.0 / (float((adv.max(-1).values - adv.mean(-1))[live].median()) + 1e-6)
-    stats = {"episodes": int(E), "decisions": int(V.sum()), "events": {h: round(float(ev[j].sum()), 1) for j, h in enumerate(HEADS)}, "tau": tau, "beta": beta, "shuffle": shuffle, "log": log}
-    state = {"net": {k: val.cpu() for k, val in net.state_dict().items()}, "mu": q0["mu"], "sd": q0["sd"], "tau": tau, "beta": beta, "weights": list(WEIGHTS), "heads": list(HEADS), "nact": nact, "nin": q0["nin"], "gamma": gamma, "source": {"runs": [str(r) for r in runs], "stats": stats}}
-    if cells is not None:
-        state["cells"] = {k: np.asarray(val) for k, val in cells.items()}
+            beta = calibrate(lg, t(R, torch.long), live, rank_of(plan), gamma)
+            beta["episodic"] = episodic(mem, dev)[1]
+    reach, gain = (R == frontier).any(0), P.sum(0)
+    curve = [[s, round(float(reach[s:s + 200].mean()), 3), round(float(gain[s:s + 200].mean()), 3)] for s in range(0, E, 200)]
+    stats = {"episodes": int(E), "decisions": int(V.sum()), "events": {h: round(float(ev[j].sum()), 1) for j, h in enumerate(HEADS)}, "tau": tau, "beta": beta, "shuffle": shuffle,
+             "gauge": {k: v for k, v in (info or {}).items() if k != "mean"}, "curve": curve, "log": log}
+    state = {"net": {k: val.cpu() for k, val in net.state_dict().items()}, "mu": mu, "sd": sdv, "tau": tau, "beta": beta, "weights": list(WEIGHTS), "heads": list(HEADS), "nact": nact, "nin": nx,
+             "gamma": gamma, "pca": pca, "gauge": info, "episodic": mem, "source": {"runs": [str(r) for r in runs], "stats": stats}}
     return state, stats
 
 
-WEIGHTS = (-1 / 30, 0.0, 1.0, -3.0, 0.0)
+def remember(runs, body, device="cuda", last=2000):
+    body = Path(body)
+    plan = json.loads((body / "plan.json").read_text())
+    q = torch.load(body / "critic.pt", weights_only=False, map_location="cpu")
+    X, A, R, G, D, V, W, P, pca, info, paths = load(runs, plan, body, last, device, {k: np.asarray(v) for k, v in q["pca"].items()})
+    mem = memory(X, A, R, G, V, P, max(rank_of(plan).values()), q["gamma"])
+    beta = dict(q["beta"]) | {"episodic": episodic(mem, torch.device(device))[1]}
+    reach, gain = (R == max(rank_of(plan).values())).any(0), P.sum(0)
+    curve = [[s, round(float(reach[s:s + 200].mean()), 3), round(float(gain[s:s + 200].mean()), 3)] for s in range(0, X.shape[1], 200)]
+    return q | {"episodic": mem, "beta": beta, "gauge": info}, {"episodes": int(X.shape[1]), "memory": len(mem["a"]), "beta": beta, "curve": curve}
+
+
+def calibrate(lg, R, live, rank, gamma=0.97, weights=WEIGHTS):
+    adv = advantage(lg, 1.0, gamma, weights)
+    spread = adv.max(-1).values - adv.mean(-1)
+    beta = {"": 5.0 / (float(spread[live].median()) + 1e-6)}
+    for name, i in rank.items():
+        m = live & (R == i)
+        if m.sum() >= 100:
+            beta[name] = 5.0 / (float(spread[m].median()) + 1e-6)
+    return beta
 
 
 def advantage(lg, beta, gamma=0.97, weights=WEIGHTS):
     p = torch.sigmoid(lg)
     c = p - p.mean(-1, keepdim=True)
-    return beta * sum(wj * c[..., j, :] / ((1 - gamma) if HEADS[j] in ("water", "novelty") else 1) for j, wj in enumerate(weights) if wj)
+    return beta * sum(wj * c[..., j, :] / ((1 - gamma) if HEADS[j] in RATE else 1) for j, wj in enumerate(weights) if wj)
 
 
 def publish(state, body):
