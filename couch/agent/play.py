@@ -67,8 +67,8 @@ class Recorder:
     def decision(self, i, tick, x, f, pick, mu, scene, target, frame, why, motion, g, route, ptr, sim, rv):
         self.rows[i].append((tick, x, f, pick, mu, scene, target, jpeg(frame), float(frame[::4, ::4].mean()), why, motion, g, route, ptr, sim, rv))
 
-    def frame(self, i, tick, pad, frame, babble=False):
-        self.frames[i].append((tick, pad, self.pool.submit(cvjpeg, frame.copy()), babble))
+    def frame(self, i, tick, pad, frame, babble=False, note=(-1, -1, -1.0, -1.0)):
+        self.frames[i].append((tick, pad, self.pool.submit(cvjpeg, frame.copy()), babble, note))
 
     def close(self, i, outcome):
         rows, frames = self.rows[i], self.frames[i]
@@ -81,7 +81,7 @@ class Recorder:
                      why=np.array([r[9] for r in rows], np.int8), motion=np.array([r[10] for r in rows], np.float32), g=np.stack([r[11] for r in rows]).astype(np.float16),
                      route=np.array([r[12] for r in rows], np.int16), ptr=np.array([r[13] for r in rows], np.int16), sim=np.array([r[14] for r in rows], np.float32), rv=np.array([r[15] for r in rows], np.int32),
                      jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]),
-                     film_tick=np.array([r[0] for r in frames], np.int32), film_pad=np.array([r[1] for r in frames], np.int8).reshape(len(frames), -1), film_babble=np.array([r[3] for r in frames], bool),
+                     film_tick=np.array([r[0] for r in frames], np.int32), film_pad=np.array([r[1] for r in frames], np.int8).reshape(len(frames), -1), film_babble=np.array([r[3] for r in frames], bool), film_note=np.array([r[4] for r in frames], np.float32).reshape(len(frames), 4),
                      film_jpg=np.frombuffer(b"".join(fj), np.uint8), film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)))
         self.rows[i], self.frames[i] = [], []
         self.ep[i] += 1
@@ -142,6 +142,7 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
             pad[:] = 0
             pad[:, :act.shape[1]] = act
             pad[:], babbled = bab(pad)
+            note = np.tile(np.float32([-1, -1, -1, -1]), (n, 1))
             if ex is not None:
                 on = np.array([sc == deepest for sc in pol.scene]) & live
                 for i in np.flatnonzero(was_on & ~on):
@@ -153,6 +154,7 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
                     pad[act_on] = 0
                     pad[act_on, :xp.shape[1]] = xp[act_on]
                     babbled = babbled & ~act_on
+                    note[act_on] = np.c_[xi["node"], xi["target"], xi["wp"]][act_on]
             if "pick" in info:
                 pk = info["pick"]
                 mu = info["probs"][np.arange(n), pk]
@@ -161,7 +163,7 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
                     rec.decision(i, etick[i], x[i], fc[i], pk[i], mu[i], pol.scene[i], pol.target[i], frames[i], info["why"][i], info["motion"][i], gc[i], info["route"][i], info["ptr"][i], info["sim"][i], info["rv"])
             for i in range(min(film, n)):
                 if live[i] and etick[i] % stride == 0:
-                    rec.frame(i, etick[i], pad[i].copy(), frames[i], babbled[i])
+                    rec.frame(i, etick[i], pad[i].copy(), frames[i], babbled[i], note[i])
             etick += live
             tick += 1
             frames = env.step(pad)

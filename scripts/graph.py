@@ -2,6 +2,7 @@ import argparse
 import io
 import json
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +12,7 @@ from PIL import Image
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from couch.agent.graph import Graph
-from couch.agent.nav import Nav, jpegs
+from couch.agent.nav import Nav, jpegs, pooled
 from couch.agent.signals import Eyes
 
 
@@ -39,10 +40,11 @@ if __name__ == "__main__":
     p.add_argument("--every", type=int, default=10)
     p.add_argument("--theta", type=float, default=0.8)
     p.add_argument("--max-episodes", type=int, default=0)
+    p.add_argument("--evalpos")
     a = p.parse_args()
     dev = torch.device("cuda")
     ck = torch.load(a.nav, weights_only=False)
-    net = Nav().to(dev).eval()
+    net = Nav(**ck.get("cfg", {})).to(dev).eval()
     net.load_state_dict(ck["net"])
     t = ck["tokens"]
     mu, W, keep = t["mu"].to(dev), t["W"].to(dev), t["keep"].to(dev)
@@ -53,20 +55,24 @@ if __name__ == "__main__":
     if a.max_episodes:
         paths = paths[: a.max_episodes]
     evalpos = {}
+    KE, KC, KG, KT, KS, KN, KP = [], [], [], [], [], [], []
+    nseg = 0
     for q in paths:
         z = np.load(q)
         v, ticks = keyframes(z, a.scene, a.every)
         if len(v) < 5:
             continue
         with torch.no_grad():
-            E, CL = [], []
+            E, CL, GR, TK = [], [], [], []
             for s in range(0, len(v), 256):
                 raw, _ = eyes(torch.from_numpy(np.ascontiguousarray(v[s:s + 256])).to(dev))
                 tok = (((raw.float() - mu) @ W) * keep[None, :, None]).half()
                 c, e = net.embed(tok)
                 E.append(e.float().cpu())
                 CL.append(c.float().cpu())
-            E, CL = torch.cat(E).numpy(), torch.cat(CL).numpy()
+                GR.append(pooled(tok).half().cpu())
+                TK.append(tok.cpu() if net.fuse else tok[:, :0].cpu())
+            E, CL, GR, TK = torch.cat(E).numpy(), torch.cat(CL).numpy(), torch.cat(GR).numpy(), torch.cat(TK).numpy()
         gap = np.r_[True, np.diff(ticks) > 3 * a.every]
         seg = np.cumsum(gap)
         starts = np.flatnonzero(gap)
@@ -75,7 +81,15 @@ if __name__ == "__main__":
         cut = int(json.loads(str(z["outcome"])).get("ticks", 0)) - int(ticks[-1]) <= 3 * a.every
         nodes, new = G.add(E, since, seg, cut)
         for j in np.flatnonzero(new):
-            lead[int(nodes[j])] = CL[j]
+            lead[int(nodes[j])] = (CL[j], GR[j], TK[j])
+        KE.append(E.astype(np.float16))
+        KC.append(CL.astype(np.float16))
+        KG.append(GR)
+        KT.append(TK)
+        KS.append(seg + nseg)
+        KN.append(nodes)
+        KP.append(since.astype(np.float32))
+        nseg += int(seg.max()) + 1
         tr = q.parent.parent / "eval_trace" / q.name
         if tr.exists():
             e = np.load(tr)
@@ -86,10 +100,23 @@ if __name__ == "__main__":
     score = G.frontier()
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    gcls = np.stack([lead[k] for k in range(len(G.C))])
-    torch.save({"C": G.C, "gcls": gcls, "score": score, "edges": G.edges, "visits": G.visits, "reach": G.reach, "tried": G.tried, "found": G.found, "stale": G.stale, "theta": a.theta}, out)
+    gcls = np.stack([lead[k][0] for k in range(len(G.C))])
+    ggrid = np.stack([lead[k][1] for k in range(len(G.C))])
+    gtok = np.stack([lead[k][2] for k in range(len(G.C))])
+    KE, KC, KG, KT, KS, KN, KP = (np.concatenate(x) for x in (KE, KC, KG, KT, KS, KN, KP))
+    best = np.full(len(G.C), -1)
+    for j in np.argsort(KP, kind="stable")[::-1]:
+        best[KN[j]] = j
+    first = np.r_[0, np.flatnonzero(np.diff(KS)) + 1]
+    start = first[np.searchsorted(first, np.arange(len(KS)), "right") - 1]
+    keys = {"emb": KE, "cls": KC, "grid": KG, "tok": KT, "seg": KS, "node": KN, "since": KP, "start": start}
+    gid = time.time_ns()
+    torch.save({"id": gid, "C": G.C, "gcls": gcls, "ggrid": ggrid, "gtok": gtok, "keys": keys, "best": best, "score": score, "edges": G.edges, "visits": G.visits, "reach": G.reach, "tried": G.tried, "found": G.found, "stale": G.stale, "theta": a.theta}, out)
     pos = np.full((len(G.C), 3), np.nan, np.float32)
     for k, v in evalpos.items():
         pos[k] = np.median(np.array(v), 0)
-    np.save(out.with_name(out.stem + "_evalpos.npy"), pos)
+    ev = Path(a.evalpos) if a.evalpos else out.parent.parent / "eval_graph"
+    ev.mkdir(parents=True, exist_ok=True)
+    np.save(ev / f"evalpos_{gid}.npy", pos)
+    torch.save({k: v for k, v in torch.load(out, weights_only=False).items() if k not in ("C", "gcls", "ggrid", "gtok", "keys")}, ev / f"graph_{gid}.pt")
     print(json.dumps({"nodes": len(G.C), "edges": len(G.edges), "keyframes": int(G.visits.sum())}))

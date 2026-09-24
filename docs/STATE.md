@@ -1,4 +1,38 @@
-# State (updated 2026-09-23 evening: route memory and return-then-explore tried; S2 pointing test; why the agent is not intelligent)
+# State (updated 2026-09-24: diagnosis by measurement; a learner that trains on every transition; return not solved)
+
+## 2026-09-24 (Opus): diagnosis by measurement, and a learner that trains on every transition (runs/h0)
+
+Blunt summary. The course stall is a guidance and commitment problem, not missing moves and not hazards. Built the parts of one learner that train on every transition of own play (hindsight point labels, place embedding, waypoint and motor heads, place graph with a frontier that retires dead ends) and an explorer that uses them. What is learned is measurable (place recognition, point-goal steering); returning to a chosen place is not solved (image-goal steering is weak), so the explorer does not yet accumulate progress. No climb, no star.
+
+What the tests showed (runs/h0/tests, telemetry for selection and scoring only):
+- A3 (films + mesh, 1,724 course episodes, ~198 h): the "ramp" north of the canyon is a slippery 25 deg white slope (walking cannot climb it: slope drag 1.14/frame > walk accel 1.1). Stick uphill + A hop climbs (89% of 22,949 moving hops keep climbing); a climb needs ~20 s of unbroken uphill hops. S1 re-draws a camera-relative stick every second, nearly uniform w.r.t. uphill (28% within 45 deg; independent of whether the top is in view), so one wrong pick in ~20 slides Mario back (417/440 arrivals back on the canyon floor within 20 s). Every long climb came from random exploration holds. Hazards are not the blocker (knockbacks 5% of first slides; the chomp is almost never approached). The walkable route is the non-slippery dirt ledge from the north-west plateau tip: probe2b e03_00001 walked it to y 2,324 on the east face (STATE's "nobody set foot on the mountain" was wrong). At that tip the heading choice failed 3 of 4 times.
+- A1 (27B, fast mode, 80 own frames at the junction, brief corrected): S2 gives no global direction. On ramp-in-view frames it scores 85% but a screen-centre pointer scores 100% and S2's own points shuffled 81-84%; its horizontal angle correlates -0.29 with the ramp's. It pastes the brief's words ("dirt path winding up the mountain") onto any white slope, calls the barred grill "the gate area on the path", never says "dead end"; LOOK_AROUND fires on walls only. Fifth failure of S2 as a global guide. S2 is kept out of guidance.
+- Critique workflow (5 lenses): the follower is not the first bottleneck; per-tick hindsight BC would learn inertia (93.8% of course ticks repeat the stick); a memoryless follower cannot re-find its goal; no fight mechanism; 6-min episodes cannot reach the summit (94/96 F1 episodes never reach the gate).
+- The brief called the mountain "brown" (the canyon is brown): fixed.
+
+Measured parts (all pixels only):
+- 10 Hz recording with motor babbling over the full pad (stick 25 cells, A, B, Z, C-left, C-right): runs/h0/c1, 32 games x 40 min, ~450k frames, 9.6 GB.
+- Avatar detector from 7B boxes (scripts/avatar.py): detected when visible 99%; feet error vs telemetry projection median 20 px (VLM boxes themselves ~11 px). Projection check: cam/focus/45 deg vertical FOV lands on Mario's feet (runs/h0/smoke/proj_zoom.png).
+- Hindsight labels (CoTracker3 backward from a ring at the feet): direction from the feet to the label agrees with telemetry within 45 deg in 86% (k 3-20 ticks), 80% (20-35), 73% (35-50) when Mario moved > 30 px; self-latch 2-4%; distance shrinkage ~10%; pixel error median 27 px (mostly the feet estimate). 84 frames/s per 4090 at batch 8 (15 GB).
+
+Navigation model (couch/agent/nav.py, scripts/nav.py; PCA-32 DINOv3 patch tokens, 4-layer transformer; held-out = episodes by name hash):
+- nav1 (54 episodes, no dropout) overfit (waypoint CE train 3.3 vs held 4.7). nav2 (75 episodes, dropout 0.1, point goals as per-token offsets, image goals as a 4x5 token grid): held-out waypoint direction within 45 deg, real vs shuffled goal: point goals 57% vs 42% (turns 57 vs 43), image goals 53% vs 47% (turns 54 vs 47). Place InfoNCE 2.2 vs 9.5 shuffled. Motor head follows the waypoint on S1 frames (CE 1.81 vs 2.35 with a shuffled waypoint) but on babble frames is worse than uniform (3.59 vs log 25 = 3.22): it learned S1's habits per direction, not a clean inverse model. nav3 (early fusion of goal and current tokens, step 5000): point goals 59% vs 40%, image goals 45% vs 40%: fusion did not fix image goals.
+- Place embedding vs telemetry (calib on nav2): same-episode keyframes 1/3/10/30 s apart have median cosine 0.91/0.82/0.65/0.42; 84% of course keyframes have a cross-episode match >= 0.8, 87.5% of those within 1,000 units (median 425). Matched views differ in camera yaw by a median 14 deg (61% within 20 deg).
+- Place graph (couch/agent/graph.py, scripts/graph.py, theta 0.8): 663 nodes from ~20k c1 course keyframes. ~12% aliased merges create shortcut edges (trajectory points 30 s apart are 5-7 s apart in the graph), so shortest paths through the graph are not walkable.
+
+Live explorer runs (runs/h0, lock-step, 15-min episodes, castle by the C1 S1; evaluation by scripts/xeval.py):
+- x1/x2 (graph routes, argmax motor): 0 of 417 routes reached; the film (runs/h0/x1/look_e01_00000.png) shows 6 minutes pushing a wall by the grill: motor forward/forward-right 83%, no button ever pressed, waypoint on Mario's own feet. Hindsight BC imitated the data's pathology. Killed per pre-registration.
+- x1b/x2b (v2: goal guidance = conditioned + 2 x (conditioned - random-goal logits), sampled stick and buttons, pixel blocked reflex): Mario moves, jumps (A 20%), rides the elevator to the chomp field (runs/h0/x1b/look_first.png); routes 1 of 1,062 reached (graph shortcuts). Coverage per course minute ~ the incumbent x0; less canyon time, fewer deaths; no higher point or closer approach to King.
+- x1c/x2c (trajectory routes: follow the fastest recorded keyframe sequence to a frontier node): routes now register (19/124 and 26/92 early) and the few telemetry-checked ones ended at the target (7 of 10 within 800 units), but the median reached route took 1.1 s in x1c: the pointer jumps by view match, real multi-second returns are rare. Runs end ~17:50; evaluate with scripts/xeval.py.
+
+Why it does not learn yet, and next steps (in order):
+1. Return. Image-goal steering is weak under hindsight BC on this data; point-goal steering works. Next: teach-and-repeat with point goals: when the view matches a route keyframe, reuse that keyframe's hindsight point (where the avatar went next), corrected by the horizontal shift estimated from patch matching (camera yaw differs ~14 deg), then carry it.
+2. Better data, iterated (GCSL): record the explorer's own play at 10 Hz, relabel, retrain; the held-out steering numbers are the learning curve (scripts: runs/h0/scale.sh for data scaling on a fixed held-out set).
+3. Graph: require repeated support for edges or use trajectory routes only (done in x1c/x2c).
+4. Commitment for climbing: distant point goals held until reached (the ramp needs ~20 s of uphill hops).
+5. The fight: holding detector from VLM labels, hindsight "grab" segments, object-relative goals.
+Disk: 26 GB free on 2026-09-24; runs/cleanup_old_runs.py (reviewed list runs/cleanup_old_runs.txt, keeps h0, bodies, compare.py inputs, all files < 50 MB) frees the bulk data of the old runs when the owner runs it.
+
 
 ## 2026-09-23 evening (Opus): route memory, follower, S2 pointing (runs/g4)
 
@@ -66,7 +100,7 @@ Open, in order: (1) the frontier stalls at the chain chomp field (most course de
 - Real time (runs/g3/rt_F1b, 16 games): late decisions 0.10%, held intervals 0.37%, frame-to-pad p50/p99 69/89 ms after making the bilinear prior closed-form and the recall per-action (the first check failed: 6.7% late, 12.5% held, one 16-s stall).
 
 ### BoB geometry for reading results (evaluation only; runs/g3/bob_height.png from the decomp collision mesh)
-Spawn (-6558, 0, 6464); King Bob-omb (1636, 4242, -5567) on a hexagonal summit plateau; the mountain is a separate massif north-east; the chain chomp gate (1456, 768, 446) sits on the green field south of it; the agent's regions: the start field and the canyon corridor north to the grill (-2050, 0, -3069) and the north-west field, or east along the south to the checkered elevator (1612, 300, 4611) and the east plateaus (y ~800-1,000). Nobody has set foot on the mountain.
+Spawn (-6558, 0, 6464); King Bob-omb (1636, 4242, -5567) on a hexagonal summit plateau; the mountain is a separate massif north-east; the chain chomp gate (1456, 768, 446) sits on the green field south of it; the agent's regions: the start field and the canyon corridor north to the grill (-2050, 0, -3069) and the north-west field, or east along the south to the checkered elevator (1612, 300, 4611) and the east plateaus (y ~800-1,000). Nobody has set foot on the mountain (corrected 2026-09-24: probe2b e03_00001 walked the dirt path to y 2,324).
 
 ## 2026-09-22 evening
 

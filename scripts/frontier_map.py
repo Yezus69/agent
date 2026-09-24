@@ -15,9 +15,11 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument("graph")
     p.add_argument("--out")
+    p.add_argument("--evalpos")
     a = p.parse_args()
     g = torch.load(a.graph, weights_only=False)
-    pos = np.load(Path(a.graph).with_name(Path(a.graph).stem + "_evalpos.npy"))
+    ev = Path(a.evalpos) if a.evalpos else Path(a.graph).parent.parent / "eval_graph"
+    pos = np.load(next(ev.glob(f"evalpos_{g['id']}.npy")) if "id" in g else Path(a.graph).with_name(Path(a.graph).stem + "_evalpos.npy"))
     s, v = np.asarray(g["score"]), np.asarray(g["visits"])
     ok = np.isfinite(pos[:, 0])
     fig, ax = plt.subplots(1, 2, figsize=(20, 9))

@@ -21,9 +21,19 @@ def fourier(xy, n=8):
     return torch.cat([a.sin(), a.cos()], -1).flatten(-2)
 
 
+CENTERS = torch.stack(torch.meshgrid((torch.arange(R) + 0.5) * CELL, (torch.arange(C) + 0.5) * CELL, indexing="ij")[::-1], -1).view(R * C, 2)
+
+
 class Nav(nn.Module):
-    def __init__(self, din=32, d=192, layers=4, heads=6, nstick=25, nbtn=5, demb=128):
+    def __init__(self, din=32, d=192, layers=4, heads=6, nstick=25, nbtn=5, demb=128, rich=False, dropout=0.0, fuse=False):
         super().__init__()
+        self.rich, self.fuse = rich, fuse
+        if fuse:
+            self.inp_fused = nn.Linear(2 * din, d)
+        if rich:
+            self.goal_grid = nn.Linear(din, d)
+            self.grid_pos = nn.Parameter(torch.randn(20, d) * 0.02)
+            self.offset = nn.Linear(32, d)
         self.inp = nn.Linear(din, d)
         self.pos = nn.Parameter(torch.randn(R * C, d) * 0.02)
         self.cls = nn.Parameter(torch.randn(1, 1, d) * 0.02)
@@ -31,7 +41,7 @@ class Nav(nn.Module):
         self.goal_pt = nn.Linear(32, d)
         self.wp_pt = nn.Linear(32, d)
         self.kind = nn.Parameter(torch.randn(3, d) * 0.02)
-        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=0.0, batch_first=True, norm_first=True, activation="gelu")
+        layer = nn.TransformerEncoderLayer(d, heads, 4 * d, dropout=dropout, batch_first=True, norm_first=True, activation="gelu")
         self.trunk = nn.TransformerEncoder(layer, layers)
         self.norm = nn.LayerNorm(d)
         self.place = nn.Sequential(nn.Linear(d, d), nn.GELU(), nn.Linear(d, demb))
@@ -39,9 +49,13 @@ class Nav(nn.Module):
         self.motor = nn.Linear(2 * d, CHUNK * (nstick + nbtn))
         self.nstick, self.nbtn = nstick, nbtn
 
-    def run(self, tok, extra=None):
-        x = self.inp(tok.float()) + self.pos
-        x = torch.cat([self.cls.expand(len(x), -1, -1), x] + ([extra[:, None]] if extra is not None else []), 1)
+    def run(self, tok, extra=None, add=None, other=None):
+        x = (self.inp(tok.float()) if other is None else self.inp_fused(torch.cat([tok.float(), other.float()], -1))) + self.pos
+        if add is not None:
+            x = x + add
+        if extra is not None and extra.dim() == 2:
+            extra = extra[:, None]
+        x = torch.cat([self.cls.expand(len(x), -1, -1), x] + ([extra] if extra is not None else []), 1)
         y = self.norm(self.trunk(x))
         return y[:, 0], y[:, 1:1 + R * C]
 
@@ -49,9 +63,20 @@ class Nav(nn.Module):
         c, _ = self.run(tok)
         return c, F.normalize(self.place(c), dim=-1)
 
-    def waypoint(self, tok, gcls=None, gpt=None):
-        g = self.goal_img(gcls) + self.kind[0] if gcls is not None else self.goal_pt(fourier(gpt)) + self.kind[1]
-        _, t = self.run(tok, g)
+    def waypoint(self, tok, gcls=None, gpt=None, gtok=None):
+        add, other = None, None
+        if gcls is not None:
+            if self.fuse and gtok is not None and gtok.shape[1] == R * C:
+                other = gtok
+            g = self.goal_img(gcls) + self.kind[0]
+            if self.rich and gtok is not None:
+                grid = pooled(gtok)
+                g = torch.cat([g[:, None], self.goal_grid(grid) + self.grid_pos + self.kind[0]], 1)
+        else:
+            g = self.goal_pt(fourier(gpt)) + self.kind[1]
+            if self.rich:
+                add = self.offset(fourier(gpt[:, None] - CENTERS.to(gpt.device) + torch.tensor([C * CELL / 2, R * CELL / 2], device=gpt.device)))
+        _, t = self.run(tok, g, add, other)
         o = self.wp(t)
         return o[..., 0], o[..., 1:]
 
@@ -61,6 +86,12 @@ class Nav(nn.Module):
         tc = t[torch.arange(len(t)), cell]
         o = self.motor(torch.cat([c, tc], -1)).view(len(t), CHUNK, self.nstick + self.nbtn)
         return o[..., :self.nstick], o[..., self.nstick:]
+
+
+def pooled(tok):
+    if tok.shape[1] == 20:
+        return tok.float()
+    return F.adaptive_avg_pool2d(tok.float().view(len(tok), R, C, -1).permute(0, 3, 1, 2), (4, 5)).flatten(2).transpose(1, 2)
 
 
 def cell_of(xy):
