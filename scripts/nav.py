@@ -31,7 +31,7 @@ def load(paths, tokens, fit_on=12):
             idx = np.linspace(0, len(v) - 1, 200).astype(int)
             sample.append(tokens.raw(v[idx]).float())
         tokens.fit(torch.cat(sample))
-    D = {k: [] for k in ("tok", "pad", "wp", "feet", "seg", "ep", "t")}
+    D = {k: [] for k in ("tok", "pad", "wp", "feet", "ok", "bab", "seg", "ep", "t")}
     PG = []
     n0 = 0
     for e, (p, z, hz) in enumerate(eps):
@@ -39,13 +39,20 @@ def load(paths, tokens, fit_on=12):
         v = jpegs(z)
         T = len(v)
         tok = torch.cat([tokens(tokens.raw(v[s:s + 512])) for s in range(0, T, 512)]).cpu()
-        wp, pg = labels(hz["rows"], T)
         bright = v[:, ::4, ::4].mean((1, 2, 3))
+        seg = segments(bright)
+        rows = hz["rows"]
+        s0, k0 = rows[:, 0].astype(int), rows[:, 1].astype(int)
+        inside = (s0 + k0 < T)
+        inside[inside] = seg[s0[inside]] == seg[s0[inside] + k0[inside]]
+        wp, pg = labels(rows[inside], T)
         D["tok"].append(tok)
         D["pad"].append(z["film_pad"][:T].astype(np.int64))
         D["wp"].append(wp)
         D["feet"].append(hz["feet"][:T])
-        D["seg"].append(segments(bright) + e * 100000)
+        D["ok"].append(hz["ok"][:T])
+        D["bab"].append(z["film_babble"][:T] if "film_babble" in z.files else np.zeros(T, bool))
+        D["seg"].append(seg + e * 100000)
         D["ep"].append(np.full(T, e))
         D["t"].append(np.arange(T))
         if len(pg):
@@ -66,7 +73,7 @@ class Batches:
         m = np.isin(D["ep"], eps)
         seg = D["seg"]
         ok = m & np.isfinite(D["wp"][:, 0])
-        ok[:-60] &= seg[:-60] == seg[CHUNK:N - 60 + CHUNK]
+        ok[:-60] &= (seg[:-60] == seg[CHUNK:N - 60 + CHUNK]) & (seg[:-60] == seg[11:N - 49])
         ok[-60:] = False
         self.idx = np.flatnonzero(ok)
         pg = D["pg"]
@@ -103,7 +110,7 @@ class Batches:
         w = 1 + 4 * self.chg[s[:, None] + np.arange(CHUNK)]
         T = lambda x: torch.as_tensor(x, device=dev)
         return {"tok": D["tok"][s].to(dev, non_blocking=True), "gtok": D["tok"][gi].to(dev, non_blocking=True), "use_img": T(use_img), "use_pt": T(use_pt),
-                "pt": T(np.nan_to_num(pt, nan=160.0)), "wp": T(D["wp"][s]), "feet": T(D["feet"][s]), "stick": T(acts[..., 0]), "btn": T(acts[..., 1:].astype(np.float32)), "w": T(w.astype(np.float32))}
+                "pt": T(np.nan_to_num(pt, nan=160.0)), "wp": T(D["wp"][s]), "feet": T(D["feet"][s]), "ok": T(D["ok"][s]), "bab": T(D["bab"][s]), "stick": T(acts[..., 0]), "btn": T(acts[..., 1:].astype(np.float32)), "w": T(w.astype(np.float32))}
 
 
 def losses(net, b, tau=0.1):
@@ -135,19 +142,26 @@ def evaluate(net, D, eps, dev, n=4096, seed=1):
     out = {}
     for mode in ("real", "shuffled_goal"):
         bat = Batches(D, eps, np.random.default_rng(seed), shuffle=mode != "real")
-        stats = []
+        rows = []
         for _ in range(n // 256):
             b = bat(256, dev)
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 L, (wl, wo, sel, sl) = losses(net, b)
+                sx, _ = net.act(b["tok"], b["wp"][torch.randperm(len(b["wp"]), device=dev)])
             pred = decode_wp(wl.float(), wo.float())
             d_pred, d_lab = pred - b["feet"], b["wp"] - b["feet"]
             cos = F.cosine_similarity(d_pred, d_lab, dim=-1)
-            far = sel & (d_lab.norm(dim=-1) > 24)
-            acc = (sl.argmax(-1)[:, 0] == b["stick"][:, 0]).float().mean()
-            stats.append([float(L["wce"]), float(L["sce"]), float((cos[far] > 0.707).float().mean()), float((pred - b["wp"]).norm(dim=-1)[sel].median()), float(acc), float(L["nce"])])
-        s = np.mean(stats, 0)
-        out[mode] = {"wp_ce": round(s[0], 3), "stick_ce": round(s[1], 3), "wp_dir45": round(s[2], 3), "wp_err_px": round(s[3], 1), "stick_acc": round(s[4], 3), "nce": round(s[5], 3)}
+            far = sel & b["ok"] & (d_lab.norm(dim=-1) > 24)
+            st = b["stick"][:, 0]
+            ce = lambda x, m: float(F.cross_entropy(x[m, 0].float(), st[m])) if m.any() else float("nan")
+            bab = b["bab"]
+            rows.append([float(L["wce"]), float((cos[far] > 0.707).float().mean()), float((pred - b["wp"]).norm(dim=-1)[sel].median()), float(L["nce"]),
+                         ce(sl, bab), ce(sx, bab), ce(sl, ~bab), ce(sx, ~bab),
+                         float((sl.argmax(-1)[:, 0] == st)[bab].float().mean()), float((sx.argmax(-1)[:, 0] == st)[bab].float().mean())])
+        r = np.nanmean(rows, 0)
+        out[mode] = {"wp_ce": round(r[0], 3), "wp_dir45": round(r[1], 3), "wp_err_px": round(r[2], 1), "nce": round(r[3], 3),
+                     "motor_ce_babble": round(r[4], 3), "motor_ce_babble_wp_shuffled": round(r[5], 3), "motor_ce_policy": round(r[6], 3), "motor_ce_policy_wp_shuffled": round(r[7], 3),
+                     "stick_acc_babble": round(r[8], 3), "stick_acc_babble_wp_shuffled": round(r[9], 3)}
     net.train()
     return out
 
@@ -162,6 +176,7 @@ if __name__ == "__main__":
     p.add_argument("--shuffle", action="store_true")
     p.add_argument("--hud", default="runs/g4/C1/mind/body/hud_mask.npy")
     p.add_argument("--max-episodes", type=int, default=0)
+    p.add_argument("--eval-only")
     a = p.parse_args()
     dev = torch.device("cuda")
     torch.manual_seed(0)
@@ -172,6 +187,18 @@ if __name__ == "__main__":
         paths = paths[:a.max_episodes]
     eyes = Eyes(dev, (240, 320), batch_size=1)
     tokens = Tokens(eyes, ~np.load(a.hud))
+    if a.eval_only:
+        ck = torch.load(a.eval_only, weights_only=False)
+        tokens.mu, tokens.W, tokens.keep = (ck["tokens"][k].to(dev) for k in ("mu", "W", "keep"))
+        held_names = set(ck["held"])
+        paths = [q for q in paths if str(q) in held_names]
+        D = load(paths, tokens)
+        net = Nav().to(dev)
+        net.load_state_dict(ck["net"])
+        res = evaluate(net, D, np.arange(len(D["names"])), dev)
+        print(json.dumps(res))
+        (out / "eval.json").write_text(json.dumps(res, indent=1))
+        sys.exit()
     D = load(paths, tokens)
     del eyes
     E = len(D["names"])
@@ -202,5 +229,5 @@ if __name__ == "__main__":
             print(json.dumps({"step": step, "held": evaluate(net, D, held, dev)}), flush=True)
     res = {"held": evaluate(net, D, held, dev), "train_eps": len(train), "shuffle": a.shuffle, "steps": a.steps}
     print(json.dumps(res), flush=True)
-    torch.save({"net": net.state_dict(), "tokens": tokens.state(), "held": [D["names"][i] for i in held], "result": res}, out / "nav.pt")
+    torch.save({"net": net.state_dict(), "tokens": tokens.state(), "held": [D["names"][i] for i in held], "result": res, "buttons": ("A", "B", "Z", "C_LEFT", "C_RIGHT")}, out / "nav.pt")
     (out / "result.json").write_text(json.dumps(res, indent=1))

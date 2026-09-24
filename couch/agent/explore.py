@@ -3,40 +3,16 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from couch.agent.nav import Nav, R, C, CELL, decode_wp
 
-LOST, REACH, EXPLORE, HOLD, CARRY = 80, 0.85, (30, 90), (15, 40), 0.5
+LOST, REACH, EXPLORE, HOLD, CARRY, AHEAD = 80, 0.85, (30, 90), (15, 40), 0.5, 4
 
 
-def carry(patches, desc, goal, win=2):
-    P = torch.nn.functional.normalize(patches.float(), dim=-1).view(len(patches), R, C, -1)
-    col = (goal[:, 0] / CELL).long().clamp(0, C - 1)
-    row = (goal[:, 1] / CELL).long().clamp(0, R - 1)
-    best, out = torch.full((len(P),), -2.0, device=P.device), goal.clone()
-    for dr in range(-win, win + 1):
-        for dc in range(-win, win + 1):
-            r, c = (row + dr).clamp(0, R - 1), (col + dc).clamp(0, C - 1)
-            s = (P[torch.arange(len(P)), r, c] * desc).sum(-1) - 0.02 * (abs(dr) + abs(dc))
-            m = s > best
-            best = torch.where(m, s, best)
-            out = torch.where(m[:, None], torch.stack([(c + 0.5) * CELL, (r + 0.5) * CELL], -1).float(), out)
-    return out, best
-
-
-def describe(patches, goal):
-    P = torch.nn.functional.normalize(patches.float(), dim=-1).view(len(patches), R, C, -1)
-    col = (goal[:, 0] / CELL).long().clamp(0, C - 1)
-    row = (goal[:, 1] / CELL).long().clamp(0, R - 1)
-    return P[torch.arange(len(P)), row, col]
-
-
-def dijkstra(edges, src, n):
+def dijkstra(adj, src, n):
     dist, prev = np.full(n, np.inf), np.full(n, -1)
     dist[src] = 0
-    adj = {}
-    for (a, b), w in edges.items():
-        adj.setdefault(a, []).append((b, w))
     q = [(0.0, src)]
     while q:
         d, a = heapq.heappop(q)
@@ -57,91 +33,120 @@ def path_to(prev, dst):
     return out[::-1]
 
 
+def grid(patches):
+    return F.normalize(patches.float(), dim=-1).view(len(patches), R, C, -1)
+
+
+def cell(goal):
+    return (goal[:, 1] / CELL).long().clamp(0, R - 1), (goal[:, 0] / CELL).long().clamp(0, C - 1)
+
+
+def describe(P, goal):
+    r, c = cell(goal)
+    return P[torch.arange(len(P)), r, c]
+
+
+def carry(P, desc, goal, win=2):
+    row, col = cell(goal)
+    best, out = torch.full((len(P),), -2.0, device=P.device), goal.clone()
+    for dr in range(-win, win + 1):
+        for dc in range(-win, win + 1):
+            r, c = (row + dr).clamp(0, R - 1), (col + dc).clamp(0, C - 1)
+            s = (P[torch.arange(len(P)), r, c] * desc).sum(-1) - 0.02 * (abs(dr) + abs(dc))
+            m = s > best
+            best = torch.where(m, s, best)
+            out = torch.where(m[:, None], torch.stack([(c + 0.5) * CELL, (r + 0.5) * CELL], -1).float(), out)
+    return out, best
+
+
 class Explorer:
     def __init__(self, nav_path, graph_path, n, seed, device, temp=0.3, mode="frontier"):
+        assert mode in ("frontier", "random")
         self.dev, self.n, self.temp, self.mode = torch.device(device), n, temp, mode
         ck = torch.load(nav_path, weights_only=False, map_location="cpu")
         self.net = Nav().to(self.dev).eval()
         self.net.load_state_dict(ck["net"])
+        self.buttons = tuple(ck.get("buttons", ("A", "B", "Z", "C_LEFT", "C_RIGHT")))
         t = ck["tokens"]
         self.mu, self.W, self.keep = t["mu"].to(self.dev), t["W"].to(self.dev), t["keep"].to(self.dev)
-        self.graph_path, self.stamp = Path(graph_path), None
+        self.graph_path, self.stamp, self.version = Path(graph_path), None, 0
         self.rngs = [np.random.default_rng([seed, i, 11]) for i in range(n)]
         self.target, self.path, self.ptr = np.full(n, -1), [[] for _ in range(n)], np.zeros(n, int)
-        self.since, self.left, self.goal, self.hold = np.zeros(n, int), np.zeros(n, int), np.zeros((n, 2), np.float32), np.zeros(n, int)
-        self.node = np.full(n, -1)
-        self.desc = None
-        self.fresh = np.zeros(n, bool)
-        self.clock = np.zeros(n, int)
-        self.start = np.zeros(n, int)
-        self.held = None
+        self.since, self.left, self.hold, self.start = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
+        self.goal, self.fresh, self.desc = np.zeros((n, 2), np.float32), np.ones(n, bool), None
+        self.held = np.zeros((n, len(self.buttons)), int)
         self.log = []
         self.reload()
 
-    def reload(self):
+    def reload(self, tick=None, ep=None):
         s = self.graph_path.stat().st_mtime_ns
         if s == self.stamp:
             return
         g = torch.load(self.graph_path, weights_only=False, map_location="cpu")
+        if tick is not None:
+            for i in np.flatnonzero(self.target >= 0):
+                self.end(i, None, tick[i], ep[i])
         self.C = torch.as_tensor(g["C"], device=self.dev)
         self.gcls = torch.as_tensor(g["gcls"], device=self.dev)
-        self.score, self.edges = np.asarray(g["score"], np.float64), g["edges"]
-        self.stamp = s
-        self.target[:] = -1
+        self.score = np.asarray(g["score"], np.float64)
+        self.adj = {}
+        for (a, b), w in g["edges"].items():
+            self.adj.setdefault(a, []).append((b, w))
+        self.stamp, self.version = s, self.version + 1
 
-    def reset(self, i):
-        self.target[i], self.path[i], self.ptr[i], self.left[i], self.hold[i], self.node[i], self.clock[i] = -1, [], 0, 0, 0, -1, 0
+    def end(self, i, reached, tick, ep):
+        self.log.append({"env": int(i), "target": int(self.target[i]), "reached": reached, "start": int(self.start[i]), "end": int(tick), "episode": int(ep), "graph": self.version})
+        self.target[i] = -1
+
+    def drop(self, i, tick, ep):
+        if self.target[i] >= 0:
+            self.end(i, None, tick, ep)
+        self.path[i], self.ptr[i], self.left[i], self.hold[i], self.fresh[i], self.held[i] = [], 0, 0, 0, True, 0
 
     @torch.no_grad()
     def tokens(self, patches):
         return (((patches.float() - self.mu) @ self.W) * self.keep[None, :, None]).half()
 
-    def choose(self, i, here):
-        dist, prev = dijkstra(self.edges, here, len(self.score))
+    def choose(self, i, here, tick):
+        dist, prev = dijkstra(self.adj, here, len(self.score))
         ok = np.isfinite(dist) & (dist > 5)
         if not ok.any():
             return False
-        w = np.where(ok, self.score / (1 + dist / 60.0), 0)
-        if self.mode == "random":
-            w = ok.astype(float)
+        score = self.score if self.mode == "frontier" else self.rngs[i].permutation(self.score)
+        w = np.where(ok, score / (1 + dist / 60.0), 0)
         p = np.exp(np.log(w + 1e-12) / self.temp)
         p[~ok] = 0
         k = int(self.rngs[i].choice(len(p), p=p / p.sum()))
-        self.target[i], self.path[i], self.ptr[i], self.since[i], self.start[i] = k, path_to(prev, k), 0, 0, self.clock[i]
+        self.target[i], self.path[i], self.ptr[i], self.since[i], self.start[i] = k, path_to(prev, k), 0, 0, tick
         return True
 
     @torch.no_grad()
-    def __call__(self, patches, active):
+    def __call__(self, patches, active, tick, ep):
         tok = self.tokens(patches)
-        cls, e = self.net.embed(tok)
-        sim = e.float() @ self.C.T
-        here = sim.argmax(1).cpu().numpy()
-        hs = sim.max(1).values.cpu().numpy()
+        _, e = self.net.embed(tok)
+        sim = (e.float() @ self.C.T).cpu().numpy()
+        here = sim.argmax(1)
         gi = np.zeros(self.n, int)
         use_img = np.zeros(self.n, bool)
-        self.clock += 1
         for i in np.flatnonzero(active):
-            self.node[i] = here[i]
             if self.left[i] > 0:
                 self.left[i] -= 1
-                if self.left[i] == 0:
-                    self.target[i] = -1
             elif self.target[i] < 0:
-                if not self.choose(i, here[i]):
+                if not self.choose(i, here[i], tick[i]):
                     self.left[i] = self.rngs[i].integers(*EXPLORE)
             else:
-                p = self.path[i]
-                nxt = self.ptr[i] + 1
-                s_next = float(sim[i, p[nxt]]) if nxt < len(p) else 0
-                if nxt < len(p) and (here[i] == p[nxt] or s_next >= REACH):
-                    self.ptr[i], self.since[i] = nxt, 0
+                p, q = self.path[i], self.ptr[i]
+                ahead = np.array(p[q + 1:q + 1 + AHEAD], int)
+                hit = np.flatnonzero((ahead == here[i]) | (sim[i, ahead] >= REACH)) if len(ahead) else []
+                if len(hit):
+                    self.ptr[i], self.since[i] = q + 1 + hit[-1], 0
                 self.since[i] += 1
                 if self.ptr[i] >= len(p) - 1 or here[i] == self.target[i]:
-                    self.log.append((i, int(self.target[i]), True, int(self.start[i])))
-                    self.left[i], self.target[i] = self.rngs[i].integers(*EXPLORE), -1
+                    self.end(i, True, tick[i], ep[i])
+                    self.left[i] = self.rngs[i].integers(*EXPLORE)
                 elif self.since[i] > LOST:
-                    self.log.append((i, int(self.target[i]), False, int(self.start[i])))
-                    self.left[i], self.target[i] = self.rngs[i].integers(*EXPLORE), -1
+                    self.end(i, False, tick[i], ep[i])
+                    self.left[i] = self.rngs[i].integers(*EXPLORE)
             if self.target[i] >= 0:
                 p = self.path[i]
                 gi[i], use_img[i] = p[min(self.ptr[i] + 2, len(p) - 1)], True
@@ -151,18 +156,17 @@ class Explorer:
                 self.hold[i], self.fresh[i] = r.integers(*HOLD), True
             self.hold[i] -= 1
         dev = self.dev
+        P = grid(patches)
         g = torch.as_tensor(self.goal, device=dev)
-        if self.desc is None:
-            self.desc = describe(patches, g)
         f = torch.as_tensor(self.fresh, device=dev)
-        self.desc = torch.where(f[:, None], describe(patches, g), self.desc)
-        moved, score = carry(patches, self.desc, g)
+        self.desc = describe(P, g) if self.desc is None else torch.where(f[:, None], describe(P, g), self.desc)
+        moved, score = carry(P, self.desc, g)
         keep = ~f & ~torch.as_tensor(use_img, device=dev)
         g = torch.where(keep[:, None], moved, g)
-        lost = (keep & (score < CARRY)).cpu().numpy()
-        self.hold[lost & active] = 0
+        lost = (keep & (score < CARRY)).cpu().numpy() & active
+        self.hold[lost] = 0
         self.goal = g.cpu().numpy()
-        self.fresh[:] = False
+        self.fresh[active] = False
         wl_i, wo_i = self.net.waypoint(tok, gcls=self.gcls[torch.as_tensor(gi, device=dev)])
         wl_p, wo_p = self.net.waypoint(tok, gpt=g)
         m = torch.as_tensor(use_img, device=dev)
@@ -172,8 +176,6 @@ class Explorer:
         sl, bl = self.net.act(tok, wp)
         stick = sl[:, 0].argmax(-1).cpu().numpy()
         btn = (torch.sigmoid(bl[:, 0].float()) > 0.5).cpu().numpy().astype(np.int64)
-        self.held = np.zeros_like(btn) if self.held is None else self.held
         btn[self.held >= 3] = 0
         self.held = np.where(btn > 0, self.held + 1, 0)
-        pad = np.concatenate([stick[:, None], btn], 1)
-        return pad, {"wp": wp.cpu().numpy(), "node": here, "sim": hs, "target": self.target.copy(), "img": use_img}
+        return np.concatenate([stick[:, None], btn], 1), {"wp": wp.cpu().numpy(), "node": here, "target": self.target.copy(), "img": use_img}

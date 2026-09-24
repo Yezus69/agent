@@ -105,7 +105,16 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
         from couch.agent.explore import Explorer
 
         ex = Explorer(nav, graph, n, seed, dev, mode=pick)
+        assert tuple(getattr(env, "buttons", ())) == ex.buttons, (getattr(env, "buttons", None), ex.buttons)
         deepest = body.plan["scenes"][0]["name"]
+        was_on = np.zeros(n, bool)
+
+    def flush():
+        if ex is not None and ex.log:
+            with open(run / "explore.jsonl", "a") as fh:
+                for r in ex.log:
+                    fh.write(json.dumps(r) + chr(10))
+            ex.log = []
     buttons = getattr(env, "buttons", ())
     bab = Babble(n, env.factors, [b.startswith("C_") for b in buttons] + [False] * (len(env.factors) - 1 - len(buttons)), babble, seed)
     torch.manual_seed(seed)
@@ -120,12 +129,12 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
             if watch:
                 watch(env.telem(), d)
             for i in np.flatnonzero(d):
+                if ex is not None:
+                    ex.drop(i, etick[i], rec.ep[i])
+                    was_on[i] = False
                 rec.close(i, {"ticks": int(etick[i])})
                 etick[i], done = 0, done + 1
             pol.reset(d)
-            if ex is not None:
-                for i in np.flatnonzero(d):
-                    ex.reset(i)
             patches, cls = eyes(frames)
             f = pooled(patches, cls, env.frame_hw)
             g = place(patches, eyes.hw, body.keep)
@@ -135,12 +144,15 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
             pad[:], babbled = bab(pad)
             if ex is not None:
                 on = np.array([sc == deepest for sc in pol.scene]) & live
-                if on.any():
-                    k0 = len(ex.log)
-                    xp, xi = ex(eyes(roundtrip(frames, rec.pool))[0], on)
-                    ex.log[k0:] = [r + (int(rec.ep[r[0]]), int(etick[r[0]])) for r in ex.log[k0:]]
-                    pad[on, :xp.shape[1]] = xp[on]
-                    babbled = babbled & ~on
+                for i in np.flatnonzero(was_on & ~on):
+                    ex.drop(i, etick[i], rec.ep[i])
+                was_on = on
+                act_on = on & ~pol.text.cpu().numpy()
+                if act_on.any():
+                    xp, xi = ex(eyes(roundtrip(frames, rec.pool))[0], act_on, etick, rec.ep)
+                    pad[act_on] = 0
+                    pad[act_on, :xp.shape[1]] = xp[act_on]
+                    babbled = babbled & ~act_on
             if "pick" in info:
                 pk = info["pick"]
                 mu = info["probs"][np.arange(n), pk]
@@ -160,18 +172,16 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
                 last = time.time()
                 body.refresh()
                 if ex is not None:
-                    ex.reload()
-                    if ex.log:
-                        with open(run / "explore.jsonl", "a") as fh:
-                            for r in ex.log:
-                                fh.write(json.dumps({"env": int(r[0]), "target": r[1], "reached": r[2], "episode": r[4], "tick": r[5], "start": r[3], "minutes": round((last - t0) / 60, 1)}) + "
-")
-                        ex.log = []
+                    ex.reload(etick, rec.ep)
+                    flush()
                 row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "scenes": {s: pol.scene.count(s) for s in set(pol.scene)}, "targets": {s: pol.target.count(s) for s in set(pol.target)}}
                 if hasattr(env, "deadline_stats"):
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
                 log(run, row)
     finally:
         for i in range(n):
+            if ex is not None:
+                ex.drop(i, etick[i], rec.ep[i])
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
+        flush()
     return {"episodes": done, "lat_ms": lats}

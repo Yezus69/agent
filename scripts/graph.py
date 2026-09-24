@@ -72,7 +72,8 @@ if __name__ == "__main__":
         starts = np.flatnonzero(gap)
         entry = ticks[starts[np.searchsorted(starts, np.arange(len(ticks)), "right") - 1]]
         since = (ticks - entry) / 10.0
-        nodes, new = G.add(E, since, seg)
+        cut = int(json.loads(str(z["outcome"])).get("ticks", 0)) - int(ticks[-1]) <= 3 * a.every
+        nodes, new = G.add(E, since, seg, cut)
         for j in np.flatnonzero(new):
             lead[int(nodes[j])] = CL[j]
         tr = q.parent.parent / "eval_trace" / q.name

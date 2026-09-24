@@ -39,9 +39,10 @@ if __name__ == "__main__":
     eyes = Eyes(dev, (240, 320), batch_size=1)
     tokens = Tokens(eyes, np.ones((15, 20), bool))
     tokens.mu, tokens.W, tokens.keep = ck["tokens"]["mu"].to(dev), ck["tokens"]["W"].to(dev), ck["tokens"]["keep"].to(dev)
-    held = set(Path(h).name for h in ck["held"])
-    E, B, P, ep, tt = [], [], [], [], []
-    paths = sorted(q for r in a.runs for q in (Path(r) / "episodes").glob("e??_?????.npz"))[: a.episodes]
+    held = set(str(Path(h).resolve()) for h in ck["held"])
+    E, B, P, ep, tt, H = [], [], [], [], [], []
+    paths = sorted(q for r in a.runs for q in (Path(r) / "episodes").glob("e??_?????.npz"))
+    paths = [q for q in paths if str(q.resolve()) in held] + [q for q in paths if str(q.resolve()) not in held][: a.episodes]
     for i, q in enumerate(paths):
         tr = q.parent.parent / "eval_trace" / q.name
         z = np.load(q)
@@ -49,22 +50,24 @@ if __name__ == "__main__":
             continue
         e = np.load(tr)
         v = jpegs(z)
-        T = min(len(v), len(e["x"]))
-        idx = np.arange(0, T, a.every)
-        idx = idx[e["level"][idx] == a.level]
+        ft = z["film_tick"]
+        idx = np.flatnonzero((ft % a.every == 0) & (ft < len(e["x"])))
+        idx = idx[e["level"][ft[idx]] == a.level]
         if len(idx) < 10:
             continue
         em, bs = embed(net, tokens, v[idx])
         E.append(em)
         B.append(bs)
-        P.append(np.stack([e["x"][idx], e["y"][idx], e["z"][idx]], 1))
+        P.append(np.stack([e["x"][ft[idx]], e["y"][ft[idx]], e["z"][ft[idx]]], 1))
         ep += [i] * len(idx)
-        tt += list(idx)
+        tt += list(ft[idx])
+        H += [str(q.resolve()) in held] * len(idx)
         print(q.name, len(idx), flush=True)
-    E, B, P, ep = np.concatenate(E), np.concatenate(B), np.concatenate(P), np.array(ep)
-    out = {"frames": len(E), "episodes": len(set(ep))}
+    E, B, P, ep, H = np.concatenate(E), np.concatenate(B), np.concatenate(P), np.array(ep), np.array(H)
+    out = {"frames": len(E), "episodes": len(set(ep)), "held_episodes": len(set(ep[H])), "held_queries": int(H.sum())}
     rng = np.random.default_rng(0)
-    q = rng.choice(len(E), min(3000, len(E)), replace=False)
+    q = np.flatnonzero(H)
+    q = rng.choice(q, min(3000, len(q)), replace=False)
     for name, X in (("nav", E), ("dino_mean", B)):
         S = X[q] @ X.T
         S[ep[q][:, None] == ep[None, :]] = -9

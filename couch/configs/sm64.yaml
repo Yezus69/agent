@@ -6,6 +6,7 @@ adapter:
   native_fps: 30
   realtime: false
   probe_fixup: {confirm: A, after: [START, C_UP]}
+avatar: Mario, the small man in a red cap and red shirt with blue overalls
 brief: |
   GAME: Super Mario 64 (Nintendo 64), a third-person 3D platformer. You are playing it through System 1.
   The avatar is Mario: red cap and shirt, blue overalls, seen from behind by a following camera.

@@ -27,7 +27,7 @@ class Graph:
         self.born[-1] = self.clock
         return len(self.C) - 1, True
 
-    def add(self, E, since, seg):
+    def add(self, E, since, seg, cut=False):
         nodes, new = [], []
         for e in E:
             k, n = self.assign(e)
@@ -44,6 +44,8 @@ class Graph:
                 self.edges[key] = min(self.edges.get(key, np.inf), since[j] - since[i])
             end = i + 1 + self.horizon
             ahead = new[i + 1:end][seg[i + 1:end] == seg[i]]
+            if cut and not ahead.any() and end > len(nodes) and seg[i] == seg[-1]:
+                continue
             self.tried[k] += 1
             if ahead.any():
                 self.found[k] += 1
