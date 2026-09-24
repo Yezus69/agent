@@ -88,7 +88,7 @@ class Milestones:
     def save(self, i, censored):
         if self.trace[i]:
             r = np.array(self.trace[i])
-            np.savez(self.path.parent / "eval_trace" / f"e{i:02d}_{self.traced[i]:05d}.npz", censored=censored, **{k: r[k] for k in r.dtype.names if k in ("level", "area", "flags", "stars", "x", "y", "z", "fvel", "action", "health", "face_yaw", "cam_yaw")})
+            np.savez(self.path.parent / "eval_trace" / f"e{i:02d}_{self.traced[i]:05d}.npz", censored=censored, **{k: r[k] for k in r.dtype.names if k in ("level", "area", "flags", "stars", "x", "y", "z", "fvel", "action", "health", "face_yaw", "cam_yaw", "cam", "focus")})
         self.trace[i], self.traced[i] = [], self.traced[i] + 1
 
     def close(self):
@@ -122,6 +122,11 @@ def arguments():
     p.add_argument("--explore", type=float, default=0.0)
     p.add_argument("--follow", type=float, default=1.0)
     p.add_argument("--frontier", type=float)
+    p.add_argument("--stride", type=int, default=5)
+    p.add_argument("--babble", type=float, default=0.0)
+    p.add_argument("--nav")
+    p.add_argument("--graph")
+    p.add_argument("--pick", default="frontier")
     return p
 
 
@@ -133,7 +138,7 @@ if __name__ == "__main__":
     env = make_env(args, run)
     miles = Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, explore=args.explore, follow=args.follow, frontier=args.frontier)
+        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, explore=args.explore, follow=args.follow, frontier=args.frontier, stride=args.stride, babble=args.babble, nav=args.nav, graph=args.graph, pick=args.pick)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]

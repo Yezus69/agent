@@ -1,0 +1,94 @@
+import argparse
+import io
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+from PIL import Image
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from couch.agent.graph import Graph
+from couch.agent.nav import Nav, jpegs
+from couch.agent.signals import Eyes
+
+
+def keyframes(z, scene, every):
+    film = "film_tick" in z.files and len(z["film_tick"]) > 100 and len(set(np.diff(z["film_tick"]).tolist())) == 1 and every % int(z["film_tick"][1] - z["film_tick"][0]) == 0
+    if film:
+        ticks = z["film_tick"]
+        v = jpegs(z)
+    else:
+        ticks = z["tick"]
+        off, jp = z["off"], z["jpg"]
+        v = np.stack([np.asarray(Image.open(io.BytesIO(jp[off[i]:off[i + 1]].tobytes())).convert("RGB")) for i in range(len(ticks))])
+    dt, ds = z["tick"], z["scene"]
+    sc = ds[np.clip(np.searchsorted(dt, ticks, "right") - 1, 0, len(ds) - 1)]
+    keep = (sc == scene) & ((ticks % every == 0) if film else True)
+    return v[keep], ticks[keep]
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--nav", required=True)
+    p.add_argument("--runs", nargs="+", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--scene", default="course")
+    p.add_argument("--every", type=int, default=10)
+    p.add_argument("--theta", type=float, default=0.8)
+    p.add_argument("--max-episodes", type=int, default=0)
+    a = p.parse_args()
+    dev = torch.device("cuda")
+    ck = torch.load(a.nav, weights_only=False)
+    net = Nav().to(dev).eval()
+    net.load_state_dict(ck["net"])
+    t = ck["tokens"]
+    mu, W, keep = t["mu"].to(dev), t["W"].to(dev), t["keep"].to(dev)
+    eyes = Eyes(dev, (240, 320), batch_size=1)
+    G = Graph(theta=a.theta)
+    lead = {}
+    paths = sorted((q for r in a.runs for q in (Path(r) / "episodes").glob("e??_?????.npz")), key=lambda q: q.stat().st_mtime)
+    if a.max_episodes:
+        paths = paths[: a.max_episodes]
+    evalpos = {}
+    for q in paths:
+        z = np.load(q)
+        v, ticks = keyframes(z, a.scene, a.every)
+        if len(v) < 5:
+            continue
+        with torch.no_grad():
+            E, CL = [], []
+            for s in range(0, len(v), 256):
+                raw, _ = eyes(torch.from_numpy(np.ascontiguousarray(v[s:s + 256])).to(dev))
+                tok = (((raw.float() - mu) @ W) * keep[None, :, None]).half()
+                c, e = net.embed(tok)
+                E.append(e.float().cpu())
+                CL.append(c.float().cpu())
+            E, CL = torch.cat(E).numpy(), torch.cat(CL).numpy()
+        gap = np.r_[True, np.diff(ticks) > 3 * a.every]
+        seg = np.cumsum(gap)
+        starts = np.flatnonzero(gap)
+        entry = ticks[starts[np.searchsorted(starts, np.arange(len(ticks)), "right") - 1]]
+        since = (ticks - entry) / 10.0
+        nodes, new = G.add(E, since, seg)
+        for j in np.flatnonzero(new):
+            lead[int(nodes[j])] = CL[j]
+        tr = q.parent.parent / "eval_trace" / q.name
+        if tr.exists():
+            e = np.load(tr)
+            ti = np.clip(ticks, 0, len(e["x"]) - 1)
+            for k, x, y, zz in zip(nodes, e["x"][ti], e["y"][ti], e["z"][ti]):
+                evalpos.setdefault(int(k), []).append((x, y, zz))
+        print(f"{q.name} {len(v)} keyframes, {int(new.sum())} new, {len(G.C)} nodes", flush=True)
+    score = G.frontier()
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    gcls = np.stack([lead[k] for k in range(len(G.C))])
+    torch.save({"C": G.C, "gcls": gcls, "score": score, "edges": G.edges, "visits": G.visits, "reach": G.reach, "tried": G.tried, "found": G.found, "stale": G.stale, "theta": a.theta}, out)
+    pos = np.full((len(G.C), 3), np.nan, np.float32)
+    for k, v in evalpos.items():
+        pos[k] = np.median(np.array(v), 0)
+    np.save(out.with_name(out.stem + "_evalpos.npy"), pos)
+    print(json.dumps({"nodes": len(G.C), "edges": len(G.edges), "keyframes": int(G.visits.sum())}))

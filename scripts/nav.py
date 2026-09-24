@@ -1,0 +1,206 @@
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from couch.agent.nav import CHUNK, Nav, Tokens, cell_of, decode_wp, jpegs, labels, segments
+from couch.agent.signals import Eyes
+
+
+def load(paths, tokens, fit_on=12):
+    eps = []
+    for p in paths:
+        h = p.parent.parent / "hindsight" / p.name
+        if not h.exists():
+            continue
+        z, hz = np.load(p), np.load(h)
+        if len(hz["rows"]) == 0:
+            continue
+        eps.append((p, z, hz))
+    if tokens.mu is None:
+        sample = []
+        for p, z, hz in eps[:fit_on]:
+            v = jpegs(z)
+            idx = np.linspace(0, len(v) - 1, 200).astype(int)
+            sample.append(tokens.raw(v[idx]).float())
+        tokens.fit(torch.cat(sample))
+    D = {k: [] for k in ("tok", "pad", "wp", "feet", "seg", "ep", "t")}
+    PG = []
+    n0 = 0
+    for e, (p, z, hz) in enumerate(eps):
+        t0 = time.time()
+        v = jpegs(z)
+        T = len(v)
+        tok = torch.cat([tokens(tokens.raw(v[s:s + 512])) for s in range(0, T, 512)]).cpu()
+        wp, pg = labels(hz["rows"], T)
+        bright = v[:, ::4, ::4].mean((1, 2, 3))
+        D["tok"].append(tok)
+        D["pad"].append(z["film_pad"][:T].astype(np.int64))
+        D["wp"].append(wp)
+        D["feet"].append(hz["feet"][:T])
+        D["seg"].append(segments(bright) + e * 100000)
+        D["ep"].append(np.full(T, e))
+        D["t"].append(np.arange(T))
+        if len(pg):
+            pg[:, 0] += n0
+            PG.append(pg)
+        n0 += T
+        print(f"{p.name} {T} frames {np.isfinite(wp[:, 0]).mean():.2f} wp {len(pg)} pg {time.time() - t0:.0f}s", flush=True)
+    out = {k: (torch.cat(v) if k == "tok" else np.concatenate(v)) for k, v in D.items()}
+    out["pg"] = np.concatenate(PG)
+    out["names"] = [str(p) for p, _, _ in eps]
+    return out
+
+
+class Batches:
+    def __init__(self, D, eps, rng, shuffle=False):
+        self.D, self.rng, self.shuffle = D, rng, shuffle
+        N = len(D["seg"])
+        m = np.isin(D["ep"], eps)
+        seg = D["seg"]
+        ok = m & np.isfinite(D["wp"][:, 0])
+        ok[:-60] &= seg[:-60] == seg[CHUNK:N - 60 + CHUNK]
+        ok[-60:] = False
+        self.idx = np.flatnonzero(ok)
+        pg = D["pg"]
+        pg = pg[m[pg[:, 0].astype(int)]]
+        order = np.argsort(pg[:, 0], kind="stable")
+        self.pg = pg[order]
+        self.pg_start = np.searchsorted(self.pg[:, 0], np.arange(N))
+        self.pg_end = np.searchsorted(self.pg[:, 0], np.arange(N), "right")
+        self.chg = np.r_[True, np.any(D["pad"][1:] != D["pad"][:-1], 1)]
+
+    def __call__(self, B, dev):
+        D, r = self.D, self.rng
+        s = r.choice(self.idx, B)
+        seg = D["seg"]
+        kg = r.integers(10, 61, B)
+        for j in range(B):
+            while seg[min(s[j] + kg[j], len(seg) - 1)] != seg[s[j]] and kg[j] > 10:
+                kg[j] = max(10, kg[j] // 2)
+        g = np.minimum(s + kg, len(seg) - 1)
+        img_ok = seg[g] == seg[s]
+        pt = np.full((B, 2), np.nan, np.float32)
+        for j in range(B):
+            a, b = self.pg_start[s[j]], self.pg_end[s[j]]
+            if b > a:
+                pt[j] = self.pg[r.integers(a, b), 2:4]
+        use_pt = np.isfinite(pt[:, 0]) & ((r.random(B) < 0.5) | ~img_ok)
+        use_img = ~use_pt & img_ok
+        gi = g.copy()
+        if self.shuffle:
+            gi = gi[r.permutation(B)]
+            pt = pt[r.permutation(B)]
+            pt[~np.isfinite(pt[:, 0])] = 160
+        acts = D["pad"][s[:, None] + np.arange(CHUNK)]
+        w = 1 + 4 * self.chg[s[:, None] + np.arange(CHUNK)]
+        T = lambda x: torch.as_tensor(x, device=dev)
+        return {"tok": D["tok"][s].to(dev, non_blocking=True), "gtok": D["tok"][gi].to(dev, non_blocking=True), "use_img": T(use_img), "use_pt": T(use_pt),
+                "pt": T(np.nan_to_num(pt, nan=160.0)), "wp": T(D["wp"][s]), "feet": T(D["feet"][s]), "stick": T(acts[..., 0]), "btn": T(acts[..., 1:].astype(np.float32)), "w": T(w.astype(np.float32))}
+
+
+def losses(net, b, tau=0.1):
+    gcls, e_g = net.embed(b["gtok"])
+    c_s, e_s = net.embed(b["tok"])
+    logits = e_s @ e_g.T / tau
+    raw_s, raw_g = F.normalize(b["tok"].float().mean(1), dim=-1), F.normalize(b["gtok"].float().mean(1), dim=-1)
+    same = (raw_s @ raw_g.T > 0.97) & ~torch.eye(len(e_s), dtype=torch.bool, device=e_s.device)
+    logits = logits.masked_fill(same, -1e4)
+    nce =F.cross_entropy(logits[b["use_img"]], torch.arange(len(e_s), device=e_s.device)[b["use_img"]]) if b["use_img"].any() else logits.sum() * 0
+    sel = b["use_img"] | b["use_pt"]
+    wl_i, wo_i = net.waypoint(b["tok"], gcls=gcls)
+    wl_p, wo_p = net.waypoint(b["tok"], gpt=b["pt"])
+    wl = torch.where(b["use_img"][:, None], wl_i, wl_p)
+    wo = torch.where(b["use_img"][:, None, None], wo_i, wo_p)
+    cell = cell_of(b["wp"])
+    wce = F.cross_entropy(wl[sel], cell[sel]) if sel.any() else wl.sum() * 0
+    tgt_off = b["wp"] / 16 - torch.stack([cell % 20, cell // 20], -1) - 0.5
+    woff = F.smooth_l1_loss(wo[torch.arange(len(cell)), cell][sel], tgt_off[sel]) if sel.any() else wl.sum() * 0
+    sl, bl = net.act(b["tok"], b["wp"])
+    sce = (F.cross_entropy(sl.flatten(0, 1), b["stick"].flatten(), reduction="none") * b["w"].flatten()).sum() / b["w"].sum()
+    bce = (F.binary_cross_entropy_with_logits(bl, b["btn"], reduction="none").mean(-1) * b["w"]).sum() / b["w"].sum()
+    return {"nce": nce, "wce": wce, "woff": woff, "sce": sce, "bce": bce}, (wl, wo, sel, sl)
+
+
+@torch.no_grad()
+def evaluate(net, D, eps, dev, n=4096, seed=1):
+    net.eval()
+    out = {}
+    for mode in ("real", "shuffled_goal"):
+        bat = Batches(D, eps, np.random.default_rng(seed), shuffle=mode != "real")
+        stats = []
+        for _ in range(n // 256):
+            b = bat(256, dev)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                L, (wl, wo, sel, sl) = losses(net, b)
+            pred = decode_wp(wl.float(), wo.float())
+            d_pred, d_lab = pred - b["feet"], b["wp"] - b["feet"]
+            cos = F.cosine_similarity(d_pred, d_lab, dim=-1)
+            far = sel & (d_lab.norm(dim=-1) > 24)
+            acc = (sl.argmax(-1)[:, 0] == b["stick"][:, 0]).float().mean()
+            stats.append([float(L["wce"]), float(L["sce"]), float((cos[far] > 0.707).float().mean()), float((pred - b["wp"]).norm(dim=-1)[sel].median()), float(acc), float(L["nce"])])
+        s = np.mean(stats, 0)
+        out[mode] = {"wp_ce": round(s[0], 3), "stick_ce": round(s[1], 3), "wp_dir45": round(s[2], 3), "wp_err_px": round(s[3], 1), "stick_acc": round(s[4], 3), "nce": round(s[5], 3)}
+    net.train()
+    return out
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--runs", nargs="+", required=True)
+    p.add_argument("--out", required=True)
+    p.add_argument("--steps", type=int, default=20000)
+    p.add_argument("--batch", type=int, default=256)
+    p.add_argument("--frac", type=float, default=1.0)
+    p.add_argument("--shuffle", action="store_true")
+    p.add_argument("--hud", default="runs/g4/C1/mind/body/hud_mask.npy")
+    p.add_argument("--max-episodes", type=int, default=0)
+    a = p.parse_args()
+    dev = torch.device("cuda")
+    torch.manual_seed(0)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    paths = sorted(q for r in a.runs for q in (Path(r) / "episodes").glob("e??_?????.npz"))
+    if a.max_episodes:
+        paths = paths[:a.max_episodes]
+    eyes = Eyes(dev, (240, 320), batch_size=1)
+    tokens = Tokens(eyes, ~np.load(a.hud))
+    D = load(paths, tokens)
+    del eyes
+    E = len(D["names"])
+    rng = np.random.default_rng(0)
+    perm = rng.permutation(E)
+    held = perm[: max(1, E // 10)]
+    train = perm[max(1, E // 10):]
+    train = train[: max(1, int(len(train) * a.frac))]
+    print(json.dumps({"episodes": E, "train": len(train), "held": len(held), "frames": len(D["seg"])}), flush=True)
+    net = Nav().to(dev)
+    opt = torch.optim.AdamW(net.parameters(), 3e-4, weight_decay=0.05)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-4, total_steps=a.steps, pct_start=0.05)
+    bat = Batches(D, train, rng, shuffle=a.shuffle)
+    t0 = time.time()
+    for step in range(a.steps):
+        b = bat(a.batch, dev)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            L, _ = losses(net, b)
+            loss = L["nce"] + L["wce"] + L["woff"] + L["sce"] + L["bce"]
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        opt.step()
+        sched.step()
+        if step % 500 == 0 or step == a.steps - 1:
+            print(json.dumps({"step": step, "s": round(time.time() - t0), **{k: round(float(v), 3) for k, v in L.items()}}), flush=True)
+        if step and step % 5000 == 0:
+            print(json.dumps({"step": step, "held": evaluate(net, D, held, dev)}), flush=True)
+    res = {"held": evaluate(net, D, held, dev), "train_eps": len(train), "shuffle": a.shuffle, "steps": a.steps}
+    print(json.dumps(res), flush=True)
+    torch.save({"net": net.state_dict(), "tokens": tokens.state(), "held": [D["names"][i] for i in held], "result": res}, out / "nav.pt")
+    (out / "result.json").write_text(json.dumps(res, indent=1))
