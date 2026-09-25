@@ -9,6 +9,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from couch.agent.ppo import logp
 from couch.agent.signals import Eyes
 
 
@@ -90,7 +91,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20):
     run, dev, n = Path(run), torch.device(device), env.n
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
@@ -103,6 +104,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     start = torch.tensor(pad[0, :1 + len(net.buttons)], device=dev)
     prev = start.repeat(n, 1)
     etick, done, lats, t0 = np.zeros(n, int), 0, [], time.time()
+    hp, pending, fresh = h.clone(), None, True
     frames = env.step(pad)
     last = time.time()
     try:
@@ -114,13 +116,30 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 rec.close(i, {"ticks": int(etick[i])})
                 etick[i], done = 0, done + 1
             dm = torch.as_tensor(d, device=dev)
-            h = h * ~dm[None, :, None]
+            hpre, hppre = h, hp
+            h, hp = h * ~dm[None, :, None], hp * ~dm[None, :, None]
             prev = torch.where(dm[:, None], start, prev)
             patches, _ = eyes(np.stack(list(pool.map(roundtrip, frames))))
-            st, bt, _, h2 = net.step(net.tokens(patches), prev, None, h)
+            tok = net.tokens(patches)
+            st, bt, v, h2 = net.step(tok, prev, None, h)
             act = net.sample(st, bt, temperature, gen)
+            if ppo:
+                r, end, on = task(env.telem(), d)
+                if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
+                    stats = ppo.update(v)
+                    fresh = True
+                    log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
+                    if save and ppo.updates % save_every == 0:
+                        net.save(save)
+                if fresh:
+                    ppo.start(hpre, hppre)
+                    fresh = False
+                _, _, _, hp2 = ppo.prior.step(tok, prev, None, hp)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), task.active().copy())
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
+            if ppo:
+                hp = torch.where(lv[None, :, None], hp2, hp)
             pad[:] = 0
             pad[:, :act.shape[1]] = act.cpu().numpy()
             for i in range(n):
@@ -143,6 +162,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         pool.shutdown()
+        if ppo and save:
+            net.save(save)
     return {"episodes": done, "lat_ms": lats}
 
 

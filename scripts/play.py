@@ -103,6 +103,46 @@ class Milestones:
         self.last, self.window = time.time(), {k: 0 if v is not None else None for k, v in self.total.items()} | {"course_height_max": None}
 
 
+class DiagnosticTask:
+    def __init__(self, n, target, radius, limit, log):
+        self.target, self.radius, self.limit, self.log = np.asarray(target, np.float32), radius, limit, log
+        self.on, self.fin, self.dist, self.t, self.dying = np.zeros(n, bool), np.zeros(n, bool), np.full(n, np.nan, np.float32), np.zeros(n, int), np.zeros(n, bool)
+        self.best, self.window = np.full(n, np.inf, np.float32), []
+
+    def __call__(self, t, d):
+        course = t["level"] == 9
+        pos = np.stack([t["x"], t["y"], t["z"]], 1)
+        dist = np.linalg.norm(pos - self.target, axis=1)
+        dying = (t["flags"] & 2) != 0
+        r, end = np.zeros(len(t), np.float32), np.zeros(len(t), bool)
+        was = self.on.copy()
+        prog = np.where(was & np.isfinite(self.dist), np.clip((self.dist - dist) / 400, -1, 1), 0)
+        r += prog
+        self.best = np.where(was, np.minimum(self.best, dist), self.best)
+        self.t += was
+        hit, died, late, left = was & (dist < self.radius), was & dying & ~self.dying, was & (self.t >= self.limit), was & (~course | d)
+        r += 10 * hit - 3 * died
+        end |= hit | died | late | left
+        for i in np.flatnonzero(end):
+            self.window.append((bool(hit[i]), bool(died[i]), int(self.t[i]), float(self.best[i])))
+            with open(self.log, "a") as f:
+                f.write(json.dumps({"env": int(i), "hit": bool(hit[i]), "died": bool(died[i]), "late": bool(late[i]), "ticks": int(self.t[i]), "best": float(self.best[i])}) + chr(10))
+        self.fin |= end
+        self.fin &= course & ~d
+        self.on = course & ~self.fin & ~d
+        start = self.on & ~was
+        self.t, self.best = np.where(start, 0, self.t), np.where(start, dist, self.best)
+        self.dist, self.dying = np.where(self.on, dist, np.nan).astype(np.float32), dying
+        return r, end, self.on
+
+    def active(self):
+        return self.on
+
+    def stats(self):
+        w, self.window = self.window, []
+        return {"visits": len(w), "hits": sum(x[0] for x in w), "deaths": sum(x[1] for x in w), "best_med": float(np.median([x[3] for x in w])) if w else None}
+
+
 def arguments():
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
@@ -130,6 +170,9 @@ def arguments():
     p.add_argument("--uphill", type=float, default=0.5)
     p.add_argument("--policy")
     p.add_argument("--temperature", type=float, default=1.0)
+    p.add_argument("--learn", help="save path: PPO on the policy (needs --task-diagnostic)")
+    p.add_argument("--task-diagnostic", help="x,y,z,radius,limit: reward from TELEMETRY, diagnostic of the learning machinery only")
+    p.add_argument("--lr", type=float, default=1e-4)
     return p
 
 
@@ -151,6 +194,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     if (args.explore == "oracle") != args.oracle_diagnostic or (args.explore == "locator") != bool(args.locator):
         p.error("--explore oracle needs --oracle-diagnostic (evaluation only); --explore locator needs --locator")
+    if bool(args.learn) != bool(args.task_diagnostic) or (args.learn and not args.policy):
+        p.error("--learn needs --policy and --task-diagnostic")
     if args.policy and (args.explore or args.babble or args.shuffle):
         p.error("--policy drives every env alone: no --explore, --babble or --shuffle")
     from couch.agent.play import fly, play
@@ -165,7 +210,15 @@ if __name__ == "__main__":
 
             net = Policy.load(args.policy, "cuda")
             net.path = str(Path(args.policy).resolve())
-            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles)
+            ppo = task = None
+            if args.learn:
+                from couch.agent.ppo import PPO
+
+                x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
+                task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
+                ppo = PPO(net, lr=args.lr)
+                (run / "DIAGNOSTIC_TELEMETRY_REWARD").write_text(args.task_diagnostic)
+            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn)
         else:
             course = explorer(args, env, run) if args.explore else None
             out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, stride=args.stride, babble=args.babble, course=course)
