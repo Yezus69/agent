@@ -51,17 +51,17 @@ class Babble:
 
 
 class Recorder:
-    def __init__(self, run, n, film, stride=5):
+    def __init__(self, run, n, film, stride=5, tags=None):
         self.path = Path(run) / "episodes"
         self.path.mkdir(parents=True, exist_ok=True)
-        self.n, self.film, self.stride = n, film, stride
+        self.n, self.film, self.stride, self.tags = n, film, stride, tags or {}
         self.pool = ThreadPoolExecutor(8)
         self.ep = np.array([1 + max([int(p.stem.split("_")[1]) for p in self.path.glob(f"e{i:02d}_?????.npz")], default=-1) for i in range(n)])
         self.rows = [[] for _ in range(n)]
         self.frames = [[] for _ in range(n)]
 
-    def decision(self, i, tick, scene, target, frame, why, motion):
-        self.rows[i].append((tick, scene, target, jpeg(frame), float(frame[::4, ::4].mean()), why, motion))
+    def decision(self, i, tick, scene, target, frame, why, motion, extra=None):
+        self.rows[i].append((tick, scene, target, jpeg(frame), float(frame[::4, ::4].mean()), why, motion, extra or {}))
 
     def frame(self, i, tick, pad, frame, babble=False):
         self.frames[i].append((tick, pad, self.pool.submit(cvjpeg, frame.copy()), babble))
@@ -74,8 +74,9 @@ class Recorder:
             np.savez(self.path / f"e{i:02d}_{self.ep[i]:05d}.npz", tick=np.array([r[0] for r in rows], np.int32), scene=np.array([r[1] for r in rows], "U24"),
                      target=np.array([r[2] for r in rows], "U24"), dark=np.array([r[4] for r in rows], np.float32), why=np.array([r[5] for r in rows], np.int8),
                      motion=np.array([r[6] for r in rows], np.float32), jpg=np.frombuffer(b"".join(jp), np.uint8), off=np.cumsum([0] + [len(x) for x in jp]),
-                     film_tick=np.array([r[0] for r in frames], np.int32), film_pad=np.array([r[1] for r in frames], np.int8).reshape(len(frames), -1), film_babble=np.array([r[3] for r in frames], bool),
-                     film_jpg=np.frombuffer(b"".join(fj), np.uint8), film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)))
+                     film_tick=np.array([r[0] for r in frames], np.int32), film_pad=np.array([r[1] for r in frames] or np.zeros((0, 0)), np.int8), film_babble=np.array([r[3] for r in frames], bool),
+                     film_jpg=np.frombuffer(b"".join(fj), np.uint8), film_off=np.cumsum([0] + [len(x) for x in fj]), outcome=np.array(json.dumps(outcome)),
+                     **{k: np.array([r[7][k] for r in rows]) for k in rows[0][7]}, **{k: np.array(v) for k, v in self.tags.items()})
         self.rows[i], self.frames[i] = [], []
         self.ep[i] += 1
 
@@ -92,13 +93,15 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
     eyes = Eyes(dev, env.frame_hw, batch_size=n)
     body = Body(run / "mind" / "body", dev)
     pol = Pursuit(body, n, seed, lam=lam, eps=eps, shuffle=shuffle)
-    rec = Recorder(run, n, film, stride)
+    rec = Recorder(run, n, film, stride, getattr(course, "tags", None))
+    extra = getattr(course, "info", lambda i, on: {})
     buttons = getattr(env, "buttons", ())
     bab = Babble(n, env.factors, [b.startswith("C_") for b in buttons] + [False] * (len(env.factors) - 1 - len(buttons)), babble, seed)
     torch.manual_seed(seed)
     pad = np.zeros((n, len(env.factors)), np.int64)
     pad[:, 0] = 12
     etick, done, lats, t0 = np.zeros(n, int), 0, [], time.time()
+    deep, on = np.zeros(n, bool), np.zeros(n, bool)
     frames = env.step(pad)
     last = time.time()
     try:
@@ -116,14 +119,15 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
             pad[:, :act.shape[1]] = act
             pad[:], babbled = bab(pad)
             if course is not None:
-                on = live & (np.array(pol.scene) == body.plan["scenes"][0]["name"]) & ~pol.text.cpu().numpy()
-                if on.any():
-                    cp = course(frames, patches, on)
+                was, deep = deep, live & (np.array(pol.scene) == body.plan["scenes"][0]["name"])
+                on = deep & ~pol.text.cpu().numpy()
+                if (on | (deep & ~was)).any():
+                    cp = course(frames, patches, on, deep & ~was)
                     pad[on] = 0
                     pad[on, :cp.shape[1]] = cp[on]
                     babbled &= ~on
             for i in np.flatnonzero(info["decide"]):
-                rec.decision(i, etick[i], pol.scene[i], pol.target[i], frames[i], info["why"][i], info["motion"][i])
+                rec.decision(i, etick[i], pol.scene[i], pol.target[i], frames[i], info["why"][i], info["motion"][i], extra(i, on[i]))
             for i in range(min(film, n)):
                 if live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i], babbled[i])
@@ -138,7 +142,7 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
                 row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "scenes": {s: pol.scene.count(s) for s in set(pol.scene)}, "targets": {s: pol.target.count(s) for s in set(pol.target)}}
                 if hasattr(env, "deadline_stats"):
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
-                log(run, row)
+                log(run, row | getattr(course, "stats", dict)())
     finally:
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})

@@ -33,12 +33,15 @@ if __name__ == "__main__":
     p.add_argument("--decisions", action="store_true")
     a = p.parse_args()
     z = np.load(a.episode)
+    lab = [f"{s[:3]} {t[:6]}" for s, t in zip(z["scene"], z["target"])]
+    if "x_mode" in z.files:
+        lab = [("ORACLE " if z["oracle"] else "") + f"{b} {m}" + ("" if np.isnan(d) else f" {d:.1f}st") for b, m, d in zip(lab, z["x_mode"], z["x_dist"])]
     if a.decisions or not len(z["film_tick"]):
         ticks, jpg, off = z["tick"], z["jpg"], z["off"]
-        extra = [f"{s[:3]} {t[:6]}" for s, t in zip(z["scene"], z["target"])]
+        extra = lab
     else:
         ticks, jpg, off = z["film_tick"], z["film_jpg"], z["film_off"]
-        scene = {int(t): f"{s[:3]} {g[:6]}" for t, s, g in zip(z["tick"], z["scene"], z["target"])}
+        scene = dict(zip(map(int, z["tick"]), lab))
         keys = np.array(sorted(scene))
         extra = [scene[int(keys[max(0, np.searchsorted(keys, t, "right") - 1)])] if len(keys) else "" for t in ticks]
     idx = [i for i in range(len(ticks)) if ticks[i] >= a.start * 10]
