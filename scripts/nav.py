@@ -192,6 +192,7 @@ if __name__ == "__main__":
     p.add_argument("--fuse", action="store_true")
     p.add_argument("--motor", default="all", choices=("all", "babble", "own"))
     p.add_argument("--train-from", nargs="+")
+    p.add_argument("--init")
     a = p.parse_args()
     dev = torch.device("cuda")
     torch.manual_seed(0)
@@ -202,6 +203,9 @@ if __name__ == "__main__":
         paths = paths[:a.max_episodes]
     eyes = Eyes(dev, (240, 320), batch_size=1)
     tokens = Tokens(eyes, ~np.load(a.hud))
+    init = torch.load(a.init, weights_only=False) if a.init else None
+    if init is not None:
+        tokens.mu, tokens.W, tokens.keep = (init["tokens"][k].to(dev) for k in ("mu", "W", "keep"))
     if a.eval_only:
         ck = torch.load(a.eval_only, weights_only=False)
         tokens.mu, tokens.W, tokens.keep = (ck["tokens"][k].to(dev) for k in ("mu", "W", "keep"))
@@ -214,19 +218,22 @@ if __name__ == "__main__":
         print(json.dumps(res))
         (out / "eval.json").write_text(json.dumps(res, indent=1))
         sys.exit()
-    D = load(paths, tokens)
+    held_of = lambda q: zlib.crc32(Path(q).name.encode() + Path(q).parent.parent.name.encode()) % 10 == 0
+    D = load([q for q in paths if held_of(q) or a.train_from is None or any(q.parent.parent == Path(r) for r in a.train_from)], tokens)
     del eyes
     E = len(D["names"])
     rng = np.random.default_rng(0)
-    is_held = np.array([zlib.crc32(Path(q).name.encode() + Path(q).parent.parent.name.encode()) % 10 == 0 for q in D["names"]])
+    is_held = np.array([held_of(q) for q in D["names"]])
     held = np.flatnonzero(is_held)
     src_ok = np.array([a.train_from is None or any(Path(q).parent.parent == Path(r) for r in a.train_from) for q in D["names"]])
     train = rng.permutation(np.flatnonzero(~is_held & src_ok))
     train = train[: max(1, int(len(train) * a.frac))]
     print(json.dumps({"episodes": E, "train": len(train), "held": len(held), "frames": len(D["seg"])}), flush=True)
-    cfg = {"rich": a.rich, "dropout": a.dropout, "fuse": a.fuse}
-    print(json.dumps({"motor": a.motor}), flush=True)
+    cfg = init.get("cfg", {}) if init is not None else {"rich": a.rich, "dropout": a.dropout, "fuse": a.fuse}
+    print(json.dumps({"motor": a.motor, "init": a.init}), flush=True)
     net = Nav(**cfg).to(dev)
+    if init is not None:
+        net.load_state_dict(init["net"])
     opt = torch.optim.AdamW(net.parameters(), 3e-4, weight_decay=0.05)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-4, total_steps=a.steps, pct_start=0.05)
     bat = Batches(D, train, rng, shuffle=a.shuffle)
@@ -246,7 +253,7 @@ if __name__ == "__main__":
         if step and step % 5000 == 0:
             print(json.dumps({"step": step, "held": evaluate(net, D, held, dev)}), flush=True)
     runs_of = np.array([Path(q).parent.parent.as_posix() for q in D["names"]])
-    res = {"held": evaluate(net, D, held, dev), "held_by_run": {r: evaluate(net, D, held[runs_of[held] == r], dev) for r in sorted(set(runs_of[held]))} if len(set(runs_of[held])) > 1 else None, "train_eps": len(train), "shuffle": a.shuffle, "steps": a.steps, "motor": a.motor, "train_from": a.train_from}
+    res = {"held": evaluate(net, D, held, dev), "held_by_run": {r: evaluate(net, D, held[runs_of[held] == r], dev) for r in sorted(set(runs_of[held]))} if len(set(runs_of[held])) > 1 else None, "train_eps": len(train), "shuffle": a.shuffle, "steps": a.steps, "motor": a.motor, "train_from": a.train_from, "init": a.init}
     print(json.dumps(res), flush=True)
     torch.save({"net": net.state_dict(), "tokens": tokens.state(), "held": [D["names"][i] for i in held], "result": res, "buttons": ("A", "B", "Z", "C_LEFT", "C_RIGHT"), "cfg": cfg}, out / "nav.pt")
     (out / "result.json").write_text(json.dumps(res, indent=1))

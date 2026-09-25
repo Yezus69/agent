@@ -56,7 +56,7 @@ def shift(A, B, valid, mx=8, my=2):
 
 class Explorer:
     def __init__(self, nav_path, graph_path, n, seed, device, temp=0.3, mode="frontier", control=0.0, avatar="runs/h0/avatar/avatar.pt", steer="motor", sticks="runs/h0/sticks.npy", commit="none"):
-        assert mode in ("frontier", "random", "repeat")
+        assert mode in ("frontier", "random", "repeat", "roam", "spawn")
         self.dev, self.n, self.temp, self.mode, self.control, self.nav = torch.device(device), n, temp, mode, control, Path(nav_path).as_posix()
         ck = torch.load(nav_path, weights_only=False, map_location="cpu")
         self.net = Nav(**ck.get("cfg", {})).to(self.dev).eval()
@@ -80,6 +80,7 @@ class Explorer:
         self.seen, self.left, self.hold, self.start, self.budget = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int)
         self.goal, self.fresh, self.desc = np.zeros((n, 2), np.float32), np.ones(n, bool), None
         self.issue, self.issued, self.far, self.donor, self.claim = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int), np.full(n, -1)
+        self.used, self.on = np.zeros(n, bool), np.full(n, -1)
         self.held = np.zeros((n, len(self.buttons)), int)
         self.hist, self.moving = [], np.zeros(n, int)
         self.gen = torch.Generator(device=self.dev).manual_seed(seed)
@@ -102,7 +103,9 @@ class Explorer:
         self.kpt = np.asarray(K["pt"], np.float32)
         self.ktok = torch.as_tensor(K["tok8"], device=self.dev)
         self.ktix, self.kstart, self.kend = np.asarray(K["tix"]), np.asarray(K["start"]), np.asarray(K["end"])
-        self.starts = np.flatnonzero((self.ktix >= 0) & (self.kend - np.arange(len(self.ktix)) >= SPAN[0]))
+        k = np.arange(len(self.ktix))
+        self.starts = np.flatnonzero((self.ktix >= 0) & (self.kend - k >= SPAN[0]))
+        self.firsts = np.flatnonzero((self.ktix >= 0) & (self.kend - k >= SPAN[1]) & (k - self.kstart < 3))
         self.best, self.reach = np.asarray(g["best"]), np.asarray(g["reach"], np.float64)
         self.stamp, self.version = s, int(g.get("id", self.version + 1))
 
@@ -113,7 +116,8 @@ class Explorer:
     def drop(self, i, tick, ep):
         if self.target[i] >= 0:
             self.end(i, None, tick, ep)
-        self.path[i], self.ptr[i], self.left[i], self.hold[i], self.fresh[i], self.held[i], self.moving[i], self.issue[i] = (0, 0), 0, 0, 0, True, 0, 0, False
+        self.path[i], self.ptr[i], self.left[i], self.hold[i], self.fresh[i], self.held[i], self.moving[i], self.issue[i], self.used[i] = (0, 0), 0, 0, 0, True, 0, 0, False, False
+        self.on[i] = -1
 
     @torch.no_grad()
     def tokens(self, patches):
@@ -121,8 +125,16 @@ class Explorer:
 
     def choose(self, i, e, tick):
         r = self.rngs[i]
+        if self.mode == "roam" or (self.mode == "spawn" and (self.used[i] or tick - self.on[i] > 100)):
+            return False
         sim = (self.kemb @ e).cpu().numpy()
-        if self.mode == "repeat":
+        if self.mode == "spawn":
+            ok = self.firsts[sim[self.firsts] >= JOIN]
+            if not len(ok):
+                return False
+            j, self.used[i] = int(r.choice(ok)), True
+            b = target = int(min(j + r.integers(SPAN[0], SPAN[1] + 1), self.kend[j]))
+        elif self.mode == "repeat":
             ok = self.starts[sim[self.starts] >= JOIN]
             for j in r.choice(ok, min(8, len(ok)), replace=False) if len(ok) else ():
                 cand = np.arange(j + SPAN[0], min(j + SPAN[1], self.kend[j]) + 1)
@@ -150,7 +162,7 @@ class Explorer:
             else:
                 return False
         self.target[i], self.path[i], self.ptr[i], self.start[i], self.seen[i] = int(target), (j, b), j, tick, tick
-        self.budget[i], self.ctrl[i], self.issue[i], self.donor[i], self.claim[i] = 20 * (b - j) + 200, r.random() < self.control, True, r.choice(self.starts), -1
+        self.budget[i], self.ctrl[i], self.issue[i], self.donor[i], self.claim[i] = 20 * (b - j) + 200, r.random() < self.control, True, r.choice(self.firsts if self.mode == "spawn" else self.starts), -1
         self.how[i] = r.integers(len(self.steer))
         return True
 
@@ -193,14 +205,15 @@ class Explorer:
             else:
                 r = self.rngs[i]
                 side = 1 if self.goal[i, 0] < C * CELL / 2 else 0
-                self.goal[i] = (r.uniform(C * CELL / 2 * side + 16, C * CELL / 2 * (side + 1) - 16), r.uniform(3 * CELL, 7 * CELL) if self.commit[i] else r.uniform(5 * CELL, R * CELL - 8))
+                self.goal[i] = (r.uniform(C * CELL / 2 * side + 16, C * CELL / 2 * (side + 1) - 16), r.uniform(4 * CELL, 8 * CELL) if self.commit[i] else r.uniform(5 * CELL, R * CELL - 8))
                 self.hold[i], self.fresh[i] = r.integers(*COMMIT) if self.commit[i] else r.integers(10, 20), True
+        self.on = np.where(active & (self.on < 0), tick, self.on)
         for i in np.flatnonzero(active):
             if self.left[i] > 0:
                 self.left[i] -= 1
             elif self.target[i] < 0:
                 if not self.choose(i, ef[i], tick[i]):
-                    self.left[i] = self.rngs[i].integers(*EXPLORE)
+                    self.left[i] = 3 if self.mode == "spawn" and not self.used[i] and tick[i] - self.on[i] <= 100 else self.rngs[i].integers(*EXPLORE)
             else:
                 (a, b), q = self.path[i], self.ptr[i]
                 cap = min(b, a + 2 + PACE * (tick[i] - self.start[i]) // 10)
@@ -223,7 +236,7 @@ class Explorer:
             if self.target[i] < 0 and self.hold[i] <= 0:
                 r = self.rngs[i]
                 if self.commit[i]:
-                    self.goal[i], self.hold[i] = (r.uniform(24, C * CELL - 24), r.uniform(3 * CELL, 7 * CELL)), r.integers(*COMMIT)
+                    self.goal[i], self.hold[i] = (r.uniform(24, C * CELL - 24), r.uniform(4 * CELL, 8 * CELL)), r.integers(*COMMIT)
                 else:
                     self.goal[i], self.hold[i] = (r.uniform(16, C * CELL - 16), r.uniform(5 * CELL, R * CELL - 8)), r.integers(*HOLD)
                 self.fresh[i] = True
@@ -247,7 +260,7 @@ class Explorer:
         self.goal = g.cpu().numpy()
         re = np.flatnonzero(lost & (self.target < 0) & self.commit)
         for i in re:
-            self.goal[i] = (np.clip(self.goal[i, 0] + self.rngs[i].uniform(-40, 40), 24, C * CELL - 24), self.rngs[i].uniform(3 * CELL, 7 * CELL))
+            self.goal[i] = (np.clip(self.goal[i, 0] + self.rngs[i].uniform(-40, 40), 24, C * CELL - 24), self.rngs[i].uniform(4 * CELL, 8 * CELL))
         if len(re):
             g = torch.as_tensor(self.goal, device=dev)
             ri = torch.as_tensor(re, device=dev)
@@ -259,7 +272,7 @@ class Explorer:
         wp = decode_wp((wl_p + GUIDE * (wl_p - wl_pb)).float(), wo_p.float())
         sl, bl = self.net.act(tok, wp)
         stick = torch.multinomial(torch.softmax(sl[:, 0].float() / TEMP, -1), 1, generator=self.gen)[:, 0].cpu().numpy()
-        how = np.where(self.target >= 0, np.array(self.steer)[self.how], np.where(self.commit, "servo_goal", "motor"))
+        how = np.where(self.target >= 0, np.array(self.steer)[self.how], np.where(self.commit | (self.steer != ("motor",)), "servo_goal", "motor"))
         for name, aim in (("servo_wp", wp), ("servo_goal", g)):
             m = how == name
             if m.any():

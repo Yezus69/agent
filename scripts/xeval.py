@@ -77,9 +77,10 @@ if __name__ == "__main__":
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--window", type=float, default=20)
     ap.add_argument("--min-ticks", type=int, default=1500)
+    ap.add_argument("--parity", type=int, choices=(0, 1))
     a = ap.parse_args()
     for run in map(Path, a.runs):
-        paths = sorted((run / "eval_trace").glob("e*_*.npz"), key=lambda q: q.stat().st_mtime)
+        paths = sorted((q for q in (run / "eval_trace").glob("e*_*.npz") if a.parity is None or int(q.stem[1:3]) % 2 == a.parity), key=lambda q: q.stat().st_mtime)
         if not paths:
             continue
         t0 = min(q.stat().st_mtime for q in paths) - 60 * 15
