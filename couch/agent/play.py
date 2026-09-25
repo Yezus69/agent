@@ -93,7 +93,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, eps=0.1, device="cuda", watch=None, explore=0.0, follow=1.0, frontier=None, stride=5, babble=0.0, nav=None, graph=None, pick="frontier", control=0.0, steer="motor"):
+def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, eps=0.1, device="cuda", watch=None, explore=0.0, follow=1.0, frontier=None, stride=5, babble=0.0, nav=None, graph=None, pick="frontier", control=0.0, steer="motor", commit="none"):
     run, dev = Path(run), torch.device(device)
     n = env.n
     eyes = Eyes(dev, env.frame_hw, batch_size=n)
@@ -104,7 +104,7 @@ def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, 
     if nav:
         from couch.agent.explore import Explorer
 
-        ex = Explorer(nav, graph, n, seed, dev, mode=pick, control=control, steer=steer)
+        ex = Explorer(nav, graph, n, seed, dev, mode=pick, control=control, steer=steer, commit=commit)
         assert tuple(getattr(env, "buttons", ())) == ex.buttons, (getattr(env, "buttons", None), ex.buttons)
         deepest = body.plan["scenes"][0]["name"]
         was_on = np.zeros(n, bool)

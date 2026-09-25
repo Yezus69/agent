@@ -8,7 +8,7 @@ from couch.agent.avatar import Avatar
 from couch.agent.nav import Nav, R, C, CELL, decode_wp
 
 STEER = ("motor", "servo_wp", "servo_goal")
-LOST, JOIN, STEP, EXPLORE, HOLD, CARRY, AHEAD, GUIDE, TEMP, STILL, SPAN, NEAR, FAR, PACE, OVER = 80, 0.8, 0.8, (30, 90), (15, 40), 0.5, 8, 2.0, 0.7, 0.16, (20, 60), 24, 0.5, 2, 100
+LOST, JOIN, STEP, EXPLORE, HOLD, CARRY, AHEAD, GUIDE, TEMP, STILL, SPAN, NEAR, FAR, PACE, OVER, COMMIT, HOP = 80, 0.8, 0.8, (30, 90), (15, 40), 0.5, 8, 2.0, 0.7, 0.16, (20, 60), 24, 0.5, 2, 100, (150, 250), 6
 
 
 def grid(patches):
@@ -55,7 +55,7 @@ def shift(A, B, valid, mx=8, my=2):
 
 
 class Explorer:
-    def __init__(self, nav_path, graph_path, n, seed, device, temp=0.3, mode="frontier", control=0.0, avatar="runs/h0/avatar/avatar.pt", steer="motor", sticks="runs/h0/sticks.npy"):
+    def __init__(self, nav_path, graph_path, n, seed, device, temp=0.3, mode="frontier", control=0.0, avatar="runs/h0/avatar/avatar.pt", steer="motor", sticks="runs/h0/sticks.npy", commit="none"):
         assert mode in ("frontier", "random", "repeat")
         self.dev, self.n, self.temp, self.mode, self.control, self.nav = torch.device(device), n, temp, mode, control, Path(nav_path).as_posix()
         ck = torch.load(nav_path, weights_only=False, map_location="cpu")
@@ -69,8 +69,11 @@ class Explorer:
         self.steer = STEER if steer == "mix" else (steer,)
         assert set(self.steer) <= set(STEER), steer
         T = torch.as_tensor(np.load(sticks), device=self.dev).float()
-        self.table = torch.where(torch.arange(25, device=self.dev)[:, None] == 12, torch.zeros_like(T), F.normalize(T, dim=-1))
+        k = torch.arange(25, device=self.dev)[:, None]
+        self.table = torch.where(torch.maximum((k % 5 - 2).abs(), (k // 5 - 2).abs()) == 2, F.normalize(T, dim=-1), torch.zeros_like(T))
         self.how = np.zeros(n, int)
+        self.commit = {"none": np.zeros(n, bool), "half": np.arange(n) % 2 == 0, "all": np.ones(n, bool)}[commit]
+        self.hop = self.buttons.index("A")
         self.graph_path, self.stamp, self.version = Path(graph_path), None, 0
         self.rngs = [np.random.default_rng([seed, i, 11]) for i in range(n)]
         self.target, self.path, self.ptr, self.ctrl = np.full(n, -1), [(0, 0) for _ in range(n)], np.zeros(n, int), np.zeros(n, bool)
@@ -190,8 +193,8 @@ class Explorer:
             else:
                 r = self.rngs[i]
                 side = 1 if self.goal[i, 0] < C * CELL / 2 else 0
-                self.goal[i] = (r.uniform(C * CELL / 2 * side + 16, C * CELL / 2 * (side + 1) - 16), r.uniform(5 * CELL, R * CELL - 8))
-                self.hold[i], self.fresh[i] = r.integers(10, 20), True
+                self.goal[i] = (r.uniform(C * CELL / 2 * side + 16, C * CELL / 2 * (side + 1) - 16), r.uniform(3 * CELL, 7 * CELL) if self.commit[i] else r.uniform(5 * CELL, R * CELL - 8))
+                self.hold[i], self.fresh[i] = r.integers(*COMMIT) if self.commit[i] else r.integers(10, 20), True
         for i in np.flatnonzero(active):
             if self.left[i] > 0:
                 self.left[i] -= 1
@@ -219,8 +222,11 @@ class Explorer:
                     self.left[i] = self.rngs[i].integers(*EXPLORE)
             if self.target[i] < 0 and self.hold[i] <= 0:
                 r = self.rngs[i]
-                self.goal[i] = (r.uniform(16, C * CELL - 16), r.uniform(5 * CELL, R * CELL - 8))
-                self.hold[i], self.fresh[i] = r.integers(*HOLD), True
+                if self.commit[i]:
+                    self.goal[i], self.hold[i] = (r.uniform(24, C * CELL - 24), r.uniform(3 * CELL, 7 * CELL)), r.integers(*COMMIT)
+                else:
+                    self.goal[i], self.hold[i] = (r.uniform(16, C * CELL - 16), r.uniform(5 * CELL, R * CELL - 8)), r.integers(*HOLD)
+                self.fresh[i] = True
             self.hold[i] -= 1
         want = np.flatnonzero(active & self.issue & (self.target >= 0))
         self.issue[want] = False
@@ -236,9 +242,16 @@ class Explorer:
         moved, score = carry(P, self.desc, g)
         g = torch.where(~f[:, None], moved, g)
         lost = (~f & (score < CARRY)).cpu().numpy() & active
-        self.hold[lost & (self.target < 0)] = 0
+        self.hold[lost & (self.target < 0) & ~self.commit] = 0
         self.issue[lost & (self.target >= 0)] = True
         self.goal = g.cpu().numpy()
+        re = np.flatnonzero(lost & (self.target < 0) & self.commit)
+        for i in re:
+            self.goal[i] = (np.clip(self.goal[i, 0] + self.rngs[i].uniform(-40, 40), 24, C * CELL - 24), self.rngs[i].uniform(3 * CELL, 7 * CELL))
+        if len(re):
+            g = torch.as_tensor(self.goal, device=dev)
+            ri = torch.as_tensor(re, device=dev)
+            self.desc[ri] = describe(P[ri], g[ri])
         self.fresh[active] = False
         wl_p, wo_p = self.net.waypoint(tok, gpt=g)
         rp = torch.rand(self.n, 2, device=dev, generator=self.gen) * torch.tensor([C * CELL, R * CELL], device=dev)
@@ -246,7 +259,7 @@ class Explorer:
         wp = decode_wp((wl_p + GUIDE * (wl_p - wl_pb)).float(), wo_p.float())
         sl, bl = self.net.act(tok, wp)
         stick = torch.multinomial(torch.softmax(sl[:, 0].float() / TEMP, -1), 1, generator=self.gen)[:, 0].cpu().numpy()
-        how = np.where(self.target >= 0, np.array(self.steer)[self.how], "motor")
+        how = np.where(self.target >= 0, np.array(self.steer)[self.how], np.where(self.commit, "servo_goal", "motor"))
         for name, aim in (("servo_wp", wp), ("servo_goal", g)):
             m = how == name
             if m.any():
@@ -255,7 +268,9 @@ class Explorer:
                 stick = np.where(m & vis, sv, stick)
         btn = (torch.rand(bl[:, 0].shape, device=dev, generator=self.gen) < torch.sigmoid(bl[:, 0].float())).cpu().numpy().astype(np.int64)
         self.moving = np.where(stick != 12, self.moving + 1, 0)
+        roam = self.commit & (self.target < 0)
+        btn[roam, self.hop] = (tick[roam] % HOP == 0).astype(np.int64)
         btn[self.held >= 3] = 0
         self.held = np.where(btn > 0, self.held + 1, 0)
-        ptr = np.where(self.target >= 0, self.ptr, -1)
+        ptr = np.where(self.target >= 0, self.ptr, np.where(self.commit, -2, -1))
         return np.concatenate([stick[:, None], btn], 1), {"wp": wp.cpu().numpy(), "node": here, "target": self.target.copy(), "ptr": ptr, "goal": self.goal.copy(), "ctrl": self.ctrl.copy()}

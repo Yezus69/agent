@@ -32,7 +32,7 @@ def load(paths, tokens, fit_on=12):
             idx = np.linspace(0, len(v) - 1, 200).astype(int)
             sample.append(tokens.raw(v[idx]).float())
         tokens.fit(torch.cat(sample))
-    D = {k: [] for k in ("tok", "pad", "wp", "feet", "ok", "bab", "seg", "ep", "t")}
+    D = {k: [] for k in ("tok", "pad", "wp", "feet", "ok", "bab", "own", "seg", "ep", "t")}
     PG = []
     n0 = 0
     for e, (p, z, hz) in enumerate(eps):
@@ -53,6 +53,7 @@ def load(paths, tokens, fit_on=12):
         D["feet"].append(hz["feet"][:T])
         D["ok"].append(hz["ok"][:T])
         D["bab"].append(z["film_babble"][:T] if "film_babble" in z.files else np.zeros(T, bool))
+        D["own"].append(z["film_note"][:T, 2] > 0 if "film_note" in z.files else np.zeros(T, bool))
         D["seg"].append(seg + e * 100000)
         D["ep"].append(np.full(T, e))
         D["t"].append(np.arange(T))
@@ -111,10 +112,10 @@ class Batches:
         w = 1 + 4 * self.chg[s[:, None] + np.arange(CHUNK)]
         T = lambda x: torch.as_tensor(x, device=dev)
         return {"tok": D["tok"][s].to(dev, non_blocking=True), "gtok": D["tok"][gi].to(dev, non_blocking=True), "use_img": T(use_img), "use_pt": T(use_pt),
-                "pt": T(np.nan_to_num(pt, nan=160.0)), "wp": T(D["wp"][s]), "feet": T(D["feet"][s]), "ok": T(D["ok"][s]), "bab": T(D["bab"][s]), "stick": T(acts[..., 0]), "btn": T(acts[..., 1:].astype(np.float32)), "w": T(w.astype(np.float32)), "babk": T(D["bab"][s[:, None] + np.arange(CHUNK)])}
+                "pt": T(np.nan_to_num(pt, nan=160.0)), "wp": T(D["wp"][s]), "feet": T(D["feet"][s]), "ok": T(D["ok"][s]), "bab": T(D["bab"][s]), "stick": T(acts[..., 0]), "btn": T(acts[..., 1:].astype(np.float32)), "w": T(w.astype(np.float32)), "babk": T(D["bab"][s[:, None] + np.arange(CHUNK)]), "own": T(D["own"][s]), "ownk": T(D["own"][s[:, None] + np.arange(CHUNK)])}
 
 
-def losses(net, b, tau=0.1, babble=False):
+def losses(net, b, tau=0.1, motor="all"):
     gcls, e_g = net.embed(b["gtok"])
     c_s, e_s = net.embed(b["tok"])
     logits = e_s @ e_g.T / tau
@@ -134,7 +135,7 @@ def losses(net, b, tau=0.1, babble=False):
     tgt_off = b["wp"] / 16 - torch.stack([cell % 20, cell // 20], -1) - 0.5
     woff = F.smooth_l1_loss(wo[torch.arange(len(cell)), cell][sel], tgt_off[sel]) if sel.any() else wl.sum() * 0
     sl, bl = net.act(b["tok"], b["wp"])
-    w = b["w"] * b["babk"] if babble else b["w"]
+    w = b["w"] * {"all": 1, "babble": b["babk"], "own": b["babk"] | b["ownk"]}[motor]
     sce = (F.cross_entropy(sl.flatten(0, 1), b["stick"].flatten(), reduction="none") * w.flatten()).sum() / w.sum().clamp(min=1)
     bce = (F.binary_cross_entropy_with_logits(bl, b["btn"], reduction="none").mean(-1) * w).sum() / w.sum().clamp(min=1)
     return {"nce": nce, "wce": wce, "woff": woff, "sce": sce, "bce": bce}, (wl, wo, sel, sl)
@@ -164,12 +165,13 @@ def evaluate(net, D, eps, dev, n=4096, seed=1):
             rows.append([float(L["wce"]), float((cos[far] > 0.707).float().mean()), float((pred - b["wp"]).norm(dim=-1)[sel].median()), float(L["nce"]),
                          ce(sl, bab), ce(sx, bab), ce(sl, ~bab), ce(sx, ~bab),
                          float((sl.argmax(-1)[:, 0] == st)[bab].float().mean()), float((sx.argmax(-1)[:, 0] == st)[bab].float().mean()),
-                         float(hit[far & b["use_img"]].mean()), float(hit[far & b["use_pt"]].mean()), float(hit[turn & b["use_img"]].mean()), float(hit[turn & b["use_pt"]].mean())])
+                         float(hit[far & b["use_img"]].mean()), float(hit[far & b["use_pt"]].mean()), float(hit[turn & b["use_img"]].mean()), float(hit[turn & b["use_pt"]].mean()),
+                         ce(sl, b["own"]), ce(sx, b["own"])])
         r = np.nanmean(rows, 0)
         out[mode] = {"wp_ce": round(r[0], 3), "wp_dir45": round(r[1], 3), "wp_err_px": round(r[2], 1), "nce": round(r[3], 3),
                      "motor_ce_babble": round(r[4], 3), "motor_ce_babble_wp_shuffled": round(r[5], 3), "motor_ce_policy": round(r[6], 3), "motor_ce_policy_wp_shuffled": round(r[7], 3),
                      "stick_acc_babble": round(r[8], 3), "stick_acc_babble_wp_shuffled": round(r[9], 3),
-                     "wp_dir45_img": round(r[10], 3), "wp_dir45_pt": round(r[11], 3), "wp_dir45_img_turn": round(r[12], 3), "wp_dir45_pt_turn": round(r[13], 3)}
+                     "wp_dir45_img": round(r[10], 3), "wp_dir45_pt": round(r[11], 3), "wp_dir45_img_turn": round(r[12], 3), "wp_dir45_pt_turn": round(r[13], 3), "motor_ce_own": round(r[14], 3), "motor_ce_own_wp_shuffled": round(r[15], 3)}
     net.train()
     return out
 
@@ -188,7 +190,7 @@ if __name__ == "__main__":
     p.add_argument("--rich", action="store_true")
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--fuse", action="store_true")
-    p.add_argument("--motor", default="all", choices=("all", "babble"))
+    p.add_argument("--motor", default="all", choices=("all", "babble", "own"))
     p.add_argument("--train-from", nargs="+")
     a = p.parse_args()
     dev = torch.device("cuda")
@@ -232,7 +234,7 @@ if __name__ == "__main__":
     for step in range(a.steps):
         b = bat(a.batch, dev)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            L, _ = losses(net, b, babble=a.motor == "babble")
+            L, _ = losses(net, b, motor=a.motor)
             loss = L["nce"] + L["wce"] + L["woff"] + L["sce"] + L["bce"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
