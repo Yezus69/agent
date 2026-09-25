@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import yaml
 
-from couch.adapter.base import Ack, ActionSpec, ControlHints, Frame, stick_dir
+from couch.adapter.base import Ack, ActionSpec, Frame, stick_dir
 from couch.adapter.sm64_process import STRICT_EXE, Sm64Process
 from couch.configs import load
 
@@ -26,7 +26,6 @@ def frame_ns(frame_id: int) -> int:
 class Sm64:
     brief = load("sm64")["brief"]
     action_spec = SPEC
-    control_hints = ControlHints(["START"], "A", ["C_UP", "C_DOWN", "C_LEFT", "C_RIGHT"])
     native_fps = 30
     realtime = False
 
