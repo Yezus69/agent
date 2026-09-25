@@ -8,7 +8,7 @@ from couch.agent.avatar import Avatar
 from couch.agent.nav import Nav, R, C, CELL, decode_wp
 
 STEER = ("motor", "servo_wp", "servo_goal")
-LOST, JOIN, STEP, EXPLORE, HOLD, CARRY, AHEAD, GUIDE, TEMP, STILL, SPAN, NEAR, FAR, PACE, OVER, COMMIT, HOP = 80, 0.8, 0.8, (30, 90), (15, 40), 0.5, 8, 2.0, 0.7, 0.16, (20, 60), 24, 0.5, 2, 100, (150, 250), 6
+LOST, JOIN, STEP, EXPLORE, HOLD, CARRY, AHEAD, GUIDE, TEMP, STILL, SPAN, NEAR, FAR, PACE, OVER, COMMIT, HOP, REACH = 80, 0.8, 0.8, (30, 90), (15, 40), 0.5, 8, 2.0, 0.7, 0.16, (20, 60), 24, 0.5, 2, 100, (150, 250), 6, 90
 
 
 def grid(patches):
@@ -56,15 +56,9 @@ def shift(A, B, valid, mx=8, my=2):
 
 class Explorer:
     def __init__(self, nav_path, graph_path, n, seed, device, temp=0.3, mode="frontier", control=0.0, avatar="runs/h0/avatar/avatar.pt", steer="motor", sticks="runs/h0/sticks.npy", commit="none"):
-        assert mode in ("frontier", "random", "repeat", "roam", "spawn")
-        self.dev, self.n, self.temp, self.mode, self.control, self.nav = torch.device(device), n, temp, mode, control, Path(nav_path).as_posix()
-        ck = torch.load(nav_path, weights_only=False, map_location="cpu")
-        self.net = Nav(**ck.get("cfg", {})).to(self.dev).eval()
-        self.net.load_state_dict(ck["net"])
-        self.buttons = tuple(ck.get("buttons", ("A", "B", "Z", "C_LEFT", "C_RIGHT")))
-        t = ck["tokens"]
-        self.mu, self.W, self.keep = t["mu"].to(self.dev), t["W"].to(self.dev), t["keep"].to(self.dev)
-        self.valid = self.keep.view(R, C) > 0
+        assert mode in ("frontier", "random", "repeat", "roam", "spawn", "fspawn", "rspawn")
+        self.dev, self.n, self.temp, self.mode, self.control = torch.device(device), n, temp, mode, control
+        self.load_nav(nav_path)
         self.av = Avatar(avatar, self.dev)
         self.steer = STEER if steer == "mix" else (steer,)
         assert set(self.steer) <= set(STEER), steer
@@ -87,12 +81,23 @@ class Explorer:
         self.log = []
         self.reload()
 
+    def load_nav(self, path):
+        ck = torch.load(path, weights_only=False, map_location="cpu")
+        self.net = Nav(**ck.get("cfg", {})).to(self.dev).eval()
+        self.net.load_state_dict(ck["net"])
+        self.buttons = tuple(ck.get("buttons", ("A", "B", "Z", "C_LEFT", "C_RIGHT")))
+        t = ck["tokens"]
+        self.mu, self.W, self.keep = t["mu"].to(self.dev), t["W"].to(self.dev), t["keep"].to(self.dev)
+        self.valid = self.keep.view(R, C) > 0
+        self.nav = Path(path).as_posix()
+
     def reload(self, tick=None, ep=None):
         s = self.graph_path.stat().st_mtime_ns
         if s == self.stamp:
             return
         g = torch.load(self.graph_path, weights_only=False, map_location="cpu")
-        assert g.get("nav", self.nav) == self.nav, (g.get("nav"), self.nav)
+        if g.get("nav", self.nav) != self.nav:
+            self.load_nav(g["nav"])
         if tick is not None:
             for i in np.flatnonzero(self.target >= 0):
                 self.end(i, None, tick[i], ep[i])
@@ -102,7 +107,7 @@ class Explorer:
         self.kemb = torch.as_tensor(K["emb"], device=self.dev).float()
         self.kpt = np.asarray(K["pt"], np.float32)
         self.ktok = torch.as_tensor(K["tok8"], device=self.dev)
-        self.ktix, self.kstart, self.kend = np.asarray(K["tix"]), np.asarray(K["start"]), np.asarray(K["end"])
+        self.ktix, self.kstart, self.kend, self.knode = np.asarray(K["tix"]), np.asarray(K["start"]), np.asarray(K["end"]), np.asarray(K["node"])
         k = np.arange(len(self.ktix))
         self.starts = np.flatnonzero((self.ktix >= 0) & (self.kend - k >= SPAN[0]))
         self.firsts = np.flatnonzero((self.ktix >= 0) & (self.kend - k >= SPAN[1]) & (k - self.kstart < 3))
@@ -125,15 +130,25 @@ class Explorer:
 
     def choose(self, i, e, tick):
         r = self.rngs[i]
-        if self.mode == "roam" or (self.mode == "spawn" and (self.used[i] or tick - self.on[i] > 100)):
+        spawn = self.mode in ("spawn", "fspawn", "rspawn")
+        if self.mode == "roam" or (spawn and (self.used[i] or tick - self.on[i] > 100)):
             return False
         sim = (self.kemb @ e).cpu().numpy()
-        if self.mode == "spawn":
+        if spawn:
             ok = self.firsts[sim[self.firsts] >= JOIN]
             if not len(ok):
                 return False
-            j, self.used[i] = int(r.choice(ok)), True
-            b = target = int(min(j + r.integers(SPAN[0], SPAN[1] + 1), self.kend[j]))
+            if self.mode == "spawn":
+                j = int(r.choice(ok))
+                b = int(min(j + r.integers(SPAN[0], SPAN[1] + 1), self.kend[j]))
+            else:
+                score = self.score if self.mode == "fspawn" else r.permutation(self.score)
+                J, B = zip(*[(j, k) for j in ok for k in range(j + SPAN[0], min(j + REACH, self.kend[j]) + 1)])
+                v = score[self.knode[np.array(B)]]
+                p = np.exp((np.log(v + 1e-12) - np.log(v.max() + 1e-12)) / self.temp)
+                c = int(r.choice(len(p), p=p / p.sum()))
+                j, b = int(J[c]), int(B[c])
+            target, self.used[i] = b, True
         elif self.mode == "repeat":
             ok = self.starts[sim[self.starts] >= JOIN]
             for j in r.choice(ok, min(8, len(ok)), replace=False) if len(ok) else ():
@@ -162,7 +177,7 @@ class Explorer:
             else:
                 return False
         self.target[i], self.path[i], self.ptr[i], self.start[i], self.seen[i] = int(target), (j, b), j, tick, tick
-        self.budget[i], self.ctrl[i], self.issue[i], self.donor[i], self.claim[i] = 20 * (b - j) + 200, r.random() < self.control, True, r.choice(self.firsts if self.mode == "spawn" else self.starts), -1
+        self.budget[i], self.ctrl[i], self.issue[i], self.donor[i], self.claim[i] = 20 * (b - j) + 200, r.random() < self.control, True, r.choice(self.firsts if spawn else self.starts), -1
         self.how[i] = r.integers(len(self.steer))
         return True
 
@@ -213,7 +228,7 @@ class Explorer:
                 self.left[i] -= 1
             elif self.target[i] < 0:
                 if not self.choose(i, ef[i], tick[i]):
-                    self.left[i] = 3 if self.mode == "spawn" and not self.used[i] and tick[i] - self.on[i] <= 100 else self.rngs[i].integers(*EXPLORE)
+                    self.left[i] = 3 if self.mode in ("spawn", "fspawn", "rspawn") and not self.used[i] and tick[i] - self.on[i] <= 100 else self.rngs[i].integers(*EXPLORE)
             else:
                 (a, b), q = self.path[i], self.ptr[i]
                 cap = min(b, a + 2 + PACE * (tick[i] - self.start[i]) // 10)
