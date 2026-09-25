@@ -106,10 +106,10 @@ def decode_wp(logits, off):
     return torch.stack([(k % C + 0.5 + o[:, 0]) * CELL, (k // C + 0.5 + o[:, 1]) * CELL], -1)
 
 
-def jpegs(z):
-    off, jp = z["film_off"], z["film_jpg"]
+def jpegs(z, idx=None, film=True):
+    off, jp = (z["film_off"], z["film_jpg"]) if film else (z["off"], z["jpg"])
     with ThreadPoolExecutor(12) as ex:
-        return np.stack(list(ex.map(lambda i: cv2.imdecode(jp[off[i]:off[i + 1]], cv2.IMREAD_COLOR)[..., ::-1], range(len(off) - 1))))
+        return np.stack(list(ex.map(lambda i: cv2.imdecode(jp[off[i]:off[i + 1]], cv2.IMREAD_COLOR)[..., ::-1], range(len(off) - 1) if idx is None else idx)))
 
 
 class Tokens:

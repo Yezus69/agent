@@ -127,6 +127,8 @@ def arguments():
     p.add_argument("--nav")
     p.add_argument("--graph")
     p.add_argument("--pick", default="frontier")
+    p.add_argument("--control", type=float, default=0.0)
+    p.add_argument("--steer", default="motor")
     return p
 
 
@@ -138,7 +140,7 @@ if __name__ == "__main__":
     env = make_env(args, run)
     miles = Milestones(run, env.n)
     try:
-        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, explore=args.explore, follow=args.follow, frontier=args.frontier, stride=args.stride, babble=args.babble, nav=args.nav, graph=args.graph, pick=args.pick)
+        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, explore=args.explore, follow=args.follow, frontier=args.frontier, stride=args.stride, babble=args.babble, nav=args.nav, graph=args.graph, pick=args.pick, control=args.control, steer=args.steer)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]

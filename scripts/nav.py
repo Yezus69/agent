@@ -111,10 +111,10 @@ class Batches:
         w = 1 + 4 * self.chg[s[:, None] + np.arange(CHUNK)]
         T = lambda x: torch.as_tensor(x, device=dev)
         return {"tok": D["tok"][s].to(dev, non_blocking=True), "gtok": D["tok"][gi].to(dev, non_blocking=True), "use_img": T(use_img), "use_pt": T(use_pt),
-                "pt": T(np.nan_to_num(pt, nan=160.0)), "wp": T(D["wp"][s]), "feet": T(D["feet"][s]), "ok": T(D["ok"][s]), "bab": T(D["bab"][s]), "stick": T(acts[..., 0]), "btn": T(acts[..., 1:].astype(np.float32)), "w": T(w.astype(np.float32))}
+                "pt": T(np.nan_to_num(pt, nan=160.0)), "wp": T(D["wp"][s]), "feet": T(D["feet"][s]), "ok": T(D["ok"][s]), "bab": T(D["bab"][s]), "stick": T(acts[..., 0]), "btn": T(acts[..., 1:].astype(np.float32)), "w": T(w.astype(np.float32)), "babk": T(D["bab"][s[:, None] + np.arange(CHUNK)])}
 
 
-def losses(net, b, tau=0.1):
+def losses(net, b, tau=0.1, babble=False):
     gcls, e_g = net.embed(b["gtok"])
     c_s, e_s = net.embed(b["tok"])
     logits = e_s @ e_g.T / tau
@@ -134,8 +134,9 @@ def losses(net, b, tau=0.1):
     tgt_off = b["wp"] / 16 - torch.stack([cell % 20, cell // 20], -1) - 0.5
     woff = F.smooth_l1_loss(wo[torch.arange(len(cell)), cell][sel], tgt_off[sel]) if sel.any() else wl.sum() * 0
     sl, bl = net.act(b["tok"], b["wp"])
-    sce = (F.cross_entropy(sl.flatten(0, 1), b["stick"].flatten(), reduction="none") * b["w"].flatten()).sum() / b["w"].sum()
-    bce = (F.binary_cross_entropy_with_logits(bl, b["btn"], reduction="none").mean(-1) * b["w"]).sum() / b["w"].sum()
+    w = b["w"] * b["babk"] if babble else b["w"]
+    sce = (F.cross_entropy(sl.flatten(0, 1), b["stick"].flatten(), reduction="none") * w.flatten()).sum() / w.sum().clamp(min=1)
+    bce = (F.binary_cross_entropy_with_logits(bl, b["btn"], reduction="none").mean(-1) * w).sum() / w.sum().clamp(min=1)
     return {"nce": nce, "wce": wce, "woff": woff, "sce": sce, "bce": bce}, (wl, wo, sel, sl)
 
 
@@ -187,6 +188,8 @@ if __name__ == "__main__":
     p.add_argument("--rich", action="store_true")
     p.add_argument("--dropout", type=float, default=0.0)
     p.add_argument("--fuse", action="store_true")
+    p.add_argument("--motor", default="all", choices=("all", "babble"))
+    p.add_argument("--train-from", nargs="+")
     a = p.parse_args()
     dev = torch.device("cuda")
     torch.manual_seed(0)
@@ -215,10 +218,12 @@ if __name__ == "__main__":
     rng = np.random.default_rng(0)
     is_held = np.array([zlib.crc32(Path(q).name.encode() + Path(q).parent.parent.name.encode()) % 10 == 0 for q in D["names"]])
     held = np.flatnonzero(is_held)
-    train = rng.permutation(np.flatnonzero(~is_held))
+    src_ok = np.array([a.train_from is None or any(Path(q).parent.parent == Path(r) for r in a.train_from) for q in D["names"]])
+    train = rng.permutation(np.flatnonzero(~is_held & src_ok))
     train = train[: max(1, int(len(train) * a.frac))]
     print(json.dumps({"episodes": E, "train": len(train), "held": len(held), "frames": len(D["seg"])}), flush=True)
     cfg = {"rich": a.rich, "dropout": a.dropout, "fuse": a.fuse}
+    print(json.dumps({"motor": a.motor}), flush=True)
     net = Nav(**cfg).to(dev)
     opt = torch.optim.AdamW(net.parameters(), 3e-4, weight_decay=0.05)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-4, total_steps=a.steps, pct_start=0.05)
@@ -227,7 +232,7 @@ if __name__ == "__main__":
     for step in range(a.steps):
         b = bat(a.batch, dev)
         with torch.autocast("cuda", dtype=torch.bfloat16):
-            L, _ = losses(net, b)
+            L, _ = losses(net, b, babble=a.motor == "babble")
             loss = L["nce"] + L["wce"] + L["woff"] + L["sce"] + L["bce"]
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -238,7 +243,8 @@ if __name__ == "__main__":
             print(json.dumps({"step": step, "s": round(time.time() - t0), **{k: round(float(v), 3) for k, v in L.items()}}), flush=True)
         if step and step % 5000 == 0:
             print(json.dumps({"step": step, "held": evaluate(net, D, held, dev)}), flush=True)
-    res = {"held": evaluate(net, D, held, dev), "train_eps": len(train), "shuffle": a.shuffle, "steps": a.steps}
+    runs_of = np.array([Path(q).parent.parent.as_posix() for q in D["names"]])
+    res = {"held": evaluate(net, D, held, dev), "held_by_run": {r: evaluate(net, D, held[runs_of[held] == r], dev) for r in sorted(set(runs_of[held]))} if len(set(runs_of[held])) > 1 else None, "train_eps": len(train), "shuffle": a.shuffle, "steps": a.steps, "motor": a.motor, "train_from": a.train_from}
     print(json.dumps(res), flush=True)
     torch.save({"net": net.state_dict(), "tokens": tokens.state(), "held": [D["names"][i] for i in held], "result": res, "buttons": ("A", "B", "Z", "C_LEFT", "C_RIGHT"), "cfg": cfg}, out / "nav.pt")
     (out / "result.json").write_text(json.dumps(res, indent=1))

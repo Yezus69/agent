@@ -1,5 +1,4 @@
 import argparse
-import io
 import json
 import sys
 import time
@@ -7,7 +6,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -18,17 +16,29 @@ from couch.agent.signals import Eyes
 
 def keyframes(z, scene, every):
     film = "film_tick" in z.files and len(z["film_tick"]) > 100 and len(set(np.diff(z["film_tick"]).tolist())) == 1 and every % int(z["film_tick"][1] - z["film_tick"][0]) == 0
-    if film:
-        ticks = z["film_tick"]
-        v = jpegs(z)
-    else:
-        ticks = z["tick"]
-        off, jp = z["off"], z["jpg"]
-        v = np.stack([np.asarray(Image.open(io.BytesIO(jp[off[i]:off[i + 1]].tobytes())).convert("RGB")) for i in range(len(ticks))])
+    ticks = z["film_tick"] if film else z["tick"]
     dt, ds = z["tick"], z["scene"]
     sc = ds[np.clip(np.searchsorted(dt, ticks, "right") - 1, 0, len(ds) - 1)]
-    keep = (sc == scene) & ((ticks % every == 0) if film else True)
-    return v[keep], ticks[keep]
+    idx = np.flatnonzero((sc == scene) & ((ticks % every == 0) if film else True))
+    v = jpegs(z, idx, film) if len(idx) else np.zeros((0, 240, 320, 3), np.uint8)
+    return v, ticks[idx], idx if film else None
+
+
+def points(q, z, idx, n, lead=25):
+    out = np.full((n, 2), np.nan, np.float32)
+    h = q.parent.parent / "hindsight" / q.name
+    if idx is None or not h.exists():
+        return out
+    rows = np.load(h)["rows"]
+    k = rows[:, 1] * int(z["film_tick"][1] - z["film_tick"][0])
+    m = (np.abs(k - lead) <= 5) & (rows[:, 5] <= 30)
+    best = {}
+    for r in rows[m][np.argsort(-np.abs(k[m] - lead), kind="stable")]:
+        best[int(r[0])] = r[2:4]
+    for j, i in enumerate(idx):
+        if int(i) in best:
+            out[j] = best[int(i)]
+    return out
 
 
 if __name__ == "__main__":
@@ -55,18 +65,25 @@ if __name__ == "__main__":
     if a.max_episodes:
         paths = paths[: a.max_episodes]
     evalpos = {}
-    KE, KC, KG, KT, KS, KN, KP = [], [], [], [], [], [], []
+    KE, KC, KG, KT, KS, KN, KP, KQ, K8, KI, KR, KK = [], [], [], [], [], [], [], [], [], [], [], []
+    names, n8 = [], 0
     nseg = 0
     for q in paths:
         z = np.load(q)
-        v, ticks = keyframes(z, a.scene, a.every)
+        v, ticks, idx = keyframes(z, a.scene, a.every)
+        gap = np.r_[True, np.diff(ticks) > 3 * a.every]
+        last = ticks[np.r_[np.flatnonzero(gap)[1:] - 1, len(ticks) - 1]][np.cumsum(gap) - 1] if len(ticks) else ticks
+        tail = (ticks > last - 60) & (last < int(json.loads(str(z["outcome"])).get("ticks", 0)) - 3 * a.every)
+        v, ticks, idx = v[~tail], ticks[~tail], idx[~tail] if idx is not None else None
         if len(v) < 5:
             continue
+        pt = points(q, z, idx, len(ticks))
         with torch.no_grad():
-            E, CL, GR, TK = [], [], [], []
+            E, CL, GR, TK, T8 = [], [], [], [], []
             for s in range(0, len(v), 256):
                 raw, _ = eyes(torch.from_numpy(np.ascontiguousarray(v[s:s + 256])).to(dev))
                 tok = (((raw.float() - mu) @ W) * keep[None, :, None]).half()
+                T8.append((torch.nn.functional.normalize(tok.float(), dim=-1) * 127).round().to(torch.int8)[torch.as_tensor(np.isfinite(pt[s:s + 256, 0]), device=dev)].cpu())
                 c, e = net.embed(tok)
                 E.append(e.float().cpu())
                 CL.append(c.float().cpu())
@@ -89,6 +106,14 @@ if __name__ == "__main__":
         KS.append(seg + nseg)
         KN.append(nodes)
         KP.append(since.astype(np.float32))
+        has = np.isfinite(pt[:, 0])
+        KQ.append(pt)
+        K8.append(torch.cat(T8).numpy())
+        KI.append(np.where(has, n8 + np.cumsum(has) - 1, -1))
+        n8 += int(has.sum())
+        KR.append(np.full(len(ticks), len(names)))
+        KK.append(ticks.astype(np.int32))
+        names.append(str(q))
         nseg += int(seg.max()) + 1
         tr = q.parent.parent / "eval_trace" / q.name
         if tr.exists():
@@ -103,15 +128,18 @@ if __name__ == "__main__":
     gcls = np.stack([lead[k][0] for k in range(len(G.C))])
     ggrid = np.stack([lead[k][1] for k in range(len(G.C))])
     gtok = np.stack([lead[k][2] for k in range(len(G.C))])
-    KE, KC, KG, KT, KS, KN, KP = (np.concatenate(x) for x in (KE, KC, KG, KT, KS, KN, KP))
+    KE, KC, KG, KT, KS, KN, KP, KQ, K8, KI, KR, KK = (np.concatenate(x) for x in (KE, KC, KG, KT, KS, KN, KP, KQ, K8, KI, KR, KK))
     best = np.full(len(G.C), -1)
     for j in np.argsort(KP, kind="stable")[::-1]:
         best[KN[j]] = j
     first = np.r_[0, np.flatnonzero(np.diff(KS)) + 1]
     start = first[np.searchsorted(first, np.arange(len(KS)), "right") - 1]
-    keys = {"emb": KE, "cls": KC, "grid": KG, "tok": KT, "seg": KS, "node": KN, "since": KP, "start": start}
+    last = np.r_[first[1:], len(KS)] - 1
+    end = last[np.searchsorted(first, np.arange(len(KS)), "right") - 1]
+    keys = {"emb": KE, "cls": KC, "grid": KG, "tok": KT, "seg": KS, "node": KN, "since": KP, "start": start, "end": end, "pt": KQ, "tok8": K8, "tix": KI}
+    keysrc = {"names": names, "src": KR, "tick": KK}
     gid = time.time_ns()
-    torch.save({"id": gid, "C": G.C, "gcls": gcls, "ggrid": ggrid, "gtok": gtok, "keys": keys, "best": best, "score": score, "edges": G.edges, "visits": G.visits, "reach": G.reach, "tried": G.tried, "found": G.found, "stale": G.stale, "theta": a.theta}, out)
+    torch.save({"id": gid, "C": G.C, "gcls": gcls, "ggrid": ggrid, "gtok": gtok, "keys": keys, "best": best, "score": score, "edges": G.edges, "visits": G.visits, "reach": G.reach, "tried": G.tried, "found": G.found, "stale": G.stale, "theta": a.theta, "keysrc": keysrc, "nav": Path(a.nav).as_posix()}, out)
     pos = np.full((len(G.C), 3), np.nan, np.float32)
     for k, v in evalpos.items():
         pos[k] = np.median(np.array(v), 0)
@@ -119,4 +147,4 @@ if __name__ == "__main__":
     ev.mkdir(parents=True, exist_ok=True)
     np.save(ev / f"evalpos_{gid}.npy", pos)
     torch.save({k: v for k, v in torch.load(out, weights_only=False).items() if k not in ("C", "gcls", "ggrid", "gtok", "keys")}, ev / f"graph_{gid}.pt")
-    print(json.dumps({"nodes": len(G.C), "edges": len(G.edges), "keyframes": int(G.visits.sum())}))
+    print(json.dumps({"nodes": len(G.C), "edges": len(G.edges), "keyframes": int(G.visits.sum()), "points": n8}))
