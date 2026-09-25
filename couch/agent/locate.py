@@ -220,22 +220,19 @@ class Locator:
         G = np.full((len(feet), 3), np.nan)
         Ki = np.linalg.inv(self.K)
         for i, (fx, fy) in enumerate(feet):
-            v = out["valid"][i].reshape(ROWS, COLS)
-            r0, c0 = min(max(int(fy // P), 0), ROWS - 1), min(max(int(fx // P), 0), COLS - 1)
-            cols = slice(max(c0 - 1, 0), c0 + 2)
-            pts = out["pts"][i].reshape(ROWS, COLS, 3)
-            win = pts[r0:r0 + 3, cols][v[r0:r0 + 3, cols]]
-            if not len(win):
-                win = pts[r0:, cols][v[r0:, cols]]
-            if not len(win):
-                continue
-            G[i] = np.median(win, 0)
-            R, C = out["R"][i], out["C"][i]
-            if np.isfinite(C).all():
-                d = R.T @ Ki @ [fx, fy, 1.0]
-                d /= np.linalg.norm(d)
-                if d @ self.up < -0.02:
-                    t = (np.median(win @ self.up) - C @ self.up) / (d @ self.up)
-                    if 0 < t < 2 * np.median(np.linalg.norm(win - C, axis=1)):
-                        G[i] = C + t * d
+            v, pts, R, C = out["valid"][i].reshape(ROWS, COLS), out["pts"][i].reshape(ROWS, COLS, 3), out["R"][i], out["C"][i]
+            r, c = min(max(int(fy // P) - 1, 0), ROWS - 1), min(max(int(fx // P), 0), COLS - 1)
+            side = [pts[r, max(c - s, 0):c + s + 1][v[r, max(c - s, 0):c + s + 1]] for s in (4, 6)]
+            below = pts[r + 1:r + 4, max(c - 1, 0):c + 2][v[r + 1:r + 4, max(c - 1, 0):c + 2]]
+            below = below if len(below) else pts[r + 1:, max(c - 1, 0):c + 2][v[r + 1:, max(c - 1, 0):c + 2]]
+            ray = R.T @ Ki @ [fx, r * P + P / 2 - 0.5, 1.0]
+            if np.isfinite(C).all() and len(side[1]):
+                w = side[0] if len(side[0]) else side[1]
+                G[i] = C + np.median((w - C) @ R[2]) * ray
+            elif len(below):
+                G[i] = np.median(below, 0)
+                if np.isfinite(C).all() and ray @ self.up < 0:
+                    t = (np.median(below @ self.up) - C @ self.up) / (ray @ self.up)
+                    if 0 < t * np.linalg.norm(ray) < 2 * np.median(np.linalg.norm(below - C, axis=1)):
+                        G[i] = C + t * ray
         return G
