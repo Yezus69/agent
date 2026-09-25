@@ -121,18 +121,43 @@ def arguments():
     p.add_argument("--no-stagger", action="store_true")
     p.add_argument("--stride", type=int, default=5)
     p.add_argument("--babble", type=float, default=0.0)
+    p.add_argument("--explore", choices=("locator", "oracle"))
+    p.add_argument("--oracle-diagnostic", action="store_true")
+    p.add_argument("--archive")
+    p.add_argument("--locator")
+    p.add_argument("--avatar", default=str(Path(__file__).resolve().parents[1] / "runs" / "h0" / "avatar" / "avatar.pt"))
+    p.add_argument("--height", type=float, default=4.0)
+    p.add_argument("--uphill", type=float, default=0.5)
     return p
 
 
+def explorer(args, env, run):
+    from couch.agent.explore import MOTION, Explorer, Located, Oracle
+    from couch.agent.play import log
+
+    src = Oracle(env.telem, diagnostic=args.oracle_diagnostic) if args.explore == "oracle" else Located(args.locator, args.avatar)
+    run.mkdir(parents=True, exist_ok=True)
+    still = run / "mind" / "body" / "motion.json"
+    still = json.loads(still.read_text())["still"] if still.exists() else MOTION
+    ex = Explorer(env.n, src, args.archive or run / "archive.pt", env.buttons, args.seed, args.height, args.uphill, still, env.frame_hw)
+    log(run, {"explore": args.explore, "oracle": args.explore == "oracle", "archive": str(ex.file), "cells": len(ex.arc.cells), "height": args.height, "uphill": args.uphill, "still": still, "conv": ex.arc.conv})
+    return ex
+
+
 if __name__ == "__main__":
-    args = arguments().parse_args()
+    p = arguments()
+    args = p.parse_args()
+    if (args.explore == "oracle") != args.oracle_diagnostic or (args.explore == "locator") != bool(args.locator):
+        p.error("--explore oracle needs --oracle-diagnostic (evaluation only); --explore locator needs --locator")
     from couch.agent.play import play
 
     run = Path(args.run)
     env = make_env(args, run)
     miles = Milestones(run, env.n)
+    course = None
     try:
-        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, stride=args.stride, babble=args.babble)
+        course = explorer(args, env, run) if args.explore else None
+        out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, stride=args.stride, babble=args.babble, course=course)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]
@@ -141,5 +166,7 @@ if __name__ == "__main__":
     finally:
         try:
             miles.close()
+            if course is not None:
+                course.save()
         finally:
             env.close()
