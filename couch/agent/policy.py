@@ -1,0 +1,54 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+STICK, NEUTRAL, GRID = 25, 12, (15, 20)
+
+
+class Policy(nn.Module):
+    def __init__(self, buttons, mean, W, goal=16, emb=256, hid=512, drop=0.1):
+        super().__init__()
+        self.buttons, self.cfg = tuple(buttons), {"buttons": list(buttons), "goal": goal, "emb": emb, "hid": hid, "drop": drop}
+        self.register_buffer("mean", torch.as_tensor(mean, dtype=torch.float32))
+        self.register_buffer("W", torch.as_tensor(W, dtype=torch.float32))
+        d, nb = self.W.shape[1], len(buttons)
+        self.eye = nn.Sequential(nn.Conv2d(d, 64, 3, 1, 1), nn.GELU(), nn.Conv2d(64, 128, 3, 2, 1), nn.GELU(), nn.Conv2d(128, 128, 3, 2, 1), nn.GELU(),
+                                 nn.Flatten(), nn.Dropout(drop), nn.Linear(128 * 4 * 5, emb), nn.GELU())
+        self.stick_in, self.btn_in, self.goal_in = nn.Embedding(STICK, 64), nn.Linear(nb, 64), nn.Linear(goal, 64)
+        self.gru = nn.GRU(emb + 128, hid)
+        self.stick, self.btn, self.value = nn.Linear(hid, STICK), nn.Linear(hid, nb), nn.Linear(hid, 1)
+
+    def tokens(self, patches):
+        return ((patches.float() - self.mean) @ self.W).view(len(patches), *GRID, -1)
+
+    def forward(self, tok, prev, goal=None, h=None):
+        T, B = tok.shape[:2]
+        x = self.eye(tok.flatten(0, 1).float().permute(0, 3, 1, 2)).view(T, B, -1)
+        a = self.stick_in(prev[..., 0].long()) + self.btn_in(prev[..., 1:].float())
+        g = self.goal_in(torch.zeros(T, B, self.cfg["goal"], device=tok.device) if goal is None else goal.float())
+        y, h = self.gru(torch.cat([x, F.gelu(a), g], -1), h)
+        return self.stick(y), self.btn(y), self.value(y)[..., 0], h
+
+    @torch.no_grad()
+    def step(self, tok, prev, goal=None, h=None):
+        s, b, v, h = self(tok[None], prev[None], None if goal is None else goal[None], h)
+        return s[0], b[0], v[0], h
+
+    @staticmethod
+    def sample(stick, btn, temperature=1.0, gen=None):
+        if temperature <= 0:
+            return torch.cat([stick.argmax(-1, keepdim=True), (btn > 0).long()], -1)
+        p = torch.softmax(stick.float() / temperature, -1)
+        s = torch.multinomial(p, 1, generator=gen)
+        b = (torch.rand(btn.shape, device=btn.device, generator=gen) < torch.sigmoid(btn.float() / temperature)).long()
+        return torch.cat([s, b], -1)
+
+    def save(self, path, **extra):
+        torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
+
+    @classmethod
+    def load(cls, path, device="cpu"):
+        c = torch.load(path, map_location="cpu", weights_only=False)
+        net = cls(c["cfg"]["buttons"], c["net"]["mean"], c["net"]["W"], **{k: v for k, v in c["cfg"].items() if k != "buttons"})
+        net.load_state_dict(c["net"])
+        return net.to(device).eval()
