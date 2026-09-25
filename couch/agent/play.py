@@ -9,7 +9,6 @@ import numpy as np
 import torch
 from PIL import Image
 
-from couch.agent.pursuit import Body, Pursuit, pooled
 from couch.agent.signals import Eyes
 
 
@@ -21,6 +20,10 @@ def jpeg(rgb, quality=80):
 
 def cvjpeg(rgb, quality=80):
     return cv2.imencode(".jpg", np.ascontiguousarray(rgb[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, quality])[1].tobytes()
+
+
+def roundtrip(rgb):
+    return cv2.imdecode(np.frombuffer(cvjpeg(rgb), np.uint8), cv2.IMREAD_COLOR)[..., ::-1]
 
 
 class Babble:
@@ -87,7 +90,65 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None):
+    run, dev, n = Path(run), torch.device(device), env.n
+    assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
+    eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
+    rec = Recorder(run, n, film, stride, {"policy": str(getattr(net, "path", "")), "temperature": temperature})
+    gen = torch.Generator(dev).manual_seed(seed)
+    pool = ThreadPoolExecutor(8)
+    pad = np.zeros((n, len(env.factors)), np.int64)
+    pad[:, 0] = 12
+    h = torch.zeros(1, n, net.cfg["hid"], device=dev)
+    start = torch.tensor(pad[0, :1 + len(net.buttons)], device=dev)
+    prev = start.repeat(n, 1)
+    etick, done, lats, t0 = np.zeros(n, int), 0, [], time.time()
+    frames = env.step(pad)
+    last = time.time()
+    try:
+        while time.time() - t0 < minutes * 60 and not (episodes and done >= episodes) and not (run / "STOP").exists():
+            d, live = env.dones(), env.live()
+            if watch:
+                watch(env.telem(), d)
+            for i in np.flatnonzero(d):
+                rec.close(i, {"ticks": int(etick[i])})
+                etick[i], done = 0, done + 1
+            dm = torch.as_tensor(d, device=dev)
+            h = h * ~dm[None, :, None]
+            prev = torch.where(dm[:, None], start, prev)
+            patches, _ = eyes(np.stack(list(pool.map(roundtrip, frames))))
+            st, bt, _, h2 = net.step(net.tokens(patches), prev, None, h)
+            act = net.sample(st, bt, temperature, gen)
+            lv = torch.as_tensor(live, device=dev)
+            h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
+            pad[:] = 0
+            pad[:, :act.shape[1]] = act.cpu().numpy()
+            for i in range(n):
+                if live[i] and etick[i] % 10 == 0:
+                    rec.decision(i, etick[i], "net", "", frames[i], 0, 0.0)
+                if i < film and live[i] and etick[i] % stride == 0:
+                    rec.frame(i, etick[i], pad[i].copy(), frames[i])
+            etick += live
+            frames = env.step(pad)
+            lat = env.latency_ms() if hasattr(env, "latency_ms") else None
+            if lat is not None:
+                lats.extend(lat[np.isfinite(lat)].tolist())
+            if time.time() - last >= 60:
+                last = time.time()
+                row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum())}
+                if hasattr(env, "deadline_stats"):
+                    row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
+                log(run, row)
+    finally:
+        for i in range(n):
+            rec.close(i, {"ticks": int(etick[i]), "censored": True})
+        pool.shutdown()
+    return {"episodes": done, "lat_ms": lats}
+
+
 def play(env, run, minutes, seed=0, episodes=0, film=4, shuffle=False, lam=1.0, eps=0.1, device="cuda", watch=None, stride=5, babble=0.0, course=None):
+    from couch.agent.pursuit import Body, Pursuit, pooled
+
     run, dev = Path(run), torch.device(device)
     n = env.n
     eyes = Eyes(dev, env.frame_hw, batch_size=n)
