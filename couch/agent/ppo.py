@@ -33,6 +33,9 @@ def unroll(net, tok, prev, h, first):
 
 class PPO:
     def __init__(self, net, T=128, lr=1e-4, gamma=0.995, lam=0.95, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3):
+        for m in net.modules():
+            if isinstance(m, torch.nn.Dropout):
+                m.p = 0.0
         self.net, self.prior = net, copy.deepcopy(net).eval()
         for p in self.prior.parameters():
             p.requires_grad_(False)
@@ -65,6 +68,7 @@ class PPO:
         with torch.no_grad():
             s0, b0, _ = unroll(self.prior, tok, prev, self.hp0, first)
         stats = {}
+        self.net.train()
         for _ in range(self.epochs):
             s, b, val = unroll(self.net, tok, prev, self.h0, first)
             ratio = (logp(s, b, act) - lp).exp()
@@ -79,5 +83,6 @@ class PPO:
             torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
             self.opt.step()
             stats = {"loss": float(loss), "pg": float((pg * m).sum() / n), "v": float((vl * m).sum() / n), "kl_on": float((k * m).sum() / n), "kl_off": float((k * (1 - m)).sum() / (1 - m).sum().clamp(min=1)), "on": int(m.sum()), "ret": float((r * m).sum())}
+        self.net.eval()
         self.updates += 1
         return stats
