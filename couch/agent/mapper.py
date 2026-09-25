@@ -574,6 +574,8 @@ class SfM:
                 continue
             _, R, t, msk2 = cv2.recoverPose(E, pa, pb, K, mask=msk.copy())
             g = msk2.ravel() > 0
+            if g.sum() < 300:
+                continue
             Xh = cv2.triangulatePoints(np.c_[np.eye(3), np.zeros(3)], np.c_[R, t], s.xn[ka[g]].T, s.xn[kb[g]].T)
             Xw = (Xh[:3] / Xh[3]).T
             cb = (-R.T @ t).ravel()
@@ -834,7 +836,7 @@ def seqs(keys):
     return pid, run, rank
 
 
-def extend(old, keys, dev="cuda", cover=200):
+def extend(old, keys, dev="cuda", cover=200, cache=None):
     t0, info = time.time(), {}
     okeys = [] if old is None else [(str(p), int(t)) for p, t in old["keys"]]
     have = set(okeys)
@@ -850,22 +852,27 @@ def extend(old, keys, dev="cuda", cover=200):
     info |= dict(frames_old=n0, frames_new=n - n0, pairs={k: int((kind == k).sum()) for k in range(3)}, t_decode_glance=round(time.time() - t0, 1))
     log(info)
     t1 = time.time()
-    need = np.unique(P)
-    slot = np.full(n, -1)
-    slot[need] = np.arange(len(need))
-    M = Matcher(dev)
-    F = M.encode(ims[need])
-    torch.cuda.synchronize()
-    t2 = time.time()
-    mt = M.match(F, valid(masks[need], dev), slot[P])
-    torch.cuda.synchronize()
-    info |= dict(t_encode=round(t2 - t1, 1), t_match=round(time.time() - t2, 1), s_per_pair=round((time.time() - t2) / max(len(P), 1), 4))
-    del M, F
-    torch.cuda.empty_cache()
+    if cache and os.path.exists(cache):
+        mt = torch.load(cache, weights_only=False)
+    else:
+        need = np.unique(P)
+        slot = np.full(n, -1)
+        slot[need] = np.arange(len(need))
+        M = Matcher(dev)
+        F = M.encode(ims[need])
+        torch.cuda.synchronize()
+        t2 = time.time()
+        mt = M.match(F, valid(masks[need], dev), slot[P])
+        torch.cuda.synchronize()
+        info |= dict(t_encode=round(t2 - t1, 1), t_match=round(time.time() - t2, 1), s_per_pair=round((time.time() - t2) / max(len(P), 1), 4))
+        del M, F
+        torch.cuda.empty_cache()
+        if cache:
+            torch.save([(a.astype(np.int32), b.astype(np.int32)) for a, b in mt], cache)
     t3 = time.time()
     keep, tdir = verify(kind, mt)
     info["verified"] = {k: int(sum(keep[p].any() for p in np.flatnonzero(kind == k))) for k in range(3)}
-    pl, ka, kb, kpf, kuv, kpt = keypoints(P, mt, keep, old)
+    pl, ka, kb, kpf, kuv, kpt = keypoints(P, [(a.astype(np.int64), b.astype(np.int64)) for a, b in mt], keep, old)
     del mt
     s = SfM(run, rank, P, pl, ka, kb, kpf, kuv, kpt, tdir, dev)
     info |= dict(t_verify_keypoints=round(time.time() - t3, 1), keypoints=len(kpf), links=len(pl))
