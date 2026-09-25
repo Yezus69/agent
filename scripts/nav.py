@@ -193,6 +193,7 @@ if __name__ == "__main__":
     p.add_argument("--motor", default="all", choices=("all", "babble", "own"))
     p.add_argument("--train-from", nargs="+")
     p.add_argument("--init")
+    p.add_argument("--held-from")
     a = p.parse_args()
     dev = torch.device("cuda")
     torch.manual_seed(0)
@@ -209,12 +210,13 @@ if __name__ == "__main__":
     if a.eval_only:
         ck = torch.load(a.eval_only, weights_only=False)
         tokens.mu, tokens.W, tokens.keep = (ck["tokens"][k].to(dev) for k in ("mu", "W", "keep"))
-        held_names = set(ck["held"])
+        held_names = set(torch.load(a.held_from, weights_only=False)["held"] if a.held_from else ck["held"])
         paths = [q for q in paths if str(q) in held_names]
         D = load(paths, tokens)
         net = Nav(**ck.get("cfg", {})).to(dev)
         net.load_state_dict(ck["net"])
-        res = evaluate(net, D, np.arange(len(D["names"])), dev)
+        runs_of = np.array([Path(q).parent.parent.as_posix() for q in D["names"]])
+        res = {"all": evaluate(net, D, np.arange(len(D["names"])), dev)} | {r: evaluate(net, D, np.flatnonzero(runs_of == r), dev) for r in sorted(set(runs_of))}
         print(json.dumps(res))
         (out / "eval.json").write_text(json.dumps(res, indent=1))
         sys.exit()
