@@ -8,7 +8,7 @@ from couch.agent.avatar import Avatar
 from couch.agent.nav import Nav, R, C, CELL, decode_wp
 
 STEER = ("motor", "servo_wp", "servo_goal")
-LOST, JOIN, STEP, EXPLORE, HOLD, CARRY, AHEAD, GUIDE, TEMP, STILL, SPAN, NEAR, FAR, PACE, OVER, COMMIT, HOP, REACH = 80, 0.8, 0.8, (30, 90), (15, 40), 0.5, 8, 2.0, 0.7, 0.16, (20, 60), 24, 0.5, 2, 100, (150, 250), 6, 90
+LOST, JOIN, STEP, EXPLORE, HOLD, CARRY, AHEAD, GUIDE, TEMP, STILL, SPAN, NEAR, FAR, PACE, OVER, COMMIT, HOP, REACH, SCAN = 80, 0.8, 0.8, (30, 90), (15, 40), 0.5, 8, 2.0, 0.7, 0.16, (20, 60), 24, 0.5, 2, 100, (150, 250), 6, 90, (20, 10, 8)
 
 
 def grid(patches):
@@ -55,7 +55,7 @@ def shift(A, B, valid, mx=8, my=2):
 
 
 class Explorer:
-    def __init__(self, nav_path, graph_path, n, seed, device, temp=0.3, mode="frontier", control=0.0, avatar="runs/h0/avatar/avatar.pt", steer="motor", sticks="runs/h0/sticks.npy", commit="none"):
+    def __init__(self, nav_path, graph_path, n, seed, device, temp=0.3, mode="frontier", control=0.0, avatar="runs/h0/avatar/avatar.pt", steer="motor", sticks="runs/h0/sticks.npy", commit="none", scan=False):
         assert mode in ("frontier", "random", "repeat", "roam", "spawn", "fspawn", "rspawn")
         self.dev, self.n, self.temp, self.mode, self.control = torch.device(device), n, temp, mode, control
         self.load_nav(nav_path)
@@ -67,7 +67,7 @@ class Explorer:
         self.table = torch.where(torch.maximum((k % 5 - 2).abs(), (k // 5 - 2).abs()) == 2, F.normalize(T, dim=-1), torch.zeros_like(T))
         self.how = np.zeros(n, int)
         self.commit = {"none": np.zeros(n, bool), "half": np.arange(n) % 2 == 0, "all": np.ones(n, bool)}[commit]
-        self.hop = self.buttons.index("A")
+        self.hop, self.turn, self.do_scan = self.buttons.index("A"), self.buttons.index("C_RIGHT"), scan
         self.graph_path, self.stamp, self.version = Path(graph_path), None, 0
         self.rngs = [np.random.default_rng([seed, i, 11]) for i in range(n)]
         self.target, self.path, self.ptr, self.ctrl = np.full(n, -1), [(0, 0) for _ in range(n)], np.zeros(n, int), np.zeros(n, bool)
@@ -296,9 +296,14 @@ class Explorer:
                 stick = np.where(m & vis, sv, stick)
         btn = (torch.rand(bl[:, 0].shape, device=dev, generator=self.gen) < torch.sigmoid(bl[:, 0].float())).cpu().numpy().astype(np.int64)
         self.moving = np.where(stick != 12, self.moving + 1, 0)
-        roam = self.commit & (self.target < 0)
+        since = tick - self.on
+        look = self.do_scan & (self.on >= 0) & (since >= SCAN[0]) & (since < SCAN[0] + SCAN[1] * SCAN[2])
+        stick[look] = 12
+        btn[look] = 0
+        btn[look, self.turn] = ((since[look] - SCAN[0]) % SCAN[2] == 0).astype(np.int64)
+        roam = self.commit & (self.target < 0) & ~look
         btn[roam, self.hop] = (tick[roam] % HOP == 0).astype(np.int64)
         btn[self.held >= 3] = 0
         self.held = np.where(btn > 0, self.held + 1, 0)
-        ptr = np.where(self.target >= 0, self.ptr, np.where(self.commit, -2, -1))
+        ptr = np.where(look, -3, np.where(self.target >= 0, self.ptr, np.where(self.commit, -2, -1)))
         return np.concatenate([stick[:, None], btn], 1), {"wp": wp.cpu().numpy(), "node": here, "target": self.target.copy(), "ptr": ptr, "goal": self.goal.copy(), "ctrl": self.ctrl.copy()}
