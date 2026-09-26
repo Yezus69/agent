@@ -1,6 +1,25 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-25 evening: one network plays from power-on; RL on it learns a course skill from a reward in 75 min)
+# State (updated 2026-09-26 03:15: the checker loop is in the tree and its first round taught the plateau; the star is not taken yet)
+
+## 2026-09-26 night (Fable, autonomous): the checker loop, aimed at the Chain Chomp star (runs/s1)
+
+Owner's ask (2026-09-25 23:00): a first Power Star by ~11:00 from ONE general learner, then more stars cheaply. Everything below is in runs/s1 (DESIGN.md, PREREG_r1.md with amendments and the result, PREREG_r2.md, score.py).
+
+The loop (general, all in the tree): System 2 names visual TARGETS and a button macro for a task; `scripts/probe.py` labels recorded frames for each target with a VLM (Qwen2.5-VL-7B: presence question, grounding box, crop check, optional verify question), fits a linear per-patch probe on DINOv3 tokens plus a frame-level gate (logistic regression on the mean patch token, hard negatives from live play), and reports held-out metrics and a contact sheet; `couch/agent/reward.py Quest` turns the targets into per-tick rewards inside `play.fly` (course latch = 3 consecutive locator hits; per target a visit-max approach potential phi = min(mass, 2 near) / near with mass = confident patches outside Mario and the HUD, x2 x weight; a near bonus once per visit; probe rewards delayed 20 ticks and dropped if the visit ends in a blackout, because the death wipe (a Bowser face with teeth) reads as the Chomp; -3 at a blackout end; +50 at a HUD star-digit change (class Change, 0 false fires on 158k frames); the macro (A,A,-,Z,Z,Z) overrides buttons with p per tick near the macro target and its ticks leave the PPO mask); `scripts/play.py --quest quest.json [--learn]`; `scripts/xeval.py --point`. Unit tests couch/tests/test_quest.py, replay couch/tests/replay_quest.py.
+
+Facts (level source read for evaluation geometry only): Chomp + post (260, 735, 1920) on the east plateau, reached from the brown pit by the checkerboard elevator (1612, 300, 4611); the gate (1456, 768, 446) with the star behind it (1550, 1200, 300), 1,900 from the post; three ground pounds landed ON the post release the Chomp, which breaks the gate. Gemma-4-26B q4 does not know the six BoB stars (invented names), so the star choice was the engineer's. The white iron-ball ramp runs OUTSIDE the plateau's wall (the n1 "chomp gate" hits were against that wall).
+
+Probes (runs/s1/probes/*.json, held-out episodes): elevator frame AP 0.82 (fires on the pit's grey slabs and pillars too), Chomp gated frame AP 0.92 on 3 held-out positives (0.2% of frames show it; all 23 live iron-ball spikes gated to 0.00; new confuser: the camera clipping into a brown wall, refit with those as hard negatives for round 2); star probe useless (no star frames exist; it learned the health meter); post probe useless (frame AP 0.26); fence probe weak (0.35).
+
+Round 1 (PREREG_r1.md; 24 envs, 3,000-tick episodes, 75 min, from runs/n1/main/policy.pt; REAL = elevator w1 + Chomp w2 macro, CONTROL = elevator + Chomp probe fit on shuffled labels). An Opus critic review before the result found the death-wipe exploit, NaN on a zero near threshold, HUD patches in the mass and the macro's PPO bias; all fixed and both arms restarted; a look at the first 25 min found the iron-ball spikes and a moat false start; fixed (gate, latch) and REAL restarted again (runs/s1/r1real_v1 is the killed attempt).
+- Frozen (seed 9300, 64 x 3,000 ticks, p_macro 0, telemetry only for scoring): course entries PRIOR 50 / CONTROL 47 / REAL 47; plateau reached 1 / 1 / 9 (REAL - CONTROL +0.17 [+0.06, +0.30]); closest approach to the Chomp median 1,585 / 1,426 / 1,385 (-127 [-257, -3]); within 600 of the Chomp 0 / 1 / 3 (+0.04 [-0.04, +0.13], the pre-registered primary bar NOT met); within 600 of the elevator 8 / 19 / 34 (the shared term works in both arms); deaths 13 / 6 / 12; stars 0. Verdict PARTIAL.
+- LOOKED (runs/s1/r1real films, ev/real e01_00001): the REAL policy enters the pit, jumps at the moving elevator block for minutes, rides up now and then, walks the plateau; in training e04_00007 it stood beside the Chomp for 75 s, ground-pounded 13 ticks and landed two pounds within 250 units of the post (on the grass beside it), then died to bites; 4 of 7 Chomp encounters ended in death.
+- Round 2 (PREREG_r2.md): the same loop continued from runs/s1/r1real/policy.pt on both GPUs (seeds 9201/9202, 4,500-tick episodes, 90 min, p_macro 0.15, refit Chomp probe), launched ~03:10.
+
+Open: survival beside the Chomp (bites end the visit in 10-75 s), landing the pound ON the post (needs a jump onto it), and the star itself (behind the gate 1,900 away, no probe possible until it is seen). The task setter needs a game-knowledge source stronger than Gemma-26B q4.
+
+# Earlier state (2026-09-25 evening: one network plays from power-on; RL on it learns a course skill from a reward in 75 min)
 
 ## 2026-09-25 evening (Opus): one network, then RL on it (runs/n1)
 
