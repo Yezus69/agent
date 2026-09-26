@@ -1,6 +1,17 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-26 10:30: the checker loop is in the tree; four measured rounds learned pit -> elevator -> plateau -> Chomp; the online System-2 checker for the post is running in round 6; no star yet)
+# State (updated 2026-09-26 13:20: FIRST POWER STAR. The frozen RL policy (r5a) plus the new object skill (couch/agent/skill.py) took the Chain Chomp star in test run runs/s2/k6, e08_00002, tick 3130; see the 2026-09-26 day section)
+
+## 2026-09-26 day (Opus, owner away until ~09-28 noon): the object skill and the first star (runs/s2)
+
+What was built (all pixels + pad; telemetry only to score):
+- `couch/agent/spot.py` + `scripts/spot.py`: a 3-conv head on the DINOv3 patch tokens the policy already computes (heatmap + base-point offset + height), trained on VLM labels (GPT-6 Luna through the Codex bridge; `--label` scans runs with the current detector and asks Luna, `--events` labels the skill's own trigger frames, `--hard` adds non-course frames the detector fires on). Post detector post_v2: base point 2.5-4 px from the telemetry projection near the post, 0 castle false positives after hard negatives; Mario feet head mario_v2 (Luna Mario boxes are 92-100% right). Luna's STRICT two-step labels (numbered contact sheets, then one box per positive; runs/s1/probes/labels.json) are 0.8 px accurate; the one-call combined prompt boxes signposts as "the Chomp's post" (only 1,022 of 2,841 correct): never train the post on those (post_v3 was worse and is not used).
+- `couch/agent/skill.py` Mount (play --skill post.pt,mario.pt,chomp.pt [--point]): the policy drives until the post is seen 3 ticks in a row with the Chomp seen >= 3 times in the last 20 s; ground-plane servo (camera pitch 7.7 deg, 264 above Mario, feet at screen v 156.4: direction error 0.2 deg with exact pixels); leap-and-pound (jump when distance <= 3 x approach speed, A x3 toward the post, Z on the 3rd tick: the ground pound drops Mario onto the post); pound cycles of 13 ticks; re-approach when knocked off; after the pounds, the star phase: System 2 (Luna, ~5 s, asynchronous) is asked where the Power Star is, its answer becomes a DINOv3 token prototype tracked every tick (centred cosine, HUD masked, sub-patch centroid), back-projected at the star's height (457 above the plateau), run-and-jump.
+- Iterations (runs/s2/k1..k7, frozen r5a + skill, 24 envs): k1 castle signposts; k2 old avatar feet (19 px error) -> wrong distances; k3 approach converges; k4 jumps fly over the post; k5 leap-and-pound: first pounds (11 in 37 course episodes, 3 releases); k6 + star phase: 40 pounds, 3 releases, 1 STAR (e08_00002: pounds at ticks 2730/2743/2756, release cutscene, Luna pointed at the star at 3030, jumps 3040-3126, star 3130). Films: runs/s2/first_star_k6_e08_00002.png.
+- An Opus review workflow (19 agents) confirmed 12 defects in the first star-phase code (uncentred cosine always matched, patch-quantised star distance, false knock-offs while standing on the post, star phase on absence of evidence, PPO on-mask int dtype); all fixed in 37b7228 and run as k7.
+- Round 6 (checker PPO, one seed r6a from r5a, Luna judged macro landings): 131 visits, 99 checks, 5 hits: the per-landing checker is too sparse to teach the post; not evaluated frozen yet.
+- Scoring: `python runs/s2/score_post.py <runs>` (pounds on the post, releases = the release cutscene action next to the post, stars), `runs/s2/mounts.py <run> v`, `runs/s2/approach.py <run>`.
+
 
 ## HANDOFF for the next session (written 2026-09-26 10:30, owner's request: "a system that will produce stars")
 
