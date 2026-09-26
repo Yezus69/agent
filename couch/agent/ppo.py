@@ -47,7 +47,7 @@ class PPO:
         self.h0, self.hp0, self.buf = h.detach().clone(), hp.detach().clone(), []
 
     def add(self, tok, prev, act, lp, v, r, done, first, on):
-        self.buf.append((tok.half(), prev, act, lp, v, torch.as_tensor(r, device=tok.device, dtype=torch.float32), torch.as_tensor(done, device=tok.device), torch.as_tensor(first, device=tok.device), torch.as_tensor(on, device=tok.device)))
+        self.buf.append((tok.half(), prev, act, lp, v, torch.as_tensor(r, device=tok.device, dtype=torch.float32), torch.as_tensor(done, device=tok.device), torch.as_tensor(first, device=tok.device), torch.as_tensor(on, device=tok.device, dtype=torch.bool)))
         return len(self.buf) >= self.T
 
     def update(self, v_last):

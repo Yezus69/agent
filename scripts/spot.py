@@ -45,7 +45,28 @@ def rows(labels, key, obj="post"):
     return by
 
 
-def label(runs, spot_path, out, n, dev, every=3, lo=0.2, least=10.0, neg=0.15, workers=8, seed=0):
+def events(runs, done, around=(-6, 0, 6)):
+    out = []
+    for r in runs:
+        ev = [json.loads(l) for l in open(Path(r) / "skill.jsonl")] if (Path(r) / "skill.jsonl").exists() else []
+        films = {}
+        for e in ev:
+            if e["env"] >= 8 or e["event"] not in ("approach", "mount", "knocked", "again"):
+                continue
+            ep = (Path(r) / "episodes" / f"e{e['env']:02d}_{e['ep']:05d}.npz").as_posix()
+            if not Path(ep).exists():
+                continue
+            if ep not in films:
+                films[ep] = np.load(ep)["film_tick"]
+            ft = films[ep]
+            for o in around:
+                i = int(np.argmin(np.abs(ft - (e["tick"] + o))))
+                if f"{ep}:{i}" not in done:
+                    out.append((ep, i, 0.0))
+    return list(dict.fromkeys(out))
+
+
+def label(runs, spot_path, out, n, dev, every=3, lo=0.2, least=10.0, neg=0.15, workers=8, seed=0, from_events=()):
     from concurrent.futures import ThreadPoolExecutor
 
     from PIL import Image
@@ -75,7 +96,9 @@ def label(runs, spot_path, out, n, dev, every=3, lo=0.2, least=10.0, neg=0.15, w
         print(json.dumps({"run": r, "candidates": len(cand), "rest": len(rest)}), flush=True)
     k = min(len(cand), int(n * (1 - neg)))
     w = np.array([c[2] for c in cand]) ** 0.5
-    pick = [cand[i] for i in rng.choice(len(cand), k, replace=False, p=w / w.sum())] + [rest[i] for i in rng.choice(len(rest), n - k, replace=False)]
+    pick = ([cand[i] for i in rng.choice(len(cand), k, replace=False, p=w / w.sum())] + [rest[i] for i in rng.choice(len(rest), n - k, replace=False)]) if cand else []
+    ev = events(from_events, done)
+    pick += [ev[i] for i in rng.permutation(len(ev))[:n]]
     tmp = Path(out).parent / "ask"
     tmp.mkdir(exist_ok=True)
 
@@ -183,11 +206,12 @@ if __name__ == "__main__":
     ap.add_argument("--label", nargs="*", help="runs to scan with --spot and label with the VLM into --out")
     ap.add_argument("--spot")
     ap.add_argument("--n", type=int, default=2000)
+    ap.add_argument("--events", nargs="*", default=[], help="runs whose skill.jsonl trigger frames (film envs) are labelled too")
     ap.add_argument("--hard", nargs="*", default=[], help="runs whose non-course film frames the --spot detector fires on become negatives")
     a = ap.parse_args()
     dev = torch.device("cuda")
     if a.label:
-        label(a.label, a.spot, a.out, a.n, dev)
+        label(a.label, a.spot, a.out, a.n, dev, from_events=a.events)
         sys.exit(0)
     by = {}
     for lab in a.labels:

@@ -37,8 +37,13 @@ def cell(vec, ring=2):
     return int(cells[np.argmin(np.abs(wrap(np.arctan2(SXY[cells, 0], SXY[cells, 1]) - np.arctan2(vec[0], vec[1]))))])
 
 
+def centred(tokens):
+    x = tokens.float()
+    return F.normalize(x - x.mean(0, keepdim=True), dim=-1)
+
+
 def prototype(tokens, box):
-    tok = F.normalize(tokens.float(), dim=-1).view(15, 20, -1)
+    tok = centred(tokens).view(15, 20, -1)
     cy, cx = (box[1] + box[3]) / 2, (box[0] + box[2]) / 2
     r, c = int(np.clip(cy // 16, 0, 14)), int(np.clip(cx // 16, 0, 19))
     r0, r1 = int(np.clip(box[1] // 16, r - 1, r)), int(np.clip(box[3] // 16, r, r + 1)) + 1
@@ -84,20 +89,23 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=500.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=20.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.55, ask=15, refresh=80, star_cap=1500, turn=12, jump=4):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.6, margin_sim=0.3, ask=15, refresh=80, star_cap=1500, turn=30, leap_d=350.0, nulls=8, rounds=3):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings = spot, mario, log, context, window, least, sightings
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
         self.see, self.lost, self.cap, self.rest0, self.pounds, self.cycle, self.mnt, self.stall, self.gain, self.lead, self.margin = see, lost, cap, rest, pounds, cycle, mount, stall, gain, lead, margin
         self.tall, self.check, self.again, self.pointer, self.star_h, self.sim = tall, check, again, pointer, star_h, sim
-        self.ask_every, self.refresh, self.star_cap, self.turn, self.jump = ask, refresh, star_cap, turn, jump
-        self.mode, self.t, self.seen, self.miss, self.rest, self.hits = (np.zeros(n, int) for _ in range(6))
+        self.ask_every, self.refresh, self.star_cap, self.turn, self.leap_d, self.nulls, self.rounds, self.msim = ask, refresh, star_cap, turn, leap_d, nulls, rounds, margin_sim
+        self.mode, self.t, self.seen, self.miss, self.rest, self.hits, self.onc, self.low, self.round, self.null = (np.zeros(n, int) for _ in range(10))
+        self.hud = torch.zeros(15, 20, dtype=torch.bool)
+        self.hud[:2], self.hud[13:, 16:] = True, True
+        self.track = [[] for _ in range(n)]
         self.dir, self.hist = np.full(n, NEUTRAL), [[] for _ in range(n)]
         self.sights, self.fu, self.feet = [[] for _ in range(n)], np.full(n, FEET[0]), np.tile(FEET, (n, 1))
         self.proto, self.held, self.shist = [None] * n, [None] * n, [[] for _ in range(n)]
         self.asked, self.found, self.leap = np.full(n, -10**9), np.full(n, -10**9), np.full(n, -10**9)
         self.going, self.clock, self.ep = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
-        self.count = {k: 0 for k in ("approach", "mount", "pound", "knocked", "again", "lost", "timeout", "star", "pointed", "star_jump", "star_timeout")}
+        self.count = {k: 0 for k in ("approach", "mount", "pound", "knocked", "again", "remount", "unsure", "lost", "timeout", "star", "pointed", "star_jump", "star_timeout", "star_giveup")}
 
     def event(self, i, what, **kw):
         self.count[what] = self.count.get(what, 0) + 1
@@ -117,44 +125,56 @@ class Mount:
                 self.sights[i] = [t for t in self.sights[i] if self.clock[i] - t <= self.window] + ([int(self.clock[i])] if seen[i] else [])
             ctx = np.array([len(x) >= self.sightings for x in self.sights])
         det = p >= self.spot.thr
-        return det, det & (h >= self.tall), ground(base, self.pitch, self.height) - ground(self.feet, self.pitch, self.height), ctx
+        tall = det & (h >= self.tall)
+        top = base - np.stack([np.zeros(len(h)), h], 1)
+        onp = tall & (np.linalg.norm(ground(top, self.pitch, self.height) - ground(self.feet, self.pitch, self.height), axis=1) < 120) & (np.abs(base[:, 0] - self.feet[:, 0]) < 30)
+        return det, tall, onp, ground(base, self.pitch, self.height) - ground(self.feet, self.pitch, self.height), ctx
 
     def star(self, i, patches, frames, answers, cmd):
         t = self.t[i]
         if i in answers:
             b = answers[i]
             if b is not None and b[3] > 40 and self.held[i] is not None:
-                self.proto[i] = prototype(self.held[i], b)
+                self.proto[i], self.null[i] = prototype(self.held[i], b), 0
                 self.event(i, "pointed", box=[round(v) for v in b])
+            elif b is None:
+                self.null[i] += 1
             self.held[i] = None
         if self.pointer is not None and i not in self.pointer.pending and t - self.asked[i] >= (self.refresh if self.proto[i] is not None else self.ask_every):
             if self.pointer.submit(i, frames[i]):
                 self.asked[i], self.held[i] = t, patches[i].detach().clone()
+        seen = False
         if self.proto[i] is not None:
-            s = F.normalize(patches[i].float(), dim=-1) @ self.proto[i]
-            best = float(s.max())
-            if best >= self.sim:
+            s = (centred(patches[i]) @ self.proto[i]).view(15, 20).masked_fill(self.hud.to(patches.device), -1.0)
+            best, med = float(s.max()), float(s.median())
+            if best >= self.sim and best - med >= self.msim:
                 k = int(s.argmax())
-                uv = np.array([(k % 20 + 0.5) * 16, (k // 20 + 0.5) * 16])
+                r, c = k // 20, k % 20
+                win = s[max(r - 1, 0):r + 2, max(c - 1, 0):c + 2]
+                w = (win - (best - 0.15)).clamp(min=0).cpu().numpy()
+                rr, cc = np.mgrid[max(r - 1, 0):min(r + 2, 15), max(c - 1, 0):min(c + 2, 20)]
+                uv = np.array([((cc + 0.5) * w).sum() / w.sum() * 16, ((rr + 0.5) * w).sum() / w.sum() * 16])
                 g, ok = plane(uv, self.pitch, self.height - self.star_h)
                 vec = g - ground(self.feet[i], self.pitch, self.height) if ok else np.array([(uv[0] - self.feet[i, 0]) / FPX * 1000, 1000.0])
                 dist = float(np.linalg.norm(vec))
-                self.found[i], self.dir[i] = t, cell(vec, 2)
-                self.shist[i].append(dist)
-                h = self.shist[i]
-                s3 = min(3, len(h) - 1)
-                v = float(np.clip((h[-1 - s3] - h[-1]) / s3, 0, 120)) if s3 > 0 else 0.0
-                if t - self.leap[i] > 25 and ok and dist < max(250.0, self.jump * v):
+                self.found[i], self.dir[i], seen = t, cell(vec, 2), True
+                if t - self.leap[i] > 10 and ok and vec[1] > 0 and dist < self.leap_d and sum(x >= t - 6 for x in self.track[i]) >= 4:
                     self.leap[i] = t
-                    self.event(i, "star_jump", dist=round(dist), speed=round(v), sim=round(best, 2))
-        cmd[i, 0] = self.dir[i] if t - self.found[i] <= 10 else (14 if (t // self.turn) % 3 == 0 else NEUTRAL)
-        cmd[i, self.a] = int(t - self.leap[i] < 3)
+                    self.event(i, "star_jump", dist=round(dist), sim=round(best, 2), v=round(float(uv[1])))
+        if seen:
+            self.track[i] = [x for x in self.track[i] if x >= t - 6] + [t]
+        if t - self.found[i] <= 10:
+            cmd[i, 0] = self.dir[i]
+        else:
+            cmd[i, 0] = 13 if t % self.turn < 4 else NEUTRAL
+            cmd[i, self.a] = int(self.proto[i] is None and t % 20 == 0)
+        cmd[i, self.a] |= int(t - self.leap[i] < 3)
 
     def __call__(self, act, patches, d, frames=None):
         self.clock = np.where(d, 0, self.clock + 1)
         for i in np.flatnonzero(d):
-            self.sights[i], self.proto[i], self.held[i], self.shist[i] = [], None, None, []
-        det, tall, vec, ctx = self.sense(patches)
+            self.sights[i], self.proto[i], self.held[i], self.shist[i], self.track[i] = [], None, None, [], []
+        det, tall, onp, vec, ctx = self.sense(patches)
         dist = np.linalg.norm(vec, axis=1)
         answers = self.pointer.poll() if self.pointer is not None else {}
         out = act.clone()
@@ -182,7 +202,7 @@ class Mount:
                 s = min(3, len(h) - 1)
                 v = float(np.clip((h[-1 - s] - h[-1]) / s, 0, 120)) if s > 0 else 0.0
                 if det[i] and (dist[i] < max(self.touch, self.lead * v + self.margin) or blocked):
-                    self.mode[i], self.t[i] = 2, 0
+                    self.mode[i], self.t[i], self.round[i] = 2, 0, 0
                     self.dir[i] = cell(vec[i], 2)
                     self.event(i, "mount", dist=round(float(dist[i])), speed=round(v), blocked=bool(blocked))
                 elif self.miss[i] > self.lost or self.t[i] > self.cap:
@@ -193,25 +213,37 @@ class Mount:
                     self.mode[i], self.t[i] = 3, 0
                     self.event(i, "pound")
             elif m == 3:
-                if self.t[i] % self.cycle >= self.cycle - 4 and tall[i] and dist[i] > 180:
+                if self.t[i] % self.cycle >= self.cycle - 2 and tall[i] and not onp[i] and dist[i] > 180:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
                     self.event(i, "knocked", dist=round(float(dist[i])))
                 elif self.t[i] >= self.pounds * self.cycle:
-                    self.mode[i], self.t[i], self.hits[i] = 4, 0, 0
+                    self.mode[i], self.t[i], self.hits[i], self.onc[i], self.low[i] = 4, 0, 0, 0, 0
             elif m == 4:
-                self.hits[i] += int(tall[i])
-                if self.hits[i] >= self.again:
+                self.hits[i] += int(tall[i] and not onp[i])
+                self.onc[i] += int(onp[i])
+                self.low[i] += int(det[i] and not tall[i])
+                if self.onc[i] >= 3 and self.round[i] < self.rounds:
+                    self.mode[i], self.t[i], self.round[i] = 3, 0, self.round[i] + 1
+                    self.event(i, "remount")
+                elif self.hits[i] >= self.again:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
                     self.event(i, "again")
                 elif self.t[i] >= self.check:
-                    self.mode[i], self.t[i], self.hits[i] = 5, 0, 0
-                    self.asked[i], self.found[i], self.leap[i], self.shist[i], self.proto[i] = -10**9, -10**9, -10**9, [], None
-                    self.event(i, "star")
+                    if self.pointer is not None and (self.low[i] >= 2 or self.hits[i] == 0):
+                        self.mode[i], self.t[i], self.hits[i], self.null[i] = 5, 0, 0, 0
+                        self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i] = -10**9, -10**9, -10**9, None, []
+                        self.event(i, "star", low=int(self.low[i]))
+                    else:
+                        self.mode[i], self.rest[i] = 0, 10
+                        self.event(i, "unsure", low=int(self.low[i]), hits=int(self.hits[i]))
             elif m == 5:
-                self.hits[i] = self.hits[i] + 1 if tall[i] else 0
+                self.hits[i] = self.hits[i] + 1 if tall[i] and not onp[i] else 0
                 if self.proto[i] is None and self.hits[i] >= self.again:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
                     self.event(i, "again")
+                elif self.proto[i] is None and self.null[i] >= self.nulls:
+                    self.mode[i], self.rest[i] = 0, self.rest0
+                    self.event(i, "star_giveup")
                 elif self.t[i] >= self.star_cap:
                     self.mode[i], self.rest[i] = 0, 10 * self.rest0
                     self.event(i, "star_timeout")

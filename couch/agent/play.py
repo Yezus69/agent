@@ -140,7 +140,11 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     ppo.start(hpre, hppre)
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, None, hp)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), task.active() & ~getattr(task, "going", False) & ~getattr(skill, "going", False))
+                on = np.asarray(task.active(), bool).copy()
+                for o in (task, skill):
+                    if getattr(o, "going", None) is not None:
+                        on &= ~np.asarray(o.going, bool)
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), on)
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
             if ppo:
