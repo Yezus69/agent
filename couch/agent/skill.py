@@ -89,7 +89,7 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=20.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=80, star_cap=1500, turn=30, hop_v=999.0, align=60.0, gain_px=150.0, blind=40, near_v=60.0, nulls=8, rounds=3, mirror=False):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=80, star_cap=1500, turn=30, hop_v=999.0, align=30.0, gain_px=150.0, blind=40, near_v=60.0, nulls=8, rounds=3, mirror=False):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
@@ -156,8 +156,11 @@ class Mount:
                 w = (win - (best - 0.15)).clamp(min=0).cpu().numpy()
                 rr, cc = np.mgrid[max(r - 1, 0):min(r + 2, 15), max(c - 1, 0):min(c + 2, 20)]
                 uv = np.array([((cc + 0.5) * w).sum() / w.sum() * 16, ((rr + 0.5) * w).sum() / w.sum() * 16])
-                du = uv[0] - self.feet[i, 0]
-                self.found[i], self.dir[i], self.vstar[i], self.ustar[i], seen = t, cell(np.array([np.sin(np.arctan2(du, self.gain_px)), np.cos(np.arctan2(du, self.gain_px))]), 2), uv[1], du, True
+                g, ok = plane(uv, self.pitch, self.height - self.star_h)
+                vec = g - ground(self.feet[i], self.pitch, self.height)
+                ang = float(np.arctan2(vec[0], vec[1])) if ok else float(np.arctan2(uv[0] - self.feet[i, 0], self.gain_px))
+                du = np.degrees(ang)
+                self.found[i], self.dir[i], self.vstar[i], self.ustar[i], seen = t, cell(np.array([np.sin(ang), np.cos(ang)]), 2), uv[1], du, True
                 if self.vstar[i] < self.hop_v and abs(du) < self.align and t - self.leap[i] > 20:
                     self.leap[i] = t
                     self.event(i, "star_jump", v=round(float(uv[1])), du=round(float(du)), sim=round(best, 2))
