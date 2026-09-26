@@ -93,12 +93,12 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=-10.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False, star=None):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
         self.see, self.lost, self.cap, self.rest0, self.pounds, self.cycle, self.mnt, self.stall, self.gain, self.lead, self.margin = see, lost, cap, rest, pounds, cycle, mount, stall, gain, lead, margin
-        self.tall, self.check, self.again, self.pointer, self.star_h, self.sim, self.knock = tall, check, again, pointer, star_h, sim, knock
+        self.tall, self.check, self.again, self.pointer, self.star_h, self.sim, self.knock, self.stardet = tall, check, again, pointer, star_h, sim, knock, star
         self.sweep, self.max_stints, self.ask_every, self.refresh, self.star_cap, self.turn, self.hop_v, self.align, self.gain_px, self.nulls, self.rounds, self.msim, self.blind, self.back, self.hop_d, self.near_v = sweep, max_stints, ask, refresh, star_cap, turn, hop_v, align, gain_px, nulls, rounds, margin_sim, blind, back, hop_d, near_v
         self.mode, self.t, self.seen, self.miss, self.rest, self.hits, self.onc, self.low, self.round, self.null, self.stints = (np.zeros(n, int) for _ in range(11))
         self.pounded = np.zeros(n, bool)
@@ -153,8 +153,10 @@ class Mount:
         if self.pointer is not None and i not in self.pointer.pending and t - self.asked[i] >= (self.refresh if self.proto[i] is not None and t - self.found[i] <= 10 else self.ask_every):
             if self.pointer.submit(i, frames[i]):
                 self.asked[i], self.held[i] = t, patches[i].detach().clone()
-        seen = False
-        if self.proto[i] is not None:
+        seen, uv, best = False, None, 0.0
+        if self.sd is not None and self.sd[0][i] >= self.stardet.thr:
+            uv, best = np.array([self.sd[1][i, 0], self.sd[1][i, 1] - self.sd[2][i] / 2]), float(self.sd[0][i])
+        elif self.proto[i] is not None:
             s = (centred(patches[i]) @ self.proto[i].T).amax(1).view(15, 20).masked_fill(self.hud.to(patches.device), -1.0)
             best, med = float(s.max()), float(s.median())
             if best >= self.sim and best - med >= self.msim:
@@ -164,15 +166,16 @@ class Mount:
                 w = (win - (best - 0.15)).clamp(min=0).cpu().numpy()
                 rr, cc = np.mgrid[max(r - 1, 0):min(r + 2, 15), max(c - 1, 0):min(c + 2, 20)]
                 uv = np.array([((cc + 0.5) * w).sum() / w.sum() * 16, ((rr + 0.5) * w).sum() / w.sum() * 16])
-                g, ok = plane(uv, self.pitch, self.height - self.star_h)
-                vec = g - ground(self.feet[i], self.pitch, self.height)
-                ang = float(np.arctan2(vec[0], vec[1])) if ok else float(np.arctan2(uv[0] - self.feet[i, 0], self.gain_px))
-                self.sdist[i] = float(np.linalg.norm(vec)) if ok else 9999.0
-                du = np.degrees(ang)
-                self.found[i], self.dir[i], self.vstar[i], self.ustar[i], seen = t, cell(np.array([np.sin(ang), np.cos(ang)]), 2, self.rng), uv[1], du, True
-                if self.vstar[i] < self.hop_v and abs(du) < self.align and t - self.leap[i] > 20:
-                    self.leap[i] = t
-                    self.event(i, "star_jump", v=round(float(uv[1])), du=round(float(du)), sim=round(best, 2))
+        if uv is not None:
+            g, ok = plane(uv, self.pitch, self.height - self.star_h)
+            vec = g - ground(self.feet[i], self.pitch, self.height)
+            ang = float(np.arctan2(vec[0], vec[1])) if ok else float(np.arctan2(uv[0] - self.feet[i, 0], self.gain_px))
+            self.sdist[i] = float(np.linalg.norm(vec)) if ok else 9999.0
+            du = np.degrees(ang)
+            self.found[i], self.dir[i], self.vstar[i], self.ustar[i], seen = t, cell(np.array([np.sin(ang), np.cos(ang)]), 2, self.rng), uv[1], du, True
+            if self.vstar[i] < self.hop_v and abs(du) < self.align and t - self.leap[i] > 20:
+                self.leap[i] = t
+                self.event(i, "star_jump", v=round(float(uv[1])), du=round(float(du)), sim=round(best, 2))
         if seen:
             self.track[i] = [x for x in self.track[i] if x >= t - 6] + [t]
         close = self.sdist[i] < self.hop_d and abs(self.ustar[i]) < self.align
@@ -185,16 +188,16 @@ class Mount:
         elif t - self.found[i] <= self.blind + self.back and self.sdist[i] < self.hop_d + 200 and abs(self.ustar[i]) < self.align:
             cmd[i, 0] = 2
             cmd[i, self.a] = 1
-        elif t - self.found[i] <= 90 and self.proto[i] is not None and abs(self.ustar[i]) < self.align:
+        elif t - self.found[i] <= 90 and abs(self.ustar[i]) < self.align:
             k = t % 16
             cmd[i, 0] = 2 if k < 3 else NEUTRAL
             cmd[i, self.a] = int(k >= 3)
-        elif t - self.found[i] <= 60 and self.proto[i] is not None:
+        elif t - self.found[i] <= 60:
             cmd[i, 0] = 14 if self.ustar[i] > 0 else 10
         else:
             cmd[i, 0] = 14 if t % self.turn < self.sweep else NEUTRAL
             cmd[i, self.a] = int(self.proto[i] is None and t % 20 == 0)
-        if self.proto[i] is not None and t % 3 == 0:
+        if self.found[i] > -10**8 and t % 3 == 0:
             self.event(i, "track", seen=bool(seen), v=round(float(self.vstar[i])), du=round(float(self.ustar[i])), d=round(float(min(self.sdist[i], 9999))), stick=int(cmd[i, 0]), a=int(cmd[i, self.a]))
 
     def __call__(self, act, patches, d, frames=None):
@@ -202,6 +205,10 @@ class Mount:
         for i in np.flatnonzero(d):
             self.sights[i], self.proto[i], self.held[i], self.shist[i], self.track[i], self.vstar[i], self.ustar[i], self.sdist[i] = [], None, None, [], [], 999.0, 999.0, 9999.0
         det, tall, onp, vec, ctx = self.sense(patches)
+        self.sd = None
+        if self.stardet is not None and (self.mode == 5).any():
+            sp, sb, sh = self.stardet(patches)
+            self.sd = (sp.cpu().numpy(), sb.cpu().numpy(), sh.cpu().numpy())
         dist = np.linalg.norm(vec, axis=1)
         answers = self.pointer.poll() if self.pointer is not None else {}
         out = act.clone()
@@ -279,7 +286,7 @@ class Mount:
                 if self.proto[i] is None and self.hits[i] >= self.again:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
                     self.event(i, "again")
-                elif self.proto[i] is None and (self.null[i] >= self.nulls or (self.pointer is not None and self.pointer.calls >= self.pointer.cap)):
+                elif self.proto[i] is None and self.t[i] - self.found[i] > 60 and (self.null[i] >= self.nulls or (self.pointer is not None and self.pointer.calls >= self.pointer.cap)):
                     self.stints[i] += 1
                     self.mode[i], self.rest[i], self.pounded[i] = 0, self.rest0, not ctx[i]
                     self.event(i, "star_giveup", stint=int(self.stints[i]))

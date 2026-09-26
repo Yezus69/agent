@@ -16,6 +16,7 @@ from couch.agent.signals import Eyes
 from couch.agent.spot import Spot, fit
 
 POST = np.array([260, 768, 1920.0])
+STAR = np.array([1550, 1200, 300.0])
 ASK = ("This is one {w}x{h} frame from Super Mario 64 (Bob-omb Battlefield). Answer JSON only: {{\"post\": [x1, y1, x2, y2] or null, \"mario\": [x1, y1, x2, y2] or null, "
        "\"on_post\": bool}}. post = bounding box of the short wooden post in the ground that the Chain Chomp's chain is tied to (the wooden post only, not a coin above it; "
        "null if not visible); mario = bounding box of Mario (null if not visible); on_post = Mario is standing on top of that post. Pixel coordinates of this image. Be strict.")
@@ -169,7 +170,7 @@ def truth(E, I, obj="post"):
             cache[ep] = (np.load(ep)["film_tick"], np.load(ep.replace("/episodes/", "/eval_trace/")))
         ft, t = cache[ep]
         k = min(int(ft[i]), len(t["x"]) - 1)
-        P = POST if obj == "post" else np.array([t["x"][k], t["y"][k], t["z"][k]], float)
+        P = POST if obj == "post" else STAR if obj == "star" else np.array([t["x"][k], t["y"][k], t["z"][k]], float)
         u, v, z = project(t["cam"][k].astype(float), t["focus"][k].astype(float), P)
         out.append((u, v, z, float(np.hypot(t["x"][k] - POST[0], t["z"][k] - POST[2]))))
     return np.array(out)
