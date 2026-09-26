@@ -1,6 +1,24 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-26 03:15: the checker loop is in the tree and its first round taught the plateau; the star is not taken yet)
+# State (updated 2026-09-26 10:30: the checker loop is in the tree; four measured rounds learned pit -> elevator -> plateau -> Chomp; the online System-2 checker for the post is running in round 6; no star yet)
+
+## HANDOFF for the next session (written 2026-09-26 10:30, owner's request: "a system that will produce stars")
+
+What is running unattended: `runs/s1/handoff_chain.sh` (log runs/s1/handoff_chain.log; detached with nohup) finishes round 5 (r5a/r5b, no checker), evaluates both frozen at 4,500 ticks, appends the scores to this file and commits, launches round 6 (r6a GPU PCI 1, r6b GPU PCI 2) from the better seed with `runs/s1/quest8.json` (elevator + Chomp targets, 1.5 s sustained window, macro p 0.2, and the System-2 checker: GPT-6 Luna through the Codex bridge judges every macro landing frame), 100 min, then evaluates round 6 and appends again. Stop a run with `touch runs/s1/<run>/STOP`; the chain then evaluates the saved policy. Check `nvidia-smi` and `wmic process where "name='python.exe'" get CommandLine` before starting anything on the GPUs.
+
+Read in this order: this section, the 2026-09-26 night section below, runs/s1/PREREG_r1.md .. PREREG_r6.md (each with its result), runs/s1/REPORT.md, the memory file first-star-quest-2026-09-25-night. Evaluate with `bash runs/s1/eval.sh <name> <policy.pt> <gpu> 9300 4500` then `python runs/s1/score.py runs/s1/ev/<name> runs/s1/ev/<parent> [--radius 400]` (telemetry only for scoring; the agent never sees it).
+
+The lineage of the one network: runs/n1/main/policy.pt (copied from recorded pixel-only play) -> runs/s1/r1real -> r2b -> r3a -> r4a -> r5{a,b} -> r6{a,b}. Never seed from runs/n1/rl1/real (telemetry-trained).
+
+What blocks the star, in order, with the mechanism to try:
+1. Standing on the post and ground-pounding it three times while the Chomp bites. Round 6 tests the online checker (rewards on arrival ~6 s after the landing). If "hits" stay 0 while checks grow: the macro lands beside the post, not on it; next try a macro that first jumps toward the post (the checker can also be asked "which way is the post from Mario" once per visit and the macro's stick set from it), and a "beside_post"-conditioned macro rate.
+2. Survival: bites end visits in 10-75 s; the only damage signal is the blackout penalty. A checker question on the power meter, or the HUD power-meter reader (the pie at the top centre), gives a per-bite penalty.
+3. The star itself: behind the gate 1,900 units from the post, never seen; once the Chomp is released the first frames with the star should be labelled (Luna) into a star probe (the same probe tool), and the HUD star-digit event closes the loop (already in Quest).
+4. The task setter: Luna knows the game; `runs/s1/ask_s2.py` is the old Gemma version; a bridge-based setter (`--no-web`) that writes quest.json from the brief is the next general piece (an S2 that chooses the star and the targets itself).
+5. Compute: two 4090s run play + PPO; the checker's latency (6 s) and the Codex meter (91% of the week used on 09-26, reset Mon 19:12; ~1,500 calls did not move it) bound how many events can be judged. The ordered RTX PRO 5000 72 GB should host an open VLM for labelling and checking locally.
+
+Known measured numbers (frozen, seed 9300, 72 x 4,500 ticks): REAL 17/61 plateau, 5 within 600 of the Chomp; r2b 7/69, 3; r3a 25/57, 13; r4a 46/54, 22, closest approach median 628; pounds on the post 0 in all; stars 0.
+
 
 ## 2026-09-26 night (Fable, autonomous): the checker loop, aimed at the Chain Chomp star (runs/s1)
 
