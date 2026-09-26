@@ -125,7 +125,7 @@ def probes(specs, device):
 
 class Quest:
     def __init__(self, n, targets, loc, avatar, hud, log, buttons, entry=5.0, approach=2.0, near_bonus=5.0, death=3.0, star=50.0, macro=("A", "A", "", "Z", "Z", "Z"), p_macro=0.1,
-                 seed=0, hold=3, dark=20, blackout=3, delay=20, skip=None, arm=3):
+                 seed=0, hold=3, dark=20, blackout=3, delay=20, skip=None, arm=3, window=1):
         assert targets, "a quest needs at least one target probe"
         self.targets, self.loc, self.avatar, self.hud, self.log = targets, loc, avatar, hud, log
         self.entry, self.approach, self.near_bonus, self.death, self.star, self.p_macro, self.hold, self.D = entry, approach, near_bonus, death, star, p_macro, hold, delay
@@ -136,6 +136,7 @@ class Quest:
         self.skip = None if skip is None else torch.as_tensor(np.asarray(skip).reshape(15, 16, 20, 16).mean((1, 3)) > 0.25)
         self.course, self.digit, self.rng = Course(n, dark, blackout, arm), Change(n), np.random.default_rng([seed, 11])
         self.ring, self.nring, self.mring = np.zeros((n, max(delay, 1))), np.zeros((n, max(delay, 1), k), bool), np.zeros((n, max(delay, 1), k))
+        self.W, self.raw = window, np.zeros((n, max(window, 1), k))
         self.mass, self.phi, self.mmax = np.zeros((n, k)), np.zeros((n, k)), np.zeros((n, k))
         self.near, self.got, self.nrun, self.nt = np.zeros((n, k), bool), np.zeros((n, k), bool), np.zeros((n, k), int), np.zeros((n, k), int)
         self.t, self.at, self.macros, self.clock = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, -1)
@@ -154,7 +155,10 @@ class Quest:
             keep = keep & ~self.skip.to(keep.device)
         keep = keep.float()
         gate = torch.stack([t.gate(patches) > 0.5 if hasattr(t, "gate") else torch.ones(n, dtype=torch.bool, device=patches.device) for t in self.targets], 1)
-        self.mass = np.maximum(torch.stack([mass(t.prob(patches).float() * keep) for t in self.targets], 1).mul(gate).cpu().numpy() - self.floor, 0)
+        raw = np.maximum(torch.stack([mass(t.prob(patches).float() * keep) for t in self.targets], 1).mul(gate).cpu().numpy() - self.floor, 0)
+        self.raw[np.arange(n), self.clock % self.raw.shape[1]] = raw
+        self.raw[start] = raw[start][:, None]
+        self.mass = self.raw.min(1) if self.W > 1 else raw
         phi = np.minimum(self.mass, 2 * self.thr) / self.thr
         for i in range(n):
             if d[i]:

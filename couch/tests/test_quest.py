@@ -250,3 +250,21 @@ def test_quest_delay(tmp_path):
     assert sum(R) == 5 - 3, R
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
     assert rows[-1]["m0"] == 0.0 and rows[-1]["n0"] == 0, rows[-1]
+
+
+def test_quest_window(tmp_path):
+    T, n = 40, 1
+    w = World(n, T, 1)
+    w.ok[:, 0] = True
+    w.mass[:, 0, 0] = 4
+    w.mass[10:13, 0, 0] = 9
+    w.mass[20:, 0, 0] = 9
+    q = Quest(n, [Probe(w, 0, 8.0, 1.0)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=0.0, delay=0, arm=1, window=5)
+    R, M = [], []
+    for t in range(T):
+        w.t = t
+        r, end, on = q(None, w.frames(), torch.zeros(n, 300, 768), w.done[t])
+        R.append(float(r[0]))
+        M.append(float(q.mass[0, 0]))
+    assert M[0] == 4 and max(M[10:13]) == 4 and M[24] == 9 and M[20] == 4
+    assert R[0] == 5 and sum(R[1:20]) == 0 and abs(R[24] - 2 * (9 / 8 - 4 / 8)) < 1e-6 and R[26] == 5

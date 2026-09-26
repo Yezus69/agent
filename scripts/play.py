@@ -192,7 +192,7 @@ def quest(path, env, run, seed):
     (Path(run) / "quest.json").write_text(json.dumps(q | {"loaded": [{"text": t.text, "near": t.near, "weight": t.weight, "macro": t.macro} for t in targets]}, indent=1))
     return Quest(env.n, targets, Locator.load(root / q["locator"]), Avatar(root / q["avatar"], "cuda"), Counter(root / q["hud"], env.n), Path(run) / "visits.jsonl", env.buttons,
                  macro=tuple(q.get("macro", ("A", "A", "", "Z", "Z", "Z"))), p_macro=float(q.get("p_macro", 0.1)), seed=seed, delay=int(q.get("delay", 20)),
-                 skip=np.load(root / q["skip"]) if q.get("skip") else None)
+                 skip=np.load(root / q["skip"]) if q.get("skip") else None, window=int(q.get("window", 1)))
 
 
 def explorer(args, env, run):
