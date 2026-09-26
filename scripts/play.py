@@ -176,7 +176,23 @@ def arguments():
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--senses", help="locator.pt,map.pt: reward from the agent's own senses (own map height, course entry, new places)")
     p.add_argument("--beta-off", type=float, default=1.0)
+    p.add_argument("--quest", help="quest.json: reward from the task's target probes, HUD deaths and the HUD star digit, with the macro hint; without --learn it logs the reward of frozen play")
     return p
+
+
+def quest(path, env, run, seed):
+    from couch.agent.avatar import Avatar
+    from couch.agent.hud import Counter
+    from couch.agent.locate import Locator
+    from couch.agent.reward import Quest, probes
+
+    root = Path(__file__).resolve().parents[1]
+    q = json.loads(Path(path).read_text())
+    targets = probes([t | {"probe": str(root / t["probe"])} for t in q["targets"]], "cuda")
+    (Path(run) / "quest.json").write_text(json.dumps(q | {"loaded": [{"text": t.text, "near": t.near, "weight": t.weight, "macro": t.macro} for t in targets]}, indent=1))
+    return Quest(env.n, targets, Locator.load(root / q["locator"]), Avatar(root / q["avatar"], "cuda"), Counter(root / q["hud"], env.n), Path(run) / "visits.jsonl", env.buttons,
+                 macro=tuple(q.get("macro", ("A", "A", "", "Z", "Z", "Z"))), p_macro=float(q.get("p_macro", 0.1)), seed=seed, delay=int(q.get("delay", 20)),
+                 skip=np.load(root / q["skip"]) if q.get("skip") else None)
 
 
 def explorer(args, env, run):
@@ -197,8 +213,10 @@ if __name__ == "__main__":
     args = p.parse_args()
     if (args.explore == "oracle") != args.oracle_diagnostic or (args.explore == "locator") != bool(args.locator):
         p.error("--explore oracle needs --oracle-diagnostic (evaluation only); --explore locator needs --locator")
-    if args.learn and (not args.policy or bool(args.task_diagnostic) == bool(args.senses)):
-        p.error("--learn needs --policy and exactly one of --task-diagnostic (telemetry, diagnostic only) or --senses")
+    if args.learn and (not args.policy or sum(map(bool, (args.task_diagnostic, args.senses, args.quest))) != 1):
+        p.error("--learn needs --policy and exactly one of --task-diagnostic (telemetry, diagnostic only), --senses or --quest")
+    if args.quest and (not args.policy or args.task_diagnostic or args.senses):
+        p.error("--quest needs --policy and excludes --task-diagnostic and --senses")
     if args.policy and (args.explore or args.babble or args.shuffle):
         p.error("--policy drives every env alone: no --explore, --babble or --shuffle")
     from couch.agent.play import fly, play
@@ -227,10 +245,12 @@ if __name__ == "__main__":
 
                     lp, mp = args.senses.split(",")
                     task = Senses(env.n, Locator.load(lp), Avatar(args.avatar, "cuda"), float(torch.load(mp, weights_only=False)["step"]), run / "visits.jsonl")
-                else:
+                elif args.task_diagnostic:
                     x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
                     task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
                     (run / "DIAGNOSTIC_TELEMETRY_REWARD").write_text(args.task_diagnostic)
+            if args.quest:
+                task = quest(args.quest, env, run, args.seed)
             out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn)
         else:
             course = explorer(args, env, run) if args.explore else None

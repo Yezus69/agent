@@ -9,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 BOX = (50, 13, 70, 33)
+STAR_BOX = (270, 13, 290, 33)
 URL = "http://127.0.0.1:8091"
 
 
@@ -16,15 +17,15 @@ def glyph(jpg):
     return mark(np.asarray(Image.open(io.BytesIO(jpg)).convert("RGB")))
 
 
-def mark(rgb):
-    a = rgb[BOX[1]:BOX[3], BOX[0]:BOX[2]].astype(np.int16)
+def mark(rgb, box=BOX):
+    a = rgb[box[1]:box[3], box[0]:box[2]].astype(np.int16)
     return ((a[..., 0] > 235) & (a[..., 1] > 120) & (a[..., 2] < 120)).astype(np.float32).ravel()
 
 
 class Counter:
-    def __init__(self, path, n, window=9):
+    def __init__(self, path, n, window=9, least=20):
         h = np.load(path)
-        self.C, self.labels, self.window = h["centroids"], h["lives"], window
+        self.C, self.labels, self.window, self.least = h["centroids"], h["lives"], window, least
         self.seen = [[] for _ in range(n)]
         self.value = np.full(n, -1)
 
@@ -32,9 +33,10 @@ class Counter:
         self.seen[i], self.value[i] = [], -1
 
     def __call__(self, i, rgb):
-        self.seen[i] = (self.seen[i] + [int(self.labels[((mark(rgb)[None] - self.C) ** 2).sum(1).argmin()])])[-self.window:]
+        g = mark(rgb)
+        self.seen[i] = (self.seen[i] + [int(self.labels[((g[None] - self.C) ** 2).sum(1).argmin()]) if g.sum() >= self.least else -1])[-self.window:]
         w = np.array([v for v in self.seen[i] if v >= 0])
-        if not len(w):
+        if len(w) <= self.window // 2:
             return False
         v, c = np.unique(w, return_counts=True)
         if c.max() <= len(w) / 2:

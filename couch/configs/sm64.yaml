@@ -12,11 +12,12 @@ brief: |
   The avatar is Mario: red cap and shirt, blue overalls, seen from behind by a following camera.
   OBJECTIVE OF THE WHOLE GAME: collect Power Stars (yellow five-pointed stars with eyes). Stars open doors in
   Peach's castle; enough stars open the three Bowser levels; beating the last Bowser wins the game.
-  FIRST OBJECTIVE, and the measure of this agent today: the first Power Star, "Big Bob-omb on the Summit",
-  in course 1, Bob-omb Battlefield. Every episode starts from power-on outside the castle, so the whole chain
-  below is replayed every episode, and an episode is only a few minutes long: reliable early links matter.
+  FIRST OBJECTIVE, and the measure of this agent today: ANY first Power Star of course 1, Bob-omb Battlefield
+  (six stars exist there; which one is reached first is System 2's choice by feasibility). Every episode starts
+  from power-on outside the castle, so the whole chain below is replayed every episode, and an episode is only a
+  few minutes long: reliable early links matter.
 
-  THE CHAIN OF EFFECTS FROM POWER-ON TO THE FIRST STAR (each is a separate, observable effect):
+  THE CHAIN OF EFFECTS FROM POWER-ON TO THE SUMMIT STAR, one of the six (each is a separate, observable effect):
   1. Outside. Mario stands on grass in front of Peach's castle: a large white-walled castle with red roofs, a
      tall central tower and a stained-glass window of the princess above the entrance. A path leads over a
      BRIDGE across the MOAT (water around the castle) to the wooden double FRONT DOOR at the base of the

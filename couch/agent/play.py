@@ -123,8 +123,11 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             tok = net.tokens(patches)
             st, bt, v, h2 = net.step(tok, prev, None, h)
             act = net.sample(st, bt, temperature, gen)
-            if ppo:
+            if task:
                 r, end, on = task(env, frames, patches, d)
+                if hasattr(task, "hint"):
+                    act = task.hint(act)
+            if ppo:
                 if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
                     stats = ppo.update(v)
                     fresh = True
@@ -135,7 +138,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     ppo.start(hpre, hppre)
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, None, hp)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), task.active().copy())
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), task.active() & ~getattr(task, "going", False))
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
             if ppo:
@@ -157,7 +160,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum())}
                 if hasattr(env, "deadline_stats"):
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
-                log(run, row)
+                log(run, row | (task.stats() if task and not ppo else {}))
     finally:
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
