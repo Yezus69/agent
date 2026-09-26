@@ -565,6 +565,8 @@ class SfM:
         best = None
         for n, p in opts[:max_try]:
             ka, kb = s.links(p, 0)
+            if len(ka) < 300:
+                continue
             pa, pb = s.uv[ka], s.uv[kb]
             E, msk = cv2.findEssentialMat(pa, pb, K, cv2.RANSAC, 0.999, 1.0)
             if E is None or E.shape != (3, 3):
