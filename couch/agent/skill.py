@@ -89,7 +89,7 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=20.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=80, star_cap=1500, turn=30, hop_v=75.0, align=60.0, gain_px=150.0, blind=40, near_v=60.0, nulls=8, rounds=3, mirror=False):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=80, star_cap=1500, turn=30, hop_v=999.0, align=60.0, gain_px=150.0, blind=40, near_v=60.0, nulls=8, rounds=3, mirror=False):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
@@ -167,7 +167,7 @@ class Mount:
         if t - self.found[i] <= 1:
             cmd[i, 0] = self.dir[i]
             cmd[i, self.a] = int(close)
-        elif self.vstar[i] < self.near_v and t - self.found[i] <= self.blind:
+        elif abs(self.ustar[i]) < self.align and t - self.found[i] <= self.blind:
             cmd[i, 0] = self.dir[i]
             cmd[i, self.a] = 1
         elif t - self.found[i] <= 60 and self.proto[i] is not None:
