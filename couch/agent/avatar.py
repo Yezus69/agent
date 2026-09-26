@@ -73,6 +73,14 @@ class Avatar:
         v = torch.load(path, weights_only=False, map_location="cpu")
         self.mu, self.sd, self.w, self.b = v["mu"].to(device), v["sd"].to(device), v["w"].to(device), v["b"]
         self.R, self.C = v["hw"][0] // 16, v["hw"][1] // 16
+        self.g = (v["gate_mu"].to(device), v["gate_sd"].to(device), v["gate_w"].to(device), v["gate_b"]) if "gate_w" in v else None
+
+    @torch.no_grad()
+    def gate(self, patches):
+        if self.g is None:
+            return torch.ones(len(patches), device=patches.device)
+        mu, sd, w, b = self.g
+        return torch.sigmoid(((patches.float().mean(1) - mu) / sd) @ w + b)
 
     @torch.no_grad()
     def prob(self, patches):

@@ -8,6 +8,7 @@ import cv2
 import numpy as np
 import torch
 from PIL import Image
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -89,12 +90,13 @@ def crop(im, b):
 
 
 class Labels:
-    def __init__(self, path, text, confusers):
-        self.path, self.text, self.g = path, text, None
+    def __init__(self, path, text, confusers, verify=None, vthr=0.5):
+        self.path, self.text, self.g, self.verify, self.vthr = path, text, None, verify, vthr
         opts = [text, *confusers, "something else"]
         self.pick = PICK.format(x=" ".join(f"{chr(65 + i)}) {o}." for i, o in enumerate(opts))), [chr(65 + i) for i in range(len(opts))]
         self.all = json.loads(path.read_text()) if path.exists() else {}
         self.cache = self.all.setdefault(" | ".join([text, *confusers]), {})
+        self.vcache = self.all.setdefault(" | ".join([text, *confusers, "verify: " + verify]), {}) if verify else {}
 
     def __call__(self, frames, picks):
         todo = [i for i, p in enumerate(picks) if key(p) not in self.cache]
@@ -119,7 +121,20 @@ class Labels:
         if self.g:
             self.g.model.to("cpu")
             torch.cuda.empty_cache()
-        return [None if self.cache[key(p)][1] is None else tuple(self.cache[key(p)][1]) for p in picks], len(todo), time.time() - t0
+        out = [None if self.cache[key(p)][1] is None else tuple(self.cache[key(p)][1]) for p in picks]
+        if self.verify:
+            vt = [i for i, b in enumerate(out) if b is not None and key(picks[i]) not in self.vcache]
+            if vt:
+                if self.g is None:
+                    self.g = Grounder("cuda")
+                self.g.model.to("cuda")
+                for i, y in zip(vt, ask(self.g, [crop(frames[i], out[i]) for i in vt], self.verify, ["Yes", "No"])[:, 0]):
+                    self.vcache[key(picks[i])] = float(y)
+                self.path.write_text(json.dumps(self.all))
+                self.g.model.to("cpu")
+                torch.cuda.empty_cache()
+            out = [b if b is None or self.vcache[key(x)] >= self.vthr else None for b, x in zip(out, picks)]
+        return out, len(todo), time.time() - t0
 
 
 def probs(path, P):
@@ -127,9 +142,34 @@ def probs(path, P):
     return torch.cat([av.prob(torch.from_numpy(P[s:s + 256]).cuda()).cpu() for s in range(0, len(P), 256)]).numpy()
 
 
-def keep(path, P):
-    av = Avatar(path, "cuda")
-    return torch.cat([(~dilate(av.prob(torch.from_numpy(P[s:s + 256]).cuda()))).float().view(-1, av.R, av.C).cpu() for s in range(0, len(P), 256)]).numpy()
+def keep(av, P, skip):
+    return torch.cat([(~dilate(av.prob(torch.from_numpy(P[s:s + 256]).cuda())).view(-1, av.R, av.C).cpu() & ~skip).float() for s in range(0, len(P), 256)]).numpy()
+
+
+def hard(runs, n, probe, av, skip, eyes):
+    got = []
+    for eps in runs:
+        for q, idx in eps:
+            z = np.load(q)
+            for s in range(0, len(idx), 256):
+                P = eyes(torch.from_numpy(jpegs(z, idx[s:s + 256])).cuda())[0]
+                kp = (~dilate(av.prob(P)).view(-1, av.R, av.C) & ~skip.cuda()).float()
+                got += [(float(m), q, int(k)) for m, k in zip(mass(probe.prob(P).float() * kp).cpu().numpy(), idx[s:s + 256])]
+    got.sort(key=lambda x: -x[0])
+    return [(q, k) for _, q, k in got[:n]], [m for m, _, _ in got[:n]]
+
+
+def gate(X, y):
+    mu, sd = X.mean(0), X.std(0) + 1e-6
+    lr = LogisticRegression(C=0.1, class_weight="balanced", max_iter=3000).fit((X - mu) / sd, y)
+    return {"gate_mu": torch.from_numpy(mu).float(), "gate_sd": torch.from_numpy(sd).float(), "gate_w": torch.from_numpy(lr.coef_[0]).float(), "gate_b": float(lr.intercept_[0])}
+
+
+def gmetrics(g, has):
+    pred = g >= 0.5
+    tp = int((pred & has).sum())
+    return {"frames": len(g), "positives": int(has.sum()), "frame_ap": float(average_precision_score(has, g)) if has.any() else None,
+            "precision": tp / max(int(pred.sum()), 1), "recall": tp / max(int(has.sum()), 1), "predicted_positive": int(pred.sum())}
 
 
 def masses(prob, kp):
@@ -158,7 +198,7 @@ def metrics(prob, boxes, kp):
             "mass_boxed": dist(m[has]), "mass_boxed_by_height": {k: dist(m[has & (h >= lo) & (h < hi)]) for k, (lo, hi) in BINS.items()}, "mass_unboxed": dist(m[~has])}
 
 
-def sheet(path, frames, prob, boxes, idx, title):
+def sheet(path, frames, prob, boxes, idx, title, gp):
     tiles, ms = [], mass(torch.from_numpy(prob)).numpy()
     for i in idx:
         im = frames[i].copy()
@@ -167,7 +207,7 @@ def sheet(path, frames, prob, boxes, idx, title):
         if boxes[i] is not None:
             cv2.rectangle(im, tuple(int(v) for v in boxes[i][:2]), tuple(int(v) for v in boxes[i][2:]), (0, 255, 0), 2)
         for c, w in (((0, 0, 0), 4), ((255, 255, 0), 1)):
-            cv2.putText(im, f"{ms[i]:.1f}", (4, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.7, c, w)
+            cv2.putText(im, f"{ms[i]:.1f} g{gp[i]:.2f}", (4, 232), cv2.FONT_HERSHEY_SIMPLEX, 0.7, c, w)
         tiles.append(im)
     tiles += [np.zeros_like(frames[0])] * (-len(tiles) % 8)
     grid = np.concatenate([np.concatenate(tiles[r:r + 8], 1) for r in range(0, len(tiles), 8)], 0)
@@ -187,7 +227,13 @@ if __name__ == "__main__":
     p.add_argument("--active", type=int, default=0)
     p.add_argument("--shuffle", action="store_true")
     p.add_argument("--confusers", nargs="*", default=[])
+    p.add_argument("--hard", nargs="*", default=[])
+    p.add_argument("--hard-n", type=int, default=300)
+    p.add_argument("--hard-probe")
+    p.add_argument("--verify")
+    p.add_argument("--verify-thr", type=float, default=0.5)
     p.add_argument("--avatar", default=str(Path(__file__).resolve().parents[1] / "runs/h0/avatar/avatar.pt"))
+    p.add_argument("--skip", default=str(Path(__file__).resolve().parents[1] / "runs/m1/loc/hud_skip.npy"))
     p.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
     text = a.text or load(a.game)["avatar"]
@@ -195,6 +241,7 @@ if __name__ == "__main__":
     base, out = out, out.with_name(out.stem + "_shuffled.pt") if a.shuffle else out
     out.parent.mkdir(parents=True, exist_ok=True)
     rng, srng, sec, t0 = np.random.default_rng(a.seed), np.random.default_rng(a.seed + 1), {}, time.time()
+    skip = torch.as_tensor(np.load(a.skip).reshape(15, 16, 20, 16).mean((1, 3)) > 0.25) if a.skip else torch.zeros(15, 20, dtype=torch.bool)
     runs = episodes(a.runs, a.course)
     held = set()
     for eps in runs:
@@ -206,56 +253,92 @@ if __name__ == "__main__":
     for q, k in picks:
         taken.setdefault(q, []).append(k)
     pool = spread([[e for e in eps if e[0] not in held] for eps in runs], a.active, rng, taken) if a.active else []
-    frames = decode(picks + pool)
-    sec["decode"] = time.time() - t0
-    eyes = Eyes("cuda", HW, batch_size=64)
+    eyes, av = Eyes("cuda", HW, batch_size=64), Avatar(a.avatar, "cuda")
+    hp, hm0, hheld = [], [], set()
+    if a.hard:
+        hr = episodes(a.hard, a.course)
+        hrng = np.random.default_rng(a.seed + 2)
+        for eps in hr:
+            hheld |= {eps[j][0] for j in hrng.permutation(len(eps))[: len(eps) // 2]}
+        hp, hm0 = hard(hr, a.hard_n, Avatar(a.hard_probe or base, "cuda"), av, skip, eyes)
+        sec["hard_scan"] = time.time() - t0
+    frames = decode(picks + pool + hp)
     P = torch.cat([eyes(torch.from_numpy(frames[s:s + 64]).cuda())[0].cpu() for s in range(0, len(frames), 64)]).numpy()
+    K, M = keep(av, P, skip), P.mean(1, dtype=np.float32)
     del eyes
     torch.cuda.empty_cache()
-    K = keep(a.avatar, P)
-    sec["encode"] = time.time() - t0 - sec["decode"]
-    lab = Labels(base.parent / "labels.json", text, a.confusers)
-    boxes, new, s = lab(frames[:len(picks)], picks)
+    sec["decode_encode"] = time.time() - t0 - sec.get("hard_scan", 0)
+    n0, n1 = len(picks), len(picks) + len(pool)
+    lab = Labels(base.parent / "labels.json", text, a.confusers, a.verify, a.verify_thr)
+    boxes, new, s = lab(frames[:n0], picks)
     sec["label"], sec["label_fps"] = s, new / s if new else None
 
     def train(idx, bx):
         bx = [bx[j] for j in srng.permutation(len(bx))] if a.shuffle else bx
-        torch.save(fit(P[idx], bx, HW) | {"text": text}, out)
-        return probs(out, P[cut:len(picks)])
+        g = gate(M[idx], np.array([b is not None for b in bx]))
+        torch.save(fit(P[idx], bx, HW) | g | {"text": text}, out)
+        pv = Avatar(out, "cuda")
+        return probs(out, P[cut:n0]), torch.cat([pv.gate(torch.from_numpy(P[s:s + 256]).cuda()).cpu() for s in range(0, len(P), 256)]).numpy()
 
     t1 = time.time()
-    prob = train(np.arange(cut), boxes[:cut])
-    res = {"text": text, "confusers": a.confusers, "shuffle": a.shuffle, "runs": a.runs, "course": a.course, "seed": a.seed, "train_frames": cut, "held_frames": len(picks) - cut,
-           "held_episodes": len(held), "visible_rate": sum(b is not None for b in boxes) / len(boxes), "mass": "reward.mass(prob * ~dilate(avatar.prob)), avatar " + a.avatar,
-           "first": metrics(prob, boxes[cut:], K[cut:len(picks)])}
+    prob, gp = train(np.arange(cut), boxes[:cut])
+    hb = boxes[cut:]
+    hasb = np.array([b is not None for b in hb])
+    res = {"text": text, "confusers": a.confusers, "verify": a.verify, "verify_thr": a.verify_thr, "shuffle": a.shuffle, "runs": a.runs, "hard": a.hard, "course": a.course, "seed": a.seed, "train_frames": cut, "held_frames": n0 - cut,
+           "held_episodes": len(held), "visible_rate": sum(b is not None for b in boxes) / len(boxes), "mass": "reward.mass(prob * ~dilate(avatar.prob) * ~hud_skip), avatar " + a.avatar,
+           "first": metrics(prob, hb, K[cut:n0]) | {"gate": gmetrics(gp[cut:n0], hasb)}}
     sec["fit1"] = time.time() - t1
     idx, bx = np.arange(cut), boxes[:cut]
     if pool:
-        pm = masses(probs(out, P[len(picks):]), K[len(picks):])
+        pm = masses(probs(out, P[n0:n1]), K[n0:n1])
         order = np.argsort(-pm)
         top, rest = order[:400], order[400:]
         rnd = rest[rng.permutation(len(rest))[:400]]
         sel = np.concatenate([top, rnd])
-        pb, new, s = lab(frames[len(picks) + sel], [pool[j] for j in sel])
+        pb, new, s = lab(frames[n0 + sel], [pool[j] for j in sel])
         sec["label_active"], sec["label_active_fps"] = s, new / s if new else None
         res["active_pick"] = {"pool": len(pool), "top_boxed": sum(b is not None for b in pb[:len(top)]), "top": len(top), "random_boxed": sum(b is not None for b in pb[len(top):]),
                               "random": len(rnd), "top_mass_min": float(pm[top].min()), "pool_mass_median": float(np.median(pm))}
-        lab.g = None
-        torch.cuda.empty_cache()
+        more = np.array([j for j, x in enumerate(pool) if key(x) in lab.cache], int)
+        pb, _, _ = lab(frames[n0 + more], [pool[j] for j in more])
+        res["pool_labelled"] = len(more)
+        idx, bx = np.concatenate([idx, n0 + more]), bx + pb
+    if hp:
+        hbx, new, s = lab(frames[n1:], hp)
+        sec["label_hard"], sec["label_hard_fps"] = s, new / s if new else None
+        tr = np.array([j for j, x in enumerate(hp) if x[0] not in hheld], int)
+        idx, bx = np.concatenate([idx, n1 + tr]), bx + [hbx[j] for j in tr]
+    lab.g = None
+    torch.cuda.empty_cache()
+    if len(idx) > cut:
         t1 = time.time()
-        idx, bx = np.concatenate([idx, len(picks) + sel]), bx + pb
-        prob = train(idx, bx)
-        res["active"] = metrics(prob, boxes[cut:], K[cut:len(picks)])
+        prob, gp = train(idx, bx)
+        res["active"] = metrics(prob, hb, K[cut:n0]) | {"gate": gmetrics(gp[cut:n0], hasb)}
         sec["fit2"] = time.time() - t1
-    prob = prob * K[cut:len(picks)]
-    hb, hm = boxes[cut:], mass(torch.from_numpy(prob)).numpy()
+    res["train_total"], res["train_boxed"] = len(idx), sum(b is not None for b in bx)
+    if hp:
+        hq = probs(out, P[n1:]) * K[n1:]
+        hm = mass(torch.from_numpy(hq)).numpy()
+        rows = [{"key": key(x), "held": x[0] in hheld, "vlm_boxed": b is not None, "mass_before": round(m0, 2), "mass_after": round(float(m), 2), "gate": round(float(g), 3)}
+                for x, b, m0, m, g in zip(hp, hbx, hm0, hm, gp[n1:])]
+        res["hard_frames"] = {w: {"n": len(r), "vlm_boxed": sum(x["vlm_boxed"] for x in r), "gate_ge_0.5": sum(x["gate"] >= 0.5 for x in r),
+                                  "gate_ge_0.5_unboxed": sum(x["gate"] >= 0.5 and not x["vlm_boxed"] for x in r),
+                                  "gate_median": float(np.median([x["gate"] for x in r])) if r else None, "mass_before_median": float(np.median([x["mass_before"] for x in r])) if r else None,
+                                  "mass_after_median": float(np.median([x["mass_after"] for x in r])) if r else None}
+                              for w, r in (("held", [x for x in rows if x["held"]]), ("train", [x for x in rows if not x["held"]]))}
+        out.with_name(out.stem + "_hard.json").write_text(json.dumps(rows, indent=0))
+        hi = [i for i, x in enumerate(rows) if x["held"]][:48]
+        sheet(out.with_name(out.stem + "_hard_sheet.png"), frames[n1:], hq, hbx, hi,
+              f"{out.stem}: held-out live spike frames ({', '.join(a.hard)}), by old mass; number = new mass, g = gate", gp[n1:])
+    prob = prob * K[cut:n0]
+    hm = mass(torch.from_numpy(prob)).numpy()
     near = hm[np.array([height(b) >= 0.2 for b in hb], bool)]
     res["near"], res["near_n"] = float(np.median(near)) if len(near) else None, len(near)
     torch.save(torch.load(out, weights_only=False) | {"near": res["near"]}, out)
     boxed = [i for i, b in enumerate(hb) if b is not None]
     show = list(np.argsort(-hm)[:24]) + [boxed[j] for j in rng.permutation(len(boxed))[:24]]
-    sheet(out.with_name(out.stem + "_sheet.png"), frames[cut:len(picks)], prob, hb, show,
-          f"{out.stem}: rows 1-3 top probe mass (held-out), rows 4-6 random VLM-boxed (held-out); green = VLM box, cyan = probe > 0.5 off Mario, number = reward mass")
+    sheet(out.with_name(out.stem + "_sheet.png"), frames[cut:n0], prob, hb, show,
+          f"{out.stem}: rows 1-3 top probe mass (held-out), rows 4-6 random VLM-boxed (held-out); green = VLM box, cyan = probe > 0.5 off Mario/HUD, number = mass, g = gate", gp[cut:n0])
     sec["total"] = time.time() - t0
     res["seconds"] = {k: round(v, 1) if v is not None else None for k, v in sec.items()}
     out.with_suffix(".json").write_text(json.dumps(res, indent=1))
