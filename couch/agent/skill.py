@@ -165,7 +165,7 @@ class Mount:
                 ang = float(np.arctan2(vec[0], vec[1])) if ok else float(np.arctan2(uv[0] - self.feet[i, 0], self.gain_px))
                 self.sdist[i] = float(np.linalg.norm(vec)) if ok else 9999.0
                 du = np.degrees(ang)
-                self.found[i], self.dir[i], self.vstar[i], self.ustar[i], seen = t, cell(np.array([np.sin(ang), np.cos(ang)]), 2), uv[1], du, True
+                self.found[i], self.dir[i], self.vstar[i], self.ustar[i], seen = t, cell(np.array([np.sin(ang), np.cos(ang)]), 2, self.rng), uv[1], du, True
                 if self.vstar[i] < self.hop_v and abs(du) < self.align and t - self.leap[i] > 20:
                     self.leap[i] = t
                     self.event(i, "star_jump", v=round(float(uv[1])), du=round(float(du)), sim=round(best, 2))
