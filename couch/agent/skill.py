@@ -139,6 +139,9 @@ class Mount:
         onp |= det & (np.abs(base[:, 0] - self.fu) < 20) & (base[:, 1] - self.fv > 12)
         return det, tall, onp, ground(base, self.pitch, self.height) - ground(self.feet, self.pitch, self.height), ctx
 
+    def seeker(self):
+        return self.stardet is not None or (self.pointer is not None and self.pointer.calls < self.pointer.cap)
+
     def star(self, i, patches, frames, answers, cmd):
         t = self.t[i]
         if i in answers:
@@ -222,7 +225,7 @@ class Mount:
             m = self.mode[i]
             if m == 0:
                 self.rest[i] = max(self.rest[i] - 1, 0)
-                if self.rest[i] == 0 and self.pounded[i] and not ctx[i] and self.pointer is not None and self.pointer.calls < self.pointer.cap and self.stints[i] < self.max_stints:
+                if self.rest[i] == 0 and self.pounded[i] and not ctx[i] and self.seeker() and self.stints[i] < self.max_stints:
                     self.mode[i], self.t[i], self.hits[i], self.null[i], self.pounded[i] = 5, 0, 0, 0, False
                     self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i], self.vstar[i], self.ustar[i], self.sdist[i] = -10**9, -10**9, -10**9, None, [], 999.0, 999.0, 9999.0
                     self.event(i, "star", why="chomp gone")
@@ -273,7 +276,7 @@ class Mount:
                     self.rest[i] = 0 if ctx[i] else self.rest0
                     self.event(i, "again" if ctx[i] else "noctx")
                 elif self.t[i] >= self.check:
-                    if self.pointer is not None and (self.low[i] >= 2 or self.hits[i] == 0 or not ctx[i]):
+                    if self.seeker() and (self.low[i] >= 2 or self.hits[i] == 0 or not ctx[i]):
                         self.mode[i], self.t[i], self.hits[i], self.null[i], self.pounded[i] = 5, 0, 0, 0, False
                         self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i], self.vstar[i] = -10**9, -10**9, -10**9, None, [], 999.0
                         self.ustar[i], self.sdist[i] = 999.0, 9999.0
