@@ -91,7 +91,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, skill=None):
     run, dev, n = Path(run), torch.device(device), env.n
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
@@ -127,6 +127,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 r, end, on = task(env, frames, patches, d)
                 if hasattr(task, "hint"):
                     act = task.hint(act)
+            if skill is not None:
+                act = skill(act, patches, d)
             if ppo:
                 if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
                     stats = ppo.update(v)
@@ -138,7 +140,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     ppo.start(hpre, hppre)
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, None, hp)
-                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), task.active() & ~getattr(task, "going", False))
+                pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), task.active() & ~getattr(task, "going", False) & ~getattr(skill, "going", False))
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
             if ppo:
@@ -147,7 +149,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             pad[:, :act.shape[1]] = act.cpu().numpy()
             for i in range(n):
                 if live[i] and etick[i] % 10 == 0:
-                    rec.decision(i, etick[i], *(task.label(i) if task and hasattr(task, "label") else ("net", "")), frames[i], 0, 0.0)
+                    scene, target = task.label(i) if task and hasattr(task, "label") else ("net", "")
+                    rec.decision(i, etick[i], scene, target + (skill.label(i) if skill is not None else ""), frames[i], 0, 0.0)
                 if i < film and live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i])
             etick += live
@@ -160,7 +163,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum())}
                 if hasattr(env, "deadline_stats"):
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
-                log(run, row | (task.stats() if task and not ppo else {}))
+                log(run, row | (task.stats() if task and not ppo else {}) | (skill.stats() if skill is not None else {}))
     finally:
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
