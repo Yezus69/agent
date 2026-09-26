@@ -1,6 +1,19 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-25 afternoon: with telemetry poses the explorer reaches y 2,982 (ground 2,508), past every earlier run; with perfect localization the blocker is control on the ramp and wall-blind returns)
+# State (updated 2026-09-25 evening: one network plays from power-on; RL on it learns a course skill from a reward in 75 min)
+
+## 2026-09-25 evening (Opus): one network, then RL on it (runs/n1)
+
+- One network (couch/agent/policy.py, scripts/distill.py; PCA-32 DINOv3 patch tokens + previous pad -> conv -> GRU 512 -> 25-cell stick + 5 buttons + value): behaviour-cloned from 870k recorded 10 Hz pixel-only frames (h0 c1, x0, x1*, x2*, r1-r3, k1, s1, p1; never the telemetry-driven oracle run; babble ticks not in the loss). Held-out stick-switch accuracy 33% vs 13% for a time-shifted-action control. Live from power-on with NO driver (play --policy, frozen, seed 8100, 64 x 3,600 ticks): castle 58, course 57/64 (the old driver: 63/64), median 106 s to the course. Shifted-action control network (seed 8200, 3,000 ticks): castle 2, course 0/64.
+- PPO on the same network inside the play loop (couch/agent/ppo.py; fly(..., ppo, task)): only course ticks in the policy loss, KL 1.0 to the copied network elsewhere, 0.02 in the course; T 128, lr 1e-4, 24 lock-step envs, 3,000-tick episodes, 75 min per arm (runs/n1/rl1, PREREG.md). Reward = TELEMETRY diagnostic of the learning machinery only: progress toward a 3-D point, +10 within 800 units, -3 on death. REAL target the chain-chomp gate (1456, 768, 446); CONTROL target the canyon grill (-2050, 0, -3069).
+- Training curve REAL (hits per 60 visits): 0.23, 0.63, 0.63, 0.80; median time to hit 129 s -> 49 s.
+- Frozen evaluation, new seed 8200, 64 episodes x 3,000 ticks each (runs/n1/ev1, score_rl.py; hit = within 800 units of the chomp-gate point within 1,500 ticks of course entry):
+  - PRIOR (copied network): course 56/64, deaths 12, chomp-gate hit 0/55 visits, grill 67%.
+  - REAL: course 42/64, deaths 23, chomp-gate hit 41/43 (95%, +0.95 [0.88, 1.00] vs PRIOR), median 36 s, grill 19%.
+  - CONTROL: course 20/64, deaths 49, chomp-gate 0/20, grill 20/20.
+- LOOKED (runs/n1/ev1/real/look_hit_spot.png): all 41 hits are at one spot, (779, 646, 44), 795-800 units from the target point: the policy runs up the slippery white ramp in one unbroken 13-s climb hugging the grey wall (y 416 -> 773), crossing the 800-unit sphere on the way; it never reaches the chain-chomp field. RL learned exactly the reward it was given (the nearest reachable point of the sphere), and with it the ramp climb that every earlier controller failed (STATE 2026-09-24: it needs ~20 s of unbroken uphill).
+- Costs: the shared network forgets the castle while RL trains the course (course entries 56 -> 42 REAL, -> 20 CONTROL; deaths x2-4) despite the KL term. Fix to test: the task starts at power-on and course entry is part of the reward, so RL itself keeps the castle chain.
+- Next: step 2 = the same RL with the reward from the agent's own senses (VLM checker on short clips for discrete achievements, own-map progress), which must first show measured accuracy per achievement type; the lesson here is that the checker defines the task.
 
 ## 2026-09-25 X2 (Opus): oracle ceiling, live (evaluation diagnostic; telemetry poses, not the agent)
 
