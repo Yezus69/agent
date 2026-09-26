@@ -32,9 +32,13 @@ def ground(uv, pitch, height):
     return np.stack([t * a, t * (np.cos(pitch) - b * np.sin(pitch))], -1)
 
 
-def cell(vec, ring=2):
+def cell(vec, ring=2, rng=None):
     cells = FULL if ring == 2 else HALF
-    return int(cells[np.argmin(np.abs(wrap(np.arctan2(SXY[cells, 0], SXY[cells, 1]) - np.arctan2(vec[0], vec[1]))))])
+    err = wrap(np.arctan2(SXY[cells, 0], SXY[cells, 1]) - np.arctan2(vec[0], vec[1]))
+    a, b = np.argsort(np.abs(err))[:2]
+    if rng is None or abs(err[a]) + abs(err[b]) < 1e-9:
+        return int(cells[a])
+    return int(cells[b] if rng.random() < abs(err[a]) / (abs(err[a]) + abs(err[b])) else cells[a])
 
 
 def centred(tokens):
@@ -88,7 +92,7 @@ class Pointer:
 
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
-                 pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=20.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
+                 pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=-10.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
                  tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=3, mirror=False):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
@@ -100,7 +104,7 @@ class Mount:
         self.hud = torch.zeros(15, 20, dtype=torch.bool)
         self.hud[:2], self.hud[13:, 16:] = True, True
         self.track = [[] for _ in range(n)]
-        self.dir, self.hist = np.full(n, NEUTRAL), [[] for _ in range(n)]
+        self.dir, self.hist, self.rng = np.full(n, NEUTRAL), [[] for _ in range(n)], np.random.default_rng(0)
         self.sights, self.fu, self.feet = [[] for _ in range(n)], np.full(n, FEET[0]), np.tile(FEET, (n, 1))
         self.proto, self.held, self.shist = [None] * n, [None] * n, [[] for _ in range(n)]
         self.asked, self.found, self.leap, self.vstar, self.ustar, self.sdist = np.full(n, -10**9), np.full(n, -10**9), np.full(n, -10**9), np.full(n, 999.0), np.full(n, 999.0), np.full(n, 9999.0)
@@ -211,7 +215,7 @@ class Mount:
                     self.event(i, "approach", dist=round(float(dist[i])))
             elif m == 1:
                 if det[i]:
-                    self.miss[i], self.dir[i] = 0, cell(vec[i], 2 if dist[i] > self.near else 1)
+                    self.miss[i], self.dir[i] = 0, cell(vec[i], 2 if dist[i] > self.near else 1, self.rng)
                     self.hist[i].append(dist[i])
                 else:
                     self.miss[i] += 1
@@ -221,14 +225,14 @@ class Mount:
                 v = float(np.clip((h[-1 - s] - h[-1]) / s, 0, 120)) if s > 0 else 0.0
                 if det[i] and (dist[i] < max(self.touch, self.lead * v + self.margin) or blocked):
                     self.mode[i], self.t[i], self.round[i] = 2, 0, 0
-                    self.dir[i] = cell(vec[i], 2)
+                    self.dir[i] = cell(vec[i], 2, self.rng)
                     self.event(i, "mount", dist=round(float(dist[i])), speed=round(v), blocked=bool(blocked))
                 elif self.miss[i] > self.lost or self.t[i] > self.cap:
                     self.event(i, "lost" if self.miss[i] > self.lost else "timeout")
                     self.mode[i], self.rest[i] = 0, self.rest0
             elif m == 2:
                 if det[i] and self.t[i] < self.mnt[1] and dist[i] > 40:
-                    self.dir[i] = cell(vec[i], 2)
+                    self.dir[i] = cell(vec[i], 2, self.rng)
                 if self.t[i] >= self.mnt[2]:
                     self.mode[i], self.t[i] = 3, 0
                     self.event(i, "pound")
