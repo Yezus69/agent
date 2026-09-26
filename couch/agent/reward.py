@@ -10,15 +10,16 @@ from couch.agent.locate import dilate
 
 
 class Course:
-    def __init__(self, n, dark=20, blackout=3):
-        self.dark, self.blackout = dark, blackout
-        self.on, self.run = np.zeros(n, bool), np.zeros(n, int)
+    def __init__(self, n, dark=20, blackout=3, arm=1):
+        self.dark, self.blackout, self.arm = dark, blackout, arm
+        self.on, self.run, self.okrun = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
 
     def __call__(self, frames, ok, d):
         self.run = np.where(frames[:, ::8, ::8].mean((1, 2, 3)) < self.dark, self.run + 1, 0)
+        self.okrun = np.where(ok & ~d & (self.run == 0), self.okrun + 1, 0)
         end = self.on & ((self.run >= self.blackout) | d)
         self.on &= ~end
-        start = ~self.on & ok & ~d & (self.run == 0)
+        start = ~self.on & (self.okrun >= self.arm)
         self.on |= start
         return start, end, self.on & ~d & (self.run == 0)
 
@@ -124,7 +125,7 @@ def probes(specs, device):
 
 class Quest:
     def __init__(self, n, targets, loc, avatar, hud, log, buttons, entry=5.0, approach=2.0, near_bonus=5.0, death=3.0, star=50.0, macro=("A", "A", "", "Z", "Z", "Z"), p_macro=0.1,
-                 seed=0, hold=3, dark=20, blackout=3, delay=20, skip=None):
+                 seed=0, hold=3, dark=20, blackout=3, delay=20, skip=None, arm=3):
         assert targets, "a quest needs at least one target probe"
         self.targets, self.loc, self.avatar, self.hud, self.log = targets, loc, avatar, hud, log
         self.entry, self.approach, self.near_bonus, self.death, self.star, self.p_macro, self.hold, self.D = entry, approach, near_bonus, death, star, p_macro, hold, delay
@@ -133,7 +134,7 @@ class Quest:
         self.mk = np.array([t.macro for t in targets])
         self.macro = np.array([[b in s.split("+") for b in buttons] for s in macro], np.int64)
         self.skip = None if skip is None else torch.as_tensor(np.asarray(skip).reshape(15, 16, 20, 16).mean((1, 3)) > 0.25)
-        self.course, self.digit, self.rng = Course(n, dark, blackout), Change(n), np.random.default_rng([seed, 11])
+        self.course, self.digit, self.rng = Course(n, dark, blackout, arm), Change(n), np.random.default_rng([seed, 11])
         self.ring, self.nring, self.mring = np.zeros((n, max(delay, 1))), np.zeros((n, max(delay, 1), k), bool), np.zeros((n, max(delay, 1), k))
         self.mass, self.phi, self.mmax = np.zeros((n, k)), np.zeros((n, k)), np.zeros((n, k))
         self.near, self.got, self.nrun, self.nt = np.zeros((n, k), bool), np.zeros((n, k), bool), np.zeros((n, k), int), np.zeros((n, k), int)
@@ -152,7 +153,8 @@ class Quest:
         if self.skip is not None:
             keep = keep & ~self.skip.to(keep.device)
         keep = keep.float()
-        self.mass = np.maximum(torch.stack([mass(t.prob(patches).float() * keep) for t in self.targets], 1).cpu().numpy() - self.floor, 0)
+        gate = torch.stack([t.gate(patches) > 0.5 if hasattr(t, "gate") else torch.ones(n, dtype=torch.bool, device=patches.device) for t in self.targets], 1)
+        self.mass = np.maximum(torch.stack([mass(t.prob(patches).float() * keep) for t in self.targets], 1).mul(gate).cpu().numpy() - self.floor, 0)
         phi = np.minimum(self.mass, 2 * self.thr) / self.thr
         for i in range(n):
             if d[i]:

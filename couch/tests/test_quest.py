@@ -85,7 +85,7 @@ def test_quest_scripted(tmp_path):
     T, n = 90, 3
     w = scripted(T)
     lives = Lives(w)
-    q = Quest(n, [Probe(w, 0, 5.0, 1.0), Probe(w, 1, 8.0, 2.0, True)], Loc(w), Avatar(), lives, tmp_path / "visits.jsonl", BUTTONS, p_macro=1.0, delay=0)
+    q = Quest(n, [Probe(w, 0, 5.0, 1.0), Probe(w, 1, 8.0, 2.0, True)], Loc(w), Avatar(), lives, tmp_path / "visits.jsonl", BUTTONS, p_macro=1.0, delay=0, arm=1)
     patches = torch.zeros(n, 300, 768)
     R, E, ON, labels, acts = np.zeros((T, n)), np.zeros((T, n), bool), np.zeros((T, n), bool), {}, []
     for t in range(T):
@@ -172,7 +172,7 @@ def test_fly_quest(tmp_path):
     env = FakeEnv(w, tmp_path)
     net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
     ppo = PPO(net, T=32)
-    q = Quest(n, [Probe(w, 0, 8.0, 1.0, True)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=0.3, delay=0)
+    q = Quest(n, [Probe(w, 0, 8.0, 1.0, True)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=0.3, delay=0, arm=1)
     rec = {"st": [], "samp": [], "hint": [], "add": []}
     step, sample, hint, add = net.step, net.sample, q.hint, ppo.add
 
@@ -230,7 +230,7 @@ def test_quest_delay(tmp_path):
     w.ok[:, 0] = True
     w.mass[5:, 0, 0] = 9
     w.dark[40:, 0] = True
-    q = Quest(n, [Probe(w, 0, 8.0, 1.0)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=0.0, delay=10)
+    q = Quest(n, [Probe(w, 0, 8.0, 1.0)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=0.0, delay=10, arm=1)
     R = []
     for t in range(T):
         w.t = t
@@ -241,7 +241,7 @@ def test_quest_delay(tmp_path):
     w.ok[:, 0] = True
     w.mass[35:, 0, 0] = 9
     w.dark[40:, 0] = True
-    q = Quest(n, [Probe(w, 0, 8.0, 1.0)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=0.0, delay=10)
+    q = Quest(n, [Probe(w, 0, 8.0, 1.0)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=0.0, delay=10, arm=1)
     R = []
     for t in range(T):
         w.t = t
