@@ -101,6 +101,7 @@ class Mount:
         self.tall, self.check, self.again, self.pointer, self.star_h, self.sim = tall, check, again, pointer, star_h, sim
         self.max_stints, self.ask_every, self.refresh, self.star_cap, self.turn, self.hop_v, self.align, self.gain_px, self.nulls, self.rounds, self.msim, self.blind, self.back, self.hop_d, self.near_v = max_stints, ask, refresh, star_cap, turn, hop_v, align, gain_px, nulls, rounds, margin_sim, blind, back, hop_d, near_v
         self.mode, self.t, self.seen, self.miss, self.rest, self.hits, self.onc, self.low, self.round, self.null, self.stints = (np.zeros(n, int) for _ in range(11))
+        self.pounded = np.zeros(n, bool)
         self.hud = torch.zeros(15, 20, dtype=torch.bool)
         self.hud[:2], self.hud[13:, 16:] = True, True
         self.track = [[] for _ in range(n)]
@@ -141,7 +142,8 @@ class Mount:
         if i in answers:
             b = answers[i]
             if b is not None and b[3] > 40 and self.held[i] is not None:
-                self.proto[i], self.null[i] = prototype(self.held[i], b), 0
+                q = prototype(self.held[i], b)[None]
+                self.proto[i], self.null[i] = (q if self.proto[i] is None else torch.cat([self.proto[i][-5:], q])), 0
                 self.event(i, "pointed", box=[round(v) for v in b])
             elif b is None:
                 self.null[i] += 1
@@ -151,7 +153,7 @@ class Mount:
                 self.asked[i], self.held[i] = t, patches[i].detach().clone()
         seen = False
         if self.proto[i] is not None:
-            s = (centred(patches[i]) @ self.proto[i]).view(15, 20).masked_fill(self.hud.to(patches.device), -1.0)
+            s = (centred(patches[i]) @ self.proto[i].T).amax(1).view(15, 20).masked_fill(self.hud.to(patches.device), -1.0)
             best, med = float(s.max()), float(s.median())
             if best >= self.sim and best - med >= self.msim:
                 k = int(s.argmax())
@@ -204,13 +206,17 @@ class Mount:
         cmd[:, 0] = NEUTRAL
         for i in range(len(det)):
             if d[i]:
-                self.mode[i], self.seen[i], self.rest[i], self.hist[i], self.ep[i], self.stints[i] = 0, 0, 0, [], self.ep[i] + 1, 0
+                self.mode[i], self.seen[i], self.rest[i], self.hist[i], self.ep[i], self.stints[i], self.pounded[i] = 0, 0, 0, [], self.ep[i] + 1, 0, False
             self.seen[i] = self.seen[i] + 1 if det[i] else 0
             self.t[i] += 1
             m = self.mode[i]
             if m == 0:
                 self.rest[i] = max(self.rest[i] - 1, 0)
-                if self.rest[i] == 0 and self.seen[i] >= self.see and dist[i] < self.far and ctx[i]:
+                if self.rest[i] == 0 and self.pounded[i] and not ctx[i] and self.pointer is not None and self.stints[i] < self.max_stints:
+                    self.mode[i], self.t[i], self.hits[i], self.null[i], self.pounded[i] = 5, 0, 0, 0, False
+                    self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i], self.vstar[i], self.ustar[i], self.sdist[i] = -10**9, -10**9, -10**9, None, [], 999.0, 999.0, 9999.0
+                    self.event(i, "star", why="chomp gone")
+                elif self.rest[i] == 0 and self.seen[i] >= self.see and dist[i] < self.far and ctx[i]:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
                     self.event(i, "approach", dist=round(float(dist[i])))
             elif m == 1:
@@ -242,7 +248,7 @@ class Mount:
                     self.rest[i] = 0 if ctx[i] else self.rest0
                     self.event(i, "knocked" if ctx[i] else "noctx", dist=round(float(dist[i])))
                 elif self.t[i] >= self.pounds * self.cycle:
-                    self.mode[i], self.t[i], self.hits[i], self.onc[i], self.low[i] = 4, 0, 0, 0, 0
+                    self.mode[i], self.t[i], self.hits[i], self.onc[i], self.low[i], self.pounded[i] = 4, 0, 0, 0, 0, True
             elif m == 4:
                 self.hits[i] += int(tall[i] and not onp[i])
                 self.onc[i] += int(onp[i])
@@ -255,8 +261,8 @@ class Mount:
                     self.rest[i] = 0 if ctx[i] else self.rest0
                     self.event(i, "again" if ctx[i] else "noctx")
                 elif self.t[i] >= self.check:
-                    if self.pointer is not None and (self.low[i] >= 2 or self.hits[i] == 0):
-                        self.mode[i], self.t[i], self.hits[i], self.null[i] = 5, 0, 0, 0
+                    if self.pointer is not None and (self.low[i] >= 2 or self.hits[i] == 0 or not ctx[i]):
+                        self.mode[i], self.t[i], self.hits[i], self.null[i], self.pounded[i] = 5, 0, 0, 0, False
                         self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i], self.vstar[i] = -10**9, -10**9, -10**9, None, [], 999.0
                         self.ustar[i], self.sdist[i] = 999.0, 9999.0
                         self.event(i, "star", low=int(self.low[i]))
