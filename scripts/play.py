@@ -177,6 +177,7 @@ def arguments():
     p.add_argument("--senses", help="locator.pt,map.pt: reward from the agent's own senses (own map height, course entry, new places)")
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--skill", help="post.pt,mario.pt[,context.pt]: object skill (spot the post, approach it, mount it, pound it) overriding the policy while active")
+    p.add_argument("--point", action="store_true", help="skill: after pounding, System 2 (VLM) points at the Power Star and the skill tracks and jumps into it")
     p.add_argument("--quest", help="quest.json: reward from the task's target probes, HUD deaths and the HUD star digit, with the macro hint; without --learn it logs the reward of frozen play")
     return p
 
@@ -276,11 +277,12 @@ if __name__ == "__main__":
             skill = None
             if args.skill:
                 from couch.agent.avatar import Avatar
-                from couch.agent.skill import Feet, Mount
+                from couch.agent.skill import Feet, Mount, Pointer
                 from couch.agent.spot import Spot
 
                 post, mario, *ctx = args.skill.split(",")
-                skill = Mount(env.n, Spot(post), Feet(Avatar(mario, "cuda")) if mario.endswith("avatar.pt") else Spot(mario), env.buttons, run / "skill.jsonl", context=Avatar(ctx[0], "cuda") if ctx else None)
+                skill = Mount(env.n, Spot(post), Feet(Avatar(mario, "cuda")) if mario.endswith("avatar.pt") else Spot(mario), env.buttons, run / "skill.jsonl", context=Avatar(ctx[0], "cuda") if ctx else None,
+                              pointer=Pointer() if args.point else None)
             out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, skill=skill)
         else:
             course = explorer(args, env, run) if args.explore else None

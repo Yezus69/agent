@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import torch
 
@@ -12,7 +14,7 @@ class Fake:
         p, uv = self.seq[min(self.k, len(self.seq) - 1)]
         self.k += 1
         n = len(patches)
-        return torch.full((n,), p), torch.tensor([uv] * n, dtype=torch.float32), None
+        return torch.full((n,), p), torch.tensor([uv] * n, dtype=torch.float32), torch.full((n,), 40.0)
 
 
 def test_ground_ahead_is_forward():
@@ -30,17 +32,17 @@ def test_cycle(tmp_path):
     act = torch.zeros(1, 6, dtype=torch.long)
     act[:, 0] = 3
     modes, cmds = [], []
-    for t in range(80):
+    for t in range(120):
         out = m(act, torch.zeros(1, 300, 768), np.array([False]))
         modes.append(int(m.mode[0]))
         cmds.append(out[0].tolist())
     assert modes[:5] == [0, 0, 0, 0, 1]
     assert cmds[0][0] == 3 and cmds[4][0] != 3
     k = modes.index(2)
-    assert cmds[k][1] == 1 and cmds[k + 2][1] == 1 and cmds[k + 3][1] == 0 and cmds[k + 7][0] == 12
+    assert cmds[k][1] == 1 and cmds[k + 2][1] == 1 and cmds[k + 3][1] == 0 and cmds[k + 3][3] == 1 and cmds[k + 3][0] == 12 and cmds[k + 4][3] == 0
     j = modes.index(3)
-    assert j == k + 12 and cmds[j][1] == 1 and cmds[j + 3][3] == 1 and cmds[j + 4][3] == 0 and cmds[j + 18][1] == 1
-    assert modes[j + 54] == 0 and cmds[j + 54][0] == 3
+    assert j == k + 12 and cmds[j][1] == 1 and cmds[j + 3][3] == 1 and cmds[j + 4][3] == 1 and cmds[j + 5][3] == 0 and cmds[j + 13][1] == 1
+    assert modes[j + 65] == 4 and 1 in modes[j + 66:]
 
 
 def test_lost_releases(tmp_path):
@@ -49,3 +51,35 @@ def test_lost_releases(tmp_path):
     act = torch.zeros(1, 4, dtype=torch.long)
     modes = [int((m(act, torch.zeros(1, 300, 768), np.array([False])), m.mode[0])[1]) for _ in range(30)]
     assert 1 in modes and modes[-1] == 0 and m.rest[0] > 0
+
+
+class Point:
+    def __init__(self, box):
+        self.box, self.pending, self.calls, self.out = box, {}, 0, {}
+
+    def submit(self, i, frame):
+        self.pending[i] = True
+        self.calls += 1
+        return True
+
+    def poll(self):
+        out = {i: self.box for i in self.pending}
+        self.pending = {}
+        return out
+
+
+def test_star_phase(tmp_path):
+    far, close = (0.9, (200.0, 130.0)), (0.9, (205.0, 157.0))
+    seq = [far] * 6 + [close] * 60 + [(0.0, (0.0, 0.0))] * 400
+    m = Mount(1, Fake(seq), Fake([(0.9, (200.0, 156.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", pointer=Point([150.0, 60.0, 170.0, 80.0]))
+    act = torch.zeros(1, 4, dtype=torch.long)
+    patches = torch.zeros(1, 300, 768)
+    patches[0, 4 * 20 + 9, 0] = 1.0
+    patches[0, :, 1] = 0.1
+    modes = []
+    for t in range(200):
+        out = m(act, patches, np.array([False]), np.zeros((1, 240, 320, 3), np.uint8))
+        modes.append(int(m.mode[0]))
+    assert 5 in modes and m.proto[0] is not None
+    ev = [json.loads(l)["event"] for l in open(tmp_path / "s.jsonl")]
+    assert "star" in ev and "pointed" in ev

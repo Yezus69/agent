@@ -128,7 +128,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 if hasattr(task, "hint"):
                     act = task.hint(act)
             if skill is not None:
-                act = skill(act, patches, d)
+                act = skill(act, patches, d, frames)
             if ppo:
                 if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
                     stats = ppo.update(v)
