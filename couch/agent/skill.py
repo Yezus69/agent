@@ -56,7 +56,7 @@ def prototype(tokens, box):
 
 
 class Pointer:
-    def __init__(self, prompt=STAR, key="star", workers=4, cap=800):
+    def __init__(self, prompt=STAR, key="star", workers=4, cap=4000):
         from couch.agent.label import ask
 
         self.ask, self.prompt, self.key, self.cap = ask, prompt, key, cap
@@ -93,7 +93,7 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=-10.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=450.0, mirror=False):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
@@ -106,7 +106,7 @@ class Mount:
         self.hud[:2], self.hud[13:, 16:] = True, True
         self.track = [[] for _ in range(n)]
         self.dir, self.hist, self.rng = np.full(n, NEUTRAL), [[] for _ in range(n)], np.random.default_rng(0)
-        self.sights, self.fu, self.feet = [[] for _ in range(n)], np.full(n, FEET[0]), np.tile(FEET, (n, 1))
+        self.sights, self.fu, self.fv, self.feet = [[] for _ in range(n)], np.full(n, FEET[0]), np.full(n, FEET[1]), np.tile(FEET, (n, 1))
         self.proto, self.held, self.shist = [None] * n, [None] * n, [[] for _ in range(n)]
         self.asked, self.found, self.leap, self.vstar, self.ustar, self.sdist = np.full(n, -10**9), np.full(n, -10**9), np.full(n, -10**9), np.full(n, 999.0), np.full(n, 999.0), np.full(n, 9999.0)
         self.going, self.clock, self.ep = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
@@ -124,6 +124,7 @@ class Mount:
         if self.mirror:
             base = np.roll(base, 1, axis=0)
         self.fu = np.where(pm >= self.mario.thr, feet[:, 0], self.fu)
+        self.fv = np.where(pm >= self.mario.thr, feet[:, 1], self.fv)
         self.feet = np.stack([self.fu, np.full(len(p), FEET[1])], 1)
         ctx = np.ones(len(p), bool)
         if self.context is not None:
@@ -135,6 +136,7 @@ class Mount:
         tall = det & (h >= self.tall)
         top = base - np.stack([np.zeros(len(h)), h], 1)
         onp = tall & (np.linalg.norm(ground(top, self.pitch, self.height) - ground(self.feet, self.pitch, self.height), axis=1) < 120) & (np.abs(base[:, 0] - self.feet[:, 0]) < 30)
+        onp |= det & (np.abs(base[:, 0] - self.fu) < 20) & (base[:, 1] - self.fv > 12)
         return det, tall, onp, ground(base, self.pitch, self.height) - ground(self.feet, self.pitch, self.height), ctx
 
     def star(self, i, patches, frames, answers, cmd):
@@ -212,7 +214,7 @@ class Mount:
             m = self.mode[i]
             if m == 0:
                 self.rest[i] = max(self.rest[i] - 1, 0)
-                if self.rest[i] == 0 and self.pounded[i] and not ctx[i] and self.pointer is not None and self.stints[i] < self.max_stints:
+                if self.rest[i] == 0 and self.pounded[i] and not ctx[i] and self.pointer is not None and self.pointer.calls < self.pointer.cap and self.stints[i] < self.max_stints:
                     self.mode[i], self.t[i], self.hits[i], self.null[i], self.pounded[i] = 5, 0, 0, 0, False
                     self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i], self.vstar[i], self.ustar[i], self.sdist[i] = -10**9, -10**9, -10**9, None, [], 999.0, 999.0, 9999.0
                     self.event(i, "star", why="chomp gone")
@@ -243,17 +245,18 @@ class Mount:
                     self.mode[i], self.t[i] = 3, 0
                     self.event(i, "pound")
             elif m == 3:
-                if self.t[i] % self.cycle >= self.cycle - 2 and tall[i] and not onp[i] and dist[i] > self.knock:
+                if self.t[i] % self.cycle >= self.cycle - 2 and det[i] and not onp[i] and dist[i] > self.knock:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = (1, 0, 0, []) if ctx[i] else (0, 0, 0, [])
                     self.rest[i] = 0 if ctx[i] else self.rest0
                     self.event(i, "knocked" if ctx[i] else "noctx", dist=round(float(dist[i])))
                 elif self.t[i] >= self.pounds * self.cycle:
-                    self.mode[i], self.t[i], self.hits[i], self.onc[i], self.low[i], self.pounded[i] = 4, 0, 0, 0, 0, True
+                    self.mode[i], self.t[i], self.hits[i], self.onc[i], self.low[i] = 4, 0, 0, 0, 0
             elif m == 4:
                 self.hits[i] += int(tall[i] and not onp[i])
                 self.onc[i] += int(onp[i])
+                self.pounded[i] |= bool(onp[i])
                 self.low[i] += int(det[i] and not tall[i])
-                if (self.onc[i] >= 3 or (self.t[i] >= 3 and det[i] and dist[i] < self.knock)) and self.round[i] < self.rounds:
+                if self.onc[i] >= 10 and self.round[i] < self.rounds:
                     self.mode[i], self.t[i], self.round[i] = 3, 0, self.round[i] + 1
                     self.event(i, "remount")
                 elif self.hits[i] >= self.again:
@@ -274,9 +277,10 @@ class Mount:
                 if self.proto[i] is None and self.hits[i] >= self.again:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
                     self.event(i, "again")
-                elif self.proto[i] is None and self.null[i] >= self.nulls:
-                    self.mode[i], self.rest[i] = 0, self.rest0
-                    self.event(i, "star_giveup")
+                elif self.proto[i] is None and (self.null[i] >= self.nulls or (self.pointer is not None and self.pointer.calls >= self.pointer.cap)):
+                    self.stints[i] += 1
+                    self.mode[i], self.rest[i], self.pounded[i] = 0, self.rest0, not ctx[i]
+                    self.event(i, "star_giveup", stint=int(self.stints[i]))
                 elif self.t[i] >= self.star_cap:
                     self.stints[i] += 1
                     if self.stints[i] < self.max_stints:

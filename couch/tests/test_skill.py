@@ -55,7 +55,7 @@ def test_lost_releases(tmp_path):
 
 class Point:
     def __init__(self, box):
-        self.box, self.pending, self.calls, self.out = box, {}, 0, {}
+        self.box, self.pending, self.calls, self.out, self.cap = box, {}, 0, {}, 1000
 
     def submit(self, i, frame):
         self.pending[i] = True
