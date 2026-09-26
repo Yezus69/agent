@@ -185,9 +185,10 @@ class Mount:
         elif t - self.found[i] <= self.blind + self.back and self.sdist[i] < self.hop_d + 200 and abs(self.ustar[i]) < self.align:
             cmd[i, 0] = 2
             cmd[i, self.a] = 1
-        elif t - self.found[i] <= 60 and self.proto[i] is not None and abs(self.ustar[i]) < self.align:
-            cmd[i, 0] = NEUTRAL
-            cmd[i, self.a] = int(t % 8 < 2)
+        elif t - self.found[i] <= 90 and self.proto[i] is not None and abs(self.ustar[i]) < self.align:
+            k = t % 16
+            cmd[i, 0] = 2 if k < 3 else NEUTRAL
+            cmd[i, self.a] = int(k >= 3)
         elif t - self.found[i] <= 60 and self.proto[i] is not None:
             cmd[i, 0] = 14 if self.ustar[i] > 0 else 10
         else:
@@ -245,6 +246,7 @@ class Mount:
                     self.mode[i], self.t[i] = 3, 0
                     self.event(i, "pound")
             elif m == 3:
+                self.pounded[i] |= bool(onp[i])
                 if self.t[i] % self.cycle >= self.cycle - 2 and det[i] and not onp[i] and dist[i] > self.knock:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = (1, 0, 0, []) if ctx[i] else (0, 0, 0, [])
                     self.rest[i] = 0 if ctx[i] else self.rest0
