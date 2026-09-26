@@ -42,7 +42,7 @@ def test_cycle(tmp_path):
     assert cmds[k][1] == 1 and cmds[k + 2][1] == 1 and cmds[k + 3][1] == 0 and cmds[k + 3][3] == 1 and cmds[k + 3][0] == 12 and cmds[k + 4][3] == 0
     j = modes.index(3)
     assert j == k + 12 and cmds[j][1] == 1 and cmds[j + 3][3] == 1 and cmds[j + 4][3] == 1 and cmds[j + 5][3] == 0 and cmds[j + 13][1] == 1
-    assert modes[j + 65] == 4 and 1 in modes[j + 66:]
+    assert modes[j + 65] == 4 and 3 in modes[j + 66:]
 
 
 def test_lost_releases(tmp_path):

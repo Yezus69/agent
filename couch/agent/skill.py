@@ -93,12 +93,12 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=-10.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=3, mirror=False):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=450.0, mirror=False):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
         self.see, self.lost, self.cap, self.rest0, self.pounds, self.cycle, self.mnt, self.stall, self.gain, self.lead, self.margin = see, lost, cap, rest, pounds, cycle, mount, stall, gain, lead, margin
-        self.tall, self.check, self.again, self.pointer, self.star_h, self.sim = tall, check, again, pointer, star_h, sim
+        self.tall, self.check, self.again, self.pointer, self.star_h, self.sim, self.knock = tall, check, again, pointer, star_h, sim, knock
         self.max_stints, self.ask_every, self.refresh, self.star_cap, self.turn, self.hop_v, self.align, self.gain_px, self.nulls, self.rounds, self.msim, self.blind, self.back, self.hop_d, self.near_v = max_stints, ask, refresh, star_cap, turn, hop_v, align, gain_px, nulls, rounds, margin_sim, blind, back, hop_d, near_v
         self.mode, self.t, self.seen, self.miss, self.rest, self.hits, self.onc, self.low, self.round, self.null, self.stints = (np.zeros(n, int) for _ in range(11))
         self.pounded = np.zeros(n, bool)
@@ -243,7 +243,7 @@ class Mount:
                     self.mode[i], self.t[i] = 3, 0
                     self.event(i, "pound")
             elif m == 3:
-                if self.t[i] % self.cycle >= self.cycle - 2 and tall[i] and not onp[i] and dist[i] > 180:
+                if self.t[i] % self.cycle >= self.cycle - 2 and tall[i] and not onp[i] and dist[i] > self.knock:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = (1, 0, 0, []) if ctx[i] else (0, 0, 0, [])
                     self.rest[i] = 0 if ctx[i] else self.rest0
                     self.event(i, "knocked" if ctx[i] else "noctx", dist=round(float(dist[i])))
@@ -253,7 +253,7 @@ class Mount:
                 self.hits[i] += int(tall[i] and not onp[i])
                 self.onc[i] += int(onp[i])
                 self.low[i] += int(det[i] and not tall[i])
-                if self.onc[i] >= 3 and self.round[i] < self.rounds:
+                if (self.onc[i] >= 3 or (self.t[i] >= 3 and det[i] and dist[i] < self.knock)) and self.round[i] < self.rounds:
                     self.mode[i], self.t[i], self.round[i] = 3, 0, self.round[i] + 1
                     self.event(i, "remount")
                 elif self.hits[i] >= self.again:
