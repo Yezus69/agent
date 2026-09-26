@@ -1,5 +1,6 @@
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -26,7 +27,7 @@ PICK = "What is in the middle of this picture? {x} Answer with the letter only."
 BINS = {"<0.1": (0, 0.1), "0.1-0.2": (0.1, 0.2), "0.2-0.35": (0.2, 0.35), ">0.35": (0.35, 9)}
 
 
-def episodes(runs, course):
+def episodes(runs, course, near_rows=None):
     out = []
     for r in runs:
         eps = []
@@ -36,6 +37,10 @@ def episodes(runs, course):
             keep = np.arange(len(ft))
             if course and len(ft):
                 keep = keep[z["scene"][np.abs(ft[:, None] - z["tick"][None]).argmin(1)] == "course"]
+            if near_rows is not None and len(keep):
+                m = np.array([float(re.match(r"m\d+/(\d+)", str(t)).group(1)) if re.match(r"m\d+/(\d+)", str(t)) else -1 for t in z["target"]])
+                hot = z["tick"][m >= near_rows]
+                keep = keep[np.abs(ft[keep][:, None] - hot[None]).min(1) <= 10] if len(hot) else keep[:0]
             if len(keep):
                 eps.append((q, keep))
         print(json.dumps({"run": r, "episodes": len(eps), "frames": int(sum(len(k) for _, k in eps))}), flush=True)
@@ -232,6 +237,10 @@ if __name__ == "__main__":
     p.add_argument("--hard-probe")
     p.add_argument("--verify")
     p.add_argument("--verify-thr", type=float, default=0.5)
+    p.add_argument("--labeller", choices=("qwen", "codex"), default="qwen")
+    p.add_argument("--flag", help="codex labeller: positives are frames where this flag is true (box from the labeller, else the frame centre)")
+    p.add_argument("--flags", nargs="*", default=[], help="codex labeller: extra yes/no questions as name=question")
+    p.add_argument("--near-rows", type=float, help="keep only film ticks within 1 s of decision rows whose second mass >= this")
     p.add_argument("--avatar", default=str(Path(__file__).resolve().parents[1] / "runs/h0/avatar/avatar.pt"))
     p.add_argument("--skip", default=str(Path(__file__).resolve().parents[1] / "runs/m1/loc/hud_skip.npy"))
     p.add_argument("--seed", type=int, default=0)
@@ -242,7 +251,7 @@ if __name__ == "__main__":
     out.parent.mkdir(parents=True, exist_ok=True)
     rng, srng, sec, t0 = np.random.default_rng(a.seed), np.random.default_rng(a.seed + 1), {}, time.time()
     skip = torch.as_tensor(np.load(a.skip).reshape(15, 16, 20, 16).mean((1, 3)) > 0.25) if a.skip else torch.zeros(15, 20, dtype=torch.bool)
-    runs = episodes(a.runs, a.course)
+    runs = episodes(a.runs, a.course, a.near_rows)
     held = set()
     for eps in runs:
         held |= {eps[j][0] for j in rng.permutation(len(eps))[: -(-len(eps) // 5)]}
@@ -269,7 +278,22 @@ if __name__ == "__main__":
     torch.cuda.empty_cache()
     sec["decode_encode"] = time.time() - t0 - sec.get("hard_scan", 0)
     n0, n1 = len(picks), len(picks) + len(pool)
-    lab = Labels(base.parent / "labels.json", text, a.confusers, a.verify, a.verify_thr)
+    if a.labeller == "codex":
+        from couch.agent.label import CodexLabels
+
+        cl = CodexLabels(base.parent / "labels.json", text, [tuple(f.split("=", 1)) for f in a.flags])
+
+        def lab(fr, pk):
+            rows, new, s = cl(fr, pk, key)
+            centre = (HW[1] * 0.35, HW[0] * 0.35, HW[1] * 0.65, HW[0] * 0.9)
+            out = []
+            for r in rows:
+                f = r["flags"] or {}
+                pos = f.get(a.flag) if a.flag else f.get("visible")
+                out.append((tuple(r["box"]) if r["box"] else centre) if pos else None)
+            return out, new, s
+    else:
+        lab = Labels(base.parent / "labels.json", text, a.confusers, a.verify, a.verify_thr)
     boxes, new, s = lab(frames[:n0], picks)
     sec["label"], sec["label_fps"] = s, new / s if new else None
 
