@@ -112,6 +112,30 @@ def mass(prob, thr=0.5):
     return (prob * (prob > thr)).sum((1, 2))
 
 
+class Checker:
+    def __init__(self, fn, workers=4, queue=8, cap=3000):
+        from concurrent.futures import ThreadPoolExecutor
+
+        self.fn, self.pool, self.pending, self.queue, self.cap, self.calls = fn, ThreadPoolExecutor(workers), {}, queue, cap, 0
+
+    def submit(self, i, frame):
+        if i in self.pending or len(self.pending) >= self.queue or self.calls >= self.cap:
+            return False
+        self.pending[i], self.calls = self.pool.submit(self.fn, frame.copy()), self.calls + 1
+        return True
+
+    def poll(self):
+        out = {}
+        for i, f in list(self.pending.items()):
+            if f.done():
+                del self.pending[i]
+                try:
+                    out[i] = f.result() or {}
+                except Exception:
+                    out[i] = {}
+        return out
+
+
 def probes(specs, device):
     out = []
     for s in specs:
@@ -125,8 +149,10 @@ def probes(specs, device):
 
 class Quest:
     def __init__(self, n, targets, loc, avatar, hud, log, buttons, entry=5.0, approach=2.0, near_bonus=5.0, death=3.0, star=50.0, macro=("A", "A", "", "Z", "Z", "Z"), p_macro=0.1,
-                 seed=0, hold=3, dark=20, blackout=3, delay=20, skip=None, arm=3, window=1):
+                 seed=0, hold=3, dark=20, blackout=3, delay=20, skip=None, arm=3, window=1, check=None, check_rewards=None, check_after=3, check_gap=30, check_cap=3):
         assert targets, "a quest needs at least one target probe"
+        self.check, self.crew, self.cafter, self.cgap, self.ccap = check, check_rewards or {}, check_after, check_gap, check_cap
+        self.due, self.last_chk, self.nchk, self.hits, self.chks, self.sent = np.full(n, -1), np.full(n, -10**9), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), {}
         self.targets, self.loc, self.avatar, self.hud, self.log = targets, loc, avatar, hud, log
         self.entry, self.approach, self.near_bonus, self.death, self.star, self.p_macro, self.hold, self.D = entry, approach, near_bonus, death, star, p_macro, hold, delay
         k = len(targets)
@@ -167,7 +193,7 @@ class Quest:
         for i in np.flatnonzero(start):
             self.phi[i], self.mmax[i], self.got[i], self.nt[i] = phi[i], 0, False, 0
             self.t[i], self.at[i], self.macros[i], self.starred[i] = 0, self.clock[i], 0, False
-            self.ring[i], self.nring[i], self.mring[i] = 0, False, 0
+            self.ring[i], self.nring[i], self.mring[i], self.nchk[i], self.hits[i], self.chks[i] = 0, False, 0, 0, 0, 0
             self.digit.reset(i)
         dark = end & ~d
         r = self.entry * start.astype(np.float32) - self.death * (dark & ~self.starred)
@@ -196,6 +222,17 @@ class Quest:
         new = self.digit(frames, seen) & ~self.starred
         self.starred |= new
         r += self.star * new
+        if self.check is not None:
+            for i in np.flatnonzero(seen & (self.due == self.clock) & (self.clock - self.last_chk >= self.cgap)):
+                if self.check.submit(int(i), frames[i]):
+                    self.sent[int(i)], self.last_chk[i], self.chks[i] = int(self.at[i]), self.clock[i], self.chks[i] + 1
+            for i, ans in self.check.poll().items():
+                if seen[i] and self.sent.get(i) == self.at[i] and self.nchk[i] < self.ccap:
+                    got = sum(v for k, v in self.crew.items() if ans.get(k))
+                    if got:
+                        r[i] += got
+                        self.nchk[i] += 1
+                        self.hits[i] += 1
         return r.astype(np.float32), end, self.course.on.copy()
 
     def hint(self, act):
@@ -208,12 +245,13 @@ class Quest:
         act[torch.as_tensor(self.going, device=act.device), 1:] = torch.as_tensor(self.macro[self.step[self.going]], device=act.device)
         self.macros += self.going
         self.step = np.where(self.going & (self.step + 1 < len(self.macro)), self.step + 1, -1)
+        self.due = np.where(self.going & (self.step < 0), self.clock + self.cafter, self.due)
         return act
 
     def close(self, i, dark):
         k = range(len(self.targets))
         row = {"env": int(i), "entry": int(self.at[i]), "ticks": int(self.t[i]), **{f"m{j}": round(float(self.mmax[i, j]), 2) for j in k}, **{f"n{j}": int(self.nt[i, j]) for j in k},
-               "macros": int(self.macros[i]), "dark": bool(dark), "star": bool(self.starred[i])}
+               "macros": int(self.macros[i]), "dark": bool(dark), "star": bool(self.starred[i]), "checks": int(self.chks[i]), "hits": int(self.hits[i])}
         self.window.append(row)
         with open(self.log, "a") as f:
             f.write(json.dumps(row) + "\n")
@@ -226,7 +264,8 @@ class Quest:
 
     def stats(self):
         w, self.window, lost, self.lost = self.window, [], self.lost, 0
-        out = {"visits": len(w), "macros": sum(x["macros"] for x in w), "dark_ends": sum(x["dark"] for x in w), "hud_deaths": lost, "stars": sum(x["star"] for x in w), "ok": float(self.ok.mean())}
+        out = {"visits": len(w), "macros": sum(x["macros"] for x in w), "dark_ends": sum(x["dark"] for x in w), "hud_deaths": lost, "stars": sum(x["star"] for x in w), "ok": float(self.ok.mean()),
+               "checks": sum(x["checks"] for x in w), "hits": sum(x["hits"] for x in w), "calls": self.check.calls if self.check else 0}
         for j in range(len(self.targets)):
             out[f"m{j}"] = float(np.median([x[f"m{j}"] for x in w])) if w else None
             out[f"near{j}"] = float(np.mean([x[f"n{j}"] > 0 for x in w])) if w else None

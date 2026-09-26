@@ -190,9 +190,30 @@ def quest(path, env, run, seed):
     q = json.loads(Path(path).read_text())
     targets = probes([t | {"probe": str(root / t["probe"])} for t in q["targets"]], "cuda")
     (Path(run) / "quest.json").write_text(json.dumps(q | {"loaded": [{"text": t.text, "near": t.near, "weight": t.weight, "macro": t.macro} for t in targets]}, indent=1))
+    check, c = None, q.get("check")
+    if c:
+        import tempfile
+
+        from PIL import Image
+
+        from couch.agent.label import ask
+        from couch.agent.reward import Checker
+
+        d = Path(tempfile.mkdtemp(prefix="check_"))
+        counter = [0]
+
+        def judge(frame):
+            counter[0] += 1
+            p = d / f"{counter[0] % 64}.png"
+            Image.fromarray(frame).resize((frame.shape[1] * 2, frame.shape[0] * 2), Image.NEAREST).save(p)
+            a = ask(p, c["prompt"], model=c.get("model", "gpt-6-luna"), tag="check", timeout=2)
+            return a if isinstance(a, dict) else {}
+
+        check = Checker(judge, workers=int(c.get("workers", 4)), cap=int(c.get("calls", 3000)))
     return Quest(env.n, targets, Locator.load(root / q["locator"]), Avatar(root / q["avatar"], "cuda"), Counter(root / q["hud"], env.n), Path(run) / "visits.jsonl", env.buttons,
                  macro=tuple(q.get("macro", ("A", "A", "", "Z", "Z", "Z"))), p_macro=float(q.get("p_macro", 0.1)), seed=seed, delay=int(q.get("delay", 20)),
-                 skip=np.load(root / q["skip"]) if q.get("skip") else None, window=int(q.get("window", 1)))
+                 skip=np.load(root / q["skip"]) if q.get("skip") else None, window=int(q.get("window", 1)),
+                 check=check, check_rewards=c.get("rewards") if c else None, check_after=int(c.get("after", 3)) if c else 3, check_gap=int(c.get("gap", 30)) if c else 30, check_cap=int(c.get("cap", 3)) if c else 3)
 
 
 def explorer(args, env, run):

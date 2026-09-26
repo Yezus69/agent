@@ -122,9 +122,9 @@ def test_quest_scripted(tmp_path):
     assert labels[31][0] == ("course", "m2/9NM") and labels[34][0] == ("course", "m2/0M") and labels[40][0] == ("course", "m2/0")
     assert labels[31][2] == ("net", "m0/9") and labels[0][0] == ("net", "m0/0")
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
-    assert rows == [{"env": 1, "entry": 0, "ticks": 20, "m0": 0.0, "m1": 0.0, "n0": 0, "n1": 0, "macros": 0, "dark": False, "star": False},
-                    {"env": 0, "entry": 2, "ticks": 78, "m0": 7.0, "m1": 9.0, "n0": 6, "n1": 3, "macros": 6, "dark": True, "star": True},
-                    {"env": 0, "entry": 83, "ticks": 4, "m0": 2.0, "m1": 0.0, "n0": 0, "n1": 0, "macros": 0, "dark": True, "star": False}], rows
+    assert rows == [{"env": 1, "entry": 0, "ticks": 20, "m0": 0.0, "m1": 0.0, "n0": 0, "n1": 0, "macros": 0, "dark": False, "star": False, "checks": 0, "hits": 0},
+                    {"env": 0, "entry": 2, "ticks": 78, "m0": 7.0, "m1": 9.0, "n0": 6, "n1": 3, "macros": 6, "dark": True, "star": True, "checks": 0, "hits": 0},
+                    {"env": 0, "entry": 83, "ticks": 4, "m0": 2.0, "m1": 0.0, "n0": 0, "n1": 0, "macros": 0, "dark": True, "star": False, "checks": 0, "hits": 0}], rows
     s = q.stats()
     assert s["visits"] == 3 and s["macros"] == 6 and s["dark_ends"] == 2 and s["hud_deaths"] == 5 and s["stars"] == 1 and s["m0"] == 2.0 and s["near0"] == s["near1"] == 1 / 3, s
 
@@ -268,3 +268,29 @@ def test_quest_window(tmp_path):
         M.append(float(q.mass[0, 0]))
     assert M[0] == 4 and max(M[10:13]) == 4 and M[24] == 9 and M[20] == 4
     assert R[0] == 5 and sum(R[1:20]) == 0 and abs(R[24] - 2 * (9 / 8 - 4 / 8)) < 1e-6 and R[26] == 5
+
+
+def test_quest_check(tmp_path):
+    from couch.agent.reward import Checker
+
+    T, n = 60, 1
+    w = World(n, T, 1)
+    w.ok[:, 0] = True
+    w.mass[:, 0, 0] = 9
+    seen = []
+
+    def judge(frame):
+        seen.append(frame.shape)
+        return {"on_post": True, "post_sunk": False}
+
+    q = Quest(n, [Probe(w, 0, 8.0, 1.0, True)], Loc(w), Avatar(), Lives(w), tmp_path / "visits.jsonl", BUTTONS, p_macro=1.0, delay=0, arm=1,
+              check=Checker(judge, workers=1), check_rewards={"on_post": 10, "post_sunk": 25}, check_after=2, check_gap=5, check_cap=2)
+    R = []
+    for t in range(T):
+        w.t = t
+        r, end, on = q(None, w.frames(), torch.zeros(n, 300, 768), w.done[t])
+        q.hint(torch.cat([torch.full((n, 1), 7), torch.ones(n, 5, dtype=torch.long)], 1))
+        R.append(float(r[0]))
+    q.check.pool.shutdown(wait=True)
+    assert seen and all(s == (240, 320, 3) for s in seen)
+    assert sum(1 for x in R if x >= 10) == 2 and abs(sum(R) - (5 + 5 + 20)) < 1e-6, R
