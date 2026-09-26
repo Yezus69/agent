@@ -124,7 +124,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             st, bt, v, h2 = net.step(tok, prev, None, h)
             act = net.sample(st, bt, temperature, gen)
             if ppo:
-                r, end, on = task(env.telem(), d)
+                r, end, on = task(env, frames, patches, d)
                 if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
                     stats = ppo.update(v)
                     fresh = True
@@ -144,7 +144,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             pad[:, :act.shape[1]] = act.cpu().numpy()
             for i in range(n):
                 if live[i] and etick[i] % 10 == 0:
-                    rec.decision(i, etick[i], "net", "", frames[i], 0, 0.0)
+                    rec.decision(i, etick[i], *(task.label(i) if task and hasattr(task, "label") else ("net", "")), frames[i], 0, 0.0)
                 if i < film and live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i])
             etick += live

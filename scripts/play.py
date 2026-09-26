@@ -109,7 +109,8 @@ class DiagnosticTask:
         self.on, self.fin, self.dist, self.t, self.dying = np.zeros(n, bool), np.zeros(n, bool), np.full(n, np.nan, np.float32), np.zeros(n, int), np.zeros(n, bool)
         self.best, self.window = np.full(n, np.inf, np.float32), []
 
-    def __call__(self, t, d):
+    def __call__(self, env, frames, patches, d):
+        t = env.telem()
         course = t["level"] == 9
         pos = np.stack([t["x"], t["y"], t["z"]], 1)
         dist = np.linalg.norm(pos - self.target, axis=1)
@@ -173,6 +174,8 @@ def arguments():
     p.add_argument("--learn", help="save path: PPO on the policy (needs --task-diagnostic)")
     p.add_argument("--task-diagnostic", help="x,y,z,radius,limit: reward from TELEMETRY, diagnostic of the learning machinery only")
     p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--senses", help="locator.pt,map.pt: reward from the agent's own senses (own map height, course entry, new places)")
+    p.add_argument("--beta-off", type=float, default=1.0)
     return p
 
 
@@ -194,8 +197,8 @@ if __name__ == "__main__":
     args = p.parse_args()
     if (args.explore == "oracle") != args.oracle_diagnostic or (args.explore == "locator") != bool(args.locator):
         p.error("--explore oracle needs --oracle-diagnostic (evaluation only); --explore locator needs --locator")
-    if bool(args.learn) != bool(args.task_diagnostic) or (args.learn and not args.policy):
-        p.error("--learn needs --policy and --task-diagnostic")
+    if args.learn and (not args.policy or bool(args.task_diagnostic) == bool(args.senses)):
+        p.error("--learn needs --policy and exactly one of --task-diagnostic (telemetry, diagnostic only) or --senses")
     if args.policy and (args.explore or args.babble or args.shuffle):
         p.error("--policy drives every env alone: no --explore, --babble or --shuffle")
     from couch.agent.play import fly, play
@@ -214,10 +217,20 @@ if __name__ == "__main__":
             if args.learn:
                 from couch.agent.ppo import PPO
 
-                x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
-                task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
-                ppo = PPO(net, lr=args.lr)
-                (run / "DIAGNOSTIC_TELEMETRY_REWARD").write_text(args.task_diagnostic)
+                ppo = PPO(net, lr=args.lr, beta_off=args.beta_off)
+                if args.senses:
+                    import torch
+
+                    from couch.agent.avatar import Avatar
+                    from couch.agent.locate import Locator
+                    from couch.agent.reward import Senses
+
+                    lp, mp = args.senses.split(",")
+                    task = Senses(env.n, Locator.load(lp), Avatar(args.avatar, "cuda"), float(torch.load(mp, weights_only=False)["step"]), run / "visits.jsonl")
+                else:
+                    x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
+                    task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
+                    (run / "DIAGNOSTIC_TELEMETRY_REWARD").write_text(args.task_diagnostic)
             out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn)
         else:
             course = explorer(args, env, run) if args.explore else None
