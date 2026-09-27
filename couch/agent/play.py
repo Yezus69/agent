@@ -110,6 +110,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     frames = env.step(pad)
     last = time.time()
     clock = {k: [] for k in ("see", "net", "skill", "rec", "step")}
+    sync = torch.cuda.synchronize if dev.type == "cuda" else (lambda: None)
     try:
         while time.time() - t0 < minutes * 60 and not (episodes and done >= episodes) and not (run / "STOP").exists():
             c0 = time.perf_counter()
@@ -124,10 +125,12 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             h, hp = h * ~dm[None, :, None], hp * ~dm[None, :, None]
             prev = torch.where(dm[:, None], start, prev)
             patches, _ = eyes(np.stack(list(pool.map(roundtrip, frames))))
+            sync()
             c1 = time.perf_counter()
             tok = net.tokens(patches)
             st, bt, v, h2 = net.step(tok, prev, None, h)
             act = net.sample(st, bt, temperature, gen)
+            sync()
             c2 = time.perf_counter()
             if task:
                 r, end, on = task(env, frames, patches, d)
@@ -135,6 +138,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     act = task.hint(act)
             if skill is not None:
                 act = skill(act, patches, d, frames)
+            sync()
             c3 = time.perf_counter()
             if ppo:
                 if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
