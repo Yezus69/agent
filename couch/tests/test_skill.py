@@ -113,3 +113,21 @@ def test_double_jump(tmp_path):
     a, stick = [int(o[1]) for o in out], [int(o[0]) for o in out]
     assert a[:21] == [0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0] and a[21:42] == a[:21] and m.sdist[0] < 500
     assert stick[7:10] == [12] * 3 and stick[6] != 12 and stick[10] != 12
+
+
+def test_dropped_rewinds(tmp_path):
+    far, close = (0.9, (200.0, 130.0)), (0.9, (205.0, 157.0))
+    seq = [far] * 6 + [close] * 200
+    m = Mount(1, Fake(seq), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl")
+    act = torch.zeros(1, 4, dtype=torch.long)
+    cmds, modes = [], []
+    for t in range(40):
+        out = m(act, torch.zeros(1, 300, 768), np.array([False]))
+        cmds.append(out[0].tolist())
+        modes.append(int(m.mode[0]))
+        if modes[-1] == 2 and m.t[0] == 1 and len([c for c in modes if c == 2]) == 2:
+            m.dropped(np.array([True]))
+    k = modes.index(2)
+    z = [c[3] for c in cmds[k:k + 8]]
+    a = [c[1] for c in cmds[k:k + 8]]
+    assert a[:4] == [1, 1, 1, 1] and z[:5] == [0, 0, 0, 0, 1]

@@ -350,6 +350,13 @@ class Mount:
             out[g] = torch.as_tensor(cmd, device=out.device)[g]
         return out
 
+    def dropped(self, late):
+        for i in np.flatnonzero(late):
+            if self.mode[i] in (2, 3, 6):
+                self.t[i] -= 1
+            if self.jp[i] > 0:
+                self.jp[i] -= 1
+
     def label(self, i):
         return "PAMXCSR"[self.mode[i]]
 
