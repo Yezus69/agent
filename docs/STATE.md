@@ -5,6 +5,8 @@
 
 ## HANDOFF (written 2026-09-27 by Opus for the owner's return; supersedes the 09-26 10:30 handoff below)
 
+OWNER'S VERDICT ON RETURN (2026-09-27 evening): this is not the goal. The object skill is a hand-written recipe for one star on top of learned perception; the agent does not learn to play, it repeats one scripted routine and gets one star. The goal is an agent that LEARNS to play any game fully (for SM64: all the stars). The next session makes the approach general. Keep from here only what serves that: the measured facts, the real-time fleet and its latency lessons (rewind on dropped decisions, ~90 ms frame-to-pad at 16 envs), the evaluation protocol (pre-registration, shuffled control, looking at frames), the lock-step real-time proxy (--delay/--hold), and VLM labels of the agent's own frames as a teaching signal. The overnight lock-step A/B of --gate was stopped by the owner after 3 seed pairs: base 29 stars / 264 episodes, gate 25 / 264 (no gain).
+
 Result: the agent takes the Chain Chomp star ("Behind Chain Chomp's Gate") from power-on, frozen weights, new seeds, and in REAL TIME.
 Pre-registered: lock-step v2 24/192 vs 0 in every control (p 3.6e-5); real-time v3 22/192 vs 0/96 shuffled (p 8.7e-5); real-time v4 18/288 vs 0/96 (p 0.005; a latency-adaptive lead hurt, deleted); real-time v5 33/288 vs 0/96 (p 4.6e-5; lead 4.5 from the agent's own calibration). All frozen real-time evaluations: 73 stars in 768 episodes, 0 in 288 shuffled.
 Owner report with pictures: https://claude.ai/artifact/CsrX7Rjke6svu2DztxNRnG.
