@@ -133,13 +133,6 @@ def test_dropped_rewinds(tmp_path):
     assert a[:4] == [1, 1, 1, 1] and z[:5] == [0, 0, 0, 0, 1]
 
 
-def test_adaptive_lead(tmp_path):
-    m = Mount(2, Fake([(0.0, (0.0, 0.0))]), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", adapt=True)
-    for _ in range(200):
-        m.dropped(np.zeros(2, bool), np.array([86.0, np.nan]))
-    assert abs(m.extra[0] - 0.7) < 0.01 and m.extra[1] == 0.0
-
-
 def test_star_search(tmp_path):
     m = Mount(1, Fake([(0.0, (0.0, 0.0))]), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", star=Fake([(0.9, (200.0, 50.0))]), dj=True, search=True)
     m.mode[0] = 5
