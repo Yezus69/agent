@@ -1,4 +1,5 @@
 import argparse
+import functools
 import json
 import sys
 import zlib
@@ -127,6 +128,7 @@ def label(runs, spot_path, out, n, dev, every=3, lo=0.2, least=10.0, neg=0.15, w
 STORE = Path(__file__).resolve().parents[1] / "runs" / "s2" / "spot" / "frames.npz"
 
 
+@functools.lru_cache(1)
 def stored():
     z = np.load(STORE)
     return {k: j for j, k in enumerate(z["keys"])}, z
@@ -143,6 +145,9 @@ def film(ep, idx):
 def load(by):
     F, B, E, I = [], [], [], []
     for ep, rs in sorted(by.items()):
+        rs = rs if Path(ep).exists() else [r for r in rs if f"{ep}:{r[0]}" in stored()[0]]
+        if not rs:
+            continue
         F.append(film(ep, [i for i, _ in rs]))
         B += [b for _, b in rs]
         E += [ep] * len(rs)
