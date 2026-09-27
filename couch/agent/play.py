@@ -176,11 +176,11 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 late = (lag.random(n) < hold) & ~d
                 sent = np.where(late[:, None], sent, queue.pop(0))
             frames = env.step(sent if delay or hold else pad)
-            lat = env.latency_ms() if hasattr(env, "latency_ms") else None
             if skill is not None:
-                skill.dropped(late if hold else env.late_actions() if hasattr(env, "late_actions") else np.zeros(n, bool), lat)
+                skill.dropped(late if hold else env.late_actions() if hasattr(env, "late_actions") else np.zeros(n, bool))
             for k, a, b in (("see", c0, c1), ("net", c1, c2), ("skill", c2, c3), ("rec", c3, c4), ("step", c4, time.perf_counter())):
                 clock[k].append(b - a)
+            lat = env.latency_ms() if hasattr(env, "latency_ms") else None
             if lat is not None:
                 lats.extend(lat[np.isfinite(lat)].tolist())
             if time.time() - last >= 60:

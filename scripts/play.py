@@ -184,7 +184,7 @@ def arguments():
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
     p.add_argument("--lead", type=float, default=3.0, help="skill: leap when the post is within lead x approach speed (+ margin); real-time latency adds about one tick")
-    p.add_argument("--adapt", action="store_true", help="skill: add the measured real-time latency beyond lock-step to the leap lead")
+    p.add_argument("--gate", type=float, default=0.0, help="skill: take a run-up instead of a leap when the pixel heading estimate is more than this many degrees off the post (0 = off)")
     p.add_argument("--search", action="store_true", help="skill: after two failed double jumps near the star, jump sideways/back-diagonally in turn")
     p.add_argument("--size", type=float, default=0.0, help="skill: star distance from the star detector's box height, size / h - 900 (33000 fits BoB); 0 = ground-plane back-projection")
     p.add_argument("--lead-arms", default="", help="skill: Thompson-sample the leap lead per approach from these values; reward = own pixel on-post evidence (>= 3 ticks) in the first pound cycle")
@@ -293,7 +293,7 @@ if __name__ == "__main__":
 
                 post, mario, *ctx = args.skill.split(",")
                 skill = Mount(env.n, Spot(post), Feet(Avatar(mario, "cuda")) if mario.endswith("avatar.pt") else Spot(mario), env.buttons, run / "skill.jsonl", context=Avatar(ctx[0], "cuda") if ctx else None,
-                              pointer=Pointer() if args.point else None, mirror=args.skill_mirror, star=Spot(ctx[1]) if len(ctx) > 1 else None, runup=args.runup, gone=args.gone, dj=args.dj, lead=args.lead, adapt=args.adapt, search=args.search, size=args.size, arms=tuple(float(x) for x in args.lead_arms.split(",") if x))
+                              pointer=Pointer() if args.point else None, mirror=args.skill_mirror, star=Spot(ctx[1]) if len(ctx) > 1 else None, runup=args.runup, gone=args.gone, dj=args.dj, lead=args.lead, search=args.search, size=args.size, gate=args.gate, arms=tuple(float(x) for x in args.lead_arms.split(",") if x))
             out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, skill=skill, delay=args.delay, hold=args.hold)
         else:
             course = explorer(args, env, run) if args.explore else None
