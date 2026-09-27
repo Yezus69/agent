@@ -83,3 +83,20 @@ def test_star_phase(tmp_path):
     assert 5 in modes and m.proto[0] is not None
     ev = [json.loads(l)["event"] for l in open(tmp_path / "s.jsonl")]
     assert "star" in ev and "pointed" in ev
+
+
+def test_runup(tmp_path):
+    far, close = (0.9, (200.0, 130.0)), (0.9, (205.0, 150.0))
+    seq = [far] * 3 + [close] * 200
+    m = Mount(1, Fake(seq), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", runup=1)
+    act = torch.zeros(1, 4, dtype=torch.long)
+    modes, cmds = [], []
+    for t in range(60):
+        out = m(act, torch.zeros(1, 300, 768), np.array([False]))
+        modes.append(int(m.mode[0]))
+        cmds.append(out[0].tolist())
+    k = modes.index(6)
+    assert cmds[k][0] == cell(-(ground(np.array([205.0, 150.0]), np.radians(7.7), 264.0) - ground(FEET, np.radians(7.7), 264.0)))
+    assert modes[k:k + 16] == [6] * 16 and modes[k + 16] == 1 and 2 in modes[k + 16:]
+    ev = [json.loads(l)["event"] for l in open(tmp_path / "s.jsonl")]
+    assert ev[:4] == ["approach", "runup", "reapproach", "mount"]

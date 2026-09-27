@@ -93,7 +93,7 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=-10.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False, star=None):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False, star=None, runup=0, fast=60.0, close=220.0, back_d=600.0, back_t=16):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
@@ -101,7 +101,8 @@ class Mount:
         self.tall, self.check, self.again, self.pointer, self.star_h, self.sim, self.knock, self.stardet = tall, check, again, pointer, star_h, sim, knock, star
         self.sweep, self.max_stints, self.ask_every, self.refresh, self.star_cap, self.turn, self.hop_v, self.align, self.gain_px, self.nulls, self.rounds, self.msim, self.blind, self.back, self.hop_d, self.near_v = sweep, max_stints, ask, refresh, star_cap, turn, hop_v, align, gain_px, nulls, rounds, margin_sim, blind, back, hop_d, near_v
         self.mode, self.t, self.seen, self.miss, self.rest, self.hits, self.onc, self.low, self.round, self.null, self.stints = (np.zeros(n, int) for _ in range(11))
-        self.pounded = np.zeros(n, bool)
+        self.pounded, self.runs = np.zeros(n, bool), np.zeros(n, int)
+        self.runup, self.fast, self.close, self.back_d, self.back_t = runup, fast, close, back_d, back_t
         self.hud = torch.zeros(15, 20, dtype=torch.bool)
         self.hud[:2], self.hud[13:, 16:] = True, True
         self.track = [[] for _ in range(n)]
@@ -110,7 +111,7 @@ class Mount:
         self.proto, self.held, self.shist = [None] * n, [None] * n, [[] for _ in range(n)]
         self.asked, self.found, self.leap, self.vstar, self.ustar, self.sdist = np.full(n, -10**9), np.full(n, -10**9), np.full(n, -10**9), np.full(n, 999.0), np.full(n, 999.0), np.full(n, 9999.0)
         self.going, self.clock, self.ep = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
-        self.count = {k: 0 for k in ("approach", "mount", "pound", "knocked", "again", "remount", "unsure", "lost", "timeout", "star", "pointed", "star_jump", "star_timeout", "star_giveup", "noctx", "track")}
+        self.count = {k: 0 for k in ("approach", "mount", "pound", "knocked", "again", "remount", "unsure", "lost", "timeout", "star", "pointed", "star_jump", "star_timeout", "star_giveup", "noctx", "track", "runup", "reapproach")}
 
     def event(self, i, what, **kw):
         self.count[what] = self.count.get(what, 0) + 1
@@ -230,22 +231,28 @@ class Mount:
                     self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i], self.vstar[i], self.ustar[i], self.sdist[i] = -10**9, -10**9, -10**9, None, [], 999.0, 999.0, 9999.0
                     self.event(i, "star", why="chomp gone")
                 elif self.rest[i] == 0 and self.seen[i] >= self.see and dist[i] < self.far and ctx[i]:
-                    self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
+                    self.mode[i], self.t[i], self.miss[i], self.hist[i], self.runs[i] = 1, 0, 0, [], 0
                     self.event(i, "approach", dist=round(float(dist[i])))
             elif m == 1:
                 if det[i]:
                     self.miss[i], self.dir[i] = 0, cell(vec[i], 2 if dist[i] > self.near else 1, self.rng)
-                    self.hist[i].append(dist[i])
+                    self.hist[i].append(vec[i].copy())
                 else:
                     self.miss[i] += 1
-                h = self.hist[i]
+                h = [float(np.linalg.norm(x)) for x in self.hist[i]]
                 blocked = det[i] and len(h) > self.stall and h[-1] < 200 and h[-1 - self.stall] - h[-1] < self.gain
                 s = min(3, len(h) - 1)
                 v = float(np.clip((h[-1 - s] - h[-1]) / s, 0, 120)) if s > 0 else 0.0
-                if det[i] and (dist[i] < max(self.touch, self.lead * v + self.margin) or blocked):
-                    self.mode[i], self.t[i], self.round[i] = 2, 0, 0
+                if det[i] and (dist[i] < max(self.touch, self.lead * v + self.margin) or blocked) and v < self.fast and dist[i] < self.close and self.runs[i] < self.runup:
+                    self.mode[i], self.t[i], self.runs[i] = 6, 0, self.runs[i] + 1
+                    self.dir[i] = cell(-vec[i], 2, self.rng)
+                    self.event(i, "runup", dist=round(float(dist[i])), speed=round(v), blocked=bool(blocked))
+                elif det[i] and (dist[i] < max(self.touch, self.lead * v + self.margin) or blocked):
+                    self.mode[i], self.t[i], self.round[i], self.runs[i] = 2, 0, 0, 0
                     self.dir[i] = cell(vec[i], 2, self.rng)
-                    self.event(i, "mount", dist=round(float(dist[i])), speed=round(v), blocked=bool(blocked))
+                    g = self.hist[i][-3] - self.hist[i][-1] if len(self.hist[i]) >= 3 else np.zeros(2)
+                    herr = float(np.degrees(np.arctan2(g[0] * vec[i][1] - g[1] * vec[i][0], g @ vec[i]))) if np.linalg.norm(g) > 1 else None
+                    self.event(i, "mount", dist=round(float(dist[i])), speed=round(v), blocked=bool(blocked), herr=herr and round(herr))
                 elif self.miss[i] > self.lost or self.t[i] > self.cap:
                     self.event(i, "lost" if self.miss[i] > self.lost else "timeout")
                     self.mode[i], self.rest[i] = 0, self.rest0
@@ -284,6 +291,12 @@ class Mount:
                     else:
                         self.mode[i], self.rest[i] = 0, 10
                         self.event(i, "unsure", low=int(self.low[i]), hits=int(self.hits[i]))
+            elif m == 6:
+                if det[i]:
+                    self.dir[i] = cell(-vec[i], 2, self.rng)
+                if (det[i] and dist[i] > self.back_d) or self.t[i] >= self.back_t:
+                    self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
+                    self.event(i, "reapproach", dist=round(float(dist[i])) if det[i] else None)
             elif m == 5:
                 self.hits[i] = self.hits[i] + 1 if tall[i] and not onp[i] else 0
                 if self.proto[i] is None and self.hits[i] >= self.again:
@@ -302,7 +315,7 @@ class Mount:
                         self.mode[i], self.rest[i] = 0, 10 * self.rest0
                     self.event(i, "star_timeout", stint=int(self.stints[i]))
             m, t = self.mode[i], self.t[i]
-            if m == 1:
+            if m in (1, 6):
                 cmd[i, 0] = self.dir[i]
             elif m == 2:
                 cmd[i, 0] = self.dir[i] if t < self.mnt[1] else NEUTRAL
@@ -321,7 +334,7 @@ class Mount:
         return out
 
     def label(self, i):
-        return "PAMXCS"[self.mode[i]]
+        return "PAMXCSR"[self.mode[i]]
 
     def stats(self):
         c, self.count = self.count, {k: 0 for k in self.count}
