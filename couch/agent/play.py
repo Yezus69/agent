@@ -93,7 +93,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, skill=None):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, skill=None, delay=0, hold=0.0):
     run, dev, n = Path(run), torch.device(device), env.n
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
@@ -108,6 +108,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     etick, done, lats, t0 = np.zeros(n, int), 0, [], time.time()
     hp, pending, fresh = h.clone(), None, True
     frames = env.step(pad)
+    queue, sent, lag = [pad.copy() for _ in range(delay)], pad.copy(), np.random.default_rng(seed + 1)
     last = time.time()
     clock = {k: [] for k in ("see", "net", "skill", "rec", "step")}
     sync = torch.cuda.synchronize if dev.type == "cuda" else (lambda: None)
@@ -170,7 +171,11 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     rec.frame(i, etick[i], pad[i].copy(), frames[i])
             etick += live
             c4 = time.perf_counter()
-            frames = env.step(pad)
+            if delay or hold:
+                queue.append(pad.copy())
+                late = (lag.random(n) < hold) & ~d
+                sent = np.where(late[:, None], sent, queue.pop(0))
+            frames = env.step(sent if delay or hold else pad)
             for k, a, b in (("see", c0, c1), ("net", c1, c2), ("skill", c2, c3), ("rec", c3, c4), ("step", c4, time.perf_counter())):
                 clock[k].append(b - a)
             lat = env.latency_ms() if hasattr(env, "latency_ms") else None
