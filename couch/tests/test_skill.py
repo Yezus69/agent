@@ -100,3 +100,11 @@ def test_runup(tmp_path):
     assert modes[k:k + 16] == [6] * 16 and modes[k + 16] == 1 and 2 in modes[k + 16:]
     ev = [json.loads(l)["event"] for l in open(tmp_path / "s.jsonl")]
     assert ev[:4] == ["approach", "runup", "reapproach", "mount"]
+
+
+def test_double_jump(tmp_path):
+    m = Mount(1, Fake([(0.0, (0.0, 0.0))]), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", star=Fake([(0.9, (200.0, 50.0))]), dj=True)
+    m.mode[0] = 5
+    act = torch.zeros(1, 4, dtype=torch.long)
+    a = [int(m(act, torch.zeros(1, 300, 768), np.array([False]), np.zeros((1, 240, 320, 3), np.uint8))[0, 1]) for _ in range(28)]
+    assert a[:14] == [1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1] and a[14:28] == a[:14] and m.sdist[0] < 500
