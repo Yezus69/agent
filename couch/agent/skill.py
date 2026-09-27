@@ -105,7 +105,7 @@ class Mount:
         self.tall, self.check, self.again, self.pointer, self.star_h, self.sim, self.knock, self.stardet = tall, check, again, pointer, star_h, sim, knock, star
         self.sweep, self.max_stints, self.ask_every, self.refresh, self.star_cap, self.turn, self.hop_v, self.align, self.gain_px, self.nulls, self.rounds, self.msim, self.blind, self.back, self.hop_d, self.near_v = sweep, max_stints, ask, refresh, star_cap, turn, hop_v, align, gain_px, nulls, rounds, margin_sim, blind, back, hop_d, near_v
         self.mode, self.t, self.seen, self.miss, self.rest, self.hits, self.onc, self.low, self.round, self.null, self.stints = (np.zeros(n, int) for _ in range(11))
-        self.pounded, self.runs = np.zeros(n, bool), np.zeros(n, int)
+        self.pounded, self.runs, self.oncyc = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
         self.runup, self.fast, self.close, self.back_d, self.back_t, self.gone, self.dj = runup, fast, close, back_d, back_t, gone, dj
         self.jp, self.swing, self.last = np.full(n, -1), np.radians(swing), np.zeros((n, 2))
         self.adapt, self.extra, self.search, self.djn, self.jdir = adapt, np.zeros(n), search, np.zeros(n, int), np.full(n, -1)
@@ -117,7 +117,7 @@ class Mount:
         self.proto, self.held, self.shist = [None] * n, [None] * n, [[] for _ in range(n)]
         self.asked, self.found, self.leap, self.vstar, self.ustar, self.sdist = np.full(n, -10**9), np.full(n, -10**9), np.full(n, -10**9), np.full(n, 999.0), np.full(n, 999.0), np.full(n, 9999.0)
         self.going, self.clock, self.ep = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
-        self.count = {k: 0 for k in ("approach", "mount", "pound", "knocked", "again", "remount", "unsure", "lost", "timeout", "star", "pointed", "star_jump", "star_timeout", "star_giveup", "noctx", "track", "runup", "reapproach", "double_jump")}
+        self.count = {k: 0 for k in ("approach", "mount", "pound", "knocked", "again", "remount", "unsure", "lost", "timeout", "star", "pointed", "star_jump", "star_timeout", "star_giveup", "noctx", "track", "runup", "reapproach", "double_jump", "cycle")}
 
     def event(self, i, what, **kw):
         self.count[what] = self.count.get(what, 0) + 1
@@ -287,6 +287,10 @@ class Mount:
                     self.event(i, "pound")
             elif m == 3:
                 self.pounded[i] |= bool(onp[i])
+                self.oncyc[i] += int(onp[i])
+                if self.t[i] % self.cycle == self.cycle - 1:
+                    self.event(i, "cycle", on=int(self.oncyc[i]))
+                    self.oncyc[i] = 0
                 if self.t[i] % self.cycle >= self.cycle - 2 and det[i] and not onp[i] and dist[i] > self.knock:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = (1, 0, 0, []) if ctx[i] else (0, 0, 0, [])
                     self.rest[i] = 0 if ctx[i] or (self.gone and self.pounded[i]) else self.rest0
