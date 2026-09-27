@@ -93,7 +93,7 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=-10.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False, star=None, runup=0, fast=60.0, close=220.0, back_d=380.0, back_t=20, swing=100.0, gone=0, dj=False):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False, star=None, runup=0, fast=60.0, close=220.0, back_d=600.0, back_t=30, swing=100.0, gone=0, dj=False):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch

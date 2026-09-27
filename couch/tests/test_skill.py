@@ -91,7 +91,7 @@ def test_runup(tmp_path):
     m = Mount(1, Fake(seq), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", runup=1)
     act = torch.zeros(1, 4, dtype=torch.long)
     modes, cmds = [], []
-    for t in range(60):
+    for t in range(80):
         out = m(act, torch.zeros(1, 300, 768), np.array([False]))
         modes.append(int(m.mode[0]))
         cmds.append(out[0].tolist())
@@ -100,7 +100,7 @@ def test_runup(tmp_path):
     s = m.side(v)
     assert v[0] > 0 and abs(np.degrees(np.arctan2(s[0] * v[1] - s[1] * v[0], s @ v))) > 95 and s[1] > 0
     assert cmds[k][0] == cell(s)
-    assert modes[k:k + 20] == [6] * 20 and modes[k + 20] == 1 and cmds[k + 20][0] == cell(v) and 2 in modes[k + 20:]
+    assert modes[k:k + 30] == [6] * 30 and modes[k + 30] == 1 and cmds[k + 30][0] == cell(v) and 2 in modes[k + 30:]
     ev = [json.loads(l)["event"] for l in open(tmp_path / "s.jsonl")]
     assert ev[:4] == ["approach", "runup", "reapproach", "mount"]
 
