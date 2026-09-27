@@ -3,7 +3,7 @@ from collections import Counter
 from pathlib import Path
 run = Path(sys.argv[1])
 eps = [json.loads(l) for l in open(run / "eval_episodes.jsonl")]
-full = [e for e in eps if e["ticks"] >= int(sys.argv[2]) - 5] if len(sys.argv) > 2 else eps
+full = [e for e in eps if e["ticks"] >= 0.95 * int(sys.argv[2])] if len(sys.argv) > 2 else eps
 rt = json.loads((run / "runtime.json").read_text()) if (run / "runtime.json").exists() else None
 last = [json.loads(l) for l in open(run / "log.jsonl") if "deadlines" in l]
 ev = Counter(json.loads(l)["event"] for l in open(run / "skill.jsonl")) if (run / "skill.jsonl").exists() else {}

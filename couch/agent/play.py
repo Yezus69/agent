@@ -107,8 +107,10 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     hp, pending, fresh = h.clone(), None, True
     frames = env.step(pad)
     last = time.time()
+    clock = {k: [] for k in ("see", "net", "skill", "rec", "step")}
     try:
         while time.time() - t0 < minutes * 60 and not (episodes and done >= episodes) and not (run / "STOP").exists():
+            c0 = time.perf_counter()
             d, live = env.dones(), env.live()
             if watch:
                 watch(env.telem(), d)
@@ -120,15 +122,18 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             h, hp = h * ~dm[None, :, None], hp * ~dm[None, :, None]
             prev = torch.where(dm[:, None], start, prev)
             patches, _ = eyes(np.stack(list(pool.map(roundtrip, frames))))
+            c1 = time.perf_counter()
             tok = net.tokens(patches)
             st, bt, v, h2 = net.step(tok, prev, None, h)
             act = net.sample(st, bt, temperature, gen)
+            c2 = time.perf_counter()
             if task:
                 r, end, on = task(env, frames, patches, d)
                 if hasattr(task, "hint"):
                     act = task.hint(act)
             if skill is not None:
                 act = skill(act, patches, d, frames)
+            c3 = time.perf_counter()
             if ppo:
                 if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
                     stats = ppo.update(v)
@@ -158,7 +163,10 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 if i < film and live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i])
             etick += live
+            c4 = time.perf_counter()
             frames = env.step(pad)
+            for k, a, b in (("see", c0, c1), ("net", c1, c2), ("skill", c2, c3), ("rec", c3, c4), ("step", c4, time.perf_counter())):
+                clock[k].append(b - a)
             lat = env.latency_ms() if hasattr(env, "latency_ms") else None
             if lat is not None:
                 lats.extend(lat[np.isfinite(lat)].tolist())
@@ -167,6 +175,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 row = {"minutes": round((last - t0) / 60, 1), "episodes": done, "ticks": int(etick.sum())}
                 if hasattr(env, "deadline_stats"):
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
+                row |= {"loop_ms": {k: np.percentile(v, [50, 99, 100]).__mul__(1000).round(1).tolist() for k, v in clock.items() if v}}
+                clock = {k: [] for k in clock}
                 log(run, row | (task.stats() if task and not ppo else {}) | (skill.stats() if skill is not None else {}))
     finally:
         for i in range(n):

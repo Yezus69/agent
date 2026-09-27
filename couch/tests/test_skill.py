@@ -106,5 +106,7 @@ def test_double_jump(tmp_path):
     m = Mount(1, Fake([(0.0, (0.0, 0.0))]), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", star=Fake([(0.9, (200.0, 50.0))]), dj=True)
     m.mode[0] = 5
     act = torch.zeros(1, 4, dtype=torch.long)
-    a = [int(m(act, torch.zeros(1, 300, 768), np.array([False]), np.zeros((1, 240, 320, 3), np.uint8))[0, 1]) for _ in range(28)]
-    assert a[:14] == [1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1] and a[14:28] == a[:14] and m.sdist[0] < 500
+    out = [m(act, torch.zeros(1, 300, 768), np.array([False]), np.zeros((1, 240, 320, 3), np.uint8))[0] for _ in range(42)]
+    a, stick = [int(o[1]) for o in out], [int(o[0]) for o in out]
+    assert a[:21] == [0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0] and a[21:42] == a[:21] and m.sdist[0] < 500
+    assert stick[7:10] == [12] * 3 and stick[6] != 12 and stick[10] != 12

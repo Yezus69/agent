@@ -190,9 +190,9 @@ class Mount:
             self.jp[i] = 0
             self.event(i, "double_jump", d=round(float(min(self.sdist[i], 9999))))
         if self.jp[i] >= 0:
-            cmd[i, 0] = self.dir[i]
-            cmd[i, self.a] = int(self.jp[i] < 3 or self.jp[i] >= 9)
-            self.jp[i] = self.jp[i] + 1 if self.jp[i] < 13 else -1
+            cmd[i, 0] = NEUTRAL if 7 <= self.jp[i] <= 9 else self.dir[i]
+            cmd[i, self.a] = int(1 <= self.jp[i] <= 3 or 10 <= self.jp[i] <= 14)
+            self.jp[i] = self.jp[i] + 1 if self.jp[i] < 20 else -1
         elif t - self.found[i] <= 1:
             cmd[i, 0] = self.dir[i]
             cmd[i, self.a] = int(close)
@@ -231,7 +231,7 @@ class Mount:
         cmd[:, 0] = NEUTRAL
         for i in range(len(det)):
             if d[i]:
-                self.mode[i], self.seen[i], self.rest[i], self.hist[i], self.ep[i], self.stints[i], self.pounded[i] = 0, 0, 0, [], self.ep[i] + 1, 0, False
+                self.mode[i], self.seen[i], self.rest[i], self.hist[i], self.ep[i], self.stints[i], self.pounded[i], self.runs[i] = 0, 0, 0, [], self.ep[i] + 1, 0, False, 0
             self.seen[i] = self.seen[i] + 1 if det[i] else 0
             self.t[i] += 1
             m = self.mode[i]
@@ -242,7 +242,7 @@ class Mount:
                     self.asked[i], self.found[i], self.leap[i], self.proto[i], self.track[i], self.vstar[i], self.ustar[i], self.sdist[i] = -10**9, -10**9, -10**9, None, [], 999.0, 999.0, 9999.0
                     self.event(i, "star", why="chomp gone")
                 elif self.rest[i] == 0 and self.seen[i] >= self.see and dist[i] < self.far and ctx[i]:
-                    self.mode[i], self.t[i], self.miss[i], self.hist[i], self.runs[i] = 1, 0, 0, [], 0
+                    self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
                     self.event(i, "approach", dist=round(float(dist[i])))
             elif m == 1:
                 if det[i]:
@@ -262,7 +262,7 @@ class Mount:
                     self.mode[i], self.t[i], self.round[i], self.runs[i] = 2, 0, 0, 0
                     self.dir[i] = cell(vec[i], 2, self.rng)
                     g = self.hist[i][-3] - self.hist[i][-1] if len(self.hist[i]) >= 3 else np.zeros(2)
-                    herr = float(np.degrees(np.arctan2(g[0] * vec[i][1] - g[1] * vec[i][0], g @ vec[i]))) if np.linalg.norm(g) > 1 else None
+                    herr = float(np.degrees(np.arctan2(g[1] * vec[i][0] - g[0] * vec[i][1], g @ vec[i]))) if np.linalg.norm(g) > 1 else None
                     self.event(i, "mount", dist=round(float(dist[i])), speed=round(v), blocked=bool(blocked), herr=herr and round(herr))
                 elif self.miss[i] > self.lost or self.t[i] > self.cap:
                     self.event(i, "lost" if self.miss[i] > self.lost else "timeout")
@@ -307,6 +307,7 @@ class Mount:
                     self.dir[i] = cell(-vec[i], 2, self.rng)
                 if (det[i] and dist[i] > self.back_d) or self.t[i] >= self.back_t:
                     self.mode[i], self.t[i], self.miss[i], self.hist[i] = 1, 0, 0, []
+                    self.dir[i] = cell(vec[i], 2, self.rng) if det[i] else 24 - self.dir[i]
                     self.event(i, "reapproach", dist=round(float(dist[i])) if det[i] else None)
             elif m == 5:
                 self.hits[i] = self.hits[i] + 1 if tall[i] and not onp[i] else 0
