@@ -149,3 +149,11 @@ def test_star_search(tmp_path):
     ev = [json.loads(l) for l in open(tmp_path / "s.jsonl") if '"double_jump"' in l]
     assert [e["n"] for e in ev] == [1, 2, 3, 4] and ev[0]["search"] == -1 and ev[2]["search"] >= 0 and ev[3]["search"] >= 0 and ev[2]["search"] != ev[3]["search"]
     assert stick[2 * 21 + 1] == ev[2]["search"] and stick[1] != ev[2]["search"]
+
+
+def test_star_size_distance(tmp_path):
+    m = Mount(1, Fake([(0.0, (0.0, 0.0))]), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", star=Fake([(0.9, (200.0, 50.0))]), size=33000.0)
+    m.mode[0] = 5
+    act = torch.zeros(1, 4, dtype=torch.long)
+    m(act, torch.zeros(1, 300, 768), np.array([False]), np.zeros((1, 240, 320, 3), np.uint8))
+    assert abs(m.sdist[0] - (33000.0 / 40.0 - 900.0 if 33000.0 / 40.0 > 900 else 0.0)) < 1e-6

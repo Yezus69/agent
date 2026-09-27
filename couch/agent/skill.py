@@ -97,7 +97,7 @@ class Pointer:
 class Mount:
     def __init__(self, n, spot, mario, buttons, log, pitch=7.7, height=264.0, far=1600.0, near=0.0, touch=70.0, see=3, lost=10, cap=200, rest=50,
                  pounds=5, cycle=13, mount=(3, 3, 12), lead=3, margin=-10.0, stall=4, gain=12.0, context=None, window=200, least=3.0, sightings=3,
-                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False, star=None, runup=0, fast=60.0, close=220.0, back_d=600.0, back_t=30, swing=100.0, gone=0, dj=False, adapt=False, search=False):
+                 tall=12.0, check=20, again=5, pointer=None, star_h=457.0, sim=0.7, margin_sim=0.3, ask=15, refresh=30, star_cap=600, max_stints=4, turn=30, sweep=5, hop_v=999.0, align=30.0, gain_px=150.0, blind=12, back=8, hop_d=500.0, near_v=60.0, nulls=8, rounds=2, knock=180.0, mirror=False, star=None, runup=0, fast=60.0, close=220.0, back_d=600.0, back_t=30, swing=100.0, gone=0, dj=False, adapt=False, search=False, size=0.0):
         self.spot, self.mario, self.log, self.context, self.window, self.least, self.sightings, self.mirror = spot, mario, log, context, window, least, sightings, mirror
         self.a, self.z = buttons.index("A") + 1, buttons.index("Z") + 1
         self.pitch, self.height, self.far, self.near, self.touch = np.radians(pitch), height, far, near, touch
@@ -108,7 +108,7 @@ class Mount:
         self.pounded, self.runs, self.oncyc = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int)
         self.runup, self.fast, self.close, self.back_d, self.back_t, self.gone, self.dj = runup, fast, close, back_d, back_t, gone, dj
         self.jp, self.swing, self.last = np.full(n, -1), np.radians(swing), np.zeros((n, 2))
-        self.adapt, self.extra, self.search, self.djn, self.jdir = adapt, np.zeros(n), search, np.zeros(n, int), np.full(n, -1)
+        self.adapt, self.extra, self.search, self.djn, self.jdir, self.size = adapt, np.zeros(n), search, np.zeros(n, int), np.full(n, -1), size
         self.hud = torch.zeros(15, 20, dtype=torch.bool)
         self.hud[:2], self.hud[13:, 16:] = True, True
         self.track = [[] for _ in range(n)]
@@ -168,9 +168,9 @@ class Mount:
         if self.pointer is not None and i not in self.pointer.pending and t - self.asked[i] >= (self.refresh if self.proto[i] is not None and t - self.found[i] <= 10 else self.ask_every):
             if self.pointer.submit(i, frames[i]):
                 self.asked[i], self.held[i] = t, patches[i].detach().clone()
-        seen, uv, best = False, None, 0.0
+        seen, uv, best, h = False, None, 0.0, 0.0
         if self.sd is not None and self.sd[0][i] >= self.stardet.thr:
-            uv, best = np.array([self.sd[1][i, 0], self.sd[1][i, 1] - self.sd[2][i] / 2]), float(self.sd[0][i])
+            uv, best, h = np.array([self.sd[1][i, 0], self.sd[1][i, 1] - self.sd[2][i] / 2]), float(self.sd[0][i]), float(self.sd[2][i])
         elif self.proto[i] is not None:
             s = (centred(patches[i]) @ self.proto[i].T).amax(1).view(15, 20).masked_fill(self.hud.to(patches.device), -1.0)
             best, med = float(s.max()), float(s.median())
@@ -185,7 +185,7 @@ class Mount:
             g, ok = plane(uv, self.pitch, self.height - self.star_h)
             vec = g - ground(self.feet[i], self.pitch, self.height)
             ang = float(np.arctan2(vec[0], vec[1])) if ok else float(np.arctan2(uv[0] - self.feet[i, 0], self.gain_px))
-            self.sdist[i] = float(np.linalg.norm(vec)) if ok else 9999.0
+            self.sdist[i] = max(0.0, self.size / max(h, 1.0) - 900.0) if self.size and h > 0 else float(np.linalg.norm(vec)) if ok else 9999.0
             du = np.degrees(ang)
             self.found[i], self.dir[i], self.vstar[i], self.ustar[i], seen = t, cell(np.array([np.sin(ang), np.cos(ang)]), 2, self.rng), uv[1], du, True
             if self.vstar[i] < self.hop_v and abs(du) < self.align and t - self.leap[i] > 20:

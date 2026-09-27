@@ -186,6 +186,7 @@ def arguments():
     p.add_argument("--lead", type=float, default=3.0, help="skill: leap when the post is within lead x approach speed (+ margin); real-time latency adds about one tick")
     p.add_argument("--adapt", action="store_true", help="skill: add the measured real-time latency beyond lock-step to the leap lead")
     p.add_argument("--search", action="store_true", help="skill: after two failed double jumps near the star, jump sideways/back-diagonally in turn")
+    p.add_argument("--size", type=float, default=0.0, help="skill: star distance from the star detector's box height, size / h - 900 (33000 fits BoB); 0 = ground-plane back-projection")
     p.add_argument("--point", action="store_true", help="skill: after pounding, System 2 (VLM) points at the Power Star and the skill tracks and jumps into it")
     p.add_argument("--quest", help="quest.json: reward from the task's target probes, HUD deaths and the HUD star digit, with the macro hint; without --learn it logs the reward of frozen play")
     return p
@@ -291,7 +292,7 @@ if __name__ == "__main__":
 
                 post, mario, *ctx = args.skill.split(",")
                 skill = Mount(env.n, Spot(post), Feet(Avatar(mario, "cuda")) if mario.endswith("avatar.pt") else Spot(mario), env.buttons, run / "skill.jsonl", context=Avatar(ctx[0], "cuda") if ctx else None,
-                              pointer=Pointer() if args.point else None, mirror=args.skill_mirror, star=Spot(ctx[1]) if len(ctx) > 1 else None, runup=args.runup, gone=args.gone, dj=args.dj, lead=args.lead, adapt=args.adapt, search=args.search)
+                              pointer=Pointer() if args.point else None, mirror=args.skill_mirror, star=Spot(ctx[1]) if len(ctx) > 1 else None, runup=args.runup, gone=args.gone, dj=args.dj, lead=args.lead, adapt=args.adapt, search=args.search, size=args.size)
             out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, skill=skill, delay=args.delay, hold=args.hold)
         else:
             course = explorer(args, env, run) if args.explore else None
