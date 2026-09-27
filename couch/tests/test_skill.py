@@ -131,3 +131,21 @@ def test_dropped_rewinds(tmp_path):
     z = [c[3] for c in cmds[k:k + 8]]
     a = [c[1] for c in cmds[k:k + 8]]
     assert a[:4] == [1, 1, 1, 1] and z[:5] == [0, 0, 0, 0, 1]
+
+
+def test_adaptive_lead(tmp_path):
+    m = Mount(2, Fake([(0.0, (0.0, 0.0))]), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", adapt=True)
+    for _ in range(200):
+        m.dropped(np.zeros(2, bool), np.array([86.0, np.nan]))
+    assert abs(m.extra[0] - 0.7) < 0.01 and m.extra[1] == 0.0
+
+
+def test_star_search(tmp_path):
+    m = Mount(1, Fake([(0.0, (0.0, 0.0))]), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", star=Fake([(0.9, (200.0, 50.0))]), dj=True, search=True)
+    m.mode[0] = 5
+    act = torch.zeros(1, 4, dtype=torch.long)
+    out = [m(act, torch.zeros(1, 300, 768), np.array([False]), np.zeros((1, 240, 320, 3), np.uint8))[0] for _ in range(21 * 4)]
+    stick = [int(o[0]) for o in out]
+    ev = [json.loads(l) for l in open(tmp_path / "s.jsonl") if '"double_jump"' in l]
+    assert [e["n"] for e in ev] == [1, 2, 3, 4] and ev[0]["search"] == -1 and ev[2]["search"] >= 0 and ev[3]["search"] >= 0 and ev[2]["search"] != ev[3]["search"]
+    assert stick[2 * 21 + 1] == ev[2]["search"] and stick[1] != ev[2]["search"]
