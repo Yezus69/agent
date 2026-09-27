@@ -22,7 +22,7 @@ log "scored"
 import sys, subprocess
 text = sys.argv[1]
 p = "docs/STATE.md"; s = open(p, encoding="utf-8").read()
-marker = "- Scoring: `python runs/s2/score_post.py <runs>`"
+marker = "- Scoring: `python runs/s2/score_post.py <runs>`"; assert marker in s
 s = s.replace(marker, "- PRE-REGISTERED FROZEN EVALUATION v2, final (controls re-run after the disk-full crash; runs/s2/PREREG_eval2.md): " + " ".join(text.split()) + "\n" + marker, 1)
 open(p, "w", encoding="utf-8").write(s)
 subprocess.run(["git", "add", "docs/STATE.md"]); subprocess.run(["git", "commit", "-q", "-m", "STATE: pre-registered frozen evaluation v2, final (controls re-run)\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"])

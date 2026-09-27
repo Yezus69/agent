@@ -1,0 +1,84 @@
+{
+ "arms": {
+  "full_a": {
+   "run": "runs/s2/eval2/full_a",
+   "episodes": 96,
+   "course": 90,
+   "plateau": 86,
+   "within300": 73,
+   "eps_pound": 35,
+   "pounds": 73,
+   "released": 29,
+   "stars": 12,
+   "deaths": 150
+  },
+  "full_b": {
+   "run": "runs/s2/eval2/full_b",
+   "episodes": 96,
+   "course": 86,
+   "plateau": 80,
+   "within300": 63,
+   "eps_pound": 24,
+   "pounds": 56,
+   "released": 18,
+   "stars": 12,
+   "deaths": 133
+  },
+  "shuffled": {
+   "run": "runs/s2/eval2/shuffled",
+   "episodes": 96,
+   "course": 91,
+   "plateau": 87,
+   "within300": 37,
+   "eps_pound": 0,
+   "pounds": 0,
+   "released": 0,
+   "stars": 0,
+   "deaths": 91
+  },
+  "s2off": {
+   "run": "runs/s2/eval2/s2off",
+   "episodes": 96,
+   "course": 91,
+   "plateau": 88,
+   "within300": 72,
+   "eps_pound": 36,
+   "pounds": 79,
+   "released": 35,
+   "stars": 8,
+   "deaths": 143
+  },
+  "policy_v1": {
+   "run": "runs/s2/eval/policy",
+   "episodes": 96,
+   "course": 91,
+   "plateau": 89,
+   "within300": 29,
+   "eps_pound": 0,
+   "pounds": 0,
+   "released": 0,
+   "stars": 0,
+   "deaths": 58
+  }
+ },
+ "full": {
+  "episodes": 192,
+  "course": 176,
+  "plateau": 166,
+  "within300": 136,
+  "eps_pound": 59,
+  "pounds": 129,
+  "released": 47,
+  "stars": 24,
+  "deaths": 283
+ },
+ "stars full>policy_v1 p": 3.6e-05,
+ "released full>policy_v1 p": 0.0,
+ "eps_pound full>policy_v1 p": 0.0,
+ "stars full>shuffled p": 3.6e-05,
+ "released full>shuffled p": 0.0,
+ "eps_pound full>shuffled p": 0.0,
+ "stars full>s2off p": 0.195811,
+ "released full>s2off p": 0.987508,
+ "eps_pound full>s2off p": 0.900133
+}
