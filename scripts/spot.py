@@ -4,6 +4,7 @@ import sys
 import zlib
 from pathlib import Path
 
+import cv2
 import numpy as np
 import torch
 
@@ -123,10 +124,26 @@ def label(runs, spot_path, out, n, dev, every=3, lo=0.2, least=10.0, neg=0.15, w
     Path(out).write_text(json.dumps(done))
 
 
+STORE = Path(__file__).resolve().parents[1] / "runs" / "s2" / "spot" / "frames.npz"
+
+
+def stored():
+    z = np.load(STORE)
+    return {k: j for j, k in enumerate(z["keys"])}, z
+
+
+def film(ep, idx):
+    if Path(ep).exists():
+        return jpegs(np.load(ep), idx)
+    index, z = stored()
+    js = [index[f"{ep}:{i}"] for i in idx]
+    return np.stack([cv2.imdecode(z["jpg"][z["off"][j]:z["off"][j + 1]], cv2.IMREAD_COLOR)[..., ::-1] for j in js])
+
+
 def load(by):
     F, B, E, I = [], [], [], []
     for ep, rs in sorted(by.items()):
-        F.append(jpegs(np.load(ep), [i for i, _ in rs]))
+        F.append(film(ep, [i for i, _ in rs]))
         B += [b for _, b in rs]
         E += [ep] * len(rs)
         I += [i for i, _ in rs]
@@ -167,9 +184,14 @@ def truth(E, I, obj="post"):
     out, cache = [], {}
     for ep, i in zip(E, I):
         if ep not in cache:
-            cache[ep] = (np.load(ep)["film_tick"], np.load(ep.replace("/episodes/", "/eval_trace/")))
+            cache[ep] = (np.load(ep)["film_tick"] if Path(ep).exists() else None, np.load(ep.replace("/episodes/", "/eval_trace/")))
         ft, t = cache[ep]
-        k = min(int(ft[i]), len(t["x"]) - 1)
+        if ft is None:
+            index, z = stored()
+            tick = int(z["ticks"][index[f"{ep}:{i}"]])
+        else:
+            tick = int(ft[i])
+        k = min(tick, len(t["x"]) - 1)
         P = POST if obj == "post" else STAR if obj == "star" else np.array([t["x"][k], t["y"][k], t["z"][k]], float)
         u, v, z = project(t["cam"][k].astype(float), t["focus"][k].astype(float), P)
         out.append((u, v, z, float(np.hypot(t["x"][k] - POST[0], t["z"][k] - POST[2]))))

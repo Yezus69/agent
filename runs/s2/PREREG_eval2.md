@@ -19,3 +19,7 @@ Odds of PASS: 85%.
 
 Amendment 18:22: the first launch of runs/s2/eval2_chain.sh was aborted after ~2 minutes (no episode completed) because its SKILL line
 omitted the star detector file; the partial directory was deleted and the chain relaunched with the star detector, as stated above.
+
+Amendment 19:35: both control arms (SHUFFLED, S2OFF) crashed at 19:26 on a full disk (No space left on device) after 37 and 24
+episodes; their partial results were discarded (the chain had appended them to docs/STATE.md; marked there as void) and both arms
+are re-run from scratch with the identical configuration and seed. The FULL arms (192 episodes) completed before the disk filled.
