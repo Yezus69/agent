@@ -42,8 +42,8 @@ class Counter:
 def digits(value, slots):
     if value is None or value < 0:
         return [10] * slots
-    s = str(int(value))[-slots:]
-    return [10] * (slots - len(s)) + [int(c) for c in s]
+    d = [int(c) for c in str(int(value))[-slots:]]
+    return d + [10] * (slots - len(d))
 
 
 def targets(rows):
@@ -65,13 +65,18 @@ def targets(rows):
 
 
 class Head(nn.Module):
-    def __init__(self, h=64, out=sum(FIELDS.values()), drop=0.3):
+    def __init__(self, h=64, drop=0.3):
         super().__init__()
-        self.net = nn.Sequential(nn.Conv2d(3, 32, 5, 2, 2), nn.GELU(), nn.Conv2d(32, h, 3, 2, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU(),
-                                 nn.Flatten(), nn.Dropout(drop), nn.Linear(h * 15 * 20, out))
+        self.trunk = nn.Sequential(nn.Conv2d(3, 32, 5, 2, 2), nn.GELU(), nn.Conv2d(32, h, 3, 2, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU())
+        self.glyph = nn.Conv2d(h, 11, 1)
+        self.where = nn.Parameter(torch.zeros(sum(SLOTS.values()), 30 * 40))
+        self.rest = nn.Sequential(nn.Conv2d(h, h, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Dropout(drop), nn.Linear(h * 15 * 20, sum(FIELDS.values()) - 11 * sum(SLOTS.values())))
 
     def forward(self, x):
-        return self.net(x.permute(0, 3, 1, 2).float() / 255 - 0.5)
+        f = self.trunk(x.permute(0, 3, 1, 2).float() / 255 - 0.5)
+        d = torch.einsum("kp,ncp->nkc", torch.softmax(self.where, -1), self.glyph(f).flatten(2))
+        r = self.rest(f)
+        return torch.cat([r[:, :9], d.flatten(1), r[:, 9:]], 1)
 
 
 def split(out):
@@ -101,7 +106,7 @@ def fit(X, T, steps=3000, batch=64, lr=1e-3, device="cuda", seed=0):
     X = torch.as_tensor(X, device=device)
     T = {k: torch.as_tensor(v, device=device) for k, v in T.items()}
     head = Head().to(device)
-    opt = torch.optim.AdamW(head.parameters(), lr, weight_decay=1e-2)
+    opt = torch.optim.AdamW([{"params": [p for n, p in head.named_parameters() if n != "where"]}, {"params": [head.where], "lr": 30 * lr, "weight_decay": 0.0}], lr, weight_decay=1e-2)
     for s in range(steps):
         i = torch.randint(len(X), (batch,), device=device)
         x = X[i].float() * (0.85 + 0.3 * torch.rand(batch, 1, 1, 1, device=device)) + 20 * (torch.rand(batch, 1, 1, 3, device=device) - 0.5)
@@ -109,21 +114,19 @@ def fit(X, T, steps=3000, batch=64, lr=1e-3, device="cuda", seed=0):
         opt.zero_grad()
         l.backward()
         opt.step()
-        for g in opt.param_groups:
-            g["lr"] = lr * 0.5 * (1 + np.cos(np.pi * (s + 1) / steps))
+        for g, base in zip(opt.param_groups, (lr, 30 * lr)):
+            g["lr"] = base * 0.5 * (1 + np.cos(np.pi * (s + 1) / steps))
     head.eval()
     return {"head": head.state_dict()}
 
 
 def value(d):
-    v, seen = 0, False
+    v, n = 0, 0
     for c in d.tolist():
         if c == 10:
-            if seen:
-                return -1
-            continue
-        v, seen = v * 10 + c, True
-    return v if seen else -1
+            break
+        v, n = v * 10 + c, n + 1
+    return v if n and all(c == 10 for c in d.tolist()[n:]) else -1
 
 
 class Reader:

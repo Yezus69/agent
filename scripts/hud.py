@@ -61,13 +61,13 @@ READ = ("The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), ea
 KEYS = ("black", "text_box", "scene", "coins", "stars", "lives", "health", "hud")
 
 
-def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna"):
+def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna", only=None):
     from couch.agent.label import ask
 
     z = np.load(frames_npz)
     jpg, off, src = z["jpg"], z["off"], z["src"]
     got = json.loads(Path(out).read_text()) if Path(out).exists() else {}
-    todo = [i for i in range(len(off) - 1) if str(src[i]) not in got][: limit or None]
+    todo = [i for i in range(len(off) - 1) if str(src[i]) not in got and (only is None or str(src[i]) in only)][: limit or None]
     chunks = [todo[s:s + per] for s in range(0, len(todo), per)]
     d = Path(out).parent / "png"
     d.mkdir(parents=True, exist_ok=True)
@@ -136,7 +136,9 @@ def fit(frames_npz, labels_json, out, steps=3000, seed=0):
 
     z = np.load(frames_npz)
     jpg, off, src = z["jpg"], z["off"], z["src"]
-    got = json.loads(Path(labels_json).read_text())
+    got = {}
+    for lj in labels_json.split(","):
+        got |= json.loads(Path(lj).read_text())
     keep = [i for i in range(len(off) - 1) if str(src[i]) in got]
     X = frames_of([jpg[off[i]:off[i + 1]].tobytes() for i in keep])
     T = hud.targets([got[str(src[i])] for i in keep])
@@ -293,6 +295,8 @@ if __name__ == "__main__":
         s.add_argument("--workers", type=int, default=8)
         s.add_argument("--limit", type=int, default=0)
         s.add_argument("--k", type=int, default=12)
+        s.add_argument("--per", type=int, default=4)
+        s.add_argument("--only", help="labels.json: relabel only frames whose entry there has the power meter shown")
     s = sub.add_parser("fit")
     s.add_argument("--frames", required=True)
     s.add_argument("--labels", required=True)
@@ -311,7 +315,8 @@ if __name__ == "__main__":
     if a.cmd == "sample":
         sample(a.runs, a.n, a.out, a.seed)
     elif a.cmd == "label":
-        label(a.frames, a.out, a.workers, a.limit)
+        only = {k for k, v in json.loads(Path(a.only).read_text()).items() if isinstance(v.get("hud"), list) and "power" in v["hud"]} if a.only else None
+        label(a.frames, a.out, a.workers, a.limit, a.per, only=only)
     elif a.cmd == "check":
         check(a.frames, a.k, a.out)
     elif a.cmd == "fit":
