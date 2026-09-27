@@ -96,8 +96,11 @@ def test_runup(tmp_path):
         modes.append(int(m.mode[0]))
         cmds.append(out[0].tolist())
     k = modes.index(6)
-    assert cmds[k][0] == cell(-(ground(np.array([205.0, 150.0]), np.radians(7.7), 264.0) - ground(FEET, np.radians(7.7), 264.0)))
-    assert modes[k:k + 16] == [6] * 16 and modes[k + 16] == 1 and 2 in modes[k + 16:]
+    v = ground(np.array([205.0, 150.0]), np.radians(7.7), 264.0) - ground(FEET, np.radians(7.7), 264.0)
+    s = m.side(v)
+    assert v[0] > 0 and abs(np.degrees(np.arctan2(s[0] * v[1] - s[1] * v[0], s @ v))) > 95 and s[1] > 0
+    assert cmds[k][0] == cell(s)
+    assert modes[k:k + 20] == [6] * 20 and modes[k + 20] == 1 and cmds[k + 20][0] == cell(v) and 2 in modes[k + 20:]
     ev = [json.loads(l)["event"] for l in open(tmp_path / "s.jsonl")]
     assert ev[:4] == ["approach", "runup", "reapproach", "mount"]
 
