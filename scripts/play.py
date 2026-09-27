@@ -183,6 +183,7 @@ def arguments():
     p.add_argument("--dj", action="store_true", help="skill: double jump (A 3 ticks, release, A again at tick 9) when close to the star")
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
+    p.add_argument("--lead", type=float, default=3.0, help="skill: leap when the post is within lead x approach speed (+ margin); real-time latency adds about one tick")
     p.add_argument("--point", action="store_true", help="skill: after pounding, System 2 (VLM) points at the Power Star and the skill tracks and jumps into it")
     p.add_argument("--quest", help="quest.json: reward from the task's target probes, HUD deaths and the HUD star digit, with the macro hint; without --learn it logs the reward of frozen play")
     return p
@@ -288,7 +289,7 @@ if __name__ == "__main__":
 
                 post, mario, *ctx = args.skill.split(",")
                 skill = Mount(env.n, Spot(post), Feet(Avatar(mario, "cuda")) if mario.endswith("avatar.pt") else Spot(mario), env.buttons, run / "skill.jsonl", context=Avatar(ctx[0], "cuda") if ctx else None,
-                              pointer=Pointer() if args.point else None, mirror=args.skill_mirror, star=Spot(ctx[1]) if len(ctx) > 1 else None, runup=args.runup, gone=args.gone, dj=args.dj)
+                              pointer=Pointer() if args.point else None, mirror=args.skill_mirror, star=Spot(ctx[1]) if len(ctx) > 1 else None, runup=args.runup, gone=args.gone, dj=args.dj, lead=args.lead)
             out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, skill=skill, delay=args.delay, hold=args.hold)
         else:
             course = explorer(args, env, run) if args.explore else None
