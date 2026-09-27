@@ -157,3 +157,17 @@ def test_star_size_distance(tmp_path):
     act = torch.zeros(1, 4, dtype=torch.long)
     m(act, torch.zeros(1, 300, 768), np.array([False]), np.zeros((1, 240, 320, 3), np.uint8))
     assert abs(m.sdist[0] - (33000.0 / 40.0 - 900.0 if 33000.0 / 40.0 > 900 else 0.0)) < 1e-6
+
+
+def test_lead_bandit(tmp_path):
+    far, close = (0.9, (200.0, 130.0)), (0.9, (205.0, 157.0))
+    seq = [far] * 6 + [close] * 200
+    m = Mount(1, Fake(seq), Fake([(0.0, (0.0, 0.0))]), ("A", "B", "Z"), tmp_path / "s.jsonl", arms=(3.0, 4.0))
+    act = torch.zeros(1, 4, dtype=torch.long)
+    for t in range(40):
+        m(act, torch.zeros(1, 300, 768), np.array([False]))
+    ev = [json.loads(l) for l in open(tmp_path / "s.jsonl")]
+    mount = [e for e in ev if e["event"] == "mount"]
+    arm = [e for e in ev if e["event"] == "arm"]
+    assert mount and mount[0]["lead"] in (3.0, 4.0) and arm and arm[0]["lead"] == mount[0]["lead"] and arm[0]["ok"] in (0, 1)
+    assert m.ab.sum() == 4 + 1 and "arms" in m.stats()
