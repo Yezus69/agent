@@ -27,7 +27,7 @@ class World:
 def scripted(T=90):
     w = World(3, T)
     w.course[2:70, 0] = True
-    w.coins[10:, 0], w.coins[20:, 0], w.coins[30, 0], w.coins[40, 0], w.coins[50:, 0] = 1, 3, 7, -1, 9
+    w.coins[10:, 0], w.coins[20:, 0], w.coins[30, 0], w.coins[33:35, 0], w.coins[40, 0], w.coins[50:, 0] = 1, 3, 7, 1, -1, 9
     w.stars[60:, 0] = 1
     w.dark[70:, 0] = True
     w.course[:30, 1] = True

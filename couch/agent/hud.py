@@ -4,7 +4,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 BOX = (50, 13, 70, 33)
-GRID = (15, 20)
 SCENES = ("grounds", "castle", "course", "menu", "other")
 SHOWN = ("lives", "coins", "stars", "power")
 FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 22, "lives": 22, "health": 10, "shown": 8}
@@ -66,12 +65,13 @@ def targets(rows):
 
 
 class Head(nn.Module):
-    def __init__(self, d=768, h=128, out=sum(FIELDS.values())):
+    def __init__(self, h=64, out=sum(FIELDS.values()), drop=0.3):
         super().__init__()
-        self.net = nn.Sequential(nn.Conv2d(d, h, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU(), nn.Flatten(), nn.Linear(h * 4 * 5, out))
+        self.net = nn.Sequential(nn.Conv2d(3, 32, 5, 2, 2), nn.GELU(), nn.Conv2d(32, h, 3, 2, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU(), nn.Conv2d(h, h, 3, 2, 1), nn.GELU(),
+                                 nn.Flatten(), nn.Dropout(drop), nn.Linear(h * 15 * 20, out))
 
     def forward(self, x):
-        return self.net(x.float().view(len(x), *GRID, -1).permute(0, 3, 1, 2))
+        return self.net(x.permute(0, 3, 1, 2).float() / 255 - 0.5)
 
 
 def split(out):
@@ -96,23 +96,23 @@ def loss(out, T):
     return tot
 
 
-def fit(X, T, steps=2000, batch=64, lr=1e-3, device="cuda", seed=0):
+def fit(X, T, steps=3000, batch=64, lr=1e-3, device="cuda", seed=0):
     torch.manual_seed(seed)
     X = torch.as_tensor(X, device=device)
     T = {k: torch.as_tensor(v, device=device) for k, v in T.items()}
-    flat = X[:256].float().reshape(-1, X.shape[-1])
-    mu, sd = flat.mean(0), flat.std(0) + 1e-6
-    head = Head(X.shape[-1]).to(device)
+    head = Head().to(device)
     opt = torch.optim.AdamW(head.parameters(), lr, weight_decay=1e-2)
     for s in range(steps):
         i = torch.randint(len(X), (batch,), device=device)
-        l = loss(head((X[i].float() - mu) / sd), {k: v[i] for k, v in T.items()})
+        x = X[i].float() * (0.85 + 0.3 * torch.rand(batch, 1, 1, 1, device=device)) + 20 * (torch.rand(batch, 1, 1, 3, device=device) - 0.5)
+        l = loss(head(x.clamp(0, 255)), {k: v[i] for k, v in T.items()})
         opt.zero_grad()
         l.backward()
         opt.step()
         for g in opt.param_groups:
             g["lr"] = lr * 0.5 * (1 + np.cos(np.pi * (s + 1) / steps))
-    return {"head": head.state_dict(), "mu": mu.cpu(), "sd": sd.cpu(), "d": X.shape[-1]}
+    head.eval()
+    return {"head": head.state_dict()}
 
 
 def value(d):
@@ -129,13 +129,16 @@ def value(d):
 class Reader:
     def __init__(self, path, device="cuda"):
         v = torch.load(path, map_location="cpu", weights_only=False)
-        self.head = Head(v["d"]).to(device).eval()
+        self.device = torch.device(device)
+        self.head = Head().to(self.device).eval()
         self.head.load_state_dict(v["head"])
-        self.mu, self.sd = v["mu"].to(device), v["sd"].to(device)
 
     @torch.no_grad()
-    def __call__(self, patches):
-        p = split(self.head((patches.float() - self.mu) / self.sd))
+    def logits(self, frames):
+        return self.head(torch.as_tensor(np.ascontiguousarray(frames), device=self.device))
+
+    def __call__(self, frames):
+        p = split(self.logits(frames))
         a = {k: v.argmax(-1).cpu().numpy() for k, v in p.items()}
         out = {k: np.array([value(d) for d in a[k]]) for k in SLOTS}
         out["health"] = np.where(a["health"] == 9, -1, a["health"])

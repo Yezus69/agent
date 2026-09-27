@@ -44,7 +44,7 @@ class Task:
 
     def __call__(self, env, frames, patches, d):
         n = len(frames)
-        v = self.reader(patches)
+        v = self.reader(frames)
         self.clock = np.where(d, 0, self.clock + 1)
         for i in np.flatnonzero(d & self.on):
             self.close(i, False)
@@ -59,7 +59,7 @@ class Task:
         start = ~self.on & (self.onrun >= self.arm)
         stop = self.on & (self.offrun >= self.off)
         both = lambda k: (new[k] >= 0) & (self.val[k] >= 0)
-        picks = np.clip(np.where(both("coins"), new["coins"] - self.val["coins"], 0), 0, self.cap) * self.on
+        picks = np.clip(np.where(new["coins"] >= 0, new["coins"] - self.coins, 0), 0, self.cap) * self.on
         starev = both("stars") & (new["stars"] > self.val["stars"])
         died = both("lives") & (new["lives"] < self.val["lives"])
         self.deaths += int(died.sum())
@@ -68,7 +68,7 @@ class Task:
         paid = np.roll(picks, 1) if self.shuffle else picks
         r = self.coin * paid + self.star * starev + self.entry * start - self.death * dark
         for i in np.flatnonzero(start):
-            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i] = 0, self.clock[i], 0, 0, False, 0
+            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i] = 0, self.clock[i], max(new["coins"][i], 0), 0, False, 0
         self.on = (self.on | start) & ~stop
         self.t += self.on
         self.valid += self.on & (raw["coins"] >= 0)

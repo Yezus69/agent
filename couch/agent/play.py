@@ -125,7 +125,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             hpre, hppre = h, hp
             h, hp = h * ~dm[None, :, None], hp * ~dm[None, :, None]
             prev = torch.where(dm[:, None], start, prev)
-            patches, _ = eyes(np.stack(list(pool.map(roundtrip, frames))))
+            seen = np.stack(list(pool.map(roundtrip, frames)))
+            patches, _ = eyes(seen)
             sync()
             c1 = time.perf_counter()
             tok = net.tokens(patches)
@@ -134,7 +135,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             sync()
             c2 = time.perf_counter()
             if task:
-                r, end, on = task(env, frames, patches, d)
+                r, end, on = task(env, seen, patches, d)
             sync()
             c3 = time.perf_counter()
             if ppo:
