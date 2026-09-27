@@ -1,6 +1,28 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-27 15:40: STARS IN REAL TIME, four pre-registered real-time evaluations PASSED, best v5: 33 stars in 288 real-time episodes vs 0/96 shuffled, p = 4.6e-5; v3 22/192; lock-step evaluation v2 PASSED 24/192 vs 0 in every control; first star 09-26 13:20. The frozen RL policy (r5a) plus the new object skill (couch/agent/skill.py) took the Chain Chomp star in test run runs/s2/k6, e08_00002, tick 3130; see the 2026-09-26 day section)
+# State (updated 2026-09-27 15:40: STARS IN REAL TIME, three pre-registered real-time evaluations PASSED (v3, v4, v5), best v5: 33 stars in 288 real-time episodes vs 0/96 shuffled, p = 4.6e-5; v3 22/192; lock-step evaluation v2 PASSED 24/192 vs 0 in every control; first star 09-26 13:20. The frozen RL policy (r5a) plus the new object skill (couch/agent/skill.py) took the Chain Chomp star in test run runs/s2/k6, e08_00002, tick 3130; see the 2026-09-26 day section)
+
+
+## HANDOFF (written 2026-09-27 by Opus for the owner's return; supersedes the 09-26 10:30 handoff below)
+
+Result: the agent takes the Chain Chomp star ("Behind Chain Chomp's Gate") from power-on, frozen weights, new seeds, and in REAL TIME.
+Pre-registered: lock-step v2 24/192 vs 0 in every control (p 3.6e-5); real-time v3 22/192 vs 0/96 shuffled (p 8.7e-5); real-time v4 18/288 vs 0/96 (p 0.005; a latency-adaptive lead hurt, deleted); real-time v5 33/288 vs 0/96 (p 4.6e-5; lead 4.5 from the agent's own calibration). All frozen real-time evaluations: 73 stars in 768 episodes, 0 in 288 shuffled.
+Owner report with pictures: https://claude.ai/artifact/CsrX7Rjke6svu2DztxNRnG.
+
+What plays (couch/agent/play.py fly + couch/agent/skill.py Mount; scripts/play.py flags):
+- Frozen policy runs/s1/r5a/policy.pt (DINOv3 tokens, PPO lineage) from power-on to the Chomp's plateau.
+- Object skill: detector heads on the same tokens (couch/agent/spot.py; runs/s2/spot/post_v3c.pt, mario_v2.pt, star_v1.pt; chomp probe runs/s1/probes/chomp.pt), trained on GPT-6 Luna labels of the agent's own frames; ground-plane servo; run-up (--runup 2), leap-and-pound (lead x speed trigger, Z on tick 3), pound cycles, pixel on-post test, star phase once the Chomp is unseen 3 s after pounding (--gone 30), local star detector + online Luna pointer (--point), double jump (--dj), star distance from box size (--size 33000), local search (--search), leap lead 4.5 in real time (--lead 4.5; calibrated by the agent itself with --lead-arms and its own on-post sense), optional heading gate (--gate, being A/B tested overnight in runs/s2/ab), and macro clocks rewound on dropped real-time decisions.
+- Command (real time, best config): LEAD=4.5 EXTRA="--search --size 33000" bash runs/s2/eval5_chain.sh; lock-step dev: runs/s2/l2_chain.sh. Real-time runs must have the machine to themselves.
+
+What was measured (details in the 2026-09-26 day section below):
+- The online thinker adds nothing measurable (thinker off 8/96 vs 24/192 lock-step; 6/96 vs 7/96 real time, same seed); its value is offline (the labels).
+- Funnel lock-step v2: course 176/192, within 300 of the post 136, pounded 59, released 47, star 24. Leaps land on the post 18-30%; from 250-300 units at full speed 50-70%; a pixel heading estimate (mount event herr) separates good from bad leaps (|herr| >= 40 deg: 5%).
+- Real time: frame-to-pad 80-90 ms p50, 117-138 ms p99; late decisions 1-3%. The lock-step proxy (--delay 1 --hold 0.13) halves the rate; the encoder stage is ~50 ms for 16 envs beside the games (26 ms idle).
+- 24-episode batches range 0-7 stars: judge mechanisms, not batch counts.
+
+Honest limits: one star only; the recipe and timings were written by Claude (offline thinker) and tuned on telemetry-scored development runs (the agent never sees telemetry); System 2 is GPT-6 Luna via the Codex bridge (not open weights); the RT fleet has no position telemetry (only the star counter), so real-time pounds/releases are unscored (skill 'cycle' events give pixel-judged on-post counts).
+
+Next, in order: (1) System 2 writes such recipes from the brief as plans over the primitives (object detector from its labels, ground-plane servo, run-up, leap-and-pound, double jump, search), (2) learn macro timings from the agent's own on-post signal instead of hand tuning (a bandit over lead / heading gate), (3) a second, different star needs the mountain climb (nothing here climbs; see the 09-24/25 sections), (4) an open-weight VLM for labels on the RTX PRO 5000.
 
 ## 2026-09-26 day (Opus, owner away until ~09-28 noon): the object skill and the first star (runs/s2)
 
@@ -27,28 +49,6 @@ What was built (all pixels + pad; telemetry only to score):
 - PRE-REGISTERED EVALUATION v5 raw result (runs/s2/PREREG_eval5.md, appended by runs/s2/eval5_chain.sh): { "full": { "episodes": 288, "course": 250, "stars": 33, "deaths": 522 }, "arms": { "rt_full_a": { "episodes": 96, "course": 82, "stars": 9, "deaths": 182, "late_frac": 0.0128, "held_frac": 0.0258, "frame_to_pad_ms": { "p50": 90.6634, "p99": 119.99994000000002 } }, "rt_full_b": { "episodes": 96, "course": 83, "stars": 8, "deaths": 171, "late_frac": 0.0224, "held_frac": 0.0439, "frame_to_pad_ms": { "p50": 92.4502, "p99": 127.09918400000002 } }, "rt_full_c": { "episodes": 96, "course": 85, "stars": 16, "deaths": 169, "late_frac": 0.0111, "held_frac": 0.0229, "frame_to_pad_ms": { "p50": 91.2411, "p99": 120.482924 } }, "rt_shuffled": { "episodes": 96, "course": 89, "stars": 0, "deaths": 122, "late_frac": 0.0083, "held_frac": 0.0169, "frame_to_pad_ms": { "p50": 88.9323, "p99": 118.19274699999997 } } }, "v3_same_seeds": { "episodes": 192, "stars": 22 }, "v5_on_v3_seeds": { "episodes": 192, "stars": 17 }, "v4_same_seeds": { "episodes": 288, "stars": 18 }, "stars full>shuffled p": 4.6e-05, "stars v5>v3 same seeds p": 0.844613, "stars v5>v4 same seeds p": 0.019577 }
 - VERDICT of the pre-registered REAL-TIME evaluation v5 (runs/s2/PREREG_eval5.md, commit 6b31128; v3 + --search --size 33000, lead FIXED at 4.5 from the agent's own calibration): FULL-v5 33 STARS in 288 (seeds 10005/10006/10007: 9/8/16), SHUFFLED-v5 0/96: p = 4.6e-5, PASSED. v5 > v4 on the same three seeds 33 vs 18, p = 0.02 (the lead fix recovered v4's loss); v5 vs v3 on v3's two seeds 17 vs 22 (n.s.; v3's seed 10006 15/96 looks high). Late decisions 0.8-2.2%, frame-to-pad p50 89-92 ms, p99 118-127 ms. Filmed stars LOOKED at (runs/s2/eval5/rt_ab_stars.png, rt_b_check2.png, rt_c_stars.png): all genuine; one after 4,000 ticks wandering the castle's upper floor, others re-enter the course or read the castle's 3-star door sign afterwards. All frozen real-time evaluations together: 73 stars in 768 FULL episodes vs 0 in 288 shuffled.
 - Scoring: `python runs/s2/score_post.py <runs>` (pounds on the post, releases = the release cutscene action next to the post, stars), `runs/s2/mounts.py <run> v`, `runs/s2/approach.py <run>`.
-
-
-## HANDOFF (written 2026-09-27 by Opus for the owner's return; supersedes the 09-26 10:30 handoff below)
-
-Result: the agent takes the Chain Chomp star ("Behind Chain Chomp's Gate") from power-on, frozen weights, new seeds, and in REAL TIME.
-Pre-registered: lock-step v2 24/192 vs 0 in every control (p 3.6e-5); real-time v3 22/192 vs 0/96 shuffled (p 8.7e-5); real-time v4 18/288 vs 0/96 (p 0.005; a latency-adaptive lead hurt, deleted); real-time v5 33/288 vs 0/96 (p 4.6e-5; lead 4.5 from the agent's own calibration). All frozen real-time evaluations: 73 stars in 768 episodes, 0 in 288 shuffled.
-Owner report with pictures: https://claude.ai/artifact/CsrX7Rjke6svu2DztxNRnG.
-
-What plays (couch/agent/play.py fly + couch/agent/skill.py Mount; scripts/play.py flags):
-- Frozen policy runs/s1/r5a/policy.pt (DINOv3 tokens, PPO lineage) from power-on to the Chomp's plateau.
-- Object skill: detector heads on the same tokens (couch/agent/spot.py; runs/s2/spot/post_v3c.pt, mario_v2.pt, star_v1.pt; chomp probe runs/s1/probes/chomp.pt), trained on GPT-6 Luna labels of the agent's own frames; ground-plane servo; run-up (--runup 2), leap-and-pound (lead x speed trigger, Z on tick 3), pound cycles, pixel on-post test, star phase once the Chomp is unseen 3 s after pounding (--gone 30), local star detector + online Luna pointer (--point), double jump (--dj), star distance from box size (--size 33000), local search (--search), leap lead 4.5 in real time (--lead 4.5; calibrated by the agent itself with --lead-arms and its own on-post sense), optional heading gate (--gate, being A/B tested overnight in runs/s2/ab), and macro clocks rewound on dropped real-time decisions.
-- Command (real time, best config): LEAD=4.5 EXTRA="--search --size 33000" bash runs/s2/eval5_chain.sh; lock-step dev: runs/s2/l2_chain.sh. Real-time runs must have the machine to themselves.
-
-What was measured (details in the 2026-09-26 day section below):
-- The online thinker adds nothing measurable (thinker off 8/96 vs 24/192 lock-step; 6/96 vs 7/96 real time, same seed); its value is offline (the labels).
-- Funnel lock-step v2: course 176/192, within 300 of the post 136, pounded 59, released 47, star 24. Leaps land on the post 18-30%; from 250-300 units at full speed 50-70%; a pixel heading estimate (mount event herr) separates good from bad leaps (|herr| >= 40 deg: 5%).
-- Real time: frame-to-pad 80-90 ms p50, 117-138 ms p99; late decisions 1-3%. The lock-step proxy (--delay 1 --hold 0.13) halves the rate; the encoder stage is ~50 ms for 16 envs beside the games (26 ms idle).
-- 24-episode batches range 0-7 stars: judge mechanisms, not batch counts.
-
-Honest limits: one star only; the recipe and timings were written by Claude (offline thinker) and tuned on telemetry-scored development runs (the agent never sees telemetry); System 2 is GPT-6 Luna via the Codex bridge (not open weights); the RT fleet has no position telemetry (only the star counter), so real-time pounds/releases are unscored (skill 'cycle' events give pixel-judged on-post counts).
-
-Next, in order: (1) System 2 writes such recipes from the brief as plans over the primitives (object detector from its labels, ground-plane servo, run-up, leap-and-pound, double jump, search), (2) learn macro timings from the agent's own on-post signal instead of hand tuning (a bandit over lead / heading gate), (3) a second, different star needs the mountain climb (nothing here climbs; see the 09-24/25 sections), (4) an open-weight VLM for labels on the RTX PRO 5000.
 
 
 ## HANDOFF of 2026-09-26 10:30 (superseded by the one above; written for the next session, owner's request: "a system that will produce stars")
