@@ -171,62 +171,15 @@ def arguments():
     p.add_argument("--uphill", type=float, default=0.5)
     p.add_argument("--policy")
     p.add_argument("--temperature", type=float, default=1.0)
-    p.add_argument("--learn", help="save path: PPO on the policy (needs --task-diagnostic)")
+    p.add_argument("--learn", help="save path: PPO on the policy (needs --task or --task-diagnostic)")
+    p.add_argument("--task", help="reader.pt: reward from the agent's own HUD reading (coins, stars, lives; course = coin counter shown); without --learn it logs the reward of frozen play")
+    p.add_argument("--shuffle-coins", action="store_true", help="control: each env is paid the coin pickups of the previous env")
     p.add_argument("--task-diagnostic", help="x,y,z,radius,limit: reward from TELEMETRY, diagnostic of the learning machinery only")
     p.add_argument("--lr", type=float, default=1e-4)
-    p.add_argument("--senses", help="locator.pt,map.pt: reward from the agent's own senses (own map height, course entry, new places)")
     p.add_argument("--beta-off", type=float, default=1.0)
-    p.add_argument("--skill", help="post.pt,mario.pt[,context.pt[,star.pt]]: object skill (spot the post, approach it, mount it, pound it) overriding the policy while active")
-    p.add_argument("--skill-mirror", action="store_true", help="shuffled control: each env steers at the object spotted in another env (rolled by one)")
-    p.add_argument("--runup", type=int, default=0, help="skill: run-ups allowed per mount when close and slow (back off, then leap at speed)")
-    p.add_argument("--gone", type=int, default=0, help="skill: after on-post pounding, seek the star once the Chomp is unseen for this many ticks (0: old 200-tick context window)")
-    p.add_argument("--dj", action="store_true", help="skill: double jump (A 3 ticks, release, A again at tick 9) when close to the star")
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
-    p.add_argument("--lead", type=float, default=3.0, help="skill: leap when the post is within lead x approach speed (+ margin); real-time latency adds about one tick")
-    p.add_argument("--gate", type=float, default=0.0, help="skill: take a run-up instead of a leap when the pixel heading estimate is more than this many degrees off the post (0 = off)")
-    p.add_argument("--search", action="store_true", help="skill: after two failed double jumps near the star, jump sideways/back-diagonally in turn")
-    p.add_argument("--size", type=float, default=0.0, help="skill: star distance from the star detector's box height, size / h - 900 (33000 fits BoB); 0 = ground-plane back-projection")
-    p.add_argument("--lead-arms", default="", help="skill: Thompson-sample the leap lead per approach from these values; reward = own pixel on-post evidence (>= 3 ticks) in the first pound cycle")
-    p.add_argument("--point", action="store_true", help="skill: after pounding, System 2 (VLM) points at the Power Star and the skill tracks and jumps into it")
-    p.add_argument("--quest", help="quest.json: reward from the task's target probes, HUD deaths and the HUD star digit, with the macro hint; without --learn it logs the reward of frozen play")
     return p
-
-
-def quest(path, env, run, seed):
-    from couch.agent.avatar import Avatar
-    from couch.agent.hud import Counter
-    from couch.agent.locate import Locator
-    from couch.agent.reward import Quest, probes
-
-    root = Path(__file__).resolve().parents[1]
-    q = json.loads(Path(path).read_text())
-    targets = probes([t | {"probe": str(root / t["probe"])} for t in q["targets"]], "cuda")
-    (Path(run) / "quest.json").write_text(json.dumps(q | {"loaded": [{"text": t.text, "near": t.near, "weight": t.weight, "macro": t.macro} for t in targets]}, indent=1))
-    check, c = None, q.get("check")
-    if c:
-        import tempfile
-
-        from PIL import Image
-
-        from couch.agent.label import ask
-        from couch.agent.reward import Checker
-
-        d = Path(tempfile.mkdtemp(prefix="check_"))
-        counter = [0]
-
-        def judge(frame):
-            counter[0] += 1
-            p = d / f"{counter[0] % 64}.png"
-            Image.fromarray(frame).resize((frame.shape[1] * 2, frame.shape[0] * 2), Image.NEAREST).save(p)
-            a = ask(p, c["prompt"], model=c.get("model", "gpt-6-luna"), tag="check", timeout=2)
-            return a if isinstance(a, dict) else {}
-
-        check = Checker(judge, workers=int(c.get("workers", 4)), cap=int(c.get("calls", 3000)))
-    return Quest(env.n, targets, Locator.load(root / q["locator"]), Avatar(root / q["avatar"], "cuda"), Counter(root / q["hud"], env.n), Path(run) / "visits.jsonl", env.buttons,
-                 macro=tuple(q.get("macro", ("A", "A", "", "Z", "Z", "Z"))), p_macro=float(q.get("p_macro", 0.1)), seed=seed, delay=int(q.get("delay", 20)),
-                 skip=np.load(root / q["skip"]) if q.get("skip") else None, window=int(q.get("window", 1)),
-                 check=check, check_rewards=c.get("rewards") if c else None, check_after=int(c.get("after", 3)) if c else 3, check_gap=int(c.get("gap", 30)) if c else 30, check_cap=int(c.get("cap", 3)) if c else 3)
 
 
 def explorer(args, env, run):
@@ -247,10 +200,10 @@ if __name__ == "__main__":
     args = p.parse_args()
     if (args.explore == "oracle") != args.oracle_diagnostic or (args.explore == "locator") != bool(args.locator):
         p.error("--explore oracle needs --oracle-diagnostic (evaluation only); --explore locator needs --locator")
-    if args.learn and (not args.policy or sum(map(bool, (args.task_diagnostic, args.senses, args.quest))) != 1):
-        p.error("--learn needs --policy and exactly one of --task-diagnostic (telemetry, diagnostic only), --senses or --quest")
-    if args.quest and (not args.policy or args.task_diagnostic or args.senses):
-        p.error("--quest needs --policy and excludes --task-diagnostic and --senses")
+    if args.learn and (not args.policy or bool(args.task_diagnostic) == bool(args.task)):
+        p.error("--learn needs --policy and exactly one of --task or --task-diagnostic (telemetry, diagnostic only)")
+    if args.task and (not args.policy or args.task_diagnostic):
+        p.error("--task needs --policy and excludes --task-diagnostic")
     if args.policy and (args.explore or args.babble or args.shuffle):
         p.error("--policy drives every env alone: no --explore, --babble or --shuffle")
     from couch.agent.play import fly, play
@@ -270,31 +223,16 @@ if __name__ == "__main__":
                 from couch.agent.ppo import PPO
 
                 ppo = PPO(net, lr=args.lr, beta_off=args.beta_off)
-                if args.senses:
-                    import torch
+            if args.task:
+                from couch.agent.hud import Reader
+                from couch.agent.reward import Task
 
-                    from couch.agent.avatar import Avatar
-                    from couch.agent.locate import Locator
-                    from couch.agent.reward import Senses
-
-                    lp, mp = args.senses.split(",")
-                    task = Senses(env.n, Locator.load(lp), Avatar(args.avatar, "cuda"), float(torch.load(mp, weights_only=False)["step"]), run / "visits.jsonl")
-                elif args.task_diagnostic:
-                    x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
-                    task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
-                    (run / "DIAGNOSTIC_TELEMETRY_REWARD").write_text(args.task_diagnostic)
-            if args.quest:
-                task = quest(args.quest, env, run, args.seed)
-            skill = None
-            if args.skill:
-                from couch.agent.avatar import Avatar
-                from couch.agent.skill import Feet, Mount, Pointer
-                from couch.agent.spot import Spot
-
-                post, mario, *ctx = args.skill.split(",")
-                skill = Mount(env.n, Spot(post), Feet(Avatar(mario, "cuda")) if mario.endswith("avatar.pt") else Spot(mario), env.buttons, run / "skill.jsonl", context=Avatar(ctx[0], "cuda") if ctx else None,
-                              pointer=Pointer() if args.point else None, mirror=args.skill_mirror, star=Spot(ctx[1]) if len(ctx) > 1 else None, runup=args.runup, gone=args.gone, dj=args.dj, lead=args.lead, search=args.search, size=args.size, gate=args.gate, arms=tuple(float(x) for x in args.lead_arms.split(",") if x))
-            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, skill=skill, delay=args.delay, hold=args.hold)
+                task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins)
+            elif args.task_diagnostic:
+                x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
+                task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
+                (run / "DIAGNOSTIC_TELEMETRY_REWARD").write_text(args.task_diagnostic)
+            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold)
         else:
             course = explorer(args, env, run) if args.explore else None
             out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, stride=args.stride, babble=args.babble, course=course)

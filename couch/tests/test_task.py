@@ -1,0 +1,148 @@
+import json
+
+import numpy as np
+import torch
+
+from couch.agent.reward import Task
+
+BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT")
+
+
+class World:
+    def __init__(self, n, T):
+        self.t, self.n = 0, n
+        self.coins, self.stars, self.lives = np.zeros((T, n), int), np.zeros((T, n), int), np.full((T, n), 4)
+        self.course, self.dark, self.done = np.zeros((T, n), bool), np.zeros((T, n), bool), np.zeros((T, n), bool)
+
+    def frames(self):
+        f = np.full((self.n, 240, 320, 3), 100, np.uint8)
+        f[self.dark[self.t]] = 0
+        return f
+
+    def read(self, patches):
+        t = self.t
+        return {"coins": self.coins[t].copy(), "stars": self.stars[t].copy(), "lives": self.lives[t].copy(), "course": self.course[t].copy(), "health": np.full(self.n, 8), "black": self.dark[t].copy(), "text": np.zeros(self.n, bool), "scene": np.zeros(self.n, int), "shown": np.ones((self.n, 4), bool)}
+
+
+def scripted(T=90):
+    w = World(3, T)
+    w.course[2:70, 0] = True
+    w.coins[10:, 0], w.coins[20:, 0], w.coins[30, 0], w.coins[40, 0], w.coins[50:, 0] = 1, 3, 7, -1, 9
+    w.stars[60:, 0] = 1
+    w.dark[70:, 0] = True
+    w.course[:30, 1] = True
+    w.dark[30:50, 1] = True
+    w.lives[45:, 1] = 3
+    w.done[50, 1] = True
+    w.coins[:, 2] = 5
+    return w
+
+
+def run(w, T, **kw):
+    q = Task(w.n, w.read, kw.pop("log"), **kw)
+    R, E, ON = np.zeros((T, w.n)), np.zeros((T, w.n), bool), np.zeros((T, w.n), bool)
+    for t in range(T):
+        w.t = t
+        R[t], E[t], ON[t] = q(None, w.frames(), None, w.done[t])
+    return q, R, E, ON
+
+
+def test_task_scripted(tmp_path):
+    T = 90
+    w = scripted(T)
+    q, R, E, ON = run(w, T, log=tmp_path / "visits.jsonl")
+    want = np.zeros((T, 3))
+    want[4, 0], want[11, 0], want[21, 0], want[51, 0], want[61, 0] = 5, 1, 2, 5, 50
+    want[2, 1], want[39, 1] = 5, -20
+    np.testing.assert_allclose(R, want)
+    assert np.flatnonzero(E[:, 0]).tolist() == [79] and np.flatnonzero(E[:, 1]).tolist() == [39, 50] and not E[:, 2].any()
+    assert ON[4:79, 0].all() and not ON[:4, 0].any() and not ON[79:, 0].any()
+    assert ON[2:39, 1].all() and not ON[39:, 1].any() and not ON[:, 2].any()
+    rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
+    assert rows == [{"env": 1, "entry": 2, "ticks": 37, "coins": 0, "picks": 0, "valid": 1.0, "dark": True, "star": False},
+                    {"env": 0, "entry": 4, "ticks": 75, "coins": 9, "picks": 8, "valid": round(74 / 75, 3), "dark": False, "star": True}], rows
+    s = q.stats()
+    assert s["visits"] == 2 and s["picks"] == 8 and s["dark_ends"] == 1 and s["hud_deaths"] == 1 and s["stars"] == 1 and s["coins_max"] == 9, s
+    assert q.label(2) == ("net", "c5s0l4")
+
+
+def test_task_shuffle(tmp_path):
+    T = 90
+    w = scripted(T)
+    _, R, _, _ = run(w, T, log=tmp_path / "visits.jsonl", shuffle=True)
+    want = np.zeros((T, 3))
+    want[4, 0], want[61, 0] = 5, 50
+    want[11, 1], want[21, 1], want[51, 1] = 1, 2, 5
+    want[2, 1], want[39, 1] = 5, -20
+    np.testing.assert_allclose(R, want)
+
+
+class FakeEnv:
+    def __init__(self, w, run, T):
+        self.w, self.run, self.n, self.T = w, run, w.n, T
+        self.factors, self.buttons, self.frame_hw = [25, 2, 2, 2, 2, 2], BUTTONS, (240, 320)
+        self.k, self.sent = 0, []
+
+    def step(self, pad):
+        if self.k:
+            self.sent.append(pad.copy())
+            self.w.t = min(self.k, self.T - 1)
+        self.k += 1
+        if len(self.sent) >= self.T:
+            (self.run / "STOP").touch()
+        return self.w.frames()
+
+    def dones(self):
+        return self.w.done[self.w.t]
+
+    def live(self):
+        return np.ones(self.n, bool)
+
+
+class Eyes:
+    def __call__(self, frames):
+        g = torch.Generator().manual_seed(int(frames[:, ::16, ::16].sum()))
+        x = torch.randn(len(frames), 300, 768, generator=g)
+        return x.half(), x.mean(1).half()
+
+
+def test_fly_task(tmp_path):
+    from couch.agent.play import fly
+    from couch.agent.policy import Policy
+    from couch.agent.ppo import PPO
+
+    torch.manual_seed(0)
+    T, n = 300, 3
+    w = World(n, T)
+    w.course[5:, :2] = True
+    w.coins[:, 0] = np.arange(T) // 25
+    w.done[150, 0] = True
+    env = FakeEnv(w, tmp_path, T)
+    net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
+    ppo = PPO(net, T=32)
+    q = Task(n, w.read, tmp_path / "visits.jsonl")
+    rec = {"samp": [], "add": []}
+    sample, add = net.sample, ppo.add
+
+    def spy_sample(*a):
+        out = sample(*a)
+        rec["samp"].append(out.clone())
+        return out
+
+    def spy_add(*a):
+        rec["add"].append((a[2].clone(), np.array(a[5]), np.array(a[8])))
+        return add(*a)
+
+    net.sample, ppo.add = spy_sample, spy_add
+    fly(env, tmp_path, 5, net, film=1, device="cpu", eyes=Eyes(), ppo=ppo, task=q)
+    assert len(env.sent) == T and ppo.updates >= 8, (len(env.sent), ppo.updates)
+    sent = np.stack(env.sent)[:, :, :6]
+    samp = torch.stack(rec["samp"]).numpy()
+    assert (sent == samp).all()
+    acts = torch.stack([a for a, _, _ in rec["add"]]).numpy()
+    assert (acts == sent[:len(acts)]).all()
+    r = np.stack([x for _, x, _ in rec["add"]])
+    on = np.stack([x for _, _, x in rec["add"]])
+    assert r[:, 0].sum() >= 5 + 8 and r[:, 2].sum() == 0 and on[10:140, :2].all() and not on[:, 2].any(), (r.sum(0), on.mean(0))
+    rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
+    assert rows and rows[0]["env"] == 0 and rows[0]["picks"] >= 4, rows

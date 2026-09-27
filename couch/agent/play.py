@@ -93,7 +93,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, skill=None, delay=0, hold=0.0):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0):
     run, dev, n = Path(run), torch.device(device), env.n
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
@@ -110,7 +110,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     frames = env.step(pad)
     queue, sent, lag, late = [pad.copy() for _ in range(delay)], pad.copy(), np.random.default_rng(seed + 1), np.zeros(n, bool)
     last = time.time()
-    clock = {k: [] for k in ("see", "net", "skill", "rec", "step")}
+    clock = {k: [] for k in ("see", "net", "task", "rec", "step")}
     sync = torch.cuda.synchronize if dev.type == "cuda" else (lambda: None)
     try:
         while time.time() - t0 < minutes * 60 and not (episodes and done >= episodes) and not (run / "STOP").exists():
@@ -135,10 +135,6 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             c2 = time.perf_counter()
             if task:
                 r, end, on = task(env, frames, patches, d)
-                if hasattr(task, "hint"):
-                    act = task.hint(act)
-            if skill is not None:
-                act = skill(act, patches, d, frames)
             sync()
             c3 = time.perf_counter()
             if ppo:
@@ -153,9 +149,6 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, None, hp)
                 on = np.asarray(task.active(), bool).copy()
-                for o in (task, skill):
-                    if getattr(o, "going", None) is not None:
-                        on &= ~np.asarray(o.going, bool)
                 pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), on)
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
@@ -166,7 +159,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             for i in range(n):
                 if live[i] and etick[i] % 10 == 0:
                     scene, target = task.label(i) if task and hasattr(task, "label") else ("net", "")
-                    rec.decision(i, etick[i], scene, target + (skill.label(i) if skill is not None else ""), frames[i], 0, 0.0)
+                    rec.decision(i, etick[i], scene, target, frames[i], 0, 0.0)
                 if i < film and live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i])
             etick += live
@@ -176,9 +169,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                 late = (lag.random(n) < hold) & ~d
                 sent = np.where(late[:, None], sent, queue.pop(0))
             frames = env.step(sent if delay or hold else pad)
-            if skill is not None:
-                skill.dropped(late if hold else env.late_actions() if hasattr(env, "late_actions") else np.zeros(n, bool))
-            for k, a, b in (("see", c0, c1), ("net", c1, c2), ("skill", c2, c3), ("rec", c3, c4), ("step", c4, time.perf_counter())):
+            for k, a, b in (("see", c0, c1), ("net", c1, c2), ("task", c2, c3), ("rec", c3, c4), ("step", c4, time.perf_counter())):
                 clock[k].append(b - a)
             lat = env.latency_ms() if hasattr(env, "latency_ms") else None
             if lat is not None:
@@ -190,7 +181,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
                 row |= {"loop_ms": {k: np.percentile(v, [50, 99, 100]).__mul__(1000).round(1).tolist() for k, v in clock.items() if v}}
                 clock = {k: [] for k in clock}
-                log(run, row | (task.stats() if task and not ppo else {}) | (skill.stats() if skill is not None else {}))
+                log(run, row | (task.stats() if task and not ppo else {}))
     finally:
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
