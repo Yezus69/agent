@@ -1,0 +1,338 @@
+[
+ {
+  "marker": "bridge",
+  "sheet": "kept",
+  "n": 24,
+  "note": "all 24 show the wooden plank bridge/ramp over the brown pit next to the grey stone block",
+  "flagged": []
+ },
+ {
+  "marker": "bridge",
+  "sheet": "rejected",
+  "n": 24,
+  "note": "rejection wrong on 16, uncertain 1, right on 7 (fences, pit wall, nothing visible)",
+  "flagged": [
+   {
+    "i": 0,
+    "name": "00238_b2p1_e01_00001_d03150.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 1,
+    "name": "00357_b2p1_e07_00001_d03690.jpg",
+    "eye": "uncertain: plank underside seen from inside the pit"
+   },
+   {
+    "i": 5,
+    "name": "00928_d1e4off_e07_00000_d02460.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 6,
+    "name": "01015_d1e4off_e19_00000_d02540.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 8,
+    "name": "01123_d1e4off_e20_00000_d04070.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 9,
+    "name": "01164_b2p1_e08_00001_d01040.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 10,
+    "name": "01259_dev3_e20_00000_d04910.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 11,
+    "name": "01355_dev3_e23_00000_d05710.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 13,
+    "name": "01535_b2p1_e08_00001_d00720.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 15,
+    "name": "01674_b2p1_e06_00002_d02510.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 16,
+    "name": "01700_dev3_e20_00000_d02010.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 18,
+    "name": "01739_b2p1_e20_00000_d03240.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 19,
+    "name": "01758_dev4_e16_00001_d05550.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 20,
+    "name": "01866_d1e4off_e04_00001_d02840.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 21,
+    "name": "01879_dev3_e21_00000_d02630.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 22,
+    "name": "01956_d1e4off_e15_00000_d03570.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   },
+   {
+    "i": 23,
+    "name": "01976_b2p1_e08_00001_f01057.jpg",
+    "eye": "real bridge, ring on the ground at the ramp's near end"
+   }
+  ]
+ },
+ {
+  "marker": "fenced_track",
+  "sheet": "kept",
+  "n": 24,
+  "note": "22 wrong, 1 uncertain, 1 plausible (#6 fenced edge above the pit)",
+  "flagged": [
+   {
+    "i": 0,
+    "name": "00002_b2p1_e18_00002_f01127.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 1,
+    "name": "00068_dev4_e08_00000_d01240.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 2,
+    "name": "00092_b2p1_e01_00002_d01080.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 3,
+    "name": "00116_b2p1_e10_00000_d03260.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 4,
+    "name": "00232_d1e4off_e21_00001_d00760.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 5,
+    "name": "00311_dev1_e06_00001_d02260.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 7,
+    "name": "00539_dev4_e01_00001_d01660.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 8,
+    "name": "00653_d1e4off_e21_00000_d02140.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 9,
+    "name": "00683_dev4_e00_00000_d02530.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 10,
+    "name": "01031_dev4_e14_00000_d01430.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 11,
+    "name": "01108_dev4_e22_00000_d01990.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 12,
+    "name": "01163_dev4_e16_00000_d02060.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 13,
+    "name": "01312_dev3_e08_00000_d02400.jpg",
+    "eye": "uncertain: plank ramp behind a tree"
+   },
+   {
+    "i": 14,
+    "name": "01373_dev3_e15_00000_d02300.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 15,
+    "name": "01408_dev4_e09_00000_d03220.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 16,
+    "name": "01423_d1e4off_e16_00000_d01840.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 17,
+    "name": "01453_b2p1_e10_00000_f03247.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 18,
+    "name": "01551_b2p1_e06_00000_d02260.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 19,
+    "name": "01582_d1e4off_e01_00002_d01020.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 20,
+    "name": "01626_dev2_e21_00001_d01850.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 21,
+    "name": "01687_d1e4off_e10_00001_d03090.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 22,
+    "name": "01839_dev1_e18_00001_d00620.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   },
+   {
+    "i": 23,
+    "name": "01840_b2p1_e01_00000_f02242.jpg",
+    "eye": "start-area cobbled path across flat grass (spawn view, often Bob-omb Buddy text box)"
+   }
+  ]
+ },
+ {
+  "marker": "fenced_track",
+  "sheet": "rejected",
+  "n": 24,
+  "note": "rejections right: start path, pit floor, the fence with rings around the Chomp area",
+  "flagged": [
+   {
+    "i": 11,
+    "name": "00953_d1e4off_e02_00000_d01490.jpg",
+    "eye": "uncertain: fenced dirt edge by the grey slope"
+   }
+  ]
+ },
+ {
+  "marker": "iron_ball",
+  "sheet": "kept",
+  "n": 19,
+  "note": "19 kept in total: 1 right (#18 ball on the fenced cobbled track), 1 plausible (#5), 3 uncertain, 14 wrong",
+  "flagged": [
+   {
+    "i": 0,
+    "name": "00040_b2p1_e14_00001_d04470.jpg",
+    "eye": "Bob-omb in pit"
+   },
+   {
+    "i": 1,
+    "name": "00107_b2p1_e18_00000_d01320.jpg",
+    "eye": "uncertain: dark ball by the small green mound"
+   },
+   {
+    "i": 2,
+    "name": "00210_dev4_e04_00000_d01830.jpg",
+    "eye": "Bob-omb (feet)"
+   },
+   {
+    "i": 3,
+    "name": "00258_b2p1_e23_00000_f02222.jpg",
+    "eye": "water bomb"
+   },
+   {
+    "i": 4,
+    "name": "00274_b2p1_e18_00001_f02112.jpg",
+    "eye": "uncertain: same"
+   },
+   {
+    "i": 6,
+    "name": "00525_b2p1_e08_00002_d01860.jpg",
+    "eye": "water bomb"
+   },
+   {
+    "i": 7,
+    "name": "00549_dev3_e16_00000_d04800.jpg",
+    "eye": "Bob-omb in pit"
+   },
+   {
+    "i": 8,
+    "name": "00592_dev3_e23_00000_d02180.jpg",
+    "eye": "Chomp chain links"
+   },
+   {
+    "i": 9,
+    "name": "00605_dev2_e20_00000_d03950.jpg",
+    "eye": "Chomp chain links"
+   },
+   {
+    "i": 10,
+    "name": "00640_dev4_e20_00001_d04890.jpg",
+    "eye": "unclear object at frame edge"
+   },
+   {
+    "i": 11,
+    "name": "00852_dev1_e21_00001_d01320.jpg",
+    "eye": "uncertain: same"
+   },
+   {
+    "i": 12,
+    "name": "00902_b2p1_e23_00001_d02350.jpg",
+    "eye": "unclear object on slope"
+   },
+   {
+    "i": 13,
+    "name": "00975_b2p1_e23_00000_f02162.jpg",
+    "eye": "water bomb"
+   },
+   {
+    "i": 14,
+    "name": "01043_d1e4off_e23_00000_d04000.jpg",
+    "eye": "chain link by the Chomp"
+   },
+   {
+    "i": 15,
+    "name": "01583_dev2_e02_00001_d04350.jpg",
+    "eye": "Bob-omb (feet)"
+   },
+   {
+    "i": 16,
+    "name": "01766_dev2_e04_00001_d01920.jpg",
+    "eye": "Bob-omb in pit"
+   },
+   {
+    "i": 17,
+    "name": "01789_dev2_e20_00000_d02760.jpg",
+    "eye": "elevator wheel"
+   }
+  ]
+ },
+ {
+  "marker": "iron_ball",
+  "sheet": "rejected",
+  "n": 24,
+  "note": "rejections right: Bob-ombs, Chain Chomp, chain links, elevator parts",
+  "flagged": []
+ }
+]

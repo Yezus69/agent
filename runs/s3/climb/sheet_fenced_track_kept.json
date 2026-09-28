@@ -1,0 +1,290 @@
+[
+ {
+  "i": 0,
+  "name": "00002_b2p1_e18_00002_f01127.jpg",
+  "box": [
+   212.5,
+   49.0,
+   319.0,
+   76.5
+  ],
+  "evidence": "Brown track with short posts climbing the right slope.",
+  "why": "The ring is centered on the brown, post-lined track climbing beside the mountain."
+ },
+ {
+  "i": 1,
+  "name": "00068_dev4_e08_00000_d01240.jpg",
+  "box": [
+   167.5,
+   99.0,
+   319.5,
+   239.0
+  ],
+  "evidence": "Brown cobbled track climbing beside grassy slope.",
+  "why": "The ring is centered on the lower end of the brown cobbled track, which runs beside the wooden-post fence."
+ },
+ {
+  "i": 2,
+  "name": "00092_b2p1_e01_00002_d01080.jpg",
+  "box": [
+   255.0,
+   48.5,
+   319.5,
+   80.5
+  ],
+  "evidence": "Brown uphill track with short wooden posts along its edge.",
+  "why": "The ring is centered on the brown, fenced mountain track where it meets the grass."
+ },
+ {
+  "i": 3,
+  "name": "00116_b2p1_e10_00000_d03260.jpg",
+  "box": [
+   172.5,
+   72.5,
+   240.0,
+   103.0
+  ],
+  "evidence": "Brown uphill track with short wooden fence posts along its edge.",
+  "why": "The ring is centered on the lower end of the brown mountain track beside its wooden fence."
+ },
+ {
+  "i": 4,
+  "name": "00232_d1e4off_e21_00001_d00760.jpg",
+  "box": [
+   208.5,
+   49.5,
+   319.5,
+   80.0
+  ],
+  "evidence": "Brown track with short fence posts climbs the slope at right.",
+  "why": "The ring is centered on the brown, cobbled track climbing beside the mountain slope, right near the ground."
+ },
+ {
+  "i": 5,
+  "name": "00311_dev1_e06_00001_d02260.jpg",
+  "box": [
+   225.5,
+   49.5,
+   319.5,
+   79.5
+  ],
+  "evidence": "Brown climbing track with a fence of short posts along its edge.",
+  "why": "The ring is centered on the brown cobbled mountain track beside the short wooden fence, near where the track meets the ground."
+ },
+ {
+  "i": 6,
+  "name": "00463_dev1_e10_00000_d04350.jpg",
+  "box": [
+   72.0,
+   102.5,
+   319.5,
+   239.5
+  ],
+  "evidence": "Raised brown track with wooden post fencing along its edge.",
+  "why": "The ring is centered on the fenced dirt track where it meets the ground along the mountain-side slope."
+ },
+ {
+  "i": 7,
+  "name": "00539_dev4_e01_00001_d01660.jpg",
+  "box": [
+   208.0,
+   53.0,
+   320.0,
+   80.0
+  ],
+  "evidence": "Brown track with short fence posts climbing the mountain slope at upper right.",
+  "why": "The ring marks the lower end of the dark brown track climbing beside the mountain slope, with a wooden-post fence along its edge."
+ },
+ {
+  "i": 8,
+  "name": "00653_d1e4off_e21_00000_d02140.jpg",
+  "box": [
+   213.0,
+   48.0,
+   319.5,
+   77.5
+  ],
+  "evidence": "Brown track with wooden posts climbing the right slope.",
+  "why": "The ring marks the brown cobbled track climbing along the mountain, with the wooden fence beside it."
+ },
+ {
+  "i": 9,
+  "name": "00683_dev4_e00_00000_d02530.jpg",
+  "box": [
+   213.5,
+   50.5,
+   319.5,
+   77.0
+  ],
+  "evidence": "Brown cobbled track climbing across the mountain slope beside short wooden posts.",
+  "why": "The ring marks the dark brown track climbing along the mountain slope, with short wooden fence posts beside it."
+ },
+ {
+  "i": 10,
+  "name": "01031_dev4_e14_00000_d01430.jpg",
+  "box": [
+   216.0,
+   51.0,
+   320.0,
+   79.0
+  ],
+  "evidence": "Brown track with wooden posts along mountain side.",
+  "why": "The ring is centered on the brown cobbled track beside the mountain slope, at the track\u2019s lower edge."
+ },
+ {
+  "i": 11,
+  "name": "01108_dev4_e22_00000_d01990.jpg",
+  "box": [
+   210.0,
+   46.5,
+   319.5,
+   75.5
+  ],
+  "evidence": "Brown mountain track with a line of short posts.",
+  "why": "The ring marks the brown, cobbled track climbing beside the mountain slope, with wooden fence posts along its edge."
+ },
+ {
+  "i": 12,
+  "name": "01163_dev4_e16_00000_d02060.jpg",
+  "box": [
+   238.0,
+   55.0,
+   320.0,
+   73.5
+  ],
+  "evidence": "Brown climbing track with wooden posts along its edge.",
+  "why": "The ring is centered on the dark brown cobbled track beside the mountain slope, right where the fenced mountain path meets the ground."
+ },
+ {
+  "i": 13,
+  "name": "01312_dev3_e08_00000_d02400.jpg",
+  "box": [
+   250.0,
+   59.5,
+   319.5,
+   107.0
+  ],
+  "evidence": "Brown track with short fence along its edge at upper right.",
+  "why": "The ring is centered on the dark brown cobbled track at the right, beside the mountain slope; it is the fenced mountain track."
+ },
+ {
+  "i": 14,
+  "name": "01373_dev3_e15_00000_d02300.jpg",
+  "box": [
+   94.0,
+   84.5,
+   201.5,
+   115.0
+  ],
+  "evidence": "Brown mountain track with fence posts along its edge.",
+  "why": "The ring is centered on the brown dirt track at its lower end, right where the fenced mountain track meets the grass."
+ },
+ {
+  "i": 15,
+  "name": "01408_dev4_e09_00000_d03220.jpg",
+  "box": [
+   207.0,
+   54.0,
+   320.0,
+   78.5
+  ],
+  "evidence": "Brown track climbs the green mountain slope beside short posts.",
+  "why": "The ring centers on the brown, cobbled track climbing beside the mountain slope, matching the fenced mountain track."
+ },
+ {
+  "i": 16,
+  "name": "01423_d1e4off_e16_00000_d01840.jpg",
+  "box": [
+   210.5,
+   52.5,
+   320.0,
+   79.5
+  ],
+  "evidence": "Brown mountain track edged by short fence posts.",
+  "why": "The ring is centered on the brown, cobbled track that climbs beside the mountain slope."
+ },
+ {
+  "i": 17,
+  "name": "01453_b2p1_e10_00000_f03247.jpg",
+  "box": [
+   211.0,
+   51.5,
+   319.5,
+   73.5
+  ],
+  "evidence": "Brown cobbled track with wooden posts along its edge.",
+  "why": "The ring is centered on the brown cobbled track climbing beside the mountain slope, right at its lower end."
+ },
+ {
+  "i": 18,
+  "name": "01551_b2p1_e06_00000_d02260.jpg",
+  "box": [
+   223.0,
+   51.0,
+   320.0,
+   79.0
+  ],
+  "evidence": "Brown climbing track with wooden posts along the mountain slope.",
+  "why": "The ring is centered on the brown cobbled track beside the wooden-post fence, where it meets the ground."
+ },
+ {
+  "i": 19,
+  "name": "01582_d1e4off_e01_00002_d01020.jpg",
+  "box": [
+   231.0,
+   52.5,
+   320.0,
+   76.5
+  ],
+  "evidence": "Brown uphill track beside wooden posts.",
+  "why": "The ring centers on the dark brown, cobbled mountain track beside the slope, with the wooden fence along its edge."
+ },
+ {
+  "i": 20,
+  "name": "01626_dev2_e21_00001_d01850.jpg",
+  "box": [
+   104.5,
+   78.5,
+   219.5,
+   119.5
+  ],
+  "evidence": "Brown uphill track with short wooden posts.",
+  "why": "The ring is centered on the lower end of the brown mountain track beside its wooden-post fence."
+ },
+ {
+  "i": 21,
+  "name": "01687_d1e4off_e10_00001_d03090.jpg",
+  "box": [
+   206.0,
+   47.5,
+   319.5,
+   73.0
+  ],
+  "evidence": "Brown mountain track edged by short posts.",
+  "why": "The ring marks the brown cobbled track climbing along the mountain, with the fence posts along its edge."
+ },
+ {
+  "i": 22,
+  "name": "01839_dev1_e18_00001_d00620.jpg",
+  "box": [
+   243.5,
+   54.0,
+   310.0,
+   73.5
+  ],
+  "evidence": "Brown track with short fence on the mountain slope.",
+  "why": "The ring is centered on the brown mountain track beside its wooden fence."
+ },
+ {
+  "i": 23,
+  "name": "01840_b2p1_e01_00000_f02242.jpg",
+  "box": [
+   227.0,
+   49.0,
+   319.5,
+   77.5
+  ],
+  "evidence": "Brown track climbing slope with wooden posts.",
+  "why": "The ring marks the grassy spot at the foot of the fenced dirt track climbing along the mountain."
+ }
+]

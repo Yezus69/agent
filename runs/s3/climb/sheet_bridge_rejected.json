@@ -1,0 +1,290 @@
+[
+ {
+  "i": 0,
+  "name": "00238_b2p1_e01_00001_d03150.jpg",
+  "box": [
+   0.0,
+   109.5,
+   56.0,
+   152.0
+  ],
+  "evidence": "Wooden plank bridge at left",
+  "why": "The ring is centered on the wooden planks at the left edge, not on the narrow bridge by the Chain Chomp\u2019s grassy area."
+ },
+ {
+  "i": 1,
+  "name": "00357_b2p1_e07_00001_d03690.jpg",
+  "box": [
+   0.0,
+   51.0,
+   116.5,
+   89.5
+  ],
+  "evidence": "wooden bridge spans gap at upper left",
+  "why": "The ring marks a small green patch beside the brown cliff wall under the wooden bridge, not the bridge\u2019s bottom or where it meets the ground."
+ },
+ {
+  "i": 2,
+  "name": "00575_d1e4off_e02_00001_d05620.jpg",
+  "box": [
+   169.5,
+   102.0,
+   235.0,
+   133.5
+  ],
+  "evidence": "narrow wooden plank span beyond the grassy area",
+  "why": "The ring marks the wooden railing along the Chain Chomp pen. The narrow wooden bridge is farther back, leading from the fenced grassy area toward the mountain."
+ },
+ {
+  "i": 3,
+  "name": "00642_dev2_e07_00001_d00830.jpg",
+  "box": [
+   236.0,
+   37.0,
+   269.5,
+   64.5
+  ],
+  "evidence": "Narrow wooden plank bridge at far end of track",
+  "why": "The ring is centered on the rocky ground beside the path, below the raised wooden ramp. It is not the narrow bridge."
+ },
+ {
+  "i": 4,
+  "name": "00804_dev2_e09_00001_d01920.jpg",
+  "box": [
+   157.5,
+   93.5,
+   190.0,
+   114.5
+  ],
+  "evidence": "Wooden plank span behind the stone block",
+  "why": "The ring is centered on the fenced edge beside the pit, not the narrow wooden bridge leading toward the mountain."
+ },
+ {
+  "i": 5,
+  "name": "00928_d1e4off_e07_00000_d02460.jpg",
+  "box": [
+   104.0,
+   58.0,
+   164.0,
+   110.5
+  ],
+  "evidence": "wooden plank bridge over the ditch",
+  "why": "The ring is centered on the dirt path on the ground in front of the bridge, not the bridge itself or where it meets the ground."
+ },
+ {
+  "i": 6,
+  "name": "01015_d1e4off_e19_00000_d02540.jpg",
+  "box": [
+   150.0,
+   52.0,
+   278.0,
+   187.0
+  ],
+  "evidence": "wooden plank bridge across the ditch",
+  "why": "The ring is centered on the brown mottled ground below the bridge, not the wooden bridge or where it meets the ground."
+ },
+ {
+  "i": 7,
+  "name": "01091_dev4_e13_00000_d04620.jpg",
+  "box": [
+   0.0,
+   100.0,
+   52.0,
+   126.0
+  ],
+  "evidence": "Wooden plank bridge at far left",
+  "why": "The ring is over the bridge-side edge of the brown mottled pit wall/floor area, not the narrow wooden bridge."
+ },
+ {
+  "i": 8,
+  "name": "01123_d1e4off_e20_00000_d04070.jpg",
+  "box": [
+   0.0,
+   104.0,
+   82.0,
+   139.5
+  ],
+  "evidence": "wooden planks spanning the ditch",
+  "why": "The ring marks the brown mottled ground beside the bridge, not the bridge or its ground-contact point."
+ },
+ {
+  "i": 9,
+  "name": "01164_b2p1_e08_00001_d01040.jpg",
+  "box": [
+   0.0,
+   43.5,
+   126.5,
+   107.0
+  ],
+  "evidence": "Wooden plank bridge over the ditch",
+  "why": "The ring is around the bridge\u2019s near end over the ditch, not the narrow bridge at the far side of the Chain Chomp\u2019s grassy area leading toward the mountain."
+ },
+ {
+  "i": 10,
+  "name": "01259_dev3_e20_00000_d04910.jpg",
+  "box": [
+   174.5,
+   52.0,
+   269.0,
+   115.0
+  ],
+  "evidence": "wooden plank bridge across the gap",
+  "why": "The ring is on the brown mottled ground beside the bridge\u2019s lower end, not on the narrow wooden bridge or where it meets the ground."
+ },
+ {
+  "i": 11,
+  "name": "01355_dev3_e23_00000_d05710.jpg",
+  "box": [
+   0.0,
+   103.5,
+   54.0,
+   140.0
+  ],
+  "evidence": "wooden planks over gap at left",
+  "why": "The ring is on the brown ground/path at the foot of the wall, not the narrow wooden bridge leading toward the mountain."
+ },
+ {
+  "i": 12,
+  "name": "01475_d1e4off_e12_00001_d04570.jpg",
+  "box": [
+   0.0,
+   93.0,
+   23.0,
+   101.0
+  ],
+  "evidence": "narrow wooden span at far left",
+  "why": "The ring is around the brown mottled pit wall and floor at the far left, not the narrow wooden bridge."
+ },
+ {
+  "i": 13,
+  "name": "01535_b2p1_e08_00001_d00720.jpg",
+  "box": [
+   112.5,
+   53.0,
+   187.5,
+   150.5
+  ],
+  "evidence": "wooden plank bridge spans the pit",
+  "why": "The ring is centered on the mottled brown ground at the bridge\u2019s near end, not the narrow wooden bridge."
+ },
+ {
+  "i": 14,
+  "name": "01575_dev3_e10_00000_d03300.jpg",
+  "box": [
+   163.5,
+   94.0,
+   243.0,
+   175.5
+  ],
+  "evidence": "wooden plank bridge crossing the pit",
+  "why": "The ring is centered on the brown mottled pit wall/floor beneath the bridge, not on the wooden bridge or where it meets the ground."
+ },
+ {
+  "i": 15,
+  "name": "01674_b2p1_e06_00002_d02510.jpg",
+  "box": [
+   130.0,
+   62.5,
+   188.0,
+   119.5
+  ],
+  "evidence": "Wooden plank bridge spans the pit",
+  "why": "The ring is centered on the bridge\u2019s left edge beside Mario, not at the far side of the Chain Chomp\u2019s grassy area where the bridge meets the ground."
+ },
+ {
+  "i": 16,
+  "name": "01700_dev3_e20_00000_d02010.jpg",
+  "box": [
+   76.5,
+   74.0,
+   246.5,
+   240.0
+  ],
+  "evidence": "wide wooden plank bridge over the pit",
+  "why": "The ring is at the bottom edge of the frame, away from the wooden bridge; it marks empty space below the bridge."
+ },
+ {
+  "i": 17,
+  "name": "01698_b2p1_e23_00000_f04192.jpg",
+  "box": [
+   0.0,
+   80.5,
+   114.0,
+   101.0
+  ],
+  "evidence": "Narrow wooden span with railings across the gap",
+  "why": "The ring is around the fence and grassy edge above the pit, not the narrow wooden bridge leading toward the mountain."
+ },
+ {
+  "i": 18,
+  "name": "01739_b2p1_e20_00000_d03240.jpg",
+  "box": [
+   113.5,
+   61.0,
+   178.5,
+   103.5
+  ],
+  "evidence": "wooden plank bridge across the gap",
+  "why": "The ring is over the brown mottled pit floor where it meets the wooden ramp, not the narrow wooden bridge."
+ },
+ {
+  "i": 19,
+  "name": "01758_dev4_e16_00001_d05550.jpg",
+  "box": [
+   55.5,
+   103.5,
+   119.0,
+   152.5
+  ],
+  "evidence": "Wood-plank bridge over the ditch",
+  "why": "The ring is over the brown mottled ground at the foot of the bridge. The wooden bridge is the plank span leading away across the gap."
+ },
+ {
+  "i": 20,
+  "name": "01866_d1e4off_e04_00001_d02840.jpg",
+  "box": [
+   0.0,
+   102.0,
+   88.0,
+   145.0
+  ],
+  "evidence": "wooden plank bridge at left",
+  "why": "The ring is around the bridge\u2019s near end, but the marked center is on the brown ground beside it, not on the wooden bridge or where it meets the ground."
+ },
+ {
+  "i": 21,
+  "name": "01879_dev3_e21_00000_d02630.jpg",
+  "box": [
+   88.0,
+   90.0,
+   203.5,
+   156.5
+  ],
+  "evidence": "wooden plank bridge across the ditch",
+  "why": "The ring is centered on the brown mottled ditch floor at the bridge entrance, not on the wooden bridge or where it meets the ground."
+ },
+ {
+  "i": 22,
+  "name": "01956_d1e4off_e15_00000_d03570.jpg",
+  "box": [
+   71.5,
+   56.5,
+   115.5,
+   99.5
+  ],
+  "evidence": "wooden plank bridge across gap",
+  "why": "The ring is over the brown mottled ground/path at the near end of the wooden bridge, not the narrow bridge itself."
+ },
+ {
+  "i": 23,
+  "name": "01976_b2p1_e08_00001_f01057.jpg",
+  "box": [
+   78.5,
+   41.5,
+   181.5,
+   110.5
+  ],
+  "evidence": "Wooden plank bridge over the gap",
+  "why": "The ring is centered on the bridge's lower end, but the bridge here is a wide wooden ramp, not the narrow bridge described."
+ }
+]

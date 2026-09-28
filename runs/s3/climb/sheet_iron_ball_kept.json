@@ -1,0 +1,230 @@
+[
+ {
+  "i": 0,
+  "name": "00040_b2p1_e14_00001_d04470.jpg",
+  "box": [
+   148.0,
+   115.0,
+   164.0,
+   132.0
+  ],
+  "evidence": "Small dark metal sphere on the pit floor.",
+  "why": "The ring is centered on the large dark metal sphere rolling along the track."
+ },
+ {
+  "i": 1,
+  "name": "00107_b2p1_e18_00000_d01320.jpg",
+  "box": [
+   89.0,
+   81.0,
+   103.5,
+   97.0
+  ],
+  "evidence": "Dark metal sphere on the mountain slope.",
+  "why": "The ring marks the large dark metal sphere rolling down the mountain track."
+ },
+ {
+  "i": 2,
+  "name": "00210_dev4_e04_00000_d01830.jpg",
+  "box": [
+   219.5,
+   141.0,
+   263.0,
+   195.0
+  ],
+  "evidence": "Large dark metal sphere on the pit floor.",
+  "why": "The ring marks the ground contact point beneath the large dark metal sphere rolling out of the slope opening."
+ },
+ {
+  "i": 3,
+  "name": "00258_b2p1_e23_00000_f02222.jpg",
+  "box": [
+   242.0,
+   109.5,
+   286.0,
+   152.5
+  ],
+  "evidence": "Large gray metal sphere rolling on grass.",
+  "why": "The ring marks the ground-contact area of the large dark metal sphere rolling across the grass."
+ },
+ {
+  "i": 4,
+  "name": "00274_b2p1_e18_00001_f02112.jpg",
+  "box": [
+   120.0,
+   72.5,
+   136.0,
+   90.0
+  ],
+  "evidence": "Large dark sphere on the mountain slope.",
+  "why": "The ring centers on a large dark metal sphere rolling on the mountain track, right where it meets the ground."
+ },
+ {
+  "i": 5,
+  "name": "00518_d1e4off_e02_00000_d01960.jpg",
+  "box": [
+   208.5,
+   120.5,
+   233.5,
+   146.0
+  ],
+  "evidence": "Large dark metal sphere rolling on the track.",
+  "why": "The ring is centered at the ground contact point of a large dark metal sphere rolling on the track."
+ },
+ {
+  "i": 6,
+  "name": "00525_b2p1_e08_00002_d01860.jpg",
+  "box": [
+   209.5,
+   88.5,
+   241.0,
+   122.0
+  ],
+  "evidence": "Large metallic sphere on the grass.",
+  "why": "The ring marks the ground contact area of the large metallic sphere rolling down the slope."
+ },
+ {
+  "i": 7,
+  "name": "00549_dev3_e16_00000_d04800.jpg",
+  "box": [
+   222.5,
+   139.0,
+   246.0,
+   166.5
+  ],
+  "evidence": "Large dark metal sphere rolling on the track ahead of Mario.",
+  "why": "The ring is centered at the ground contact point of the large dark metal sphere rolling on the track."
+ },
+ {
+  "i": 8,
+  "name": "00592_dev3_e23_00000_d02180.jpg",
+  "box": [
+   127.0,
+   96.5,
+   154.5,
+   126.5
+  ],
+  "evidence": "Large dark metal sphere rolling across grass.",
+  "why": "The ring marks the ground directly beneath a large dark metal sphere rolling along the track."
+ },
+ {
+  "i": 9,
+  "name": "00605_dev2_e20_00000_d03950.jpg",
+  "box": [
+   241.0,
+   122.0,
+   268.0,
+   147.5
+  ],
+  "evidence": "Large smooth dark metal sphere beside Mario.",
+  "why": "The ring is centered at the base of a large dark metal sphere beside Mario, right where it meets the ground."
+ },
+ {
+  "i": 10,
+  "name": "00640_dev4_e20_00001_d04890.jpg",
+  "box": [
+   309.0,
+   126.0,
+   320.0,
+   143.5
+  ],
+  "evidence": "Dark metal sphere partly visible at right edge.",
+  "why": "The ring centers on the visible portion of a large dark metal sphere at the far right, consistent with a rolling iron ball."
+ },
+ {
+  "i": 11,
+  "name": "00852_dev1_e21_00001_d01320.jpg",
+  "box": [
+   64.0,
+   62.5,
+   82.5,
+   80.0
+  ],
+  "evidence": "Large dark metal sphere at the mountain opening.",
+  "why": "The circled object is a large dark metal sphere at the mountain opening, consistent with a rolling iron ball."
+ },
+ {
+  "i": 12,
+  "name": "00902_b2p1_e23_00001_d02350.jpg",
+  "box": [
+   185.0,
+   92.0,
+   214.0,
+   118.0
+  ],
+  "evidence": "Large dark metal sphere rolling beside Mario.",
+  "why": "The circled point is on the large dark iron ball emerging from the opening in the slope, right beside Mario."
+ },
+ {
+  "i": 13,
+  "name": "00975_b2p1_e23_00000_f02162.jpg",
+  "box": [
+   240.5,
+   110.5,
+   288.0,
+   135.5
+  ],
+  "evidence": "Large metal sphere on the grass.",
+  "why": "The ring marks the lower edge of the large metallic sphere on the track, consistent with an iron ball."
+ },
+ {
+  "i": 14,
+  "name": "01043_d1e4off_e23_00000_d04000.jpg",
+  "box": [
+   258.0,
+   86.5,
+   293.5,
+   119.0
+  ],
+  "evidence": "Dark metallic sphere beside the giant black sphere.",
+  "why": "The ring is centered on the lower edge of a large dark metallic sphere where it meets the ground."
+ },
+ {
+  "i": 15,
+  "name": "01583_dev2_e02_00001_d04350.jpg",
+  "box": [
+   174.0,
+   124.5,
+   225.0,
+   189.0
+  ],
+  "evidence": "Large dark metal sphere beside Mario.",
+  "why": "The ring is centered on the ground contact area beneath the large dark iron ball beside Mario."
+ },
+ {
+  "i": 16,
+  "name": "01766_dev2_e04_00001_d01920.jpg",
+  "box": [
+   292.0,
+   105.0,
+   309.5,
+   124.0
+  ],
+  "evidence": "Dark metal sphere rolling across the pit floor.",
+  "why": "The ring is centered at the ground contact point of the large dark metal sphere rolling in the distance."
+ },
+ {
+  "i": 17,
+  "name": "01789_dev2_e20_00000_d02760.jpg",
+  "box": [
+   142.5,
+   172.5,
+   170.5,
+   200.5
+  ],
+  "evidence": "Dark round metal sphere beneath the lift.",
+  "why": "The ring is centered on the lower edge of the large dark iron ball beneath the wooden track, where it meets the ground."
+ },
+ {
+  "i": 18,
+  "name": "01861_d1e4off_e02_00000_d02240.jpg",
+  "box": [
+   118.5,
+   87.0,
+   156.5,
+   125.5
+  ],
+  "evidence": "Large dark metal sphere on the track.",
+  "why": "The ring is centered on the ground right beneath the large dark metal sphere rolling along the track."
+ }
+]
