@@ -17,8 +17,8 @@ def blocks(a, b, dis):
 
 
 class Planner:
-    def __init__(self, n, path, buttons, device="cuda", commit=8, depth=2.0, workers=8):
-        self.n, self.dev, self.commit, self.depth = n, device, commit, depth
+    def __init__(self, n, path, buttons, device="cuda", commit=8, depth=2.0, workers=8, land=12.0):
+        self.n, self.dev, self.commit, self.depth, self.land = n, device, commit, depth, land
         self.net = Forward.load(path, device)
         a, z = buttons.index("A"), buttons.index("Z")
         self.progs, self.kinds = programs(len(buttons), a, z)
@@ -77,9 +77,13 @@ class Planner:
             score, _ = dist.min(-1)
             for j, i in enumerate(run):
                 s = score[j].clone()
-                allow = torch.as_tensor(self.kinds == verbs[i], device=self.dev) | (verbs[i] == "go")
-                s[~allow] = 1e9
-                b = int(s.argmin())
+                if verbs[i] == "go":
+                    b = int(s.argmin())
+                else:
+                    act = torch.as_tensor(self.kinds == verbs[i], device=self.dev)
+                    walk = torch.as_tensor(self.kinds == "go", device=self.dev)
+                    sa, sw = s.masked_fill(~act, 1e9), s.masked_fill(~walk, 1e9)
+                    b = int(sa.argmin()) if float(sa.min()) < self.land else int(sw.argmin())
                 self.plan[i], self.left[i], self.pos[i] = self.progs[b], (self.commit if self.kinds[b] != "go" else 1), 0
                 self.window.append((verbs[i], self.kinds[b], float(s[b])))
         for i in todo:

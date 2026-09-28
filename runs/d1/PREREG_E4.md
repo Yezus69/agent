@@ -36,3 +36,16 @@ synchronously inside the play loop and a stalled `thread/start` raised after 60 
 never-wait rule). couch/agent/s2.py now runs every call in a worker thread (submit returns at once; timeouts 20/40 s;
 threads unsubscribed after use; the app-server restarts after 5 failures); load test: 40 parallel image questions,
 submission 0.4 s, all answered in 14 s. Both arms relaunched unchanged otherwise; OFF (complete) stands.
+
+## Result v1 (02:40 CDT): PRIMARY FAILED (runs/d1/e4/result.jsonl; runs/s2/score_post.py, telemetry only)
+48 episodes per arm (72 traces incl. censored ends): ON course 53, plateau 47, within 300 of the post 16, pounds on the post
+0, releases 0, stars 0; ON_DECOY 53/47/13/0/0/0; OFF 53/46/13/0/0/0. No ground-pound landing within 300 units of the post
+in any arm. Luna: 562 calls by minute 12, 0 failures; 31 S2 goals reached the drill (all 'pound' on the post, start ~900
+units away): 16 lost, 15 timed out, telemetry arrival 0/25; Mario ended ~1,100 units from the post.
+Why: the planner restricted a pound goal to pound programs from the start, so Mario hop-pounded toward a target ~900 units
+away, stopping every 0.6 s, and never approached. A verb belongs at arrival. Fix (general, couch/agent/planner.py): for a
+jump/pound goal the planner walks (go programs) until a program of the goal's verb is predicted to land within 12 px, then
+commits to it.
+
+## v2 (launched 02:45 CDT): ON2 and ON_DECOY2 with the fixed planner, otherwise identical; OFF (v1) is the shared control.
+Same primary and odds.

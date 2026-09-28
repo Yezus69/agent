@@ -11,7 +11,8 @@ def test_planner_picks_and_commits(tmp_path):
     path = tmp_path / "f.pt"
     f.save(path)
     n = 2
-    pl = Planner(n, path, ("A", "B", "Z", "C_LEFT", "C_RIGHT"), device="cpu")
+    far = Planner(n, path, ("A", "B", "Z", "C_LEFT", "C_RIGHT"), device="cpu", land=-1.0)
+    pl = Planner(n, path, ("A", "B", "Z", "C_LEFT", "C_RIGHT"), device="cpu", land=1e9)
     rng = np.random.default_rng(0)
     frames = (rng.random((n, 240, 320, 3)) * 255).astype(np.uint8)
     pad = np.zeros((n, 6), np.int64)
@@ -21,6 +22,9 @@ def test_planner_picks_and_commits(tmp_path):
     d = np.zeros(n, bool)
     for t in range(5):
         pl.observe(frames, np.full(n, 160.0), np.full(n, 150.0), np.ones(n, bool), pad, d)
+        far.observe(frames, np.full(n, 160.0), np.full(n, 150.0), np.ones(n, bool), pad, d)
+    far(act, tok, [np.array([200.0, 120.0]), None], ["pound", "go"])
+    assert far.kinds[[k for k, p in enumerate(far.progs) if (p == far.plan[0]).all()][0]] == "go"
     out, used = pl(act, tok, [np.array([200.0, 120.0]), None], ["pound", "go"])
     assert used.tolist() == [True, False]
     assert pl.kinds[[k for k, p in enumerate(pl.progs) if (p == pl.plan[0]).all()][0]] == "pound"
