@@ -9,7 +9,7 @@ import torch
 
 from couch.agent.spot import GRID, Spot
 
-VERBS = ("go", "jump", "pound")
+VERBS = ("go", "jump", "pound", "touch")
 W, H, TOP = 320, 240, 40
 
 
@@ -250,9 +250,9 @@ class Drill:
                     r[i] += self.shaping * np.clip((self.dist[i] - dist) / 10, -1, 1)
                 if grounded:
                     self.dist[i], self.best[i] = dist, min(self.best[i], dist)
-                self.near[i] = self.near[i] + 1 if dist < self.reach and grounded else 0
+                self.near[i] = self.near[i] + 1 if dist < self.reach and (grounded or self.verbs[self.verb[i]] == "touch") else 0
             verb = self.verbs[self.verb[i]]
-            did = verb == "go" or (verb == "jump" and self.lastA[i] >= self.at[i] and self.clock[i] - self.lastA[i] <= self.recent) or (verb == "pound" and self.pounded[i] >= self.at[i] and self.clock[i] - self.pounded[i] <= self.recent)
+            did = verb in ("go", "touch") or (verb == "jump" and self.lastA[i] >= self.at[i] and self.clock[i] - self.lastA[i] <= self.recent) or (verb == "pound" and self.pounded[i] >= self.at[i] and self.clock[i] - self.pounded[i] <= self.recent)
             if self.near[i] >= self.hold and did:
                 r[i] += self.bonus
                 end[i] = True
@@ -315,7 +315,7 @@ class Drill:
             if self.goal[i] is None:
                 g = self.propose(i)
                 if g is not None:
-                    self.begin(i, g, self.rng.choice(len(self.verbs), p=self.p), False)
+                    self.begin(i, g, self.rng.choice(len(self.p), p=self.p), False)
         self.on, self.live = np.array([g is not None for g in self.goal]) & live, live
         return r, end, self.on.copy()
 

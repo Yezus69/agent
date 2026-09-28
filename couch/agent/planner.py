@@ -8,7 +8,7 @@ import torch
 from couch.agent.forward import Forward, flow_at, pads, programs, window
 from couch.agent.hindsight import BLK, H, W
 
-VERB = {"go": 0, "jump": 1, "pound": 2}
+VERB = {"go": 0, "jump": 1, "pound": 2, "touch": 3}
 
 
 def blocks(a, b, dis):
@@ -28,8 +28,10 @@ class Planner:
         late = torch.as_tensor(np.arange(self.k)[None] < start[:, None], device=device)
         self.cands = {}
         for v in VERB:
-            idx = np.flatnonzero((self.kinds == "go") | (self.kinds == v) | ((v == "go") & (self.lock > 1)))
-            self.cands[v] = (idx, P[idx], late[idx], self.kinds[idx], self.lock[idx] > 1)
+            a = "jump" if v == "touch" else v
+            idx = np.flatnonzero((self.kinds == "go") | (self.kinds == a) | ((v == "go") & (self.lock > 1)))
+            kinds = np.where(self.kinds[idx] == a, v, self.kinds[idx])
+            self.cands[v] = (idx, P[idx], late[idx] & (v != "touch"), kinds, self.lock[idx] > 1)
         self.dis = [cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST) for _ in range(n)]
         self.gray, self.back = [None] * n, [deque(maxlen=3) for _ in range(n)]
         self.feet, self.pads = [deque(maxlen=4) for _ in range(n)], [deque(maxlen=4) for _ in range(n)]
