@@ -1,6 +1,6 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-27 19:10: the one-star recipe is rejected (owner); this session designs and builds the GENERAL loop and runs its first experiment (runs/t1, section below). The recipe's record stays under HANDOFF for reference: real-time v5 33/288 stars vs 0/96 shuffled.)
+# State (updated 2026-09-27 19:15 CDT: the one-star recipe is rejected (owner); this session designs and builds the GENERAL loop and runs its first experiment (runs/t1, section below). The recipe's record stays under HANDOFF for reference: real-time v5 33/288 stars vs 0/96 shuffled.)
 
 ## 2026-09-27 night (Fable): the general loop, and its first experiment (runs/t1)
 

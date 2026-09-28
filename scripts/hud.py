@@ -214,54 +214,107 @@ def ask_counts(frames, k, d, model="gpt-6-luna"):
     return out
 
 
-def score(runs, out=None, min_ticks=50, per=4, workers=12):
+def score(runs, out=None, min_ticks=50, per=4, workers=12, at=1500):
     res = {}
     d = Path(out or runs[0]).parent / "png"
     d.mkdir(parents=True, exist_ok=True)
     for run in runs:
-        jobs, rows = [], []
+        jobs, rows, episodes, entered = [], [], 0, 0
         for f in sorted(glob.glob(f"{run}/episodes/e*_*.npz")):
             tr = Path(run) / "eval_trace" / Path(f).name
             if not tr.exists():
                 continue
-            jp, tick = decisions(f)
             t = np.load(tr)
-            for a, b in visits(t["level"], min_ticks):
+            if bool(t["censored"]):
+                continue
+            episodes += 1
+            jp, tick = decisions(f)
+            vs = visits(t["level"], min_ticks)
+            entered += bool(vs)
+            for a, b in vs:
                 m = np.flatnonzero((tick >= a) & (tick < b))
                 if not len(m):
                     continue
-                pick = m[np.unique(np.linspace(max(0, len(m) - 1 - 3 * (per - 1)), len(m) - 1, per).astype(int))]
-                jobs.append((len(rows), [decode(jp[i]) for i in pick]))
-                rows.append({"episode": Path(f).stem, "start": int(a), "ticks": int(b - a), "coins": -1, "reads": [], "star": bool(t["stars"][a:b].max() > 0)})
+                late = m[np.unique(np.linspace(max(0, len(m) - 1 - 3 * (per - 2)), len(m) - 1, per - 1).astype(int))]
+                mid = m[np.argmin(np.abs(tick[m] - (a + at)))] if b - a >= at else None
+                pick = ([mid] if mid is not None else []) + [i for i in late if i != mid]
+                jobs.append((len(rows), [decode(jp[i]) for i in pick], mid is not None))
+                rows.append({"episode": Path(f).stem, "entry": int(a), "ticks": int(b - a), "coins": -1, "at": -1, "reads": [], "star": bool(t["stars"][b - 1] > t["stars"][max(a - 1, 0)])})
         with ThreadPoolExecutor(workers) as ex:
-            for (k, _), vals in zip(jobs, ex.map(lambda kj: ask_counts(kj[1], f"{Path(run).name}_{kj[0]}", d), jobs)):
+            for (k, _, has_mid), vals in zip(jobs, ex.map(lambda kj: ask_counts(kj[1], f"{Path(run).name}_{kj[0]}", d), jobs)):
                 rows[k]["reads"] = vals
                 got = [v for v in vals if v is not None]
                 rows[k]["coins"] = max(got) if got else -1
-        eps = {}
-        for r in rows:
-            eps[r["episode"]] = max(eps.get(r["episode"], -1), r["coins"])
+                rows[k]["at"] = vals[0] if has_mid and vals and vals[0] is not None else -1
         read = [r for r in rows if r["coins"] >= 0]
-        res[run] = {"visits": len(rows), "unread": len(rows) - len(read), "course_episodes": len(eps), "coins_per_visit": float(np.mean([r["coins"] for r in read])) if read else None,
-                    "coins_per_episode": float(np.mean([v for v in eps.values() if v >= 0])) if eps else None, "coins_med": float(np.median([v for v in eps.values() if v >= 0])) if eps else None,
-                    "coins_max": max(eps.values(), default=None), "stars": sum(r["star"] for r in rows), "rows": rows}
+        rate = [600 * r["coins"] / r["ticks"] for r in read]
+        res[run] = {"episodes": episodes, "entered": entered, "visits": len(rows), "unread": len(rows) - len(read), "entry_tick_med": float(np.median([r["entry"] for r in rows])) if rows else None,
+                    "coins_per_minute": float(np.mean(rate)) if rate else None, "coins_per_visit": float(np.mean([r["coins"] for r in read])) if read else None,
+                    "coins_at_2p5min": float(np.mean([r["at"] for r in rows if r["at"] >= 0])) if any(r["at"] >= 0 for r in rows) else None, "n_at": sum(r["at"] >= 0 for r in rows),
+                    "best_visit_max": max((r["coins"] for r in read), default=None), "stars": sum(r["star"] for r in rows), "rows": rows}
         Path(run, "coins.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
         print(json.dumps({k: v for k, v in res[run].items() if k != "rows"} | {"run": run}), flush=True)
-    if len(runs) > 1:
-        rng = np.random.default_rng(0)
-        for run in runs[1:]:
-            for key in ("coins_per_episode", "coins_per_visit"):
-                def vals(rr):
-                    rows = [r for r in rr["rows"] if r["coins"] >= 0]
-                    if key == "coins_per_visit":
-                        return np.array([r["coins"] for r in rows], float)
-                    return np.array([max(r["coins"] for r in rows if r["episode"] == e) for e in sorted({r["episode"] for r in rows})], float)
-                a, b = vals(res[run]), vals(res[runs[0]])
-                if len(a) and len(b):
-                    dd = [a[rng.integers(len(a), size=len(a))].mean() - b[rng.integers(len(b), size=len(b))].mean() for _ in range(4000)]
-                    print(json.dumps({"diff": key, "a": run, "b": runs[0], "mean_diff_ci95": [float(a.mean() - b.mean()), float(np.percentile(dd, 2.5)), float(np.percentile(dd, 97.5))]}), flush=True)
+    rng = np.random.default_rng(0)
+
+    def per_episode(rr, key):
+        eps = {}
+        for r in rr["rows"]:
+            v = 600 * r["coins"] / r["ticks"] if key == "coins_per_minute" else r[key]
+            if (key == "at" and r["at"] < 0) or r["coins"] < 0:
+                continue
+            eps.setdefault(r["episode"], []).append(v)
+        return [np.array(v, float) for v in eps.values()]
+
+    def boot(x, y):
+        mean = lambda e: float(np.concatenate(e).mean()) if e else float("nan")
+        dd = [mean([x[i] for i in rng.integers(len(x), size=len(x))]) - mean([y[i] for i in rng.integers(len(y), size=len(y))]) for _ in range(4000)]
+        return [mean(x) - mean(y), float(np.percentile(dd, 2.5)), float(np.percentile(dd, 97.5))]
+
+    pairs = []
+    for i, ra in enumerate(runs):
+        for rb in runs[:i]:
+            for key in ("coins_per_minute", "coins", "at"):
+                x, y = per_episode(res[ra], key), per_episode(res[rb], key)
+                if x and y:
+                    pairs.append({"diff": key, "a": ra, "b": rb, "mean_diff_ci95": boot(x, y), "episodes": [len(x), len(y)]})
+                    print(json.dumps(pairs[-1]), flush=True)
     if out:
-        Path(out).write_text(json.dumps({k: {q: w for q, w in v.items() if q != "rows"} for k, v in res.items()}, indent=1))
+        Path(out).write_text(json.dumps({"arms": {k: {q: w for q, w in v.items() if q != "rows"} for k, v in res.items()}, "pairs": pairs}, indent=1))
+
+
+def audit(run, reader_path, out, k=200, seed=0, workers=12):
+    from couch.agent.hud import Reader
+
+    rng = np.random.default_rng(seed)
+    files = sorted(glob.glob(f"{run}/episodes/e*_*.npz"))
+    picks, keys = [], []
+    for f in rng.choice(files, min(len(files), k), replace=False):
+        jp, tick = decisions(f)
+        if len(jp):
+            i = int(rng.integers(len(jp)))
+            picks.append(jp[i])
+            keys.append(f"{f}:{int(tick[i])}")
+    sub = Path(out).with_suffix(".npz")
+    np.savez(sub, jpg=np.frombuffer(b"".join(picks), np.uint8), off=np.cumsum([0] + [len(p) for p in picks]), src=np.array(keys))
+    got = label(sub, out, workers=workers, per=1)
+    v = Reader(reader_path)(frames_of(picks))
+    agree = {"n": 0, "coins": 0, "course": 0, "lives": 0, "coins_shown_n": 0, "coins_value_n": 0, "max_luna": -1, "ceiling": 0}
+    for j, key in enumerate(keys):
+        g = got.get(key)
+        if not g or not isinstance(g.get("hud"), list):
+            continue
+        agree["n"] += 1
+        shown = "coins" in g["hud"]
+        agree["course"] += int(shown == bool(v["course"][j]))
+        agree["lives"] += int(g.get("lives") == int(v["lives"][j]))
+        if shown and isinstance(g.get("coins"), int):
+            agree["coins_shown_n"] += 1
+            agree["coins"] += int(g["coins"] == int(v["coins"][j]))
+            agree["max_luna"] = max(agree["max_luna"], g["coins"])
+            agree["ceiling"] += int(g["coins"] >= 10)
+    rep = {k2: (round(x / max(agree["coins_shown_n"] if k2 == "coins" else agree["n"], 1), 3) if k2 in ("coins", "course", "lives") else x) for k2, x in agree.items()}
+    print(json.dumps(rep), flush=True)
+    return rep
 
 
 def sheet(run, reader_path, out, k=40, seed=0):
@@ -316,11 +369,12 @@ if __name__ == "__main__":
     s = sub.add_parser("score")
     s.add_argument("--runs", nargs="+", required=True)
     s.add_argument("--out")
-    s = sub.add_parser("sheet")
-    s.add_argument("--run", required=True)
-    s.add_argument("--reader", required=True)
-    s.add_argument("--out", required=True)
-    s.add_argument("--k", type=int, default=40)
+    for name in ("sheet", "audit"):
+        s = sub.add_parser(name)
+        s.add_argument("--run", required=True)
+        s.add_argument("--reader", required=True)
+        s.add_argument("--out", required=True)
+        s.add_argument("--k", type=int, default=40)
     a = ap.parse_args()
     if a.cmd == "sample":
         sample(a.runs, a.n, a.out, a.seed)
@@ -335,3 +389,5 @@ if __name__ == "__main__":
         score(a.runs, a.out)
     elif a.cmd == "sheet":
         sheet(a.run, a.reader, a.out, a.k)
+    elif a.cmd == "audit":
+        audit(a.run, a.reader, a.out, a.k)
