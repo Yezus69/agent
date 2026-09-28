@@ -192,7 +192,15 @@ class Planned:
             on[: win + 1] = False
             self.ends += [(j, t) for t in np.flatnonzero(on)]
 
-    def sample(self, rng):
+    def sample(self, rng, free=0.0):
+        if rng.random() < free:
+            j = int(rng.integers(len(self.e)))
+            e = self.e[j]
+            t1 = int(rng.integers(self.win + 1, len(e["pad"])))
+            s = t1 - self.win + 1
+            pad = e["pad"][s - 1:t1 + 1].astype(np.int64)
+            return {"tok": e["tok"][s:t1 + 1], "prev": pad[:-1], "act": pad[1:], "vec": np.zeros((self.win, 16), np.float32), "heat": np.zeros((self.win,) + GRID, np.float32),
+                    "on": np.zeros(self.win, bool), "feet": np.zeros((self.win, 2), np.float32)}
         j, t1 = self.ends[rng.integers(len(self.ends))]
         e = self.e[j]
         s = t1 - self.win + 1

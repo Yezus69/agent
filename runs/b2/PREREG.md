@@ -17,3 +17,5 @@ runs/b2/d2/distill.log (2,000 steps; 145k train windows, 9.9k held out): held-ou
 met even by a perfect copy of the planner: the planner's OWN actions point toward the goal only 46% of the time (it picks
 directions by predicted outcome under the camera, not by screen alignment). Overfitting: train NLL 0.49, held-out best
 0.99 at step 500. The network-alone online test is therefore run as EXPLORATORY (not pre-registered as passable).
+
+D3 (04:50 CDT): D2 destroyed the castle chain live (castle 3/24, course 1/24, deaths 30 vs r5a 24/23/13): the KL anchor covered only goal-free ticks inside goal windows. D3 = the same distillation with half the windows goal-free from anywhere (KL to r5a) and the best held-out checkpoint (step 1,250): held-out NLL real 0.891 vs decoy 1.285, toward 0.465 vs 0.39 (planner's own 0.455). Exploratory online test runs/b2/ev/d3, d3_decoy (MPC1 protocol, seed 13300) vs runs/b1/ev/base.

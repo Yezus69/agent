@@ -174,9 +174,9 @@ def cmd_distill(a):
     log = open(Path(a.out).with_suffix(".jsonl"), "a")
     row = {"step": 0, "test": planned_eval(net, epe, np.random.default_rng(7))}
     print(json.dumps(row), flush=True)
-    t0 = time.time()
+    t0, best = time.time(), 1e9
     for step in range(1, a.steps + 1):
-        b = collate([ept.sample(rng) for _ in range(a.batch)], dev)
+        b = collate([ept.sample(rng, a.free) for _ in range(a.batch)], dev)
         b["on"] = b["on"] & (b["vec"][..., 0] > 0)
         net.train()
         loss, st = losses(net, prior, b, a.beta)
@@ -190,7 +190,9 @@ def cmd_distill(a):
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + chr(10))
             log.flush()
-            net.save(a.out, distill={"cache": a.cache, "held": a.held, "step": step})
+            if row["test"]["real"]["nll"] < best:
+                best = row["test"]["real"]["nll"]
+                net.save(a.out, distill={"cache": a.cache, "held": a.held, "step": step, "free": a.free})
 
 def main():
     p = argparse.ArgumentParser()
@@ -222,6 +224,7 @@ def main():
     d.add_argument("--beta", type=float, default=1.0)
     d.add_argument("--every", type=int, default=250)
     d.add_argument("--seed", type=int, default=0)
+    d.add_argument("--free", type=float, default=0.5, help="share of goal-free windows from anywhere (KL to the parent keeps its skills)")
     a = p.parse_args()
     {"extract": cmd_extract, "fit": cmd_fit, "distill": cmd_distill}[a.cmd](a)
 
