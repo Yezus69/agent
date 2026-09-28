@@ -31,6 +31,7 @@ if __name__ == "__main__":
     p.add_argument("--frames", type=int, default=64)
     p.add_argument("--start", type=float, default=0)
     p.add_argument("--decisions", action="store_true")
+    p.add_argument("--goals", action="store_true", help="draw the drill goal (red) and the feet (green) from film_goal")
     a = p.parse_args()
     z = np.load(a.episode)
     lab = [f"{s[:3]} {t[:6]}" for s, t in zip(z["scene"], z["target"])]
@@ -46,5 +47,17 @@ if __name__ == "__main__":
         extra = [scene[int(keys[max(0, np.searchsorted(keys, t, "right") - 1)])] if len(keys) else "" for t in ticks]
     idx = [i for i in range(len(ticks)) if ticks[i] >= a.start * 10]
     idx = [idx[int(k)] for k in np.linspace(0, len(idx) - 1, min(a.frames, len(idx)))] if idx else []
-    sheet([decode(jpg, off, i) for i in idx], [f"{ticks[i] / 10:.0f}s {extra[i]}" for i in idx], a.out or str(Path(a.episode).with_suffix(".png")))
+    fr = [decode(jpg, off, i) for i in idx]
+    if a.goals and "film_goal" in z.files and not a.decisions:
+        g = z["film_goal"]
+        for k, i in enumerate(idx):
+            im = Image.fromarray(fr[k])
+            d = ImageDraw.Draw(im)
+            if g[i, 0] >= 0:
+                d.ellipse([g[i, 0] - 5, g[i, 1] - 5, g[i, 0] + 5, g[i, 1] + 5], outline=(255, 0, 0), width=2)
+                extra[i] = f"{['go', 'jump', 'pound'][int(g[i, 2])]} {np.hypot(g[i, 0] - g[i, 3], 2 * (g[i, 1] - g[i, 4])):.0f}" if g[i, 3] >= 0 else extra[i]
+            if g[i, 3] >= 0:
+                d.ellipse([g[i, 3] - 3, g[i, 4] - 3, g[i, 3] + 3, g[i, 4] + 3], fill=(0, 255, 0))
+            fr[k] = np.asarray(im)
+    sheet(fr, [f"{ticks[i] / 10:.1f}s {extra[i]}" for i in idx], a.out or str(Path(a.episode).with_suffix(".png")))
     print(json.dumps({"episode": a.episode, "frames": len(idx), "outcome": json.loads(str(z["outcome"]))}))
