@@ -8,3 +8,5 @@ stick toward the goal. Expected: toward(real) - toward(decoy) >= 0.15 (the plann
 babble); my odds 60%. If it passes, the next session evaluates the network ALONE (no planner) on the MPC1 protocol
 against BASE and decoy (telemetry arrival), then fine-tunes it with PPO on the drills.
 Bounded: 40 min collection, ~40 min extraction, 2,000 distillation steps; no live learning; nothing else touched.
+
+Follow-up (queued 03:30 CDT, runs/b2/after.sh): if toward(real) - toward(decoy) >= 0.15, the distilled network is evaluated ALONE (no planner) on the MPC1 protocol (seed 13300, 24 x 4,500 ticks): NET vs NET_DECOY, and vs the MPC1 BASE arm (r5a, same seed). Pass: NET - BASE >= +0.08 and NET - NET_DECOY >= +0.08 telemetry arrival, CIs excluding 0. Odds 35%.
