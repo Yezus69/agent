@@ -105,7 +105,7 @@ def test_plan_reset_and_star(tmp_path, monkeypatch):
     w.on[20:25, 0] = False
     p, calls = make(w, tmp_path, [[True, True]] * 4, monkeypatch)
     out, drive, pays = run(p, w, T)
-    assert not drive[20:25, 0].any() and p.step[0] < 2
+    assert not drive[20:25, 0].any() and p.step[0] == 2
     w = World(n, T)
     w.star[:, 0] = [1.0, 170.0, 60.0]
     p, calls = make(w, tmp_path, [], monkeypatch)

@@ -53,9 +53,9 @@ class Plan:
     def __call__(self, act, frames, patches, d, on):
         n = len(frames)
         self.clock = np.where(d, 0, self.clock + 1)
-        for i in np.flatnonzero(d | ~on):
-            if self.step[i] or self.busy[i] >= 0:
-                self.reset(i)
+        for i in np.flatnonzero(d):
+            self.reset(i)
+        self.busy[~on] = -1
         det = {}
         for k, (s, thr) in self.det.items():
             p, base, h = s(patches)
