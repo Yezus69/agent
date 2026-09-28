@@ -1,0 +1,28 @@
+{
+ "frames": 60,
+ "answered": 60,
+ "pointed": 32,
+ "within20": 27,
+ "off_post": 5,
+ "median_err": 3.4,
+ "verbs": {
+  "go": 0,
+  "jump": 0,
+  "pound": 32
+ },
+ "dist_0_500": {
+  "n": 12,
+  "pointed": 7,
+  "within20": 6
+ },
+ "dist_500_900": {
+  "n": 20,
+  "pointed": 9,
+  "within20": 6
+ },
+ "dist_900_1300": {
+  "n": 28,
+  "pointed": 16,
+  "within20": 15
+ }
+}

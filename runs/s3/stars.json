@@ -1,0 +1,179 @@
+{
+ "summary": "System 2 (GPT-6 Luna, effort high) finds ONE Bob-omb Battlefield star reachable by chaining visible targets from where the agent goes: Behind Chain Chomp's Gate. The other six need the mountain climb, the cannon (floating-island red coin, island star, wings) or more coins than the reached areas hold. A second distinct star needs a new general System 1 capability; Luna names reliable mountain climbing as the one that unlocks the most.",
+ "system2": {
+  "model": "gpt-6-luna",
+  "effort": "high",
+  "calls_total": 151,
+  "calls": {
+   "authoring r1/r2/r3": 3,
+   "director check, sheet frames (2 task texts x 30)": 60,
+   "director check, 60 near-stake frames": 60,
+   "director check, held-out r2 vs r3": 28
+  },
+  "codex_weekly_percent_before_after": [
+   2,
+   2
+  ]
+ },
+ "reach_sheet": {
+  "png": "runs/s3/reach_sheet.png",
+  "halves_sent_to_luna": [
+   "runs/s3/reach_a.png",
+   "runs/s3/reach_b.png"
+  ],
+  "index": "runs/s3/reach_sheet.json",
+  "how": "8,123 in-course decision frames of 53 episodes of runs/d1/e4/off (frozen r5a, seed 13200); in-course = own HUD reader (runs/t1/hud/reader.pt: scene course, coin counter shown, not black, no text box, 3 consecutive decisions); no telemetry. 240 k-means clusters on blurred 32x22 thumbnails (PCA 64), 48 chosen by farthest-point sampling; label = share of in-course time. The brown pit with the checkered elevator takes about 60% of in-course time (#44 27%, #45 21%, #39 15%)."
+ },
+ "chosen": [
+  {
+   "star": "Behind Chain Chomp's Gate",
+   "missions": "Available in any of the six Bob-omb Battlefield mission selections while uncollected. After collecting it, later entries normally highlight the next uncleared mission in the star-select order; that depends on other saved stars. The gate star can still be collected from that selection if it remains uncollected. Once collected, it appears as a translucent star and must not be chased again.",
+   "first_target_seen_in": [
+    23
+   ],
+   "targets": [
+    {
+     "target": "Chain Chomp's stake",
+     "looks": "A short wooden stake on the grassy high ground, with a chain running from it to the huge black ball with red-and-white teeth.",
+     "not_confused_with": "The elevator pole in the brown-walled pit has black hubs and checkered platforms, but no chain to a toothed ball.",
+     "verb": "pound",
+     "success": "The stake sinks lower after impacts; when driven down, the Chomp breaks the grey iron bars in the white stone wall."
+    },
+    {
+     "target": "Opening in the broken iron bars",
+     "looks": "A gap where grey vertical bars in the white stone wall have been smashed by the freed Chomp.",
+     "not_confused_with": "Do not target intact bars or the elevator structure in the brown pit; this opening is in the wall behind the Chomp's grassy area.",
+     "verb": "go",
+     "success": "The gap leads into the stone alcove, where the yellow five-pointed Power Star becomes visible."
+    },
+    {
+     "target": "Power Star in the alcove",
+     "looks": "A yellow five-pointed star with eyes on the ground inside the opened stone alcove.",
+     "not_confused_with": "Do not target a red coin, HUD icon, or distant yellow speck; it must be the large star in the alcove behind the broken bars.",
+     "verb": "go",
+     "success": "Mario touches it, poses, and the HUD star count increases."
+    }
+   ],
+   "star_evidence": "The star is visible in the opened alcove; collecting it produces Mario's victory pose and raises the HUD star count by one.",
+   "risk": "The small stake can be confused with the elevator pole. Only pound when the stake and its chain to the toothed ball are clear; the nearby Chomp can hurt Mario."
+  }
+ ],
+ "excluded": [
+  {
+   "star": "Big Bob-omb on the Summit",
+   "why": "Needs the mountain climb, which System 1 has never managed, followed by precise boss positioning and three successful throws."
+  },
+  {
+   "star": "Footrace with Koopa the Quick",
+   "why": "Requires reaching the mountain summit and winning a race."
+  },
+  {
+   "star": "Shoot to the Island in the Sky",
+   "why": "Requires finding and entering a cannon, aiming, and landing on a small raised island."
+  },
+  {
+   "star": "Find the 8 Red Coins",
+   "why": "The eight coins are: beside the tree by the pit rim (#47; reachable); on the wooden bridge (reachable); atop Chain Chomp's post (reachable); on the ground behind the Chain Chomp's gate (reachable after opening it); on the mountain path by the rolling balls (not reachable without the mountain climb); on the tilting seesaw (not reachable without the climb); on the floating island (requires the cannon); and on the mountain summit (requires the climb). At least one required coin is beyond the agent's demonstrated reach."
+  },
+  {
+   "star": "Mario Wings to the Sky",
+   "why": "Requires cannon launch and controlled flight through the high coin ring."
+  },
+  {
+   "star": "100 Coins",
+   "why": "The start field, pit, and Chain Chomp high ground appear to contain roughly 60\u201380 collectible coins, including the red coin pair value and enemy drops. That is clearly below 100 without the mountain and island areas."
+  }
+ ],
+ "luna_notes": "The next closest is Find the 8 Red Coins: several are in reached areas, but the mountain and floating-island coins block completion. Reliable mountain climbing is the single general capability that would unlock the most additional stars, including the summit star, the race, and the mountain-dependent red coin and 100-coin routes.",
+ "director_task": {
+  "file": "runs/s3/task_multi.txt",
+  "chars": 816,
+  "text": "For the gate star, point to the short, thick brown wooden stake on the grassy high ground beside the white stone wall; it may have a red coin or mark on top. Ground-pound that stake. The Chomp\u2019s chain can look like spaced dark metal balls lying on the grass between the stake and the huge toothed black Chomp, which may be off-screen; do not require seeing the chain connect or seeing the Chomp. Do not point at those balls. Stay null inside the brown-walled pit, where a vertical pole with a round hub holds yellow-black checkered elevator platforms. When the Chomp smashes the grey iron bars in the white stone wall, go through the gap and reach the yellow five-pointed star with eyes on the alcove floor. Give null for anything else, unclear, distant, or already translucent. Success is the HUD star count rising.",
+  "history": [
+   {
+    "round": "r1",
+    "text": "For Behind Chain Chomp's Gate, act only on clear nearby targets. On grassy high ground, pound the short wooden stake directly tethering the huge toothed black Chain Chomp, beside the wooden gate. Never pound the tall pole with black hubs supporting checkered platforms in the brown-walled pit. When the Chomp breaks the gate, go through the smashed opening; when the yellow five-pointed star with eyes is visible on grass beyond it, go to the star. Give point null for anything else, unclear or distant targets, or look-alikes. Success is the HUD star count rising."
+   },
+   {
+    "round": "r2 (after consistency review, runs/s3/critique_r1.txt)",
+    "text": "For the gate star, pound only the short wooden stake on grassy high ground when its chain to the huge toothed black Chain Chomp is visible; the pit elevator pole has black hubs and checkered platforms, never that chain. When the Chomp smashes the grey iron bars in the white stone wall, go through the broken gap; go to the yellow five-pointed star with eyes on the alcove floor. Give point null for anything else, unclear, distant, or already translucent stars. Success is the HUD star count rising.",
+    "file": "runs/s3/task_multi_r2.txt"
+   },
+   {
+    "round": "r3 (after the measured misses, runs/s3/misses.png, prompt_r3.txt)",
+    "text": "For the gate star, point to the short, thick brown wooden stake on the grassy high ground beside the white stone wall; it may have a red coin or mark on top. Ground-pound that stake. The Chomp\u2019s chain can look like spaced dark metal balls lying on the grass between the stake and the huge toothed black Chomp, which may be off-screen; do not require seeing the chain connect or seeing the Chomp. Do not point at those balls. Stay null inside the brown-walled pit, where a vertical pole with a round hub holds yellow-black checkered elevator platforms. When the Chomp smashes the grey iron bars in the white stone wall, go through the gap and reach the yellow five-pointed star with eyes on the alcove floor. Give null for anything else, unclear, distant, or already translucent. Success is the HUD star count rising.",
+    "what_changed": "Made the grassy stake identifiable by its shape, setting, and possible red top mark without requiring a visible chain connection or Chomp. Kept the pit elevator exclusion and the remaining star steps."
+   }
+  ]
+ },
+ "measured": {
+  "pit_false_points": {
+   "frames": 16,
+   "e4_text": 2,
+   "r2_text": 0,
+   "note": "16 random frames from the pit views; the two E4-text points were on the checkered elevator's pole ('wooden post at Chain Chomp's chain'); runs/s3/dirtest.png"
+  },
+  "chomp_and_field_frames": {
+   "frames": 14,
+   "points_e4": 0,
+   "points_r2": 0,
+   "note": "the stake is not visible in these sheet frames (the Chomp occludes it); signposts in field frames drew no points"
+  },
+  "r2_on_60_near_stake_frames": {
+   "frames": 60,
+   "answered": 60,
+   "pointed": 32,
+   "within20": 27,
+   "off_post": 5,
+   "median_err": 3.4,
+   "verbs": {
+    "go": 0,
+    "jump": 0,
+    "pound": 32
+   },
+   "dist_0_500": {
+    "n": 12,
+    "pointed": 7,
+    "within20": 6
+   },
+   "dist_500_900": {
+    "n": 20,
+    "pointed": 9,
+    "within20": 6
+   },
+   "dist_900_1300": {
+    "n": 28,
+    "pointed": 16,
+    "within20": 15
+   },
+   "frames_from": "runs/d1/postpoint.json (r5a eval, stake projected on screen; telemetry scores only)",
+   "reference": "E4 task text + current strict Director prompt: 44/60 within 20 px on near-stake frames (recorded in runs/d1/PREREG_E4.md, likely the same 60 frames; not rerun here)",
+   "sheet": "runs/s3/postcheck.png",
+   "why_misses": "r2 required seeing the chain to the Chomp and called the chain's dark metal balls 'black hubs' (the look-alike words its own text used for the elevator)"
+  },
+  "held_out_r2_vs_r3": {
+   "post_frames": 20,
+   "r2": {
+    "within20": 10,
+    "off": 0,
+    "null": 10
+   },
+   "r3": {
+    "within20": 14,
+    "off": 0,
+    "null": 6
+   },
+   "pit_frames": 8,
+   "pit_points_r2": 0,
+   "pit_points_r3": 0,
+   "note": "20 near-stake frames not shown to Luna (10 where r2 was null, 10 where r2 hit) + 8 pit frames; r3 recovered 5 of the 10 r2 misses (errors 1-11 px), kept 9 of 10 hits, no off-stake point, no pit point"
+  }
+ },
+ "review": [
+  "r1 chose only the gate star; cited sheet #47 as showing the stake (it shows a red coin, a Bob-omb and a sign) and called the gate wooden (the agent's frames show grey iron bars in a white stone wall). Revised once.",
+  "r2 fixed the gate and the stake context but cited #23 for the first target: #23 shows a signpost and a Goomba, not the stake (the Chomp is in #3 and #18). The look-alike signpost is handled by the task text, which names the stake's setting.",
+  "r2's red-coin list says the seesaw coin needs the climb, while the brief puts the seesaw before the climb; the exclusion still holds by Luna's floating-island coin (cannon). The 60-80 reachable coins for 100 coins is Luna's estimate, not measured.",
+  "Missions: Luna says the gate star can be collected in any of the six missions while uncollected, later appears translucent and must not be chased twice; not verified here.",
+  "The task text covers one star because only one was chosen; it stays null in the pit and on translucent stars."
+ ]
+}

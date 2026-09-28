@@ -1,0 +1,1418 @@
+[
+ {
+  "ep": "e14_00001.npz",
+  "t": 4210,
+  "dist": 716.857242824743,
+  "post_base": [
+   277.4,
+   135.3
+  ],
+  "post_top": [
+   278.5,
+   113.7
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The grey iron bars are still intact along the grassy ledge; no broken gap or star is visible. The Chomp is only partly visible at the far right, and its chain and wooden stake are not clearly identifiable.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable next target is visible, so let System 1 continue its learned movement."
+  },
+  "err": null,
+  "e4_old_err": 10.267384062892834
+ },
+ {
+  "ep": "e03_00000.npz",
+  "t": 2300,
+  "dist": 585.3165324602896,
+  "post_base": [
+   83.6,
+   146.6
+  ],
+  "post_top": [
+   82.7,
+   120.8
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The stake is on the grassy high ground directly beside the visible chain links attached to the huge black Chain Chomp.",
+   "point": [
+    163,
+    234
+   ],
+   "verb": "pound",
+   "why": "The visible chain confirms this is the chained stake, not the pit elevator pole."
+  },
+  "err": 3.984971769034253,
+  "e4_old_err": 2.292239426216752
+ },
+ {
+  "ep": "e30_00001.npz",
+  "t": 2800,
+  "dist": 534.9309275221865,
+  "post_base": [
+   262.7,
+   140.8
+  ],
+  "post_top": [
+   263.8,
+   117.4
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "Mario is beside the wooden stake and the chained Chain Chomp, but the chain itself is not visible in this frame, so the stake is not confirmed as the task's target.",
+   "point": null,
+   "verb": "go",
+   "why": "The task requires the stake's chain to be visible before pounding; wait for a clear view."
+  },
+  "err": null,
+  "e4_old_err": 1.4300955986080786
+ },
+ {
+  "ep": "e09_00000.npz",
+  "t": 2000,
+  "dist": 270.30522521781603,
+  "post_base": [
+   137.7,
+   160.7
+  ],
+  "post_top": [
+   137.4,
+   129.6
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The view is almost entirely blocked by the Chain Chomp; no stake or star is clearly visible.",
+   "point": null,
+   "verb": "go",
+   "why": "There is no certain visible target to act on."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e23_00001.npz",
+  "t": 3510,
+  "dist": 799.5059739040883,
+  "post_base": [
+   44.7,
+   142.8
+  ],
+  "post_top": [
+   43.2,
+   117.3
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The stake is beside the huge Chain Chomp, with three visible chain links running from it toward the Chomp.",
+   "point": [
+    84,
+    192
+   ],
+   "verb": "pound",
+   "why": "Pound the stake to release the Chain Chomp."
+  },
+  "err": 21.33377603707323,
+  "e4_old_err": 4.896603710039276
+ },
+ {
+  "ep": "e17_00001.npz",
+  "t": 1960,
+  "dist": 1063.4575253145326,
+  "post_base": [
+   140.7,
+   122.5
+  ],
+  "post_top": [
+   140.5,
+   105.5
+  ],
+  "answer": {
+   "target": "short wooden stake attached to Chain Chomp",
+   "evidence": "The Chomp is visible beside the fence and grey iron gate; the specific stake is mostly obscured, so its landing point is unclear.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain actionable target is visible; avoid pounding an uncertain object."
+  },
+  "err": null,
+  "e4_old_err": 7.4237156609115225
+ },
+ {
+  "ep": "e13_00001.npz",
+  "t": 2620,
+  "dist": 421.9717509439261,
+  "post_base": [
+   102.4,
+   158.0
+  ],
+  "post_top": [
+   101.6,
+   127.9
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "A large Chain Chomp and a wooden post are visible, but no chain connecting them is visible, so I can\u2019t confirm this is the short stake named in the task.",
+   "point": null,
+   "verb": "go",
+   "why": "The task requires pounding only the chained stake; this post is not confirmed as that target."
+  },
+  "err": null,
+  "e4_old_err": 3.6036105198467965
+ },
+ {
+  "ep": "e11_00000.npz",
+  "t": 2260,
+  "dist": 457.3917927530577,
+  "post_base": [
+   272.4,
+   146.0
+  ],
+  "post_top": [
+   273.9,
+   119.2
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "Mario is beside a tall wooden post topped by a red mark and a black ball, but no chain connecting it to a huge toothed Chain Chomp is visible. This does not confirm it is the short chained stake.",
+   "point": null,
+   "verb": "go",
+   "why": "The task requires confirming the chained stake before pounding; the visible post appears different."
+  },
+  "err": null,
+  "e4_old_err": 2.710020254170917
+ },
+ {
+  "ep": "e23_00001.npz",
+  "t": 3520,
+  "dist": 857.8577671358022,
+  "post_base": [
+   247.6,
+   133.8
+  ],
+  "post_top": [
+   248.4,
+   114.3
+  ],
+  "answer": {
+   "target": "short wooden stake connected to Chain Chomp",
+   "evidence": "On the grassy high ground beside the white stone wall, a short wooden stake with a red top is immediately next to the black Chain Chomp spheres; it is distinct from the checkered pit elevator pole.",
+   "point": [
+    498,
+    243
+   ],
+   "verb": "pound",
+   "why": "This is the specific Chomp stake described in the task, and Mario can pound its top."
+  },
+  "err": 0.8946320528664322,
+  "e4_old_err": 1.7994602461723583
+ },
+ {
+  "ep": "e00_00000.npz",
+  "t": 1880,
+  "dist": 594.4409030551813,
+  "post_base": [
+   40.7,
+   173.2
+  ],
+  "post_top": [
+   38.7,
+   137.3
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden stake is visible on the grassy high ground beside the chained Chain Chomp; its chain is visible connecting to the black spheres. Pound the stake's top center.",
+   "point": [
+    72,
+    264
+   ],
+   "verb": "pound",
+   "why": "This is the specific chained stake described in the task, clearly distinct from the black-hub elevator pole."
+  },
+  "err": 5.948108943185232,
+  "e4_old_err": 4.353405791313748
+ },
+ {
+  "ep": "e29_00001.npz",
+  "t": 2260,
+  "dist": 148.059966609686,
+  "post_base": [
+   229.2,
+   157.5
+  ],
+  "post_top": [
+   230.3,
+   126.6
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "Mario is beside a wooden post, but no chain connecting it to a visible Chain Chomp is shown; the two dark spheres lack the required visible chain and toothed Chomp context.",
+   "point": null,
+   "verb": "go",
+   "why": "The required stake is not certain from this view, so avoid a potentially wrong pound."
+  },
+  "err": null,
+  "e4_old_err": 19.113752716452325
+ },
+ {
+  "ep": "e21_00001.npz",
+  "t": 1600,
+  "dist": 1005.5902979191169,
+  "post_base": [
+   112.5,
+   126.6
+  ],
+  "post_top": [
+   112.1,
+   108.1
+  ],
+  "answer": {
+   "target": "short wooden stake attached to Chain Chomp",
+   "evidence": "The stake is on grassy high ground beside the huge toothed Chain Chomp, with its chain visible at the stake\u2019s base.",
+   "point": [
+    223,
+    211
+   ],
+   "verb": "pound",
+   "why": "Pound the specific chained stake to release the Chomp."
+  },
+  "err": 2.66833281282526,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e16_00001.npz",
+  "t": 2540,
+  "dist": 1031.3079839399422,
+  "post_base": [
+   20.3,
+   141.2
+  ],
+  "post_top": [
+   18.6,
+   116.8
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The Chain Chomp fills the foreground and obscures the grassy ground; no short stake or chain is visible. The iron bars are still intact.",
+   "point": null,
+   "verb": "go",
+   "why": "The required stake is not visible clearly enough to target."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e15_00001.npz",
+  "t": 2260,
+  "dist": 1136.3246432710225,
+  "post_base": [
+   71.6,
+   127.9
+  ],
+  "post_top": [
+   70.7,
+   108.4
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The huge Chain Chomp blocks the view of the stake, and no chain to a short wooden stake is visible. The iron bars are still intact.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable next target is visible."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e13_00000.npz",
+  "t": 3260,
+  "dist": 1194.9853666259817,
+  "post_base": [
+   81.8,
+   120.9
+  ],
+  "post_top": [
+   81.1,
+   103.8
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "Mario and the huge toothed Chain Chomp are on the grassy high ground beside a short wooden stake, but the chain is not visible, so the stake is not confirmed as the task's target.",
+   "point": null,
+   "verb": "go",
+   "why": "Wait for the chain to the Chomp to be visible before pounding a stake; the nearby iron bars are still intact."
+  },
+  "err": null,
+  "e4_old_err": 4.41326933836323
+ },
+ {
+  "ep": "e21_00001.npz",
+  "t": 1610,
+  "dist": 671.7653099107056,
+  "post_base": [
+   151.2,
+   133.8
+  ],
+  "post_top": [
+   151.1,
+   112.6
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The huge toothed Chain Chomp fills the view, but the short stake and its attached chain are not visible, so the correct pound target cannot be identified.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain next target for the gate-star task is visible."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e06_00000.npz",
+  "t": 1940,
+  "dist": 1051.5147872028676,
+  "post_base": [
+   68.3,
+   128.3
+  ],
+  "post_top": [
+   67.4,
+   109.1
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The chained Chain Chomp is visible on the grassy high ground, with a short wooden stake behind it, but the stake is obscured and its top is not a clear pound target.",
+   "point": null,
+   "verb": "go",
+   "why": "The task requires pounding the specific stake while its chain is visible; Mario\u2019s feet target on the stake is not clearly identifiable in this frame."
+  },
+  "err": null,
+  "e4_old_err": 2.3152582161912303
+ },
+ {
+  "ep": "e01_00001.npz",
+  "t": 2540,
+  "dist": 1168.7654039929653,
+  "post_base": [
+   80.0,
+   126.7
+  ],
+  "post_top": [
+   79.3,
+   108.0
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The visible wooden stake is beside two black hubs, with no chain attached; the huge Chomp and iron bars fill the foreground, so no task-specific next target is certain.",
+   "point": null,
+   "verb": "go",
+   "why": "The Chomp is still beside the intact bars; wait for the learned movement to continue."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e28_00001.npz",
+  "t": 4190,
+  "dist": 1119.6091987845316,
+  "post_base": [
+   66.7,
+   129.1
+  ],
+  "post_top": [
+   65.8,
+   109.8
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The Chain Chomp is beside the grey iron bars, but the wooden stake is mostly obscured and no chain to it is visible, so the required stake is not certain.",
+   "point": null,
+   "verb": "go",
+   "why": "No clear next target is visible; wait for System 1's learned movement."
+  },
+  "err": null,
+  "e4_old_err": 2.8417115910087114
+ },
+ {
+  "ep": "e18_00001.npz",
+  "t": 1930,
+  "dist": 358.812362090151,
+  "post_base": [
+   254.2,
+   147.6
+  ],
+  "post_top": [
+   255.3,
+   121.6
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The brown wooden stake is beside the visible black chain links on the grassy high ground.",
+   "point": [
+    512,
+    190
+   ],
+   "verb": "pound",
+   "why": "This is the stake beside the chain, not the black-hub pit elevator pole."
+  },
+  "err": 26.60920893224749,
+  "e4_old_err": 2.2112591864746958
+ },
+ {
+  "ep": "e18_00001.npz",
+  "t": 3830,
+  "dist": 1095.3103511534548,
+  "post_base": [
+   15.7,
+   136.3
+  ],
+  "post_top": [
+   14.2,
+   114.5
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The iron bars are still intact; the visible Chain Chomp is beside them, and the star is only a tiny shape behind the bars. Wait for the Chomp to break the gate.",
+   "point": null,
+   "verb": "go",
+   "why": "No safe, certain destination is visible yet."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e04_00001.npz",
+  "t": 2950,
+  "dist": 1047.189435036961,
+  "post_base": [
+   58.6,
+   133.1
+  ],
+  "post_top": [
+   57.6,
+   112.2
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The short wooden stake is on the grassy high ground beside the visible chain attached to the huge Chain Chomp.",
+   "point": [
+    113,
+    222
+   ],
+   "verb": "pound",
+   "why": "This is the chained stake named in the task; ground-pound its top."
+  },
+  "err": 1.6278820596099737,
+  "e4_old_err": 20.722285594736903
+ },
+ {
+  "ep": "e00_00000.npz",
+  "t": 1490,
+  "dist": 844.1958357203414,
+  "post_base": [
+   234.9,
+   128.8
+  ],
+  "post_top": [
+   235.6,
+   110.2
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The huge Chain Chomp is visible, but no wooden stake with its chain attached is visible; the grey wall gap and star are not in view.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identified next task object is visible in this frame."
+  },
+  "err": null,
+  "e4_old_err": 30.472462100090233
+ },
+ {
+  "ep": "e11_00000.npz",
+  "t": 2250,
+  "dist": 553.0219596995045,
+  "post_base": [
+   36.9,
+   188.2
+  ],
+  "post_top": [
+   34.3,
+   145.6
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "Three black hubs sit on the grass and a pole-like form is partly visible at right; no chain connects them to the wooden stake, so this is the pit elevator rather than the Chain Chomp stake.",
+   "point": null,
+   "verb": "go",
+   "why": "The specified chained stake is not clearly visible; avoid pounding the similar-looking pole or hubs."
+  },
+  "err": null,
+  "e4_old_err": 4.036181093580239
+ },
+ {
+  "ep": "e06_00001.npz",
+  "t": 2740,
+  "dist": 143.3672254444861,
+  "post_base": [
+   261.0,
+   165.8
+  ],
+  "post_top": [
+   262.6,
+   132.3
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "Short wooden stake on grassy high ground is directly beside Mario; the visible metal ball is the Chain Chomp, and the stake is the likely chain anchor.",
+   "point": [
+    529,
+    257
+   ],
+   "verb": "pound",
+   "why": "The stake is the named target for releasing the Chain Chomp."
+  },
+  "err": 4.2485291572496005,
+  "e4_old_err": 3.539731590529257
+ },
+ {
+  "ep": "e30_00001.npz",
+  "t": 4200,
+  "dist": 1113.7038237112283,
+  "post_base": [
+   33.6,
+   136.4
+  ],
+  "post_top": [
+   32.3,
+   114.4
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The huge Chain Chomp is visible, but its body obscures the stake and no clearly visible chain connects it to the short wooden stake. The grey barred wall is also intact.",
+   "point": null,
+   "verb": "go",
+   "why": "The task requires a clearly identified chained stake before pounding; there is no certain next target in this frame."
+  },
+  "err": null,
+  "e4_old_err": 2.728970963199627
+ },
+ {
+  "ep": "e01_00001.npz",
+  "t": 2570,
+  "dist": 149.66973039425886,
+  "post_base": [
+   217.5,
+   184.0
+  ],
+  "post_top": [
+   218.5,
+   146.9
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The wooden stake on the grassy rise is directly beside the visible Chain Chomp; its chain is obscured, but the Chomp is clearly tethered at the stake.",
+   "point": [
+    435,
+    287
+   ],
+   "verb": "pound",
+   "why": "Pound the stake to free the Chomp so it can reach the iron bars."
+  },
+  "err": 3.5440090293338753,
+  "e4_old_err": 4.472386340257499
+ },
+ {
+  "ep": "e24_00000.npz",
+  "t": 2390,
+  "dist": 1052.0923918915832,
+  "post_base": [
+   105.4,
+   125.8
+  ],
+  "post_top": [
+   104.9,
+   107.8
+  ],
+  "answer": {
+   "target": "short wooden stake chained to Chain Chomp",
+   "evidence": "The huge toothed Chain Chomp is directly beside a short upright wooden stake on the grassy high ground; its chain is visible.",
+   "point": [
+    205,
+    218
+   ],
+   "verb": "pound",
+   "why": "Pound the stake's top to release the Chomp."
+  },
+  "err": 2.432395090254958,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e15_00001.npz",
+  "t": 2270,
+  "dist": 1051.6533024541047,
+  "post_base": [
+   82.8,
+   129.7
+  ],
+  "post_top": [
+   82.1,
+   110.3
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The short brown wooden stake with a red top is visible on the grass beside the Chomp; a metal chain links the stake to the Chomp's black hubs.",
+   "point": [
+    164,
+    218
+   ],
+   "verb": "pound",
+   "why": "Pounding the chained stake releases the Chomp so it can break the iron bars."
+  },
+  "err": 1.3038404810405264,
+  "e4_old_err": 2.89098102363799
+ },
+ {
+  "ep": "e06_00001.npz",
+  "t": 3420,
+  "dist": 512.6993404578485,
+  "post_base": [
+   224.0,
+   139.2
+  ],
+  "post_top": [
+   224.7,
+   116.1
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The huge Chain Chomp fills the right foreground, but the chained wooden stake and broken wall gap are not visible; there is no certain next task object to target.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable stake or star is visible in this frame."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e09_00001.npz",
+  "t": 2820,
+  "dist": 262.7833918702457,
+  "post_base": [
+   231.0,
+   149.3
+  ],
+  "post_top": [
+   231.8,
+   122.6
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden post beside Mario has a red top and visible iron chain leading toward the black Chain Chomp balls; it is on grassy high ground.",
+   "point": [
+    464,
+    238
+   ],
+   "verb": "pound",
+   "why": "Pound the top of the chained wooden stake to release the Chomp."
+  },
+  "err": 3.605551275463983,
+  "e4_old_err": 2.719219952128352
+ },
+ {
+  "ep": "e23_00000.npz",
+  "t": 2790,
+  "dist": 583.5683826285388,
+  "post_base": [
+   172.3,
+   133.4
+  ],
+  "post_top": [
+   172.4,
+   112.4
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The huge black Chain Chomp fills the foreground, but no short wooden stake and chain attachment are visible; the grey barred wall is distant and still intact.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable next target is visible."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e02_00001.npz",
+  "t": 3880,
+  "dist": 659.7178226766855,
+  "post_base": [
+   184.5,
+   132.2
+  ],
+  "post_top": [
+   184.7,
+   112.0
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The stake is on the grassy high ground beside Mario, with the huge toothed Chain Chomp and its visible chain attached to it.",
+   "point": [
+    370,
+    220
+   ],
+   "verb": "pound",
+   "why": "Pound the specific chained wooden stake to release the Chomp."
+  },
+  "err": 2.02237484161567,
+  "e4_old_err": 2.5547351939209038
+ },
+ {
+  "ep": "e11_00001.npz",
+  "t": 1360,
+  "dist": 382.6005637211133,
+  "post_base": [
+   126.8,
+   149.8
+  ],
+  "post_top": [
+   126.4,
+   122.8
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden stake is visible on the grassy high ground, with the huge toothed black Chain Chomp and its chain immediately beside it.",
+   "point": [
+    252,
+    239
+   ],
+   "verb": "pound",
+   "why": "Pound the top of the specific stake attached to the Chain Chomp to break it free."
+  },
+  "err": 3.32415402771893,
+  "e4_old_err": 2.761936977875797
+ },
+ {
+  "ep": "e18_00001.npz",
+  "t": 2200,
+  "dist": 230.96345986376633,
+  "post_base": [
+   128.8,
+   170.2
+  ],
+  "post_top": [
+   128.2,
+   133.8
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The stake is on the grass beside Mario, and a visible chain runs from its top toward the huge black Chain Chomp at the right.",
+   "point": [
+    255,
+    262
+   ],
+   "verb": "pound",
+   "why": "Pound the stake's top to release the Chomp."
+  },
+  "err": 2.8861739379323708,
+  "e4_old_err": 2.803236741510611
+ },
+ {
+  "ep": "e23_00000.npz",
+  "t": 2800,
+  "dist": 564.6559867180855,
+  "post_base": [
+   247.1,
+   137.7
+  ],
+  "post_top": [
+   248.0,
+   114.7
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The short wooden stake is visible, but no chain connecting it to the Chain Chomp is visible; the black foreground structure obscures the relevant view.",
+   "point": null,
+   "verb": "go",
+   "why": "The task requires a visible chain to confirm the correct stake before pounding, and that evidence is absent."
+  },
+  "err": null,
+  "e4_old_err": 4.694876513626972
+ },
+ {
+  "ep": "e18_00001.npz",
+  "t": 1920,
+  "dist": 1078.1131967184426,
+  "post_base": [
+   129.6,
+   123.8
+  ],
+  "post_top": [
+   129.4,
+   106.8
+  ],
+  "answer": {
+   "target": "short wooden stake attached to Chain Chomp",
+   "evidence": "The stake is on the grassy high ground directly behind Mario, with the Chain Chomp's chain visibly running between them; the iron bars remain intact in the wall.",
+   "point": [
+    259,
+    207
+   ],
+   "verb": "pound",
+   "why": "This is the specific chained stake named in the task."
+  },
+  "err": 3.3015148038438324,
+  "e4_old_err": 3.30571823886555
+ },
+ {
+  "ep": "e17_00000.npz",
+  "t": 2760,
+  "dist": 643.5133127627386,
+  "post_base": [
+   249.0,
+   135.7
+  ],
+  "post_top": [
+   249.9,
+   114.3
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short upright wooden stake is on the grassy high ground directly beside the huge toothed Chain Chomp, with its chain visible; this is distinct from the pit elevator poles with black hubs.",
+   "point": [
+    501,
+    221
+   ],
+   "verb": "pound",
+   "why": "The stake\u2019s top is clearly visible and matches the chained stake target."
+  },
+  "err": 3.847076812334265,
+  "e4_old_err": 2.4289035701166095
+ },
+ {
+  "ep": "e28_00001.npz",
+  "t": 4170,
+  "dist": 1046.873590961846,
+  "post_base": [
+   83.8,
+   128.9
+  ],
+  "post_top": [
+   83.1,
+   110.1
+  ],
+  "answer": {
+   "target": "short wooden stake attached to the Chain Chomp",
+   "evidence": "The brown stake with a red top is beside the Chomp, and the chain links are visible between them.",
+   "point": [
+    161,
+    163
+   ],
+   "verb": "pound",
+   "why": "This is the chained Chomp\u2019s stake; pound its top to free the Chomp."
+  },
+  "err": 28.71793864468687,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e31_00001.npz",
+  "t": 1390,
+  "dist": 648.1490899928064,
+  "post_base": [
+   251.2,
+   140.0
+  ],
+  "post_top": [
+   252.0,
+   118.4
+  ],
+  "answer": {
+   "target": "Chain Chomp's stake",
+   "evidence": "The large toothed black Chain Chomp is visible beside Mario, but its chain and the short wooden stake are not clearly visible in this frame.",
+   "point": null,
+   "verb": "go",
+   "why": "The stake is not certain enough to target; let the learned movement continue."
+  },
+  "err": null,
+  "e4_old_err": 7.718754900831525
+ },
+ {
+  "ep": "e21_00001.npz",
+  "t": 1580,
+  "dist": 995.1400380519403,
+  "post_base": [
+   121.7,
+   133.0
+  ],
+  "post_top": [
+   121.3,
+   114.1
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The huge Chain Chomp fills the foreground; the stake and its chain are obscured, and no clear actionable target is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The stake is not identifiable with enough certainty to pound it."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e16_00001.npz",
+  "t": 2550,
+  "dist": 967.6299556760185,
+  "post_base": [
+   84.8,
+   132.6
+  ],
+  "post_top": [
+   84.0,
+   111.3
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The short stake is visible on grassy high ground beside the Chain Chomp's black chain and hubs.",
+   "point": [
+    167,
+    219
+   ],
+   "verb": "pound",
+   "why": "This is the chained stake described in the task; pound its top to free the Chomp."
+  },
+  "err": 1.8681541692269377,
+  "e4_old_err": 0.03369854592092444
+ },
+ {
+  "ep": "e28_00001.npz",
+  "t": 4210,
+  "dist": 911.4948659561056,
+  "post_base": [
+   60.2,
+   138.3
+  ],
+  "post_top": [
+   59.1,
+   115.6
+  ],
+  "answer": {
+   "target": "short wooden stake beside the Chain Chomp",
+   "evidence": "The short wooden stake is visible on the grassy high ground with the Chomp's chain links leading toward it.",
+   "point": [
+    116,
+    228
+   ],
+   "verb": "pound",
+   "why": "This is the specific stake attached to the nearby Chain Chomp; pound its top."
+  },
+  "err": 1.941648783894756,
+  "e4_old_err": 3.0582207937875117
+ },
+ {
+  "ep": "e05_00000.npz",
+  "t": 1960,
+  "dist": 1008.8821118848816,
+  "post_base": [
+   285.6,
+   128.2
+  ],
+  "post_top": [
+   286.7,
+   109.4
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The chain is visible between Mario and the huge Chain Chomp, but its stake is too distant and unclear to identify confidently.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain task target is visible at a usable location."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e22_00001.npz",
+  "t": 3560,
+  "dist": 883.5694088392867,
+  "post_base": [
+   12.1,
+   148.2
+  ],
+  "post_top": [
+   10.3,
+   122.0
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The iron bars in the white stone wall are still intact; the wooden stake and its chain are not visible, and Mario is beside the Chomp.",
+   "point": null,
+   "verb": "go",
+   "why": "No clear next task target is visible."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e22_00001.npz",
+  "t": 3580,
+  "dist": 539.132038797454,
+  "post_base": [
+   92.3,
+   228.3
+  ],
+  "post_top": [
+   90.4,
+   170.9
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "A short wooden stake stands on grassy high ground beside the huge Chain Chomp; its chain is visible extending from the Chomp toward the upper left behind the stake.",
+   "point": [
+    176,
+    225
+   ],
+   "verb": "pound",
+   "why": "This is the chain-linked stake named in the task, not a black-hub elevator pole."
+  },
+  "err": 58.44929426434506,
+  "e4_old_err": 60.06396245263699
+ },
+ {
+  "ep": "e11_00001.npz",
+  "t": 2840,
+  "dist": 902.5574030175281,
+  "post_base": [
+   140.3,
+   127.6
+  ],
+  "post_top": [
+   140.1,
+   108.5
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The short wooden stake is on the grassy high ground beside the huge toothed Chain Chomp, with its chain links visible between them.",
+   "point": [
+    280,
+    180
+   ],
+   "verb": "pound",
+   "why": "The chained stake is the specific target for the gate star."
+  },
+  "err": 18.50027026829608,
+  "e4_old_err": 2.5374059206954573
+ },
+ {
+  "ep": "e06_00000.npz",
+  "t": 1960,
+  "dist": 1147.8076688128267,
+  "post_base": [
+   29.2,
+   130.8
+  ],
+  "post_top": [
+   27.9,
+   110.3
+  ],
+  "answer": {
+   "target": "short wooden stake attached to the visible chain",
+   "evidence": "At the left edge of the grassy area, a short wooden post is visibly linked to the huge toothed Chain Chomp by the chain beside it.",
+   "point": [
+    55,
+    216
+   ],
+   "verb": "pound",
+   "why": "This is the specific chained stake; pound its top to release the Chomp."
+  },
+  "err": 2.3345235059857474,
+  "e4_old_err": 3.4444694153177666
+ },
+ {
+  "ep": "e16_00001.npz",
+  "t": 2560,
+  "dist": 1047.697470932682,
+  "post_base": [
+   71.9,
+   131.5
+  ],
+  "post_top": [
+   71.1,
+   111.1
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden stake is visible on the grassy high ground, with the Chain Chomp's chain and black hubs leading directly to it.",
+   "point": [
+    140,
+    215
+   ],
+   "verb": "pound",
+   "why": "Pound the stake's top to release the Chain Chomp."
+  },
+  "err": 3.764306044943735,
+  "e4_old_err": 2.6278021193127215
+ },
+ {
+  "ep": "e12_00001.npz",
+  "t": 2330,
+  "dist": 1010.1158072213158,
+  "post_base": [
+   164.0,
+   128.8
+  ],
+  "post_top": [
+   164.1,
+   111.5
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden stake on the grassy high ground is visibly attached by a chain to the huge toothed black Chain Chomp.",
+   "point": [
+    328,
+    218
+   ],
+   "verb": "pound",
+   "why": "This is the specific chained stake described for the gate star."
+  },
+  "err": 2.5019992006393603,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e14_00001.npz",
+  "t": 4190,
+  "dist": 1131.4195404225743,
+  "post_base": [
+   101.8,
+   123.8
+  ],
+  "post_top": [
+   101.3,
+   105.7
+  ],
+  "answer": {
+   "target": "short wooden stake chained to Chain Chomp",
+   "evidence": "The huge toothed Chain Chomp is visibly attached by its chain to the short wooden stake on the grassy high ground, left of Mario.",
+   "point": [
+    201,
+    207
+   ],
+   "verb": "pound",
+   "why": "Pound the stake while the chain is visible."
+  },
+  "err": 2.3409399821439267,
+  "e4_old_err": 3.7735576701318463
+ },
+ {
+  "ep": "e04_00001.npz",
+  "t": 3010,
+  "dist": 313.9139145086475,
+  "post_base": [
+   196.5,
+   200.6
+  ],
+  "post_top": [
+   197.3,
+   154.2
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "A wooden stake and nearby Chain Chomp are visible, but no chain connecting them is visible, so this is not a confirmed stake for the task.",
+   "point": null,
+   "verb": "go",
+   "why": "The task requires the stake\u2019s chain to the huge toothed Chomp to be visible before pounding; that evidence is absent."
+  },
+  "err": null,
+  "e4_old_err": 4.233248801004847
+ },
+ {
+  "ep": "e27_00001.npz",
+  "t": 4490,
+  "dist": 929.1534562553708,
+  "post_base": [
+   140.9,
+   127.4
+  ],
+  "post_top": [
+   140.8,
+   109.3
+  ],
+  "answer": {
+   "target": "short wooden stake attached by the visible chain to Chain Chomp",
+   "evidence": "The stake is on grassy high ground beside the huge black Chomp, and the chain links visibly connect them.",
+   "point": [
+    282,
+    230
+   ],
+   "verb": "pound",
+   "why": "This is the specific chained stake; ground-pound its top to release the Chomp."
+  },
+  "err": 0.16850571556987792,
+  "e4_old_err": 1.3357038826681604
+ },
+ {
+  "ep": "e05_00000.npz",
+  "t": 1130,
+  "dist": 1113.6445728040883,
+  "post_base": [
+   253.0,
+   123.5
+  ],
+  "post_top": [
+   253.8,
+   106.4
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden stake with a red top is on grassy high ground, and the visible chain runs from it toward the huge black Chain Chomp at the right edge.",
+   "point": [
+    508,
+    201
+   ],
+   "verb": "pound",
+   "why": "The attached chain confirms this is the stake for the gate star; pound its top."
+  },
+  "err": 5.903388857258181,
+  "e4_old_err": 0.41941088501256013
+ },
+ {
+  "ep": "e00_00000.npz",
+  "t": 1500,
+  "dist": 836.7277590005128,
+  "post_base": [
+   301.4,
+   134.3
+  ],
+  "post_top": [
+   302.8,
+   113.0
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The view shows a fence along a grassy ledge and part of a large dark object at the edge, but no clearly visible chained wooden stake or broken gate gap.",
+   "point": null,
+   "verb": "go",
+   "why": "No specific task target is clear enough to select safely."
+  },
+  "err": null,
+  "e4_old_err": null
+ },
+ {
+  "ep": "e17_00001.npz",
+  "t": 1970,
+  "dist": 513.6289963712395,
+  "post_base": [
+   243.0,
+   139.4
+  ],
+  "post_top": [
+   243.9,
+   116.4
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The wooden stake stands on the grassy high ground beside the Chain Chomp, with its chain visible running toward the Chomp at the right edge.",
+   "point": [
+    486,
+    189
+   ],
+   "verb": "pound",
+   "why": "Pound the top of the chained stake to free the Chomp."
+  },
+  "err": 21.9184853491294,
+  "e4_old_err": 0.7283598155553683
+ },
+ {
+  "ep": "e23_00000.npz",
+  "t": 2770,
+  "dist": 1196.8173981934146,
+  "post_base": [
+   233.2,
+   120.0
+  ],
+  "post_top": [
+   233.8,
+   103.6
+  ],
+  "answer": {
+   "target": null,
+   "evidence": "The visible wooden stake at (468, 201) is on grassy high ground, but no chain connecting it to the Chain Chomp is visible; the black hubs along the pit edge are part of the elevator setup.",
+   "point": null,
+   "verb": "go",
+   "why": "Wait for the stake\u2019s chain to the Chomp to be clearly visible before pounding."
+  },
+  "err": null,
+  "e4_old_err": 2.6106683496721943
+ },
+ {
+  "ep": "e29_00001.npz",
+  "t": 3170,
+  "dist": 1119.2736448671405,
+  "post_base": [
+   176.0,
+   121.9
+  ],
+  "post_top": [
+   176.1,
+   105.8
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden stake is on the grassy high ground, with the huge toothed Chain Chomp visibly attached by its chain nearby.",
+   "point": [
+    351,
+    212
+   ],
+   "verb": "pound",
+   "why": "Pound the top center of the chained stake to release the Chomp."
+  },
+  "err": 0.5987462146437198,
+  "e4_old_err": 0.6729020347724269
+ },
+ {
+  "ep": "e10_00001.npz",
+  "t": 1580,
+  "dist": 558.6300070010466,
+  "post_base": [
+   218.8,
+   135.3
+  ],
+  "post_top": [
+   219.3,
+   115.2
+  ],
+  "answer": {
+   "target": "short wooden stake",
+   "evidence": "The stake is on grassy high ground, with its chain visibly attached to the huge toothed Chain Chomp beside it.",
+   "point": [
+    439,
+    191
+   ],
+   "verb": "pound",
+   "why": "Pound the top of the chained stake to release the Chomp."
+  },
+  "err": 19.701015202268135,
+  "e4_old_err": 2.279758565037021
+ },
+ {
+  "ep": "e29_00001.npz",
+  "t": 2250,
+  "dist": 126.43452218382178,
+  "post_base": [
+   184.5,
+   165.6
+  ],
+  "post_top": [
+   184.9,
+   132.1
+  ],
+  "answer": {
+   "target": "wooden stake",
+   "evidence": "The short wooden post is visibly connected by a chain to the huge black Chain Chomp at the right; Mario is beside it on the grassy ground.",
+   "point": [
+    366,
+    253
+   ],
+   "verb": "pound",
+   "why": "The chained wooden stake on the grass is the specific gate-star stake; ground-pound its top."
+  },
+  "err": 5.913543776789004,
+  "e4_old_err": 4.604519008553764
+ }
+]

@@ -1,0 +1,608 @@
+[
+ {
+  "group": "pit",
+  "view": 39,
+  "episode": "runs/d1/e4/off/episodes/e21_00000.npz",
+  "index": 242,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is airborne in a rocky area; the Chain Chomp and its attached wooden post are not visible, and the small distant shapes are not identifiable as the post or star.",
+   "point": null,
+   "verb": "go",
+   "why": "No confidently identified task object is visible."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is airborne in the cavern; no chained wooden stake, broken wall gap, or visible star is in view.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable next task target is visible."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 41,
+  "episode": "runs/d1/e4/off/episodes/e04_00001.npz",
+  "index": 524,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is pressed against a large wooden wall; the Chain Chomp and its chained post are not visible, and the small distant shapes are not identifiable as the task's target.",
+   "point": null,
+   "verb": "go",
+   "why": "No specific target is visible with enough certainty to direct Mario safely."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside a large wooden wall; no chained stake, broken iron-bar gap, or visible star appears in this frame.",
+   "point": null,
+   "verb": "go",
+   "why": "The wall blocks the view of the task targets, so there is no certain next point to direct."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 39,
+  "episode": "runs/d1/e4/off/episodes/e08_00000.npz",
+  "index": 407,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is beside the canyon wall; the visible Chain Chomp and its post are tiny and distant near the right side, so the post\u2019s top cannot be targeted confidently.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly targetable task object is visible nearby; let the learned movement continue toward the Chain Chomp."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside an orange cliff wall; a distant black object and chain-like structure are visible, but the short stake attached to Chain Chomp is not clearly identifiable.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain task target is visible; continue learned movement."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 45,
+  "episode": "runs/d1/e4/off/episodes/e07_00000.npz",
+  "index": 373,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is airborne beside a tall wooden structure, but the Chain Chomp and its chained post are not visible, so the post cannot be identified with confidence.",
+   "point": null,
+   "verb": "go",
+   "why": "No confidently identifiable next target is visible; let System 1 continue along its learned route."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside the pit elevator pole and checkered platform; there is no visible chained wooden stake, broken barred gate, or alcove star.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identified task target is visible; let the learned navigation continue."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 44,
+  "episode": "runs/d1/e4/off/episodes/e23_00000.npz",
+  "index": 278,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is beside a stone path, and a wooden structure is visible at the far right, but the Chain Chomp and its attached post are not identifiable in this frame.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable next target is visible; a wrong pound point could hit the wrong object."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The visible platform and pole-like structure have no visible chain, short stake, broken iron-bar gate, or star alcove; the task says the pit elevator pole is not the stake.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain task target is visible."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 45,
+  "episode": "runs/d1/e4/off/episodes/e23_00000.npz",
+  "index": 270,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is standing on a small stone platform in a rocky enclosed area; no Chain Chomp, chained wooden post, gate, or star is visible. The circular object above him is not identifiable as the named post.",
+   "point": null,
+   "verb": "go",
+   "why": "The required target is not clearly visible, so a point would be an unsafe guess."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on a checkered elevator platform beneath a pole with a black hub; no Chain Chomp chain, short stake, broken wall gap, or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The visible platform and pole are the pit elevator, not the chained stake for the gate star. No task target is clearly visible."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 44,
+  "episode": "runs/d1/e4/off/episodes/e19_00001.npz",
+  "index": 151,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is on a gray stone platform by a wall-mounted circular fixture; no Chain Chomp or chained wooden post is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The target post cannot be identified with certainty in this view."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on a checkered elevator platform beside a pole with black hubs; no chained wooden stake, broken iron bars, or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The task says the elevator pole is not the Chain Chomp's stake, and there is no certain target to direct Mario to here."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 39,
+  "episode": "runs/d1/e4/off/episodes/e20_00001.npz",
+  "index": 533,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is beside a large tree trunk; the Chain Chomp and its chained wooden post are not visible, so there is no confirmed task target on screen.",
+   "point": null,
+   "verb": "go",
+   "why": "Avoid guessing at a target. System 1 can continue navigating toward the Chain Chomp."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside the wooden wall; no chained stake, broken iron-bar gap, or alcove star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable task target is visible in this frame."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 44,
+  "episode": "runs/d1/e4/off/episodes/e01_00001.npz",
+  "index": 238,
+  "e4": {
+   "target": "wooden post",
+   "evidence": "The upright wooden post beside the stone platform is visible directly beneath the chained black Chain Chomp; Mario is airborne above it.",
+   "point": [
+    378,
+    320
+   ],
+   "verb": "pound",
+   "why": "Ground-pound the post the Chain Chomp is chained to."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside the pit elevator pole with black hubs and checkered platforms; there is no visible chain to a Chain Chomp, short stake, broken gate gap, or star.",
+   "point": null,
+   "verb": "go",
+   "why": "The visible pole assembly is explicitly not the stake. Let System 1 continue navigating; no task target is certain in this frame."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 39,
+  "episode": "runs/d1/e4/off/episodes/e11_00000.npz",
+  "index": 299,
+  "e4": {
+   "target": null,
+   "evidence": "The Chain Chomp is visible at the far right, but its chained wooden post is not clearly visible.",
+   "point": null,
+   "verb": "go",
+   "why": "I can\u2019t confidently identify the specific post to ground-pound."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The Chain Chomp is visible ahead on the right, but the short wooden stake and its chain are not visible; Mario should continue using the learned route.",
+   "point": null,
+   "verb": "go",
+   "why": "There is no certain visible task target to act on yet."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 44,
+  "episode": "runs/d1/e4/off/episodes/e07_00000.npz",
+  "index": 271,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is on a metal platform in a lava area; the Chain Chomp and its attached wooden post are not visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The named post cannot be identified with certainty in this frame."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on a checkered pit elevator platform beside a pole with black hubs; no chained stake, iron-bar gap, or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No task-specific target is visible. System 1 can continue moving on its learned route."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 45,
+  "episode": "runs/d1/e4/off/episodes/e10_00001.npz",
+  "index": 546,
+  "e4": {
+   "target": "wooden post at Chain Chomp\u2019s chain",
+   "evidence": "The tall wooden post with dark metal bands rises from the checkerboard base directly behind Mario; it is the post anchoring the visible chain.",
+   "point": [
+    344,
+    264
+   ],
+   "verb": "pound",
+   "why": "The post\u2019s base is visible and is the task\u2019s named target for the ground-pound."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside the checkered pit elevator and its pole with black hubs; no chain-linked stake, broken wall gap, or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The elevator pole is explicitly not the Chain Chomp stake, and there is no certain task target in view."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 39,
+  "episode": "runs/d1/e4/off/episodes/e12_00001.npz",
+  "index": 497,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is on the dirt path beside a rock wall; the Chain Chomp and its chained wooden post are not visible, so no specific pound target can be identified.",
+   "point": null,
+   "verb": "go",
+   "why": "The named post is not visible in this frame."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is in the reddish-brown cave area; no chained stake, broken wall gap, or yellow star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "Nothing clearly matching the gate-star objective is visible here; let the learned route continue."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 39,
+  "episode": "runs/d1/e4/off/episodes/e13_00001.npz",
+  "index": 198,
+  "e4": {
+   "target": null,
+   "evidence": "Only Mario, the rocky wall and ground are visible; the Chain Chomp, its wooden post, and the star gate are not in view.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable task object is visible to target."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is airborne beside an orange-brown rock wall; no chain-linked stake, broken iron-bar gap, or visible star is identifiable.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identified task object is visible to target."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 41,
+  "episode": "runs/d1/e4/off/episodes/e06_00001.npz",
+  "index": 591,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is beside a large orange-brown wall; the Chain Chomp and its chained wooden post are not visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable task object is on screen. Let the controller continue navigating."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside a large wooden wall; no short stake with a visible chain, broken gate gap, or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No task-specific target is clearly visible in this frame."
+  }
+ },
+ {
+  "group": "pit",
+  "view": 39,
+  "episode": "runs/d1/e4/off/episodes/e21_00001.npz",
+  "index": 356,
+  "e4": {
+   "target": null,
+   "evidence": "The view is pressed against a wooden wall, with Mario beside it; the Chain Chomp and its chained post are not visible, so the target post cannot be identified confidently.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain target is visible; let System 1 continue navigating until the Chain Chomp and its post come into view."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is beside a wooden wall in a narrow passage; the Chain Chomp, chained stake, broken iron-bar gap, and star are not visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identified task target is visible; let the learned movement continue."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 18,
+  "episode": "runs/d1/e4/off/episodes/e09_00001.npz",
+  "index": 434,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is on the sloped white wall beside the barred gate; the Chain Chomp and its tethered wooden post are not visible in this frame.",
+   "point": null,
+   "verb": "go",
+   "why": "The next task-specific target is not visible, so a directed action would risk aiming at the wrong object."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The grey iron bars are still intact in the white stone wall; no broken gap or floor star is visible. The visible dark shape on the sloped stone is only a shadow.",
+   "point": null,
+   "verb": "go",
+   "why": "No named task target is clearly visible to act on."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 18,
+  "episode": "runs/d1/e4/off/episodes/e22_00001.npz",
+  "index": 505,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is sliding toward the fenced gate; only a cropped portion of the Chain Chomp is visible at the far left, and its post is not visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable post or star is visible to target. Let the controller continue toward the task area."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on the grass beside intact grey iron bars; the Chain Chomp is partly visible at the left, but no broken gap or alcove star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly actionable target from the task is visible in this frame."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 3,
+  "episode": "runs/d1/e4/off/episodes/e03_00002.npz",
+  "index": 146,
+  "e4": {
+   "target": null,
+   "evidence": "The Chain Chomp fills the right foreground, but its chained wooden post and the gate-side landing spot are not visible in this frame.",
+   "point": null,
+   "verb": "go",
+   "why": "There is no clearly identifiable post top to pound; a guessed point risks hitting the wrong object."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The huge black Chain Chomp fills the right foreground; the stake, broken wall gap, and star are not clearly visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No clear next task target is visible; avoid a guessed point."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 18,
+  "episode": "runs/d1/e4/off/episodes/e22_00000.npz",
+  "index": 411,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is on the sloped rock beside the barred gate; the Chain Chomp and its wooden post are not visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The specific post to pound cannot be identified with certainty in this frame."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The grey barred gate is still intact in the white stone wall; no chained stake or broken gap is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "There is no confirmed task target to act on in this frame."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 18,
+  "episode": "runs/d1/e4/off/episodes/e01_00002.npz",
+  "index": 174,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is on the grass beside the cobbled circular area; a dark upright shape is visible at its far edge, but no Chain Chomp or attached wooden post is clearly identifiable.",
+   "point": null,
+   "verb": "go",
+   "why": "The post is not clearly visible, so an aimed pound risks striking the wrong object. Let System 1 continue toward the Chain Chomp area."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on grass beside a round checkered stone platform with a black hub; no chained wooden stake, broken wall gap, or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The visible platform matches the pit elevator, which the task says is not the stake. Nothing here is a certain next target."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 18,
+  "episode": "runs/d1/e4/off/episodes/e22_00001.npz",
+  "index": 507,
+  "e4": {
+   "target": null,
+   "evidence": "The Chain Chomp fills the left foreground, obscuring its chain and the wooden post. The barred gate and a glint of the Star are visible ahead.",
+   "point": null,
+   "verb": "go",
+   "why": "The post is not visible clearly enough to target with a ground-pound."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The grey iron bars remain intact, and neither the chained wooden stake nor the alcove floor star is visible. The star-shaped glint behind the bars is distant and unclear.",
+   "point": null,
+   "verb": "go",
+   "why": "No confirmed next target is visible."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 3,
+  "episode": "runs/d1/e4/off/episodes/e03_00002.npz",
+  "index": 147,
+  "e4": {
+   "target": null,
+   "evidence": "The huge black Chain Chomp fills the right foreground and obscures the area where its post should be; no identifiable post is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "There is no clearly visible post to target safely."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The huge black Chain Chomp fills the right foreground, but the chained short wooden stake is not clearly visible; the tiny distant speck on the grassy ledge is ambiguous.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain target for the required pound is visible."
+  }
+ },
+ {
+  "group": "chomp",
+  "view": 18,
+  "episode": "runs/d1/e4/off/episodes/e01_00001.npz",
+  "index": 212,
+  "e4": {
+   "target": null,
+   "evidence": "The Chain Chomp is partly visible at the left edge, but its chain and wooden post are not visible; the barred gate and Mario are visible.",
+   "point": null,
+   "verb": "go",
+   "why": "I can\u2019t identify the specific post to pound with confidence."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "The grey iron bars are still intact, the Chain Chomp is beside them, and no broken gap or star is visible. The stake is out of view.",
+   "point": null,
+   "verb": "go",
+   "why": "Wait for the Chomp to break the bars; no visible task target is certain here."
+  }
+ },
+ {
+  "group": "field",
+  "view": 23,
+  "episode": "runs/d1/e4/off/episodes/e01_00001.npz",
+  "index": 305,
+  "e4": {
+   "target": null,
+   "evidence": "The Chain Chomp and its chained wooden post are not visible; Mario is beside the path leading toward the ramp.",
+   "point": null,
+   "verb": "go",
+   "why": "Let System 1 continue toward the area it already knows."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on the path facing a wooden ramp; the Chain Chomp and its chained short stake are not visible, and no broken wall gap or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "Nothing in view is a confirmed next target for the gate-star task."
+  }
+ },
+ {
+  "group": "field",
+  "view": 9,
+  "episode": "runs/d1/e4/off/episodes/e23_00001.npz",
+  "index": 495,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is on the grassy path; the sign, ramp, and distant fence are visible, but the chained post and Chain Chomp are not clearly identifiable in this frame.",
+   "point": null,
+   "verb": "go",
+   "why": "No visible, certain target for the ground-pound step; let the learned movement continue toward the objective."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on the grassy path, but the visible signpost is not the short wooden stake attached by a chain to Chain Chomp. No confirmed stake or star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "Continue along the path; the named pound target is not clearly visible."
+  }
+ },
+ {
+  "group": "field",
+  "view": 9,
+  "episode": "runs/d1/e4/off/episodes/e01_00001.npz",
+  "index": 356,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is approaching a small sign beside the path; the Chain Chomp and its chained wooden post are not visible in this frame.",
+   "point": null,
+   "verb": "go",
+   "why": "No visible target can be identified with confidence, so let System 1 continue navigating toward the task."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is on a grassy path by a sign and wooden ramp; the chained Chain Chomp stake and broken iron-bar gap are not visible.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identified task object is visible, so let the controller continue its learned route."
+  }
+ },
+ {
+  "group": "field",
+  "view": 9,
+  "episode": "runs/d1/e4/off/episodes/e23_00001.npz",
+  "index": 416,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is beside a tree and cliff wall; no clearly identifiable Chain Chomp or its chained wooden post is visible. The small dark shape in the distance is too ambiguous to target.",
+   "point": null,
+   "verb": "go",
+   "why": "Avoid targeting an uncertain object; let the learned movement continue until the post is clearly visible."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "A tree blocks the view; the visible stake or chain connection is unclear, and the distant black shape is not certain to be Chain Chomp.",
+   "point": null,
+   "verb": "go",
+   "why": "No certain task target is visible. Let the learned movement continue."
+  }
+ },
+ {
+  "group": "field",
+  "view": 9,
+  "episode": "runs/d1/e4/off/episodes/e16_00000.npz",
+  "index": 248,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is lying on the grass beside a large tree trunk; no Chain Chomp or its chained wooden post is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "The task's specific post is not identifiable in this view, so a point would risk targeting the tree or another object."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "Mario is prone on grass beside a tree; no chained wooden stake, broken iron-bar gap, or yellow star is visible.",
+   "point": null,
+   "verb": "go",
+   "why": "Nothing visible is a certain next target; let the learned movement continue."
+  }
+ },
+ {
+  "group": "field",
+  "view": 23,
+  "episode": "runs/d1/e4/off/episodes/e23_00001.npz",
+  "index": 247,
+  "e4": {
+   "target": null,
+   "evidence": "Mario is beside a tree on the grassy edge, and a tiny distant object farther along the path cannot be confidently identified as the chained post or Chain Chomp.",
+   "point": null,
+   "verb": "go",
+   "why": "No clearly identifiable task target is visible; avoid risking a wrong target while System 1 continues its learned route."
+  },
+  "multi": {
+   "target": null,
+   "evidence": "A small stake-like object is visible in the distance, but no chain to a Chain Chomp is visible, so it cannot be confirmed as the required stake.",
+   "point": null,
+   "verb": "go",
+   "why": "The instructions require the chained stake to be clearly identified before pounding; otherwise let the learned movement continue."
+  }
+ }
+]

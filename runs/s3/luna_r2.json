@@ -1,0 +1,64 @@
+{
+ "chosen": [
+  {
+   "star": "Behind Chain Chomp's Gate",
+   "missions": "Available in any of the six Bob-omb Battlefield mission selections while uncollected. After collecting it, later entries normally highlight the next uncleared mission in the star-select order; that depends on other saved stars. The gate star can still be collected from that selection if it remains uncollected. Once collected, it appears as a translucent star and must not be chased again.",
+   "first_target_seen_in": [
+    23
+   ],
+   "targets": [
+    {
+     "target": "Chain Chomp's stake",
+     "looks": "A short wooden stake on the grassy high ground, with a chain running from it to the huge black ball with red-and-white teeth.",
+     "not_confused_with": "The elevator pole in the brown-walled pit has black hubs and checkered platforms, but no chain to a toothed ball.",
+     "verb": "pound",
+     "success": "The stake sinks lower after impacts; when driven down, the Chomp breaks the grey iron bars in the white stone wall."
+    },
+    {
+     "target": "Opening in the broken iron bars",
+     "looks": "A gap where grey vertical bars in the white stone wall have been smashed by the freed Chomp.",
+     "not_confused_with": "Do not target intact bars or the elevator structure in the brown pit; this opening is in the wall behind the Chomp's grassy area.",
+     "verb": "go",
+     "success": "The gap leads into the stone alcove, where the yellow five-pointed Power Star becomes visible."
+    },
+    {
+     "target": "Power Star in the alcove",
+     "looks": "A yellow five-pointed star with eyes on the ground inside the opened stone alcove.",
+     "not_confused_with": "Do not target a red coin, HUD icon, or distant yellow speck; it must be the large star in the alcove behind the broken bars.",
+     "verb": "go",
+     "success": "Mario touches it, poses, and the HUD star count increases."
+    }
+   ],
+   "star_evidence": "The star is visible in the opened alcove; collecting it produces Mario's victory pose and raises the HUD star count by one.",
+   "risk": "The small stake can be confused with the elevator pole. Only pound when the stake and its chain to the toothed ball are clear; the nearby Chomp can hurt Mario."
+  }
+ ],
+ "excluded": [
+  {
+   "star": "Big Bob-omb on the Summit",
+   "why": "Needs the mountain climb, which System 1 has never managed, followed by precise boss positioning and three successful throws."
+  },
+  {
+   "star": "Footrace with Koopa the Quick",
+   "why": "Requires reaching the mountain summit and winning a race."
+  },
+  {
+   "star": "Shoot to the Island in the Sky",
+   "why": "Requires finding and entering a cannon, aiming, and landing on a small raised island."
+  },
+  {
+   "star": "Find the 8 Red Coins",
+   "why": "The eight coins are: beside the tree by the pit rim (#47; reachable); on the wooden bridge (reachable); atop Chain Chomp's post (reachable); on the ground behind the Chain Chomp's gate (reachable after opening it); on the mountain path by the rolling balls (not reachable without the mountain climb); on the tilting seesaw (not reachable without the climb); on the floating island (requires the cannon); and on the mountain summit (requires the climb). At least one required coin is beyond the agent's demonstrated reach."
+  },
+  {
+   "star": "Mario Wings to the Sky",
+   "why": "Requires cannon launch and controlled flight through the high coin ring."
+  },
+  {
+   "star": "100 Coins",
+   "why": "The start field, pit, and Chain Chomp high ground appear to contain roughly 60\u201380 collectible coins, including the red coin pair value and enemy drops. That is clearly below 100 without the mountain and island areas."
+  }
+ ],
+ "task_text": "For the gate star, pound only the short wooden stake on grassy high ground when its chain to the huge toothed black Chain Chomp is visible; the pit elevator pole has black hubs and checkered platforms, never that chain. When the Chomp smashes the grey iron bars in the white stone wall, go through the broken gap; go to the yellow five-pointed star with eyes on the alcove floor. Give point null for anything else, unclear, distant, or already translucent stars. Success is the HUD star count rising.",
+ "notes": "The next closest is Find the 8 Red Coins: several are in reached areas, but the mountain and floating-island coins block completion. Reliable mountain climbing is the single general capability that would unlock the most additional stars, including the summit star, the race, and the mountain-dependent red coin and 100-coin routes."
+}
