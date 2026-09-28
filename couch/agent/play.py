@@ -94,8 +94,10 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, plan=None, H=120):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, plan=None, H=120, babble=0.0):
     run, dev, n = Path(run), torch.device(device), env.n
+    buttons = getattr(env, "buttons", ())
+    bab = Babble(n, env.factors, [b.startswith("C_") for b in buttons] + [False] * (len(env.factors) - 1 - len(buttons)), babble, seed) if babble else None
     hist_tok, step = None, 0
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
@@ -174,18 +176,24 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                         if m.sum() >= 4:
                             order = torch.argsort(hist_tick[m, i])
                             ppo.add_demo(hist_tok[m][order][:, i:i + 1], hist_prev[m][order][:, i:i + 1], hist_act[m][order][:, i:i + 1], hist_h[m][order][:1, i:i + 1])
+            pad[:] = 0
+            pad[:, :act.shape[1]] = act.cpu().numpy()
+            babbled = np.zeros(n, bool)
+            if bab is not None and task is not None:
+                pb, bo = bab(pad.copy())
+                babbled = bo & np.asarray(getattr(task, "live", task.active()), bool)
+                pad[babbled] = pb[babbled]
+                act = torch.as_tensor(pad[:, :act.shape[1]], device=dev, dtype=act.dtype)
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
             if ppo:
                 hp = torch.where(lv[None, :, None], hp2, hp)
-            pad[:] = 0
-            pad[:, :act.shape[1]] = act.cpu().numpy()
             for i in range(n):
                 if live[i] and etick[i] % 10 == 0:
                     scene, target = task.label(i) if task and hasattr(task, "label") else ("net", "")
                     rec.decision(i, etick[i], scene, target + (plan.label(i) if plan is not None else ""), frames[i], 0, 0.0, task.extra(i) if hasattr(task, "extra") else None)
                 if i < film and live[i] and etick[i] % stride == 0:
-                    rec.frame(i, etick[i], pad[i].copy(), frames[i], goal=list(task.extra(i).values()) if hasattr(task, "extra") else None)
+                    rec.frame(i, etick[i], pad[i].copy(), frames[i], babbled[i], goal=list(task.extra(i).values()) if hasattr(task, "extra") else None)
             etick += live
             c4 = time.perf_counter()
             if delay or hold:

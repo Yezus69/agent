@@ -214,8 +214,10 @@ if __name__ == "__main__":
         p.error("--learn needs --policy and exactly one of --task or --task-diagnostic (telemetry, diagnostic only)")
     if args.task and (not args.policy or args.task_diagnostic):
         p.error("--task needs --policy and excludes --task-diagnostic")
-    if args.policy and (args.explore or args.babble or args.shuffle):
-        p.error("--policy drives every env alone: no --explore, --babble or --shuffle")
+    if args.babble and args.learn:
+        p.error("--babble records data; it does not combine with --learn")
+    if args.policy and (args.explore or args.shuffle):
+        p.error("--policy drives every env alone: no --explore or --shuffle")
     from couch.agent.play import fly, play
 
     run = Path(args.run)
@@ -265,7 +267,7 @@ if __name__ == "__main__":
                 spec = json.loads(Path(args.plan).read_text())
                 (run / "plan.json").write_text(json.dumps(spec, indent=1))
                 plan = Plan(env.n, spec, env.buttons, run / "plan.jsonl", seed=args.seed)
-            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, plan=plan)
+            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, plan=plan, babble=args.babble)
         else:
             course = explorer(args, env, run) if args.explore else None
             out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, stride=args.stride, babble=args.babble, course=course)

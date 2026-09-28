@@ -92,7 +92,7 @@ class Drill:
         self.fu, self.fv = np.full(n, np.nan), np.full(n, np.nan)
         self.lastA, self.lastZ, self.pounded, self.clock, self.ep = np.full(n, -999), np.full(n, -999), np.full(n, -999), np.full(n, -1), np.zeros(n, int)
         self.held = np.zeros((n, 2), bool)
-        self.on, self.window = np.zeros(n, bool), []
+        self.on, self.live, self.window = np.zeros(n, bool), np.zeros(n, bool), []
 
     def acted(self, act):
         a = np.asarray(act.cpu() if hasattr(act, "cpu") else act).copy()
@@ -208,7 +208,7 @@ class Drill:
                 g = self.propose(i)
                 if g is not None:
                     self.begin(i, g, self.rng.choice(len(self.verbs), p=self.p), False)
-        self.on = np.array([g is not None for g in self.goal]) & live
+        self.on, self.live = np.array([g is not None for g in self.goal]) & live, live
         return r, end, self.on.copy()
 
     def inputs(self):
