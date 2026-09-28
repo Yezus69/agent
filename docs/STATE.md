@@ -46,6 +46,16 @@ Since 10:00 (runs/s3/PREREG.md has every run with expectation, kill and result):
   high on screen and reads as far. Fix: walk to the object's ground point, act onto its surface point (049a9fc). dev5: runs straight to the
   post (218 units) and past it; no pound is ever predicted to land on its top (no such landing in the training films). Fix: practice
   (--explore-act, b4 collection) and FM4 trained on the attempts (background agent, runs/s3/fm4).
+- Practice trigger fixed (b5 fired pounds from far and derailed every approach; now only when the feet are within 40 px of the ground point);
+  b6/b7 practise at the post (no self goals), b3/b4 give general landing data; FM4 + D5 by a background agent (runs/s3/fm4, runs/s3/d5).
+- Verb 'touch' for floating targets (the Power Star): jump programs scored over the airborne window; 'jump'/'pound' onto a surface scored
+  where Mario lands and rests.
+- Code review (11 agents, 7 confirmed, 0 refuted; fixed in 5109c74): BLOCKER Sight's rest gate was not reset at episode end, so each env's
+  later episodes got no Sight goals: dev2-dev5 and b3-b7 Sight numbers are lower bounds. Real-time runs now also carry the save.
+- Climb markers (runs/s3/climb/RESULT.md): the agent's own frames contain no mountain track at all (only the approach bridge near the spawn;
+  the 'fenced track' and 'iron ball' labels were the spawn path, chain links, Bob-ombs). The agent never goes north of the Chomp's plateau
+  (summit/King at z -5,567; post z 1,920). The climb's first blocker is EXPLORATION: a Sight head for the mountain's foot (background agent,
+  runs/s3/mountain) will send Mario north; frames from there get labelled next (bootstrapping route markers one region at a time).
 
 ## 2026-09-27 late night (Opus): the S1/S2 interface, from first principles
 
