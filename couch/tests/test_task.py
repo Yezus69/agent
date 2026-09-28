@@ -39,6 +39,7 @@ def scripted(T=90):
 
 
 def run(w, T, **kw):
+    kw.setdefault("arm", 10)
     q = Task(w.n, w.read, kw.pop("log"), **kw)
     R, E, ON = np.zeros((T, w.n)), np.zeros((T, w.n), bool), np.zeros((T, w.n), bool)
     for t in range(T):
@@ -137,7 +138,7 @@ def test_fly_task(tmp_path):
     env = FakeEnv(w, tmp_path, T)
     net = Policy(BUTTONS, torch.zeros(768), torch.randn(768, 8) * 0.05, emb=16, hid=32)
     ppo = PPO(net, T=32)
-    q = Task(n, w.read, tmp_path / "visits.jsonl")
+    q = Task(n, w.read, tmp_path / "visits.jsonl", arm=10)
     rec = {"samp": [], "add": []}
     sample, add = net.sample, ppo.add
 

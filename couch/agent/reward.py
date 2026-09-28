@@ -32,7 +32,7 @@ class Checker:
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=8, arm=10, off=10, dark=20, agree=3, sure=10, settle=30, shuffle=False):
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=8, arm=50, off=10, dark=20, agree=3, sure=10, settle=30, shuffle=False):
         self.reader, self.log = reader, log
         self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
         self.agree, self.settle = {"coins": agree, "stars": sure, "lives": sure}, settle
