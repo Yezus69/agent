@@ -7,9 +7,11 @@ ASK = ("You are System 2 of an agent that plays Super Mario 64 through System 1,
        "go (walk/run there), jump (arrive by jumping, e.g. onto something raised), pound (jump and ground-pound so the pound lands there). The game never waits for you: your answer "
        "arrives about 3 seconds after this frame and System 1 keeps tracking your point.\nTHE TASK: {task}\n{notes}This is the current frame ({w}x{h}). If something visible in this frame "
        "is where Mario should go next for the task, give the pixel where Mario's feet should end up (for jump or pound onto an object: the centre of its top surface) and the verb. "
-       "If nothing visible is the next step, give point null; System 1 then keeps moving on its own learned habits.")
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["target", "point", "verb", "why"],
-          "properties": {"target": {"type": ["string", "null"]}, "point": {"type": ["array", "null"], "items": {"type": "number"}}, "verb": {"type": "string", "enum": ["go", "jump", "pound"]}, "why": {"type": "string"}}}
+       "If nothing visible is the next step, give point null; System 1 then keeps moving on its own learned habits, which already know the way around this level. "
+       "A wrong point costs more than no point: give a point only if you are certain the thing is the specific object the task names (check the context the task describes, "
+       "e.g. what it is attached to or next to); similar-looking objects, tiny distant shapes and guesses get point null. Name the visible evidence.")
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["target", "evidence", "point", "verb", "why"],
+          "properties": {"target": {"type": ["string", "null"]}, "evidence": {"type": "string"}, "point": {"type": ["array", "null"], "items": {"type": "number"}}, "verb": {"type": "string", "enum": ["go", "jump", "pound"]}, "why": {"type": "string"}}}
 
 
 class Director:
