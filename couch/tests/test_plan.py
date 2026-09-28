@@ -98,6 +98,38 @@ def test_plan_steps(tmp_path, monkeypatch):
     assert s["checks"] == 2 and s["confirmed"] == 2 and s["advanced"] == 2 and s["steps"][2] == 1
 
 
+class FakeProbe:
+    def __init__(self, path, device="cuda"):
+        self.g, self.w = None, None
+
+    def prob(self, patches):
+        m = self.w.chomp[self.w.t]
+        return (torch.arange(300)[None] < torch.as_tensor(m)[:, None]).float().view(self.w.n, 15, 20)
+
+
+def test_plan_wait_and_shaping(tmp_path, monkeypatch):
+    T, n = 60, 1
+    w = World(n, T)
+    w.chomp = np.zeros((T, n))
+    w.chomp[:, 0] = 6.0
+    w.chomp[30:, 0] = 4.0
+    w.post[:, 0] = [1.0, 165.0, 150.0]
+    monkeypatch.setattr(planmod, "Avatar", FakeProbe)
+    sp = spec()
+    sp["context"] = {"chomp": {"probe": "chomp.pt", "least": 3.0, "window": 50, "sightings": 3}}
+    sp["steps"] = [{"goto": "post", "context": "chomp", "far": [10, 10]}, {"wait": "chomp", "timeout": 100}, {"do": "ground_pound", "near": "post", "context": "chomp", "far": [10, 10], "check": ["on"]}]
+    p, calls = make(w, tmp_path, [[True]], monkeypatch)
+    for d in p.ctx.values():
+        d[0].w = w
+    out, drive, pays = run(p, w, T)
+    assert p.step[0] >= 2, p.step
+    wait_ticks = np.flatnonzero((out[:, 0, 0] == NEUTRAL) & (out[:, 0, 1:].sum(1) == 0))
+    assert len(wait_ticks) >= 20 and wait_ticks[0] < 10
+    first_a = np.flatnonzero(out[:, 0, 1] == 1)[0]
+    assert first_a > 31, first_a
+    assert pays[:5, 0].sum() >= 2 * (1.0 + 2.0) - 1e-6 and pays[5:30, 0].sum() == 0
+
+
 def test_plan_reset_and_star(tmp_path, monkeypatch):
     T, n = 40, 1
     w = World(n, T)

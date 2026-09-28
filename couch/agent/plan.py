@@ -25,12 +25,14 @@ BACK = int(FULL[np.argmin(np.abs(wrap(np.arctan2(SXY[FULL, 0], SXY[FULL, 1]) - n
 
 
 class Plan:
-    def __init__(self, n, spec, buttons, log, seed=0, device="cuda", ask=None, workers=4, cap=4000, after=12, hold=8, radius=(15.0, 90.0), far=(5.0, 80.0), pay=10.0, touch=0.5, touch_cap=30):
-        self.n, self.spec, self.log, self.after, self.hold, self.radius, self.far_range, self.pay_each, self.touch, self.touch_cap = n, spec, log, after, hold, radius, far, pay, touch, touch_cap
+    def __init__(self, n, spec, buttons, log, seed=0, device="cuda", ask=None, workers=4, cap=4000, after=12, hold=8, radius=(15.0, 90.0), far=(5.0, 80.0), pay=10.0, touch=0.5, touch_cap=30, approach=2.0):
+        self.n, self.spec, self.log, self.after, self.hold, self.radius, self.far_range, self.pay_each, self.touch, self.touch_cap, self.approach = n, spec, log, after, hold, radius, far, pay, touch, touch_cap, approach
         self.det = {k: (Spot(v["detector"], device), float(v.get("thr", 0.5))) for k, v in spec["objects"].items()}
         self.run = {k: np.zeros(n, int) for k in self.det}
         self.ctx = {k: (Avatar(v["probe"], device), float(v.get("least", 3.0)), int(v.get("window", 200)), int(v.get("sightings", 3))) for k, v in spec.get("context", {}).items()}
         self.sight = {k: np.zeros((n, w), bool) for k, (_, _, w, _) in self.ctx.items()}
+        self.size, self.wtime = {k: np.zeros((n, 8)) for k in self.ctx}, np.zeros(n, int)
+        self.best = {k: np.zeros(n) for k in list(self.det) + list(self.ctx)}
         self.feet = Spot(spec["avatar"], device)
         self.verbs = {k: np.array([[b in s.split("+") for b in buttons] for s in v], np.int64) for k, v in spec["verbs"].items()}
         self.steps = spec["steps"]
@@ -45,11 +47,13 @@ class Plan:
 
     def reset(self, i):
         self.step[i], self.count[i], self.busy[i], self.wait[i], self.seg[i], self.touched[i], self.due[i], self.driving[i], self.back[i] = 0, 0, -1, 0, -1, 0, -1, False, False
-        self.r[i], self.far[i] = self.rng.uniform(*self.radius), self.rng.uniform(*self.far_range)
+        self.r[i], self.far[i], self.wtime[i] = self.rng.uniform(*self.radius), self.rng.uniform(*self.far_range), 0
         for k in self.run:
             self.run[k][i] = 0
         for k in self.sight:
             self.sight[k][i] = False
+        for k in self.best:
+            self.best[k][i] = 0.0
 
     def judge(self, frame, statements):
         from PIL import Image
@@ -68,17 +72,22 @@ class Plan:
         for i in np.flatnonzero(d):
             self.reset(i)
         self.busy[~on] = -1
-        det = {}
+        det, score = {}, {}
         for k, (s, thr) in self.det.items():
             p, base, h = s(patches)
-            seen = p.cpu().numpy() >= thr
+            p = p.cpu().numpy()
+            seen = p >= thr
             self.run[k] = np.where(seen, self.run[k] + 1, 0)
             det[k] = (seen, base.cpu().numpy(), h.cpu().numpy())
+            score[k] = np.where(seen, p, 0.0)
         for k, (a, least, w, _) in self.ctx.items():
-            hit = (mass(a.prob(patches).float()) >= least).cpu().numpy()
+            m = mass(a.prob(patches).float()).cpu().numpy()
+            hit = m >= least
             if a.g is not None:
                 hit &= (a.gate(patches) > 0.5).cpu().numpy()
             self.sight[k][np.arange(n), self.clock % w] = hit
+            self.size[k][np.arange(n), self.clock % 8] = np.where(hit, m, 0.0)
+            score[k] = np.where(hit, np.minimum(m / least, 2.0), 0.0)
         pf, feet, _ = self.feet(patches)
         pf, feet = pf.cpu().numpy(), feet.cpu().numpy()
         ok = pf >= self.feet.thr
@@ -90,8 +99,23 @@ class Plan:
             if self.step[i] >= len(self.steps):
                 continue
             st = self.steps[self.step[i]]
+            if "wait" in st:
+                s = self.size[st["wait"]][i]
+                now = s[self.clock[i] % 8]
+                self.wtime[i] += 1
+                if (0 < now < 0.8 * s.max()) or self.wtime[i] >= int(st.get("timeout", 40)):
+                    self.step[i], self.wtime[i] = self.step[i] + 1, 0
+                out[i, 0], out[i, 1:] = NEUTRAL, 0
+                self.driving[i] = True
+                continue
             obj = st.get("goto") or st.get("near")
             seen, base, _ = det[obj]
+            for name in (obj, st.get("context")):
+                if name and score[name][i] > self.best[name][i]:
+                    self.pay[i] += self.approach * (score[name][i] - self.best[name][i])
+                    self.best[name][i] = score[name][i]
+            rr, ff = st.get("radius", self.radius), st.get("far", self.far_range)
+            self.r[i], self.far[i] = min(max(self.r[i], rr[0]), rr[1]), min(max(self.far[i], ff[0]), ff[1])
             du, dv = base[i, 0] - self.fu[i], self.fv[i] - base[i, 1]
             c = st.get("context")
             firm = self.run[obj][i] >= 5 and (c is None or self.sight[c][i].sum() >= self.ctx[c][3])
