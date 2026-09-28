@@ -56,6 +56,19 @@ Since 10:00 (runs/s3/PREREG.md has every run with expectation, kill and result):
   the 'fenced track' and 'iron ball' labels were the spawn path, chain links, Bob-ombs). The agent never goes north of the Chomp's plateau
   (summit/King at z -5,567; post z 1,920). The climb's first blocker is EXPLORATION: a Sight head for the mountain's foot (background agent,
   runs/s3/mountain) will send Mario north; frames from there get labelled next (bootstrapping route markers one region at a time).
+- 12:50 CDT: FM4 (runs/s3/fm4/RESULT.md) better than FM3 on every held-out set and separates landed from missed acts better (AUC 0.655 vs
+  0.579), but no held-out landing on the post exists, so no model can yet predict one. Post practice (b6/b7): within 300 of the post in ~45% of
+  course traces, 20 pound landings near it, 0 on it (Z 6 ticks after the jump overshoots a 205-unit post from a running leap) -> pound timing
+  vocabulary (--pound-z 3,4,6,8) and b8. Practice attempts are rare (~25 per 40 min): the Chomp keeps Mario off the base.
+- The mountain head FAILED (runs/s3/mountain/RESULT.md): from where the agent goes the summit is in frame in 15 of 1,938 course frames, always
+  behind walls; the camera looks down. Luna's 'mountain' boxes were horizon hills 40-85 deg off. The climb needs, first, a general LOOK-AROUND
+  skill (C-button camera control, which r5a almost never uses) so System 2 can see and name distant landmarks, then frontier exploration north
+  past the Chomp, then route markers labelled region by region.
+- No star today (0 per GPU-hour with System 2 on and off; ~10 GPU-hours spent on development runs, collections and training).
+
+NEXT (in order): (1) b8 -> FM5 with its attempts; if any pound lands on the post, dev run with FM5 then E5 (runs/s3/PREREG_E5.md).
+(2) The climb: a look-around verb (camera scan) + System 2 naming distant landmarks on scan frames + frontier goals; the mountain base first.
+(3) The distilled one network (D5) as the real-time System 1; the planner (42-52 ms for 24 envs) is lock-step only.
 
 ## 2026-09-27 late night (Opus): the S1/S2 interface, from first principles
 
