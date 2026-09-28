@@ -1,6 +1,6 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-28 10:00 CDT: session 'all stars', in progress. Stars persist in the game's own save; E4's failure was System 2 precision and latency, not System 1; System 1 now sees System 2's named objects itself (Sight) and the D4 gate keeps the castle chain; the climb is the next capability. Read the section below first.)
+# State (updated 2026-09-28 11:00 CDT: session 'all stars', in progress. System 2's knowledge reaches the pad through System 1's own heads trained on its labels (Sight), not through live pointing; the D4 gate keeps the castle chain; the planner now approaches the post but has never been shown a landing on a raised object, so it practises (b4) and a new forward model learns from the attempts; the climb goes through route markers System 2 can name. Read the section below first.)
 
 ## 2026-09-28 (Opus, in progress): all stars; first the Chain Chomp star through the general loop, then the climb
 
@@ -32,6 +32,20 @@ Open (what blocks a star now): System 1's approach and aim near the post. dev1 (
 top once, 3 pound landings within 300, 0 on the post; goals lost as the camera turns, and the planner fired pounds at far targets because it
 scored the closest screen distance at any tick (a jump's apex crosses a far target's pixel). FM3 (4-s horizon, far queries, b1+b2 data, acts
 scored where Mario lands and rests) is training; dev2 (System 2 on + memory + sight) and dev3 (climb Director) are running.
+
+Since 10:00 (runs/s3/PREREG.md has every run with expectation, kill and result):
+- System 2 precision study (runs/s3/s2prec/RESULT.md, labels checked by eye with a terrain line-of-sight test): a second independent Luna call on
+  the whole frame, clean + the point ringed, raises precision 0.39 -> 0.92 at recall 0.85 (hard negatives 47% -> 2%); effort and resolution do
+  nothing. Now the Director's --verify. Live Director on top of Sight (dev2): 1,116 answers, 10 points, p50 13 s; adds little.
+- System 2 cannot give a climb signal from frames: pairwise "which is higher" 64% on pairs 300+ units apart; its "uphill dirt path" points land
+  on the pit floor in most of the agent's frames. Luna's own route markers (runs/s3/luna_markers.json: plank bridge, fenced mountain track,
+  rolling iron balls, summit with Big Bob-omb) are being turned into Sight heads from verified labels (workflow, runs/s3/climb/).
+- R1 (PPO on D4's goal branch with the drill reward) stopped at 22 min: 1 hit in ~1,580 goals, lost goals rising; the approach shaping cancels
+  the time cost, so the drill reward cannot teach. The network improves by distillation from a better planner (D5, running).
+- FM3 in play (dev4): within 300 of the post 22/45 course traces (dev1 15/42) but Mario runs past: a raised point near the camera projects
+  high on screen and reads as far. Fix: walk to the object's ground point, act onto its surface point (049a9fc). dev5: runs straight to the
+  post (218 units) and past it; no pound is ever predicted to land on its top (no such landing in the training films). Fix: practice
+  (--explore-act, b4 collection) and FM4 trained on the attempts (background agent, runs/s3/fm4).
 
 ## 2026-09-27 late night (Opus): the S1/S2 interface, from first principles
 
