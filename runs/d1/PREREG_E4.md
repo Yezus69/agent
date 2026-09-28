@@ -30,3 +30,9 @@ Frozen, lock-step, seed 13200, 48 x 6,000-tick episodes, 24 envs. Score: runs/s2
 Primary: episodes with at least one ground pound landing on the post, ON > OFF and ON > ON_DECOY, Fisher exact one-sided
 p < 0.05. Secondary: releases, stars, within 300 units of the post, Luna calls and their latency, S2 goal arrivals.
 Expected (my odds): primary 35%; a release 15%; a star 5%.
+
+Amendment (02:10 CDT): ON and ON_DECOY crashed after ~10 min (runs/d1/e4/*_crash1): the S2 client created Luna threads
+synchronously inside the play loop and a stalled `thread/start` raised after 60 s, killing the run (and violating the
+never-wait rule). couch/agent/s2.py now runs every call in a worker thread (submit returns at once; timeouts 20/40 s;
+threads unsubscribed after use; the app-server restarts after 5 failures); load test: 40 parallel image questions,
+submission 0.4 s, all answered in 14 s. Both arms relaunched unchanged otherwise; OFF (complete) stands.
