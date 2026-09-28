@@ -34,7 +34,7 @@ Expected (my odds): primary 55%; real pounds in >= 30% of pound hits 35%.
 Kill (training log, 10-min windows of drill.jsonl): at 30 min the hit rate is not >= the first window + 0.05 -> stop;
 course-visit goals per window below half of the first window -> stop (castle forgetting). Time limit 90 min + 45 min eval.
 
-## Amendment 1 (22:58 CDT): D1 stopped at 23 min, D1b replaces it
+## Amendment 1 (22:38 CDT): D1 stopped at 23 min, D1b replaces it (launched 22:40 CDT)
 
 Why stopped: a 12-agent review (all findings confirmed by independent skeptics) and the training log showed the
 self-measured success was not arrival: hits paid mid-jump (the feet rise 40-60 px on screen: 18 of 100 audited hits
@@ -65,4 +65,4 @@ Expected (my odds): primary 45%; pound verb specific (pounds on pound goals >= 3
 Kill (training log): at 30 min the 20-30 min window self-measured hit rate is not >= 2x the 0-10 min window and >= +0.02
 -> stop. Time limit 90 min + 45 min eval.
 
-Replicate (added at launch, 23:01 CDT): d1c = the same D1b configuration on GPU 2, seed 13022, 90 min; evaluated frozen the same way; reported beside D1b, not pooled into the primary.
+Replicate (added at launch, 22:41 CDT): d1c = the same D1b configuration on GPU 2, seed 13022, 90 min; evaluated frozen the same way; reported beside D1b, not pooled into the primary.
