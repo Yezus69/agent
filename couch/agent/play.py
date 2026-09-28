@@ -143,7 +143,8 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             if mpc is not None:
                 mpc.observe(seen, task.fu, task.fv, task.seen, pad, d)
                 aim = task.decoy if task.shuffle else task.goal
-                act, _ = mpc(act, tok, [g if task.on[i] and g is not None else None for i, g in enumerate(aim)], [task.verbs[v] for v in task.verb])
+                base = task.decoy if task.shuffle else getattr(task, "ground", aim)
+                act, _ = mpc(act, tok, [g if task.on[i] and g is not None else None for i, g in enumerate(aim)], [task.verbs[v] for v in task.verb], ground=base)
             if hasattr(task, "acted"):
                 act = task.acted(act)
             if plan is not None and hist_tok is None:

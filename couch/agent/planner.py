@@ -62,8 +62,17 @@ class Planner:
         ground = np.concatenate([flow_at(bk[-j], f, [f]) / 20 for j in (1, 2, 3)])
         return np.concatenate([window(tok, f[0], f[1], 2), pooled, f / [W, H], [1.0], disp, ground, pads(np.stack(list(self.pads[i]))).reshape(-1)]).astype(np.float32)
 
+    def query(self, tk, run, pts):
+        Q = np.stack([np.concatenate([window(t, pts[i][0], pts[i][1], 1), (pts[i] - self.feet[i][-1][:2]) / 100, pts[i] / [W, H]]) for i, t in zip(run, tk)]).astype(np.float32)
+        Q0 = np.stack([pts[i] - self.feet[i][-1][:2] for i in run]).astype(np.float32)
+        return torch.as_tensor(Q, device=self.dev), torch.as_tensor(Q0, device=self.dev)
+
+    def score(self, C, Q, P, Q0, late, nc):
+        pred = self.net(C, Q, P.repeat(len(C), 1, 1), Q0).view(len(C), nc, self.k, 2)
+        return torch.hypot(pred[..., 0], self.depth * pred[..., 1]).masked_fill(late, float("inf")).min(-1).values.cpu().numpy()
+
     @torch.no_grad()
-    def __call__(self, act, tok, goals, verbs):
+    def __call__(self, act, tok, goals, verbs, ground=None):
         out = act.clone()
         self.used[:] = False
         todo = [i for i in range(self.n) if goals[i] is not None and self.ready(i)]
@@ -74,18 +83,19 @@ class Planner:
         if run:
             tk = tok[run].float().cpu().numpy()
             C = torch.as_tensor(np.stack([self.context(i, t) for i, t in zip(run, tk)]), device=self.dev)
-            Q = torch.as_tensor(np.stack([np.concatenate([window(t, goals[i][0], goals[i][1], 1), (goals[i] - self.feet[i][-1][:2]) / 100, goals[i] / [W, H]]) for i, t in zip(run, tk)]).astype(np.float32), device=self.dev)
-            Q0 = torch.as_tensor(np.stack([goals[i] - self.feet[i][-1][:2] for i in run]).astype(np.float32), device=self.dev)
+            Q, Q0 = self.query(tk, run, goals)
+            flat = ground is None or all(ground[i] is None or np.array_equal(ground[i], goals[i]) for i in run)
+            Qg, Q0g = (Q, Q0) if flat else self.query(tk, run, [goals[i] if ground[i] is None else ground[i] for i in range(self.n)])
             for v in {verbs[i] for i in run}:
                 js = [j for j, i in enumerate(run) if verbs[i] == v]
                 idx, P, late, kinds, now = self.cands[v]
-                pred = self.net(C[js], Q[js], P.repeat(len(js), 1, 1), Q0[js]).view(len(js), len(idx), self.k, 2)
-                score = torch.hypot(pred[..., 0], self.depth * pred[..., 1]).masked_fill(late, float("inf")).min(-1).values.cpu().numpy()
-                for s, j in zip(score, js):
+                score = self.score(C[js], Q[js], P, Q0[js], late, len(idx))
+                walk = score if flat or v == "go" else self.score(C[js], Qg[js], P, Q0g[js], late, len(idx))
+                for s, g, j in zip(score, walk, js):
                     if v == "go":
                         b = int(s.argmin())
                     else:
-                        sn, sa, sw = np.where((kinds == v) & now, s, np.inf), np.where(kinds == v, s, np.inf), np.where(kinds == "go", s, np.inf)
+                        sn, sa, sw = np.where((kinds == v) & now, s, np.inf), np.where(kinds == v, s, np.inf), np.where(kinds == "go", g, np.inf)
                         b = int(sn.argmin()) if sn.min() < self.land else int(sa.argmin()) if sa.min() < self.land else int(sw.argmin())
                     i = run[j]
                     self.plan[i], self.left[i], self.pos[i] = self.progs[idx[b]], self.lock[idx[b]], 0
