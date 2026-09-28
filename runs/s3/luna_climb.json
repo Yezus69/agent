@@ -1,0 +1,33 @@
+{
+ "where_path_starts": "From the Chain Chomp\u2019s grassy high ground, leave the brown-walled pit and its checkered elevator behind. Find the brown dirt track that leads toward and then winds up the mountain.",
+ "targets": [
+  {
+   "target": "Uphill path entrance",
+   "looks": "A brown dirt track beginning at the grassy high ground beyond the Chain Chomp area, leading toward the mountain.",
+   "not_confused_with": "The tall pole with black hubs and checkered platforms in the brown-walled pit; that is the elevator.",
+   "verb": "go"
+  },
+  {
+   "target": "Next uphill stretch",
+   "looks": "The farthest visible safe patch of brown dirt path that continues upward around the mountain; choose a path surface, not the steep rock face.",
+   "not_confused_with": "Flat brown ground in the pit, or a dead-end cliff face.",
+   "verb": "go"
+  },
+  {
+   "target": "Path beyond an obstacle",
+   "looks": "A clear patch of dirt path just beyond a rolling iron ball or a gap on the mountain route.",
+   "not_confused_with": "The ball itself, the cliff edge, or a distant patch off the path.",
+   "verb": "jump"
+  },
+  {
+   "target": "Summit",
+   "looks": "Flat high ground at the mountain top where King Bob-omb, a large crowned bomb with a moustache, stands.",
+   "not_confused_with": "A lower grassy ridge, the Chain Chomp\u2019s high ground, or the elevator in the pit.",
+   "verb": "go"
+  }
+ ],
+ "hazards": "Keep clear of the Chain Chomp and rolling iron balls. Goombas and walking Bob-ombs can hurt on contact. Stay on the dirt path; falls from the mountain hurt.",
+ "progress_cues": "The path and surrounding field appear lower as Mario gains height; successive path bends lead higher around the mountain. The summit is flat and above the lower ridges.",
+ "summit_evidence": "King Bob-omb, the large crowned moustached bomb, is visible on the flat mountain top.",
+ "task_text": "From the Chain Chomp\u2019s grassy high ground, leave the brown-walled pit and its checkered elevator behind. Find the brown dirt track leading toward and winding up the mountain. On each frame, aim at the farthest visible safe patch of that uphill dirt path; pick path surface, never a cliff face. Keep following it around the mountain. Jump over rolling iron balls or gaps, aiming to land on clear dirt beyond. Avoid the Chain Chomp, Goombas, walking Bob-ombs, and cliff edges. Reject the tall black-hub pole and checkered platforms in the pit: that is the elevator, not the mountain route. You are higher when the field and lower ridges sit below the path. Summit evidence: King Bob-omb, a large crowned bomb with a moustache, on flat ground at the mountain top."
+}
