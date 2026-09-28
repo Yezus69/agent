@@ -87,7 +87,7 @@ def query(e, t, q):
     return np.concatenate([window(e["tok"][t].astype(np.float32), q[0], q[1], 1), (q - f) / 100, q / [W, H]]).astype(np.float32)
 
 
-def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1, act=0, hind=0):
+def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1, act=0):
     n = len(e["pad"])
     seen = e["feet"][:, 2] >= thr
     ok = np.zeros(n, bool)
@@ -98,10 +98,6 @@ def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1, act=0, hin
     if act and g is not None:
         hot = np.convolve(((g[:, 0] >= 0) & (g[:, 2] >= 1)).astype(float), np.ones(2 * act + 1), "same") > 0
         ts = np.union1d(ts, np.flatnonzero(ok & hot))
-    press = (e["pad"][:, 1:] > 0).any(1)
-    press &= ~np.concatenate([[False], press[:-1]])
-    if hind:
-        ts = np.union1d(ts, np.flatnonzero(ok & press))
     ctx, chunk, rows = [], [], []
     for t in ts:
         if not (e["dark"][t:t + k + 1] >= dark).all():
@@ -114,8 +110,6 @@ def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1, act=0, hin
         qs += [np.array([rng.uniform(8, W - 8), rng.uniform(48, H - 8)]) for _ in range(far)]
         if g is not None and g[t, 0] >= 0:
             qs.append(g[t, :2].astype(np.float64))
-        if hind and press[t] and seen[t + hind]:
-            qs.append(back(e, t, t + hind))
         fk = e["feet"][t + 1:t + k + 1]
         a = len(ctx)
         for q in qs:

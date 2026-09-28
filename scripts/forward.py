@@ -21,14 +21,14 @@ DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def one(args):
-    f, k, near, far, stride, act, hind = args
-    return samples(dict(np.load(f)), np.random.default_rng(zlib.crc32(Path(f).name.encode())), k=k, near=near, far=far, stride=stride, act=act, hind=hind)
+    f, k, near, far, stride, act = args
+    return samples(dict(np.load(f)), np.random.default_rng(zlib.crc32(Path(f).name.encode())), k=k, near=near, far=far, stride=stride, act=act)
 
 
-def build(files, k, near, far, stride, workers, act=0, hind=0):
+def build(files, k, near, far, stride, workers, act=0):
     ctx, chunk, rows = [], [], []
     with Pool(workers) as p:
-        for c, ch, r in p.imap_unordered(one, [(str(f), k, near, far, stride, act, hind) for f in files]):
+        for c, ch, r in p.imap_unordered(one, [(str(f), k, near, far, stride, act) for f in files]):
             rows += [(x[0] + len(ctx),) + x[1:] for x in r]
             ctx += c
             chunk += ch
@@ -183,7 +183,7 @@ def fit(a):
     if data.exists():
         D = load(data)
     elif any(sets.values()):
-        D = {s: build(f, a.k, a.near, a.far, a.stride, a.workers, a.act, a.hind) for s, f in sets.items() if f}
+        D = {s: build(f, a.k, a.near, a.far, a.stride, a.workers, a.act) for s, f in sets.items() if f}
         np.savez(data, **{f"{s}.{k}": v for s, d in D.items() for k, v in d.items()})
     else:
         D = {}
@@ -464,7 +464,6 @@ def main():
     f.add_argument("--epochs", type=int, default=30)
     f.add_argument("--g", type=int, default=256)
     f.add_argument("--heads", type=int, default=0)
-    f.add_argument("--hind", type=int, default=0, help="at every button press edge, the feet this many ticks later tracked back to the press is a query")
     f.add_argument("--workers", type=int, default=14)
     f.add_argument("--act", type=int, default=0, help="every tick within this many ticks of an active jump/pound goal is an anchor")
     f.add_argument("--reuse", default="", help="data files of earlier builds whose sets are merged with the samples built here")
