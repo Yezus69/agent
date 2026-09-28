@@ -61,7 +61,7 @@ runs/s1/r5a/policy.pt (habits), runs/b2/d4/policy.pt and runs/s3/d5/policy.pt (g
 (heads), runs/t1/hud/reader.pt (HUD reader), runs/b1/fm2, runs/fm3, runs/s3/fm4, runs/s3/fm4/b67 (forward models), caches runs/b1/cache,
 runs/b2/cache, runs/s3/cache (tokens, feet, flow, pads per tick of own films), films runs/b1/c1,c2, runs/b2/p1,p2, runs/s3/b3..b9.
 
-## Proposed System 1 design (design panel 2026-09-28: 6 independent designs incl. GPT-6 Astra, 3 judges, 1 synthesis; NOT yet approved)
+## Adopted System 1 design (design panel 2026-09-28: 6 independent designs incl. GPT-6 Astra, 3 judges, 1 synthesis; APPROVED by the owner 2026-09-28)
 "Handle-Target-Event": extend the one mechanism measured to work (a pad-conditioned forward model + planning) into one consequence model,
 learn events where they are cheap, and keep a distilled actor so the pad is always ready.
 - Goal interface. System 2 sends {frame it looked at, target (text + verified box), event, avoid, ttl}. The target is bound on that frame and
