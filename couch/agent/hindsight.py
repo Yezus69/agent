@@ -167,13 +167,13 @@ def collate(items, dev):
 
 def losses(net, prior, b, beta=1.0):
     T, B = b["tok"].shape[:2]
-    h = torch.zeros(1, B, net.cfg["hid"], device=b["tok"].device)
-    s, bt, _, _ = net(b["tok"].float(), b["prev"], b["vec"], h, b["heat"])
+    net = net.branch if net.cfg["gate"] else net
+    s, bt, _, _ = net(b["tok"].float(), b["prev"], b["vec"], torch.zeros(1, B, net.hdim, device=b["tok"].device), b["heat"])
     on = b["on"] & b["valid"]
     off = ~b["on"] & b["valid"]
     nll = -(logp(s, bt, b["act"][..., : 1 + len(net.buttons)]) * on).sum() / on.sum().clamp(min=1)
     with torch.no_grad():
-        s0, b0, _, _ = prior(b["tok"].float(), b["prev"], None, h, None)
+        s0, b0, _, _ = prior(b["tok"].float(), b["prev"], None, torch.zeros(1, B, prior.hdim, device=b["tok"].device), None)
     k = (kl(s, bt, s0, b0) * off).sum() / off.sum().clamp(min=1)
     stick = (s.argmax(-1) == b["act"][..., 0]).float()
     return nll + beta * k, {"nll": float(nll), "kl": float(k), "acc": float((stick * on).sum() / on.sum().clamp(min=1))}

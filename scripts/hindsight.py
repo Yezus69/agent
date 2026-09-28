@@ -62,7 +62,7 @@ def evaluate(net, ep, rng, n=512, dev="cuda"):
             for s in range(0, len(batch), 64):
                 b = collate(batch[s:s + 64], dev)
                 real = collate(items[s:s + 64], dev)
-                h = torch.zeros(1, b["tok"].shape[1], net.cfg["hid"], device=dev)
+                h = torch.zeros(1, b["tok"].shape[1], net.hdim, device=dev)
                 st, bt, _, _ = net(b["tok"].float(), b["prev"], b["vec"], h, b["heat"])
                 on = b["on"] & b["valid"]
                 nll.append(float(-(logp(st, bt, b["act"]) * on).sum()))
@@ -137,7 +137,7 @@ def planned_eval(net, ep, rng, n=512, dev="cuda"):
                 if name == "decoy":
                     b["vec"], b["heat"] = b["vec"].roll(1, 1), b["heat"].roll(1, 1)
                     b["vec"][..., :5] = real[..., :5]
-                h = torch.zeros(1, b["tok"].shape[1], net.cfg["hid"], device=dev)
+                h = torch.zeros(1, b["tok"].shape[1], net.hdim, device=dev)
                 st, bt, _, _ = net(b["tok"].float(), b["prev"], b["vec"], h, b["heat"])
                 on = b["on"] & b["valid"] & (b["vec"][..., 0] > 0)
                 nll += float(-(logp(st, bt, b["act"]) * on).sum())
@@ -156,6 +156,23 @@ def planned_eval(net, ep, rng, n=512, dev="cuda"):
     return res
 
 
+def same(net, parent, ep, rng, n=512, dev="cuda"):
+    res = {}
+    with torch.no_grad():
+        for name, free in (("goal_free_windows", 1.0), ("goal_windows_off_ticks", 0.0)):
+            worst, ticks = 0.0, 0
+            for s in range(0, n, 64):
+                b = collate([ep.sample(rng, free) for _ in range(64)], dev)
+                B = b["tok"].shape[1]
+                x = net(b["tok"].float(), b["prev"], b["vec"], torch.zeros(1, B, net.hdim, device=dev), b["heat"])
+                y = parent(b["tok"].float(), b["prev"], None, torch.zeros(1, B, parent.hdim, device=dev), None)
+                off = (b["vec"][..., 0] == 0) & b["valid"]
+                worst = max([worst] + [float((p - q)[off].abs().max()) for p, q in zip(x[:3], y[:3])])
+                ticks += int(off.sum())
+            res[name] = {"max_abs": worst, "ticks": ticks}
+    return res
+
+
 def cmd_distill(a):
     dev = "cuda"
     files = sorted(Path(a.cache).glob("*.npz"))
@@ -163,16 +180,14 @@ def cmd_distill(a):
     ept, epe = Planned(tr), Planned(te)
     print(json.dumps({"train_ends": len(ept.ends), "test_ends": len(epe.ends)}), flush=True)
     prior = Policy.load(a.policy, dev)
-    prior = prior.grow(1) if not prior.cfg["gmap"] else prior
-    net = Policy.load(a.policy, dev)
-    net = net.grow(1) if not net.cfg["gmap"] else net
+    net = prior.gated()
     for m in net.modules():
         if isinstance(m, torch.nn.Dropout):
             m.p = 0.0
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
+    opt = torch.optim.AdamW(net.branch.parameters(), lr=a.lr, weight_decay=1e-4)
     rng = np.random.default_rng(a.seed)
     log = open(Path(a.out).with_suffix(".jsonl"), "a")
-    row = {"step": 0, "test": planned_eval(net, epe, np.random.default_rng(7))}
+    row = {"step": 0, "test": planned_eval(net, epe, np.random.default_rng(7)), "parent": same(net, prior, epe, np.random.default_rng(9))}
     print(json.dumps(row), flush=True)
     t0, best = time.time(), 1e9
     for step in range(1, a.steps + 1):
@@ -193,6 +208,8 @@ def cmd_distill(a):
             if row["test"]["real"]["nll"] < best:
                 best = row["test"]["real"]["nll"]
                 net.save(a.out, distill={"cache": a.cache, "held": a.held, "step": step, "free": a.free})
+    best = Policy.load(a.out, dev)
+    print(json.dumps({"best": torch.load(a.out, map_location="cpu", weights_only=False)["distill"], "parent": same(best, prior, epe, np.random.default_rng(9))}), flush=True)
 
 def main():
     p = argparse.ArgumentParser()

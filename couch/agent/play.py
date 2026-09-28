@@ -106,7 +106,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
     pool = ThreadPoolExecutor(8)
     pad = np.zeros((n, len(env.factors)), np.int64)
     pad[:, 0] = 12
-    h = torch.zeros(1, n, net.cfg["hid"], device=dev)
+    h = torch.zeros(1, n, net.hdim, device=dev)
     start = torch.tensor(pad[0, :1 + len(net.buttons)], device=dev)
     prev = start.repeat(n, 1)
     etick, done, lats, t0 = np.zeros(n, int), 0, [], time.time()
