@@ -49,7 +49,7 @@ def make(w, tmp_path, answers, monkeypatch):
         calls.append(prompt)
         return answers.pop(0) if answers else None
 
-    p = planmod.Plan(w.n, spec(), BUTTONS, tmp_path / "plan.jsonl", seed=0, device="cpu", ask=ask, after=2, hold=1, radius=(30.0, 30.0))
+    p = planmod.Plan(w.n, spec(), BUTTONS, tmp_path / "plan.jsonl", seed=0, device="cpu", ask=ask, after=2, hold=1, radius=(30.0, 30.0), far=(10.0, 10.0))
     for d in list(p.det.values()) + [(p.feet, 0)]:
         d[0].w = w
     return p, calls

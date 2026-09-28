@@ -21,9 +21,12 @@ def stick(du, gain=120.0):
     return int(FULL[np.argmin(np.abs(err))])
 
 
+BACK = int(FULL[np.argmin(np.abs(wrap(np.arctan2(SXY[FULL, 0], SXY[FULL, 1]) - np.pi)))])
+
+
 class Plan:
-    def __init__(self, n, spec, buttons, log, seed=0, device="cuda", ask=None, workers=4, cap=4000, after=12, hold=8, radius=(15.0, 90.0), pay=10.0, touch=0.5, touch_cap=30):
-        self.n, self.spec, self.log, self.after, self.hold, self.radius, self.pay_each, self.touch, self.touch_cap = n, spec, log, after, hold, radius, pay, touch, touch_cap
+    def __init__(self, n, spec, buttons, log, seed=0, device="cuda", ask=None, workers=4, cap=4000, after=12, hold=8, radius=(15.0, 90.0), far=(5.0, 80.0), pay=10.0, touch=0.5, touch_cap=30):
+        self.n, self.spec, self.log, self.after, self.hold, self.radius, self.far_range, self.pay_each, self.touch, self.touch_cap = n, spec, log, after, hold, radius, far, pay, touch, touch_cap
         self.det = {k: (Spot(v["detector"], device), float(v.get("thr", 0.5))) for k, v in spec["objects"].items()}
         self.run = {k: np.zeros(n, int) for k in self.det}
         self.ctx = {k: (Avatar(v["probe"], device), float(v.get("least", 3.0)), int(v.get("window", 200)), int(v.get("sightings", 3))) for k, v in spec.get("context", {}).items()}
@@ -33,16 +36,16 @@ class Plan:
         self.steps = spec["steps"]
         self.rng = np.random.default_rng([seed, 5])
         self.step, self.count, self.busy, self.wait, self.clock = np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
-        self.verb, self.r, self.seg, self.touched = [None] * n, self.rng.uniform(*radius, n), np.full(n, -1), np.zeros(n, int)
-        self.driving, self.pay, self.due = np.zeros(n, bool), np.zeros(n, np.float32), np.full(n, -1)
+        self.verb, self.r, self.far, self.seg, self.touched = [None] * n, self.rng.uniform(*radius, n), self.rng.uniform(*far, n), np.full(n, -1), np.zeros(n, int)
+        self.driving, self.back, self.pay, self.due = np.zeros(n, bool), np.zeros(n, bool), np.zeros(n, np.float32), np.full(n, -1)
         self.ask, self.pool, self.pending, self.calls, self.cap = ask, ThreadPoolExecutor(workers), {}, 0, cap
         self.dir = Path(tempfile.mkdtemp(prefix="plan_"))
         self.confirmed, self.window = [], []
         self.fu, self.fv = np.full(n, 160.0), np.full(n, 160.0)
 
     def reset(self, i):
-        self.step[i], self.count[i], self.busy[i], self.wait[i], self.seg[i], self.touched[i], self.due[i], self.driving[i] = 0, 0, -1, 0, -1, 0, -1, False
-        self.r[i] = self.rng.uniform(*self.radius)
+        self.step[i], self.count[i], self.busy[i], self.wait[i], self.seg[i], self.touched[i], self.due[i], self.driving[i], self.back[i] = 0, 0, -1, 0, -1, 0, -1, False, False
+        self.r[i], self.far[i] = self.rng.uniform(*self.radius), self.rng.uniform(*self.far_range)
         for k in self.run:
             self.run[k][i] = 0
         for k in self.sight:
@@ -94,7 +97,8 @@ class Plan:
             firm = self.run[obj][i] >= 5 and (c is None or self.sight[c][i].sum() >= self.ctx[c][3])
             seen = seen & (self.run[obj] >= 2)
             atop = firm and abs(du) < 20 and -45 < dv < 8
-            near = firm and abs(du) < self.r[i] and ((-45 < dv < 30) if st.get("ground", True) else dv > 30)
+            near = firm and abs(du) < self.r[i] and ((-45 < dv <= self.far[i]) if st.get("ground", True) else dv > 30)
+            close = firm and st.get("ground", True) and -45 < dv < self.far[i] - 15
             if st.get("near") and atop and self.touched[i] < self.touch_cap:
                 self.pay[i] += self.touch
                 self.touched[i] += 1
@@ -107,7 +111,7 @@ class Plan:
                     self.due[i] = self.clock[i] + self.after if "check" in st else -1
                 continue
             if self.due[i] >= 0 or self.wait[i] > 0:
-                if self.due[i] >= 0 and self.clock[i] >= self.due[i] and i not in self.pending and self.calls < self.cap:
+                if self.due[i] >= 0 and self.clock[i] >= self.due[i] and (ok[i] or self.clock[i] >= self.due[i] + 10) and i not in self.pending and self.calls < self.cap:
                     self.pending[i] = (self.pool.submit(self.judge, frames[i].copy(), st["check"]), self.step[i], self.seg[i], self.clock[i])
                     self.calls, self.due[i] = self.calls + 1, -1
                 self.wait[i] = max(self.wait[i] - 1, 0)
@@ -125,11 +129,14 @@ class Plan:
                         self.step[i], self.count[i] = self.step[i] + 1, 0
                 continue
             if seen[i]:
-                out[i, 0], out[i, 1:] = stick(du), 0
                 self.driving[i] = True
+                if self.back[i] and close:
+                    out[i, 0], out[i, 1:] = BACK, 0
+                    continue
+                self.back[i] = False
+                out[i, 0], out[i, 1:] = stick(du), 0
                 if near:
                     self.busy[i], self.verb[i], self.seg[i] = 0, st["do"], self.clock[i]
-                    self.r[i] = self.rng.uniform(*self.radius)
         for i, (f, step, seg, tick) in list(self.pending.items()):
             if not f.done():
                 continue
@@ -153,7 +160,8 @@ class Plan:
                 self.count[i] += 1
                 if self.count[i] >= int(st.get("repeat", 1)):
                     self.step[i], self.count[i] = self.step[i] + 1, 0
-            self.wait[i] = self.hold
+            self.wait[i], self.back[i] = self.hold, not good
+            self.r[i], self.far[i] = self.rng.uniform(*self.radius), self.rng.uniform(*self.far_range)
         return torch.as_tensor(out, device=act.device), self.driving.copy()
 
     def label(self, i):
