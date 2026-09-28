@@ -1,0 +1,139 @@
+import glob
+import json
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+from concurrent.futures import Future
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+OFF = ("apps", "browser_use", "computer_use", "in_app_browser", "image_generation", "plugins", "multi_agent", "goals")
+QUIET = "You are System 2 of a game-playing agent. Answer only with the requested JSON. Never run commands, never read or write files."
+
+
+def binary():
+    found = glob.glob(os.path.expandvars(r"%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe"))
+    if not found:
+        raise FileNotFoundError("codex.exe")
+    return max(found, key=os.path.getmtime)
+
+
+def parse(text):
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        m = re.search(r"[\[{].*[\]}]", text, re.S)
+        try:
+            return json.loads(m.group()) if m else None
+        except ValueError:
+            return None
+
+
+class S2:
+    def __init__(self, model="gpt-6-luna", effort="low", log=None, max_weekly=90, instructions=QUIET):
+        cmd = [binary(), "app-server", "-c", 'web_search="disabled"', "-c", 'approval_policy="never"', "-c", 'sandbox_mode="read-only"', "-c", "notify=[]"]
+        for f in OFF:
+            cmd += ["--disable", f]
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", bufsize=1)
+        self.model, self.effort, self.log, self.max_weekly, self.instructions = model, effort, log, max_weekly, instructions
+        self.n, self.lock, self.calls, self.turns = 0, threading.Lock(), {}, {}
+        self.dir = Path(tempfile.mkdtemp(prefix="s2_"))
+        self.count, self.fails, self.secs, self.weekly = 0, 0, [], None
+        threading.Thread(target=self.read, daemon=True).start()
+        self.rpc("initialize", {"clientInfo": {"name": "couch-s2", "version": "1"}}).result(60)
+        self.send({"jsonrpc": "2.0", "method": "initialized"})
+        self.meter()
+
+    def send(self, o):
+        with self.lock:
+            self.p.stdin.write(json.dumps(o) + "\n")
+            self.p.stdin.flush()
+
+    def rpc(self, method, params):
+        f = Future()
+        with self.lock:
+            self.n += 1
+            i = self.n
+            self.calls[i] = f
+        self.send({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
+        return f
+
+    def read(self):
+        for line in self.p.stdout:
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            m, pr = o.get("method"), o.get("params") or {}
+            if m is None and o.get("id") in self.calls:
+                self.calls.pop(o["id"]).set_result(o)
+            elif m is not None and "id" in o:
+                self.send({"jsonrpc": "2.0", "id": o["id"], "result": {"decision": "decline"}})
+            elif m == "item/completed" and pr.get("threadId") in self.turns and (pr.get("item") or {}).get("type") == "agentMessage":
+                self.turns[pr["threadId"]][1].append(pr["item"].get("text", ""))
+            elif m == "turn/completed" and pr.get("threadId") in self.turns:
+                f, out, t0, key = self.turns.pop(pr["threadId"])
+                self.finish(f, out, t0, key, (pr.get("turn") or {}).get("status"))
+        for f in list(self.calls.values()):
+            f.set_exception(RuntimeError("s2 server exited"))
+
+    def finish(self, f, out, t0, key, status):
+        dt = time.time() - t0
+        ans = parse(out[-1] if out else None)
+        self.count += 1
+        self.fails += ans is None
+        self.secs.append(dt)
+        if self.log:
+            with open(self.log, "a") as fh:
+                fh.write(json.dumps({"key": key, "secs": round(dt, 2), "status": status, "answer": ans if ans is not None else (out[-1][:300] if out else None)}) + "\n")
+        f.set_result(ans)
+
+    def meter(self):
+        try:
+            r = self.rpc("account/rateLimits/read", {}).result(30)["result"]["rateLimits"]
+            self.weekly = max((w or {}).get("usedPercent", 0) for w in (r.get("primary"), r.get("secondary")))
+        except Exception:
+            self.weekly = None
+        return self.weekly
+
+    def thread(self, instructions=None):
+        r = self.rpc("thread/start", {"model": self.model, "ephemeral": True, "approvalPolicy": "never", "sandbox": "read-only", "cwd": str(self.dir), "developerInstructions": instructions or self.instructions}).result(60)
+        return r["result"]["thread"]["id"]
+
+    def image(self, frame, scale=2):
+        p = self.dir / f"{uuid.uuid4().hex}.jpg"
+        f = frame if scale == 1 else cv2.resize(frame, (frame.shape[1] * scale, frame.shape[0] * scale), interpolation=cv2.INTER_NEAREST)
+        cv2.imwrite(str(p), np.ascontiguousarray(f[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 92])
+        return p
+
+    def ask(self, text, frames=(), thread=None, schema=None, effort=None, key=None, scale=2):
+        if self.count and self.count % 500 == 0 and (self.meter() or 0) >= self.max_weekly:
+            raise RuntimeError(f"codex weekly {self.weekly}% >= {self.max_weekly}%")
+        f = Future()
+        tid = thread or self.thread()
+        paths = [self.image(x, scale) if isinstance(x, np.ndarray) else Path(x) for x in frames]
+        inp = [{"type": "text", "text": text, "text_elements": []}] + [{"type": "localImage", "path": str(p.resolve())} for p in paths]
+        self.turns[tid] = (f, [], time.time(), key)
+        params = {"threadId": tid, "input": inp, "effort": effort or self.effort}
+        if schema:
+            params["outputSchema"] = schema
+        r = self.rpc("turn/start", params)
+        r.add_done_callback(lambda x: "error" in x.result() and tid in self.turns and self.finish(*self.turns.pop(tid)[:4], "error"))
+        f.add_done_callback(lambda _: [p.unlink(missing_ok=True) for p in paths if p.parent == self.dir])
+        return f
+
+    def stats(self):
+        s = np.array(self.secs[-500:]) if self.secs else np.zeros(1)
+        return {"s2_calls": self.count, "s2_fails": self.fails, "s2_p50": round(float(np.median(s)), 2), "s2_p90": round(float(np.percentile(s, 90)), 2), "s2_weekly": self.weekly}
+
+    def close(self):
+        if self.p.poll() is None:
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.p.pid)], capture_output=True)

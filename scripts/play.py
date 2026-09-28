@@ -178,6 +178,10 @@ def arguments():
     p.add_argument("--death", type=float, default=20.0, help="task: penalty when a course visit ends in black frames without a star")
     p.add_argument("--plan", help="plan.json written by System 2 (objects, verbs, steps): executed as exploration inside the course; certified successes pay and are imitated")
     p.add_argument("--task-diagnostic", help="x,y,z,radius,limit: reward from TELEMETRY, diagnostic of the learning machinery only")
+    p.add_argument("--drill", help="feet head (Spot .pt): self-set goals (a screen point tracked by optical flow + a verb) inside the course (latched by --task's HUD reader); reward = own feet reaching the goal")
+    p.add_argument("--verbs", default="0.5,0.3,0.2", help="drill: probabilities of go,jump,pound")
+    p.add_argument("--shuffle-goals", action="store_true", help="drill control: the network sees another env's goal; success is measured on its own")
+    p.add_argument("--gamma", type=float, default=0.995)
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
@@ -220,17 +224,25 @@ if __name__ == "__main__":
             from couch.agent.policy import Policy
 
             net = Policy.load(args.policy, "cuda")
+            if args.drill and not net.cfg["gmap"]:
+                net = net.grow(1)
             net.path = str(Path(args.policy).resolve())
             ppo = task = None
             if args.learn:
                 from couch.agent.ppo import PPO
 
-                ppo = PPO(net, lr=args.lr, beta_off=args.beta_off)
+                ppo = PPO(net, lr=args.lr, beta_off=args.beta_off, gamma=args.gamma)
             if args.task:
                 from couch.agent.hud import Reader
                 from couch.agent.reward import Task
 
-                task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
+                if args.drill:
+                    from couch.agent.drill import Drill
+
+                    hud = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=0, star=0, death=0, entry=0)
+                    task = Drill(env.n, args.drill, lambda e, f, p, d: hud(e, f, p, d)[2], run / "drill.jsonl", seed=args.seed, p=tuple(map(float, args.verbs.split(","))), buttons=tuple(env.buttons), shuffle=args.shuffle_goals)
+                else:
+                    task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
             elif args.task_diagnostic:
                 x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
                 task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
