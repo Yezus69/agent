@@ -1,0 +1,21 @@
+{
+ "star": "Behind Chain Chomp's Gate",
+ "source": "runs/t1/s2_stars.json rank 1 (GPT-6 Luna from the brief); detectors are Spot heads trained on Luna labels of the agent's own frames",
+ "avatar": "runs/s2/spot/mario_v2.pt",
+ "objects": {
+  "post": {"text": "the wooden post the Chain Chomp is chained to: short stake beside the Chain Chomp", "detector": "runs/s2/spot/post_v3c.pt", "thr": 0.2},
+  "star": {"text": "the Power Star: yellow five-pointed star with eyes", "detector": "runs/s2/spot/star_v1.pt", "thr": 0.75}
+ },
+ "verbs": {
+  "ground_pound": ["A", "A", "", "Z", "Z", "Z"],
+  "jump": ["A", "A", "A", "", "", ""]
+ },
+ "steps": [
+  {"goto": "post"},
+  {"do": "ground_pound", "near": "post", "repeat": 3, "advance": 0,
+   "check": ["Mario is standing on top of the short wooden post that the Chain Chomp is chained to",
+             "the wooden post has been pounded lower into the ground than its full height",
+             "the Chain Chomp has broken free of its post or the wooden gate is smashed"]},
+  {"goto": "star", "ground": false, "verb_near": "jump"}
+ ]
+}

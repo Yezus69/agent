@@ -1,0 +1,146 @@
+import json
+import tempfile
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from couch.agent.explore import FULL, NEUTRAL, SXY, wrap
+from couch.agent.spot import Spot
+
+CHECK = ("This is one 640x480 frame from Super Mario 64. Judge each statement about THIS frame only and answer JSON only, a list of {n} booleans in order: {statements}. "
+         "Be strict: true only when it is clearly visible in the frame.")
+
+
+def stick(du, gain=120.0):
+    err = wrap(np.arctan2(SXY[FULL, 0], SXY[FULL, 1]) - np.arctan2(du, gain))
+    return int(FULL[np.argmin(np.abs(err))])
+
+
+class Plan:
+    def __init__(self, n, spec, buttons, log, seed=0, device="cuda", ask=None, workers=4, cap=4000, after=12, hold=8, radius=(15.0, 90.0), pay=10.0, touch=0.5, touch_cap=30):
+        self.n, self.spec, self.log, self.after, self.hold, self.radius, self.pay_each, self.touch, self.touch_cap = n, spec, log, after, hold, radius, pay, touch, touch_cap
+        self.det = {k: (Spot(v["detector"], device), float(v.get("thr", 0.5))) for k, v in spec["objects"].items()}
+        self.feet = Spot(spec["avatar"], device)
+        self.verbs = {k: np.array([[b in s.split("+") for b in buttons] for s in v], np.int64) for k, v in spec["verbs"].items()}
+        self.steps = spec["steps"]
+        self.rng = np.random.default_rng([seed, 5])
+        self.step, self.count, self.busy, self.wait, self.clock = np.zeros(n, int), np.zeros(n, int), np.full(n, -1), np.zeros(n, int), np.zeros(n, int)
+        self.verb, self.r, self.seg, self.touched = [None] * n, self.rng.uniform(*radius, n), np.full(n, -1), np.zeros(n, int)
+        self.driving, self.pay, self.due = np.zeros(n, bool), np.zeros(n, np.float32), np.full(n, -1)
+        self.ask, self.pool, self.pending, self.calls, self.cap = ask, ThreadPoolExecutor(workers), {}, 0, cap
+        self.dir = Path(tempfile.mkdtemp(prefix="plan_"))
+        self.confirmed, self.window = [], []
+        self.fu, self.fv = np.full(n, 160.0), np.full(n, 160.0)
+
+    def reset(self, i):
+        self.step[i], self.count[i], self.busy[i], self.wait[i], self.seg[i], self.touched[i], self.due[i], self.driving[i] = 0, 0, -1, 0, -1, 0, -1, False
+        self.r[i] = self.rng.uniform(*self.radius)
+
+    def judge(self, frame, statements):
+        from PIL import Image
+
+        from couch.agent.label import ask
+
+        p = self.dir / f"{uuid.uuid4().hex}.png"
+        Image.fromarray(frame).resize((frame.shape[1] * 2, frame.shape[0] * 2), Image.NEAREST).save(p)
+        a = (self.ask or ask)(p, CHECK.format(n=len(statements), statements=json.dumps(statements)), tag="check", timeout=3)
+        p.unlink(missing_ok=True)
+        return [bool(x) for x in a] if isinstance(a, list) and len(a) == len(statements) else None
+
+    def __call__(self, act, frames, patches, d, on):
+        n = len(frames)
+        self.clock = np.where(d, 0, self.clock + 1)
+        for i in np.flatnonzero(d | ~on):
+            if self.step[i] or self.busy[i] >= 0:
+                self.reset(i)
+        det = {}
+        for k, (s, thr) in self.det.items():
+            p, base, h = s(patches)
+            det[k] = (p.cpu().numpy() >= thr, base.cpu().numpy(), h.cpu().numpy())
+        pf, feet, _ = self.feet(patches)
+        pf, feet = pf.cpu().numpy(), feet.cpu().numpy()
+        ok = pf >= self.feet.thr
+        self.fu, self.fv = np.where(ok, feet[:, 0], self.fu), np.where(ok, feet[:, 1], self.fv)
+        out = act.cpu().numpy().copy()
+        self.pay[:] = 0
+        self.driving[:] = False
+        for i in np.flatnonzero(on & ~d):
+            if self.step[i] >= len(self.steps):
+                continue
+            st = self.steps[self.step[i]]
+            obj = st.get("goto") or st.get("near")
+            seen, base, _ = det[obj]
+            du, dv = base[i, 0] - self.fu[i], self.fv[i] - base[i, 1]
+            atop = seen[i] and abs(du) < 20 and -45 < dv < 8
+            near = seen[i] and abs(du) < self.r[i] and ((-45 < dv < 30) if st.get("ground", True) else dv > 30)
+            if st.get("near") and atop and self.touched[i] < self.touch_cap:
+                self.pay[i] += self.touch
+                self.touched[i] += 1
+            if self.busy[i] >= 0:
+                v = self.verbs[self.verb[i]]
+                out[i, 0], out[i, 1:1 + v.shape[1]] = NEUTRAL if (atop or not seen[i]) else stick(du), v[self.busy[i]]
+                self.busy[i] = self.busy[i] + 1 if self.busy[i] + 1 < len(v) else -1
+                self.driving[i] = True
+                if self.busy[i] < 0:
+                    self.due[i] = self.clock[i] + self.after if "check" in st else -1
+                continue
+            if self.due[i] >= 0 or self.wait[i] > 0:
+                if self.due[i] >= 0 and self.clock[i] >= self.due[i] and i not in self.pending and self.calls < self.cap:
+                    self.pending[i] = (self.pool.submit(self.judge, frames[i].copy(), st["check"]), self.step[i], self.seg[i], self.clock[i])
+                    self.calls, self.due[i] = self.calls + 1, -1
+                self.wait[i] = max(self.wait[i] - 1, 0)
+                out[i, 0], out[i, 1:] = NEUTRAL, 0
+                self.driving[i] = True
+                continue
+            if "goto" in st:
+                if seen[i]:
+                    out[i, 0], out[i, 1:] = stick(du), 0
+                    self.driving[i] = True
+                    verb = st.get("verb_near")
+                    if near and verb:
+                        self.busy[i], self.verb[i], self.seg[i] = 0, verb, self.clock[i]
+                    elif near:
+                        self.step[i], self.count[i] = self.step[i] + 1, 0
+                continue
+            if seen[i]:
+                out[i, 0], out[i, 1:] = stick(du), 0
+                self.driving[i] = True
+                if near:
+                    self.busy[i], self.verb[i], self.seg[i] = 0, st["do"], self.clock[i]
+                    self.r[i] = self.rng.uniform(*self.radius)
+        for i, (f, step, seg, tick) in list(self.pending.items()):
+            if not f.done():
+                continue
+            del self.pending[i]
+            try:
+                ans = f.result()
+            except Exception:
+                ans = None
+            st = self.steps[step]
+            row = {"env": int(i), "tick": int(tick), "step": int(step), "verb": st.get("do") or st.get("verb_near"), "answer": ans}
+            self.window.append(row)
+            with open(self.log, "a") as fh:
+                fh.write(json.dumps(row) + "\n")
+            if ans is None or self.step[i] != step:
+                continue
+            good = [k for k, a in enumerate(ans) if a]
+            if good:
+                self.pay[i] += self.pay_each * len(good)
+                self.confirmed.append((int(i), int(seg), int(tick)))
+            if st.get("advance", 0) in good:
+                self.count[i] += 1
+                if self.count[i] >= int(st.get("repeat", 1)):
+                    self.step[i], self.count[i] = self.step[i] + 1, 0
+            self.wait[i] = self.hold
+        return torch.as_tensor(out, device=act.device), self.driving.copy()
+
+    def label(self, i):
+        return f"p{self.step[i]}{'V' if self.busy[i] >= 0 else ''}"
+
+    def stats(self):
+        w, self.window = self.window, []
+        return {"checks": len(w), "confirmed": sum(1 for r in w if r["answer"] and any(r["answer"])), "advanced": sum(1 for r in w if r["answer"] and r["answer"][self.steps[r["step"]].get("advance", 0)]),
+                "calls": self.calls, "steps": np.bincount(self.step, minlength=len(self.steps) + 1).tolist()}

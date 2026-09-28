@@ -296,8 +296,10 @@ def audit(run, reader_path, out, k=200, seed=0, workers=12):
             keys.append(f"{f}:{int(tick[i])}")
     sub = Path(out).with_suffix(".npz")
     np.savez(sub, jpg=np.frombuffer(b"".join(picks), np.uint8), off=np.cumsum([0] + [len(p) for p in picks]), src=np.array(keys))
+    import torch
+
     got = label(sub, out, workers=workers, per=1)
-    v = Reader(reader_path)(frames_of(picks))
+    v = Reader(reader_path, "cuda" if torch.cuda.is_available() else "cpu")(frames_of(picks))
     agree = {"n": 0, "coins": 0, "course": 0, "lives": 0, "coins_shown_n": 0, "coins_value_n": 0, "max_luna": -1, "ceiling": 0}
     for j, key in enumerate(keys):
         g = got.get(key)

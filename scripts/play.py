@@ -174,6 +174,8 @@ def arguments():
     p.add_argument("--learn", help="save path: PPO on the policy (needs --task or --task-diagnostic)")
     p.add_argument("--task", help="reader.pt: reward from the agent's own HUD reading (coins, stars, lives; course = coin counter shown); without --learn it logs the reward of frozen play")
     p.add_argument("--shuffle-coins", action="store_true", help="control: each env is paid the coin pickups of the previous env")
+    p.add_argument("--coin", type=float, default=1.0, help="task: reward per coin increment")
+    p.add_argument("--plan", help="plan.json written by System 2 (objects, verbs, steps): executed as exploration inside the course; certified successes pay and are imitated")
     p.add_argument("--task-diagnostic", help="x,y,z,radius,limit: reward from TELEMETRY, diagnostic of the learning machinery only")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
@@ -227,12 +229,19 @@ if __name__ == "__main__":
                 from couch.agent.hud import Reader
                 from couch.agent.reward import Task
 
-                task = Task(env.n, Reader(args.task), run / "visits.jsonl", shuffle=args.shuffle_coins)
+                task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, shuffle=args.shuffle_coins)
             elif args.task_diagnostic:
                 x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
                 task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
                 (run / "DIAGNOSTIC_TELEMETRY_REWARD").write_text(args.task_diagnostic)
-            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold)
+            plan = None
+            if args.plan:
+                from couch.agent.plan import Plan
+
+                spec = json.loads(Path(args.plan).read_text())
+                (run / "plan.json").write_text(json.dumps(spec, indent=1))
+                plan = Plan(env.n, spec, env.buttons, run / "plan.jsonl", seed=args.seed)
+            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, plan=plan)
         else:
             course = explorer(args, env, run) if args.explore else None
             out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, stride=args.stride, babble=args.babble, course=course)

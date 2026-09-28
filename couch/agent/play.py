@@ -93,8 +93,9 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, plan=None, H=120):
     run, dev, n = Path(run), torch.device(device), env.n
+    hist_tok, step = None, 0
     assert tuple(net.buttons) == tuple(env.buttons), (net.buttons, env.buttons)
     eyes = eyes or Eyes(dev, env.frame_hw, batch_size=n)
     rec = Recorder(run, n, film, stride, {"policy": str(getattr(net, "path", "")), "temperature": temperature})
@@ -132,25 +133,43 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             tok = net.tokens(patches)
             st, bt, v, h2 = net.step(tok, prev, None, h)
             act = net.sample(st, bt, temperature, gen)
+            if plan is not None and hist_tok is None:
+                hist_tok, hist_prev, hist_act = (torch.zeros((H,) + tuple(x.shape), device=dev, dtype=x.dtype) for x in (tok, prev, act))
+                hist_h, hist_tick = torch.zeros(H, n, h.shape[-1], device=dev), torch.full((H, n), -1, device=dev)
             sync()
             c2 = time.perf_counter()
+            driving = np.zeros(n, bool)
             if task:
                 r, end, on = task(env, seen, patches, d)
+                if plan is not None:
+                    act, driving = plan(act, frames, patches, d, on)
+                    r = r + plan.pay
             sync()
             c3 = time.perf_counter()
             if ppo:
                 if pending is not None and ppo.add(*pending, r, end | d, *pending_tail):
                     stats = ppo.update(v)
                     fresh = True
-                    log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats())
+                    log(run, {"minutes": round((time.time() - t0) / 60, 1), "update": ppo.updates} | stats | task.stats() | (plan.stats() if plan is not None else {}))
                     if save and ppo.updates % save_every == 0:
                         net.save(save)
                 if fresh:
                     ppo.start(hpre, hppre)
                     fresh = False
                 _, _, _, hp2 = ppo.prior.step(tok, prev, None, hp)
-                on = np.asarray(task.active(), bool).copy()
+                on = np.asarray(task.active(), bool).copy() & ~driving
                 pending, pending_tail = (tok, prev, act, logp(st, bt, act), v), (d.copy(), on)
+                if plan is not None:
+                    k = step % H
+                    hist_tok[k], hist_prev[k], hist_act[k], hist_h[k], hist_tick[k] = tok, prev, act, hpre[0], torch.as_tensor(etick, device=dev)
+                    hist_tick[k][torch.as_tensor(~live, device=dev)] = -1
+                    step += 1
+                    while plan.confirmed:
+                        i, t0s, t1s = plan.confirmed.pop()
+                        m = (hist_tick[:, i] >= t0s) & (hist_tick[:, i] <= t1s)
+                        if m.sum() >= 4:
+                            order = torch.argsort(hist_tick[m, i])
+                            ppo.add_demo(hist_tok[m][order][:, i:i + 1], hist_prev[m][order][:, i:i + 1], hist_act[m][order][:, i:i + 1], hist_h[m][order][:1, i:i + 1])
             lv = torch.as_tensor(live, device=dev)
             h, prev = torch.where(lv[None, :, None], h2, h), torch.where(lv[:, None], act, prev)
             if ppo:
@@ -160,7 +179,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             for i in range(n):
                 if live[i] and etick[i] % 10 == 0:
                     scene, target = task.label(i) if task and hasattr(task, "label") else ("net", "")
-                    rec.decision(i, etick[i], scene, target, frames[i], 0, 0.0)
+                    rec.decision(i, etick[i], scene, target + (plan.label(i) if plan is not None else ""), frames[i], 0, 0.0)
                 if i < film and live[i] and etick[i] % stride == 0:
                     rec.frame(i, etick[i], pad[i].copy(), frames[i])
             etick += live
@@ -182,7 +201,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
                 row |= {"loop_ms": {k: np.percentile(v, [50, 99, 100]).__mul__(1000).round(1).tolist() for k, v in clock.items() if v}}
                 clock = {k: [] for k in clock}
-                log(run, row | (task.stats() if task and not ppo else {}))
+                log(run, row | (task.stats() | (plan.stats() if plan is not None else {}) if task and not ppo else {}))
     finally:
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
