@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 import torch
 
-from couch.agent.forward import K, Forward, flow_at, pads, programs, window
+from couch.agent.forward import Forward, flow_at, pads, programs, window
 from couch.agent.hindsight import BLK, H, W
 
 VERB = {"go": 0, "jump": 1, "pound": 2}
@@ -17,12 +17,18 @@ def blocks(a, b, dis):
 
 
 class Planner:
-    def __init__(self, n, path, buttons, device="cuda", commit=8, depth=2.0, workers=8, land=12.0):
-        self.n, self.dev, self.commit, self.depth, self.land = n, device, commit, depth, land
+    def __init__(self, n, path, buttons, device="cuda", depth=2.0, workers=8, land=12.0):
+        self.n, self.dev, self.depth, self.land = n, device, depth, land
         self.net = Forward.load(path, device)
+        self.k = self.net.k
         a, z = buttons.index("A"), buttons.index("Z")
-        self.progs, self.kinds = programs(len(buttons), a, z)
-        self.P = torch.as_tensor(np.stack([pads(p) for p in self.progs]), device=device, dtype=torch.float32)
+        self.progs, self.kinds, start, self.lock = programs(self.k, len(buttons), a, z)
+        P = torch.as_tensor(np.stack([pads(p) for p in self.progs]), device=device, dtype=torch.float32)
+        late = torch.as_tensor(np.arange(self.k)[None] < start[:, None], device=device)
+        self.cands = {}
+        for v in VERB:
+            idx = np.flatnonzero((self.kinds == "go") | (self.kinds == v) | ((v == "go") & (self.lock > 1)))
+            self.cands[v] = (idx, P[idx], late[idx], self.kinds[idx], self.lock[idx] > 1)
         self.dis = [cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST) for _ in range(n)]
         self.gray, self.back = [None] * n, [deque(maxlen=3) for _ in range(n)]
         self.feet, self.pads = [deque(maxlen=4) for _ in range(n)], [deque(maxlen=4) for _ in range(n)]
@@ -70,26 +76,24 @@ class Planner:
             C = torch.as_tensor(np.stack([self.context(i, t) for i, t in zip(run, tk)]), device=self.dev)
             Q = torch.as_tensor(np.stack([np.concatenate([window(t, goals[i][0], goals[i][1], 1), (goals[i] - self.feet[i][-1][:2]) / 100, goals[i] / [W, H]]) for i, t in zip(run, tk)]).astype(np.float32), device=self.dev)
             Q0 = torch.as_tensor(np.stack([goals[i] - self.feet[i][-1][:2] for i in run]).astype(np.float32), device=self.dev)
-            nc = len(self.P)
-            cand = self.P.repeat(len(run), 1, 1)
-            pred = self.net(C, Q, cand, Q0).view(len(run), nc, K, 2)
-            dist = torch.hypot(pred[..., 0], self.depth * pred[..., 1])
-            score, _ = dist.min(-1)
-            for j, i in enumerate(run):
-                s = score[j].clone()
-                if verbs[i] == "go":
-                    b = int(s.argmin())
-                else:
-                    act = torch.as_tensor(self.kinds == verbs[i], device=self.dev)
-                    walk = torch.as_tensor(self.kinds == "go", device=self.dev)
-                    sa, sw = s.masked_fill(~act, 1e9), s.masked_fill(~walk, 1e9)
-                    b = int(sa.argmin()) if float(sa.min()) < self.land else int(sw.argmin())
-                self.plan[i], self.left[i], self.pos[i] = self.progs[b], (self.commit if self.kinds[b] != "go" else 1), 0
-                self.window.append((verbs[i], self.kinds[b], float(s[b])))
+            for v in {verbs[i] for i in run}:
+                js = [j for j, i in enumerate(run) if verbs[i] == v]
+                idx, P, late, kinds, now = self.cands[v]
+                pred = self.net(C[js], Q[js], P.repeat(len(js), 1, 1), Q0[js]).view(len(js), len(idx), self.k, 2)
+                score = torch.hypot(pred[..., 0], self.depth * pred[..., 1]).masked_fill(late, float("inf")).min(-1).values.cpu().numpy()
+                for s, j in zip(score, js):
+                    if v == "go":
+                        b = int(s.argmin())
+                    else:
+                        sn, sa, sw = np.where((kinds == v) & now, s, np.inf), np.where(kinds == v, s, np.inf), np.where(kinds == "go", s, np.inf)
+                        b = int(sn.argmin()) if sn.min() < self.land else int(sa.argmin()) if sa.min() < self.land else int(sw.argmin())
+                    i = run[j]
+                    self.plan[i], self.left[i], self.pos[i] = self.progs[idx[b]], self.lock[idx[b]], 0
+                    self.window.append((v, kinds[b], float(s[b])))
         for i in todo:
             if self.plan[i] is None:
                 continue
-            step = self.plan[i][min(self.pos[i], K - 1)]
+            step = self.plan[i][min(self.pos[i], self.k - 1)]
             out[i] = torch.as_tensor(step[: out.shape[1]], device=out.device, dtype=out.dtype)
             self.pos[i] += 1
             self.left[i] -= 1

@@ -2,10 +2,11 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from couch.agent.hindsight import BLK, H, W, edges
+from couch.agent.hindsight import BLK, H, W
 
 K = 20
 NB = 5
+CY, CX = [(g + 0.5) * BLK for g in np.mgrid[: H // BLK, : W // BLK]]
 
 
 def pads(p):
@@ -19,16 +20,24 @@ def window(tok, u, v, r):
     return g[rr:rr + 2 * r + 1, cc:cc + 2 * r + 1].reshape(-1)
 
 
+def box(p, r):
+    lo = np.clip(np.ceil((np.asarray(p, np.float64) - r - BLK / 2) / BLK), 0, 99).astype(int)
+    hi = np.clip(np.floor((np.asarray(p, np.float64) + r - BLK / 2) / BLK) + 1, 0, 99).astype(int)
+    return slice(lo[1], hi[1]), slice(lo[0], hi[0])
+
+
 def flow_at(back, p, avoid):
-    rr, cc = np.mgrid[: H // BLK, : W // BLK]
-    cy, cx = (rr + 0.5) * BLK, (cc + 0.5) * BLK
-    m = (np.abs(cx - p[0]) <= 20) & (np.abs(cy - p[1]) <= 20)
+    s = box(p, 20)
+    cx, cy = CX[s], CY[s]
+    m = np.ones(cx.shape, bool)
     for f in avoid:
         if f is not None:
             m &= ~((np.abs(cx - f[0]) <= 18) & (cy >= f[1] - 44) & (cy <= f[1] + 8))
     if m.sum() < 3:
-        m = (np.abs(cx - p[0]) <= 44) & (np.abs(cy - p[1]) <= 44)
-    return np.median(back[m].astype(np.float64), 0) if m.any() else np.zeros(2)
+        s = box(p, 44)
+        m = np.ones(CX[s].shape, bool)
+    v = back[s][m]
+    return np.median(v.astype(np.float64), 0) if len(v) else np.zeros(2)
 
 
 def ahead(e, t, q, k, thr=0.5):
@@ -57,36 +66,46 @@ def query(e, t, q):
     return np.concatenate([window(e["tok"][t].astype(np.float32), q[0], q[1], 1), (q - f) / 100, q / [W, H]]).astype(np.float32)
 
 
-def samples(e, rng, per=2, thr=0.5, dark=20.0, stride=1):
+def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1):
     n = len(e["pad"])
     seen = e["feet"][:, 2] >= thr
     ok = np.zeros(n, bool)
-    ok[4:n - K - 1] = True
+    ok[4:n - k - 1] = True
     ok &= seen & np.roll(seen, 1) & np.roll(seen, 2) & np.roll(seen, 3) & (e["dark"] >= dark)
-    out = []
+    g = e["goal"] if "goal" in e and e["goal"].shape[1] >= 5 else None
+    ctx, chunk, rows = [], [], []
     for t in np.flatnonzero(ok)[::stride]:
-        if not (e["dark"][t:t + K + 1] >= dark).all():
+        if not (e["dark"][t:t + k + 1] >= dark).all():
             continue
         f = e["feet"][t, :2]
-        ctx = context(e, t)
-        chunk = pads(e["pad"][t:t + K])
-        for _ in range(per):
-            q = f + np.array([rng.uniform(-110, 110), rng.uniform(-45, 25)])
+        c = context(e, t)
+        if not np.isfinite(c).all():
+            continue
+        qs = [f + np.array([rng.uniform(-110, 110), rng.uniform(-45, 25)]) for _ in range(near)]
+        qs += [np.array([rng.uniform(8, W - 8), rng.uniform(48, H - 8)]) for _ in range(far)]
+        if g is not None and g[t, 0] >= 0:
+            qs.append(g[t, :2].astype(np.float64))
+        fk = e["feet"][t + 1:t + k + 1]
+        a = len(ctx)
+        for q in qs:
             if not (8 <= q[0] < W - 8 and 48 <= q[1] < H - 8):
                 continue
-            tr = ahead(e, t, q, K)
-            fk = e["feet"][t + 1:t + K + 1]
+            tr = ahead(e, t, q, k)
             y = tr - fk[:, :2]
             m = (fk[:, 2] >= thr) & (tr[:, 0] >= 0) & (tr[:, 0] < W) & (tr[:, 1] >= 0) & (tr[:, 1] < H)
-            if np.isfinite(ctx).all() and np.isfinite(y[m]).all():
-                out.append((ctx, query(e, t, q), chunk, np.nan_to_num(y).astype(np.float32), m, (q - f).astype(np.float32)))
-    return out
+            if np.isfinite(y[m]).all():
+                rows.append((a, query(e, t, q), np.nan_to_num(y).astype(np.float32), m, (q - f).astype(np.float32)))
+        if rows and rows[-1][0] == a:
+            ctx.append(c)
+            chunk.append(pads(e["pad"][t:t + k]))
+    return ctx, chunk, rows
 
 
 class Forward(nn.Module):
-    def __init__(self, dc, dq, da=2 + NB, h=512, g=256, drop=0.1):
+    def __init__(self, dc, dq, da=2 + NB, h=512, g=256, drop=0.1, k=K):
         super().__init__()
-        self.cfg = {"dc": dc, "dq": dq, "da": da, "h": h, "g": g, "drop": drop}
+        self.k = k
+        self.cfg = {"dc": dc, "dq": dq, "da": da, "h": h, "g": g, "drop": drop, "k": k}
         self.register_buffer("mu", torch.zeros(dc + dq))
         self.register_buffer("sd", torch.ones(dc + dq))
         self.ctx = nn.Sequential(nn.Linear(dc + dq, h), nn.GELU(), nn.Dropout(drop), nn.Linear(h, h), nn.GELU())
@@ -99,11 +118,11 @@ class Forward(nn.Module):
 
     def forward(self, c, q, a, q0):
         hc = self.encode(c, q)
-        if hc.shape[0] != a.shape[0]:
-            hc = hc.repeat_interleave(a.shape[0] // hc.shape[0], 0)
-            q0 = q0.repeat_interleave(a.shape[0] // q0.shape[0], 0)
-        y, _ = self.gru(self.inp(a), self.h0(hc)[None].contiguous())
-        return q0[:, None] + self.head(torch.cat([y, hc[:, None].expand(-1, a.shape[1], -1)], -1)) * 10
+        b, r, g = hc.shape[0], a.shape[0] // hc.shape[0], self.cfg["g"]
+        y, _ = self.gru(self.inp(a), self.h0(hc).repeat_interleave(r, 0)[None].contiguous())
+        w = self.head[0]
+        z = (y @ w.weight[:, :g].T).view(b, r, a.shape[1], -1) + (hc @ w.weight[:, g:].T + w.bias)[:, None, None]
+        return (q0[:, None, None] + self.head[2](self.head[1](z)) * 10).view(b * r, a.shape[1], 2)
 
     def save(self, path, **extra):
         torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
@@ -116,17 +135,37 @@ class Forward(nn.Module):
         return m.to(device).eval()
 
 
-def programs(nb=NB, a_idx=0, z_idx=2):
-    cells = [c for c in range(25) if max(abs(c % 5 - 2), abs(c // 5 - 2)) == 2] + [12]
-    out, kinds = [], []
-    for c in cells:
+def programs(k=K, nb=NB, a_idx=0, z_idx=2, hold=8, rest=12, act=20):
+    ring = sorted([c for c in range(25) if max(abs(c % 5 - 2), abs(c // 5 - 2)) == 2], key=lambda c: np.arctan2(c // 5 - 2, c % 5 - 2))
+    out, kinds, start, lock = [], [], [], []
+
+    def add(segs, kind, s, lk):
+        p = np.zeros((k, 1 + nb), np.int64)
+        p[:, 0] = 12
+        t = 0
+        for c, n, verb in segs:
+            p[t:t + n, 0] = c
+            if verb != "go":
+                p[t:t + 3, 1 + a_idx] = 1
+            if verb == "pound":
+                p[t + 6, 1 + z_idx] = 1
+            t += n
+        out.append(p)
+        kinds.append(kind)
+        start.append(s)
+        lock.append(lk)
+
+    for c in sorted(ring) + [12]:
         for kind in ("go", "jump", "pound"):
-            p = np.zeros((K, 1 + nb), np.int64)
-            p[:, 0] = c
-            if kind != "go":
-                p[0:3, 1 + a_idx] = 1
-            if kind == "pound":
-                p[6, 1 + z_idx] = 1
-            out.append(p)
-            kinds.append(kind)
-    return np.stack(out), np.array(kinds)
+            if k <= act or kind == "go":
+                add([(c, k, kind)], kind, 0, 1 if kind == "go" else 8)
+            else:
+                add([(c, hold, kind)], kind, rest, rest)
+    for L in range(10, k - act + 1, 10):
+        for i, c in enumerate(ring):
+            for d in (-2, 2):
+                add([(c, L, "go"), (ring[(i + d) % 16], k - L, "go")], "go", 0, 1)
+            for kind in ("jump", "pound"):
+                for c2 in (ring[i - 1], c, ring[(i + 1) % 16], 12):
+                    add([(c, L, "go"), (c2, hold, kind)], kind, L + rest, 1)
+    return np.stack(out), np.array(kinds), np.array(start), np.array(lock)
