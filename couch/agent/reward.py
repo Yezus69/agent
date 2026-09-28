@@ -36,7 +36,7 @@ class Task:
         self.reader, self.log = reader, log
         self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
         self.agree, self.settle = {"coins": agree, "stars": sure, "lives": sure}, settle
-        self.on, self.black, self.seen_black, self.due = (np.zeros(n, bool) for _ in range(4))
+        self.on, self.black, self.seen_black, self.due, self.entered = (np.zeros(n, bool) for _ in range(5))
         self.onrun, self.offrun, self.low, self.bank = (np.zeros(n, int) for _ in range(4))
         self.prev = {k: np.full(n, -1) for k in self.agree}
         self.same = {k: np.zeros(n, int) for k in self.agree}
@@ -48,7 +48,7 @@ class Task:
     def reset(self, i):
         for k in self.agree:
             self.prev[k][i], self.val[k][i], self.same[k][i] = -1, -1, 0
-        self.on[i], self.onrun[i], self.offrun[i], self.smax[i], self.bank[i], self.due[i], self.coins[i] = False, 0, 0, -1, 0, False, -1
+        self.on[i], self.onrun[i], self.offrun[i], self.smax[i], self.bank[i], self.due[i], self.entered[i], self.coins[i] = False, 0, 0, -1, 0, False, False, -1
 
     def __call__(self, env, frames, patches, d):
         v = self.reader(frames)
@@ -90,7 +90,8 @@ class Task:
         else:
             paid = picks
         r = self.coin * paid + self.star * starev + self.entry * self.due - self.death * dark
-        self.due = start
+        self.due = start & ~self.entered
+        self.entered |= start
         self.t += self.on
         self.valid += self.on & (raw["coins"] >= 0)
         self.picks += picks

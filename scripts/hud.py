@@ -55,10 +55,15 @@ PLAIN = ("This is one frame of Super Mario 64 (Nintendo 64), upscaled 2x. List t
          "{\"hud\": list among \"lives\" (Mario's head, x and a number at the top left), \"coins\" (a coin icon, x and a number at the top), \"stars\" (a star icon, x and a number at the top right), "
          "\"power\" (the round POWER meter), \"coins\": int or null, \"stars\": int or null, \"lives\": int or null, \"health\": int 0-8 slices left in the POWER meter or null, "
          "\"text_box\": bool, \"black\": bool}. Report only what is drawn on the screen; do not infer anything from the scene.")
+SHEET = ("The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), each upscaled 2x, the number written above each frame. For EVERY frame list the HUD elements "
+         "actually drawn and read their numbers. Answer with JSON only: a list of {n} objects with keys frame (1-{n}), hud (list among \"lives\": Mario's head, x and a number at the "
+         "top left; \"coins\": a coin icon, x and a number at the top; \"stars\": a star icon, x and a number at the top right; \"power\": the round POWER meter), coins (int or null), "
+         "stars (int or null), lives (int or null), health (int 0-8 slices left in the POWER meter, or null), text_box (bool), black (bool: black or a fade with no game view). "
+         "Report only what is drawn on the screen; do not infer anything from the scene.")
 KEYS = ("black", "text_box", "scene", "coins", "stars", "lives", "health", "hud")
 
 
-def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna", only=None):
+def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna", only=None, plain=False):
     from couch.agent.label import ask
 
     z = np.load(frames_npz)
@@ -79,7 +84,7 @@ def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna", only=N
             ImageDraw.Draw(img).text((x + 6, y + 4), f"#{j + 1}", fill=(255, 255, 0))
         p = d / f"{k}.png"
         img.save(p)
-        a = ask(p, (PLAIN if per == 1 else READ.format(n=len(ims))), model=model, tag="hud", timeout=3)
+        a = ask(p, (PLAIN if per == 1 else (SHEET if plain else READ).format(n=len(ims))), model=model, tag="hud", timeout=3)
         p.unlink(missing_ok=True)
         out = {}
         if per == 1 and isinstance(a, dict):
@@ -158,6 +163,9 @@ def fit(frames_npz, labels_json, out, steps=3000, seed=0, exclude=None):
     lead = Th["coins"][:, 0]
     m = (lead >= 0) & (lead < 10)
     acc["coins_lead_digit"] = (float(((p["coins"][:, 0].argmax(-1) == lead) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
+    cv = Th["coins"]
+    m = (cv >= 0).all(1) & (cv[:, 0] < 10)
+    acc["coins_value"] = (float(((p["coins"].argmax(-1) == cv).all(1) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
     sh, ps = Th["shown"][:, 1], p["shown"][:, 1].argmax(-1)
     for name, m in (("course_shown", sh == 1), ("course_absent", sh == 0)):
         acc[name] = (float(((ps == sh) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
@@ -297,12 +305,14 @@ if __name__ == "__main__":
         s.add_argument("--k", type=int, default=12)
         s.add_argument("--per", type=int, default=4)
         s.add_argument("--only", help="labels.json: relabel only frames whose entry there has the power meter shown")
+        s.add_argument("--plain", action="store_true", help="sheets without any scene rule: HUD elements drawn and their digits only")
     s = sub.add_parser("fit")
     s.add_argument("--frames", required=True)
     s.add_argument("--labels", required=True)
     s.add_argument("--out", required=True)
-    s.add_argument("--steps", type=int, default=2000)
+    s.add_argument("--steps", type=int, default=3000)
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--exclude", help="json list of frame keys to leave out")
     s = sub.add_parser("score")
     s.add_argument("--runs", nargs="+", required=True)
     s.add_argument("--out")
@@ -316,7 +326,7 @@ if __name__ == "__main__":
         sample(a.runs, a.n, a.out, a.seed)
     elif a.cmd == "label":
         only = {k for k, v in json.loads(Path(a.only).read_text()).items() if isinstance(v.get("hud"), list) and "power" in v["hud"] and "coins" in v["hud"]} if a.only else None
-        label(a.frames, a.out, a.workers, a.limit, a.per, only=only)
+        label(a.frames, a.out, a.workers, a.limit, a.per, only=only, plain=a.plain)
     elif a.cmd == "check":
         check(a.frames, a.k, a.out)
     elif a.cmd == "fit":
