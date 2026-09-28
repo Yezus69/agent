@@ -35,6 +35,7 @@ class Milestones:
         self.tick, self.first_castle, self.first_course = np.zeros(n, int), np.full(n, -1), np.full(n, -1)
         self.landed, self.spawned = np.zeros(n, bool), np.zeros(n, bool)
         self.deaths, self.dying = np.zeros(n, int), np.zeros(n, bool)
+        self.base, self.smax, self.events = np.full(n, -1), np.full(n, -1), [[] for _ in range(n)]
         self.total = {"episodes": 0, "castle": 0, "course": 0, "star": 0}
         self.window = self.total | {"course_height_max": None}
         self.available = None
@@ -59,10 +60,11 @@ class Milestones:
             if self.height[i] > -1e9:
                 self.window["course_height_max"] = max(self.window["course_height_max"] or -1e9, float(self.height[i]))
             with open(self.path.with_name("eval_episodes.jsonl"), "a") as f:
-                f.write(json.dumps({"env": int(i), "episode": int(self.traced[i] - 1), "ticks": int(self.tick[i]), "castle": int(self.first_castle[i]), "course": int(self.first_course[i]), "course_y_max": float(self.height[i]) if self.height[i] > -1e9 else None, "star": bool(self.star[i]), "deaths": int(self.deaths[i])}) + chr(10))
+                f.write(json.dumps({"env": int(i), "episode": int(self.traced[i] - 1), "ticks": int(self.tick[i]), "castle": int(self.first_castle[i]), "course": int(self.first_course[i]), "course_y_max": float(self.height[i]) if self.height[i] > -1e9 else None, "star": bool(self.star[i]), "stars_start": int(self.base[i]), "stars_gained": int(max(self.smax[i] - self.base[i], 0)), "star_events": self.events[i], "deaths": int(self.deaths[i])}) + chr(10))
             self.castle[i] = self.course[i] = self.star[i] = False
             self.height[i], self.tick[i], self.first_castle[i], self.first_course[i], self.landed[i] = -1e9, 0, -1, -1, False
             self.deaths[i], self.dying[i], self.spawned[i] = 0, False, False
+            self.base[i], self.smax[i], self.events[i] = -1, -1, []
         if self.available:
             castle = (t["level"] == 6) if "level" in t.dtype.names else (t["flags"] & 8) != 0
             course = (t["level"] == 9) if "level" in t.dtype.names else (t["flags"] & 16) != 0
@@ -78,7 +80,12 @@ class Milestones:
             for i in range(len(t)):
                 self.trace[i].append(t[i])
         self.tick += 1
-        self.star |= t["stars"] > 0
+        st = t["stars"].astype(int)
+        self.base = np.where(self.base < 0, st, self.base)
+        for i in np.flatnonzero(st > np.maximum(self.smax, self.base)):
+            self.events[i].append({"tick": int(self.tick[i]), "stars": int(st[i])} | ({k: round(float(t[k][i])) for k in ("level", "x", "y", "z") if k in t.dtype.names}))
+        self.smax = np.maximum(self.smax, st)
+        self.star |= st > self.base
         dying = (t["flags"] & 2) != 0
         self.deaths += dying & ~self.dying
         self.dying = dying

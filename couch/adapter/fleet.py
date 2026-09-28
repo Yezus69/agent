@@ -38,6 +38,26 @@ TELEM2 = np.dtype(
 )
 TELEMS = {d.itemsize: d for d in (TELEM, TELEM2)}
 START = 4
+SAVE = "sm64_save_file.bin"
+
+
+def saved_stars(path):
+    try:
+        b = Path(path).read_bytes()
+    except OSError:
+        return -1
+    out = [-1]
+    for o in (0, 0x38):
+        f = b[o:o + 0x38]
+        if len(f) == 0x38 and f[0x34:0x36] == b"AD" and int.from_bytes(f[0x36:0x38], "little") == sum(f[:0x36]) & 0xFFFF:
+            out.append(sum(bin(x & 0x7F).count("1") for x in f[12:37]) + bin(f[11] & 0x7F).count("1"))
+    return max(out)
+
+
+def carry_save(src, dst):
+    if saved_stars(src) > saved_stars(dst):
+        Path(dst).parent.mkdir(parents=True, exist_ok=True)
+        Path(dst).write_bytes(Path(src).read_bytes())
 
 
 class Fleet:
@@ -85,7 +105,6 @@ class Fleet:
         sim = self.sims[i]
         sim.get_frame()
         sim.proc.close()
-        (sim.proc.instance_dir / "sm64_save_file.bin").unlink(missing_ok=True)
         sim.reset()
 
     def close(self):
@@ -120,9 +139,9 @@ def _work(k, lo, hi, n, run_dir, seed, framebuffer, adapters, exe, first, episod
 
     def boot(ep):
         t0 = time.perf_counter()
-        d = Path(run_dir) / f"w{k}{'ab'[ep % 2]}"
-        for f in d.glob("sim*/sm64_save_file.bin"):
-            f.unlink()
+        d, old = (Path(run_dir) / f"w{k}{'ab'[(ep + j) % 2]}" for j in (0, 1))
+        for j in range(m):
+            carry_save(old / f"sim{j}" / SAVE, d / f"sim{j}" / SAVE)
         fleet = Fleet(m, d, seed + (lo << 16) + ep, framebuffer, adapters, exe)
         ks = rng.integers(prefix[0], prefix[1] + 1, m)
         a = np.zeros((prefix[1], m, 15), np.int64)

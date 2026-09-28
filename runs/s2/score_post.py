@@ -13,7 +13,7 @@ def episode(f):
     return {"course": True, "plateau": bool(((y > -60) & (d < 1500) & c).any()), "min_d": float(d[c].min()), "t300": int((c & (d < 300) & (y > -60)).sum()),
             "ledge": int(((np.diff((a == LEDGE).astype(int)) == 1) & (d[1:] < 150)).sum()), "ontop": int((c & (d < 80) & (y > 150)).sum()),
             "pounds_on_post": len(on), "sink_levels": heights, "released": bool(((a == 0x20001306) & (d < 250)).any()), "star_d": float(np.hypot(t["x"] - 1550, t["z"] - 300)[c].min()),
-            "gp_near": int(sum(1 for k in land if d[k] < 300)), "deaths": int((np.diff(((t["flags"] & 2) != 0).astype(int)) == 1).sum()), "star": bool(t["stars"].max() > 0)}
+            "gp_near": int(sum(1 for k in land if d[k] < 300)), "deaths": int((np.diff(((t["flags"] & 2) != 0).astype(int)) == 1).sum()), "star": bool(t["stars"].max() > t["stars"][0])}
 
 
 if __name__ == "__main__":
