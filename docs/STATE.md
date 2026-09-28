@@ -1,6 +1,27 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-27 19:15 CDT: the one-star recipe is rejected (owner); this session designs and builds the GENERAL loop and runs its first experiment (runs/t1, section below). The recipe's record stays under HANDOFF for reference: real-time v5 33/288 stars vs 0/96 shuffled.)
+# State (updated 2026-09-27 21:20 CDT: no star tonight; the general loop was built and its executor runs failed on aim; the owner stopped the session for a fresh one. Read the HANDOFF below first.)
+
+## HANDOFF 2026-09-27 21:20 CDT (Fable, for the next session; the owner stopped this one because its context was full of the failed path)
+
+Owner's words tonight: "you know I am after all stars right? we need to achieve it fast; we can't spend hours of compute where our agents just collect coins or avoid dying; we want an agent that learns and beats the game." And on perception: no hand-located HUD cutouts; the VLM reads the whole frame; do not optimise a system that should not exist. Old runs were deleted (175 GB freed).
+
+What exists and is worth keeping (all tests pass: `pytest couch/tests/test_task.py couch/tests/test_plan.py`, 7 tests):
+- HUD reader distilled from Luna's readings of whole own frames: couch/agent/hud.py (pixel CNN, one glyph classifier shared by all counters, learned attention per digit slot), scripts/hud.py (sample, label, fit, audit, score, sheet); runs/t1/hud/reader.pt reads coins/stars/lives right on 40/40 frames by eye; against telemetry (evaluation only) the course flag is 94.8% inside the course, 2% outside. Labels: runs/t1/hud/labels.json (+labels_power.json, labels_plain.json rule-free). Lesson: a scene rule in the prompt made Luna invent the coin counter over the moat's power meter; ask only what is drawn. Ceiling: no two-digit counts seen yet (relabel from better play).
+- couch/agent/reward.py Task: reward from own senses (coin increments over a visit's running max, stars above the episode max, -death at black visit ends, entry once per episode); reviewed by 9 Opus agents (fixes in PREREG.md amendments).
+- couch/agent/plan.py: System 2's plan executed as exploration (goto by visual servo on a detector, verb from the brief near it, Luna checks the frame after; context object; wait step; certified segments imitated by couch/agent/ppo.py imitate). Luna's plans: runs/t1/s2_stars.json (all seven BoB stars), plan_chomp.json, plan_chomp2.json (its own revision from landing sheets), critique.json.
+- Evaluation: scripts/hud.py score (Luna reads visit-end frames), runs/s2/score_post.py (telemetry pounds/releases/stars), runs/t1/attempts.py (attempt geometry joined with Luna's verdict and the telemetry landing).
+- Operational: runs/t1/alive.sh (MSYS $! is not a Windows pid); the Monitor tool never delivered events from these logs, until-loops did; leftover STOP files kill relaunches; orphaned tails block renames.
+
+What was measured tonight (telemetry only to score; details in runs/t1/PREREG*.md and below):
+- Coins as a learner smoke test (stopped by the owner's steer at 26 min): own pickups rose to 2-3 per course-minute (r5a baseline 1.4 coins per visit). Not evaluated frozen.
+- Star run 1 (plan_chomp, two arms): the executor reached the post but PPO learned to AVOID the Chomp under -20 per death with nothing positive there (arm b: plateau in 11 of 132 course episodes vs ~60% for r5a); 0 of 12 landings confirmed. Killed.
+- Star run 2 (plan_chomp2 + approach shaping toward S2's objects + death 5): approach restored (arm c: plateau 63/68 course episodes, 35 within 300 of the post), 21 attempts in 30 min, 16 landed >300 units away, 1 on the post, Luna confirmed 0. Killed. Arm d (data collection) 11 attempts, 0 confirmed, stopped at 8 min.
+- Frozen evaluations of the star arms were NOT run (stopped with the session). No star. No learned skill shown frozen.
+
+Honest reading (given to the owner, who agreed to stop): three pieces are general and hold (VLM reads own frames for reward and certification; S2's task decomposition; frozen S2-off evaluation with controls). The executor is not: its aim is a pixel-threshold servo, and neither S2 (slow, no geometry) nor the network (it only imitates rare executor successes) can AIM a pound onto a 70-unit post; S2 tuning thresholds from outcome tables is the rejected recipe again, slower. With infinite compute it would eventually get this star by imitation and then need the same slow loop for every precise interaction. Do not run more executor arms.
+
+Recommended next experiment (not started): a goal-conditioned skill learned from own play with NO reward, by hindsight: "land a <verb> at that screen point" / "be at that point in one second". Every jump lands somewhere and the avatar detector (runs/s2/spot/mario_v2.pt) reads where; that landing is a perfect label for the goal, thousands per minute from ordinary 10 Hz play (record films at stride 1). Offline test in about an hour: held-out landing error in pixels against the goal vs a no-goal baseline; then S2's plan reduces to naming the target (the post's top, behind the King, the cannon) and one skill serves every star and Fortnite's aiming. Earlier weak attempts (1 Hz stick holds, 57-59% direction) are in the 09-24 sections; this is a 10 Hz verb-conditioned landing controller, a sharper target.
 
 ## 2026-09-27 night (Fable): the general loop, and its first experiment (runs/t1)
 
