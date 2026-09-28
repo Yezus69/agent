@@ -49,3 +49,14 @@ commits to it.
 
 ## v2 (launched 02:45 CDT): ON2 and ON_DECOY2 with the fixed planner, otherwise identical; OFF (v1) is the shared control.
 Same primary and odds.
+
+## Result v2 (03:25 CDT): PRIMARY FAILED (runs/d1/e4/result2.jsonl)
+ON2 course 53, plateau 47, within 300 of the post 14, pounds on the post 0, pound landings within 300 units 0, releases 0,
+stars 0, deaths 28; ON_DECOY2 53/44/10/0/0; OFF 53/46/13/0/0. First half audit of Luna's post goals under the fixed planner:
+start ~520 units away, closest approach median ~443 (the flat-ground audit is noisy for a raised target), timeouts and
+lost goals, pounds made away from the post.
+Reading: System 2's half works (Luna names the real post from own frames, precisely, and declines when it is not
+visible; 1,100+ calls per arm, no failures after the client fix). System 1's half does not yet: the planner reaches rough
+screen goals (MPC1) but cannot approach and land an act on a small raised target beside a lunging enemy. The measured
+limits: the forward model's 2-s horizon and ~16 px error at 1 s, goals issued ~500-900 units away, the Chain Chomp's
+knockbacks (deaths 28 vs 27 OFF), and the approach being only as good as the r5a-era data near the post (almost none).
