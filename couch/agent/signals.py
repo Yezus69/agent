@@ -1,3 +1,5 @@
+import time
+
 import torch
 import torch.nn.functional as F
 
@@ -19,3 +21,19 @@ class Eyes:
             x = F.interpolate(x, self.hw, mode="bilinear", align_corners=False, antialias=True)
         patches, cls = self.encoder(x)
         return patches.half(), cls.half()
+
+
+def spin(device, n, pause):
+    x = torch.randn(n, n, device=device)
+    while True:
+        for _ in range(8):
+            x @ x
+        torch.cuda.synchronize(device)
+        time.sleep(pause)
+
+
+def warm(device, n=2048, pause=0.002):
+    import multiprocessing as mp
+    p = mp.get_context("spawn").Process(target=spin, args=(device, n, pause), daemon=True)
+    p.start()
+    return p

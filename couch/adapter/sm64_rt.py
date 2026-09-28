@@ -14,15 +14,18 @@ from couch.adapter.sm64 import BUTTONS, MASKS, Sm64, stick_xy
 from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 
 
-EXE = STRICT_EXE.parent / "v2" / STRICT_EXE.name
+EXE = STRICT_EXE.parent / "v3" / STRICT_EXE.name
 PAD_BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT", "C_UP", "C_DOWN")
 RECORD = struct.Struct("!4sHHIQbbHQ")
-HEADER = struct.Struct("!4sHHIIHHHH7QIIQ")
+VERSION = 5
+HEADER = struct.Struct("!4sHHIIHHHH7QIIQHHfffIHHHHf")
 META = (
     "frame_seq", "game_tick", "applied_action_seq", "capture_ns", "deadline_ns",
     "missed_actions", "missed_deadlines", "star_count", "judge_flags", "progress_count",
+    "level", "area", "x", "y", "z", "action", "health", "cam_yaw", "face_yaw", "reserved", "fvel",
 )
-TELEM = np.dtype([("stars", "<u4"), ("flags", "<u4"), ("progress", "<u8")])
+TELEM = np.dtype([("stars", "<u4"), ("flags", "<u4"), ("progress", "<u8"), ("level", "<i2"), ("area", "<i2"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+                  ("action", "<u4"), ("health", "<i2"), ("cam_yaw", "<i2"), ("face_yaw", "<i2"), ("fvel", "<f4")])
 
 
 class RtGame:
@@ -77,8 +80,8 @@ class RtGame:
     def start(self, wait=True):
         self._seq = 1
         self.sock.sendall(
-            RECORD.pack(b"S64R", 4, 2, 32, 1, 0, 0, 0, time.perf_counter_ns())
-            + RECORD.pack(b"S64R", 4, 5, 32, 1, 0, 0, 0, 0)
+            RECORD.pack(b"S64R", VERSION, 2, 32, 1, 0, 0, 0, time.perf_counter_ns())
+            + RECORD.pack(b"S64R", VERSION, 5, 32, 1, 0, 0, 0, 0)
         )
         self.sock.setblocking(False)
         self._thread = threading.Thread(target=self._read_frames, daemon=True)
@@ -110,9 +113,9 @@ class RtGame:
         last = 0
         try:
             while not self._closed:
-                magic, version, kind, size, payload, w, h, channels, flags, *values = HEADER.unpack(self._read(96))
+                magic, version, kind, size, payload, w, h, channels, flags, *values = HEADER.unpack(self._read(HEADER.size))
                 if (
-                    (magic, version, kind, size, channels, flags) != (b"S64R", 4, 1, 96, 3, 1)
+                    (magic, version, kind, size, channels, flags) != (b"S64R", VERSION, 1, HEADER.size, 3, 1)
                     or (w, h) != self.sim.proc.framebuffer or payload != w * h * 3
                 ):
                     raise Sm64BridgeError("invalid real-time frame header")
@@ -144,7 +147,7 @@ class RtGame:
         if self._closed or self._error is not None:
             raise Sm64BridgeError(f"real-time game unavailable: {self._error}")
         send_ns = time.perf_counter_ns()
-        record = RECORD.pack(b"S64R", 4, 2, 32, self._seq + 1, stick_x, stick_y, buttons, send_ns)
+        record = RECORD.pack(b"S64R", VERSION, 2, 32, self._seq + 1, stick_x, stick_y, buttons, send_ns)
         try:
             sent = self.sock.send(record)
             if sent != len(record):
@@ -164,7 +167,7 @@ class RtGame:
         self._closed = True
         if self._rt:
             try:
-                self.sock.send(RECORD.pack(b"S64R", 4, 3, 32, 0, 0, 0, 0, 0))
+                self.sock.send(RECORD.pack(b"S64R", VERSION, 3, 32, 0, 0, 0, 0, 0))
             except OSError:
                 pass
             try:
@@ -368,7 +371,8 @@ class RtFleet:
         return np.array([game is not None for game in self.sims])
 
     def telem(self):
-        return np.array([(m["star_count"], m["judge_flags"], m["progress_count"]) for m in self._meta], TELEM)
+        return np.array([(m["star_count"], m["judge_flags"], m["progress_count"], m["level"], m["area"], m["x"], m["y"], m["z"], m["action"], m["health"], m["cam_yaw"], m["face_yaw"], m["fvel"])
+                         for m in self._meta], TELEM)
 
     def close(self):
         if self._closed:

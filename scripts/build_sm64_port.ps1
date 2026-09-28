@@ -26,6 +26,7 @@ $TelemV1Patch = Join-Path $PSScriptRoot "patches\rl_telem_v1.patch"
 $Frame640Patch = Join-Path $PSScriptRoot "patches\rl_frame_640x360.patch"
 $TelemV2Patch = Join-Path $PSScriptRoot "patches\rl_telem_v2.patch"
 $RtMilestonesPatch = Join-Path $PSScriptRoot "patches\rl_rt_milestones.patch"
+$RtTelemPatch = Join-Path $PSScriptRoot "patches\rl_rt_telem.patch"
 $BuildModeMarker = Join-Path $OutputRoot ".last-native-build-mode"
 
 function Get-CleanGitRevision([string]$Path, [string]$Label) {
@@ -129,6 +130,7 @@ $TelemV1AppliedByBuild = $false
 $Frame640AppliedByBuild = $false
 $TelemV2AppliedByBuild = $false
 $RtMilestonesAppliedByBuild = $false
+$RtTelemAppliedByBuild = $false
 try {
 
 # TELEMv1 adds the fixed 24-byte tail and the one-shot native seed handshake.
@@ -179,6 +181,17 @@ if (!(Test-GitPatch $PortRoot $RtMilestonesPatch -Reverse)) {
         throw "Failed to apply RT milestone patch."
     }
     $RtMilestonesAppliedByBuild = $true
+}
+
+if ($Telem -eq 2 -and !(Test-GitPatch $PortRoot $RtTelemPatch -Reverse)) {
+    if (!(Test-GitPatch $PortRoot $RtTelemPatch)) {
+        throw "RT telemetry patch is neither fully applied nor cleanly applicable."
+    }
+    & git -C $PortRoot apply $RtTelemPatch
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to apply RT telemetry patch."
+    }
+    $RtTelemAppliedByBuild = $true
 }
 
 # Keep this explicit postcondition even after git accepts the patch.  It makes
@@ -448,7 +461,7 @@ foreach ($Tag in $BuiltTags) {
         strict_build = ($Tag -eq "strict")
         savestate = ($Tag -ne "strict")
         realtime = ($Tag -ne "rl")
-        rt_protocol = $(if ($Tag -eq "rl") { 0 } else { 4 })
+        rt_protocol = $(if ($Tag -eq "rl") { 0 } elseif ($Telem -eq 2) { 5 } else { 4 })
         telemetry = "TELEMv$Telem"
         telem_bytes = $TelemBytes
         seed_handshake = $true
@@ -482,6 +495,7 @@ if ($Mode -ne "all") {
 Write-Host "Build complete: $OutputRoot"
 } finally {
     $CleanupPatches = @(
+        @($RtTelemAppliedByBuild, $RtTelemPatch),
         @($RtMilestonesAppliedByBuild, $RtMilestonesPatch),
         @($TelemV2AppliedByBuild, $TelemV2Patch),
         @($Frame640AppliedByBuild, $Frame640Patch),

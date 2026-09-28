@@ -2,6 +2,7 @@ import collections
 import glob
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -21,11 +22,26 @@ def episode(f):
     d, y, a = np.hypot(t["x"] - EVAL_POST[0], t["z"] - EVAL_POST[2]), t["y"] - EVAL_POST[1], t["action"]
     land = np.flatnonzero(np.diff((a == EVAL_POUND_LAND).astype(int)) == 1) + 1
     on = [k for k in land if d[k] < 90 and y[k] > 100]
-    return {"course": True, "plateau": bool(((y > -60) & (d < 1500) & c).any()), "t300": int((c & (d < 300) & (y > -60)).sum()),
+    top = tops(t, c)
+    return {"course": True, "course_ticks": int(c.sum()), "tops": top, "plateau": bool(((y > -60) & (d < 1500) & c).any()), "t300": int((c & (d < 300) & (y > -60)).sum()),
             "ledge": int(((np.diff((a == EVAL_LEDGE_GRAB).astype(int)) == 1) & (d[1:] < 150)).sum()), "ontop": int((c & (d < 80) & (y > 150)).sum()),
             "pounds_on_post": len(on), "sink": sorted(set(int(round((205 - y[k]) / 65)) for k in on)), "released": bool(((a == EVAL_NPC_DIALOG) & (d < 250)).any()),
             "star_d": float(np.hypot(t["x"] - EVAL_STAR[0], t["z"] - EVAL_STAR[1])[c].min()), "gp_near": int(sum(d[k] < 300 for k in land)),
             "deaths": int((np.diff(((t["flags"] & 2) != 0).astype(int)) == 1).sum()), "star": bool(t["stars"].max() > t["stars"][0])}
+
+
+def tops(t, c):
+    air = (t["action"] & 0x800) > 0
+    up, down = np.flatnonzero(~air[:-1] & air[1:]) + 1, np.flatnonzero(air[:-1] & ~air[1:]) + 1
+    out = []
+    for l in down:
+        k = up[up < l]
+        if not len(k) or l + 3 >= len(air) or not c[l] or air[l + 3] or t["health"][l + 3] < t["health"][k[-1]] or abs(t["y"][l + 3] - t["y"][l]) >= 10:
+            continue
+        dy, dh = t["y"][l] - t["y"][k[-1] - 1], np.hypot(t["x"][l] - t["x"][k[-1] - 1], t["z"][l] - t["z"][k[-1] - 1])
+        if dy >= 80 and dy / max(dh, 1.0) >= 0.5:
+            out.append(int(l))
+    return out
 
 
 def goals(run):
@@ -42,13 +58,23 @@ def goals(run):
                 "not_course": sum(x[3] != EVAL_COURSE for x in v)} for k, v in by.items()}
 
 
+def top_hits(run, eps):
+    by = collections.defaultdict(list)
+    for r in rows(f"{run}/drill.jsonl"):
+        if r["verb"] in ("jump", "pound") and r["how"] == "hit":
+            by[(r["env"], r["ep"])].append((r["tick"], r["tick"] + r["ticks"] + 3))
+    return sum(any(a <= l <= b for l in e["tops"] for a, b in by[(e["env"], e["ep"])]) for e in eps)
+
+
 def score(run):
-    c = [r for r in map(episode, sorted(glob.glob(f"{run}/eval_trace/*.npz"))) if r["course"]]
+    files = sorted(glob.glob(f"{run}/eval_trace/*.npz"))
+    c = [r | {"env": int(Path(f).stem[1:3]), "ep": int(Path(f).stem[4:])} for r, f in zip(map(episode, files), files) if r["course"]]
     E = rows(f"{run}/eval_episodes.jsonl")
     ys = np.array([e["course_y_max"] for e in E if e.get("course_y_max") is not None])
     s = {"run": run, "episodes": len(E), "course": len(c), "plateau": sum(r["plateau"] for r in c), "within300": sum(r["t300"] > 0 for r in c), "ledge_grabs": sum(r["ledge"] for r in c),
          "ontop_eps": sum(r["ontop"] > 0 for r in c), "gp_near": sum(r["gp_near"] for r in c), "pounds_on_post": sum(r["pounds_on_post"] for r in c), "eps_with_pound": sum(r["pounds_on_post"] > 0 for r in c),
          "max_sink": max([max(r["sink"]) + 1 for r in c if r["sink"]] or [0]), "released": sum(r["released"] for r in c), "star_within300": sum(r["star_d"] < 300 for r in c),
+         "course_hours": round(sum(r["course_ticks"] for r in c) / 36000, 3), "tops": sum(len(r["tops"]) for r in c), "top_hits": top_hits(run, c),
          "deaths": sum(r["deaths"] for r in c), "course_stars": sum(r["star"] for r in c), "stars_gained": sum(e.get("stars_gained", int(e.get("star", 0))) for e in E),
          "star_events": [ev for e in E for ev in e.get("star_events", [])],
          "y_max": {"med": float(np.median(ys)) if len(ys) else None, "p90": float(np.percentile(ys, 90)) if len(ys) else None, "gt1500": int((ys > 1500).sum()), "gt2500": int((ys > 2500).sum()), "max": float(ys.max()) if len(ys) else None},

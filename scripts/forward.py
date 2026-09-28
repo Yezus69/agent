@@ -90,13 +90,16 @@ def event_auc(net, V, shuffle=False):
     return out
 
 
-def train(T, V, k, shuffle=False, epochs=30, bs=1024, lr=1e-3, seed=0, g=256, heads=0, dev=DEV):
+def train(T, V, k, shuffle=False, epochs=30, bs=1024, lr=1e-3, seed=0, g=256, heads=0, init=None, dev=DEV):
     torch.manual_seed(seed)
-    net = Forward(T["ctx"].shape[1], T["q"].shape[1], k=k, g=g, heads=heads).to(dev)
-    s = torch.randperm(len(T["q"]), device=dev)[:200000]
-    x = torch.cat([T["ctx"][T["a"][s]], T["q"][s]], 1)
-    net.mu.copy_(x.mean(0))
-    net.sd.copy_(x.std(0) + 1e-3)
+    if init:
+        net = Forward.load(init, dev)
+    else:
+        net = Forward(T["ctx"].shape[1], T["q"].shape[1], k=k, g=g, heads=heads).to(dev)
+        s = torch.randperm(len(T["q"]), device=dev)[:200000]
+        x = torch.cat([T["ctx"][T["a"][s]], T["q"][s]], 1)
+        net.mu.copy_(x.mean(0))
+        net.sd.copy_(x.std(0) + 1e-3)
     opt = torch.optim.AdamW(net.parameters(), lr, weight_decay=0.05)
     n = len(T["q"])
     boot = torch.rand(n, max(heads, 1), generator=torch.Generator(device=dev).manual_seed(seed + 7), device=dev) < 0.8
@@ -187,21 +190,52 @@ def fit(a):
         np.savez(data, **{f"{s}.{k}": v for s, d in D.items() for k, v in d.items()})
     else:
         D = {}
+    base = D.get("train")
+    for _ in range(a.repeat - 1 if base else 0):
+        D["train"] = merge(D["train"], base)
     for r in [r for r in a.reuse.split(",") if r][::-1]:
         R = load(r)
         D = {s: merge(R[s], D[s]) if s in R and s in D else R.get(s, D.get(s)) for s in {**R, **D}}
     print(json.dumps({"anchors": {s: len(d["ctx"]) for s, d in D.items()}, "queries": {s: len(d["q"]) for s, d in D.items()}, "build_s": round(time.time() - t0)}), flush=True)
     T, V = label(gpu(D.pop("train"))), label(gpu(D.pop("val")))
     print(json.dumps({"arrive_rate": {"train": round(float(T["arrive"].float().mean()), 4), "val": round(float(V["arrive"].float().mean()), 4)}}), flush=True)
-    net = train(T, V, a.k, epochs=a.epochs, g=a.g, heads=a.heads)
+    net = train(T, V, a.k, epochs=a.epochs, lr=a.lr, g=a.g, heads=a.heads, init=a.init)
     net.save(a.out, args=vars(a))
-    shuf = train(T, V, a.k, shuffle=True, epochs=a.epochs if a.heads else max(6, a.epochs // 3), g=a.g, heads=a.heads)
-    shuf.save(Path(a.out).with_name("shuffled.pt"), args=vars(a))
+    nets = {"real": (net, False)} | ({"base": (Forward.load(a.base), False)} if a.base else {})
+    if not a.init:
+        shuf = train(T, V, a.k, shuffle=True, epochs=a.epochs if a.heads else max(6, a.epochs // 3), g=a.g, heads=a.heads)
+        shuf.save(Path(a.out).with_name("shuffled.pt"), args=vars(a))
+        nets["shuffled_model"] = (shuf, True)
     del T
-    nets = {"real": (net, False), "shuffled_model": (shuf, True)} | ({"base": (Forward.load(a.base), False)} if a.base else {})
     res = {s: report(nets, label(gpu(d))) for s, d in D.items()}
     print(json.dumps(res), flush=True)
     net.save(a.out, result=res, args=vars(a))
+
+
+def extract(a):
+    import os
+    from couch.agent.hindsight import extract as ex
+    from couch.agent.policy import Policy
+    from couch.agent.signals import Eyes
+    from couch.agent.spot import Spot
+    net, eyes, feet = Policy.load(a.policy, DEV), Eyes(DEV, (240, 320), batch_size=64), Spot(a.feet)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    while True:
+        todo = [f for f in sorted(Path(a.run).glob("episodes/*.npz")) if not (out / f"{a.prefix}_{f.stem}.npz").exists() and not (out / f"{a.prefix}_{f.stem}.lock").exists()]
+        for f in todo:
+            dst, lock = out / f"{a.prefix}_{f.stem}.npz", out / f"{a.prefix}_{f.stem}.lock"
+            try:
+                os.close(os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+            except FileExistsError:
+                continue
+            t0 = time.time()
+            ok = ex(f, dst, eyes, feet, net)
+            lock.unlink()
+            print(json.dumps({"file": str(f), "ok": ok, "s": round(time.time() - t0, 1)}), flush=True)
+        if not a.follow or (Path(a.run) / "DONE").exists() and not todo:
+            break
+        time.sleep(20)
 
 
 def attempts(f, runs):
@@ -405,6 +439,9 @@ def evaluate(a):
         extra = [r for rs in p.starmap(attempts, [(f, runs) for f in glob(a.extra)]) for r in rs]
         lands = [r for rs in p.starmap(landings, [(f, runs) for f in glob(a.landings)]) for r in rs]
         lands += [r for rs in p.starmap(landings, [(f, runs, False) for f in glob(a.hind)]) for r in rs]
+    if not rows:
+        Path(a.out).write_text(json.dumps({}))
+        return
     for r in rows:
         r["env"] = "_".join(r["file"].split("_")[:2])
     S = {k: scores(n, rows) for k, n in nets.items()}
@@ -467,6 +504,16 @@ def main():
     f.add_argument("--workers", type=int, default=14)
     f.add_argument("--act", type=int, default=0, help="every tick within this many ticks of an active jump/pound goal is an anchor")
     f.add_argument("--reuse", default="", help="data files of earlier builds whose sets are merged with the samples built here")
+    f.add_argument("--init", default="", help="warm start from this model (no shuffled control is trained)")
+    f.add_argument("--lr", type=float, default=1e-3)
+    f.add_argument("--repeat", type=int, default=1, help="the train set built here counts this many times against the reused sets")
+    x = sub.add_parser("extract")
+    x.add_argument("--run", required=True)
+    x.add_argument("--out", required=True)
+    x.add_argument("--prefix", required=True)
+    x.add_argument("--policy", default="runs/s1/r5a/policy.pt")
+    x.add_argument("--feet", default="runs/s2/spot/mario_v2.pt")
+    x.add_argument("--follow", action="store_true", help="keep extracting new films until <run>/DONE exists")
     e = sub.add_parser("attempts")
     e.add_argument("--out", required=True)
     e.add_argument("--nets", required=True, help="name=path,...")
@@ -479,7 +526,7 @@ def main():
     e.add_argument("--runs", default="b3=runs/s3/b3,b4=runs/s3/b4,b5=runs/s3/b5,b6=runs/s3/b6,b7=runs/s3/b7,b8=runs/s3/b8,b9=runs/s3/b9,p1=runs/b2/p1,p2=runs/b2/p2")
     e.add_argument("--workers", type=int, default=8)
     a = p.parse_args()
-    fit(a) if a.cmd == "fit" else evaluate(a)
+    {"fit": fit, "attempts": evaluate, "extract": extract}[a.cmd](a)
 
 
 if __name__ == "__main__":

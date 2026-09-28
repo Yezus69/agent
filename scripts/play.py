@@ -9,7 +9,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
-EXE = Path(__file__).resolve().parents[1] / "binaries" / "v2" / "sm64.us.strict.exe"
+EXE = Path(__file__).resolve().parents[1] / "binaries" / "v3" / "sm64.us.strict.exe"
 
 
 def make_env(args, run):
@@ -150,6 +150,9 @@ def arguments():
     p.add_argument("--pound-z", default="6", help="mpc: ticks after the jump press at which pound programs press Z (a vocabulary of timings; the planner and practice choose by predicted landing)")
     p.add_argument("--explore-near", type=float, default=40.0, help="mpc practice: only when the feet are within this many px (depth-weighted) of the goal's ground point")
     p.add_argument("--explore-act", type=float, default=0.0, help="mpc, data collection only: near a jump/pound goal's ground point, try one of the 4 best acts with this probability even when none is predicted to land (practice that teaches the forward model)")
+    p.add_argument("--p-land", type=float, default=0.5, help="mpc with an event model: act when a program's predicted probability of the event at the goal is at least this")
+    p.add_argument("--thompson", action="store_true", help="mpc with an event model: each decision scores candidates with one randomly drawn ensemble head (practice)")
+    p.add_argument("--warm", action="store_true", help="keep the GPU clock up with a light background kernel stream (real time)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
@@ -168,6 +171,10 @@ if __name__ == "__main__":
     from couch.agent.policy import Policy
 
     run = Path(args.run)
+    if args.warm:
+        from couch.agent.signals import warm
+
+        warm("cuda")
     env = make_env(args, run)
     miles = Milestones(run, env.n)
     try:
@@ -202,7 +209,7 @@ if __name__ == "__main__":
         if args.mpc:
             from couch.agent.planner import Planner
 
-            mpc = Planner(env.n, args.mpc, tuple(env.buttons), land=args.land, explore=args.explore_act, near=args.explore_near, seed=args.seed, zs=tuple(int(x) for x in args.pound_z.split(",")))
+            mpc = Planner(env.n, args.mpc, tuple(env.buttons), land=args.land, explore=args.explore_act, near=args.explore_near, seed=args.seed, zs=tuple(int(x) for x in args.pound_z.split(",")), p=args.p_land, thompson=args.thompson)
         out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, mpc=mpc)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])

@@ -33,11 +33,13 @@ def timings(progs, kinds, start, lock, a, z, zs):
 
 
 class Planner:
-    def __init__(self, n, path, buttons, device="cuda", depth=2.0, workers=8, land=12.0, explore=0.0, near=40.0, seed=0, zs=(6,)):
-        self.n, self.dev, self.depth, self.land, self.explore, self.near = n, device, depth, land, explore, near
+    def __init__(self, n, path, buttons, device="cuda", depth=2.0, workers=8, land=12.0, explore=0.0, near=40.0, seed=0, zs=(6,), p=0.5, thompson=False):
+        self.n, self.dev, self.depth, self.land, self.explore, self.near, self.thompson = n, device, depth, land, explore, near, thompson
         self.rng, self.tried = np.random.default_rng([seed, 17]), 0
         self.net = Forward.load(path, device)
-        self.k = self.net.k
+        self.k, self.ev = self.net.k, self.net.cfg.get("heads", 0) > 0
+        if self.ev:
+            self.land = -float(np.log(p / (1 - p)))
         a, z = buttons.index("A"), buttons.index("Z")
         self.progs, self.kinds, start, self.lock = timings(*programs(self.k, len(buttons), a, z), a, z, zs)
         P = torch.as_tensor(np.stack([pads(p) for p in self.progs]), device=device, dtype=torch.float32)
@@ -90,9 +92,15 @@ class Planner:
         Q0 = np.stack([pts[i] - self.feet[i][-1][:2] for i in run]).astype(np.float32)
         return torch.as_tensor(Q, device=self.dev), torch.as_tensor(Q0, device=self.dev)
 
-    def score(self, C, Q, P, Q0, late, nc):
-        pred = self.net(C, Q, P.repeat(len(C), 1, 1), Q0).view(len(C), nc, self.k, 2)
-        return torch.hypot(pred[..., 0], self.depth * pred[..., 1]).masked_fill(late, float("inf")).min(-1).values.cpu().numpy()
+    def score(self, C, Q, P, Q0, late, nc, k=None):
+        out = self.net(C, Q, P.repeat(len(C), 1, 1), Q0, ev=k is not None)
+        pred, e = out if k is not None else (out, None)
+        d = torch.hypot(pred[..., 0], self.depth * pred[..., 1]).view(len(C), nc, self.k).masked_fill(late, float("inf")).min(-1).values.cpu().numpy()
+        if e is None:
+            return d, None
+        e = e[..., k].view(len(e), len(C), nc)
+        e = e[torch.as_tensor(self.rng.integers(len(e), size=len(C)), device=e.device), torch.arange(len(C), device=e.device)] if self.thompson else e.mean(0)
+        return d, -e.cpu().numpy()
 
     @torch.no_grad()
     def __call__(self, act, tok, goals, verbs, ground=None):
@@ -112,8 +120,9 @@ class Planner:
             for v in sorted({verbs[i] for i in run}):
                 js = [j for j, i in enumerate(run) if verbs[i] == v]
                 idx, P, late, kinds, now = self.cands[v]
-                score = self.score(C[js], Q[js], P, Q0[js], late, len(idx))
-                walk = score if flat or v == "go" else self.score(C[js], Qg[js], P, Q0g[js], late, len(idx))
+                dist, cost = self.score(C[js], Q[js], P, Q0[js], late, len(idx), (1 if v == "touch" else 0) if self.ev and v != "go" else None)
+                walk = dist if flat or v == "go" else self.score(C[js], Qg[js], P, Q0g[js], late, len(idx))[0]
+                score = dist if cost is None else cost
                 for s, g, j in zip(score, walk, js):
                     if v == "go":
                         b = int(s.argmin())

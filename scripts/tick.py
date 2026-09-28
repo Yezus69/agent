@@ -15,7 +15,7 @@ from couch.agent.film import jpegs
 from couch.agent.forward import pads
 from couch.agent.planner import Planner
 from couch.agent.policy import Policy
-from couch.agent.signals import Eyes
+from couch.agent.signals import Eyes, warm
 from couch.agent.spot import Spot
 
 BUTTONS = ("A", "B", "Z", "C_LEFT", "C_RIGHT")
@@ -54,6 +54,7 @@ def main():
     p.add_argument("--hz", type=float, default=10.0)
     p.add_argument("--stages", action="store_true", help="synchronize between stages to time each (adds sync overhead)")
     p.add_argument("--busy", action="store_true", help="run a training loop on the same GPU in a background process")
+    p.add_argument("--warm", action="store_true", help="keep the GPU clock up with a small background kernel stream")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     dev, n = "cuda", a.agents
@@ -61,6 +62,8 @@ def main():
         import multiprocessing as mp
         mp.set_start_method("spawn")
         mp.Process(target=trainer, args=(dev,), daemon=True).start()
+    if a.warm:
+        warm(dev)
     frames = jpegs(np.load(a.film))
     eyes, net, feet = Eyes(dev, (240, 320), batch_size=n), Policy.load(a.policy, dev), Spot(a.feet, dev)
     pl = Planner(n, a.m, BUTTONS, device=dev)
@@ -97,10 +100,10 @@ def main():
         s.append(time.perf_counter())
         prev = pad
         rows.append({"total": s[-1] - s[0], "actor": s[2] - s[0], "eyes": s[1] - s[0], "flow": s[3] - s[2], "m": s[4] - s[3], "late": s[0] - t_next, "planned": len(run)})
-    warm = rows[50:]
-    res = {"args": vars(a), "ticks": len(warm), "planned_ticks": int(sum(r["planned"] > 0 for r in warm)), "m_ready_50ms": round(float(np.mean([r["total"] <= 0.05 for r in warm])), 4)}
+    kept = rows[50:]
+    res = {"args": vars(a), "ticks": len(kept), "planned_ticks": int(sum(r["planned"] > 0 for r in kept)), "m_ready_50ms": round(float(np.mean([r["total"] <= 0.05 for r in kept])), 4)}
     for k in ("total", "actor", "eyes", "flow", "m", "late"):
-        v = np.array([r[k] for r in warm]) * 1000
+        v = np.array([r[k] for r in kept]) * 1000
         res[k] = {q: round(float(np.percentile(v, p)), 2) for q, p in (("p50", 50), ("p90", 90), ("p99", 99), ("p999", 99.9), ("max", 100))}
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(res, indent=1))
