@@ -1,0 +1,35 @@
+# FM4: forward model v4 = FM3 + the FM3 planner's own films with act attempts oversampled (pre-registered 2026-09-28 11:10 CDT, before any b3/b4 sample is built)
+
+Why: in dev5 the FM3 planner walked Mario to 218 units of the Chain Chomp's post and past it. No pound program was ever predicted to land on
+the post's top, because the training films (b1 babble, b2 fm2-planner play) contain almost no landings on raised small objects. b3 (FM3 planner
++ ground points + Sight goals + self-set goals) and b4 (the same with --explore-act 0.3: near a pound/jump goal's ground point the planner tries
+one of its 4 best acts even when none is predicted to land) add such attempts. This is DAgger for the forward model.
+
+Data (scripts/forward.py, same sampler as FM3: k 40, per anchor 2 queries in fm2's box + 2 uniform + the active goal, stride 3):
+- b1+b2: reused unchanged from runs/fm3/forward.data.npz (--reuse; same train/val/held_b1/held_b2 split as FM3).
+- b3 (+b4): runs/s3/cache, extracted exactly like runs/b2 (r5a tokens, mario_v2 feet, DIS flow; runs/s3/fm4/extract.py calls the same
+  couch/agent/hindsight.py extract). Oversampling (--act 40): every tick within +-40 ticks of an active jump/pound goal is an anchor (instead of
+  every 3rd), and the goal point is among its queries whenever the goal is active.
+- Held out, never trained or selected on: FM3's held-out files (b1 c2_e2*, b2 p2_e20..23) plus b3/b4 envs 20-23. Checkpoint selection on the
+  validation split (_e11_ files, incl. b3_e11/b4_e11), sum of median errors at 1-4 s. Control: the same network trained on action chunks shuffled
+  across samples (shuffled.pt). Reference: FM3 (runs/fm3/forward.pt).
+
+Measures (runs/s3/fm4/RESULT.md):
+1. As runs/fm3/RESULT.md: median error of the avatar-to-point offset at 1/2/3/4 s on held_b1/b2/b3/b4 (all queries, >100 px, fm2's box),
+   FM4 vs shuffled vs FM3; aim top-1 among the played chunk + 51 programs.
+2. Goal queries (runs/s3/fm4/goals.py, stride 2): held b2/b3/b4 ticks with the planner's goal as the query, all goals and jump/pound goals only.
+3. The key new measure (runs/s3/fm4/attempts.py): act attempts on held-out b3/b4 = A press edges while a jump/pound goal is active (feet seen on
+   the 4 ticks before, 40 ticks of film after). Landed = the feet within 20 px of the flow-tracked goal point, in the planner's metric
+   hypot(du, 2 dv), on a grounded tick (>= 10 ticks after the last A edge, >= 8 after the last Z edge) 13..40 ticks after the press. Predicted
+   landing = the model's planner score for the PLAYED chunk (min over predicted ticks 13..40 of hypot(du, 2 dv), exactly the planner's act score
+   with --land 20) < 20 px. Table per model: P(predicted landing | landed), P(predicted landing | not landed), AUC of the score, medians;
+   subsets pound, jump, Sight goals (joined from drill.jsonl), goal within 60 px at the press.
+
+Expected: FM4 within 0.5 px of FM3 at 1 s and 2 s on held_b1/held_b2 (the added data should not hurt); better than FM3 on held_b3(/b4) goal
+queries at 1 s and 2 s (FM3 never saw FM3-planner or Sight-goal play); on attempts, FM4's AUC above FM3's and P(predicted | landed) higher at a
+P(predicted | not landed) no higher than FM3's. Odds 50% for the attempts claim (held-out landed attempts will number only tens, so the CI is
+wide; say so), 75% for the goal-query claim.
+
+Kill / default rule: wall-clock limit 13:20 CDT. If b4 is late, FM4 is first fitted on b3 (runs/s3/fm4/b3/) and reported, then refitted with b4
+(runs/s3/fm4/forward.pt) if time allows. FM4 becomes the recommended planner model only if it is not worse than FM3 by more than 1 px at 1 s on
+held_b2 goal queries and is better on held_b3 goal queries; otherwise report and keep FM3. No online run here (the main session decides).
