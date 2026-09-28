@@ -17,8 +17,9 @@ def blocks(a, b, dis):
 
 
 class Planner:
-    def __init__(self, n, path, buttons, device="cuda", depth=2.0, workers=8, land=12.0):
-        self.n, self.dev, self.depth, self.land = n, device, depth, land
+    def __init__(self, n, path, buttons, device="cuda", depth=2.0, workers=8, land=12.0, explore=0.0, near=60.0, seed=0):
+        self.n, self.dev, self.depth, self.land, self.explore, self.near = n, device, depth, land, explore, near
+        self.rng, self.tried = np.random.default_rng([seed, 17]), 0
         self.net = Forward.load(path, device)
         self.k = self.net.k
         a, z = buttons.index("A"), buttons.index("Z")
@@ -97,6 +98,9 @@ class Planner:
                     else:
                         sn, sa, sw = np.where((kinds == v) & now, s, np.inf), np.where(kinds == v, s, np.inf), np.where(kinds == "go", g, np.inf)
                         b = int(sn.argmin()) if sn.min() < self.land else int(sa.argmin()) if sa.min() < self.land else int(sw.argmin())
+                        if sn.min() >= self.land and sw.min() < self.near and self.rng.random() < self.explore:
+                            b = int(self.rng.choice(np.argsort(sn)[:4]))
+                            self.tried += 1
                     i = run[j]
                     self.plan[i], self.left[i], self.pos[i] = self.progs[idx[b]], self.lock[idx[b]], 0
                     self.window.append((v, kinds[b], float(s[b])))
@@ -112,4 +116,4 @@ class Planner:
 
     def stats(self):
         w, self.window = self.window, []
-        return {"plans": len(w), "plan_score_med": round(float(np.median([x[2] for x in w])), 1) if w else None}
+        return {"plans": len(w), "plan_score_med": round(float(np.median([x[2] for x in w])), 1) if w else None, "acts_tried": self.tried}

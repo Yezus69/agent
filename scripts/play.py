@@ -198,6 +198,7 @@ def arguments():
     p.add_argument("--sight", help="drill: JSON list of {head, verb, at, k, name}: System 1's own detectors of objects System 2 named (Spot heads trained on its labels of own frames); a detection held k ticks becomes a goal with that verb at base - at*height")
     p.add_argument("--mpc", help="forward model .pt: goals are executed by a 10 Hz planner over the learned forward model")
     p.add_argument("--land", type=float, default=12.0, help="mpc: act when the verb's program is predicted to land within this many px of the goal (depth-weighted)")
+    p.add_argument("--explore-act", type=float, default=0.0, help="mpc, data collection only: near a jump/pound goal's ground point, try one of the 4 best acts with this probability even when none is predicted to land (practice that teaches the forward model)")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
@@ -284,7 +285,7 @@ if __name__ == "__main__":
             if args.mpc:
                 from couch.agent.planner import Planner
 
-                mpc = Planner(env.n, args.mpc, tuple(env.buttons), land=args.land)
+                mpc = Planner(env.n, args.mpc, tuple(env.buttons), land=args.land, explore=args.explore_act, seed=args.seed)
             out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, plan=plan, babble=args.babble, mpc=mpc)
         else:
             course = explorer(args, env, run) if args.explore else None
