@@ -39,3 +39,11 @@ b4's practice config (--explore-act 0.3) without self-set goals, so r5a carries 
 pounds on the post (Sight goals). FM4 (final, runs/s3/fm4/forward.pt) = reused b1+b2 + b3 + b4 + b5, same sampler and --act 40 oversampling;
 b5 envs 20-23 are held out too; the attempts table is reported per run (b3, b4, b5) and pooled, and b5's Sight-goal attempts are the "raised"
 subset that matters. Order: FM4-b3 (runs/s3/fm4/b3/) first, then the final fit when b4 and b5 are extracted. Same kill/default rule.
+
+Amendment 11:42 CDT (before any b4..b7 sample is built and before any FM4 fit): the main session stopped b5 at 13 min (its practice trigger
+fired exploratory pounds from far away, Mario never reached the post) and started the fixed post-practice collections runs/s3/b6 (GPU 2,
+11:40-12:20, no self goals, practice only when the feet are within 40 px of the post's ground point) and runs/s3/b7 (same config, seed 19005,
+GPU 1, ~11:50-12:22). FM4 final = reused b1+b2 + b3 + b4 + b5 (already extracted, 15 files, kept as general act-outcome data) + b6 + b7, same
+sampler and --act 40; envs 20-23 of every run held out; the attempts table is reported per run and pooled; b6/b7 Sight attempts are the
+post-landing subset that matters. The final fit uses 20 epochs instead of 30 (about 2.4x FM3's queries, so still more optimizer steps than FM3)
+to stay inside the 13:20 limit; FM4-b3 uses 30 like FM3.
