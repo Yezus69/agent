@@ -42,8 +42,10 @@ def audit(run, rs):
         if G is None:
             continue
         M1 = np.array([tr["x"][t1], tr["y"][t1], tr["z"][t1]], float)
+        path = np.hypot(tr["x"][t0:t1 + 1] - G[0], tr["z"][t0:t1 + 1] - G[2])
         pounded = bool(np.isin(tr["action"][t0:t1 + 1], POUND).any())
-        out.append({"how": x["how"], "verb": x["verb"], "miss": float(np.hypot(*(M1 - G)[[0, 2]])), "start": float(np.hypot(*(M0 - G)[[0, 2]])), "pounded": pounded})
+        out.append({"env": x["env"], "ep": x["ep"], "how": x["how"], "verb": x["verb"], "miss": float(np.hypot(*(M1 - G)[[0, 2]])), "start": float(np.hypot(*(M0 - G)[[0, 2]])),
+                    "closest": float(path.min()), "arrived": float(path.min() < 100 and np.hypot(*(M0 - G)[[0, 2]]) >= 100), "pounded": pounded})
     return out
 
 
@@ -86,10 +88,21 @@ def main():
                 res[f"audit_{how}"] = {"n": len(m), "miss_med": round(float(np.median(m)), 1) if m else None, "start_med": round(float(np.median(s)), 1) if s else None}
             ph = [x for x in au if x["verb"] == "pound" and x["how"] == "hit"]
             res["pound_hits_real_pound"] = [sum(x["pounded"] for x in ph), len(ph)]
+            far = [x for x in au if x["start"] >= 100]
+            res["arrived"] = {"n": len(far), "rate": round(float(np.mean([x["arrived"] for x in far])), 3) if far else None}
+            for v in ("go", "jump", "pound"):
+                k = [x for x in far if x["verb"] == v]
+                res["arrived"][v] = [len(k), round(float(np.mean([x["arrived"] for x in k])), 3) if k else None]
+            res["pounds_on_pound_goals"] = round(float(np.mean([x["pounded"] for x in au if x["verb"] == "pound"])), 3) if au else None
+            res["pounds_on_other_goals"] = round(float(np.mean([x["pounded"] for x in au if x["verb"] != "pound"])), 3) if au else None
+            allr[run + "#audit"] = far
         print(json.dumps(res))
     base = a.runs[0]
     for run in a.runs[1:]:
-        print(json.dumps({"diff": f"{run} - {base}", "hit": boot(allr[run], allr[base], "hit", rng)}))
+        row = {"diff": f"{run} - {base}", "hit": boot(allr[run], allr[base], "hit", rng)}
+        if a.audit:
+            row["arrived"] = boot(allr[run + "#audit"], allr[base + "#audit"], "arrived", rng)
+        print(json.dumps(row))
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-# D1: can System 1 learn to be commanded, from goals it sets itself, with no task reward? (pre-registered 2026-09-27 ~23:20 CDT)
+# D1: can System 1 learn to be commanded, from goals it sets itself, with no task reward? (pre-registered 2026-09-27, launched 22:12 CDT)
 
 Why: seven blind designs (Claude, Astra, Sol, 4 Opus) agree the first bottleneck is that S1 cannot be told what to do
 (the policy's goal input was always zero; every precise success was hand geometry). Tonight's measurements: Luna cannot
@@ -33,3 +33,34 @@ REAL >= 80% of BASE); deaths.
 Expected (my odds): primary 55%; real pounds in >= 30% of pound hits 35%.
 Kill (training log, 10-min windows of drill.jsonl): at 30 min the hit rate is not >= the first window + 0.05 -> stop;
 course-visit goals per window below half of the first window -> stop (castle forgetting). Time limit 90 min + 45 min eval.
+
+## Amendment 1 (22:58 CDT): D1 stopped at 23 min, D1b replaces it
+
+Why stopped: a 12-agent review (all findings confirmed by independent skeptics) and the training log showed the
+self-measured success was not arrival: hits paid mid-jump (the feet rise 40-60 px on screen: 18 of 100 audited hits
+closed airborne), jump/pound verbs were met by presses before the goal or held A (the parent presses A within 25 ticks on
+64-77% of goal ticks), 12 px of screen height is ~150 units of depth near the feet, some goals were born inside the reach,
+the scripted Z stayed on in the frozen evaluation, and the SHUFFLED control (np.roll) mostly showed "no goal" instead of a
+wrong goal. Also 911 of 1,125 goals were behind Mario and left the frame within ~1 s (median goal life 10 ticks).
+D1 window hit rates: 0-10 min 6.3%, 10-20 min 5.0% (no learning signal worth keeping).
+
+Changes (D1b): goals ahead with p 0.8 (du in +-110 px, dv in [-40, 0] px above the feet, else [-40, +15]), at least 15
+px in the metric hypot(du, 2 dv); arrival = metric < 12 on 2 consecutive GROUNDED ticks (>= 10 ticks after the last A
+press edge, >= 8 after the last Z edge); jump = an A press edge after the goal started; pound = a Z edge 2-12 ticks after
+an A edge after the goal started; shaping only on grounded ticks; a goal that ends early pays the remaining time cost
+always; the scripted Z (20% per tick 3-10 after A, pound goals only) only while learning (--learn), 0 in evaluation;
+tracker DIS FAST, 41x41 median window, masks the previous and current feet boxes (the forward-model agent measured
+ULTRAFAST/25x25 at 11.2 px vs MEDIUM/41x41 5.4 px median label error); SHUFFLED = the net sees a DECOY goal drawn from
+the same sampler (same presence, verb and age; location only differs) while success is scored on its own goal.
+Frozen smoke of the parent with the new rules (runs/d1/smoke2, 16 envs, 8 min, 953 goals): self-measured hit 0.9%, lost
+76%; telemetry audit: hits end a median 82 units from the goal's ground point (start 193).
+
+PRIMARY (changed, per the review): telemetry arrival, evaluation only = during the goal Mario passes within 100 units
+(horizontal) of the goal's ground point (the start pixel's ray on the horizontal plane at Mario's height), over goals that
+start >= 100 units away. Parent base rate in smoke2: 11.7% (785 goals). Frozen arms as before (REAL, SHUFFLED with
+decoy, BASE), seed 13100, 48 episodes each. Pass: REAL - SHUFFLED >= +0.08 and REAL - BASE >= +0.08, both
+episode-bootstrap CIs excluding 0. Secondary: self-measured hit rates; pounds (telemetry ground-pound action) on pound
+goals vs other goals with no scripted Z; course entries (castle chain kept: REAL >= 80% of BASE).
+Expected (my odds): primary 45%; pound verb specific (pounds on pound goals >= 3x other goals) 30%.
+Kill (training log): at 30 min the 20-30 min window self-measured hit rate is not >= 2x the 0-10 min window and >= +0.02
+-> stop. Time limit 90 min + 45 min eval.

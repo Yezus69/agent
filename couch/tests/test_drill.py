@@ -57,7 +57,7 @@ def test_drill_tracks_and_pays(tmp_path):
     feet = Feet(n)
     big = np.pad(texture(), ((0, 0), (0, 200), (0, 0)), mode="wrap")
     log = tmp_path / "drill.jsonl"
-    dr = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), log, seed=3, p=(1, 0, 0), radius=(40, 60), pause=0.0, timeout=200)
+    dr = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), log, seed=3, p=(1, 0, 0), lateral=60, rise=30, least=30, pause=0.0, timeout=200)
     d = np.zeros(n, bool)
     r, end, on = dr(None, frames(big, 0, n), None, d)
     assert on.all() and not end.any()
@@ -86,7 +86,7 @@ def test_drill_verbs_need_buttons(tmp_path):
     n = 1
     feet = Feet(n)
     big = np.pad(texture(1), ((0, 0), (0, 200), (0, 0)), mode="wrap")
-    dr = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), tmp_path / "d.jsonl", seed=0, p=(0, 0, 1), radius=(40, 41), pause=0.0, timeout=30)
+    dr = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), tmp_path / "d.jsonl", seed=0, p=(0, 0, 1), least=30, pause=0.0, timeout=40)
     d = np.zeros(n, bool)
     dr(None, frames(big, 0, n), None, d)
     feet.pos[0] = dr.goal[0]
@@ -99,11 +99,14 @@ def test_drill_verbs_need_buttons(tmp_path):
     assert not any(outs)
     a, z = none.copy(), none.copy()
     a[0, 1], z[0, 3] = 1, 1
-    dr.acted(a)
-    dr(None, frames(big, 0, n), None, d)
-    dr.acted(z)
-    r, end, on = dr(None, frames(big, 0, n), None, d)
-    assert end[0] and r[0] > 5
+    seq = [a, a, none, z] + [none] * 12
+    ends = []
+    for x in seq:
+        dr.acted(x)
+        r, end, on = dr(None, frames(big, 0, n), None, d)
+        ends.append((bool(end[0]), float(r[0])))
+    k = next(j for j, (e, _) in enumerate(ends) if e)
+    assert k >= 10 and ends[k][1] > 5
 
 
 class FakeS2:
@@ -129,7 +132,7 @@ def test_director_goal_is_carried(tmp_path):
     big = np.pad(texture(2), ((0, 0), (0, 200), (0, 0)), mode="wrap")
     s2 = FakeS2(None)
     di = Director(n, s2, "reach the tree", tmp_path / "dir.jsonl", every=1000)
-    dr = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), tmp_path / "d.jsonl", seed=0, director=di, self_goals=False, radius=(40, 41))
+    dr = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), tmp_path / "d.jsonl", seed=0, director=di, self_goals=False)
     d = np.zeros(n, bool)
     r, end, on = dr(None, frames(big, 0, n), None, d)
     assert len(s2.futs) == 1 and not on.any()
@@ -139,3 +142,22 @@ def test_director_goal_is_carried(tmp_path):
     r, end, on = dr(None, frames(big, 18, n), None, d)
     assert on[0] and dr.src[0]
     np.testing.assert_allclose(dr.goal[0], [100 - 18, 150], atol=1.5)
+
+
+def test_shuffle_feeds_a_decoy_with_the_same_verb(tmp_path):
+    n = 3
+    feet = Feet(n)
+    big = np.pad(texture(3), ((0, 0), (0, 200), (0, 0)), mode="wrap")
+    real = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), tmp_path / "a.jsonl", seed=5, pause=0.0)
+    fake = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), tmp_path / "b.jsonl", seed=5, pause=0.0, shuffle=True)
+    d = np.zeros(n, bool)
+    for dr in (real, fake):
+        dr(None, frames(big, 0, n), None, d)
+        dr(None, frames(big, 2, n), None, d)
+    va, ha = real.inputs()
+    vb, hb = fake.inputs()
+    np.testing.assert_array_equal(va[:, :5], vb[:, :5])
+    assert all(x is not None for x in fake.decoy)
+    assert np.abs(ha - hb).max() > 0.5
+    for i in range(n):
+        np.testing.assert_allclose(fake.goal[i], real.goal[i])
