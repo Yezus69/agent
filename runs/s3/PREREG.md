@@ -98,3 +98,7 @@ near a pound/jump goal's ground point, try one of the 4 best acts even when none
 
 ## b4 practice collection (queued to start when dev5 ends, GPU 1, 40 min, seed 19002): as b3 with --explore-act 0.3. Purpose: data for FM4
 (background agent: extraction, FM4 with act attempts oversampled, D5 gated distillation; runs/s3/fm4, runs/s3/d5). Kill: disk < 40 GB.
+
+## dev5 result (Sight + FM3 + ground points, land 20; 30 min, 42 course traces): within 300 of the post 24, Mario ON TOP of the post in 5
+episodes (dev4 0, dev1 1, dev2 2), pound landings near 0, pounds on the post 0, stars 0. Approaching the ground point works; no act fires
+because no act is predicted to land on the top (no such landing in the training films). Next: b4 practice -> FM4.
