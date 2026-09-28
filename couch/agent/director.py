@@ -14,10 +14,22 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["target"
           "properties": {"target": {"type": ["string", "null"]}, "evidence": {"type": "string"}, "point": {"type": ["array", "null"], "items": {"type": "number"}}, "verb": {"type": "string", "enum": ["go", "jump", "pound"]}, "why": {"type": "string"}}}
 
 
+CHECK = ("Close-up crop (enlarged) from a Super Mario 64 frame, centred on a candidate that another call named '{target}' for this task: {task}\n"
+         "Is the thing at the exact centre of this crop that specific object (not a similar-looking one)? Be strict.")
+YES = {"type": "object", "additionalProperties": False, "required": ["yes", "why"], "properties": {"yes": {"type": "boolean"}, "why": {"type": "string"}}}
+
+
+def crop(frame, pt, half=40, scale=4):
+    h, w = frame.shape[:2]
+    x, y = int(np.clip(pt[0], half, w - half)), int(np.clip(pt[1], half, h - half))
+    c = frame[y - half:y + half, x - half:x + half]
+    return np.ascontiguousarray(np.repeat(np.repeat(c, scale, 0), scale, 1))
+
+
 class Director:
-    def __init__(self, n, s2, task, log, every=40, scale=2, notes=""):
-        self.n, self.s2, self.task, self.log, self.every, self.scale, self.notes = n, s2, task, log, every, scale, notes
-        self.last, self.pending, self.calls, self.answers = np.full(n, -10 ** 9), {}, 0, 0
+    def __init__(self, n, s2, task, log, every=40, scale=2, notes="", verify=False):
+        self.n, self.s2, self.task, self.log, self.every, self.scale, self.notes, self.verify = n, s2, task, log, every, scale, notes, verify
+        self.last, self.pending, self.calls, self.answers, self.rejected = np.full(n, -10 ** 9), {}, 0, 0, 0
 
     def want(self, i, tick):
         return i not in self.pending and tick - self.last[i] >= self.every
@@ -25,12 +37,12 @@ class Director:
     def ask(self, i, frame, tick):
         h, w = frame.shape[:2]
         text = ASK.format(task=self.task, notes=(self.notes + "\n") if self.notes else "", w=w * self.scale, h=h * self.scale)
-        self.pending[i] = (self.s2.ask(text, [frame], schema=SCHEMA, key=f"dir{i}:{tick}", scale=self.scale), tick, time.time())
+        self.pending[i] = (self.s2.ask(text, [frame], schema=SCHEMA, key=f"dir{i}:{tick}", scale=self.scale), tick, time.time(), frame.copy() if self.verify else None, None)
         self.last[i], self.calls = tick, self.calls + 1
 
     def ready(self):
         out = []
-        for i, (f, tick, t0) in list(self.pending.items()):
+        for i, (f, tick, t0, frame, first) in list(self.pending.items()):
             if not f.done():
                 continue
             del self.pending[i]
@@ -38,11 +50,24 @@ class Director:
                 a = f.result()
             except Exception:
                 a = None
+            if first is not None:
+                ok = isinstance(a, dict) and a.get("yes") is True
+                with open(self.log, "a") as fh:
+                    fh.write(json.dumps({"env": int(i), "tick": int(tick), "secs": round(time.time() - t0, 2), "check": a}) + "\n")
+                self.rejected += not ok
+                if ok:
+                    self.answers += 1
+                    out.append((i, tick) + first)
+                continue
             pt = None
             if isinstance(a, dict) and isinstance(a.get("point"), list) and len(a["point"]) == 2:
                 pt = np.array(a["point"], float) / self.scale
             with open(self.log, "a") as fh:
                 fh.write(json.dumps({"env": int(i), "tick": int(tick), "secs": round(time.time() - t0, 2), "answer": a}) + "\n")
+            if pt is not None and frame is not None:
+                what = a.get("target")
+                self.pending[i] = (self.s2.ask(CHECK.format(target=what, task=self.task), [crop(frame, pt)], schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what))
+                continue
             self.answers += pt is not None
             out.append((i, tick, pt, (a or {}).get("verb", "go"), (a or {}).get("target")))
         return out
@@ -52,4 +77,4 @@ class Director:
         self.last[i] = -10 ** 9
 
     def stats(self):
-        return {"dir_calls": self.calls, "dir_points": self.answers} | self.s2.stats()
+        return {"dir_calls": self.calls, "dir_points": self.answers, "dir_rejected": self.rejected} | self.s2.stats()

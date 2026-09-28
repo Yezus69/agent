@@ -17,7 +17,7 @@ def inside(pt):
 
 
 class Track:
-    def __init__(self, n, win=20, workers=8, keep=60, preset=cv2.DISOPTICAL_FLOW_PRESET_FAST):
+    def __init__(self, n, win=20, workers=8, keep=150, preset=cv2.DISOPTICAL_FLOW_PRESET_FAST):
         self.n, self.win = n, win
         self.dis = [cv2.DISOpticalFlow_create(preset) for _ in range(n)]
         self.prev, self.pfeet = [None] * n, [None] * n

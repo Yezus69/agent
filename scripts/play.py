@@ -185,6 +185,7 @@ def arguments():
     p.add_argument("--director", help="text file with System 2's task: Luna names the next visible target and verb on live frames (asynchronous) and it becomes a drill goal")
     p.add_argument("--director-every", type=int, default=40, help="ticks between System 2 calls per env")
     p.add_argument("--no-self-goals", action="store_true", help="drill: only System 2 sets goals")
+    p.add_argument("--verify", action="store_true", help="director: a second strict call on a crop around each point before it becomes a goal")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
@@ -251,7 +252,7 @@ if __name__ == "__main__":
                         from couch.agent.s2 import S2
 
                         (run / "director_task.txt").write_text(Path(args.director).read_text())
-                        director = Director(env.n, S2(log=str(run / "s2.jsonl")), Path(args.director).read_text().strip(), run / "director.jsonl", every=args.director_every)
+                        director = Director(env.n, S2(log=str(run / "s2.jsonl")), Path(args.director).read_text().strip(), run / "director.jsonl", every=args.director_every, verify=args.verify)
                     task = Drill(env.n, args.drill, lambda e, f, p, d: hud(e, f, p, d)[2], run / "drill.jsonl", seed=args.seed, p=tuple(map(float, args.verbs.split(","))), buttons=tuple(env.buttons), shuffle=args.shuffle_goals, explore=0.2 if args.learn else 0.0,
                                  director=director, self_goals=not args.no_self_goals)
                 else:
