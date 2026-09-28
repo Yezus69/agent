@@ -32,7 +32,7 @@ def unroll(net, tok, prev, h, first, goal=None, gmap=None):
 
 
 class PPO:
-    def __init__(self, net, T=128, lr=1e-4, gamma=0.995, lam=0.95, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3, bc=1.0):
+    def __init__(self, net, T=128, lr=1e-4, gamma=0.995, lam=0.95, clip=0.2, epochs=3, ent=0.003, beta_on=0.02, beta_off=1.0, warm=3):
         for m in net.modules():
             if isinstance(m, torch.nn.Dropout):
                 m.p = 0.0
@@ -41,25 +41,7 @@ class PPO:
             p.requires_grad_(False)
         self.opt = torch.optim.Adam(net.parameters(), lr=lr)
         self.T, self.gamma, self.lam, self.clip, self.epochs, self.ent, self.beta_on, self.beta_off, self.warm = T, gamma, lam, clip, epochs, ent, beta_on, beta_off, warm
-        self.buf, self.updates, self.demos, self.bc, self.per = [], 0, [], bc, 4
-
-    def add_demo(self, tok, prev, act, h0):
-        self.demos = (self.demos + [(tok.detach(), prev.detach(), act.detach(), h0.detach().clone())])[-128:]
-
-    def imitate(self):
-        if not self.demos:
-            return {}
-        idx = torch.randperm(len(self.demos))[: self.per]
-        loss = 0.0
-        for k in idx.tolist():
-            tok, prev, act, h0 = self.demos[k]
-            s, b, _ = unroll(self.net, tok, prev, h0, torch.zeros(len(tok), tok.shape[1], dtype=torch.bool, device=tok.device))
-            loss = loss - logp(s, b, act).mean() / len(idx)
-        self.opt.zero_grad()
-        (self.bc * loss).backward()
-        torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
-        self.opt.step()
-        return {"bc": float(loss), "demos": len(self.demos)}
+        self.buf, self.updates = [], 0
 
     def start(self, h, hp):
         self.h0, self.hp0, self.buf = h.detach().clone(), hp.detach().clone(), []
@@ -105,7 +87,6 @@ class PPO:
             torch.nn.utils.clip_grad_norm_(self.net.parameters(), 1.0)
             self.opt.step()
             stats = {"loss": float(loss), "pg": float((pg * m).sum() / n), "v": float((vl * m).sum() / n), "kl_on": float((k * m).sum() / n), "kl_off": float((k * (1 - m)).sum() / (1 - m).sum().clamp(min=1)), "on": int(m.sum()), "ret": float((r * m).sum())}
-        stats |= self.imitate()
         self.net.eval()
         self.updates += 1
         return stats

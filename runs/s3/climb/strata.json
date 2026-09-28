@@ -1,8 +1,0 @@
-{
- "pool": 88994,
- "buckets_sky": 2914,
- "buckets_nosky": 12067,
- "thr": 0.03,
- "picked_sky": 1200,
- "picked_nosky": 800
-}

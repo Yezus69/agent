@@ -28,7 +28,7 @@ include = ["couch*"]
 exclude = ["couch.tests*"]
 
 [tool.setuptools.package-data]
-couch = ["configs/*.yaml", "adapter/*.yaml"]
+couch = ["configs/*.yaml", "configs/tasks/*", "adapter/*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["couch/tests"]

@@ -35,8 +35,6 @@ if __name__ == "__main__":
     a = p.parse_args()
     z = np.load(a.episode)
     lab = [f"{s[:3]} {t[:6]}" for s, t in zip(z["scene"], z["target"])]
-    if "x_mode" in z.files:
-        lab = [("ORACLE " if z["oracle"] else "") + f"{b} {m}" + ("" if np.isnan(d) else f" {d:.1f}st") for b, m, d in zip(lab, z["x_mode"], z["x_dist"])]
     if a.decisions or not len(z["film_tick"]):
         ticks, jpg, off = z["tick"], z["jpg"], z["off"]
         extra = lab

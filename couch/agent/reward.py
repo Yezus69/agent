@@ -3,34 +3,6 @@ import json
 import numpy as np
 
 
-def mass(prob, thr=0.5):
-    return (prob * (prob > thr)).sum((1, 2))
-
-
-class Checker:
-    def __init__(self, fn, workers=4, queue=8, cap=3000):
-        from concurrent.futures import ThreadPoolExecutor
-
-        self.fn, self.pool, self.pending, self.queue, self.cap, self.calls = fn, ThreadPoolExecutor(workers), {}, queue, cap, 0
-
-    def submit(self, i, frame):
-        if i in self.pending or len(self.pending) >= self.queue or self.calls >= self.cap:
-            return False
-        self.pending[i], self.calls = self.pool.submit(self.fn, frame.copy()), self.calls + 1
-        return True
-
-    def poll(self):
-        out = {}
-        for i, f in list(self.pending.items()):
-            if f.done():
-                del self.pending[i]
-                try:
-                    out[i] = f.result() or {}
-                except Exception:
-                    out[i] = {}
-        return out
-
-
 class Task:
     def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=8, arm=50, off=10, dark=20, agree=3, sure=10, settle=30, shuffle=False):
         self.reader, self.log = reader, log

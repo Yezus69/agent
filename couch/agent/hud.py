@@ -3,40 +3,10 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-BOX = (50, 13, 70, 33)
 SCENES = ("grounds", "castle", "course", "menu", "other")
 SHOWN = ("lives", "coins", "stars", "power")
 FIELDS = {"black": 2, "text": 2, "scene": len(SCENES), "coins": 33, "stars": 22, "lives": 22, "health": 10, "shown": 8}
 SLOTS = {"coins": 3, "stars": 2, "lives": 2}
-
-
-def mark(rgb, box=BOX):
-    a = rgb[box[1]:box[3], box[0]:box[2]].astype(np.int16)
-    return ((a[..., 0] > 235) & (a[..., 1] > 120) & (a[..., 2] < 120)).astype(np.float32).ravel()
-
-
-class Counter:
-    def __init__(self, path, n, window=9, least=20):
-        h = np.load(path)
-        self.C, self.labels, self.window, self.least = h["centroids"], h["lives"], window, least
-        self.seen = [[] for _ in range(n)]
-        self.value = np.full(n, -1)
-
-    def reset(self, i):
-        self.seen[i], self.value[i] = [], -1
-
-    def __call__(self, i, rgb):
-        g = mark(rgb)
-        self.seen[i] = (self.seen[i] + [int(self.labels[((g[None] - self.C) ** 2).sum(1).argmin()]) if g.sum() >= self.least else -1])[-self.window:]
-        w = np.array([v for v in self.seen[i] if v >= 0])
-        if len(w) <= self.window // 2:
-            return False
-        v, c = np.unique(w, return_counts=True)
-        if c.max() <= len(w) / 2:
-            return False
-        died = 0 <= v[c.argmax()] < self.value[i]
-        self.value[i] = v[c.argmax()]
-        return bool(died)
 
 
 def digits(value, slots):
