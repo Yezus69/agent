@@ -123,7 +123,7 @@ class Sight:
 class Drill:
     def __init__(self, n, feet, gate, log, seed=0, verbs=VERBS, p=(0.5, 0.3, 0.2), buttons=("A", "B", "Z"), lateral=110, rise=40, drop=15, least=15, ahead=0.8, timeout=50, reach=12.0, depth=2.0,
                  hold=2, air=10, land=8, recent=30, shaping=0.1, bonus=10.0, cost=0.02, pause=0.2, shuffle=False, dark=20, explore=0.0, director=None, self_goals=True, s2_timeout=80,
-                 memory=0, match=0.6, drift=24.0, rest=10, sight=None):
+                 memory=0, match=0.6, drift=24.0, rest=10, sight=None, bridge=8):
         self.n, self.gate, self.log, self.verbs, self.p = n, gate, log, verbs, np.asarray(p) / np.sum(p)
         self.feet = Spot(feet) if isinstance(feet, str) else feet
         self.a, self.z = buttons.index("A"), buttons.index("Z")
@@ -143,7 +143,7 @@ class Drill:
         self.on, self.live, self.window = np.zeros(n, bool), np.zeros(n, bool), []
         self.memory, self.match, self.drift, self.rest = memory, match, drift, rest
         self.mem, self.mpt, self.asked, self.mscore, self.kind = [None] * n, [None] * n, {}, np.full(n, -1.0), ["self"] * n
-        self.sight, self.snext = Sight(sight, n, verbs) if sight else None, np.zeros(n, int)
+        self.sight, self.snext, self.saw, self.bridge = Sight(sight, n, verbs) if sight else None, np.zeros(n, int), np.zeros(n, int), bridge
         self.mcount = {"reacq": 0, "reanchor": 0, "forgot": 0, "remembered": 0}
 
     def acted(self, act):
@@ -210,7 +210,7 @@ class Drill:
         spied = self.sight(patches, d) if self.sight else [None] * n
         for i in range(n):
             if self.goal[i] is not None and self.kind[i] == "sight" and spied[i] is not None and spied[i][3] == self.what[i]:
-                moved[i][0] = spied[i][1].copy()
+                moved[i][0], self.saw[i] = spied[i][1].copy(), self.clock[i]
         r, end = np.zeros(n, np.float32), np.zeros(n, bool)
         mi = [i for i in range(n) if self.mem[i] is not None and live[i]]
         self.mscore[:] = -1.0
@@ -229,7 +229,7 @@ class Drill:
                 continue
             g, self.decoy[i] = moved[i]
             self.age[i] += 1
-            if not live[i] or not inside(g):
+            if not live[i] or not inside(g) or (self.kind[i] == "sight" and self.clock[i] - self.saw[i] > self.bridge):
                 end[i] = True
                 r[i] -= self.cost * max(self.timeout - self.age[i], 0)
                 self.goal[i] = g if g is not None and live[i] else self.goal[i]
@@ -306,7 +306,7 @@ class Drill:
                 end[i] = True
                 self.close(i, "replaced")
             self.begin(i, s[1].copy(), s[2], True, s[3])
-            self.kind[i] = "sight"
+            self.kind[i], self.saw[i] = "sight", self.clock[i]
         for i in np.flatnonzero(live & self.seen & (self.wait == 0) & self.self_goals):
             if self.goal[i] is None:
                 g = self.propose(i)
