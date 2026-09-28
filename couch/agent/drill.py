@@ -1,6 +1,7 @@
 import json
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -102,10 +103,27 @@ def find(P, V):
     return m, out
 
 
+class Sight:
+    def __init__(self, spec, n, verbs):
+        spec = json.loads(Path(spec).read_text()) if isinstance(spec, (str, Path)) else spec
+        self.items = [(Spot(s["head"]), verbs.index(s["verb"]), float(s.get("at", 1.0)), int(s.get("k", 3)), s.get("name", Path(s["head"]).stem), s.get("thr")) for s in spec]
+        self.run = np.zeros((len(self.items), n), int)
+
+    def __call__(self, patches, d):
+        best = [None] * len(d)
+        for j, (head, verb, at, k, name, thr) in enumerate(self.items):
+            p, base, hgt = (x.float().cpu().numpy() for x in head(patches))
+            self.run[j] = np.where((p >= (head.thr if thr is None else thr)) & ~d, self.run[j] + 1, 0)
+            for i in np.flatnonzero(self.run[j] >= k):
+                if best[i] is None:
+                    best[i] = (float(p[i]), np.array([base[i, 0], base[i, 1] - at * hgt[i]]), verb, name)
+        return best
+
+
 class Drill:
     def __init__(self, n, feet, gate, log, seed=0, verbs=VERBS, p=(0.5, 0.3, 0.2), buttons=("A", "B", "Z"), lateral=110, rise=40, drop=15, least=15, ahead=0.8, timeout=50, reach=12.0, depth=2.0,
                  hold=2, air=10, land=8, recent=30, shaping=0.1, bonus=10.0, cost=0.02, pause=0.2, shuffle=False, dark=20, explore=0.0, director=None, self_goals=True, s2_timeout=80,
-                 memory=0, match=0.6, drift=24.0, rest=10):
+                 memory=0, match=0.6, drift=24.0, rest=10, sight=None):
         self.n, self.gate, self.log, self.verbs, self.p = n, gate, log, verbs, np.asarray(p) / np.sum(p)
         self.feet = Spot(feet) if isinstance(feet, str) else feet
         self.a, self.z = buttons.index("A"), buttons.index("Z")
@@ -124,7 +142,8 @@ class Drill:
         self.held = np.zeros((n, 2), bool)
         self.on, self.live, self.window = np.zeros(n, bool), np.zeros(n, bool), []
         self.memory, self.match, self.drift, self.rest = memory, match, drift, rest
-        self.mem, self.mpt, self.asked, self.mscore, self.fromem = [None] * n, [None] * n, {}, np.full(n, -1.0), np.zeros(n, bool)
+        self.mem, self.mpt, self.asked, self.mscore, self.kind = [None] * n, [None] * n, {}, np.full(n, -1.0), ["self"] * n
+        self.sight, self.snext = Sight(sight, n, verbs) if sight else None, np.zeros(n, int)
         self.mcount = {"reacq": 0, "reanchor": 0, "forgot": 0, "remembered": 0}
 
     def acted(self, act):
@@ -145,14 +164,15 @@ class Drill:
         g = self.goal[i]
         row = {"env": int(i), "ep": int(self.ep[i]), "tick": int(self.at[i]), "verb": self.verbs[self.verb[i]], "start": [round(float(x), 1) for x in self.start[i]], "r0": round(float(self.dist0[i]), 1),
                "how": how, "ticks": int(self.age[i]), "best": round(float(self.best[i]), 1), "end": [round(float(x), 1) for x in g] if g is not None else None,
-               "feet": [round(float(self.fu[i]), 1), round(float(self.fv[i]), 1)] if self.seen[i] else None, "src": "s2" if self.src[i] else "self", "what": self.what[i], "forced": int(self.forced[i]),
-               "mem": bool(self.fromem[i])}
+               "feet": [round(float(self.fu[i]), 1), round(float(self.fv[i]), 1)] if self.seen[i] else None, "src": self.kind[i], "what": self.what[i], "forced": int(self.forced[i])}
         self.window.append(row)
         with open(self.log, "a") as f:
             f.write(json.dumps(row) + "\n")
-        self.goal[i], self.decoy[i], self.age[i], self.near[i], self.dist[i], self.best[i], self.forced[i], self.fromem[i] = None, None, 0, 0, np.nan, np.inf, 0, False
+        self.goal[i], self.decoy[i], self.age[i], self.near[i], self.dist[i], self.best[i], self.forced[i] = None, None, 0, 0, np.nan, np.inf, 0
         if self.mem[i] is not None:
             self.mem[i]["next"] = self.clock[i] + self.rest
+        if self.src[i]:
+            self.snext[i] = self.clock[i] + self.rest
         if self.rng.random() < self.pause:
             self.wait[i] = int(self.rng.integers(20, 50))
 
@@ -170,7 +190,7 @@ class Drill:
 
     def begin(self, i, pt, verb, src, what=None):
         self.goal[i], self.verb[i], self.age[i], self.near[i], self.at[i], self.wait[i], self.forced[i] = pt, verb, 0, 0, self.clock[i], 0, 0
-        self.start[i], self.src[i], self.what[i], self.best[i] = pt.copy(), src, what, np.inf
+        self.start[i], self.src[i], self.what[i], self.best[i], self.kind[i] = pt.copy(), src, what, np.inf, "s2" if src else "self"
         self.dist[i] = self.dist0[i] = self.metric(i, pt)
         self.decoy[i] = self.propose(i, self.rd) if self.shuffle else None
 
@@ -187,6 +207,10 @@ class Drill:
         feet = [np.array([self.fu[i], self.fv[i]]) if self.seen[i] else None for i in range(n)]
         live = course & ~black & ~d
         moved = self.track(frames, [[self.goal[i], self.decoy[i]] for i in range(n)], feet, live, self.clock)
+        spied = self.sight(patches, d) if self.sight else [None] * n
+        for i in range(n):
+            if self.goal[i] is not None and self.kind[i] == "sight" and spied[i] is not None and spied[i][3] == self.what[i]:
+                moved[i][0] = spied[i][1].copy()
         r, end = np.zeros(n, np.float32), np.zeros(n, bool)
         mi = [i for i in range(n) if self.mem[i] is not None and live[i]]
         self.mscore[:] = -1.0
@@ -265,15 +289,24 @@ class Drill:
                         end[i] = True
                         self.close(i, "replaced")
                     self.begin(i, self.mpt[i].copy(), k["verb"], True, k["what"])
-                    self.fromem[i] = True
+                    self.kind[i] = "mem"
                     self.mcount["reacq"] += 1
                 elif np.hypot(*(self.goal[i] - self.mpt[i])) > self.drift:
                     self.goal[i] = self.mpt[i].copy()
                     self.mcount["reanchor"] += 1
             for i in np.flatnonzero(live & self.seen):
-                if (self.memory or self.goal[i] is None or not self.src[i]) and self.director.want(i, self.clock[i]):
+                if (self.memory or self.sight or self.goal[i] is None or not self.src[i]) and self.director.want(i, self.clock[i]):
                     self.asked[i] = (int(self.clock[i]), float(self.mscore[i]))
                     self.director.ask(i, frames[i], self.clock[i], patches[i].view(*GRID, -1).clone() if self.memory else None)
+        for i in np.flatnonzero(live & self.seen):
+            s = spied[i]
+            if s is None or self.clock[i] < self.snext[i] or (self.goal[i] is not None and self.src[i]):
+                continue
+            if self.goal[i] is not None:
+                end[i] = True
+                self.close(i, "replaced")
+            self.begin(i, s[1].copy(), s[2], True, s[3])
+            self.kind[i] = "sight"
         for i in np.flatnonzero(live & self.seen & (self.wait == 0) & self.self_goals):
             if self.goal[i] is None:
                 g = self.propose(i)
@@ -313,6 +346,10 @@ class Drill:
         out |= self.director.stats() if self.director else {}
         if self.memory:
             out |= {f"mem_{k}": v for k, v in self.mcount.items()} | {"mem_active": sum(k is not None for k in self.mem)}
+        for k in ("mem", "sight"):
+            g = [x for x in w if x["src"] == k]
+            if g:
+                out |= {f"{k}_goals": len(g), f"{k}_hits": sum(x["how"] == "hit" for x in g)}
         for v in self.verbs:
             k = [x for x in w if x["verb"] == v]
             out[f"hit_{v}"] = round(sum(x["how"] == "hit" for x in k) / max(len(k), 1), 3)
