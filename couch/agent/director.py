@@ -16,16 +16,17 @@ SCHEMA = {"type": "object", "additionalProperties": False, "required": ["target"
           "properties": {"target": {"type": ["string", "null"]}, "evidence": {"type": "string"}, "point": {"type": ["array", "null"], "items": {"type": "number"}}, "verb": {"type": "string", "enum": ["go", "jump", "pound"]}, "why": {"type": "string"}}}
 
 
-CHECK = ("Close-up crop (enlarged) from a Super Mario 64 frame, centred on a candidate that another call named '{target}' for this task: {task}\n"
-         "Is the thing at the exact centre of this crop that specific object (not a similar-looking one)? Be strict.")
+CHECK = ("Two copies of the same Super Mario 64 frame ({w}x{h}). The first is clean. The second has a thin magenta ring around a point that another call proposed as '{target}' for this task: {task}\n"
+         "Look at the whole clean frame. Answer yes if the thing at the centre of the ring is that specific object. Answer no if it is a different object, or if the thing the task says it is attached to "
+         "or next to is nowhere in this frame. A connection that is hidden or hard to see is fine when that neighbour itself is visible right beside it.")
 YES = {"type": "object", "additionalProperties": False, "required": ["yes", "why"], "properties": {"yes": {"type": "boolean"}, "why": {"type": "string"}}}
 
 
-def crop(frame, pt, half=40, scale=4):
-    h, w = frame.shape[:2]
-    x, y = int(np.clip(pt[0], half, w - half)), int(np.clip(pt[1], half, h - half))
-    c = frame[y - half:y + half, x - half:x + half]
-    return np.ascontiguousarray(np.repeat(np.repeat(c, scale, 0), scale, 1))
+def ringed(frame, pt, scale=2, r=30, t=2):
+    big = cv2.resize(frame, (frame.shape[1] * scale, frame.shape[0] * scale), interpolation=cv2.INTER_NEAREST)
+    mark = big.copy()
+    cv2.circle(mark, (int(round(pt[0] * scale)), int(round(pt[1] * scale))), r, (255, 0, 255), t)
+    return [big, mark]
 
 
 class Director:
@@ -76,7 +77,8 @@ class Director:
                 fh.write(json.dumps({"env": int(i), "tick": int(tick), "secs": round(time.time() - t0, 2), "answer": a, "shot": name}) + "\n")
             if pt is not None and frame is not None:
                 what = a.get("target")
-                self.pending[i] = (self.s2.ask(CHECK.format(target=what, task=self.task), [crop(frame, pt)], schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what), feats)
+                h, w = frame.shape[:2]
+                self.pending[i] = (self.s2.ask(CHECK.format(w=w * 2, h=h * 2, target=what, task=self.task), ringed(frame, pt), schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what), feats)
                 continue
             self.answers += pt is not None
             out.append((i, tick, pt, (a or {}).get("verb", "go"), (a or {}).get("target"), feats))

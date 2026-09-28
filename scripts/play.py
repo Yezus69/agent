@@ -192,7 +192,7 @@ def arguments():
     p.add_argument("--director", help="text file with System 2's task: Luna names the next visible target and verb on live frames (asynchronous) and it becomes a drill goal")
     p.add_argument("--director-every", type=int, default=40, help="ticks between System 2 calls per env")
     p.add_argument("--no-self-goals", action="store_true", help="drill: only System 2 sets goals")
-    p.add_argument("--verify", action="store_true", help="director: a second strict call on a crop around each point before it becomes a goal")
+    p.add_argument("--verify", action="store_true", help="director: a second independent call on the whole frame with the point ringed must say yes before the point becomes a goal (runs/s3/s2prec: precision 0.39 -> 0.92, recall 0.93 -> 0.85)")
     p.add_argument("--memory", type=int, default=0, help="director: ticks System 1 remembers System 2's target as a DINOv3 prototype of the asked frame and re-finds it on live frames (0 = off)")
     p.add_argument("--match", type=float, default=0.55, help="memory: centred cosine needed to re-find the target")
     p.add_argument("--sight", help="drill: JSON list of {head, verb, at, k, name}: System 1's own detectors of objects System 2 named (Spot heads trained on its labels of own frames); a detection held k ticks becomes a goal with that verb at base - at*height")
