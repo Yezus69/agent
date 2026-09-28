@@ -106,14 +106,15 @@ def find(P, V):
 class Sight:
     def __init__(self, spec, n, verbs):
         spec = json.loads(Path(spec).read_text()) if isinstance(spec, (str, Path)) else spec
-        self.items = [(Spot(s["head"]), verbs.index(s["verb"]), float(s.get("at", 1.0)), int(s.get("k", 3)), s.get("name", Path(s["head"]).stem), s.get("thr")) for s in spec]
+        self.items = [(Spot(s["head"]), verbs.index(s["verb"]), float(s.get("at", 1.0)), int(s.get("k", 3)), s.get("name", Path(s["head"]).stem), s.get("thr"), s.get("pick") == "far") for s in spec]
         self.run = np.zeros((len(self.items), n), int)
 
     def __call__(self, patches, d):
         best = [None] * len(d)
-        for j, (head, verb, at, k, name, thr) in enumerate(self.items):
-            p, base, hgt = (x.float().cpu().numpy() for x in head(patches))
-            self.run[j] = np.where((p >= (head.thr if thr is None else thr)) & ~d, self.run[j] + 1, 0)
+        for j, (head, verb, at, k, name, thr, far) in enumerate(self.items):
+            t = head.thr if thr is None else thr
+            p, base, hgt = (x.float().cpu().numpy() for x in (head.top(patches, t) if far else head(patches)))
+            self.run[j] = np.where((p >= t) & ~d, self.run[j] + 1, 0)
             for i in np.flatnonzero(self.run[j] >= k):
                 if best[i] is None:
                     best[i] = (float(p[i]), np.array([base[i, 0], base[i, 1] - at * hgt[i]]), verb, name, base[i].copy())

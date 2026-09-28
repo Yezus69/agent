@@ -63,6 +63,19 @@ class Spot:
         self.mu, self.sd, self.thr, self.text = v["mu"].to(device), v["sd"].to(device), float(v.get("thr", 0.5)), v.get("text", "")
 
     @torch.no_grad()
+    def top(self, patches, thr):
+        out = self.head((patches.float() - self.mu) / self.sd)
+        heat = out[:, 0].sigmoid()
+        heat[:, :3] = 0
+        rows = torch.arange(GRID[0], device=out.device)[None, :, None].expand_as(heat)
+        k = torch.where(heat >= thr, rows * GRID[1] - heat, torch.full_like(heat, 1e9)).flatten(1).argmin(1)
+        p = heat.flatten(1).gather(1, k[:, None])[:, 0] * (heat.flatten(1).max(1).values >= thr)
+        r, c = k // GRID[1], k % GRID[1]
+        o = out.flatten(2)[torch.arange(len(out), device=out.device), 1:, k]
+        base = torch.stack([(c + 0.5 + o[:, 0]) * CELL, (r + 0.5 + o[:, 1]) * CELL], 1)
+        return p, base, o[:, 2].clamp(min=0) * CELL
+
+    @torch.no_grad()
     def __call__(self, patches):
         out = self.head((patches.float() - self.mu) / self.sd)
         p, k = out[:, 0].flatten(1).sigmoid().max(1)
