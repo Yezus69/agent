@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import struct
 import threading
@@ -210,7 +211,7 @@ def test_close_quits_and_releases_lease(adapter):
     m._lease()()
 
 
-@pytest.mark.skipif(not m.STRICT_EXE.exists(), reason="no strict SM64 build")
+@pytest.mark.skipif(not (m.STRICT_EXE.exists() and os.environ.get("COUCH_LIVE")), reason="boots the game: set COUCH_LIVE=1")
 def test_live_smoke(tmp_path):
     t = time.perf_counter()
     ad = Sm64(tmp_path, seed=1)
