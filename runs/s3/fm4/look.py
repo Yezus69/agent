@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from couch.agent.forward import Forward, ahead, context, pads, query
 from couch.agent.hindsight import frames
 
-RUNS = {"b3": "runs/s3/b3", "b4": "runs/s3/b4", "b5": "runs/s3/b5", "b6": "runs/s3/b6", "b7": "runs/s3/b7"}
+RUNS = {"b3": "runs/s3/b3", "b4": "runs/s3/b4", "b5": "runs/s3/b5", "b6": "runs/s3/b6", "b7": "runs/s3/b7", "b8": "runs/s3/b8"}
 
 if __name__ == "__main__":
     rows_path, fm4, fm3, out = sys.argv[1:5]

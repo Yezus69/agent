@@ -135,3 +135,47 @@ Expected outcome, from the pre-registration:
 - runs/s3/fm4: extract.py/extract.sh (lock-claiming extraction), prebuild.py/prebuild.sh (per-file sample parts built while extraction runs,
   then assembled into a data file), attempts.py, goals.py, look.py, tables.py, fit_b3.sh, fit_mid.sh, fit_b67.sh.
 - Data files (not committed): runs/s3/fm4/b3/forward.data.npz (b3), runs/s3/fm4/forward.data.npz (b4), runs/s3/fm4/b5.data.npz, parts/.
+
+## Addendum 13:05 CDT: FM4 + b6/b7 (runs/s3/fm4/b67/forward.pt, shuffled.pt; 20 epochs; 2.48M train queries)
+b6 (96 films) and b7 (69) are post-practice collections: no self goals, practice only near the post's ground point, the Sight bug fixed at
+~12:00. Both were added with the same sampler, and envs 20-23 were held out. Tables are in runs/s3/fm4/b67/fit.log and attempts.json.
+
+Held-out errors at 1 / 2 / 3 / 4 s (all queries), FM4+b6/b7 vs FM3:
+
+| set | FM4+b6/b7 | FM3 |
+|---|---|---|
+| b1 | 14.9 / 23.1 / 30.2 / 36.0 | 16.0 / 24.3 / 30.7 / 37.0 |
+| b2 | 9.7 / 14.4 / 19.3 / 24.3 | 10.4 / 15.3 / 20.8 / 25.6 |
+| b3 | 12.0 / 18.6 / 24.3 / 29.9 | 14.9 / 23.2 / 29.9 / 36.0 |
+| b4 | 10.2 / 16.8 / 22.6 / 27.6 | 13.1 / 21.4 / 27.9 / 33.0 |
+| b6 | 10.5 / 14.2 / 18.2 / 23.0 | 12.3 / 16.6 / 21.2 / 25.8 |
+| b7 | 11.7 / 17.1 / 21.6 / 26.4 | 14.9 / 21.1 / 25.7 / 30.1 |
+
+Shuffled control on b6: 18.9 / 27.5 / 33.5 / 39.1. FM4 alone on b3/b4 was 12.0 / 18.9 and 10.1 / 16.8.
+
+Act attempts on held-out b3/b4/b6/b7. Each cell gives P(predicted landing | landed) / P(predicted landing | not) / AUC:
+
+| subset | attempts | landed | FM4+b6/b7 | FM4 | FM3 |
+|---|---|---|---|---|---|
+| all | 559 | 162 | 0.833 / 0.542 / 0.689 | 0.747 / 0.549 / 0.654 | 0.728 / 0.622 / 0.579 |
+| pound | 191 | 20 | 0.800 / 0.503 / 0.678 | 0.700 / 0.544 / 0.568 | 0.750 / 0.678 / 0.565 |
+| pound, Z 6 ticks after A | 173 | 18 | 0.778 / 0.529 / 0.653 | 0.722 / 0.568 / 0.562 | 0.778 / 0.723 / 0.530 |
+| Sight (post) pounds | 18 | 0 | - / 0.22 / - | - / 0.33 / - | - / 0.44 / - |
+| b6+b7 Sight pounds | 11 | 0 | 4 of 11 predicted | 6 of 11 | 7 of 11 |
+
+Paired bootstrap of the AUC difference:
+- all, vs FM3: +0.110 [+0.050, +0.169]
+- all, vs FM4: +0.035 [-0.007, +0.079]
+- pound, vs FM4: +0.109 [+0.007, +0.210]
+
+Reading:
+- Adding the post-practice films improves how well the model separates landed from missed pounds. Pound AUC is 0.68 vs 0.57 for both FM4 and
+  FM3. It also predicts fewer false landings on the post: 4 of 11 held-out Sight pounds vs 6 for FM4 and 7 for FM3.
+- The held-out b6/b7 Sight pounds were all fired from 100-180 px (planner metric) below the post's top point, i.e. from the base. None landed
+  within 20 px of the top; the closest came to 82 px. So there is still no positive example of a landing on the post top in held-out data.
+- 173 of the 191 held-out pounds pressed Z 6 ticks after A (the planner's program); the rest were r5a's own or other timings. The split by Z
+  delay needs b8/b9.
+- Not run for this variant: the goal-query table (goals.py; runs/s3/fm4/b67/goals.json if it finished) and a look sheet.
+
+Recommendation: use runs/s3/fm4/b67/forward.pt for the planner. It is within 0.4 px of FM4 on b3/b4 (better on b1/b2), better on pounds, and trained on
+the post area. Same architecture and latency. The pre-registered default rule is met on the all-query sets (b2 9.7 vs 10.4; b3 12.0 vs 14.9).

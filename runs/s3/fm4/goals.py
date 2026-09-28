@@ -35,7 +35,7 @@ def build(files, acts):
 
 if __name__ == "__main__":
     real, shuf, base, out = sys.argv[1:5]
-    held = {"held_b2": sorted(Path("runs/b2/cache").glob("p2_e2[0-3]_*.npz"))} | {f"held_{r}": sorted(Path("runs/s3/cache").glob(f"{r}_e2[0-3]_*.npz")) for r in ("b3", "b4", "b5", "b6", "b7")}
+    held = {"held_b2": sorted(Path("runs/b2/cache").glob("p2_e2[0-3]_*.npz"))} | {f"held_{r}": sorted(Path("runs/s3/cache").glob(f"{r}_e2[0-3]_*.npz")) for r in ("b3", "b4", "b5", "b6", "b7", "b8")}
     nets = {"real": (Forward.load(real), False), "shuffled_model": (Forward.load(shuf), True), "base": (Forward.load(base), False)}
     held = {s: f for s, f in held.items() if len(sys.argv) < 6 or s in sys.argv[5].split(",")}
     res = {}

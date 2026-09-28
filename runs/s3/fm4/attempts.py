@@ -12,7 +12,7 @@ from couch.agent.forward import Forward, ahead, context, pads, query
 from couch.agent.hindsight import edges
 
 K, START, LAND, DEPTH, AIR, ZL = 40, 12, 20.0, 2.0, 10, 8
-RUNS = {"b3": "runs/s3/b3", "b4": "runs/s3/b4", "b5": "runs/s3/b5", "b6": "runs/s3/b6", "b7": "runs/s3/b7", "p1": "runs/b2/p1", "p2": "runs/b2/p2"}
+RUNS = {"b3": "runs/s3/b3", "b4": "runs/s3/b4", "b5": "runs/s3/b5", "b6": "runs/s3/b6", "b7": "runs/s3/b7", "b8": "runs/s3/b8", "p1": "runs/b2/p1", "p2": "runs/b2/p2"}
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 
@@ -53,8 +53,9 @@ def attempts(f, sight):
             continue
         best = float(d[ok].min())
         ft = int(tick[t])
-        rows.append({"file": f.name, "t": int(t), "verb": int(g[t, 2]), "r0": float(np.hypot(q[0] - feet[t, 0], DEPTH * (q[1] - feet[t, 1]))), "best": best, "landed": best < LAND,
-                     "sight": run in ("b6", "b7") or any(a <= ft <= b for a, b in sight.get((env, ep), [])), "ctx": c, "q": query(e, t, q), "q0": (q - feet[t, :2]).astype(np.float32), "chunk": pads(e["pad"][t:t + K])})
+        z = np.flatnonzero(Z[t + 1:t + 13])
+        rows.append({"file": f.name, "t": int(t), "verb": int(g[t, 2]), "r0": float(np.hypot(q[0] - feet[t, 0], DEPTH * (q[1] - feet[t, 1]))), "best": best, "landed": best < LAND, "zd": int(z[0]) + 1 if len(z) else 0,
+                     "sight": run in ("b6", "b7", "b8") or any(a <= ft <= b for a, b in sight.get((env, ep), [])), "ctx": c, "q": query(e, t, q), "q0": (q - feet[t, :2]).astype(np.float32), "chunk": pads(e["pad"][t:t + K])})
     return rows
 
 
@@ -96,11 +97,11 @@ if __name__ == "__main__":
         rows += attempts(f, sights(RUNS[f.name.split("_")[0]]))
     S = {name: scores(Forward.load(p, DEV), rows) for name, p in nets.items()}
     res = {}
-    for key, sel in (("all", lambda r: True), ("pound", lambda r: r["verb"] == 2), ("jump", lambda r: r["verb"] == 1), ("sight", lambda r: r["sight"]), ("near60", lambda r: r["r0"] < 60)) + tuple((k, lambda r, k=k: r["file"].startswith(k)) for k in ("b3", "b4", "b5", "b6", "b7")) + (("sight_pound_near60", lambda r: r["sight"] and r["verb"] == 2 and r["r0"] < 60),):
+    for key, sel in (("all", lambda r: True), ("pound", lambda r: r["verb"] == 2), ("jump", lambda r: r["verb"] == 1), ("sight", lambda r: r["sight"]), ("near60", lambda r: r["r0"] < 60)) + tuple((k, lambda r, k=k: r["file"].startswith(k)) for k in ("b3", "b4", "b5", "b6", "b7", "b8")) + (("sight_pound_near60", lambda r: r["sight"] and r["verb"] == 2 and r["r0"] < 60),) + tuple((f"pound_z{d}", lambda r, d=d: r["verb"] == 2 and r["zd"] == d) for d in range(1, 13)):
         idx = np.array([sel(r) for r in rows], bool)
         if idx.any():
             res[key] = table([r for r, i in zip(rows, idx) if i], {k: v[idx] for k, v in S.items()})
-    res["runs"] = {k: sum(r["file"].startswith(k) for r in rows) for k in ("b3", "b4", "b5", "b6", "b7")}
+    res["runs"] = {k: sum(r["file"].startswith(k) for r in rows) for k in ("b3", "b4", "b5", "b6", "b7", "b8")}
     Path(out).write_text(json.dumps(res, indent=1))
-    Path(out).with_suffix(".rows.jsonl").write_text("".join(json.dumps({k: r[k] for k in ("file", "t", "verb", "r0", "best", "landed", "sight")} | {n: float(s[j]) for n, s in S.items()}) + "\n" for j, r in enumerate(rows)))
+    Path(out).with_suffix(".rows.jsonl").write_text("".join(json.dumps({k: r[k] for k in ("file", "t", "verb", "r0", "best", "landed", "sight", "zd")} | {n: float(s[j]) for n, s in S.items()}) + "\n" for j, r in enumerate(rows)))
     print(json.dumps(res))
