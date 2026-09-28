@@ -175,7 +175,14 @@ Reading:
   within 20 px of the top; the closest came to 82 px. So there is still no positive example of a landing on the post top in held-out data.
 - 173 of the 191 held-out pounds pressed Z 6 ticks after A (the planner's program); the rest were r5a's own or other timings. The split by Z
   delay needs b8/b9.
-- Not run for this variant: the goal-query table (goals.py; runs/s3/fm4/b67/goals.json if it finished) and a look sheet.
+- Goal queries (runs/s3/fm4/b67/goals.json; the reference there is FM4, not FM3): at 1 s FM4+b6/b7 equals FM4 on b2/b3/b4 (12.0 vs 12.0,
+  10.2 vs 10.1, 9.5 vs 9.4). On the few held-out b6/b7 Sight goals (123 and 108 queries, all near the post and the Chain Chomp) errors are large
+  for both, and lower for the new model: 25.4 vs 29.6 and 23.2 vs 27.3 px. No look sheet was made for this variant.
 
 Recommendation: use runs/s3/fm4/b67/forward.pt for the planner. It is within 0.4 px of FM4 on b3/b4 (better on b1/b2), better on pounds, and trained on
 the post area. Same architecture and latency. The pre-registered default rule is met on the all-query sets (b2 9.7 vs 10.4; b3 12.0 vs 14.9).
+
+## Status at stop (13:06 CDT)
+The owner stopped all runs. FM5 (b8/b9 pound Z-timing practice, runs/s3/fm5/PREREG.md) was NOT fitted: its chain was killed by PID during b8/b9
+extraction, and partial cache files were removed (3 complete b8 and 3 complete b9 cache files remain in runs/s3/cache). The Z-delay split of the
+attempt table therefore has only Z = 6 data (plus a few r5a pounds). FM4 and FM4+b6/b7 above are complete.

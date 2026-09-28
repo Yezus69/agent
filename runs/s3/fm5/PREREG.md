@@ -11,3 +11,5 @@ films, how many Sight pounds landed within 20 px of the post's top point (runs/s
 Expected: FM5 no worse than FM4 on b3/b4 goal queries (within 0.5 px); on b6-b9 held-out attempts AUC above FM3's. Landed pounds on the post
 top: few or none (the telemetry count from the main session is the reference; "landed" here is a 20-px screen criterion on a flow-tracked point).
 Kill: none needed (offline); if any stage fails the chain stops and tables.md is incomplete.
+
+STOPPED 13:06 CDT by the owner's stop of all runs, before any b8/b9 sample was built; no FM5 exists.
