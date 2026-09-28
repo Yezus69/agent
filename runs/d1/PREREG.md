@@ -64,3 +64,5 @@ goals vs other goals with no scripted Z; course entries (castle chain kept: REAL
 Expected (my odds): primary 45%; pound verb specific (pounds on pound goals >= 3x other goals) 30%.
 Kill (training log): at 30 min the 20-30 min window self-measured hit rate is not >= 2x the 0-10 min window and >= +0.02
 -> stop. Time limit 90 min + 45 min eval.
+
+Replicate (added at launch, 23:01 CDT): d1c = the same D1b configuration on GPU 2, seed 13022, 90 min; evaluated frozen the same way; reported beside D1b, not pooled into the primary.
