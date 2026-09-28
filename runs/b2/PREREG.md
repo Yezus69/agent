@@ -57,3 +57,21 @@ course episodes give more goals in unfamiliar places); D4 - D4_DECOY >= +0.05 wi
 PASS = course >= 21/24 AND arrival >= 0.18 AND D4 - D4_DECOY CI excludes 0.
 Kill: the property is re-checked on the saved file before launch (max_abs must be < 1e-5, else no run); each arm is
 stopped by PID at 30 min (total limit 60 min) and scored on what finished; a failed shard is reported, not rerun.
+
+## D4 result (09:27 CDT; runs/b2/d4_result.jsonl, runs/b2/ev/d4, d4_decoy): PASSED all three pre-registered bars
+- Castle chain kept exactly: castle 24/24, course 23/24 (r5a BASE 24/23, D3 20/13); every env entered the castle AND the
+  course on the same tick as BASE (24/24 identical in both arms): with no goal the network is r5a, also online.
+- Network alone follows screen goals: arrival 18.6% of 678 scored goals (go 17.1%, jump 23.5%, pound 14.9%), lost 43%;
+  D4_DECOY 11.5% of 800, lost 63%; BASE 8.1% of 998. D4 - BASE +0.105 [0.077, 0.133]; D4 - DECOY +0.071 [0.040, 0.105].
+  A real ground pound on 80% of pound goals (45% on other goals). D3 was 21.2% of 419 (CIs overlap): with 23 instead of
+  13 course episodes the goals now also fall where D3 never got (plateau, Chomp), so the rate is not comparable 1:1.
+- Self-measured strict hits stay ~0.1% in every arm (the 12-px drill criterion); arrival is the telemetry audit.
+- LOOKED (runs/b2/d4/look_d4_e03.png, env 3 from 108 s): ~140 s in the elevator pit with red goals on the pit floor and
+  walls; Mario hops, runs and pounds toward them (goal distance often falls to 20-60 px), is stunned once after a fall,
+  rides the elevator up at ~250 s and then chases goals on the grass beside the Chain Chomp's gate (jumps and a pound near
+  the Chomp). The goal branch drives whenever a goal is present, and the drills keep a goal present most of the time, so
+  it does not take r5a's route out of the pit on its own: route progress still comes only from goal-free (r5a) ticks.
+Reading: forgetting is now impossible by construction (0.0 difference offline, tick-identical castle chain online) at no
+measurable cost to goal following. PPO on this file cannot change goal-free play either (the base has no gradient):
+goal-free skills can only improve by a new parent. Next: PPO/DAgger on the goal branch only, and a director that gives
+goals along the route (S2 names the target), not random points.
