@@ -1,3 +1,4 @@
+import time
 import json
 
 import numpy as np
@@ -138,10 +139,14 @@ def test_director_goal_is_carried(tmp_path):
     assert len(s2.futs) == 1 and not on.any()
     for k in range(1, 6):
         dr(None, frames(big, 3 * k, n), None, d)
-    s2.futs[0].set_result({"target": "tree", "point": [200.0, 300.0], "verb": "go", "why": "x"})
-    r, end, on = dr(None, frames(big, 18, n), None, d)
+    s2.futs[0].set_result({"target": "tree", "point": [200.0, 300.0], "base": None, "verb": "go", "why": "x"})
+    for k in range(6, 30):
+        r, end, on = dr(None, frames(big, 3 * k, n), None, d)
+        if on[0]:
+            break
+        time.sleep(0.05)
     assert on[0] and dr.src[0]
-    np.testing.assert_allclose(dr.goal[0], [100 - 18, 150], atol=1.5)
+    np.testing.assert_allclose(dr.goal[0], [100 - 3 * k, 150], atol=1.5)
 
 
 def test_shuffle_feeds_a_decoy_with_the_same_verb(tmp_path):

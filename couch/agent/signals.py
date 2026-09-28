@@ -24,8 +24,9 @@ class Eyes:
 
 
 def spin(device, n, pause):
+    import multiprocessing as mp
     x = torch.randn(n, n, device=device)
-    while True:
+    while mp.parent_process().is_alive():
         for _ in range(8):
             x @ x
         torch.cuda.synchronize(device)

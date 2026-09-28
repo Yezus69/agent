@@ -48,27 +48,30 @@ class Planner:
         air = (t >= press[:, None]) & (t < np.where(start > press, start, press + 12)[:, None])
         late = torch.as_tensor(t < start[:, None], device=device)
         airborne = torch.as_tensor(np.where((self.kinds == "jump")[:, None], ~air, t < start[:, None]), device=device)
+        self.early = torch.as_tensor(press <= 12, device=device)
         self.cands = {}
         for v in VERB:
             act = "jump" if v == "touch" else v
             idx = np.flatnonzero((self.kinds == "go") | (self.kinds == act) | ((v == "go") & (self.lock > 1)))
             kinds = np.where(self.kinds[idx] == act, v, self.kinds[idx])
-            self.cands[v] = (idx, P[idx], (airborne if v == "touch" else late)[idx], kinds, self.lock[idx] > 1)
+            self.cands[v] = (idx, P[idx], (airborne if v == "touch" else late)[idx], kinds, self.lock[idx] > 1, self.early[idx])
         self.dis = [cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST) for _ in range(n)]
         self.gray, self.back = [None] * n, [deque(maxlen=3) for _ in range(n)]
         self.feet, self.pads = [deque(maxlen=4) for _ in range(n)], [deque(maxlen=4) for _ in range(n)]
         self.plan, self.left, self.pos = [None] * n, np.zeros(n, int), np.zeros(n, int)
         self.pool = ThreadPoolExecutor(workers)
         self.used, self.window = np.zeros(n, bool), []
+        self.aim, self.head = [None] * n, np.zeros(n, int)
 
-    def observe(self, frames, fu, fv, seen, pad, d):
-        gray = [cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2GRAY) for f in frames]
+    def observe(self, frames, fu, fv, seen, pad, d, live=None):
+        live = np.ones(self.n, bool) if live is None else live
+        gray = [cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2GRAY) if live[i] else None for i, f in enumerate(frames)]
         prev = self.gray
-        bl = list(self.pool.map(lambda i: blocks(gray[i], prev[i], self.dis[i]) if prev[i] is not None and not d[i] else None, range(self.n)))
+        bl = list(self.pool.map(lambda i: blocks(gray[i], prev[i], self.dis[i]) if gray[i] is not None and prev[i] is not None and not d[i] else None, range(self.n)))
         for i in range(self.n):
-            if d[i]:
+            if d[i] or not live[i]:
                 self.back[i].clear(), self.feet[i].clear(), self.pads[i].clear()
-                self.plan[i], self.left[i] = None, 0
+                self.plan[i], self.left[i], self.aim[i] = None, 0, None
             if bl[i] is not None:
                 self.back[i].append(bl[i])
             self.feet[i].append(np.array([fu[i], fv[i], float(seen[i])]))
@@ -92,15 +95,15 @@ class Planner:
         Q0 = np.stack([pts[i] - self.feet[i][-1][:2] for i in run]).astype(np.float32)
         return torch.as_tensor(Q, device=self.dev), torch.as_tensor(Q0, device=self.dev)
 
-    def score(self, C, Q, P, Q0, late, nc, k=None):
+    def score(self, C, Q, P, Q0, late, nc, k=None, early=None, heads=None):
         out = self.net(C, Q, P.repeat(len(C), 1, 1), Q0, ev=k is not None)
         pred, e = out if k is not None else (out, None)
         d = torch.hypot(pred[..., 0], self.depth * pred[..., 1]).view(len(C), nc, self.k).masked_fill(late, float("inf")).min(-1).values.cpu().numpy()
         if e is None:
             return d, None
         e = e[..., k].view(len(e), len(C), nc)
-        e = e[torch.as_tensor(self.rng.integers(len(e), size=len(C)), device=e.device), torch.arange(len(C), device=e.device)] if self.thompson else e.mean(0)
-        return d, -e.cpu().numpy()
+        e = e[torch.as_tensor(heads, device=e.device), torch.arange(len(C), device=e.device)] if self.thompson else e.mean(0)
+        return d, -e.masked_fill(~early, -1e4).cpu().numpy()
 
     @torch.no_grad()
     def __call__(self, act, tok, goals, verbs, ground=None):
@@ -119,8 +122,12 @@ class Planner:
             Qg, Q0g = (Q, Q0) if flat else self.query(tk, run, [goals[i] if ground[i] is None else ground[i] for i in range(self.n)])
             for v in sorted({verbs[i] for i in run}):
                 js = [j for j, i in enumerate(run) if verbs[i] == v]
-                idx, P, late, kinds, now = self.cands[v]
-                dist, cost = self.score(C[js], Q[js], P, Q0[js], late, len(idx), (1 if v == "touch" else 0) if self.ev and v != "go" else None)
+                idx, P, late, kinds, now, early = self.cands[v]
+                for j in js:
+                    i = run[j]
+                    if self.aim[i] is None or np.hypot(*(goals[i] - self.aim[i])) > 40:
+                        self.aim[i], self.head[i] = goals[i].copy(), self.rng.integers(self.net.cfg.get("heads", 0) or 1)
+                dist, cost = self.score(C[js], Q[js], P, Q0[js], late, len(idx), (1 if v == "touch" else 0) if self.ev and v != "go" else None, early, self.head[[run[j] for j in js]])
                 walk = dist if flat or v == "go" else self.score(C[js], Qg[js], P, Q0g[js], late, len(idx))[0]
                 score = dist if cost is None else cost
                 for s, g, j in zip(score, walk, js):

@@ -170,6 +170,9 @@ if __name__ == "__main__":
     from couch.agent.play import fly
     from couch.agent.policy import Policy
 
+    from couch.adapter.sm64_process import kill_children_with_parent
+
+    kill_children_with_parent()
     run = Path(args.run)
     if args.warm:
         from couch.agent.signals import warm

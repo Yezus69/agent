@@ -90,7 +90,7 @@ def event_auc(net, V, shuffle=False):
     return out
 
 
-def train(T, V, k, shuffle=False, epochs=30, bs=1024, lr=1e-3, seed=0, g=256, heads=0, init=None, dev=DEV):
+def train(T, V, k, shuffle=False, epochs=30, bs=1024, lr=1e-3, seed=0, g=256, heads=0, init=None, extra=None, dev=DEV):
     torch.manual_seed(seed)
     if init:
         net = Forward.load(init, dev)
@@ -101,13 +101,14 @@ def train(T, V, k, shuffle=False, epochs=30, bs=1024, lr=1e-3, seed=0, g=256, he
         net.mu.copy_(x.mean(0))
         net.sd.copy_(x.std(0) + 1e-3)
     opt = torch.optim.AdamW(net.parameters(), lr, weight_decay=0.05)
-    n = len(T["q"])
-    boot = torch.rand(n, max(heads, 1), generator=torch.Generator(device=dev).manual_seed(seed + 7), device=dev) < 0.8
+    rows = torch.arange(len(T["q"]), device=dev) if extra is None or not len(extra) else torch.cat([torch.arange(len(T["q"]), device=dev), extra])
+    n = len(rows)
+    boot = torch.rand(len(T["q"]), max(heads, 1), generator=torch.Generator(device=dev).manual_seed(seed + 7), device=dev) < 0.8
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, lr, total_steps=epochs * (n // bs), pct_start=0.05)
     best, state = -1e9, None
     for ep in range(epochs):
         net.train()
-        perm = torch.randperm(n, device=dev)
+        perm = rows[torch.randperm(n, device=dev)]
         for b in range(n // bs):
             i = perm[b * bs:(b + 1) * bs]
             a = T["a"][i]
@@ -190,16 +191,16 @@ def fit(a):
         np.savez(data, **{f"{s}.{k}": v for s, d in D.items() for k, v in d.items()})
     else:
         D = {}
-    base = D.get("train")
-    for _ in range(a.repeat - 1 if base else 0):
-        D["train"] = merge(D["train"], base)
+    fresh = len(D["train"]["q"]) if "train" in D else 0
     for r in [r for r in a.reuse.split(",") if r][::-1]:
         R = load(r)
         D = {s: merge(R[s], D[s]) if s in R and s in D else R.get(s, D.get(s)) for s in {**R, **D}}
     print(json.dumps({"anchors": {s: len(d["ctx"]) for s, d in D.items()}, "queries": {s: len(d["q"]) for s, d in D.items()}, "build_s": round(time.time() - t0)}), flush=True)
     T, V = label(gpu(D.pop("train"))), label(gpu(D.pop("val")))
     print(json.dumps({"arrive_rate": {"train": round(float(T["arrive"].float().mean()), 4), "val": round(float(V["arrive"].float().mean()), 4)}}), flush=True)
-    net = train(T, V, a.k, epochs=a.epochs, lr=a.lr, g=a.g, heads=a.heads, init=a.init)
+    extra = torch.arange(len(T["q"]) - fresh, len(T["q"]), device=T["q"].device).repeat(a.repeat - 1)
+    net = train(T, V, a.k, epochs=a.epochs, lr=a.lr, g=a.g, heads=a.heads, init=a.init, extra=extra)
+    print(json.dumps({"fresh": fresh, "max_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 1) if torch.cuda.is_available() else None}), flush=True)
     net.save(a.out, args=vars(a))
     nets = {"real": (net, False)} | ({"base": (Forward.load(a.base), False)} if a.base else {})
     if not a.init:
@@ -222,7 +223,8 @@ def extract(a):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     while True:
-        todo = [f for f in sorted(Path(a.run).glob("episodes/*.npz")) if not (out / f"{a.prefix}_{f.stem}.npz").exists() and not (out / f"{a.prefix}_{f.stem}.lock").exists()]
+        done = (Path(a.run) / "DONE").exists()
+        todo = [f for f in sorted(Path(a.run).glob("episodes/*.npz")) if not any((out / f"{a.prefix}_{f.stem}{x}").exists() for x in (".npz", ".lock", ".skip"))]
         for f in todo:
             dst, lock = out / f"{a.prefix}_{f.stem}.npz", out / f"{a.prefix}_{f.stem}.lock"
             try:
@@ -230,10 +232,15 @@ def extract(a):
             except FileExistsError:
                 continue
             t0 = time.time()
-            ok = ex(f, dst, eyes, feet, net)
+            try:
+                ok = ex(f, dst, eyes, feet, net)
+            except Exception as e:
+                ok = f"{type(e).__name__}: {e}"
+            if ok is not True:
+                dst.with_suffix(".skip").write_text(str(ok))
             lock.unlink()
             print(json.dumps({"file": str(f), "ok": ok, "s": round(time.time() - t0, 1)}), flush=True)
-        if not a.follow or (Path(a.run) / "DONE").exists() and not todo:
+        if not a.follow or done:
             break
         time.sleep(20)
 

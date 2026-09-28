@@ -18,13 +18,12 @@ def inside(pt):
 
 
 class Track:
-    def __init__(self, n, win=20, workers=8, keep=150, preset=cv2.DISOPTICAL_FLOW_PRESET_FAST):
-        self.n, self.win = n, win
+    def __init__(self, n, win=20, workers=8, keep=400, preset=cv2.DISOPTICAL_FLOW_PRESET_FAST):
+        self.n, self.win, self.preset = n, win, preset
         self.dis = [cv2.DISOpticalFlow_create(preset) for _ in range(n)]
         self.prev, self.pfeet = [None] * n, [None] * n
         self.hist = [deque(maxlen=keep) for _ in range(n)]
-        self.pool = ThreadPoolExecutor(workers)
-        self.solo = cv2.DISOpticalFlow_create(preset)
+        self.pool, self.side = ThreadPoolExecutor(workers), ThreadPoolExecutor(2)
 
     def reset(self, i):
         self.prev[i], self.pfeet[i] = None, None
@@ -37,16 +36,20 @@ class Track:
         fl = self.dis[i].calc(p, gray, None)
         return [None if x is None else self.shift(fl, x, (pf, feet)) for x in pts]
 
-    def carry(self, i, pt, tick):
-        h = list(self.hist[i])
+    def carry(self, h, pts, tick):
         k = next((j for j, x in enumerate(h) if x[0] == tick), None)
         if k is None:
-            return None
+            return None, None
+        dis = cv2.DISOpticalFlow_create(self.preset)
         for (_, a, fa), (_, b, fb) in zip(h[k:], h[k + 1:]):
-            pt = self.shift(self.solo.calc(a, b, None), pt, (fa, fb))
-            if not inside(pt):
-                return None
-        return pt
+            fl = dis.calc(a, b, None)
+            pts = [None if p is None else self.shift(fl, p, (fa, fb)) for p in pts]
+            if not inside(pts[0]):
+                return None, None
+        return pts, h[-1][0]
+
+    def later(self, i, pts, tick):
+        return self.side.submit(self.carry, list(self.hist[i]), pts, tick)
 
     def shift(self, fl, pt, feet):
         x, y = int(round(pt[0])), int(round(pt[1]))
@@ -146,6 +149,7 @@ class Drill:
         self.mem, self.mpt, self.asked, self.mscore, self.kind = [None] * n, [None] * n, {}, np.full(n, -1.0), ["self"] * n
         self.sight, self.snext, self.saw, self.bridge = Sight(sight, n, verbs) if sight else None, np.zeros(n, int), np.zeros(n, int), bridge
         self.mcount = {"reacq": 0, "reanchor": 0, "forgot": 0, "remembered": 0}
+        self.carrying, self.carried = {}, {"started": 0, "lost": 0, "goals": 0}
 
     def acted(self, act):
         a = np.asarray(act.cpu() if hasattr(act, "cpu") else act).copy()
@@ -263,7 +267,7 @@ class Drill:
                 self.close(i, "timeout")
         self.wait = np.maximum(self.wait - live, 0)
         if self.director:
-            for i, t0, pt, verb, what, feats in self.director.ready():
+            for i, t0, pt, verb, what, base, feats in self.director.ready():
                 vi = self.verbs.index(verb) if verb in self.verbs else 0
                 if pt is None:
                     if self.mem[i] is not None and self.asked.get(i, (None, -1.0))[0] == t0 and self.asked[i][1] >= self.match:
@@ -274,15 +278,30 @@ class Drill:
                     self.mem[i] = {"v": prototype(feats, pt), "verb": vi, "what": what, "until": self.clock[i] + self.memory, "next": 0}
                     self.mscore[i] = -1.0
                     self.mcount["remembered"] += 1
-                if self.goal[i] is not None and self.kind[i] == "sight":
+                if live[i] and self.seen[i]:
+                    self.carrying[i] = (self.track.later(i, [pt, base], t0), vi, what, 0)
+                    self.carried["started"] += 1
+            for i, (f, vi, what, hops) in list(self.carrying.items()):
+                if not f.done():
                     continue
-                pt = self.track.carry(i, pt, t0) if live[i] and self.seen[i] else None
-                if pt is None:
+                del self.carrying[i]
+                pts, tick = f.result()
+                if pts is None or not live[i]:
+                    self.carried["lost"] += 1
+                    continue
+                if 0 < self.clock[i] - tick <= 8:
+                    pts, tick = self.track.carry(list(self.track.hist[i]), pts, tick)
+                elif tick != self.clock[i] and hops < 6:
+                    self.carrying[i] = (self.track.later(i, pts, tick), vi, what, hops + 1)
+                    continue
+                if pts is None or tick != self.clock[i] or (self.goal[i] is not None and self.kind[i] == "sight"):
+                    self.carried["lost"] += 1
                     continue
                 if self.goal[i] is not None:
                     end[i] = True
                     self.close(i, "replaced")
-                self.begin(i, pt, vi, True, what)
+                self.begin(i, pts[0], vi, True, what, pts[1])
+                self.carried["goals"] += 1
             for i in range(n):
                 k = self.mem[i]
                 if k is None:
@@ -351,7 +370,7 @@ class Drill:
     def stats(self):
         w, self.window = self.window, []
         out = {"goals": len(w), "hits": sum(x["how"] == "hit" for x in w), "lost": sum(x["how"] == "lost" for x in w), "s2_goals": sum(x["src"] == "s2" for x in w), "s2_hits": sum(x["src"] == "s2" and x["how"] == "hit" for x in w)}
-        out |= self.director.stats() if self.director else {}
+        out |= self.director.stats() | {f"carry_{k}": v for k, v in self.carried.items()} if self.director else {}
         if self.memory:
             out |= {f"mem_{k}": v for k, v in self.mcount.items()} | {"mem_active": sum(k is not None for k in self.mem)}
         for k in ("mem", "sight"):

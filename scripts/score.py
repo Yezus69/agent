@@ -33,10 +33,10 @@ def episode(f):
 def tops(t, c):
     air = (t["action"] & 0x800) > 0
     up, down = np.flatnonzero(~air[:-1] & air[1:]) + 1, np.flatnonzero(air[:-1] & ~air[1:]) + 1
-    out = []
+    out, group = [], t["action"] & 0x1C0
     for l in down:
         k = up[up < l]
-        if not len(k) or l + 3 >= len(air) or not c[l] or air[l + 3] or t["health"][l + 3] < t["health"][k[-1]] or abs(t["y"][l + 3] - t["y"][l]) >= 10:
+        if not len(k) or l + 3 >= len(air) or not c[l] or air[l + 3] or t["health"][l + 3] < t["health"][k[-1]] or abs(t["y"][l + 3] - t["y"][l]) >= 10 or group[l] > 0x40 or group[l + 3] > 0x40:
             continue
         dy, dh = t["y"][l] - t["y"][k[-1] - 1], np.hypot(t["x"][l] - t["x"][k[-1] - 1], t["z"][l] - t["z"][k[-1] - 1])
         if dy >= 80 and dy / max(dh, 1.0) >= 0.5:
@@ -58,12 +58,15 @@ def goals(run):
                 "not_course": sum(x[3] != EVAL_COURSE for x in v)} for k, v in by.items()}
 
 
-def top_hits(run, eps):
-    by = collections.defaultdict(list)
+def top_hits(run, eps, srcs=("s2", "mem")):
+    by, goals = collections.defaultdict(list), collections.Counter()
     for r in rows(f"{run}/drill.jsonl"):
-        if r["verb"] in ("jump", "pound") and r["how"] == "hit":
-            by[(r["env"], r["ep"])].append((r["tick"], r["tick"] + r["ticks"] + 3))
-    return sum(any(a <= l <= b for l in e["tops"] for a, b in by[(e["env"], e["ep"])]) for e in eps)
+        if r["verb"] in ("jump", "pound") and r["src"] in srcs:
+            goals[(r["env"], r["ep"])] += 1
+            if r["how"] == "hit":
+                by[(r["env"], r["ep"])].append((r["tick"], r["tick"] + r["ticks"] + 3))
+    per = [(sum(any(a <= l <= b for a, b in by[(e["env"], e["ep"])]) for l in e["tops"]), goals[(e["env"], e["ep"])], e["course_ticks"]) for e in eps]
+    return {"hits": sum(p[0] for p in per), "goals": sum(p[1] for p in per), "per_episode": per}
 
 
 def score(run):
@@ -74,7 +77,7 @@ def score(run):
     s = {"run": run, "episodes": len(E), "course": len(c), "plateau": sum(r["plateau"] for r in c), "within300": sum(r["t300"] > 0 for r in c), "ledge_grabs": sum(r["ledge"] for r in c),
          "ontop_eps": sum(r["ontop"] > 0 for r in c), "gp_near": sum(r["gp_near"] for r in c), "pounds_on_post": sum(r["pounds_on_post"] for r in c), "eps_with_pound": sum(r["pounds_on_post"] > 0 for r in c),
          "max_sink": max([max(r["sink"]) + 1 for r in c if r["sink"]] or [0]), "released": sum(r["released"] for r in c), "star_within300": sum(r["star_d"] < 300 for r in c),
-         "course_hours": round(sum(r["course_ticks"] for r in c) / 36000, 3), "tops": sum(len(r["tops"]) for r in c), "top_hits": top_hits(run, c),
+         "course_hours": round(sum(r["course_ticks"] for r in c) / 36000, 3), "tops": sum(len(r["tops"]) for r in c), "top_hits": top_hits(run, c), "top_hits_all": top_hits(run, c, ("s2", "mem", "self", "sight"))["hits"],
          "deaths": sum(r["deaths"] for r in c), "course_stars": sum(r["star"] for r in c), "stars_gained": sum(e.get("stars_gained", int(e.get("star", 0))) for e in E),
          "star_events": [ev for e in E for ev in e.get("star_events", [])],
          "y_max": {"med": float(np.median(ys)) if len(ys) else None, "p90": float(np.percentile(ys, 90)) if len(ys) else None, "gt1500": int((ys > 1500).sum()), "gt2500": int((ys > 2500).sum()), "max": float(ys.max()) if len(ys) else None},

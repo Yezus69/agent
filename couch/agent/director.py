@@ -9,11 +9,13 @@ ASK = ("You are System 2 of an agent that plays Super Mario 64 through System 1,
        "go (walk/run there), jump (arrive by jumping, e.g. onto something raised), pound (jump and ground-pound so the pound lands there). The game never waits for you: your answer "
        "arrives about 3 seconds after this frame and System 1 keeps tracking your point.\nTHE TASK: {task}\n{notes}This is the current frame ({w}x{h}). If something visible in this frame "
        "is where Mario should go next for the task, give the pixel where Mario's feet should end up (for jump or pound onto an object: the centre of its top surface) and the verb. "
+       "For jump or pound onto a raised object also give base: the pixel where that object meets the ground below its top (null otherwise). "
        "If nothing visible is the next step, give point null; System 1 then keeps moving on its own learned habits, which already know the way around this level. "
        "A wrong point costs more than no point: give a point only if you are certain the thing is the specific object the task names (check the context the task describes, "
        "e.g. what it is attached to or next to); similar-looking objects, tiny distant shapes and guesses get point null. Name the visible evidence.")
-SCHEMA = {"type": "object", "additionalProperties": False, "required": ["target", "evidence", "point", "verb", "why"],
-          "properties": {"target": {"type": ["string", "null"]}, "evidence": {"type": "string"}, "point": {"type": ["array", "null"], "items": {"type": "number"}}, "verb": {"type": "string", "enum": ["go", "jump", "pound"]}, "why": {"type": "string"}}}
+SCHEMA = {"type": "object", "additionalProperties": False, "required": ["target", "evidence", "point", "base", "verb", "why"],
+          "properties": {"target": {"type": ["string", "null"]}, "evidence": {"type": "string"}, "point": {"type": ["array", "null"], "items": {"type": "number"}}, "base": {"type": ["array", "null"], "items": {"type": "number"}},
+                         "verb": {"type": "string", "enum": ["go", "jump", "pound"]}, "why": {"type": "string"}}}
 
 
 CHECK = ("Two copies of the same Super Mario 64 frame ({w}x{h}). The first is clean. The second has a thin magenta ring around a point that another call proposed as '{target}' for this task: {task}\n"
@@ -67,9 +69,11 @@ class Director:
                     self.answers += 1
                     out.append((i, tick) + first + (feats,))
                 continue
-            pt = None
+            pt = base = None
             if isinstance(a, dict) and isinstance(a.get("point"), list) and len(a["point"]) == 2:
                 pt = np.array(a["point"], float) / self.scale
+                if isinstance(a.get("base"), list) and len(a["base"]) == 2:
+                    base = np.array(a["base"], float) / self.scale
             name, img = self.shot.pop(i, (None, None))
             if img is not None:
                 cv2.imwrite(str(self.shots / name), np.ascontiguousarray(img[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])
@@ -78,10 +82,10 @@ class Director:
             if pt is not None and frame is not None:
                 what = a.get("target")
                 h, w = frame.shape[:2]
-                self.pending[i] = (self.s2.ask(CHECK.format(w=w * 2, h=h * 2, target=what, task=self.task), ringed(frame, pt), schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what), feats)
+                self.pending[i] = (self.s2.ask(CHECK.format(w=w * 2, h=h * 2, target=what, task=self.task), ringed(frame, pt), schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what, base), feats)
                 continue
             self.answers += pt is not None
-            out.append((i, tick, pt, (a or {}).get("verb", "go"), (a or {}).get("target"), feats))
+            out.append((i, tick, pt, (a or {}).get("verb", "go"), (a or {}).get("target"), base, feats))
         return out
 
     def reset(self, i):

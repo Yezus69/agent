@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -76,6 +77,13 @@ class Recorder:
         self.ep[i] += 1
 
     def save(self, rows, frames, path, outcome):
+        if not rows:
+            return
+        with open(path.with_suffix(".tmp"), "wb") as fh:
+            self.write(rows, frames, fh, outcome)
+        os.replace(path.with_suffix(".tmp"), path)
+
+    def write(self, rows, frames, path, outcome):
         if rows:
             jp = [r[3].result() for r in rows]
             fj = [r[2].result() for r in frames]
@@ -139,7 +147,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             st, bt, v, h2 = net.step(tok, prev, goal, h, gmap)
             act = net.sample(st, bt, temperature, gen)
             if mpc is not None:
-                mpc.observe(seen, task.fu, task.fv, task.seen, pad, d)
+                mpc.observe(seen, task.fu, task.fv, task.seen, pad, d, task.live)
                 aim = task.decoy if task.shuffle else task.goal
                 base = task.decoy if task.shuffle else getattr(task, "ground", aim)
                 act, _ = mpc(act, tok, [g if task.on[i] and g is not None else None for i, g in enumerate(aim)], [task.verbs[v] for v in task.verb], ground=base)
