@@ -41,7 +41,7 @@ def spec():
             "steps": [{"goto": "post"}, {"do": "ground_pound", "near": "post", "repeat": 2, "advance": 0, "check": ["on the post", "sunk"]}, {"goto": "star", "ground": False, "verb_near": "jump"}]}
 
 
-def make(w, tmp_path, answers, monkeypatch):
+def make(w, tmp_path, answers, monkeypatch, sp=None):
     monkeypatch.setattr(planmod, "Spot", FakeSpot)
     calls = []
 
@@ -49,7 +49,7 @@ def make(w, tmp_path, answers, monkeypatch):
         calls.append(prompt)
         return answers.pop(0) if answers else None
 
-    p = planmod.Plan(w.n, spec(), BUTTONS, tmp_path / "plan.jsonl", seed=0, device="cpu", ask=ask, after=2, hold=1, radius=(30.0, 30.0), far=(10.0, 10.0))
+    p = planmod.Plan(w.n, sp or spec(), BUTTONS, tmp_path / "plan.jsonl", seed=0, device="cpu", ask=ask, after=2, hold=1, radius=(30.0, 30.0), far=(10.0, 10.0))
     for d in list(p.det.values()) + [(p.feet, 0)]:
         d[0].w = w
     return p, calls
@@ -118,7 +118,7 @@ def test_plan_wait_and_shaping(tmp_path, monkeypatch):
     sp = spec()
     sp["context"] = {"chomp": {"probe": "chomp.pt", "least": 3.0, "window": 50, "sightings": 3}}
     sp["steps"] = [{"goto": "post", "context": "chomp", "far": [10, 10]}, {"wait": "chomp", "timeout": 100}, {"do": "ground_pound", "near": "post", "context": "chomp", "far": [10, 10], "check": ["on"]}]
-    p, calls = make(w, tmp_path, [[True]], monkeypatch)
+    p, calls = make(w, tmp_path, [[True]], monkeypatch, sp)
     for d in p.ctx.values():
         d[0].w = w
     out, drive, pays = run(p, w, T)
