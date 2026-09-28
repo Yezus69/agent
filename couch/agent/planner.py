@@ -16,14 +16,30 @@ def blocks(a, b, dis):
     return np.median(fl.reshape(H // BLK, BLK, W // BLK, BLK, 2).transpose(0, 2, 1, 3, 4).reshape(H // BLK, W // BLK, -1, 2), 2)
 
 
+def timings(progs, kinds, start, lock, a, z, zs):
+    extra = []
+    for j in np.flatnonzero(kinds == "pound"):
+        s = int(np.argmax(progs[j, :, 1 + a] > 0))
+        for dz in zs:
+            if dz != 6 and s + dz < progs.shape[1]:
+                q = progs[j].copy()
+                q[:, 1 + z] = 0
+                q[s + dz, 1 + z] = 1
+                extra.append((q, j))
+    if not extra:
+        return progs, kinds, start, lock
+    idx = np.array([j for _, j in extra])
+    return np.concatenate([progs, np.stack([q for q, _ in extra])]), np.concatenate([kinds, kinds[idx]]), np.concatenate([start, start[idx]]), np.concatenate([lock, lock[idx]])
+
+
 class Planner:
-    def __init__(self, n, path, buttons, device="cuda", depth=2.0, workers=8, land=12.0, explore=0.0, near=40.0, seed=0):
+    def __init__(self, n, path, buttons, device="cuda", depth=2.0, workers=8, land=12.0, explore=0.0, near=40.0, seed=0, zs=(6,)):
         self.n, self.dev, self.depth, self.land, self.explore, self.near = n, device, depth, land, explore, near
         self.rng, self.tried = np.random.default_rng([seed, 17]), 0
         self.net = Forward.load(path, device)
         self.k = self.net.k
         a, z = buttons.index("A"), buttons.index("Z")
-        self.progs, self.kinds, start, self.lock = programs(self.k, len(buttons), a, z)
+        self.progs, self.kinds, start, self.lock = timings(*programs(self.k, len(buttons), a, z), a, z, zs)
         P = torch.as_tensor(np.stack([pads(p) for p in self.progs]), device=device, dtype=torch.float32)
         t = np.arange(self.k)[None]
         press = np.argmax(self.progs[:, :, 1 + a] > 0, 1)
