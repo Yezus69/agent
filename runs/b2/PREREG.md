@@ -31,7 +31,7 @@ Reading: the planner's goal-directed play distils into the one network (it follo
 and follows the pound verb), which imitation of babble could not do (H1). Next: stronger anchoring of the parent's
 castle/route skills (more goal-free windows, or goal-free windows from the parent's own films), then PPO on the drills.
 
-# D4: distillation that cannot forget the parent (pre-registered 2026-09-28 09:25 CDT, before any online run)
+# D4: distillation that cannot forget the parent (pre-registered 2026-09-28 09:01 CDT, before any online run)
 Design (couch/agent/policy.py `gate`): ONE network file (Policy.load) holding two towers: base = r5a exactly (requires_grad
 False, not in any optimizer), branch = the grown r5a (goal heat map + 16-d goal vector) trained exactly as D3. Output =
 the branch's logits and value where the goal-present flag vec[...,0] > 0, otherwise the base's (torch.where); state =
@@ -51,7 +51,7 @@ course), film 4 envs stride 1; arms D4 (runs/b2/ev/d4) then D4_DECOY (runs/b2/ev
 on GPU 2. Score: scripts/drills.py --audit (telemetry arrival within 100 units) vs runs/b1/ev/base (r5a) and vs D4_DECOY;
 course entries and castle from eval_episodes.jsonl vs r5a 24/23 and D3 20/13.
 Expected: course entries >= 21/24 (odds 85%: goal-free play is r5a's logits exactly, so the castle chain should match
-BASE unless the course goals' different in-course actions change nothing before entry, which they cannot);
+BASE; goals exist only after the HUD course gate, so nothing but float nondeterminism can differ before entry);
 arrival >= 0.18 (odds 60%: identical branch; its hidden state now evolves under r5a's actions between goals, and more
 course episodes give more goals in unfamiliar places); D4 - D4_DECOY >= +0.05 with CI excluding 0 (odds 60%).
 PASS = course >= 21/24 AND arrival >= 0.18 AND D4 - D4_DECOY CI excludes 0.
