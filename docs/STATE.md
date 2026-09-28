@@ -92,3 +92,11 @@ learn events where they are cheap, and keep a distilled actor so the pad is alwa
   lunging Chomp; a human who dodges). My additions: the land-on-top head needs a label source that System 2 can actually see (before/after
   frame pairs, verified); M at 256 candidates must be measured in the real-time loop, not beside a live run; E1 must include the b8/b9
   timing-variant attempts.
+
+## E1 (pre-registered 2026-09-28 ~14:40 CDT; full text runs/e1/PREREG.md, reviewed by 4 critics before commit)
+Parts: E1-1 consequence-model AUC on the 559 held-out attempts (kill < 0.72, pass >= 0.75 plus film-clustered margins over r0, M_shuf and a
+pad-mechanics logistic, and a within-state chunk-swap control: the approved "shuffled-pad <= 0.60" measured within state, because r0 alone
+gives 0.667 across attempts); E1-1b raised landings (82 held-out, within-state rank >= 0.70); E1-2 land-on-top head (Luna pilot first,
+truth = telemetry for evaluation only); E1-3 place identity (same place/different view vs different place, AUC >= 0.70); E1-4 one-agent tick
+p99 <= 50 ms. Found while pre-registering: the approved AUC label contains no raised landing (0 of 162 positives); raised landings are 1.5%
+of own course landings and the post has none, so E1 cannot test the post; no film ever turns the camera.

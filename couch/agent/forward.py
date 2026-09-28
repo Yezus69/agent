@@ -3,11 +3,13 @@ import math
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from couch.agent.hindsight import BLK, H, W
 
 K = 20
 NB = 5
+START, LAND, DEPTH, AIR, ZL = 12, 20.0, 2.0, 10, 8
 CY, CX = [(g + 0.5) * BLK for g in np.mgrid[: H // BLK, : W // BLK]]
 
 
@@ -118,27 +120,33 @@ def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1, act=0):
 
 
 class Forward(nn.Module):
-    def __init__(self, dc, dq, da=2 + NB, h=512, g=256, drop=0.1, k=K):
+    def __init__(self, dc, dq, da=2 + NB, h=512, g=256, drop=0.1, k=K, heads=0):
         super().__init__()
         self.k = k
-        self.cfg = {"dc": dc, "dq": dq, "da": da, "h": h, "g": g, "drop": drop, "k": k}
+        self.cfg = {"dc": dc, "dq": dq, "da": da, "h": h, "g": g, "drop": drop, "k": k, "heads": heads}
         self.register_buffer("mu", torch.zeros(dc + dq))
         self.register_buffer("sd", torch.ones(dc + dq))
         self.ctx = nn.Sequential(nn.Linear(dc + dq, h), nn.GELU(), nn.Dropout(drop), nn.Linear(h, h), nn.GELU())
         self.h0, self.inp = nn.Linear(h, g), nn.Linear(da, 64)
         self.gru = nn.GRU(64, g, batch_first=True)
         self.head = nn.Sequential(nn.Linear(g + h, h), nn.GELU(), nn.Linear(h, 2))
+        self.ev = nn.ModuleList(nn.Sequential(nn.Linear(2 * g + h, h // 2), nn.GELU(), nn.Linear(h // 2, 4)) for _ in range(heads))
 
     def encode(self, c, q):
         return self.ctx((torch.cat([c, q], -1) - self.mu) / self.sd)
 
-    def forward(self, c, q, a, q0):
+    def forward(self, c, q, a, q0, ev=False):
         hc = self.encode(c, q)
         b, r, g = hc.shape[0], a.shape[0] // hc.shape[0], self.cfg["g"]
         y, _ = self.gru(self.inp(a), self.h0(hc).repeat_interleave(r, 0)[None].contiguous())
         w = self.head[0]
         z = (y @ w.weight[:, :g].T).view(b, r, a.shape[1], -1) + (hc @ w.weight[:, g:].T + w.bias)[:, None, None]
-        return (q0[:, None, None] + self.head[2](self.head[1](z)) * 10).view(b * r, a.shape[1], 2)
+        tr = (q0[:, None, None] + self.head[2](self.head[1](z)) * 10).view(b * r, a.shape[1], 2)
+        if not ev:
+            return tr
+        s = y[:, START:]
+        f = torch.cat([s.mean(1), s.amax(1), hc.repeat_interleave(r, 0)], -1)
+        return tr, torch.stack([m(f) for m in self.ev])
 
     def save(self, path, **extra):
         torch.save({"cfg": self.cfg, "net": self.state_dict(), **extra}, path)
@@ -149,6 +157,31 @@ class Forward(nn.Module):
         m = cls(**c["cfg"])
         m.load_state_dict(c["net"])
         return m.to(device).eval()
+
+
+def edges(x, prev=None):
+    x = x > 0
+    p = torch.cat([x[:, :1] if prev is None else prev[:, None] > 0, x[:, :-1]], 1)
+    return x & ~p
+
+
+def events(y, m, chunk, prev, land=LAND, depth=DEPTH, air=AIR, zl=ZL):
+    k = y.shape[1]
+    ea, ez = edges(chunk[..., 2], prev[:, 2]).float(), edges(chunk[..., 4], prev[:, 4]).float()
+    ca, cz = F.pad(ea.cumsum(1), (1, 0)), F.pad(ez.cumsum(1), (1, 0))
+    j = torch.arange(k, device=y.device)
+    hi = (j + 2).clamp(max=k)
+    ok = (ca[:, hi] - ca[:, (j - air + 2).clamp(0, k)] == 0) & (cz[:, hi] - cz[:, (j - zl + 2).clamp(0, k)] == 0)
+    d = torch.hypot(y[..., 0], depth * y[..., 1])
+    near = (d < land) & m
+    good = ok & m & (j >= START)
+    arrive = (near & good).any(1)
+    first = torch.where(ea > 0, j, k).min(1).values
+    fly = (j >= first[:, None]) & (j < first[:, None] + air - 1)
+    touch = (near & fly).any(1)
+    best = torch.where(good, d, torch.full_like(d, 1e9)).argmin(1)
+    miss = y[torch.arange(len(y), device=y.device), best]
+    return arrive, touch, miss, good.any(1)
 
 
 def programs(k=K, nb=NB, a_idx=0, z_idx=2, hold=8, rest=12, act=20):
