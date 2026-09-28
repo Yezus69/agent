@@ -175,7 +175,7 @@ def same(net, parent, ep, rng, n=512, dev="cuda"):
 
 def cmd_distill(a):
     dev = "cuda"
-    files = sorted(Path(a.cache).glob("*.npz"))
+    files = sorted(f for c in a.cache.split(",") for f in (Path(c).glob("*.npz") if Path(c).is_dir() else Path(c).parent.glob(Path(c).name)))
     tr, te = split(files, a.held.split(","))
     ept, epe = Planned(tr), Planned(te)
     print(json.dumps({"train_ends": len(ept.ends), "test_ends": len(epe.ends)}), flush=True)
@@ -231,7 +231,7 @@ def main():
     f.add_argument("--every", type=int, default=250)
     f.add_argument("--seed", type=int, default=0)
     d = sub.add_parser("distill")
-    d.add_argument("--cache", required=True)
+    d.add_argument("--cache", required=True, help="comma-separated cache dirs or globs")
     d.add_argument("--out", required=True)
     d.add_argument("--policy", default="runs/s1/r5a/policy.pt")
     d.add_argument("--held", default="e2")
