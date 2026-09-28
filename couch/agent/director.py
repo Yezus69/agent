@@ -1,6 +1,8 @@
 import json
 import time
+from pathlib import Path
 
+import cv2
 import numpy as np
 
 ASK = ("You are System 2 of an agent that plays Super Mario 64 through System 1, a fast controller that can bring Mario's FEET to a point on the screen and do a verb there: "
@@ -27,9 +29,12 @@ def crop(frame, pt, half=40, scale=4):
 
 
 class Director:
-    def __init__(self, n, s2, task, log, every=40, scale=2, notes="", verify=False):
+    def __init__(self, n, s2, task, log, every=40, scale=2, notes="", verify=False, shots=None):
         self.n, self.s2, self.task, self.log, self.every, self.scale, self.notes, self.verify = n, s2, task, log, every, scale, notes, verify
         self.last, self.pending, self.calls, self.answers, self.rejected = np.full(n, -10 ** 9), {}, 0, 0, 0
+        self.shots, self.shot = Path(shots) if shots else None, {}
+        if self.shots:
+            self.shots.mkdir(parents=True, exist_ok=True)
 
     def want(self, i, tick):
         return i not in self.pending and tick - self.last[i] >= self.every
@@ -39,6 +44,8 @@ class Director:
         text = ASK.format(task=self.task, notes=(self.notes + "\n") if self.notes else "", w=w * self.scale, h=h * self.scale)
         self.pending[i] = (self.s2.ask(text, [frame], schema=SCHEMA, key=f"dir{i}:{tick}", scale=self.scale), tick, time.time(), frame.copy() if self.verify else None, None, feats)
         self.last[i], self.calls = tick, self.calls + 1
+        if self.shots:
+            self.shot[i] = (f"{self.calls:06d}_e{i:02d}_t{int(tick):05d}.jpg", frame.copy())
 
     def ready(self):
         out = []
@@ -62,8 +69,11 @@ class Director:
             pt = None
             if isinstance(a, dict) and isinstance(a.get("point"), list) and len(a["point"]) == 2:
                 pt = np.array(a["point"], float) / self.scale
+            name, img = self.shot.pop(i, (None, None))
+            if img is not None:
+                cv2.imwrite(str(self.shots / name), np.ascontiguousarray(img[..., ::-1]), [cv2.IMWRITE_JPEG_QUALITY, 90])
             with open(self.log, "a") as fh:
-                fh.write(json.dumps({"env": int(i), "tick": int(tick), "secs": round(time.time() - t0, 2), "answer": a}) + "\n")
+                fh.write(json.dumps({"env": int(i), "tick": int(tick), "secs": round(time.time() - t0, 2), "answer": a, "shot": name}) + "\n")
             if pt is not None and frame is not None:
                 what = a.get("target")
                 self.pending[i] = (self.s2.ask(CHECK.format(target=what, task=self.task), [crop(frame, pt)], schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what), feats)
@@ -74,6 +84,7 @@ class Director:
 
     def reset(self, i):
         self.pending.pop(i, None)
+        self.shot.pop(i, None)
         self.last[i] = -10 ** 9
 
     def stats(self):
