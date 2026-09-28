@@ -1,0 +1,10 @@
+# D2: distil the planner into the one network (pre-registered 2026-09-28 03:10 CDT; runs unattended by runs/b2/chain.sh)
+Data: r5a drives; in the course self-set goals are executed by the planner over the forward model (runs/b1/fm2, the
+approach-then-act planner); 2 x 24 envs x 40 min, every tick filmed with its goal (runs/b2/p1, p2).
+Distillation (scripts/hindsight.py distill): the grown r5a network imitates the planner's pads on goal ticks given the
+planner's own goal (goal map + vector), KL 1.0 to r5a on goal-free ticks; held out p2 envs 20-23.
+Offline test: held-out action NLL real goal vs decoy goal (another window's goal, same presence and verb) and the argmax
+stick toward the goal. Expected: toward(real) - toward(decoy) >= 0.15 (the planner's actions depend on its goal, unlike
+babble); my odds 60%. If it passes, the next session evaluates the network ALONE (no planner) on the MPC1 protocol
+against BASE and decoy (telemetry arrival), then fine-tunes it with PPO on the drills.
+Bounded: 40 min collection, ~40 min extraction, 2,000 distillation steps; no live learning; nothing else touched.
