@@ -102,3 +102,19 @@ near a pound/jump goal's ground point, try one of the 4 best acts even when none
 ## dev5 result (Sight + FM3 + ground points, land 20; 30 min, 42 course traces): within 300 of the post 24, Mario ON TOP of the post in 5
 episodes (dev4 0, dev1 1, dev2 2), pound landings near 0, pounds on the post 0, stars 0. Approaching the ground point works; no act fires
 because no act is predicted to land on the top (no such landing in the training films). Next: b4 practice -> FM4.
+
+## b5 post-practice collection (queued after b3 ends, GPU 2, 40 min, seed 19003): b4's config with --no-self-goals, so r5a's habits bring
+Mario to the plateau and only Sight goals (post: pound) are executed, with --explore-act 0.3. Why: in b4's first episodes the self-set drill
+goals kept Mario in the pit (plateau 1/5 course episodes; 44/50 self goals in the pit). Data for FM4.
+
+## b5 STOPPED at 13 min: the practice trigger used the walk score (any 4-s walk passing within 60 px), so exploratory pounds fired from far
+away and derailed every approach: 9 course, 7 plateau, 0 within 300 of the post (dev5: 24/42). Fixed: practice only when the feet are within
+40 px of the ground point. b4 (self goals + the same far trigger) finishes as general landing data only.
+## b6 post-practice collection (11:40 CDT, GPU 2, 40 min, seed 19004): b5's config with the fixed trigger. Data for FM4. Kill: disk < 40 GB.
+## b7 (queued after b4, GPU 1, 30 min, seed 19005): same as b6, second seed, doubles the post-practice data for FM4.
+
+## Review (11 agents, 7 confirmed, 0 refuted) fixed in 5109c74: BLOCKER Sight's rest gate was not reset at episode end, so every env's later
+episodes got no Sight goals until the previous episode's last close tick: dev2-dev5 and b3-b7 were biased against Sight (their Sight numbers
+are lower bounds). Also: late Director points replaced Sight goals; memory re-anchored other targets; 'touch' was scored on grounded ticks;
+committed acts were dropped mid-air when the goal ended; real-time runs did not carry the save.
+b6/b7 restarted at 12:00 CDT from the fixed code into the same dirs (35 min; seeds 19014, 19015); their first-segment episodes stay as data.
