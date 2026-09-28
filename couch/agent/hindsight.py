@@ -51,10 +51,11 @@ def edges(col):
 
 
 class Episodes:
-    def __init__(self, files, thr=0.5, dark=20.0, air=10, land=8, kmin=5, kmax=40, warm=16):
+    def __init__(self, files, thr=0.5, dark=20.0, air=10, land=8, kmin=5, kmax=40, warm=16, mix=0.5):
+        self.mix = mix
         self.e = [dict(np.load(f)) for f in files]
         self.thr, self.dark, self.air, self.land, self.kmin, self.kmax, self.warm = thr, dark, air, land, kmin, kmax, warm
-        self.ends = []
+        self.ends, self.bends = [], []
         for j, e in enumerate(self.e):
             n = len(e["pad"])
             A, Z = edges(e["pad"][:, 1]), edges(e["pad"][:, 3])
@@ -65,6 +66,8 @@ class Episodes:
             ok = seen & (np.arange(n) - lastA >= air) & (np.arange(n) - lastZ >= land) & (e["dark"] >= dark)
             ok[: warm + kmin + 1] = False
             self.ends += [(j, t) for t in np.flatnonzero(ok)]
+            bab = np.convolve(e["babble"].astype(float), np.ones(kmax), "full")[:n] > 0
+            self.bends += [(j, t) for t in np.flatnonzero(ok & bab)]
 
     def carry(self, e, t1, t0):
         pt, out = e["feet"][t1, :2].astype(np.float64), {t1: e["feet"][t1, :2].astype(np.float64)}
@@ -94,7 +97,8 @@ class Episodes:
 
     def sample(self, rng, decoy=None):
         for _ in range(50):
-            j, t1 = self.ends[rng.integers(len(self.ends))]
+            pool = self.bends if self.bends and rng.random() < self.mix else self.ends
+            j, t1 = pool[rng.integers(len(pool))]
             e = self.e[j]
             k = int(rng.integers(self.kmin, self.kmax + 1))
             t0 = t1 - k
