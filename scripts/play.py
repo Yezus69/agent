@@ -193,6 +193,8 @@ def arguments():
     p.add_argument("--director-every", type=int, default=40, help="ticks between System 2 calls per env")
     p.add_argument("--no-self-goals", action="store_true", help="drill: only System 2 sets goals")
     p.add_argument("--verify", action="store_true", help="director: a second strict call on a crop around each point before it becomes a goal")
+    p.add_argument("--memory", type=int, default=0, help="director: ticks System 1 remembers System 2's target as a DINOv3 prototype of the asked frame and re-finds it on live frames (0 = off)")
+    p.add_argument("--match", type=float, default=0.55, help="memory: centred cosine needed to re-find the target")
     p.add_argument("--mpc", help="forward model .pt: goals are executed by a 10 Hz planner over the learned forward model")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
@@ -262,7 +264,7 @@ if __name__ == "__main__":
                         (run / "director_task.txt").write_text(Path(args.director).read_text())
                         director = Director(env.n, S2(log=str(run / "s2.jsonl")), Path(args.director).read_text().strip(), run / "director.jsonl", every=args.director_every, verify=args.verify)
                     task = Drill(env.n, args.drill, lambda e, f, p, d: hud(e, f, p, d)[2], run / "drill.jsonl", seed=args.seed, p=tuple(map(float, args.verbs.split(","))), buttons=tuple(env.buttons), shuffle=args.shuffle_goals, explore=0.2 if args.learn else 0.0,
-                                 director=director, self_goals=not args.no_self_goals)
+                                 director=director, self_goals=not args.no_self_goals, memory=args.memory, match=args.match)
                 else:
                     task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
             elif args.task_diagnostic:

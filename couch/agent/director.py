@@ -34,15 +34,15 @@ class Director:
     def want(self, i, tick):
         return i not in self.pending and tick - self.last[i] >= self.every
 
-    def ask(self, i, frame, tick):
+    def ask(self, i, frame, tick, feats=None):
         h, w = frame.shape[:2]
         text = ASK.format(task=self.task, notes=(self.notes + "\n") if self.notes else "", w=w * self.scale, h=h * self.scale)
-        self.pending[i] = (self.s2.ask(text, [frame], schema=SCHEMA, key=f"dir{i}:{tick}", scale=self.scale), tick, time.time(), frame.copy() if self.verify else None, None)
+        self.pending[i] = (self.s2.ask(text, [frame], schema=SCHEMA, key=f"dir{i}:{tick}", scale=self.scale), tick, time.time(), frame.copy() if self.verify else None, None, feats)
         self.last[i], self.calls = tick, self.calls + 1
 
     def ready(self):
         out = []
-        for i, (f, tick, t0, frame, first) in list(self.pending.items()):
+        for i, (f, tick, t0, frame, first, feats) in list(self.pending.items()):
             if not f.done():
                 continue
             del self.pending[i]
@@ -57,7 +57,7 @@ class Director:
                 self.rejected += not ok
                 if ok:
                     self.answers += 1
-                    out.append((i, tick) + first)
+                    out.append((i, tick) + first + (feats,))
                 continue
             pt = None
             if isinstance(a, dict) and isinstance(a.get("point"), list) and len(a["point"]) == 2:
@@ -66,10 +66,10 @@ class Director:
                 fh.write(json.dumps({"env": int(i), "tick": int(tick), "secs": round(time.time() - t0, 2), "answer": a}) + "\n")
             if pt is not None and frame is not None:
                 what = a.get("target")
-                self.pending[i] = (self.s2.ask(CHECK.format(target=what, task=self.task), [crop(frame, pt)], schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what))
+                self.pending[i] = (self.s2.ask(CHECK.format(target=what, task=self.task), [crop(frame, pt)], schema=YES, key=f"chk{i}:{tick}", scale=1), tick, t0, None, (pt, a.get("verb", "go"), what), feats)
                 continue
             self.answers += pt is not None
-            out.append((i, tick, pt, (a or {}).get("verb", "go"), (a or {}).get("target")))
+            out.append((i, tick, pt, (a or {}).get("verb", "go"), (a or {}).get("target"), feats))
         return out
 
     def reset(self, i):
