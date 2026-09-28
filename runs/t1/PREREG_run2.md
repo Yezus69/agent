@@ -7,3 +7,5 @@ Run 2 (arm c): the kill rule stops arm a at 30 min (20:31) if it still has 0 con
 Expected (mine): attempts per minute >= 1.0 per 24 envs (2.5x); Luna-confirmed landings >= 5 in 90 min; frozen S2-OFF pound on the post in >= 5% of course episodes: 25%; a frozen star: 5%.
 Kill: 30 min into arm c with < 5 attempts or 0 confirmations -> stop, look, revise the plan with S2 again.
 Evaluation: as PREREG_star.md (S2-OFF 64 episodes seed 9300 vs r5a, S2-ON as the ceiling), telemetry-scored, films looked at.
+
+Amendment 2026-09-27 20:36 CDT: at 30 min arm a had 8 checks and 0 confirmations (b: 4 and 1); in BOTH arms the executor made no attempt after minute ~12 although course entry stayed at ~60% of episodes; deaths per 16 episodes fell from 12-13 to 7. Reading: with -20 per death at the Chomp and no positive reward there, PPO learned to avoid the Chomp's plateau, so the executor never engaged (the 'avoid dying' agent). Run 2 keeps the approach shaping toward S2's objects and lowers the death penalty to -5 (Task death weight, now a flag); arm b is left unchanged as the pre-registered run.

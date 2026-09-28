@@ -175,6 +175,7 @@ def arguments():
     p.add_argument("--task", help="reader.pt: reward from the agent's own HUD reading (coins, stars, lives; course = coin counter shown); without --learn it logs the reward of frozen play")
     p.add_argument("--shuffle-coins", action="store_true", help="control: each env is paid the coin pickups of the previous env")
     p.add_argument("--coin", type=float, default=1.0, help="task: reward per coin increment")
+    p.add_argument("--death", type=float, default=20.0, help="task: penalty when a course visit ends in black frames without a star")
     p.add_argument("--plan", help="plan.json written by System 2 (objects, verbs, steps): executed as exploration inside the course; certified successes pay and are imitated")
     p.add_argument("--task-diagnostic", help="x,y,z,radius,limit: reward from TELEMETRY, diagnostic of the learning machinery only")
     p.add_argument("--lr", type=float, default=1e-4)
@@ -229,7 +230,7 @@ if __name__ == "__main__":
                 from couch.agent.hud import Reader
                 from couch.agent.reward import Task
 
-                task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, shuffle=args.shuffle_coins)
+                task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
             elif args.task_diagnostic:
                 x, y, z, radius, limit = map(float, args.task_diagnostic.split(","))
                 task = DiagnosticTask(env.n, (x, y, z), radius, int(limit), run / "visits.jsonl")
