@@ -7,7 +7,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from couch.agent.avatar import Avatar
 from couch.agent.explore import FULL, NEUTRAL, SXY, wrap
+from couch.agent.reward import mass
 from couch.agent.spot import Spot
 
 CHECK = ("This is one 640x480 frame from Super Mario 64. Judge each statement about THIS frame only and answer JSON only, a list of {n} booleans in order: {statements}. "
@@ -23,6 +25,9 @@ class Plan:
     def __init__(self, n, spec, buttons, log, seed=0, device="cuda", ask=None, workers=4, cap=4000, after=12, hold=8, radius=(15.0, 90.0), pay=10.0, touch=0.5, touch_cap=30):
         self.n, self.spec, self.log, self.after, self.hold, self.radius, self.pay_each, self.touch, self.touch_cap = n, spec, log, after, hold, radius, pay, touch, touch_cap
         self.det = {k: (Spot(v["detector"], device), float(v.get("thr", 0.5))) for k, v in spec["objects"].items()}
+        self.run = {k: np.zeros(n, int) for k in self.det}
+        self.ctx = {k: (Avatar(v["probe"], device), float(v.get("least", 3.0)), int(v.get("window", 200)), int(v.get("sightings", 3))) for k, v in spec.get("context", {}).items()}
+        self.sight = {k: np.zeros((n, w), bool) for k, (_, _, w, _) in self.ctx.items()}
         self.feet = Spot(spec["avatar"], device)
         self.verbs = {k: np.array([[b in s.split("+") for b in buttons] for s in v], np.int64) for k, v in spec["verbs"].items()}
         self.steps = spec["steps"]
@@ -38,6 +43,10 @@ class Plan:
     def reset(self, i):
         self.step[i], self.count[i], self.busy[i], self.wait[i], self.seg[i], self.touched[i], self.due[i], self.driving[i] = 0, 0, -1, 0, -1, 0, -1, False
         self.r[i] = self.rng.uniform(*self.radius)
+        for k in self.run:
+            self.run[k][i] = 0
+        for k in self.sight:
+            self.sight[k][i] = False
 
     def judge(self, frame, statements):
         from PIL import Image
@@ -59,7 +68,14 @@ class Plan:
         det = {}
         for k, (s, thr) in self.det.items():
             p, base, h = s(patches)
-            det[k] = (p.cpu().numpy() >= thr, base.cpu().numpy(), h.cpu().numpy())
+            seen = p.cpu().numpy() >= thr
+            self.run[k] = np.where(seen, self.run[k] + 1, 0)
+            det[k] = (seen, base.cpu().numpy(), h.cpu().numpy())
+        for k, (a, least, w, _) in self.ctx.items():
+            hit = (mass(a.prob(patches).float()) >= least).cpu().numpy()
+            if a.g is not None:
+                hit &= (a.gate(patches) > 0.5).cpu().numpy()
+            self.sight[k][np.arange(n), self.clock % w] = hit
         pf, feet, _ = self.feet(patches)
         pf, feet = pf.cpu().numpy(), feet.cpu().numpy()
         ok = pf >= self.feet.thr
@@ -74,8 +90,11 @@ class Plan:
             obj = st.get("goto") or st.get("near")
             seen, base, _ = det[obj]
             du, dv = base[i, 0] - self.fu[i], self.fv[i] - base[i, 1]
-            atop = seen[i] and abs(du) < 20 and -45 < dv < 8
-            near = seen[i] and abs(du) < self.r[i] and ((-45 < dv < 30) if st.get("ground", True) else dv > 30)
+            c = st.get("context")
+            firm = self.run[obj][i] >= 5 and (c is None or self.sight[c][i].sum() >= self.ctx[c][3])
+            seen = seen & (self.run[obj] >= 2)
+            atop = firm and abs(du) < 20 and -45 < dv < 8
+            near = firm and abs(du) < self.r[i] and ((-45 < dv < 30) if st.get("ground", True) else dv > 30)
             if st.get("near") and atop and self.touched[i] < self.touch_cap:
                 self.pay[i] += self.touch
                 self.touched[i] += 1

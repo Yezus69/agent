@@ -79,10 +79,10 @@ def test_plan_steps(tmp_path, monkeypatch):
     w.star[35:, 0] = [1.0, 170.0, 60.0]
     p, calls = make(w, tmp_path, [[True, False], [True, True]], monkeypatch)
     out, drive, pays = run(p, w, T)
-    assert drive[:, 0].all() and not drive[:, 1].any()
+    assert drive[1:, 0].all() and not drive[0, 0] and not drive[:, 1].any()
     assert (out[:, 1] == np.array([7, 0, 0, 0, 0, 0])).all()
-    right = SXY[out[0, 0, 0]]
-    assert right[0] > 0.5 and out[0, 0, 1:].sum() == 0
+    right = SXY[out[1, 0, 0]]
+    assert right[0] > 0.5 and out[1, 0, 1:].sum() == 0
     assert p.step[0] >= 1 and (out[10, 0, 1:] == 0).all()
     verbs = np.flatnonzero((out[:, 0, 1] == 1) | (out[:, 0, 3] == 1))
     assert len(verbs) >= 5, verbs
@@ -111,4 +111,4 @@ def test_plan_reset_and_star(tmp_path, monkeypatch):
     p, calls = make(w, tmp_path, [], monkeypatch)
     p.step[0] = 2
     out, drive, pays = run(p, w, T)
-    assert drive[:, 0].all() and (out[:, 0, 1] == 1).sum() >= 4 and not calls
+    assert drive[1:, 0].all() and (out[:, 0, 1] == 1).sum() >= 4 and not calls
