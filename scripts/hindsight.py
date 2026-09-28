@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
-from couch.agent.hindsight import Episodes, collate, extract, losses
+from couch.agent.hindsight import Episodes, Planned, collate, extract, losses
 from couch.agent.policy import Policy
 
 
@@ -122,6 +122,76 @@ def cmd_fit(a):
             net.save(a.out, hindsight={"cache": a.cache, "held": a.held, "step": step})
 
 
+
+def planned_eval(net, ep, rng, n=512, dev="cuda"):
+    from couch.agent.ppo import logp
+
+    items = [ep.sample(rng) for _ in range(n)]
+    res = {}
+    with torch.no_grad():
+        for name in ("real", "decoy"):
+            nll, tw, w = 0.0, 0.0, 0.0
+            for s in range(0, n, 64):
+                b = collate(items[s:s + 64], dev)
+                real = b["vec"].clone()
+                if name == "decoy":
+                    b["vec"], b["heat"] = b["vec"].roll(1, 1), b["heat"].roll(1, 1)
+                    b["vec"][..., :5] = real[..., :5]
+                h = torch.zeros(1, b["tok"].shape[1], net.cfg["hid"], device=dev)
+                st, bt, _, _ = net(b["tok"].float(), b["prev"], b["vec"], h, b["heat"])
+                on = b["on"] & b["valid"] & (b["vec"][..., 0] > 0)
+                nll += float(-(logp(st, bt, b["act"]) * on).sum())
+                cell = st.argmax(-1)
+                sx, sy = (cell % 5 - 2).float(), (cell // 5 - 2).float()
+                cos = (sx * real[..., 5] - sy * real[..., 6]) / (torch.hypot(sx, sy) * torch.hypot(real[..., 5], real[..., 6])).clamp(min=1e-6)
+                tw += float(((cos > 0.7).float() * on).sum())
+                w += float(on.sum())
+            res[name] = {"nll": round(nll / w, 4), "toward": round(tw / w, 3)}
+        b = collate(items, dev)
+        on = b["on"] & b["valid"]
+        cell = b["act"][..., 0]
+        sx, sy = (cell % 5 - 2).float(), (cell // 5 - 2).float()
+        cos = (sx * b["vec"][..., 5] - sy * b["vec"][..., 6]) / (torch.hypot(sx, sy) * torch.hypot(b["vec"][..., 5], b["vec"][..., 6])).clamp(min=1e-6)
+        res["data"] = {"toward": round(float((cos[on & (torch.hypot(sx, sy) > 0)] > 0.7).float().mean()), 3)}
+    return res
+
+
+def cmd_distill(a):
+    dev = "cuda"
+    files = sorted(Path(a.cache).glob("*.npz"))
+    tr, te = split(files, a.held.split(","))
+    ept, epe = Planned(tr), Planned(te)
+    print(json.dumps({"train_ends": len(ept.ends), "test_ends": len(epe.ends)}), flush=True)
+    prior = Policy.load(a.policy, dev)
+    prior = prior.grow(1) if not prior.cfg["gmap"] else prior
+    net = Policy.load(a.policy, dev)
+    net = net.grow(1) if not net.cfg["gmap"] else net
+    for m in net.modules():
+        if isinstance(m, torch.nn.Dropout):
+            m.p = 0.0
+    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
+    rng = np.random.default_rng(a.seed)
+    log = open(Path(a.out).with_suffix(".jsonl"), "a")
+    row = {"step": 0, "test": planned_eval(net, epe, np.random.default_rng(7))}
+    print(json.dumps(row), flush=True)
+    t0 = time.time()
+    for step in range(1, a.steps + 1):
+        b = collate([ept.sample(rng) for _ in range(a.batch)], dev)
+        b["on"] = b["on"] & (b["vec"][..., 0] > 0)
+        net.train()
+        loss, st = losses(net, prior, b, a.beta)
+        opt.zero_grad()
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+        opt.step()
+        net.eval()
+        if step % a.every == 0 or step == a.steps:
+            row = {"step": step, "min": round((time.time() - t0) / 60, 1), "train": st, "test": planned_eval(net, epe, np.random.default_rng(7))}
+            print(json.dumps(row), flush=True)
+            log.write(json.dumps(row) + chr(10))
+            log.flush()
+            net.save(a.out, distill={"cache": a.cache, "held": a.held, "step": step})
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -141,8 +211,19 @@ def main():
     f.add_argument("--beta", type=float, default=1.0)
     f.add_argument("--every", type=int, default=250)
     f.add_argument("--seed", type=int, default=0)
+    d = sub.add_parser("distill")
+    d.add_argument("--cache", required=True)
+    d.add_argument("--out", required=True)
+    d.add_argument("--policy", default="runs/s1/r5a/policy.pt")
+    d.add_argument("--held", default="e2")
+    d.add_argument("--steps", type=int, default=2000)
+    d.add_argument("--batch", type=int, default=48)
+    d.add_argument("--lr", type=float, default=3e-4)
+    d.add_argument("--beta", type=float, default=1.0)
+    d.add_argument("--every", type=int, default=250)
+    d.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
-    {"extract": cmd_extract, "fit": cmd_fit}[a.cmd](a)
+    {"extract": cmd_extract, "fit": cmd_fit, "distill": cmd_distill}[a.cmd](a)
 
 
 if __name__ == "__main__":

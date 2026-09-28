@@ -40,3 +40,17 @@ def test_carry_and_pack(tmp_path):
     assert s is not None and s["on"].sum() == 10
     y = ep.relabel(s, s["track"][::-1])
     assert not np.allclose(y["heat"], s["heat"])
+
+
+def test_planned_windows(tmp_path):
+    from couch.agent.hindsight import Planned
+
+    f = fake(tmp_path)
+    z = dict(np.load(f))
+    g = np.full((len(z["pad"]), 5), -1.0, np.float32)
+    g[60:100] = [200, 120, 2, 150, 160]
+    z["goal"] = g
+    np.savez(f, **z)
+    pl = Planned([f], win=20)
+    x = pl.sample(np.random.default_rng(0))
+    assert x["tok"].shape[0] == 20 and x["on"].any() and x["vec"][x["on"]][:, 3].all()
