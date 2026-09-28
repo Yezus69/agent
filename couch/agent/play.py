@@ -94,7 +94,7 @@ def log(run, row):
         fh.write(json.dumps(row) + "\n")
 
 
-def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, plan=None, H=120, babble=0.0):
+def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperature=1.0, device="cuda", watch=None, eyes=None, ppo=None, task=None, save=None, save_every=20, delay=0, hold=0.0, plan=None, H=120, babble=0.0, mpc=None):
     run, dev, n = Path(run), torch.device(device), env.n
     buttons = getattr(env, "buttons", ())
     bab = Babble(n, env.factors, [b.startswith("C_") for b in buttons] + [False] * (len(env.factors) - 1 - len(buttons)), babble, seed) if babble else None
@@ -140,6 +140,9 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             goal, gmap = (torch.as_tensor(x, device=dev) for x in task.inputs()) if hasattr(task, "inputs") else (None, None)
             st, bt, v, h2 = net.step(tok, prev, goal, h, gmap)
             act = net.sample(st, bt, temperature, gen)
+            if mpc is not None:
+                mpc.observe(seen, task.fu, task.fv, task.seen, pad, d)
+                act, _ = mpc(act, tok, [g if task.on[i] else None for i, g in enumerate(task.goal)], [task.verbs[v] for v in task.verb])
             if hasattr(task, "acted"):
                 act = task.acted(act)
             if plan is not None and hist_tok is None:
@@ -213,7 +216,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
                     row |= {"deadlines": env.deadline_stats(), "latency_ms": np.percentile(lats, [50, 99]).round(1).tolist() if lats else None}
                 row |= {"loop_ms": {k: np.percentile(v, [50, 99, 100]).__mul__(1000).round(1).tolist() for k, v in clock.items() if v}}
                 clock = {k: [] for k in clock}
-                log(run, row | (task.stats() | (plan.stats() if plan is not None else {}) if task and not ppo else {}))
+                log(run, row | (task.stats() | (plan.stats() if plan is not None else {}) | (mpc.stats() if mpc is not None else {}) if task and not ppo else {}))
     finally:
         for i in range(n):
             rec.close(i, {"ticks": int(etick[i]), "censored": True})

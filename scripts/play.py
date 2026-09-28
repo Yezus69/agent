@@ -186,6 +186,7 @@ def arguments():
     p.add_argument("--director-every", type=int, default=40, help="ticks between System 2 calls per env")
     p.add_argument("--no-self-goals", action="store_true", help="drill: only System 2 sets goals")
     p.add_argument("--verify", action="store_true", help="director: a second strict call on a crop around each point before it becomes a goal")
+    p.add_argument("--mpc", help="forward model .pt: goals are executed by a 10 Hz planner over the learned forward model")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
@@ -268,7 +269,12 @@ if __name__ == "__main__":
                 spec = json.loads(Path(args.plan).read_text())
                 (run / "plan.json").write_text(json.dumps(spec, indent=1))
                 plan = Plan(env.n, spec, env.buttons, run / "plan.jsonl", seed=args.seed)
-            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, plan=plan, babble=args.babble)
+            mpc = None
+            if args.mpc:
+                from couch.agent.planner import Planner
+
+                mpc = Planner(env.n, args.mpc, tuple(env.buttons))
+            out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, plan=plan, babble=args.babble, mpc=mpc)
         else:
             course = explorer(args, env, run) if args.explore else None
             out = play(env, run, args.minutes, seed=args.seed, episodes=args.episodes, film=args.film, shuffle=args.shuffle, watch=miles, stride=args.stride, babble=args.babble, course=course)

@@ -1,0 +1,97 @@
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+
+import cv2
+import numpy as np
+import torch
+
+from couch.agent.forward import K, Forward, flow_at, pads, programs, window
+from couch.agent.hindsight import BLK, H, W
+
+VERB = {"go": 0, "jump": 1, "pound": 2}
+
+
+def blocks(a, b, dis):
+    fl = dis.calc(a, b, None)
+    return np.median(fl.reshape(H // BLK, BLK, W // BLK, BLK, 2).transpose(0, 2, 1, 3, 4).reshape(H // BLK, W // BLK, -1, 2), 2)
+
+
+class Planner:
+    def __init__(self, n, path, buttons, device="cuda", commit=8, depth=2.0, workers=8):
+        self.n, self.dev, self.commit, self.depth = n, device, commit, depth
+        self.net = Forward.load(path, device)
+        a, z = buttons.index("A"), buttons.index("Z")
+        self.progs, self.kinds = programs(len(buttons), a, z)
+        self.P = torch.as_tensor(np.stack([pads(p) for p in self.progs]), device=device, dtype=torch.float32)
+        self.dis = [cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST) for _ in range(n)]
+        self.gray, self.back = [None] * n, [deque(maxlen=3) for _ in range(n)]
+        self.feet, self.pads = [deque(maxlen=4) for _ in range(n)], [deque(maxlen=4) for _ in range(n)]
+        self.plan, self.left, self.pos = [None] * n, np.zeros(n, int), np.zeros(n, int)
+        self.pool = ThreadPoolExecutor(workers)
+        self.used, self.window = np.zeros(n, bool), []
+
+    def observe(self, frames, fu, fv, seen, pad, d):
+        gray = [cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2GRAY) for f in frames]
+        prev = self.gray
+        bl = list(self.pool.map(lambda i: blocks(gray[i], prev[i], self.dis[i]) if prev[i] is not None and not d[i] else None, range(self.n)))
+        for i in range(self.n):
+            if d[i]:
+                self.back[i].clear(), self.feet[i].clear(), self.pads[i].clear()
+                self.plan[i], self.left[i] = None, 0
+            if bl[i] is not None:
+                self.back[i].append(bl[i])
+            self.feet[i].append(np.array([fu[i], fv[i], float(seen[i])]))
+            self.pads[i].append(pad[i].copy())
+        self.gray = gray
+
+    def ready(self, i):
+        return len(self.back[i]) == 3 and len(self.feet[i]) == 4 and all(f[2] > 0 for f in self.feet[i]) and len(self.pads[i]) == 4
+
+    def context(self, i, tok):
+        fs = list(self.feet[i])
+        f = fs[-1][:2]
+        pooled = tok.reshape(3, 5, 4, 5, 32).mean((1, 3)).reshape(-1)
+        disp = np.concatenate([(f - fs[-1 - j][:2]) / 20 for j in (1, 2, 3)])
+        bk = list(self.back[i])
+        ground = np.concatenate([flow_at(bk[-j], f, [f]) / 20 for j in (1, 2, 3)])
+        return np.concatenate([window(tok, f[0], f[1], 2), pooled, f / [W, H], [1.0], disp, ground, pads(np.stack(list(self.pads[i]))).reshape(-1)]).astype(np.float32)
+
+    @torch.no_grad()
+    def __call__(self, act, tok, goals, verbs):
+        out = act.clone()
+        self.used[:] = False
+        todo = [i for i in range(self.n) if goals[i] is not None and self.ready(i)]
+        for i in range(self.n):
+            if goals[i] is None:
+                self.plan[i], self.left[i] = None, 0
+        run = [i for i in todo if not (self.plan[i] is not None and self.left[i] > 0)]
+        if run:
+            tk = tok[run].float().cpu().numpy()
+            C = torch.as_tensor(np.stack([self.context(i, t) for i, t in zip(run, tk)]), device=self.dev)
+            Q = torch.as_tensor(np.stack([np.concatenate([window(t, goals[i][0], goals[i][1], 1), (goals[i] - self.feet[i][-1][:2]) / 100, goals[i] / [W, H]]) for i, t in zip(run, tk)]).astype(np.float32), device=self.dev)
+            Q0 = torch.as_tensor(np.stack([goals[i] - self.feet[i][-1][:2] for i in run]).astype(np.float32), device=self.dev)
+            nc = len(self.P)
+            cand = self.P.repeat(len(run), 1, 1)
+            pred = self.net(C, Q, cand, Q0).view(len(run), nc, K, 2)
+            dist = torch.hypot(pred[..., 0], self.depth * pred[..., 1])
+            score, _ = dist.min(-1)
+            for j, i in enumerate(run):
+                s = score[j].clone()
+                allow = torch.as_tensor(self.kinds == verbs[i], device=self.dev) | (verbs[i] == "go")
+                s[~allow] = 1e9
+                b = int(s.argmin())
+                self.plan[i], self.left[i], self.pos[i] = self.progs[b], (self.commit if self.kinds[b] != "go" else 1), 0
+                self.window.append((verbs[i], self.kinds[b], float(s[b])))
+        for i in todo:
+            if self.plan[i] is None:
+                continue
+            step = self.plan[i][min(self.pos[i], K - 1)]
+            out[i] = torch.as_tensor(step[: out.shape[1]], device=out.device, dtype=out.dtype)
+            self.pos[i] += 1
+            self.left[i] -= 1
+            self.used[i] = True
+        return out, self.used.copy()
+
+    def stats(self):
+        w, self.window = self.window, []
+        return {"plans": len(w), "plan_score_med": round(float(np.median([x[2] for x in w])), 1) if w else None}
