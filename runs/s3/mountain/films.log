@@ -1,0 +1,27 @@
+Loading weights:   0%|          | 0/211 [00:00<?, ?it/s]Loading weights:   5%|▍         | 10/211 [00:00<00:02, 77.52it/s]Loading weights:  46%|████▌     | 97/211 [00:00<00:00, 474.05it/s]Loading weights:  70%|███████   | 148/211 [00:00<00:00, 402.30it/s]Loading weights:  95%|█████████▍| 200/211 [00:00<00:00, 439.67it/s]Loading weights: 100%|██████████| 211/211 [00:00<00:00, 399.24it/s]
+{"ep": "runs/d1/e4/off/episodes/e00_00000.npz", "frames": 1687, "s": 5}
+{"ep": "runs/d1/e4/off/episodes/e00_00001.npz", "frames": 4687, "s": 16}
+{"ep": "runs/d1/e4/off/episodes/e00_00002.npz", "frames": 6000, "s": 22}
+{"ep": "runs/d1/e4/off/episodes/e01_00000.npz", "frames": 7687, "s": 28}
+{"ep": "runs/d1/e4/off/episodes/e01_00001.npz", "frames": 10687, "s": 38}
+{"ep": "runs/d1/e4/off/episodes/e01_00002.npz", "frames": 12000, "s": 43}
+{"ep": "runs/d1/e4/off/episodes/e02_00000.npz", "frames": 13687, "s": 48}
+{"ep": "runs/d1/e4/off/episodes/e02_00001.npz", "frames": 16687, "s": 57}
+{"ep": "runs/d1/e4/off/episodes/e02_00002.npz", "frames": 18000, "s": 63}
+{"ep": "runs/d1/e4/off/episodes/e03_00000.npz", "frames": 19875, "s": 69}
+{"ep": "runs/d1/e4/off/episodes/e03_00001.npz", "frames": 22875, "s": 80}
+{"ep": "runs/d1/e4/off/episodes/e03_00002.npz", "frames": 24001, "s": 84}
+{"ep": "runs/d1/e4/off/episodes/e04_00000.npz", "frames": 25876, "s": 91}
+{"ep": "runs/d1/e4/off/episodes/e04_00001.npz", "frames": 28876, "s": 100}
+{"ep": "runs/d1/e4/off/episodes/e04_00002.npz", "frames": 30002, "s": 104}
+{"ep": "runs/d1/e4/off/episodes/e05_00000.npz", "frames": 31877, "s": 111}
+{"ep": "runs/d1/e4/off/episodes/e05_00001.npz", "frames": 34877, "s": 121}
+{"ep": "runs/d1/e4/off/episodes/e05_00002.npz", "frames": 36003, "s": 125}
+{"ep": "runs/d1/e4/off/episodes/e06_00000.npz", "frames": 38065, "s": 132}
+{"ep": "runs/d1/e4/off/episodes/e06_00001.npz", "frames": 41065, "s": 142}
+{"ep": "runs/d1/e4/off/episodes/e06_00002.npz", "frames": 42003, "s": 147}
+{"ep": "runs/d1/e4/off/episodes/e07_00000.npz", "frames": 44065, "s": 153}
+{"ep": "runs/d1/e4/off/episodes/e07_00001.npz", "frames": 47065, "s": 163}
+{"ep": "runs/d1/e4/off/episodes/e07_00002.npz", "frames": 48003, "s": 165}
+mountain {"thr": 0.3, "fires": 1036, "per_1000_all": 21.58, "per_1000_course_reader": 38.6, "per_1000_not_course": 6.12, "held_2_film_frames_per_1000": 14.69, "held_3_film_frames_per_1000": 11.4, "episodes_with_fire": 22, "fires_on_bob": 1006, "fires_off_bob": 30, "angle_err_base_ray_vs_mario_to_king": {"n": 1006, "p25_50_75_90": [46.0, 52.6, 63.4, 72.8], "within_30": 0.028, "within_60": 0.661}, "control_camera_heading_same_frames": {"n": 1006, "p25_50_75_90": [33.8, 47.8, 60.8, 74.2], "within_30": 0.176, "within_60": 0.738}, "ray_pitch_deg_50": 2.8, "mario_y_10_50_90": [-0.0, 336.0, 768.0], "mario_cells_1000": [[-1000, 1000, 111], [-6000, 6000, 106], [-3000, 5000, 102], [-2000, 5000, 86], [-4000, 5000, 83], [-5000, 5000, 51]], "dist_mario_to_king_xz_50": 11232, "object_xyz_ray_clusters": [{"xyz": [444, 690, 5445], "rays": 500, "of": 1006, "near": "elevator", "near_dist": 1487}, {"xyz": [-2454, 973, -1720], "rays": 212, "of": 506, "near": "chomp_gate", "near_dist": 4474}]}
+shuffled {"thr": 0.0516, "fires": 1274, "per_1000_all": 26.54, "per_1000_course_reader": 38.6, "per_1000_not_course": 15.59, "held_2_film_frames_per_1000": 10.48, "held_3_film_frames_per_1000": 6.46, "episodes_with_fire": 24, "fires_on_bob": 886, "fires_off_bob": 388, "angle_err_base_ray_vs_mario_to_king": {"n": 886, "p25_50_75_90": [38.2, 66.6, 107.7, 152.5], "within_30": 0.152, "within_60": 0.422}, "control_camera_heading_same_frames": {"n": 886, "p25_50_75_90": [41.5, 67.0, 117.5, 146.4], "within_30": 0.161, "within_60": 0.422}, "ray_pitch_deg_50": 5.5, "mario_y_10_50_90": [-0.0, 11.0, 768.0], "mario_cells_1000": [[-3000, 0, 131], [1000, 4000, 125], [-3000, 1000, 88], [-2000, -2000, 66], [1000, 3000, 55], [-3000, -5000, 40]], "dist_mario_to_king_xz_50": 8068, "object_xyz_ray_clusters": [{"xyz": [-2539, 345, 1206], "rays": 191, "of": 886, "near": "post", "near_dist": 2919}, {"xyz": [1254, 378, 4849], "rays": 136, "of": 695, "near": "elevator", "near_dist": 436}]}

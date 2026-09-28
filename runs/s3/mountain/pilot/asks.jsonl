@@ -1,0 +1,30 @@
+{"name": "00016_dev2_e17_00000_d05000.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Close-up green terrain and pit wall; no identifiable distant mountain."}}
+{"name": "00006_dev1_e22_00000_d04900.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only a close grassy slope and mottled wall are visible; no identifiable mountain."}}
+{"name": "00014_d1e4off_e04_00001_d02390.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only the nearby path, trees, and distant boundary walls are visible; the summit mountain is not clearly identifiable."}}
+{"name": "00001_d1e4off_e19_00001_d05480.jpg", "answer": {"mountain": null, "foot": null, "evidence": "No mountain visible; frame shows close mottled pit walls and a white sloped surface."}}
+{"name": "00035_dev1_e08_00001_d03550.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only nearby ground, the sign platform, and distant pit walls are visible; the mountain is not identifiable."}}
+{"name": "00025_dev2_e04_00000_d01570.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Nearby pit walls, a stone block, and ground are visible; the mountain is not."}}
+{"name": "00037_dev4_e17_00000_d04570.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Nearby pit wall and stone ledge; the distant mountain is not visible."}}
+{"name": "00015_dev4_e01_00001_d02570.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only the nearby pit walls and distant low course walls are visible; the central summit mountain is not identifiable."}}
+{"name": "00026_b2p1_e16_00001_f01122.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only the brown mottled pit walls and floor are visible; no mountain."}}
+{"name": "00036_d1e4off_e09_00000_d03620.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Nearby Chain Chomp enclosure and walls; no identifiable central mountain visible."}}
+{"name": "00009_dev1_e16_00000_d03130.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Close-up green slope and brown pit wall; the distant mountain is not visible."}}
+{"name": "00038_dev4_e11_00001_d05370.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only nearby pit walls and ground are visible."}}
+{"name": "00028_b2p1_e17_00000_d02130.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only close pit walls and ground are visible; the distant mountain is not."}}
+{"name": "00004_dev2_e16_00000_d03520.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Mountain not visible; frame shows a nearby pit, fence, and level-edge walls."}}
+{"name": "00017_dev4_e12_00000_d01510.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Enclosed brown pit walls; no distant green-and-grey mountain visible."}}
+{"name": "00019_dev3_e18_00000_d01310.jpg", "answer": {"mountain": null, "foot": null, "evidence": "The view is inside the brown-walled pit; the mountain is not visible."}}
+{"name": "00027_b2p1_e08_00000_f01372.jpg", "answer": {"mountain": [321, 69, 640, 127], "foot": null, "evidence": "Distant green-and-grey mountain ridge above the far wall; its base is hidden."}}
+{"name": "00018_dev2_e14_00000_d02730.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only a close green ledge and mottled pit wall are visible; no mountain."}}
+{"name": "00029_dev2_e21_00000_d05640.jpg", "answer": {"mountain": null, "foot": null, "evidence": "No identifiable mountain; the view is dominated by the nearby pit wall and grassy ledge."}}
+{"name": "00002_b2p1_e18_00002_f01127.jpg", "answer": {"mountain": null, "foot": null, "evidence": "The visible brown rock wall is a nearby pit wall; the mountain is not clearly visible."}}
+{"name": "00020_b2p1_e23_00000_f00562.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Interior painting room; Bob-omb Battlefield mountain is not visible."}}
+{"name": "00031_b2p1_e05_00001_f04012.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Close-up grass terrain and a nearby white rock face; the distant mountain is not visible."}}
+{"name": "00030_dev2_e17_00000_d04130.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only a close brown pit wall and a narrow view of grass are visible; no identifiable mountain."}}
+{"name": "00010_dev4_e12_00000_d01080.jpg", "answer": {"mountain": null, "foot": null, "evidence": "No identifiable huge tiered mountain; only low hills and pit walls are visible."}}
+{"name": "00042_d1e4off_e02_00001_d02030.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only nearby mottled pit walls and ground are visible."}}
+{"name": "00041_b2p1_e01_00002_f03472.jpg", "answer": {"mountain": [0, 72, 640, 185], "foot": null, "evidence": "Green-and-grey tiered mountain ridge in the background; its base is obscured by nearer ground."}}
+{"name": "00021_dev1_e07_00000_d03550.jpg", "answer": {"mountain": [0, 0, 640, 175], "foot": [0, 140, 305, 175], "evidence": "Distant green mountain behind fence; base meets ground along the horizon."}}
+{"name": "00005_b2p1_e05_00001_f01717.jpg", "answer": {"mountain": null, "foot": null, "evidence": "A close grey-brown pit wall and grassy floor fill the view; the mountain is not visible."}}
+{"name": "00000_dev2_e19_00000_d03550.jpg", "answer": {"mountain": null, "foot": null, "evidence": "Only close brown pit walls and floor are visible; no mountain."}}
+{"name": "00007_b2p1_e08_00001_f00637.jpg", "answer": {"mountain": null, "foot": null, "evidence": "No distinct mountain summit or tiered green slopes are visible; the distant brown rock wall and nearby terrain do not match."}}
