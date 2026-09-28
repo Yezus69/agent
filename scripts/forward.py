@@ -13,21 +13,22 @@ import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from couch.agent.forward import AIR, DEPTH, LAND, NB, START, ZL, Forward, ahead, context, events, pads, programs, query, samples
+from couch.agent.forward import AIR, DEPTH, LAND, NB, START, ZL, Forward, ahead, back, context, events, pads, programs, query, samples
+from couch.agent.hindsight import H, W
 
 KEYS = ("ctx", "chunk", "a", "q", "y", "m", "q0")
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def one(args):
-    f, k, near, far, stride, act = args
-    return samples(dict(np.load(f)), np.random.default_rng(zlib.crc32(Path(f).name.encode())), k=k, near=near, far=far, stride=stride, act=act)
+    f, k, near, far, stride, act, hind = args
+    return samples(dict(np.load(f)), np.random.default_rng(zlib.crc32(Path(f).name.encode())), k=k, near=near, far=far, stride=stride, act=act, hind=hind)
 
 
-def build(files, k, near, far, stride, workers, act=0):
+def build(files, k, near, far, stride, workers, act=0, hind=0):
     ctx, chunk, rows = [], [], []
     with Pool(workers) as p:
-        for c, ch, r in p.imap_unordered(one, [(str(f), k, near, far, stride, act) for f in files]):
+        for c, ch, r in p.imap_unordered(one, [(str(f), k, near, far, stride, act, hind) for f in files]):
             rows += [(x[0] + len(ctx),) + x[1:] for x in r]
             ctx += c
             chunk += ch
@@ -182,7 +183,7 @@ def fit(a):
     if data.exists():
         D = load(data)
     elif any(sets.values()):
-        D = {s: build(f, a.k, a.near, a.far, a.stride, a.workers, a.act) for s, f in sets.items() if f}
+        D = {s: build(f, a.k, a.near, a.far, a.stride, a.workers, a.act, a.hind) for s, f in sets.items() if f}
         np.savez(data, **{f"{s}.{k}": v for s, d in D.items() for k, v in d.items()})
     else:
         D = {}
@@ -240,48 +241,121 @@ def attempts(f, runs):
 
 
 @torch.no_grad()
-def scores(net, rows, perm=None, dev=DEV):
+def scores(net, rows, chunks=None, dev=DEV):
     C = torch.as_tensor(np.stack([r["ctx"] for r in rows]), device=dev)
     Q = torch.as_tensor(np.stack([r["q"] for r in rows]), device=dev)
     Q0 = torch.as_tensor(np.stack([r["q0"] for r in rows]), device=dev)
-    P = torch.as_tensor(np.stack([r["chunk"] for r in rows]), device=dev)[:, :net.k]
-    if perm is not None:
-        P = P[torch.as_tensor(perm, device=dev)]
-    out = []
-    for s in range(0, len(rows), 512):
+    P = torch.as_tensor(np.stack([r["chunk"] for r in rows])[:, None] if chunks is None else chunks, device=dev, dtype=torch.float32)[:, :, :net.k]
+    r, out = P.shape[1], []
+    step = max(1, 4096 // r)
+    for s in range(0, len(rows), step):
+        e = slice(s, s + step)
+        p = P[e].reshape(-1, *P.shape[2:])
         if net.cfg.get("heads"):
-            _, e = net(C[s:s + 512], Q[s:s + 512], P[s:s + 512], Q0[s:s + 512], ev=True)
-            out.append(e[..., 0].mean(0).cpu().numpy())
+            out.append(net(C[e], Q[e], p, Q0[e], ev=True)[1][..., 0].mean(0).view(-1, r).cpu().numpy())
         else:
-            p = net(C[s:s + 512], Q[s:s + 512], P[s:s + 512], Q0[s:s + 512])
-            out.append(-torch.hypot(p[..., 0], DEPTH * p[..., 1])[:, START:].min(-1).values.cpu().numpy())
-    return np.concatenate(out)
+            tr = net(C[e], Q[e], p, Q0[e])
+            out.append(-torch.hypot(tr[..., 0], DEPTH * tr[..., 1])[:, START:].min(-1).values.view(-1, r).cpu().numpy())
+    out = np.concatenate(out)
+    return out[:, 0] if chunks is None else out
 
 
-def swap(rows, seed=3):
+def foreign(rows, k=20, seed=3):
     rng = np.random.default_rng(seed)
-    perm = np.arange(len(rows))
-    for v in {r["verb"] for r in rows}:
-        idx = [i for i, r in enumerate(rows) if r["verb"] == v]
-        for i in idx:
-            other = [j for j in idx if rows[j]["file"] != rows[i]["file"]]
-            perm[i] = rng.choice(other) if other else i
-    return perm
+    out = np.zeros((len(rows), k), int)
+    for i, r in enumerate(rows):
+        other = [j for j, o in enumerate(rows) if o["verb"] == r["verb"] and o["file"] != r["file"]]
+        out[i] = rng.choice(other, k, replace=len(other) < k)
+    return out
 
 
-def boot(rows, S, pairs, n=2000, seed=4):
+def within(net, rows, idx):
+    ch = np.stack([r["chunk"] for r in rows])
+    s = scores(net, rows, np.concatenate([ch[:, None], ch[idx]], 1))
+    return s[:, 0] - s[:, 1:].mean(1), (s[:, 1:] < s[:, :1]).mean(1)
+
+
+def pad0(rows, folds=5):
+    from sklearn.linear_model import LogisticRegression
+    ch = np.stack([r["chunk"] for r in rows])
+    ea = (ch[:, 1:, 2] > 0) & (ch[:, :-1, 2] <= 0)
+    ez = (ch[:, 1:, 4] > 0) & (ch[:, :-1, 4] <= 0)
+    first = lambda x: np.where(x.any(1), x.argmax(1), 40) / 40
+    X = np.stack([np.log1p([r["r0"] for r in rows]), [r["verb"] for r in rows], ea.sum(1), ez.sum(1), first(ea), first(ez), (np.abs(ch[:, 13:, :2]).sum(-1) == 0).mean(1)], 1)
+    y = np.array([r["landed"] for r in rows])
+    films = sorted({r["file"] for r in rows})
+    fold = np.array([films.index(r["file"]) % folds for r in rows])
+    out = np.zeros(len(rows))
+    for f in range(folds):
+        m = LogisticRegression(max_iter=1000).fit(X[fold != f], y[fold != f])
+        out[fold == f] = m.decision_function(X[fold == f])
+    return out
+
+
+def landings(f, runs, truth=True):
+    run, stem = f.name.split("_")[0], f.stem.split("_", 1)[1]
+    tr = Path(runs[run]) / "eval_trace" / f"{stem}.npz"
+    if truth and not tr.exists():
+        return []
+    e = dict(np.load(f))
+    z = np.load(tr) if truth else None
+    pad, feet = e["pad"], e["feet"]
+    n = min(len(pad), len(z["y"])) if truth else len(pad)
+    A = (pad[:, 1] > 0) & ~np.concatenate([[False], pad[:-1, 1] > 0])
+    Z = (pad[:, 3] > 0) & ~np.concatenate([[False], pad[:-1, 3] > 0])
+    rows = []
+    for t in np.flatnonzero(A):
+        if t < 4 or t + 41 >= n or not (feet[t - 3:t + 1, 2] >= 0.5).all() or not (e["dark"][t:t + 41] >= 20).all():
+            continue
+        if truth:
+            air = (z["action"] & 0x800) > 0
+            g = np.flatnonzero(~air[t + 3:t + 30])
+            if z["level"][t] != 9 or not len(g):
+                continue
+            l = t + 3 + int(g[0])
+            if feet[l, 2] < 0.5 or air[l + 3] or z["health"][l + 3] != z["health"][t] or abs(z["y"][l + 3] - z["y"][l]) >= 10:
+                continue
+            dy, dh = z["y"][l] - z["y"][t], np.hypot(z["x"][l] - z["x"][t], z["z"][l] - z["z"][t])
+            kind = "raised" if dy >= 80 and dy / max(dh, 1.0) >= 0.5 else "flat" if abs(dy) < 10 else None
+            if kind is None:
+                continue
+        else:
+            l, kind, dy = t + 15, "hind", 0.0
+            if feet[l, 2] < 0.5:
+                continue
+        c = context(e, t)
+        q = back(e, t, l)
+        if not (np.isfinite(c).all() and np.isfinite(q).all() and 0 <= q[0] < W and 0 <= q[1] < H):
+            continue
+        rows.append({"file": f.name, "path": str(f), "t": int(t), "l": int(l), "kind": kind, "verb": 2 if Z[t + 1:t + 13].any() else 1, "rise": float(dy),
+                     "ctx": c, "q": query(e, t, q), "q0": (q - feet[t, :2]).astype(np.float32), "chunk": pads(pad[t:t + 40])})
+    return rows
+
+
+def boot_mean(rows, v, n=2000, seed=5):
     files = sorted({r["file"] for r in rows})
     by = defaultdict(list)
     for i, r in enumerate(rows):
         by[r["file"]].append(i)
+    rng = np.random.default_rng(seed)
+    m = [v[np.concatenate([by[f] for f in rng.choice(files, len(files))])].mean() for _ in range(n)]
+    return [round(float(np.percentile(m, 2.5)), 3), round(float(np.percentile(m, 97.5)), 3)]
+
+
+def boot(rows, S, pairs, n=2000, seed=4, key="file"):
+    files = sorted({r[key] for r in rows})
+    by = defaultdict(list)
+    for i, r in enumerate(rows):
+        by[r[key]].append(i)
     land = np.array([r["landed"] for r in rows])
     rng, diffs = np.random.default_rng(seed), defaultdict(list)
     for _ in range(n):
         idx = np.concatenate([by[f] for f in rng.choice(files, len(files))])
         for a, b in pairs:
-            x, y = auc(S[a][idx][land[idx]], S[a][idx][~land[idx]]), auc(S[b][idx][land[idx]], S[b][idx][~land[idx]])
+            x = auc(S[a][idx][land[idx]], S[a][idx][~land[idx]])
+            y = 0.5 if b is None else auc(S[b][idx][land[idx]], S[b][idx][~land[idx]])
             if x is not None and y is not None:
-                diffs[f"{a}-{b}"].append(x - y)
+                diffs[f"{a}-{b or 'chance'}"].append(x - y)
     return {k: [round(float(np.percentile(v, 2.5)), 3), round(float(np.percentile(v, 97.5)), 3)] for k, v in diffs.items()}
 
 
@@ -324,24 +398,49 @@ def look(rows, s, net, runs, path, n=12, dev=DEV):
 
 def evaluate(a):
     runs = dict(x.split("=") for x in a.runs.split(","))
-    files = [Path(f) for g in a.files.split(",") for f in sorted(Path().glob(g))]
-    with Pool(a.workers) as p:
-        rows = [r for rs in p.starmap(attempts, [(f, runs) for f in files]) for r in rs]
+    glob = lambda x: [Path(f) for g in x.split(",") if g for f in sorted(Path().glob(g))]
     nets = {k: Forward.load(v, DEV) for k, v in (x.split("=") for x in a.nets.split(","))}
+    with Pool(a.workers) as p:
+        rows = [r for rs in p.starmap(attempts, [(f, runs) for f in glob(a.files)]) for r in rs]
+        extra = [r for rs in p.starmap(attempts, [(f, runs) for f in glob(a.extra)]) for r in rs]
+        lands = [r for rs in p.starmap(landings, [(f, runs) for f in glob(a.landings)]) for r in rs]
+        lands += [r for rs in p.starmap(landings, [(f, runs, False) for f in glob(a.hind)]) for r in rs]
+    for r in rows:
+        r["env"] = "_".join(r["file"].split("_")[:2])
     S = {k: scores(n, rows) for k, n in nets.items()}
-    if a.m in nets:
-        S[f"{a.m}_tts"] = scores(nets[a.m], rows, swap(rows))
     S["r0"] = -np.array([r["r0"] for r in rows])
+    S["pad0"] = pad0(rows)
+    idx = foreign(rows)
+    for k, n in nets.items():
+        S[f"{k}_within"] = within(n, rows, idx)[0]
     subsets = {"all": lambda r: True, "pound": lambda r: r["verb"] == 2, "jump": lambda r: r["verb"] == 1, "sight": lambda r: r["sight"], "near60": lambda r: r["r0"] < 60}
     subsets |= {k: (lambda r, k=k: r["file"].startswith(k + "_")) for k in sorted({r["file"].split("_")[0] for r in rows})}
-    subsets |= {f"pound_z{d}": (lambda r, d=d: r["verb"] == 2 and r["zd"] == d) for d in sorted({r["zd"] for r in rows if r["verb"] == 2})}
     res = {}
     for k, sel in subsets.items():
-        idx = np.array([sel(r) for r in rows], bool)
-        if idx.any():
-            res[k] = table([r for r, i in zip(rows, idx) if i], {n: s[idx] for n, s in S.items()})
+        m = np.array([sel(r) for r in rows], bool)
+        if m.any():
+            res[k] = table([r for r, i in zip(rows, m) if i], {n: s[m] for n, s in S.items()})
+    r0 = np.array([r["r0"] for r in rows])
+    bins = np.digitize(r0, np.quantile(r0, [0.2, 0.4, 0.6, 0.8]))
+    res["r0_quintiles"] = [table([r for r, i in zip(rows, bins == b) if i], {n: s[bins == b] for n, s in S.items() if not n.endswith("_within")}) for b in range(5)]
     if a.m in nets:
-        res["ci"] = boot(rows, S, [(a.m, o) for o in S if o != a.m])
+        pairs = [(a.m, o) for o in S if o != a.m and not o.endswith("_within")] + [(f"{k}_within", None) for k in nets]
+        res["ci_film"] = boot(rows, S, pairs)
+        res["ci_env"] = boot(rows, S, pairs, key="env")
+    if extra:
+        res["extra"] = {k: {"n": len(extra), "landed": int(sum(r["landed"] for r in extra)), "pred_landed_if_missed": round(float(np.mean([(s >= 0) if n.cfg.get("heads") else (s > -LAND) for s, r in zip(scores(n, extra), extra) if not r["landed"]])), 3)} for k, n in nets.items()}
+        res["extra"]["by_zd"] = {int(z): sum(1 for r in extra if r["zd"] == z) for z in sorted({r["zd"] for r in extra})}
+    if lands:
+        li = foreign(lands)
+        rk = {k: within(n, lands, li)[1] for k, n in nets.items()}
+        res["landings"] = {}
+        for kind in sorted({r["kind"] for r in lands}):
+            m = np.array([r["kind"] == kind for r in lands])
+            sub = [r for r, i in zip(lands, m) if i]
+            res["landings"][kind] = {"n": int(m.sum()), "films": len({r["file"] for r in sub}), **{k: round(float(v[m].mean()), 3) for k, v in rk.items()}}
+            if a.m in nets and a.shuf in nets and m.any():
+                res["landings"][kind]["ci_m_minus_shuf"] = boot_mean(sub, rk[a.m][m] - rk[a.shuf][m])
+                res["landings"][kind]["ci_m"] = boot_mean(sub, rk[a.m][m])
     Path(a.out).write_text(json.dumps(res, indent=1))
     if a.m in nets:
         look(rows, S[a.m], nets[a.m], runs, Path(a.out).with_suffix(".look.png"))
@@ -365,6 +464,7 @@ def main():
     f.add_argument("--epochs", type=int, default=30)
     f.add_argument("--g", type=int, default=256)
     f.add_argument("--heads", type=int, default=0)
+    f.add_argument("--hind", type=int, default=0, help="at every button press edge, the feet this many ticks later tracked back to the press is a query")
     f.add_argument("--workers", type=int, default=14)
     f.add_argument("--act", type=int, default=0, help="every tick within this many ticks of an active jump/pound goal is an anchor")
     f.add_argument("--reuse", default="", help="data files of earlier builds whose sets are merged with the samples built here")
@@ -373,6 +473,10 @@ def main():
     e.add_argument("--nets", required=True, help="name=path,...")
     e.add_argument("--m", default="m", help="the model whose paired bootstrap and chunk-swap control are reported")
     e.add_argument("--files", required=True, help="cache globs, comma separated")
+    e.add_argument("--extra", default="", help="cache globs whose attempts are reported only as the rate of misses predicted as landed")
+    e.add_argument("--landings", default="", help="cache globs whose telemetry-selected raised/flat landings get the within-state rank (evaluation only)")
+    e.add_argument("--hind", default="", help="cache globs whose own-sense hindsight queries (feet 15 ticks after each A press) get the within-state rank")
+    e.add_argument("--shuf", default="m_shuf")
     e.add_argument("--runs", default="b3=runs/s3/b3,b4=runs/s3/b4,b5=runs/s3/b5,b6=runs/s3/b6,b7=runs/s3/b7,b8=runs/s3/b8,b9=runs/s3/b9,p1=runs/b2/p1,p2=runs/b2/p2")
     e.add_argument("--workers", type=int, default=8)
     a = p.parse_args()

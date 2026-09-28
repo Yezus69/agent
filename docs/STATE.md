@@ -93,10 +93,25 @@ learn events where they are cheap, and keep a distilled actor so the pad is alwa
   frame pairs, verified); M at 256 candidates must be measured in the real-time loop, not beside a live run; E1 must include the b8/b9
   timing-variant attempts.
 
-## E1 (pre-registered 2026-09-28 ~14:40 CDT; full text runs/e1/PREREG.md, reviewed by 4 critics before commit)
-Parts: E1-1 consequence-model AUC on the 559 held-out attempts (kill < 0.72, pass >= 0.75 plus film-clustered margins over r0, M_shuf and a
-pad-mechanics logistic, and a within-state chunk-swap control: the approved "shuffled-pad <= 0.60" measured within state, because r0 alone
-gives 0.667 across attempts); E1-1b raised landings (82 held-out, within-state rank >= 0.70); E1-2 land-on-top head (Luna pilot first,
-truth = telemetry for evaluation only); E1-3 place identity (same place/different view vs different place, AUC >= 0.70); E1-4 one-agent tick
-p99 <= 50 ms. Found while pre-registering: the approved AUC label contains no raised landing (0 of 162 positives); raised landings are 1.5%
-of own course landings and the post has none, so E1 cannot test the post; no film ever turns the camera.
+## E1 result (2026-09-28 14:40 CDT; pre-registered 13:52 CDT commit 42c0daf; runs/e1/PREREG.md, runs/e1/RESULT.md)
+E1 FAILS, so E2 has not run (owner's rule). No game was run; stars 0. ~1.6 GPU-hours, 137 Luna calls (meter unchanged).
+- E1-1 PASS, the kill criterion: the consequence model M (couch/agent/forward.py, 5 bootstrap event heads: arrive, touch, signed miss;
+  runs/e1/m1/forward.pt) scores landed-vs-missed AUC 0.849 on the 559 held-out attempts (FM4+b6/b7 0.689, goal distance alone 0.667,
+  M on shuffled chunks 0.725, a pad-mechanics logistic 0.747; film CIs of all differences above 0). Within-state chunk swap: 0.754 vs
+  0.498 for the shuffled model. On b8/b9 post pounds (33, none landed) M predicts no landing (FM4 18%).
+- E1-1b PASS: for the 82 held-out raised landings (1.5% of own course landings) M ranks the played chunk above 79% of foreign chunks
+  (CI 0.73-0.85; shuffled 0.46). M knows which pad puts Mario on a raised surface. No held-out landing on the post exists.
+- E1-2 FAIL (robust): Luna labels "landed on top" from a before/after pair at precision 0.86 but recall 0.20 (upper CI 0.32); it says no
+  whenever the camera re-frames and the take-off height leaves the view. The design's land-on-top head has no System 2 label source.
+- E1-3 FAIL on the literal control only: the R-net (couch/agent/reach.py) tells the same place seen from another direction from a
+  different place at AUC 0.885 (token-cosine 0.747), but its shuffled-label control scored 0.614 > 0.60; post-hoc fair nulls score
+  0.52-0.63, so that bar sits inside the null's spread on 32 films. It would call 54% of true revisits novel.
+- E1-4 PASS: one agent at 10 Hz on an idle 4090, tick p99 48.2 ms (actor pad p99 26 ms, M ready within 50 ms on 99.9% of ticks). The GPU
+  sits at its idle clock; with a trainer on the same GPU p99 32 ms; 4 agents p99 82 ms (M ready 51%). Real time = one agent per GPU as built.
+- Caveat: the approved AUC label only means "standing on that flat point within 4 s"; E1-1b is the E2-relevant test.
+- Owner decisions needed before any online run: (1) replace the S2-labelled land-on-top head by M's own arrive event at the target's
+  top point (S2 verified box -> top point; M already ranks raised landings) or pre-register a changed label design (landing frame by own
+  senses, a view that keeps the take-off point); (2) accept E1-3 on its effect size or re-test with more films and a fair null;
+  (3) E2 at one real-time agent per GPU. SM64 pad timings still define M's training label (events() A/Z windows): replace with an own-sense
+  settle in E2.
+
