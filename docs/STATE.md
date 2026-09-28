@@ -1,6 +1,37 @@
 2026-09-25: tree cleaned to adapters, perception, HUD, frozen castle driver, recorder/runtime, evaluation; retired code at tag pre-map-2026-09-25.
 
-# State (updated 2026-09-28 05:00 CDT: S1 is commandable: a forward model learned from own babble + a 10 Hz planner reaches screen goals 26.8% vs 8.1%, and distilled into the one network 21.2%; S2 (Luna) is a precise director of visible targets, not a navigator; the Chomp post is not yet pounded. Read the section below first.)
+# State (updated 2026-09-28 10:00 CDT: session 'all stars', in progress. Stars persist in the game's own save; E4's failure was System 2 precision and latency, not System 1; System 1 now sees System 2's named objects itself (Sight) and the D4 gate keeps the castle chain; the climb is the next capability. Read the section below first.)
+
+## 2026-09-28 (Opus, in progress): all stars; first the Chain Chomp star through the general loop, then the climb
+
+Owner: multiple distinct BoB stars, frozen, new seeds, control, no per-star recipes; at 09:44 CDT: "agent will need to learn mountain climbing capability; I am after all stars".
+Pre-registrations and results: runs/s3/PREREG.md (dev runs), runs/fm3/PREREG.md, runs/b2/PREREG.md (D4), runs/s3/s2prec/RESULT.md.
+
+Done and measured:
+- The game's own save persists per env slot (couch/adapter/fleet.py: the richer save wins across the alternating boot dirs); a save with a star boots
+  into the castle grounds with the HUD star count, no intro (checked). Stars are scored as an increase within an episode with tick and position
+  (scripts/play.py stars_gained, star_events). Reward code already takes the episode's first star reading as baseline.
+- E4 re-read from films and telemetry: its System 2 goals never reached the real post. All 20 v2 goals were issued in the pit, where Luna called
+  the checkered elevator's pole (black hub) "the Chain Chomp's post"; near the real post Luna's points were right (102 of 111 over all E4 asks) but
+  arrived 12 s late (p50 under 24-env load, p90 19 s) after r5a had carried Mario past, and the flow carry dropped them. Over all 7,654 E4 asks:
+  733 points, 115 on the post (15.7%). System 1 was never tested on the real post.
+- Target memory (couch/agent/drill.py, --memory): Luna's answer becomes a DINOv3 prototype of the asked frame, re-found on live frames (46-49% of
+  visible-post frames at match 0.50-0.55, 1-2% wrong). Useful but limited: the post is visible and near in 0.6% of r5a's frames.
+- Sight (--sight spec): System 1's own heads for the objects System 2 named (Spot heads trained on Luna's verified labels of own frames) start
+  directed goals with System 2's verb. post_v3c: 77% recall on near-visible post frames, 4 false fires in 9,565 r5a frames, 2.9 px. In dev1 all
+  56 sight goals were near the post, none in the pit. Sight goals trust the detector; flow bridges at most 8 ticks (the lunging Chomp dragged a
+  flow-carried goal onto its own body).
+- D4 (runs/b2/PREREG.md): gated distillation, the one network keeps r5a as a frozen tower used whenever no goal is given (goal-free output equal
+  to r5a, max diff 0.0), branch = D3 when a goal is given. Online: course 23/24 (= r5a; D3 13/24), goals alone 18.6% vs 8.1% r5a vs 11.5% decoy.
+  Castle forgetting fixed by construction.
+- System 2's star choice (runs/s3/luna_r2.json): from where the agent goes only the gate star chains from visible targets; red coins need the
+  mountain and the cannon island, 100 coins has ~60-80 reachable coins; the mountain climb unlocks most other stars. Luna's climb task text:
+  runs/s3/task_climb.txt.
+
+Open (what blocks a star now): System 1's approach and aim near the post. dev1 (sight + planner fm2): within 300 of the post 15 traces, Mario on
+top once, 3 pound landings within 300, 0 on the post; goals lost as the camera turns, and the planner fired pounds at far targets because it
+scored the closest screen distance at any tick (a jump's apex crosses a far target's pixel). FM3 (4-s horizon, far queries, b1+b2 data, acts
+scored where Mario lands and rests) is training; dev2 (System 2 on + memory + sight) and dev3 (climb Director) are running.
 
 ## 2026-09-27 late night (Opus): the S1/S2 interface, from first principles
 
