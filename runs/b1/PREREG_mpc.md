@@ -15,3 +15,18 @@ Primary: telemetry arrival (Mario within 100 units of the goal's ground point du
 units away). Pass: MPC - BASE >= +0.10 and MPC - MPC_DECOY >= +0.10, episode-bootstrap CIs excluding 0.
 Secondary: self-measured hit rate per verb; ground pounds (telemetry action) on pound goals; course entries per arm.
 My odds: 55%. Time limit: ~15 min per arm.
+
+## Result (2026-09-28 01:17 CDT): PRIMARY PASSED
+runs/b1/mpc_result.jsonl (scripts/drills.py --audit; telemetry only to score). 24 episodes per arm, 29 course episodes each.
+- BASE (r5a alone): 998 scored goals, telemetry arrival 8.1%, goals lost 81%.
+- MPC (planner toward the goal): 624 goals, arrival 26.8% (go 28.6%, jump 27.8%, pound 19.4%), lost 34%.
+- MPC_DECOY (planner toward a decoy): 729 goals, arrival 8.9%, lost 56%.
+- MPC - BASE +0.186 [0.146, 0.226]; MPC - MPC_DECOY +0.178 [0.139, 0.220] (episode bootstrap). Both bars (+0.10) met.
+- Verbs: a real ground pound (telemetry action) during 87% of pound goals (decoy arm 78%: the verb is followed wherever
+  the planner aims), but also during 51% of go goals (go allows every program kind: too much jumping). Self-measured hits
+  stay low (1.6%): grounded arrival within 12 px for 2 ticks rarely happens while the planner keeps hopping.
+- Castle chain kept: course 23/24 in all arms, median course entry 168 s; deaths 9 (MPC) vs 13 (BASE).
+- LOOKED (runs/b1/look_mpc_e03.png): Mario hops and pounds toward the red goals in the pit and on the plateau; between goals
+  r5a's route (pit, elevator, plateau) still drives.
+Reading: System 1 can now be commanded: a forward model learned from ~40 min of own babble (no reward, no telemetry)
+plus a 10 Hz search over 51 button programs brings Mario to arbitrary screen goals 3.3x as often as the policy alone.
