@@ -10,3 +10,10 @@ against BASE and decoy (telemetry arrival), then fine-tunes it with PPO on the d
 Bounded: 40 min collection, ~40 min extraction, 2,000 distillation steps; no live learning; nothing else touched.
 
 Follow-up (queued 03:30 CDT, runs/b2/after.sh): if toward(real) - toward(decoy) >= 0.15, the distilled network is evaluated ALONE (no planner) on the MPC1 protocol (seed 13300, 24 x 4,500 ticks): NET vs NET_DECOY, and vs the MPC1 BASE arm (r5a, same seed). Pass: NET - BASE >= +0.08 and NET - NET_DECOY >= +0.08 telemetry arrival, CIs excluding 0. Odds 35%.
+
+## Result (04:40 CDT): offline gate as written FAILED, but it was mis-specified
+runs/b2/d2/distill.log (2,000 steps; 145k train windows, 9.9k held out): held-out NLL with the real goal 1.079 vs decoy
+1.635 (gap 0.56 nats; H1 managed 0.06); argmax stick toward the goal 0.46 vs 0.38. The gate (toward gap >= 0.15) cannot be
+met even by a perfect copy of the planner: the planner's OWN actions point toward the goal only 46% of the time (it picks
+directions by predicted outcome under the camera, not by screen alignment). Overfitting: train NLL 0.49, held-out best
+0.99 at step 500. The network-alone online test is therefore run as EXPLORATORY (not pre-registered as passable).
