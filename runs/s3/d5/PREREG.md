@@ -1,4 +1,4 @@
-# D5: gated distillation of the FM3 planner (b3) on top of the fm2 planner (b2) (pre-registered 2026-09-28 11:10 CDT, before any fit)
+# D5: gated distillation of the FM3 planner (b3) on top of the fm2 planner (b2) (pre-registered 2026-09-28 10:57 CDT, before any fit)
 
 Design: exactly D4 (runs/b2/PREREG.md): ONE network file holding base = r5a exactly (frozen, no gradient) and branch = the grown r5a (goal heat
 map + 16-d goal vector); output = the branch's where the goal flag vec[...,0] > 0, else the base's. Only the branch trains (scripts/hindsight.py
@@ -16,3 +16,7 @@ Expected: property 0.0 exactly (odds 99%); on b3-held D5's real-goal NLL below D
 the new teacher's distribution, D4 never saw it); on b2-held D5 within 0.05 nats of D4 (odds 70%).
 Kill: property >= 1e-5 -> the file is not delivered. If D5 is not better than D4 on b3-held real NLL, report it and recommend keeping D4.
 No online test here (the main session runs it). Time limit 13:20 CDT.
+
+Amendment 11:25 CDT (before any fit): b5 (practice on the post, --explore-act 0.3, no self-set goals) is, like b4, not a teacher for imitation;
+D5 stays b2 + b3. A variant with only the b4/b5 act windows whose act landed (feet within 20 px of the goal point on a grounded tick after the
+act) may be reported if time allows; it is never chosen on held-out sets.

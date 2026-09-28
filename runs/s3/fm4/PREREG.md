@@ -1,4 +1,4 @@
-# FM4: forward model v4 = FM3 + the FM3 planner's own films with act attempts oversampled (pre-registered 2026-09-28 11:10 CDT, before any b3/b4 sample is built)
+# FM4: forward model v4 = FM3 + the FM3 planner's own films with act attempts oversampled (pre-registered 2026-09-28 10:57 CDT, before any b3/b4 sample is built)
 
 Why: in dev5 the FM3 planner walked Mario to 218 units of the Chain Chomp's post and past it. No pound program was ever predicted to land on
 the post's top, because the training films (b1 babble, b2 fm2-planner play) contain almost no landings on raised small objects. b3 (FM3 planner
@@ -33,3 +33,9 @@ wide; say so), 75% for the goal-query claim.
 Kill / default rule: wall-clock limit 13:20 CDT. If b4 is late, FM4 is first fitted on b3 (runs/s3/fm4/b3/) and reported, then refitted with b4
 (runs/s3/fm4/forward.pt) if time allows. FM4 becomes the recommended planner model only if it is not worse than FM3 by more than 1 px at 1 s on
 held_b2 goal queries and is better on held_b3 goal queries; otherwise report and keep FM3. No online run here (the main session decides).
+
+Amendment 11:25 CDT (before any b3/b4/b5 sample is built or any fit): the main session added a third collection runs/s3/b5 (GPU 2, 11:22-~12:05):
+b4's practice config (--explore-act 0.3) without self-set goals, so r5a carries Mario to the Chain Chomp's plateau and the planner practises
+pounds on the post (Sight goals). FM4 (final, runs/s3/fm4/forward.pt) = reused b1+b2 + b3 + b4 + b5, same sampler and --act 40 oversampling;
+b5 envs 20-23 are held out too; the attempts table is reported per run (b3, b4, b5) and pooled, and b5's Sight-goal attempts are the "raised"
+subset that matters. Order: FM4-b3 (runs/s3/fm4/b3/) first, then the final fit when b4 and b5 are extracted. Same kill/default rule.
