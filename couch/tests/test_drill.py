@@ -104,3 +104,38 @@ def test_drill_verbs_need_buttons(tmp_path):
     dr.acted(z)
     r, end, on = dr(None, frames(big, 0, n), None, d)
     assert end[0] and r[0] > 5
+
+
+class FakeS2:
+    def __init__(self, point):
+        self.point, self.futs = point, []
+
+    def ask(self, text, frames, **kw):
+        from concurrent.futures import Future
+
+        f = Future()
+        self.futs.append(f)
+        return f
+
+    def stats(self):
+        return {}
+
+
+def test_director_goal_is_carried(tmp_path):
+    from couch.agent.director import Director
+
+    n = 1
+    feet = Feet(n)
+    big = np.pad(texture(2), ((0, 0), (0, 200), (0, 0)), mode="wrap")
+    s2 = FakeS2(None)
+    di = Director(n, s2, "reach the tree", tmp_path / "dir.jsonl", every=1000)
+    dr = Drill(n, feet, lambda e, f, p, d: np.ones(n, bool), tmp_path / "d.jsonl", seed=0, director=di, self_goals=False, radius=(40, 41))
+    d = np.zeros(n, bool)
+    r, end, on = dr(None, frames(big, 0, n), None, d)
+    assert len(s2.futs) == 1 and not on.any()
+    for k in range(1, 6):
+        dr(None, frames(big, 3 * k, n), None, d)
+    s2.futs[0].set_result({"target": "tree", "point": [200.0, 300.0], "verb": "go", "why": "x"})
+    r, end, on = dr(None, frames(big, 18, n), None, d)
+    assert on[0] and dr.src[0]
+    np.testing.assert_allclose(dr.goal[0], [100 - 18, 150], atol=1.5)

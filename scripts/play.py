@@ -182,6 +182,9 @@ def arguments():
     p.add_argument("--verbs", default="0.5,0.3,0.2", help="drill: probabilities of go,jump,pound")
     p.add_argument("--shuffle-goals", action="store_true", help="drill control: the network sees another env's goal; success is measured on its own")
     p.add_argument("--gamma", type=float, default=0.995)
+    p.add_argument("--director", help="text file with System 2's task: Luna names the next visible target and verb on live frames (asynchronous) and it becomes a drill goal")
+    p.add_argument("--director-every", type=int, default=40, help="ticks between System 2 calls per env")
+    p.add_argument("--no-self-goals", action="store_true", help="drill: only System 2 sets goals")
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
@@ -240,7 +243,15 @@ if __name__ == "__main__":
                     from couch.agent.drill import Drill
 
                     hud = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=0, star=0, death=0, entry=0)
-                    task = Drill(env.n, args.drill, lambda e, f, p, d: hud(e, f, p, d)[2], run / "drill.jsonl", seed=args.seed, p=tuple(map(float, args.verbs.split(","))), buttons=tuple(env.buttons), shuffle=args.shuffle_goals)
+                    director = None
+                    if args.director:
+                        from couch.agent.director import Director
+                        from couch.agent.s2 import S2
+
+                        (run / "director_task.txt").write_text(Path(args.director).read_text())
+                        director = Director(env.n, S2(log=str(run / "s2.jsonl")), Path(args.director).read_text().strip(), run / "director.jsonl", every=args.director_every)
+                    task = Drill(env.n, args.drill, lambda e, f, p, d: hud(e, f, p, d)[2], run / "drill.jsonl", seed=args.seed, p=tuple(map(float, args.verbs.split(","))), buttons=tuple(env.buttons), shuffle=args.shuffle_goals,
+                                 director=director, self_goals=not args.no_self_goals)
                 else:
                     task = Task(env.n, Reader(args.task), run / "visits.jsonl", coin=args.coin, death=args.death, shuffle=args.shuffle_coins)
             elif args.task_diagnostic:

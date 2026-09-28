@@ -1,4 +1,5 @@
 import json
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -12,20 +13,36 @@ W, H, TOP = 320, 240, 40
 
 
 class Track:
-    def __init__(self, n, win=12, workers=8):
+    def __init__(self, n, win=12, workers=8, keep=60):
         self.n, self.win = n, win
         self.dis = [cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST) for _ in range(n)]
         self.prev = [None] * n
+        self.hist = [deque(maxlen=keep) for _ in range(n)]
         self.pool = ThreadPoolExecutor(workers)
+        self.solo = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
 
     def reset(self, i):
         self.prev[i] = None
+        self.hist[i].clear()
 
     def move(self, i, gray, pt, feet):
         p, self.prev[i] = self.prev[i], gray
         if p is None or pt is None:
             return pt
-        fl = self.dis[i].calc(p, gray, None)
+        return self.shift(self.dis[i].calc(p, gray, None), pt, feet)
+
+    def carry(self, i, pt, tick):
+        h = list(self.hist[i])
+        k = next((j for j, x in enumerate(h) if x[0] == tick), None)
+        if k is None:
+            return None
+        for (_, a, _), (_, b, feet) in zip(h[k:], h[k + 1:]):
+            pt = self.shift(self.solo.calc(a, b, None), pt, feet)
+            if pt is None or not (0 <= pt[0] < W and TOP <= pt[1] < H):
+                return None
+        return pt
+
+    def shift(self, fl, pt, feet):
         x, y = int(round(pt[0])), int(round(pt[1]))
         x1, x2, y1, y2 = max(x - self.win, 0), min(x + self.win + 1, W), max(y - self.win, 0), min(y + self.win + 1, H)
         if x1 >= x2 or y1 >= y2:
@@ -37,22 +54,27 @@ class Track:
             f = f[keep] if keep.sum() >= 20 else fl[max(y - 3 * self.win, 0):y + 3 * self.win + 1, max(x - 3 * self.win, 0):x + 3 * self.win + 1].reshape(-1, 2)
         return pt + np.median(f, 0)
 
-    def __call__(self, frames, goals, feet, alive):
+    def __call__(self, frames, goals, feet, alive, clock=None):
         gray = [cv2.cvtColor(np.ascontiguousarray(f), cv2.COLOR_RGB2GRAY) if a else None for f, a in zip(frames, alive)]
         out = list(self.pool.map(lambda i: self.move(i, gray[i], goals[i], feet[i]) if alive[i] else None, range(self.n)))
-        for i in np.flatnonzero(~np.asarray(alive)):
-            self.prev[i] = None
+        for i in range(self.n):
+            if not alive[i]:
+                self.reset(i)
+            elif clock is not None:
+                self.hist[i].append((int(clock[i]), gray[i], feet[i]))
         return out
 
 
 class Drill:
     def __init__(self, n, feet, gate, log, seed=0, verbs=VERBS, p=(0.5, 0.3, 0.2), buttons=("A", "B", "Z"), radius=(15, 110), timeout=50, reach=12.0, hold=2, recent=25,
-                 shaping=0.1, bonus=10.0, cost=0.02, pause=0.2, shuffle=False, dark=20, explore=0.2):
+                 shaping=0.1, bonus=10.0, cost=0.02, pause=0.2, shuffle=False, dark=20, explore=0.2, director=None, self_goals=True, s2_timeout=80):
         self.n, self.gate, self.log, self.verbs, self.p = n, gate, log, verbs, np.asarray(p) / np.sum(p)
         self.feet = Spot(feet) if isinstance(feet, str) else feet
         self.a, self.z = buttons.index("A"), buttons.index("Z")
         self.radius, self.timeout, self.reach, self.hold, self.recent = radius, timeout, reach, hold, recent
         self.shaping, self.bonus, self.cost, self.pause, self.shuffle, self.dark, self.explore = shaping, bonus, cost, pause, shuffle, dark, explore
+        self.director, self.self_goals, self.s2_timeout = director, self_goals, s2_timeout
+        self.src, self.what = np.zeros(n, bool), [None] * n
         self.rng = np.random.default_rng([seed, 11])
         self.track = Track(n)
         self.goal, self.verb, self.age, self.near, self.dist = [None] * n, np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.full(n, np.nan)
@@ -76,7 +98,7 @@ class Drill:
         g = self.goal[i]
         row = {"env": int(i), "ep": int(self.ep[i]), "tick": int(self.at[i]), "verb": self.verbs[self.verb[i]], "start": [round(float(x), 1) for x in self.start[i]], "r0": round(float(self.dist0[i]), 1),
                "how": how, "ticks": int(self.age[i]), "best": round(float(self.best[i]), 1), "end": [round(float(x), 1) for x in g] if g is not None else None,
-               "feet": [round(float(self.fu[i]), 1), round(float(self.fv[i]), 1)] if self.seen[i] else None}
+               "feet": [round(float(self.fu[i]), 1), round(float(self.fv[i]), 1)] if self.seen[i] else None, "src": "s2" if self.src[i] else "self", "what": self.what[i]}
         self.window.append(row)
         with open(self.log, "a") as f:
             f.write(json.dumps(row) + "\n")
@@ -104,11 +126,13 @@ class Drill:
         self.fu, self.fv = np.where(self.seen, base[:, 0], self.fu), np.where(self.seen, base[:, 1], self.fv)
         feet = [np.array([self.fu[i], self.fv[i]]) if self.seen[i] else None for i in range(n)]
         live = course & ~black & ~d
-        moved = self.track(frames, self.goal, feet, live)
+        moved = self.track(frames, self.goal, feet, live, self.clock)
         r, end = np.zeros(n, np.float32), np.zeros(n, bool)
         for i in range(n):
             if d[i]:
                 self.goal[i], self.wait[i], self.age[i], self.near[i], self.best[i] = None, 0, 0, 0, np.inf
+                if self.director:
+                    self.director.reset(i)
                 self.lastA[i] = self.lastZ[i] = self.pounded[i] = -999
                 continue
             if self.goal[i] is None:
@@ -135,15 +159,29 @@ class Drill:
                 r[i] += self.bonus
                 end[i] = True
                 self.close(i, "hit")
-            elif self.age[i] >= self.timeout:
+            elif self.age[i] >= (self.s2_timeout if self.src[i] else self.timeout):
                 end[i] = True
                 self.close(i, "timeout")
         self.wait = np.maximum(self.wait - live, 0)
-        for i in np.flatnonzero(live & self.seen & (self.wait == 0)):
+        if self.director:
+            for i, t0, pt, verb, what in self.director.ready():
+                pt = self.track.carry(i, pt, t0) if pt is not None and live[i] and self.seen[i] else None
+                if pt is None:
+                    continue
+                if self.goal[i] is not None:
+                    end[i] = True
+                    self.close(i, "replaced")
+                self.goal[i], self.verb[i], self.age[i], self.near[i], self.at[i], self.wait[i] = pt, self.verbs.index(verb) if verb in self.verbs else 0, 0, 0, self.clock[i], 0
+                self.start[i], self.dist[i], self.best[i], self.src[i], self.what[i] = pt.copy(), float(np.hypot(pt[0] - self.fu[i], pt[1] - self.fv[i])), np.inf, True, what
+                self.dist0[i] = self.dist[i]
+            for i in np.flatnonzero(live & self.seen):
+                if (self.goal[i] is None or not self.src[i]) and self.director.want(i, self.clock[i]):
+                    self.director.ask(i, frames[i], self.clock[i])
+        for i in np.flatnonzero(live & self.seen & (self.wait == 0) & self.self_goals):
             if self.goal[i] is None:
                 g = self.propose(i)
                 if g is not None:
-                    self.goal[i], self.verb[i], self.age[i], self.near[i], self.at[i] = g, self.rng.choice(len(self.verbs), p=self.p), 0, 0, self.clock[i]
+                    self.goal[i], self.verb[i], self.age[i], self.near[i], self.at[i], self.src[i], self.what[i] = g, self.rng.choice(len(self.verbs), p=self.p), 0, 0, self.clock[i], False, None
                     self.start[i], self.dist[i], self.best[i] = g.copy(), float(np.hypot(g[0] - self.fu[i], g[1] - self.fv[i])), np.inf
                     self.dist0[i] = self.dist[i]
         self.on = np.array([g is not None for g in self.goal]) & live
@@ -178,7 +216,8 @@ class Drill:
 
     def stats(self):
         w, self.window = self.window, []
-        out = {"goals": len(w), "hits": sum(x["how"] == "hit" for x in w), "lost": sum(x["how"] == "lost" for x in w)}
+        out = {"goals": len(w), "hits": sum(x["how"] == "hit" for x in w), "lost": sum(x["how"] == "lost" for x in w), "s2_goals": sum(x["src"] == "s2" for x in w), "s2_hits": sum(x["src"] == "s2" and x["how"] == "hit" for x in w)}
+        out |= self.director.stats() if self.director else {}
         for v in self.verbs:
             k = [x for x in w if x["verb"] == v]
             out[f"hit_{v}"] = round(sum(x["how"] == "hit" for x in k) / max(len(k), 1), 3)
