@@ -226,6 +226,7 @@ class Drill:
                 if self.director:
                     self.director.reset(i)
                 self.lastA[i] = self.lastZ[i] = self.pounded[i] = -999
+                self.snext[i] = 0
                 continue
             if self.goal[i] is None:
                 continue
@@ -271,7 +272,10 @@ class Drill:
                     continue
                 if self.memory and feats is not None:
                     self.mem[i] = {"v": prototype(feats, pt), "verb": vi, "what": what, "until": self.clock[i] + self.memory, "next": 0}
+                    self.mscore[i] = -1.0
                     self.mcount["remembered"] += 1
+                if self.goal[i] is not None and self.kind[i] == "sight":
+                    continue
                 pt = self.track.carry(i, pt, t0) if live[i] and self.seen[i] else None
                 if pt is None:
                     continue
@@ -295,8 +299,8 @@ class Drill:
                     self.begin(i, self.mpt[i].copy(), k["verb"], True, k["what"])
                     self.kind[i] = "mem"
                     self.mcount["reacq"] += 1
-                elif np.hypot(*(self.goal[i] - self.mpt[i])) > self.drift:
-                    self.goal[i] = self.mpt[i].copy()
+                elif self.kind[i] != "sight" and self.what[i] == k["what"] and np.hypot(*(self.goal[i] - self.mpt[i])) > self.drift:
+                    self.goal[i], self.ground[i] = self.mpt[i].copy(), self.mpt[i].copy()
                     self.mcount["reanchor"] += 1
             for i in np.flatnonzero(live & self.seen):
                 if (self.memory or self.sight or self.goal[i] is None or not self.src[i]) and self.director.want(i, self.clock[i]):
@@ -304,7 +308,7 @@ class Drill:
                     self.director.ask(i, frames[i], self.clock[i], patches[i].view(*GRID, -1).clone() if self.memory else None)
         for i in np.flatnonzero(live & self.seen):
             s = spied[i]
-            if s is None or self.clock[i] < self.snext[i] or (self.goal[i] is not None and self.src[i]):
+            if s is None or self.clock[i] < self.snext[i] or (self.goal[i] is not None and self.kind[i] == "sight"):
                 continue
             if self.goal[i] is not None:
                 end[i] = True

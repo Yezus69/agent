@@ -25,13 +25,17 @@ class Planner:
         a, z = buttons.index("A"), buttons.index("Z")
         self.progs, self.kinds, start, self.lock = programs(self.k, len(buttons), a, z)
         P = torch.as_tensor(np.stack([pads(p) for p in self.progs]), device=device, dtype=torch.float32)
-        late = torch.as_tensor(np.arange(self.k)[None] < start[:, None], device=device)
+        t = np.arange(self.k)[None]
+        press = np.argmax(self.progs[:, :, 1 + a] > 0, 1)
+        air = (t >= press[:, None]) & (t < np.where(start > press, start, press + 12)[:, None])
+        late = torch.as_tensor(t < start[:, None], device=device)
+        airborne = torch.as_tensor(np.where((self.kinds == "jump")[:, None], ~air, t < start[:, None]), device=device)
         self.cands = {}
         for v in VERB:
-            a = "jump" if v == "touch" else v
-            idx = np.flatnonzero((self.kinds == "go") | (self.kinds == a) | ((v == "go") & (self.lock > 1)))
-            kinds = np.where(self.kinds[idx] == a, v, self.kinds[idx])
-            self.cands[v] = (idx, P[idx], late[idx] & (v != "touch"), kinds, self.lock[idx] > 1)
+            act = "jump" if v == "touch" else v
+            idx = np.flatnonzero((self.kinds == "go") | (self.kinds == act) | ((v == "go") & (self.lock > 1)))
+            kinds = np.where(self.kinds[idx] == act, v, self.kinds[idx])
+            self.cands[v] = (idx, P[idx], (airborne if v == "touch" else late)[idx], kinds, self.lock[idx] > 1)
         self.dis = [cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST) for _ in range(n)]
         self.gray, self.back = [None] * n, [deque(maxlen=3) for _ in range(n)]
         self.feet, self.pads = [deque(maxlen=4) for _ in range(n)], [deque(maxlen=4) for _ in range(n)]
@@ -78,18 +82,18 @@ class Planner:
     def __call__(self, act, tok, goals, verbs, ground=None):
         out = act.clone()
         self.used[:] = False
-        todo = [i for i in range(self.n) if goals[i] is not None and self.ready(i)]
         for i in range(self.n):
-            if goals[i] is None:
+            if goals[i] is None and self.left[i] <= 1:
                 self.plan[i], self.left[i] = None, 0
-        run = [i for i in todo if not (self.plan[i] is not None and self.left[i] > 0)]
+        todo = [i for i in range(self.n) if (goals[i] is not None and self.ready(i)) or (self.plan[i] is not None and self.left[i] > 0)]
+        run = [i for i in todo if goals[i] is not None and not (self.plan[i] is not None and self.left[i] > 0)]
         if run:
             tk = tok[run].float().cpu().numpy()
             C = torch.as_tensor(np.stack([self.context(i, t) for i, t in zip(run, tk)]), device=self.dev)
             Q, Q0 = self.query(tk, run, goals)
             flat = ground is None or all(ground[i] is None or np.array_equal(ground[i], goals[i]) for i in run)
             Qg, Q0g = (Q, Q0) if flat else self.query(tk, run, [goals[i] if ground[i] is None else ground[i] for i in range(self.n)])
-            for v in {verbs[i] for i in run}:
+            for v in sorted({verbs[i] for i in run}):
                 js = [j for j, i in enumerate(run) if verbs[i] == v]
                 idx, P, late, kinds, now = self.cands[v]
                 score = self.score(C[js], Q[js], P, Q0[js], late, len(idx))

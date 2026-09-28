@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from couch.adapter.fleet import SAVE, carry_save
 from couch.adapter.sm64 import BUTTONS, MASKS, Sm64, stick_xy
 from couch.adapter.sm64_process import STRICT_EXE, Sm64BridgeError
 
@@ -247,6 +248,8 @@ class RtFleet:
         if self._closed:
             return None
         ep = int(self._episodes[i])
+        if ep:
+            carry_save(self._dir / f"sim{i}" / f"ep{ep - 1}" / SAVE, self._dir / f"sim{i}" / f"ep{ep}" / SAVE)
         return RtGame(
             self._dir / f"sim{i}" / f"ep{ep}", (self._seed + (i << 16) + ep) & 0xFFFFFFFF,
             framebuffer=self._framebuffer, prefix=self._prefix, buttons=self.buttons,

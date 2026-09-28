@@ -46,7 +46,7 @@ if __name__ == "__main__":
             cells = {tuple(c) for c in np.floor(p[m] / 500).astype(int).tolist()}
             rows.append({"w": int((q.stat().st_mtime - t0) / 60 // a.window), "course": bool(m.any()), "cells": cells, "canyon": float(canyon(p[m]).mean()) if m.any() else np.nan,
                          "king": float(np.linalg.norm(p[m] - KING, axis=1).min()) if m.any() else np.nan, "y": float(p[m, 1].max()) if m.any() else np.nan,
-                         "route": e["route_min"], "deaths": e["deaths"], "minutes": float(m.sum()) / 600, "star": bool(t["stars"].max() > 0),
+                         "route": e["route_min"], "deaths": e["deaths"], "minutes": float(m.sum()) / 600, "star": bool(t["stars"].max() > t["stars"][0]),
                          "point": float(np.linalg.norm(p[m] - point, axis=1).min()) if point is not None and m.any() else np.nan,
                          "high": bool(((np.linalg.norm(p[m] - point, axis=1) < 1500) & (p[m, 1] > 700)).any()) if point is not None and m.any() else False})
         out = {"run": str(run), "windows": []}
