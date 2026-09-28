@@ -21,7 +21,14 @@ Built (general, per game only the feet detector and the brief's verbs):
 - scripts/drills.py: scorer; --audit = telemetry arrival (Mario passes within 100 units of the goal's ground point).
 
 Experiment D1 (runs/d1/PREREG.md with amendment): goal-conditioned PPO on self-set drills from r5a, 90 min, two seeds (d1b GPU 1, d1c GPU 2); frozen evaluation REAL / SHUFFLED (decoy goal) / BASE (r5a, goal-blind) on seed 13100 by runs/d1/eval_chain.sh. The first D1 was stopped at 23 min after a 12-agent review found its self-measured success paid jumps in place and verbs done before the goal (all fixed). Parent base rate (frozen, new rules): self-measured hit 0.9%, telemetry arrival 11.7%.
-RESULT: (pending)
+RESULTS (details and verdicts in runs/d1/PREREG.md, runs/b1/PREREG.md, runs/b1/PREREG_mpc.md, runs/d1/PREREG_E4.md):
+- D1b/D1c goal-conditioned PPO on self-set drills: KILLED at 30 min in both seeds; the goal input stayed unused (on filmed goal ticks the stick points within 45 deg of the goal ~25% of the time, chance), PPO learned to avoid the lost-goal penalty. The self-set goals often sat on canyon walls (runs/d1/look_d1b_e01.png).
+- Diverse own data: in-course babble (runs/b1/c1, c2; 48 envs x 40 min, every tick filmed, 11 GB): r5a drives, the pad is babbled on ~70% of in-course 2-s segments.
+- H1 hindsight imitation (GCSL at 10 Hz: the feet at a grounded landing carried back by optical flow, labels 7.6 px median against telemetry; 383k landings): FAILED offline: the goal is worth 0.064 nats but the chosen stick ignores it (toward the goal 44.4% vs 43.6% with a decoy). Imitation learns 'repeat the previous action'.
+- Forward model (runs/b1/fm2/forward.pt): 15.7 px error at 1 s vs 24.1 for the action-shuffled model; the played pad chunk ranks first of 52 in 18.7% (chance 1.9%).
+- MPC1 PASSED: the 10 Hz planner over the forward model brings Mario to screen goals (telemetry arrival within 100 units) 26.8% vs 8.1% for r5a alone and 8.9% when it aims at a decoy (+18.6 [14.6, 22.6] and +17.8 [13.9, 22.0] points); goals lost 34% vs 81%; castle chain unchanged (23/24 course). FIRST TIME S1 CAN BE COMMANDED, from a model learned on own play with no reward.
+- E4 v1 (Luna directs the planner to the Chain Chomp post, no per-star code): FAILED, 0 pounds on the post in every arm: the planner pounded toward targets ~900 units away instead of walking there first (fixed: approach with walk programs, act when the verb's program is predicted to land within reach); E4 v2 running.
+- S2 client crash (a synchronous thread creation stalled 60 s inside the play loop) fixed: every Luna call is now asynchronous with timeouts and self-restart.
 
 Owner decision needed: couch/adapter/fleet.py deletes sm64_save_file.bin at every boot and reset, so stars never accumulate and star doors never open. The game's own save file is what a human keeps (it is not a savestate); all 120 stars need it persisted across episodes.
 
