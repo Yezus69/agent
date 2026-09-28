@@ -1,0 +1,109 @@
+{
+ "all": {
+  "n": 204,
+  "landed": 77,
+  "fm4": {
+   "pred_land_if_landed": 0.74,
+   "pred_land_if_not": 0.504,
+   "median_score_landed": 11.0,
+   "median_score_not": 19.3,
+   "auc": 0.656
+  },
+  "fm3": {
+   "pred_land_if_landed": 0.766,
+   "pred_land_if_not": 0.677,
+   "median_score_landed": 12.2,
+   "median_score_not": 14.6,
+   "auc": 0.561
+  },
+  "fm4shuf": {
+   "pred_land_if_landed": 0.364,
+   "pred_land_if_not": 0.315,
+   "median_score_landed": 24.9,
+   "median_score_not": 30.5,
+   "auc": 0.531
+  }
+ },
+ "pound": {
+  "n": 72,
+  "landed": 13,
+  "fm4": {
+   "pred_land_if_landed": 0.538,
+   "pred_land_if_not": 0.559,
+   "median_score_landed": 17.4,
+   "median_score_not": 17.1,
+   "auc": 0.565
+  },
+  "fm3": {
+   "pred_land_if_landed": 0.923,
+   "pred_land_if_not": 0.763,
+   "median_score_landed": 8.5,
+   "median_score_not": 9.5,
+   "auc": 0.606
+  },
+  "fm4shuf": {
+   "pred_land_if_landed": 0.231,
+   "pred_land_if_not": 0.339,
+   "median_score_landed": 30.3,
+   "median_score_not": 30.5,
+   "auc": 0.472
+  }
+ },
+ "jump": {
+  "n": 132,
+  "landed": 64,
+  "fm4": {
+   "pred_land_if_landed": 0.781,
+   "pred_land_if_not": 0.456,
+   "median_score_landed": 9.8,
+   "median_score_not": 20.3,
+   "auc": 0.699
+  },
+  "fm3": {
+   "pred_land_if_landed": 0.734,
+   "pred_land_if_not": 0.603,
+   "median_score_landed": 13.5,
+   "median_score_not": 17.2,
+   "auc": 0.589
+  },
+  "fm4shuf": {
+   "pred_land_if_landed": 0.391,
+   "pred_land_if_not": 0.294,
+   "median_score_landed": 24.1,
+   "median_score_not": 30.1,
+   "auc": 0.538
+  }
+ },
+ "near60": {
+  "n": 141,
+  "landed": 53,
+  "fm4": {
+   "pred_land_if_landed": 0.774,
+   "pred_land_if_not": 0.489,
+   "median_score_landed": 9.7,
+   "median_score_not": 20.3,
+   "auc": 0.682
+  },
+  "fm3": {
+   "pred_land_if_landed": 0.755,
+   "pred_land_if_not": 0.705,
+   "median_score_landed": 12.7,
+   "median_score_not": 14.0,
+   "auc": 0.543
+  },
+  "fm4shuf": {
+   "pred_land_if_landed": 0.396,
+   "pred_land_if_not": 0.352,
+   "median_score_landed": 22.5,
+   "median_score_not": 27.5,
+   "auc": 0.553
+  }
+ },
+ "runs": {
+  "b3": 204,
+  "b4": 0,
+  "b5": 0,
+  "b6": 0,
+  "b7": 0
+ }
+}

@@ -1,3 +1,5 @@
+import math
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -21,9 +23,14 @@ def window(tok, u, v, r):
 
 
 def box(p, r):
-    lo = np.clip(np.ceil((np.asarray(p, np.float64) - r - BLK / 2) / BLK), 0, 99).astype(int)
-    hi = np.clip(np.floor((np.asarray(p, np.float64) + r - BLK / 2) / BLK) + 1, 0, 99).astype(int)
-    return slice(lo[1], hi[1]), slice(lo[0], hi[0])
+    u, v = float(p[0]), float(p[1])
+    if not (math.isfinite(u) and math.isfinite(v)):
+        lo = np.clip(np.ceil((np.asarray(p, np.float64) - r - BLK / 2) / BLK), 0, 99).astype(int)
+        hi = np.clip(np.floor((np.asarray(p, np.float64) + r - BLK / 2) / BLK) + 1, 0, 99).astype(int)
+        return slice(lo[1], hi[1]), slice(lo[0], hi[0])
+    h = BLK / 2
+    return (slice(min(max(math.ceil((v - r - h) / BLK), 0), 99), min(max(math.floor((v + r - h) / BLK) + 1, 0), 99)),
+            slice(min(max(math.ceil((u - r - h) / BLK), 0), 99), min(max(math.floor((u + r - h) / BLK) + 1, 0), 99)))
 
 
 def flow_at(back, p, avoid):
@@ -36,8 +43,13 @@ def flow_at(back, p, avoid):
     if m.sum() < 3:
         s = box(p, 44)
         m = np.ones(CX[s].shape, bool)
-    v = back[s][m]
-    return np.median(v.astype(np.float64), 0) if len(v) else np.zeros(2)
+    v = back[s][m].astype(np.float64)
+    if not len(v):
+        return np.zeros(2)
+    if not np.isfinite(v).all():
+        return np.median(v, 0)
+    v, k = np.sort(v, 0), len(v)
+    return v[k // 2] if k % 2 else (v[k // 2 - 1] + v[k // 2]) / 2
 
 
 def ahead(e, t, q, k, thr=0.5):
@@ -66,15 +78,19 @@ def query(e, t, q):
     return np.concatenate([window(e["tok"][t].astype(np.float32), q[0], q[1], 1), (q - f) / 100, q / [W, H]]).astype(np.float32)
 
 
-def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1):
+def samples(e, rng, k=K, near=2, far=0, thr=0.5, dark=20.0, stride=1, act=0):
     n = len(e["pad"])
     seen = e["feet"][:, 2] >= thr
     ok = np.zeros(n, bool)
     ok[4:n - k - 1] = True
     ok &= seen & np.roll(seen, 1) & np.roll(seen, 2) & np.roll(seen, 3) & (e["dark"] >= dark)
     g = e["goal"] if "goal" in e and e["goal"].shape[1] >= 5 else None
+    ts = np.flatnonzero(ok)[::stride]
+    if act and g is not None:
+        hot = np.convolve(((g[:, 0] >= 0) & (g[:, 2] >= 1)).astype(float), np.ones(2 * act + 1), "same") > 0
+        ts = np.union1d(ts, np.flatnonzero(ok & hot))
     ctx, chunk, rows = [], [], []
-    for t in np.flatnonzero(ok)[::stride]:
+    for t in ts:
         if not (e["dark"][t:t + k + 1] >= dark).all():
             continue
         f = e["feet"][t, :2]

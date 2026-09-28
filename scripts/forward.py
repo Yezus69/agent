@@ -18,19 +18,28 @@ KEYS = ("ctx", "chunk", "a", "q", "y", "m", "q0")
 
 
 def one(args):
-    f, k, near, far, stride = args
-    return samples(dict(np.load(f)), np.random.default_rng(zlib.crc32(Path(f).name.encode())), k=k, near=near, far=far, stride=stride)
+    f, k, near, far, stride, act = args
+    return samples(dict(np.load(f)), np.random.default_rng(zlib.crc32(Path(f).name.encode())), k=k, near=near, far=far, stride=stride, act=act)
 
 
-def build(files, k, near, far, stride, workers):
+def build(files, k, near, far, stride, workers, act=0):
     ctx, chunk, rows = [], [], []
     with Pool(workers) as p:
-        for c, ch, r in p.imap_unordered(one, [(str(f), k, near, far, stride) for f in files]):
+        for c, ch, r in p.imap_unordered(one, [(str(f), k, near, far, stride, act) for f in files]):
             rows += [(x[0] + len(ctx),) + x[1:] for x in r]
             ctx += c
             chunk += ch
     a, q, y, m, q0 = map(np.stack, zip(*rows))
     return {"ctx": np.stack(ctx), "chunk": np.stack(chunk), "a": a, "q": q, "y": y, "m": m, "q0": q0}
+
+
+def merge(A, B):
+    return {k: np.concatenate([A[k], B[k] + len(A["ctx"])]) if k == "a" else np.concatenate([A[k], B[k]]) for k in KEYS}
+
+
+def load(path):
+    z = np.load(path)
+    return {s: {k: z[f"{s}.{k}"] for k in KEYS} for s in sorted({f.split(".")[0] for f in z.files})}
 
 
 def gpu(d, dev="cuda"):
@@ -130,12 +139,14 @@ def main():
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--g", type=int, default=256)
     p.add_argument("--workers", type=int, default=14)
+    p.add_argument("--act", type=int, default=0, help="every tick within this many ticks of an active jump/pound goal is an anchor")
+    p.add_argument("--reuse", default="", help="data files of earlier builds whose sets are merged with the samples built here")
     a = p.parse_args()
     held = a.held.split(",")
     sets = {"train": [], "val": []}
     for c in a.cache.split(","):
-        files = sorted(Path(c).glob("*.npz"))
-        sets[f"held_{Path(c).parent.name}"] = [f for f in files if any(h in f.name for h in held)]
+        files, name = (sorted(Path(c).glob("*.npz")), Path(c).parent.name) if Path(c).is_dir() else (sorted(Path(c).parent.glob(Path(c).name)), Path(c).name.split("_")[0])
+        sets[f"held_{name}"] = [f for f in files if any(h in f.name for h in held)]
         rest = [f for f in files if not any(h in f.name for h in held)]
         sets["val"] += [f for f in rest if a.val in f.name]
         sets["train"] += [f for f in rest if a.val not in f.name]
@@ -143,10 +154,13 @@ def main():
     data = Path(a.out).with_suffix(".data.npz")
     if data.exists():
         z = np.load(data)
-        D = {s: {k: z[f"{s}.{k}"] for k in KEYS} for s in sets}
+        D = {s: {k: z[f"{s}.{k}"] for k in KEYS} for s in sets if f"{s}.a" in z.files}
     else:
-        D = {s: build(f, a.k, a.near, a.far, a.stride, a.workers) for s, f in sets.items()}
+        D = {s: build(f, a.k, a.near, a.far, a.stride, a.workers, a.act) for s, f in sets.items() if f}
         np.savez(data, **{f"{s}.{k}": v for s, d in D.items() for k, v in d.items()})
+    for r in [r for r in a.reuse.split(",") if r][::-1]:
+        R = load(r)
+        D = {s: merge(R[s], D[s]) if s in R and s in D else R.get(s, D.get(s)) for s in {**R, **D}}
     print(json.dumps({"files": {s: len(f) for s, f in sets.items()}, "anchors": {s: len(d["ctx"]) for s, d in D.items()}, "queries": {s: len(d["q"]) for s, d in D.items()}, "build_s": round(time.time() - t0)}), flush=True)
     T, V = gpu(D.pop("train")), gpu(D.pop("val"))
     net = train(T, V, a.k, epochs=a.epochs, g=a.g)
