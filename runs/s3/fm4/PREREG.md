@@ -47,3 +47,8 @@ GPU 1, ~11:50-12:22). FM4 final = reused b1+b2 + b3 + b4 + b5 (already extracted
 sampler and --act 40; envs 20-23 of every run held out; the attempts table is reported per run and pooled; b6/b7 Sight attempts are the
 post-landing subset that matters. The final fit uses 20 epochs instead of 30 (about 2.4x FM3's queries, so still more optimizer steps than FM3)
 to stay inside the 13:20 limit; FM4-b3 uses 30 like FM3.
+
+Amendment 12:05 CDT (before the b4 samples are fitted; FM4-b3 is fitted and its held-out numbers seen, the b4 attempts are not): the main
+session restarted b6/b7 at ~12:00 (a Sight bug fix) into the same dirs, ending ~12:36, too late for the 13:20 limit with the full pipeline.
+So FM4 (runs/s3/fm4/forward.pt) = reused b1+b2 + b3 + b4 + b5, 30 epochs, is the on-time deliverable; FM4 with b6/b7 added
+(runs/s3/fm4/b67/, 20 epochs) is fitted after it if time allows and reported beside it. Same measures and default rule.
