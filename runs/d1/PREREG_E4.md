@@ -1,4 +1,4 @@
-# E4: System 2 directs System 1 to a star's objects, with no per-star code (draft 2026-09-27 23:20 CDT; runs only if H1 passes its offline test)
+# E4: System 2 directs System 1 to a star's objects, with no per-star code (draft 2026-09-27 23:20 CDT; FINAL 2026-09-28 01:20 CDT with the planner as System 1's executor, since H1 failed and MPC1 passed)
 
 Question: with a commandable S1 (H1, hindsight-trained) and S2 (GPT-6 Luna) naming visible targets on live frames, does the
 agent act on the Chain Chomp star's objects (the post, then the star) more than S1 alone and more than S2 driving a
@@ -16,3 +16,17 @@ landing on the post, releases, stars; plus S2 goal arrivals (drill.jsonl src=s2)
 Primary: episodes with a pound on the post, ON > OFF and ON > ON_BASE (Fisher exact, one-sided p < 0.05).
 Expected (my odds): primary 25% (S1 was trained on generic goals; pounding a 70-unit post needs precision); any star 5%.
 Kill: Luna call failures > 20% or the Codex weekly meter > 20%.
+
+## Final arms (replace the draft's; pre-registered 01:20 CDT before launch)
+System 1 = r5a (its habits drive when there is no goal: power-on to the course, the pit, the elevator, the plateau) +
+the planner over the learned forward model (runs/b1/fm2/forward.pt, MPC1: 26.8% goal arrival vs 8.1%).
+System 2 = the Director with the strict prompt (couch/agent/director.py; measured on own frames: points at the real post in
+44/60 near frames within 20 px, false points on 5/60 far frames).
+- ON: Director + planner (--director runs/d1/task_chomp.txt --mpc), no self-set goals.
+- OFF: r5a alone (no goals).
+- ON_DECOY: Director + planner, but the planner steers to a decoy point from the self-goal sampler while Luna's goal is
+  scored (--shuffle-goals): isolates the content of System 2's point.
+Frozen, lock-step, seed 13200, 48 x 6,000-tick episodes, 24 envs. Score: runs/s2/score_post.py (telemetry only).
+Primary: episodes with at least one ground pound landing on the post, ON > OFF and ON > ON_DECOY, Fisher exact one-sided
+p < 0.05. Secondary: releases, stars, within 300 units of the post, Luna calls and their latency, S2 goal arrivals.
+Expected (my odds): primary 35%; a release 15%; a star 5%.
