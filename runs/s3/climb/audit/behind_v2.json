@@ -1,0 +1,42 @@
+{
+ "src": "runs/s3/climb/films_d1e4off.npz",
+ "thr": 0.15,
+ "goal_depth_vs_mario": {
+  "0.0": {
+   "bridgeA_height:ahead": 209,
+   "bridgeA_height:behind": 46,
+   "bridgeA_height:near(+-50)": 12,
+   "bridgeA_height:no_floor_hit": 9,
+   "low:ahead": 100,
+   "low:behind": 19,
+   "low:near(+-50)": 3,
+   "low:no_floor_hit": 3,
+   "plateau_height:ahead": 144,
+   "plateau_height:behind": 24,
+   "plateau_height:near(+-50)": 40,
+   "plateau_height:no_floor_hit": 32
+  },
+  "0.5": {
+   "bridgeA_height:ahead": 149,
+   "bridgeA_height:behind": 11,
+   "bridgeA_height:near(+-50)": 6,
+   "bridgeA_height:no_floor_hit": 110,
+   "low:ahead": 66,
+   "low:behind": 8,
+   "low:no_floor_hit": 51,
+   "plateau_height:ahead": 206,
+   "plateau_height:no_floor_hit": 34
+  },
+  "1.0": {
+   "bridgeA_height:ahead": 89,
+   "bridgeA_height:behind": 5,
+   "bridgeA_height:near(+-50)": 3,
+   "bridgeA_height:no_floor_hit": 179,
+   "low:ahead": 34,
+   "low:behind": 3,
+   "low:no_floor_hit": 88,
+   "plateau_height:ahead": 195,
+   "plateau_height:no_floor_hit": 45
+  }
+ }
+}

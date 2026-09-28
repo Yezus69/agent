@@ -1,0 +1,2 @@
+Loading weights:   0%|          | 0/211 [00:00<?, ?it/s]Loading weights:  69%|██████▊   | 145/211 [00:00<00:00, 1416.62it/s]Loading weights: 100%|██████████| 211/211 [00:00<00:00, 1565.88it/s]
+{"frames": 48003, "thr": 0.4, "per_1000_course": 21.2, "per_1000_not_course": 3.2}

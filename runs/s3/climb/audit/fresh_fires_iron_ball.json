@@ -1,0 +1,462 @@
+[
+{
+"j": 3076,
+"ep": "runs/d1/e4/off/episodes/e00_00001.npz",
+"film_i": 1389,
+"tick": 2778,
+"p": 0.413,
+"run": 1,
+"course": true,
+"level": 9,
+"mario": [
+991,
+768,
+2523
+],
+"mario_zone": "plateau",
+"goal_xyz": [
+530,
+798,
+2238
+],
+"goal_zone": "plateau",
+"base": [
+51.9,
+136.7
+],
+"h": 20.2,
+"shown": false,
+"i": 0
+},
+{
+"j": 4158,
+"ep": "runs/d1/e4/off/episodes/e00_00001.npz",
+"film_i": 2471,
+"tick": 4942,
+"p": 0.365,
+"run": 1,
+"course": false,
+"level": 9,
+"mario": [
+-2299,
+0,
+1934
+],
+"mario_zone": "low",
+"goal_xyz": [
+-2507,
+27,
+1917
+],
+"goal_zone": "low",
+"base": [
+129.5,
+153.0
+],
+"h": 31.7,
+"shown": false,
+"i": 1
+},
+{
+"j": 13004,
+"ep": "runs/d1/e4/off/episodes/e02_00000.npz",
+"film_i": 1004,
+"tick": 2008,
+"p": 0.741,
+"run": 12,
+"course": true,
+"level": 9,
+"mario": [
+-1362,
+939,
+-4473
+],
+"mario_zone": "none",
+"goal_xyz": [
+2120,
+-309,
+-2000
+],
+"goal_zone": "high",
+"base": [
+67.5,
+122.5
+],
+"h": 45.9,
+"shown": false,
+"i": 2
+},
+{
+"j": 13081,
+"ep": "runs/d1/e4/off/episodes/e02_00000.npz",
+"film_i": 1081,
+"tick": 2162,
+"p": 0.703,
+"run": 2,
+"course": true,
+"level": 9,
+"mario": [
+2762,
+1784,
+-1996
+],
+"mario_zone": "high",
+"goal_xyz": null,
+"goal_zone": "none",
+"base": [
+258.6,
+123.6
+],
+"h": 42.5,
+"shown": false,
+"i": 3
+},
+{
+"j": 13099,
+"ep": "runs/d1/e4/off/episodes/e02_00000.npz",
+"film_i": 1099,
+"tick": 2198,
+"p": 0.494,
+"run": 3,
+"course": true,
+"level": 9,
+"mario": [
+2095,
+1319,
+-2128
+],
+"mario_zone": "high",
+"goal_xyz": [
+5013,
+1100,
+-1673
+],
+"goal_zone": "high",
+"base": [
+280.3,
+121.2
+],
+"h": 46.5,
+"shown": false,
+"i": 4
+},
+{
+"j": 23643,
+"ep": "runs/d1/e4/off/episodes/e03_00002.npz",
+"film_i": 768,
+"tick": 1536,
+"p": 0.631,
+"run": 6,
+"course": true,
+"level": 9,
+"mario": [
+-1396,
+0,
+-1744
+],
+"mario_zone": "low",
+"goal_xyz": [
+-1473,
+25,
+-1363
+],
+"goal_zone": "low",
+"base": [
+151.6,
+187.3
+],
+"h": 54.0,
+"shown": false,
+"i": 5
+},
+{
+"j": 23902,
+"ep": "runs/d1/e4/off/episodes/e03_00002.npz",
+"film_i": 1027,
+"tick": 2054,
+"p": 0.624,
+"run": 1,
+"course": true,
+"level": 9,
+"mario": [
+-2086,
+0,
+66
+],
+"mario_zone": "low",
+"goal_xyz": [
+-1688,
+30,
+-64
+],
+"goal_zone": "low",
+"base": [
+292.8,
+217.5
+],
+"h": 43.6,
+"shown": false,
+"i": 6
+},
+{
+"j": 27907,
+"ep": "runs/d1/e4/off/episodes/e04_00001.npz",
+"film_i": 2031,
+"tick": 4062,
+"p": 0.573,
+"run": 1,
+"course": true,
+"level": 9,
+"mario": [
+-2117,
+0,
+1546
+],
+"mario_zone": "low",
+"goal_xyz": [
+-2507,
+27,
+1917
+],
+"goal_zone": "low",
+"base": [
+52.7,
+202.4
+],
+"h": 45.2,
+"shown": false,
+"i": 7
+},
+{
+"j": 28619,
+"ep": "runs/d1/e4/off/episodes/e04_00001.npz",
+"film_i": 2743,
+"tick": 5486,
+"p": 0.578,
+"run": 2,
+"course": true,
+"level": 9,
+"mario": [
+-1732,
+0,
+-1145
+],
+"mario_zone": "low",
+"goal_xyz": [
+-1427,
+27,
+-824
+],
+"goal_zone": "low",
+"base": [
+303.6,
+186.0
+],
+"h": 36.0,
+"shown": false,
+"i": 8
+},
+{
+"j": 31534,
+"ep": "runs/d1/e4/off/episodes/e05_00000.npz",
+"film_i": 1532,
+"tick": 3064,
+"p": 0.353,
+"run": 3,
+"course": true,
+"level": 9,
+"mario": [
+-2370,
+171,
+-4314
+],
+"mario_zone": "low",
+"goal_xyz": [
+-2432,
+28,
+-4320
+],
+"goal_zone": "low",
+"base": [
+223.9,
+170.9
+],
+"h": 36.0,
+"shown": false,
+"i": 9
+},
+{
+"j": 34331,
+"ep": "runs/d1/e4/off/episodes/e05_00001.npz",
+"film_i": 2454,
+"tick": 4908,
+"p": 0.363,
+"run": 2,
+"course": true,
+"level": 9,
+"mario": [
+-49,
+768,
+800
+],
+"mario_zone": "plateau",
+"goal_xyz": [
+207,
+787,
+1272
+],
+"goal_zone": "plateau",
+"base": [
+306.9,
+234.9
+],
+"h": 27.3,
+"shown": false,
+"i": 10
+},
+{
+"j": 34364,
+"ep": "runs/d1/e4/off/episodes/e05_00001.npz",
+"film_i": 2487,
+"tick": 4974,
+"p": 0.393,
+"run": 1,
+"course": true,
+"level": 9,
+"mario": [
+-356,
+787,
+987
+],
+"mario_zone": "plateau",
+"goal_xyz": [
+-28,
+792,
+1430
+],
+"goal_zone": "plateau",
+"base": [
+308.8,
+234.9
+],
+"h": 25.5,
+"shown": false,
+"i": 11
+},
+{
+"j": 36982,
+"ep": "runs/d1/e4/off/episodes/e06_00000.npz",
+"film_i": 979,
+"tick": 1958,
+"p": 0.49,
+"run": 2,
+"course": true,
+"level": 9,
+"mario": [
+1660,
+594,
+4567
+],
+"mario_zone": "low",
+"goal_xyz": [
+1650,
+797,
+4093
+],
+"goal_zone": "plateau",
+"base": [
+113.5,
+88.9
+],
+"h": 18.1,
+"shown": false,
+"i": 12
+},
+{
+"j": 37050,
+"ep": "runs/d1/e4/off/episodes/e06_00000.npz",
+"film_i": 1047,
+"tick": 2094,
+"p": 0.448,
+"run": 1,
+"course": true,
+"level": 9,
+"mario": [
+-2697,
+0,
+1148
+],
+"mario_zone": "low",
+"goal_xyz": [
+-2507,
+22,
+1484
+],
+"goal_zone": "low",
+"base": [
+167.4,
+233.8
+],
+"h": 37.9,
+"shown": false,
+"i": 13
+},
+{
+"j": 37223,
+"ep": "runs/d1/e4/off/episodes/e06_00000.npz",
+"film_i": 1220,
+"tick": 2440,
+"p": 0.521,
+"run": 1,
+"course": true,
+"level": 9,
+"mario": [
+-2307,
+232,
+-2423
+],
+"mario_zone": "low",
+"goal_xyz": [
+-2297,
+26,
+-2425
+],
+"goal_zone": "low",
+"base": [
+306.4,
+233.2
+],
+"h": 24.5,
+"shown": false,
+"i": 14
+},
+{
+"j": 37273,
+"ep": "runs/d1/e4/off/episodes/e06_00000.npz",
+"film_i": 1270,
+"tick": 2540,
+"p": 0.519,
+"run": 1,
+"course": true,
+"level": 9,
+"mario": [
+-1568,
+323,
+-294
+],
+"mario_zone": "low",
+"goal_xyz": [
+-690,
+151,
+152
+],
+"goal_zone": "ramp",
+"base": [
+18.5,
+154.4
+],
+"h": 44.0,
+"shown": false,
+"i": 15
+}
+]

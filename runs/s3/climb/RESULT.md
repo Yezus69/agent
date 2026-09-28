@@ -1,3 +1,49 @@
+# Audit of the climb pipeline (2026-09-28, second pass; `audit/`)
+
+Verdict: with the fix below, `sight_climb.json` is safe for a dev run and useful for one step of the climb. It gives Mario a go-goal at the near end of the plank bridge at the north-west tip of the Chomp plateau, which is Luna's marker (1). In the r5a films that goal fires in 11 of the 15 episodes that reach the plateau. It will not carry Mario across the bridge by itself (see limits). The spec as first committed (`bridge.pt`, thr 0.15) had its threshold picked on the test set, and its head was trained with real bridges as negatives. Both are fixed in `bridge_v3.pt`, and the spec now points to it (the old spec is in `audit/sight_climb_v2.json`).
+
+## What the earlier reports (below) got wrong
+1. **The bridge head finds two bridges, and one of them is the climb bridge.** Telemetry (evaluation only) splits held fires (held for at least 2 film frames) into two bridges. Bridge A is on the south path: goal floor y about 256, cells x -2500..-1000, z 5500. Bridge B is at the plateau's north-west tip: plateau floor y 768, cells x -3000..-1500, z 0..1500. Mario's positions show a raised crossing there, from (-1750, 768, 1500) to (-3250, 768, 0) and on to y 960. An earlier probe (memory, 2026-09-25) found the walkable route to the mountain in the same place: the dirt ledge from the north-west plateau tip, which reached y 2,324. 14 of the 26 kept labels are bridge B (Chomp power meter, grey plateau wall, and the Chomp itself in two), not "one object seen from the start path or the pit" (`audit/lab_bridge_kept.png`). The report's second ray cluster, "(-1931, 722, 1397), 2,250 units west of the post", is this bridge. In the six runs, 212 of 264 BoB episodes reach the plateau (all of them by the elevator), but only 10 reach the far end of bridge B. This bridge is exactly the step the agent is missing (`audit/arrive.py`, `audit/nw.py`, `audit/bobmap2.png`).
+2. **The hard negatives held real bridges.** `mine.py` takes frames that the HUD reader calls not in course. 21 of the 600 bridge hard negatives are in BoB, and about 19 of them show a bridge with the HUD on screen (`audit/hard_bridge_in_bob.png`). With flips, that is as many bridge frames as the 18 training positives. For comparison, 220 of the 268 fenced_track hard negatives are in BoB (the spawn dialog).
+3. **The threshold was tuned on the test set.** `train.py` picks thr as the best F1 on the held-out rows. Grouped 5-fold CV over the training episodes picks 0.30 for the same head (OOF AP 0.49), and at 0.30 held-out recall is 3/8, not 6/8 (`audit/cv_bridge.json`).
+4. **Luna's null labels miss most bridges.** All 7 held-out "false fires" at 0.15 show a real bridge (`audit/lab_bridge_held_topneg.png`). So every held-out precision above understates the real precision, and F1-picked thresholds come out too high.
+5. **Minor overlaps.** 168 of the 600 hard negatives come from held-split episodes. They are not-in-course frames, so no labelled test frame was trained on, but the episodes overlap. The v1-to-v2 change (adding hard negatives) was decided from castle fires on the test films.
+
+What is clean: no telemetry reaches training. `pool`, `pick`, `ask`, `mine` and `train` use frames, the HUD reader and Luna's text only, and Luna's prompt has no state in it. The labelled split has no episode overlap (197 train, 69 held-out episodes). The hard-negative files map back to their episodes exactly (mean pixel difference 0.7 after JPEG re-encoding).
+
+## Fix: `bridge_v3.pt`
+Same labels, same split and the same Spot fit as before; mu and sd are computed in chunks, so the peak is 2.6 GB. The hard negatives are re-mined with the agent's own senses only: the reader must call the frame not in course, and every decision frame within ±5; the reader's scene must not be course; and held-split episodes are excluded. Of the 600 picked, telemetry puts 0 in BoB; 407 are used. The threshold comes from grouped 5-fold CV on the training episodes: 0.40. The held-out set was scored once. Scripts: `audit/clean.py`, `audit/train_v3.py`, `audit/films_v3.py`.
+
+| | v2 `bridge.pt` | v3 `bridge_v3.pt` |
+|---|---|---|
+| held-out AP (8 positives, noisy negatives) | 0.41 | 0.59 |
+| threshold | 0.15, picked on held-out (CV: 0.30) | 0.40, picked by CV |
+| held-out recall at that threshold | 6/8 (3/8 at the CV threshold) | 6/8 |
+| held-out labelled false fires, pit / other | 2/177, 5/227 | 2/177, 2/227 |
+| p on the held-out bridge-B positives it finds | 0.18, 0.17 | 0.50, 0.56 |
+| r5a films: fires per 1,000, in course / not | 31.0 / 4.7 | 21.2 / 3.2 |
+| held film fires outside BoB (telemetry) | 15 | 0 |
+| 48 random film fires not shown before, by eye | about 41 bridges; 6 wrong (2 pit walls, 1 fade, 1 grey wall, 2 outside BoB) | 47 bridges, 1 unclear |
+| film episodes reaching the plateau with a held bridge-B fire | 12/15 | 11/15 |
+
+Both heads miss the same 2 held-out positives: bridge B as a small box at the end of the fenced plateau path (`audit/held_pos_v3.png`).
+
+## Safety of the spec (telemetry, evaluation only)
+The goal's world point is where the camera ray through the goal pixel meets a floor map built from Mario's positions, so it is approximate.
+- With Mario at plateau height, v3 at=0 goals land on plateau-height floor 154/162 times and on low floor 4/162. In those 4, Mario is already on bridge B and the base sits behind him at the deck's edge (`audit/v3_plateau_goal_low.png`, `audit/v3_plateau_fires.png`).
+- From low ground (v2), 90 of 125 fires come from the spawn-side approach to bridge A, which the agent already crosses in 217 of 264 episodes. 30 come from the pit or from under bridge A. Those goals are wasted, not falls.
+- No goal sends Mario into the pit as a destination.
+
+## Limits for the dev run
+- at=0 targets the near end. Once Mario stands on the bridge, the base is at or behind his feet, so the goal either pulls him back or is reached on the spot. The spec will not drive the crossing. With at 0.5 or 1.0, the floor-map estimate puts 159 of 162 plateau-height goals ahead of Mario on plateau-height floor and none on low floor. That is untested in play, and it is the variant to A/B next (`audit/behind_v3.json`, `audit/atzone_v3.json`).
+- A go-goal on a fixed landmark repeats: it is reached, rests 10 ticks, and fires again. In a frozen collection run this only wastes goals. With a learner on the drill reward, it becomes a reward farm at the near end.
+- Sight takes one list, so this spec replaces `runs/s3/sight_chomp.json`. Merge the two if the post and star goals should stay in the same run; list order is priority.
+- fenced_track is worse than reported. In a fresh sample of kept labels, 15/24 are the spawn dialog and 6/24 the Chomp plateau's fenced cobbled path, the pen-fence confusion the prompt warns about. 15/16 fresh film fires are the spawn dialog. iron_ball fires on Bob-ombs, the chain and the elevator wheel; 3 of 16 fresh fires may be real balls on a dirt track. Neither head belongs in a spec.
+
+Not committed because of size: `audit/films_v3.npz`, `audit/hard_v3/` and the feature caches (deleted).
+
+---
+
 # Climb Spot heads on the climb labels (2026-09-28)
 
 Bottom line: only the bridge head is usable. It finds the wooden plank bridge over the brown pit on the approach from the spawn. It does not find a bridge between the Chomp and the mountain. The fenced_track head is the spawn view: the stone path with the Bob-omb Buddy text box. The iron_ball head fires on Bob-ombs, the Chomp's chain links and the elevator wheel. Neither of those two teaches anything about climbing. The spec `sight_climb.json` therefore holds the bridge only: go at 0, k=3, thr 0.15. I left fenced_track out on purpose. With priority over the bridge, it would send the agent back to the spawn path at every course entry. Its head is kept in `fenced_track.pt`.

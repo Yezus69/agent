@@ -1,0 +1,73 @@
+Loading weights:   0%|          | 0/211 [00:00<?, ?it/s]Loading weights:  45%|████▌     | 95/211 [00:00<00:00, 913.81it/s]Loading weights: 100%|██████████| 211/211 [00:00<00:00, 1223.45it/s]
+fold 0 1238 12 275 6 343
+fold 1 1253 17 260 1 330
+fold 2 1211 15 302 3 357
+fold 3 1167 12 346 6 355
+fold 4 1183 16 330 2 356
+{
+ "marker": "bridge",
+ "hard_neg": 407,
+ "hard_neg_rule": "reader non-course at the frame and at every decision frame within +-5, reader scene not course, episode not in the held split",
+ "oof_ap": 0.448,
+ "oof_f1_grid": {
+  "0.05": 0.353,
+  "0.1": 0.404,
+  "0.15": 0.43,
+  "0.2": 0.466,
+  "0.25": 0.464,
+  "0.3": 0.469,
+  "0.35": 0.5,
+  "0.4": 0.538,
+  "0.45": 0.455,
+  "0.5": 0.389,
+  "0.55": 0.296,
+  "0.6": 0.095,
+  "0.65": 0.105,
+  "0.7": 0.0,
+  "0.75": 0.0,
+  "0.8": 0.0,
+  "0.85": 0.0,
+  "0.9": 0.0,
+  "0.95": 0.0
+ },
+ "thr_cv": 0.4,
+ "held_ap": 0.587,
+ "held_at_thr_cv": {
+  "thr": 0.4,
+  "recall": "6/8",
+  "precision": 0.6,
+  "false_fires_pit": "2/177",
+  "false_fires_other": "2/227"
+ },
+ "held_at_0.15": {
+  "thr": 0.15,
+  "recall": "6/8",
+  "precision": 0.316,
+  "false_fires_pit": "3/177",
+  "false_fires_other": "10/227"
+ },
+ "held_at_0.25": {
+  "thr": 0.25,
+  "recall": "6/8",
+  "precision": 0.353,
+  "false_fires_pit": "3/177",
+  "false_fires_other": "8/227"
+ },
+ "oof_at_thr_cv": {
+  "thr": 0.4,
+  "recall": "14/18",
+  "precision": 0.412,
+  "false_fires_pit": "13/731",
+  "false_fires_other": "7/764"
+ },
+ "held_p_pos": [
+  0.004000000189989805,
+  0.5630000233650208,
+  0.49900001287460327,
+  0.5640000104904175,
+  0.03799999877810478,
+  0.5270000100135803,
+  0.4180000126361847,
+  0.47699999809265137
+ ]
+}

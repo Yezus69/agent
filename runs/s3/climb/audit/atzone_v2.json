@@ -1,0 +1,47 @@
+{
+ "src": "runs/s3/climb/films_d1e4off.npz",
+ "thr": 0.15,
+ "held_fires_by_mario_y_to_goal_floor": {
+  "0.0": {
+   "bridgeA->low": 4,
+   "bridgeA->mid": 247,
+   "bridgeA->none": 9,
+   "bridgeA->plateau+": 16,
+   "low->mid": 118,
+   "low->none": 3,
+   "low->plateau+": 4,
+   "offbob->-": 15,
+   "plateau+->low": 1,
+   "plateau+->mid": 6,
+   "plateau+->none": 32,
+   "plateau+->plateau+": 201
+  },
+  "0.5": {
+   "bridgeA->low": 3,
+   "bridgeA->mid": 88,
+   "bridgeA->none": 110,
+   "bridgeA->plateau+": 75,
+   "low->low": 1,
+   "low->mid": 39,
+   "low->none": 51,
+   "low->plateau+": 34,
+   "offbob->-": 15,
+   "plateau+->mid": 5,
+   "plateau+->none": 34,
+   "plateau+->plateau+": 201
+  },
+  "1.0": {
+   "bridgeA->low": 3,
+   "bridgeA->mid": 8,
+   "bridgeA->none": 179,
+   "bridgeA->plateau+": 86,
+   "low->mid": 4,
+   "low->none": 88,
+   "low->plateau+": 33,
+   "offbob->-": 15,
+   "plateau+->mid": 1,
+   "plateau+->none": 45,
+   "plateau+->plateau+": 194
+  }
+ }
+}
