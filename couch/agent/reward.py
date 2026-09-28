@@ -32,56 +32,71 @@ class Checker:
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=8, arm=3, off=10, dark=20, agree=3, settle=30, shuffle=False):
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=8, arm=10, off=10, dark=20, agree=3, sure=10, settle=30, shuffle=False):
         self.reader, self.log = reader, log
-        self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.agree, self.settle, self.shuffle = coin, star, death, entry, cap, arm, off, dark, agree, settle, shuffle
-        self.on, self.onrun, self.offrun, self.black = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
-        self.prev = {k: np.full(n, -1) for k in ("coins", "stars", "lives")}
-        self.same = {k: np.zeros(n, int) for k in self.prev}
-        self.val = {k: np.full(n, -1) for k in self.prev}
-        self.low = np.zeros(n, int)
-        self.t, self.at, self.clock = np.zeros(n, int), np.zeros(n, int), np.full(n, -1)
-        self.coins, self.picks, self.starred, self.valid = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int)
+        self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
+        self.agree, self.settle = {"coins": agree, "stars": sure, "lives": sure}, settle
+        self.on, self.black, self.seen_black, self.due = (np.zeros(n, bool) for _ in range(4))
+        self.onrun, self.offrun, self.low, self.bank = (np.zeros(n, int) for _ in range(4))
+        self.prev = {k: np.full(n, -1) for k in self.agree}
+        self.same = {k: np.zeros(n, int) for k in self.agree}
+        self.val = {k: np.full(n, -1) for k in self.agree}
+        self.smax, self.coins, self.clock = np.full(n, -1), np.full(n, -1), np.full(n, -1)
+        self.t, self.at, self.picks, self.valid, self.starred = np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.deaths, self.window = 0, []
 
+    def reset(self, i):
+        for k in self.agree:
+            self.prev[k][i], self.val[k][i], self.same[k][i] = -1, -1, 0
+        self.on[i], self.onrun[i], self.offrun[i], self.smax[i], self.bank[i], self.due[i], self.coins[i] = False, 0, 0, -1, 0, False, -1
+
     def __call__(self, env, frames, patches, d):
-        n = len(frames)
         v = self.reader(frames)
         self.clock = np.where(d, 0, self.clock + 1)
-        for i in np.flatnonzero(d & self.on):
-            self.close(i, False)
-        for k in self.prev:
-            self.prev[k][d], self.val[k][d], self.same[k][d] = -1, -1, 0
-        self.on[d], self.onrun[d], self.offrun[d] = False, 0, 0
-        raw = {k: np.asarray(v[k]) for k in self.prev}
-        for k in raw:
+        for i in np.flatnonzero(d):
+            if self.on[i]:
+                self.close(i, False)
+            self.reset(i)
+        raw, new = {k: np.asarray(v[k]) for k in self.agree}, {}
+        for k, need in self.agree.items():
             self.same[k] = np.where((raw[k] == self.prev[k]) & (raw[k] >= 0), self.same[k] + 1, 1)
-        new = {k: np.where(self.same[k] >= self.agree, raw[k], self.val[k]) for k in raw}
+            new[k] = np.where(self.same[k] >= need, raw[k], self.val[k])
         self.black = frames[:, ::8, ::8].mean((1, 2, 3)) < self.dark
-        c = np.asarray(v["course"], bool) & ~self.black & ~d
+        c = np.asarray(v["course"], bool) & (raw["coins"] >= 0) & ~self.black & ~d
         self.onrun, self.offrun = np.where(c, self.onrun + 1, 0), np.where(c, 0, self.offrun + 1)
-        start = ~self.on & (self.onrun >= self.arm)
-        stop = self.on & (self.offrun >= self.off)
-        both = lambda k: (new[k] >= 0) & (self.val[k] >= 0)
-        self.low = np.where(self.on & (new["coins"] >= 0) & (new["coins"] < self.coins), self.low + 1, 0)
-        self.coins = np.where(self.low >= self.settle, new["coins"], self.coins)
-        picks = np.clip(np.where(new["coins"] >= 0, new["coins"] - self.coins, 0), 0, self.cap) * self.on
-        starev = both("stars") & (new["stars"] > self.val["stars"])
-        died = both("lives") & (new["lives"] < self.val["lives"])
-        self.deaths += int(died.sum())
-        self.starred |= starev
-        dark = stop & self.black & ~self.starred
-        paid = np.roll(picks, 1) if self.shuffle else picks
-        r = self.coin * paid + self.star * starev + self.entry * start - self.death * dark
+        was = self.on.copy()
+        start, stop = ~was & (self.onrun >= self.arm), was & (self.offrun >= self.off)
+        self.seen_black |= was & self.black
         for i in np.flatnonzero(start):
-            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i] = 0, self.clock[i], max(new["coins"][i], 0), 0, False, 0
-        self.on = (self.on | start) & ~stop
+            self.t[i], self.at[i], self.coins[i], self.picks[i], self.starred[i], self.valid[i], self.seen_black[i], self.low[i] = 0, self.clock[i], -1, 0, False, 0, False, 0
+        self.on = (was | start) & ~stop
+        cv = new["coins"]
+        self.coins = np.where(self.on & (cv >= 0) & (self.coins < 0), cv, self.coins)
+        self.low = np.where(self.on & (cv >= 0) & (cv < self.coins), self.low + 1, 0)
+        self.coins = np.where(self.low >= self.settle, cv, self.coins)
+        picks = np.clip(np.where((cv >= 0) & (self.coins >= 0), cv - self.coins, 0), 0, self.cap) * was
+        self.coins = np.where(self.on & (cv >= 0) & (self.coins >= 0), np.maximum(self.coins, cv), self.coins)
+        st = new["stars"]
+        starev = (st >= 0) & (self.smax >= 0) & (st > self.smax)
+        self.smax = np.where(st >= 0, np.maximum(self.smax, st), self.smax)
+        lv = new["lives"]
+        self.deaths += int(((lv >= 0) & (self.val["lives"] >= 0) & (lv < self.val["lives"])).sum())
+        self.starred |= starev
+        dark = stop & self.seen_black & ~self.starred
+        if self.shuffle:
+            self.bank += np.roll(picks, 1)
+            paid = np.where(was, self.bank, 0)
+            self.bank = np.where(was, 0, self.bank)
+        else:
+            paid = picks
+        r = self.coin * paid + self.star * starev + self.entry * self.due - self.death * dark
+        self.due = start
         self.t += self.on
         self.valid += self.on & (raw["coins"] >= 0)
-        self.coins = np.where(self.on, np.maximum(self.coins, new["coins"]), self.coins)
         self.picks += picks
         for i in np.flatnonzero(stop):
             self.close(i, bool(dark[i]))
+            new["coins"][i], raw["coins"][i], self.same["coins"][i] = -1, -1, 0
         self.val, self.prev = new, raw
         return r.astype(np.float32), stop | d, self.on.copy()
 

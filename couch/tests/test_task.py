@@ -32,7 +32,7 @@ def scripted(T=90):
     w.dark[70:, 0] = True
     w.course[:30, 1] = True
     w.dark[30:50, 1] = True
-    w.lives[45:, 1] = 3
+    w.lives[35:, 1] = 3
     w.done[50, 1] = True
     w.coins[:, 2] = 5
     return w
@@ -52,15 +52,15 @@ def test_task_scripted(tmp_path):
     w = scripted(T)
     q, R, E, ON = run(w, T, log=tmp_path / "visits.jsonl")
     want = np.zeros((T, 3))
-    want[4, 0], want[12, 0], want[22, 0], want[52, 0], want[62, 0] = 5, 1, 2, 6, 50
-    want[2, 1], want[39, 1] = 5, -20
+    want[12, 0], want[22, 0], want[52, 0], want[69, 0] = 6, 2, 6, 50
+    want[10, 1], want[39, 1] = 5, -20
     np.testing.assert_allclose(R, want)
     assert np.flatnonzero(E[:, 0]).tolist() == [79] and np.flatnonzero(E[:, 1]).tolist() == [39, 50] and not E[:, 2].any()
-    assert ON[4:79, 0].all() and not ON[:4, 0].any() and not ON[79:, 0].any()
-    assert ON[2:39, 1].all() and not ON[39:, 1].any() and not ON[:, 2].any()
+    assert ON[11:79, 0].all() and not ON[:11, 0].any() and not ON[79:, 0].any()
+    assert ON[9:39, 1].all() and not ON[39:, 1].any() and not ON[:, 2].any()
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
-    assert rows == [{"env": 1, "entry": 2, "ticks": 37, "coins": 0, "picks": 0, "valid": 1.0, "dark": True, "star": False},
-                    {"env": 0, "entry": 4, "ticks": 75, "coins": 9, "picks": 9, "valid": round(74 / 75, 3), "dark": False, "star": True}], rows
+    assert rows == [{"env": 1, "entry": 9, "ticks": 30, "coins": 0, "picks": 0, "valid": 1.0, "dark": True, "star": False},
+                    {"env": 0, "entry": 11, "ticks": 68, "coins": 9, "picks": 9, "valid": round(67 / 68, 3), "dark": False, "star": True}], rows
     s = q.stats()
     assert s["visits"] == 2 and s["picks"] == 9 and s["dark_ends"] == 1 and s["hud_deaths"] == 1 and s["stars"] == 1 and s["coins_max"] == 9, s
     assert q.label(2) == ("net", "c5s0l4")
@@ -71,10 +71,27 @@ def test_task_shuffle(tmp_path):
     w = scripted(T)
     _, R, _, _ = run(w, T, log=tmp_path / "visits.jsonl", shuffle=True)
     want = np.zeros((T, 3))
-    want[4, 0], want[62, 0] = 5, 50
-    want[12, 1], want[22, 1], want[52, 1] = 1, 2, 6
-    want[2, 1], want[39, 1] = 5, -20
+    want[12, 0], want[69, 0] = 5, 50
+    want[12, 1], want[22, 1] = 1, 2
+    want[10, 1], want[39, 1] = 5, -20
     np.testing.assert_allclose(R, want)
+
+
+def test_task_flicker(tmp_path):
+    T = 60
+    w = World(1, T)
+    w.course[:, 0] = True
+    w.coins[20:23, 0], w.coins[30:, 0] = 6, 2
+    _, R, _, _ = run(w, T, log=tmp_path / "visits.jsonl", settle=5)
+    want = np.zeros((T, 1))
+    want[10, 0], want[22, 0], want[32, 0] = 5, 6, 2
+    np.testing.assert_allclose(R, want)
+    w = World(1, T)
+    w.course[:, 0] = True
+    w.stars[20:, 0] = 1
+    w.stars[35:37, 0], w.stars[50:, 0] = 0, 2
+    q, R, _, _ = run(w, T, log=tmp_path / "visits.jsonl")
+    assert np.flatnonzero(R[:, 0] >= 50).tolist() == [29, 59] and q.smax[0] == 2
 
 
 class FakeEnv:
@@ -143,6 +160,8 @@ def test_fly_task(tmp_path):
     assert (acts == sent[:len(acts)]).all()
     r = np.stack([x for _, x, _ in rec["add"]])
     on = np.stack([x for _, _, x in rec["add"]])
-    assert r[:, 0].sum() >= 5 + 7 and r[:, 2].sum() == 0 and on[10:140, :2].all() and not on[:, 2].any(), (r.sum(0), on.mean(0))
+    assert r[:, 0].sum() >= 5 + 7 and r[:, 2].sum() == 0 and on[20:140, :2].all() and not on[:, 2].any(), (r.sum(0), on.mean(0))
+    paid = np.flatnonzero(r[:, 0] > 0)
+    assert on[paid, 0].all(), paid
     rows = [json.loads(x) for x in (tmp_path / "visits.jsonl").read_text().splitlines()]
     assert rows and rows[0]["env"] == 0 and rows[0]["picks"] >= 4, rows
