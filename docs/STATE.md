@@ -60,3 +60,35 @@ hits, deaths), how exploration picks new places, and how it all runs in one netw
 runs/s1/r5a/policy.pt (habits), runs/b2/d4/policy.pt and runs/s3/d5/policy.pt (gated goal networks), runs/s2/spot/{post_v3c,star_v1,mario_v2}.pt
 (heads), runs/t1/hud/reader.pt (HUD reader), runs/b1/fm2, runs/fm3, runs/s3/fm4, runs/s3/fm4/b67 (forward models), caches runs/b1/cache,
 runs/b2/cache, runs/s3/cache (tokens, feet, flow, pads per tick of own films), films runs/b1/c1,c2, runs/b2/p1,p2, runs/s3/b3..b9.
+
+## Proposed System 1 design (design panel 2026-09-28: 6 independent designs incl. GPT-6 Astra, 3 judges, 1 synthesis; NOT yet approved)
+"Handle-Target-Event": extend the one mechanism measured to work (a pad-conditioned forward model + planning) into one consequence model,
+learn events where they are cheap, and keep a distilled actor so the pad is always ready.
+- Goal interface. System 2 sends {frame it looked at, target (text + verified box), event, avoid, ttl}. The target is bound on that frame and
+  re-found every tick (flow + prototype; recurring nouns get a distilled Sight head). Events: reach, land-on-top, touch, hit, pickup (HUD
+  change), look-at. The handle is whatever the pad controls, found by action contingency (Mario; the crosshair in a shooter).
+- Success signals from own senses: event heads on DINOv3 tokens + flow, distilled from System 2's second-look labels of own frames, used only
+  at held-out precision >= 0.8; a graded signed miss (handle-to-target offset after settling, over the target's apparent size).
+- Learning. One consequence model M(context, handle, query point, executed pad chunk) predicts 2 s of handle-to-point offsets, each event's
+  probability, damage and the signed miss (5-head ensemble). Every tick of every film is data (the executed pad is the action; every screen
+  point is a hindsight query labelled by the event heads). Analogue practice: land-on-top is one event on ANY raised surface (as a hit on a prop
+  is the same event as a hit on a player), so positives come where attempts are cheap (~33 landings per course-minute per env), not only at
+  the target. Few attempts: a per-target Bayesian last layer updated from each signed miss (Thompson), and episodic recall of past successes.
+  The actor is distilled from planner choices that ended in events, gated over the frozen habits (D4).
+- Exploration: a reachability head (seconds between two moments of own play) defines novelty (a place > 3 s from every archive entry, so
+  turning in place is not novel); frontier targets by productivity/sqrt(visits); novelty only PICKS targets and is never paid; practice goals
+  where the ensemble is uncertain; look-at at frontier cells so System 2 can name distant landmarks.
+- Real time: every tick DINOv3 + trunk + actor give a pad; M scores ~256 candidate chunks (actor proposals, own executed segments, perturbations,
+  past successes) from the state predicted at t + latency and replaces the actor's pad only if ready within 50 ms. Training runs continuously on
+  the second GPU with hot-swapped weights behind a rollback guard.
+- Fortnite unchanged: adapter + brief; handle = crosshair/avatar; events = hit marker, damage numbers, shield loss, elimination feed, wall
+  placed, pickup; cover = reach a point with the enemy's sightline as avoid; death is the game's own reset.
+- Gates, in order: E1 offline (~3 h; caches b1, b2, s3/b3-b7, b8/b9 held out): landed-vs-missed AUC >= 0.75 (FM4 0.66-0.68) with the
+  shuffled-pad control <= 0.60, land-on-top head precision >= 0.8, reachability novelty lower for turning than for walking, one-agent tick
+  p99 <= 50 ms; kill: AUC < 0.72 -> nothing goes online. E2 analogue practice (2 h + frozen real-time eval on new seeds, arms REAL /
+  SHUFFLED target / BASE / actor alone / System 2 off): held-out tops landed >= 2x and a pound on the post in >= 5% of course episodes.
+  E3 the mountain (only after E2): course samples above y 1,500 from 0.17% to >= 2%.
+- Biggest open risk (panel): events learned on analogues may not transfer to the real target beside a moving adversary (the post by the
+  lunging Chomp; a human who dodges). My additions: the land-on-top head needs a label source that System 2 can actually see (before/after
+  frame pairs, verified); M at 256 candidates must be measured in the real-time loop, not beside a live run; E1 must include the b8/b9
+  timing-variant attempts.
