@@ -32,12 +32,14 @@ class Checker:
 
 
 class Task:
-    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=5, arm=3, off=10, dark=20, shuffle=False):
+    def __init__(self, n, reader, log, coin=1.0, star=50.0, death=20.0, entry=5.0, cap=8, arm=3, off=10, dark=20, agree=3, settle=30, shuffle=False):
         self.reader, self.log = reader, log
-        self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.shuffle = coin, star, death, entry, cap, arm, off, dark, shuffle
+        self.coin, self.star, self.death, self.entry, self.cap, self.arm, self.off, self.dark, self.agree, self.settle, self.shuffle = coin, star, death, entry, cap, arm, off, dark, agree, settle, shuffle
         self.on, self.onrun, self.offrun, self.black = np.zeros(n, bool), np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool)
         self.prev = {k: np.full(n, -1) for k in ("coins", "stars", "lives")}
+        self.same = {k: np.zeros(n, int) for k in self.prev}
         self.val = {k: np.full(n, -1) for k in self.prev}
+        self.low = np.zeros(n, int)
         self.t, self.at, self.clock = np.zeros(n, int), np.zeros(n, int), np.full(n, -1)
         self.coins, self.picks, self.starred, self.valid = np.zeros(n, int), np.zeros(n, int), np.zeros(n, bool), np.zeros(n, int)
         self.deaths, self.window = 0, []
@@ -49,16 +51,20 @@ class Task:
         for i in np.flatnonzero(d & self.on):
             self.close(i, False)
         for k in self.prev:
-            self.prev[k][d], self.val[k][d] = -1, -1
+            self.prev[k][d], self.val[k][d], self.same[k][d] = -1, -1, 0
         self.on[d], self.onrun[d], self.offrun[d] = False, 0, 0
         raw = {k: np.asarray(v[k]) for k in self.prev}
-        new = {k: np.where((raw[k] == self.prev[k]) & (raw[k] >= 0), raw[k], self.val[k]) for k in raw}
+        for k in raw:
+            self.same[k] = np.where((raw[k] == self.prev[k]) & (raw[k] >= 0), self.same[k] + 1, 1)
+        new = {k: np.where(self.same[k] >= self.agree, raw[k], self.val[k]) for k in raw}
         self.black = frames[:, ::8, ::8].mean((1, 2, 3)) < self.dark
         c = np.asarray(v["course"], bool) & ~self.black & ~d
         self.onrun, self.offrun = np.where(c, self.onrun + 1, 0), np.where(c, 0, self.offrun + 1)
         start = ~self.on & (self.onrun >= self.arm)
         stop = self.on & (self.offrun >= self.off)
         both = lambda k: (new[k] >= 0) & (self.val[k] >= 0)
+        self.low = np.where(self.on & (new["coins"] >= 0) & (new["coins"] < self.coins), self.low + 1, 0)
+        self.coins = np.where(self.low >= self.settle, new["coins"], self.coins)
         picks = np.clip(np.where(new["coins"] >= 0, new["coins"] - self.coins, 0), 0, self.cap) * self.on
         starev = both("stars") & (new["stars"] > self.val["stars"])
         died = both("lives") & (new["lives"] < self.val["lives"])

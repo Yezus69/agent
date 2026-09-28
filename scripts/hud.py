@@ -24,7 +24,7 @@ def decode(b):
     return np.asarray(Image.open(io.BytesIO(b)).convert("RGB"))
 
 
-def sample(runs, n, out, seed=0, after_star=300):
+def sample(runs, n, out, seed=0):
     rng = np.random.default_rng(seed)
     files = [f for r in runs for f in sorted(glob.glob(f"{r}/episodes/e*_*.npz"))]
     per = max(1, n // max(len(files), 1))
@@ -34,13 +34,6 @@ def sample(runs, n, out, seed=0, after_star=300):
         if not len(jp):
             continue
         idx = set(rng.choice(len(jp), min(per, len(jp)), replace=False).tolist())
-        tr = Path(f).parent.parent / "eval_trace" / Path(f).name
-        if tr.exists():
-            t = np.load(tr)
-            st = np.flatnonzero(t["stars"] > 0)
-            if len(st):
-                near = np.flatnonzero(tick >= st[0] - after_star)
-                idx |= set(rng.choice(near, min(40, len(near)), replace=False).tolist())
         for i in sorted(idx):
             picks.append(jp[i])
             src.append(f"{f}:{int(tick[i])}")
@@ -58,6 +51,10 @@ READ = ("The image shows {n} numbered frames of Super Mario 64 (Nintendo 64), ea
         "health (int 0-8 slices left in the POWER meter when it is shown; 8 when Mario is in play and it is not shown; null otherwise), "
         "hud (list of the HUD elements actually visible in the frame, among \"lives\", \"coins\", \"stars\", \"power\"). "
         "Read the digits exactly as displayed; never guess a number you cannot read.")
+PLAIN = ("This is one frame of Super Mario 64 (Nintendo 64), upscaled 2x. List the HUD elements actually drawn in this frame and read their numbers. Answer with JSON only: "
+         "{\"hud\": list among \"lives\" (Mario's head, x and a number at the top left), \"coins\" (a coin icon, x and a number at the top), \"stars\" (a star icon, x and a number at the top right), "
+         "\"power\" (the round POWER meter), \"coins\": int or null, \"stars\": int or null, \"lives\": int or null, \"health\": int 0-8 slices left in the POWER meter or null, "
+         "\"text_box\": bool, \"black\": bool}. Report only what is drawn on the screen; do not infer anything from the scene.")
 KEYS = ("black", "text_box", "scene", "coins", "stars", "lives", "health", "hud")
 
 
@@ -82,9 +79,11 @@ def label(frames_npz, out, workers=8, limit=0, per=4, model="gpt-6-luna", only=N
             ImageDraw.Draw(img).text((x + 6, y + 4), f"#{j + 1}", fill=(255, 255, 0))
         p = d / f"{k}.png"
         img.save(p)
-        a = ask(p, READ.format(n=len(ims)), model=model, tag="hud", timeout=3)
+        a = ask(p, (PLAIN if per == 1 else READ.format(n=len(ims))), model=model, tag="hud", timeout=3)
         p.unlink(missing_ok=True)
         out = {}
+        if per == 1 and isinstance(a, dict):
+            a = [a | {"frame": 1}]
         for o in a if isinstance(a, list) else []:
             try:
                 j = int(o.get("frame", 0)) - 1
@@ -129,7 +128,7 @@ def frames_of(jpgs):
     return np.stack([decode(b) for b in jpgs])
 
 
-def fit(frames_npz, labels_json, out, steps=3000, seed=0):
+def fit(frames_npz, labels_json, out, steps=3000, seed=0, exclude=None):
     import torch
 
     from couch.agent import hud
@@ -139,7 +138,8 @@ def fit(frames_npz, labels_json, out, steps=3000, seed=0):
     got = {}
     for lj in labels_json.split(","):
         got |= json.loads(Path(lj).read_text())
-    keep = [i for i in range(len(off) - 1) if str(src[i]) in got]
+    drop = set(json.loads(Path(exclude).read_text())) if exclude else set()
+    keep = [i for i in range(len(off) - 1) if str(src[i]) in got and str(src[i]) not in drop]
     X = frames_of([jpg[off[i]:off[i + 1]].tobytes() for i in keep])
     T = hud.targets([got[str(src[i])] for i in keep])
     ep = np.array([str(src[i]).split(":")[0] for i in keep])
@@ -155,12 +155,12 @@ def fit(frames_npz, labels_json, out, steps=3000, seed=0):
     Th = {k: torch.as_tensor(t[held]).cuda() for k, t in T.items()}
     acc = hud.accuracy(o, Th)
     p = hud.split(o)
-    ones = Th["coins"][:, 2]
-    m = ones >= 0
-    acc["coins_ones"] = (float(((p["coins"][:, 2].argmax(-1) == ones) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
-    sh = Th["shown"][:, 1]
-    m = sh >= 0
-    acc["course"] = (float(((p["shown"][:, 1].argmax(-1) == sh) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
+    lead = Th["coins"][:, 0]
+    m = (lead >= 0) & (lead < 10)
+    acc["coins_lead_digit"] = (float(((p["coins"][:, 0].argmax(-1) == lead) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
+    sh, ps = Th["shown"][:, 1], p["shown"][:, 1].argmax(-1)
+    for name, m in (("course_shown", sh == 1), ("course_absent", sh == 0)):
+        acc[name] = (float(((ps == sh) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
     rep = {"frames": len(keep), "train": int(tr.sum()), "held": int(held.sum()), "held_episodes": len(held_eps), "held_accuracy": acc}
     Path(out).with_suffix(".json").write_text(json.dumps(rep, indent=1))
     print(json.dumps(rep), flush=True)
@@ -315,12 +315,12 @@ if __name__ == "__main__":
     if a.cmd == "sample":
         sample(a.runs, a.n, a.out, a.seed)
     elif a.cmd == "label":
-        only = {k for k, v in json.loads(Path(a.only).read_text()).items() if isinstance(v.get("hud"), list) and "power" in v["hud"]} if a.only else None
+        only = {k for k, v in json.loads(Path(a.only).read_text()).items() if isinstance(v.get("hud"), list) and "power" in v["hud"] and "coins" in v["hud"]} if a.only else None
         label(a.frames, a.out, a.workers, a.limit, a.per, only=only)
     elif a.cmd == "check":
         check(a.frames, a.k, a.out)
     elif a.cmd == "fit":
-        fit(a.frames, a.labels, a.out, a.steps, a.seed)
+        fit(a.frames, a.labels, a.out, a.steps, a.seed, a.exclude)
     elif a.cmd == "score":
         score(a.runs, a.out)
     elif a.cmd == "sheet":
