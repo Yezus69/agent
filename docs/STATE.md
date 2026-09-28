@@ -115,3 +115,13 @@ E1 FAILS, so E2 has not run (owner's rule). No game was run; stars 0. ~1.6 GPU-h
   (3) E2 at one real-time agent per GPU. SM64 pad timings still define M's training label (events() A/Z windows): replace with an own-sense
   settle in E2.
 
+## E2 (pre-registered 2026-09-28 18:35 CDT, runs/e2/PREREG.md; owner delegated E1's decisions: "a general agent for any complex game; SM64 is
+a test bed; in SM64 we want ALL stars")
+Decisions: (1) land-on-top success = M's own arrive event at the target's top point; System 2 only names/verifies targets and gives their
+base; (2) E1-3 accepted on effect size; (3) real time with the actor GPU held at full clock (--warm; 8 recorded-frame agents p99 45 ms);
+(4) real-time frames carry evaluation-only Mario state (protocol v5, binaries/v3) so real-time arms are scorable.
+Learning: scripts/learn.py, 3 x 25-min lock-step practice rounds (System 2 practice task, Sight, self goals; planner over M with one Thompson
+head per goal; --delay 1), warm-start refit of M after each round with a guard on E1's held-out AUC (>= 0.82).
+Frozen real-time arms: TOPS_POST vs TOPS_PRE (M after vs before practice), REAL (Chomp task), SHUFFLED, S2OFF, ACTOR (D5), BASE.
+Pass: System 2 top hits per act goal >= 2x after practice (CI > 1) AND post pounds >= 5% of REAL course episodes with REAL > SHUFFLED.
+
