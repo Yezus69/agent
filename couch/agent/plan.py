@@ -33,6 +33,7 @@ class Plan:
         self.sight = {k: np.zeros((n, w), bool) for k, (_, _, w, _) in self.ctx.items()}
         self.size, self.wtime = {k: np.zeros((n, 8)) for k in self.ctx}, np.zeros(n, int)
         self.best = {k: np.zeros(n) for k in list(self.det) + list(self.ctx)}
+        self.geo = [{} for _ in range(n)]
         self.feet = Spot(spec["avatar"], device)
         self.verbs = {k: np.array([[b in s.split("+") for b in buttons] for s in v], np.int64) for k, v in spec["verbs"].items()}
         self.steps = spec["steps"]
@@ -161,6 +162,7 @@ class Plan:
                 out[i, 0], out[i, 1:] = stick(du), 0
                 if near:
                     self.busy[i], self.verb[i], self.seg[i] = 0, st["do"], self.clock[i]
+                    self.geo[i] = {"du": round(float(du), 1), "dv": round(float(dv), 1), "r": round(float(self.r[i]), 1), "far": round(float(self.far[i]), 1)}
         for i, (f, step, seg, tick) in list(self.pending.items()):
             if not f.done():
                 continue
@@ -170,7 +172,7 @@ class Plan:
             except Exception:
                 ans = None
             st = self.steps[step]
-            row = {"env": int(i), "tick": int(tick), "step": int(step), "verb": st.get("do") or st.get("verb_near"), "answer": ans}
+            row = {"env": int(i), "tick": int(tick), "step": int(step), "verb": st.get("do") or st.get("verb_near"), "answer": ans, **self.geo[i]}
             self.window.append(row)
             with open(self.log, "a") as fh:
                 fh.write(json.dumps(row) + "\n")
