@@ -1,4 +1,4 @@
 [
- {"name": "power star", "head": "runs/s2/spot/star_v1.pt", "verb": "jump", "at": 0.5, "k": 2},
+ {"name": "power star", "head": "runs/s2/spot/star_v1.pt", "verb": "touch", "at": 0.5, "k": 2},
  {"name": "wooden post of the Chain Chomp", "head": "runs/s2/spot/post_v3c.pt", "verb": "pound", "at": 1.0, "k": 3, "thr": 0.3}
 ]
