@@ -30,3 +30,14 @@ course entries (REAL >= 80% of BASE).
 My odds: offline pass 60%; online primary 40%.
 Kill: label check median > 15 px -> fix labels before training; offline toward gap < 0.05 after training -> do not run
 the online test; report.
+
+## Result (2026-09-28 01:03 CDT): offline test FAILED; not run online
+Data: 201 babble episode files (runs/b1/c1, c2; 11 GB of stride-1 films) extracted to runs/b1/cache (plus 17 D1b files).
+Label check (runs/b1/labelcheck.py, telemetry only): carried-back goal vs the projection of Mario at t1 into the earlier
+frame, median 7.6 px (p75 20, p90 42); the feet at t1 2.7 px. PASS.
+Training (runs/b1/h1/fit.log, 3,000 steps, 383k train landings, 34k held out): held-out action NLL with the real goal
+1.372 vs a decoy goal 1.436 (gap 0.064, bar 0.05: met); argmax stick within 45 deg of the goal 0.444 vs 0.436 with a decoy
+(bar +0.15: FAILED); on ticks where the stick changes (runs/b1/changeeval.py at step 500) NLL 7.87 vs 7.89. Train NLL
+0.67 vs held-out 1.37 (overfitting after ~1,000 steps). Reading: with random babble the landing point constrains any single
+action only weakly and 'repeat the previous action' explains most of the likelihood; imitation of hindsight-relabelled
+actions learns the data's habits, as the design panel predicted. Pivot: the forward model + planner (PREREG_mpc.md).
