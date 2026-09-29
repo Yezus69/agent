@@ -1,4 +1,4 @@
-# State (2026-09-29 00:30 CDT)
+# State (2026-09-29 09:00 CDT)
 
 Goal and rules: AGENTS.md. History (every session note, pre-registration, result) is in git; tags `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
@@ -53,9 +53,29 @@ The dataset stays in CPU memory. Search is cheap (9k rows x 64 chunks x 2 models
   every pairwise CI includes 0 (half-widths ~7 points); sampling half go 14.1% / 14.1%, jump 8.6% / 6.5%. The earlier ACTOR2 - FULL
   "worse by 5 points" lies inside this spread and is not a real degradation. A learning-curve point must clear ~10 points in one round
   or show a monotone trend over rounds. Runs: runs/a1/s2/{FULL,VAR_S1,VAR_S2}.
-- Learning curve (started 04:36; scripts/learn.py, runs/c1): rounds of 20-min practice play (24 envs, actor sampling, seeds 41001+) ->
-  extract -> M refit (4 epochs, E1 guard) -> actor retrain (all data, newest round 3x) with a frozen evaluation of the round's actor on
-  seed 31002 (split protocol above) beside each practice run. RESULT_CURVE
+- Learning curve (2026-09-29 04:36-08:20, scripts/learn.py, runs/c1): four rounds of 20-min practice play (24 envs, actor sampling,
+  seeds 41001-41004, 48 films per round) -> extract -> M refit (4 epochs, E1 guard; kept every round: AUC 0.857/0.866/0.870/0.863,
+  raised rank 0.777/0.773/0.765/0.755) -> actor retrain (all data, newest round 3x). Each round's actor evaluated frozen on seed 31002
+  (12 envs, 20 min; envs 0-5 argmax, 6-11 sampling):
+
+  | actor | rounds of own play | argmax go (n) | sampling go (n) | sampling jump (n) |
+  |---|---|---|---|---|
+  | s0 (full) | 0 | 10.7% (112) | 10.8% (157) | 8.1% (124) |
+  | a1 | 1 | 16.3% (129) | 14.5% (227) | 5.2% (115) |
+  | a2 | 2 | 11.3% (124) | 13.8% (196) | 7.5% (120) |
+  | a3 | 3 | 12.6% (119) | 10.4% (202) | 6.1% (99) |
+  | a4 | 4 | 11.1% (144) | 11.4% (193) | 5.9% (85) |
+
+  Noise floor on these 6-env halves: fit-to-fit spread ~5 points, run-to-run (same weights, same worlds) ~6 points, CI half-widths ~7.
+  The curve is flat within that floor (every round-vs-round-1 CI includes 0; least-squares slope -0.3 points per round; kill rule fired).
+  Decisive paired test (seed 31004, 12 envs x 30 min, split protocol): a4 vs s0 argmax go 10.2% (205) vs 13.6% (235), CI [-0.10, +0.03];
+  sampling go 14.1% (347) vs 15.9% (270), CI [-0.07, +0.04]; sampling jump 5.5% vs 5.9%; all 12 envs go 12.7% vs 14.9%, CI [-0.07, +0.02].
+  a4 vs its shuffled-goal control (20 min): argmax go 10.2% vs 2.5%, sampling go 14.1% vs 7.2%, jump 5.5% vs 0.9%, all CIs above 0.
+  VERDICT: four rounds of own play (192 films, ~3.6 course-hours of practice) did not improve the reach skill; the loop's mechanics run end
+  to end, the skill stays goal-directed, and the learning curve from own experience is flat. Contact sheets of a4's play look like s0's.
+  Candidate causes, none yet tested: the practice films add contexts already densely covered (self goals in the same pit and grass), so the
+  search targets do not change; the actor's ceiling is the distillation gap (32-42 px vs 12 px for its own search), not data; the M refits
+  are marginal (E1 AUC 0.857-0.870) and erode raised knowledge; the evaluation cannot see gains under ~7 points.
 - Verb gap: the argmax actor almost never plans a press (A edge 0.02 per tick in its plans, so a press appears in few plans and re-planning
   drops it); tick-0 sampling restores presses (jump 7.7-13.7% vs the planner's 9.5%). The imitation target (first 12 pads of the best
   chunk) encodes press timing poorly; a press-tick head or a softmin-weighted target is the next modelling step.
@@ -63,18 +83,21 @@ The dataset stays in CPU memory. Search is cheap (9k rows x 64 chunks x 2 models
 ## What this means
 The engine's first mechanism works where positives are dense: the reach skill is learned from the agent's own chunks and M's judgment,
 generalises to new seeds, and beats the hand-made menu 4-5x on go goals; in practice mode it also beats the menu on jump. It is amortised
-search over own experience, so it cannot leave the data manifold; its ceiling is the search it distils (11.6 px vs 32.6 px). One round of
-own play did not raise it: the loop's mechanics run end to end (play -> extract -> refit with guard -> re-search -> distil -> play), but the
-learning curve from own experience is not shown yet, and flat practice erodes M's raised knowledge. The three walls of the raised/post exam
-(target supply, the label, M's raised knowledge) are untouched; approach is better.
+search over own experience, so it cannot leave the data manifold; its ceiling is the search it distils (11.6 px vs 32-42 px). The full
+practice loop (play -> extract -> refit with guard -> re-search -> distil -> play) runs end to end, but four rounds of own play did not raise
+the skill: the learning curve is flat within a measured noise floor. More of the same practice is not the next step. The three walls of
+the raised/post exam (target supply, the label, M's raised knowledge) are untouched.
 
 ## Candidate next steps (one mechanism per session; funnel first; 30-min loops)
-1. Before any learning-curve claim: fit-to-fit variance (two fits of the same recipe, paired seeds, 20 min each). Then the curve over
-   rounds with the refit guarded on the raised rank too and the actor's own films oversampled only where they add new contexts.
-2. Close the amortisation and verb gaps: softmin-weighted targets over candidates instead of the argmin; a press-tick head (none/0..11);
-   capacity and steps; delete the 806-program menu once the practice actor is the baseline.
+1. Why the curve is flat, measured before any new mechanism: (a) distillation gap: train the actor on its own search targets with a
+   softmin-weighted target and more capacity, judged by the same offline protocol; if the held cost drops toward 12 px and the online go
+   rate rises, the ceiling was the distil, not the data; (b) data coverage: count how many practice-round contexts fall outside the old
+   data's coverage (nearest-neighbour distance in M's context encoding); if few, practice must be steered to new places (goals far from
+   the feet, System 2 targets), not more of the same; (c) a press-tick head so argmax plans press A.
+2. Evaluation noise: a curve point needs >= 12 envs x 30 min per mode (CI half-width ~5 points); budget rounds accordingly, or evaluate
+   every second round.
 3. Target supply for acts (general): own-sense candidates from parallax (points whose flow disagrees with the ground flow under the feet
-   while moving); count per env-minute in runs/e2/learn/cache and runs/a1/cache first (>= 5 per env-minute or approach stays the wall).
+   while moving); count per env-minute in runs/e2/learn/cache and runs/c1/cache first (>= 5 per env-minute or approach stays the wall).
 4. A success label for "on top of": the object's DINO prototype under the settled feet + parallax agreement; audit on the 43 telemetry
    raised landings and the 8 E2 falls before any count.
 5. Verb -> press pattern from the brief by System 2 (one cached call) instead of the drill's hand-written A/Z rules; S2-judged outcome heads
@@ -102,8 +125,8 @@ planning, VLM direct motor control, NitroGen, head-spread exploration over share
 on-manifold constraint, counting raised landings with the screen-space hit label, removing the veto alone (P1).
 
 ## Artifacts (runs/ is gitignored)
-Actor: runs/a1/actor.pt (66k slice), runs/a1/full/actor.pt (all data), runs/a1/actor2/actor.pt (+ own round), runs/a1/m3/forward.pt (M refit).
-S2 arms: runs/a1/s2/{ACTOR,SHUF,PLAN,FULL,ACTOR2,FULLP,PRACTICE2} (PRACTICE: 5-min fragment, GPU fault). Models: runs/s1/r5a/policy.pt, runs/s3/d5/policy.pt, runs/e1/m1/forward.pt,
+Actor: runs/a1/actor.pt (66k slice), runs/a1/full{,_s1,_s2}/actor.pt (all data, seeds 0/1/2), runs/a1/actor2/actor.pt (+ own round), runs/a1/m3/forward.pt (M refit), runs/c1/a4/actor.pt + runs/c1/m4/forward.pt (after four rounds).
+S2 arms: runs/a1/s2/{ACTOR,SHUF,PLAN,FULL,ACTOR2,FULLP,PRACTICE2,VAR_S1,VAR_S2,INIT,FINAL,FINAL_SHUF} (PRACTICE: 5-min fragment, GPU fault). Curve: runs/c1 (r1-r5 play/eval, m1-m4, a1-a4, cache, learn.jsonl). Models: runs/s1/r5a/policy.pt, runs/s3/d5/policy.pt, runs/e1/m1/forward.pt,
 runs/e2/learn/m1,m2/forward.pt, runs/s2/spot/{post_v3c,star_v1,mario_v2}.pt, runs/t1/hud/reader.pt. M data: runs/fm3/forward.data.npz,
 runs/s3/fm4/{b3/forward,forward,b5,b6,b7}.data.npz, runs/e2/learn/m1,m2/forward.data.npz (714k anchors, 3.06M queries together).
 Caches: runs/b1, runs/b2, runs/s3, runs/e2/learn, runs/a1 (cache dirs). E1/E2 records: runs/e1, runs/e2 {PREREG,RESULT}.md.
