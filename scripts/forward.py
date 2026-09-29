@@ -328,8 +328,8 @@ def pad0(rows, folds=5):
     fold = np.array([films.index(r["file"]) % folds for r in rows])
     out = np.zeros(len(rows))
     for f in range(folds):
-        m = LogisticRegression(max_iter=1000).fit(X[fold != f], y[fold != f])
-        out[fold == f] = m.decision_function(X[fold == f])
+        if (fold == f).any() and len(set(y[fold != f])) == 2:
+            out[fold == f] = LogisticRegression(max_iter=1000).fit(X[fold != f], y[fold != f]).decision_function(X[fold == f])
     return out
 
 

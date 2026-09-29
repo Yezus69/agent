@@ -17,7 +17,7 @@ def rows(path):
 def episode(f):
     t = np.load(f)
     c = t["level"] == EVAL_COURSE
-    if c.sum() < 50:
+    if c.sum() < 50 or ("censored" in t.files and bool(t["censored"])):
         return {"course": False}
     d, y, a = np.hypot(t["x"] - EVAL_POST[0], t["z"] - EVAL_POST[2]), t["y"] - EVAL_POST[1], t["action"]
     land = np.flatnonzero(np.diff((a == EVAL_POUND_LAND).astype(int)) == 1) + 1
@@ -25,7 +25,7 @@ def episode(f):
     top = tops(t, c)
     return {"course": True, "course_ticks": int(c.sum()), "tops": top, "plateau": bool(((y > -60) & (d < 1500) & c).any()), "t300": int((c & (d < 300) & (y > -60)).sum()),
             "ledge": int(((np.diff((a == EVAL_LEDGE_GRAB).astype(int)) == 1) & (d[1:] < 150)).sum()), "ontop": int((c & (d < 80) & (y > 150)).sum()),
-            "pounds_on_post": len(on), "sink": sorted(set(int(round((205 - y[k]) / 65)) for k in on)), "released": bool(((a == EVAL_NPC_DIALOG) & (d < 250)).any()),
+            "pounds_on_post": len(on), "post_ticks": [int(k) for k in on], "sink": sorted(set(int(round((205 - y[k]) / 65)) for k in on)), "released": bool(((a == EVAL_NPC_DIALOG) & (d < 250)).any()),
             "star_d": float(np.hypot(t["x"] - EVAL_STAR[0], t["z"] - EVAL_STAR[1])[c].min()), "gp_near": int(sum(d[k] < 300 for k in land)),
             "deaths": int((np.diff(((t["flags"] & 2) != 0).astype(int)) == 1).sum()), "star": bool(t["stars"].max() > t["stars"][0])}
 
@@ -88,6 +88,66 @@ def score(run):
     return s
 
 
+def look(run, out=None, k=8, seed=0):
+    import cv2
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from couch.agent.film import jpegs
+    files = sorted(glob.glob(f"{run}/eval_trace/*.npz"))
+    eps = [r | {"env": int(Path(f).stem[1:3]), "ep": int(Path(f).stem[4:])} for r, f in zip(map(episode, files), files) if r["course"]]
+    goals = collections.defaultdict(list)
+    for r in rows(f"{run}/drill.jsonl"):
+        if r["verb"] in ("jump", "pound") and r["src"] in ("s2", "mem", "sight"):
+            goals[(r["env"], r["ep"])].append(r)
+    ev = []
+    for e in eps:
+        g = goals[(e["env"], e["ep"])]
+        ev += [("top hit", e["env"], e["ep"], l) for l in e["tops"] if any(r["how"] == "hit" and r["tick"] <= l <= r["tick"] + r["ticks"] + 3 for r in g if r["src"] != "sight")]
+        ev += [("post pound", e["env"], e["ep"], t) for t in e["post_ticks"]]
+    acts = [("act " + r["src"] + " " + r["how"], r["env"], r["ep"], r["tick"] + r["ticks"]) for e in eps for r in goals[(e["env"], e["ep"])]]
+    rng = np.random.default_rng(seed)
+    ev += [acts[j] for j in rng.permutation(len(acts))[:k]]
+    tiles = []
+    for name, env, ep, t in ev:
+        f = Path(run) / "episodes" / f"e{env:02d}_{ep:05d}.npz"
+        if not f.exists():
+            continue
+        z = np.load(f)
+        ticks = z["film_tick"]
+        idx = [int(np.searchsorted(ticks, t + d)) for d in (-15, -5, 0, 5)]
+        if not len(ticks) or max(idx) >= len(ticks):
+            continue
+        fr = [np.ascontiguousarray(x) for x in jpegs(z, idx)]
+        for x in fr:
+            cv2.putText(x, f"{name} e{env} ep{ep} t{t}", (2, 12), cv2.FONT_HERSHEY_SIMPLEX, 0.35, (255, 255, 255), 1)
+        tiles.append(np.concatenate(fr, 1))
+    if tiles:
+        cv2.imwrite(str(out or Path(run) / "look.png"), np.concatenate(tiles, 0)[..., ::-1])
+    return {"events": len(ev), "shown": len(tiles)}
+
+
+def compare(a, b, n=2000, seed=0):
+    from scipy.stats import fisher_exact
+    A, B = score(a), score(b)
+    pa, pb = np.array(A["top_hits"]["per_episode"] or np.zeros((0, 3))), np.array(B["top_hits"]["per_episode"] or np.zeros((0, 3)))
+    rate = lambda x: x[:, 0].sum() / max(x[:, 1].sum(), 1)
+    rng, ratios, diffs = np.random.default_rng(seed), [], []
+    for _ in range(n):
+        x, y = pa[rng.integers(len(pa), size=len(pa))], pb[rng.integers(len(pb), size=len(pb))]
+        diffs.append(rate(x) - rate(y))
+        if rate(y) > 0:
+            ratios.append(rate(x) / rate(y))
+    ci = lambda v: [round(float(np.percentile(v, 2.5)), 4), round(float(np.percentile(v, 97.5)), 4)] if v else None
+    table = [[A["eps_with_pound"], A["course"] - A["eps_with_pound"]], [B["eps_with_pound"], B["course"] - B["eps_with_pound"]]]
+    return {"a": a, "b": b, "top_rate": [round(rate(pa), 4), round(rate(pb), 4)], "top_hits": [A["top_hits"]["hits"], B["top_hits"]["hits"]], "s2_act_goals": [A["top_hits"]["goals"], B["top_hits"]["goals"]],
+            "ratio_ci": ci(ratios), "diff_ci": ci(diffs), "pound_eps": [A["eps_with_pound"], B["eps_with_pound"]], "course_eps": [A["course"], B["course"]],
+            "fisher_greater_p": round(float(fisher_exact(table, alternative="greater")[1]), 4), "stars": [A["stars_gained"], B["stars_gained"]]}
+
+
 if __name__ == "__main__":
-    for run in sys.argv[1:]:
-        print(json.dumps(score(run)))
+    if sys.argv[1] == "--compare":
+        print(json.dumps(compare(sys.argv[2], sys.argv[3])))
+    elif sys.argv[1] == "--look":
+        print(json.dumps({run: look(run) for run in sys.argv[2:]}))
+    else:
+        for run in sys.argv[1:]:
+            print(json.dumps(score(run)))
