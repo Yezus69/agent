@@ -110,6 +110,99 @@ class Milestones:
         self.last, self.window = time.time(), {k: 0 if v is not None else None for k, v in self.total.items()} | {"course_height_max": None}
 
 
+class Errands:
+    def __init__(self, run, n, world, bank, arm, lo, hi, ticks, radius, cool=30, warm=50, level=9, seed=0, watch=None):
+        self.path, self.n, self.world, self.arm, self.watch = Path(run) / "errands.jsonl", n, world, arm, watch
+        self.z, self.pos = bank
+        self.lo, self.hi, self.ticks, self.radius, self.cool, self.warm, self.level = lo, hi, ticks, radius, cool, warm, level
+        self.rng = np.random.default_rng([seed, 23])
+        self.goal, self.t, self.d0, self.dmin, self.t0 = np.full(n, -1), np.zeros(n, int), np.zeros(n), np.zeros(n), np.zeros(n, int)
+        self.inside, self.rest, self.window = np.zeros(n, int), np.zeros(n, int), []
+
+    def close(self, i, end, dist):
+        row = {"env": int(i), "arm": self.arm, "goal": int(self.goal[i]), "d0": round(float(self.d0[i])), "dmin": round(float(self.dmin[i])), "dend": round(float(dist)), "ticks": int(self.t[i]), "end": end, "hit": end == "hit",
+               "trace": f"e{i:02d}_{self.watch.traced[i]:05d}", "t0": int(self.t0[i]), "gpos": [round(float(x)) for x in self.pos[self.goal[i]]]}
+        self.window.append(row)
+        with open(self.path, "a") as f:
+            f.write(json.dumps(row) + chr(10))
+        self.goal[i], self.rest[i] = -1, self.cool
+        self.world.set(i, None)
+
+    def __call__(self, t, d):
+        if self.watch:
+            self.watch(t, d)
+        pos = np.stack([t["x"], t["y"], t["z"]], 1).astype(np.float64)
+        here = (t["level"] == self.level) & ~d
+        self.inside = np.where(here, self.inside + 1, 0)
+        self.rest = np.maximum(self.rest - 1, 0)
+        for i in range(self.n):
+            if self.goal[i] >= 0:
+                dist = float(np.linalg.norm(pos[i] - self.pos[self.goal[i]]))
+                self.t[i] += 1
+                self.dmin[i] = min(self.dmin[i], dist)
+                if not here[i]:
+                    self.close(i, "left", dist)
+                elif dist < self.radius:
+                    self.close(i, "hit", dist)
+                elif self.t[i] >= self.ticks:
+                    self.close(i, "timeout", dist)
+            elif self.inside[i] >= self.warm and self.rest[i] == 0:
+                gap = np.linalg.norm(self.pos - pos[i], axis=1)
+                ok = np.flatnonzero((gap >= self.lo) & (gap <= self.hi))
+                if not len(ok):
+                    continue
+                j = int(self.rng.choice(ok))
+                self.goal[i], self.t[i], self.d0[i], self.dmin[i], self.t0[i] = j, 0, gap[j], gap[j], len(self.watch.trace[i]) - 1
+                if self.arm == "world":
+                    self.world.set(i, self.z[j])
+                elif self.arm == "shuf":
+                    self.world.set(i, self.z[int(self.rng.integers(len(self.z)))])
+
+    def stats(self):
+        w, self.window = self.window, []
+        done = [r for r in w if r["end"] != "left"]
+        return {"errands": len(w), "hits": sum(r["hit"] for r in w), "left": len(w) - len(done), "hit_rate": round(sum(r["hit"] for r in done) / max(len(done), 1), 3),
+                "gain_med": round(float(np.median([r["d0"] - r["dmin"] for r in done])), 1) if done else None}
+
+
+def bank(model, prep, held, every=5, level=9, device="cuda"):
+    import torch
+
+    from couch.agent.world import World
+
+    m = World.load(model, device)
+    d = Path(prep)
+    names = json.loads((d / "files.json").read_text())
+    ok, file, tel = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("ok", "file", "tel"))
+    hold = np.array([any(nm.startswith(h) for h in held) for nm in names])
+    idx = np.flatnonzero(np.asarray(ok) & hold[np.asarray(file)] & (np.asarray(tel)[:, 0] == level))[::every]
+    pooled, win, misc = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pooled", "win", "misc"))
+    with torch.no_grad():
+        z = torch.cat([m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
+                                torch.as_tensor(np.asarray(misc[idx[s:s + 4096]]), device=device)) for s in range(0, len(idx), 4096)])
+    return z, np.asarray(tel)[idx, 1:4].astype(np.float64)
+
+
+def pool(prep, n=1024, seed=0):
+    d = Path(prep)
+    pad, ok, file = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pad", "ok", "file"))
+    pad, ok, file = np.asarray(pad), np.asarray(ok), np.asarray(file)
+    from couch.agent.world import K
+
+    c = np.concatenate([[0], np.cumsum(ok.astype(np.int64))])
+    i = np.arange(len(ok) - K)
+    good = ((c[i + K] - c[i]) == K) & (file[i] == file[i + K - 1])
+    rng = np.random.default_rng([seed, 29])
+    out = []
+    for j in rng.permutation(np.flatnonzero(good)):
+        ch = pad[j:j + K]
+        if (ch[:, 4:] == 0).all():
+            out.append(ch)
+        if len(out) == n:
+            break
+    return np.stack(out).astype(np.int64)
+
+
 def arguments():
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
@@ -159,6 +252,12 @@ def arguments():
     p.add_argument("--lr", type=float, default=1e-4)
     p.add_argument("--beta-off", type=float, default=1.0)
     p.add_argument("--delay", type=int, default=0, help="lock-step only: apply each pad this many ticks late (real-time latency proxy)")
+    p.add_argument("--world", help="world model .pt (scripts/world.py): errands to remembered views of held-out episodes, chosen and scored by evaluation-only telemetry")
+    p.add_argument("--world-prep", default="runs/w1/prep")
+    p.add_argument("--world-held", default="r3_,b9_")
+    p.add_argument("--arm", default="world", choices=("world", "shuf", "habit"))
+    p.add_argument("--errand", default="800,4000,300,300", help="lo,hi distance (units), ticks, success radius")
+    p.add_argument("--commit", type=int, default=4)
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
     return p
 
@@ -184,7 +283,14 @@ if __name__ == "__main__":
 
         warm("cuda")
     env = make_env(args, run)
-    miles = Milestones(run, env.n)
+    miles = watch = Milestones(run, env.n)
+    world = None
+    if args.world:
+        from couch.agent.world import Return
+
+        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.world_prep, seed=args.seed), commit=args.commit)
+        lo, hi, ticks, radius = (float(x) for x in args.errand.split(","))
+        watch = Errands(run, env.n, world, bank(args.world, args.world_prep, args.world_held.split(",")), args.arm, lo, hi, int(ticks), radius, seed=args.seed, watch=miles)
     try:
         net = Policy.load(args.policy, "cuda")
         if args.drill and not net.cfg["gmap"]:
@@ -222,7 +328,7 @@ if __name__ == "__main__":
             from couch.agent.planner import Planner
 
             mpc = Planner(env.n, args.mpc, tuple(env.buttons), land=args.land, explore=args.explore_act, near=args.explore_near, seed=args.seed, zs=tuple(int(x) for x in args.pound_z.split(",")), p=args.p_land, thompson=args.thompson)
-        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=miles, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, mpc=mpc)
+        out = fly(env, run, args.minutes, net, seed=args.seed, episodes=args.episodes, film=args.film, stride=args.stride, temperature=args.temperature, watch=watch, ppo=ppo, task=task, save=args.learn, delay=args.delay, hold=args.hold, babble=args.babble, mpc=mpc, world=world)
         if args.realtime:
             latency = np.asarray(out["lat_ms"])
             latency = latency[np.isfinite(latency)]
