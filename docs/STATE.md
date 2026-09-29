@@ -43,6 +43,14 @@ Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
   hits are direct paths; failures wander, stick to walls, or head off; SHUF hits are routes that happened to pass. HABIT is a strong
   baseline because goals come from past habit play along its routes. Fixed after the review for future arms: one candidate pool for every
   arm (--pool-prep), SHUF decoys drawn from the same distance band, place cells from training files only.
+- Round 1 of learning from own practice (runs/w3): 20 min x 24 envs of the agent returning to its own remembered cells (--arm uniform, no
+  telemetry in goal choice, 344k ticks recorded with --record) merged into memory (2.10M ticks), refit World + dynamics (fit seed 1),
+  against a refit on memory only (same seed): NEW 33.0% vs CTL 31.8% on 31101 (standardised +0.009 [-0.056, +0.079]) and 35.3% vs 35.2%
+  on 31102 (-0.024 [-0.088, +0.043]). One round of more of the same practice does not raise return (kill rule met). Fit-to-fit variance
+  is large: both seed-1 refits beat the seed-0 w2 fit on 31102 (35% vs 23%, +0.108 [+0.043, +0.167]); offline played-chunk rank of the
+  dynamics head varies 0.56-0.71 across fits. Best models now: runs/w3/new/world_dyn.pt and runs/w3/ctl/world_dyn.pt. Against the
+  model-free controls on the same seeds, NEW beats HABIT by +0.149 [+0.079, +0.221] (31101) and +0.142 [+0.078, +0.207] (31102), and SHUF
+  by +0.227 on both: return to remembered places is real and replicated at ~33-35% vs 16-19% habit vs 10-12% shuffled, ceiling 62%.
 - The ceiling: a perfect compass (telemetry heading, diagnostic only) hits 62%, so terrain costs ~38% and heading accuracy is the lever
   (return reaches half the ceiling). A critic that also sees the goal's view steers worse offline (39.2% vs 46.4%).
 - Dead this session: AWR policy extraction from own data (goal ignored even with view features: steering with the real and a decoy goal
@@ -50,9 +58,10 @@ Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
   errand arms explored 19-22: goal-directed travel to spread-out places is the better explorer).
 
 ## Next (in order)
-1. Return reliability through practice (running, runs/w3): the agent returns to its own remembered cells (--arm uniform, no telemetry in
-   goal choice) and records its features (--record); merge with memory (scripts/world.py merge), refit World + dynamics, and compare on
-   the same held-out errands against a refit on memory only (fit-to-fit control). Kill if the gain is under ~10 points on both seeds.
+1. Return reliability (half the compass ceiling): the decision rule, not data, looks like the limit (more practice did not help; better offline
+   steering from the critic did not transfer). Try longer real action sequences scored by the quasimetric (24-60 ticks, larger distance
+   change than model noise), a dynamics-head ensemble (--world a,b,c; built), and plan consistency (commit 8) before any new model.
+   Rebuilt base features with the review's one-tick pad-delay fix for r1_/r2_/r3_/a1_ caches: runs/w4/prep_base (not yet trained on).
 2. Frontier loop v1 on the return skill: goal-directed travel to rarely visited cells (two-way distance cells, --via), then System 2
    (Luna) picks among thumbnails of remembered places by the brief (it recognises, it cannot navigate). Score new places and height.
 3. Close the loop: record features during play, refit World + critic between rounds (11 + 3 min), measure return and coverage per round.

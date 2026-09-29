@@ -179,7 +179,7 @@ def bank(model, prep, held, every=5, level=9, device="cuda"):
 
     from couch.agent.world import World
 
-    m = World.load(model, device)
+    m = World.load(model.split(",")[0], device)
     d = Path(prep)
     names = json.loads((d / "files.json").read_text())
     ok, file, tel = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("ok", "file", "tel"))
@@ -209,6 +209,7 @@ def seed_cells(model, prep, r, held=("r3_", "b9_"), every=50, device="cuda"):
 
     from couch.agent.world import World, cover
 
+    model = model.split(",")[0]
     cache = Path(model).with_suffix(f".cells_r{r:g}_train.pt")
     if cache.exists():
         c = torch.load(cache, map_location=device)

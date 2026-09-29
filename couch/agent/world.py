@@ -160,7 +160,8 @@ class Return:
         from couch.agent.spot import Spot
 
         self.n, self.dev, self.commit, self.hold = n, device, commit, hold
-        self.m, self.feet = World.load(model, device), Spot(feet, device)
+        self.ms = [World.load(x, device) for x in str(model).split(",")]
+        self.m, self.feet = self.ms[0], Spot(feet, device)
         self.critic = Critic.load(critic, device) if critic else None
         self.cells, self.hop = cells, hop
         self.pool = torch.as_tensor(pool, device=device).long()
@@ -237,7 +238,7 @@ class Return:
                 xg = torch.stack([self.aimx[i] for i in run]) if self.critic.cfg.get("gview") else None
                 q = -self.critic(z, x, zg, self.cands.repeat(len(run), 1, 1), xg).view(len(run), R)
             else:
-                q = self.m.dist(self.m.step(z, self.cands.repeat(len(run), 1, 1), x), zg.repeat_interleave(R, 0)).view(len(run), R)
+                q = sum(m.dist(m.step(z, self.cands.repeat(len(run), 1, 1), x), zg.repeat_interleave(R, 0)) for m in self.ms).view(len(run), R) / len(self.ms)
             best = q.argmin(1)
             now = self.m.dist(z, torch.stack([self.aim[i] for i in run])).cpu().numpy()
             for k, i in enumerate(run):

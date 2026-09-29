@@ -39,11 +39,14 @@ def prep(a):
         n = len(e["pad"])
         if n < HIST + K + 4:
             continue
-        pooled, win, misc = features(e["tok"], e["feet"], e["pad"])
+        pad = e["pad"]
+        if any(Path(f).name.startswith(d) for d in a.delayed.split(",") if d):
+            pad = np.concatenate([np.array([[12] + [0] * (pad.shape[1] - 1)], pad.dtype), pad[:-1]])
+        pooled, win, misc = features(e["tok"], e["feet"], pad)
         ok = e["dark"][HIST:] >= a.dark
         seg = seg0 + np.cumsum(~ok)
         seg0 = int(seg[-1]) + 1
-        for k, v in (("pooled", pooled.numpy()), ("win", win.numpy()), ("misc", misc.numpy()), ("pad", e["pad"][HIST:].astype(np.int8)), ("ok", ok), ("seg", seg.astype(np.int32)),
+        for k, v in (("pooled", pooled.numpy()), ("win", win.numpy()), ("misc", misc.numpy()), ("pad", pad[HIST:].astype(np.int8)), ("ok", ok), ("seg", seg.astype(np.int32)),
                      ("file", np.full(n - HIST, len(names), np.int32)), ("tel", trace(Path(f), n)[HIST:])):
             parts[k].append(v)
         names.append(Path(f).name)
@@ -639,6 +642,7 @@ if __name__ == "__main__":
     x.add_argument("--cache", required=True)
     x.add_argument("--out", required=True)
     x.add_argument("--dark", type=float, default=20.0)
+    x.add_argument("--delayed", default="r1_,r2_,r3_,a1_", help="cache prefixes recorded with --delay 1: the applied pad is the recorded pad one tick earlier")
     g = sub.add_parser("merge")
     g.add_argument("--src", required=True)
     g.add_argument("--runs", required=True)
