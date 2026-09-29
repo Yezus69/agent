@@ -32,18 +32,24 @@ Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
   | SHUF (another goal's view, scored on the assigned goal) | 11.9% (303) | 14.3% (287) |
   | HABIT (r5a alone, scored on the same goals) | 18.5% (330) | 20.8% (308) |
   | CRITIC (progress critic chooses) | 29.8% (315) | |
+  | VIA (memory waypoints) | 23.2% (302) | |
+  | ORACLE (diagnostic: telemetry compass steering) | ~64% | |
 
   CIs: WORLD-SHUF [+0.144, +0.279] and [+0.035, +0.171] (goal-directed on both seeds); WORLD-HABIT [+0.067, +0.222] and [-0.039, +0.111]
   (beats the habits' own wandering on one seed only); WORLD-CRITIC [-0.054, +0.118]. Path plots (runs/w2/*/look_errands.png): hits are
   direct paths; failures wander, stick to walls, or head off; SHUF hits are routes that happened to pass. HABIT is a strong baseline because
   goals come from past habit play along its routes.
+- The ceiling: a perfect compass (telemetry heading, diagnostic only) hits ~64%, so terrain costs ~35% and heading accuracy is the lever
+  (return reaches half the ceiling). Waypoints through remembered cells hurt (23.2% vs 33.2%, CI [+0.008, +0.185] for direct); a critic
+  that also sees the goal's view steers worse offline (39.2% vs 46.4%).
 - Dead this session: AWR policy extraction from own data (goal ignored even with view features: steering with the real and a decoy goal
   equal); frontier v0 (return to rarely visited cells + random own chunks: 8.6 new places per 10k course ticks vs 7.3 for habits, while the
   errand arms explored 19-22: goal-directed travel to spread-out places is the better explorer).
 
 ## Next (in order)
-1. Return reliability: the compass-oracle ceiling (diagnostic, telemetry steering) and --via waypoints are running (runs/w2/or_world,
-   via_world). If the oracle is far above 33%, steering is the lever; if not, terrain (walls, cliffs, the elevator) is.
+1. Return reliability through practice (running, runs/w3): the agent returns to its own remembered cells (--arm uniform, no telemetry in
+   goal choice) and records its features (--record); merge with memory (scripts/world.py merge), refit World + dynamics, and compare on
+   the same held-out errands against a refit on memory only (fit-to-fit control). Kill if the gain is under ~10 points on both seeds.
 2. Frontier loop v1 on the return skill: goal-directed travel to rarely visited cells (two-way distance cells, --via), then System 2
    (Luna) picks among thumbnails of remembered places by the brief (it recognises, it cannot navigate). Score new places and height.
 3. Close the loop: record features during play, refit World + critic between rounds (11 + 3 min), measure return and coverage per round.

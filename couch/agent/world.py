@@ -80,15 +80,15 @@ class World(nn.Module):
 
 
 class Critic(nn.Module):
-    def __init__(self, z=512, h=512, g=512):
+    def __init__(self, z=512, h=512, g=512, gview=False):
         super().__init__()
-        self.cfg = {"z": z, "h": h, "g": g}
-        self.ctx = nn.Sequential(nn.Linear(3 * z + h, g), nn.GELU(), nn.Linear(g, g))
+        self.cfg = {"z": z, "h": h, "g": g, "gview": gview}
+        self.ctx = nn.Sequential(nn.Linear(3 * z + h * (1 + gview), g), nn.GELU(), nn.Linear(g, g))
         self.inp, self.gru = nn.Linear(2 + NB, 64), nn.GRU(64, g, batch_first=True)
         self.head = nn.Sequential(nn.Linear(2 * g, g), nn.GELU(), nn.Linear(g, 1))
 
-    def forward(self, z, x, zg, chunk):
-        c = self.ctx(torch.cat([z, zg, zg - z, x], -1))
+    def forward(self, z, x, zg, chunk, xg=None):
+        c = self.ctx(torch.cat([z, zg, zg - z, x] + ([xg] if self.cfg["gview"] else []), -1))
         r = chunk.shape[0] // c.shape[0]
         c = c.repeat_interleave(r, 0)
         y, _ = self.gru(self.inp(chunk), c[None].contiguous())
@@ -154,7 +154,7 @@ def observe(tok, fh, ph):
 
 
 class Return:
-    def __init__(self, n, model, feet, pool, device="cuda", commit=4, hold=8, critic=None, cells=None, hop=(2.0, 10.0)):
+    def __init__(self, n, model, feet, pool, device="cuda", commit=4, hold=8, critic=None, cells=None, hop=(2.0, 10.0), record=None):
         from collections import deque
 
         from couch.agent.spot import Spot
@@ -166,15 +166,18 @@ class Return:
         self.pool = torch.as_tensor(pool, device=device).long()
         self.cands = chunks(self.pool)
         self.fh, self.ph = [deque(maxlen=HIST + 1) for _ in range(n)], [deque(maxlen=HIST) for _ in range(n)]
-        self.aim, self.plan = [None] * n, [None] * n
+        self.aim, self.aimx, self.plan = [None] * n, [None] * n, [None] * n
         self.pos, self.left = np.zeros(n, int), np.zeros(n, int)
         self.plans, self.q = 0, []
         self.z, self.ready, self.wander = torch.zeros(n, self.m.cfg["k"] * self.m.cfg["m"], device=device), np.zeros(n, bool), np.zeros(n, bool)
         self.oracle = np.full(n, -1)
+        self.record, self.tick, self.ep, self.buf = record, np.full(n, -1), np.zeros(n, int), [[] for _ in range(n)]
+        if record:
+            __import__("pathlib").Path(record).mkdir(parents=True, exist_ok=True)
         self.rng = np.random.default_rng(17)
 
-    def set(self, i, z):
-        self.aim[i], self.plan[i], self.left[i] = z, None, 0
+    def set(self, i, z, x=None):
+        self.aim[i], self.aimx[i], self.plan[i], self.left[i] = z, x, None, 0
 
     def via(self, z, zg):
         if self.cells is None:
@@ -188,8 +191,19 @@ class Return:
         use = torch.isfinite(best) & (direct > hi)
         return torch.where(use[:, None], self.cells[k], zg)
 
+    def flush(self, i):
+        b, self.buf[i] = self.buf[i], []
+        if len(b) > HIST + K + 4:
+            cols = list(zip(*b))
+            np.savez(f"{self.record}/e{i:02d}_{self.ep[i]:05d}.npz", tick=np.array(cols[0]), pooled=np.stack(cols[1]), win=np.stack(cols[2]), misc=np.stack(cols[3]), pad=np.stack(cols[4]).astype(np.int8), dark=np.array(cols[5], np.float32))
+        self.ep[i] += 1
+
     @torch.no_grad()
-    def __call__(self, act, tok, patches, d, live):
+    def __call__(self, act, tok, patches, d, live, frames=None):
+        if self.record:
+            for i in np.flatnonzero(d):
+                self.flush(i)
+            self.tick = np.where(d, 0, self.tick + 1)
         p, base, _ = self.feet(patches)
         fb = torch.cat([base, p[:, None]], 1).float().cpu().numpy()
         out = act.clone()
@@ -206,6 +220,10 @@ class Return:
             obs = observe(tok[allr], np.stack([np.stack(self.fh[i]) for i in allr]), np.stack([np.stack(self.ph[i]) for i in allr]))
             za, xa = self.m.encode(*obs, hidden=True)
             self.z[torch.as_tensor(allr, device=self.dev)] = za
+            if self.record and frames is not None:
+                ob = [o.cpu().numpy() for o in obs]
+                for j, i in enumerate(allr):
+                    self.buf[i].append((int(self.tick[i]), ob[0][j], ob[1][j], ob[2][j], None, float(frames[i][::8, ::8].mean())))
         for i in range(self.n):
             if self.wander[i] and self.aim[i] is None and self.left[i] <= 0 and live[i]:
                 self.plan[i], self.pos[i], self.left[i] = self.pool[int(self.rng.integers(len(self.pool)))].cpu().numpy(), 0, K
@@ -215,7 +233,8 @@ class Return:
             R = len(self.cands)
             zg = self.via(z, torch.stack([self.aim[i] for i in run]))
             if self.critic is not None:
-                q = -self.critic(z, x, zg, self.cands.repeat(len(run), 1, 1)).view(len(run), R)
+                xg = torch.stack([self.aimx[i] for i in run]) if self.critic.cfg.get("gview") else None
+                q = -self.critic(z, x, zg, self.cands.repeat(len(run), 1, 1), xg).view(len(run), R)
             else:
                 q = self.m.dist(self.m.step(z, self.cands.repeat(len(run), 1, 1), x), zg.repeat_interleave(R, 0)).view(len(run), R)
             best = q.argmin(1)
@@ -240,6 +259,8 @@ class Return:
         for i in range(self.n):
             if live[i]:
                 self.ph[i].append(sent[i])
+            if self.record and self.buf[i] and self.buf[i][-1][4] is None:
+                self.buf[i][-1] = self.buf[i][-1][:4] + (sent[i].copy(),) + self.buf[i][-1][5:]
         return out
 
     def stats(self):

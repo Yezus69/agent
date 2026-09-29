@@ -55,6 +55,37 @@ def prep(a):
     print(json.dumps({"ticks": sum(len(x) for x in parts["ok"]), "files": len(names), "traced": int(sum(np.isfinite(x[:, 1]).sum() for x in parts["tel"]))}))
 
 
+def merge(a):
+    src, out = Path(a.src), Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    base = {k: np.load(src / f"{k}.npy", mmap_mode="r") for k in ("pooled", "win", "misc", "pad", "ok", "seg", "file", "tel")}
+    names = json.loads((src / "files.json").read_text())
+    parts = {k: [np.asarray(v)] for k, v in base.items()}
+    seg0 = int(np.asarray(base["seg"]).max()) + 1
+    for run in a.runs.split(","):
+        for f in sorted((Path(run) / "feats").glob("*.npz")):
+            e = np.load(f)
+            tr = Path(run) / "eval_trace" / f.name
+            n = len(e["tick"])
+            tel = np.full((n, len(TEL)), np.nan, np.float32)
+            if tr.exists():
+                t = np.load(tr)
+                tick = e["tick"] - (1 if e["tick"].max() >= len(t["x"]) else 0)
+                k = (tick >= 0) & (tick < len(t["x"]))
+                tel[k] = np.stack([t[c].astype(np.float32) for c in TEL], 1)[tick[k]]
+            ok = (e["dark"] >= a.dark) & np.concatenate([[True], np.diff(e["tick"]) == 1])
+            ok[1:] &= np.diff(e["tick"]) == 1
+            seg = seg0 + np.cumsum(~ok)
+            seg0 = int(seg[-1]) + 1
+            for k, v in (("pooled", e["pooled"]), ("win", e["win"]), ("misc", e["misc"]), ("pad", e["pad"]), ("ok", ok), ("seg", seg.astype(np.int32)), ("file", np.full(n, len(names), np.int32)), ("tel", tel)):
+                parts[k].append(v)
+            names.append(f"{Path(run).name}_{f.name}")
+    for k, v in parts.items():
+        np.save(out / f"{k}.npy", np.concatenate(v))
+    (out / "files.json").write_text(json.dumps(names))
+    print(json.dumps({"ticks": int(sum(len(x) for x in parts["ok"])), "files": len(names), "new_files": len(names) - len(json.loads((src / "files.json").read_text()))}))
+
+
 class Data:
     def __init__(self, d, held, dev="cuda"):
         d = Path(d)
@@ -305,7 +336,7 @@ def critic(a):
     m = World.load(a.model)
     Z, X = encode(m, D, np.arange(len(D.seg)), hidden=True)
     Z, X = Z.half(), X.half()
-    c = Critic().cuda()
+    c = Critic(gview=a.gview).cuda()
     opt = torch.optim.AdamW(c.parameters(), a.lr, weight_decay=1e-4)
     sch = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.steps, pct_start=0.03)
     t0 = time.time()
@@ -318,7 +349,7 @@ def critic(a):
             d0 = m.dist(z, zg)
             prog = (d0 - m.dist(z1, zg)) / a.scale
             w = (d0 < a.near).float()
-        pred = c(z, x, zg, D.chunk(i))
+        pred = c(z, x, zg, D.chunk(i), X[jt].float())
         loss = (F.smooth_l1_loss(pred, prog, reduction="none") * w).sum() / w.sum().clamp(min=1)
         opt.zero_grad()
         loss.backward()
@@ -358,9 +389,9 @@ def critic_eval(a):
         i, j, dx, dz = i[keep], j[keep], dx[keep], dz[keep]
         want = np.arctan2(dx, dz)
         cam = tel[i, 4] * 2 * math.pi / 65536
-        (z, x), zg = encode(m, D, i, hidden=True), encode(m, D, j)
+        (z, x), (zg, xg) = encode(m, D, i, hidden=True), encode(m, D, j, hidden=True)
         n = len(i)
-        qc = torch.stack([c(z, x, zg, ch[k:k + 1].expand(n, -1, -1).reshape(n, K, -1)) for k in range(len(cand))], 1)
+        qc = torch.stack([c(z, x, zg, ch[k:k + 1].expand(n, -1, -1).reshape(n, K, -1), xg) for k in range(len(cand))], 1)
         qt = torch.stack([m.dist(m.step(z, ch[k:k + 1].expand(n, -1, -1).reshape(n, K, -1), x), zg) for k in range(len(cand))], 1)
         s = ch[:, :4, :2].mean(1).cpu().numpy()
         yaw = np.arctan2(s[:, 0], -s[:, 1]) + cam[:, None]
@@ -582,6 +613,11 @@ if __name__ == "__main__":
     x.add_argument("--cache", required=True)
     x.add_argument("--out", required=True)
     x.add_argument("--dark", type=float, default=20.0)
+    g = sub.add_parser("merge")
+    g.add_argument("--src", required=True)
+    g.add_argument("--runs", required=True)
+    g.add_argument("--out", required=True)
+    g.add_argument("--dark", type=float, default=20.0)
     f = sub.add_parser("fit")
     f.add_argument("--prep", required=True)
     f.add_argument("--out", required=True)
@@ -643,6 +679,7 @@ if __name__ == "__main__":
     k.add_argument("--lr", type=float, default=3e-4)
     k.add_argument("--scale", type=float, default=2.0)
     k.add_argument("--near", type=float, default=60.0)
+    k.add_argument("--gview", action="store_true", help="the critic also sees the goal's view features")
     k.add_argument("--seed", type=int, default=0)
     ke = sub.add_parser("critic-eval")
     ke.add_argument("--prep", required=True)
@@ -662,4 +699,4 @@ if __name__ == "__main__":
     l.add_argument("--run", required=True)
     l.add_argument("--n", type=int, default=25)
     a = p.parse_args()
-    {"critic": critic, "critic-eval": critic_eval, "compare": compare, "coverage": coverage, "look": look, "prep": prep, "fit": fit, "eval": evaluate, "guide": guide, "guide-eval": guide_eval, "dyn": dyn}[a.cmd](a)
+    {"merge": merge, "critic": critic, "critic-eval": critic_eval, "compare": compare, "coverage": coverage, "look": look, "prep": prep, "fit": fit, "eval": evaluate, "guide": guide, "guide-eval": guide_eval, "dyn": dyn}[a.cmd](a)

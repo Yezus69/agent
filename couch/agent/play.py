@@ -154,7 +154,7 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             if hasattr(task, "acted"):
                 act = task.acted(act)
             if world is not None:
-                act = world(act, tok, patches, d, live)
+                act = world(act, tok, patches, d, live, seen)
             sync()
             c2 = time.perf_counter()
             if ppo:
@@ -213,6 +213,9 @@ def fly(env, run, minutes, net, seed=0, episodes=0, film=4, stride=1, temperatur
             rec.close(i, {"ticks": int(etick[i]), "censored": True})
         rec.saver.shutdown()
         pool.shutdown()
+        if world is not None and getattr(world, "record", None):
+            for i in range(n):
+                world.flush(i)
         if ppo and save:
             net.save(save)
     return {"episodes": done, "lat_ms": lats}

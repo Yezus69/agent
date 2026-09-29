@@ -113,7 +113,7 @@ class Milestones:
 class Errands:
     def __init__(self, run, n, world, bank, arm, lo, hi, ticks, radius, cool=30, warm=50, level=9, seed=0, watch=None):
         self.path, self.n, self.world, self.arm, self.watch = Path(run) / "errands.jsonl", n, world, arm, watch
-        self.z, self.pos = bank
+        self.z, self.x, self.pos = bank
         self.lo, self.hi, self.ticks, self.radius, self.cool, self.warm, self.level = lo, hi, ticks, radius, cool, warm, level
         self.rng = np.random.default_rng([seed, 23])
         self.goal, self.t, self.d0, self.dmin, self.t0 = np.full(n, -1), np.zeros(n, int), np.zeros(n), np.zeros(n), np.zeros(n, int)
@@ -162,9 +162,10 @@ class Errands:
                 j = int(self.rng.choice(ok))
                 self.goal[i], self.t[i], self.d0[i], self.dmin[i], self.t0[i] = j, 0, gap[j], gap[j], len(self.watch.trace[i]) - 1
                 if self.arm == "world":
-                    self.world.set(i, self.z[j])
+                    self.world.set(i, self.z[j], self.x[j])
                 elif self.arm == "shuf":
-                    self.world.set(i, self.z[int(self.rng.integers(len(self.z)))])
+                    k = int(self.rng.integers(len(self.z)))
+                    self.world.set(i, self.z[k], self.x[k])
 
     def stats(self):
         w, self.window = self.window, []
@@ -186,9 +187,9 @@ def bank(model, prep, held, every=5, level=9, device="cuda"):
     idx = np.flatnonzero(np.asarray(ok) & hold[np.asarray(file)] & (np.asarray(tel)[:, 0] == level))[::every]
     pooled, win, misc = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pooled", "win", "misc"))
     with torch.no_grad():
-        z = torch.cat([m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
-                                torch.as_tensor(np.asarray(misc[idx[s:s + 4096]]), device=device)) for s in range(0, len(idx), 4096)])
-    return z, np.asarray(tel)[idx, 1:4].astype(np.float64)
+        out = [m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
+                        torch.as_tensor(np.asarray(misc[idx[s:s + 4096]]), device=device), hidden=True) for s in range(0, len(idx), 4096)]
+    return torch.cat([o[0] for o in out]), torch.cat([o[1] for o in out]), np.asarray(tel)[idx, 1:4].astype(np.float64)
 
 
 class Gate:
@@ -304,6 +305,7 @@ def arguments():
     p.add_argument("--errand", default="800,4000,300,300", help="lo,hi distance (units), ticks, success radius")
     p.add_argument("--commit", type=int, default=4)
     p.add_argument("--via", action="store_true", help="aim at remembered waypoint cells that minimise d(now, w) + d(w, goal) when the goal is beyond one hop")
+    p.add_argument("--record", action="store_true", help="world: save the world model's per-tick input features of every env (runs/<run>/feats) for refits")
     p.add_argument("--hop", default="2,10", help="via: waypoint distance band in the quasimetric")
     p.add_argument("--critic", help="progress critic .pt (scripts/world.py critic): choose chunks by predicted progress toward the goal instead of the dynamics step")
     p.add_argument("--hold", type=float, default=0.0, help="lock-step only: repeat the previous pad with this probability per env and tick (real-time late decisions proxy)")
@@ -337,7 +339,7 @@ if __name__ == "__main__":
         from couch.agent.world import Return
 
         world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.world_prep, seed=args.seed), commit=args.commit, critic=args.critic,
-                       cells=seed_cells(args.world, args.world_prep, args.cell)[0] if args.via else None, hop=tuple(float(x) for x in args.hop.split(",")))
+                       cells=seed_cells(args.world, args.world_prep, args.cell)[0] if args.via else None, hop=tuple(float(x) for x in args.hop.split(",")), record=str(run / "feats") if args.record else None)
         lo, hi, ticks, radius = (float(x) for x in args.errand.split(","))
         if args.arm in ("frontier", "uniform"):
             from couch.agent.world import Frontier
