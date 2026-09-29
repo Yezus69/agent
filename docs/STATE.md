@@ -37,10 +37,16 @@ shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pi
 - Phase 2 (from 19:03 CDT, runs/k1/real2, control2): from the phase-1 checkpoints (runs/k1/ck/*_p1.pt), 18,000-tick episodes, reader v5,
   System 2's weights from the route-free brief (runs/k1/objective.json: coins 0.1, star 10, life -1 -> normalized coin 1 / star 100 /
   death 10; entry 5 once per episode), paid increments capped at 3 per agreed reading. Seeds 22001/22002, 24 envs each, one GPU each.
-Expected: coins per course-minute rises over hours in REAL and not in CONTROL; max coins per visit climbs; the agent leaves the pit
-(course_y_max and new places in the sealed telemetry). Kill: REAL's pickups per course-minute not above CONTROL's after 60 min of matched
-play. If coverage stalls in the pit: exploration by return to rarely visited remembered places (world.py Frontier, own-sense course gate)
-between coin runs, and System 2 choosing far remembered places with coins in view.
+- Phase 2 at 30 min: REAL2 visits are long now (p90 8,877 ticks: reader v5 holds), 128 pickups in 96k course ticks (0.5-1.0 per
+  course-minute; the phase-1 "3-6 per minute" was inflated by flicker-short visits), max coins per visit 6, course_y_max median 510: the
+  agent stays at the pit entrance with coins in view and does not walk to them (runs/k1/hud/sheet_real2.png). CONTROL2 degenerated (0 envs
+  in the course at 30 min, 48 moat deaths vs 24): stopped; the frozen parent is the control from here.
+- FRONT (from 19:47 CDT, runs/k1/front, GPU 2, seed 22003, same phase-1 checkpoint as REAL2): PPO on coins as REAL2 plus the world-model
+  frontier (return with commit 8 to rarely visited remembered cells within quasimetric 40 after 30 s in the course, 150 ticks of random own
+  chunks, System 2 choosing among thumbnails once new cells exist; the course gate is the reader's own flag). The frontier's pads are
+  recorded as the policy's own samples, so PPO pulls the policy toward returns that pay coins.
+Expected: FRONT leaves the pit (course_y_max, new cells) and its pickups per course-minute and max coins per visit pass REAL2's within
+90 min; REAL2's own curve is the learning-curve test of PPO alone. Kill an arm whose max coins per visit stays <= 6 after 90 min.
 Frozen evaluation: runs/k1/eval.sh <gpu> <seed> <minutes> <reader> name=policy ... (12 envs per arm in parallel, 18,000-tick episodes,
 visits by the reader; hud.py score has System 2 read visit-end frames; stars from Milestones).
 
