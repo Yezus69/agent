@@ -76,14 +76,17 @@ def main():
     p.add_argument("runs", nargs="+", help="name=run_dir")
     p.add_argument("--compare", help="name_a-name_b: episode-bootstrap CI of the hit-rate difference per verb")
     p.add_argument("--look", help="verb: write <run>/look_<verb>.png with hit / timeout / lost goal windows (goal red, feet green)")
+    p.add_argument("--split", type=int, help="report envs below and from this index as two arms (name_lo, name_hi)")
     a = p.parse_args()
     if a.look:
         for k, v in (x.split("=") for x in a.runs):
             print(k, look(v, Path(v) / f"look_{a.look}.png", a.look))
         return
     R = {k: rows(v) for k, v in (x.split("=") for x in a.runs)}
-    out = {k: {"goals": len(v), "goals_per_env_min": None, "funnel": funnel(v)} for k, v in R.items()}
-    for k, v in (x.split("=") for x in a.runs):
+    if a.split:
+        R = {f"{k}_{h}": [r for r in v if (r["env"] < a.split) == (h == "lo")] for k, v in R.items() for h in ("lo", "hi")}
+    out = {k: {"goals": len(v), "funnel": funnel(v)} for k, v in R.items()}
+    for k, v in ((k, v) for x in a.runs for k, v in [x.split("=")] if not a.split):
         log = [json.loads(l) for l in open(Path(v) / "log.jsonl")]
         mins = max(r.get("minutes", 0) for r in log)
         ep = [json.loads(l) for l in open(Path(v) / "eval_episodes.jsonl")] if (Path(v) / "eval_episodes.jsonl").exists() else []

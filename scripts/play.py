@@ -147,7 +147,8 @@ def arguments():
     p.add_argument("--sight", help="drill: JSON list of {head, verb, at, k, name}: System 1's own detectors of objects System 2 named (Spot heads trained on its labels of own frames); a detection held k ticks becomes a goal with that verb at base - at*height")
     p.add_argument("--mpc", help="forward model .pt: goals are executed by a 10 Hz planner over the learned forward model (with --actor: its encoder feeds the actor)")
     p.add_argument("--actor", help="actor .pt (scripts/actor.py): goals are executed by the learned actor instead of the program menu; needs --mpc")
-    p.add_argument("--practice", action="store_true", help="actor: sample pads from the actor's distribution instead of taking its argmax")
+    p.add_argument("--practice", action="store_true", help="actor: sample the first pad from the actor's distribution instead of taking its argmax")
+    p.add_argument("--practice-from", type=int, help="actor: sample only in envs with index >= this (argmax below): one arm measures both modes on the same worlds")
     p.add_argument("--land", type=float, default=12.0, help="mpc: act when the verb's program is predicted to land within this many px of the goal (depth-weighted)")
     p.add_argument("--pound-z", default="6", help="mpc: ticks after the jump press at which pound programs press Z (a vocabulary of timings; the planner and practice choose by predicted landing)")
     p.add_argument("--explore-near", type=float, default=40.0, help="mpc practice: only when the feet are within this many px (depth-weighted) of the goal's ground point")
@@ -216,7 +217,7 @@ if __name__ == "__main__":
         if args.actor:
             from couch.agent.planner import Act
 
-            mpc = Act(env.n, args.mpc, args.actor, tuple(env.buttons), seed=args.seed, near=args.explore_near, sample=args.practice)
+            mpc = Act(env.n, args.mpc, args.actor, tuple(env.buttons), seed=args.seed, near=args.explore_near, sample=args.practice if args.practice_from is None else np.arange(env.n) >= args.practice_from)
         elif args.mpc:
             from couch.agent.planner import Planner
 

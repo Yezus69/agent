@@ -94,7 +94,8 @@ class Act(Sense):
     def __init__(self, n, path, actor, buttons, device="cuda", workers=8, seed=0, near=40.0, lock=12, sample=False):
         super().__init__(n, path, device, workers, seed)
         from couch.agent.actor import VERBS, Actor
-        self.actor, self.verbs, self.near, self.lock, self.sample = Actor.load(actor, device), VERBS, near, lock, sample
+        self.actor, self.verbs, self.near, self.lock = Actor.load(actor, device), VERBS, near, lock
+        self.sample = np.full(n, bool(sample)) if isinstance(sample, bool) else np.asarray(sample, bool)
         self.gen = torch.Generator(device).manual_seed(seed)
         self.cols = [0] + [1 + buttons.index(b) for b in ("A", "B", "Z")]
         self.a, self.z = 1 + buttons.index("A"), 1 + buttons.index("Z")
@@ -119,7 +120,10 @@ class Act(Sense):
             C = torch.as_tensor(np.stack([self.context(i, t) for i, t in zip(run, tk)]), device=self.dev)
             Q, Q0 = self.query(tk, run, pts)
             v = torch.as_tensor([self.verbs.index(verbs[i]) if verbs[i] in self.verbs else 1 for i in run], device=self.dev)
-            plan = self.actor.plan(self.net.encode(C, Q), Q0, torch.nn.functional.one_hot(v, len(self.verbs)).float(), self.sample, self.gen).cpu().numpy()
+            hc, vv = self.net.encode(C, Q), torch.nn.functional.one_hot(v, len(self.verbs)).float()
+            plan = self.actor.plan(hc, Q0, vv).cpu().numpy()
+            if self.sample[run].any():
+                plan[self.sample[run]] = self.actor.plan(hc, Q0, vv, True, self.gen).cpu().numpy()[self.sample[run]]
             for j, i in enumerate(run):
                 p = np.zeros((plan.shape[1], 1 + self.nb), np.int64)
                 p[:, self.cols] = plan[j]

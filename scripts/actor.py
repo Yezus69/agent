@@ -18,7 +18,7 @@ KEYS = ("ctx", "chunk", "a", "q", "q0")
 
 
 def load(paths, sets):
-    out = {}
+    out, spans = {}, []
     for path in paths.split(","):
         z = np.load(path)
         for s in sets:
@@ -27,9 +27,14 @@ def load(paths, sets):
             d = {k: torch.as_tensor(z[f"{s}.{k}"]) for k in KEYS}
             if s in out:
                 d["a"] = d["a"] + len(out[s]["ctx"])
+                if s == "train":
+                    spans.append((len(out[s]["q"]), len(out[s]["q"]) + len(d["q"])))
                 out[s] = {k: torch.cat([out[s][k], d[k]]) for k in KEYS}
             else:
+                if s == "train":
+                    spans.append((0, len(d["q"])))
                 out[s] = d
+    out["spans"] = spans
     return out
 
 
@@ -99,6 +104,7 @@ def main():
     p.add_argument("--bs", type=int, default=1024)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--held", default="held_r2")
+    p.add_argument("--recent", type=int, default=0, help="rows of the last this-many --data files count 3x in the search sample")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--eval-only", action="store_true")
     a = p.parse_args()
@@ -112,13 +118,16 @@ def main():
     log = lambda r: (print(json.dumps(r), flush=True), open(out.with_suffix(".jsonl"), "a").write(json.dumps(r) + "\n"))
     gen = torch.Generator().manual_seed(a.seed)
     pl = pools(D["train"], m.k, tuple(int(x) for x in a.k.split(",")))
-    log({"pools": {VERBS[i]: int(len(pool)) for i, (pool, _) in enumerate(pl)}, "held": {VERBS[i]: int((verb_of(D[a.held]["chunk"][:, :m.k]) == i).sum()) for i in range(len(VERBS))}})
+    log({"pools": {VERBS[i]: int(len(pool)) for i, (pool, _) in enumerate(pl)}, "held": {VERBS[i]: int((verb_of(D[a.held]["chunk"][:, :m.k]) == i).sum()) for i in range(len(VERBS))}, "spans": D["spans"]})
     t0 = time.time()
     tfile = out.with_suffix(".targets.pt")
     if tfile.exists():
         T = torch.load(tfile, map_location="cpu")
     else:
-        rows = torch.randperm(len(D["train"]["q"]), generator=gen)[:a.rows]
+        pool = torch.arange(len(D["train"]["q"]))
+        for lo, hi in D["spans"][-a.recent:] if a.recent else []:
+            pool = torch.cat([pool, torch.arange(lo, hi).repeat(2)])
+        rows = pool[torch.randperm(len(pool), generator=gen)[:a.rows]]
         T = targets(models, D["train"], pl, rows, m.k, D["train"]["chunk"], gen=gen, log=log)
         torch.save(T, tfile)
     H = targets(models, D[a.held], pl, torch.randperm(len(D[a.held]["q"]), generator=gen)[:6000], m.k, D["train"]["chunk"], gen=gen, log=log)
