@@ -48,6 +48,14 @@ The dataset stays in CPU memory. Search is cheap (9k rows x 64 chunks x 2 models
   (CI barely above 0). Confound not yet measured: fit-to-fit variance of the recipe itself (two fits of the same recipe on paired seeds).
   Training the actor on all 714k contexts vs the 66k slice: offline held cost unchanged (37.0 vs 32.6 px), online 17.5% vs 13.2% go on
   different seeds (not paired).
+- Fit-to-fit variance (2026-09-29 04:15-04:36): three fits of the fixed recipe (all data, m2+m1, seeds 0/1/2) evaluated on the same
+  worlds (seed 31002, 12 envs, envs 0-5 argmax, 6-11 sampling, 20 min): argmax go hit 16.3% / 11.8% / 16.1% (196 / 127 / 149 goals),
+  every pairwise CI includes 0 (half-widths ~7 points); sampling half go 14.1% / 14.1%, jump 8.6% / 6.5%. The earlier ACTOR2 - FULL
+  "worse by 5 points" lies inside this spread and is not a real degradation. A learning-curve point must clear ~10 points in one round
+  or show a monotone trend over rounds. Runs: runs/a1/s2/{FULL,VAR_S1,VAR_S2}.
+- Learning curve (started 04:36; scripts/learn.py, runs/c1): rounds of 20-min practice play (24 envs, actor sampling, seeds 41001+) ->
+  extract -> M refit (4 epochs, E1 guard) -> actor retrain (all data, newest round 3x) with a frozen evaluation of the round's actor on
+  seed 31002 (split protocol above) beside each practice run. RESULT_CURVE
 - Verb gap: the argmax actor almost never plans a press (A edge 0.02 per tick in its plans, so a press appears in few plans and re-planning
   drops it); tick-0 sampling restores presses (jump 7.7-13.7% vs the planner's 9.5%). The imitation target (first 12 pads of the best
   chunk) encodes press timing poorly; a press-tick head or a softmin-weighted target is the next modelling step.
