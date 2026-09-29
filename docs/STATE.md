@@ -1,4 +1,4 @@
-# State (2026-09-29 00:00 CDT)
+# State (2026-09-29 00:30 CDT)
 
 Goal and rules: AGENTS.md. History (every session note, pre-registration, result) is in git; tags `pre-trim-2026-09-28`,
 `pre-map-2026-09-25`, `pre-cleanup-2026-09-20`, `couch-final`. Stars taken by the general architecture so far: 0.
@@ -26,38 +26,52 @@ distil the best chunk's first 12 pads into an MLP on M's context encoding + goal
 The dataset stays in CPU memory. Search is cheap (9k rows x 64 chunks x 2 models in < 6 s); a fit is minutes.
 - Offline (runs/a1, trained on the E2 round-2 slice, 66k contexts): uses the goal (held NLL 2.33 real vs 2.97 decoy), cross-model gap
   < 1 px (no exploitation), pads on-manifold; level-goal cost 32.6 px vs 88 random, 79 decoy, 14.8 best-of-806, 11.6 its own search targets.
-- Online S2 (frozen, lock-step, 12 envs x 20 min per arm, self goals go/jump/pound 0.5/0.3/0.2, seed 31001, same seeds per pair):
+- Online S2 (frozen, lock-step, 12 envs x 20 min per arm, self goals go/jump/pound 0.5/0.3/0.2; arms in a pair share seeds; press
+  commit only in the seed 31002/31003 arms):
 
-  | arm | go goals | go hit | go lost | jump goals | jump hit | pound hit |
-  |---|---|---|---|---|---|---|
-  | ACTOR (argmax) | 356 | 13.2% | 31% | 208 | 1.0% | 0/140 |
-  | SHUF (actor, shuffled goals) | 369 | 2.2% | 50% | 221 | 0.5% | 0/145 |
-  | PLAN (806-program planner, veto off) | 325 | 3.4% | 27% | 190 | 9.5% | 1/126 |
-  | PRACTICE (actor, tick-0 sampling; 5 min, GPU fault) | 107 | 15.0% | 34% | 56 | 7.1% | 0/34 |
+  | arm (seed) | actor data / M | mode | go goals | go hit | go lost | jump goals | jump hit | pound hit |
+  |---|---|---|---|---|---|---|---|---|
+  | ACTOR (31001) | 66k slice / m2 | argmax | 356 | 13.2% | 31% | 208 | 1.0% | 0/140 |
+  | SHUF (31001) | 66k slice / m2 | argmax, shuffled goals | 369 | 2.2% | 50% | 221 | 0.5% | 0/145 |
+  | PLAN (31001) | 806-program planner, veto off | | 325 | 3.4% | 27% | 190 | 9.5% | 1/126 |
+  | FULL (31002) | all 714k / m2 | argmax | 457 | 17.5% | 25% | 245 | 2.0% | 0/158 |
+  | ACTOR2 (31002) | all + own round / m3 | argmax | 420 | 12.4% | 27% | 259 | 2.3% | 0/165 |
+  | FULLP (31003) | all 714k / m2 | practice (tick-0 sampling) | 371 | 13.7% | 39% | 220 | 7.7% | 2/145 |
+  | PRACTICE2 (31003) | all + own round / m3 | practice | 353 | 13.6% | 36% | 183 | 13.7% | 0/126 |
 
-  Episode-bootstrap 95% CI of the difference in go hit rate: ACTOR - SHUF [+0.07, +0.15]; ACTOR - PLAN [+0.06, +0.14]. Jump: PLAN - ACTOR
-  [+0.04, +0.13] (the planner presses A at once; the argmax actor procrastinated a press a few ticks into its plan; fixed in 961f070 by
-  committing through the press, not yet re-measured). Contact sheets (runs/a1/s2/ACTOR/look_go.png): hits are real walks to the goal;
-  timeouts are goals by the elevator platforms and on slopes where Mario stalls short; lost goals leave the frame when the camera swings.
-- One round of own experience: ACTOR's 33 films extracted (runs/a1/cache), M refit warm (runs/a1/m3), actor retrained on all remembered
-  data + the new films (runs/a1/actor2), against the same recipe without the new films (runs/a1/full). RESULT_PAIR3
+  Episode-bootstrap 95% CIs of hit-rate differences: ACTOR - SHUF go [+0.07, +0.15]; ACTOR - PLAN go [+0.06, +0.14], jump [-0.13, -0.04];
+  ACTOR2 - FULL go [-0.09, -0.01], jump [-0.02, +0.03]; PRACTICE2 - FULLP go [-0.06, +0.06], jump [+0.002, +0.12].
+  Contact sheets (runs/a1/s2/*/look_*.png): go hits are real walks to the goal; jump hits in practice mode are real jumps landing at the
+  point; timeouts cluster at the elevator boxes and slopes where Mario stalls short; lost goals leave the frame when the camera swings.
+- One round of own experience (33 films of the actor's own play -> M refit m3, E1 AUC 0.869 kept, raised rank 0.79 -> 0.756 -> actor2 on
+  all data + the round): NO gain on the reach skill. Argmax got worse on go (CI excludes 0); practice mode unchanged on go, better on jump
+  (CI barely above 0). Confound not yet measured: fit-to-fit variance of the recipe itself (two fits of the same recipe on paired seeds).
+  Training the actor on all 714k contexts vs the 66k slice: offline held cost unchanged (37.0 vs 32.6 px), online 17.5% vs 13.2% go on
+  different seeds (not paired).
+- Verb gap: the argmax actor almost never plans a press (A edge 0.02 per tick in its plans, so a press appears in few plans and re-planning
+  drops it); tick-0 sampling restores presses (jump 7.7-13.7% vs the planner's 9.5%). The imitation target (first 12 pads of the best
+  chunk) encodes press timing poorly; a press-tick head or a softmin-weighted target is the next modelling step.
 
 ## What this means
 The engine's first mechanism works where positives are dense: the reach skill is learned from the agent's own chunks and M's judgment,
-generalises to new seeds, and beats the hand-made menu 4x on go goals. It is amortised search over own experience, so it cannot leave the
-data manifold; its ceiling is the search it distils (11.6 px vs 32.6 px: capacity, denoised targets, or more remembered contexts).
-It does not touch the three walls of the raised/post exam (approach is now better; target supply and the label are untouched).
+generalises to new seeds, and beats the hand-made menu 4-5x on go goals; in practice mode it also beats the menu on jump. It is amortised
+search over own experience, so it cannot leave the data manifold; its ceiling is the search it distils (11.6 px vs 32.6 px). One round of
+own play did not raise it: the loop's mechanics run end to end (play -> extract -> refit with guard -> re-search -> distil -> play), but the
+learning curve from own experience is not shown yet, and flat practice erodes M's raised knowledge. The three walls of the raised/post exam
+(target supply, the label, M's raised knowledge) are untouched; approach is better.
 
 ## Candidate next steps (one mechanism per session; funnel first; 30-min loops)
-1. Close the amortisation gap and the verb gap: measure ACTOR with commit-through-press (jump), practice arm at 20 min; targets from a
-   softmin over candidates instead of the argmin; actor capacity/steps; then the learning curve over rounds (own films -> M -> actor).
-2. Target supply for acts (general): own-sense candidates from parallax (points whose flow disagrees with the ground flow under the feet
+1. Before any learning-curve claim: fit-to-fit variance (two fits of the same recipe, paired seeds, 20 min each). Then the curve over
+   rounds with the refit guarded on the raised rank too and the actor's own films oversampled only where they add new contexts.
+2. Close the amortisation and verb gaps: softmin-weighted targets over candidates instead of the argmin; a press-tick head (none/0..11);
+   capacity and steps; delete the 806-program menu once the practice actor is the baseline.
+3. Target supply for acts (general): own-sense candidates from parallax (points whose flow disagrees with the ground flow under the feet
    while moving); count per env-minute in runs/e2/learn/cache and runs/a1/cache first (>= 5 per env-minute or approach stays the wall).
-3. A success label for "on top of": the object's DINO prototype under the settled feet + parallax agreement; audit on the 43 telemetry
+4. A success label for "on top of": the object's DINO prototype under the settled feet + parallax agreement; audit on the 43 telemetry
    raised landings and the 8 E2 falls before any count.
-4. Verb -> press pattern from the brief by System 2 (one cached call) instead of the drill's hand-written A/Z rules; S2-judged outcome heads
+5. Verb -> press pattern from the brief by System 2 (one cached call) instead of the drill's hand-written A/Z rules; S2-judged outcome heads
    for verbs whose success is a visible change (post sinks, box breaks).
-5. The 15 s world model (the owner's target): a recurrent latent trained to predict its own next inputs; M is a 2-4 s reach predictor with
+6. The 15 s world model (the owner's target): a recurrent latent trained to predict its own next inputs; M is a 2-4 s reach predictor with
    no observation model and cannot be lengthened into it.
 
 ## What works (in the tree, measured)
@@ -81,7 +95,7 @@ on-manifold constraint, counting raised landings with the screen-space hit label
 
 ## Artifacts (runs/ is gitignored)
 Actor: runs/a1/actor.pt (66k slice), runs/a1/full/actor.pt (all data), runs/a1/actor2/actor.pt (+ own round), runs/a1/m3/forward.pt (M refit).
-S2 arms: runs/a1/s2/{ACTOR,SHUF,PLAN,PRACTICE,FULL,ACTOR2}. Models: runs/s1/r5a/policy.pt, runs/s3/d5/policy.pt, runs/e1/m1/forward.pt,
+S2 arms: runs/a1/s2/{ACTOR,SHUF,PLAN,FULL,ACTOR2,FULLP,PRACTICE2} (PRACTICE: 5-min fragment, GPU fault). Models: runs/s1/r5a/policy.pt, runs/s3/d5/policy.pt, runs/e1/m1/forward.pt,
 runs/e2/learn/m1,m2/forward.pt, runs/s2/spot/{post_v3c,star_v1,mario_v2}.pt, runs/t1/hud/reader.pt. M data: runs/fm3/forward.data.npz,
 runs/s3/fm4/{b3/forward,forward,b5,b6,b7}.data.npz, runs/e2/learn/m1,m2/forward.data.npz (714k anchors, 3.06M queries together).
 Caches: runs/b1, runs/b2, runs/s3, runs/e2/learn, runs/a1 (cache dirs). E1/E2 records: runs/e1, runs/e2 {PREREG,RESULT}.md.
