@@ -231,19 +231,20 @@ def seed_cells(model, prep, r, held=("r3_", "b9_"), every=50, device="cuda"):
     return C, n * every
 
 
-def pool(prep, n=1024, seed=0):
+def pool(prep, n=1024, seed=0, length=None):
     d = Path(prep)
     pad, ok, file = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pad", "ok", "file"))
     pad, ok, file = np.asarray(pad), np.asarray(ok), np.asarray(file)
     from couch.agent.world import K
 
+    L = length or K
     c = np.concatenate([[0], np.cumsum(ok.astype(np.int64))])
-    i = np.arange(len(ok) - K)
-    good = ((c[i + K] - c[i]) == K) & (file[i] == file[i + K - 1])
+    i = np.arange(len(ok) - L)
+    good = ((c[i + L] - c[i]) == L) & (file[i] == file[i + L - 1])
     rng = np.random.default_rng([seed, 29])
     out = []
     for j in rng.permutation(np.flatnonzero(good)):
-        ch = pad[j:j + K]
+        ch = pad[j:j + L]
         if (ch[:, 4:] == 0).all():
             out.append(ch)
         if len(out) == n:
@@ -310,6 +311,7 @@ def arguments():
     p.add_argument("--cell", type=float, default=3.0, help="frontier: place-cell radius in the world model's quasimetric")
     p.add_argument("--errand", default="800,4000,300,300", help="lo,hi distance (units), ticks, success radius")
     p.add_argument("--commit", type=int, default=4)
+    p.add_argument("--horizon", type=int, default=1, help="world: score real own sequences of this many 12-tick segments by chaining the dynamics")
     p.add_argument("--via", action="store_true", help="aim at remembered waypoint cells that minimise d(now, w) + d(w, goal) when the goal is beyond one hop")
     p.add_argument("--record", action="store_true", help="world: save the world model's per-tick input features of every env (runs/<run>/feats) for refits")
     p.add_argument("--hop", default="2,10", help="via: waypoint distance band in the quasimetric")
@@ -344,7 +346,7 @@ if __name__ == "__main__":
     if args.world:
         from couch.agent.world import Return
 
-        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.pool_prep, seed=args.seed), commit=args.commit, critic=args.critic,
+        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.pool_prep, seed=args.seed, length=12 * args.horizon), commit=args.commit, critic=args.critic, horizon=args.horizon,
                        cells=seed_cells(args.world, args.world_prep, args.cell)[0] if args.via else None, hop=tuple(float(x) for x in args.hop.split(",")), record=str(run / "feats") if args.record else None)
         lo, hi, ticks, radius = (float(x) for x in args.errand.split(","))
         if args.arm in ("frontier", "uniform"):

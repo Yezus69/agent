@@ -154,7 +154,7 @@ def observe(tok, fh, ph):
 
 
 class Return:
-    def __init__(self, n, model, feet, pool, device="cuda", commit=4, hold=8, critic=None, cells=None, hop=(2.0, 10.0), record=None):
+    def __init__(self, n, model, feet, pool, device="cuda", commit=4, hold=8, critic=None, cells=None, hop=(2.0, 10.0), record=None, horizon=1):
         from collections import deque
 
         from couch.agent.spot import Spot
@@ -165,7 +165,7 @@ class Return:
         self.critic = Critic.load(critic, device) if critic else None
         self.cells, self.hop = cells, hop
         self.pool = torch.as_tensor(pool, device=device).long()
-        self.cands = chunks(self.pool)
+        self.cands, self.horizon = chunks(self.pool), horizon
         self.fh, self.ph = [deque(maxlen=HIST + 1) for _ in range(n)], [deque(maxlen=HIST) for _ in range(n)]
         self.aim, self.aimx, self.plan = [None] * n, [None] * n, [None] * n
         self.pos, self.left = np.zeros(n, int), np.zeros(n, int)
@@ -236,9 +236,16 @@ class Return:
             zg = self.via(z, torch.stack([self.aim[i] for i in run]))
             if self.critic is not None:
                 xg = torch.stack([self.aimx[i] for i in run]) if self.critic.cfg.get("gview") else None
-                q = -self.critic(z, x, zg, self.cands.repeat(len(run), 1, 1), xg).view(len(run), R)
+                q = -self.critic(z, x, zg, self.cands[:, :K].repeat(len(run), 1, 1), xg).view(len(run), R)
             else:
-                q = sum(m.dist(m.step(z, self.cands.repeat(len(run), 1, 1), x), zg.repeat_interleave(R, 0)) for m in self.ms).view(len(run), R) / len(self.ms)
+                q = 0
+                for m in self.ms:
+                    zp = m.step(z, self.cands[:, :K].repeat(len(run), 1, 1), x)
+                    xr = x.repeat_interleave(R, 0)
+                    for h in range(1, self.horizon):
+                        zp = m.step(zp, self.cands[:, h * K:(h + 1) * K].repeat(len(run), 1, 1), xr)
+                    q = q + m.dist(zp, zg.repeat_interleave(R, 0))
+                q = (q / len(self.ms)).view(len(run), R)
             best = q.argmin(1)
             now = self.m.dist(z, torch.stack([self.aim[i] for i in run])).cpu().numpy()
             for k, i in enumerate(run):
