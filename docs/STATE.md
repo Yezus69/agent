@@ -60,6 +60,10 @@ Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
   new places per 10k ticks vs 7.3 and y 1,654 for habits); System 2 choosing among thumbnails of nearby remembered places (195 calls,
   3.6 s median, sensible reasons: "practice grabbing a Bob-omb, a skill needed to defeat King Bob-omb") does not change that. Local frontier
   choice is the wrong design: let the habits carry Mario and use return for far goals.
+- Frontier v2 (runs/w4/fr2_*: habits play the first 600 course ticks, then return with commit 8 to rarely visited remembered cells anywhere
+  within quasimetric 300, explore 150 ticks with random own chunks): seed 31101 17.1 new places per 10k course ticks vs 7.3 for habits,
+  y max 1,905 vs 1,654; seed 31102 5.0 vs 4.4, y max 1,278 vs 1,873. Own-sense arrivals at far rare cells only 11/148 and 6/154. No arm
+  has passed the remembered height 2,140. Long-range return (other regions, quasimetric > ~40) is the exploration bottleneck.
 - The ceiling: a perfect compass (telemetry heading, diagnostic only) hits 62%, so terrain costs ~38% and heading accuracy is the lever
   (return reaches half the ceiling). A critic that also sees the goal's view steers worse offline (39.2% vs 46.4%).
 - Dead this session: AWR policy extraction from own data (goal ignored even with view features: steering with the real and a decoy goal
@@ -67,13 +71,14 @@ Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
   errand arms explored 19-22: goal-directed travel to spread-out places is the better explorer).
 
 ## Next (in order)
-1. Return reliability (half the compass ceiling): the decision rule, not data, looks like the limit (more practice did not help; better offline
-   steering from the critic did not transfer). Try longer real action sequences scored by the quasimetric (24-60 ticks, larger distance
-   change than model noise), a dynamics-head ensemble (--world a,b,c; built), and plan consistency (commit 8) before any new model.
-   Rebuilt base features with the review's one-tick pad-delay fix for r1_/r2_/r3_/a1_ caches: runs/w4/prep_base (not yet trained on).
-2. Frontier loop v1 on the return skill: goal-directed travel to rarely visited cells (two-way distance cells, --via), then System 2
-   (Luna) picks among thumbnails of remembered places by the brief (it recognises, it cannot navigate). Score new places and height.
-3. Close the loop: record features during play, refit World + critic between rounds (11 + 3 min), measure return and coverage per round.
+1. Long-range return: arrivals at far rare places are 4-7% while 800-1,600-unit errands reach 55-65%. Chain the commit-8 controller
+   through remembered cells only where the quasimetric jumps between regions (a graph over cells, edges where the measured return rate
+   is high, not the one-hop waypoint rule that was marginal); measure errands at 2,800-8,000 units and frontier arrivals.
+2. Use return where a star needs it: remembered views near the Chain Chomp post are within the good range; return there after every
+   attempt instead of dying and replaying the whole chain, and count post attempts per env-hour (the old wall was ~0.035 per env-minute).
+3. System 2 as chooser over far remembered places (thumbnails recorded live; the old films are deleted), only after 1 works.
+4. Learning rounds: one round of more of the same practice gave nothing over a same-seed refit; fit-to-fit variance is large, so any
+   future round needs a same-seed control and an ensemble of dynamics heads (--world a,b,c).
 
 ## Facts measured 2026-09-28 night on the M engine (verified by a 4-critic adversarial panel)
 1. M's five event heads agree everywhere: spread of arrive p median 0.0004, p90 0.04, on random mashed pads 0.0002; corr(spread, mean)
