@@ -43,7 +43,12 @@ nothing. 185 System 2 jump/pound goals -> 0 landings on top; 169 of 264 goals we
 the view; most were the pit's moving elevator platforms). Raised landings are 1.5% of own landings (~5 per course-hour): 100 positives would
 take ~20 h. Ruled out: any gate on predicted success; training on the post; S2-labelled landing heads.
 
-## Next experiment (P1, no new architecture; ~5 h, one 4090)
+## Candidate next steps (the next session decides; think first, then build the learning engine)
+Main line the owner favours: a latent world model trained continuously on the agent's own experience (~15 s context), a learned 10 Hz actor
+trained inside it (imagination from remembered states = resets that exist in every game), exploration where the model is uncertain, rewards
+from Luna's task decomposition and judgments distilled into heads. The earlier RSSM 'mind' (5.23M decisions, 0 stars) failed on global
+novelty rewards and whole-game credit; keep imagined skills short and goal-directed.
+Cheap diagnostic with existing parts (P1, ~5 h, one 4090): does removing the success veto make first successes happen?
 Turn M + planner into a success generator on targets where attempts are dense:
 1. Remove the success veto in planner.py (the `land` / p >= 0.5 act gate): score act chunks by M mean + k * spread of the 5 heads + an
    untried-count bonus c / sqrt(1 + n_tried), add 2 perturbations of the best chunk; the chunk always runs once Mario is within reach.
@@ -52,15 +57,19 @@ Turn M + planner into a success generator on targets where attempts are dense:
    attempts (>= 0.8 or fix the label first).
 4. Report the funnel at 15 min; 3 x 25-min rounds with guarded refits; frozen real-time arms M_POST / M_PRE / M_SHUF (labels permuted) / BASE.
 Pass: top landings per act goal M_POST >= 2x M_PRE (film CI > 1) and > M_SHUF, practice curve slope CI > 0. Kill (each names the next step):
-attempts < 1 per env-minute at 15 min -> approach is the wall (see owner decision A); label precision < 0.8 -> fix the own-sense label; flat
+attempts < 1 per env-minute at 15 min -> approach is the wall (practice must move into the world model's imagination); label precision < 0.8 -> fix the own-sense label; flat
 curve after 1,000 attempts and 2 refits -> M + an open-loop chunk menu cannot learn a precise skill; next mechanism is a closed-loop actor.
 
-## Owner decisions open
-A. Training-only restore of states the agent itself reached (SM64 lock-step fleet only; the build has an RL_SAVESTATE arena). Evaluation stays
-   frozen, real time, no restore, new seeds. This raises attempts at a target ~100x and answers "is attempt density the wall, or the learner?"
-   in one afternoon. Recommended if P1's first kill rule fires. Same idea exists in target games (Fortnite Creative, CoD private matches).
-B. Rejected by the owner (2026-09-28): no hand-written skills or per-star routes, not even as scaffolding; the learner must be general.
-C. Intermediate milestone: Bob-omb Battlefield's 7 stars before "all 120".
+## Owner principles (2026-09-28 night; also in AGENTS.md) and what they rule in and out
+- Learn from the agent's own experience, sped up by priors in pretrained weights (Luna, DINOv3); intelligence in weights. No expert data of any
+  kind: no gameplay videos, no teleoperation, no demonstrations, no hand-written routes or skills, not even as scaffolding.
+- Resets: natural ones (death, respawn, match restart) and imagination inside the agent's own world model from any remembered moment; that is
+  how "practice the same spot 100 times" works in Fortnite too. Emulator state restore: diagnostic only, never in a result.
+- S1 target: ~15 s of past context, ~15 s of predicted future (a latent world model), pad at 10 Hz from weights.
+- Where the data comes from without humans: the fleet (24 SM64 copies, faster than real time for training), the world model's imagination,
+  and the priors (Luna decomposes the task, proposes goals, judges outcomes; its judgments get distilled into small fast heads).
+- The open problem the owner is betting on: a general learner from pixels and pad that beats games and humans. Push to solve it; say plainly
+  what each experiment shows. The 806-program planner menu is hand-designed motor vocabulary and should be replaced by a learned actor.
 
 ## Not to restart (measured dead ends; details in git history)
 Dreamer/RSSM "mind" (5.23M decisions, 0 stars), view graphs, route replay, maps/SfM/relocalisers, VLM progress rankings, RND/novelty rewards,
