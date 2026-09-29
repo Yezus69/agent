@@ -164,7 +164,7 @@ class Errands:
                 if self.arm == "world":
                     self.world.set(i, self.z[j], self.x[j])
                 elif self.arm == "shuf":
-                    k = int(self.rng.integers(len(self.z)))
+                    k = int(self.rng.choice(ok))
                     self.world.set(i, self.z[k], self.x[k])
 
     def stats(self):
@@ -204,12 +204,12 @@ class Gate:
         return self.frontier.stats()
 
 
-def seed_cells(model, prep, r, every=50, device="cuda"):
+def seed_cells(model, prep, r, held=("r3_", "b9_"), every=50, device="cuda"):
     import torch
 
     from couch.agent.world import World, cover
 
-    cache = Path(model).with_suffix(f".cells_r{r:g}.pt")
+    cache = Path(model).with_suffix(f".cells_r{r:g}_train.pt")
     if cache.exists():
         c = torch.load(cache, map_location=device)
         return c["C"], c["n"]
@@ -217,7 +217,9 @@ def seed_cells(model, prep, r, every=50, device="cuda"):
     m = World.load(model, device)
     d = Path(prep)
     ok = np.asarray(np.load(d / "ok.npy", mmap_mode="r"))
-    idx = np.flatnonzero(ok)[::every]
+    names = json.loads((d / "files.json").read_text())
+    hold = np.array([any(nm.startswith(h) for h in held) for nm in names])
+    idx = np.flatnonzero(ok & ~hold[np.asarray(np.load(d / "file.npy", mmap_mode="r"))])[::every]
     pooled, win, misc = (np.load(d / f"{k}.npy", mmap_mode="r") for k in ("pooled", "win", "misc"))
     with torch.no_grad():
         Z = torch.cat([m.encode(torch.as_tensor(np.asarray(pooled[idx[s:s + 4096]]), device=device), torch.as_tensor(np.asarray(win[idx[s:s + 4096]]), device=device),
@@ -300,7 +302,10 @@ def arguments():
     p.add_argument("--world", help="world model .pt (scripts/world.py): errands to remembered views of held-out episodes, chosen and scored by evaluation-only telemetry")
     p.add_argument("--world-prep", default="runs/w1/prep")
     p.add_argument("--world-held", default="r3_,b9_")
+    p.add_argument("--pool-prep", default="runs/w1/prep", help="the remembered chunks the controller chooses from (fixed across arms)")
     p.add_argument("--arm", default="world", choices=("world", "shuf", "habit", "oracle", "frontier", "uniform"))
+    p.add_argument("--s2", action="store_true", help="frontier: System 2 picks which remembered place to return to from thumbnails and the brief")
+    p.add_argument("--brief", default="couch/configs/sm64.yaml")
     p.add_argument("--cell", type=float, default=3.0, help="frontier: place-cell radius in the world model's quasimetric")
     p.add_argument("--errand", default="800,4000,300,300", help="lo,hi distance (units), ticks, success radius")
     p.add_argument("--commit", type=int, default=4)
@@ -338,7 +343,7 @@ if __name__ == "__main__":
     if args.world:
         from couch.agent.world import Return
 
-        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.world_prep, seed=args.seed), commit=args.commit, critic=args.critic,
+        world = Return(env.n, args.world, "runs/s2/spot/mario_v2.pt", pool(args.pool_prep, seed=args.seed), commit=args.commit, critic=args.critic,
                        cells=seed_cells(args.world, args.world_prep, args.cell)[0] if args.via else None, hop=tuple(float(x) for x in args.hop.split(",")), record=str(run / "feats") if args.record else None)
         lo, hi, ticks, radius = (float(x) for x in args.errand.split(","))
         if args.arm in ("frontier", "uniform"):
@@ -346,7 +351,14 @@ if __name__ == "__main__":
 
             cells, visits = seed_cells(args.world, args.world_prep, args.cell)
             (run / "seed_cells.json").write_text(json.dumps({"cells": int(len(cells)), "r": args.cell}))
-            watch = Gate(Frontier(env.n, world, cells, visits, r=args.cell, alpha=0.0 if args.arm == "uniform" else 1.0, seed=args.seed, log=run / "frontier.jsonl"), miles)
+            s2 = brief = None
+            if args.s2:
+                import yaml
+
+                from couch.agent.s2 import S2
+
+                s2, brief = S2(log=str(run / "s2.jsonl")), yaml.safe_load(Path(args.brief).read_text())["brief"].strip()
+            watch = Gate(Frontier(env.n, world, cells, visits, r=args.cell, alpha=0.0 if args.arm == "uniform" else 1.0, seed=args.seed, log=run / "frontier.jsonl", s2=s2, brief=brief), miles)
         else:
             watch = Errands(run, env.n, world, bank(args.world, args.world_prep, args.world_held.split(",")), args.arm, lo, hi, int(ticks), radius, seed=args.seed, watch=miles)
     try:

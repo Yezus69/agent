@@ -200,6 +200,7 @@ class Return:
 
     @torch.no_grad()
     def __call__(self, act, tok, patches, d, live, frames=None):
+        self.frames = frames
         if self.record:
             for i in np.flatnonzero(d):
                 self.flush(i)
@@ -291,13 +292,33 @@ def cover(m, Z, r, bs=4096, cap=50000):
     return C, torch.as_tensor(n, dtype=torch.float32, device=Z.device)
 
 
+ASK = ("{brief}\n\nYou are System 2 of this agent. Image 1 is what the agent sees now. Images 2-{last} are places it has already been "
+       "and can walk back to by itself. Which ONE of those places should it go back to now to make the most progress on the objective in the "
+       "brief? Reply only JSON: {{\"pick\": <image number 2-{last}>, \"why\": \"<at most 12 words>\"}}")
+
+
 class Frontier:
-    def __init__(self, n, ret, cells, visits, r=3.0, hit=2.0, go=300, explore=100, near=40.0, alpha=1.0, seed=0, log=None):
+    def __init__(self, n, ret, cells, visits, r=3.0, hit=2.0, go=300, explore=100, near=40.0, alpha=1.0, seed=0, log=None, s2=None, brief="", k=6, wait=150):
         self.n, self.ret, self.C, self.v = n, ret, cells, visits
         self.r, self.hit, self.go, self.explore, self.near, self.alpha, self.log = r, hit, go, explore, near, alpha, log
         self.rng = np.random.default_rng([seed, 31])
         self.phase, self.goal, self.t = ["idle"] * n, np.full(n, -1), np.zeros(n, int)
         self.born, self.window = 0, []
+        self.s2, self.brief, self.k, self.wait = s2, brief, k, wait
+        self.thumb, self.ask, self.cands, self.asked = {}, [None] * n, [None] * n, 0
+
+    def question(self, i, z):
+        d = sym(self.ret.m, z[None], self.C)[0]
+        ok = [int(c) for c in torch.nonzero((d > 2 * self.r) & (d < self.near)).flatten().tolist() if int(c) in self.thumb]
+        if len(ok) < 2 or self.ret.frames is None:
+            return False
+        w = 1.0 / np.sqrt(self.v[ok].cpu().numpy() + 1)
+        pick = self.rng.choice(ok, min(self.k, len(ok)), replace=False, p=w / w.sum())
+        self.cands[i] = [int(c) for c in pick]
+        frames = [np.ascontiguousarray(self.ret.frames[i])] + [self.thumb[c] for c in self.cands[i]]
+        self.ask[i] = self.s2.ask(ASK.format(brief=self.brief, last=len(frames)), frames, key=f"frontier{i}", scale=1)
+        self.asked += 1
+        return True
 
     def pick(self, z):
         d = sym(self.ret.m, z[None], self.C)[0]
@@ -319,12 +340,15 @@ class Frontier:
                     self.C = torch.cat([self.C, zz[j:j + 1]])
                     self.v = torch.cat([self.v, torch.ones(1, device=self.v.device)])
                     self.born += 1
+                    if self.s2 is not None and self.ret.frames is not None:
+                        self.thumb[len(self.C) - 1] = np.ascontiguousarray(self.ret.frames[i]).copy()
                 else:
                     self.v[k[j]] += 1
         for i in range(self.n):
             if d[i] or not live[i]:
                 if self.phase[i] == "go":
                     self.end(i, "reset")
+                self.ask[i] = None
                 self.phase[i], self.t[i] = "idle", 0
                 self.ret.set(i, None)
                 self.ret.wander[i] = False
@@ -341,10 +365,24 @@ class Frontier:
                 self.phase[i], self.t[i] = "idle", 0
                 self.ret.wander[i] = False
             elif self.phase[i] == "idle" and ready[i]:
+                if self.s2 is not None and self.question(i, z[i]):
+                    self.phase[i], self.t[i] = "ask", 0
+                    self.ret.wander[i] = True
+                    continue
                 g = self.pick(z[i])
                 if g >= 0:
                     self.phase[i], self.goal[i], self.t[i] = "go", g, 0
                     self.ret.set(i, self.C[g])
+            elif self.phase[i] == "ask" and (self.ask[i].done() or self.t[i] >= self.wait):
+                ans = self.ask[i].result() if self.ask[i].done() else None
+                n = ans.get("pick") if isinstance(ans, dict) else None
+                g = self.cands[i][n - 2] if isinstance(n, int) and 2 <= n < 2 + len(self.cands[i]) else self.pick(z[i])
+                self.ret.wander[i] = False
+                if g >= 0:
+                    self.phase[i], self.goal[i], self.t[i] = "go", g, 0
+                    self.ret.set(i, self.C[g])
+                else:
+                    self.phase[i], self.t[i] = "idle", 0
 
     def end(self, i, how):
         row = {"env": int(i), "cell": int(self.goal[i]), "ticks": int(self.t[i]), "end": how, "cells": int(len(self.C))}
@@ -355,4 +393,5 @@ class Frontier:
 
     def stats(self):
         w, self.window, b, self.born = self.window, [], self.born, 0
-        return {"frontier_goes": len(w), "frontier_hits": sum(r["end"] == "hit" for r in w), "cells": int(len(self.C)), "new_cells": b}
+        a, self.asked = self.asked, 0
+        return {"frontier_goes": len(w), "frontier_hits": sum(r["end"] == "hit" for r in w), "cells": int(len(self.C)), "new_cells": b, "s2_asks": a}

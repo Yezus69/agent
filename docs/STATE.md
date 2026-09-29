@@ -24,24 +24,27 @@ Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
   distance (1.0 ~ 100 units, 2.9 ~ 450, 7.4 ~ 1,300; beyond ~2,000 units it jumps to ~270 = another region). Steering of the chosen chunk
   within 45 deg of the goal direction on random remembered goals 800-4,000 units away: critic 46.4%, dynamics 37.9%, random 24%.
 - Online errands (12 envs x 20 min per arm, r5a habits from power-on, a held-out remembered view 800-4,000 units away, 30 s, hit within
-  300 units; scripts/world.py compare/look):
+  300 units; scripts/world.py compare/look). Numbers after the 13-agent review (only errands whose whole 30 s window was observed; deaths
+  inside it count as misses; differences also standardised to the pooled goal-distance distribution, because a hit leaves the agent where
+  goals are dense and makes its next goal easier):
 
   | arm | seed 31101 | seed 31102 |
   |---|---|---|
-  | WORLD (goal view) | 33.2% (365); 800-1,600 units 62.9% | 24.6% (321); 33.3% |
-  | SHUF (another goal's view, scored on the assigned goal) | 11.9% (303) | 14.3% (287) |
-  | HABIT (r5a alone, scored on the same goals) | 18.5% (330) | 20.8% (308) |
-  | CRITIC (progress critic chooses) | 29.8% (315) | |
-  | VIA (memory waypoints) | 23.2% (302) | |
-  | ORACLE (diagnostic: telemetry compass steering) | ~64% | |
+  | WORLD (goal view) | 30.3% (360); 800-1,600 units 60% | 22.8% (320); 32% |
+  | SHUF (another view, scored on the assigned goal) | 10.2% (305) | 11.8% (287) |
+  | HABIT (r5a alone, scored on the same goals) | 16.0% (331) | 18.7% (310) |
+  | CRITIC (progress critic chooses) | 26.9% (312) | |
+  | VIA (memory waypoints) | 20.8% (303) | |
+  | ORACLE (diagnostic: telemetry compass steering) | 62.2% (548) | |
 
-  CIs: WORLD-SHUF [+0.144, +0.279] and [+0.035, +0.171] (goal-directed on both seeds); WORLD-HABIT [+0.067, +0.222] and [-0.039, +0.111]
-  (beats the habits' own wandering on one seed only); WORLD-CRITIC [-0.054, +0.118]. Path plots (runs/w2/*/look_errands.png): hits are
-  direct paths; failures wander, stick to walls, or head off; SHUF hits are routes that happened to pass. HABIT is a strong baseline because
-  goals come from past habit play along its routes.
-- The ceiling: a perfect compass (telemetry heading, diagnostic only) hits ~64%, so terrain costs ~35% and heading accuracy is the lever
-  (return reaches half the ceiling). Waypoints through remembered cells hurt (23.2% vs 33.2%, CI [+0.008, +0.185] for direct); a critic
-  that also sees the goal's view steers worse offline (39.2% vs 46.4%).
+  Standardised differences (95% cluster-bootstrap CI): WORLD-SHUF +0.188 [+0.124, +0.253] and +0.112 [+0.053, +0.171] (goal-directed on
+  both seeds); WORLD-HABIT +0.112 [+0.046, +0.182] and +0.043 [-0.026, +0.107] (beats the habits' own wandering on one seed only);
+  WORLD-CRITIC -0.006 (tie); WORLD-VIA +0.077 [-0.003, +0.158] (waypoints no better, maybe worse). Path plots (runs/w2/*/look_errands.png):
+  hits are direct paths; failures wander, stick to walls, or head off; SHUF hits are routes that happened to pass. HABIT is a strong
+  baseline because goals come from past habit play along its routes. Fixed after the review for future arms: one candidate pool for every
+  arm (--pool-prep), SHUF decoys drawn from the same distance band, place cells from training files only.
+- The ceiling: a perfect compass (telemetry heading, diagnostic only) hits 62%, so terrain costs ~38% and heading accuracy is the lever
+  (return reaches half the ceiling). A critic that also sees the goal's view steers worse offline (39.2% vs 46.4%).
 - Dead this session: AWR policy extraction from own data (goal ignored even with view features: steering with the real and a decoy goal
   equal); frontier v0 (return to rarely visited cells + random own chunks: 8.6 new places per 10k course ticks vs 7.3 for habits, while the
   errand arms explored 19-22: goal-directed travel to spread-out places is the better explorer).

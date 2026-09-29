@@ -512,13 +512,36 @@ def guide_eval(a):
     Path(a.guide).with_suffix(".eval.json").write_text(json.dumps(res, indent=1))
 
 
-def errands(run):
-    return [json.loads(x) for x in (Path(run) / "errands.jsonl").read_text().splitlines() if x.strip()]
+BINS = (800, 1200, 1600, 2000, 2400, 2800, 3400, 4001)
 
 
-def rate(rows):
-    done = [r for r in rows if r["end"] != "left"]
-    return sum(r["hit"] for r in done) / max(len(done), 1), len(done)
+def errands(run, ticks=300):
+    rows, L = [], {}
+    for x in (Path(run) / "errands.jsonl").read_text().splitlines():
+        if not x.strip():
+            continue
+        e = json.loads(x)
+        if "trace" in e:
+            if e["trace"] not in L:
+                f = Path(run) / "eval_trace" / f"{e['trace']}.npz"
+                L[e["trace"]] = len(np.load(f)["x"]) if f.exists() else -1
+            if e["t0"] + ticks > L[e["trace"]]:
+                continue
+        rows.append(e)
+    return rows
+
+
+def rate(rows, w=None):
+    h = np.array([e["hit"] for e in rows], float)
+    if w is None:
+        return h.mean() if len(h) else 0.0, len(h)
+    b = np.digitize([e["d0"] for e in rows], BINS) - 1
+    return sum(w[k] * h[b == k].mean() for k in range(len(BINS) - 1) if (b == k).any()), len(h)
+
+
+def weights(rows):
+    b = np.digitize([e["d0"] for e in rows], BINS) - 1
+    return np.bincount(b, minlength=len(BINS) - 1)[:len(BINS) - 1] / max(len(rows), 1)
 
 
 def compare(a):
@@ -527,25 +550,28 @@ def compare(a):
     rows = {r: errands(r) for r in runs}
     res = {}
     for r, x in rows.items():
-        h, n = rate(x)
-        done = [e for e in x if e["end"] != "left"]
-        res[Path(r).name] = {"errands": n, "hit": round(h, 3), "gain_med": round(float(np.median([e["d0"] - e["dmin"] for e in done])), 1) if done else None,
-                             "hit_by_d0": {f"{lo}-{hi}": round(rate([e for e in done if lo <= e["d0"] < hi])[0], 3) for lo, hi in ((800, 1600), (1600, 2800), (2800, 4000))}}
+        res[Path(r).name] = {"errands": len(x), "hit": round(rate(x)[0], 3), "gain_med": round(float(np.median([e["d0"] - e["dmin"] for e in x])), 1) if x else None,
+                             "d0_med": round(float(np.median([e["d0"] for e in x]))) if x else None,
+                             "hit_by_d0": {f"{lo}-{hi}": round(rate([e for e in x if lo <= e["d0"] < hi])[0], 3) for lo, hi in ((800, 1600), (1600, 2800), (2800, 4001))}}
     base = runs[0]
     for r in runs[1:]:
-        ca = {}
+        ca, cb = {}, {}
         for e in rows[base]:
-            ca.setdefault(e["trace"], []).append(e)
-        cb = {}
+            ca.setdefault(e.get("trace", id(e)), []).append(e)
         for e in rows[r]:
-            cb.setdefault(e["trace"], []).append(e)
+            cb.setdefault(e.get("trace", id(e)), []).append(e)
         ka, kb = list(ca), list(cb)
-        diffs = []
+        w0 = weights(rows[base] + rows[r])
+        raw, std = [], []
         for _ in range(2000):
             sa = [e for k in rng.choice(len(ka), len(ka)) for e in ca[ka[k]]]
             sb = [e for k in rng.choice(len(kb), len(kb)) for e in cb[kb[k]]]
-            diffs.append(rate(sa)[0] - rate(sb)[0])
-        res[f"{Path(base).name}-{Path(r).name}"] = [round(float(np.percentile(diffs, 2.5)), 3), round(float(np.percentile(diffs, 97.5)), 3)]
+            raw.append(rate(sa)[0] - rate(sb)[0])
+            w = weights(sa + sb)
+            std.append(rate(sa, w)[0] - rate(sb, w)[0])
+        ci = lambda v: [round(float(np.percentile(v, 2.5)), 3), round(float(np.percentile(v, 97.5)), 3)]
+        res[f"{Path(base).name}-{Path(r).name}"] = {"raw": round(rate(rows[base])[0] - rate(rows[r])[0], 3), "raw_ci": ci(raw),
+                                                    "std": round(rate(rows[base], w0)[0] - rate(rows[r], w0)[0], 3), "std_ci": ci(std)}
     print(json.dumps(res, indent=1))
 
 
