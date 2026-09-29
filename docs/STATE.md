@@ -51,8 +51,10 @@ Measured (telemetry only chooses and scores; held-out episodes r3_, b9_):
   dynamics head varies 0.56-0.71 across fits. Best models now: runs/w3/new/world_dyn.pt and runs/w3/ctl/world_dyn.pt. Against the
   model-free controls on the same seeds, NEW beats HABIT by +0.149 [+0.079, +0.221] (31101) and +0.142 [+0.078, +0.207] (31102), and SHUF
   by +0.227 on both: return to remembered places is real and replicated at ~33-35% vs 16-19% habit vs 10-12% shuffled, ceiling 62%.
-- Decision rule (seed 31101, runs/w4, model runs/w3/new): committing 8 ticks per plan instead of 4 raises return to 42.0% (352 errands),
-  +0.083 [+0.006, +0.162] over commit 4, +0.239 [+0.165, +0.308] over HABIT, +0.308 over SHUF: two-thirds of the compass ceiling. Scoring
+- Decision rule (runs/w4, model runs/w3/new): committing 8 ticks per plan instead of 4 gives 42.0% (352 errands, seed 31101; +0.083
+  [+0.006, +0.162] over commit 4) and 37.8% (368, seed 31102; +0.031 [-0.037, +0.098]); over HABIT +0.239 [+0.165, +0.308] and +0.172
+  [+0.100, +0.235], over SHUF +0.308 and +0.247: two-thirds of the compass ceiling. Commit 12 ties commit 8 (38.9%). BEST RETURN COMMAND:
+  scripts/play.py ... --world runs/w3/new/world_dyn.pt --commit 8 (lock-step, 12 envs, r5a habits between errands). Scoring
   real 36-tick sequences by chaining the dynamics three times (stale view features) is worse (28.2%, -0.106 [-0.169, -0.044]).
 - Frontier v1 (seed 51101, runs/w4/fr_nov, fr_s2): taking control the moment Mario lands keeps him near the spawn (y max 1,000, 3.9-4.1
   new places per 10k ticks vs 7.3 and y 1,654 for habits); System 2 choosing among thumbnails of nearby remembered places (195 calls,
