@@ -152,16 +152,21 @@ def fit(frames_npz, labels_json, out, steps=3000, seed=0, exclude=None):
 
     from couch.agent import hud
 
-    z = np.load(frames_npz)
-    jpg, off, src = z["jpg"], z["off"], z["src"]
     got = {}
     for lj in labels_json.split(","):
         got |= json.loads(Path(lj).read_text())
     drop = set(json.loads(Path(exclude).read_text())) if exclude else set()
-    keep = [i for i in range(len(off) - 1) if str(src[i]) in got and str(src[i]) not in drop]
-    X = frames_of([jpg[off[i]:off[i + 1]].tobytes() for i in keep])
-    T = hud.targets([got[str(src[i])] for i in keep])
-    ep = np.array([str(src[i]).split(":")[0] for i in keep])
+    jpgs, srcs = [], []
+    for fz in frames_npz.split(","):
+        z = np.load(fz)
+        jpg, off, src = z["jpg"], z["off"], z["src"]
+        for i in range(len(off) - 1):
+            if str(src[i]) in got and str(src[i]) not in drop:
+                jpgs.append(jpg[off[i]:off[i + 1]].tobytes())
+                srcs.append(str(src[i]))
+    X = frames_of(jpgs)
+    T = hud.targets([got[k] for k in srcs])
+    ep = np.array([k.split(":")[0] for k in srcs])
     rng = np.random.default_rng(seed)
     held_eps = set(rng.choice(np.unique(ep), max(1, len(np.unique(ep)) // 5), replace=False).tolist())
     held = np.array([e in held_eps for e in ep])
@@ -183,7 +188,7 @@ def fit(frames_npz, labels_json, out, steps=3000, seed=0, exclude=None):
     sh, ps = Th["shown"][:, 1], p["shown"][:, 1].argmax(-1)
     for name, m in (("course_shown", sh == 1), ("course_absent", sh == 0)):
         acc[name] = (float(((ps == sh) & m).sum() / m.sum().clamp(min=1)), int(m.sum()))
-    rep = {"frames": len(keep), "train": int(tr.sum()), "held": int(held.sum()), "held_episodes": len(held_eps), "held_accuracy": acc}
+    rep = {"frames": len(srcs), "train": int(tr.sum()), "held": int(held.sum()), "held_episodes": len(held_eps), "held_accuracy": acc}
     Path(out).with_suffix(".json").write_text(json.dumps(rep, indent=1))
     print(json.dumps(rep), flush=True)
 
