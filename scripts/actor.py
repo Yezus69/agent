@@ -126,7 +126,7 @@ def main():
     if a.eval_only:
         actor = Actor.load(out, DEV)
     else:
-        actor = fit(m, D["train"], T, steps=a.steps, bs=a.bs, lr=a.lr, seed=a.seed, log=log, held=H)
+        actor = fit(m, D["train"], T, steps=a.steps, bs=a.bs, lr=a.lr, seed=a.seed, log=log, held=H, DH=D[a.held])
         actor.save(out, args=vars(a), models=a.models)
     P = torch.as_tensor(np.stack([pads(x) for x in programs(m.k, NB, 0, 2)[0]]), device=DEV, dtype=torch.float32)
     res = {"min": round((time.time() - t0) / 60, 1), "held_nll": nll(m, actor, D[a.held], H, DEV), "held": evaluate(m, models, actor, D[a.held], P, pl, D["train"]["chunk"])}

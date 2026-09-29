@@ -100,7 +100,7 @@ def targets(models, D, pools, rows, k, chunks, bs=256, dev="cuda", gen=None, log
     return {k_: torch.cat(v) for k_, v in out.items()}
 
 
-def fit(m, D, T, steps=4000, bs=1024, lr=3e-4, seed=0, dev="cuda", log=print, held=None):
+def fit(m, D, T, steps=4000, bs=1024, lr=3e-4, seed=0, dev="cuda", log=print, held=None, DH=None):
     torch.manual_seed(seed)
     actor = Actor(m.cfg["h"]).to(dev)
     opt = torch.optim.AdamW(actor.parameters(), lr, weight_decay=1e-4)
@@ -121,7 +121,7 @@ def fit(m, D, T, steps=4000, bs=1024, lr=3e-4, seed=0, dev="cuda", log=print, he
         if s % 200 == 0 or s == steps - 1:
             row = {"step": s, "loss": round(float(loss), 4), "acc0": round(float((ls[:, 0].argmax(-1) == pad[:, 0, 0]).float().mean()), 3)}
             if held is not None:
-                row |= {f"held_{k_}": v for k_, v in nll(m, actor, D, held, dev).items()}
+                row |= {f"held_{k_}": v for k_, v in nll(m, actor, DH, held, dev).items()}
             log(row)
     return actor.eval()
 
