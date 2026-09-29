@@ -27,26 +27,34 @@ and max coins per visit read by System 2 on visit-end frames (`scripts/hud.py sc
 shuffled-coin control (`--shuffle-coins`: each env is paid the previous env's pickups).
 
 ## Running (runs/k1)
-- Phase 1 (18:36-19:00 CDT, runs/k1/real, control): REAL (own coin increments) and CONTROL (shuffled coins) from runs/t1/real/policy.pt,
+- Phase 1 (17:36-18:00 CDT, runs/k1/real, control): REAL (own coin increments) and CONTROL (shuffled coins) from runs/t1/real/policy.pt,
   24 envs, 9,000-tick episodes, reader v4, coin 1 / star 50 / death 5. Purpose: first learning + frames for the reader. Found by looking
   (runs/k1/hud/sheet_k1.png): reader v4 misread 8 of 30 in-course frames (labels had 1-14 examples of most digits) and the agent spends
   nearly all its course time in the brown elevator pit the s1 rounds taught the habits, which holds ~5 coins.
 - Reader v5 (runs/k1/hud/reader_v5.pt): +716 late in-course frames labelled by System 2 (rule-free sheets), fit on 2,244 frames: 29/30 by
   eye on random in-course frames (v4 22/30; System 2 itself 28/30). Held-out coin value 79%, dominated by label noise (System 2 writes
   coins 0 where no counter is drawn) and the rare glyphs 6-9; refit as the agent's counts grow (hud.py sample --course, label --plain, fit).
-- Phase 2 (from 19:03 CDT, runs/k1/real2, control2): from the phase-1 checkpoints (runs/k1/ck/*_p1.pt), 18,000-tick episodes, reader v5,
+- Phase 2 (18:00-18:45 CDT, runs/k1/real2, control2): from the phase-1 checkpoints (runs/k1/ck/*_p1.pt), 18,000-tick episodes, reader v5,
   System 2's weights from the route-free brief (runs/k1/objective.json: coins 0.1, star 10, life -1 -> normalized coin 1 / star 100 /
   death 10; entry 5 once per episode), paid increments capped at 3 per agreed reading. Seeds 22001/22002, 24 envs each, one GPU each.
 - Phase 2 at 30 min: REAL2 visits are long now (p90 8,877 ticks: reader v5 holds), 128 pickups in 96k course ticks (0.5-1.0 per
   course-minute; the phase-1 "3-6 per minute" was inflated by flicker-short visits), max coins per visit 6, course_y_max median 510: the
   agent stays at the pit entrance with coins in view and does not walk to them (runs/k1/hud/sheet_real2.png). CONTROL2 degenerated (0 envs
   in the course at 30 min, 48 moat deaths vs 24): stopped; the frozen parent is the control from here.
-- FRONT (from 19:47 CDT, runs/k1/front, GPU 2, seed 22003, same phase-1 checkpoint as REAL2): PPO on coins as REAL2 plus the world-model
+- FRONT (18:33-18:45 CDT, runs/k1/front, GPU 2, seed 22003, same phase-1 checkpoint as REAL2): PPO on coins as REAL2 plus the world-model
   frontier (return with commit 8 to rarely visited remembered cells within quasimetric 40 after 30 s in the course, 150 ticks of random own
   chunks, System 2 choosing among thumbnails once new cells exist; the course gate is the reader's own flag). The frontier's pads are
   recorded as the policy's own samples, so PPO pulls the policy toward returns that pay coins.
-Expected: FRONT leaves the pit (course_y_max, new cells) and its pickups per course-minute and max coins per visit pass REAL2's within
-90 min; REAL2's own curve is the learning-curve test of PPO alone. Kill an arm whose max coins per visit stays <= 6 after 90 min.
+- REWARD EXPLOIT FOUND AT 45 MIN (18:45): REAL2 visits with 197 and 80 paid increments while the count never passed 6 and no star came.
+  The reader alternates 6/0 or 2/3 at particular spots (env 16: 222 changes in 668 readings) and the Task's rule "the baseline drops after
+  30 ticks of a lower reading" re-paid every rise, so PPO learned to stand where the reader flickers (the standing-still frames in
+  sheet_real2.png). Fix (4d15ea1): the baseline never drops inside a visit; a rise above the cap (3) is accepted only after 30 ticks. Every
+  coin-trained checkpoint (t1/real, phase 1, phase 2) is suspect, so phase 3 restarts from the habits.
+- Phase 3 (from 18:52 CDT): REAL3 (runs/k1/real3, GPU 1, seed 23001) = PPO on coins from runs/s1/r5a; FRONT2 (runs/k1/front2, GPU 2, seed
+  23002) = the same plus the world-model frontier and System 2 chooser. Same reader v5, weights, 18,000-tick episodes.
+Expected: pickups per course-minute and max coins per visit rise in both without runaway increments (picks <= coins per visit); FRONT2
+leaves the pit (course_y_max, new cells). Kill an arm whose max coins per visit stays <= 6 after 90 min. Next reader: label the flicker
+frames (consecutive readings that disagree) as hard examples -> v6.
 Frozen evaluation: runs/k1/eval.sh <gpu> <seed> <minutes> <reader> name=policy ... (12 envs per arm in parallel, 18,000-tick episodes,
 visits by the reader; hud.py score has System 2 read visit-end frames; stars from Milestones).
 
