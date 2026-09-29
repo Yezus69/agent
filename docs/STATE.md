@@ -59,8 +59,7 @@ curve after 1,000 attempts and 2 refits -> M + an open-loop chunk menu cannot le
 A. Training-only restore of states the agent itself reached (SM64 lock-step fleet only; the build has an RL_SAVESTATE arena). Evaluation stays
    frozen, real time, no restore, new seeds. This raises attempts at a target ~100x and answers "is attempt density the wall, or the learner?"
    in one afternoon. Recommended if P1's first kill rule fires. Same idea exists in target games (Fortnite Creative, CoD private matches).
-B. A positive-control ratchet: keep one pipeline that takes stars (the 09-26 skill took 33/288 in real time) and replace its hand-written
-   pieces one at a time with learned ones, keeping stars above 0. The owner rejected the recipe as the goal; this uses it as scaffolding.
+B. Rejected by the owner (2026-09-28): no hand-written skills or per-star routes, not even as scaffolding; the learner must be general.
 C. Intermediate milestone: Bob-omb Battlefield's 7 stars before "all 120".
 
 ## Not to restart (measured dead ends; details in git history)
